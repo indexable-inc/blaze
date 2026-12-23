@@ -1,0 +1,26 @@
+//! jq: a filter language for JSON, as a library and as the program `jq`.
+//!
+//! [`run::Filter::new`] parses a filter once and makes closures of it, and [`run::run`] runs it over
+//! the inputs. A filter that reads only some places of its input, such as `select(.a > 1) | .b`,
+//! runs over the text of each record: [`plan`] finds the places, `json-pick` finds their values,
+//! and [`output`] copies them. Any other filter is given a [`value::Value`].
+
+mod eval;
+mod events;
+pub mod format;
+pub mod input;
+mod matches;
+mod math;
+mod natives;
+mod ops;
+pub mod output;
+mod plan;
+pub mod read;
+pub mod run;
+pub mod syntax;
+mod time;
+pub mod value;
+pub mod write;
+
+#[cfg(test)]
+mod tests;

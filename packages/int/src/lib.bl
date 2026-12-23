@@ -49,9 +49,7 @@
 //! trait a core is handed, since this is the one crate every other may depend on.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 // The first crate opted in to the effect check: time.bl's 17 `#[blaze::pure]` fns are held to
 // `panic, alloc, diverge` once the `blaze check` hook runs.
 #![blaze::effects]
@@ -211,20 +209,6 @@ pub const fn idx(id: u32) -> usize {
 #[inline(always)]
 pub const fn len32(len: usize) -> Result<u32, Narrowed> {
     Cast::<usize, u32>::narrow(len)
-}
-
-// Copy the low bytes in significance order, extending with the source sign
-// byte when needed. Both lengths are constants fixed by integer types.
-#[inline(always)]
-const fn resize_le<const N: usize>(mut src: &[u8], extension: u8) -> [u8; N] {
-    let mut bytes = [extension; N];
-    let mut dst: &mut [u8] = &mut bytes;
-    while let (Some((byte, rest)), Some((slot, tail))) = (src.split_first(), dst.split_first_mut()) {
-        *slot = *byte;
-        src = rest;
-        dst = tail;
-    }
-    bytes
 }
 
 /// A `usize` statically proved strictly less than `N` (checked once at construction,

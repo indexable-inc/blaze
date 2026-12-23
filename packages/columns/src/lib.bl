@@ -12,10 +12,7 @@
 //! string); only its validity says it is null.
 
 #![no_std]
-#![cfg_attr(blaze, feature(blaze_comptime))]
-#![feature(allocator_api, register_tool, custom_inner_attributes, portable_simd)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
@@ -256,7 +253,7 @@ fn row_range(offsets: &[u32], row: usize) -> Option<Range<usize>> {
 // A missing row has no valid value, even in columns without a validity bitmap.
 fn null_or_missing(valid: Option<&[bool]>, len: usize, row: usize) -> bool {
     match valid {
-        Some(bits) => bits.get(row) != Some(&true),
+        Some(bits) => !bits.get(row).is_some_and(|live| *live),
         None => row >= len,
     }
 }
@@ -1091,8 +1088,11 @@ impl<'a, T: Native> Prim<'a, T> {
 
     /// Each row's value, `None` where null.
     pub fn iter(&self) -> impl Iterator<Item = Option<T>> + 'a {
-        let this = *self;
-        (0..this.len()).map(move |row| this.get(row))
+        let mut live = self.valid.map(|bits| bits.iter());
+        self.values.iter().map(move |value| match &mut live {
+            None => Some(*value),
+            Some(live) => if live.next().is_some_and(|live| *live) { Some(*value) } else { None },
+        })
     }
 }
 

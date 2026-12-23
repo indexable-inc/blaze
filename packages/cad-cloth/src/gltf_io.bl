@@ -11,7 +11,7 @@
 //!   `mat_dark`), and the full skeleton `skins[0]` + `nodes` hierarchy — directly consumable by
 //!   ASTRA's `import_metahuman.py` with zero Blender in the loop!
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_data::Value;
 use blaze_int::Int;
@@ -158,10 +158,7 @@ impl LoadedPanelMap {
 
 #[inline]
 fn read_word<const N: usize>(bytes: &[u8], off: usize) -> Result<[u8; N], GltfIoError> {
-    let end = off.checked_add(N).ok_or(GltfIoError::OutOfBounds)?;
-    let mut word = [0u8; N];
-    word.copy_from_slice(bytes.get(off..end).ok_or(GltfIoError::OutOfBounds)?);
-    Ok(word)
+    bytes.get(off..).and_then(|tail| tail.first_chunk()).copied().ok_or(GltfIoError::OutOfBounds)
 }
 
 #[inline]
@@ -735,17 +732,17 @@ pub fn read_glb_panel_metadata(
                 Some(value) => Some(value.as_str().ok_or(GltfIoError::UnsupportedAccessor)?),
                 None => None,
             };
-            let name = with alloc = alloc { cap::Vec::try_from_slice(name_str.as_bytes())? };
-            let host_panel = host_str.map(|host| with alloc = alloc { cap::Vec::try_from_slice(host.as_bytes()) });
-            let host_panel = match host_panel.transpose() {
-                Ok(host) => host,
-                Err(error) => {
-                    name.drop_with(alloc);
-                    return Err(GltfIoError::Alloc(error));
-                }
+            let panels = &mut table.panels;
+            let name = LinearGuard::new(
+                with alloc = alloc { cap::Vec::try_from_slice(name_str.as_bytes())? },
+                move |name| name.drop_with(alloc),
+            );
+            let host_panel = match host_str {
+                Some(host) => Some(with alloc = alloc { cap::Vec::try_from_slice(host.as_bytes())? }),
+                None => None,
             };
-            let panel = LoadedPanelEntry { id, name, kind, layer, fabric_idx, host_panel };
-            let inserted = with alloc = alloc { table.panels.try_push(panel) };
+            let panel = LoadedPanelEntry { id, name: LinearGuard::dismiss(name), kind, layer, fabric_idx, host_panel };
+            let inserted = with alloc = alloc { panels.try_push(panel) };
             if let Err(refused) = inserted {
                 refused.value.drop_with(alloc);
                 return Err(GltfIoError::Alloc(refused.why));

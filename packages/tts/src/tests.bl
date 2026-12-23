@@ -26,7 +26,7 @@ use blaze_own::{
 };
 use blaze_machine::{Handler, Perform};
 use blaze_math::{cosf, sinf};
-use blaze_entry::audio::Pcm;
+use blaze_audio::Pcm;
 use blaze_gpu_device::{Backend, Gpu, GpuBackend, GpuDispatchKind, GpuDispatchStatus, GpuLimits, MemoryKind, SimGpuBackend};
 
 use crate::{

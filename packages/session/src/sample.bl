@@ -2,7 +2,7 @@
 
 /// How much of a value to describe. A sample is never larger.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Ask {
+pub type Ask(
     /// Where to start inside the value.
     pub path: Vec<Step>,
     /// Skip this many list items or bytes at `path`. Resume text at the next character boundary.
@@ -13,45 +13,45 @@ pub struct Ask {
     pub text: u32,
     /// Lists and records inside each other.
     pub depth: u32,
-}
+)
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Step {
-    Field(String),
-    Item(u64),
+pub type Step {
+    Field(String) |
+    Item(u64)
 }
 
-/// Describing a value changes nothing, reads nothing from outside, and takes time by what `ask` allows and not by the size of the value.
+/// Descriptions may read through the cell’s grants. They must never publish writes.
 pub trait Describe {
     /// A step that does not fit returns `Sample::InvalidStep`.
     fn describe(self, ask: Ask) -> Sample;
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Sample {
+pub type Sample {
     /// The requested path has a missing field, an out-of-range index or the wrong kind of step.
-    InvalidStep,
-    Unit,
-    Bool(bool),
+    InvalidStep |
+    Unit |
+    Bool(bool) |
     /// As Blaze writes it. JSON numbers and `f64` would lose digits.
-    Number(String),
-    Text { start: String, len: u64 },
-    Bytes { start: Vec<u8>, len: u64 },
+    Number(String) |
+    Text(start: String, len: u64) |
+    Bytes(start: Vec<u8>, len: u64) |
     /// `len` is absent if counting would take work, as for a query that has not run.
-    List { items: Vec<Sample>, len: Option<u64> },
+    List(items: Vec<Sample>, len: Option<u64>) |
     /// A struct, a tuple (fields `0`, `1`), or a variant of an enum.
-    Record { name: String, variant: Option<String>, fields: Vec<Field>, private: u32 },
+    Record(name: String, variant: Option<String>, fields: Vec<Field>, private: u32) |
     /// A value that says nothing about its inside, such as a function.
-    Opaque { ty: String },
+    Opaque(ty: String) |
     /// There is a value here, deeper than was asked.
-    Deeper { ty: String },
+    Deeper(ty: String)
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Field {
+pub type Field(
     pub name: String,
     pub value: Sample,
-}
+)
 
 fn quote(mut out: impl core::fmt::Write, text: &str) -> core::fmt::Result {
     out.write_char('"')?;

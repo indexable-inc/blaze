@@ -30,35 +30,35 @@ fn host(io: Io, hold: Hold) -> Box<Hosting> {
 
 /// Every capability the hosted wire offers, touched once each.
 fn touch(cx: &Cx, io: &Io, said: &str) -> Result<(), Error> {
-    crate::out::Out::need(&io)?.line(cx, said)?;
-    crate::out::Out::need_err(&io)?.line(cx, "to err")?;
-    let clock = crate::clock::Clock::need(&io)?;
+    blaze_output::out::Out::need(&io)?.line(cx, said)?;
+    blaze_output::out::Out::need_err(&io)?.line(cx, "to err")?;
+    let clock = blaze_clock::Clock::need(&io)?;
     let _ = clock.now();
     let _ = clock.wall();
-    let _ = crate::args::Args::need(&io)?.get(0);
-    let _ = crate::rng::Rng::need(&io)?.next_u64();
+    let _ = blaze_args::Args::need(&io)?.get(0);
+    let _ = blaze_random::Rng::need(&io)?.next_u64();
     clock.sleep(cx, Duration::from_millis(1)).map_err(|_| Error::new("the sleep stopped"))?;
     Ok(())
 }
 
 fn toucher(cx: &Cx, io: Io) -> Status {
-    let Some(_out) = crate::entry::grant::<crate::out::Out>(&io, "out") else { return Status::REFUSED };
+    let Some(_out) = crate::entry::grant::<blaze_output::out::Out>(&io, "out") else { return Status::REFUSED };
     let ran = touch(cx, &io, "to out");
     guest::finish(&io, ran)
 }
 
 /// As `toucher`, but its first line says other words: the program a replay must stop.
 fn other_toucher(cx: &Cx, io: Io) -> Status {
-    let Some(_out) = crate::entry::grant::<crate::out::Out>(&io, "out") else { return Status::REFUSED };
+    let Some(_out) = crate::entry::grant::<blaze_output::out::Out>(&io, "out") else { return Status::REFUSED };
     let ran = touch(cx, &io, "TO OUT");
     guest::finish(&io, ran)
 }
 
 /// As `toucher` with no randomness asked: the control for the coverage test.
 fn toucher_without_rng(cx: &Cx, io: Io) -> Status {
-    let Some(_out) = crate::entry::grant::<crate::out::Out>(&io, "out") else { return Status::REFUSED };
+    let Some(_out) = crate::entry::grant::<blaze_output::out::Out>(&io, "out") else { return Status::REFUSED };
     let ran = (|| {
-        crate::out::Out::need(&io)?.line(cx, "to out")?;
+        blaze_output::out::Out::need(&io)?.line(cx, "to out")?;
         Ok::<(), Error>(())
     })();
     guest::finish(&io, ran)
@@ -282,7 +282,7 @@ fn the_oracle_catches_a_recorder_that_drops_an_answers_bytes() {
 /// The run spec says how a hosted run is held: its provider and its layers.
 #[test]
 fn the_run_spec_picks_the_holding() {
-    use crate::spec::{Layer, Layers, Provider, RunSpec};
+    use blaze_grant::spec::{Layer, Layers, Provider, RunSpec};
     use crate::{
         hosting::HoldError,
         layers::{Decide, Decision, Fakes, Question},

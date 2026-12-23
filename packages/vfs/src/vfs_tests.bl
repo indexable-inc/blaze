@@ -6,7 +6,7 @@ use super::{
     ReadOnlyFileSystem, ReadOnlyFs, SubtreeFs, VfsPath, VfsPathBuf, VfsPathError,
 };
 use crate::block_fs::BlockFs;
-use blaze_entry::fs::Fs;
+use blaze_file_system::Fs;
 use blaze_runtime::Cx;
 use blaze_storage::{SimBlockVol, TimeTravelVolume};
 
@@ -311,7 +311,7 @@ fn read_only_fs_refuses_all_mutations() {
     assert_eq!(ro.sync(), Err(FsError::ReadOnly));
 }
 
-#[blaze_entry::test(real)]
+#[blaze_sim_test::test(real)]
 fn conformance_os_fs_native_temp_dir(cx: &Cx) using fs: Fs {
     run_vfs_conformance(&mut OsFs::new(fs.root(), cx.span("conformance")));
 }
@@ -342,7 +342,7 @@ fn a_report_keeps_the_cause_and_the_path_out() {
 }
 
 // Exercise file rename on a clean disk. The native case covers directory rename.
-#[blaze_entry::test(without(Crashes, IoFailures, Delays))]
+#[blaze_sim_test::test(without(Crashes, IoFailures, Delays))]
 fn os_fs_smoke_over_sim_io(cx: &Cx) -> Result<(), SmokeError> using fs: Fs {
     let mut os_fs = OsFs::new(fs.root(), cx.span("smoke"));
     let hello = p("sim/dir/hello.txt");

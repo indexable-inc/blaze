@@ -1,5 +1,4 @@
 //! Dependency-free root embedded in the live compiler. The host owns framing.
-#![feature(specialization, type_info, blaze_comptime, sized_hierarchy, allocator_api)]
 extern crate alloc;
 
 mod sample;
@@ -7,4 +6,7 @@ pub mod report;
 pub mod arguments;
 pub use sample::*;
 mod describe;
-pub use describe::sample_list;
+pub use describe::{page, sample_list};
+
+#[cfg(live_rows)]
+mod rows;

@@ -3,7 +3,7 @@
 //! and vertex-to-triangle adjacency. Every one is a plain vector in a handed allocator, built in
 //! an order fixed by its input, with no hashing.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
 
@@ -47,6 +47,7 @@ impl<'a, T> V<'a, T> {
         self.data.as_mut_slice()
     }
 
+    #[blaze::nopanic]
     pub(crate) fn into_vec(mut self) -> cap::Vec<T> {
         replace_linear(&mut self.data, cap::Vec::new())
     }

@@ -9,7 +9,7 @@
 //! 3. **A surface-mounted pocket or flap pulls away from its host pattern panel** beyond its
 //!    bind-pose rest anchor distance (`SweepFailureKind::PocketPullAway`).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::{Vec3, sin};

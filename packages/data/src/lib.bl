@@ -42,13 +42,10 @@
 //! list or map uses the outer container's allocator for the traversal and all descendants.
 //! Equality and diagnostic formatting borrow the outer allocator for their iterative walks.
 //!
-//! The legacy `value!` and `fields!` macros remain exported for compatibility until
-//! external callers migrate.
+//! The legacy `value!` macro remains for callers building nested values.
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-// Each core module is marked `#![blaze::sans_io]`, not the crate: a tool attribute is an
+// Each core module is marked `#![blaze::limit(io)]`, not the crate: a tool attribute is an
 // expansion, and one on the crate root makes the `#[macro_export]` macros macro-expanded, which
 // the crate itself then cannot name by `$crate::` path (the macros module stays unmarked; it
 // holds no code).
@@ -68,6 +65,7 @@ mod plant;
 #[cfg(not(blaze_stage0_rustc))]
 pub mod pointer;
 pub mod reflect;
+mod tell;
 mod traits;
 mod std_types;
 mod value;
@@ -113,6 +111,7 @@ pub use map::{Map, Taken};
 pub use plant::DataPlant;
 pub use path::{At, Cursor, Extra, Fields, Shape, ShapeError, Step, write_step};
 pub use reflect::{FieldDesc, ReflectType, TypeReflect, TypeTag};
+pub use tell::{Sink, Tell};
 pub use traits::{FromValue, ToValue};
 pub use value::{Int, Kind, Value};
 pub use walk::{Build, Order, Visit, Walk};

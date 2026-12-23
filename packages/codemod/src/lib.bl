@@ -20,9 +20,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]
@@ -58,11 +56,11 @@ pub const BUILTIN_MIGRATE_USING_ALLOC: &str = "migrate-using-alloc";
 /// Built-in deterministic multi-pattern codemod rules shipped with `blaze-codemod`
 /// (closed vocabulary, Rule 30).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuiltinRule {
+pub type BuiltinRule {
     /// Mechanically migrates legacy `<A: Allocator>`, `A*`/`B*`, `Frame*`, and `Unmanaged*`
     /// container types and `*_in(..., alloc)` calls onto the canonical zero-stored-allocator
     /// `using alloc: Alloc<'_>` container surface.
-    MigrateUsingAlloc,
+    MigrateUsingAlloc
 }
 
 impl BuiltinRule {
@@ -97,39 +95,39 @@ pub fn builtin_rule(name: &str) -> Result<RuleKind<'static>, CodemodError> {
 
 /// Rewrite rule evaluated over a single Rust source file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RuleKind<'a> {
+pub type RuleKind<'a> {
     /// Syntax-aware token pattern rewrite supporting `$x`/`$ident`, `$lit`, and `$...args`.
-    TokenPattern {
+    TokenPattern(
         pattern: &'a str,
         replace: &'a str,
-    },
+    ) |
     /// Token-exact Rust path rename (`a::b::C` -> `x::y::Z`), whitespace/comment-safe around `::`.
-    RenamePath {
+    RenamePath(
         from: &'a str,
         to: &'a str,
-    },
+    ) |
     /// String literal rewrite matching exact text or a prefix (binding `$rest` in `replace_expr`).
-    StringLiteral {
+    StringLiteral(
         match_kind: StringMatch<'a>,
         replace_expr: &'a str,
         skip_attrs: bool,
-    },
+    ) |
     /// Built-in deterministic AST/token migration pass (e.g. `migrate-using-alloc`).
-    Builtin(BuiltinRule),
+    Builtin(BuiltinRule)
 }
 
 /// How [`RuleKind::StringLiteral`] matches decoded Rust string literal values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StringMatch<'a> {
+pub type StringMatch<'a> {
     /// Match string literals whose decoded value equals this exact text.
-    Exact(&'a str),
+    Exact(&'a str) |
     /// Match string literals whose decoded value starts with this prefix, binding the suffix to
     /// `$rest` during replacement expansion.
-    Prefix(&'a str),
+    Prefix(&'a str)
 }
 
 /// One matched rewrite hunk within a file.
-pub struct MatchHunk<A: Allocator> {
+pub type MatchHunk<A: Allocator>(
     /// 1-based line number where the match begins.
     pub line: u32,
     /// Text replacing only the matched byte span.
@@ -139,7 +137,7 @@ pub struct MatchHunk<A: Allocator> {
     pub byte_start: usize,
     /// Exclusive end byte offset in the original source.
     pub byte_end: usize,
-}
+)
 
 impl<A: Allocator> fmt::Debug for MatchHunk<A> {
     fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -165,10 +163,10 @@ impl<A: Allocator> PartialEq for MatchHunk<A> {
 impl<A: Allocator> Eq for MatchHunk<A> {}
 
 /// Source-ordered matches sharing one immutable copy of the original source.
-pub struct MatchHunks<A: Allocator> {
+pub type MatchHunks<A: Allocator>(
     source: String<A>,
     entries: Vec<MatchHunk<A>>,
-}
+)
 
 impl<A: Allocator> Drop for MatchHunks<A> {
     #[blaze::consumes]
@@ -199,7 +197,7 @@ impl<A: Allocator> MatchHunks<A> {
 }
 
 /// Complete rewrite plan for a single Rust source file that had at least one match.
-pub struct FilePlan<A: Allocator> {
+pub type FilePlan<A: Allocator>(
     /// Display path of the file.
     pub path: String<A>,
     /// Non-overlapping match hunks in ascending source order.
@@ -208,7 +206,7 @@ pub struct FilePlan<A: Allocator> {
     pub rewritten: String<A>,
     /// Whether `add_use` inserted a new `use <path>;` line.
     pub added_use: bool,
-}
+)
 
 impl<A: Allocator> fmt::Debug for FilePlan<A> {
     fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -235,37 +233,37 @@ impl<A: Allocator> Eq for FilePlan<A> {}
 
 /// Typed failure returned when compiling or executing a codemod rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CodemodError {
+pub type CodemodError {
     /// Pattern or string prefix/exact input was empty or had no significant tokens.
-    EmptyPattern,
+    EmptyPattern |
     /// A pattern or replacement metavariable was invalid or lacked a required binding.
-    InvalidMetavar { byte_offset: usize },
+    InvalidMetavar(byte_offset: usize) |
     /// A pattern exceeded a matcher bound before completion.
-    PatternLimit { token_index: usize },
+    PatternLimit(token_index: usize) |
     /// The built-in migration exceeded its nesting or scan budget.
-    MigrationLimit,
+    MigrationLimit |
     /// A source or rule exceeds the lexer's 32-bit token length domain.
-    InputTooLong { bytes: usize },
+    InputTooLong(bytes: usize) |
     /// A lexer token length could not be represented as a byte offset.
-    TokenLength { byte_offset: usize, cause: core::num::TryFromIntError },
+    TokenLength(byte_offset: usize, cause: core::num::TryFromIntError) |
     /// Two `$...name` variadic metavariables appeared immediately adjacent in a pattern.
-    AdjacentVariadicMetavar { byte_offset: usize },
+    AdjacentVariadicMetavar(byte_offset: usize) |
     /// A pattern or replacement contained unbalanced delimiters or an open comment or literal.
-    UnbalancedPatternDelimiters,
+    UnbalancedPatternDelimiters |
     /// `RenamePath::from` is not a valid Rust path (`[::]ident(::ident)*`).
-    InvalidPath,
+    InvalidPath |
     /// `RenamePath::to` is empty or whitespace-only.
-    EmptyReplacementPath,
+    EmptyReplacementPath |
     /// `add_use` path is empty or contains no valid Rust path tokens.
-    InvalidUsePath,
+    InvalidUsePath |
     /// Delimiter token index did not point to a balanced opening delimiter (`(`, `[`, `{`).
-    UnbalancedDelimiters { token_index: usize },
+    UnbalancedDelimiters(token_index: usize) |
     /// Span edit had out-of-bounds, inverted, non-UTF-8-boundary, or overlapping byte offsets.
-    InvalidSpanEdit { byte_start: usize, byte_end: usize },
+    InvalidSpanEdit(byte_start: usize, byte_end: usize) |
     /// Built-in rule name was not recognized.
-    UnknownBuiltinRule,
+    UnknownBuiltinRule |
     /// Caller's allocator refused an allocation.
-    Alloc(AllocFailure),
+    Alloc(AllocFailure)
 }
 
 impl From<AllocFailure> for CodemodError {
@@ -555,7 +553,7 @@ pub fn format_plan_json_into<A: Allocator>(
 /// One non-trivia Rust token from [`blaze_lex::tokenize`] with precomputed delimiter matching
 /// and attribute membership (`#[...]` / `#![...]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SignificantToken {
+pub type SignificantToken(
     /// Lexical kind reported by [`blaze_lex`].
     pub kind: TokenKind,
     /// Inclusive start byte offset in the original source.
@@ -569,7 +567,7 @@ pub struct SignificantToken {
     pub in_attr: bool,
     /// Whether this token continues the preceding punctuation operator.
     pub joint_with_prev: bool,
-}
+)
 
 impl SignificantToken {
     /// Returns the original source slice covered by this token.
@@ -587,34 +585,34 @@ impl SignificantToken {
 
 // Private rewrite metadata indexed alongside the public token slice.
 #[derive(Clone, Copy)]
-struct LexTok {
+type LexTok(
     is_argument_label: bool,
-}
+)
 
 /// One byte-span replacement to splice into a source string via [`splice_span_edits`].
-pub struct SpanEdit<A: Allocator> {
+pub type SpanEdit<A: Allocator>(
     /// Inclusive start byte offset in the original source.
     pub byte_start: usize,
     /// Exclusive end byte offset in the original source.
     pub byte_end: usize,
     /// Replacement text inserted in place of `byte_start..byte_end`.
     pub replacement: String<A>,
-}
+)
 
 type Edit<A> = SpanEdit<A>;
 
 /// Result of splicing non-overlapping [`SpanEdit`]s into a source string.
-pub struct SpliceOutcome<A: Allocator> {
+pub type SpliceOutcome<A: Allocator>(
     /// Rewritten source string with every edit applied.
     pub rewritten: String<A>,
     /// Line-annotated [`MatchHunk`]s in ascending source order.
     pub hunks: MatchHunks<A>,
-}
+)
 
 /// One argument or parameter span returned by [`split_delimited_args`] /
 /// [`split_top_level_commas`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ArgSpan {
+pub type ArgSpan(
     /// Inclusive start byte offset of the argument's first significant token.
     pub byte_start: usize,
     /// Exclusive end byte offset of the argument's last significant token.
@@ -623,7 +621,7 @@ pub struct ArgSpan {
     pub tok_start: usize,
     /// Exclusive end index in the [`SignificantToken`] slice.
     pub tok_end: usize,
-}
+)
 
 impl ArgSpan {
     /// Returns the trimmed argument source slice from `src`.
@@ -635,14 +633,14 @@ impl ArgSpan {
 
 /// Header- and `use`-block-aware insertion site returned by [`find_use_insertion_point`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UseInsertionPoint {
+pub type UseInsertionPoint(
     /// Byte offset in the source where `use <path>;` should be inserted.
     pub offset: usize,
     /// Whether a leading `\n` is needed before `use <path>;`.
     pub leading_newline: bool,
     /// Whether a trailing blank line `\n` should follow `use <path>;\n`.
     pub trailing_newline: bool,
-}
+)
 
 type UseInsertion = UseInsertionPoint;
 
@@ -833,7 +831,7 @@ fn checked_close(
 fn closes_angle(tokens: &[SignificantToken], i: usize) -> bool {
     tokens.get(i).is_some_and(|tok| tok.kind == TokenKind::Gt
         && !(tok.joint_with_prev && i.checked_sub(1).and_then(|p| tokens.get(p))
-            .is_some_and(|prev| matches!(prev.kind, TokenKind::Minus | TokenKind::Eq | TokenKind::Or))))
+            .is_some_and(|prev| matches!(prev.kind, TokenKind::Minus | TokenKind::Eq))))
 }
 
 fn allows_expression_after(prev: &SignificantToken) -> bool {
@@ -866,7 +864,7 @@ fn allows_expression_before(before: &[SignificantToken], move src: Option<&str>)
                 prefix.last().is_some_and(|t| t.kind == TokenKind::Ident && t.text(s) == "break")
             }))
         || (prev.kind == TokenKind::Gt && prev.joint_with_prev
-            && prefix.last().is_some_and(|t| matches!(t.kind, TokenKind::Eq | TokenKind::Or)))
+            && prefix.last().is_some_and(|t| t.kind == TokenKind::Eq))
         || allows_expression_after(prev)
 }
 
@@ -1403,35 +1401,35 @@ fn argument_labels<'a>(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CaptureKind {
-    Any,
-    IdentOrGroup,
-    Literal,
-    Variadic,
+type CaptureKind {
+    Any |
+    IdentOrGroup |
+    Literal |
+    Variadic
 }
 
 #[derive(Clone, Copy, Debug)]
-enum PatElem<'a> {
-    Literal {
+type PatElem<'a> {
+    Literal(
         kind: TokenKind,
         text: &'a str,
         joint_with_prev: bool,
-    },
-    Capture {
+    ) |
+    Capture(
         slot: usize,
         kind: CaptureKind,
-    },
+    )
 }
 
-enum TemplatePart<'a> {
-    Text(&'a str),
-    Binding(usize),
+type TemplatePart<'a> {
+    Text(&'a str) |
+    Binding(usize)
 }
 
-struct CompiledPattern<'a> {
+type CompiledPattern<'a>(
     elems: &'a [PatElem<'a>],
     template: &'a [TemplatePart<'a>],
-}
+)
 
 // The formatter glues adjacent punctuation. Use the same operator table
 // for matching and for separating the output at newly created boundaries.
@@ -1441,7 +1439,7 @@ fn is_joint_punct_pair(left: &str, right: &str) -> bool {
     };
     matches!(
         (a, b),
-        (b':', b':') | (b'-' | b'=' | b'|', b'>') | (b'<', b'-' | b'<') | (b'>', b'>')
+        (b':', b':') | (b'-' | b'=', b'>') | (b'<', b'-' | b'<') | (b'>', b'>')
             | (b'&', b'&') | (b'|', b'|') | (b'.', b'.')
             | (b'=' | b'!' | b'<' | b'>' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^', b'=')
     ) || (b == b'=' && left.ends_with(".."))
@@ -1644,20 +1642,20 @@ fn with_token_pattern(
 // Only alternatives consume stack space. A retry restores the exact binding
 // prefix that was live before the capture. The stack never uses native recursion.
 #[derive(Clone, Copy)]
-struct Choice {
+type Choice(
     pat: usize,
     start: usize,
     end: usize,
     units: usize,
     bound: usize,
-}
+)
 
 #[derive(Clone, Copy)]
-struct Binding {
+type Binding(
     start: usize,
     end: usize,
     used: bool,
-}
+)
 
 fn needs_separator(left: &str, right: &str) -> bool {
     let (Some(a), Some(b)) = (left.chars().next_back(), right.chars().next()) else {
@@ -1974,11 +1972,11 @@ fn capture_end(
 // Rule 2: RenamePath
 // ---------------------------------------------------------------------------
 
-struct PathPattern<'a> {
+type PathPattern<'a>(
     leading_colons: bool,
     segments: &'a [&'a str],
     replacement: &'a [SignificantToken],
-}
+)
 
 fn with_path_pattern(
     from: &str,
@@ -2519,12 +2517,12 @@ fn normalize_use_path(raw: &str) -> Result<&str, CodemodError> {
     // Validate the import grammar before splicing it verbatim. Depth is
     // sufficient because every group finishes one branch of its parent.
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Position {
-        Start,
-        AfterSeparator,
-        Path,
-        Alias,
-        Complete,
+    type Position {
+        Start |
+        AfterSeparator |
+        Path |
+        Alias |
+        Complete
     }
     let mut position = Position::Start;
     let mut depth = 0usize;
@@ -3037,13 +3035,13 @@ fn insert_use_line<A: Allocator + Copy>(
 /// Maximum recursive nesting depth for `migrate-using-alloc` generic/call rewrites (Rule 18).
 const MAX_MIGRATE_DEPTH: usize = 32;
 
-struct LegacyTypeSpec {
+type LegacyTypeSpec(
     legacy: &'static str,
     canonical: &'static str,
     /// When `Some(n)`, truncates non-lifetime generic arguments to at most `n` (stripping a
     /// trailing `<..., A>` allocator parameter on aliases like `HashMap<K, V, A>`).
     max_type_args: Option<usize>,
-}
+)
 
 const LEGACY_TYPE_SPECS: &[LegacyTypeSpec] = &[
     LegacyTypeSpec { legacy: "SmallFrameVec", canonical: "SmallVec", max_type_args: None },
@@ -3109,11 +3107,11 @@ const LEGACY_TYPE_SPECS: &[LegacyTypeSpec] = &[
     LegacyTypeSpec { legacy: "CapFlatSet", canonical: "FlatSet", max_type_args: None },
 ];
 
-struct CallInRewrite {
+type CallInRewrite(
     legacy: &'static str,
     canonical: &'static str,
     min_args: usize,
-}
+)
 
 const ASSOC_IN_REWRITES: &[CallInRewrite] = &[
     CallInRewrite { legacy: "new_in", canonical: "new", min_args: 1 },
@@ -3605,7 +3603,6 @@ mod tests {
             ),
             ("f(flags | |x: T, old: T| old)", "f(flags | |x: T, new: T| new)"),
             ("f(cond || |x: T, old: T| old)", "f(cond || |x: T, new: T| new)"),
-            ("f(a |> |x: T, old: T| old)", "f(a |> |x: T, new: T| new)"),
             (
                 "f(break 'outer |x: i32, old: i32| old)",
                 "f(break 'outer |x: i32, new: i32| new)",
@@ -3693,7 +3690,6 @@ mod tests {
             ("f(x as Mask<Vec<u8>> | b, c | d)", "x as Mask<Vec<u8>> | b", "c | d"),
             ("foo(value::<T> | b, c | d)", "value::<T> | b", "c | d"),
             ("foo(value::<Vec<T>> | b, c | d)", "value::<Vec<T>> | b", "c | d"),
-            ("foo(a |> |x, y| x, tail)", "a |> |x, y| x", "tail"),
             ("foo(<T as Trait<A, B>>::make(), tail)", "<T as Trait<A, B>>::make()", "tail"),
             ("f(a > <T as Trait<A, B>>::VALUE, tail)", "a > <T as Trait<A, B>>::VALUE", "tail"),
             (
@@ -3834,7 +3830,7 @@ mod tests {
                 Err(CodemodError::UnbalancedDelimiters { token_index: end })
             );
         }
-        let src = "x |> f(), Map<A, B>, y => z";
+        let src = "x.f(), Map<A, B>, y => z";
         let tokens = ok(tokenize_significant(src, a));
         let args = ok(split_top_level_commas(tokens.as_slice(), 0, tokens.len(), true, a));
         assert_eq!(args.len(), 3);
@@ -3871,9 +3867,6 @@ mod tests {
             ("f(*x)", "f($...x)", "1/$...x", "1/ *x"),
             ("f(-x)", "f($...x)", "n<$...x", "n< -x"),
             ("a&f(&b)", "f($...x)", "$...x", "a& &b"),
-            ("a |> f; a | b", "|", "&", "a |> f; a & b"),
-            ("a |> f; a > b", ">", "<", "a |> f; a < b"),
-            ("a|f(>b)", "f($...x)", "$...x", "a| >b"),
             ("f(1).0", "f($lit)", "$lit", "1 .0"),
             ("f(1_).0", "f($lit)", "$lit", "1_ .0"),
             ("f(0xff).0", "f($lit)", "$lit", "0xff .0"),
@@ -4023,8 +4016,8 @@ fn f() {
         for (src, from, to, expected) in [
             ("let v:old::T = old::<T>();", "old", "::new", "let v: ::new::T = ::new::<T>();"),
             ("use::old::T; use x::old::T;", "::old", "new", "use new::T; use x::old::T;"),
-            ("#[::r#old::attr] x |> ::r#old /* keep */ ::f(); T::<U>::r#old();",
-             "::r#old", "::new", "#[::new::attr] x |> ::new /* keep */ ::f(); T::<U>::r#old();"),
+            ("#[::r#old::attr] let x = ::r#old /* keep */ ::f(); T::<U>::r#old();",
+             "::r#old", "::new", "#[::new::attr] let x = ::new /* keep */ ::f(); T::<U>::r#old();"),
             ("m!($x:ty, $ty, ty::T);", "ty", "new", "m!($x:ty, $ty, new::T);"),
             ("f(x.old, ::old, crate::old, self::old, super::old, old);", "old", "new",
              "f(x.old, ::old, crate::old, self::old, super::old, new);"),

@@ -12,7 +12,7 @@
 //! out as [`Ticket`]s for the driver to keep across processes; with one, a connection's first
 //! requests go as 0-RTT early data (the [`super::request`] module says which may).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{fmt, time::Duration};
 use std::sync::{Arc as StdArc, OnceLock};

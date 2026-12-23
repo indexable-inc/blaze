@@ -23,11 +23,8 @@
 //! archive is checked against its digest before it is inflated, not by its CRC.
 
 #![no_std]
-#![cfg_attr(test, feature(allocator_api))]
-// `#![blaze::sans_io]` names blaze's tool; inert under rustc.
-#![feature(register_tool, custom_inner_attributes, portable_simd)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+// `#![blaze::limit(io)]` names blaze's tool; inert under rustc.
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]

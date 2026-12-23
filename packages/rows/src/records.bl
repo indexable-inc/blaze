@@ -1,0 +1,43 @@
+//! Borrow a pinned snapshot for a query. The store owns the rows, including
+//! any strings they refer to. Only rows that pass the filters reach the sink.
+pub type Records<'a, T>(&'a [T])
+
+pub fn records<T>(rows: &[T]) -> crate::Query<Records<'_, T>> {
+    crate::Query::new(Records(rows))
+}
+
+impl<'a, T> crate::Source for Records<'a, T> {
+    type Row = &'a T;
+    type Entry = ();
+    type Size = ();
+
+    fn size(_: &Self::Row) {}
+
+    fn explain(self) -> String {
+        "scan snapshot".into()
+    }
+
+    fn scan(
+        self,
+        tests: &impl crate::query::Checks<Self>,
+        _: &core::cell::Cell<Option<()>>,
+        move mut emit: impl FnMut(Self::Row) -> bool,
+    ) -> Result<(), crate::Error> {
+        for row in self.0 {
+            if tests.row(&row) && !emit(row) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn question_records_preserve_tied_rows() {
+    type Item(id: u32, cost: u32)
+    let rows = [Item { id: 3, cost: 4 }, Item { id: 2, cost: 1 }, Item { id: 1, cost: 4 }];
+    let answer = records(&rows).where(.cost > 2).sort(.cost).take(1).run().unwrap();
+    assert_eq!(answer.len(), 1);
+    assert_eq!(answer[0].id, 3);
+    assert_eq!(records(&rows).take(0).count().unwrap(), 0);
+}

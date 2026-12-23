@@ -3,6 +3,7 @@ const std = @import("std");
 const rust = @import("../mod.zig");
 const t = std.testing;
 const S = []const u8;
+const spelled = @import("../syntax/spelled.zig").spelled;
 const Edition = rust.ids.Edition;
 
 const lang = @import("programs.zig").items ++
@@ -29,7 +30,7 @@ const Pair = struct {
         const a = arena.allocator();
         var session = try rust.session.Session.init(a, &.{});
         var product: rust.mono.Product = .{};
-        const dep_src = try std.mem.concat(a, u8, &.{ lang, pair.dep });
+        const dep_src = try spelled(a, pair.from, try std.mem.concat(a, u8, &.{ lang, pair.dep }));
         const dep = rust.compile.add(&session, dep_src, &product, pair.from, &.{}) catch |err| {
             std.debug.print("dependency {t} {?s}\n{s}\n", .{ pair.from, product.fault, dep_src });
             return err;
@@ -54,7 +55,7 @@ const Pair = struct {
 
 test "rust.ext_named field errors identify the expected struct across crates" {
     var pair: Pair = .{
-        .dep = "pub struct Window { pub width: usize, pub height: usize }",
+        .dep = "pub type Window(pub width: usize, pub height: usize)",
         .record = "Window",
         .field = "widht",
     };
@@ -92,9 +93,9 @@ test "rust.sealed open items and explicit reexports work from both editions" {
 }
 
 const buffer =
-    \\struct Data(usize);
+    \\type Data(usize)
     \\impl Data { fn reset(mut self) { self.0 = 0; } fn get(self) -> usize { self.0 } }
-    \\sealed struct Buffer { data: Data, pub len: usize }
+    \\sealed type Buffer(data: Data, pub len: usize)
     \\impl Buffer {
     \\    fn clear(mut self) { self.len = 0; }
     \\    fn reset_data(mut self) { self.data.reset(); }
@@ -125,7 +126,7 @@ test "rust.sealed reads, borrows and patterns preserve the owner's control of a 
 }
 
 test "rust.sealed nested interior mutation stops a look, a pointer stops the search" {
-    const pair: Pair = .{ .dep = "struct Inner(Cell<usize>); sealed struct Outer { cell: Inner, ptr: *const Inner }" };
+    const pair: Pair = .{ .dep = "type Inner(Cell<usize>) sealed type Outer(cell: Inner, ptr: *const Inner)" };
     try pair.check("fn f(x: dep::Outer) { let _p = &x.ptr; }", null, null);
     try pair.check("fn f(x: dep::Outer) { let _c = &x.cell; }", .sealed_field, null);
     try pair.check("fn f(x: dep::Outer) { let dep::Outer { cell, .. } = x; }", .sealed_field, null);
@@ -133,19 +134,19 @@ test "rust.sealed nested interior mutation stops a look, a pointer stops the sea
 
 test "rust.sealed a sibling in the same crate can read but cannot change" {
     const pair: Pair = .{ .dep = "" };
-    const same = "mod store { sealed struct Count { n: usize } } mod other { fn f(mut x: crate::store::Count) { ";
+    const same = "mod store { sealed type Count(n: usize) } mod other { fn f(mut x: crate::store::Count) { ";
     try pair.check(same ++ "let _n = x.n; } }", null, null);
     try pair.check(same ++ "x.n = 2; } }", .sealed_field, null);
 }
 
 test "rust.sealed tuple and union construction, contextual word and field mark" {
-    const pair: Pair = .{ .dep = "sealed struct Id(usize); sealed union Bits { n: usize }" };
-    try pair.check("struct Flags { sealed: usize } fn sealed(sealed: dep::Id) -> usize { sealed.0 }", null, null);
-    try pair.check("enum Choice { One(usize) } fn f() { let Choice::One(n) = Choice::One(1); }", null, null);
+    const pair: Pair = .{ .dep = "sealed type Id(usize) sealed union Bits { n: usize }" };
+    try pair.check("type Flags(sealed: usize) fn sealed(sealed: dep::Id) -> usize { sealed.0 }", null, null);
+    try pair.check("type Choice { One(usize) } fn f() { let Choice::One(n) = Choice::One(1); }", null, null);
     try pair.check("fn f() { let _i = dep::Id(0); }", .sealed_field, null);
     try pair.check("fn f() { let _u = dep::Bits { n: 1 }; }", .sealed_field, null);
-    try t.expectError(error.NameFault, pair.check("struct Bad { sealed n: usize }", null, null));
-    try t.expectError(error.NameFault, pair.check("sealed enum E { A }", null, null));
+    try t.expectError(error.NameFault, pair.check("type Bad(sealed n: usize)", null, null));
+    try t.expectError(error.NameFault, pair.check("sealed type E { A }", null, null));
     try t.expectError(error.NameFault, (Pair{ .dep = "", .to = .rust2021 }).check("sealed struct Bad;", null, null));
 }
 
@@ -165,7 +166,7 @@ test "rust.sealed Rust 2021 field privacy survives macro expansion at either cal
 }
 
 test "rust.sealed a tuple constructor stays protected through an alias" {
-    const dep = "mod m { sealed struct Id(usize); } pub use m::Id as Key;";
+    const dep = "mod m { sealed type Id(usize) } pub use m::Id as Key;";
     const pair: Pair = .{ .dep = dep };
     try pair.check("use dep::Key; fn number(x: Key) -> usize { let Key(n) = x; n }", null, null);
     try pair.check("use dep::Key; fn f() { let _make = Key; }", .sealed_field, null);
@@ -204,9 +205,9 @@ test "rust.sealed given bounds follow the defining edition and every variant" {
 
 test "rust.sealed a written impl survives sealing and an opt-out" {
     const pair: Pair = .{ .dep = labels ++
-        \\sealed struct Secret(usize);
-        \\#[blaze::no(Label)] struct Hidden(usize);
-        \\#[blaze::no(Label)] sealed struct Written(u8);
+        \\sealed type Secret(usize)
+        \\#[blaze::no(Label)] type Hidden(usize)
+        \\#[blaze::no(Label)] sealed type Written(u8)
         \\impl Label for Written {}
     };
     const need = "fn need<T: dep::Label>() {} fn f() { need::<dep::";
@@ -221,10 +222,10 @@ test "rust.sealed duplication excludes resources even when their fields can dupl
         \\impl Duplicate for usize { fn dup(self) -> Self { self } }
         \\impl Copy for *const usize {}
         \\impl Duplicate for *const usize { fn dup(self) -> Self { self } }
-        \\struct Value(usize);
-        \\struct Address(*const usize);
-        \\#[blaze::linear] struct Ticket(usize);
-        \\struct Guard(usize);
+        \\type Value(usize)
+        \\type Address(*const usize)
+        \\#[blaze::linear] type Ticket(usize)
+        \\type Guard(usize)
         \\impl Drop for Guard {}
     };
     const need = "fn need<T: dep::Duplicate>() {} fn f() { need::<dep::";
@@ -237,7 +238,7 @@ test "rust.sealed duplication excludes resources even when their fields can dupl
 test "rust.sealed a failed written condition cannot be bypassed by fields" {
     const pair: Pair = .{ .dep = labels ++
         \\trait Allowed {}
-        \\struct Restricted<T>(T);
+        \\type Restricted<T>(T)
         \\impl<T: Allowed> Label for Restricted<T> {}
     };
     try pair.check("fn need<T: dep::Label>() {} fn f() { need::<dep::Restricted<usize>>(); }", .unsatisfied_bound, null);
@@ -245,11 +246,11 @@ test "rust.sealed a failed written condition cannot be bypassed by fields" {
 
 test "rust.sealed a recursive field does not hide a missing sibling bound" {
     const pair: Pair = .{ .dep = labels ++
-        \\struct Link<T>(*const T);
+        \\type Link<T>(*const T)
         \\impl<T: Label> Label for Link<T> {}
-        \\struct Good { next: Link<Good>, value: usize }
-        \\struct Bad { next: Link<Bad>, missing: u8 }
-        \\struct Outer { inner: Bad }
+        \\type Good(next: Link<Good>, value: usize)
+        \\type Bad(next: Link<Bad>, missing: u8)
+        \\type Outer(inner: Bad)
     , .field = "missing" };
     const need = "fn need<T: dep::Label>() {} ";
     try pair.check(need ++ "fn f() { need::<dep::Good>(); }", null, null);
@@ -259,7 +260,7 @@ test "rust.sealed a recursive field does not hide a missing sibling bound" {
 test "rust.sealed a missing method names the field that lacks its trait" {
     const pair: Pair = .{ .dep =
         \\#[blaze::given(duplicate)] trait Duplicate { fn dup(self) -> Self; }
-        \\struct Record { file: u8 }
+        \\type Record(file: u8)
     , .field = "file" };
     try pair.check("use dep::Duplicate; fn f(x: dep::Record) { let y = x.dup(); }", .unsatisfied_bound, null);
 }

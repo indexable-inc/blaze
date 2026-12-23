@@ -30,7 +30,7 @@ fn sharing_and_conflicts() {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct State {
+type State(
     account: bool,
     setting: bool,
     executable: Option<u8>,
@@ -40,13 +40,13 @@ struct State {
     sysusers: bool,
     sysctl: bool,
     running: bool,
-}
+)
 
-struct Sim {
+type Sim(
     state: State,
     calls: usize,
     cut: usize,
-}
+)
 
 impl Host for Sim {
     type Error = ();

@@ -78,6 +78,34 @@ pub fn locate(a: A, c: *graph.Cache, dir: S) !?Location {
     }
 }
 
+/// The ending of a file says the language. `older` in project.bl is for code that has not moved yet.
+fn editionOf(older: ?m.Edition, source: S) m.Edition {
+    return older orelse if (std.mem.endsWith(u8, source, ".rs")) .rust2024 else .blaze2027;
+}
+
+pub const Written = struct {
+    dir: S,
+    older: ?m.Edition = null,
+
+    pub fn edition(w: Written, source: S) m.Edition {
+        return editionOf(w.older, source);
+    }
+};
+
+/// The packages that lie in `dir` or below it, for a tool that reads their files. Null when `dir` is of no project.
+pub fn packagesIn(a: A, c: *graph.Cache, dir: S) !?[]const Written {
+    const l = try locate(a, c, dir) orelse return null;
+    const project = try Project.open(a, c, l.root);
+    var out: std.ArrayList(Written) = .empty;
+    for (project.members) |member| if (@import("workspace.zig").within(l.dir, member.dir)) {
+        const older = for (project.file.older) |x| {
+            if (member.called(x.package)) break x.edition;
+        } else null;
+        try out.append(a, .{ .dir = member.dir, .older = older });
+    };
+    return out.items;
+}
+
 const Candidate = union(enum) { member: Member, outside: file.Use };
 const Visible = std.StringArrayHashMapUnmanaged(Candidate);
 
@@ -216,9 +244,8 @@ pub const Provider = struct {
         }
     }
 
-    /// The ending of a file says the language. `older` in project.bl is for code that has not moved yet.
     fn edition(p: *const Provider, member: Member, source: S) m.Edition {
-        return p.older.get(member.dir) orelse if (std.mem.endsWith(u8, source, ".rs")) .rust2024 else .blaze2027;
+        return editionOf(p.older.get(member.dir), source);
     }
 
     fn dependency(p: *Provider, name: S, candidate: Candidate) !m.Dep {
@@ -229,6 +256,9 @@ pub const Provider = struct {
                 if (std.mem.startsWith(u8, use.version, "github:")) {
                     const dir = try p.vendor.github(use.name, use.version);
                     try p.github_dirs.put(p.a, dir, use.version);
+                    dep.path = dir;
+                } else if (std.mem.cutPrefix(u8, use.version, "path:")) |dir| {
+                    dep.package = (try p.c.local(dir)).name;
                     dep.path = dir;
                 } else dep.req = try std.mem.concat(p.a, u8, &.{ "=", use.version });
                 return dep;
@@ -312,6 +342,7 @@ pub const Provider = struct {
             .version = "0.0.0",
             .resolver = 3,
             .edition = package_edition,
+            .limit = known.limit,
             .targets = targets,
             .deps = deps.items,
             .features = features.items,
@@ -362,10 +393,11 @@ pub const Provider = struct {
 
 pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![]const units.Unit {
     c.project_root = l.root;
+    c.options = opts;
     if (try exists(c.io, try path.join(a, &.{ l.root, "Cargo.toml" }))) c.note = "note: project.bl takes precedence over Cargo.toml at the project root";
     var provider: Provider = try .init(a, c, l.root);
     for (provider.project.file.uses) |use| {
-        if (std.mem.startsWith(u8, use.version, "github:")) continue;
+        if (std.mem.startsWith(u8, use.version, "github:") or std.mem.startsWith(u8, use.version, "path:")) continue;
         _ = @import("semver.zig").Version.parse(use.version) catch {
             const newest = try provider.vendor.newest(use.name, use.version);
             c.clash = try std.fmt.allocPrint(a, "{s} needs an exact version, got {s}{s}{s}", .{ use.name, use.version, if (newest != null) ", try " else "", newest orelse "" });
@@ -383,6 +415,8 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
     const chosen = try l.selected(a, provider.project.members);
     var external: std.ArrayList(m.Package) = .empty;
     const result = try resolve(&provider, l, chosen, opts, write, &external);
+    // What the package there pins, its own project checks.
+    if (generated(provider.project) != null) return result;
     const sync = @import("project_lock.zig").sync;
     if (!write) {
         // Most projects have identical pins with and without the test harness.
@@ -405,13 +439,19 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
     return result;
 }
 
+/// The first package that a project which the compiler wrote names where it lies.
+fn generated(p: Project) ?S {
+    for (p.file.uses) |use| if (std.mem.cutPrefix(u8, use.version, "path:")) |dir| return dir;
+    return null;
+}
+
 fn resolve(provider: *Provider, l: Location, chosen: []const Member, opts: m.Options, write: bool, external: *std.ArrayList(m.Package)) ![]const units.Unit {
     const a = provider.a;
     const c = provider.c;
     try provider.start(chosen, opts);
     const roots = try a.alloc(m.Package, chosen.len);
     for (chosen, roots) |member, *root| root.* = try provider.package(member, true);
-    const lock = if (write) try graph.readLock(a, c.io, l.root) else try @import("project_lock.zig").preferences(a, c.io, l.root);
+    const lock = if (write) try graph.readLock(a, c.io, l.root) else try @import("project_lock.zig").preferences(a, c.io, if (generated(provider.project)) |dir| try graph.workspaceDir(a, c, dir) else l.root);
     const nodes = graph.resolve(a, provider, .{ .roots = roots, .opts = opts, .clash = &c.clash, .lock = lock }) catch |err| {
         if (!write and (err == error.MissingIndex or err == error.MissingRegistrySource or err == error.VersionConflict))
             c.clash = try std.fmt.allocPrint(a, "{s}run blaze lock {s}", .{ if (c.clash.len == 0) "" else try std.mem.concat(a, u8, &.{ c.clash, "\n" }), l.root });
@@ -479,7 +519,8 @@ test "rust.package project reaches two of three members and prints a cycle" {
     try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/src/lib.bl", .data = "pub fn add() { app::run(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/lib.bl", .data = "pub fn run() {}" });
     try t.expectError(error.PackageCycle, graph.plan(a, &cache, app, .own));
-    try t.expect(std.mem.startsWith(u8, cache.clash, "app -> math-core -> app\napp uses math-core at /"));
+    try t.expect(std.mem.startsWith(u8, cache.clash, "app -> math-core -> app\napp uses math-core at "));
+    try t.expect(std.mem.find(u8, cache.clash, "/app/main.bl:1\n") != null);
     try t.expect(std.mem.endsWith(u8, cache.clash, "/modules/math-core/src/lib.bl:1"));
 }
 

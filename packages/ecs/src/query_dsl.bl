@@ -1,7 +1,7 @@
 //! Flecs-4.2-inspired Compile-Time Query Language DSL (`parse_ecs_query`,
 //! `synthesize_ecs_query_row`, `plan_ecs_query`, `compile_ecs_query`, and `World::exec_dsl_query`).
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero proc macros, zero
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, zero proc macros, zero
 //! external crates, zero stored allocators (`using alloc: Alloc<'_>` + `DropWith<Alloc<'_>>`),
 //! and zero runtime string re-parsing on iteration:
 //!

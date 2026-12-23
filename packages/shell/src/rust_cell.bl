@@ -154,7 +154,7 @@ impl<'a, T: ::core::fmt::Debug> __BlazeEmit<'a> for __BlazeWrap<T> {
         src.push_str(trimmed);
         src.push_str("\n\n");
     }
-    src.push_str("fn main(cx: &::blaze_runtime::cx::Cx, out: ::blaze_entry::out::Out) -> ::core::result::Result<(), ::blaze_entry::entry::Error> {\n");
+    src.push_str("fn main(cx: &::blaze_runtime::cx::Cx, out: ::blaze_output::out::Out) -> ::core::result::Result<(), ::blaze_entry::entry::Error> {\n");
     if item {
         src.push_str("    out.line(cx, \"");
         src.push_str(CELL_JSON_SENTINEL);
@@ -225,7 +225,7 @@ fn cell_search_uses_relative_and_empty_path_entries_from_its_own_directory() {
 #[cfg(test)]
 #[test]
 fn blaze_cell_emits_the_tail_expression_on_its_own_line() {
-    let code = "out.line(cx, \"x\")?;\nlet x = 42;\n(x |> Some).match { Some(n) => n, None => 0 }";
+    let code = "out.line(cx, \"x\")?;\nlet x = 42;\nSome(x).match { Some(n) => n, None => 0 }";
     let src = synthesize_cell_source(&[], code, "null");
     assert!(src.starts_with("---\nedition = \"blaze-2026.11\"\n---\n"));
     assert!(src.contains(&format!("let __blaze_res = {{\n{code}\n    }};")));

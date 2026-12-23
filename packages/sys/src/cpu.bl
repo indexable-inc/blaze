@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! The CPU's features, as one value: what the hashes (blaze-sha256, blaze-blake3), CRC-32C
 //! (blaze-ids) and any other kernel of the bottom dispatch on. Found by [`CpuFeatures::detect`]
 //! once, by a driver at its entry, and passed down to what dispatches: there is no static cache
@@ -34,7 +35,29 @@ impl crate::flags::Domain for CpuFeaturesDomain {
 /// other one is never set.
 pub type CpuFeatures = crate::flags::Flags<u64, CpuFeaturesDomain>;
 
+/// A whole byte loop. Keep the result independent of the block size, including
+/// a final short block. The caller supplies the machine facts once at entry.
+pub trait ByteKernel: Sized {
+    type Output;
+    fn run<const N: usize>(self) -> Self::Output;
+}
+
 impl CpuFeatures {
+    /// Choose a constant block size before entering the loop. These flags are
+    /// ordinary data that callers can construct, so they only choose a size.
+    /// They never authorize instructions outside the compilation target.
+    pub fn run_bytes<K: ByteKernel>(self, kernel: K) -> K::Output {
+        if self.contains(Self::AVX512F.with(Self::AVX512BW)) {
+            kernel.run::<64>()
+        } else if self.contains(Self::AVX2) {
+            kernel.run::<32>()
+        } else if self.contains(Self::NEON) || cfg!(target_arch = "x86_64") {
+            kernel.run::<16>()
+        } else {
+            kernel.run::<1>()
+        }
+    }
+
     /// x86-64 `SSSE3`.
     pub const SSSE3: Self = Self::from_bits(1 << 0);
     /// x86-64 `SSE4.1`.
@@ -115,6 +138,7 @@ pub enum CpuError {
 }
 
 impl core::fmt::Display for CpuError {
+    #[blaze::may(panic, alloc)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             CpuError::Sysctl { name, errno } => write!(f, "the CPU's features: sysctl {name:?}: {errno:?}"),
@@ -193,8 +217,6 @@ pub struct Cpuid {
 }
 
 /// The features of `bits` whose bit is set in `word`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 const fn pick(word: u64, bits: &[Bit]) -> CpuFeatures {
     let mut found = CpuFeatures::NONE;
     let mut left = bits;
@@ -212,8 +234,6 @@ impl CpuFeatures {
     pub const ALL: CpuFeatures = CpuFeatures::from_bits(((1 << 18) - 1) | (((1 << 15) - 1) << 32));
 
     /// The features of an arm64 kernel's `AT_HWCAP` and `AT_HWCAP2` words.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn from_hwcap(hwcap: u64, hwcap2: u64) -> CpuFeatures {
         pick(hwcap, &HWCAP).with(pick(hwcap2, &HWCAP2))
     }
@@ -221,8 +241,6 @@ impl CpuFeatures {
     /// The features of CPUID's words: the AVX bits only where XCR0 says the OS saves the
     /// SSE and AVX registers (bits 1 and 2), the AVX-512 bits only where it also saves the
     /// opmask and upper ZMM registers (bits 5 to 7).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn from_cpuid(words: Cpuid) -> CpuFeatures {
         let ecx1 = crate::u32_to_u64(words.leaf1_ecx);
         let ebx7 = crate::u32_to_u64(words.leaf7_ebx);
@@ -244,8 +262,6 @@ impl CpuFeatures {
     /// The features the build enables for every CPU it runs on (`-C target-feature`): what a
     /// dispatch may take as a constant, with no detection. Always within what
     /// [`CpuFeatures::detect`] finds.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn built() -> CpuFeatures {
         let all: [(bool, CpuFeatures); 30] = [
             (cfg!(target_feature = "ssse3"), CpuFeatures::SSSE3),
@@ -296,8 +312,6 @@ impl CpuFeatures {
     /// This CPU's features, read from the machine: the one call that does. A driver calls it
     /// once at its entry and passes the value down.
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn detect() -> Result<CpuFeatures, CpuError> {
         Ok(CpuFeatures::from_cpuid(x86::cpuid()))
     }
@@ -306,8 +320,6 @@ impl CpuFeatures {
     /// `aux`, handed in (made once at the driver's entry): nothing is read here. A driver calls
     /// it once and passes the value down. Never fails; `Result` for the one signature shape.
     #[cfg(all(target_arch = "aarch64", target_os = "linux", not(miri)))]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn detect(aux: &crate::facts::Aux) -> Result<CpuFeatures, CpuError> {
         Ok(CpuFeatures::from_hwcap(aux.hwcap(), aux.hwcap2()))
     }
@@ -315,8 +327,6 @@ impl CpuFeatures {
     /// This CPU's features, read from the machine: the one call that does. A driver calls it
     /// once at its entry and passes the value down.
     #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn detect() -> Result<CpuFeatures, CpuError> {
         /// The `hw.optional` names of each feature (sys/sysctl.h's `hw.optional.arm.*`).
         const NAMES: [(&CStr, CpuFeatures); 8] = [
@@ -341,8 +351,6 @@ impl CpuFeatures {
     }
 
     /// The features of an ARM64 Windows host mapped from `IsProcessorFeaturePresent` (`PF_ARM_*`).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn from_win_arm64_features(
         crypto: bool,
         crc32: bool,
@@ -383,16 +391,12 @@ impl CpuFeatures {
 
     /// Logical processor count reported by `GetSystemInfo` on Windows.
     #[cfg(target_os = "windows")]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn windows_logical_processors() -> u32 {
         crate::windows::system::get_system_info().dwNumberOfProcessors
     }
 
     /// This CPU's features on ARM64 Windows via `GetSystemInfo` + `IsProcessorFeaturePresent`.
     #[cfg(all(target_arch = "aarch64", target_os = "windows", not(miri)))]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn detect() -> Result<CpuFeatures, CpuError> {
         use crate::windows::system::{
             PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE, PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE,
@@ -430,8 +434,6 @@ impl CpuFeatures {
             )
         ))
     ))]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn detect() -> Result<CpuFeatures, CpuError> {
         Err(CpuError::Unbuilt(crate::Unbuilt {
             operation: "cpu_features",
@@ -446,8 +448,9 @@ mod x86 {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
 
     /// CPUID's leaves 1 and 7, and XCR0 where OSXSAVE is set.
-    #[blaze::noalloc(trusted = "CPUID/XGETBV read-only hardware feature queries: inline assembly never allocates")]
-    #[blaze::nopanic(trusted = "CPUID/XGETBV read-only hardware feature queries: inline assembly never panics")]
+    #[blaze::limit(alloc, trusted = "CPUID/XGETBV read-only hardware feature queries: inline assembly never allocates")]
+    #[blaze::limit(panic, trusted = "CPUID/XGETBV read-only hardware feature queries: inline assembly never panics")]
+    #[blaze::may(panic, alloc)]
     pub(super) fn cpuid() -> Cpuid {
         let highest = __cpuid(0).eax;
         let leaf1 = __cpuid(1);
@@ -473,28 +476,27 @@ mod x86 {
 mod tests {
     use super::{CpuFeatures, Cpuid, HWCAP, HWCAP2, OSXSAVE};
 
-    /// Each HWCAP bit is the kernel's (libc's constants on the target that has them) and maps
+    #[test]
+    fn byte_width_requires_byte_instructions() {
+        struct Width;
+        impl super::ByteKernel for Width {
+            type Output = usize;
+            fn run<const N: usize>(self) -> usize { N }
+        }
+        let base = if cfg!(target_arch = "x86_64") { 16 } else { 1 };
+        assert_eq!(CpuFeatures::NONE.run_bytes(Width), base);
+        assert_eq!(CpuFeatures::NEON.run_bytes(Width), 16);
+        let partial = CpuFeatures::AVX2.with(CpuFeatures::AVX512F);
+        assert_eq!(partial.run_bytes(Width), 32);
+        assert_eq!(partial.with(CpuFeatures::AVX512BW).run_bytes(Width), 64);
+    }
+
+    /// Each HWCAP bit is the kernel's (arm64 asm/hwcap.h) and maps
     /// to its one feature; no other bit sets anything.
     #[test]
+    #[blaze::may(panic, alloc)]
     fn hwcap_bits_map_one_feature_each() {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            let libcs: [(u64, u32); 10] = [
-                (libc::HWCAP_ASIMD, 1),
-                (libc::HWCAP_AES, 3),
-                (libc::HWCAP_PMULL, 4),
-                (libc::HWCAP_SHA1, 5),
-                (libc::HWCAP_SHA2, 6),
-                (libc::HWCAP_CRC32, 7),
-                (libc::HWCAP_ATOMICS, 8),
-                (libc::HWCAP_SHA3, 17),
-                (libc::HWCAP_SHA512, 21),
-                (libc::HWCAP_SVE, 22),
-            ];
-            for (libcs, bit) in libcs {
-                assert_eq!(libcs, 1 << bit);
-            }
-        }
+        assert_eq!(HWCAP.map(|(bit, _)| bit), [1, 3, 4, 5, 6, 7, 8, 17, 21, 22]);
         let mut seen = CpuFeatures::NONE;
         for (bit, feature) in HWCAP {
             assert_eq!(CpuFeatures::from_hwcap(1 << bit, 0), feature, "HWCAP bit {bit}");
@@ -513,6 +515,7 @@ mod tests {
     /// The AVX bits need XCR0's SSE and AVX state, the AVX-512 bits its opmask and ZMM state
     /// too, and neither is read without OSXSAVE.
     #[test]
+    #[blaze::may(panic, alloc)]
     fn cpuid_avx_bits_need_the_os_to_save_their_registers() {
         let words = Cpuid {
             leaf1_ecx: 1 << 20 | 1 << 28 | OSXSAVE,
@@ -547,6 +550,7 @@ mod tests {
     /// every feature the build enables.
     #[cfg(not(miri))]
     #[test]
+    #[blaze::may(panic, alloc)]
     fn detect_agrees_with_std() {
         // aarch64 Linux takes the process's facts; the test process's source is `/proc`.
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -613,6 +617,7 @@ mod tests {
     }
 
     #[test]
+    #[blaze::may(panic, alloc)]
     fn win_arm64_features_map_cleanly() {
         assert_eq!(
             CpuFeatures::from_win_arm64_features(false, false, false, false, false, false, false),

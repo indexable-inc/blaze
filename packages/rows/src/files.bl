@@ -10,7 +10,7 @@ use std::ops::Neg;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct Size(pub u64);
+pub type Size(pub u64)
 
 impl PartialEq<u64> for Size {
     fn eq(self, other: &u64) -> bool {
@@ -77,29 +77,31 @@ impl fmt::Display for Size {
 }
 
 #[derive(Debug)]
-pub struct File {
+pub type File(
     pub name: String,
     pub path: String,
     pub size: Size,
     pub is_dir: bool,
-}
+)
 
-pub struct Entry<H = ()> {
+pub type Entry<H = ()>(
     pub name: String,
     pub is_dir: bool,
     pub handle: H,
-}
+)
 
 pub trait Disk {
+    const READ_ONLY_SCAN: bool = false;
     type Handle;
     fn list(self, path: &Path) -> Result<Vec<Entry<Self::Handle>>, Error>;
     fn stat(self, entry: &Entry<Self::Handle>) -> Result<u64, Error>;
 }
 
 #[derive(Clone, Copy)]
-pub struct RealDisk;
+pub type RealDisk()
 
 impl Disk for RealDisk {
+    const READ_ONLY_SCAN: bool = true;
     type Handle = fs::DirEntry;
     fn list(self, path: &Path) -> Result<Vec<Entry<Self::Handle>>, Error> {
         if !fs::symlink_metadata(path)?.is_dir() {
@@ -133,18 +135,18 @@ pub(crate) fn at(path: &Path, move error: Error) -> Error {
 }
 
 pub fn ls(move path: impl AsRef<Path>) -> Query<Files<RealDisk>> {
-    Query::new(Files::new(RealDisk, move path, false))
+    Query::new(Files::new(RealDisk(), move path, false))
 }
 
 pub fn walk(move path: impl AsRef<Path>) -> Query<Files<RealDisk>> {
-    Query::new(Files::new(RealDisk, move path, true))
+    Query::new(Files::new(RealDisk(), move path, true))
 }
 
-pub struct Files<D> {
+pub type Files<D>(
     pub(crate) disk: D,
     root: PathBuf,
     recursive: bool,
-}
+)
 
 impl<D> Files<D> {
     pub fn new(move disk: D, move path: impl AsRef<Path>, recursive: bool) -> Self {
@@ -152,12 +154,13 @@ impl<D> Files<D> {
     }
 }
 
-enum Pending<H> {
-    List(PathBuf),
-    Visit(PathBuf, Vec<Entry<H>>),
+type Pending<H> {
+    List(PathBuf) |
+    Visit(PathBuf, Vec<Entry<H>>)
 }
 
 impl<D: Disk> Source for Files<D> {
+    fn previewable(self) -> bool { D::READ_ONLY_SCAN }
     type Row = File;
     type Entry = Entry<D::Handle>;
     type Size = Size;
@@ -180,12 +183,12 @@ impl<D: Disk> Source for Files<D> {
     }
 
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         cutoff: &Cell<Option<Size>>,
         move mut emit: impl FnMut(File) -> bool,
     ) -> Result<(), Error> {
-        let mut pending = Vec::from([Pending::List(self.root)]);
+        let mut pending = Vec::from([Pending::List(self.root.clone())]);
         while let Some(step) = pending.last_mut() {
             match move step {
                 Pending::List(dir) => {

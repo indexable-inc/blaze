@@ -758,3 +758,38 @@ test "native RBIT lowers 64-bit and 32-bit reverse_bits swap networks and reject
         }
     }
 }
+
+test "native CLZ matches smear after simplifying (x | 1) >> 1 to x >> 1" {
+    const t = std.testing;
+    const a = t.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "clz_or1", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const or1 = try b.bitOr(x, try b.constU64(1));
+    var v = try b.bitOr(or1, try b.lsr(x, try b.constU64(1)));
+    inline for (.{ 2, 4, 8, 16, 32 }) |k| {
+        v = try b.bitOr(v, try b.lsr(v, try b.constU64(k)));
+    }
+    var n = try b.bitXor(v, try b.constU64(std.math.maxInt(u64)));
+    n = try b.sub(n, try b.bitAnd(try b.lsr(n, try b.constU64(1)), try b.constU64(0x5555_5555_5555_5555)));
+    n = try b.add(try b.bitAnd(n, try b.constU64(0x3333_3333_3333_3333)), try b.bitAnd(try b.lsr(n, try b.constU64(2)), try b.constU64(0x3333_3333_3333_3333)));
+    n = try b.bitAnd(try b.add(n, try b.lsr(n, try b.constU64(4))), try b.constU64(0x0f0f_0f0f_0f0f_0f0f));
+    try b.ret(try b.lsr(try b.mul(n, try b.constU64(0x0101_0101_0101_0101)), try b.constU64(56)));
+    _ = try module.addFunction(a, try b.finish());
+
+    var image = try compileModule(a, &module, .native, .{});
+    defer image.deinit(a);
+    var clz_count: usize = 0;
+    for (image.words.items[0..image.code_words]) |w| {
+        if (w & 0xffff_fc00 == enc.clz(0, 0)) clz_count += 1;
+    }
+    try t.expectEqual(@as(usize, 1), clz_count);
+    if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+        for ([_]u64{ 0, 1, 2, 0x80, 0x1000_0000, std.math.maxInt(u64) }) |in| {
+            try t.expectEqual(@as(u64, @clz(in | 1)), try jit.runJitRaw(image.words.items, in, 0, 0));
+        }
+    }
+}

@@ -462,7 +462,7 @@ pub fn For(comptime Config: type) type {
             return try finish(.native, Config.CALLEE_REGS_NATIVE, saved, count != 0, 0, local_bytes, 0, locs, uses.counts, uses.users, uses.ends);
         }
 
-        fn computeHoistConsts(scratch: Allocator, func: *const Function, loop_depth: []const u32, use_count: []const u32, use_weight: []const u32) ![]const bool {
+        fn computeHoistConsts(scratch: Allocator, func: *const Function, loop_depth: []const u32, use_count: []const u32, use_weight: []const u32) ![]const u32 {
             var has_loop = false;
             for (loop_depth) |d| {
                 if (d > 0) {
@@ -532,17 +532,90 @@ pub fn For(comptime Config: type) type {
                 }
             }
 
-            const hoist = try scratch.alloc(bool, n_insts);
-            @memset(hoist, false);
+            const hoist = try scratch.alloc(u32, n_insts);
+            @memset(hoist, 0);
             for (ops, 0..) |op, idx| {
                 if (op != .const_u64) continue;
                 if (use_count[idx] == 0 or use_weight[idx] < 10 or non_imm[idx] < 10) continue;
-                if (func.constValueAt(@intCast(idx)) == 0) continue;
+                const val = func.constValueAt(@intCast(idx));
+                if (val == 0) continue;
                 // Keep a constant defined in the same loop as remat if it has only one non-foldable use there.
                 if (non_imm[idx] == def_cost[idx]) continue;
-                hoist[idx] = true;
+                hoist[idx] = non_imm[idx] *| Config.constMaterializeCost(val);
             }
             return hoist;
+        }
+
+        fn canReuseDeadOperand(op: Op) bool {
+            return switch (op) {
+                .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .copy => true,
+                else => false,
+            };
+        }
+
+        fn instUsesValue(func: *const Function, idx: u32, v: ValueId) bool {
+            const op = func.insts.items(.op)[idx];
+            return switch (op.operands()) {
+                .none => false,
+                .lhs => func.insts.items(.lhs)[idx] == v,
+                .pair => func.insts.items(.lhs)[idx] == v or func.insts.items(.rhs)[idx] == v,
+                .triple => func.insts.items(.lhs)[idx] == v or func.insts.items(.rhs)[idx] == v or func.insts.items(.aux)[idx] == v,
+                .arguments, .indirect => blk: {
+                    if (op == .call_indirect and func.insts.items(.aux)[idx] == v) break :blk true;
+                    for (func.callArgsOf(idx)) |arg| if (arg == v) break :blk true;
+                    break :blk false;
+                },
+            };
+        }
+
+        fn coalesceSingleBlockBackedge(
+            func: *const Function,
+            locs: []const Loc,
+            active_vreg: []const ValueId,
+            eligible: []const u5,
+            callee_pool: []const u5,
+            i: u32,
+            phi: ValueId,
+        ) ?u5 {
+            const ops = func.insts.items(.op);
+            if (phi >= ops.len or ops[phi] != .phi) return null;
+            const loc = locs[phi];
+            if (loc.tag != .reg) return null;
+            const r: u5 = @intCast(loc.val);
+            if (active_vreg[r] != phi) return null;
+            if (std.mem.findScalar(u5, eligible, r) == null and std.mem.findScalar(u5, callee_pool, r) == null) return null;
+            const header = func.insts.items(.aux)[phi];
+            // Find the single-block loop body B containing i that jumps directly back to header.
+            var body: u32 = NONE;
+            for (func.phiArgsOf(phi)) |inc| {
+                if (inc.value != i or inc.block == header) continue;
+                const blk = func.blocks.items[inc.block];
+                if (blk.inst_start <= i and i < blk.inst_end) {
+                    body = inc.block;
+                    break;
+                }
+            }
+            if (body == NONE) return null;
+            const preds = func.predsOf(body);
+            if (preds.len != 1 or preds[0] != header) return null;
+            const term = func.terminator(body);
+            if (term.op != .jump or term.aux != header) return null;
+            if (instUsesValue(func, i, phi) and !canReuseDeadOperand(ops[i])) return null;
+            // Ensure phi is never read again in body after i, nor by any other header phi on body->header.
+            const b_end = func.blocks.items[body].inst_end;
+            var k: u32 = i + 1;
+            while (k < b_end) : (k += 1) {
+                if (instUsesValue(func, k, phi)) return null;
+            }
+            const hblk = func.blocks.items[header];
+            var q: u32 = hblk.inst_start + 1;
+            while (q < hblk.inst_end and ops[q] == .phi) : (q += 1) {
+                if (q == phi) continue;
+                for (func.phiArgsOf(q)) |inc| {
+                    if (inc.block == body and inc.value == phi) return null;
+                }
+            }
+            return r;
         }
 
         pub fn referenceAllocate(scratch: Allocator, func: *const Function, mode: CodegenMode, callee_clobbers: ?[]const u32) CodegenError!Allocation {
@@ -603,7 +676,8 @@ pub fn For(comptime Config: type) type {
             const caller_pool: []const u5 = if (mode == .native) native_regs else Config.CALLER_REGS;
 
             var active_vreg: [Config.MAX_REGS]ValueId = @splat(NONE);
-            const hoist_consts: []const bool = if (comptime Config.REMAT_CONSTANTS)
+            var pinned_coalesced: u32 = 0;
+            const hoist_cost: []const u32 = if (comptime Config.REMAT_CONSTANTS)
                 (if (mode == .native) try computeHoistConsts(scratch, func, loop_depth, use_count, use_weight) else &.{})
             else
                 &.{};
@@ -616,7 +690,7 @@ pub fn For(comptime Config: type) type {
                     const i: u32 = if (order) |ord| ord[ord_idx] else @intCast(ord_idx);
                     if ((ops[i] == .param) != params or iv_start[i] == NONE or unread(ops[i], use_count[i])) continue;
                     const is_remat_const = Config.REMAT_CONSTANTS and mode == .native and ops[i] == .const_u64;
-                    if (is_remat_const and (hoist_consts.len == 0 or !hoist_consts[i])) {
+                    if (is_remat_const and (hoist_cost.len == 0 or hoist_cost[i] == 0)) {
                         locs[i] = .{ .tag = .remat, .val = i };
                         continue;
                     }
@@ -634,23 +708,34 @@ pub fn For(comptime Config: type) type {
                         break :blk allowed[0..len];
                     };
                     var chosen: ?u5 = null;
+                    var coalesced_backedge = false;
                     if (mode == .native) {
                         // Only reuse a partner whose interval has ended. Check both
                         // directions since scan order can differ from definition order.
-                        var depth: u32 = 0;
                         const hint = hints[i];
                         if (hint.phi != NONE) {
-                            chosen = freePartner(locs[hint.phi], cur_start, &reg_free_at, eligible, callee_pool);
-                            depth = hint.depth;
+                            const reuse_at: u32 = if (cur_start == i and iv_end[hint.phi] == i and canReuseDeadOperand(ops[i])) i + 1 else cur_start;
+                            chosen = freePartner(locs[hint.phi], reuse_at, &reg_free_at, eligible, callee_pool);
+                            if (chosen == null and cur_start == i) {
+                                if (coalesceSingleBlockBackedge(func, locs, &active_vreg, eligible, callee_pool, i, hint.phi)) |r| {
+                                    chosen = r;
+                                    coalesced_backedge = true;
+                                }
+                            }
                         }
                         if (ops[i] == .copy and lhss[i] < n_insts and cur_start == i and iv_end[lhss[i]] == i) {
                             chosen = freePartner(locs[lhss[i]], i + 1, &reg_free_at, eligible, callee_pool) orelse chosen;
                         }
                         if (ops[i] == .phi) {
+                            // Several mutually exclusive arms can end in the
+                            // same register. Count every move saved there.
+                            var scores: [Config.MAX_REGS]u32 = @splat(0);
+                            if (chosen) |r| scores[r] = live.useCost(hint.depth);
                             for (func.phiArgsOf(i)) |inc| {
-                                if (inc.value >= n_insts or (chosen != null and loop_depth[inc.block] <= depth)) continue;
-                                chosen = freePartner(locs[inc.value], cur_start, &reg_free_at, eligible, callee_pool) orelse continue;
-                                depth = loop_depth[inc.block];
+                                if (inc.value >= n_insts) continue;
+                                const r = freePartner(locs[inc.value], cur_start, &reg_free_at, eligible, callee_pool) orelse continue;
+                                scores[r] +|= live.useCost(loop_depth[inc.block]);
+                                if (chosen == null or scores[r] > scores[chosen.?]) chosen = r;
                             }
                         }
                     }
@@ -670,36 +755,53 @@ pub fn For(comptime Config: type) type {
                     if (mode == .native and chosen == null) {
                         if (is_remat_const) {
                             var victim = i;
+                            var victim_cost = hoist_cost[i];
                             for ([_][]const u5{ eligible, callee_pool }) |pool| {
                                 for (pool) |r| {
+                                    if (pinned_coalesced & (@as(u32, 1) << r) != 0) continue;
                                     const v = active_vreg[r];
                                     std.debug.assert(v != NONE);
-                                    if (ops[v] != .const_u64) continue;
-                                    if (use_weight[v] < use_weight[victim] or
-                                        (use_weight[v] == use_weight[victim] and iv_end[v] > iv_end[victim]))
+                                    // Prefer evicting cheaper constants, or cold non-loop values
+                                    // whose spill outside the loop is cheaper than rematerializing
+                                    // a multi-word constant every iteration.
+                                    const v_cost: u32 = if (ops[v] == .const_u64)
+                                        hoist_cost[v]
+                                    else if (use_weight[v] < 10)
+                                        4 *| use_weight[v]
+                                    else
+                                        continue;
+                                    if (v_cost < victim_cost or
+                                        (v_cost == victim_cost and iv_end[v] > iv_end[victim]))
                                     {
                                         victim = v;
+                                        victim_cost = v_cost;
                                         chosen = r;
                                     }
                                 }
                             }
-                            if (chosen != null) locs[victim] = .{ .tag = .remat, .val = victim };
+                            if (chosen != null) locs[victim] = if (ops[victim] == .const_u64) .{ .tag = .remat, .val = victim } else .{ .tag = .spill, .val = 0 };
                         } else {
-                            // Always evict an active rematerializable constant back to .remat before spilling any value.
+                            // Prefer evicting a rematerializable constant over spilling a loop
+                            // value, ordered by materialization-weighted loop cost. Cold values
+                            // (use_weight < 10) still yield to expensive loop constants.
                             if (Config.REMAT_CONSTANTS) {
                                 var victim: ValueId = NONE;
                                 for ([_][]const u5{ eligible, callee_pool }) |pool| {
                                     for (pool) |r| {
+                                        if (pinned_coalesced & (@as(u32, 1) << r) != 0) continue;
                                         const v = active_vreg[r];
                                         std.debug.assert(v != NONE);
                                         if (ops[v] != .const_u64) continue;
-                                        if (victim == NONE or use_weight[v] < use_weight[victim] or
-                                            (use_weight[v] == use_weight[victim] and iv_end[v] > iv_end[victim]))
+                                        if (victim == NONE or hoist_cost[v] < hoist_cost[victim] or
+                                            (hoist_cost[v] == hoist_cost[victim] and iv_end[v] > iv_end[victim]))
                                         {
                                             victim = v;
                                             chosen = r;
                                         }
                                     }
+                                }
+                                if (chosen != null and use_weight[i] < 10 and hoist_cost[victim] > 4 *| use_weight[i]) {
+                                    chosen = null;
                                 }
                                 if (chosen != null) locs[victim] = .{ .tag = .remat, .val = victim };
                             }
@@ -707,8 +809,10 @@ pub fn For(comptime Config: type) type {
                                 var victim = i;
                                 for ([_][]const u5{ eligible, callee_pool }) |pool| {
                                     for (pool) |r| {
+                                        if (pinned_coalesced & (@as(u32, 1) << r) != 0) continue;
                                         const v = active_vreg[r];
                                         std.debug.assert(v != NONE);
+                                        if (Config.REMAT_CONSTANTS and ops[v] == .const_u64) continue;
                                         if (use_weight[v] < use_weight[victim] or
                                             (use_weight[v] == use_weight[victim] and iv_end[v] > iv_end[victim]))
                                         {
@@ -722,8 +826,14 @@ pub fn For(comptime Config: type) type {
                         }
                     }
                     if (chosen) |r| {
-                        active_vreg[r] = i;
-                        reg_free_at[r] = iv_end[i] + 1;
+                        if (coalesced_backedge) {
+                            pinned_coalesced |= @as(u32, 1) << r;
+                            reg_free_at[r] = @max(reg_free_at[r], iv_end[i] + 1);
+                        } else {
+                            pinned_coalesced &= ~(@as(u32, 1) << r);
+                            active_vreg[r] = i;
+                            reg_free_at[r] = iv_end[i] + 1;
+                        }
                         locs[i] = .{ .tag = .reg, .val = r };
                     } else if (is_remat_const) {
                         locs[i] = .{ .tag = .remat, .val = i };

@@ -55,6 +55,10 @@ const Builder = struct {
     claims: ?*std.ArrayList(g.Claim) = null,
     cleanup: List(?g.Block) = .empty,
     teardowns: IdMap(g.Local, []teardown.Part) = .empty,
+    /// A binding whose whole value is that of another one, such as `alloc` in `with alloc = scratch`. Neither can change.
+    renamed: IdMap(g.Local, g.Local) = .empty,
+    /// The temporaries that a call, a new value or a `let` took as they are. After that nothing is left in them to end.
+    given_away: IdMap(g.Local, void) = .empty,
     /// While an expression is lowered again: the locals that it still has from the first time.
     again: ?struct { at: u32, end: u32 } = null,
     resume_block: ?g.Block = null,
@@ -319,6 +323,7 @@ const Builder = struct {
     }
     pub fn live(s: *Builder, l: g.Local, o: O) !void {
         if (s.forever) return;
+        _ = s.given_away.remove(l);
         try s.emit(.{ .storage_live = l }, o);
         try s.activate(l, o);
     }
@@ -342,7 +347,7 @@ const Builder = struct {
         var i = s.active.items.len;
         while (i > mark) {
             i -= 1;
-            try s.destroy(s.active.items[i], i, o);
+            if (!s.given_away.contains(s.active.items[i])) try s.destroy(s.active.items[i], i, o);
             try s.emit(.{ .storage_dead = s.active.items[i] }, o);
         }
     }
@@ -796,8 +801,9 @@ const Builder = struct {
     /// Postconditions borrow the return slot after the body's temporaries
     /// have ended and before parameters are dropped. A closure has its own
     /// returns and never enters its parent's checks.
-    fn condition(s: *Builder, clause: hir.Body.Contract) anyerror!void {
+    fn condition(s: *Builder, clause: hir.Body.Contract, index: usize) anyerror!void {
         const mark = s.active.items.len;
+        var span: @import("../range/prove.zig").Clause = .{ .index = @intCast(index), .from = s.current, .blocks = .{ .start = @intCast(s.blocks.items.len) }, .statements = .{ .start = @intCast(s.statements.items.len) }, .locals = @intCast(s.locals.items.len) };
         s.in_condition = true;
         defer s.in_condition = false;
         const i = @backingInt(clause.condition);
@@ -825,6 +831,13 @@ const Builder = struct {
         const dest = try s.local(.never, true, .empty, o);
         s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 1 }, .dest = .of(dest), .target = null, .unwind = s.unwind(s.active.items.len) } }, o);
         s.start(yes);
+        if (clause.ensures) if (s.facts.clauses) |list| {
+            span.yes = yes;
+            span.no = no;
+            span.blocks.end = @intCast(s.blocks.items.len);
+            span.statements.end = @intCast(s.statements.items.len);
+            try list.append(s.a, span);
+        };
         try s.end(mark, o);
     }
     pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
@@ -848,6 +861,11 @@ const Builder = struct {
         const before = s.active.items.len;
         if (value) |x| try s.given(l.pat, x, s.result(l.init.unwrap().?), at);
         try s.bind(l.pat, value, at);
+        if (l.init.unwrap()) |init| if (s.simple(l.pat) and adjust.stepsOf(s.t, init).len == 0 and s.h.exprs[@backingInt(init)] == .local) {
+            const from = try s.bound(s.h.exprs[@backingInt(init)].local);
+            const to = s.map.get(s.h.pats[@backingInt(l.pat)].bind.local).?;
+            if (from.path.len == 0 and !s.locals.items[@backingInt(from.local)].mutable and !s.locals.items[@backingInt(to)].mutable) try s.renamed.put(s.a, to, from.local);
+        };
         try s.tied(l.pat, at);
         try s.endBelow(before, base, at);
         if (l.limit.unwrap()) |limit| try s.measured(l.pat, limit, false);
@@ -919,8 +937,23 @@ const Builder = struct {
         // A diverging call never reaches the code that coerces its result.
         const dest = result_place orelse try s.temp(T.never, o);
         const next = try s.block();
-        s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = dest, .target = if (result_place == null) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
+        const calm = switch (callee) {
+            .constant => |c| s.ts.tag(c.ty) == .fn_def and s.facts.linear.calm.contains(s.ts.get(c.ty).fn_def.def),
+            .copy, .move => false,
+        };
+        const away: g.Unwind = if (calm) .resume_ else s.unwind(s.active.items.len);
+        s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = dest, .target = if (result_place == null) null else next, .unwind = away } }, o);
         s.start(next);
+        try s.gave(s.operands.items[args.start..][0..args.len]);
+    }
+    /// Only for what takes its operands on every way on. An arm of a `match` does not: another arm can leave the value there.
+    pub fn gave(s: *Builder, ops: []const g.Operand) !void {
+        if (s.forever) return;
+        for (ops) |op| {
+            if (op != .move or op.move.path.len != 0) continue;
+            const l = op.move.local;
+            if (s.locals.items[@backingInt(l)].name == .empty and s.drops(l)) try s.given_away.put(s.a, l, {});
+        }
     }
     /// `e` names a place that holds a `t`.
     fn readInto(s: *Builder, e: E, t: T, d: P, o: O) !void {
@@ -1044,6 +1077,7 @@ const Builder = struct {
         } else {
             const fields = try nominal.operands(s, node.array, null);
             try s.assign(p, .{ .aggregate = .{ .kind = .{ .array = s.ts.get(input).array.elem }, .fields = fields } }, o);
+            try s.gave(s.operands.items[fields.start..][0..fields.len]);
         }
         try s.settle(p.local, o);
         try s.taken(p.local);
@@ -1159,7 +1193,9 @@ const Builder = struct {
             .array, .tuple => |v| {
                 if (t == T.unit) return s.assign(d, .{ .use = unit }, o);
                 const kind: g.Aggregate = if (s.ts.tag(t) == .array) .{ .array = s.ts.get(t).array.elem } else .tuple;
-                try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = try nominal.operands(s, v, null) } }, o);
+                const fields = try nominal.operands(s, v, null);
+                try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = fields } }, o);
+                try s.gave(s.operands.items[fields.start..][0..fields.len]);
             },
             .match => try pattern.match(s, e, d),
             .if_ => try pattern.conditional(s, e, d),
@@ -1414,7 +1450,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     if (env == null) for (h.contracts, 0..) |clause, index| {
         if (!clause.native or facts.contracts.proved(index)) continue;
         if (!clause.ensures) {
-            try s.condition(clause);
+            try s.condition(clause, index);
         } else if (s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
     };
     if (env == null) {
@@ -1429,7 +1465,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         s.finish(.{ .goto = post.target }, o);
         s.start(post.target);
         if (h.output_limit.unwrap()) |limit| try s.measured(null, limit, false);
-        for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !facts.contracts.proved(index)) try s.condition(clause);
+        for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !facts.contracts.proved(index)) try s.condition(clause, index);
     }
     try s.end(0, o);
     s.finish(.return_, o);

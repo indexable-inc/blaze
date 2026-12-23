@@ -1,6 +1,6 @@
 //! Sans-IO RFC 9000 / 9001 / 9002 / 9221 QUIC connection state machine.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::net::SocketAddr;
 use core::time::Duration;
@@ -60,7 +60,7 @@ enum PnSpaceId {
 }
 
 impl PnSpaceId {
-    #[blaze::pure]
+    #[blaze::limit(block, suspend, positions, state)]
     const fn index(self) -> usize {
         match self {
             Self::Initial => 0,
@@ -364,8 +364,7 @@ fn insert_disjoint_chunk<'a>(
     let len = u64::try_from(data.len()).map_err(TransportFailure::FrameLength)?;
     let total_end = offset.checked_add(len)
         .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
-    let grant = shared.local();
-    with alloc = grant {
+    with alloc = shared.local() {
         let mut to_add = cap::Vec::<(u64, &[u8])>::new();
         let relative = |pos: u64, base: u64| {
             let delta = pos.checked_sub(base).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
@@ -380,7 +379,7 @@ fn insert_disjoint_chunk<'a>(
             }
             retained = retained.checked_add(bytes.len()).filter(|&n| n <= max_bytes)
                 .ok_or(limit_error)?;
-            with alloc = grant { to_add.try_push((start, bytes)).map_err(TransportFailure::from) }
+            with alloc = alloc { to_add.try_push((start, bytes)).map_err(TransportFailure::from) }
         };
 
         // Only the immediate predecessor can extend into the new interval.
@@ -2968,7 +2967,6 @@ impl<'a> Connection<'a> {
         };
         let loss_delay = max_rtt.saturating_add(margin).max(GRANULARITY);
 
-        let grant = alloc;
         let mut lost_pns = cap::Vec::<u64>::new();
         let mut next_loss_time: Option<Duration> = None;
 
@@ -2978,7 +2976,7 @@ impl<'a> Connection<'a> {
             if now.saturating_sub(pkt.time_sent) >= loss_delay
                 || largest_acked.saturating_sub(pn) >= PACKET_THRESHOLD
             {
-                return with alloc = grant { lost_pns.try_push(pn) };
+                return with alloc = alloc { lost_pns.try_push(pn) };
             }
             if let Some(due) = pkt.time_sent.checked_add(loss_delay) {
                 next_loss_time = Some(next_loss_time.map_or(due, |prev| prev.min(due)));

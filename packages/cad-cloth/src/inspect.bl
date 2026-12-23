@@ -9,7 +9,7 @@
 //! - `source_pattern_piece` jumping directly from a clicked pocket, flap, rim lining, or hardware
 //!   piece back to its parent CAD [`PanelSpec`](crate::pattern::PanelSpec) piece!
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3};

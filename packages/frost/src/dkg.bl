@@ -16,7 +16,7 @@
 //!   computed in Round 2.
 //!
 //! # Transport Security Requirements
-//! This module is pure `#![blaze::sans_io]`. Callers MUST deliver:
+//! This module is pure `#![blaze::limit(io)]`. Callers MUST deliver:
 //! - Round 1 [`Round1Package`]s over an **authenticated consistent-broadcast** channel so every
 //!   honest participant receives the same Round 1 transcript.
 //! - Round 2 [`Round2Package`]s over an **authenticated, confidential** point-to-point channel.
@@ -35,17 +35,17 @@ use crate::{FrostError, MAX_PARTICIPANTS, ParticipantId};
 
 /// Schnorr proof-of-knowledge of a participant's secret constant term `a_{i,0}` in Round 1.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ProofOfKnowledge {
+pub type ProofOfKnowledge(
     /// Commitment `R = [k]G`.
     pub r: GroupElement,
     /// Response `z = k + a_{i,0} * HDKG(id || C_0 || R) mod L`.
     pub z: Scalar,
-}
+)
 
 impl ProofOfKnowledge {
     /// Verifies `[z]G == R + [HDKG(sender || C_0 || R)] C_0`.
     #[must_use]
-    pub fn verify(&self, sender: ParticipantId, commitment_0: &GroupElement) -> bool {
+    pub fn verify(self, move sender: ParticipantId, commitment_0: &GroupElement) -> bool {
         let challenge = h_dkg_challenge(sender, commitment_0, &self.r);
         let lhs = Point::mul_base(&self.z);
         let rhs = self.r.to_point().add(&commitment_0.to_point().scalar_mul(&challenge));
@@ -55,45 +55,45 @@ impl ProofOfKnowledge {
 
 /// Public broadcast package produced by a participant in DKG Round 1.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Round1Package {
+pub type Round1Package(
     pub sender: ParticipantId,
     pub commitment: VerifiableSecretSharingCommitment,
     pub proof_of_knowledge: ProofOfKnowledge,
-}
+)
 
 /// Secret state retained locally by a participant between DKG Round 1 and Round 2.
 ///
 /// Redacted in `Debug` and zeroizes all secret polynomial coefficients on `Drop`.
-pub struct Round1SecretPackage {
+pub type Round1SecretPackage(
     identifier: ParticipantId,
     min_signers: u16,
     max_signers: u16,
     coefficients: SecretPolynomial,
     commitment: VerifiableSecretSharingCommitment,
-}
+)
 
 impl Round1SecretPackage {
     /// This participant's identifier.
     #[must_use]
-    pub const fn identifier(&self) -> ParticipantId {
+    pub const fn identifier(self) -> ParticipantId {
         self.identifier
     }
 
     /// Threshold `t`.
     #[must_use]
-    pub const fn min_signers(&self) -> u16 {
+    pub const fn min_signers(self) -> u16 {
         self.min_signers
     }
 
     /// Total participant count `n`.
     #[must_use]
-    pub const fn max_signers(&self) -> u16 {
+    pub const fn max_signers(self) -> u16 {
         self.max_signers
     }
 }
 
 impl fmt::Debug for Round1SecretPackage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Round1SecretPackage")
             .field("identifier", &self.identifier)
             .field("min_signers", &self.min_signers)
@@ -106,44 +106,44 @@ impl fmt::Debug for Round1SecretPackage {
 /// Confidential point-to-point share package sent from `sender` to `recipient` in DKG Round 2.
 ///
 /// Redacts `signing_share` in `Debug` and zeroizes it on `Drop`.
-pub struct Round2Package {
+pub type Round2Package(
     sender: ParticipantId,
     recipient: ParticipantId,
     signing_share: SigningShare,
-}
+)
 
 impl Round2Package {
     /// Constructs a Round 2 share package addressed from `sender` to `recipient`.
     #[must_use]
     pub const fn new(
-        sender: ParticipantId,
-        recipient: ParticipantId,
-        signing_share: SigningShare,
+        move sender: ParticipantId,
+        move recipient: ParticipantId,
+        move signing_share: SigningShare,
     ) -> Self {
         Self { sender, recipient, signing_share }
     }
 
     /// Sending participant identifier.
     #[must_use]
-    pub const fn sender(&self) -> ParticipantId {
+    pub const fn sender(self) -> ParticipantId {
         self.sender
     }
 
     /// Intended recipient participant identifier.
     #[must_use]
-    pub const fn recipient(&self) -> ParticipantId {
+    pub const fn recipient(self) -> ParticipantId {
         self.recipient
     }
 
     /// Confidential evaluated polynomial share `f_sender(recipient)`.
     #[must_use]
-    pub const fn signing_share(&self) -> &SigningShare {
+    pub const fn signing_share(self) -> &SigningShare {
         &self.signing_share
     }
 }
 
 impl fmt::Debug for Round2Package {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Round2Package")
             .field("sender", &self.sender)
             .field("recipient", &self.recipient)
@@ -154,40 +154,40 @@ impl fmt::Debug for Round2Package {
 
 /// Zero-allocation bounded collection of outbound [`Round2Package`]s produced by [`part2`].
 #[derive(Debug)]
-pub struct Round2Packages {
+pub type Round2Packages(
     entries: [Option<Round2Package>; MAX_PARTICIPANTS],
     len: usize,
-}
+)
 
 impl Round2Packages {
     /// Number of outbound peer share packages (`max_signers - 1`).
     #[must_use]
-    pub const fn len(&self) -> usize {
+    pub const fn len(self) -> usize {
         self.len
     }
 
     /// Returns `true` if no outbound packages are stored.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub const fn is_empty(self) -> bool {
         self.len == 0
     }
 
     /// Borrows the package at slot `idx`.
     #[must_use]
-    pub fn get(&self, idx: usize) -> Option<&Round2Package> {
+    pub fn get(self, idx: usize) -> Option<&Round2Package> {
         self.entries.get(idx)?.as_ref()
     }
 
     /// Borrows the outbound package addressed to `recipient`.
     #[must_use]
-    pub fn for_recipient(&self, recipient: ParticipantId) -> Option<&Round2Package> {
+    pub fn for_recipient(self, move recipient: ParticipantId) -> Option<&Round2Package> {
         self.entries.iter().flatten().find(|pkg| pkg.recipient == recipient)
     }
 
     /// Moves out the outbound package addressed to `recipient` without cloning secret shares,
     /// maintaining a dense `0..self.len()` prefix.
     #[must_use]
-    pub fn take_for_recipient(&mut self, recipient: ParticipantId) -> Option<Round2Package> {
+    pub fn take_for_recipient(mut self, move recipient: ParticipantId) -> Option<Round2Package> {
         let entries = self.entries.get_mut(..self.len)?;
         let idx = entries
             .iter()
@@ -207,24 +207,24 @@ impl Round2Packages {
 ///
 /// Redacted in `Debug`, binds the verified Round 1 transcript digest, and zeroizes `own_share` on
 /// `Drop`. Consumed by value by [`part3`].
-pub struct Round2SecretPackage {
+pub type Round2SecretPackage(
     identifier: ParticipantId,
     min_signers: u16,
     max_signers: u16,
     own_share: SigningShare,
     public_keys: PublicKeyPackage,
     round1_digest: [u8; 64],
-}
+)
 
 impl Round2SecretPackage {
     /// This participant's identifier.
     #[must_use]
-    pub const fn identifier(&self) -> ParticipantId {
+    pub const fn identifier(self) -> ParticipantId {
         self.identifier
     }
 
     fn consume(
-        self,
+        move self,
     ) -> (ParticipantId, u16, u16, SigningShare, PublicKeyPackage, [u8; 64]) {
         (
             self.identifier,
@@ -238,7 +238,7 @@ impl Round2SecretPackage {
 }
 
 impl fmt::Debug for Round2SecretPackage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Round2SecretPackage")
             .field("identifier", &self.identifier)
             .field("min_signers", &self.min_signers)
@@ -254,7 +254,7 @@ impl fmt::Debug for Round2SecretPackage {
 ///
 /// Callers MUST supply a fresh, secret, high-entropy CSPRNG `seed` per DKG ceremony.
 pub fn part1(
-    identifier: ParticipantId,
+    move identifier: ParticipantId,
     min_signers: u16,
     max_signers: u16,
     seed: &[u8; 32],
@@ -270,7 +270,7 @@ pub fn part1(
 
     let mut commit_elems = [GroupElement::BASEPOINT; MAX_PARTICIPANTS];
     let commit_elems = participant_slots(&mut commit_elems, t)?;
-    for (dst, coeff) in commit_elems.iter_mut().zip(coeffs) {
+    for (dst, coeff) in commit_elems.iter_mut().zip(move coeffs) {
         *dst = GroupElement::mul_base(coeff)?;
     }
 
@@ -298,7 +298,7 @@ pub fn part1(
 /// Schnorr proofs-of-knowledge), binds the Round 1 transcript digest, rejects cancellation of
 /// combined polynomial coefficients or verifying shares, and evaluates confidential shares.
 pub fn part2(
-    secret_package: Round1SecretPackage,
+    move secret_package: Round1SecretPackage,
     round1_packages: &[Round1Package],
 ) -> Result<(Round2SecretPackage, Round2Packages), FrostError> {
     let Round1SecretPackage {
@@ -333,13 +333,13 @@ pub fn part2(
     }
 
     let invalid = FrostError::InvalidParameters { min_signers, max_signers };
-    let group_public_key = GroupElement::from_prime_order_point(combined.first().ok_or(invalid)?)?;
+    let group_public_key = GroupElement::from_prime_order_point(&*combined.first().ok_or(invalid)?)?;
     let mut entries = [VerifyingShareEntry {
         identifier: self_id,
         verifying_share: VerifyingShare::from_element(group_public_key),
     }; MAX_PARTICIPANTS];
     let roster = core::iter::once(self_id).chain(round1_packages.iter().map(|peer| peer.sender));
-    for (entry, id) in entries.iter_mut().zip(roster) {
+    for (entry, id) in entries.iter_mut().zip(move roster) {
         let point = eval_points_horner(combined, id);
         let element = GroupElement::from_prime_order_point(&point)?;
         *entry = VerifyingShareEntry {
@@ -358,7 +358,7 @@ pub fn part2(
     for (slot, peer_pkg) in outbound.iter_mut().zip(round1_packages) {
         let scalar = eval_polynomial(coeffs, peer_pkg.sender);
         let share = SigningShare::from_scalar(*scalar.as_scalar())?;
-        *slot = Some(Round2Package::new(self_id, peer_pkg.sender, share));
+        *slot = Some(Round2Package::new(self_id, peer_pkg.sender, move share));
     }
 
     let round2_secret = Round2SecretPackage {
@@ -377,7 +377,7 @@ pub fn part2(
 /// Round 2, verifies every peer's Feldman VSS share, aggregates the participant's long-lived
 /// [`KeyPackage`], and returns the matching group [`PublicKeyPackage`].
 pub fn part3(
-    round2_secret: Round2SecretPackage,
+    move round2_secret: Round2SecretPackage,
     round1_packages: &[Round1Package],
     round2_packages: &[Round2Package],
 ) -> Result<(KeyPackage, PublicKeyPackage), FrostError> {
@@ -439,7 +439,7 @@ pub fn part3(
 
     let group_public_key = public_keys.group_public_key();
     let key_package =
-        KeyPackage::new(self_id, signing_share, group_public_key, min_signers, max_signers)?;
+        KeyPackage::new(self_id, move signing_share, group_public_key, min_signers, max_signers)?;
 
     if public_keys.verifying_share(self_id) != Some(key_package.verifying_share()) {
         return Err(FrostError::InvalidVssShare { sender: self_id, recipient: self_id });
@@ -474,7 +474,7 @@ fn compute_round1_transcript_digest(round1_packages: &[Round1Package]) -> Result
 }
 
 fn validate_round1_packages(
-    self_id: ParticipantId,
+    move self_id: ParticipantId,
     min_signers: u16,
     max_signers: u16,
     round1_packages: &[Round1Package],
@@ -513,7 +513,7 @@ fn validate_round1_packages(
     Ok(())
 }
 
-fn eval_points_horner(commitments: &[Point], id: ParticipantId) -> Point {
+fn eval_points_horner(commitments: &[Point], move id: ParticipantId) -> Point {
     commitments.iter().rev().copied()
         .reduce(|acc, point| acc.mul_u16(id.get()).add(&point))
         .unwrap_or(Point::IDENTITY)

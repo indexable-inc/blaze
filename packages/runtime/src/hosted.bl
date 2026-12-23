@@ -3,7 +3,7 @@
 //! world owns ([`Io::script`]), which a test scripts (the keys a terminal will send, a
 //! camera's frame) and reads back (what was written, opened, signalled). Each such capability
 //! is a type with its narrowing and its operations; its provider is this simulation alone,
-//! so a native [`Io`] does not offer it ([`blaze_entry::host::OFFERS`]), and nothing here reaches
+//! so a native [`Io`] does not offer it ([`blaze_process::host::OFFERS`]), and nothing here reaches
 //! Rust std's ambient APIs to stand in for one (rule no-fallback).
 //!
 //! [`Refused`] is how a call on any of them fails, the one shape their per-area errors share.
@@ -52,10 +52,7 @@ impl fmt::Display for Refused {
 }
 
 impl From<Stopped> for Refused {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     fn from(stopped: Stopped) -> Refused {
         Refused::Stopped(stopped)
     }

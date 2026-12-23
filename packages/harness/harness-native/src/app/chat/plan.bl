@@ -65,12 +65,12 @@ impl Clock {
     fn local(secs: u64) -> Option<Self> {
         let tm = crate::app::archive::local_time(secs)?;
         Some(Self {
-            day: i64::try_from(secs).ok()?.checked_add(i64::from(tm.tm_gmtoff))?.div_euclid(86_400),
-            wday: usize::try_from(tm.tm_wday.clamp(0, 6)).ok()?,
-            mon: usize::try_from(tm.tm_mon.clamp(0, 11)).ok()?,
-            mday: tm.tm_mday,
-            hour: tm.tm_hour,
-            min: tm.tm_min,
+            day: i64::try_from(secs).ok()?.checked_add(i64::from(tm.gmtoff))?.div_euclid(86_400),
+            wday: usize::try_from(tm.wday.clamp(0, 6)).ok()?,
+            mon: usize::try_from(tm.mon.clamp(0, 11)).ok()?,
+            mday: tm.mday,
+            hour: tm.hour,
+            min: tm.min,
         })
     }
 }

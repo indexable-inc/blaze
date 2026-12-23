@@ -2,7 +2,7 @@
 //! allocator, a refusal kept (and every later write dropped) rather than a panic, and reported
 //! once by [`Bytes::finish`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, cap};
 use blaze_text::{Put, Writes};

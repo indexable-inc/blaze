@@ -196,7 +196,7 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     }
 
     try c.wants("project.check()", false, &.{"[]"});
-    try c.wants("project.sig(\"twice\")", false, &.{"pub fn twice(x: u32) -> Option<u32>"});
+    try c.wants("project.sig(\"twice\")", false, &.{ "pub fn twice(x: u32) -> Option<u32>", "effects {" });
     try c.wants("project.test(\"doubles\")", false, &.{"1 passed"});
     if (builtin.os.tag == .macos) try c.wants("project.test(\"hides\")", false, &.{"1 passed"});
     // It prints a message of the protocol, which must stay text.
@@ -288,7 +288,7 @@ pub fn main(init: std.process.Init) !u8 {
     const root = try cwd.openDir(io, dir, .{});
     defer root.close(io);
     try root.createDirPath(io, "src");
-    try root.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"asked\"\nversion = \"0.1.0\"\nedition = \"2024\"\n" });
+    try root.writeFile(io, .{ .sub_path = "project.bl", .data = "name: \"asked\",\n" });
     try root.writeFile(io, .{ .sub_path = "src/lib.rs", .data = library });
 
     var env = try init.environ_map.clone(a);

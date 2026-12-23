@@ -1,5 +1,4 @@
 //! twin of flat_reference.bl: the reference removed, so it compiles.
-#![feature(allocator_api)]
 
 use std::{alloc::Global, num::NonZeroUsize};
 

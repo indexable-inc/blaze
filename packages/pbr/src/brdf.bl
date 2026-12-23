@@ -2,7 +2,7 @@
 //! multi-scattering energy compensation (Turquin/Kulla-Conty), anisotropic GGX, clearcoat,
 //! Charlie microfiber sheen, and physical dielectric IOR / Fresnel.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_math::{Vec3, cos, pow, sin, sqrt};
 

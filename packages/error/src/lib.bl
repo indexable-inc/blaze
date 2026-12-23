@@ -25,9 +25,6 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(allocator_ext, custom_inner_attributes, register_tool)]
-#![register_tool(blaze)]
 
 use core::panic::Location;
 
@@ -76,7 +73,7 @@ pub trait Why: Copy {
 #[blaze::consumes]
 pub fn ignored<E, W: Why>(err: E, why: W) {
     let at = Location::caller();
-    blaze_trace::info!(target: TARGET, why = why.id(), file = at.file(), line = at.line(), "an error was ignored");
+    blaze_trace::event!(target: TARGET, blaze_trace::Level::INFO, why = why.id(), file = at.file(), line = at.line(), "an error was ignored");
     drop(err);
 }
 

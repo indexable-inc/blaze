@@ -28,7 +28,7 @@
 //! Codex asks the client too (server requests, each answered at once so a turn never hangs): approvals are approved
 //! (the profile already runs with approval policy never and no sandbox, the TUI's yolo), questions for the user get no
 //! answers, MCP elicitations are declined, and everything else is refused with a JSON-RPC error naming the method.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use super::{ContextUse, PlanWindow, context, error, note};
 use crate::json::{self, J};

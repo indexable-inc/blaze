@@ -3,7 +3,6 @@
 //! rust-analyzer's parser fills with the spans rustc would give each node.
 // blaze-toml and blaze-data take the allocator by name: the entries (`cli::main`,
 // `cargo_fmt::main`, `command::main`) are handed one and pass it down.
-#![feature(allocator_api)]
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 #![warn(unreachable_pub)]
@@ -624,7 +623,7 @@ impl<'b, T: Write + 'b> Drop for Session<'b, T> {
         }
         if let Err(error) = self.finish_output() {
             if let Err(report) = writeln!(io::stderr(), "Error finishing formatter output: {error}") {
-                blaze_trace::warn!("formatter output failed: {error}, stderr failed: {report}");
+                blaze_trace::event!(blaze_trace::Level::WARN, "formatter output failed: {error}, stderr failed: {report}");
             }
         }
     }

@@ -525,18 +525,18 @@ impl Io {
 
     /// `effect`, stamped already, handed to the driver under `world`, which this lets go: the
     /// second half of [`Io::submit`] (the simulated disk's ledger, the driver, and the power
-    /// cut a `blaze_entry::test` arms).
+    /// cut a `blaze_sim_test::test` arms).
     pub(super) fn hand_over(&self, mut world: LockGuard<'_, World>, effect: Effect) {
         #[cfg(any(test, feature = "testing"))]
         self.counted(|seen| &seen.handoffs);
         let World { driver, effects, disk, .. } = &mut *world;
-        // A machine whose power `blaze_entry::test` cut takes nothing: its ledger is told nothing.
+        // A machine whose power `blaze_sim_test::test` cut takes nothing: its ledger is told nothing.
         if let (Some(disk), Some(_)) = (disk.as_deref_mut(), driver.sim().filter(|sim| !sim.is_off())) {
             disk.submitted(&effect);
         }
         effects.push(effect);
         driver.submit(effects);
-        // Under `blaze_entry::test` the armed simulation cuts the power at an effect of its seed's: the
+        // Under `blaze_sim_test::test` the armed simulation cuts the power at an effect of its seed's: the
         // world crashes and the program's start ends here, unwound, with the lock let go first.
         let cut = driver.sim().is_some_and(blaze_core::sim::Sim::cut_due);
         drop(world);
@@ -674,7 +674,7 @@ impl Io {
             blaze_core::threads::inline::ConfinedEntries::Listed(listing) => Some(Ok(Ok(Some(listing)))),
             blaze_core::threads::inline::ConfinedEntries::NotFound => Some(Ok(Ok(None))),
             blaze_core::threads::inline::ConfinedEntries::OutOfMemory => {
-                Some(Err(Stopped::OutOfMemory { arena: "blaze_entry::fs entries_confined", asked: 0 }))
+                Some(Err(Stopped::OutOfMemory { arena: "blaze_file_system entries_confined", asked: 0 }))
             }
             blaze_core::threads::inline::ConfinedEntries::Failed(err) => Some(Ok(Err(err))),
         }

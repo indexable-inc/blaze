@@ -1,0 +1,13 @@
+use crate::grant::{Grant, Kind};
+use blaze_input::In;
+
+/// `In` is a grant that fills itself, named in the manifest as `in`.
+///
+/// Prints `test tests::input::stdin_is_a_grant_that_fills_itself ... ok`.
+#[test]
+fn stdin_is_a_grant_that_fills_itself() {
+    assert_eq!(<In as Grant>::KIND, Kind::In);
+    assert!(Kind::In.fills_itself());
+    assert!(Kind::fills_itself_named(b"in"));
+    assert_eq!(Kind::In.name(), "in");
+}

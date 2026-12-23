@@ -28,7 +28,7 @@ pub const Rows = struct {
 /// Add the coordinator's reduced program as a call to expectSource. Supply
 /// an f() -> i32 and any additional declarations its body needs.
 /// The lang items that `expectSource` declares.
-pub const items = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+pub const items = mono.fixture_items;
 pub fn expectSource(source: []const u8, expected: i32) !void {
     return expectSourceIn(.rust2024, source, expected);
 }
@@ -716,7 +716,9 @@ test "rust.code x86 archive refuses overflow before writing any byte of a field"
 
 test "rust.calls labels check a function and a method without changing the receiver or order" {
     try expectSourceIn(.blaze2027,
-        \\struct Score { value: i32 }
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
+        \\type Score(value: i32)
         \\impl Score { fn add(self, r#for: i32) -> i32 { self.value + r#for } }
         \\fn points(base: i32, bonus: i32) -> i32 { base + bonus }
         \\fn f() -> i32 { Score { value: 30 }.add(for: points(4, bonus: 3)) }
@@ -743,21 +745,36 @@ test "rust.ext_named a default and separate arguments emit the same AArch64 inst
     defer arena.deinit();
     const a = arena.allocator();
     const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main(x: i32, _: *const u8) -> i32 { ";
-    var words: [2][]const u32 = undefined;
+    const native = @import("../../codegen/native.zig");
+    var words: [3]std.EnumArray(native.Goal, []const u32) = undefined;
     for ([_][]const u8{
-        "fn pick(value: i32, hide: bool) -> i32 { if hide { 0 } else { value } }" ++ main ++ "pick(x, false) }",
+        // A record has its fields in the order of their names (design/records.md), and travels in the registers of that order.
+        "fn pick(hide: bool, value: i32) -> i32 { if hide { 0 } else { value } }" ++ main ++ "pick(false, x) }",
         "fn pick(opts: (value: i32, hide: bool = false)) -> i32 { if opts.hide { 0 } else { opts.value } }" ++ main ++ "pick((value: x)) }",
+        "fn pick(opts: (value: i32, hide: bool)) -> i32 { if opts.hide { 0 } else { opts.value } }" ++ main ++ "pick((value: x, hide: false)) }",
     }, &words) |src, *result| {
         var out: mono.Product = .{};
         try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ items, src }), null, &out, .blaze);
-        const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
-        result.* = image.words.items[0..image.code_words];
+        for (std.enums.values(native.Goal)) |goal| {
+            const image = (try native.emit(a, .aarch64_macos, &out.module, goal)).aarch64_macos;
+            result.set(goal, image.words.items[0..image.code_words]);
+        }
     }
-    try std.testing.expectEqualSlices(u32, words[0], words[1]);
+    for (std.enums.values(native.Goal)) |goal| {
+        errdefer std.debug.print("goal {t}: {any}, {any} and {any}\n", .{ goal, words[0].get(goal), words[1].get(goal), words[2].get(goal) });
+        const separate, const default, const written = .{ words[0].get(goal), words[1].get(goal), words[2].get(goal) };
+        try std.testing.expectEqualSlices(u32, written, default);
+        // `pick` masks a scalar parameter on entry but not the fields of a record, so only the callers are the same.
+        const ret = 0xd65f03c0;
+        const caller = 1 + std.mem.findScalar(u32, separate, ret).?;
+        try std.testing.expectEqualSlices(u32, separate[0..caller], default[0..caller]);
+        try std.testing.expect(caller < default.len and default.len <= separate.len);
+    }
 }
 
 test "rust.ext_named a method takes its defaults from the trait" {
     try expectSourceIn(.blaze,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
         \\trait Read { fn read(&self, opts: (value: i32 = 17)) -> i32; }
         \\struct Reader;
         \\impl Read for Reader {
@@ -795,6 +812,9 @@ test "rust.ext_named record update inherits fields from a single base" {
 
 test "rust.ext_named a place supplies nested struct types and defaults" {
     try expectSourceIn(.blaze2027,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
+        \\#[lang="panic_bounds_check"] fn bounds(_: usize, _: usize) -> ! { loop {} }
         \\type Point(x: i32, y: i32 = 2)
         \\type Line(start: Point, end: Point)
         \\fn origin() -> Point { (x: 0) }
@@ -809,6 +829,8 @@ test "rust.ext_named a place supplies nested struct types and defaults" {
 
 test "rust.ext_named typed constructors and empty records use field defaults" {
     try expectSourceIn(.blaze2027,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
         \\type Setting(value: i32 = 9)
         \\fn f() -> i32 {
         \\    let initial: Setting = ();
@@ -820,6 +842,7 @@ test "rust.ext_named typed constructors and empty records use field defaults" {
 
 test "rust.ext_named evaluate arguments in source order and fill omitted parameters" {
     try expectSourceIn(.blaze2027,
+        \\#[lang="panic_const_sub_overflow"] fn overflow() -> ! { loop {} }
         \\fn read(a: i32, b: i32 = 3) -> i32 { a - b }
         \\fn f() -> i32 {
         \\    let mut value = 1;
@@ -829,8 +852,21 @@ test "rust.ext_named evaluate arguments in source order and fill omitted paramet
     , 4);
 }
 
-test "rust.ext_named macros build products and choices in Blaze 2027" {
-    try expectSourceIn(.blaze2027,
+test "rust.ext_named products and choices run in Blaze 2027, and no macro builds them" {
+    const lang = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} ";
+    const declared = "pub type Number(pub value: i32) pub type State { Empty | Full(Number) } ";
+    const uses =
+        \\fn f() -> i32 {
+        \\    match State::Full(Number(value: 37)) {
+        \\        State::Empty => 0,
+        \\        State::Full(n) => n.value,
+        \\    }
+        \\}
+    ;
+    try expectSourceIn(.blaze2027, lang ++ declared ++ uses, 37);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const made =
         \\macro_rules! make {
         \\    ($p:ident, $e:ident, $t:ty) => {
         \\        pub type $p(pub value: $t)
@@ -838,11 +874,44 @@ test "rust.ext_named macros build products and choices in Blaze 2027" {
         \\    }
         \\}
         \\make!(Number, State, i32);
-        \\fn f() -> i32 {
-        \\    match State::Full(Number(value: 37)) {
-        \\        State::Empty => 0,
-        \\        State::Full(n) => n.value,
-        \\    }
+    ;
+    var product: mono.Product = .{};
+    const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
+    try std.testing.expectError(error.NameFault, compile.singleEdition(arena.allocator(), items ++ lang ++ made ++ uses ++ main, null, &product, .blaze2027));
+    try std.testing.expectEqualStrings("compile_error", product.fault.?);
+}
+
+test "rust.mono overlapping task loans carry no atomic reference count" {
+    const program = items ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {}
+        \\struct Input { word: i32 }
+        \\struct Work<'a> { input: &'a Input }
+        \\fn finish(work: Work<'_>) -> i32 { work.input.word }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(word: i32, _: *const u8) -> i32 {
+        \\    let input = Input { word };
+        \\    let a = Work { input: &input };
+        \\    let b = Work { input: &input };
+        \\    finish(a) | finish(b)
         \\}
-    , 37);
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{};
+    try compile.single(a, program, null, &product);
+    const view = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
+    try std.testing.expect(view.functions.items.len != 0);
+    for (view.functions.items) |*f| {
+        for (f.insts.items(.op)) |op| {
+            try std.testing.expect(@backingInt(op) < @backingInt(@TypeOf(op).atomic_load) or
+                @backingInt(op) > @backingInt(@TypeOf(op).atomic_fence));
+        }
+    }
+    const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &product.module);
+    try std.testing.expect(image.code_words > 0);
+    for (image.words.items[0..image.code_words]) |word| {
+        // Exclusive and acquire/release accesses, then LSE read-modify-write.
+        try std.testing.expect(word & 0x3f00_0000 != 0x0800_0000);
+        try std.testing.expect(word & 0x3f20_0c00 != 0x3820_0000);
+    }
 }

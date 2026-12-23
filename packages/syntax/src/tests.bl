@@ -8,9 +8,9 @@ use std::{
 use core::num::{NonZeroU32, NonZeroUsize};
 
 use ast::{HasModuleItem, HasName};
-use blaze_entry::par;
+use blaze_parallel::par;
 use blaze_runtime::io::{Io, Limits, SimWorld};
-use blaze_entry::par::Grain;
+use blaze_parallel::par::Grain;
 use blaze_snapshot::expect_file;
 use parser::Edition;
 use core::fmt::Write as _;
@@ -35,7 +35,7 @@ const GRAIN_ITEMS: NonZeroUsize = match NonZeroUsize::new(4) {
 const CHUNK_FRAME: usize = 1 << 16;
 
 /// `make` of every item, the items at once on a pool of [`WORKERS`] test workers
-/// (`blaze_entry::par::map_into`): the results in the items' order. An item that panics fails the
+/// (`blaze_parallel::par::map_into`): the results in the items' order. An item that panics fails the
 /// loop, and this panics naming the chunk's failure.
 pub(crate) fn par_map<T: Sync, O: Send>(items: &[T], make: impl Fn(&T) -> O + Sync) -> Vec<O> {
     let io = Io::simulated(SimWorld::new(0, Limits::USUAL));
@@ -72,17 +72,15 @@ fn main() {
 
 #[test]
 fn match_forms_share_the_scrutinee_and_arms() {
-    for (text, dot, pipe) in [
-        ("match x.foo() { 0 => 1, _ => 2 }", false, false),
-        ("x.foo().match { 0 => 1, _ => 2 }", true, false),
-        ("x.foo() |> match { 0 => 1, _ => 2 }", false, true),
+    for (text, dot) in [
+        ("match x.foo() { 0 => 1, _ => 2 }", false),
+        ("x.foo().match { 0 => 1, _ => 2 }", true),
     ] {
         let Ok(ast::Expr::MatchExpr(m)) = ast::Expr::parse(text, Edition::CURRENT).ok() else {
             panic!("{text}")
         };
         assert_eq!(m.is_postfix(), dot);
         assert_eq!(m.dot_token().is_some(), dot);
-        assert_eq!(m.pipe_gt_token().is_some(), pipe);
         let Some(keyword) = m.match_token() else { panic!("missing match keyword in {text}") };
         let Some(expr) = m.expr() else { panic!("missing scrutinee in {text}") };
         let Some(arms) = m.match_arm_list() else { panic!("missing match arms in {text}") };
@@ -90,45 +88,6 @@ fn match_forms_share_the_scrutinee_and_arms() {
         assert_eq!(expr.syntax().text(), "x.foo()");
         assert_eq!(arms.arms().count(), 2);
         assert_eq!(m.syntax().text(), text);
-    }
-}
-
-#[test]
-fn pipe_placeholder_is_a_direct_argument_of_the_target() {
-    for (text, expected) in [
-        ("x |> f", false),
-        ("x |> f(a)", false),
-        ("x |> f(a, _)", true),
-        ("x |> obj.f(_, a)", true),
-        ("x |> f(g(_))", false),
-        ("x + f(_)", false),
-    ] {
-        let Ok(ast::Expr::BinExpr(bin)) = ast::Expr::parse(text, Edition::CURRENT).ok() else {
-            panic!("{text}")
-        };
-        assert_eq!(bin.has_placeholder(), expected, "{text}");
-    }
-}
-
-#[test]
-fn pipes_group_left_between_assignment_and_logic() {
-    for assignment in ["=", "+="] {
-        let text = format!("out {assignment} a + b < c || d |> f |> g");
-        let Ok(ast::Expr::BinExpr(assign)) = ast::Expr::parse(&text, Edition::CURRENT).ok() else {
-            panic!("{text}")
-        };
-        let Some(op) = assign.op_token() else { panic!("{text}") };
-        assert_eq!(op.text(), assignment);
-        let Some(ast::Expr::BinExpr(outer)) = assign.rhs() else { panic!("{text}") };
-        assert_eq!(outer.op_kind(), Some(ast::BinaryOp::Pipe));
-        let Some(last) = outer.rhs() else { panic!("{text}") };
-        assert_eq!(last.syntax().text(), "g");
-        let Some(ast::Expr::BinExpr(inner)) = outer.lhs() else { panic!("{text}") };
-        assert_eq!(inner.op_kind(), Some(ast::BinaryOp::Pipe));
-        let Some(first) = inner.lhs() else { panic!("{text}") };
-        let Some(middle) = inner.rhs() else { panic!("{text}") };
-        assert_eq!(first.syntax().text(), "a + b < c || d");
-        assert_eq!(middle.syntax().text(), "f");
     }
 }
 

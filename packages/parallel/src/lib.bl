@@ -1,0 +1,17 @@
+//! Split work across workers and gather their results in a deterministic order.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+
+pub mod par;
+#[expect(
+    unsafe_code,
+    reason = "two calls of `Workers::each_made`, whose contract `&mut Gathered` (the only key, lent only to `with`) meets, each with its SAFETY"
+)]
+pub mod gathered;
+
+#[cfg(test)]
+mod order;
+#[cfg(test)]
+mod scheduling;

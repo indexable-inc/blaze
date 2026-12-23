@@ -556,7 +556,7 @@ fn constantLists(c: anytype, t: *const typed.Typed) anyerror!?Fault {
             switch (n) {
                 .lit, .array, .tuple, .repeat, .const_block, .struct_, .unary, .binary, .field, .cast, .index, .offset_of, .zero_sized => {},
                 .path => if (r == .local or (r == .item and c.q.kind(r.item.def) == .static)) return fault,
-                .block => |x| if (x.stmts.len != 0 or x.labelled or x.with != null) return fault,
+                .block => |x| if (x.stmts.len != 0 or x.labelled or x.with) return fault,
                 .method, .call => if (@import("../check/given.zig").of(t.given, v.e).len != 0) return fault,
                 .local, .assign, .assign_op, .assign_pat, .borrow, .if_, .let_, .match, .loop, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .yield_, .suspend_, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .closure, .err => return fault,
             }

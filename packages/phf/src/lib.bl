@@ -24,9 +24,7 @@
 //! ```
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
@@ -453,7 +451,7 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
     /// the bytes are read only to compare them with the one key they can be.
     #[inline]
     pub fn index_by_name_hash(&self, name_hash: u64, bytes: &[u8]) -> Option<usize> {
-        const { assert!(BY_NAME, "a table keyed by name_hash (name_phf_table!)") };
+        const { assert!(BY_NAME, "a table keyed by name_hash (Phf::new_by_name)") };
         let at = self.candidate_of(seeded(name_hash, self.seed))?;
         let key = self.keys.get(at)?;
         (key.as_bytes() == bytes).then_some(at)
@@ -503,20 +501,6 @@ macro_rules! phf_table {
         $vis static $name: $crate::Phf<
             { $crate::slots($keys.len()) },
             { $crate::buckets($keys.len()) },
-        > = $crate::Phf::new($keys);
-    };
-}
-
-/// [`phf_table!`] keyed by [`name_hash`]: also looked up by a hash the caller already has
-/// ([`Phf::index_by_name_hash`]).
-#[macro_export]
-macro_rules! name_phf_table {
-    ($(#[$attr:meta])* $vis:vis static $name:ident = $keys:expr $(;)?) => {
-        $(#[$attr])*
-        $vis static $name: $crate::Phf<
-            { $crate::slots($keys.len()) },
-            { $crate::buckets($keys.len()) },
-            true,
         > = $crate::Phf::new($keys);
     };
 }

@@ -10,7 +10,7 @@ use crate::tokenizer::{Token, Tokenizer};
 
 /// Newtype index into [`Document::nodes`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NodeId(pub u32);
+pub type NodeId(pub u32)
 
 impl NodeId {
     pub const ROOT: Self = Self(0);
@@ -23,30 +23,30 @@ impl NodeId {
 
 /// Color scheme for `<picture><source media="(prefers-color-scheme: ...)">` resolution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ColorScheme {
+pub type ColorScheme {
     #[default]
-    Dark,
-    Light,
+    Dark |
+    Light
 }
 
 /// Horizontal text / media alignment extracted from `align="..."`, `<center>`, or inline CSS
 /// `style="text-align: ..."`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TextAlign {
+pub type TextAlign {
     #[default]
-    Left,
-    Center,
-    Right,
+    Left |
+    Center |
+    Right
 }
 
 /// Hard bounds guaranteeing deterministic O(N) parsing with bounded memory (rule 18).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HtmlLimits {
+pub type HtmlLimits(
     pub max_nodes: usize,
     /// Maximum number of simultaneously open elements, excluding the document root.
     pub max_depth: usize,
     pub max_attrs_per_tag: usize,
-}
+)
 
 impl HtmlLimits {
     pub const SHIPPED: Self = Self {
@@ -58,97 +58,97 @@ impl HtmlLimits {
 
 /// Semantic HTML5 tag classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tag {
+pub type Tag {
     // Document & metadata (non-visual)
-    Html,
-    Head,
-    Title,
-    Meta,
-    Link,
-    Style,
-    Script,
-    Noscript,
-    Template,
+    Html |
+    Head |
+    Title |
+    Meta |
+    Link |
+    Style |
+    Script |
+    Noscript |
+    Template |
     // Block containers
-    Body,
-    Main,
-    Article,
-    Section,
-    Header,
-    Footer,
-    Nav,
-    Aside,
-    Div,
-    P,
-    Center,
-    Figure,
-    Figcaption,
-    Details,
-    Summary,
-    Blockquote,
-    Pre,
-    Hr,
-    Br,
+    Body |
+    Main |
+    Article |
+    Section |
+    Header |
+    Footer |
+    Nav |
+    Aside |
+    Div |
+    P |
+    Center |
+    Figure |
+    Figcaption |
+    Details |
+    Summary |
+    Blockquote |
+    Pre |
+    Hr |
+    Br |
     // Headings
-    H1,
-    H2,
-    H3,
-    H4,
-    H5,
-    H6,
+    H1 |
+    H2 |
+    H3 |
+    H4 |
+    H5 |
+    H6 |
     // Lists
-    Ul,
-    Ol,
-    Li,
-    Dl,
-    Dt,
-    Dd,
+    Ul |
+    Ol |
+    Li |
+    Dl |
+    Dt |
+    Dd |
     // Tables
-    Table,
-    Thead,
-    Tbody,
-    Tfoot,
-    Tr,
-    Th,
-    Td,
-    Caption,
+    Table |
+    Thead |
+    Tbody |
+    Tfoot |
+    Tr |
+    Th |
+    Td |
+    Caption |
     // Media
-    Picture,
-    Source,
-    Img,
-    Svg,
+    Picture |
+    Source |
+    Img |
+    Svg |
     // Inline
-    A,
-    Strong,
-    B,
-    Em,
-    I,
-    Code,
-    Kbd,
-    Samp,
-    Var,
-    S,
-    Del,
-    U,
-    Ins,
-    Mark,
-    Small,
-    Sub,
-    Sup,
-    Span,
-    Abbr,
-    Time,
-    Q,
+    A |
+    Strong |
+    B |
+    Em |
+    I |
+    Code |
+    Kbd |
+    Samp |
+    Var |
+    S |
+    Del |
+    U |
+    Ins |
+    Mark |
+    Small |
+    Sub |
+    Sup |
+    Span |
+    Abbr |
+    Time |
+    Q |
     // Void & other
-    Area,
-    Base,
-    Col,
-    Embed,
-    Input,
-    Param,
-    Track,
-    Wbr,
-    Unknown,
+    Area |
+    Base |
+    Col |
+    Embed |
+    Input |
+    Param |
+    Track |
+    Wbr |
+    Unknown
 }
 
 impl Tag {
@@ -336,53 +336,53 @@ impl Tag {
 /// Decoded HTML attribute stored in [`Document::attrs`].
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
-pub struct Attr {
+pub type Attr(
     pub name: String,
     pub value: String,
-}
+)
 
 /// Node payload inside [`Document::nodes`].
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
-pub enum NodeKind {
-    Document,
-    Element {
+pub type NodeKind {
+    Document |
+    Element(
         tag: Tag,
         tag_name: String,
         attr_start: u32,
         attr_len: u32,
-    },
-    Text(String),
-    Comment,
+    ) |
+    Text(String) |
+    Comment
 }
 
 /// One node in the flat sibling-linked DOM arena.
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
-pub struct Node {
+pub type Node(
     pub parent: Option<NodeId>,
     pub first_child: Option<NodeId>,
     pub last_child: Option<NodeId>,
     pub next_sibling: Option<NodeId>,
     pub kind: NodeKind,
-}
+)
 
 /// Media attributes borrowed from the selected `<picture>` or `<img>`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PictureChoice<'doc> {
+pub type PictureChoice<'doc>(
     pub src: &'doc str,
     pub alt: &'doc str,
     pub width: Option<u32>,
     pub height: Option<u32>,
-}
+)
 
 /// Arena-allocated HTML5 DOM tree.
 #[blaze::linear]
-pub struct Document {
+pub type Document(
     pub nodes: Vec<Node>,
     pub attrs: Vec<Attr>,
     pub truncated: bool,
-}
+)
 
 impl<'a> DropWith<Alloc<'a>> for Attr {
     fn drop_with(move self, move alloc: Alloc<'a>) {

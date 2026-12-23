@@ -1,39 +1,86 @@
-# Exact effects
+# Effects and limits
 
-## Today
+In blaze-2027, an unannotated function has the effects of its body.
+`blaze sig` and `project.sig` show the inferred row. A question mark means
+that the compiler cannot tell what a call does.
 
-A positive list lets the reader see every possibility at once. An upper bound
-can go stale when a callee stops allocating or blocking. An exact declaration
-should report the stale word as well as a missing one.
+## Say the promise once
+
+In `package.bl`, `limit: [panic, alloc, block]` forbids
+those effects across all targets. An inner attribute adds limits to a
+module and its descendants. This includes private functions, methods and
+tests. Tests may still report results through inherited I/O limits.
+Foreign declarations describe code elsewhere. The generated test
+runner has its own effects.
+
+```rust
+#![blaze::limit(alloc, block)]
+
+fn next(x: u32) -> u32 { x.wrapping_add(1) }
+
+#[blaze::may(block)]
+fn wait() { wait_for_input() }
+
+#[blaze::limit(panic)]
+fn double(x: u32) -> u32 { x.wrapping_mul(2) }
+```
+
+`may` removes only inherited limits. A local promise and a written
+positive row still apply. Callers see the actual effects of an exception.
+A checked promise also takes precedence over a trusted one, such as
+`#[blaze::limit(alloc, trusted = "the foreign routine uses stack storage")]`.
+
+The same list accepts `panic`, `alloc`, `block`, `diverge`, `io`, `suspend`,
+`positions`, `unbounded` and `state`. A broken limit reports its source
+and the shortest path to the operation.
+
+Open: a generic function with a row passes a closure of its own to a function
+whose promise is trusted. If the closure breaks the row, only a caller with
+a row reports it. The definition has to be checked with that closure in it.
+
+## Migrate existing declarations
+
+`blaze migrate-limits FILE.bl ...` rewrites files in place. It counts
+checked promises per effect, moving a strict majority to the file and
+writing exceptions. It keeps local limits where external modules or
+item macros prevent a complete count. Only direct source declarations
+participate in the comparison. It reparses each proposed file and
+compares checked and trusted effects in function order before writing.
+Conditional attributes and callback bounds keep their original scope.
 
 ## What a caller gives
 
-Apply exactness to the [definition's own effects](/compiler/src/rust/tests/effects_own.zig).
+Limits apply to the [definition's own effects](/compiler/src/rust/tests/effects_own.zig).
 Charging a generic function for every callback would force it to list effects
 that most callers never supply.
 
 What a value of a type parameter does belongs to the caller: a call of it, a
 method that a bound promises, and its drop. A closure belongs to the function
-that wrote it, also when a method that the caller chose calls it. A pointer or
-a `dyn` hides who made it, so a call through one counts as anything unless its
-type is `pure fn`. Trust covers the function's own code only.
+that wrote it, also when a method that the caller chose calls it. Trust covers
+the function's own code only.
+
+A pointer or a `dyn` has forgotten its type, so a call through one cannot name
+what runs. That call has the effect `given`: it can do what it was handed can
+do. Whoever turns a function into a pointer, or a value into a `dyn`, has the
+effects of all that a call through it can reach: each method of the trait and
+the end of the value. So nothing is lost, and `Formatter` needs no special
+trust. A crate that is `sans_io` can print into what it was handed. It cannot
+make a `dyn Write` of a file.
+
+`sans_io` and the limit of a package accept `given`. A row, `pure` and the row
+of a callback do not unless they list it. Whoever moves, merges, remembers or
+skips a call must take `given` for anything. The value behind the pointer can
+change between two calls, and the row of its maker is somewhere else.
+
+A constant or a static that holds a function counts for whoever uses it, since
+the compiler made it. A pointer made of plain bits by `transmute` counts as
+anything there. A cast of the memory around a pointer is not seen, and has
+`state` only. A call through a `pure fn` has no effect.
 
 Each instance keeps one row of all that it does, which its callers see. Read
 the [definition](/compiler/src/rust/mono/effects/own.zig) only where that row goes
 beyond the written one. If the definition cannot be followed, the whole row is
 the function's own. A specialized impl counts only if the instance leads to it.
-
-## What is declared, and where it comes from
-
-A function's own `#[blaze::expect(..)]` replaces its nearest module default.
-A trait method bounds every implementation. An implementation can narrow
-the bound but cannot widen it. Check exactness only for a body with its own
-declaration. A default, a trait obligation and a trusted declaration are bounds.
-
-For a missing word, show the shortest call chain to the operation and where
-the allowance came from. For an excess word, offer removal only when the
-effect is proved absent across supported profiles. Treat unresolved calls
-conservatively. Failure to inspect a body cannot justify removing a word.
 
 ## Proving a loop ends
 

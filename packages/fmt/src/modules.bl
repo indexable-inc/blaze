@@ -492,7 +492,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                 Err(ModError::FileNotFound(file, _)) => {
                     // A custom macro may consume the module tokens before expansion.
                     if contains_custom_attributes(attrs) {
-                        blaze_trace::warn!("Couldn't find file for mod {};`", mod_name.to_string());
+                        blaze_trace::event!(blaze_trace::Level::WARN, "Couldn't find file for mod {};`", mod_name.to_string());
                         return Ok(None);
                     }
                     return Err(error(ModuleResolutionErrorKind::NotFound { file }));

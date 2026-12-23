@@ -32,6 +32,10 @@ pub fn module(unit: Unit, inputs: Inputs, earlier: []const Digest) !Digest {
     add(&h, &scheme);
     add(&h, &inputs.sources);
     for ([_]S{ unit.package.dir, unit.package.name, unit.package.version, unit.root, unit.crate_name, @tagName(unit.target.kind), unit.edition.name() }) |v| add(&h, v);
+    if (unit.package.limit.bits != 0) {
+        const bits = unit.package.limit.bits;
+        h.update(&.{ 'l', @truncate(bits), @intCast(bits >> 8) });
+    }
     h.update(&.{ @intFromBool(unit.host), @intFromBool(unit.harness) });
     for (unit.cfgs) |v| {
         h.update("c");
@@ -147,7 +151,7 @@ pub const Planner = struct {
         const macros = self.expands(unit);
         const reruns = if (self.cache) |cache| (if (cache.reruns) |r| (if (r.owns(unit, extra.len, macros)) r else null) else null) else null;
         const seed = try module(unit, .{ .sources = @splat(0), .script_result = script_result }, earlier);
-        const own = if (reruns) |r| try r.tree(self.a, seed) else null;
+        const own = if (reruns) |r| try r.tree(self.a, path, seed) else null;
         const tree = own orelse try self.whole(path);
         var sources = tree;
         if (extra.len != 0) {

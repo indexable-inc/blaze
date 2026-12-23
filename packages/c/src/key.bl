@@ -41,29 +41,29 @@ use crate::{at, narrow};
 
 /// A scalar's size and alignment in bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Scalar {
+pub type Scalar(
     pub size: u8,
     pub align: u8,
-}
+)
 
 impl Scalar {
     /// Consecutive array elements must each satisfy the scalar alignment.
-    pub const fn is_valid(self) -> bool {
-        self.size != 0 && self.align.is_power_of_two() && self.size % self.align == 0
+    pub const fn is_valid(move self) -> bool {
+        self.size != 0 && self.align.is_power_of_two() && self.size.is_multiple_of(self.align)
     }
 }
 
 /// Integer models supported by the 64-bit preprocessing evaluator.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CDataModel {
-    Ilp32,
-    Lp64,
-    Llp64,
+pub type CDataModel {
+    Ilp32 |
+    Lp64 |
+    Llp64
 }
 
 impl CDataModel {
     /// Signed and unsigned pointer-sized C integer spellings.
-    pub const fn pointer_types(self) -> (&'static str, &'static str) {
+    pub const fn pointer_types(move self) -> (&'static str, &'static str) {
         match self {
             Self::Ilp32 => ("int", "unsigned int"),
             Self::Lp64 => ("long", "unsigned long"),
@@ -73,13 +73,13 @@ impl CDataModel {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Endian {
-    Little = 0,
-    Big = 1,
+pub type Endian {
+    Little = 0 |
+    Big = 1
 }
 
 impl Endian {
-    const fn byte(self) -> u8 {
+    const fn byte(move self) -> u8 {
         match self {
             Self::Little => 0,
             Self::Big => 1,
@@ -91,7 +91,7 @@ impl Endian {
 /// They are the toolchain's for the triple (the toolchain's digest covers how they were derived);
 /// held in the key too so a request key says what it was computed for without the toolchain.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct CAbi {
+pub type CAbi(
     pub endian: Endian,
     pub char_signed: bool,
     pub pointer: Scalar,
@@ -106,21 +106,21 @@ pub struct CAbi {
     pub long_double: Scalar,
     /// `alignof(max_align_t)`.
     pub max_align: u8,
-}
+)
 
 impl CAbi {
-    fn scalars(&self) -> [Scalar; 9] {
+    fn scalars(self) -> [Scalar; 9] {
         [self.pointer, self.bool_, self.short, self.int, self.long, self.long_long,
             self.float, self.double, self.long_double]
     }
 
     /// max_align_t need not cover extended types such as __int128.
-    pub fn biggest_alignment(&self) -> u8 {
+    pub fn biggest_alignment(self) -> u8 {
         self.scalars().into_iter().chain(self.int128)
             .fold(self.max_align, |align, scalar| align.max(scalar.align))
     }
 
-    pub fn is_valid(&self) -> bool {
+    pub fn is_valid(self) -> bool {
         self.max_align.is_power_of_two()
             && self.scalars().into_iter().all(Scalar::is_valid)
             && self.int128.map_or(true, |s| s.is_valid() && s.size == 16)
@@ -130,7 +130,7 @@ impl CAbi {
     }
 
     /// Refuse unsupported widths before installing fixed-width macros or typing literals.
-    pub fn data_model(&self) -> Option<CDataModel> {
+    pub fn data_model(self) -> Option<CDataModel> {
         if !self.is_valid() || (self.short.size, self.int.size, self.long_long.size) != (2, 4, 8) {
             return None;
         }
@@ -142,7 +142,7 @@ impl CAbi {
         }
     }
 
-    pub const fn integer(&self, kind: IntKind) -> Option<Scalar> {
+    pub const fn integer(self, move kind: IntKind) -> Option<Scalar> {
         Some(match kind {
             IntKind::Char | IntKind::SChar | IntKind::UChar => Scalar { size: 1, align: 1 },
             IntKind::Short | IntKind::UShort => self.short,
@@ -154,7 +154,7 @@ impl CAbi {
     }
 
     /// The facts in the order the key hashes them.
-    fn bytes(&self) -> [u8; 26] {
+    fn bytes(self) -> [u8; 26] {
         let s = |s: Scalar| [s.size, s.align];
         let int128 = self.int128.map_or([0, 0], s);
         let mut out = [0u8; 26];
@@ -181,23 +181,27 @@ impl CAbi {
 
 /// The target an import is for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct CTarget<'t> {
+pub type CTarget<'t>(
     /// The target triple, as the toolchain names it (`aarch64-apple-darwin`).
     pub triple: &'t str,
     pub abi: CAbi,
-}
+    /// Digest of the supplied target header tree, including an empty tree for freestanding C.
+    pub sdk: ContentId,
+    /// Value of __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ for a macOS deployment.
+    pub macos_min: Option<u32>,
+)
 
 impl CTarget<'_> {
-    pub fn is_apple(&self) -> bool {
+    pub fn is_apple(self) -> bool {
         self.triple.split('-').any(|part| part == "apple" || part.starts_with("darwin"))
     }
 
-    pub fn is_windows(&self) -> bool {
+    pub fn is_windows(self) -> bool {
         self.triple.split('-').any(|part| matches!(part, "windows" | "win32" | "mingw32"))
     }
 
     /// Platform defaults in the absence of a short-wchar compiler option.
-    pub fn wchar_kind(&self) -> IntKind {
+    pub fn wchar_kind(self) -> IntKind {
         if self.is_windows() {
             IntKind::UShort
         } else if (self.triple.starts_with("arm") || self.triple.starts_with("thumb")
@@ -215,19 +219,19 @@ impl CTarget<'_> {
 /// The C dialect the front end parses in. The import's grammar has no `std` argument yet; the
 /// caller passes the toolchain's default for C imports, and the key holds it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum CDialect {
-    Gnu11 = 0,
-    Gnu17 = 1,
-    Gnu23 = 2,
-    C11 = 3,
-    C17 = 4,
-    C23 = 5,
+pub type CDialect {
+    Gnu11 = 0 |
+    Gnu17 = 1 |
+    Gnu23 = 2 |
+    C11 = 3 |
+    C17 = 4 |
+    C23 = 5
 }
 
 impl CDialect {
     pub const ALL: [Self; 6] = [Self::C11, Self::C17, Self::C23, Self::Gnu11, Self::Gnu17, Self::Gnu23];
 
-    const fn byte(self) -> u8 {
+    const fn byte(move self) -> u8 {
         match self {
             Self::Gnu11 => 0,
             Self::Gnu17 => 1,
@@ -238,7 +242,7 @@ impl CDialect {
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub const fn as_str(move self) -> &'static str {
         match self {
             Self::C11 => "c11",
             Self::C17 => "c17",
@@ -249,7 +253,7 @@ impl CDialect {
         }
     }
 
-    pub const fn is_c23(self) -> bool {
+    pub const fn is_c23(move self) -> bool {
         matches!(self, Self::C23 | Self::Gnu23)
     }
 }
@@ -257,10 +261,10 @@ impl CDialect {
 /// The safety mode selected for a native C unit or function.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u8)]
-pub enum CSafetyMode {
-    CheckedPointers = 0,
-    RawC = 1,
-    LeanSfi = 2,
+pub type CSafetyMode {
+    CheckedPointers = 0 |
+    RawC = 1 |
+    LeanSfi = 2
 }
 
 impl CSafetyMode {
@@ -270,7 +274,7 @@ impl CSafetyMode {
             .find(|mode| mode.as_str() == s)
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub const fn as_str(move self) -> &'static str {
         match self {
             Self::CheckedPointers => "checked",
             Self::RawC => "raw",
@@ -282,7 +286,7 @@ impl CSafetyMode {
         if is_blaze_edition { Self::CheckedPointers } else { Self::RawC }
     }
 
-    pub const fn tag_byte(self) -> u8 {
+    pub const fn tag_byte(move self) -> u8 {
         match self {
             Self::CheckedPointers => 0,
             Self::RawC => 1,
@@ -292,35 +296,35 @@ impl CSafetyMode {
 }
 
 impl fmt::Display for CSafetyMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
 /// What a request key is computed from: all of it text or facts known before the work.
 #[derive(Clone, Copy, Debug)]
-pub struct KeyInputs<'r> {
+pub type KeyInputs<'r>(
     pub request: &'r Request<'r>,
     pub target: CTarget<'r>,
     pub dialect: CDialect,
     /// The digest of the toolchain record the front end is (its clang, its shelf of headers).
     pub toolchain: ContentId,
-}
+)
 
 /// The key of an import's declarations before its reads are known.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct RequestKey(pub ContentId);
+pub type RequestKey(pub ContentId)
 
 /// The declaration record's key: the request key and the read list.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct ImportKey(pub ContentId);
+pub type ImportKey(pub ContentId)
 
 /// The rendered module's key: the import key and what of the request only the rendering reads.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct RenderKey(pub ContentId);
+pub type RenderKey(pub ContentId)
 
 impl RequestKey {
-    pub fn of(inputs: KeyInputs<'_>) -> RequestKey {
+    pub fn of(move inputs: KeyInputs<'_>) -> RequestKey {
         let request = inputs.request;
         let mut h = Hasher::new("blaze-c request key");
         h.part(b"headers");
@@ -345,6 +349,8 @@ impl RequestKey {
         h.part(b"target");
         h.part(inputs.target.triple.as_bytes());
         h.part(&inputs.target.abi.bytes());
+        h.id(&inputs.target.sdk);
+        h.opt_part(inputs.target.macos_min.map(u32::to_le_bytes));
         h.part(&[inputs.dialect.byte()]);
         h.id(&inputs.toolchain);
         RequestKey(h.finish())
@@ -352,7 +358,7 @@ impl RequestKey {
 }
 
 impl ImportKey {
-    pub fn of(request: RequestKey, reads: &ReadList<'_>) -> ImportKey {
+    pub fn of(move request: RequestKey, reads: &ReadList<'_>) -> ImportKey {
         let mut h = Hasher::new("blaze-c import key");
         h.id(&request.0);
         h.id(&reads.digest());
@@ -363,7 +369,7 @@ impl ImportKey {
 impl RenderKey {
     /// `unit`: the import's unit the rendering binds bodies and header-local variables to
     /// ([`UnitKey`]); `None` when there is none (each such declaration is then a finding).
-    pub fn of(import: ImportKey, request: &Request<'_>, unit: Option<UnitKey>) -> RenderKey {
+    pub fn of(move import: ImportKey, request: &Request<'_>, move unit: Option<UnitKey>) -> RenderKey {
         let mut h = Hasher::new("blaze-c render key v3");
         h.id(&import.0);
         h.part(request.module.as_bytes());
@@ -405,14 +411,14 @@ impl RenderKey {
 /// `PyArray_API` tables, as two C files including `__multiarray_api.h` do; one import used from
 /// anywhere in its crate is one table, as one C file is.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct UnitKey(pub ContentId);
+pub type UnitKey(pub ContentId)
 
 /// How many bytes of the unit key a symbol carries: 64 bits, so two units in one program
 /// collide with odds below one in 10^9 for a million imports.
 const SYMBOL_KEY_BYTES: usize = 8;
 
 impl UnitKey {
-    pub fn of(import: ImportKey, site: ContentId, request: &Request<'_>) -> UnitKey {
+    pub fn of(move import: ImportKey, move site: ContentId, request: &Request<'_>) -> UnitKey {
         let mut h = Hasher::new("blaze-c unit key");
         h.id(&import.0);
         h.id(&site);
@@ -425,7 +431,7 @@ impl UnitKey {
     /// `__blaze_c_<16 hex digits of the key>_<name>`. Equal for the rendering and the compile
     /// side, which both compute it from the key; `__` begins a name C reserves, so no header's
     /// own symbol is one.
-    pub fn symbol(&self, name: &str, out: &mut String) using alloc: Alloc<'_> {
+    pub fn symbol(self, name: &str, out: &mut String) using alloc: Alloc<'_> {
         out.push_str("__blaze_c_");
         for &byte in self.0.0.iter().take(SYMBOL_KEY_BYTES) {
             let [hi, lo] = blaze_hex::byte(byte);
@@ -460,7 +466,7 @@ fn unit_parts(h: &mut Hasher, request: &Request<'_>) {
         h.part(&usize_to_u64(params.len()).to_le_bytes());
         for p in params {
             h.part(p.name.as_bytes());
-            ty(h, &p.ty);
+            ty(mut h, &p.ty);
         }
         match &f.result {
             None => {
@@ -468,7 +474,7 @@ fn unit_parts(h: &mut Hasher, request: &Request<'_>) {
             }
             Some(t) => {
                 h.part(&[1]);
-                ty(h, t);
+                ty(mut h, t);
             }
         }
     }
@@ -476,39 +482,40 @@ fn unit_parts(h: &mut Hasher, request: &Request<'_>) {
 
 /// One read: a place and the digest of what was there, `None` for nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Read<'r> {
+pub type Read<'r>(
     pub place: Place<'r>,
     pub digest: Option<ContentId>,
-}
+)
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Entry {
+type Entry(
     root: Root,
     start: u32,
     end: u32,
     digest: Option<ContentId>,
-}
+)
 
 /// Why reads are not one read list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ReadsError {
+pub type ReadsError {
     /// One place answered twice with different bytes (or once present, once absent) during one
     /// import: the file changed under it. The entry is by its index in the sorted list.
-    Changed { entry: u32 },
+    Changed( entry: u32 ) |
     /// The encoded record would exceed the signed relative offset range.
-    RecordTooLarge { bytes: usize, error: core::num::TryFromIntError },
-    TooMany,
+    RecordTooLarge( bytes: usize, error: core::num::TryFromIntError ) |
+    TooMany
 }
 
 /// The reads of an import while it runs: in the order asked, possibly with repeats.
-pub(crate) struct ReadsBuilder<'a> {
+pub(crate) type ReadsBuilder<'a>(
     text: Vec<u8>,
     entries: Vec<Entry>,
     alloc: Alloc<'a>,
-}
+)
 
 impl Drop for ReadsBuilder<'_> {
-    fn drop(&mut self) {
+    #[blaze::consumes]
+    fn drop(mut self) {
         with alloc = self.alloc {
             self.text.clear_and_free();
             self.entries.clear_and_free();
@@ -517,11 +524,11 @@ impl Drop for ReadsBuilder<'_> {
 }
 
 impl<'a> ReadsBuilder<'a> {
-    pub(crate) fn new(alloc: Alloc<'a>) -> ReadsBuilder<'a> {
+    pub(crate) fn new(move alloc: Alloc<'a>) -> ReadsBuilder<'a> {
         ReadsBuilder { text: Vec::new(), entries: Vec::new(), alloc }
     }
 
-    pub(crate) fn push(&mut self, place: Place<'_>, bytes: Option<&[u8]>) -> Result<(), ReadsError> {
+    pub(crate) fn push(mut self, move place: Place<'_>, move bytes: Option<&[u8]>) -> Result<(), ReadsError> {
         with alloc = self.alloc {
             let start = narrow(self.text.len()).ok_or(ReadsError::TooMany)?;
             let path = place.path.as_str().as_bytes();
@@ -535,7 +542,7 @@ impl<'a> ReadsBuilder<'a> {
 
     /// The read list: sorted by place, one entry a place, refused when a place was answered two
     /// ways.
-    pub(crate) fn seal(mut self) -> Result<ReadList<'a>, ReadsError> {
+    pub(crate) fn seal(move mut self) -> Result<ReadList<'a>, ReadsError> {
         with alloc = self.alloc {
             let text = &self.text;
             let path = |e: &Entry| text.as_slice().get(at(e.start)..at(e.end));
@@ -546,7 +553,7 @@ impl<'a> ReadsBuilder<'a> {
                 match kept.last() {
                     Some(last) if last.root == entry.root && path(last) == path(entry) => {
                         if last.digest != entry.digest {
-                            let entry = narrow(kept.len() - 1).ok_or(ReadsError::TooMany)?;
+                            let entry = kept.len().checked_sub(1).and_then(narrow).ok_or(ReadsError::TooMany)?;
                             return Err(ReadsError::Changed { entry });
                         }
                     }
@@ -567,14 +574,15 @@ impl<'a> ReadsBuilder<'a> {
 }
 
 /// An import's read list: sorted by place, one entry a place (see the module's text).
-pub struct ReadList<'a> {
+pub type ReadList<'a>(
     alloc: Alloc<'a>,
     text: Vec<u8>,
     entries: Vec<Entry>,
-}
+)
 
 impl Drop for ReadList<'_> {
-    fn drop(&mut self) {
+    #[blaze::consumes]
+    fn drop(mut self) {
         with alloc = self.alloc {
             self.text.clear_and_free();
             self.entries.clear_and_free();
@@ -583,15 +591,15 @@ impl Drop for ReadList<'_> {
 }
 
 impl<'a> ReadList<'a> {
-    pub fn len(&self) -> usize {
+    pub fn len(self) -> usize {
         self.entries.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(self) -> bool {
         self.entries.is_empty()
     }
 
-    pub fn get(&self, k: usize) -> Option<Read<'_>> {
+    pub fn get(self, k: usize) -> Option<Read<'_>> {
         let e = self.entries.get(k)?;
         let bytes = self.text.as_slice().get(at(e.start)..at(e.end))?;
         let Ok(text) = core::str::from_utf8(bytes) else { return None };
@@ -599,14 +607,14 @@ impl<'a> ReadList<'a> {
         Some(Read { place: Place { root: e.root, path }, digest: e.digest })
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = Read<'_>> + '_ {
+    pub fn iter(self) -> impl Iterator<Item = Read<'_>> + '_ {
         // seal copies each complete RelPath into an immutable packed range.
         // Every in-range index therefore yields exactly one read.
         (0..self.entries.len()).filter_map(move |k| self.get(k))
     }
 
     /// The list's digest: what the import key holds of it.
-    pub fn digest(&self) -> ContentId {
+    pub fn digest(self) -> ContentId {
         let mut h = Hasher::new("blaze-c read list");
         for read in self.iter() {
             h.update(&[read.place.root.byte(), u8::from(read.digest.is_some())]);
@@ -617,7 +625,7 @@ impl<'a> ReadList<'a> {
     }
 
     /// The list as a record (equal lists, equal bytes), read back by [`ReadsView::open`].
-    pub fn encode<'b>(&self) -> Result<crate::RecordBytes<'b>, ReadsError> using alloc: Alloc<'b> {
+    pub fn encode<'b>(self) -> Result<crate::RecordBytes<'b>, ReadsError> using alloc: Alloc<'b> {
         // All three columns have byte alignment. Bound the relative offsets
         // and the complete allocation before materializing the wire rows.
         let bytes = self.entries.len().checked_mul(core::mem::size_of::<ReadRow>())
@@ -658,14 +666,14 @@ impl<'a> ReadList<'a> {
 /// One read of the record: the digest (zero when absent), the path's bytes in `text`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
-pub struct ReadRow {
+pub type ReadRow(
     pub digest: ContentId,
     pub start: u32,
     pub end: u32,
     pub root: u8,
     pub present: u8,
     pub pad: [u8; 2],
-}
+)
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<ReadRow>()
@@ -752,10 +760,10 @@ const _: () = blaze_format_core::declared::assert_declared::<ReadRow>();
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
-pub struct ReadsRoot {
+pub type ReadsRoot(
     pub text: Slice<u8>,
     pub rows: Slice<ReadRow>,
-}
+)
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<ReadsRoot>()
@@ -803,20 +811,20 @@ pub fn reads_schema() -> SchemaHash {
 
 /// Why bytes are not a read-list record.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum ReadsOpenError {
-    Format(FormatError),
+pub type ReadsOpenError {
+    Format(FormatError) |
     /// Row `row` is not a read: a path outside the text or not a [`RelPath`], a root or presence
     /// byte no value has, rows out of order or repeated.
-    Invalid { row: u32, what: &'static str },
-    PathUtf8 { row: u32, error: core::str::Utf8Error },
-    Path { row: u32, error: PlaceError },
+    Invalid( row: u32, what: &'static str ) |
+    PathUtf8( row: u32, error: core::str::Utf8Error ) |
+    Path( row: u32, error: PlaceError )
 }
 
 /// A read-list record, checked once by [`ReadsView::open`] and then read in place.
-pub struct ReadsView<'b> {
+pub type ReadsView<'b>(
     text: &'b [u8],
     rows: &'b [ReadRow],
-}
+)
 
 impl<'b> ReadsView<'b> {
     pub fn open(buffer: &'b [u8]) -> Result<ReadsView<'b>, ReadsOpenError> {
@@ -843,15 +851,15 @@ impl<'b> ReadsView<'b> {
         Ok(view)
     }
 
-    pub fn len(&self) -> usize {
+    pub fn len(self) -> usize {
         self.rows.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(self) -> bool {
         self.rows.is_empty()
     }
 
-    pub fn get(&self, k: usize) -> Option<Read<'b>> {
+    pub fn get(self, k: usize) -> Option<Read<'b>> {
         let row = self.rows.get(k)?;
         let bytes = self.text.get(at(row.start)..at(row.end))?;
         let Ok(text) = core::str::from_utf8(bytes) else { return None };
@@ -865,7 +873,7 @@ impl<'b> ReadsView<'b> {
         })
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = Read<'b>> + '_ {
+    pub fn iter(self) -> impl Iterator<Item = Read<'b>> + '_ {
         // open validated every root, range and path against these same
         // immutable bytes. Each in-range lookup yields exactly one read.
         (0..self.rows.len()).filter_map(move |k| self.get(k))
@@ -874,7 +882,7 @@ impl<'b> ReadsView<'b> {
     /// The first read whose place holds something else today (`today` gives a place's digest
     /// now, `None` for nothing there), or `None` when every read still holds: the record under
     /// this list's import key is then the import's answer, and no front end runs.
-    pub fn first_change(&self, mut today: impl FnMut(Place<'b>) -> Option<ContentId>) -> Option<Read<'b>> {
+    pub fn first_change(self, move mut today: impl FnMut(Place<'b>) -> Option<ContentId>) -> Option<Read<'b>> {
         self.iter().find(|read| today(read.place) != read.digest)
     }
 }

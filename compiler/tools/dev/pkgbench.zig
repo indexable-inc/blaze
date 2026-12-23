@@ -45,8 +45,8 @@ pub const Package = enum {
     /// The form of the package that the body comes from, while our `project.bl` still lists it under `older`.
     fn older(pkg: Package) ?S {
         return switch (pkg) {
-            .color, .git, .lz4, .quic, .ratelimit, .time, .xz => "2024",
-            .ansi, .arrow, .binfmt, .bitmap, .image, .math, .proto, .regex, .snappy, .vt, .cbor, .shader, .toml => null,
+            .ansi, .arrow, .color, .git, .lz4, .math, .proto, .quic, .ratelimit, .time, .xz => "2024",
+            .binfmt, .bitmap, .cbor, .image, .regex, .shader, .snappy, .toml, .vt => null,
         };
     }
 

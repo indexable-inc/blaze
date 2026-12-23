@@ -61,52 +61,11 @@
 //! [`hot_safepoint`] / `#[blaze::hot_loop]`.
 
 #![forbid(unsafe_code)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(
-    allocator_ext,
-    atomic_internals,
-    auto_traits,
-    coerce_unsized,
-    const_cmp,
-    const_trait_impl,
-    contracts,
-    core_intrinsics,
-    custom_inner_attributes,
-    default_field_values,
-    fn_static,
-    freeze,
-    generic_atomic,
-    intrinsics,
-    macro_attr,
-    marker_trait_attr,
-    negative_impls,
-    portable_simd,
-    register_tool,
-    rustc_attrs,
-    specialization,
-    thread_local,
-    type_info,
-    unsize
-)]
-#![allow(
-    internal_features,
-    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
-              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
-              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
-              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
-              reflection's compile-time-only functions and so is compile-time-only itself"
-)]
-#![allow(
-    incomplete_features,
-    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
-              builders read"
-)]
-#![register_tool(blaze)]
 
 use core::{hash, marker::PhantomData, mem::size_of, time::Duration};
 
@@ -189,7 +148,7 @@ impl Show for ActorId {
 /// 16-byte `Copy`, location-transparent typed handle to an actor accepting messages of type `M`.
 ///
 /// Carries zero raw pointers and remains `Copy` regardless of whether `M` itself is `Copy` (for
-/// example, linear entity-handoff messages). Safe to store inside `#![blaze::sans_io]` state
+/// example, linear entity-handoff messages). Safe to store inside `#![blaze::limit(io)]` state
 /// structs and send across actor boundaries.
 #[blaze::handle]
 pub struct ActorRef<M> {
@@ -460,7 +419,7 @@ impl Show for TcpError {
 /// 0-byte `Copy` capability granting authority to spawn actors and receive/send typed messages.
 ///
 /// Declared directly in `fn main() using actors: Actors` (zero TOML wiring). Because it carries
-/// `#[blaze::capability]`, `#![blaze::sans_io]` ADTs cannot store it as a field.
+/// `#[blaze::capability]`, `#![blaze::limit(io)]` ADTs cannot store it as a field.
 #[blaze::capability]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Actors {
@@ -1502,7 +1461,7 @@ impl TimerQueueEntry {
     }
 }
 
-/// Bounded, zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` timer queue
+/// Bounded, zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` timer queue
 /// supporting both one-shot deadlines and drift-free fixed-timestep repeating ticks with
 /// `missed_ticks` coalescing and O(N) bounded cancellation (Rule 18 `bounded-progress`).
 pub struct TimerQueue<const CAP: usize = SIM_DEFAULT_MAX_TIMERS> {

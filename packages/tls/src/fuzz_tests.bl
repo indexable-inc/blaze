@@ -13,7 +13,7 @@
 //!
 //! Asserts zero panics, zero out-of-bounds accesses, and zero infinite loops.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_pqc::ed25519_sign::Ed25519SigningKey;
 use blaze_pqc::x25519::{x25519_checked, x25519_public_key};

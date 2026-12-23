@@ -6,7 +6,7 @@ use core::alloc::Allocator;
 use core::fmt;
 use core::iter::repeat_n;
 
-use blaze_data::{Cursor, FromValue, Int, Map, ShapeError, ToValue, Value};
+use blaze_data::{Build, Cursor, FromValue, Int, Map, ShapeError, Sink, Tell, ToValue, Value};
 use blaze_own::{Alloc, DropWith, String, Vec, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
@@ -801,7 +801,7 @@ impl crate::ShapeBuilder for Render {
             if i > 0 {
                 out.push_str(", ");
             }
-            blaze_own::format_into!(&mut out, "{name}: {ty}");
+            blaze_own::format_into(&mut out, core::format_args!("{name}: {ty}"));
         }
         out.push_str("}");
         out
@@ -830,4 +830,39 @@ fn sample_reports_the_conflicting_element_and_missing_evidence() {
         crate::shape_in("[\n,]", &Render, heap()),
         Err(crate::SampleError::Syntax { line: 2, column: 1, .. })
     ));
+}
+
+/// Says every piece a [`Sink`] takes.
+struct EveryPiece;
+
+impl Tell for EveryPiece {
+    fn tell<S: Sink>(&self, to: &mut S) -> Result<(), S::Error> {
+        to.start_map(2)?;
+        to.key("a\"b")?;
+        to.start_list(6)?;
+        to.null()?;
+        to.bool(true)?;
+        to.int(Int::from_i64(-7))?;
+        to.float(0.5)?;
+        to.text("tab\t")?;
+        to.shown("quote\"")?;
+        to.end()?;
+        to.key("empty")?;
+        to.start_map(0)?;
+        to.end()?;
+        to.end()
+    }
+}
+
+/// What is told to a writer is the text of what is told to a build.
+#[test]
+fn a_told_value_is_the_same_text_and_the_same_value() {
+    let mut text = String::new_in(heap());
+    let mut writer = Writer::new_in(&mut text, heap());
+    ok(EveryPiece.tell(&mut writer));
+    ok(writer.finish());
+    assert_eq!(text.as_str(), r#"{"a\"b":[null,true,-7,0.5,"tab\t","quote\""],"empty":{}}"#);
+    let mut build = Build::new_in(heap(), heap());
+    let Ok(()) = EveryPiece.tell(&mut build);
+    assert!(build.finish().is_some_and(|told| told == ok(read_in(text.as_bytes(), Limits::SHIPPED, heap()))));
 }

@@ -40,8 +40,6 @@ pub const Event = union(enum) {
     /// The statements with a cast that can name a function or an object.
     cast: u32,
     unsize: struct { statement: u32, from: T },
-    /// The statement whose value a cast to `T via W` keeps.
-    witness: u32,
     /// The statement can need a routine for a half or a quad.
     float: u32,
     /// The first operand of a call of `chooser`. Only one of its functions belongs to an instance.
@@ -217,12 +215,6 @@ const Lister = struct {
         if (stmt.* == .assign) switch (stmt.assign.value) {
             .aggregate => |x| try s.operands(x.fields),
             .cast => |*c| {
-                if (c.kind == .witness) {
-                    try s.walk(.statements, &stmt.assign.place);
-                    try s.walk(.statements, &c.value);
-                    // Its value moves then, so whatever names a place in it comes before.
-                    return s.event(.{ .witness = i });
-                }
                 const from = try s.typeOf(c.value);
                 switch (c.kind) {
                     .closure_fn, .reify_fn => try s.event(.{ .cast = i }),

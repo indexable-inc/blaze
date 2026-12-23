@@ -95,8 +95,6 @@ pub use pthread::{
     stack_high_water,
 };
 
-/// The comparison with the `libc` crate: every type's size, alignment and read offsets, every
-/// constant's value, and the signatures that are the same. Deleted with the `libc`
-/// dev-dependency (D180).
+/// Check thread and host layouts, constants, signatures and live calls.
 #[cfg(test)]
 mod tests;

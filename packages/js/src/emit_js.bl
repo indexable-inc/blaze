@@ -13,7 +13,7 @@
 //!
 //! Zero `unsafe`, zero `core::fmt`, zero `as` casts, zero ambient state.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, LinearGuard};
@@ -1801,8 +1801,8 @@ fn emit_expr<'src>(
         | USING_CLAUSE | USING_PARAM | WITH_EXPR | WITH_BINDING | REGION_STMT | IN_REGION_TYPE
         | USING_KW | WITH_KW | REGION_KW | COMPTIME_KW | MACHINE_KW | STATE_KW | ON_KW
         | EFFECT_ROW | REFINED_TYPE | MACHINE_DEF | MACHINE_STATE | MACHINE_TRANSITION
-        | REGEX_STRING | REGEX_PAT | QUESTION_COLON | PIPE_GT | BY_KW | ERRDEFER_KW | ERRDEFER_EXPR
-        | IMPL_DELEGATE | F_STRING | SPEC_KW | PROOF_KW | GHOST_KW | __LAST => {
+        | REGEX_STRING | REGEX_PAT | QUESTION_COLON | BY_KW | ERRDEFER_KW | ERRDEFER_EXPR
+        | IMPL_DELEGATE | F_STRING | SPEC_KW | PROOF_KW | GHOST_KW | RESERVED | __LAST => {
             return Err(JsEmitError::UnsupportedSyntax {
                 kind,
                 byte_offset: ctx.cst.start_byte(expr),

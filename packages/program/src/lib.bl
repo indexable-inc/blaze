@@ -2,7 +2,7 @@
 //! outputs with zero `stdout` inside, zero-copy typed composition ([`Pipeline`]), self-describing
 //! [`ProgramSchema`], and a dual-mode CLI edge adapter ([`run_edge`]).
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`:
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`:
 //! - **Zero `stdout` inside components:** every [`TypedProgram`] maps a typed `Input` directly to
 //!   a typed `Output` (or typed `Error`). Composing `a.pipe(b)` passes `A::Output` straight into
 //!   `B::Input` by value in memory with zero serialization, zero formatting, and zero string
@@ -22,53 +22,12 @@
 //! [`ProgramOptFacts`] records explicit optimization evidence; neither a capability label nor
 //! implementing this trait proves purity, linearity, region safety, or resumability.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(
-    allocator_ext,
-    atomic_internals,
-    auto_traits,
-    coerce_unsized,
-    const_cmp,
-    const_trait_impl,
-    contracts,
-    core_intrinsics,
-    custom_inner_attributes,
-    default_field_values,
-    fn_static,
-    freeze,
-    generic_atomic,
-    intrinsics,
-    macro_attr,
-    marker_trait_attr,
-    negative_impls,
-    portable_simd,
-    register_tool,
-    rustc_attrs,
-    specialization,
-    thread_local,
-    type_info,
-    unsize
-)]
-#![allow(
-    internal_features,
-    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
-              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
-              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
-              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
-              reflection's compile-time-only functions and so is compile-time-only itself"
-)]
-#![allow(
-    incomplete_features,
-    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
-              builders read"
-)]
-#![register_tool(blaze)]
 
 extern crate alloc;
 
@@ -237,7 +196,7 @@ impl OptEvidence {
 /// Explicit contracts for a program invocation, including all state it can observe or mutate.
 ///
 /// Unknown is deliberately distinct from false. These are metadata contracts, not enforcement
-/// of `using`, `#[blaze::linear]`, regions, `machine`, or `#[blaze::sans_io]`. No contract is
+/// of `using`, `#[blaze::linear]`, regions, `machine`, or `#[blaze::limit(io)]`. No contract is
 /// inferred from the by-value calling convention, an empty capability list, or `Pure`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ProgramOptFacts {

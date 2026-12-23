@@ -61,7 +61,8 @@ test "rust.body modes a look leaves each part available to the next use" {
         const a = arena.allocator();
         var out: mono.Product = .{};
         errdefer std.debug.print("{t} {s} {?s}\n", .{ ed, row[0], out.fault });
-        const source = try std.mem.concat(a, u8, &.{ @import("../programs.zig").items, defs, row[0] });
+        const older = try std.mem.concat(a, u8, &.{ @import("../programs.zig").items, defs, row[0] });
+        const source = try @import("../../syntax/spelled.zig").spelled(a, ed, older);
         const result = @import("../../compile.zig").singleEdition(a, source, null, &out, ed);
         if (if (ed == .blaze2027) row[1] else row[2]) |want| {
             try std.testing.expectError(error.FlowFault, result);
@@ -73,7 +74,7 @@ test "rust.body modes a look leaves each part available to the next use" {
 test "rust.body modes changing a nested pattern writes through to its scrutinee" {
     try @import("../programs.zig").expectSourceIn(.blaze2027,
         \\ #[lang="copy"] trait Copy{} impl Copy for i32{} #[lang="drop"] trait Drop{}
-        \\ struct Row(i32); enum Option<T>{Some(T),None} use Option::*;
+        \\ type Row(i32) type Option<T>{Some(T) | None} use Option::*;
         \\ fn f()->i32{let mut x=Some(Row(1));match mut x{Some(Row(n))=>n=8,None=>{}}
         \\ match x{Some(Row(n))=>n,None=>0}}
     , 8);

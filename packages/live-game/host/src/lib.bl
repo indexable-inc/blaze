@@ -12,10 +12,10 @@ pub type Error = Box<dyn std::error::Error>;
 /// Reload rules before each tick and pause at each vertical bar for an edit.
 pub fn replay(frames: u64, seed: u64, script: &str) -> Result<u64, Error> {
     let mut game = Game::open()?;
-    state::replay(frames, seed, script, |world, key| {
+    state::replay(frames, seed, script, mut |world, key| {
         match key {
             Some(key) => {
-                if !game.frame(world, key) {
+                if !game.frame(mut world, key) {
                     return Err(game.status().into());
                 }
             }

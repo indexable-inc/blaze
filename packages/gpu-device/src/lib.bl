@@ -33,47 +33,6 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(
-    allocator_ext,
-    atomic_internals,
-    auto_traits,
-    coerce_unsized,
-    const_cmp,
-    const_trait_impl,
-    contracts,
-    core_intrinsics,
-    custom_inner_attributes,
-    default_field_values,
-    fn_static,
-    freeze,
-    generic_atomic,
-    intrinsics,
-    macro_attr,
-    marker_trait_attr,
-    negative_impls,
-    portable_simd,
-    register_tool,
-    rustc_attrs,
-    specialization,
-    thread_local,
-    type_info,
-    unsize
-)]
-#![allow(
-    internal_features,
-    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
-              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
-              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
-              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
-              reflection's compile-time-only functions and so is compile-time-only itself"
-)]
-#![allow(
-    incomplete_features,
-    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
-              builders read"
-)]
-#![register_tool(blaze)]
 
 extern crate alloc;
 
@@ -226,10 +185,7 @@ impl GpuLimits {
 
     /// Validates that every axis, binding count, and fuel bound is non-zero and within
     /// [`MAX_SAFE_BINDINGS`].
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn validate(&self) -> Result<(), GpuError> {
         if self.max_workgroups_x == 0
             || self.max_workgroups_y == 0
@@ -244,10 +200,7 @@ impl GpuLimits {
     }
 
     /// Returns `true` iff every field of `self` is no wider than `outer`.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn is_within(&self, outer: &GpuLimits) -> bool {
         self.max_buffer_bytes <= outer.max_buffer_bytes
             && self.max_workgroups_x <= outer.max_workgroups_x
@@ -461,7 +414,7 @@ struct BudgetNode {
 }
 
 impl BudgetNode {
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     fn new(limit: Option<u64>, outer: Option<Arc<BudgetNode>>) -> Arc<BudgetNode> {
         // alloc: once per `Gpu` root or `Gpu::with_budget` narrowing.
         Arc::new(BudgetNode {
@@ -471,8 +424,7 @@ impl BudgetNode {
         })
     }
 
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     fn try_reserve_here(&self, bytes: u64) -> Result<(), GpuError> {
         if bytes == 0 {
             return Ok(());
@@ -505,8 +457,7 @@ impl BudgetNode {
         }
     }
 
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     fn try_reserve(&self, bytes: u64) -> Result<(), GpuError> {
         if bytes == 0 {
             return Ok(());
@@ -519,9 +470,7 @@ impl BudgetNode {
         Ok(())
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn release(&self, bytes: u64) {
         if bytes == 0 {
             return;
@@ -533,16 +482,12 @@ impl BudgetNode {
         }
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn used(&self) -> u64 {
         self.used.load(Ordering::Acquire)
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn remaining(&self) -> Option<u64> {
         let mut min_rem: Option<u64> = None;
         let mut at = Some(self);
@@ -567,8 +512,7 @@ struct BudgetLease {
 }
 
 impl BudgetLease {
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     fn acquire(node: &Arc<BudgetNode>, bytes: u64) -> Result<BudgetLease, GpuError> {
         node.try_reserve(bytes)?;
         Ok(BudgetLease {
@@ -577,9 +521,7 @@ impl BudgetLease {
         })
     }
 
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -592,8 +534,7 @@ impl Drop for BudgetLease {
 }
 
 /// Calls `check` to check for cancellation or an expired deadline.
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block)]
 fn check_stop(check: &dyn Fn() -> Result<(), Stopped>) -> Result<(), GpuError> {
     match check() {
         Ok(()) => Ok(()),
@@ -605,10 +546,7 @@ fn check_stop(check: &dyn Fn() -> Result<(), Stopped>) -> Result<(), GpuError> {
 }
 
 /// Computes `len * size_of::<T>()` as `u64`, checking for overflow.
-#[blaze::pure]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
 fn checked_byte_len<T>(len: usize) -> Result<u64, GpuError> {
     let elem = size_of::<T>();
     let total = len
@@ -722,10 +660,10 @@ impl fmt::Debug for Gpu {
 }
 
 impl Gpu {
-    /// What the runtime gives a program (`blaze_entry::gpu::of`): a Metal device on a native macOS world (whose media engine the
+    /// What the runtime gives a program (`blaze_graphics::of`): a Metal device on a native macOS world (whose media engine the
     /// hardware video encoder runs on); none in the simulation, which has no hardware device,
     /// nor on other targets until their providers exist.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn offered(native: bool) -> Option<Gpu> {
         if native && cfg!(target_os = "macos") {
             let memory_kind = if cfg!(target_arch = "aarch64") {
@@ -747,7 +685,7 @@ impl Gpu {
     /// Host/runtime capability grant constructor with explicit device [`GpuLimits`].
     ///
     /// Rejects invalid limits (`GpuError::InvalidLimits`) loudly.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn grant_for_host(
         backend: Backend,
         memory_kind: MemoryKind,
@@ -764,7 +702,7 @@ impl Gpu {
 
     /// Always-available deterministic CPU compute/render provider with [`MemoryKind::Unified`]
     /// and no default memory cap.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn cpu() -> Gpu {
         Gpu {
             backend: Backend::Cpu,
@@ -776,7 +714,7 @@ impl Gpu {
 
     /// Deterministic CPU provider modeling [`MemoryKind::Discrete`] host/device dirty-range
     /// tracking, with no default memory cap.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn cpu_discrete() -> Gpu {
         Gpu {
             backend: Backend::Cpu,
@@ -787,33 +725,25 @@ impl Gpu {
     }
 
     /// The provider backing this device.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn backend(&self) -> Backend {
         self.backend
     }
 
     /// Whether this device uses unified or discrete host/device memory.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn memory_kind(&self) -> MemoryKind {
         self.memory_kind
     }
 
     /// The execution and resource limits attached to this [`Gpu`] capability.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn limits(&self) -> GpuLimits {
         self.limits
     }
 
     /// Mints a zero-byte `Copy` [`GpuToken`] proof token from this capability.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn token(&self) -> GpuToken {
         GpuToken { _private: () }
     }
@@ -822,9 +752,7 @@ impl Gpu {
     ///
     /// Returns `Some(GpuRayTracing)` iff [`GpuLimits::supports_hw_ray_tracing`] is `true`, and
     /// `None` otherwise — zero silent software fallback (Rule 3 `no-fallback`).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn ray_tracing(&self) -> Option<GpuRayTracing> {
         if self.limits.supports_hw_ray_tracing {
             Some(GpuRayTracing { _private: () })
@@ -838,9 +766,7 @@ impl Gpu {
     /// Returns `Ok(GpuUnifiedMemory)` iff [`Self::memory_kind`] is [`MemoryKind::Unified`], and
     /// `Err(GpuError::NotUnifiedMemory)` on discrete VRAM — zero silent staging-copy fallback
     /// (Rule 3 `no-fallback`).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn unified_memory(&self) -> Result<GpuUnifiedMemory, GpuError> {
         match self.memory_kind {
             MemoryKind::Unified => Ok(GpuUnifiedMemory { _private: () }),
@@ -852,7 +778,7 @@ impl Gpu {
     ///
     /// Rejects invalid limits (`GpuError::InvalidLimits`) or any attempt to widen a limit or
     /// enable hardware ray tracing on a device without it (`GpuError::LimitsWidened`).
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn with_limits(&self, limits: GpuLimits) -> Result<Gpu, GpuError> {
         limits.validate()?;
         if !limits.is_within(&self.limits) {
@@ -895,27 +821,21 @@ impl Gpu {
     }
 
     /// This capability's own byte limit (`None` when unbounded).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn budget_bytes(&self) -> Option<u64> {
         self.budget.limit
     }
 
     /// Live bytes currently allocated through this capability (and any children narrowed from
     /// it).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn used_bytes(&self) -> u64 {
         self.budget.used()
     }
 
     /// Effective remaining bytes available under this capability and all enclosing budgets
     /// (`None` if neither this capability nor any enclosing one has a limit).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn remaining_bytes(&self) -> Option<u64> {
         self.budget.remaining()
     }
@@ -925,7 +845,7 @@ impl Gpu {
     /// Returns [`GpuError::BudgetWidened`] if `self` already has a budget strictly smaller than
     /// `max_bytes`. Allocations made through the returned handle count against both the new
     /// limit and `self`'s budget chain.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn with_budget(&self, max_bytes: u64) -> Result<Gpu, GpuError> {
         if let Some(current) = self.budget.limit.filter(|&current| max_bytes > current) {
             return Err(GpuError::BudgetWidened {
@@ -1056,41 +976,31 @@ impl<T: Pod> GpuBuf<T> {
     }
 
     /// Backend-assigned unique VRAM allocation identifier.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn id(&self) -> GpuBufId {
         self.id
     }
 
     /// Number of `T` elements in this buffer.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn len(&self) -> usize {
         self.len
     }
 
     /// Whether this buffer holds zero elements.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     /// Total VRAM byte size of this buffer (`len * size_of::<T>()`).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn byte_len(&self) -> u64 {
         self.byte_len
     }
 
     /// Size in bytes of each `T: Pod` element.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub const fn elem_size(&self) -> usize {
         size_of::<T>()
     }
@@ -1236,9 +1146,7 @@ const fn map_unified_cast_error<T: Pod>(
 }
 
 /// Computes the effective per-allocation VRAM byte ceiling from a [`Gpu`] capability.
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block)]
 fn effective_vram_limit(gpu: &Gpu) -> u64 {
     match gpu.remaining_bytes() {
         Some(rem) => gpu.limits.max_buffer_bytes.min(rem),
@@ -1293,25 +1201,19 @@ impl AccelStruct {
     }
 
     /// Backend-assigned unique acceleration structure identifier.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn id(&self) -> AccelStructId {
         self.id
     }
 
     /// Number of geometry primitives indexed in this BVH.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn primitive_count(&self) -> u32 {
         self.primitive_count
     }
 
     /// VRAM bytes occupied by this BVH.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn byte_len(&self) -> u64 {
         self.byte_len
     }
@@ -1383,10 +1285,7 @@ pub struct SafeKernelRef {
 
 impl SafeKernelRef {
     /// Validates and seals a verified kernel descriptor into a proof-carrying [`SafeKernelRef`].
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn from_verified(desc: SafeKernelDesc) -> Result<Self, GpuError> {
         let mut all_zero = true;
         for b in desc.safety_cert_digest {
@@ -1508,7 +1407,7 @@ pub struct GpuDispatchOutcome {
 /// Sans-IO description of a verified GPU compute or ray-query dispatch.
 ///
 /// Implements [`blaze_machine::Request`] with `Answer<'s> = GpuDispatchOutcome`, letting
-/// `#![blaze::sans_io]` serverless tenants yield verified GPU work without touching Metal,
+/// `#![blaze::limit(io)]` serverless tenants yield verified GPU work without touching Metal,
 /// Vulkan, or CUDA directly while metering exact GPU fuel and VRAM usage.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GpuDispatchNeed {
@@ -1537,10 +1436,7 @@ impl Request for GpuDispatchNeed {
 
 impl GpuDispatchNeed {
     /// Total workgroups in `self.grid`, or `None` on zero dimension or `u64` overflow.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn total_workgroups(&self) -> Option<u64> {
         let [gx, gy, gz] = self.grid;
         if gx == 0 || gy == 0 || gz == 0 {
@@ -1554,10 +1450,7 @@ impl GpuDispatchNeed {
 
     /// Re-validates all safety invariants of a [`GpuDispatchNeed`] against `limits` (used by
     /// serverless hosts before admitting tenant GPU work).
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn validate(&self, limits: &GpuLimits) -> Result<(), GpuError> {
         limits.validate()?;
         let mut all_zero = true;
@@ -1763,10 +1656,7 @@ pub struct DispatchEncoder<'a> {
 
 impl<'a> DispatchEncoder<'a> {
     /// Starts encoding a dispatch for the verified `kernel`.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn new(kernel: &SafeKernelRef) -> Self {
         Self {
             kernel: *kernel,

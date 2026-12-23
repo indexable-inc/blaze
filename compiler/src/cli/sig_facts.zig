@@ -121,7 +121,12 @@ pub fn layout(a: A, q: *Worker, d: Def) !S {
     var local: ty.Types.Local = undefined;
     try local.init(scratch);
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
-    var cache: @import("../rust/layout/mod.zig").Cache(*Worker) = .{ .arena = scratch, .types = ts, .items = q };
+    // The value of a variant is a constant to evaluate, and a field can have a type by projection.
+    var table: types.infer.Table = .init(scratch, ts, d.owner());
+    table.erased = true;
+    var memo: types.solve.Cache = .{};
+    var solver = types.solve.Solver(*Worker).init(q, &table, &memo, .no_args);
+    var cache: @import("../rust/layout/mod.zig").Cache(*Worker) = .{ .arena = scratch, .types = ts, .items = q, .normalizer = .of(&solver) };
     const bare = try types.fold.erase(ts, try q.typeOf(d));
     const l = cache.get(bare) catch |err| switch (err) {
         error.GapNonMonomorphicLayout, error.GapUnnormalizedAlias, error.GapUnknownMetadata, error.GapArrayLength => return "",

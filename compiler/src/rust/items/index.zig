@@ -38,10 +38,6 @@ pub const Key = extern struct {
         return .{ .owner = Def.none.raw(), .tag = 257, .payload = 0, .name = sym };
     }
 
-    pub fn witness(parent: Def, sym: ids.Symbol) Key {
-        return .{ .owner = parent.raw(), .tag = 259, .payload = 0, .name = sym };
-    }
-
     /// What inherent impls of `k` call `sym`.
     pub fn own(k: SelfKey, sym: ids.Symbol) Key {
         var key = if (k == .any) all(Def.none) else keyed(Def.none, k);
@@ -153,11 +149,6 @@ pub const Index = struct {
                 if (tr == Def.none and k == .any) {
                     if (reported) try b.refuse(error.Reported, d) else try b.reject(q, d, "unresolved inherent impl self type");
                     for (q.children(d)) |item| try b.add(.failed(q.name(item)), d);
-                    continue;
-                }
-                // Selection never finds a named impl unless a type names it.
-                if (q.name(d) != .empty) {
-                    try b.add(.witness(q.parent(d) orelse .none, q.name(d)), d);
                     continue;
                 }
                 try b.add(.keyed(tr, k), d);
@@ -274,14 +265,6 @@ pub const Index = struct {
 
     pub fn blanketImpls(self: *const Index, tr: Def) ImplIterator {
         return .{ .now = self.bucket(.keyed(tr, .any)) };
-    }
-
-    pub fn witnesses(self: *const Index, parent: Def, name: ids.Symbol) []const Def {
-        return self.get(.witness(parent, name));
-    }
-
-    pub fn witnessImpls(self: *const Index, parent: Def, name: ids.Symbol) ImplIterator {
-        return .{ .now = self.bucket(.witness(parent, name)) };
     }
 
     pub fn inherentImpls(self: *const Index, k: SelfKey) []const Def {

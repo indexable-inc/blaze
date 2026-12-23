@@ -14,8 +14,6 @@
 //!
 //! Run: `blaze bench -p blaze-mem --bench kept`.
 
-#![feature(allocator_api)]
-
 use std::{
     alloc::{Allocator, Layout, handle_alloc_error},
     hint::black_box,
