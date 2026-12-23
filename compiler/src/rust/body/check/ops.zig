@@ -317,13 +317,7 @@ fn behind(c: anytype, t: T) T {
     return if (k == .ref) c.table.shallow(k.ref.ty) else c.table.shallow(t);
 }
 fn number(ts: ty.Types, t: T) ?enum { int, float } {
-    const k = ts.get(t);
-    if (k == .infer) return switch (k.infer.kind) {
-        .int => .int,
-        .float => .float,
-        else => null,
-    };
-    const c = class(ts, t);
+    const c = operandClass(ts, t);
     return if (integer(c)) .int else if (c == .float) .float else null;
 }
 
