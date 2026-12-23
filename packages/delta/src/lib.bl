@@ -34,14 +34,7 @@ impl<T: Eq + Clone, A: core::alloc::Allocator + Copy> Bag<T, A> {
 
     /// Assign a set membership, returning whether the weight changed.
     pub fn set(mut self, move row: T, present: bool) -> Result<bool, Error> {
-        let count = i64::from(present);
-        if let Some(i) = self.rows().iter().position(|c| c.row == row) {
-            if self.0[i].count == count { return Ok(false); }
-            if present { self.0[i].count = 1; } else { self.0.remove_swap(i); }
-        } else if present {
-            self.add(move row, 1)?;
-        } else { return Ok(false); }
-        Ok(true)
+        self.update(move row, |_| Ok(i64::from(present)))
     }
 
     pub fn add(mut self, move row: T, count: i64) -> Result<(), Error> {
@@ -50,17 +43,27 @@ impl<T: Eq + Clone, A: core::alloc::Allocator + Copy> Bag<T, A> {
 
     fn adjust(mut self, move row: T, count: i128) -> Result<(), Error> {
         if count == 0 { return Ok(()); }
-        if let Some(i) = self.rows().iter().position(|c| c.row == row) {
-            let next = i64::try_from(i128::from(self.0[i].count) + count).map_err(|_| Error::Overflow)?;
-            if next == 0 {
-                self.0.remove_swap(i);
-            } else {
-                self.0[i].count = next;
+        self.update(move row, |old| i64::try_from(i128::from(old) + count).map_err(|_| Error::Overflow))?;
+        Ok(())
+    }
+
+    fn update(mut self, move row: T, move weight: impl FnOnce(i64) -> Result<i64, Error>) -> Result<bool, Error> {
+        for (i, entry) in self.0.as_mut_slice().iter_mut().enumerate() {
+            if entry.row != row { continue; }
+            let next = weight(entry.count)?;
+            if next == entry.count { return Ok(false); }
+            if next != 0 {
+                entry.count = next;
+            } else if let Some(last) = self.0.pop() {
+                // Removing the last row leaves no slot to fill.
+                if let Some(slot) = self.0.get_mut(i) { *slot = last; }
             }
-            return Ok(());
+            return Ok(true);
         }
-        let count = i64::try_from(count).map_err(|_| Error::Overflow)?;
-        self.0.try_push(Change { row, count }).map_err(|_| Error::Allocation)
+        let count = weight(0)?;
+        if count == 0 { return Ok(false); }
+        self.0.try_push(Change { row, count }).map_err(|_| Error::Allocation)?;
+        Ok(true)
     }
 
     pub fn from_changes(move alloc: A, changes: &[Change<T>]) -> Result<Self, Error> {
