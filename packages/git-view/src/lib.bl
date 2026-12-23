@@ -504,16 +504,66 @@ pub fn checkout<'d, 'b, 'a>(edits: &'d Delta<'a, 'b>) -> Result<&'d [Write<'b, '
     Ok(edits.files.as_slice())
 }
 
+// None denotes a blob. A subtree verified at the root may exceed the depth
+// budget elsewhere. Only remember complete, successfully published objects.
+type Verified<'a> = hash::HashSet<(Oid, Option<usize>), own::Alloc<'a>>;
+
+fn rebuild<'a>(source: &impl git::storage::ObjectStore<'a>,
+    destination: &mut impl git::storage::ObjectStore<'a>, verified: &mut Verified<'a>,
+    id: Oid, depth: Option<usize>) -> Result<(), Error> using alloc: own::Alloc<'a>
+{
+    if verified.contains(&(id, depth)) {
+        return Ok(());
+    }
+    let actual = if let Some(left) = depth {
+        let bytes = read(source, id, git_fetch::Kind::Tree)?;
+        let mut tree = git::objects::TreeIter::new(id, &bytes);
+        let mut entries = git::guarded::Scratch::new_in(alloc);
+        while let Some(entry) = tree.next_raw().map_err(Error::Git)? {
+            if entry.mode != 0o160000 {
+                let child = if entry.is_dir() {
+                    Some(left.checked_sub(1).ok_or(Error::Depth)?)
+                } else {
+                    None
+                };
+                rebuild(source, mut destination, mut verified, entry.oid, child)?;
+            }
+            entries.try_push(git::storage::TreeBuildEntry {
+                name: entry.name, mode: entry.mode, oid: entry.oid,
+            }).map_err(|_| Error::Scratch)?;
+        }
+        write_directory(mut destination, &entries)?
+    } else {
+        let bytes = read(source, id, git_fetch::Kind::Blob)?;
+        put(mut destination, git_fetch::Kind::Blob, &bytes)?
+    };
+    if actual != id {
+        return Err(Error::Object(id));
+    }
+    verified.try_replace((id, depth)).map_err(|_| Error::Scratch)?;
+    Ok(())
+}
+
+fn replay_commit<'a>(source: &impl git::storage::ObjectStore<'a>,
+    destination: &mut impl git::storage::ObjectStore<'a>, verified: &mut Verified<'a>,
+    id: Oid) -> Result<Oid, Error> using alloc: own::Alloc<'a>
+{
+    let body = read(source, id, git_fetch::Kind::Commit)?;
+    let commit = git_fetch::store::Commit::parse(&body)
+        .map_err(|(at, why)| Error::Commit(at, why))?;
+    rebuild(source, mut destination, mut verified, commit.tree, Some(128))?;
+    put(mut destination, git_fetch::Kind::Commit, &body)
+}
+
 /// Rebuild even if the input and output stores share no objects. Report
 /// every failure against its commit instead of stopping at the first one.
 pub fn replay<'a>(source: &impl git::storage::ObjectStore<'a>,
     destination: &mut impl git::storage::ObjectStore<'a>, commits: &[Oid],
     move mut report: impl FnMut(Oid, Result<Oid, Error>)) using alloc: own::Alloc<'a>
 {
+    let mut verified = Verified::new_in(alloc);
     for &id in commits {
-        let result = import_commit(source, id).and_then(|mut state| {
-            with alloc = alloc { export_commit(mut destination, &mut state, None) }
-        });
+        let result = replay_commit(source, mut destination, &mut verified, id);
         report(id, move result);
     }
 }
