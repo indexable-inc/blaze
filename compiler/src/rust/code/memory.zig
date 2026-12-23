@@ -268,6 +268,12 @@ pub const Memory = struct {
         return std.mem.readInt(u128, &encoded, .little);
     }
 
+    /// A number is read whole: a pointer in it, or a byte without a value, is a fault even if nobody uses the result.
+    pub fn numeric(self: *const Memory, p: Pointer, size: u64, alignment: u32) Error!void {
+        const pos = try self.access(p, size, alignment, false);
+        for (self.tags.items[pos..][0..@intCast(size)]) |tag| if (tag != plain) return if (tag == uninitialized) error.Uninitialized else error.PointerAsInteger;
+    }
+
     pub fn writePointer(self: *Memory, p: Pointer, alignment: u32, value: Pointer) Error!void {
         const pos = try self.access(p, 8, alignment, true);
         // A raw pointer can be dangling. Only dereferencing checks liveness.

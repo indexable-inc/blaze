@@ -217,3 +217,27 @@ test "rust.mono nothing writes through a pointer that comes from a shared refere
     }
     try rows.end();
 }
+
+test "rust.mono a constant reads numbers only from memory that holds them" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    const more = "impl Copy for i32 {} impl Copy for i64 {} impl Copy for u8 {} impl Copy for usize {} impl<T: PointeeSized> Copy for &T {} impl<T: PointeeSized> Copy for *const T {} union U { a: i32, b: i64, p: &'static u8, n: usize } ";
+    for ([_]struct { bool, S }{
+        .{ false, "let x = U { a: 1 }; let y = x.b;" },
+        .{ true, "let x = U { a: 1 }; let _ = x.b;" },
+        .{ true, "let x = U { a: 1 }; let y = x.a;" },
+        .{ false, "let x = U { p: &1 }; let y = x.n;" },
+        .{ true, "let x = U { p: &1 }; let y = x.p;" },
+        .{ false, "let x = U { p: &1 }; let p = &raw const x as *const u8; let y = *p;" },
+        .{ true, "let x = U { p: &1 }; let p = &raw const x as *const [usize; 1]; let y = *p;" },
+        .{ true, "let x = U { a: 1 }; let p = &raw const x as *const [i64; 1]; let y = *p;" },
+    }) |case| {
+        const a = arena.allocator();
+        const source = try std.fmt.allocPrint(a, "const A: () = unsafe {{ {s} }};", .{case[1]});
+        rows.check(expectCodes(a, more, source, if (case[0]) &.{} else &.{80}));
+        _ = arena.reset(.retain_capacity);
+    }
+    try rows.end();
+}

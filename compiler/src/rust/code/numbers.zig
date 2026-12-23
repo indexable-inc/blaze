@@ -643,7 +643,7 @@ inline fn load(frame: anytype, arg: Arg) !u128 {
 
 pub fn run(frame: anytype, c: *const Compute) !void {
     const slot = if (c.to == .place) try frame.place(c.to.place) else null;
-    const x = load(frame, c.a) catch |err| return if (c.does == .use and c.to == .register) frame.registers[c.to.register].put(err) else err;
+    const x = load(frame, c.a) catch |err| return if (c.does == .use and c.to == .register and (c.a != .operand or frame.ours(if (c.a.operand == .copy) c.a.operand.copy else c.a.operand.move))) frame.registers[c.to.register].put(err) else err;
     var overflow = false;
     const bits = switch (c.does) {
         .use => x,

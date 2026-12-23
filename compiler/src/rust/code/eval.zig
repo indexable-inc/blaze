@@ -531,6 +531,11 @@ pub const Frame = struct {
     fn store(self: *Frame, dst: Slot, found: anyerror!u128) !void {
         return self.write(dst, found catch |err| return if (err == error.Uninitialized) self.mem.uninit(dst.address, (try self.shape(dst.t)).size) else err);
     }
+    /// Whether a copy of `p` may be one that only our bodies have: of a local, or of a half of a checked result.
+    /// Those may have no value. Every other read of a number is the program's. See `numbers.Register`.
+    pub fn ours(self: *const Frame, p: graph.Place) bool {
+        return p.path.len == 0 or (p.path.len == 1 and self.ts.tag(self.body.locals[@backingInt(p.local)].ty) == .tuple);
+    }
     pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
         if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
     }
@@ -546,6 +551,7 @@ pub const Frame = struct {
                     if (!try interchangeable(self.ts, dst.t, src.t)) return error.InvalidAssignment;
                     const s = try self.shape(dst.t);
                     try self.charge(s.size);
+                    if (!self.ours(p) and self.ts.tag(dst.t) == .prim) try self.mem.numeric(src.address, s.size, src.by(s.alignment));
                     try self.mem.copy(dst.address, src.address, s.size, dst.by(src.by(s.alignment)), false);
                     if (op == .move and !std.meta.eql(src.address, dst.address)) try self.mem.uninit(src.address, s.size);
                 },
