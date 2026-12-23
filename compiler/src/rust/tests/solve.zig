@@ -130,7 +130,7 @@ pub fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .dep = dep }, source));
 }
 
-const In = struct { proven_law: bool = false, expected_failure: ?[]const u8 = null, standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
+const In = struct { trait_failure: ?[]const u8 = null, proven_law: bool = false, expected_failure: ?[]const u8 = null, standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
 
 pub fn withStd(comptime macros: []const u8, source: []const u8) !?typed.Code {
     const lib = "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*; " ++ macros;
@@ -176,6 +176,15 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         // A dependency's impl without a type reaches the body, which decides whether it matters.
         for (db.index.unplaced.items) |d| if (d.crate == @backingInt(home.options.id)) return err;
     };
+    if (in.trait_failure) |call| {
+        for (home.children(home.table.root)) |d| {
+            if (q.kind(d) != .impl) continue;
+            const results = try @import("../body/contracts.zig").obligations(a, a, ts, &q, d);
+            try std.testing.expectEqual(1, results.len);
+            try std.testing.expectEqualStrings(call, results[0].finding.call);
+            break;
+        } else return error.MissingItem;
+    }
     if (what == .coherence) {
         q.deepest = 0;
         defer deepest = q.deepest;
@@ -3112,5 +3121,17 @@ test "rust.laws prove regrouping through user functions on large domains" {
         \\#[blaze::law]
         \\fn order(a: i32, b: i32, c: i32) -> bool { pick(a, pick(b, c)) == pick(pick(c, a), b) }
         \\fn pick(x: i32, y: i32) -> i32 { if x < y { x } else { y } }
+    ));
+}
+
+test "rust.laws check a default trait predicate against the selected implementation" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .trait_failure = "accepts(7)" },
+        \\trait Check: Sized {
+        \\    fn valid(x: Self) -> bool;
+        \\    #[blaze::law]
+        \\    fn accepts(x: Self) -> bool { Self::valid(x) }
+        \\}
+        \\impl Check for u8 { fn valid(x: u8) -> bool { x != 7 } }
+        \\#[lang="sized"] trait Sized {}
     ));
 }

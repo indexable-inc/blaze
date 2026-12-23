@@ -105,3 +105,20 @@ To inventory hand-written round-trip properties with the standard name, run
 This counts top-level package directories and misses properties with other names.
 Keep a test when its generator, coverage or independent oracle exceeds what
 the condition interpreter can check.
+
+A default trait method can be a law. The checker uses its original body for
+every positive impl. For example, the following implementation fails at 7.
+
+```rust
+trait Check: Sized {
+    fn valid(x: Self) -> bool;
+    #[blaze::law]
+    fn accepts(x: Self) -> bool { Self::valid(x) }
+}
+impl Check for u8 { fn valid(x: u8) -> bool { x != 7 } }
+```
+
+The interpreter can specialize bare Self and direct calls to a concrete
+implementation. It cannot yet follow a generic method, a method on a
+borrowed value, or a derived equality comparison on a record. An unsupported
+obligation is incomplete. The optimizer does not consume these samples.

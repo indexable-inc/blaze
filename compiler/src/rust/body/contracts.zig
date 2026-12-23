@@ -431,10 +431,13 @@ fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, sl
     return slots[0..used];
 }
 
+const Impl = @import("../types/query.zig").Impl;
+const Def = @import("../ids.zig").Def;
+
 /// Ask for the typed source of direct helpers only. This records a body read
 /// for invalidation. The same bounded interpreter must understand every
 /// operation on the path. No native function or effect is dispatched.
-fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed) A.Error![]const ?*const stored.Checked.Body {
+fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, implementation: ?*const Impl) A.Error![]const ?*const stored.Checked.Body {
     const calls = try a.alloc(?*const stored.Checked.Body, b.exprs.len);
     @memset(calls, null);
     var left: usize = 8;
@@ -444,10 +447,21 @@ fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed) A.
         const j = @backingInt(node.call.callee);
         if (b.exprs[j] != .path or t.adjust_at[j] != t.adjust_at[j + 1]) continue;
         const ty_ = ts.get(t.expr_ty[j]);
-        if (ty_ != .fn_def or ty_.fn_def.args != .no_args) continue;
-        const d = ty_.fn_def.def;
-        if (d == b.owner or d.crate != b.owner.crate or q.kind(d) != .fn_) continue;
-        if (t.resolution[i] == .item and t.resolution[i].item.def != d) continue;
+        if (ty_ != .fn_def) continue;
+        const target = ty_.fn_def.def;
+        if (t.resolution[i] == .item and t.resolution[i].item.def != target) continue;
+        const d = if (implementation) |imp| blk: {
+            if (q.kind(target) != .assoc_fn or q.parent(target) != imp.trait.?.def) continue;
+            const args = ts.items(ty_.fn_def.args);
+            if (args.len != 1) continue;
+            const receiver = ts.get(args[0].term());
+            if (receiver != .param or receiver.param.index != 0) continue;
+            break :blk imp.provides(q, target) orelse continue;
+        } else blk: {
+            if (ty_.fn_def.args != .no_args or target.crate != b.owner.crate or q.kind(target) != .fn_) continue;
+            break :blk target;
+        };
+        if (d == b.owner) continue;
         const n = q.node(d);
         if (n != .item_fn or n.item_fn.body == .none or n.item_fn.flags.is_unsafe or n.item_fn.flags.is_async) continue;
         if (left == 0) break;
@@ -467,6 +481,10 @@ fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed) A.
 }
 
 pub fn search(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, name: []const u8) A.Error![]const Finding {
+    return searchFor(a, scratch, ts, q, b, t, name, null);
+}
+
+fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, name: []const u8, implementation: ?*const Impl) A.Error![]const Finding {
     for (b.contracts) |c| {
         if (c.law or (c.native and c.ensures)) break;
     } else return &.{};
@@ -492,7 +510,7 @@ pub fn search(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *
             }
             continue;
         }
-        if (supported and model.calls.len == 0) model.calls = try helpers(scratch, ts, q, b, t);
+        if (supported and model.calls.len == 0) model.calls = try helpers(scratch, ts, q, b, t, implementation);
         if (clause.law and supported and Fold.proves(&model)) {
             finding.proved = true;
             try findings.append(a, finding);
@@ -671,3 +689,46 @@ const Fold = struct {
         return op.unordered().permitsRewrite();
     }
 };
+
+pub const Obligation = struct { declaration: Def, finding: Finding };
+
+/// Check the trait's original predicate even if the impl shadows it. Only
+/// substitute bare Self slots. A generic term, associated type or unresolved
+/// dispatch remains outside the model and cannot produce proof.
+pub fn obligations(a: A, scratch: A, ts: ty.Types, q: anytype, d: Def) ![]const Obligation {
+    const imp = try q.impl(d);
+    const tr = imp.trait orelse return &.{};
+    if (tr.polarity != .positive) return &.{};
+    const registry = &q.db.crates.inReuseKey()[tr.def.crate].builtins.attributes.contracts;
+    if (registry.count() == 0) return &.{};
+    var out: std.ArrayList(Obligation) = .empty;
+    for ((try q.trait(tr.def)).items) |item| {
+        if (q.kind(item) != .assoc_fn) continue;
+        for (q.attrs(item)) |attr| {
+            const clause = registry.get(attr) orelse continue;
+            if (clause.law) break;
+        } else continue;
+        const previous = q.current;
+        defer q.current = previous;
+        q.current = item.owner();
+        var solved: @import("../types/solve/root.zig").Cache = .{};
+        const body = try stored.run(scratch, ts, q, item, &solved);
+        if (body.t.faults.len != 0) continue;
+        var t = body.t;
+        const expr = try scratch.dupe(ty.Term, t.expr_ty);
+        const pat = try scratch.dupe(ty.Term, t.pat_ty);
+        for ([_][]ty.Term{ expr, pat }) |slots| {
+            for (slots) |*slot| {
+                const k = ts.get(slot.*);
+                if (k == .param and k.param.index == 0) slot.* = imp.self;
+            }
+        }
+        t.expr_ty = expr;
+        t.pat_ty = pat;
+        q.current = d.owner();
+        for (try searchFor(a, scratch, ts, q, &body.h, &t, q.text(q.name(item)), imp)) |finding| {
+            if (finding.law) try out.append(a, .{ .declaration = item, .finding = finding });
+        }
+    }
+    return out.items;
+}

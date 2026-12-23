@@ -342,6 +342,27 @@ const Lane = struct {
         return fixes;
     }
 
+    fn laws(l: *Lane, d: Def) !void {
+        if (l.q.kind(d) != .impl) return;
+        const c = l.q.db.crates.forReport(d.crate);
+        _ = l.scratch.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
+        const scratch = l.scratch.allocator();
+        for (try @import("body/contracts.zig").obligations(scratch, scratch, l.ts, &l.q, d)) |obligation| {
+            const f = obligation.finding;
+            if (f.evidence()) |e| if (e != .broken) continue;
+            const code: typed_tree.Code = if (f.call.len == 0) .unproved else .counterexample;
+            try l.faults.append(l.keep, .{
+                .cause = .{ .typed = code },
+                .state = code.state(),
+                .reason = if (f.call.len == 0)
+                    try std.fmt.allocPrint(l.keep, "could not evaluate trait law {s}", .{l.q.text(l.q.name(obligation.declaration))})
+                else
+                    try std.fmt.allocPrint(l.keep, "trait law fails for {s}", .{f.call}),
+                .at = .{ .crate = c, .place = c.column(d, .place) },
+            });
+        }
+    }
+
     fn body(l: *Lane, d: Def) !void {
         const c = l.q.db.crates.forReport(d.crate);
         l.q.current = d.owner();
@@ -356,6 +377,8 @@ const Lane = struct {
                 const before = l.faults.items.len;
                 for (cost.findings) |finding| {
                     if (finding.law) {
+                        // A trait declares the predicate. Each impl supplies its domain.
+                        if (l.q.parent(d)) |parent| if (l.q.kind(parent) == .trait) continue;
                         if (finding.evidence()) |e| if (e != .broken) continue;
                     }
                     const code: typed_tree.Code = if (finding.call.len == 0) .unproved else .counterexample;
@@ -489,7 +512,11 @@ const Shared = struct {
         if (record) |r| r.open();
         switch (ask) {
             .answer => l.q.answer(d) catch |err| l.guard(d, err),
-            .rule => inline for (rules) |pass| pass(&l.q, d) catch |err| l.guard(d, err),
+            .rule => {
+                inline for (rules) |pass| pass(&l.q, d) catch |err| l.guard(d, err);
+                if (l.q.faults.items.len == before and l.faults.items.len == faults)
+                    l.laws(d) catch |err| l.guard(d, err);
+            },
             .body => l.body(d) catch |err| l.guard(d, err),
         }
         const from = if (record) |r| r.close() else reads.Ref.none;
