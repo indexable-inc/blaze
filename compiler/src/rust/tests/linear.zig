@@ -104,7 +104,14 @@ const instances = [_]Case{
     .{ "linear_drop", "", "drop(Wrap { t: open(), n: 1 }); 0" },
     .{ "linear_drop", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
     .{ null, "fn pass<T>(x: T)->T { let y = x; y }", "end(pass(open()))" },
+    // What a trait names is known only in each instance. The function that ends it says nothing of a linear value.
+    .{ null, race ++ plain ++ "impl Branch for One { type Out = i32; fn poll(self)->i32 { 1 } }", "either(One, One)" },
+    .{ "linear_drop", race ++ plain ++ "impl Branch for One { type Out = Token; fn poll(self)->Token { open() } }", "either(One, One)" },
+    // Its author can take the debt over, and is trusted.
+    .{ null, race ++ "#[blaze::consumes] fn lose<#[blaze::linear] T>(value: T) { let _ = value; } impl Branch for One { type Out = Token; fn poll(self)->Token { open() } }", "either(One, One)" },
 };
+const race = "trait Branch { type Out; fn poll(self)->Self::Out; } struct One; fn either<A: Branch, B: Branch>(a: A, b: B)->i32 { lose(a.poll()); lose(b.poll()); 0 } ";
+const plain = "fn lose<T>(value: T) { let _ = value; } ";
 
 /// Teardown by the one binding in scope that provides the context.
 const contexts =
