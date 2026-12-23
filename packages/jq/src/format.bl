@@ -1,0 +1,110 @@
+//! `@csv`, `@base64` and the others: a value as text for some other language.
+
+use blaze_base64::STANDARD;
+
+use crate::eval::Stop;
+use crate::ops::fail;
+use crate::value::Value;
+
+fn format(name: &str, value: Value) -> Result<String, Stop> {
+    match name {
+        "text" => Ok(plain(value)),
+        "json" => Ok(crate::write::compact(value)),
+        "csv" => row(value, "csv", ",", |text, out| {
+            out.push('"');
+            out.push_str(&text.replace('"', "\"\""));
+            out.push('"');
+        }),
+        "tsv" => row(value, "tsv", "\t", |text, out| {
+            out.push_str(&text.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r"));
+        }),
+        "html" => Ok(plain(value).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&apos;").replace('"', "&quot;")),
+        "uri" => {
+            use std::fmt::Write;
+            let mut out = String::new();
+            for byte in plain(value).bytes() {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                    out.push(char::from(byte));
+                } else {
+                    let _ = write!(out, "%{byte:02X}");
+                }
+            }
+            Ok(out)
+        }
+        "urid" => {
+            let text = plain(value);
+            unescape_uri(&text).ok_or_else(|| fail(format!("{} is not a valid uri encoding", Value::text(&text).said())))
+        }
+        "sh" => {
+            let one = |value: &Value| match value {
+                Value::Str(text) => Ok(format!("'{}'", text.replace('\'', "'\\''"))),
+                Value::Arr(_) | Value::Obj(_) => Err(fail(format!("{} can not be escaped for shell", value.said()))),
+                Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) => Ok(plain(value)),
+            };
+            match value {
+                Value::Arr(items) => Ok(items.iter().map(one).collect::<Result<Vec<String>, Stop>>()?.join(" ")),
+                Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) | Value::Obj(_) => one(value),
+            }
+        }
+        "base64" => {
+            let mut out = blaze_own::String::new_in(std::alloc::Global);
+            STANDARD.encode_append(plain(value).as_bytes(), &mut out);
+            Ok(out.as_str().to_string())
+        }
+        "base64d" => {
+            let text = plain(value);
+            let said = || Value::text(&text).said();
+            let digits = text.trim_end_matches('=');
+            if digits.len() % 4 == 1 {
+                return Err(fail(format!("{} trailing base64 byte found", said())));
+            }
+            let mut whole = digits.to_string();
+            while whole.len() % 4 != 0 {
+                whole.push('=');
+            }
+            match STANDARD.decode_in(whole.as_bytes(), std::alloc::Global) {
+                Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+                Err(_) => Err(fail(format!("{} is not valid base64 data", said()))),
+            }
+        }
+        _ => Err(fail(format!("{name} is not a valid format"))),
+    }
+}
+
+fn plain(value: Value) -> String {
+    value.as_str().map_or_else(|| crate::write::compact(value), str::to_string)
+}
+
+fn row(value: Value, name: &str, between: &str, quote: fn(&str, &mut String)) -> Result<String, Stop> {
+    let Some(items) = value.as_list() else { return Err(fail(format!("{} cannot be {name}-formatted, only array", value.said()))) };
+    let mut out = String::new();
+    for (at, item) in items.iter().enumerate() {
+        if at > 0 {
+            out.push_str(between);
+        }
+        match item {
+            Value::Null => {}
+            Value::Str(text) => quote(text, &mut out),
+            Value::Num(number) if number.is_nan() => {}
+            Value::Bool(_) | Value::Num(_) | Value::Lit(_) => out.push_str(&crate::write::compact(item)),
+            Value::Arr(_) | Value::Obj(_) => return Err(fail(format!("{} is not valid in a csv row", item.said()))),
+        }
+    }
+    Ok(out)
+}
+
+fn unescape_uri(text: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut rest = text.as_bytes();
+    while let Some((first, after)) = rest.split_first() {
+        rest = after;
+        if *first != b'%' {
+            bytes.push(*first);
+            continue;
+        }
+        let digits = std::str::from_utf8(rest.get(..2)?).ok()?;
+        bytes.push(u8::from_str_radix(digits, 16).ok()?);
+        rest = rest.get(2..)?;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}

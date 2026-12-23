@@ -2935,7 +2935,8 @@ test "rust.names found names consider std and direct dependencies together" {
         .{ .source = "fn f(_:Restricted){}", .missing = true },
         .{ .source = "fn f(_:Hidden){}", .missing = true },
         .{ .source = "fn f(_:Old){}", .missing = true },
-        .{ .source = "fn f(_:Future){}", .missing = true },
+        // Blaze has every unstable feature, with or without a line for it.
+        .{ .source = "fn f(_:Future){}" },
         .{ .source = "#![feature(future)] fn f(_:Future){}" },
         .{ .source = "fn f(_:collections){}", .missing = true },
     }) |case| {

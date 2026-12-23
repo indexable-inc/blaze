@@ -91,6 +91,7 @@ pub const IrType = enum(u8) {
     /// A comparison fills its register, so it is a word of any width.
     pub fn sameRegister(self: IrType, other: IrType) bool {
         const words = (self.isInt() or self == .ptr) and (other.isInt() or other == .ptr);
+        if (self.isVector() and other.isVector()) return self.byteWidth() == other.byteWidth();
         return self == other or (words and (self == .i1 or other == .i1 or self.byteWidth() == other.byteWidth()));
     }
 
@@ -236,6 +237,31 @@ pub const VectorOp = enum(u8) {
     vpopcnt128,
     /// Per-byte bit population count (16 x u8 -> 16 x u8, values in 0..=8).
     vcnt128,
+    /// The two words of a vector, and a vector of two words.
+    vword0,
+    vword1,
+    vwords,
+
+    /// Whether operand `i` is a general register. Every other operand is a vector.
+    pub fn scalarInput(self: VectorOp, i: usize) bool {
+        return switch (self) {
+            .splat, .vsplat64, .vsplat32, .viota64 => i == 0,
+            .shrn => i == 1,
+            .vwords => true,
+            else => false,
+        };
+    }
+    /// The instruction `v128` can hold it: the result depends on the operands alone.
+    pub fn valued(self: VectorOp) bool {
+        return switch (self) {
+            .load, .vload128, .vstore128, .cas128, .vmla_u32x4, .vmla_f64x2 => false,
+            else => true,
+        };
+    }
+    /// The type of a `v128` that does this. Every vector of 16 bytes fits every operand.
+    pub fn valueType(self: VectorOp) IrType {
+        return if (self.vectorResult()) self.packet() orelse .u8x16 else .u64;
+    }
 
     /// Register-only operations with two inputs and no destination read.
     pub fn packet(self: VectorOp) ?IrType {
@@ -246,7 +272,7 @@ pub const VectorOp = enum(u8) {
             .vadd_u64x2, .vsub_u64x2, .vmul_u64x2, .vlow_u64x2, .vhigh_u64x2 => .u64x2,
             .vadd_f32x4, .vsub_f32x4, .vmul_f32x4, .vdiv_f32x4 => .f32x4,
             .vadd_f64x2, .vsub_f64x2, .vmul_f64x2, .vdiv_f64x2 => .f64x2,
-            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .tbl, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vmla_u32x4, .vmla_f64x2, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .cas128 => null,
+            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .tbl, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vmla_u32x4, .vmla_f64x2, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1, .vwords, .cas128 => null,
         };
     }
     /// Both targets encode these as one instruction.
@@ -256,9 +282,9 @@ pub const VectorOp = enum(u8) {
     /// Exchanging the two inputs changes the result.
     pub fn ordered(self: VectorOp) bool {
         return switch (self) {
-            .tbl, .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16, .vqsub_i16x8 => true,
+            .tbl, .vwords, .vsub_u8x16, .vsub_u16x8, .vsub_u32x4, .vsub_u64x2, .vgt_i8x16, .vgt_i16x8, .vgt_i32x4, .vqsub_u8x16, .vqsub_u16x8, .vqsub_i8x16, .vqsub_i16x8 => true,
             .vsub_f32x4, .vsub_f64x2, .vdiv_f32x4, .vdiv_f64x2, .vlow_u8x16, .vlow_u16x8, .vlow_u32x4, .vlow_u64x2, .vhigh_u8x16, .vhigh_u16x8, .vhigh_u32x4, .vhigh_u64x2 => true,
-            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128 => false,
+            .load, .splat, .eq, .and_, .or_, .xor, .max, .min, .shrn, .sum, .pmax, .rev16, .vload128, .vstore128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1 => false,
             .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .vor128, .vadd_u8x16, .vadd_u16x8, .vmul_u16x8, .veq_u8x16, .veq_u16x8, .veq_u32x4 => false,
             .vqadd_u8x16, .vqadd_u16x8, .vqadd_i8x16, .vqadd_i16x8, .vadd_f32x4, .vmul_f32x4, .vmul_f64x2 => false,
             // A private buffer and the shared address.
@@ -282,16 +308,16 @@ pub const VectorOp = enum(u8) {
     pub fn binary(self: VectorOp) bool {
         if (self.lanewise()) return true;
         return switch (self) {
-            .eq, .and_, .or_, .xor, .tbl, .pmax, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .cas128 => true,
-            .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128 => false,
+            .eq, .and_, .or_, .xor, .tbl, .pmax, .vwords, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .cas128 => true,
+            .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vcnt128, .vword0, .vword1 => false,
             else => unreachable,
         };
     }
     pub fn vectorResult(self: VectorOp) bool {
         if (self.lanewise()) return true;
         return switch (self) {
-            .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .cas128 => false,
-            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64, .vpaddl_u8x16, .vcnt128 => true,
+            .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2, .vmask_u8x16, .vsum_u8x16, .vsum_u32x4, .vpopcnt128, .vword0, .vword1, .cas128 => false,
+            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64, .vpaddl_u8x16, .vcnt128, .vwords => true,
             else => unreachable,
         };
     }
@@ -409,8 +435,12 @@ pub const Op = enum(u8) {
     smulh = 84,
     /// Effectful memory operation. Legacy slot operations include the output address.
     vector = 85,
-    /// Two immutable vector operands. The encoded VectorOp in aux fixes the lane type.
+    /// A vector operation on values. The encoded VectorOp in aux says which, and whether the result is a
+    /// vector or a word. An operation with one operand names it twice.
     v128 = 86,
+    /// Sixteen bytes at any address. The value is a vector.
+    load128 = 87,
+    store128 = 88,
 
     pub const Landing = enum(u32) { cleanup, catch_all };
     pub const Terminator = enum { jump, branch, unwind, ret, trap };
@@ -442,7 +472,7 @@ pub const Op = enum(u8) {
             .jump, .trap, .unwind => .{ .operands = .none, .kind = .terminator },
             .branch, .ret => .{ .operands = .lhs, .kind = .terminator },
             .block, .atomic_fence => .{ .operands = .none, .kind = .statement },
-            .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_store => .{ .operands = .pair, .kind = .statement },
+            .store8, .store16, .store32, .store64, .store128, .sfi_store8, .sfi_store64, .atomic_store => .{ .operands = .pair, .kind = .statement },
             .atomic_load => .{ .operands = .lhs, .kind = .effectful },
             .caught => .{ .operands = .none, .kind = .effectful },
             .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => .{ .operands = .pair, .kind = .effectful },
@@ -458,7 +488,7 @@ pub const Op = enum(u8) {
             .gep, .v128 => .{ .operands = .pair, .kind = .pure },
             .select => .{ .operands = .triple, .kind = .pure },
             .param, .phi, .argument_area, .stack_alloc => .{ .operands = .none, .kind = .value },
-            .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .copy => .{ .operands = .lhs, .kind = .value },
+            .load8, .load16, .load32, .load64, .load128, .sfi_load8, .sfi_load64, .copy => .{ .operands = .lhs, .kind = .value },
             .memchr => .{ .operands = .triple, .kind = .value },
             .nop => .{ .operands = .none, .kind = .dead },
         };
@@ -471,12 +501,13 @@ pub const Op = enum(u8) {
             .store16, .load16 => 2,
             .store32, .load32 => 4,
             .store64, .load64 => 8,
+            .store128, .load128 => 16,
             else => 0,
         };
     }
 
     pub fn isStore(self: Op) bool {
-        return self == .store8 or self == .store16 or self == .store32 or self == .store64;
+        return self == .store8 or self == .store16 or self == .store32 or self == .store64 or self == .store128;
     }
 
     pub fn operands(self: Op) Operands {

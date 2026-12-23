@@ -156,6 +156,19 @@ and continuation agree. Maps give the entry block and value indices of
 the caller, empty for identity. Changed callees, graph splits and
 forwarding through another call stay unknown.
 
+`refused` contains {callee,why,cost,limit} for each function that `after`
+still calls. why is the reason in [Refusal](opt/call_graph.zig) when the
+inliner last looked at a call to it. cost counts the instructions of the
+body that this call can reach, limit is what they may be. It is a hint
+for people and needs no check.
+
+`asked` is null, or {inlining,decisions,changed} for a function whose
+source says `always` or `never`. decisions counts how often the inliner
+looked at a call to it, once per round. changed counts those that would
+have come out the other way without the attribute. With changed zero and
+decisions above zero the attribute did nothing in this program. Another
+program can still need it.
+
 ## Control flow
 
 For cfg and join, maps are old-to-new as for dce. For ["cfg",stage]

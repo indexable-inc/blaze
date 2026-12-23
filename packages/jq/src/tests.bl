@@ -1,0 +1,66 @@
+use crate::plan::plan;
+use crate::run::Filter;
+use crate::value::{Map, Value};
+use crate::write::compact;
+
+fn filter(text: &str) -> Result<Filter, String> {
+    let mut globals = Map::default();
+    globals.insert("ENV".into(), Value::map(Map::default()));
+    globals.insert("ARGS".into(), crate::read::value(r#"{"positional":[],"named":{}}"#, 0).unwrap().0);
+    Filter::new(text, move globals).map_err(|error| error.show(text))
+}
+
+/// Each line has a filter, its results for `null`, and `!` with the error it ends in, or `?` for one
+/// that is no filter. What stands there is what jq 1.8.2 says.
+#[test]
+fn filters_do_what_jq_does() {
+    let mut wrong = Vec::new();
+    for line in include_str!("conformance.tsv").lines() {
+        let (text, wanted) = line.split_once('\t').unwrap_or((line, ""));
+        let said = match filter(text) {
+            Err(_) => "?".to_string(),
+            Ok(filter) => {
+                let (results, error) = filter.results(&Value::Null);
+                let mut said: Vec<String> = results.iter().map(|value| compact(value)).collect();
+                if let Some(error) = &error {
+                    said.push(format!("!{}", error.as_str().map_or_else(|| compact(error), |text| text.to_string())));
+                }
+                said.join("\t")
+            }
+        };
+        if said != wanted {
+            wrong.push(format!("{text}\n  wanted {wanted}\n  said   {said}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn paths(text: &str) -> Option<Vec<String>> {
+    let plan = plan(&crate::syntax::parse(text).unwrap())?;
+    Some(plan.keys.iter().map(|path| path.join(".")).collect())
+}
+
+#[test]
+fn a_filter_of_paths_does_not_need_the_record() {
+    let some = |paths: &[&str]| Some(paths.iter().map(|path| path.to_string()).collect::<Vec<_>>());
+    assert_eq!(paths(".a.b"), some(&["a.b"]));
+    assert_eq!(paths("select(.a > 1) | {id, n: .u.name}"), some(&["a", "id", "u.name"]));
+    assert_eq!(paths(".u | .name, .id"), some(&["u.name", "u.id"]));
+    assert_eq!(paths(".a as $x | .b + $x"), some(&["a", "b"]));
+    assert_eq!(paths("."), None);
+    assert_eq!(paths("keys"), None);
+    assert_eq!(paths("if .a then . else .b end"), None);
+    assert_eq!(paths("def select(f): 1; select(.a)"), None);
+}
+
+#[test]
+fn only_the_last_step_fails_quietly() {
+    let whole = filter(".a.b?").unwrap();
+    let results = |text: &str| {
+        let (results, error) = whole.results(&crate::read::value(text, 0).unwrap().0);
+        (results.iter().map(|value| compact(value)).collect::<Vec<_>>().join(" "), error.map(|error| compact(&error)))
+    };
+    assert_eq!(results(r#"{"a":{"b":1}}"#), ("1".to_string(), None));
+    assert_eq!(results(r#"{"a":1}"#), (String::new(), None));
+    assert_eq!(results("5"), (String::new(), Some(r#""Cannot index number with string (\"a\")""#.to_string())));
+}

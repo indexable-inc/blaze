@@ -344,16 +344,28 @@ pub fn hiddenDefault(q: anytype, d: Def, user: Def) Error!bool {
     return true;
 }
 
-/// Whether only a crate that calls `d` holds its code: `#[inline]`, but not `#[inline(never)]`.
-pub fn inlined(q: anytype, d: Def) bool {
-    if (!hasAttribute(q, d, .@"inline")) return false;
+pub const Inlining = enum { auto, hint, always, never };
+
+/// What `#[inline]` on `d` asks for.
+pub fn inlining(q: anytype, d: Def) Inlining {
+    if (!hasAttribute(q, d, .@"inline")) return .auto;
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;
         if (!attr.is("inline")) continue;
-        if (!attr.eat(.l_paren)) return true;
-        return !std.mem.eql(u8, attr.word(q) orelse return true, "never");
+        if (!attr.eat(.l_paren)) return .hint;
+        const asked = attr.word(q) orelse return .hint;
+        if (std.mem.eql(u8, asked, "never")) return .never;
+        return if (std.mem.eql(u8, asked, "always")) .always else .hint;
     }
-    return false;
+    return .auto;
+}
+
+/// Whether only a crate that calls `d` holds its code.
+pub fn inlined(q: anytype, d: Def) bool {
+    return switch (inlining(q, d)) {
+        .hint, .always => true,
+        .auto, .never => false,
+    };
 }
 
 /// The first attribute of `d` that `allowed` does not name. One with a path belongs to a tool.

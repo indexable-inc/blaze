@@ -96,6 +96,8 @@ const Interp = struct {
     }
 
     fn store(self: *Interp, ptr: Val, off: u32, width: u32, val: Val) EvalError!void {
+        // A value here is one word.
+        if (width > 8) return error.Abort;
         const s = switch (ptr) {
             .slot => |sr| sr,
             else => return error.Abort,
@@ -128,6 +130,7 @@ const Interp = struct {
     }
 
     fn load(self: *const Interp, ptr: Val, off: u32, width: u32) EvalError!Val {
+        if (width > 8) return error.Abort;
         switch (ptr) {
             .rodata => |base| {
                 const start: u64 = @as(u64, base) + off;
@@ -282,8 +285,8 @@ const Interp = struct {
                         vals[i] = .{ .slot = try self.allocSlot(inst.lhs, inst.rhs) };
                     },
                     .gep => vals[i] = try self.evalGep(vals[inst.lhs], vals[inst.rhs], inst.aux),
-                    .load8, .load16, .load32, .load64 => vals[i] = try self.load(vals[inst.lhs], inst.rhs, inst.op.accessWidth()),
-                    .store8, .store16, .store32, .store64 => try self.store(vals[inst.lhs], inst.aux, inst.op.accessWidth(), vals[inst.rhs]),
+                    .load8, .load16, .load32, .load64, .load128 => vals[i] = try self.load(vals[inst.lhs], inst.rhs, inst.op.accessWidth()),
+                    .store8, .store16, .store32, .store64, .store128 => try self.store(vals[inst.lhs], inst.aux, inst.op.accessWidth(), vals[inst.rhs]),
                     .memchr => vals[i] = try self.evalMemchr(vals[inst.lhs], vals[inst.rhs], vals[inst.aux]),
                     .select => {
                         const cond = switch (vals[inst.lhs]) {
@@ -538,7 +541,7 @@ const EntryEnv = struct {
                         env.slot_vals[i] = env.interp.evalBinop(inst, f.insts.items(.ty)[inst.lhs], lv, rv) catch .unknown;
                     }
                 },
-                .store8, .store16, .store32, .store64 => {
+                .store8, .store16, .store32, .store64, .store128 => {
                     const root = origin[inst.lhs];
                     if (root == NONE or !eligible.get(root)) continue;
                     env.interp.store(env.slot_vals[inst.lhs], inst.aux, inst.op.accessWidth(), env.slot_vals[inst.rhs]) catch {
@@ -549,7 +552,7 @@ const EntryEnv = struct {
                     };
                     env.last_store = @intCast(i);
                 },
-                .load8, .load16, .load32, .load64 => {
+                .load8, .load16, .load32, .load64, .load128 => {
                     if (env.slot_vals[inst.lhs] != .unknown) {
                         env.slot_vals[i] = env.interp.load(env.slot_vals[inst.lhs], inst.rhs, inst.op.accessWidth()) catch .unknown;
                     }
@@ -614,7 +617,7 @@ fn evalArgExpr(env: *const EntryEnv, f: *const Function, id: ValueId, dom: *Doma
             const idx = try evalArgExpr(env, f, inst.rhs, dom, k, depth - 1);
             return env.interp.evalGep(base, idx, inst.aux);
         },
-        .load8, .load16, .load32, .load64 => {
+        .load8, .load16, .load32, .load64, .load128 => {
             // The entry block comes first, so every other load has a higher number.
             if (id < env.last_store) return error.Abort;
             const ptr = try evalArgExpr(env, f, inst.lhs, dom, k, depth - 1);

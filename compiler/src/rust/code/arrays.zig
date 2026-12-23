@@ -143,9 +143,12 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
             if (n == 0 or size == 0) return;
             if (v == .word and size <= 8 and !places.records_api.nominal(c.ts, arr.elem))
                 return transferBytes(c, base, @intCast(size), try b.constU64(n * size), .{ .fill = try @import("floats.zig").bits(b, v.word, .u64) }, .{});
-            // The first element, copied forward over the rest.
+            // The first element, copied forward over the rest. The range runs into itself, so what is loaded late must be
+            // what was stored early: this is no `transferBytes`.
             try values.store(c, arr.elem, base, 0, v);
-            if (n != 1) try transferBytes(c, try b.add(base, try b.constU64(size)), unitOf(size), try b.constU64((n - 1) * size), .{ .copy = base }, .{ .ascending = true, .empty = true });
+            if (n * size <= short) {
+                for (1..n) |i| try moveBytes(c, try b.add(base, try b.constU64(i * size)), base, size);
+            } else try loopBytes(c, try b.add(base, try b.constU64(size)), unitOf(size), try b.constU64((n - 1) * size), .{ .copy = base }, .{ .ascending = true });
         },
         .use => |op| {
             const src = switch (op) {
@@ -189,8 +192,48 @@ pub const Manner = struct {
     each: bool = false,
 };
 
-/// `unit` divides `bytes`.
+/// Up to here a length that is known makes no loop.
+const short = 128;
+pub fn isShort(b: *ssa.SsaBuilder, bytes: V) bool {
+    return if (known(b, bytes)) |size| size <= short else false;
+}
+
+/// `unit` divides `bytes`. The ranges are the same, apart, or overlap in the way that `how` says.
 pub fn transferBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner) !void {
+    const b = c.b;
+    if (!how.each) if (known(b, bytes)) |size| if (size <= short) return switch (source) {
+        .copy => |from| moveBytes(c, dest, from, size),
+        // The builder writes a run of constant bytes in words.
+        .fill => |value| if (size / unit > 16 and !(unit == 1 and known(b, value) != null)) loopBytes(c, dest, unit, bytes, source, how) else {
+            var at: u32 = 0;
+            while (at < size) : (at += unit) try (places.Home{ .base = dest, .offset = at, .size = unit }).store(b, value);
+        },
+    };
+    return loopBytes(c, dest, unit, bytes, source, how);
+}
+
+fn known(b: *ssa.SsaBuilder, v: V) ?u64 {
+    const id = b.resolve(v);
+    return if (b.insts.items(.op)[id] == .const_u64) b.insts.get(id).constVal() else null;
+}
+
+/// At most `short` bytes, in the widest units, whichever way the ranges overlap: every load comes first.
+fn moveBytes(c: *C, dest: V, src: V, size: u64) !void {
+    var held: [short / 8 + 3]V = undefined;
+    for ([_]bool{ true, false }) |loads| {
+        var at: u32 = 0;
+        var n: usize = 0;
+        while (at < size) : (n += 1) {
+            const unit: u8 = @intCast(@min(8, std.math.floorPowerOfTwo(u64, size - at)));
+            if (loads) {
+                held[n] = try (places.Home{ .base = src, .offset = at, .size = unit }).load(c.b);
+            } else try (places.Home{ .base = dest, .offset = at, .size = unit }).store(c.b, held[n]);
+            at += unit;
+        }
+    }
+}
+
+fn loopBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner) !void {
     const b = c.b;
     const step = try b.constU64(unit);
     const z = try b.constU64(0);
@@ -395,7 +438,10 @@ pub fn copyNonoverlapping(c: *C, op: Copy) !void {
     const dst = try c.operand(op.to);
     const n = try c.operand(op.count);
     if (size == 0) return;
-    try transferBytes(c, dst, unitOf(size), try b.mul(n, try b.constU64(size)), .{ .copy = src }, .{ .ascending = true, .empty = true });
+    const transfer = @import("transfer.zig");
+    const bytes = try b.mul(n, try b.constU64(size));
+    if (!isShort(b, bytes) and try transfer.called(c, .memcpy, dst, src, bytes)) return;
+    try transferBytes(c, dst, unitOf(size), bytes, .{ .copy = src }, .{ .ascending = true, .empty = true });
 }
 pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
     const src = try frame.pointerOperand(op.from);

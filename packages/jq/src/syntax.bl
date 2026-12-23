@@ -1,0 +1,919 @@
+//! jq's language as a tree: [`parse`].
+
+use std::rc::Rc;
+
+use crate::value::{Map, Value, parse_number};
+
+#[derive(Clone, Debug)]
+type Ast {
+    Dot |
+    /// The value at a path of the record, which was found without reading the rest of it.
+    Slot(usize) |
+    Const(Value) |
+    Var(name: Rc<str>, at: usize) |
+    /// Text with values in it, each made text by a format (`@base64 "a\(.b)"`).
+    Text(format: Option<Rc<str>>, parts: Vec<Part>) |
+    Format(Rc<str>) |
+    Index(of: Box<Ast>, key: Box<Ast>) |
+    Slice(of: Box<Ast>, from: Option<Box<Ast>>, to: Option<Box<Ast>>) |
+    Each(Box<Ast>) |
+    Try(body: Box<Ast>, catch: Option<Box<Ast>>) |
+    Pipe(Box<Ast>, Box<Ast>) |
+    Comma(Box<Ast>, Box<Ast>) |
+    Neg(Box<Ast>) |
+    Binary(op: Op, left: Box<Ast>, right: Box<Ast>) |
+    And(Box<Ast>, Box<Ast>) |
+    Or(Box<Ast>, Box<Ast>) |
+    /// `a // b`.
+    Else(Box<Ast>, Box<Ast>) |
+    Update(op: Update, place: Box<Ast>, value: Box<Ast>) |
+    If(cond: Box<Ast>, then: Box<Ast>, other: Option<Box<Ast>>) |
+    Array(Option<Box<Ast>>) |
+    Object(Vec<(Ast, Ast)>) |
+    Reduce(source: Box<Ast>, pattern: Pattern, init: Box<Ast>, update: Box<Ast>) |
+    Foreach(source: Box<Ast>, pattern: Pattern, init: Box<Ast>, update: Box<Ast>, extract: Option<Box<Ast>>) |
+    Bind(source: Box<Ast>, patterns: Vec<Pattern>, body: Box<Ast>) |
+    Label(name: Rc<str>, body: Box<Ast>) |
+    Break(name: Rc<str>, at: usize) |
+    Def(def: Rc<Def>, body: Box<Ast>) |
+    Call(name: Rc<str>, args: Vec<Rc<Ast>>, at: usize)
+}
+
+#[derive(Clone, Debug)]
+type Part { Plain(String) | Value(Ast) }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+type Op { Add | Sub | Mul | Div | Mod | Eq | Ne | Lt | Le | Gt | Ge }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+type Update { Set | Modify | Compute(Op) | Default }
+
+#[derive(Clone, Debug)]
+type Pattern {
+    Var(Rc<str>) |
+    Array(Vec<Pattern>) |
+    /// Keys, the variable that `$name` as a key binds too, and what the value is matched with.
+    Object(Vec<(Ast, Option<Rc<str>>, Option<Pattern>)>)
+}
+
+impl Pattern {
+    /// The variables it binds, each once.
+    fn names(self, mut names: Vec<Rc<str>>) {
+        match self {
+            Pattern::Var(name) => {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+            Pattern::Array(items) => {
+                for item in items.iter() {
+                    item.names(mut names);
+                }
+            }
+            Pattern::Object(entries) => {
+                for (_, name, below) in entries.iter() {
+                    if let Some(name) = name {
+                        Pattern::Var(name.clone()).names(mut names);
+                    }
+                    if let Some(below) = below {
+                        below.names(mut names);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+type Def(name: Rc<str>, params: Vec<Rc<str>>, body: Ast)
+
+/// A program that is not jq's: what is wrong and the bytes of the program it is about.
+#[derive(Clone, PartialEq, Eq, Debug)]
+type SyntaxError(what: String, start: usize, end: usize)
+
+impl SyntaxError {
+    /// The message as jq prints one, with the line it is about.
+    fn show(self, program: &str) -> String {
+        if self.end == 0 {
+            return format!("jq: error: {}", self.what);
+        }
+        let start = self.start.min(program.len());
+        let line_start = program[..start].rfind('\n').map_or(0, |at| at + 1);
+        let line = program[line_start..].lines().next().unwrap_or("");
+        let number = program[..start].matches('\n').count() + 1;
+        let column = start - line_start;
+        let marks = self.end.min(line_start + line.len()).saturating_sub(start).max(1);
+        format!(
+            "jq: error: {} at <top-level>, line {number}, column {}:\n    {line}\n    {}{}",
+            self.what,
+            column + 1,
+            " ".repeat(column),
+            "^".repeat(marks)
+        )
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+type Token {
+    Sign(&'static str) |
+    Field(String) |
+    Word(String) |
+    Var(String) |
+    Number(String) |
+    Format(String) |
+    Quote |
+    End |
+    Bad(char)
+}
+
+type Parser<'p>(
+    text: &'p str,
+    token: Token,
+    start: usize,
+    end: usize,
+    /// Where the token before this one starts and ends.
+    last_start: usize,
+    last: usize,
+)
+
+type Parsed<T> = Result<T, SyntaxError>;
+
+const SIGNS: &[&str] = &[
+    "?//", "//=", "|=", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "//", "..", "|", ",", "(", ")", "[", "]", "{", "}", ":",
+    ";", "=", "<", ">", "+", "-", "*", "/", "%", "?", ".", "$",
+];
+
+/// The whole of `text` as a filter. Definitions with no filter after them are followed by `.`.
+fn parse(text: &str) -> Parsed<Ast> {
+    let mut parser = Parser { text, token: Token::End, start: 0, end: 0, last_start: 0, last: 0 };
+    parser.advance();
+    if parser.token == Token::End {
+        return Err(SyntaxError { what: "Top-level program not given (try \".\")".to_string(), start: 0, end: 0 });
+    }
+    let ast = parser.pipe()?;
+    if parser.token == Token::End { Ok(ast) } else { Err(parser.unexpected("end of file")) }
+}
+
+/// The definitions in `text`, as they are written in a library.
+fn parse_defs(text: &str) -> Parsed<Vec<Rc<Def>>> {
+    let mut parser = Parser { text, token: Token::End, start: 0, end: 0, last_start: 0, last: 0 };
+    parser.advance();
+    let mut defs = Vec::new();
+    while parser.token != Token::End {
+        defs.push(parser.def()?);
+    }
+    Ok(defs)
+}
+
+fn boxed(move ast: Ast) -> Box<Ast> {
+    Box::new(move ast)
+}
+
+fn call(name: &str, move args: Vec<Ast>, at: usize) -> Ast {
+    Ast::Call { name: Rc::from(name), args: args.into_iter().map(Rc::new).collect(), at }
+}
+
+fn text(text: &str) -> Ast {
+    Ast::Const(Value::text(text))
+}
+
+impl<'p> Parser<'p> {
+    fn error(self, move what: String) -> SyntaxError {
+        SyntaxError { what, start: self.start, end: self.end }
+    }
+
+    fn unexpected(self, wanted: &str) -> SyntaxError {
+        let found = match self.token {
+            Token::End => "end of file".to_string(),
+            Token::Sign(sign) => format!("'{sign}'"),
+            Token::Field(_) => "FIELD".to_string(),
+            Token::Word(word) => if is_keyword(word) { word.clone() } else { "IDENT".to_string() },
+            Token::Var(_) => "BINDING".to_string(),
+            Token::Number(_) => "LITERAL".to_string(),
+            Token::Format(_) => "FORMAT".to_string(),
+            Token::Quote => "QQSTRING_START".to_string(),
+            Token::Bad(_) => "INVALID_CHARACTER".to_string(),
+        };
+        let wanted = if wanted.is_empty() { String::new() } else { format!(", expecting {wanted}") };
+        let what = format!("syntax error, unexpected {found}{wanted}");
+        if self.token == Token::End {
+            return SyntaxError { what, start: self.last_start, end: self.last };
+        }
+        self.error(move what)
+    }
+
+    fn advance(mut self) {
+        self.last_start = self.start;
+        self.last = self.end;
+        self.scan_from(self.end);
+    }
+
+    fn scan_from(mut self, at: usize) {
+        let text = self.text;
+        let bytes = text.as_bytes();
+        let mut at = at;
+        while let Some(&byte) = bytes.get(at) {
+            if byte.is_ascii_whitespace() {
+                at += 1;
+            } else if byte == b'#' {
+                at += text[at..].find('\n').unwrap_or(text.len() - at);
+            } else {
+                break;
+            }
+        }
+        let rest = &text[at..];
+        let word = |from: usize| -> usize {
+            let mut end = from;
+            while let Some(&byte) = bytes.get(end) {
+                let more = byte.is_ascii_alphanumeric() || byte == b'_';
+                let path = rest[end - at..].starts_with("::") && bytes.get(end + 2).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_');
+                if path { end += 2 } else if more { end += 1 } else { break }
+            }
+            end
+        };
+        let names = |at: usize| bytes.get(at).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_');
+        let first = bytes.get(at).copied().unwrap_or(0);
+        let digit = |at: usize| bytes.get(at).is_some_and(|b| b.is_ascii_digit());
+        let (token, end) = if at == text.len() {
+            (Token::End, at)
+        } else if first == b'"' {
+            (Token::Quote, at + 1)
+        } else if first == b'.' && names(at + 1) {
+            let end = word(at + 1);
+            (Token::Field(text[at + 1..end].to_string()), end)
+        } else if first == b'$' && names(at + 1) {
+            let end = word(at + 1);
+            (Token::Var(text[at + 1..end].to_string()), end)
+        } else if first == b'@' && names(at + 1) {
+            let end = word(at + 1);
+            (Token::Format(text[at + 1..end].to_string()), end)
+        } else if names(at) {
+            let end = word(at);
+            (Token::Word(text[at..end].to_string()), end)
+        } else if first.is_ascii_digit() || first == b'.' && digit(at + 1) {
+            let mut end = at;
+            while digit(end) { end += 1; }
+            if bytes.get(end) == Some(&b'.') {
+                end += 1;
+                while digit(end) { end += 1; }
+            }
+            if matches!(bytes.get(end), Some(b'e' | b'E')) {
+                let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+                if digit(end + 1 + sign) {
+                    end += 1 + sign;
+                    while digit(end) { end += 1; }
+                }
+            }
+            (Token::Number(text[at..end].to_string()), end)
+        } else if let Some(sign) = SIGNS.iter().find(|sign| rest.starts_with(**sign)) {
+            (Token::Sign(*sign), at + sign.len())
+        } else {
+            let ch = rest.chars().next().unwrap_or(' ');
+            (Token::Bad(ch), at + ch.len_utf8())
+        };
+        self.token = token;
+        self.start = at;
+        self.end = end;
+    }
+
+    fn is(self, sign: &str) -> bool {
+        matches!(self.token, Token::Sign(found) if *found == *sign)
+    }
+
+    fn is_word(self, word: &str) -> bool {
+        matches!(self.token, Token::Word(ref found) if *found == *word)
+    }
+
+    fn eat(mut self, sign: &str) -> bool {
+        let found = self.is(sign);
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    fn need(mut self, sign: &str) -> Parsed<()> {
+        if self.eat(sign) { Ok(()) } else { Err(self.unexpected(&format!("'{sign}'"))) }
+    }
+
+    fn need_word(mut self, word: &str) -> Parsed<()> {
+        if self.is_word(word) {
+            self.advance();
+            return Ok(());
+        }
+        Err(self.unexpected(word))
+    }
+
+    fn need_var(mut self) -> Parsed<Rc<str>> {
+        let Token::Var(name) = &self.token else { return Err(self.unexpected("BINDING")) };
+        let name = Rc::from(name.as_str());
+        self.advance();
+        Ok(name)
+    }
+
+    fn def(mut self) -> Parsed<Rc<Def>> {
+        self.need_word("def")?;
+        let Token::Word(name) = &self.token else { return Err(self.unexpected("IDENT")) };
+        let name = Rc::from(name.as_str());
+        self.advance();
+        let mut params = Vec::new();
+        let mut values = Vec::new();
+        if self.eat("(") {
+            loop {
+                match &self.token {
+                    Token::Word(name) => {
+                        params.push(Rc::from(name.as_str()));
+                        self.advance();
+                    }
+                    Token::Var(name) => {
+                        let name: Rc<str> = Rc::from(name.as_str());
+                        params.push(name.clone());
+                        values.push(move name);
+                        self.advance();
+                    }
+                    Token::Sign(_) | Token::Field(_) | Token::Number(_) | Token::Format(_) | Token::Quote | Token::End | Token::Bad(_) => return Err(self.unexpected("IDENT or BINDING")),
+                }
+                if !self.eat(";") {
+                    break;
+                }
+            }
+            self.need(")")?;
+        }
+        self.need(":")?;
+        let mut body = self.pipe()?;
+        self.need(";")?;
+        for name in values.into_iter().rev() {
+            let source = Ast::Call { name: name.clone(), args: Vec::new(), at: self.start };
+            body = Ast::Bind { source: boxed(move source), patterns: vec![Pattern::Var(name)], body: boxed(move body) };
+        }
+        Ok(Rc::new(Def { name, params, body }))
+    }
+
+    fn pipe(mut self) -> Parsed<Ast> {
+        if self.is_word("def") {
+            let def = self.def()?;
+            let body = if self.token == Token::End { Ast::Dot } else { self.pipe()? };
+            return Ok(Ast::Def { def, body: boxed(move body) });
+        }
+        if self.is_word("label") {
+            self.advance();
+            let name = self.need_var()?;
+            self.need("|")?;
+            let body = self.pipe()?;
+            return Ok(Ast::Label { name, body: boxed(move body) });
+        }
+        let first = self.comma()?;
+        self.after_pipe(move first)
+    }
+
+    fn after_pipe(mut self, move first: Ast) -> Parsed<Ast> {
+        if !self.eat("|") {
+            return Ok(first);
+        }
+        let rest = self.pipe()?;
+        Ok(Ast::Pipe(boxed(move first), boxed(move rest)))
+    }
+
+    fn comma(mut self) -> Parsed<Ast> {
+        let mut left = self.alternative()?;
+        while self.eat(",") {
+            let right = self.alternative()?;
+            left = Ast::Comma(boxed(move left), boxed(move right));
+        }
+        Ok(left)
+    }
+
+    fn alternative(mut self) -> Parsed<Ast> {
+        let left = self.update()?;
+        if !self.eat("//") {
+            return Ok(left);
+        }
+        let right = self.alternative()?;
+        Ok(Ast::Else(boxed(move left), boxed(move right)))
+    }
+
+    fn update(mut self) -> Parsed<Ast> {
+        let left = self.or()?;
+        let Token::Sign(sign) = self.token else { return Ok(left) };
+        let op = match sign {
+            "=" => Update::Set,
+            "|=" => Update::Modify,
+            "+=" => Update::Compute(Op::Add),
+            "-=" => Update::Compute(Op::Sub),
+            "*=" => Update::Compute(Op::Mul),
+            "/=" => Update::Compute(Op::Div),
+            "%=" => Update::Compute(Op::Mod),
+            "//=" => Update::Default,
+            _ => return Ok(left),
+        };
+        self.advance();
+        let value = self.alternative()?;
+        Ok(Ast::Update { op, place: boxed(move left), value: boxed(move value) })
+    }
+
+    fn or(mut self) -> Parsed<Ast> {
+        let mut left = self.and()?;
+        while self.is_word("or") {
+            self.advance();
+            let right = self.and()?;
+            left = Ast::Or(boxed(move left), boxed(move right));
+        }
+        Ok(left)
+    }
+
+    fn and(mut self) -> Parsed<Ast> {
+        let mut left = self.compare()?;
+        while self.is_word("and") {
+            self.advance();
+            let right = self.compare()?;
+            left = Ast::And(boxed(move left), boxed(move right));
+        }
+        Ok(left)
+    }
+
+    fn compare(mut self) -> Parsed<Ast> {
+        let left = self.sum()?;
+        let Token::Sign(sign) = self.token else { return Ok(left) };
+        let op = match sign {
+            "==" => Op::Eq,
+            "!=" => Op::Ne,
+            "<" => Op::Lt,
+            "<=" => Op::Le,
+            ">" => Op::Gt,
+            ">=" => Op::Ge,
+            _ => return Ok(left),
+        };
+        self.advance();
+        let right = self.sum()?;
+        if matches!(self.token, Token::Sign("==" | "!=" | "<" | "<=" | ">" | ">=")) {
+            return Err(self.unexpected(""));
+        }
+        Ok(Ast::Binary { op, left: boxed(move left), right: boxed(move right) })
+    }
+
+    fn sum(mut self) -> Parsed<Ast> {
+        let mut left = self.product()?;
+        loop {
+            let op = if self.is("+") { Op::Add } else if self.is("-") { Op::Sub } else { return Ok(left) };
+            self.advance();
+            let right = self.product()?;
+            left = Ast::Binary { op, left: boxed(move left), right: boxed(move right) };
+        }
+    }
+
+    fn product(mut self) -> Parsed<Ast> {
+        let mut left = self.unary()?;
+        loop {
+            let op = if self.is("*") { Op::Mul } else if self.is("/") { Op::Div } else if self.is("%") { Op::Mod } else { return Ok(left) };
+            self.advance();
+            let right = self.unary()?;
+            left = Ast::Binary { op, left: boxed(move left), right: boxed(move right) };
+        }
+    }
+
+    fn unary(mut self) -> Parsed<Ast> {
+        if self.eat("-") {
+            let of = self.unary()?;
+            return Ok(Ast::Neg(boxed(move of)));
+        }
+        if self.is_word("def") || self.is_word("label") {
+            return self.pipe();
+        }
+        let term = self.postfix()?;
+        if !self.is_word("as") {
+            return Ok(term);
+        }
+        self.advance();
+        let mut patterns = vec![self.pattern()?];
+        while self.eat("?//") {
+            patterns.push(self.pattern()?);
+        }
+        self.need("|")?;
+        let body = self.pipe()?;
+        Ok(Ast::Bind { source: boxed(move term), patterns, body: boxed(move body) })
+    }
+
+    fn pattern(mut self) -> Parsed<Pattern> {
+        if let Token::Var(_) = self.token {
+            return Ok(Pattern::Var(self.need_var()?));
+        }
+        if self.eat("[") {
+            let mut items = vec![self.pattern()?];
+            while self.eat(",") {
+                items.push(self.pattern()?);
+            }
+            self.need("]")?;
+            return Ok(Pattern::Array(items));
+        }
+        if !self.eat("{") {
+            return Err(self.unexpected("BINDING or '[' or '{'"));
+        }
+        let mut entries = Vec::new();
+        loop {
+            let (key, name) = match &self.token {
+                Token::Var(name) => {
+                    let name: Rc<str> = Rc::from(name.as_str());
+                    self.advance();
+                    (text(&name), Some(name))
+                }
+                Token::Word(word) => {
+                    let key = text(word);
+                    self.advance();
+                    (key, None)
+                }
+                Token::Quote => (self.string(None)?, None),
+                Token::Sign("(") => {
+                    self.advance();
+                    let key = self.pipe()?;
+                    self.need(")")?;
+                    (key, None)
+                }
+                Token::Sign(_) | Token::Field(_) | Token::Number(_) | Token::Format(_) | Token::End | Token::Bad(_) => return Err(self.unexpected("")),
+            };
+            let below = if name.is_none() || self.is(":") {
+                self.need(":")?;
+                Some(self.pattern()?)
+            } else {
+                None
+            };
+            entries.push((key, name, below));
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.need("}")?;
+        Ok(Pattern::Object(entries))
+    }
+
+    /// A term and what may follow one: fields, indexes and `?`.
+    fn postfix(mut self) -> Parsed<Ast> {
+        let mut term = self.term()?;
+        loop {
+            // `.a?//1` is `.a? // 1`: only a pattern has another one after `?//`.
+            if self.is("?//") {
+                self.scan_from(self.start + 1);
+                return Ok(forgiven(move term));
+            }
+            if self.eat("?") {
+                term = forgiven(move term);
+                continue;
+            }
+            if let Token::Field(name) = &self.token {
+                let key = text(name);
+                self.advance();
+                term = Ast::Index { of: boxed(move term), key: boxed(move key) };
+                continue;
+            }
+            if self.is(".") {
+                self.advance();
+                if self.token == Token::Quote {
+                    let key = self.string(None)?;
+                    term = Ast::Index { of: boxed(move term), key: boxed(move key) };
+                    continue;
+                }
+                if !self.is("[") {
+                    return Err(self.unexpected("QQSTRING_START or '['"));
+                }
+            }
+            if !self.is("[") {
+                return Ok(term);
+            }
+            term = self.bracket(move term)?;
+        }
+    }
+
+    fn bracket(mut self, move of: Ast) -> Parsed<Ast> {
+        self.need("[")?;
+        if self.eat("]") {
+            return Ok(Ast::Each(boxed(move of)));
+        }
+        if self.eat(":") {
+            let to = self.pipe()?;
+            self.need("]")?;
+            return Ok(Ast::Slice { of: boxed(move of), from: None, to: Some(boxed(move to)) });
+        }
+        let key = self.pipe()?;
+        if self.eat("]") {
+            return Ok(Ast::Index { of: boxed(move of), key: boxed(move key) });
+        }
+        self.need(":")?;
+        if self.eat("]") {
+            return Ok(Ast::Slice { of: boxed(move of), from: Some(boxed(move key)), to: None });
+        }
+        let to = self.pipe()?;
+        self.need("]")?;
+        Ok(Ast::Slice { of: boxed(move of), from: Some(boxed(move key)), to: Some(boxed(move to)) })
+    }
+
+    fn term(mut self) -> Parsed<Ast> {
+        let at = self.start;
+        match self.token.clone() {
+            Token::Number(number) => {
+                self.advance();
+                let number = if number.starts_with('.') { format!("0{number}") } else { number };
+                Ok(Ast::Const(parse_number(&number)))
+            }
+            Token::Quote => self.string(None),
+            Token::Format(name) => {
+                self.advance();
+                let name = Rc::from(name.as_str());
+                if self.token == Token::Quote { self.string(Some(name)) } else { Ok(Ast::Format(name)) }
+            }
+            Token::Field(name) => {
+                self.advance();
+                Ok(Ast::Index { of: boxed(Ast::Dot), key: boxed(text(&name)) })
+            }
+            Token::Var(name) if name == "__loc__" => {
+                self.advance();
+                Ok(Ast::Const(self.location(at)))
+            }
+            Token::Var(name) => {
+                self.advance();
+                Ok(Ast::Var { name: Rc::from(name.as_str()), at })
+            }
+            Token::Sign("..") => {
+                self.advance();
+                Ok(call("recurse", Vec::new(), at))
+            }
+            Token::Sign(".") => {
+                self.advance();
+                if self.token == Token::Quote {
+                    let key = self.string(None)?;
+                    return Ok(Ast::Index { of: boxed(Ast::Dot), key: boxed(move key) });
+                }
+                Ok(Ast::Dot)
+            }
+            Token::Sign("(") => {
+                self.advance();
+                let inner = self.pipe()?;
+                self.need(")")?;
+                Ok(inner)
+            }
+            Token::Sign("[") => {
+                self.advance();
+                if self.eat("]") {
+                    return Ok(Ast::Array(None));
+                }
+                let items = self.pipe()?;
+                self.need("]")?;
+                Ok(Ast::Array(Some(boxed(move items))))
+            }
+            Token::Sign("{") => self.object(),
+            Token::Word(word) => self.word(&word, at),
+            Token::Sign(_) | Token::End | Token::Bad(_) => Err(self.unexpected("")),
+        }
+    }
+
+    fn location(self, at: usize) -> Value {
+        let line = self.text[..at].matches('\n').count() + 1;
+        let mut map = Map::default();
+        map.insert(Rc::from("file"), Value::text("<top-level>"));
+        map.insert(Rc::from("line"), Value::count(line));
+        Value::map(move map)
+    }
+
+    fn word(mut self, word: &str, at: usize) -> Parsed<Ast> {
+        match word {
+            "if" => {
+                self.advance();
+                self.rest_of_if()
+            }
+            "try" => {
+                self.advance();
+                let body = self.postfix()?;
+                let catch = if self.is_word("catch") {
+                    self.advance();
+                    Some(boxed(self.postfix()?))
+                } else {
+                    None
+                };
+                Ok(Ast::Try { body: boxed(move body), catch })
+            }
+            "reduce" => {
+                self.advance();
+                let source = self.postfix()?;
+                self.need_word("as")?;
+                let pattern = self.pattern()?;
+                self.need("(")?;
+                let init = self.pipe()?;
+                self.need(";")?;
+                let update = self.pipe()?;
+                self.need(")")?;
+                Ok(Ast::Reduce { source: boxed(move source), pattern, init: boxed(move init), update: boxed(move update) })
+            }
+            "foreach" => {
+                self.advance();
+                let source = self.postfix()?;
+                self.need_word("as")?;
+                let pattern = self.pattern()?;
+                self.need("(")?;
+                let init = self.pipe()?;
+                self.need(";")?;
+                let update = self.pipe()?;
+                let extract = if self.eat(";") { Some(boxed(self.pipe()?)) } else { None };
+                self.need(")")?;
+                Ok(Ast::Foreach { source: boxed(move source), pattern, init: boxed(move init), update: boxed(move update), extract })
+            }
+            "break" => {
+                self.advance();
+                let name = self.need_var()?;
+                Ok(Ast::Break { name, at })
+            }
+            _ if is_keyword(word) => Err(self.unexpected("")),
+            _ => {
+                self.advance();
+                let mut args = Vec::new();
+                if self.eat("(") {
+                    args.push(self.pipe()?);
+                    while self.eat(";") {
+                        args.push(self.pipe()?);
+                    }
+                    self.need(")")?;
+                }
+                Ok(match (word, args.len()) {
+                    ("null", 0) => Ast::Const(Value::Null),
+                    ("true", 0) => Ast::Const(Value::Bool(true)),
+                    ("false", 0) => Ast::Const(Value::Bool(false)),
+                    _ => call(word, move args, at),
+                })
+            }
+        }
+    }
+
+    fn rest_of_if(mut self) -> Parsed<Ast> {
+        let cond = self.pipe()?;
+        self.need_word("then")?;
+        let then = self.pipe()?;
+        let other = if self.is_word("elif") {
+            self.advance();
+            return Ok(Ast::If { cond: boxed(move cond), then: boxed(move then), other: Some(boxed(self.rest_of_if()?)) });
+        } else if self.is_word("else") {
+            self.advance();
+            Some(boxed(self.pipe()?))
+        } else {
+            None
+        };
+        self.need_word("end")?;
+        Ok(Ast::If { cond: boxed(move cond), then: boxed(move then), other })
+    }
+
+    fn object(mut self) -> Parsed<Ast> {
+        self.need("{")?;
+        let mut entries = Vec::new();
+        while !self.is("}") {
+            let at = self.start;
+            // A key alone takes the value from the input, or is a variable's name and value.
+            let (key, alone) = match self.token.clone() {
+                Token::Var(name) if name == "__loc__" => {
+                    self.advance();
+                    (text("__loc__"), Some(Ast::Const(self.location(at))))
+                }
+                Token::Var(name) => {
+                    self.advance();
+                    (text(&name), Some(Ast::Var { name: Rc::from(name.as_str()), at }))
+                }
+                Token::Word(word) => {
+                    self.advance();
+                    (text(&word), Some(Ast::Index { of: boxed(Ast::Dot), key: boxed(text(&word)) }))
+                }
+                Token::Number(number) => {
+                    self.advance();
+                    (Ast::Const(parse_number(&number)), None)
+                }
+                Token::Quote => {
+                    let key = self.string(None)?;
+                    (key.clone(), Some(Ast::Index { of: boxed(Ast::Dot), key: boxed(move key) }))
+                }
+                Token::Format(name) => {
+                    self.advance();
+                    let key = self.string(Some(Rc::from(name.as_str())))?;
+                    (key.clone(), Some(Ast::Index { of: boxed(Ast::Dot), key: boxed(move key) }))
+                }
+                Token::Sign("(") => {
+                    self.advance();
+                    let key = self.pipe()?;
+                    self.need(")")?;
+                    (key, None)
+                }
+                Token::Sign(_) | Token::Field(_) | Token::End | Token::Bad(_) => return Err(self.unexpected("'}'")),
+            };
+            if let Ast::Const(value) = &key {
+                if value.as_str().is_none() {
+                    let what = format!("Cannot use {} as object key", value.said());
+                    return Err(SyntaxError { what, start: at + 1, end: at + 2 });
+                }
+            }
+            let given = self.is(":");
+            let value = match alone.filter(|_| !given) {
+                Some(value) => value,
+                None => {
+                    self.need(":")?;
+                    let first = self.alternative()?;
+                    let mut value = first;
+                    while self.eat("|") {
+                        let next = self.alternative()?;
+                        value = Ast::Pipe(boxed(move value), boxed(move next));
+                    }
+                    value
+                }
+            };
+            entries.push((key, value));
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.need("}")?;
+        Ok(Ast::Object(entries))
+    }
+
+    /// The string whose opening quote is the token at hand.
+    fn string(mut self, move format: Option<Rc<str>>) -> Parsed<Ast> {
+        if self.token != Token::Quote {
+            return Err(self.unexpected("QQSTRING_START"));
+        }
+        let mut parts = Vec::new();
+        let mut plain = String::new();
+        let mut at = self.end;
+        loop {
+            let rest = &self.text[at..];
+            let Some(ch) = rest.chars().next() else {
+                self.last_start = self.start;
+                self.last = self.start + 1;
+                self.scan_from(at);
+                return Err(self.unexpected("QQSTRING_TEXT or QQSTRING_INTERP_START or QQSTRING_END"));
+            };
+            if ch == '"' {
+                break;
+            }
+            if ch != '\\' {
+                plain.push(ch);
+                at += ch.len_utf8();
+                continue;
+            }
+            if rest.starts_with("\\(") {
+                if !plain.is_empty() {
+                    parts.push(Part::Plain(std::mem::take(&mut plain)));
+                }
+                self.scan_from(at + 2);
+                let value = self.pipe()?;
+                if !self.is(")") {
+                    return Err(self.unexpected("QQSTRING_INTERP_END or '|' or ','"));
+                }
+                parts.push(Part::Value(value));
+                at = self.end;
+                continue;
+            }
+            let (ch, end) = crate::read::escape(self.text, at).ok_or_else(|| SyntaxError { what: "Invalid escape".to_string(), start: at, end: at + 2 })?;
+            plain.push(ch);
+            at = end;
+        }
+        self.end = at + 1;
+        self.advance();
+        if parts.is_empty() {
+            return Ok(text(&plain));
+        }
+        if !plain.is_empty() {
+            parts.push(Part::Plain(plain));
+        }
+        Ok(Ast::Text { format, parts })
+    }
+}
+
+fn is_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "def" | "if" | "then" | "elif" | "else" | "end" | "as" | "reduce" | "foreach" | "try" | "catch" | "label" | "import" | "include" | "and" | "or" | "__loc__"
+    )
+}
+
+/// `term?`: an error of the last step alone is nothing. `.a.b?` still says that `.a` is wrong.
+fn forgiven(move term: Ast) -> Ast {
+    let quiet = |step: Ast| Ast::Try { body: boxed(move step), catch: None };
+    if !matches!(term, Ast::Each(_) | Ast::Index { .. } | Ast::Slice { .. }) {
+        return quiet(move term);
+    }
+    let mut steps = Vec::new();
+    let mut fixed = |key: Box<Ast>, name: &'static str| {
+        if matches!(*key, Ast::Const(_)) {
+            return key;
+        }
+        steps.push((name, key));
+        boxed(Ast::Var { name: Rc::from(name), at: 0 })
+    };
+    let (of, step) = if let Ast::Index { of, key } = move term {
+        (of, Ast::Index { of: boxed(Ast::Dot), key: fixed(move key, "?key") })
+    } else if let Ast::Slice { of, from, to } = move term {
+        (of, Ast::Slice { of: boxed(Ast::Dot), from: from.map(|key| fixed(move key, "?from")), to: to.map(|key| fixed(move key, "?to")) })
+    } else if let Ast::Each(of) = move term {
+        (of, Ast::Each(boxed(Ast::Dot)))
+    } else {
+        (boxed(Ast::Dot), Ast::Dot)
+    };
+    let step = quiet(move step);
+    let mut whole = if matches!(*of, Ast::Dot) { step } else { Ast::Pipe(move of, boxed(move step)) };
+    // A key belongs to the input of the whole term, so what it gives here is kept for the step.
+    for (name, source) in move steps {
+        whole = Ast::Bind { source, patterns: vec![Pattern::Var(Rc::from(name))], body: boxed(move whole) };
+    }
+    whole
+}
