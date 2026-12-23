@@ -1,3 +1,5 @@
+//! Store reflected rows in a single slab of columns. Use reflect for type information alone.
+//!
 //! Single-slab columns for plain structs with a verified [`SoaRow`] layout.
 //! Dense columns reserve exactly one element per logical row of capacity.
 //! Only boolean columns round up to whole words, with one bit per row.
