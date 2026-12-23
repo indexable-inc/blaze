@@ -49,7 +49,7 @@ blaze test
 blaze run
 ```
 
-Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` gives each self-contained test its own clock, random seed and environment. Once it passes, Blaze skips it until something it uses changes. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
+Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` gives each self-contained test its own clock, random seed, environment and empty temporary directory. Blaze remembers what the test read, including missing files, and skips a passing test until its code or inputs change. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
 
 `blaze build -o app` writes a runnable JIT executable.
 
@@ -62,11 +62,13 @@ What we want from Blaze. A tick means that a check or a test in this repository 
 **Tests**
 
 - [x] A passing test that depends only on its code and fixed inputs runs again only when one of them changes
-- [x] A test that uses files, the network, threads or other programs runs every time with the real clock, randomness and environment. `blaze test --why` explains why
+- [x] Changes to file contents, directory entries and missing files rerun the tests that read them
+- [x] Tests can write in their private temporary directory. Writes elsewhere make the test run every time
+- [x] Tests that use file times, inode numbers, the network, threads or other programs run every time. `blaze test --why` explains why
 - [x] `blaze test --rerun` runs everything, and a failure there clears the earlier pass
-- [ ] A lazily set value doesn’t make a test run again only because a test that uses files shares it
+- [ ] A lazily set value doesn’t make a test run again only because a test that runs every time shares it
 - [x] Self-contained tests get repeatable random numbers, a private environment and a clock that advances through sleep without waiting
-- [ ] Tests get simulated files and network access so they can be skipped too
+- [ ] Tests get simulated network access so they can be skipped too
 - [ ] `blaze test` changes a function on purpose and lists the tests that don’t notice
 
 **The edit loop**
