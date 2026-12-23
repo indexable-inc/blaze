@@ -1,3 +1,5 @@
+//! Name Blaze state files. Use roots to check what a run may access.
+//!
 //! Single canonical home for every Blaze checkout-state and home-shelf path under `.blaze/`.
 //!
 //! Built on [`ConstPath`]: a compile-time validated, zero-dependency, zero-`unsafe` relative path

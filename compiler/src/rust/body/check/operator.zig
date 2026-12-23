@@ -485,6 +485,15 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
         switch (c.ts.get(base)) {
             .tuple => |tuple| {
                 const text = c.q.text(x.name);
+                if (tuple.names != .empty) {
+                    var names = std.mem.splitScalar(u8, c.q.text(tuple.names)[1..], ',');
+                    for (c.ts.items(tuple.elems), 0..) |elem, i| {
+                        if (!std.mem.eql(u8, text, names.next().?)) continue;
+                        c.resolution[@backingInt(e)] = .{ .field = @intCast(i) };
+                        return elem.term();
+                    }
+                    return c.fault(e, .no_field, base, .err);
+                }
                 if (text.len > 1 and text[0] == '0') return c.fault(e, .no_field, base, .err);
                 for (text) |ch| if (!std.ascii.isDigit(ch)) return c.fault(e, .no_field, base, .err);
                 const i = std.fmt.parseUnsigned(u32, text, 10) catch return c.fault(e, .no_field, base, .err);

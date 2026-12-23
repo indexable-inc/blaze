@@ -29,6 +29,7 @@ const entries = [_]Entry{
     .{ .name = "probes", .writer = "project/prober.zig", .apart = &.{ "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
     // What these ask of the stages above them goes through `DB.Above`, and `types/asked.zig` keeps the answers.
     .{ .name = "checked", .writer = "rust/body/stored.zig", .apart = &(above_bodies ++ .{"rust/flow/"}), .also = &.{"project/bodies.zig"} },
+    .{ .name = "contracts", .writer = "rust/flow/contracts.zig", .apart = &above_bodies, .also = &.{"project/bodies.zig"} },
     .{ .name = "graphs", .writer = "rust/flow/stored.zig", .apart = &above_bodies, .also = &.{"project/bodies.zig"} },
     // Which instances a crate needs and what becomes of each. Bodies and graphs reach these stages through `DB.Above`, and
     // `ladder/carry.zig` compares what came through it. The unseen files give them that, and `flow.family` for the bodies
@@ -187,10 +188,20 @@ fn digest(t: *Tree, e: Entry) !?[32]u8 {
     return out;
 }
 
-fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), src: S, comptime crate: S, names: []const S) !void {
+fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), packages: S, comptime crate: S, names: []const S) !void {
+    const project = try std.fs.path.join(a, &.{ packages, "..", "project.bl" });
+    var why: S = "";
+    const known = @import("src/rust/package/project_file.zig").parse(a, try std.Io.Dir.cwd().readFileAlloc(io, project, a, .limited(1 << 20)), &why) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ project, why });
+        return err;
+    };
+    for (known.older) |older| if (std.mem.eql(u8, older.package, crate)) {
+        std.debug.print("project.bl: {s} is a dependency of each cell, so it cannot be in `older`\n", .{crate});
+        return error.WrongEmbeddedEdition;
+    };
     try text.print(a, "pub const {s} = [_]struct {{ name: []const u8, text: []const u8 }}{{\n", .{crate});
     for (names) |name| {
-        const path = try std.fs.path.resolve(a, &.{ src, "../../packages/" ++ crate ++ "/src", name });
+        const path = try std.fs.path.join(a, &.{ packages, crate, "src", name });
         const source: S = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err| {
             std.debug.print("sources: {s}: {t}\n", .{ path, err });
             return err;
@@ -214,17 +225,20 @@ pub fn main(init: std.process.Init) !u8 {
         };
         return error.UnknownEntry;
     }
-    if (args.len != 4) return error.Usage;
+    const keep_bounds = args.len == 5 and std.mem.eql(u8, args[4], "--keep-bounds");
+    if (args.len != 4 and !keep_bounds) return error.Usage;
     _ = try std.SemanticVersion.parse(args[3]);
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(a, "//! Written by sources.zig.\n");
+    try text.print(a, "pub const keep_bounds = {};\n", .{keep_bounds});
     try text.print(a, "pub const version = \"{s}\";\n", .{args[3]});
-    try @import("catalog.zig").emit(a, init.io, try std.fs.path.resolve(a, &.{ args[1], "../../packages" }), &text);
+    const packages = try std.fs.path.resolve(a, &.{ args[1], "../../packages" });
+    try @import("catalog.zig").emit(a, init.io, packages, &text);
     // Both build.zig and dev fast run this generator with compiler/src as SRC.
-    try embedCrate(a, init.io, &text, args[1], "session", &.{ "live.bl", "describe.bl", "sample.bl" });
-    try embedCrate(a, init.io, &text, args[1], "rows", &.{ "lib.bl", "code.bl", "query.bl", "files.bl", "project.bl", "plan.bl", "explain.bl", "storage.bl", "lines.bl", "edit.bl", "channel.bl" });
-    try embedCrate(a, init.io, &text, args[1], "channel", &.{ "lib.bl", "codec.bl", "storage.bl", "frame.bl" });
-    try embedCrate(a, init.io, &text, args[1], "view", &.{"call.bl"});
+    try embedCrate(a, init.io, &text, packages, "session", &.{ "live.bl", "describe.bl", "sample.bl", "report.bl", "arguments.bl" });
+    try embedCrate(a, init.io, &text, packages, "rows", &.{ "lib.bl", "code.bl", "query.bl", "files.bl", "project.bl", "plan.bl", "explain.bl", "storage.bl", "lines.bl", "edit.bl", "channel.bl" });
+    try embedCrate(a, init.io, &text, packages, "channel", &.{ "lib.bl", "codec.bl", "storage.bl", "frame.bl" });
+    try embedCrate(a, init.io, &text, packages, "view", &.{"call.bl"});
     var bad = false;
     for (entries) |e| {
         const d = try digest(&tree, e) orelse {
@@ -238,7 +252,9 @@ pub fn main(init: std.process.Init) !u8 {
         std.mem.sortUnstable(S, names.keys(), {}, less);
         for (names.keys()) |name| try text.print(a, " {s},", .{name});
         try text.appendSlice(a, " };\n");
-        try text.print(a, "pub const {s}: [32]u8 = .{any};\n", .{ e.name, d });
+        // A differential build must never read or supply an optimized graph or object.
+        const key = if (keep_bounds) hash(&("keep-bounds".* ++ d)) else d;
+        try text.print(a, "pub const {s}: [32]u8 = .{any};\n", .{ e.name, key });
     }
     if (bad) return 1;
     var out = try std.Io.Dir.cwd().createFileAtomic(init.io, args[2], .{ .replace = true });

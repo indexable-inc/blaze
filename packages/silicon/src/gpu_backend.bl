@@ -1,13 +1,9 @@
-//! Bounded bstd GPU capability backed by shared Metal buffers and live command buffers.
+//! Bounded runtime GPU capability backed by shared Metal buffers and live command buffers.
 
-use bstd::gpu::{
-    AccelStructId, BindingAccess, GpuBackend, GpuBufId, GpuDispatchKind, GpuDispatchNeed,
-    GpuDispatchOutcome, GpuDispatchStatus, GpuError, GpuLimits, MAX_SAFE_BINDINGS, MAX_UNIFORM_BYTES,
-    SafeKernelRef, SubmissionId,
-};
-use bstd::int::Int;
-use bstd::machine::{Handler, Perform};
-use bstd::vec::FixedVec;
+use blaze_gpu_device::{AccelStructId, BindingAccess, GpuBackend, GpuBufId, GpuDispatchKind, GpuDispatchNeed, GpuDispatchOutcome, GpuDispatchStatus, GpuError, GpuLimits, MAX_SAFE_BINDINGS, MAX_UNIFORM_BYTES, SafeKernelRef, SubmissionId};
+use blaze_int::Int;
+use blaze_machine::{Handler, Perform};
+use blaze_own::FixedVec;
 use blaze_core::lock::Lock;
 use blaze_text::{PutDisplay, Writes};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -154,7 +150,7 @@ impl MetalBackendState {
     }
 }
 
-/// Live Metal implementation of the bstd GPU capability. Register shaders only from a trusted host.
+/// Live Metal implementation of the runtime GPU capability. Register shaders only from a trusted host.
 /// Shaders must access only declared resources and stay within their bounds.
 /// Use `GpuBuf::with_unified_slice` or `GpuBuf::with_unified_slice_mut` for
 /// zero-copy access. Guard-returning APIs depend on public release-by-ID
@@ -219,7 +215,7 @@ impl MetalGpuBackend {
         spec: &MetalKernelSpec<'_>,
     ) -> Result<Option<MetalPipelineCacheStats>, SiliconError> {
         if spec.uniform_slot.is_some_and(|slot| usize::from(slot) >= MAX_SAFE_BINDINGS) {
-            return Err(invalid("Metal uniform slot exceeds bstd's binding range"));
+            return Err(invalid("Metal uniform slot exceeds the runtime's binding range"));
         }
         if (spec.kernel_ref.uniform_schema_hash() != 0) != spec.uniform_slot.is_some() {
             return Err(invalid("Metal uniform slot must match the verified kernel's uniform schema"));

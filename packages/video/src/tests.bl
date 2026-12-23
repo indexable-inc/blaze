@@ -1,4 +1,4 @@
-//! `bstd::video::mp4`: the muxer's bytes, read back by a box parser written here (not the
+//! `blaze_video::mp4`: the muxer's bytes, read back by a box parser written here (not the
 //! muxer's writer, so a mistake in one is not repeated in the other).
 //!
 //! - Every box nests exactly (each child's size sums to its parent's), in both layouts, and the

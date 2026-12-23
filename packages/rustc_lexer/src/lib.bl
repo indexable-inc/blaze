@@ -1,3 +1,5 @@
+//! Tokenize Rust source. Use lex for bulk byte scans and syntax-tree to retain structure.
+//!
 //! Low-level Rust lexer.
 //!
 //! The idea with `rustc_lexer` is to make a reusable library,

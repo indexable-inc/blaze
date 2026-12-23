@@ -65,12 +65,12 @@ impl Clock {
     fn local(secs: u64) -> Option<Self> {
         let tm = crate::app::archive::local_time(secs)?;
         Some(Self {
-            day: i64::try_from(secs).ok()?.checked_add(i64::from(tm.tm_gmtoff))?.div_euclid(86_400),
-            wday: usize::try_from(tm.tm_wday.clamp(0, 6)).ok()?,
-            mon: usize::try_from(tm.tm_mon.clamp(0, 11)).ok()?,
-            mday: tm.tm_mday,
-            hour: tm.tm_hour,
-            min: tm.tm_min,
+            day: i64::try_from(secs).ok()?.checked_add(i64::from(tm.gmtoff))?.div_euclid(86_400),
+            wday: usize::try_from(tm.wday.clamp(0, 6)).ok()?,
+            mon: usize::try_from(tm.mon.clamp(0, 11)).ok()?,
+            mday: tm.mday,
+            hour: tm.hour,
+            min: tm.min,
         })
     }
 }
@@ -204,6 +204,7 @@ pub(in crate::app) struct ShotPlan {
 }
 
 impl Drop for ShotPlan {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.windows, cap::Vec::new()).drop_with(self.alloc.local());
     }
@@ -293,9 +294,9 @@ mod tests {
         let ws = shot_plan("5h=0.08,week=0.79", 1_000, a())?;
         assert_eq!(ws.windows.as_slice().iter().map(|w| (w.name.as_str(), w.warn, w.limited, w.resets_at)).collect::<Vec<_>>(), [("5h", false, false, Some(8_200)), ("week", true, false, Some(260_200))]);
         assert!(shot_plan("week=1!", 0, a())?.windows.as_slice().first().is_some_and(|w| w.limited));
-        let error = bstd::test::expect_err(shot_plan("5h=0.2,week=bad", 0, a()));
-        assert!(error.contains(&bstd::test::expect_err("bad".parse::<f64>()).to_string()));
-        assert!(bstd::test::expect_err(shot_plan("week", 0, a())).contains("week"));
+        let error = blaze_assert::test_asserts::expect_err(shot_plan("5h=0.2,week=bad", 0, a()));
+        assert!(error.contains(&blaze_assert::test_asserts::expect_err("bad".parse::<f64>()).to_string()));
+        assert!(blaze_assert::test_asserts::expect_err(shot_plan("week", 0, a())).contains("week"));
         Ok(())
     }
 }

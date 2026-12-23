@@ -2,7 +2,7 @@
 //! read fixed-layout records and headers in place (a store's records, an image's tables, an
 //! object file's headers). It is here so the crates below
 //! `blaze-format` (`blaze-core`, the runtimes linked into a patched program, the syntax tree)
-//! read with it too; a sequence of fields is `blaze_format::cursor::Reader`'s.
+//! read with it too; a sequence of fields is `blaze_format_core::cursor::Reader`'s.
 //!
 //! [`get_u32`] and its kin are checked: `None` when the bytes end first, at any offset (no
 //! overflow).

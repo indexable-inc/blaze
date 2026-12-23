@@ -254,20 +254,17 @@ pub const Old = struct {
 
 /// Stands between one database and `mono.above`.
 pub const Watch = struct {
-    above: Above = .{
-        .checked = &checked,
-        .graph = &graph,
-        .closures = &closures,
-        .opaques = &opaques,
-        .held = &held,
-        .revealed = &revealed,
-        .errors = &errors,
-        .constant = real.constant,
-        .left = real.left,
-        .literal = real.literal,
-        .judge = real.judge,
-        .dismiss = real.dismiss,
-        .keeps = real.keeps,
+    // Forward every query except the answers this ledger watches.
+    above: Above = blk: {
+        var hooks = real;
+        hooks.checked = &checked;
+        hooks.graph = &graph;
+        hooks.closures = &closures;
+        hooks.opaques = &opaques;
+        hooks.held = &held;
+        hooks.revealed = &revealed;
+        hooks.errors = &errors;
+        break :blk hooks;
     },
     answers: *Answers,
     /// By the number of the crate.
@@ -363,6 +360,7 @@ pub const Watch = struct {
                     .faults => |f| try value(&w, a, f),
                     .refused => |r| try value(&w, a, refusal(r)),
                 },
+                .contracts => try value(&w, a, @as(*const @import("../rust/flow/contracts.zig").Answer, @ptrCast(@alignCast(answer.body))).*),
                 .graph => switch (@as(*const graphs.Graph, @ptrCast(@alignCast(answer.body))).*) {
                     .family => |*f| try (try plain(a, f)).write(&w, a, 0, false),
                     .fault => |f| try value(&w, a, f),

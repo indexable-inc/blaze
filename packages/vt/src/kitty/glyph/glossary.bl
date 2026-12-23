@@ -181,6 +181,7 @@ impl fmt::Debug for Glossary<'_> {
 }
 
 impl Drop for Glossary<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.entries, BTreeMap::new()).drop_with(self.alloc);
         replace_linear(&mut self.order, BTreeMap::new()).drop_with(self.alloc);

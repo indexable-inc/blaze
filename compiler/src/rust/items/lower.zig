@@ -199,6 +199,41 @@ fn placeholder(q: anytype, d: Def, c: *Context, n: Index, sort: ty.Sort) Error!t
     return q.fail(d, "E0121: an anonymous parameter requires a function input or an impl header");
 }
 
+pub const Column = struct {
+    name: []const u8,
+    value: ty.Ty,
+    index: usize,
+
+    fn before(_: void, a: Column, b: Column) bool {
+        const order = std.mem.order(u8, a.name, b.name);
+        return if (order == .eq) a.index < b.index else order == .lt;
+    }
+};
+
+/// A leading comma distinguishes an empty record from the unit tuple.
+/// Field names are identifiers and therefore never contain commas.
+pub fn recordType(q: anytype, d: Def, columns: []Column, path: []const u8) Error!ty.Ty {
+    std.mem.sort(Column, columns, {}, Column.before);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(q.a);
+    const values = try q.a.alloc(ty.Arg, columns.len);
+    defer q.a.free(values);
+    try names.append(q.a, ',');
+    for (columns, values, 0..) |column, *arg, i| {
+        if (i != 0) {
+            if (std.mem.eql(u8, column.name, columns[i - 1].name)) {
+                const msg = try std.fmt.allocPrint(q.a, "E0124 {s}Record[{d}].name: duplicate field `{s}`", .{ path, column.index, column.name });
+                defer q.a.free(msg);
+                return q.fail(d, msg);
+            }
+            try names.append(q.a, ',');
+        }
+        try names.appendSlice(q.a, column.name);
+        arg.* = .of(.ty, column.value);
+    }
+    return q.types.make(.{ .tuple = .{ .elems = try q.types.list(values), .names = try q.symbol(names.items) } });
+}
+
 pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     const tr = &q.source(d).tree;
     const object = c.object;
@@ -215,6 +250,21 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_array => |x| return q.types.make(.{ .array = .{ .elem = try lower(q, d, c, x.elem), .len = try constant(q, d, c, x.len, .usize) } }),
         .ty_union => |x| return @import("unions.zig").lower(q, d, c, x.elems),
         .ty_via => |x| return @import("witness.zig").lower(q, d, c, x),
+        .ty_record => |x| {
+            const fields = try q.a.alloc(Column, x.elems.len);
+            defer q.a.free(fields);
+            for (tr.list(x.elems), fields, 0..) |child, *field, i| {
+                const name = q.source(d).tokens.text.at(@backingInt(tr.token(child)));
+                const member = tr.as(.field, child);
+                const value = try lower(q, d, c, member.ty);
+                if (member.default != .none) {
+                    if (!c.input and q.kind(d) != .type_alias) return q.fail(d, "record defaults require a parameter or type alias");
+                    try q.expectConst(d, member.default, value);
+                }
+                field.* = .{ .name = q.text(name), .value = value, .index = i };
+            }
+            return recordType(q, d, fields, "");
+        },
         .ty_tuple => |x| {
             if (x.elems.len == 0) return .unit;
             var buf: [12]ty.Arg = undefined;
@@ -243,10 +293,34 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_dyn => unreachable, // `object` answers it
         .ty_fn => return @import("signature.zig").pointer(q, d, c, n),
         .ty_macro => return q.macroType(d, n, c),
+        .ty_const => |x| {
+            const desc = q.lang(.blaze_type_desc) orelse return q.failAt(d, n, "expected a TypeDesc language item");
+            const above = q.db.above orelse return q.gap(d, "constant type evaluation");
+            const term = try constant(q, d, c, x.value, try q.typeOf(desc));
+            const value = q.types.get(term);
+            if (value != .ct_unevaluated) return q.failAt(d, n, "expected a TypeDesc block");
+            const call = value.ct_unevaluated;
+            const flags = q.types.flags(call.args);
+            if (flags.has_param or flags.has_placeholder or flags.has_infer) {
+                const projection_trait = q.lang(.blaze_described) orelse return q.gap(d, "missing description projection");
+                const members = (try q.trait(projection_trait)).items;
+                if (members.len != 1 or q.kind(members[0]) != .assoc_type) return q.failAt(d, n, "expected one associated type for descriptions");
+                const inputs = try q.types.list(&.{ .of(.ty, try q.typeOf(desc)), .of(.const_, term) });
+                return q.types.make(.{ .alias = .{ .kind = .projection, .def = members[0], .args = inputs } });
+            }
+            const args = fold.erase(q.types, call.args) catch |err| return q.failed(d, err);
+            return above.described(q, call.def, args);
+        },
         .ty_typeof => return q.fail(d, "E0516"),
         .ty_unsafe_binder => return q.gap(d, "unsafe type binder"),
         .ty_pattern => |x| {
-            const base = try lower(q, d, c, x.ty);
+            // The inequality belongs to the binding. Its value travels as a count.
+            if (tr.measure(n) != null) {
+                const first = q.source(d).tokens.text.at(@backingInt(tr.token(n)));
+                if (!std.mem.eql(u8, q.text(first), "0")) return q.fail(d, "start a measured count range at 0");
+                return .usize;
+            }
+            const base: ty.Ty = if (x.ty == .none) .usize else try lower(q, d, c, x.ty);
             if (x.non_null.unwrap() != null) {
                 // A parameter gets its pointer from the instance: layout checks it there.
                 switch (q.types.tag(base)) {
@@ -460,7 +534,7 @@ const Captures = struct {
                 try self.add(q, if (x.lifetime.unwrap()) |lt| src.tokens.text.at(@backingInt(lt)) else try q.symbol("'_"));
                 try self.visit(q, d, x.ty);
             },
-            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
+            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_record, .field, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
                 const binds = self.binds;
                 defer self.binds = binds;
                 if (tag == .path and @import("generics.zig").omitted(q, d, n) != 0) try self.add(q, try q.symbol("'_"));

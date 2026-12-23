@@ -6,7 +6,7 @@ use alloc::{borrow::ToOwned, string::String, string::ToString};
 use core::{alloc::Allocator, fmt};
 use alloc::alloc::Global;
 
-use blaze_format::SpanRef;
+use blaze_format_core::SpanRef;
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, Erased, cap::Vec};
 

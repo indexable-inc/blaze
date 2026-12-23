@@ -1,10 +1,10 @@
 //! The wire between a hosted program and its host: a versioned `#[repr(C)]` table of function pointers the host hands to the
 //! program's `bstd_hosted_start`, and the plain answer every entry returns.
 //!
-//! Under `blaze run` the parent process already holds a complete driver (blaze is a bstd
-//! program), so a program blaze compiled carries none of its own: its `bstd::io::Io` is
-//! backed by `bstd::guest`, which forwards each reach to this table, and the host answers
-//! from its driver (`bstd::hosting`). Every way of holding a run (record, replay, fake, dry,
+//! Under `blaze run` the parent process already holds a complete driver (blaze is a runtime
+//! program), so a program blaze compiled carries none of its own: its `blaze_runtime::io::Io` is
+//! backed by `blaze_runtime::guest`, which forwards each reach to this table, and the host answers
+//! from its driver (`blaze_entry::hosting`). Every way of holding a run (record, replay, fake, dry,
 //! ask) is then the host wrapping its driver, with no change to the program.
 //!
 //! **Shape.** A hot reach (a write to a standard stream, a clock reading, an argument, a grant,
@@ -175,12 +175,12 @@ pub struct HostTable {
     /// exchange; the answer's value is its length. [`code::END`] past the last.
     pub arg: unsafe extern "C" fn(host: *mut c_void, index: u64) -> Answer,
     /// Whether the run grants the parameter named `exchange[name_at..][..name_len]` of the
-    /// kind named `exchange[kind_at..][..kind_len]` (`bstd::grant::Kind::name`):
+    /// kind named `exchange[kind_at..][..kind_len]` (`blaze_entry::grant::Kind::name`):
     /// [`code::OK`] or [`code::REFUSED`].
     pub grant: unsafe extern "C" fn(host: *mut c_void, kind_at: usize, kind_len: usize, name_at: usize, name_len: usize) -> Answer,
     /// The escape: the effect encoded at `exchange[at..at + len]`, waited for by the host
     /// within `budget_ns`; its completion encoded at the start of the exchange, the answer's
-    /// value its length (`bstd::guest` holds the encoding).
+    /// value its length (`blaze_runtime::guest` holds the encoding).
     pub effect: unsafe extern "C" fn(host: *mut c_void, at: usize, len: usize, budget_ns: u64) -> Answer,
     /// The run ends with `status`: the host flushes what it holds and ends it. It does not
     /// return; a host that runs the program on its own stack (a test) unwinds through it,

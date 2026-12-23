@@ -1,4 +1,4 @@
-//! Memory is explicit (packages/runtime/std.md, "Memory is explicit"): what bstd hands back
+//! Memory is explicit (packages/runtime/std.md, "Memory is explicit"): what runtime hands back
 //! is made in an allocator its caller handed in.
 //!
 //! | allocator | from | lives |
@@ -13,14 +13,14 @@
 //! [`Bytes::try_extend`] reports [`Stopped::OutOfMemory`] naming the arena. A collection the
 //! caller makes in an arena itself (`Vec::new_in(arena.alloc())`) must grow through its
 //! `try_` forms (`try_reserve`): an infallible growth past the limit is `alloc`'s allocation
-//! failure, until bstd's own collections (S4) turn it into the task's failure.
+//! failure, until runtime's own collections (S4) turn it into the task's failure.
 //!
 //! The rest of blaze-mem's allocators by lifetime are re-exported here as they are: a
-//! request's arena ([`RequestArena`], blaze-mem's `Arena`, named so beside bstd's own
+//! request's arena ([`RequestArena`], blaze-mem's `Arena`, named so beside runtime's own
 //! [`Arena`]), pools and their caches, slabs with generational handles, revisions, regions and
 //! the vectors over them, kept blocks, the subsystem [`Tag`]s, and owned text in an allocator
 //! ([`String`], [`format_in!`]). The functions of blaze-mem that reach a frame through the
-//! thread (`frame::current`, `frame::task`) are left out: in bstd the frame is `cx.frame()`.
+//! thread (`frame::current`, `frame::task`) are left out: in runtime the frame is `cx.frame()`.
 //!
 //! # The allocator a function takes
 //!
@@ -30,15 +30,15 @@
 //! | [`Erased`] | an allocator with no header of its own | its header and the allocator: `Erased::new(cx.frame()).handle()` is an [`Alloc`] |
 //! | [`SharedAlloc`] | an [`Alloc`] in a value that crosses threads | the same word, made only from a `Sync` allocator; `shared.local()` is an [`Alloc`] |
 //!
-//! These are blaze-own's handles. They are here, not in a `bstd::alloc`, because bstd's root
+//! These are blaze-own's handles. They are here, not in a `blaze_runtime::alloc`, because runtime's root
 //! links `alloc` as `extern crate alloc`, whose name a module of the root cannot take.
-//! `Alloc::global()` is not a bstd path: a program's allocator is handed down from its entry.
+//! `Alloc::global()` is not a runtime path: a program's allocator is handed down from its entry.
 //!
 //! # The heap is a grant
 //!
 //! Memory that outlives every task (a `'static` store, a pinned box) is the process's heap,
-//! [`Heap`]: a `main` or a `#[bstd::test]` names it in its signature (`heap: Heap`) and its
-//! entry hands it over, as it hands `out: Out` (D120). Nothing else makes one: bstd's entry
+//! [`Heap`]: a `main` or a `#[blaze_entry::test]` names it in its signature (`heap: Heap`) and its
+//! entry hands it over, as it hands `out: Out` (D120). Nothing else makes one: runtime's entry
 //! takes the process's heap in one function (`entry::process_heap`) and nowhere else, so a
 //! function that allocates for the long term says so by taking a `Heap` (or the [`Alloc`] it
 //! gives) from its caller.
@@ -53,7 +53,7 @@ pub use blaze_own::{
     swap_linear, take_option, with_alloc, with_brand,
 };
 /// blaze-own's arena handle, the one the `Frame*` containers take first (`v.push(&arena, x)`),
-/// named so beside bstd's own [`Arena`] (a named arena with a limit, whose handle it is:
+/// named so beside runtime's own [`Arena`] (a named arena with a limit, whose handle it is:
 /// [`Arena::as_arena`]), as [`RequestArena`] is.
 pub use blaze_own::Arena as FrameArena;
 pub use blaze_own::pod::{
@@ -66,6 +66,15 @@ pub use blaze_mem::{
     Tag, format_in, page_size,
 };
 pub use blaze_mem::Arena as RequestArena;
+
+/// Make a scratch [`Frame`] with a byte reserve of `limit` for callers without a task context.
+#[blaze::bound_root = "A host supplies the byte limit for a scratch frame outside a task."]
+#[inline]
+#[track_caller]
+pub fn scratch_frame(limit: usize) -> Result<Frame, MemError> {
+    Frame::with_reserve(limit, Tag::Other)
+}
+
 pub mod fast;
 pub use fast::{
     KindSet, interp_search_by_prefix, simd_count_byte, simd_find_byte_any4,
@@ -73,7 +82,8 @@ pub use fast::{
 };
 
 use blaze_own::{AllocFailure, Vec};
-use crate::{Plant, Stopped, io::Io};
+use blaze_stop::Stopped;
+use crate::{Plant, io::Io};
 
 pub(crate) use blaze_own::allocation_bytes;
 
@@ -91,7 +101,7 @@ pub const TASK_FRAME: usize = 64 << 20;
 
 /// The process's heap, as a grant (D120): one word, `Copy`; each call goes to the global
 /// allocator through blaze-own's handle (two loads and an indirect call). What `main` or a
-/// `#[bstd::test]` names as `heap: Heap`; it fills itself ([`crate::grant::Kind::Heap`]).
+/// `#[blaze_entry::test]` names as `heap: Heap`; it fills itself ([`blaze_entry::grant::Kind::Heap`]).
 ///
 /// It is the allocator for what lives as long as the program: a `'static` store
 /// (`heap.alloc()`, an `Alloc<'static>`), a value that crosses threads (`heap.shared()`), and
@@ -105,9 +115,8 @@ pub struct Heap {
 }
 
 impl Heap {
-    /// The grant over `heap`: made only by bstd's entries (`entry::process_heap`), so holding
-    /// one is the proof it was handed down.
-    pub(crate) const fn of(heap: &'static blaze_own::Heap) -> Heap {
+    /// Turn a heap already supplied by the entry or test into a grant over the same allocator.
+    pub const fn of(heap: &'static blaze_own::Heap) -> Heap {
         Heap { heap }
     }
 
@@ -128,7 +137,7 @@ impl Heap {
     }
 
     /// blaze-own's heap this grant is, for an API that takes `&'static blaze_own::Heap` (a
-    /// crate below bstd: blaze-fetch's `FetchEnv::heap`, blaze-cli's `request`).
+    /// crate below runtime: blaze-fetch's `FetchEnv::heap`, blaze-cli's `request`).
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -345,7 +354,7 @@ impl core::fmt::Debug for Bytes<'_> {
     }
 }
 
-/// Hands out named arenas, each with a limit: from [`Io::mem`].
+/// Hands out named arenas, each with a limit: from [`crate::mem::Mem::of`].
 #[derive(Clone)]
 pub struct Mem {
     io: Io,
@@ -355,7 +364,7 @@ impl Mem {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Mem {
+    fn new(io: Io) -> Mem {
         Mem { io }
     }
 
@@ -363,7 +372,7 @@ impl Mem {
     pub fn arena(&self, name: &'static str, limit: usize) -> Result<Arena, Stopped> {
         let reserve = match self.io.plant() {
             Plant::ArenaUnlimited => TASK_FRAME,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => limit,
+            Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => limit,
         };
         let frame = Frame::with_reserve(reserve, Tag::Other)
             .map_err(|_| Stopped::OutOfMemory { arena: name, asked: limit })?;
@@ -413,7 +422,7 @@ impl Arena {
     }
 
     /// The arena's frame itself, its limit kept: for an owner that shares it between a
-    /// collection and its elements (`bstd::eval`'s generations).
+    /// collection and its elements (`eval`'s generations).
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -431,7 +440,7 @@ impl Arena {
         &self.frame
     }
 
-    /// The arena handle for bump-allocated scratch data (`bstd::arena::Arena`):
+    /// The arena handle for bump-allocated scratch data (`blaze_own::Arena`):
     /// what it allocates lives while the arena is borrowed, within its limit.
     #[blaze::nonblocking]
     pub fn as_arena(&self) -> FrameArena<'_> {
@@ -523,3 +532,17 @@ fn arena_fallible_copies_share_the_frame_limit() {
 
 impl blaze_module_region::OwnedMarker for Heap {}
 impl blaze_module_region::StableBacking for Arena {}
+
+impl Mem {
+    /// Acquire the mem capability if this world offers it.
+    pub fn of(io: &crate::io::Io) -> Option<Self> {
+        io.capability(|it| it.mem, Mem::new)
+    }
+
+    /// Require the mem capability, naming the missing offer on failure.
+    pub fn need(io: &crate::io::Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "mem" })
+    }
+}
+
+impl blaze_reach::Capability for Mem {}

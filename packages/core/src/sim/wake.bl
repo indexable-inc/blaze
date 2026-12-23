@@ -62,7 +62,7 @@ impl Wake for SimWake {
 struct Post {
     at: Duration,
     // dyn: a test's act, given once per message and run once.
-    // `Send`: a simulated world crosses to bstd's pool workers inside its `Io`.
+    // `Send`: a simulated world crosses to the runtime's pool workers inside its `Io`.
     post: Box<dyn FnOnce() + Send, Global>,
 }
 

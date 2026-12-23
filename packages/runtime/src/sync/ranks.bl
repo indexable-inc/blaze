@@ -36,8 +36,8 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     sync::{Lock, LockGuard},
 };
@@ -122,7 +122,7 @@ impl<T, R: Rank> RankedLock<T, R> {
     /// guard while it lives.
     pub fn lock<'o, B: Rank>(&'o self, order: &'o mut Order<'_, B>) -> Result<RankedGuard<'o, T, R>, Stopped> {
         let () = const {
-            assert!(B::LEVEL < R::LEVEL, "bstd::sync::ranks: a lock is taken only with a token of a lower rank");
+            assert!(B::LEVEL < R::LEVEL, "blaze_runtime::sync::ranks: a lock is taken only with a token of a lower rank");
         };
         let cx: &'o Cx = order.cx;
         let guard = self.lock.lock(cx)?;
@@ -132,7 +132,7 @@ impl<T, R: Rank> RankedLock<T, R> {
     /// The lock if it is free now, with `order` as [`RankedLock::lock`]'s; never waits.
     pub fn try_lock<'o, B: Rank>(&'o self, order: &'o mut Order<'_, B>) -> Option<RankedGuard<'o, T, R>> {
         let () = const {
-            assert!(B::LEVEL < R::LEVEL, "bstd::sync::ranks: a lock is taken only with a token of a lower rank");
+            assert!(B::LEVEL < R::LEVEL, "blaze_runtime::sync::ranks: a lock is taken only with a token of a lower rank");
         };
         let cx: &'o Cx = order.cx;
         let guard = self.lock.try_lock()?;

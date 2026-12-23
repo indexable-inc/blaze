@@ -37,6 +37,7 @@ pub const Change = struct { start: u32, end: u32, line: u32, new: S };
 pub const Did = struct { name: S, edit: S, changes: []const Change = &.{} };
 pub const Choice = struct { text: S, did: []const Did };
 pub const Record = struct {
+    imports: []@import("import.zig").Binding = &.{},
     declarations: S = "",
     replay: bool = false,
     modes: Settings = defaults,
@@ -207,7 +208,7 @@ pub const Plan = struct {
         const edits = try self.a.dupe(check.Edit, fix.edits);
         for (edits) |*e| {
             const stop = self.start + (self.body.len - self.skip);
-            if (!eq(e.file, "src/main.rs") or stop > e.original.len or !eq(e.original[self.start..stop], self.body[self.skip..])) return null;
+            if (!eq(e.file, "src/main.bl") or stop > e.original.len or !eq(e.original[self.start..stop], self.body[self.skip..])) return null;
             // A trait import at the opening brace precedes the wrapper newline.
             if (self.skip == 0 and fix.producer == .imports and e.start == e.end and e.start + 1 == self.start) {
                 e.start = self.start;
@@ -293,7 +294,7 @@ test "each behavior auto, ask and off uses only tried fixes" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const edit = check.Edit{ .file = "src/main.rs", .original = "x", .start = 0, .end = 1, .text = "changed" };
+    const edit = check.Edit{ .file = "src/main.bl", .original = "x", .start = 0, .end = 1, .text = "changed" };
     for (table, 0..) |entry, i| {
         const producer = entry.producer orelse continue;
         const fix = check.Fix{ .name = if (producer == .clone) "clone x (24 bytes inline)" else "change", .producer = producer, .kind = if (producer == .question) .choice else .sure, .edits = &.{edit}, .outcome = .checks };

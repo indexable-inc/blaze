@@ -10,11 +10,11 @@ use frame::{invalid, parse, seal};
 use std::io::{Error, ErrorKind, Result};
 use std::marker::PhantomData;
 
-pub struct Channel<T, S = Disk> {
+pub type Channel<T, S = Disk>(
     store: S,
     key: String,
     row: PhantomData<T>,
-}
+)
 
 fn next(n: u64) -> Result<u64> {
     n.checked_add(1).ok_or_else(invalid)
@@ -47,11 +47,11 @@ fn last(store: &impl Storage, key: &str) -> Result<u64> {
 }
 
 fn row_key(key: &str, n: u64) -> String {
-    format!("{key}-{n}")
+    key.to_string() + "-" + &n.to_string()
 }
 
 impl<T: Codec, S: Storage> Channel<T, S> {
-    pub fn open(store: S, name: &str) -> Result<Self> {
+    pub fn open(move store: S, name: &str) -> Result<Self> {
         let key = storage::name(name)?;
         let shape = T::shape();
         let schema = seal(0, shape.as_bytes())?;
@@ -61,20 +61,21 @@ impl<T: Codec, S: Storage> Channel<T, S> {
         let stored = store.get(&key)?.ok_or_else(invalid)?;
         let found = schema_text(&stored)?;
         if shape != found {
-            return Err(Error::new(ErrorKind::InvalidData, format!("{name} stores {found}, requested {shape}")));
+            let message = name.to_string() + " stores " + found + ", requested " + &shape;
+            return Err(Error::new(ErrorKind::InvalidData, move message));
         }
         Ok(Self { store, key, row: PhantomData })
     }
 
-    fn key(&self, n: u64) -> String {
+    fn key(self, n: u64) -> String {
         row_key(&self.key, n)
     }
 
-    pub fn last(&self) -> Result<u64> {
+    pub fn last(self) -> Result<u64> {
         last(&self.store, &self.key)
     }
 
-    pub fn send<M, R: Encode<M, Row = T>>(&self, row: R) -> Result<u64> {
+    pub fn send<M, R: Encode<M, Row = T>>(self, move row: R) -> Result<u64> {
         let mut payload = Vec::new();
         row.write_row(&mut payload);
         let mut n = next(self.last()?)?;
@@ -86,8 +87,9 @@ impl<T: Codec, S: Storage> Channel<T, S> {
         }
     }
 
-    pub fn read(&self, number: u64) -> Result<Option<T>> {
-        let Some(bytes) = self.store.get(&self.key(number))? else { return Ok(None) };
+    pub fn read(self, number: u64) -> Result<Option<T>> {
+        let found = self.store.get(&self.key(number))?;
+        let Some(bytes) = move found else { return Ok(None) };
         let (n, mut payload) = parse(&bytes)?.ok_or_else(invalid)?;
         let row = T::decode(&mut payload).ok_or_else(invalid)?;
         if n != number || !payload.is_empty() {
@@ -96,21 +98,21 @@ impl<T: Codec, S: Storage> Channel<T, S> {
         Ok(Some(row))
     }
 
-    pub fn reader(&self, name: &str) -> Result<Reader<'_, T, S>> {
-        let key = format!("{}_{}", self.key, storage::name(name)?);
-        Ok(Reader { channel: self, key })
+    pub fn reader(self, name: &str) -> Result<Reader<'_, T, S>> {
+        let key = self.key.clone() + "_" + &storage::name(name)?;
+        Ok(Reader { channel: &self, key })
     }
 }
 
-pub struct Reader<'a, T, S> {
+pub type Reader<'a, T, S>(
     channel: &'a Channel<T, S>,
     key: String,
-}
+)
 
 impl<T: Codec, S: Storage> Reader<'_, T, S> {
     /// Acknowledge exactly one delivery on callback success. Concurrent
     /// consumers may repeat it. A late completion cannot rewind the cursor.
-    pub fn process(&self, handle: impl FnOnce(u64, T) -> Result<()>) -> Result<bool> {
+    pub fn process(self, move handle: impl FnOnce(u64, T) -> Result<()>) -> Result<bool> {
         let store = &self.channel.store;
         let old = store.get(&self.key)?;
         let last = match &old {
@@ -125,7 +127,7 @@ impl<T: Codec, S: Storage> Reader<'_, T, S> {
         };
         let n = next(last)?;
         let Some(row) = self.channel.read(n)? else { return Ok(false) };
-        handle(n, row)?;
+        handle(n, move row)?;
         store.publish(&self.key, old.as_deref(), &seal(n, &[])?)?;
         Ok(true)
     }
@@ -140,20 +142,21 @@ pub fn channel_shape(store: &impl Storage, name: &str) -> Result<Option<String>>
 }
 
 fn shape_at(store: &impl Storage, key: &str) -> Result<Option<String>> {
-    let Some(bytes) = store.get(key)? else { return Ok(None) };
+    let found = store.get(key)?;
+    let Some(bytes) = move found else { return Ok(None) };
     Ok(Some(schema_text(&bytes)?.to_string()))
 }
 
-pub struct ChannelInfo {
+pub type ChannelInfo(
     pub name: String,
     pub shape: String,
     pub rows: u64,
-}
+)
 
 impl Disk {
-    pub fn channels(&self) -> Result<Vec<ChannelInfo>> {
+    pub fn channels(self) -> Result<Vec<ChannelInfo>> {
         let mut entries = Vec::new();
-        for (name, key) in self.schemas()? {
+        for (name, key) in move self.schemas()? {
             let shape = shape_at(self, &key)?.ok_or_else(invalid)?;
             let rows = last(self, &key)?;
             entries.push(ChannelInfo { name, shape, rows });

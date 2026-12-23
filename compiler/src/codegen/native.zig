@@ -3,6 +3,7 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
 const saved = @import("native_store.zig");
+pub const TestFiles = @import("native_store.zig").TestFiles;
 const arm = @import("aarch64/module.zig");
 const executable = @import("executable.zig");
 const Image = executable.Image;
@@ -14,45 +15,83 @@ pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, in
     return build(a, io, home, target, input, hits, .{ .name = "module" });
 }
 
-pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options) !Image {
+const explain = @import("../ir/explain.zig");
+pub const extra_symbols = @import("../ir/opt/specialize.zig").max_clones;
+pub const Explanation = explain.Explanation;
+pub fn buildExplained(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options, ex: ?*Explanation) !Image {
+    if (ex == null) return build(a, io, home, target, input, hits, options);
     hits.* = 0;
-    const dir = home orelse return emit(a, target, input, options.goal);
+    return generate(a, target, input, options.goal, null, ex);
+}
+
+pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options) !Image {
+    return measured(a, io, home, target, input, hits, options, null);
+}
+
+pub const Inventory = saved.Inventory;
+
+pub fn measured(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options, inventory: ?*Inventory) !Image {
+    hits.* = 0;
+    if (home == null) return generate(a, target, input, options.goal, null, null);
+    const dir = home.?;
     var session: Session = .{ .io = io, .home = dir, .target = @tagName(target), .cpu = target.features(), .options = options };
-    return generate(a, target, input, options.goal, .{ .session = &session, .hits = hits });
+    return generate(a, target, input, options.goal, .{ .session = &session, .hits = hits, .inventory = inventory }, null);
 }
 
 pub fn emit(a: A, target: executable.Target, input: *const ssa.Module, goal: Goal) !Image {
-    return generate(a, target, input, goal, null);
+    return generate(a, target, input, goal, null, null);
 }
 
-const Cache = struct { session: *Session, hits: *usize };
+const Cache = struct { session: *Session, hits: *usize, inventory: ?*Inventory };
 
-fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goal, cache: ?Cache) !Image {
+fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goal, cache: ?Cache, ex: ?*Explanation) !Image {
     defer @import("regalloc_check.zig").reportTime();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
+    var source = input.*;
+    if (ex) |log| {
+        source.traces = try scratch.alloc(explain.Trace, log.symbols.len);
+        for (source.traces.?, log.symbols, 0..) |*t, name, i| t.* = .{ .enabled = std.mem.find(u8, name, log.filter) != null, .original = if (i < input.functions.items.len) &input.functions.items[i] else null };
+    }
+    defer if (source.traces) |ts| {
+        for (ts) |*t| t.arena.deinit();
+    };
+    try explain.Trace.capture(&source, "input");
     const session = if (cache) |c| c.session else null;
-    const module = try optimizeCached(scratch, a, input, goal, session);
+    var timer = @import("../accel/platform.zig").Timer.start();
+    const module = try optimizeCached(scratch, a, if (ex != null) &source else input, goal, session);
+    timer.lap("native optimize");
     const cpu = target.features();
     var saved_store: ?saved.Store = if (session) |s| try .open(scratch, s.io, s.home, s.options, target, cpu, &module) else null;
     const store = if (saved_store) |*s| s else null;
+    if (cache) |c| saved_store.?.inventory = c.inventory;
+    timer.lap("native open");
+    defer timer.report("native generate");
     defer if (cache) |c| {
         c.hits.* = saved_store.?.pack.hits;
     };
     const x86 = @import("x86_64.zig");
-    return switch (target) {
+    const image: Image = switch (target) {
         .aarch64_macos => .{ .aarch64_macos = try arm.compileStored(a, &module, .native, cpu, store) },
         .aarch64_linux => .{ .aarch64_linux = try arm.compileStored(a, &module, .linux, cpu, store) },
         .x86_64_linux => .{ .x86_64_linux = try x86.compileStored(a, &module, .native, store) },
         .x86_64_windows => .{ .x86_64_windows = try x86.compileStored(a, &module, .native_windows, store) },
     };
+    if (ex) |log| {
+        try explain.Trace.capture(&module, "native");
+        switch (image) {
+            inline else => |machine| try explain.write(a, log, &module, @tagName(goal), target.triple(), machine),
+        }
+    }
+    return image;
 }
 
 // Function columns are shared with the kept Rust product. Publish a private
 // copy only when the checked loop actually became a vector map.
 pub fn prepare(a: A, temp: A, input: *const ssa.Module) !ssa.Module {
     const view = try inlineSingle(a, input);
+    try explain.Trace.capture(&view, "inline");
     const clone = @import("../ir/verify_packet.zig").cloneFunction;
     const autovec = @import("../ir/opt/autovec.zig");
     const opt = @import("../ir/opt/driver.zig");
@@ -69,6 +108,7 @@ pub fn prepare(a: A, temp: A, input: *const ssa.Module) !ssa.Module {
         _ = try opt.optimizeFuncDev(scratch, &candidate);
         f.* = try clone(a, &candidate);
     }
+    try explain.Trace.capture(&view, "vector");
     return view;
 }
 
@@ -88,10 +128,11 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         first: bool = true,
         hits: usize,
     };
+    var previous: ?[]const Inventory.Function = null;
     for ([_]Case{
         .{ .hits = 0 },
-        .{ .hits = 1, .first = false, .name = "other" },
-        .{ .hits = 0, .value = 8 },
+        .{ .hits = 2, .first = false, .name = "other" },
+        .{ .hits = 1, .value = 8 },
         .{ .hits = 1, .cold = true },
         .{ .hits = 1 },
         // Once the caller itself is a leaf, changing just its callee
@@ -119,7 +160,15 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
         const view = try inlineSingle(a, &m);
         const expected = try arm.compileModule(a, &view, .native, executable.Target.aarch64_macos.features());
         var hits: usize = 0;
-        const actual = (try compile(a, t.io, home, .aarch64_macos, &m, &hits)).aarch64_macos;
+        var inv: Inventory = .{ .a = a };
+        const actual = (try measured(a, t.io, home, .aarch64_macos, &m, &hits, .{ .name = "module" }, &inv)).aarch64_macos;
+        if (case.first and !case.hint and !case.cold) {
+            if (previous) |before| {
+                try t.expect(!std.mem.eql(u8, before[0].digest, inv.functions[0].digest));
+                try t.expectEqualStrings(before[1].digest, inv.functions[1].digest);
+            }
+            previous = inv.functions;
+        }
         try t.expectEqual(case.hits, hits);
         try t.expectEqualStrings(case.name, m.functions.items[id].name);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
@@ -128,6 +177,19 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
 }
 
 test "rust.mono native files reject damage and other targets and keep only the edits outside the base" {
+    const Rows = struct {
+        const Hash = std.crypto.hash.sha2.Sha256;
+        count: usize = 0,
+        sum: Hash = Hash.init(.{}),
+
+        fn emit(ctx: *anyopaque, domain: [32]u8, key: [32]u8, bytes: []const u8) void {
+            const rows: *@This() = @ptrCast(@alignCast(ctx));
+            rows.count += 1;
+            rows.sum.update(&domain);
+            rows.sum.update(&key);
+            rows.sum.update(bytes);
+        }
+    };
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -144,13 +206,30 @@ test "rust.mono native files reject damage and other targets and keep only the e
         _ = try m.addFunction(a, try b.finish());
     }
     var hits: usize = 0;
+    var rows: Rows = .{};
     const options: saved.Options = .{ .name = "module" };
+    var inventory: Inventory = .{ .a = a, .stream = .{ .context = &rows, .emit = Rows.emit } };
     for (std.enums.values(executable.Target)) |target| {
-        const first = try compile(a, t.io, home, target, &m, &hits);
+        rows = .{};
+        const first = try measured(a, t.io, home, target, &m, &hits, options, &inventory);
         try t.expectEqual(0, hits);
-        const second = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(20, rows.count);
+        const cold = rows.sum.finalResult();
+        rows = .{};
+        const second = try measured(a, t.io, home, target, &m, &hits, options, &inventory);
         try t.expectEqual(20, hits);
+        try t.expectEqual(20, rows.count);
+        try t.expectEqualSlices(u8, &cold, &rows.sum.finalResult());
         try t.expectEqualSlices(u8, try first.link(a, 0, "m"), try second.link(a, 0, "m"));
+        // Retarget a call without moving the caller. Compare patched bytes on every backend.
+        const caller = &m.functions.items[0];
+        const site = std.mem.findScalar(ssa.Op, caller.insts.items(.op), .call).?;
+        caller.insts.items(.aux)[site] = 3;
+        const moved = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(20, hits);
+        const fresh = try emit(a, target, &m, .build);
+        try t.expectEqualSlices(u8, try fresh.link(a, 0, "m"), try moved.link(a, 0, "m"));
+        caller.insts.items(.aux)[site] = 1;
         const store = try saved.Store.open(a, t.io, home, options, target, target.features(), &m);
         const file = store.pack.paths[0];
         const dir = std.Io.Dir.cwd();
@@ -183,6 +262,7 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*
         // Substituting tiny marked leaves often removes a whole call sequence.
         .size => try inlineSingle(a, input),
     };
+    try explain.Trace.capture(&view, "inline");
     const driver = @import("../ir/opt/driver.zig");
     if (goal == .speed) {
         _ = try driver.optimizeModuleWithOptions(a, &view, .{ .cache = reuse, .borrowed = true });
@@ -317,4 +397,169 @@ test "rust.mono reuse optimized callers across private edits but track callee he
             try t.expectEqual(hits, session.hits);
         }
     }
+}
+
+test "explain preserves executable bytes for every goal and selects symbols" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "step", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const c = try b.add(try b.constU64(3), try b.constU64(5));
+    try b.ret(try b.mul(x, c));
+    _ = try m.addFunction(a, try b.finish());
+    var hits: usize = 0;
+    for ([_]Goal{ .build, .size, .speed }) |goal| {
+        const opts: saved.Options = .{ .goal = goal, .name = "step" };
+        const plain = try build(a, t.io, null, .aarch64_macos, &m, &hits, opts);
+        var log = Explanation{ .symbols = &.{"step"}, .filter = "tep" };
+        const traced = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
+        try t.expectEqualSlices(u8, try plain.link(a, 0, "step"), try traced.link(a, 0, "step"));
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+        try t.expectEqualStrings("step", row.object.get("function").?.string);
+        try @import("../ir/explain_test.zig").check(a, log.bytes, goal != .build);
+        log.filter = "absent";
+        _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
+        try t.expectEqual(0, log.bytes.len);
+    }
+}
+
+test "explain filtered caller includes the leaf before inlining and follows joins" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "twice", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const p = try b.param(0);
+    try b.ret(try b.add(p, p));
+    var leaf = try b.finish();
+    leaf.attrs.inlining = .hint;
+    _ = try m.addFunction(a, leaf);
+    var caller = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+    caller.switchToBlock(try caller.createBlock());
+    const next = try caller.createBlock();
+    const v = try caller.call(0, .u64, &.{try caller.param(0)});
+    try caller.jump(next);
+    caller.switchToBlock(next);
+    try caller.ret(v);
+    _ = try m.addFunction(a, try caller.finish());
+    var hits: usize = 0;
+    for (std.enums.values(executable.Target)) |target| {
+        const opts: saved.Options = .{ .name = "caller", .goal = .size };
+        var log = Explanation{ .symbols = &.{ "twice", "caller" }, .filter = "caller" };
+        const plain = try build(a, t.io, null, target, &m, &hits, opts);
+        const traced = try buildExplained(a, t.io, null, target, &m, &hits, opts, &log);
+        try t.expectEqualSlices(u8, try plain.link(a, 1, "caller"), try traced.link(a, 1, "caller"));
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+        try t.expectEqual(1, row.object.get("inlines").?.array.items.len);
+        try t.expect(row.object.get("words").?.array.items.len != 0);
+        if (target == .aarch64_macos) try @import("../ir/explain_test.zig").check(a, log.bytes, false);
+    }
+}
+
+test "explain unwind removal includes a call-free entry graph under filtering" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "leaf", &.{}, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.constU64(5));
+    _ = try m.addFunction(a, try b.finish());
+    var caller = try ssa.SsaBuilder.init(a, "caller", &.{}, .u64);
+    caller.switchToBlock(try caller.createBlock());
+    const normal = try caller.createBlock();
+    const pad = try caller.createBlock();
+    const result = try caller.call(0, .u64, &.{});
+    try caller.unwind(normal, pad);
+    caller.switchToBlock(normal);
+    try caller.ret(result);
+    caller.switchToBlock(pad);
+    _ = try caller.caught(.cleanup);
+    try caller.trap();
+    _ = try m.addFunction(a, try caller.finish());
+    var hits: usize = 0;
+    var log = Explanation{ .symbols = &.{ "leaf", "caller" }, .filter = "caller" };
+    _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, .{ .name = "caller", .goal = .speed }, &log);
+    const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+    try @import("../ir/explain_test.zig").checkUnwind(row);
+}
+
+test "explain includes vector stack homes in the allocation input" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "vector", &.{.ptr}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const ptr = try b.param(0);
+    const v = try b.load128(.u8x16, ptr);
+    _ = try b.vector(.vstore128, try b.binary128(.vxor128, v, v), ptr, ssa.NONE);
+    try b.ret(try b.load64(ptr, 0));
+    _ = try m.addFunction(a, try b.finish());
+    var hits: usize = 0;
+    for (std.enums.values(executable.Target)) |target| {
+        var log = Explanation{ .symbols = &.{"vector"} };
+        _ = try buildExplained(a, t.io, null, target, &m, &hits, .{ .name = "vector", .goal = .build }, &log);
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+        try t.expect(row.object.contains("lowered"));
+        try t.expect(row.object.get("homes").?.object.get("ranges").?.array.items.len != 0);
+    }
+}
+
+test "explain distinguishes a mask proved by the table from a bound" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "mask", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const byte = try b.bitAnd(try b.param(0), try b.constU64(255));
+    const word = try b.bitAnd(byte, try b.constU64(65535));
+    try b.ret(try b.bitAnd(try b.mul(word, try b.constU64(3)), try b.constU64(65535)));
+    _ = try m.addFunction(a, try b.finish());
+    var hits: usize = 0;
+    var log = Explanation{ .symbols = &.{"mask"} };
+    _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, .{ .name = "mask", .goal = .size }, &log);
+    try t.expect(std.mem.find(u8, log.bytes, "(bit_and (bit_and x A) B)") != null);
+    try t.expect(std.mem.find(u8, log.bytes, "[\"unknown\",\"scalar\"]") != null);
+}
+
+test "explain keeps promotion across a join separate from scalar equalities" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "join", &.{ .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const other = try b.createBlock();
+    const join = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const p = try b.stackAlloc(8, 8);
+    try b.store64(p, x, 0);
+    try b.branch(try b.cmp(.cmp_ult, x, y), other, join);
+    b.switchToBlock(other);
+    try b.store64(p, y, 0);
+    try b.jump(join);
+    b.switchToBlock(join);
+    try b.ret(try b.load64(p, 0));
+    _ = try m.addFunction(a, try b.finish());
+    var hits: usize = 0;
+    var log = Explanation{ .symbols = &.{"join"} };
+    const opts: saved.Options = .{ .goal = .speed, .name = "join" };
+    const plain = try build(a, t.io, null, .aarch64_macos, &m, &hits, opts);
+    const traced = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
+    try t.expectEqualSlices(u8, try plain.link(a, 0, "join"), try traced.link(a, 0, "join"));
+    try t.expect(std.mem.find(u8, log.bytes, "[\"unknown\",\"mem2reg\"]") != null);
 }

@@ -4,25 +4,26 @@ const fn blaze_code_of<F>() -> &'static str;
 
 pub const LIMIT: usize = 256;
 pub const NONE: usize = usize::MAX;
-pub const EFFECTS: [&str; 9] = [
+pub const EFFECTS: [&str; 10] = [
     "panic", "alloc", "block", "diverge", "io", "suspend", "positions", "unbounded", "state",
+    "given",
 ];
 
 #[derive(Clone, Copy)]
-pub enum Kind {
-    Arg(usize),
-    Field(&'static str, usize),
-    Call(&'static str),
-    Word(usize),
-    And,
-    Neg,
-    Deref,
-    Opaque(&'static str),
-    Other,
+pub type Kind {
+    Arg(usize) |
+    Field(&'static str, usize) |
+    Call(&'static str) |
+    Word(usize) |
+    And |
+    Neg |
+    Deref |
+    Opaque(&'static str) |
+    Other
 }
 
 #[derive(Clone, Copy)]
-pub struct Node {
+pub type Node(
     pub start: usize,
     pub end: usize,
     pub tag: &'static str,
@@ -31,28 +32,29 @@ pub struct Node {
     pub effects: u16,
     pub first: usize,
     pub next: usize,
-}
+)
 
 const EMPTY: Node = Node {
     start: 0, end: 0, tag: "", kind: Kind::Other, effects: 0, first: NONE, next: NONE,
 };
 
 #[derive(Clone, Copy)]
-pub struct Code {
+pub type Code(
     pub text: &'static str,
     pub params: usize,
     pub root: usize,
     nodes: [Node; LIMIT],
     len: usize,
-}
+)
 
 impl Code {
-    pub const fn node(&self, id: usize) -> Node {
+    pub const fn node(self, id: usize) -> Node {
         assert!(id < self.len, "rows_bad_node");
+        assert!(id < LIMIT, "rows_bad_node");
         self.nodes[id]
     }
 
-    pub const fn len(&self) -> usize {
+    pub const fn len(self) -> usize {
         self.len
     }
 }
@@ -62,12 +64,14 @@ pub const fn of<F>() -> Code {
 }
 
 pub const fn eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
     if a.len() != b.len() {
         return false;
     }
     let mut i = 0;
     while i < a.len() {
-        if a.as_bytes()[i] != b.as_bytes()[i] {
+        if a[i] != b[i] {
             return false;
         }
         i += 1;
@@ -91,31 +95,32 @@ pub const fn parse(text: &'static str) -> Code {
     code
 }
 
-struct Reader {
+type Reader(
     text: &'static str,
     pos: usize,
-}
+)
 
 impl Reader {
-    const fn byte(&self) -> u8 {
-        assert!(self.pos < self.text.len(), "rows_truncated_code");
-        self.text.as_bytes()[self.pos]
+    const fn byte(self) -> u8 {
+        let bytes = self.text.as_bytes();
+        assert!(self.pos < bytes.len(), "rows_truncated_code");
+        bytes[self.pos]
     }
 
-    const fn expect(&mut self, b: u8) {
+    const fn expect(mut self, b: u8) {
         assert!(self.byte() == b, "rows_bad_separator");
         self.pos += 1;
     }
 
-    const fn space(&mut self) {
+    const fn space(mut self) {
         self.expect(b' ');
     }
 
-    const fn span(&self, start: usize) -> &'static str {
+    const fn span(self, start: usize) -> &'static str {
         self.text.split_at(self.pos).0.split_at(start).1
     }
 
-    const fn atom(&mut self) -> &'static str {
+    const fn atom(mut self) -> &'static str {
         let start = self.pos;
         while self.byte() != b' ' && self.byte() != b')' {
             let b = self.byte();
@@ -126,7 +131,7 @@ impl Reader {
         self.span(start)
     }
 
-    const fn number(&mut self) -> usize {
+    const fn number(mut self) -> usize {
         let bytes = self.atom().as_bytes();
         let mut i = 0;
         let mut n = 0usize;
@@ -141,7 +146,7 @@ impl Reader {
     }
 
     // Keep escapes intact for re-emission.
-    const fn quoted(&mut self) -> &'static str {
+    const fn quoted(mut self) -> &'static str {
         self.expect(b'"');
         let start = self.pos;
         while self.byte() != b'"' {
@@ -175,7 +180,7 @@ impl Reader {
         content
     }
 
-    const fn row(&mut self) -> u16 {
+    const fn row(mut self) -> u16 {
         self.space();
         self.expect(b'(');
         let mut mask = 0;
@@ -196,7 +201,7 @@ impl Reader {
         mask
     }
 
-    const fn expr(&mut self, code: &mut Code) -> usize {
+    const fn expr(mut self, code: &mut Code) -> usize {
         let id = code.len;
         assert!(id < LIMIT, "rows_node_limit");
         code.len += 1;
@@ -244,7 +249,7 @@ impl Reader {
             assert!(eq(value, "true") || eq(value, "false"), "rows_bad_bool");
         } else if eq(tag, "int") {
             let value = self.atom().as_bytes();
-            let mut i = if value[0] == b'-' { 1 } else { 0 };
+            let mut i = if value.len() != 0 && value[0] == b'-' { 1 } else { 0 };
             assert!(i < value.len(), "rows_bad_int");
             while i < value.len() {
                 assert!(value[i].is_ascii_digit(), "rows_bad_int");
@@ -293,10 +298,11 @@ impl Reader {
             if i != 0 || arity == NONE {
                 self.space();
             }
-            let child = self.expr(code);
+            let child = self.expr(mut code);
             if last == NONE {
                 n.first = child;
             } else {
+                assert!(last < LIMIT, "rows_node_limit");
                 code.nodes[last].next = child;
             }
             last = child;

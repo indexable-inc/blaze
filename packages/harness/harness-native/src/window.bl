@@ -1388,7 +1388,7 @@ fn bench_clock(view: &Retained<HarnessView>, hz: f64) -> Retained<objc2_foundati
 
 /// `HARNESS_NATIVE_FRAMELOG=<path>`: one line a display-link callback (media-time seconds: entered, target, target
 /// presentation, app frame built, render returned; then the last GPU time in ms), for measuring the frame clock against real timestamps.
-/// A driver over the file system (std's `File` until bstd's `Dir` grant reaches the app: a stated gap).
+/// A driver over the file system (std's `File` until the runtime's `Dir` grant reaches the app: a stated gap).
 mod framelog {
     use std::io::Write;
 

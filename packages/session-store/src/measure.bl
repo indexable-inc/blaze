@@ -1,0 +1,65 @@
+//! Replay pre-interned transactions in round-robin order. All ten agents
+//! fork before the first landing. Sample a monotonic clock and arena usage
+//! together, outside the transactions. Disk and checkout costs are separate.
+
+#[derive(Clone, Copy)]
+pub type Sample(
+    pub ns: u64,
+    pub bytes: usize,
+)
+
+pub type Report(
+    pub extra_agent: Sample,
+    pub branches: Sample,
+    pub edits: Sample,
+    pub land: Sample,
+    pub conflicts: usize,
+)
+
+impl Sample {
+    fn since(self, start: Self) -> Result<Self,super::Error> {
+        Ok(Self {
+            ns: self.ns.checked_sub(start.ns).ok_or(super::Error::Broken("clock moved backwards"))?,
+            bytes: self.bytes.checked_sub(start.bytes).ok_or(super::Error::Broken("arena was reset"))?,
+        })
+    }
+}
+
+pub fn run<'a>(main: &mut super::Branch<'a>, changes: &[&[code_store::Change];1000],
+    move mut sample: impl FnMut() -> Sample,
+    check: impl Fn(super::State<'a>) -> Result<(),super::Problem>)
+    -> Result<Report,super::Error>
+{
+    let start = sample();
+    let first = main.branch("0").map_err(super::Error::Allocation)?;
+    let extra_agent = sample().since(start)?;
+    let mut agents = [
+        first,
+        main.branch("1").map_err(super::Error::Allocation)?,
+        main.branch("2").map_err(super::Error::Allocation)?,
+        main.branch("3").map_err(super::Error::Allocation)?,
+        main.branch("4").map_err(super::Error::Allocation)?,
+        main.branch("5").map_err(super::Error::Allocation)?,
+        main.branch("6").map_err(super::Error::Allocation)?,
+        main.branch("7").map_err(super::Error::Allocation)?,
+        main.branch("8").map_err(super::Error::Allocation)?,
+        main.branch("9").map_err(super::Error::Allocation)?,
+    ];
+    let forked = sample();
+    for round in changes.chunks_exact(agents.len()) {
+        for (agent, batch) in agents.iter_mut().zip(round.iter()) {
+            agent.edit(batch, |s| check(s))?;
+        }
+    }
+    let edited = sample();
+    let mut conflicts = 0;
+    for agent in &agents {
+        match main.land(agent, |s| check(s)) {
+            Ok(()) => {}
+            Err(super::Error::Body(super::Problem::Conflict(_))) => conflicts += 1,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Report { extra_agent, branches: forked.since(start)?, edits: edited.since(forked)?,
+        land: sample().since(edited)?, conflicts })
+}

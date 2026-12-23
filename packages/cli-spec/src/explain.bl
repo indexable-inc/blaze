@@ -73,6 +73,7 @@ const _: () = assert!(core::mem::size_of::<TokenExplanation<'static>>() == 120);
 // Tokens and explanations escape to the shell, whose hover paths can return
 // early. Keep one allocator per independent result for ordinary Drop.
 impl Drop for CommandToken<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.text, String::new()).drop_with(self.alloc);
         replace_linear(&mut self.cmd_base, String::new()).drop_with(self.alloc);
@@ -123,6 +124,7 @@ impl fmt::Debug for ExplainLine {
 }
 
 impl Drop for TokenExplanation<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.title, String::new()).drop_with(self.alloc);
         replace_linear(&mut self.summary, String::new()).drop_with(self.alloc);

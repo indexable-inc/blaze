@@ -1,6 +1,8 @@
 use blaze_sim::{Config, Tape};
 
-use super::{Error, LebError, Put, Reader, Wanted};
+use super::Put;
+use blaze_format_core::cursor::{Error, Reader, Wanted};
+use blaze_leb128::LebError;
 use crate::{must_err, must_ok};
 
 /// The copies this module replaced, kept as the spec: `blaze-history`'s `Bytes` (fixed-width

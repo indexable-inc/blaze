@@ -7,7 +7,7 @@
 //! No silent CPU fallback: every failure returns a typed [`SiliconError`].
 
 #[cfg(target_os = "macos")]
-use bstd::safety::{Align, ScopeGuard, WireSlice};
+use blaze_safety::{Align, ScopeGuard, WireSlice};
 #[cfg(target_os = "macos")]
 use core::ffi::{CStr, c_char, c_void};
 

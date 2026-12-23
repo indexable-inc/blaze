@@ -505,7 +505,16 @@ const Printer = struct {
         }
         if (tuple) try p.bounds();
         if (info.kind == .enum_) try p.w.writeAll(" }") else if (info.variants[0].shape != .record) try p.w.writeByte(';');
-        if (info.sealed) r.source = try std.fmt.allocPrint(a, "sealed {s}", .{p.w.buffered()[start..]});
+        const c = q.db.crates.unkept[p.d.crate];
+        const place = q.column(p.d, .place);
+        const first = @backingInt(c.ast(place.buffer).token(place.node));
+        const keyword = if (vis == .none) first else p.afterVisibility(p.d, vis, first);
+        if (info.kind != .union_ and c.view(place.buffer).tokens.tags[keyword + @as(u32, @intFromBool(info.sealed))] == .kw_type) {
+            // Preserve field defaults, variant tags and the written generic bounds.
+            var out: W.Allocating = .init(a);
+            try p.spelling(&out.writer, p.d, keyword, try c.itemEnd(a, place));
+            r.source = out.written();
+        } else if (info.sealed) r.source = try std.fmt.allocPrint(a, "sealed {s}", .{p.w.buffered()[start..]});
         const layout = try facts.layout(a, q, p.d);
         if (layout.len != 0) r.layout = layout;
         if (p.names.base != 0) {

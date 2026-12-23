@@ -126,6 +126,7 @@ pub(crate) enum Parsed {
 pub(crate) struct Span(usize, usize);
 
 impl Drop for ControlParser<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.buf, Vec::new()).drop_with(self.alloc);
     }

@@ -315,37 +315,37 @@ impl fmt::Display for JwtError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             JwtError::TokenTooLarge => {
-                f.write_str("bstd::jwt: token exceeds configured size or JSON node limit")
+                f.write_str("jwt: token exceeds configured size or JSON node limit")
             }
             JwtError::MalformedCompact => {
-                f.write_str("bstd::jwt: malformed compact JWS serialization (expected header.payload.signature)")
+                f.write_str("jwt: malformed compact JWS serialization (expected header.payload.signature)")
             }
             JwtError::InvalidBase64 => {
-                f.write_str("bstd::jwt: invalid canonical unpadded base64url segment")
+                f.write_str("jwt: invalid canonical unpadded base64url segment")
             }
-            JwtError::InvalidJson => f.write_str("bstd::jwt: invalid JSON in header or claims"),
-            JwtError::HeaderNotObject => f.write_str("bstd::jwt: JOSE header must be a JSON object"),
-            JwtError::ClaimsNotObject => f.write_str("bstd::jwt: JWT claims must be a JSON object"),
-            JwtError::MissingAlg => f.write_str("bstd::jwt: JOSE header missing required `alg` field"),
+            JwtError::InvalidJson => f.write_str("jwt: invalid JSON in header or claims"),
+            JwtError::HeaderNotObject => f.write_str("jwt: JOSE header must be a JSON object"),
+            JwtError::ClaimsNotObject => f.write_str("jwt: JWT claims must be a JSON object"),
+            JwtError::MissingAlg => f.write_str("jwt: JOSE header missing required `alg` field"),
             JwtError::UnsupportedAlg => {
-                f.write_str("bstd::jwt: unsupported or disallowed JWS algorithm")
+                f.write_str("jwt: unsupported or disallowed JWS algorithm")
             }
             JwtError::AlgMismatch { expected, actual } => write!(
                 f,
-                "bstd::jwt: algorithm mismatch (expected {expected}, got {actual})"
+                "jwt: algorithm mismatch (expected {expected}, got {actual})"
             ),
-            JwtError::InvalidSignature => f.write_str("bstd::jwt: signature verification failed"),
+            JwtError::InvalidSignature => f.write_str("jwt: signature verification failed"),
             JwtError::Expired { exp, now } => {
-                write!(f, "bstd::jwt: token expired at unix time {exp} (now {now})")
+                write!(f, "jwt: token expired at unix time {exp} (now {now})")
             }
             JwtError::NotYetValid { nbf, now } => {
-                write!(f, "bstd::jwt: token not valid before unix time {nbf} (now {now})")
+                write!(f, "jwt: token not valid before unix time {nbf} (now {now})")
             }
-            JwtError::MissingExp => f.write_str("bstd::jwt: missing required `exp` claim"),
+            JwtError::MissingExp => f.write_str("jwt: missing required `exp` claim"),
             JwtError::InvalidClaimType { claim } => {
-                write!(f, "bstd::jwt: invalid JSON type for registered claim '{claim}'")
+                write!(f, "jwt: invalid JSON type for registered claim '{claim}'")
             }
-            JwtError::Alloc(err) => write!(f, "bstd::jwt: allocation failed ({err})"),
+            JwtError::Alloc(err) => write!(f, "jwt: allocation failed ({err})"),
         }
     }
 }

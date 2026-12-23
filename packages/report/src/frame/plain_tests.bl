@@ -136,25 +136,25 @@ fn the_json_view_holds_the_same_fields_in_the_stated_order() {
 /// A line's whole text deleted is said without its newline; a quote in a message is escaped.
 #[test]
 fn a_deleted_line_and_an_escaped_quote() {
-    let text = "[dependencies]\nbstd = { path = \"x\" }\n";
-    let start = at(text, "bstd");
+    let text = "[dependencies]\nints = { path = \"x\" }\n";
+    let start = at(text, "ints");
     let plain = Plain {
         id: "m2c4v",
         severity: Severity::Error,
-        code: "toolchain-crate-named",
+        code: "unused-dependency",
         path: "Cargo.toml",
         text: Some(text.as_bytes()),
         start,
         end: super::frame_size(text.len()),
-        message: "names \"bstd\"",
-        fix: Some((Edit { start, end: super::frame_size(text.len()), insert: "" }, "the crate is `std` with no line")),
+        message: "names \"ints\"",
+        fix: Some((Edit { start, end: super::frame_size(text.len()), insert: "" }, "unused dependency")),
     };
     assert_eq!(
         agent_of(&plain),
-        "m2c4v  error[toolchain-crate-named]  Cargo.toml:2:1  names \"bstd\"\n       fix: delete `bstd = { path = \"x\" }` (2:1-3:1): the crate is `std` with no line\n"
+        "m2c4v  error[unused-dependency]  Cargo.toml:2:1  names \"ints\"\n       fix: delete `ints = { path = \"x\" }` (2:1-3:1): unused dependency\n"
     );
-    assert!(json_of(&plain).contains("\"message\":\"names \\\"bstd\\\"\""), "{}", json_of(&plain));
-    assert!(json_of(&plain).contains("\"replace\":\"bstd = { path = \\\"x\\\" }\\n\""), "{}", json_of(&plain));
+    assert!(json_of(&plain).contains("\"message\":\"names \\\"ints\\\"\""), "{}", json_of(&plain));
+    assert!(json_of(&plain).contains("\"replace\":\"ints = { path = \\\"x\\\" }\\n\""), "{}", json_of(&plain));
 }
 
 /// One test of the output, one home: a terminal gets the drawing, anything else the agent view,

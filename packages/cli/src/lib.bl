@@ -1,3 +1,5 @@
+//! Parse a program’s arguments and generate help. Use cli-spec to describe external commands.
+//!
 //! Declarative, pure `#![no_std]` CLI argument parser, ANSI-styled `--help` formatter,
 //! roff man-page generator ([`man`]), multi-shell completion generator & dynamic completion
 //! planner ([`complete`]), and sans-IO completion cache codec ([`cache`]).
@@ -1331,7 +1333,7 @@ pub fn format_help_with_path_in<A: Allocator + Copy>(
     if format_help_with_path_into(spec, path, color, &mut writer).is_err() {
         let len = writer.buf.len();
         return Err(writer.err.unwrap_or(AllocFailure::CapacityOverflow {
-            what: "bstd::cli::format_help_in",
+            what: "blaze_cli::format_help_in",
             len,
             additional: 1,
         }));

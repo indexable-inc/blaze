@@ -119,7 +119,7 @@ pub const Kind = union(enum(u8)) {
     ptr: struct { ty: Ty, mutability: Mutability },
     slice: struct { elem: Ty },
     array: struct { elem: Ty, len: Const },
-    tuple: struct { elems: List },
+    tuple: struct { elems: List, names: ids.Symbol = .empty },
     /// The zero-sized type of a function, tuple constructor or method.
     fn_def: struct { def: Def, args: List },
     fn_ptr: struct { regions: u32, sig: Sig },
@@ -232,7 +232,7 @@ pub fn primOf(t: Term) ?Prim {
 const known: []const []const u32 = blk: {
     var out: [first_other + 5][]const u32 = undefined;
     for (0..first_other) |i| out[i] = &.{ head(.prim, .{}, 2), i };
-    out[first_other] = &.{ head(.tuple, .{}, 2), first_other + 2 };
+    out[first_other] = &.{ head(.tuple, .{}, 3), first_other + 2, 0 };
     out[first_other + 1] = &.{head(.err, .{ .has_err = true }, 1)};
     out[first_other + 2] = &.{head(.list, .{}, 1)};
     out[first_other + 3] = &.{head(.re_static, .{ .has_region = true }, 1)};

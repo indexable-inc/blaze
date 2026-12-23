@@ -95,8 +95,8 @@ fn main() {
 }
 
 /// The program's entry, the one place that names the process heap (`Heap::process`, a plain binary's `fn main`).
-/// Not bstd's `rt::run_with_heap`: CEF owns the main thread's run loop and the process's exit
-/// (`cef_execute_process`, `cef_run_message_loop`), so bstd's world and pool around `main` would sit unused while
+/// Not the runtime's `rt::run_with_heap`: CEF owns the main thread's run loop and the process's exit
+/// (`cef_execute_process`, `cef_run_message_loop`), so the runtime's world and pool around `main` would sit unused while
 /// CEF runs. The browser process's allocator is the heap's shared handle (`heap.shared()`), handed down.
 #[cfg(target_os = "macos")]
 fn main() {
@@ -177,7 +177,7 @@ impl Show for MainError {
     }
 }
 
-/// This executable's path. bstd has no `current_exe` (a gap in the report).
+/// This executable's path. The runtime has no `current_exe` (a gap in the report).
 #[cfg(target_os = "macos")]
 fn exe() -> Result<PathBuf, MainError> {
     std::env::current_exe().map_err(MainError::Exe)
@@ -287,7 +287,7 @@ fn helper_main(args: &args::Args) -> Result<i32, MainError> {
 
 // ---------------------------------------------------------------- the browser process
 
-/// One variable the daemon starts the host with. std's env: bstd's `Env` lives in its world, which CEF's entry does
+/// One variable the daemon starts the host with. std's env: the runtime's `Env` lives in its world, which CEF's entry does
 /// not run in (see `main`).
 #[cfg(target_os = "macos")]
 fn env(name: &'static str) -> Result<String, MainError> {

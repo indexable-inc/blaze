@@ -1,0 +1,12 @@
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, quic.Error } {
+    let values: [u64; 8] = [0, 63, 64, 16383, 16384, 1073741823, 1073741824, 4611686018427387903u64]
+    let sum = 0u64
+    for i in 0u64..16000000u64 {
+        let k = i & 7u64
+        let width = quic.varint_len(values[k])?
+        sum += width << k
+    }
+    std.sys.Stdio.write_out("$sum\n")?
+}

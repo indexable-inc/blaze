@@ -5,14 +5,11 @@
 //! member writes, and lightweight query-expression evaluation.
 use crate::engine::{ResolvedId, WorldCore};
 use crate::migrate::truncated_integer;
-#[cfg(any(feature = "json", test))]
 use crate::migrate::write_integer;
 use crate::string::TextOutput;
 use crate::system::Event;
 use crate::WorldRef;
-#[cfg(feature = "json")]
 use crate::{ScriptString, engine::FilterTerm, migrate::write_tag};
-#[cfg(any(feature = "json", test))]
 use blaze_data::Value;
 use blaze_ecs::Entity as EcsEntity;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
@@ -186,7 +183,6 @@ fn write_recipe_schema<P: Put + ?Sized>(recipe: &'static Recipe, out: &mut P) {
 /// calls. A Layout proof must cover this value and all descendants.
 // SAFETY: an opaque getter may return a view into its parent. The caller's
 // borrow must cover recursive writes to the sink using that view.
-#[cfg(feature = "json")]
 unsafe fn write_recipe_value<P: Put + ?Sized>(recipe: &'static Recipe, ptr: *const u8, out: &mut P) {
     // SAFETY: the proof identifies initialized scalar bytes (never padding),
     // aligned strings and opaque getters, in-bounds field offsets, and array
@@ -356,7 +352,6 @@ impl<P: Put + ?Sized> fmt::Write for FmtPut<'_, P> {
     }
 }
 
-#[cfg(any(feature = "json", test))]
 fn patch_integer(kind: Prim, val: &Value<Alloc<'_>>, dst: Option<&mut [u8]>) -> bool {
     if let Value::Int(n) = val {
         return write_integer(kind, n.as_i128(), dst);
@@ -381,7 +376,6 @@ fn patch_integer(kind: Prim, val: &Value<Alloc<'_>>, dst: Option<&mut [u8]>) -> 
 /// and covered by a Layout proof matching `recipe`.
 // SAFETY: validation with None checks only the input shape. For Some, the
 // caller must supply initialized storage since replacing a string drops it.
-#[cfg(feature = "json")]
 unsafe fn patch_recipe_value(
     recipe: &'static Recipe,
     dst: Option<*mut u8>,
@@ -478,13 +472,11 @@ unsafe fn patch_recipe_value(
     }
 }
 
-#[cfg(feature = "json")]
 pub(crate) type PatchJson = for<'s> fn(
     &mut blaze_ecs::World<'static>, EcsEntity, Alloc<'static>, &Value<Alloc<'_>>, &'s str, &mut TextOutput<'_>,
 ) -> Result<(), ReflectError<'s>>;
 
 /// Prepare the entire response before publishing a component or stamping its change tick.
-#[cfg(feature = "json")]
 pub(crate) fn patch_json<'s, T: crate::ComponentId>(
     ecs: &mut blaze_ecs::World<'static>,
     entity: EcsEntity,
@@ -592,7 +584,6 @@ unsafe fn write_numeric_member(
     }
 }
 
-#[cfg(any(feature = "json", test))]
 fn split_query_terms(expr: &str) -> Option<Vec<&str>> {
     let mut terms = Vec::new();
     let mut depth = 0usize;
@@ -633,7 +624,6 @@ fn split_query_terms(expr: &str) -> Option<Vec<&str>> {
     Some(terms)
 }
 
-#[cfg(any(feature = "json", test))]
 fn resolve_query_atom(core: &WorldCore, token: &str) -> Option<ResolvedId> {
     let t = token.trim();
     if t.is_empty() {
@@ -650,7 +640,6 @@ fn resolve_query_atom(core: &WorldCore, token: &str) -> Option<ResolvedId> {
     Some(core.resolve_entity_id(ent))
 }
 
-#[cfg(any(feature = "json", test))]
 fn resolve_query_token(core: &WorldCore, token: &str) -> Option<ResolvedId> {
     let t = token.trim();
     if let Some(inner) = t.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -781,7 +770,6 @@ impl WorldRef<'_> {
     }
 
     /// Evaluate a comma-separated ECS query expression and serialize matching rows as JSON.
-    #[cfg(feature = "json")]
     pub fn query_json_in<'s, 'a>(
         self,
         expr: &'s str,
@@ -838,7 +826,6 @@ impl WorldRef<'_> {
     }
 
     /// Serialize entity `path` (`hn.Theme.card`) and its owned + inherited components as JSON.
-    #[cfg(feature = "json")]
     pub fn entity_json_in<'s, 'a>(
         self,
         path: &'s str,
@@ -888,7 +875,6 @@ impl WorldRef<'_> {
     }
 
     /// Patch `component` on entity `path` from JSON and return its updated JSON representation.
-    #[cfg(feature = "json")]
     pub fn set_json_in<'s, 'a>(
         self,
         path: &'s str,
@@ -942,7 +928,6 @@ impl WorldRef<'_> {
     }
 
     /// Type schema JSON of component `name`, if registered.
-    #[cfg(feature = "json")]
     #[must_use]
     pub fn type_info_json_in<'a>(self, name: &str, alloc: Alloc<'a>) -> Option<Result<cap::String, AllocFailure>> {
         let core = self.core.borrow();
@@ -958,7 +943,6 @@ impl WorldRef<'_> {
     }
 
     /// Read scene variable `path` (`tone_term_ground`, `tone_accent`, etc.) as JSON in `alloc`.
-    #[cfg(feature = "json")]
     #[must_use]
     pub fn var_json_in<'s>(self, path: &str, alloc: Alloc<'s>) -> Option<Result<cap::String, AllocFailure>> {
         let core = self.core.borrow();
@@ -978,7 +962,6 @@ impl WorldRef<'_> {
     }
 
     /// Patch/set mutable scene variable `path` from JSON and notify all `on_var_changed` listeners.
-    #[cfg(feature = "json")]
     pub fn set_mut_var(self, path: &str, json: &str) -> bool {
         if json.as_bytes().contains(&0) {
             return false;

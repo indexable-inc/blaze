@@ -83,6 +83,7 @@ pub struct Fulfill<'a, S: Strategy> {
 }
 
 impl<S: Strategy> Drop for Fulfill<'_, S> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.goal, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.stamp, CapVec::new()).drop_with(self.alloc);

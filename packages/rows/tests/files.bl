@@ -10,15 +10,15 @@ fn check(ok: bool) {
 }
 
 #[derive(Default)]
-struct Table {
+type Table(
     lists: Cell<usize>,
     stats: Cell<usize>,
     broken: bool,
-}
+)
 
 impl Disk for &Table {
     type Handle = ();
-    fn list(&self, path: &Path) -> io::Result<Vec<Entry>> {
+    fn list(self, path: &Path) -> io::Result<Vec<Entry>> {
         self.lists.set(self.lists.get() + 1);
         let names: &[(&str, bool)] = if path == Path::new("src") {
             &[("d.rs", false), ("sub", true), ("c.rs", false), ("a", false), ("b.rs", false)]
@@ -33,7 +33,7 @@ impl Disk for &Table {
             .collect())
     }
 
-    fn stat(&self, entry: &Entry) -> io::Result<u64> {
+    fn stat(self, entry: &Entry) -> io::Result<u64> {
         let path = Path::new(&entry.name);
         self.stats.set(self.stats.get() + 1);
         if self.broken && path.ends_with("b.rs") {
@@ -49,7 +49,7 @@ impl Disk for &Table {
     }
 }
 
-fn names(rows: Vec<File>) -> Vec<String> {
+fn names(move rows: Vec<File>) -> Vec<String> {
     rows.into_iter().map(|row| row.name).collect()
 }
 
@@ -245,11 +245,11 @@ fn a_user_call_can_cross_a_size_test() {
 
 // The indirect write has no declared row. It may do I/O even on this fake disk.
 trait Audit {
-    fn write(&self, path: &String);
+    fn write(self, path: &String);
 }
 
 impl Audit for Cell<usize> {
-    fn write(&self, _: &String) {
+    fn write(self, _: &String) {
         self.set(self.get() + 1);
     }
 }
@@ -276,18 +276,18 @@ fn io_neither_moves_nor_allows_other_tests_to_cross() {
     check(calls.get() == 4 && disk.lists.get() == 2 && disk.stats.get() == 8);
 }
 
-struct Generated(u64);
+type Generated(u64)
 
 impl Disk for Generated {
     type Handle = ();
-    fn list(&self, _: &Path) -> io::Result<Vec<Entry>> {
+    fn list(self, _: &Path) -> io::Result<Vec<Entry>> {
         Ok((0..41)
             .rev()
             .map(|i| Entry { name: format!("{i:02}"), is_dir: i % 7 == 0, handle: () })
             .collect())
     }
 
-    fn stat(&self, entry: &Entry) -> io::Result<u64> {
+    fn stat(self, entry: &Entry) -> io::Result<u64> {
         let path = Path::new(&entry.name);
         let i: u64 = path.file_name().unwrap().to_str().unwrap().parse().unwrap();
         Ok((i * 13 + self.0 * 5) % 23)

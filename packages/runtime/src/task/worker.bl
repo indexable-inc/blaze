@@ -10,7 +10,7 @@ use blaze_own::FixedString;
 use blaze_text::{Put, Show, Writes as _};
 
 /// What every pool worker's thread name starts with; the worker's index follows in decimal.
-pub const THREAD_PREFIX: &str = "bstd-worker-";
+pub const THREAD_PREFIX: &str = "runtime-worker-";
 
 /// The most bytes a thread name holds: the prefix and the ten digits of a `u32`.
 const NAME_MOST: usize = THREAD_PREFIX.len() + 10;
@@ -20,7 +20,7 @@ const NAME_MOST: usize = THREAD_PREFIX.len() + 10;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PoolWorker(u32);
 
-/// A worker thread's name, `bstd-worker-<index>`, held inline (no allocation).
+/// A worker thread's name, `runtime-worker-<index>`, held inline (no allocation).
 #[derive(Clone, Copy)]
 pub struct ThreadName(FixedString<NAME_MOST>);
 

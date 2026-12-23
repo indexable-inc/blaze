@@ -14,7 +14,7 @@ pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
         },
         .global_asm => true,
         // The default of a field, the number of a variant, and `const { .. }`: the body around that one only gives it its types.
-        .anon_const => root.column(d, .const_context) == .inline_body or switch (root.column(root.column(d, .parent), .kind)) {
+        .anon_const => root.column(d, .const_context) == .inline_body or root.column(d, .const_context) == .record_default or switch (root.column(root.column(d, .parent), .kind)) {
             .field, .variant => true,
             else => false,
         },

@@ -9,12 +9,12 @@ use core::fmt;
 
 use blaze_own::AllocFailure;
 use blaze_sql::desc::Storage;
-use bstd::storage::{PageKind, StorageError};
+use blaze_storage::{PageKind, StorageError};
 
 /// Error returned by `blaze-db` pager, B+Tree, catalog, planner, and SQL executor operations.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DbError {
-    /// Underlying `bstd::storage::BlockDriver` error.
+    /// Underlying `blaze_storage::BlockDriver` error.
     Storage(StorageError),
     /// Superblock failed magic, version, LBA, trailer, or BLAKE3 verification.
     CorruptSuperblock { lba: u64, reason: &'static str },

@@ -799,6 +799,7 @@ struct Bucket {
 }
 
 impl Drop for Bucket {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.columns, cap::Vec::new()).drop_with(blaze_own::testing::heap().alloc());
     }

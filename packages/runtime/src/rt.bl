@@ -1,8 +1,8 @@
-//! What bstd still takes from Rust's `std`, all of it, in one module.
+//! What runtime still takes from Rust's `std`, all of it, in one module.
 //!
-//! bstd is `#![no_std]`: every other module names only `core`, `alloc` and blaze's crates. The
+//! runtime is `#![no_std]`: every other module names only `core`, `alloc` and blaze's crates. The
 //! few things Rust's `std` alone provides today are named here and nowhere else, and this
-//! module is a row of S4's ban list: it shrinks as `bstd::rt` (the
+//! module is a row of S4's ban list: it shrinks as `blaze_runtime::rt` (the
 //! process's entry, unwinding and exit on `blaze-sys`) is built, and is deleted with the row
 //! (packages/sys/sys.md, "Runtime" and "Migration").
 //!
@@ -11,48 +11,225 @@
 //! | [`RootPath`] | `NativeWorld::root`, which blaze-core's drivers take as a `std::path::Path` | a `Dir` handle from the start block, when the drivers open beneath a handle |
 //! | [`panicking`] | the debug check that a one-thread value and a started task end on the thread they began on (`sync::home`, `Cx`; the thread's mark itself is `blaze_sys`'s `thread_id`) | its unwinder's flag |
 //! | [`exit`], [`fatal`] | `Host::exit` on a native `Io`, fatal startup errors | `blaze_sys`'s `exit_group`: `std::process::exit` also flushes Rust std's stdout buffer (`std::rt::cleanup`), which a linked Rust-edition crate's `println!` may still fill, so it moves with `lang_start` |
-//! | [`catch_unwind`], [`resume_unwind`] | a task's panic failing only its task; the simulated exit's unwind | bstd's own unwinder entry (on `library/unwind`) |
-//! | [`LazyLock`], [`OnceLock`] | `bstd::sync`'s `Lazy` and `Once` | the same two on bstd's one wait |
-//! | [`run`], [`Exit`] | the entry of a program of the blaze edition (`bstd::entry`): the native world made from the process's arguments, environment and start directory, and the status handed to Rust std's `lang_start` | bstd's own entry on `blaze-sys`: the start block read directly, no `lang_start` |
+//! | [`catch_unwind`], [`resume_unwind`] | a task's panic failing only its task; the simulated exit's unwind | runtime's own unwinder entry (on `library/unwind`) |
+//! | [`LazyLock`], [`OnceLock`] | `blaze_runtime::sync`'s `Lazy` and `Once` | the same two on runtime's one wait |
+//! | [`run_with`], [`Exit`] | the entry of a program of the blaze edition (`blaze_runtime::rt`): the native world made from the process's arguments, environment and start directory, and the status handed to Rust std's `lang_start` | runtime's own entry on `blaze-sys`: the start block read directly, no `lang_start` |
 //! | [`write_out`] | `Out` on a native `Io`, both streams | an effect of blaze-core's drivers that writes to a handle the process was started with |
 
 extern crate std;
 
-pub(crate) use std::{
-    panic::{catch_unwind, resume_unwind},
+/// Catch unwinding at a task boundary and use the driver’s native path type.
+pub use std::{
+    panic::catch_unwind,
     path::Path as RootPath,
 };
 
+pub(crate) use std::panic::resume_unwind;
 use alloc::{string::{String, ToString as _}, sync::Arc};
-use core::{fmt::Write as _, time::Duration};
+use core::{fmt::{self, Write as _}, time::Duration};
 
 use crate::{
-    args::ArgList,
     cx::Cx,
-    entry::{Outcome, Status, run_on},
-    env::Vars,
-    io::{Io, Limits, NativeWorld},
+    mem::TASK_FRAME,
+    io::{ArgList, Io, Limits, NativeWorld, Vars},
     mem::Heap,
     task::threads::{Plants, Topology},
 };
 
-// The command line and environment where the kernel left them.
+/// The command line and environment where the kernel left them.
 #[expect(unsafe_code, reason = "the start block's pointers, read as the kernel left them, each with its SAFETY")]
-pub(crate) mod block;
-// The running image's linker id, read in place from its mapped header.
-#[expect(unsafe_code, reason = "the image's header and notes, read where the loader mapped them, each with its SAFETY")]
-pub(crate) mod image;
+pub mod block;
 // Whether a standard stream is a terminal, and its size.
 pub(crate) mod tty;
-// The launcher of `#[bstd::main]`: the run spec read from file descriptor 3 (crate::grant).
-mod launch;
-pub use launch::{SPEC_MARK, SPEC_MARK_VALUE, launch, launch_call, launch_with};
-// A test's native world, from a test's root of real-OS authority (`bstd::test::native`).
-#[cfg(any(test, feature = "testing"))]
+// A test's native world, from a test's root of real-OS authority (`crate::test::native`).
 pub(crate) mod testing_native;
-// A test's panic as a value (`bstd::test::catch`, `expect_panic`), its output suppressed.
-#[cfg(any(test, feature = "testing"))]
+// A test's panic as a value (`crate::test::catch`, `expect_panic`), its output suppressed.
 pub(crate) mod caught;
+
+/// An hour on the test clock so that shorter deadlines determine the outcome.
+pub const BUDGET: Duration = Duration::from_secs(3600);
+
+/// The heap grant for a program or test entry holding the process allocator.
+pub fn process_heap(heap: &'static blaze_own::Heap) -> Heap {
+    Heap::of(heap)
+}
+
+/// How long the root context of [`run_with`] lasts: for ever. A program's own deadline is a child
+/// context ([`Cx::until`]), which only narrows.
+pub const MAIN_BUDGET: Duration = Duration::MAX;
+
+/// The most the root context's frame hands out: [`TASK_FRAME`], as a task's.
+pub const MAIN_SCRATCH: usize = TASK_FRAME;
+
+/// The status a program's process exits with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Status(pub u8);
+
+impl Status {
+    /// `main` did what it was for.
+    pub const OK: Status = Status(0);
+    /// `main` returned an error, or its world could not be made.
+    pub const FAILED: Status = Status(1);
+    /// `main` was not started: a grant it takes is missing or wrong, or the run spec was
+    /// refused. 77 is `EX_NOPERM` of sysexits.h: permission denied.
+    pub const REFUSED: Status = Status(77);
+
+    /// Report an output failure without losing a more specific process failure.
+    pub fn output_failed(self) -> Self {
+        if self == Self::OK { Self::FAILED } else { self }
+    }
+}
+
+/// What a `main` of the blaze edition may return: anything that says how the program ended.
+/// The rule is this trait, never a list in the compiler: a type of a program's own may
+/// implement it.
+pub trait Outcome {
+    /// The status the process exits with; what a failure has to say is written to `said`,
+    /// which the entry puts on standard error.
+    fn status<W: fmt::Write + ?Sized>(self, said: &mut W) -> Status;
+}
+
+impl Outcome for () {
+    fn status<W: fmt::Write + ?Sized>(self, _said: &mut W) -> Status {
+        Status::OK
+    }
+}
+
+impl Outcome for Status {
+    fn status<W: fmt::Write + ?Sized>(self, _said: &mut W) -> Status {
+        self
+    }
+}
+
+impl Outcome for Exit {
+    fn status<W: fmt::Write + ?Sized>(self, _said: &mut W) -> Status {
+        self.0
+    }
+}
+
+/// `Ok` ends as its value does; `Err` says the error, as its `Display` writes it, and ends
+/// [`Status::FAILED`].
+impl<T: Outcome, E: fmt::Display> Outcome for Result<T, E> {
+    fn status<W: fmt::Write + ?Sized>(self, said: &mut W) -> Status {
+        match self {
+            Ok(value) => value.status(said),
+            Err(error) => {
+                // A `said` that cannot take the message changes nothing of the status.
+                let _ = write!(said, "{error}");
+                Status::FAILED
+            }
+        }
+    }
+}
+
+/// `main` run in the world `io`: its root context made with [`MAIN_BUDGET`] and
+/// [`MAIN_SCRATCH`], `main` handed it and `io`, and what it returned turned into a status,
+/// its failure's words written to `said`. A root frame that cannot be made is a failure that
+/// says so, and `main` does not run.
+pub fn run_in<R: Outcome>(io: Io, said: &mut dyn fmt::Write, main: impl FnOnce(&Cx, Io) -> R) -> Status {
+    let cx = match io.cx(MAIN_BUDGET, MAIN_SCRATCH) {
+        Ok(cx) => cx,
+        Err(stopped) => {
+            let _ = write!(said, "blaze_runtime::rt: the root context of `main` could not be made: {stopped}");
+            return Status::FAILED;
+        }
+    };
+    let kept = Unflushed { io: io.clone(), armed: true };
+    kept.end(main(&cx, io), said)
+}
+
+/// A nonzero exit can be silent. Separate a flush error only from actual output.
+struct Diagnostic<'a> {
+    sink: &'a mut dyn fmt::Write,
+    wrote: bool,
+}
+
+impl fmt::Write for Diagnostic<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.sink.write_str(text)?;
+        self.wrote |= !text.is_empty();
+        Ok(())
+    }
+}
+
+impl Diagnostic<'_> {
+    fn flush_error(self, status: Status, error: impl fmt::Display) -> Status {
+        let separator = if self.wrote { "; " } else { "" };
+        let _ = write!(self.sink, "{separator}{error}");
+        status.output_failed()
+    }
+}
+
+/// The world `main` was handed, kept by the entry so that what its streams' buffers hold is
+/// written when `main` ends (output streams, "Buffering"): by [`Unflushed::end`] when it
+/// returns, by the drop when it unwinds (a panic, or a simulated exit).
+struct Unflushed {
+    io: Io,
+    armed: bool,
+}
+
+impl Unflushed {
+    /// `main` returned with `status`: the buffers written. A write refused turns an `OK` into
+    /// `FAILED`, and what was refused is said after whatever `main`'s failure said.
+    fn end(mut self, outcome: impl Outcome, said: &mut dyn fmt::Write) -> Status {
+        let mut diagnostic = Diagnostic { sink: said, wrote: false };
+        let status = outcome.status(&mut diagnostic);
+        self.armed = false;
+        match self.io.flush_streams("main") {
+            Ok(()) => status,
+            Err(error) => diagnostic.flush_error(status, error),
+        }
+    }
+}
+
+impl Drop for Unflushed {
+    fn drop(&mut self) {
+        if self.armed {
+            // Unwinding already: the panic is what the run says; a write refused now has no
+            // status left to change.
+            let _ = self.io.flush_streams("main");
+        }
+    }
+}
+
+/// As [`run_in`], its root context on `pool` (the process's `Threads` layout, which
+/// `crate::rt::run_with` starts): `main`'s tasks run on the pool's workers.
+fn run_on<R: Outcome>(
+    io: Io,
+    pool: crate::task::threads::Pool,
+    said: &mut dyn fmt::Write,
+    main: impl FnOnce(&Cx, Io) -> R,
+) -> Status {
+    let frame = match blaze_mem::Frame::with_reserve(MAIN_SCRATCH, blaze_mem::Tag::Frames) {
+        Ok(frame) => frame,
+        Err(_) => {
+            let stopped = blaze_stop::Stopped::OutOfMemory { arena: "main's frame", asked: MAIN_SCRATCH };
+            let _ = write!(said, "blaze_runtime::rt: the root context of `main` could not be made: {stopped}");
+            return Status::FAILED;
+        }
+    };
+    let deadline = blaze_core::wait::Deadline::after(io.now(), MAIN_BUDGET);
+    let cx = Cx::root_on(deadline, frame, io.clone(), pool);
+    let kept = Unflushed { io: io.clone(), armed: true };
+    kept.end(main(&cx, io), said)
+}
+
+#[cfg(test)]
+#[test]
+fn flush_errors_preserve_exit_codes_and_separate_only_nonempty_diagnostics() {
+    for (outcome, expected, message) in [
+        (Ok(Exit(Status::OK)), Status::FAILED, "flush"),
+        (Ok(Exit(Status::REFUSED)), Status::REFUSED, "flush"),
+        (Err(""), Status::FAILED, "flush"),
+        (Err("main"), Status::FAILED, "main; flush"),
+    ] {
+        let mut said = String::new();
+        let mut diagnostic = Diagnostic { sink: &mut said, wrote: false };
+        let status = outcome.status(&mut diagnostic);
+        assert_eq!(diagnostic.flush_error(status, "flush"), expected);
+        assert_eq!(said, message);
+    }
+}
 
 /// The baseline threads the native driver runs file calls on where it has a pool (kqueue, IOCP):
 /// scaled up to [`MAX_FILE_THREADS`] on wide-core hosts ([`machine::file_threads`], std.md).
@@ -62,8 +239,8 @@ pub(crate) const FILE_THREADS: usize = 4;
 const MAX_FILE_THREADS: usize = 16;
 
 /// What a program of the blaze edition hands Rust std's `lang_start`: its [`Status`], as the
-/// one type of bstd that implements Rust std's `Termination`. Gone with `lang_start`, when
-/// bstd's own entry reads the start block.
+/// one type of runtime that implements Rust std's `Termination`. Gone with `lang_start`, when
+/// runtime's own entry reads the start block.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Exit(pub Status);
 
@@ -93,89 +270,41 @@ impl std::process::Termination for Exit {
 /// that spawns nothing starts no thread, and one that runs k tasks at once starts about k.
 /// When `main` returns, the runtime drains outstanding effects and stops the pool. Each
 /// step has [`POOL_STOP`] to finish before the run fails naming what remains.
-pub fn run<R: Outcome>(main: impl FnOnce(&Cx, Io) -> R) -> Exit {
-    run_with(blaze_core::Os::process(), main)
-}
-
-/// [`run`] with the root of real-OS authority handed down by the program's entry (its `fn
-/// main`, where `blaze_core::Os::process()` is taken, plan port27/bstd-capabilities.md P3): the
-/// form an entry calls. [`run`], which reaches the root itself, goes in batch B1.
+/// The program entry supplies the OS root used to open the world.
 pub fn run_with<R: Outcome>(os: &'static blaze_core::Os, main: impl FnOnce(&Cx, Io) -> R) -> Exit {
     // An entry (D120): it takes the process's heap for the world, as `run_with_heap` does.
-    run_io(native(os, crate::entry::process_heap()), main)
+    run_io(native(os, process_heap(blaze_own::Heap::process())), main)
 }
 
 /// [`run_with`] for an entry that is also handed the process's heap as a grant (D102, D120):
 /// the closure form of `fn main(cx: &Cx, .., heap: Heap)` for a plain binary's `main` (the
-/// `blaze` command's). The heap is taken by bstd's entry (`entry::process_heap`), once; nothing
+/// `blaze` command's). The heap is taken by runtime's entry (`rt::process_heap`), once; nothing
 /// below `main` reaches for it, it is handed down.
 pub fn run_with_heap<R: Outcome>(os: &'static blaze_core::Os, main: impl FnOnce(&Cx, Io, Heap) -> R) -> Exit {
-    let heap = crate::entry::process_heap();
+    let heap = process_heap(blaze_own::Heap::process());
     run_io(native(os, heap), move |cx, io| main(cx, io, heap))
-}
-
-/// [`run_with_heap`] with the run's telemetry level chosen by the program from its arguments
-/// (D178; [`crate::telemetry`], "Wiring", decision 3): `level` is called once, after the
-/// command line is read and before the world's workers or the pool exist, so every worker's
-/// cell is made at that level and nothing is raised after the start. It is a plain `fn`: it
-/// sees the arguments and nothing else (no environment, no clock; nothing ambient). From
-/// [`Level::Spans`](crate::telemetry::Level::Spans) the report is written to standard error as
-/// text when the run ends: `main` returned, failed, or panicked; at `Totals` it is kept and
-/// written nowhere.
-pub fn run_with_heap_at<R: Outcome>(
-    os: &'static blaze_core::Os,
-    level: fn(&crate::args::Args) -> crate::telemetry::Level,
-    main: impl FnOnce(&Cx, Io, Heap) -> R,
-) -> Exit {
-    run_from_start(os, process_start, level, main)
-}
-
-fn run_from_start<R: Outcome>(
-    os: &'static blaze_core::Os,
-    start: impl FnOnce() -> Result<&'static block::Block, String>,
-    level: fn(&crate::args::Args) -> crate::telemetry::Level,
-    main: impl FnOnce(&Cx, Io, Heap) -> R,
-) -> Exit {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let _fault_report = blaze_core::interrupt::FaultReport::install();
-    let heap = crate::entry::process_heap();
-    let world = start().and_then(|block| {
-        let args = ArgList::process(block);
-        // clone: the arguments' list (a borrow of the start block), read once by `level`.
-        let chosen = level(&crate::args::Args::new(args.clone()));
-        let alloc = heap.shared();
-        let io = open_native_with_telemetry(
-            os,
-            args,
-            Vars::process(block),
-            start_dir(),
-            u8::MAX,
-            Some(TelemetryOpts { level: chosen, alloc }),
-            heap,
-        )?;
-        Ok((io, AtExit { level: chosen, alloc }))
-    });
-    let (world, at_exit) = match world {
-        Ok((io, at_exit)) => (Ok(io), Some(at_exit)),
-        Err(why) => (Err(why), None),
-    };
-    run_io_with(world, at_exit, move |cx, io| main(cx, io, heap))
 }
 
 /// Telemetry registration passed into [`open_native_with_telemetry`] so the world's
 /// [`Workers`](crate::workers::Workers) reservation is constructed once with telemetry configured.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct TelemetryOpts {
-    pub(crate) level: crate::telemetry::Level,
-    pub(crate) alloc: blaze_own::SharedAlloc<'static>,
+pub struct TelemetryOpts {
+    /// The level selected before starting workers.
+    pub level: blaze_telemetry::Level,
+    /// Shared storage for worker cells and their final report.
+    pub alloc: blaze_own::SharedAlloc<'static>,
 }
 
 /// What the runtime does with the run's telemetry when it ends: the level the cells keep and
 /// the allocator the report is made in (the process heap's shared handle).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct AtExit {
-    level: crate::telemetry::Level,
-    alloc: blaze_own::SharedAlloc<'static>,
+pub struct AtExit {
+    /// Encode the reconciled report into the supplied output buffer.
+    pub encode: fn(&blaze_telemetry::Report<blaze_own::SharedAlloc<'static>>, &mut blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>) -> Result<(), String>,
+    /// The level selected before starting workers.
+    pub level: blaze_telemetry::Level,
+    /// Shared storage for worker cells and their final report.
+    pub alloc: blaze_own::SharedAlloc<'static>,
 }
 
 /// The run's report, armed from the pool's start to the exit: [`Reporting::end`] writes it
@@ -198,8 +327,8 @@ impl Reporting {
     /// Gathers every worker's cell (each stopped at now) into one report, finishes it as
     /// `exit`, reconciles it against the process's totals, and writes its text to standard
     /// error. Once: a second call does nothing.
-    fn end(&mut self, exit: crate::telemetry::Exit) -> Result<(), String> {
-        use crate::telemetry::{Level, Report, ReportOpts};
+    fn end(&mut self, exit: blaze_telemetry::Exit) -> Result<(), String> {
+        use blaze_telemetry::{Level, Report, ReportOpts};
         if !core::mem::replace(&mut self.armed, false) || !self.at.level.keeps(Level::Spans) {
             return Ok(());
         }
@@ -219,20 +348,20 @@ impl Reporting {
                 }
             })
             // alloc: an error's message.
-            .map_err(|busy| alloc::format!("bstd::rt: a worker's cell was held at the run's end: {busy:?}"))?;
+            .map_err(|busy| alloc::format!("runtime::rt: a worker's cell was held at the run's end: {busy:?}"))?;
         merged.map_err(|error| error.to_string())?;
         report.finish(exit).map_err(|error| error.to_string())?;
         report.reconcile(now.saturating_sub(self.began_ns), &self.begun, &blaze_meter::Process::now()).map_err(|error| error.to_string())?;
         let mut text = blaze_own::Vec::new_in(self.at.alloc);
-        crate::telemetry::text_into(&report, &mut text).map_err(|error| error.to_string())?;
-        write_out(crate::out::Stream::Err, &[&text[..]])
+        (self.at.encode)(&report, &mut text)?;
+        write_out(crate::io::Stream::Err, &[&text[..]])
     }
 }
 
 impl Drop for Reporting {
     fn drop(&mut self) {
         if self.armed {
-            if let Err(why) = self.end(crate::telemetry::Exit::Panicked) {
+            if let Err(why) = self.end(blaze_telemetry::Exit::Panicked) {
                 error_line(&why);
             }
         }
@@ -256,7 +385,7 @@ pub fn run_with_workers<S, R: Outcome>(
     register: impl FnOnce(&mut crate::workers::WorkersOpts, Heap) -> S,
     main: impl FnOnce(&Cx, Io, Heap, S) -> R,
 ) -> Exit {
-    let heap = crate::entry::process_heap();
+    let heap = process_heap(blaze_own::Heap::process());
     let made = crate::workers::WorkersOpts::new(setup).and_then(|mut opts| {
         let keys = register(&mut opts, heap);
         crate::workers::Workers::new(opts).map(|workers| (workers, keys))
@@ -269,20 +398,20 @@ pub fn run_with_workers<S, R: Outcome>(
     // `keys` is `None` only with the world refused, so `main` never runs without them.
     run_io(world, move |cx, io| match keys {
         Some(keys) => main(cx, io, heap, keys),
-        None => unreachable!("bstd::rt::run_with_workers: main ran over a refused world"),
+        None => unreachable!("blaze_runtime::rt::run_with_workers: main ran over a refused world"),
     })
 }
 
-/// [`run`] in the world `world` made, or saying why it could not be: the one home of the
-/// pool's start and stop for a program's `main` ([`run`], and `launch`'s spec-made world).
+/// [`run_with`] in the world `world` made, or saying why it could not be: the one home of the
+/// pool's start and stop for a program's `main` ([`run_with`], and `launch`'s spec-made world).
 pub fn run_io<R: Outcome>(world: Result<Io, String>, main: impl FnOnce(&Cx, Io) -> R) -> Exit {
     run_io_with(world, None, main)
 }
 
-/// [`run_io`] with the run's telemetry written at its end ([`run_with_heap_at`]): after the
+/// [`run_io`] with the run's telemetry written at its end (`run_with_heap_at`): after the
 /// drain, on every way out of `main` (returned, failed, panicked: the last by the guard's drop).
 /// A report that cannot be gathered or written fails the run, naming why.
-pub(crate) fn run_io_with<R: Outcome>(world: Result<Io, String>, at_exit: Option<AtExit>, main: impl FnOnce(&Cx, Io) -> R) -> Exit {
+pub fn run_io_with<R: Outcome>(world: Result<Io, String>, at_exit: Option<AtExit>, main: impl FnOnce(&Cx, Io) -> R) -> Exit {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _fault_report = blaze_core::interrupt::FaultReport::install();
     // alloc: once per process, what a failure says.
@@ -311,13 +440,13 @@ pub(crate) fn run_io_with<R: Outcome>(world: Result<Io, String>, at_exit: Option
                 let _ = write!(said, "{hung}");
                 status = Status::FAILED;
             }
-            let exit = if status.0 == Status::OK.0 { crate::telemetry::Exit::Returned } else { crate::telemetry::Exit::Failed };
+            let exit = if status.0 == Status::OK.0 { blaze_telemetry::Exit::Returned } else { blaze_telemetry::Exit::Failed };
             match reporting.as_mut().map(|reporting| reporting.end(exit)) {
                 Some(Err(why)) => {
                     if !said.is_empty() {
                         said.push_str("; ");
                     }
-                    let _ = write!(said, "bstd::telemetry: the run's report: {why}");
+                    let _ = write!(said, "runtime::telemetry: the run's report: {why}");
                     Status::FAILED
                 }
                 Some(Ok(())) | None => status,
@@ -352,7 +481,7 @@ pub(crate) fn hang(scope: &'static str, task: &'static str) -> ! {
     let mut said = String::new();
     let _ = write!(
         said,
-        "bstd::task {task} of a scope in {scope} is still running past its deadline and the abandon wait, with the \
+        "blaze_runtime::task {task} of a scope in {scope} is still running past its deadline and the abandon wait, with the \
          scope cancelled: a hang (rule bounded-progress); the process stops rather than free what the task borrows"
     );
     error_line(&said);
@@ -389,7 +518,7 @@ pub(crate) struct TopologyError {
 
 impl core::fmt::Display for TopologyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "bstd::rt: the machine's cores ({}): {}", self.what, self.why)
+        write!(f, "runtime::rt: the machine's cores ({}): {}", self.what, self.why)
     }
 }
 
@@ -401,7 +530,7 @@ fn monotonic_clock() -> blaze_core::wait::Monotonic {
 pub(crate) mod pool {
     //! Starting and stopping the pool's threads: the driver of task/threads.bl.
 
-    // `std` is this module's (bstd is `no_std`: rt.bl is where Rust std is named).
+    // `std` is this module's (runtime is `no_std`: rt.bl is where Rust std is named).
     use super::std::{format, string::String, thread};
 
     use alloc::string::ToString as _;
@@ -431,7 +560,7 @@ pub(crate) mod pool {
 
     impl core::fmt::Display for StartError {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            write!(f, "bstd::rt: the pool's worker {} did not start: {}", self.worker, self.why)
+            write!(f, "runtime::rt: the pool's worker {} did not start: {}", self.worker, self.why)
         }
     }
 
@@ -474,9 +603,9 @@ pub(crate) mod pool {
 
     /// The pool's [`Starter`](crate::task::threads::Starter): the calling thread (the waker
     /// whose wake first reached worker `at`) starts that worker's thread and returns at once,
-    /// without waiting for it. A burst of spawns fans out one worker at a time (task/idle.bl),
+    /// without waiting for it. A burst of spawns fans out one worker at a time (/packages/work-queue/src/idle.bl),
     /// so the threads come up as the work asks, each by the worker before it. The woken task
-    /// waits on a worker that is parked until its thread runs (task/idle.bl). A thread the
+    /// waits on a worker that is parked until its thread runs (/packages/work-queue/src/idle.bl). A thread the
     /// system refuses, or a placement it refuses, stops the process naming the worker (rule
     /// no-fallback): a pool with a hole in it would hold the tasks reserved to that worker
     /// forever.
@@ -485,7 +614,7 @@ pub(crate) mod pool {
         let mine = pool.clone();
         let spawned = thread::Builder::new()
             // alloc: once per thread, its name.
-            .name(format!("bstd-worker-{at}"))
+            .name(format!("runtime-worker-{at}"))
             .stack_size(WORKER_STACK)
             .spawn(move || {
                 if let Some((cpu, class)) = mine.placement(at) {
@@ -537,7 +666,7 @@ pub(crate) mod pool {
 mod machine {
     //! The machine's cores, and placing a worker on one (rule 45 for macOS's).
 
-    // `std` is this module's (bstd is `no_std`: rt.bl is where Rust std is named).
+    // `std` is this module's (runtime is `no_std`: rt.bl is where Rust std is named).
     #[cfg(target_os = "linux")]
     use super::std::fs;
     use super::std::{self, format, string::String, thread, vec::Vec as StdVec};
@@ -551,7 +680,7 @@ mod machine {
 
     /// Maximum workers placed in one `GroupState`: unified-LLC CPUs (e.g. 128-core Graviton 4/5)
     /// are split into virtual groups of at most 16 workers so all cores do not serialize on a
-    /// single `bstd.task.inject` mutex.
+    /// single `runtime.task.inject` mutex.
     pub(super) const MAX_GROUP_WORKERS: usize = 16;
 
     /// Native file-IO thread count for a host of `cores` logical CPUs, bounded to `4..=16`.
@@ -883,7 +1012,7 @@ mod machine {
 /// The process's world, made with the root of real-OS authority `os` and the process's `heap`
 /// handed down by the entry, or why it cannot be made.
 fn native(os: &blaze_core::Os, heap: Heap) -> Result<Io, String> {
-    let block = process_start()?;
+    let block = process_start(os)?;
     open_native_heap(os, ArgList::process(block), Vars::process(block), start_dir(), u8::MAX, heap)
 }
 
@@ -897,35 +1026,35 @@ fn fmt_start_err(error: impl core::fmt::Display) -> StartError {
 /// The process's world over pre-built `workers`, made with the root of real-OS authority `os`,
 /// without constructing a throwaway bare [`Workers`](crate::workers::Workers) reservation first.
 fn native_on(os: &blaze_core::Os, workers: crate::workers::Workers, heap: Heap) -> Result<Io, StartError> {
-    let block = process_start()?;
+    let block = process_start(os)?;
     open_native_on(os, ArgList::process(block), Vars::process(block), start_dir(), u8::MAX, Some(workers), heap)
 }
 
 /// The root of a world over the directory the process was started in: `.`, so the start reads
 /// no directory (std.md, "What a program pays for at start"); a call that needs an absolute
 /// path makes it from this when it is made.
-pub(crate) fn start_dir() -> &'static RootPath {
+pub fn start_dir() -> &'static RootPath {
     RootPath::new(".")
 }
 
 /// Read-only view of the process's start block (arguments and raw environment entries), readable
-/// before [`run_with_heap_at`] initializes the runtime (e.g. a thin Unix-socket daemon client).
+/// before `run_with_heap_at` initializes the runtime (e.g. a thin Unix-socket daemon client).
 #[derive(Clone, Copy)]
 pub struct StartBlock {
     pub args: &'static [&'static str],
     pub env: &'static [&'static core::ffi::CStr],
 }
 
-/// Returns the process's start block without starting the bstd runtime (`None` if non-UTF-8 args
+/// Returns the process's start block without starting the runtime runtime (`None` if non-UTF-8 args
 /// or unsupported platform).
-pub fn start_block() -> Option<StartBlock> {
-    let block = process_start().ok()?;
+pub fn start_block(os: &blaze_core::Os) -> Option<StartBlock> {
+    let block = process_start(os).ok()?;
     Some(StartBlock { args: &block.args, env: &block.env })
 }
 
 /// What the process was started with: its command line (each argument UTF-8, or a refusal
 /// naming it) and its environment, borrowed where the kernel left them (`block`).
-pub(crate) fn process_start() -> Result<&'static block::Block, String> {
+pub fn process_start(_os: &blaze_core::Os) -> Result<&'static block::Block, String> {
     block::read()
 }
 
@@ -934,7 +1063,7 @@ pub(crate) fn process_start() -> Result<&'static block::Block, String> {
 /// root of real-OS authority `os` and the process's `heap`, both handed down from the entry
 /// (D120): the heap is what the world's long-lived shared state (its pinned root, its lock
 /// runtime) is made in.
-pub(crate) fn open_native_heap(
+pub fn open_native_heap(
     os: &blaze_core::Os,
     args: ArgList,
     env: Vars,
@@ -947,7 +1076,7 @@ pub(crate) fn open_native_heap(
 
 /// [`open_native_heap`] with optional [`TelemetryOpts`] registered directly on the world's
 /// [`Workers`](crate::workers::Workers) so startup makes one reservation instead of two.
-pub(crate) fn open_native_with_telemetry(
+pub fn open_native_with_telemetry(
     os: &blaze_core::Os,
     args: ArgList,
     env: Vars,
@@ -992,7 +1121,7 @@ fn open_native_on(
         args,
         // alloc: once per process, the host's name (empty: see `run`).
         host_name: Arc::from(""),
-        // Drawn at the first `Io::rng`, not here: the start draws no randomness.
+        // Drawn at the first `Io::offered_rng`, not here: the start draws no randomness.
         seed: None,
         limits,
     };
@@ -1008,29 +1137,41 @@ fn open_native_on(
 /// ([`write_out`]). A standard error that cannot be written to changes nothing: the status
 /// still says the program failed, and there is nowhere left to say it.
 fn error_line(said: &str) {
-    let _unsaid = write_out(crate::out::Stream::Err, &[b"error: ", said.as_bytes(), b"\n"]);
+    let _unsaid = write_out(crate::io::Stream::Err, &[b"error: ", said.as_bytes(), b"\n"]);
+}
+
+/// Write successful startup output to stdout or report a refusal on stderr.
+/// Return write failures for ordinary output. A refusal already fails the run.
+pub fn startup_output(_os: &'static blaze_core::Os, message: Result<&[&[u8]], &str>) -> Result<(), String> {
+    match message {
+        Ok(parts) => write_out(crate::io::Stream::Out, parts),
+        Err(why) => {
+            error_line(why);
+            Ok(())
+        }
+    }
 }
 
 /// `parts`, in order, on the process's `stream`, with the operating system when this
 /// returns: all of them or the host's refusal as it says it. On unix they go to the file
 /// descriptor itself in vectored writes, one system call when the kernel takes them whole:
-/// the world's own buffer ([`crate::out`]) already made them a buffer's worth, and Rust std's
+/// the world's own buffer already made them a buffer's worth, and Rust std's
 /// `LineWriter` in between would split a chunk that does not end in a line feed into two
 /// writes and copy it. What std's handle holds is written first, so anything printed through
 /// it stays before. Elsewhere it goes through std's handles, flushed here.
 #[cfg(unix)]
-pub(crate) fn write_out(stream: crate::out::Stream, parts: &[&[u8]]) -> Result<(), String> {
+pub(crate) fn write_out(stream: crate::io::Stream, parts: &[&[u8]]) -> Result<(), String> {
     use std::{
         io::{IoSlice, Write as _},
         os::fd::FromRawFd as _,
     };
     let fd = match stream {
-        crate::out::Stream::Out => {
+        crate::io::Stream::Out => {
             // alloc: an error's message.
             std::io::stdout().lock().flush().map_err(|error| error.to_string())?;
             1
         }
-        crate::out::Stream::Err => 2,
+        crate::io::Stream::Err => 2,
     };
     #[expect(
         unsafe_code,
@@ -1071,7 +1212,7 @@ pub(crate) fn write_out(stream: crate::out::Stream, parts: &[&[u8]]) -> Result<(
 
 /// See the unix `write_out`: here through std's handles, flushed.
 #[cfg(not(unix))]
-pub(crate) fn write_out(stream: crate::out::Stream, parts: &[&[u8]]) -> Result<(), String> {
+pub(crate) fn write_out(stream: crate::io::Stream, parts: &[&[u8]]) -> Result<(), String> {
     use std::io::Write as _;
     fn all(mut to: impl std::io::Write, parts: &[&[u8]]) -> std::io::Result<()> {
         for part in parts {
@@ -1080,8 +1221,8 @@ pub(crate) fn write_out(stream: crate::out::Stream, parts: &[&[u8]]) -> Result<(
         to.flush()
     }
     let written = match stream {
-        crate::out::Stream::Out => all(std::io::stdout().lock(), parts),
-        crate::out::Stream::Err => all(std::io::stderr().lock(), parts),
+        crate::io::Stream::Out => all(std::io::stdout().lock(), parts),
+        crate::io::Stream::Err => all(std::io::stderr().lock(), parts),
     };
     // alloc: an error's message.
     written.map_err(|error| error.to_string())
@@ -1091,7 +1232,7 @@ pub(crate) fn write_out(stream: crate::out::Stream, parts: &[&[u8]]) -> Result<(
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-pub(crate) fn process_id() -> u32 {
+pub fn process_id() -> u32 {
     #[cfg(unix)]
     {
         // A process id is never negative (`getpid` cannot fail): the bits as they are.
@@ -1106,6 +1247,43 @@ pub(crate) fn process_id() -> u32 {
 /// Ends the process with `status`.
 pub(crate) fn exit(status: i32) -> ! {
     std::process::exit(status)
+}
+
+/// Where a one-thread value was made: in a debug build of rustc's, the OS thread, checked when
+/// the value ends; otherwise nothing.
+pub(crate) struct OneThread {
+    #[cfg(all(debug_assertions, not(blaze)))]
+    made_on: ThreadMark,
+}
+
+impl OneThread {
+    /// The calling thread.
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub(crate) fn here() -> OneThread {
+        OneThread {
+            #[cfg(all(debug_assertions, not(blaze)))]
+            made_on: thread_mark(),
+        }
+    }
+}
+
+impl Drop for OneThread {
+    fn drop(&mut self) {
+        #[cfg(all(debug_assertions, not(blaze)))]
+        if !panicking() && thread_mark() != self.made_on {
+            panic!(
+                "blaze_runtime::sync a one-thread value ended on another thread than the one that made it \
+                 (a started task never changes its thread)"
+            );
+        }
+    }
+}
+
+impl core::fmt::Debug for OneThread {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("OneThread")
+    }
 }
 
 /// Which OS thread this is: what a one-thread type ([`crate::sync::home`]) and a task's
@@ -1149,12 +1327,12 @@ const MAX_REAPER_PENDING: usize = 64;
 /// distinguishing backlog capacity exhaustion from OS thread creation failure.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ReaperReserveError {
+pub enum ReaperReserveError {
     BacklogFull,
     SpawnFailed,
 }
 
-/// Reasons an error is dropped on purpose inside `bstd::rt` (`blaze_error::ignored`).
+/// Reasons an error is dropped on purpose inside `blaze_runtime::rt` (`blaze_error::ignored`).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
 enum RtIgnore {
@@ -1184,83 +1362,8 @@ impl blaze_error::Why for RtIgnore {
     }
 }
 
-/// Lock-free single-slot cell holding an optional `T` (written at most once, taken at most once).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub struct AtomicSlot<T> {
-    state: core::sync::atomic::AtomicU8,
-    value: core::cell::UnsafeCell<core::mem::MaybeUninit<T>>,
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[expect(unsafe_code, reason = "AtomicSlot transfers exclusive ownership of `T` via atomic state transitions")]
-// SAFETY: `T` is moved across threads only through Acquire/Release state transitions.
-unsafe impl<T: Send> Send for AtomicSlot<T> {}
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[expect(unsafe_code, reason = "AtomicSlot synchronizes single-writer/single-taker access via AtomicU8 CAS")]
-// SAFETY: `value` is only accessed exclusively by the thread that wins a CAS transition.
-unsafe impl<T: Send> Sync for AtomicSlot<T> {}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl<T> AtomicSlot<T> {
-    const EMPTY: u8 = 0;
-    const WRITING: u8 = 1;
-    const FULL: u8 = 2;
-    const TAKING: u8 = 3;
-
-    pub const fn empty() -> Self {
-        Self {
-            state: core::sync::atomic::AtomicU8::new(Self::EMPTY),
-            value: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
-        }
-    }
-
-    pub fn full(value: T) -> Self {
-        Self {
-            state: core::sync::atomic::AtomicU8::new(Self::FULL),
-            value: core::cell::UnsafeCell::new(core::mem::MaybeUninit::new(value)),
-        }
-    }
-
-    #[expect(unsafe_code, reason = "writes `value` exclusively after winning EMPTY -> WRITING CAS")]
-    pub fn put(&self, value: T) {
-        use core::sync::atomic::Ordering;
-        if self
-            .state
-            .compare_exchange(Self::EMPTY, Self::WRITING, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            // SAFETY: We won `EMPTY -> WRITING`, so no other thread reads or writes `self.value`
-            // until we release `FULL`.
-            unsafe { (*self.value.get()).write(value) };
-            self.state.store(Self::FULL, Ordering::Release);
-        }
-    }
-
-    /// A writer still publishing has no result available yet.
-    #[expect(unsafe_code, reason = "reads `value` out once after winning FULL -> TAKING CAS")]
-    pub fn take(&self) -> Option<T> {
-        use core::sync::atomic::Ordering;
-        if self.state.compare_exchange(Self::FULL, Self::TAKING, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            return None;
-        }
-        // SAFETY: FULL was published with Release after initialization, and winning
-        // FULL -> TAKING grants exclusive ownership to move the value out once.
-        let value = unsafe { (*self.value.get()).assume_init_read() };
-        self.state.store(Self::EMPTY, Ordering::Release);
-        Some(value)
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl<T> Drop for AtomicSlot<T> {
-    #[expect(unsafe_code, reason = "drops initialized `value` on exclusive `&mut self` when state is FULL")]
-    fn drop(&mut self) {
-        if *self.state.get_mut() == Self::FULL {
-            // SAFETY: `&mut self` guarantees exclusive access and `FULL` guarantees initialization.
-            unsafe { self.value.get_mut().assume_init_drop() };
-        }
-    }
-}
+pub use blaze_atomics::Slot as AtomicSlot;
 
 /// Lock-free handshake cell for one off-thread lock attempt (`Running` -> `Done` or `Abandoned`).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1674,8 +1777,8 @@ impl<T> LockFreeReaper<T> {
         self.wake_seq.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn worker_poll(&self) -> crate::procs::hermetic::StandbyWorkerStep<T> {
-        use crate::procs::hermetic::StandbyWorkerStep;
+    fn worker_poll(&self) -> core::task::Poll<Option<T>> {
+        use core::task::Poll;
         use core::sync::atomic::Ordering;
         let mut cur = self.state.load(Ordering::SeqCst);
         loop {
@@ -1687,13 +1790,13 @@ impl<T> LockFreeReaper<T> {
                 match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
                     Ok(_) => {
                         return match self.ring.pop() {
-                            Some(item) => StandbyWorkerStep::Work(item),
+                            Some(item) => Poll::Ready(Some(item)),
                             None => {
                                 // Return both the work credit and the worker. The head producer
                                 // advances wake_seq after publishing, so a park using the sequence
                                 // sampled before this poll cannot miss its publication.
                                 self.worker_idle(true);
-                                StandbyWorkerStep::Wait
+                                Poll::Pending
                             }
                         };
                     }
@@ -1702,11 +1805,11 @@ impl<T> LockFreeReaper<T> {
             } else if next.pending == 0 && next.idle > next.needed_standby(self.max_workers) {
                 next.idle = next.idle.saturating_sub(1);
                 match self.state.compare_exchange_weak(cur, next.pack(), Ordering::SeqCst, Ordering::SeqCst) {
-                    Ok(_) => return StandbyWorkerStep::Exit,
+                    Ok(_) => return Poll::Ready(None),
                     Err(seen) => cur = seen,
                 }
             } else {
-                return StandbyWorkerStep::Wait;
+                return Poll::Pending;
             }
         }
     }
@@ -1736,7 +1839,7 @@ fn park_on_wake_seq(wake_seq: &core::sync::atomic::AtomicU64, expected_seq: u64)
     let clock = monotonic_clock();
     let deadline = blaze_core::wait::Deadline::after(clock.now(), core::time::Duration::from_secs(60));
     match blaze_core::wait::wait_shared(
-        "bstd.rt.reaper.wake",
+        "runtime.rt.reaper.wake",
         wake_seq,
         expected_seq.truncate_to::<u32>(),
         deadline,
@@ -1751,7 +1854,7 @@ fn park_on_wake_seq(wake_seq: &core::sync::atomic::AtomicU64, expected_seq: u64)
 
 #[cfg(target_os = "linux")]
 struct ReaperPoolState {
-    reaper: LockFreeReaper<(crate::io::Io, crate::fs::Dir<crate::fs::ReadOnly>)>,
+    reaper: LockFreeReaper<crate::io::Io>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1767,11 +1870,11 @@ fn reaper_pool_state() -> &'static ReaperPoolState {
 }
 
 /// Atomically reserves a slot in the stalled-reader reaper backlog when admitting a new
-/// [`RootReader`] and pre-spawns a parked standby `bstd-io-reaper` worker if needed so
+/// [`RootReader`] and pre-spawns a parked standby `runtime-io-reaper` worker if needed so
 /// [`retire_stalled_io`] never needs `thread::spawn` and has reserved capacity.
 #[cfg(target_os = "linux")]
-pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
-    use crate::procs::hermetic::StandbyWorkerStep;
+pub fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
+    use core::task::Poll;
 
     let state = reaper_pool_state();
     let need_spawn = match state.reaper.begin_reserve() {
@@ -1780,20 +1883,19 @@ pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
     };
     if need_spawn {
         let spawned = self::std::thread::Builder::new()
-            .name(self::std::string::String::from("bstd-io-reaper"))
+            .name(self::std::string::String::from("runtime-io-reaper"))
             .spawn(move || {
                 let state = reaper_pool_state();
                 state.reaper.on_worker_started();
                 loop {
                     let seq = state.reaper.wake_seq().load(core::sync::atomic::Ordering::SeqCst);
                     match state.reaper.worker_poll() {
-                        StandbyWorkerStep::Work((retired_io, retired_root)) => {
-                            drop(retired_root);
+                        Poll::Ready(Some(retired_io)) => {
                             drop(retired_io);
                             state.reaper.worker_idle(false);
                         }
-                        StandbyWorkerStep::Exit => break,
-                        StandbyWorkerStep::Wait => {
+                        Poll::Ready(None) => break,
+                        Poll::Pending => {
                             park_on_wake_seq(state.reaper.wake_seq(), seq);
                         }
                     }
@@ -1811,7 +1913,7 @@ pub(crate) fn try_reserve_reaper_slot() -> Result<(), ReaperReserveError> {
 /// Releases a previously reserved slot when a [`RootReader`] closes cleanly without stalling,
 /// waking any surplus parked standby worker so it exits immediately.
 #[cfg(target_os = "linux")]
-pub(crate) fn release_reaper_slot() {
+pub fn release_reaper_slot() {
     let state = reaper_pool_state();
     if state.reaper.release_reservation() {
         blaze_core::wait::wake_shared(state.reaper.wake_seq());
@@ -1828,9 +1930,12 @@ pub(crate) fn release_reaper_slot() {
 /// 3. Total live + wedged backlog is atomically bounded at admission by `try_reserve_reaper_slot()`
 ///    (`MAX_REAPERS + MAX_REAPER_PENDING`).
 #[cfg(target_os = "linux")]
-pub(crate) fn retire_stalled_io(io: crate::io::Io, root: crate::fs::Dir<crate::fs::ReadOnly>) {
+pub fn retire_stalled_io(io: crate::io::Io, root: impl Sized) {
     let state = reaper_pool_state();
-    state.reaper.retire_reserved((io, root));
+    // Release the reader's reference while the driver is still held here. Only the
+    // final reference, dropped by the reaper, can join the stalled worker.
+    drop(root);
+    state.reaper.retire_reserved(io);
     blaze_core::wait::wake_shared(state.reaper.wake_seq());
 }
 
@@ -1841,6 +1946,7 @@ struct OpenedRootDir {
     ino: u64,
 }
 
+/// Internal filesystem contract. Only the native world opens this directory.
 /// Opened kernel directory descriptor (`O_DIRECTORY | O_CLOEXEC`) plus its `(dev, ino)` identity
 /// and original path cached when a native Unix world opens (or lazily on first lock if the root
 /// folder did not yet exist when the world was constructed, matching `blaze-core` lazy folder
@@ -1852,7 +1958,7 @@ struct OpenedRootDir {
 /// allocator the shared state of its locks is made in: the heap its world was handed (D120),
 /// never one reached for.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) struct NativeRootDir {
+pub struct NativeRootDir {
     /// The root's path and its NUL, in place (`ROOT_PATH_MAX`): no allocation.
     cpath: [u8; ROOT_PATH_MAX],
     /// The bytes of `cpath` in use, the NUL included.
@@ -2040,7 +2146,7 @@ impl AttemptSignal {
         }
         let clock = monotonic_clock();
         let deadline = blaze_core::wait::Deadline::after(clock.now(), timeout);
-        match self.parker.park("bstd.rt.attempt_signal", Some(deadline), &clock) {
+        match self.parker.park("runtime.rt.attempt_signal", Some(deadline), &clock) {
             Ok(blaze_core::wait::Waited::Ready(()) | blaze_core::wait::Waited::Deadline) => {}
             Err(error) => {
                 blaze_error::ignored(error, RtIgnore::AttemptSignalPark);
@@ -2175,11 +2281,11 @@ impl<H: Send + 'static> LockRuntime<H> {
     /// Runs the standby lock-reaper loop for one already-started worker until it exits (or yields
     /// back to a single-threaded DST scheduler via [`LockBackend::park_reaper`]).
     pub fn run_standby_reaper_loop<B: LockBackend<H>>(&self, backend: &B) {
-        use crate::procs::hermetic::StandbyWorkerStep;
+        use core::task::Poll;
         loop {
             let seq = self.inner.reaper.wake_seq().load(core::sync::atomic::Ordering::SeqCst);
             match self.inner.reaper.worker_poll() {
-                StandbyWorkerStep::Work(retired) => {
+                Poll::Ready(Some(retired)) => {
                     match backend.unlock_and_close(retired) {
                         Ok(()) => {}
                         Err(fault) => {
@@ -2188,8 +2294,8 @@ impl<H: Send + 'static> LockRuntime<H> {
                     }
                     self.inner.reaper.worker_idle(false);
                 }
-                StandbyWorkerStep::Exit => break,
-                StandbyWorkerStep::Wait => {
+                Poll::Ready(None) => break,
+                Poll::Pending => {
                     if !backend.park_reaper(self.inner.reaper.wake_seq(), seq) {
                         return;
                     }
@@ -2209,7 +2315,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         if need_spawn {
             let rt_w = blaze_own::Share::share(self);
             let backend_w = blaze_own::Share::share(backend);
-            let spawned = backend.spawn_worker("bstd-lock-reaper", move || {
+            let spawned = backend.spawn_worker("runtime-lock-reaper", move || {
                 rt_w.inner.reaper.on_worker_started();
                 rt_w.run_standby_reaper_loop(&*backend_w);
             });
@@ -2243,8 +2349,8 @@ impl<H: Send + 'static> LockRuntime<H> {
     pub fn lock_exclusive<B: LockBackend<H>>(
         &self,
         backend: &blaze_own::Arc<B, blaze_own::SharedAlloc<'static>>,
-        is_stopped: &mut dyn FnMut() -> Option<crate::Stopped>,
-        sleep_backoff: &mut dyn FnMut() -> Result<(), crate::Stopped>,
+        is_stopped: &mut dyn FnMut() -> Option<blaze_stop::Stopped>,
+        sleep_backoff: &mut dyn FnMut() -> Result<(), blaze_stop::Stopped>,
     ) -> Result<H, NativeLockErr> {
         use core::sync::atomic::Ordering;
 
@@ -2271,7 +2377,7 @@ impl<H: Send + 'static> LockRuntime<H> {
             let rt_w = blaze_own::Share::share(self);
             let backend_w = blaze_own::Share::share(backend);
             let plant = self.inner.plant;
-            let spawned = backend.spawn_worker("bstd-lock-op", move || {
+            let spawned = backend.spawn_worker("runtime-lock-op", move || {
                 let res: LockMsg<H> = backend_w.open_and_try_lock();
                 if let Some(abandoned_res) = attempt_w.worker_finish(res, || {}) {
                     if let Ok(Some(h)) = abandoned_res {
@@ -2338,7 +2444,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         &self,
         handle: H,
         backend: &blaze_own::Arc<B, blaze_own::SharedAlloc<'static>>,
-        is_stopped: &mut dyn FnMut() -> Option<crate::Stopped>,
+        is_stopped: &mut dyn FnMut() -> Option<blaze_stop::Stopped>,
     ) -> Result<(), NativeLockErr> {
         use core::sync::atomic::Ordering;
 
@@ -2363,7 +2469,7 @@ impl<H: Send + 'static> LockRuntime<H> {
         let worker_slot = blaze_own::Share::share(&fd_slot);
         let rt_w = blaze_own::Share::share(self);
         let backend_w = blaze_own::Share::share(backend);
-        let spawned = backend.spawn_worker("bstd-unlock-op", move || {
+        let spawned = backend.spawn_worker("runtime-unlock-op", move || {
             let owned = worker_slot.take();
             let res = match owned {
                 Some(h) => backend_w.unlock_and_close(h),
@@ -2371,7 +2477,7 @@ impl<H: Send + 'static> LockRuntime<H> {
             };
             rt_w.release_slot(&*backend_w);
             rt_w.inner.active_workers.fetch_sub(1, Ordering::AcqRel);
-            result_w.put(res);
+            drop(result_w.put(res));
             signal_w.notify();
         });
         if spawned.is_err() {
@@ -2424,7 +2530,8 @@ impl Drop for LockedFd {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) struct NativeLock {
+/// A held exclusive lock that pins the directory used to acquire it.
+pub struct NativeLock {
     fd: Option<blaze_own::Arc<LockedFd, blaze_own::SharedAlloc<'static>>>,
     root_dir: blaze_own::Arc<NativeRootDir, blaze_own::SharedAlloc<'static>>,
 }
@@ -2474,7 +2581,7 @@ impl Drop for NativeLock {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
 pub enum NativeLockErr {
-    Stopped(crate::Stopped),
+    Stopped(blaze_stop::Stopped),
     Driver(LockIoError),
 }
 
@@ -2895,7 +3002,8 @@ impl LockBackend<blaze_sys::posix::io::OwnedFd> for RealOpBackend {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn lock_exclusive_off_thread(
+/// Acquire the named exclusive lock beneath the pinned root within the context deadline.
+pub fn lock_exclusive_off_thread(
     cx: &crate::cx::Cx,
     root_dir: blaze_own::Arc<NativeRootDir, blaze_own::SharedAlloc<'static>>,
     rel: &str,
@@ -2930,7 +3038,8 @@ pub(crate) fn lock_exclusive_off_thread(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn unlock_off_thread(cx: &crate::cx::Cx, lock: &mut NativeLock) -> Result<(), NativeLockErr> {
+/// Release the held file lock on a worker, observing cancellation.
+pub fn unlock_off_thread(cx: &crate::cx::Cx, lock: &mut NativeLock) -> Result<(), NativeLockErr> {
     use core::sync::atomic::Ordering;
     let Some(locked) = lock.fd.take() else {
         return Ok(());
@@ -2953,7 +3062,8 @@ pub(crate) fn unlock_off_thread(cx: &crate::cx::Cx, lock: &mut NativeLock) -> Re
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) enum NativeBoundedRead<'a> {
+/// The complete contents or the reason a bounded read yielded no bytes.
+pub enum NativeBoundedRead<'a> {
     Absent,
     Oversized,
     Grew,
@@ -3119,12 +3229,12 @@ impl<R: Send + 'static> LockedIoHandshake<R> {
             LockedIoPlant::None => {
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
                 self.active_workers.fetch_sub(1, Ordering::AcqRel);
-                self.slot.put(res);
+                drop(self.slot.put(res));
                 self.signal.notify();
                 between();
             }
             LockedIoPlant::PublishBeforeDecrement => {
-                self.slot.put(res);
+                drop(self.slot.put(res));
                 self.signal.notify();
                 between();
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -3138,7 +3248,7 @@ impl<R: Send + 'static> LockedIoHandshake<R> {
 /// publish only needs the pinned root and the same bounded worker pool.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
-pub(crate) enum IoRoot<'a> {
+pub enum IoRoot<'a> {
     Locked(&'a NativeLock),
     Pinned(&'a blaze_own::Arc<NativeRootDir, blaze_own::SharedAlloc<'static>>),
 }
@@ -3228,7 +3338,7 @@ where
     let slot_w = blaze_own::Share::share(&slot);
 
     let spawned = self::std::thread::Builder::new()
-        .name(self::std::string::String::from("bstd-locked-io"))
+        .name(self::std::string::String::from("runtime-locked-io"))
         .spawn(move || {
             let mut guards = WorkerGuards { locked: locked_w, signal: blaze_own::Share::share(&signal_w), armed: true };
             // Publish an unwind through the same handshake. Waking an empty
@@ -3237,7 +3347,7 @@ where
             guards.disarm_for_handshake();
             let Some(in_flight_w) = in_flight_w else {
                 ACTIVE_LOCKED_IO.fetch_sub(1, Ordering::AcqRel);
-                slot_w.put(res);
+                drop(slot_w.put(res));
                 signal_w.notify();
                 return;
             };
@@ -3277,7 +3387,7 @@ where
 /// on a bounded off-thread worker that honors `cx` deadline/cancellation without traversing
 /// symlinks, sharing the exact opened directory inode holding the flock.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn read_bounded_under_lock_off_thread<'a>(
+pub fn read_bounded_under_lock_off_thread<'a>(
     cx: &crate::cx::Cx,
     lock: &NativeLock,
     rel: &str,
@@ -3418,7 +3528,7 @@ fn sync_dir_for_publish(
 /// honoring `cx` cancellation. Synced writes flush the file before rename
 /// and the parent directory afterwards.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn publish_off_thread(
+pub fn publish_off_thread(
     cx: &crate::cx::Cx,
     root: IoRoot<'_>,
     rel: &str,
@@ -3563,7 +3673,7 @@ mod tests {
     fn temporary_cleanup_only_removes_a_name_we_created() {
         use super::{NativeRootDir, TempFileGuard, create_exclusive_file_beneath_no_symlink, std};
 
-        let disk = blaze_core::temp::TempDir::for_test("bstd-exclusive-");
+        let disk = blaze_core::temp::TempDir::for_test("runtime-exclusive-");
         let root = NativeRootDir::open(disk.path(), blaze_own::testing::heap().shared()).expect("pin root");
         let parent = root.opened_fd().expect("root exists");
         std::fs::write(disk.join("existing"), b"keep").expect("existing file");
@@ -3584,12 +3694,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn stalled_lock_publication_allows_cancellation_and_worker_cleanup() {
-        use super::{AtomicSlot, AttemptCell, AttemptPoll};
-        use core::sync::atomic::Ordering;
-
-        let result = AtomicSlot::<u8>::empty();
-        result.state.store(AtomicSlot::<u8>::WRITING, Ordering::Relaxed);
-        assert_eq!(result.take(), None);
+        use super::{AttemptCell, AttemptPoll};
 
         let attempt = AttemptCell::new();
         let recovered = attempt.worker_finish(42, || {
@@ -3606,7 +3711,7 @@ mod tests {
     #[test]
     fn reaper_restores_pending_credit_until_the_head_is_published() {
         use super::LockFreeReaper;
-        use crate::procs::hermetic::StandbyWorkerStep;
+        use core::task::Poll;
         use core::sync::atomic::Ordering;
 
         let pool = LockFreeReaper::new(2, 1, blaze_own::testing::heap().shared());
@@ -3619,15 +3724,15 @@ mod tests {
         let head = &pool.ring.slots[0].seq;
         head.store(0, Ordering::Relaxed);
         pool.retire_reserved(2);
-        assert!(matches!(pool.worker_poll(), StandbyWorkerStep::Wait));
+        assert!(matches!(pool.worker_poll(), Poll::Pending));
         let c = pool.counts();
         assert_eq!((c.pending, c.reserved, c.idle, c.active), (1, 1, 2, 0));
         assert_eq!(pool.wake_seq().load(Ordering::SeqCst), 1);
         head.store(1, Ordering::Release);
         pool.published();
         assert_eq!(pool.wake_seq().load(Ordering::SeqCst), 2);
-        assert!(matches!(pool.worker_poll(), StandbyWorkerStep::Work(1)));
-        assert!(matches!(pool.worker_poll(), StandbyWorkerStep::Work(2)));
+        assert!(matches!(pool.worker_poll(), Poll::Ready(Some(1))));
+        assert!(matches!(pool.worker_poll(), Poll::Ready(Some(2))));
         pool.worker_idle(false);
         pool.worker_idle(false);
         let c = pool.counts();
@@ -3670,7 +3775,7 @@ mod tests {
             start_dir(),
             0,
             Some(TelemetryOpts {
-                level: crate::telemetry::Level::Spans,
+                level: blaze_telemetry::Level::Spans,
                 alloc: blaze_own::testing::heap().shared(),
             }),
             crate::mem::Heap::of(blaze_own::testing::heap()),

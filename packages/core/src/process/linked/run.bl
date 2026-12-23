@@ -26,7 +26,7 @@ pub use crate::linked_types::{Input, Output, ParentDeath, Streams};
 /// (a Landlock ruleset, a seccomp filter, resource limits), built by blaze-sys, carried here
 /// and run by the child of `spawn.rs` through `blaze_sys::linux::confine::enter`. The type is
 /// blaze-sys's because blaze-sys builds the filter and is the one crate below both blaze-core
-/// (which runs it) and bstd (which asks for it); blaze-core already depends on blaze-sys on
+/// (which runs it) and the runtime (which asks for it); blaze-core already depends on blaze-sys on
 /// Linux and macOS and gains no dependency.
 #[cfg(target_os = "linux")]
 pub use blaze_sys::linux::confine::ChildConfine;
@@ -34,7 +34,7 @@ pub use blaze_sys::linux::confine::ChildConfine;
 /// Elsewhere none can be made: the type has no value, so a `Some` does not compile. macOS's
 /// confinement is Seatbelt, which `posix_spawn` cannot apply: no public spawn attribute takes a
 /// sandbox profile (the private `posix_spawnattr_setmacpolicyinfo_np` takes a policy's opaque
-/// data, whose form for the Sandbox policy is undocumented), so bstd's backend runs the
+/// data, whose form for the Sandbox policy is undocumented), so the runtime's backend runs the
 /// program under `/usr/bin/sandbox-exec` instead.
 #[cfg(not(target_os = "linux"))]
 pub struct ChildConfine<'a> {
@@ -45,7 +45,7 @@ pub struct ChildConfine<'a> {
 /// How a linked child is started: descriptors it is given (`(descriptor, target)`, targets 3
 /// and up, each once), whether it leads a process group of its own, its streams, its
 /// `argv[0]`, what ends it at its parent's death, and the confinement it enters before its
-/// program runs (`None`: none; bstd's hermetic run is the one caller that gives one).
+/// program runs (`None`: none; the runtime's hermetic run is the one caller that gives one).
 pub struct RunLink<'a> {
     pub inherit: &'a [(BorrowedFd<'a>, u32)],
     pub own_group: bool,

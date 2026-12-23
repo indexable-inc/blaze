@@ -1,3 +1,5 @@
+//! Clip items and repaint changed rows. Use terminal for styling and tables.
+//!
 //! A viewport over multiline items. Render into caller-owned text, then send only changed rows.
 #![no_std]
 #![forbid(unsafe_code)]

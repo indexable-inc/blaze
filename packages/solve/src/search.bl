@@ -216,6 +216,7 @@ pub(crate) fn finish_mix(mut h: u64) -> u64 {
 }
 
 impl Drop for Inputs<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = *self.map.allocator();
         replace_linear(&mut self.words, CompactVec::new()).drop_with(alloc);

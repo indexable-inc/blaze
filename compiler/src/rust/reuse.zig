@@ -654,6 +654,7 @@ fn ask(q: *Database.Worker, d: Def, comptime topic: cache.Topic) !void {
         .scalar => try constant.written(q, d),
         // Another question may have given it a type meanwhile, which `typeOf` takes without one of its own.
         .typeOf => (try cache.ask(q, d, .typeOf, @import("items/lower.zig").typeOf)).*,
+        .contracts => try @import("flow/contracts.zig").ask(q, d),
         else => try @field(Database.Worker, @tagName(topic))(q, d),
     };
 }

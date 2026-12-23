@@ -1,0 +1,140 @@
+//! One owner, simultaneous writers. Each round takes every preview before
+//! committing any. This measures validation and retries on one core, without
+//! measuring thread scheduling. Supply a monotonic clock in nanoseconds.
+
+#[derive(Clone, Copy)]
+pub type Counters([u16; 100])
+
+#[derive(Clone, Copy, Debug)]
+pub type Invalid {
+    Key |
+    CannotRemove |
+    Overflow
+}
+
+impl crate::State for Counters {
+    type Key = usize;
+    type Value = u16;
+    type Input = usize;
+    type Error = Invalid;
+    type Mail = ();
+    type Query = ();
+    type Answer = ();
+
+    fn get(self, move key: usize) -> Option<u16> {
+        self.0.get(key).copied()
+    }
+
+    fn put(mut self, move key: usize, move value: Option<u16>) -> Result<(), Invalid> {
+        *self.0.get_mut(key).ok_or(Invalid::Key)? = value.ok_or(Invalid::CannotRemove)?;
+        Ok(())
+    }
+
+    fn query(self, move _: ()) {}
+}
+
+
+pub type Failure {
+    Transaction(crate::Error<Counters>) |
+    ClockDidNotAdvance |
+    LostIncrement
+}
+
+pub type Rate(
+    pub writers: usize,
+    pub shared_key: bool,
+    pub elapsed_ns: u64,
+    pub transactions_per_second: u64,
+)
+
+pub type Report(
+    pub rates: [Rate; 6],
+    pub follow_ns: u64,
+    pub reruns: usize,
+)
+
+fn elapsed(start: u64, end: u64) -> Result<u64, Failure> {
+    if end <= start {
+        return Err(Failure::ClockDidNotAdvance);
+    }
+    Ok(end - start)
+}
+
+impl From<crate::Error<Counters>> for Failure {
+    fn from(move error: crate::Error<Counters>) -> Self {
+        Self::Transaction(error)
+    }
+}
+
+fn increment(tx: &mut crate::Tx<'_,Counters>, move key: usize) -> Result<(), crate::Error<Counters>> {
+    let old = tx.get(key)?.ok_or(crate::Error::Rejected(Invalid::Key))?;
+    let next = old.checked_add(1).ok_or(crate::Error::Rejected(Invalid::Overflow))?;
+    tx.put(key, Some(next))
+}
+
+fn rate<const W: usize>(
+    arena: own::Arena<'_>,
+    shared_key: bool,
+    now_ns: &mut impl FnMut() -> u64,
+) -> Result<Rate, Failure> {
+    let mut main = crate::Name::new(1, Counters([0; 100]), arena);
+    let mut pending = [None; W];
+    let start = now_ns();
+    for _ in 0..(1000 / W) {
+        for (writer, slot) in pending.iter_mut().enumerate() {
+            *slot = Some(main.preview(increment, if shared_key { 0 } else { writer })?);
+        }
+        for slot in &pending {
+            let _ = main.commit((*slot).ok_or(Failure::LostIncrement)?)?;
+        }
+    }
+    let elapsed_ns = elapsed(start, now_ns())?;
+    verify(main.read(), 1000)?;
+    Ok(Rate {
+        writers: W,
+        shared_key,
+        elapsed_ns,
+        transactions_per_second: 1_000_000_000_000 / elapsed_ns,
+    })
+}
+
+fn verify(state: Counters, expected: u32) -> Result<(), Failure> {
+    let mut total = 0u32;
+    for value in state.0 {
+        total += u32::from(*value);
+    }
+    if total != expected {
+        return Err(Failure::LostIncrement);
+    }
+    Ok(())
+}
+
+/// The child increments each key once. The parent then increments only the
+/// even keys, so exactly half the child's transactions need a second run.
+/// Reuses caller-owned storage for each of the seven measurements.
+pub fn run(
+    arena: own::Arena<'_>,
+    mut now_ns: impl FnMut() -> u64,
+) -> Result<Report, Failure> {
+    let rates = [
+        rate::<1>(arena, false, &mut now_ns)?,
+        rate::<10>(arena, false, &mut now_ns)?,
+        rate::<100>(arena, false, &mut now_ns)?,
+        rate::<1>(arena, true, &mut now_ns)?,
+        rate::<10>(arena, true, &mut now_ns)?,
+        rate::<100>(arena, true, &mut now_ns)?,
+    ];
+    let mut main = crate::Name::new(1, Counters([0; 100]), arena);
+    let mut branch = main.branch(2);
+    for key in 0..100 {
+        let _ = branch.land(increment, key)?;
+    }
+    for i in 0..1000 {
+        let _ = main.land(increment, (i % 50) * 2)?;
+    }
+    let start = now_ns();
+    let reruns = branch.follow(&main)?;
+    let follow_ns = elapsed(start, now_ns())?;
+    verify(branch.read(), 1100)?;
+    Ok(Report { rates, follow_ns, reruns })
+}

@@ -38,6 +38,7 @@ use core::fmt;
 
 mod plant;
 mod read;
+mod shape;
 mod stack;
 mod tree;
 mod typed;
@@ -48,6 +49,7 @@ mod tests;
 
 pub use plant::JsonPlant;
 pub use read::{Event, Item, Reader, Str};
+pub use shape::{SampleError, ShapeBuilder, shape_in};
 pub use tree::read_in;
 pub use typed::{FromJsonError, from_slice, from_slice_in, to_string, to_string_of_in, to_string_pretty};
 pub use write::{

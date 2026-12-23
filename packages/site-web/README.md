@@ -6,7 +6,7 @@ zero Bun/Node, zero hand-written `.css`/`.html`/`.flecs` files.
 ## Architecture
 
 - **`packages/site-gen`** (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`
-  library + `edition = "blaze-2026.11"` `bstd` CLI):
+  library + `edition = "blaze-2026.11"` `runtime` CLI):
   - Declares every page, RFC, nav group, citation (`RefEntry`), and film chapter in
     `packages/ecs` (`World`, non-fragmenting `Parent` hierarchy, `Page`/`Rfc` prefabs,
     and typed `Status`/`Cites`/`DependsOn`/`InGroup` relations).
@@ -27,12 +27,12 @@ zero Bun/Node, zero hand-written `.css`/`.html`/`.flecs` files.
 
 ## Build
 
-Native WebAssembly exports require a single source file. To build the site package, the workflow uses the standalone
-ARM64 release `0.20261202.0`. With that release on PATH, run both commands from the repository root.
+Run both commands from the repository root. The first fails for now: the compiler builds WebAssembly from one source
+file, and the client is a package.
 
 ```sh
-blaze build --target wasm32-unknown-unknown -p blaze-site-wasm -o packages/site-web/static/blaze_site.wasm
-blaze run -p blaze-site-gen -- --out packages/site-web/dist --gen packages/site-web/.gen --wasm packages/site-web/static/blaze_site.wasm
+blaze build packages/site-wasm --target wasm32-unknown-unknown -o packages/site-web/static/blaze_site.wasm
+blaze run ./packages/site-gen -- --out packages/site-web/dist --gen packages/site-web/.gen --wasm packages/site-web/static/blaze_site.wasm
 ```
 
 The generator copies `packages/site-web/static/_headers` to `packages/site-web/dist/_headers`. Verify the copy after building

@@ -147,7 +147,7 @@ pub enum CsvWhy {
 
 impl fmt::Display for CsvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::csv: row {}, col {} (byte {}): ", self.row, self.col, self.offset)?;
+        write!(f, "csv: row {}, col {} (byte {}): ", self.row, self.col, self.offset)?;
         match self.why {
             CsvWhy::InvalidDelimiter { byte } => {
                 write!(f, "invalid delimiter byte 0x{byte:02x}")

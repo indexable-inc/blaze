@@ -214,9 +214,7 @@ fn call(s: anytype, function: T, args: []const g.Operand, d: g.Place, o: hir.Ori
     const len: u32 = @intCast(args.len);
     _ = try std.math.add(u32, start, len);
     try s.operands.appendSlice(s.a, args);
-    const next = try s.block();
-    s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = function, .value = .zero_sized } }, .args = .{ .start = start, .len = len }, .dest = d, .target = next, .unwind = s.unwind(s.active.items.len) } }, o);
-    s.start(next);
+    try s.invoke(.{ .constant = .{ .ty = function, .value = .zero_sized } }, .{ .start = start, .len = len }, d, o);
 }
 
 pub fn emit(s: anytype, i: usize, d: g.Place) anyerror!void {

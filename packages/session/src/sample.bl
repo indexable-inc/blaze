@@ -1,9 +1,8 @@
 //! The start of a value, as data.
 
-wire_types! {
 /// How much of a value to describe. A sample is never larger.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Ask {
+pub type Ask(
     /// Where to start inside the value.
     pub path: Vec<Step>,
     /// Skip this many list items or bytes at `path`. Resume text at the next character boundary.
@@ -14,46 +13,137 @@ pub struct Ask {
     pub text: u32,
     /// Lists and records inside each other.
     pub depth: u32,
-}
+)
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Step {
-    Field(String),
-    Item(u64),
+pub type Step {
+    Field(String) |
+    Item(u64)
 }
 
-}
 /// Describing a value changes nothing, reads nothing from outside, and takes time by what `ask` allows and not by the size of the value.
 pub trait Describe {
     /// A step that does not fit returns `Sample::InvalidStep`.
     fn describe(self, ask: Ask) -> Sample;
 }
 
-wire_types! {
-
 #[derive(Clone, Debug, PartialEq)]
-pub enum Sample {
+pub type Sample {
     /// The requested path has a missing field, an out-of-range index or the wrong kind of step.
-    InvalidStep,
-    Unit,
-    Bool(bool),
+    InvalidStep |
+    Unit |
+    Bool(bool) |
     /// As Blaze writes it. JSON numbers and `f64` would lose digits.
-    Number(String),
-    Text { start: String, len: u64 },
-    Bytes { start: Vec<u8>, len: u64 },
+    Number(String) |
+    Text(start: String, len: u64) |
+    Bytes(start: Vec<u8>, len: u64) |
     /// `len` is absent if counting would take work, as for a query that has not run.
-    List { items: Vec<Sample>, len: Option<u64> },
+    List(items: Vec<Sample>, len: Option<u64>) |
     /// A struct, a tuple (fields `0`, `1`), or a variant of an enum.
-    Record { name: String, variant: Option<String>, fields: Vec<Field>, private: u32 },
+    Record(name: String, variant: Option<String>, fields: Vec<Field>, private: u32) |
     /// A value that says nothing about its inside, such as a function.
-    Opaque { ty: String },
+    Opaque(ty: String) |
     /// There is a value here, deeper than was asked.
-    Deeper { ty: String },
+    Deeper(ty: String)
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Field {
+pub type Field(
     pub name: String,
     pub value: Sample,
+)
+
+fn quote(mut out: impl core::fmt::Write, text: &str) -> core::fmt::Result {
+    out.write_char('"')?;
+    for c in text.chars() {
+        match c {
+            '"' => out.write_str("\\\"")?,
+            '\\' => out.write_str("\\\\")?,
+            '\0'..='\x1f' => {
+                out.write_str("\\u00")?;
+                let hex = b"0123456789abcdef";
+                out.write_char(hex[(c as usize) >> 4] as char)?;
+                out.write_char(hex[(c as usize) & 15] as char)?;
+            },
+            _ => out.write_char(c)?,
+        }
+    }
+    out.write_char('"')
 }
+
+impl Sample {
+    /// Write a JSON sample without framing to a session or a call.
+    pub fn report(self, mut out: impl core::fmt::Write) -> core::fmt::Result {
+        match &self {
+            Sample::Unit => out.write_str("\"Unit\""),
+            Sample::InvalidStep => out.write_str("\"InvalidStep\""),
+            Sample::Bool(b) => out.write_str(if *b { "{\"Bool\":true}" } else { "{\"Bool\":false}" }),
+            Sample::Number(n) => {
+                out.write_str("{\"Number\":")?;
+                quote(mut out, n)?;
+                out.write_str("}")
+            }
+            Sample::Text { start, len } => {
+                out.write_str("{\"Text\":{\"len\":")?;
+                out.write_str(&len.to_string())?;
+                out.write_str(",\"start\":")?;
+                quote(mut out, start)?;
+                out.write_str("}}")
+            }
+            Sample::Bytes { start, len } => {
+                out.write_str("{\"Bytes\":{\"len\":")?;
+                out.write_str(&len.to_string())?;
+                out.write_str(",\"start\":[")?;
+                for (i, byte) in start.iter().enumerate() {
+                    if i != 0 { out.write_char(',')?; }
+                    out.write_str(&byte.to_string())?;
+                }
+                out.write_str("]}}")
+            }
+            Sample::List { items, len } => {
+                out.write_str("{\"List\":{\"items\":[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i != 0 { out.write_char(',')?; }
+                    item.report(mut out)?;
+                }
+                out.write_str("],\"len\":")?;
+                match len {
+                    Some(n) => out.write_str(&n.to_string())?,
+                    None => out.write_str("null")?,
+                }
+                out.write_str("}}")
+            }
+            Sample::Record { fields, name, private, variant } => {
+                out.write_str("{\"Record\":{\"fields\":[")?;
+                for (i, field) in fields.iter().enumerate() {
+                    if i != 0 { out.write_char(',')?; }
+                    out.write_str("{\"name\":")?;
+                    quote(mut out, &field.name)?;
+                    out.write_str(",\"value\":")?;
+                    field.value.report(mut out)?;
+                    out.write_char('}')?;
+                }
+                out.write_str("],\"name\":")?;
+                quote(mut out, name)?;
+                out.write_str(",\"private\":")?;
+                out.write_str(&private.to_string())?;
+                out.write_str(",\"variant\":")?;
+                match variant {
+                    Some(v) => quote(mut out, v)?,
+                    None => out.write_str("null")?,
+                }
+                out.write_str("}}")
+            }
+            Sample::Opaque { ty } => {
+                out.write_str("{\"Opaque\":{\"ty\":")?;
+                quote(mut out, ty)?;
+                out.write_str("}}")
+            }
+            Sample::Deeper { ty } => {
+                out.write_str("{\"Deeper\":{\"ty\":")?;
+                quote(mut out, ty)?;
+                out.write_str("}}")
+            }
+        }
+    }
 }

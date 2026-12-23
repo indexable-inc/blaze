@@ -17,7 +17,7 @@
 //! - [`browser`]: the embedded browser host's messages (harness-browser): its socket's for the kernel, its Mach
 //!   channel's for the app.
 //!
-//! Every module is sans-IO and on bstd: each type holds its text in the allocator it was built or read in, and
+//! Every module is sans-IO and on the runtime: each type holds its text in the allocator it was built or read in, and
 //! implements `blaze_data::ToValue` and `blaze_data::FromValue` in the wire shape serde's derive gave it before
 //! (`wire`); a driver (the daemon, a client, the app) does the reading and writing of sockets and files.
 //!
@@ -62,6 +62,7 @@ pub struct OwnedVec<T, A: Allocator> {
 }
 
 impl<T, A: Allocator> Drop for OwnedVec<T, A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(&self.alloc);
         replace_linear(&mut self.values, cap::Vec::new()).drop_with(storage.handle());

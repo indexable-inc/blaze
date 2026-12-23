@@ -1,0 +1,122 @@
+//! Verify a decoded DSSE envelope against an independently pinned signing
+//! key. Never take this key from the envelope. GitHub's ephemeral keys
+//! require a separate certificate and transparency proof check before use.
+//! Our cryptography packages have not been independently reviewed.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Verified(
+    pub(crate) input: crate::Digest,
+    pub(crate) output: crate::Digest,
+    pub(crate) signer: crate::Digest,
+)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Error {
+    TooLarge |
+    Signature |
+    Certificate |
+    Statement |
+    Workflow |
+    Subject
+}
+
+/// The trusted policy names the repository URL and workflow path exactly.
+pub type Pin<'a>(
+    pub key: &'a [u8; 65],
+    pub repository: &'a str,
+    pub workflow: &'a str,
+)
+
+// DSSE pre-authentication encoding. Fix the media type in the signed
+// message so a signature for any other payload type cannot be replayed.
+fn message<'a>(payload: &[u8], move alloc: own::Alloc<'a>) -> Result<own::Vec<u8, own::Alloc<'a>>, Error> {
+    if payload.len() > 65536 { return Err(Error::TooLarge); }
+    let mut bytes = own::Vec::with_capacity_in(payload.len() + 64, alloc);
+    bytes.extend_from_slice(b"DSSEv1 28 application/vnd.in-toto+json ");
+    let mut digits = [b'0'; 5];
+    let mut n = payload.len();
+    let mut start = digits.len();
+    while start > 0 {
+        start -= 1;
+        digits[start] += (n % 10) as u8;
+        n /= 10;
+        if n == 0 { break; }
+    }
+    bytes.extend_from_slice(&digits[start..]);
+    bytes.push(b' ');
+    bytes.extend_from_slice(payload);
+    Ok(move bytes)
+}
+
+impl Pin<'_> {
+    /// One store object per statement. The subject name binds the complete
+    /// build input key to the SHA-256 of the tagged bytes. Derive the
+    /// store digest from those same bytes rather than taking it on faith.
+    pub fn verify(self, input: crate::Digest, object: &[u8], payload: &[u8],
+        signature: &[u8], move alloc: own::Alloc<'_>) -> Result<Verified, Error>
+    {
+        let signed = message(payload, alloc)?;
+        if signature.len() > 72 || !pqc::nist_ecc::p256_verify_ecdsa_sha256(self.key, &signed, signature) {
+            return Err(Error::Signature);
+        }
+        let limits = json::Limits { most_depth: 24, most_bytes: 65536, ..json::Limits::SHIPPED };
+        let statement = json::read_in(payload, limits, alloc).map_err(|_| Error::Statement)?;
+        if statement.get("_type").and_then(|v| v.as_str()) != Some("https://in-toto.io/Statement/v1")
+            || statement.get("predicateType").and_then(|v| v.as_str()) != Some("https://slsa.dev/provenance/v1")
+        {
+            return Err(Error::Statement);
+        }
+        let workflow = statement.get("predicate").and_then(|v| v.get("buildDefinition"))
+            .and_then(|v| v.get("externalParameters")).and_then(|v| v.get("workflow"))
+            .ok_or(Error::Workflow)?;
+        if workflow.get("repository").and_then(|v| v.as_str()) != Some(self.repository)
+            || workflow.get("path").and_then(|v| v.as_str()) != Some(self.workflow)
+        {
+            return Err(Error::Workflow);
+        }
+        let subjects = statement.get("subject").and_then(|v| v.as_list()).ok_or(Error::Subject)?;
+        let [subject] = subjects else { return Err(Error::Subject); };
+        let mut name = [0u8; 64];
+        let mut hash = [0u8; 64];
+        if subject.get("name").and_then(|v| v.as_str()) != Some(hex::encode_array_str(&input, &mut name))
+            || subject.get("digest").and_then(|v| v.get("sha256")).and_then(|v| v.as_str())
+                != Some(hex::encode_array_str(&sha256::digest(object), &mut hash))
+        {
+            return Err(Error::Subject);
+        }
+        Ok(Verified { input, output: blaze_blake3::hash(object), signer: sha256::digest(self.key) })
+    }
+}
+
+#[test]
+fn bind_signed_object_to_input_and_workflow() {
+    let alloc = own::testing::heap().alloc();
+    let key = pqc::nist_ecc::P256SigningKey::from_scalar_be(&[1u8; 32]).unwrap();
+    let mut pin = Pin {
+        key: key.public_key_uncompressed(),
+        repository: "https://github.com/x/y",
+        workflow: ".github/workflows/build.yml",
+    };
+    let payload = br#"{
+        "_type":"https://in-toto.io/Statement/v1",
+        "predicateType":"https://slsa.dev/provenance/v1",
+        "subject":[{
+            "name":"0000000000000000000000000000000000000000000000000000000000000000",
+            "digest":{"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
+        }],
+        "predicate":{"buildDefinition":{"externalParameters":{"workflow":{
+            "repository":"https://github.com/x/y","path":".github/workflows/build.yml"
+        }}}}
+    }"#;
+    assert_eq!(message(b"abc", alloc).unwrap().as_slice(), b"DSSEv1 28 application/vnd.in-toto+json 3 abc");
+    let signed = message(payload, alloc).unwrap();
+    let (der, len) = key.sign_sha256_der(&signed);
+    let signature = &der[..len];
+    let input = [0u8; 32];
+    assert_eq!(pin.verify(input, b"abc", payload, signature, alloc).unwrap().output, blaze_blake3::hash(b"abc"));
+    assert_eq!(pin.verify(input, b"abd", payload, signature, alloc), Err(Error::Subject));
+    assert_eq!(pin.verify([1; 32], b"abc", payload, signature, alloc), Err(Error::Subject));
+    assert_eq!(pin.verify(input, b"abc", payload, b"", alloc), Err(Error::Signature));
+    pin.workflow = ".github/workflows/other.yml";
+    assert_eq!(pin.verify(input, b"abc", payload, signature, alloc), Err(Error::Workflow));
+}

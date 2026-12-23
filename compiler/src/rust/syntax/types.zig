@@ -51,14 +51,64 @@ fn parse(p: *P, plus: bool) E!t.Index {
     return base;
 }
 
+/// Also used in generic arguments, where a lone literal is a constant.
+pub fn countRange(p: *const P, offset: u32) bool {
+    return p.peek(offset) == .int_lit and
+        (p.peek(offset + 1) == .dot_dot or p.peek(offset + 1) == .dot_dot_eq) and
+        p.tokens.editionAt(p.pos + offset) == .blaze2027;
+}
+
+/// Only a binding or a return has a program point at which to measure a place.
+pub fn bindingType(p: *P) E!t.Index {
+    if (!countRange(p, 0) or p.peek(1) != .dot_dot or p.peek(3) != .dot or
+        !(p.identAt(2) or p.peek(2) == .kw_self)) return ty(p);
+    const at = p.at();
+    const start = try p.add(at, .{ .pat_lit = .{ .value = try expr.literal(p) } });
+    _ = try p.expect(.dot_dot);
+    const end = try expr.rhs(p, true, 14);
+    if (p.tree.tag(end) != .expr_method or p.tree.as(.expr_method, end).args.len != 0 or
+        p.tree.tag(p.tree.as(.expr_method, end).receiver) != .expr_path)
+        return p.fail("write a measure with no arguments, as in 0..xs.len()");
+    const pat = try p.add(at, .{ .pat_range = .{ .start = start, .end = end, .kind = .half_open } });
+    return p.add(at, .{ .ty_pattern = .{ .ty = .none, .pat = pat } });
+}
+
 fn primary(p: *P, plus: bool) E!t.Index {
     const at = p.at();
+    if (countRange(p, 0)) {
+        const pat = try patterns.single(p);
+        return p.add(at, .{ .ty_pattern = .{ .ty = .none, .pat = pat } });
+    }
     switch (p.tag()) {
         .open_none => {
             _ = p.bump();
             const inner = try ty(p);
             _ = try p.expect(.close_none);
             return inner;
+        },
+        .l_brace, .l_paren => if (p.tag() == .l_paren or p.tokens.editionAt(p.pos).isBlaze()) {
+            const legacy = p.tag() == .l_brace;
+            if (legacy and p.changes == null) return p.fail("write record types with parentheses, as in (a: T)");
+            if (!legacy and !p.namedElement(1)) return tuple(p, plus);
+            if (legacy) try p.changeRecord(false, "(");
+            const close: Tag = if (legacy) .r_brace else .r_paren;
+            _ = p.bump();
+            const mark = p.mark();
+            while (p.tag() != close) {
+                const name = try p.name();
+                _ = try p.expect(.colon);
+                const field = try ty(p);
+                const default: t.Index = if (p.eat(.eq)) try expr.expr(p) else .none;
+                try p.push(try p.add(name, .{ .field = .{ .attrs = .{}, .vis = .none, .name = p.opt(name), .flags = .{}, .ty = field, .default = default } }));
+                if (!p.eat(.comma)) break;
+            }
+            if (legacy) try p.changeRecord(false, ")");
+            _ = try p.expect(close);
+            return p.add(at, .{ .ty_record = .{ .elems = try p.finish(mark) } });
+        },
+        .kw_const => if (p.tokens.editionAt(p.pos).isBlaze() and p.peek(1) == .l_brace) {
+            _ = p.bump();
+            return p.add(at, .{ .ty_const = .{ .value = try @import("stmts.zig").block(p, .plain, .none) } });
         },
         .bang => return p.add(p.bump(), .{ .ty_never = .{} }),
         .amp, .amp_amp => {
@@ -82,7 +132,6 @@ fn primary(p: *P, plus: bool) E!t.Index {
             _ = try p.expect(.r_bracket);
             return p.add(at, .{ .ty_array = .{ .elem = elem, .len = len } });
         },
-        .l_paren => return tuple(p, plus),
         .kw_impl => {
             _ = p.bump();
             return p.add(at, .{ .ty_impl = .{ .bounds = try objectBounds(p, plus) } });
@@ -293,13 +342,26 @@ fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, kind: Signature, modes: bo
     }
     flags.variadic = p.eat(.dot_dot_dot);
     if (flags.variadic and mode == .keep) return p.fail("write `args: ...` without `move`");
-    const typ = if (flags.variadic) t.Index.none else try callback(p, flags, mode, try ty(p));
+    const typ = if (flags.variadic) t.Index.none else try callback(p, flags, mode, if (kind == .item and !flags.is_extern) try bindingType(p) else try ty(p));
     if (code and p.tree.tag(typ) != .ty_path) {
         if (p.tree.tag(typ) != .ty_impl or p.tree.as(.ty_impl, typ).callback == .none or
             p.tree.as(.ty_fn, p.tree.as(.ty_impl, typ).callback).params.len != 0)
             return p.fail("write a code parameter as `code check: fn() -> T` or use a type bounded by FnOnce() -> T");
     }
-    return p.add(at, .{ .param = .{ .attrs = attrs, .pat = pat, .ty = typ, .mode = if (flags.variadic) .rust else mode, .code = if (code) .yes else .no } });
+    var default: t.Index = .none;
+    if (p.tokens.editionAt(@backingInt(at)).isBlaze() and p.eat(.eq)) {
+        if (kind != .item or flags.is_extern or flags.variadic or code)
+            return p.fail("only a value parameter of a native function can have a default");
+        default = try expr.expr(p);
+    }
+    return p.add(at, .{ .param = .{
+        .attrs = attrs,
+        .pat = pat,
+        .ty = typ,
+        .default = default,
+        .mode = if (flags.variadic) .rust else mode,
+        .code = if (code) .yes else .no,
+    } });
 }
 
 // A 2015 trait declaration can start a parameter with a type. Distinguish

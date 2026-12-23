@@ -1,4 +1,4 @@
-//! The calls of bstd's Linux sampler (D178): a per-thread CPU-time timer whose signal is
+//! The calls of the runtime's Linux sampler (D178): a per-thread CPU-time timer whose signal is
 //! delivered to that thread (`timer_create(CLOCK_THREAD_CPUTIME_ID, SIGEV_THREAD_ID)`), the
 //! signal's handler installed with `SA_SIGINFO`, and the interrupted registers read from the
 //! kernel's `ucontext`. A CPU-time clock advances only while its thread runs, so a parked
@@ -197,7 +197,7 @@ unsafe fn on_alternate_stack(context: *const c_void) -> bool {
     flags & 1 != 0
 }
 
-// ---- The safe interface bstd's Linux driver calls -------------------------------------------
+// ---- The safe interface the runtime's Linux driver calls -------------------------------------------
 //
 // [`install`] once; [`enter`] on each worker's thread as it starts (records its tid and stack,
 // registers its `&'static Slot`, arms its timer); [`stop`] for each slot before the fold reads

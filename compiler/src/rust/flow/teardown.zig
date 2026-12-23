@@ -116,7 +116,7 @@ fn split(s: anytype, l: g.Local, place: g.Place, t: Ty, out: *std.ArrayList(Part
     if (s.facts.behavior.get(t) == .drop) try out.append(s.a, .{ .place = place });
 }
 
-/// Named bindings that live longer than `l` and provide a context.
+/// Collect contexts that outlive the value. A later binding shadows its namesake.
 /// No binding leaves the drop out, so a value still owed is refused as before.
 fn find(s: anytype, l: g.Local, value: Ty) !?g.Teardown {
     const start = s.end_calls.items.len;
@@ -125,12 +125,12 @@ fn find(s: anytype, l: g.Local, value: Ty) !?g.Teardown {
         const c: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
         // Parameters end in reverse order, but one without a destructor stays readable.
         if (c == l or (i > @backingInt(l) and s.drops(c))) continue;
-        if (try candidate(s, value, c, &s.end_calls)) return .ambiguous;
+        if (try candidate(s, value, c, start)) return .ambiguous;
     }
     for (s.active.items) |c| {
         if (c == l) break;
         if (@backingInt(c) <= args) continue;
-        if (try candidate(s, value, c, &s.end_calls)) return .ambiguous;
+        if (try candidate(s, value, c, start)) return .ambiguous;
     }
     const len = s.end_calls.items.len - start;
     if (len == 0 and !s.facts.linear.ends.contains(value)) return null;
@@ -139,13 +139,19 @@ fn find(s: anytype, l: g.Local, value: Ty) !?g.Teardown {
     return .{ .choices = .{ .start = @intCast(start), .len = @intCast(len) } };
 }
 
-fn candidate(s: anytype, value: Ty, c: g.Local, out: *std.ArrayList(g.EndCall)) !bool {
+fn candidate(s: anytype, value: Ty, c: g.Local, start: usize) !bool {
     const info = s.locals.items[@backingInt(c)];
     if (info.name == .empty) return false;
     const way = (s.facts.linear.teardown.get(.{ .value = value, .binding = info.ty }) orelse return false) orelse return true;
     if (way.by == .mutable and !way.deref and !info.mutable) return false;
     const place: g.Place = .of(c);
-    try out.append(s.a, .{ .callee = way.callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context });
+    const call: g.EndCall = .{ .callee = way.callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context };
+    for (s.end_calls.items[start..]) |*outer| {
+        if (s.locals.items[@backingInt(outer.context.local)].name != info.name) continue;
+        outer.* = call;
+        return false;
+    }
+    try s.end_calls.append(s.a, call);
     return false;
 }
 

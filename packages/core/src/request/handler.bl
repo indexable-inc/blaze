@@ -125,6 +125,7 @@ impl DriverBuffers<'_> {
 }
 
 impl Drop for DriverBuffers<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.scratch, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.inbox, Vec::new()).drop_with(self.alloc);
@@ -2126,7 +2127,7 @@ mod tests {
         share_address,
     };
     use crate::{ok, some};
-    use crate::request::{ListenOpts, OpenOpts, ReadOpts, SleepOpts, TruncateOpts, WriteFromOpts};
+    use crate::request::{FileOps, ListenOpts, OpenOpts, ReadOpts, SleepOpts, TruncateOpts, WriteFromOpts};
     use crate::sim::Faults;
     use blaze_own::{testing::heap, with_brand};
     use core::time::Duration;
@@ -2159,7 +2160,13 @@ mod tests {
         with_brand(|brand| {
             let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
             let req = handler.root().open_write(OpenOpts { path, create: true, truncate: true });
-            assert!(matches!(handler.exec_open_write(req), Ok(Err(FsError::Io { .. }))));
+            match ok(handler.exec_open_write(req)) {
+                Err(error) => assert!(matches!(error, FsError::Io { .. })),
+                Ok(file) => {
+                    ok(ok(handler.exec_close(file.close())));
+                    panic!("unexpected open success");
+                }
+            }
             assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
         });
     }
@@ -2182,7 +2189,10 @@ mod tests {
             );
             let (file, error) = match ok(handler.exec_flush(file.flush())) {
                 Err(failure) => failure,
-                Ok(_) => panic!("flush recreated a removed file"),
+                Ok((file, _)) => {
+                    ok(ok(handler.exec_close(file.close())));
+                    panic!("flush recreated a removed file");
+                }
             };
             assert_eq!(error, FsError::NotFound { path: path.share() });
             ok(ok(handler.exec_close(file.close())));
@@ -2201,7 +2211,13 @@ mod tests {
             let path = some(FileName::new("positional"));
             for truncate in [false, true] {
                 let req = root.open_write(OpenOpts { path: path.share(), create: false, truncate });
-                assert!(matches!(handler.exec_open_write(req), Ok(Err(FsError::NotFound { .. }))));
+                match ok(handler.exec_open_write(req)) {
+                    Err(error) => assert!(matches!(error, FsError::NotFound { .. })),
+                    Ok(file) => {
+                        ok(ok(handler.exec_close(file.close())));
+                        panic!("unexpected open success");
+                    }
+                }
             }
             for payload in [&b"abcd"[..], &b"xy"[..]] {
                 let req = root.open_write(OpenOpts { path: path.share(), create: true, truncate: false });

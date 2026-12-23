@@ -28,6 +28,7 @@ pub fn Range(comptime T: type) type {
     return struct {
         start: u32 = 0,
         len: u32 = 0,
+        labels: ids.Symbol = .empty,
         pub const Item = T;
     };
 }
@@ -60,6 +61,8 @@ pub const Lit = union(enum) {
 
 /// A path whose first part has a meaning; `rest` is resolved from types.
 pub const Path = struct {
+    /// A parameter default uses the generic arguments of the enclosing call.
+    parameter_default: bool = false,
     base: union(enum) {
         res: names.Res,
         /// `<T>::..`, or `T::..` where T is a type or parameter.
@@ -112,7 +115,7 @@ pub const Node = union(enum) {
     let_: struct { pat: Pat, value: Expr, look: Look = .moves },
     match: struct { value: Expr, arms: Range(Arm), source: MatchSource, look: Look = .moves },
     loop: struct { body: Expr, source: LoopSource },
-    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: ?*const With = null },
+    block: struct { record_update: bool = false, stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../syntax/hazard.zig").Set = .all, labelled: bool, with: ?*const With = null },
     /// `const { .. }`; a body of its own.
     const_block: Def,
     break_: struct { label: Label, value: Opt(Expr) },
@@ -183,7 +186,7 @@ pub const FieldInit = struct { name: ids.Symbol, value: Expr };
 
 pub const Stmt = union(enum) {
     /// `assigned` for `(a, b) = ..`, whose pattern looks through no reference.
-    let: struct { pat: Pat, ty: Opt(TyNode), init: Opt(Expr), else_: Opt(Expr), assigned: bool = false, look: Look = .moves, short_head: bool = false },
+    let: struct { pat: Pat, ty: Opt(TyNode), init: Opt(Expr), else_: Opt(Expr), assigned: bool = false, look: Look = .moves, short_head: bool = false, limit: Opt(Expr) = .none },
     /// With `;`. A block-like expression without one must be `()`.
     expr: struct { value: Expr, semi: bool },
     item: Def,
@@ -233,7 +236,8 @@ pub const LocalInfo = struct { name: ids.Symbol, origin: Origin, kind: enum { pa
 
 /// Closures are part of the body that contains them. Everything lives in one arena.
 pub const Body = struct {
-    pub const Contract = struct { condition: Expr, ensures: bool };
+    pub const InputBound = struct { pat: Pat, limit: Expr };
+    pub const Contract = struct { condition: Expr, origin: Origin, ensures: bool, native: bool, law: bool = false };
 
     owner: Def,
     exprs: []const Node,
@@ -252,8 +256,10 @@ pub const Body = struct {
     /// Of `Range(Symbol)`.
     fields: []const ids.Symbol = &.{},
     params: []const Pat,
-    /// Independent roots for type checking only. Flow starts at value.
+    /// Independent roots. Flow checks native clauses around value.
     contracts: []const Contract = &.{},
+    input_bounds: []const InputBound = &.{},
+    output_limit: Opt(Expr) = .none,
     value: Expr,
     /// What each call could take for a `using` parameter; by call, then from the innermost scope out.
     capabilities: []const Capability = &.{},
@@ -278,6 +284,10 @@ pub const Body = struct {
             return order(x.place, y) == .lt;
         }
     };
+
+    pub fn hasContracts(self: *const Body) bool {
+        return self.contracts.len != 0 or self.input_bounds.len != 0 or self.output_limit != .none;
+    }
 
     /// The pattern after `@`, except the `..` that binds the rest of a slice.
     pub fn nested(self: *const Body, p: Pat) ?Pat {

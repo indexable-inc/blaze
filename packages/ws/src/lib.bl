@@ -255,43 +255,43 @@ impl fmt::Display for WsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             WsError::NonZeroRsv { rsv } => {
-                write!(f, "bstd::ws: non-zero RSV bits (0b{rsv:03b}) without extension")
+                write!(f, "ws: non-zero RSV bits (0b{rsv:03b}) without extension")
             }
             WsError::InvalidOpcode { opcode } => {
-                write!(f, "bstd::ws: reserved or unknown opcode 0x{opcode:x}")
+                write!(f, "ws: reserved or unknown opcode 0x{opcode:x}")
             }
             WsError::FragmentedControlFrame { opcode } => {
-                write!(f, "bstd::ws: control frame {opcode:?} must not be fragmented")
+                write!(f, "ws: control frame {opcode:?} must not be fragmented")
             }
             WsError::ControlFrameTooLarge { len } => {
-                write!(f, "bstd::ws: control frame payload length {len} exceeds 125 bytes")
+                write!(f, "ws: control frame payload length {len} exceeds 125 bytes")
             }
             WsError::UnexpectedContinuation => {
-                f.write_str("bstd::ws: unexpected continuation frame with no open message")
+                f.write_str("ws: unexpected continuation frame with no open message")
             }
             WsError::ExpectedContinuation { opcode } => {
-                write!(f, "bstd::ws: expected continuation frame, got {opcode:?}")
+                write!(f, "ws: expected continuation frame, got {opcode:?}")
             }
             WsError::InvalidPayloadLength => {
-                f.write_str("bstd::ws: 64-bit payload length has most significant bit set")
+                f.write_str("ws: 64-bit payload length has most significant bit set")
             }
             WsError::FrameTooLarge { len, limit } => {
-                write!(f, "bstd::ws: frame payload {len} bytes exceeds limit {limit}")
+                write!(f, "ws: frame payload {len} bytes exceeds limit {limit}")
             }
             WsError::MessageTooLarge { len, limit } => {
-                write!(f, "bstd::ws: message payload {len} bytes exceeds limit {limit}")
+                write!(f, "ws: message payload {len} bytes exceeds limit {limit}")
             }
             WsError::TooManyFragments { limit } => {
-                write!(f, "bstd::ws: fragmented message exceeds limit of {limit} fragments")
+                write!(f, "ws: fragmented message exceeds limit of {limit} fragments")
             }
-            WsError::InvalidUtf8 => f.write_str("bstd::ws: invalid UTF-8 in text or close reason"),
+            WsError::InvalidUtf8 => f.write_str("ws: invalid UTF-8 in text or close reason"),
             WsError::InvalidClosePayload => {
-                f.write_str("bstd::ws: close frame payload cannot be 1 byte")
+                f.write_str("ws: close frame payload cannot be 1 byte")
             }
             WsError::InvalidCloseCode { code } => {
-                write!(f, "bstd::ws: invalid wire close status code {code}")
+                write!(f, "ws: invalid wire close status code {code}")
             }
-            WsError::Alloc(err) => write!(f, "bstd::ws: allocation failed ({err})"),
+            WsError::Alloc(err) => write!(f, "ws: allocation failed ({err})"),
         }
     }
 }

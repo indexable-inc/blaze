@@ -245,30 +245,30 @@ impl fmt::Display for RouterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             RouterError::MissingLeadingSlash => {
-                f.write_str("bstd::router: route pattern must start with `/`")
+                f.write_str("router: route pattern must start with `/`")
             }
             RouterError::EmptyParamName => {
-                f.write_str("bstd::router: parameter segment `:` requires a non-empty name")
+                f.write_str("router: parameter segment `:` requires a non-empty name")
             }
             RouterError::EmptyWildcardName => {
-                f.write_str("bstd::router: wildcard segment `*` requires a non-empty name")
+                f.write_str("router: wildcard segment `*` requires a non-empty name")
             }
             RouterError::WildcardNotTrailing => {
-                f.write_str("bstd::router: `*wildcard` segment must be the final segment")
+                f.write_str("router: `*wildcard` segment must be the final segment")
             }
             RouterError::ConflictingParamName => f.write_str(
-                "bstd::router: conflicting `:param` name at the same route tree level",
+                "router: conflicting `:param` name at the same route tree level",
             ),
             RouterError::ConflictingWildcardName => f.write_str(
-                "bstd::router: conflicting `*wildcard` name at the same route tree level",
+                "router: conflicting `*wildcard` name at the same route tree level",
             ),
             RouterError::DuplicateRoute => {
-                f.write_str("bstd::router: duplicate route for the same HTTP method and pattern")
+                f.write_str("router: duplicate route for the same HTTP method and pattern")
             }
             RouterError::EmptyMethodSet => {
-                f.write_str("bstd::router: cannot register a route with an empty MethodSet")
+                f.write_str("router: cannot register a route with an empty MethodSet")
             }
-            RouterError::Alloc(err) => write!(f, "bstd::router: allocation failed ({err})"),
+            RouterError::Alloc(err) => write!(f, "router: allocation failed ({err})"),
         }
     }
 }

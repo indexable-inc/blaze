@@ -34,7 +34,7 @@ without teaching the compiler a container name.
 ## Bounded proof
 
 Accept boolean combinations of linear inequalities over locals, fields and measures
-with constant coefficients. Reject unsupported clauses at their declarations.
+with constant coefficients. Leave unsupported proof steps unproved and try the bounded search.
 At joins retain only common facts. Widen at loop heads and keep preserved bounds.
 Track mutations by epoch, preserving unrelated fields and facts that a call's
 effects cannot change. Test this with a pair of vectors whose lengths must agree

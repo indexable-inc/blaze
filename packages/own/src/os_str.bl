@@ -1,9 +1,9 @@
-//! Text as the host spells it, below bstd: [`OsStr`] (any bytes) and the two path views over it,
+//! Text as the host spells it, below the runtime: [`OsStr`] (any bytes) and the two path views over it,
 //! [`HostPath`] (a path as the host spells it: rooted or not, `..` and all) and [`RootedPath`]
-//! (a [`HostPath`] proven to start at the root). bstd's own `Path` (`blaze_std::path::Path`) is
+//! (a [`HostPath`] proven to start at the root). `blaze_path::Path` is
 //! the third and the strict one: relative, beneath a `Dir`, no `..`; these are for the edges of a
 //! program that meet the host's names (arguments, the environment, a file a person names, a
-//! sandbox's scratch folder) and for code below bstd, which has no `Dir` to be beneath.
+//! sandbox's scratch folder) and for code below the runtime, which has no `Dir` to be beneath.
 //!
 //! | type | holds | made by | refuses |
 //! |---|---|---|---|
@@ -237,8 +237,8 @@ impl PartialEq<str> for OsStr {
 
 /// A path as the host spells it: any bytes, read as parts between `/`s. Rooted or relative,
 /// `.` and `..` kept as written (nothing is resolved: that takes the file system, which is
-/// bstd's `Dir::canonicalize`). For a path a program was handed (an argument, a variable, a
-/// sandbox's folder); code beneath a directory takes bstd's relative `Path`, which refuses all
+/// the runtime's `Dir::canonicalize`). For a path a program was handed (an argument, a variable, a
+/// sandbox's folder); code beneath a directory takes `blaze_path::Path`, which refuses all
 /// of this. Unsized, borrowed, free to make.
 #[repr(transparent)]
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -529,10 +529,10 @@ impl AsRef<HostPath> for RootedPath {
     }
 }
 
-/// A snapshot of an environment for code below bstd, which has no `Env` capability to ask: the
-/// caller (a driver holding bstd's `Env`, or a test) hands the pairs it chose. Borrowed; nothing
+/// A snapshot of an environment for code below the runtime, which has no `Env` capability to ask: the
+/// caller (a driver holding the runtime's `Env`, or a test) hands the pairs it chose. Borrowed; nothing
 /// is read from the process. A lookup is a linear scan, which is the cost for the handful of
-/// variables code below bstd reads; a caller with many builds a map.
+/// variables code below the runtime reads; a caller with many builds a map.
 #[derive(Clone, Copy)]
 pub struct EnvView<'a> {
     /// The variables, name then value, in the order the caller gave; a name given twice is
@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(view.get(OsStr::from_text("RAW")).map(OsStr::as_bytes), Some(&b"\xff"[..]));
     }
 
-    /// Reduction 1 of [`env_view_answers_from_its_pairs`]'s signal 11 under blaze (run 19; bstd's
+    /// Reduction 1 of [`env_view_answers_from_its_pairs`]'s signal 11 under blaze (run 19; the runtime's
     /// `env::tests::pairs_hand_down_exactly_what_the_env_allows` reads `None` through the same
     /// `EnvView::get`): the derived `PartialEq` of an unsized struct, `OsStr { bytes: [u8] }`,
     /// alone, no slice scan. Passing while the view's test crashes puts the fault in the scan.

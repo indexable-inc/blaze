@@ -1,8 +1,8 @@
 //! Local transcript discovery: the types a conversation is described by, and a thin driver over std's file system
 //! around the pure record parser ([`parser`]).
 //!
-//! Driver over std's file system. std stays in the functions below because the harness has no bstd `main` yet (no
-//! `Cx`, no `Fs` grant): each `std::fs` call is one bstd capability call once it does (the crate's report lists them).
+//! Driver over std's file system. std stays in the functions below because the harness has no runtime `main` yet (no
+//! `Cx`, no `Fs` grant): each `std::fs` call is one runtime capability call once it does (the crate's report lists them).
 //! Every decision (what a record means, what a conversation is called, what is too large) is the parser's or a
 //! constant here; the driver only lists, stats and reads. Paths are UTF-8 text: the index keys sources by their path's
 //! text, so a name that is not UTF-8 is refused where it is met, naming it.
@@ -12,7 +12,7 @@ use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
 use blaze_own::{AllocFailure, Erased, String};
 use blaze_sys::Errno;
 use blaze_text::{Put, PutDisplay, Show, Writes};
-use bstd::safety::key_runs;
+use blaze_safety::key_runs;
 use harness_proto::OwnedVec;
 use harness_proto::event::Event;
 

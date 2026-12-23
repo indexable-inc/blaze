@@ -37,7 +37,7 @@ use hyperion_layout::layout::Layout as LayoutTrait;
 
 #[doc(hidden)]
 pub mod __private {
-    pub use bstd::int::Cast;
+    pub use blaze_int::Cast;
     pub use crate::migrate::{GOLDENS, Golden, GoldenField};
     pub use hyperion_api_layouts::ApiComponent;
     pub use hyperion_layout::layout::{EnumKind, Field, Form, Layout, Prim, Proof, Recipe, Variant, raw_name, serialize};

@@ -16,6 +16,8 @@
 compile_error!("blaze-sys Linux raw syscalls require a 64-bit pointer ABI");
 
 pub mod nr;
+#[cfg(test)]
+mod header_nr;
 pub mod frontier;
 pub use slot::futex_waitv;
 mod raw;
@@ -54,7 +56,7 @@ pub mod slot;
 /// CLONE_VFORK`), with its pidfd: either form of the `StartProcess` slot.
 pub mod vfork;
 pub use vfork::{ChildEntry, Launched, MIN_STACK, StartFailed, start_on_stack};
-/// The calls of bstd's sampler (D178): a thread CPU-time timer and its signal's handler.
+/// The calls of the runtime's sampler (D178): a thread CPU-time timer and its signal's handler.
 pub mod sample;
 /// Signal actions with blaze-sys's own restorer, the alternate stack, `tgkill` and `raise`.
 pub mod signal;

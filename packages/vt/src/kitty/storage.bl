@@ -307,6 +307,7 @@ pub struct ImageStorage<'a> {
 }
 
 impl Drop for ImageStorage<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.images, BTreeMap::new()).drop_with(self.alloc);
         replace_linear(&mut self.placements, BTreeMap::new()).drop_with(self.alloc);

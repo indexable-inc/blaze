@@ -174,6 +174,7 @@ pub const Pool = struct {
     threads: IdMap(ids.Def, ThreadLocal) = .empty,
     /// Their homes come last, in `finish`: code needs only the number.
     thread_images: std.ArrayList(ImageId) = .empty,
+    native_threads: std.ArrayList(ssa.ThreadImage) = .empty,
     module: *ssa.Module,
     allocator: A,
     images: std.ArrayList(Image) = .empty,
@@ -251,6 +252,7 @@ pub const Pool = struct {
         pool.foreign.deinit(pool.allocator);
         pool.rooms.deinit(pool.allocator);
         pool.threads.deinit(pool.allocator);
+        pool.native_threads.deinit(pool.allocator);
         pool.thread_images.deinit(pool.allocator);
         pool.statics.deinit(pool.allocator);
         pool.waiting.deinit(pool.allocator);
@@ -393,7 +395,7 @@ pub const Pool = struct {
                 if (pool.image(p.target).function()) |function| {
                     if (try it.word(p.offset) != 0) return error.InvalidFunctionAddress;
                     const instance = instances.get(function) orelse return error.GapInstance;
-                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = .{ .function = try instance.pointer() } });
+                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = try instance.dataAddress() });
                     continue;
                 }
                 if (pool.abroad(pool.image(p.target))) |foreign| {
@@ -452,14 +454,16 @@ pub const Pool = struct {
     }
     fn placeThreads(pool: *Pool) !void {
         const all = pool.thread_images.items;
-        const starts = try pool.allocator.alloc(ssa.ThreadImage, all.len);
-        defer pool.allocator.free(starts);
+        const images = try pool.allocator.alloc(ssa.ThreadImage, all.len + pool.native_threads.items.len);
+        defer pool.allocator.free(images);
+        const starts = images[0..all.len];
+        @memcpy(images[all.len..], pool.native_threads.items);
         for (starts, all) |*start, id| {
             const it = pool.image(id);
             const linked = it.pointers.len != 0;
             start.* = .{ .bytes = it.bytes, .alignment = if (linked) @max(it.alignment, 8) else it.alignment, .linked = linked };
         }
-        try pool.module.placeThreads(pool.allocator, starts);
+        try pool.module.placeThreads(pool.allocator, images);
         const block = pool.module.threads;
         for (all, starts, 0..) |id, start, number| {
             pool.images.items[@backingInt(id)].state = .{ .placed = .{ .global = true, .offset = block.at + block.offsets[number] } };

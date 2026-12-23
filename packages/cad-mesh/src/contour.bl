@@ -427,6 +427,7 @@ pub struct PieceCacheOpts<'c> {
 }
 
 impl Drop for PieceCache<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.triangles, PieceTable::new(0)).drop_with(self.alloc);
         replace_linear(&mut self.trees, PieceTable::new(0)).drop_with(self.alloc);

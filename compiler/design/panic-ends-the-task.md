@@ -31,7 +31,7 @@ their order.
 
 ## Order
 
-1. Task scopes with the failure as a value, on the actors that bstd has.
+1. Task scopes with the failure as a value, on the existing actors.
 2. Refuse `catch_unwind` in the edition, and pass by it from Blaze code.
 3. Locks that fail their owner.
 4. The freedom in the optimizer, with a test on a loop that has a bounds check and a write.

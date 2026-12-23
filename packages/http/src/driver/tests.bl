@@ -128,6 +128,7 @@ struct Peer {
 }
 
 impl Drop for Peer {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.asked, Vec::new()).drop_with(a().local());
     }
@@ -308,6 +309,7 @@ struct Seen {
 }
 
 impl Drop for Seen {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.body, Vec::new()).drop_with(a().local());
     }

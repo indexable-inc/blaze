@@ -137,6 +137,7 @@ impl CueErrors<'_> {
 }
 
 impl Drop for CueErrors<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.items, cap::Vec::new()).drop_with_alloc_elems(self.alloc);
     }

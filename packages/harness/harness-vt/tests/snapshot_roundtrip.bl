@@ -1,5 +1,5 @@
 //! A fresh terminal fed `vt_snapshot_in` shows what the original shows: cells, cursor and modes.
-use bstd::test::expect_ok;
+use blaze_assert::test_asserts::expect_ok;
 use blaze_own::{DropWith, LinearGuard, SharedAlloc, cap};
 use harness_ghostty_config::builtin;
 use harness_vt::{CursorShape, Term, TermOpts, UnderlineStyle};

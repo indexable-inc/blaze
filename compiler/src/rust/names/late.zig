@@ -46,7 +46,7 @@ const Region = struct {
 const Pending = struct { place: Place, region: usize, depth: u32 };
 
 /// Lowering must enter the same children that resolution creates.
-pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
+pub fn functionTarget(c: *const Crate, callee: Place) ?ids.Def {
     const t = c.ast(callee.buffer);
     var n = callee.node;
     while (t.tag(n) == .expr_paren) n = t.as(.expr_paren, n).value;
@@ -56,6 +56,11 @@ pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
     const target = resolved.res.def;
     const kind = c.column(target, .kind);
     if (kind != .fn_ and kind != .assoc_fn) return null;
+    return target;
+}
+
+pub fn codeTarget(c: *const Crate, callee: Place) ?ids.Def {
+    const target = functionTarget(c, callee) orelse return null;
     const p = c.column(target, .place);
     const tr = c.home(target).ast(p.buffer);
     if (tr.tag(p.node) != .item_fn or !tr.as(.item_fn, p.node).flags.code_params) return null;
@@ -249,7 +254,8 @@ pub const Walk = struct {
         w.phase = .body;
         if (f.body == .none) try w.unnamed(f.params);
         if (w.c.builtins.attributes.contracts.count() != 0) for (w.c.attrs(w.owner)) |at| {
-            if (!w.c.builtins.attributes.contracts.contains(at)) continue;
+            const clause = w.c.builtins.attributes.contracts.get(at) orelse continue;
+            if (clause.law) continue;
             const range = w.c.ast(at.buffer).as(.attr, at.node).args;
             const tokens = try @import("builtin/input.zig").slice(w.c.work, w.c.view(at.buffer), @backingInt(range.start) + 1, @backingInt(range.end) - 1);
             const view = try @import("tt.zig").index(w.c.work, w.c.symbols, tokens, at.buffer);
@@ -299,6 +305,19 @@ pub const Walk = struct {
         }
     }
 
+    fn constructorPath(w: *Walk, n: Index) !bool {
+        const t = w.ast();
+        const p = t.as(.path, n);
+        if (p.global == .expected or p.qself != .none or p.segments.len == 0) return false;
+        const site: Place = .{ .buffer = w.at.buffer, .node = n };
+        if (p.segments.len == 1 and w.lexical(w.key(t.token(t.list(p.segments)[0]), .local)) != null) return false;
+        var small: [16]ids.Symbol = undefined;
+        const seg = w.c.segments(site, if (p.segments.len <= small.len) &small else try w.c.a.alloc(ids.Symbol, p.segments.len));
+        const scope = w.c.scope(w.owner);
+        const begin = w.c.start(site);
+        return w.c.table.resolve(scope, .values, seg, begin) == null and w.c.table.resolve(scope, .types, seg, begin) != null;
+    }
+
     fn path(w: *Walk, n: Index, ns: d.Namespace) anyerror!void {
         if (n == .none) return;
         const t = w.ast();
@@ -323,6 +342,15 @@ pub const Walk = struct {
             }
         }
         var r = try w.c.resolvePath(w.owner, w.at, w.c.start(w.at), ns, first, true);
+        // Follow imports, including renames. A user's unrelated Pin is ordinary.
+        if (r.res == .def and w.c.view(w.at.buffer).tokens.editionAt(@backingInt(t.token(n))) == .blaze2027) {
+            const home = w.c.home(r.res.def);
+            for (home.langItems()) |item| {
+                if (item.def != r.res.def or !std.mem.eql(u8, home.text(item.name), "pin")) continue;
+                try w.c.fault(w.at, .syntax, "keep pinning inside the Rust adapter and call its waiting function directly");
+                break;
+            }
+        }
         // A module shadows a primitive as a prefix, never as a bare type.
         if (ns == .types and p.global == .no and p.qself == .none and segments.len == 1 and r.res == .def and w.c.column(r.res.def, .kind) == .module) {
             const word = w.c.text(w.c.symbol(w.at, t.token(segments[0])));
@@ -815,6 +843,7 @@ pub const Walk = struct {
             .lifetime => try w.lifetime(t.token(n)),
             .param => |p| {
                 try w.visit(p.ty);
+                try w.constant(p.default, .record_default);
                 // The names in a signature without a body bind nothing, so they meet no constant either.
                 if (w.pattern != null) try w.visit(p.pat);
             },
@@ -861,10 +890,16 @@ pub const Walk = struct {
                 try w.visit(p.witness);
             },
             .ty_slice => |p| try w.visit(p.elem),
+            .ty_const => |p| try w.constant(p.value, .argument),
             .ty_array => |p| {
                 try w.visit(p.elem);
                 // `[T; _]` has no expression that could be a body.
                 if (t.tag(p.len) != .expr_infer) try w.constant(p.len, .array_length);
+            },
+            .ty_record => |p| for (0..p.elems.len) |i| {
+                const field = w.ast().as(.field, w.ast().list(p.elems)[i]);
+                try w.visit(field.ty);
+                try w.constant(field.default, .record_default);
             },
             inline .ty_tuple, .ty_union, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
             inline .ty_impl, .ty_dyn => |p| try w.many(p.bounds),
@@ -886,6 +921,10 @@ pub const Walk = struct {
                 defer w.restore(checkpoint);
                 try w.visit(p.ty);
                 try w.visit(p.pat);
+                if (w.c.countPrefix(w.at)) |first| {
+                    if (w.c.view(w.at.buffer).tokens.editionAt(first) == .blaze2027)
+                        try w.c.fault(w.at, .syntax, "write the count range directly, as in 0..64, without `usize is`");
+                }
             },
             inline .ty_macro, .pat_macro, .expr_macro, .stmt_macro, .item_macro_call => |p, tag| try w.expansion(p.path, p.args, in_condition, switch (tag) {
                 .ty_macro => .whole_ty,
@@ -947,7 +986,13 @@ pub const Walk = struct {
                 try w.visit(p.ty);
             },
             .expr_call => |p| {
-                try w.visit(p.callee);
+                // Braced structs only have a type binding. Prefer a value
+                // binding when both namespaces contain the name.
+                if (p.args.len != 0 and t.tag(t.list(p.args)[0]) == .expr_struct_field and t.tag(p.callee) == .expr_path and
+                    try w.constructorPath(t.as(.expr_path, p.callee).path))
+                    try w.path(t.as(.expr_path, p.callee).path, .types)
+                else
+                    try w.visit(p.callee);
                 if (codeTarget(w.c, .{ .buffer = w.at.buffer, .node = p.callee })) |target| {
                     var pos: usize = 0;
                     for (0..p.args.len) |i| {
@@ -1265,6 +1310,10 @@ test "rust.names 2027 condition bindings, trait modes and result sources" {
     const Case = struct { source: Str, edition: ids.Edition = .blaze2027, fault: ?d.Code = null, missing: ?Str = null };
     const run = "fn run(code test: fn() -> bool) -> bool { test() } ";
     for ([_]Case{
+        .{ .source = "fn f(x: usize is 0..64) {}", .fault = .syntax },
+        .{ .source = "fn f(x: usize is 0..64) {}", .edition = .blaze },
+        .{ .source = "fn f<usize>(x: usize is 0..64) {}" },
+        .{ .source = "fn f(x: 0..64) {}" },
         .{ .source = run ++ "fn f() { run(return true); }", .fault = .syntax },
         .{ .source = run ++ "fn f() { loop { run(break); } }", .fault = .syntax },
         .{ .source = run ++ "fn f(v: bool) { run(v?); }", .fault = .syntax },

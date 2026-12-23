@@ -18,7 +18,7 @@
 //! decoded. A randomised block (bzip2 0.9.0 and earlier) is refused, not supported.
 //!
 //! Proven by the tests: the decoder agrees with bzip2 1.0.8 on the streams it wrote (`vectors/`),
-//! and with the test encoder ([`testing`], behind the `testing` feature) on random inputs. The
+//! and with the test encoder ([`testing`]) on random inputs. The
 //! decoder and that encoder were written together from the format, so agreement between them
 //! alone would not show agreement with the reference; the reference vectors do, for what they
 //! cover.
@@ -40,7 +40,6 @@ mod decode;
 mod error;
 mod huffman;
 mod plant;
-#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
 #[cfg(test)]

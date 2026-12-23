@@ -60,8 +60,8 @@ impl<T, C> Found<T, C> {
 
 /// The cause of a [`Found::Unknown`] read of a file or a record: which one (`path`, as the
 /// reader names it: a checkout file, a source key's hex) and the OS's or the store's error as
-/// its reader typed it (bstd's `FsError`, held in the reader's frame: the crates that take a
-/// read cannot name bstd, so it crosses as its words). The asker's error carries it whole.
+/// its reader typed it (the runtime's `FsError`, held in the reader's frame: the crates that take a
+/// read cannot name the runtime, so it crosses as its words). The asker's error carries it whole.
 #[derive(Clone, Copy)]
 pub struct Unread<'a> {
     pub path: &'a str,

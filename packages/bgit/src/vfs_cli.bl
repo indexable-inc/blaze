@@ -30,10 +30,10 @@ use blaze_git::{
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, oid_of, store::Commit};
 use blaze_own::{Alloc, planted::NoPlant};
-use bstd::cli::Matches;
-use bstd::int::Int;
-use bstd::safety::ScopeGuard;
-use bstd::secret::{SecretBytes, zeroize_slice_volatile};
+use blaze_cli::Matches;
+use blaze_int::Int;
+use blaze_safety::ScopeGuard;
+use blaze_secret::{SecretBytes, zeroize_slice_volatile};
 
 use crate::{
     IoStreams, check_dir, read_bounded, read_bounded_text,

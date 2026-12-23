@@ -302,7 +302,7 @@ using alloc: Alloc<'a> {
         (
             "standard-rust",
             "2. Drop-In Standard Rust",
-            "Valid Stable Rust crates and Cargo workspaces should build and run with the same well-defined behavior as upstream `rustc`, without source changes. Blaze\u{2019}s own language extensions, stricter checks, and standard library (`bstd`) are strictly opt-in, interoperate with standard Rust crates in the same build, and may evolve rapidly without breaking standard Rust.",
+            "Valid Stable Rust crates and Cargo workspaces should build and run with the same well-defined behavior as upstream `rustc`, without source changes. Blaze\u{2019}s own language extensions, stricter checks, and packages are strictly opt-in, interoperate with standard Rust crates in the same build, and may evolve rapidly without breaking standard Rust.",
         ),
         (
             "performance",

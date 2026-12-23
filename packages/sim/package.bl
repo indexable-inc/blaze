@@ -1,0 +1,4 @@
+features: (
+    // test.md "End state: the search itself" (D95): edge values first and the shapes of lists; off until the harvest.
+    "edge-first": [],
+),

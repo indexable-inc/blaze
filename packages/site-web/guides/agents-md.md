@@ -12,7 +12,7 @@ What is left is short:
 - **What must never happen**, each with the reason in a few words. "Never start `hvbox` on a Mac: the kernel panics" also covers the command that you did not think of.
 - **How to check the work**: the exact commands, and how to run one test.
 - **Where the code misleads**: the old pattern that new code must not copy, the folder that is going away.
-- **Decisions that the code cannot show**, and whatever you had to correct twice.
+- **Decisions that the code cannot show**, and the rule behind each correction, in its [most general form](/AGENTS.md#decide-without-asking).
 - **A map** in a few lines, and where to read more.
 
 ## What stays out

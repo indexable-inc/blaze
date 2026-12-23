@@ -45,7 +45,7 @@ pub const Error = @import("ty.zig").Error || error{
 
 /// What the parts above `types` make of a body, and only they can read.
 pub const Stored = struct {
-    pub const Kind = enum { checked, graph };
+    pub const Kind = enum { checked, graph, contracts };
     kind: Kind,
     body: *const anyopaque,
     /// False when a later question has to ask again.
@@ -118,6 +118,13 @@ pub const Generics = struct {
 pub fn arity(q: anytype, ts: ty.Types, def: Def) !usize {
     if (q.kind(def) == .opaque_type) return ts.items(ts.field(try q.typeOf(def), .alias, .args)).len;
     return (try q.generics(def)).count();
+}
+
+/// Keep the description's constant intact until the evaluator that resolves
+/// its reflected type identities can run it with the final arguments.
+pub fn describes(q: anytype, def: Def) bool {
+    const tr = q.lang(.blaze_described) orelse return false;
+    return q.parent(def) == tr;
 }
 
 /// The item that declares an opaque type. Unless it is an alias, its body gives the type its value.
@@ -409,6 +416,7 @@ pub const LangItem = enum {
     iterator,
     future_trait,
     future_output,
+    wait_future,
     coroutine,
     coroutine_state,
     coroutine_yield,
@@ -486,6 +494,8 @@ pub const LangItem = enum {
     type_id,
     dyn_metadata,
 
+    blaze_type_desc,
+    blaze_described,
     blaze_struct,
     blaze_fields,
     blaze_field,

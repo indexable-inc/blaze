@@ -21,10 +21,10 @@ unsafe extern "C" {
     fn tcsetattr(fd: i32, action: i32, settings: *const Settings) -> i32;
 }
 
-pub struct Terminal {
+pub type Terminal(
     keyboard: File,
     saved: Settings,
-}
+)
 
 impl Terminal {
     pub fn enter() -> io::Result<Self> {

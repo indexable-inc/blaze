@@ -1,7 +1,7 @@
 //! GPU LIR verification, print/parse/persist round-trip tests, and `blaze-sim` postdom
 //! convergence DST with `SkipConvergenceCheck` planted-bug control.
 
-use blaze_format::Aligned;
+use blaze_format_core::Aligned;
 use blaze_own::testing::TestHeap;
 use blaze_sim::{Broke, Config, Tape};
 
@@ -451,7 +451,7 @@ fn dst_control_catches_skip_convergence_check_plant() {
 
 #[test]
 fn previous_version_3_is_rejected() {
-    use blaze_format::{FormatError, Own, Part, Record, SchemaHash, SpanRef, Writer, WriterOpts, schema_of};
+    use blaze_format_core::{FormatError, Own, Part, Record, SchemaHash, SpanRef, Writer, WriterOpts, schema_of};
 
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::GpuKernel, Variadic::No, &[], &[]);

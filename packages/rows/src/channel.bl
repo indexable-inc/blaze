@@ -21,13 +21,13 @@ pub fn channels() -> Query<Channels> {
     Query::new(Channels(disk()))
 }
 
-pub struct Channels(Disk);
+pub type Channels(Disk)
 
 impl crate::ListingRow for ChannelInfo {
-    fn measure(&self) -> String {
+    fn measure(self) -> String {
         self.rows.to_string()
     }
-    fn label(&self, out: &mut dyn std::io::Write) -> Result<(), Error> {
+    fn label(self, out: &mut dyn std::io::Write) -> Result<(), Error> {
         write!(out, "{}  {}", self.name, self.shape)
     }
 }
@@ -37,40 +37,40 @@ impl Source for Channels {
     type Entry = ();
     type Size = ();
     fn size(_: &ChannelInfo) {}
-    fn explain(&self) -> String {
+    fn explain(self) -> String {
         String::from("list channels")
     }
     fn scan(
-        self,
+        move self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
-        mut emit: impl FnMut(ChannelInfo) -> bool,
+        move mut emit: impl FnMut(ChannelInfo) -> bool,
     ) -> Result<(), Error> {
         for row in self.0.channels()? {
-            if tests.row(&row) && !emit(row) { break; }
+            if tests.row(&row) && !emit(move row) { break; }
         }
         Ok(())
     }
 }
 
 pub trait ChannelQuery<T, S> {
-    fn rows(&self) -> Query<Stream<'_, T, S>>;
-    fn watch(&self) -> Query<Stream<'_, T, S>>;
+    fn rows(self) -> Query<Stream<'_, T, S>>;
+    fn watch(self) -> Query<Stream<'_, T, S>>;
 }
 
 impl<T: Codec, S: Storage> ChannelQuery<T, S> for Channel<T, S> {
-    fn rows(&self) -> Query<Stream<'_, T, S>> {
-        Query::new(Stream { channel: self, follow: false })
+    fn rows(self) -> Query<Stream<'_, T, S>> {
+        Query::new(Stream { channel: &self, follow: false })
     }
-    fn watch(&self) -> Query<Stream<'_, T, S>> {
-        Query::new(Stream { channel: self, follow: true })
+    fn watch(self) -> Query<Stream<'_, T, S>> {
+        Query::new(Stream { channel: &self, follow: true })
     }
 }
 
-pub struct Stream<'a, T, S> {
+pub type Stream<'a, T, S>(
     channel: &'a Channel<T, S>,
     follow: bool,
-}
+)
 
 fn wait(ms: &mut u64) {
     std::thread::sleep(Duration::from_millis(*ms));
@@ -82,14 +82,14 @@ impl<T: Codec, S: Storage> Source for Stream<'_, T, S> {
     type Entry = ();
     type Size = ();
     fn size(_: &T) {}
-    fn explain(&self) -> String {
+    fn explain(self) -> String {
         String::from(if self.follow { "watch channel" } else { "scan channel" })
     }
     fn scan(
-        self,
+        move self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
-        mut emit: impl FnMut(T) -> bool,
+        move mut emit: impl FnMut(T) -> bool,
     ) -> Result<(), Error> {
         let end = if self.follow { u64::MAX } else { self.channel.last()? };
         for n in 1..=end {
@@ -103,7 +103,7 @@ impl<T: Codec, S: Storage> Source for Stream<'_, T, S> {
                 }
                 wait(&mut ms);
             };
-            if tests.row(&row) && !emit(row) {
+            if tests.row(&row) && !emit(move row) {
                 break;
             }
         }
@@ -115,21 +115,21 @@ impl<T: Codec, S: Storage> Source for Stream<'_, T, S> {
 mod tests {
     use super::*;
 
-    struct Build {
+    type Build(
         target: String,
         failed: bool,
-    }
+    )
 
     impl Codec for Build {
         fn shape() -> String {
             String::from("Build{target:String,failed:bool}")
         }
-        fn encode(&self, out: &mut Vec<u8>) {
-            self.target.encode(out);
-            self.failed.encode(out);
+        fn encode(self, out: &mut Vec<u8>) {
+            self.target.encode(mut out);
+            self.failed.encode(mut out);
         }
         fn decode(input: &mut &[u8]) -> Option<Self> {
-            Some(Self { target: String::decode(input)?, failed: bool::decode(input)? })
+            Some(Self { target: String::decode(mut input)?, failed: bool::decode(input)? })
         }
     }
 
@@ -159,7 +159,7 @@ mod tests {
         let mut out = Vec::new();
         list().where(.rows > 0).render(&mut out).unwrap();
         assert_eq!(out, b"2  a_B-1  String\n1 rows");
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(move path).unwrap();
     }
 
     #[test]
@@ -175,17 +175,17 @@ mod tests {
         let ty = row_type("(Build{target:String,failed:bool},Option<Build{target:String,failed:bool}>,)").unwrap();
         assert_eq!(ty.ty, "(Build,Option<Build>,)");
         assert_eq!(ty.declarations, ["struct Build{target:String,failed:bool}"]);
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(move path).unwrap();
     }
 
     // Make the first poll miss even though a row is ready on the next poll.
-    struct Delayed<'a>(Disk, &'a Cell<bool>);
+    type Delayed<'a>(Disk, &'a Cell<bool>)
     impl Storage for Delayed<'_> {
-        fn get(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        fn get(self, key: &str) -> Result<Option<Vec<u8>>, Error> {
             if self.1.replace(false) { return Ok(None); }
             self.0.get(key)
         }
-        fn publish(&self, key: &str, old: Option<&[u8]>, bytes: &[u8]) -> Result<bool, Error> {
+        fn publish(self, key: &str, move old: Option<&[u8]>, bytes: &[u8]) -> Result<bool, Error> {
             self.0.publish(key, old, bytes)
         }
     }
@@ -224,6 +224,6 @@ mod tests {
         let d = Channel::<Build, _>::open(delayed, "builds").unwrap();
         miss.set(true);
         assert_eq!(d.watch().take(1).count().unwrap(), 1);
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(move path).unwrap();
     }
 }

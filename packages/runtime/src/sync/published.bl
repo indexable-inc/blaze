@@ -1,7 +1,7 @@
 //! [`Published`] holds a value one owner fills once and every reader reads in place.
 //!
 //! ```text
-//! let table = Published::new("bstd.table");
+//! let table = Published::new("runtime.table");
 //! let publisher = table.publisher()?;          // the one owner: handed out once
 //! ... readers: table.get() (one atomic load), or table.need(cx)? (waits, named, bounded)
 //! publisher.publish(built);                    // consumed: a second publish cannot be written
@@ -26,7 +26,7 @@
 //!   its state, and the value in place.
 //! - **A wait goes through `Cx`.** [`Published::need`] before publication waits with the
 //!   context's deadline, in a span named for the value, charged to the worker the task is on as
-//!   its wait returns (D171), like every other bstd wait, ending in a typed [`Stopped`].
+//!   its wait returns (D171), like every other runtime wait, ending in a typed [`Stopped`].
 //!
 //! The publish and the look are a sans-IO core, [`PublishedCore`], whose waking is a type
 //! parameter (`Wake`, Once's): `Published` wakes through its park, and the simulation
@@ -40,8 +40,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::fmt;
 
 use super::once::Wake;
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     sync::{Lock, PublishOnce, Signal, wait_ready},
 };
@@ -109,14 +109,14 @@ impl<T> PublishedCore<T> {
             wake.wake();
         }
         if self.value.set(value).is_err() {
-            unreachable!("bstd::sync::Published: a second value published: its one publisher is linear and consumed by its publish");
+            unreachable!("blaze_runtime::sync::Published: a second value published: its one publisher is linear and consumed by its publish");
         }
         if self.plant != PublishedPlant::WakeBeforeSet {
             wake.wake();
         }
         match self.value.get() {
             Some(value) => value,
-            None => unreachable!("bstd::sync::Published: the value published above is not there"),
+            None => unreachable!("blaze_runtime::sync::Published: the value published above is not there"),
         }
     }
 
@@ -159,12 +159,12 @@ pub enum PublishedError {
 impl fmt::Display for PublishedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PublishedError::Stopped(stopped) => write!(f, "bstd::sync::Published: waiting for its publish: {stopped}"),
+            PublishedError::Stopped(stopped) => write!(f, "blaze_runtime::sync::Published: waiting for its publish: {stopped}"),
             PublishedError::Abandoned { published } => {
-                write!(f, "bstd::sync::Published {published}: its publisher was dropped without publishing")
+                write!(f, "blaze_runtime::sync::Published {published}: its publisher was dropped without publishing")
             }
             PublishedError::PublisherTaken { published } => {
-                write!(f, "bstd::sync::Published {published}: its one publisher was already handed out")
+                write!(f, "blaze_runtime::sync::Published {published}: its one publisher was already handed out")
             }
         }
     }

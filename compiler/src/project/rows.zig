@@ -16,7 +16,20 @@ pub const Producer = @FieldType(check.Fix, "producer");
 pub const Enabled = [std.meta.fieldNames(Producer).len][std.meta.fieldNames(@FieldType(check.Fix, "kind")).len]bool;
 
 pub const Rows = struct {
-    pub const Replay = struct { expr: S, earlier: usize };
+    /// A suffix copied verbatim into a rewritten expression. Bytes in its
+    /// generated setup and teardown have no corresponding user spelling.
+    pub const Input = struct {
+        text: S,
+        start: usize,
+        skip: usize,
+
+        pub fn offset(input: Input, byte: usize) ?usize {
+            if (byte < input.start or byte - input.start >= input.text.len - input.skip) return null;
+            return input.skip + (byte - input.start);
+        }
+    };
+    pub const Replay = struct { expr: S, earlier: usize, generated: []const S = &.{}, input: ?Input = null };
+    input: ?Input = null,
     replay: ?Replay = null,
     a: std.mem.Allocator,
     items: std.ArrayList(Row) = .empty,

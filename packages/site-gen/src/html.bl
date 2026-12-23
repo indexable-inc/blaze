@@ -3,12 +3,11 @@
 //! Escapes all text and attribute values by construction and supports Blaze doc inline syntax:
 //! `` `code` ``, `**strong**`, `*emphasis*`, `[label](url)`, `[[ref_key]]`, and `[label][ref_key]`.
 
-#![expect(blaze::std_use, reason = "RelPath is a pure validator from Blaze's std::safety")]
 
 use blaze_own::cap::Vec;
 use blaze_own::text::format_into;
 use blaze_own::{Alloc, AllocFailure, DropWith, replace_linear};
-use std::safety::RelPath;
+use blaze_path::RelPath;
 
 use crate::RenderBuffer;
 use crate::schema::{RefEntry, Served};
@@ -225,6 +224,7 @@ impl<'a> Citations<'a> {
 }
 
 impl Drop for Citations<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.order, Vec::new()).drop_with(self.alloc);
     }

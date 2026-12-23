@@ -1,3 +1,5 @@
+//! Exchange terminal symbol and entity messages. Use process-terminal to launch a PTY.
+//!
 //! Pure `#![no_std]`, zero-unsafe, sans-IO terminal symbol and entity registry protocol.
 //!
 //! Owners and errors returned by the protocol are linear. Consume them with

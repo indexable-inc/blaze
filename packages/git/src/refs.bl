@@ -51,12 +51,40 @@ fn parse_ref(bytes: &[u8], file: GitFile) -> Result<HeadFile<'_>, GitError> {
 
 /// Validate Git ref syntax, including one-level names such as HEAD.
 pub fn ref_name_safe(name: &str) -> bool {
-    crate::valid_worktree_path(name.as_bytes())
-        && name != "@"
-        && !name.contains("..")
-        && !name.contains("@{")
-        && !name.bytes().any(|b| b <= b' ' || b == 127 || b"~^?*[".contains(&b))
-        && name.split('/').all(|part| !part.starts_with('.') && !part.ends_with(".lock"))
+    let mut rest = name.as_bytes();
+    if rest.len() > crate::MAX_PATH_BYTES || matches!(rest, [] | [b'@']) {
+        return false;
+    }
+    // Treat the start as a slash. The ref ban on leading dots also excludes
+    // every case variant of the worktree's reserved names.
+    let mut previous = b'/';
+    let mut depth = 1usize;
+    while let [byte, tail @ ..] = rest {
+        match *byte {
+            b'/' => {
+                if matches!(previous, b'/' | b'.') || depth == crate::MAX_PATH_DEPTH {
+                    return false;
+                }
+                depth += 1;
+            }
+            b'.' => {
+                if matches!(previous, b'/' | b'.') {
+                    return false;
+                }
+                if let [b'l', b'o', b'c', b'k', end @ ..] = tail {
+                    if matches!(end, [] | [b'/', ..]) {
+                        return false;
+                    }
+                }
+            }
+            b'{' if previous == b'@' => return false,
+            0..=b' ' | 127 | b'\\' | b':' | b'~' | b'^' | b'?' | b'*' | b'[' => return false,
+            _ => {}
+        }
+        previous = *byte;
+        rest = tail;
+    }
+    !matches!(previous, b'/' | b'.')
 }
 
 pub(crate) fn valid_ref_name(name: &[u8]) -> bool {
@@ -454,6 +482,42 @@ pub fn detect_repo_state(files: &StateFiles<'_>) -> Result<RepoState, GitError> 
 mod tests {
     use super::{StateFiles, detect_repo_state};
     use crate::{ErrorKind, GitFile, RepoState};
+
+    #[test]
+    fn ref_scan_agrees_with_worktree_and_ref_rules() {
+        fn compare(name: &str) {
+            let expected = crate::valid_worktree_path(name.as_bytes())
+                && name != "@"
+                && !name.contains("..")
+                && !name.contains("@{")
+                && !name.bytes().any(|b| b <= b' ' || b == 127 || b"~^?*[".contains(&b))
+                && name.split('/').all(|part| !part.starts_with('.') && !part.ends_with(".lock"));
+            assert_eq!(super::ref_name_safe(name), expected, "{name:?}");
+        }
+
+        for name in [
+            "", "@", "HEAD", "a/@", "@/b", "a@{b", "x@/{y", "a/./b", "a..b",
+            "a./b", "a.lock", "a.lock/b", "a.locked", "a.LOCK/b", "a.lock.lock/x",
+            "refs/.GiT/a", "refs/.bGiT", "refs/.gitmodules/a", "refs/.hidden",
+            "refs/heads/日本語", "a.\u{10437}/b", "a\u{85}b", "a.locké",
+        ] {
+            compare(name);
+        }
+        for byte in 0..=127 {
+            for input in [[byte, b'a', b'b'], [b'a', byte, b'b'], [b'a', b'b', byte]] {
+                compare(core::str::from_utf8(&input).unwrap());
+            }
+        }
+        let bytes = [b'x'; crate::MAX_PATH_BYTES + 1];
+        compare(core::str::from_utf8(&bytes[..crate::MAX_PATH_BYTES]).unwrap());
+        compare(core::str::from_utf8(&bytes).unwrap());
+        let mut path = [b'a'; crate::MAX_PATH_DEPTH * 2 + 1];
+        for separator in path.iter_mut().skip(1).step_by(2) {
+            *separator = b'/';
+        }
+        compare(core::str::from_utf8(&path[..path.len() - 2]).unwrap());
+        compare(core::str::from_utf8(&path).unwrap());
+    }
 
     #[test]
     fn ref_records_require_complete_names_and_oids() {

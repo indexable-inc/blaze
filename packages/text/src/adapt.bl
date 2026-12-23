@@ -171,7 +171,7 @@ pub trait PutDisplay: Put {
 impl<P: Put + ?Sized> PutDisplay for P {}
 
 /// `format_args!(..)` as a [`Show`]: what keeps a `format_args!` caller of a writer that takes
-/// a `Show` (bstd's `Out::line`) compiling until it is a chain. Through `core::fmt`, so it
+/// a `Show` (the runtime's `Out::line`) compiling until it is a chain. Through `core::fmt`, so it
 /// costs what `{}` costs; text with no arguments goes straight to the sink.
 ///
 /// # Panics

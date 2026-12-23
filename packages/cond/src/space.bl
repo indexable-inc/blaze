@@ -156,6 +156,7 @@ pub struct SpaceBuilder<'a> {
 // The builder may be abandoned after any declaration. Its Copy rows belong to
 // the supplying arenas, which reclaim all blocks together on reset.
 impl Drop for SpaceBuilder<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.pool, CompactVec::new()).drop_in_bump();
         replace_linear(&mut self.entries, CompactVec::new()).drop_in_bump();

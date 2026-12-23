@@ -12,7 +12,7 @@
 //!   and every effect keeps its queue, so the simulation still reorders, fails and crashes
 //!   each one. Its behaviour is the one it had before this file.
 //!
-//! What still waits, and its bound: a queued effect is waited for by `Cx::wait`, with its
+//! What still waits, and its bound: a queued effect is waited for by `Io::wait`, with its
 //! deadline and its span, as before. An inline call is not cancellable: the context's deadline
 //! is looked at before it, and it is one the kernel answers without waiting for another
 //! process or an event (blaze-core's table says each, and its one unbounded case, a FIFO), its
@@ -33,7 +33,7 @@ use blaze_own::Share as _;
 /// What [`Io::read_all_lent`] read: the bytes added, or a length that moved, or the driver's
 /// failure (an allocator's refusal is the call's `Stopped`).
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: an outcome with an error's text
-pub(crate) enum ReadAllLent {
+pub enum ReadAllLent {
     /// This many bytes added to `into`: the whole file.
     Read(usize),
     /// The file's length moved between its `fstat` and its read (blaze-core `LentRead::Moved`).
@@ -46,7 +46,8 @@ pub(crate) enum ReadAllLent {
 use super::{Backend, Ends, Io, Reach, World, change, touch};
 #[cfg(target_os = "linux")]
 use crate::rt::retry_intr;
-use crate::{Stopped, cx::Cx};
+use blaze_stop::Stopped;
+use crate::cx::Cx;
 
 /// Where a world's clock is read.
 #[derive(Clone, Copy, Debug)]
@@ -183,25 +184,25 @@ pub(super) struct Beside {
     pub(super) trace: Arc<TraceGate>,
     /// Whether a test called `Io::record()` (always `false` outside tests, letting read-only
     /// inline file calls bypass the global `world` lock completely).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(super) recording: Arc<AtomicBool>,
     /// The tests' view of this world (counts and the switch), shared by its clones.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(super) seen: Arc<Seen>,
 }
 
 /// What the tests count of one world, and their switch between the two native routes.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 #[derive(Default)]
-pub(crate) struct Seen {
+pub struct Seen {
     /// Every reach of the world's lock through `Io::world`.
-    pub(crate) locks: AtomicU64,
+    pub locks: AtomicU64,
     /// Every lent write's bytes copied into an effect the queue carries.
-    pub(super) copies: AtomicU64,
+    pub copies: AtomicU64,
     /// Every effect made inline.
-    pub(crate) inline: AtomicU64,
+    pub inline: AtomicU64,
     /// Every effect handed to the driver's queue (`Io::hand_over`), both routes.
-    pub(super) handoffs: AtomicU64,
+    pub handoffs: AtomicU64,
     /// The test-only switch: every effect of a native world through its queue, as before
     /// piece 7, so the two routes can be compared on one machine.
     pub(super) queued_only: AtomicBool,
@@ -238,10 +239,10 @@ impl Beside {
             has_disk,
             // alloc: once per world, the lock-free trace gate and native poll-wake state.
             trace: Arc::new(TraceGate::new(trace_most, poll_wake)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             // alloc: once per world, test recording flag.
             recording: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             // alloc: once per world, a test's counts.
             seen: Arc::new(Seen::default()),
         }
@@ -295,11 +296,11 @@ impl Io {
     /// Whether a test enabled effect recording (`Io::record()`); always `false` in production.
     #[inline]
     pub(super) fn is_recording(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         {
             self.kept_beside().is_some_and(|b| b.recording.load(Ordering::Relaxed))
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "testing")))]
         {
             false
         }
@@ -322,8 +323,11 @@ impl Io {
     /// The native driver's inline file calls, unless the tests' switch sends everything
     /// through the queue.
     pub(super) fn inline_files(&self) -> Option<&Inline> {
+        if !self.offered(|o| o.fs) {
+            return None;
+        }
         let beside = self.kept_beside()?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if beside.seen.queued_only.load(Ordering::Relaxed) {
             return None;
         }
@@ -334,11 +338,14 @@ impl Io {
     /// already-opened root directory descriptor for lock-free inline `Stat` / `Lstat` / `Stamp`.
     #[cfg(target_os = "linux")]
     pub(super) fn linux_root_fd(&self) -> Option<blaze_sys::Fd> {
+        if !self.offered(|o| o.fs) {
+            return None;
+        }
         if self.is_recording() {
             return None;
         }
         let beside = self.kept_beside()?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if beside.seen.queued_only.load(Ordering::Relaxed) {
             return None;
         }
@@ -346,10 +353,10 @@ impl Io {
     }
 
     /// Lock-free Linux batched `statx` directly into a caller-provided sink (zero `Arc<Names>`,
-    /// zero intermediate heap `Vec`, zero `bstd.io.world` lock). Returns `None` on non-Linux,
+    /// zero intermediate heap `Vec`, zero `runtime.io.world` lock). Returns `None` on non-Linux,
     /// simulated/guest/recording worlds, or batches over `STAMP_MOST`.
     #[cfg(target_os = "linux")]
-    pub(crate) fn linux_stamp_each(
+    pub fn linux_stamp_each(
         &self,
         cx: &Cx,
         names: &blaze_core::Names,
@@ -364,14 +371,14 @@ impl Io {
         }
         blaze_meter::call(blaze_meter::Call::Stat);
         linux_stamp_into(root_fd, names, put);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         self.counted(|seen| &seen.inline);
         Some(Ok(()))
     }
 
     /// Non-Linux stub returning `None` so callers use platform-native `Inline` or queued paths.
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn linux_stamp_each(
+    pub fn linux_stamp_each(
         &self,
         _cx: &Cx,
         _names: &blaze_core::Names,
@@ -381,8 +388,8 @@ impl Io {
     }
 
     /// Whether read-only `Effect::Stamp` (and inline `Effect::Entries` where the platform uses
-    /// bulk listings) can run directly on the calling worker thread without taking `bstd.io.world`.
-    pub(crate) fn has_inline_stamp(&self) -> bool {
+    /// bulk listings) can run directly on the calling worker thread without taking `runtime.io.world`.
+    pub fn has_inline_stamp(&self) -> bool {
         if self.is_recording() {
             return false;
         }
@@ -400,7 +407,7 @@ impl Io {
     }
 
     /// Lock-free Linux inline execution of `Effect::Stat` and `Effect::Lstat` directly against
-    /// the pinned root directory descriptor using `statx`, avoiding `bstd.io.world` lock
+    /// the pinned root directory descriptor using `statx`, avoiding `runtime.io.world` lock
     /// contention across parallel workers.
     #[cfg(target_os = "linux")]
     pub(super) fn call_linux_inline(
@@ -414,14 +421,14 @@ impl Io {
             Effect::Stat { ref file, .. } => {
                 blaze_meter::call(blaze_meter::Call::Stat);
                 let done = linux_stat(root_fd, file, true);
-                #[cfg(test)]
+                #[cfg(any(test, feature = "testing"))]
                 self.counted(|seen| &seen.inline);
                 Ok(done)
             }
             Effect::Lstat { ref file, .. } => {
                 blaze_meter::call(blaze_meter::Call::Stat);
                 let done = linux_stat(root_fd, file, false);
-                #[cfg(test)]
+                #[cfg(any(test, feature = "testing"))]
                 self.counted(|seen| &seen.inline);
                 Ok(done)
             }
@@ -434,14 +441,14 @@ impl Io {
                 });
                 let tag = stamped.tag();
                 self.hand_over(world, stamped);
-                cx.wait(self, tag, Ends::Once)
+                self.wait(cx, tag, Ends::Once)
             }
         }
     }
 
     /// The tests' view of this world; `None` for a hosted run.
-    #[cfg(test)]
-    pub(crate) fn seen(&self) -> Option<&Seen> {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn seen(&self) -> Option<&Seen> {
         self.kept_beside().map(|beside| &*beside.seen)
     }
 
@@ -455,7 +462,7 @@ impl Io {
                 blaze_meter::call(built.metered());
                 return match files.perform_now(built) {
                     Now::Done(done) => {
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "testing"))]
                         self.counted(|seen| &seen.inline);
                         Ok(done)
                     }
@@ -465,7 +472,7 @@ impl Io {
                         world.next += 1;
                         *queued.tag_mut() = tag;
                         self.hand_over(world, queued);
-                        cx.wait(self, tag, Ends::Once)
+                        self.wait(cx, tag, Ends::Once)
                     }
                 };
             }
@@ -478,19 +485,19 @@ impl Io {
             if inline_op(&stamped).is_none() {
                 let tag = stamped.tag();
                 self.hand_over(world, stamped);
-                return cx.wait(self, tag, Ends::Once);
+                return self.wait(cx, tag, Ends::Once);
             }
             drop(world);
             return match files.perform_now(stamped) {
                 Now::Done(done) => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "testing"))]
                     self.counted(|seen| &seen.inline);
                     Ok(done)
                 }
                 Now::Queue(queued) => {
                     let tag = queued.tag();
                     self.hand_over(self.lock_urgent(), queued);
-                    cx.wait(self, tag, Ends::Once)
+                    self.wait(cx, tag, Ends::Once)
                 }
             };
         }
@@ -499,42 +506,43 @@ impl Io {
         if inline_op(&effect).is_none() {
             let tag = effect.tag();
             self.hand_over(world, effect);
-            return cx.wait(self, tag, Ends::Once);
+            return self.wait(cx, tag, Ends::Once);
         }
         drop(world);
         match files.perform_now(effect) {
             Now::Done(done) => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "testing"))]
                 self.counted(|seen| &seen.inline);
                 Ok(done)
             }
             Now::Queue(effect) => {
                 let tag = effect.tag();
                 self.hand_over(self.lock_urgent(), effect);
-                cx.wait(self, tag, Ends::Once)
+                self.wait(cx, tag, Ends::Once)
             }
         }
     }
 
     /// `effect`, stamped already, handed to the driver under `world`, which this lets go: the
     /// second half of [`Io::submit`] (the simulated disk's ledger, the driver, and the power
-    /// cut a `bstd::test` arms).
+    /// cut a `blaze_entry::test` arms).
     pub(super) fn hand_over(&self, mut world: LockGuard<'_, World>, effect: Effect) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         self.counted(|seen| &seen.handoffs);
         let World { driver, effects, disk, .. } = &mut *world;
-        // A machine whose power `bstd::test` cut takes nothing: its ledger is told nothing.
+        // A machine whose power `blaze_entry::test` cut takes nothing: its ledger is told nothing.
         if let (Some(disk), Some(_)) = (disk.as_deref_mut(), driver.sim().filter(|sim| !sim.is_off())) {
             disk.submitted(&effect);
         }
         effects.push(effect);
         driver.submit(effects);
-        // Under `bstd::test` the armed simulation cuts the power at an effect of its seed's: the
+        // Under `blaze_entry::test` the armed simulation cuts the power at an effect of its seed's: the
         // world crashes and the program's start ends here, unwound, with the lock let go first.
         let cut = driver.sim().is_some_and(blaze_core::sim::Sim::cut_due);
         drop(world);
         if cut {
-            crate::simtest::power_lost(self);
+            self.crash();
+            crate::rt::resume_unwind(alloc::boxed::Box::new(super::Exit { status: blaze_core::sim::KILLED }));
         }
     }
 
@@ -549,7 +557,7 @@ impl Io {
     /// registered span): a wait that stops at its deadline returns while the driver's thread
     /// may still be reading the bytes, and the borrow would end under it. A lent write ends
     /// inside the call, so the borrow checker's `&[u8]` is the whole proof.
-    pub(crate) fn write_lent(&self, cx: &Cx, file: &FileName, place: Lent, bytes: &[u8]) -> Result<Done, Stopped> {
+    pub fn write_lent(&self, cx: &Cx, file: &FileName, place: Lent, bytes: &[u8]) -> Result<Done, Stopped> {
         cx.stopped_by(self.now())?;
         // `bytes`: the effect's own, a `Vec<u8>` (inferred from the effect's field).
         let as_effect = |bytes, tag: Tag| {
@@ -561,13 +569,13 @@ impl Io {
             }
         };
         let Some(files) = self.inline_files() else {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             self.counted(|seen| &seen.copies);
             // alloc: the effect's bytes, which blaze-core's `Effect` owns: the queue's route,
             // the simulation's, which keeps them to reorder and tear.
             let owned = bytes.to_vec();
             let tag = self.submit(|tag| as_effect(owned, tag));
-            return cx.wait(self, tag, Ends::Once);
+            return self.wait(cx, tag, Ends::Once);
         };
         {
             let mut world = self.lock_urgent();
@@ -578,7 +586,7 @@ impl Io {
             stamp(&mut world, |tag| as_effect(kept, tag));
         }
         let done = files.write_lent(file, place, bytes);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         self.counted(|seen| &seen.inline);
         Ok(done)
     }
@@ -586,19 +594,19 @@ impl Io {
     /// The whole of `file` read straight into `into`'s uninitialized spare capacity (zero
     /// `memset(0)`, zero intermediate `Vec`, zero copy, zero global `world` lock when not
     /// recording). On every outcome but `Read`, `into` is untouched.
-    pub(crate) fn read_all_lent(&self, cx: &Cx, file: &FileName, into: &mut crate::mem::Bytes<'_>) -> Option<Result<ReadAllLent, Stopped>> {
+    pub fn read_all_lent(&self, cx: &Cx, file: &FileName, into: &mut crate::mem::Bytes<'_>) -> Option<Result<ReadAllLent, Stopped>> {
         self.read_all_inline(cx, file, into, false)
     }
 
     /// Kernel-confined, zero-memset whole-file read: opens `file` strictly beneath this world's
     /// root `dirfd` via `openat`/`O_NOFOLLOW` (Linux: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`),
     /// rejecting any symlink at any component with `ELOOP`.
-    pub(crate) fn read_all_confined(&self, cx: &Cx, file: &FileName, into: &mut crate::mem::Bytes<'_>) -> Option<Result<ReadAllLent, Stopped>> {
+    pub fn read_all_confined(&self, cx: &Cx, file: &FileName, into: &mut crate::mem::Bytes<'_>) -> Option<Result<ReadAllLent, Stopped>> {
         self.read_all_inline(cx, file, into, true)
     }
 
     /// Kernel-confined, zero-memset positional range read strictly beneath this world's root `dirfd`.
-    pub(crate) fn read_range_confined(
+    pub fn read_range_confined(
         &self,
         cx: &Cx,
         file: &FileName,
@@ -621,7 +629,7 @@ impl Io {
         };
         let arena = into.arena();
         let read = files.read_confined_into_vec(file, Some((at, len)), into.as_vec_mut());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         self.counted(|seen| &seen.inline);
         let ns = u64::try_from(self.now().saturating_sub(began).as_nanos()).unwrap_or(u64::MAX);
         cx.on_worker(|w| w.meter().call_took(kind, ns));
@@ -638,7 +646,7 @@ impl Io {
     }
 
     /// Kernel-confined directory listing strictly beneath this world's root `dirfd`.
-    pub(crate) fn entries_confined(
+    pub fn entries_confined(
         &self,
         cx: &Cx,
         rel: &FileName,
@@ -658,7 +666,7 @@ impl Io {
             blaze_meter::Call::Read
         };
         let listed = files.entries_confined(rel, name);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         self.counted(|seen| &seen.inline);
         let ns = u64::try_from(self.now().saturating_sub(began).as_nanos()).unwrap_or(u64::MAX);
         cx.on_worker(|w| w.meter().call_took(kind, ns));
@@ -666,7 +674,7 @@ impl Io {
             blaze_core::threads::inline::ConfinedEntries::Listed(listing) => Some(Ok(Ok(Some(listing)))),
             blaze_core::threads::inline::ConfinedEntries::NotFound => Some(Ok(Ok(None))),
             blaze_core::threads::inline::ConfinedEntries::OutOfMemory => {
-                Some(Err(Stopped::OutOfMemory { arena: "bstd::fs entries_confined", asked: 0 }))
+                Some(Err(Stopped::OutOfMemory { arena: "blaze_entry::fs entries_confined", asked: 0 }))
             }
             blaze_core::threads::inline::ConfinedEntries::Failed(err) => Some(Ok(Err(err))),
         }
@@ -674,7 +682,7 @@ impl Io {
 
     /// Streaming O(1)-memory `.part-<tag>` sweep over `rel` (or this driver's root when `None`)
     /// on native inline drivers. Returns `None` on simulated worlds.
-    pub(crate) fn sweep_parts_confined(
+    pub fn sweep_parts_confined(
         &self,
         cx: &Cx,
         rel: Option<&FileName>,
@@ -718,7 +726,7 @@ impl Io {
         } else {
             files.read_all_into_vec(file, into.as_vec_mut())
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         self.counted(|seen| &seen.inline);
         // The meter (D169): the call's time by its kind, as `Io::call` takes it.
         let ns = u64::try_from(self.now().saturating_sub(began).as_nanos()).unwrap_or(u64::MAX);
@@ -739,7 +747,7 @@ impl Io {
     }
 
     /// One more of what `which` names, in this world's tests' counts.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(super) fn counted(&self, which: impl FnOnce(&Seen) -> &AtomicU64) {
         if let Some(seen) = self.seen() {
             which(seen).fetch_add(1, Ordering::Relaxed);
@@ -747,8 +755,8 @@ impl Io {
     }
 
     /// The tests' switch: `true` sends every effect of a native world through its queue.
-    #[cfg(test)]
-    pub(crate) fn queued_only(&self, on: bool) {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn queued_only(&self, on: bool) {
         if let Some(seen) = self.seen() {
             seen.queued_only.store(on, Ordering::Relaxed);
         }

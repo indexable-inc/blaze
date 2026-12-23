@@ -1,4 +1,4 @@
-//! Live `bstd::data`-backed ECS component reflection (`#![forbid(unsafe_code)]`, `#![no_std]`,
+//! Live `blaze_data`-backed ECS component reflection (`#![forbid(unsafe_code)]`, `#![no_std]`,
 //! zero `<A: Allocator>`).
 
 use core::fmt::{self, Write as _};
@@ -122,7 +122,7 @@ impl fmt::Display for ReflectError {
 
 impl core::error::Error for ReflectError {}
 
-/// Live runtime reflection interface for ECS components backed by `bstd::data::Value<Alloc<'a>>`.
+/// Live runtime reflection interface for ECS components backed by `blaze_data::Value<Alloc<'a>>`.
 pub trait ReflectComponent: 'static {
     /// Convert `&self` into a format-neutral [`Value`].
     fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a>;

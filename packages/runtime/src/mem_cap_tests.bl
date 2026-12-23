@@ -33,7 +33,7 @@ fn exercise_frame_string() -> (usize, bool) using alloc: Alloc<'_> {
 }
 
 #[test]
-fn bstd_cap_frame_using_alloc_and_o1_reset() {
+fn runtime_cap_frame_using_alloc_and_o1_reset() {
     assert_eq!(size_of::<CapVec<u8>>(), 3 * size_of::<usize>());
     assert_eq!(size_of::<CapString>(), 3 * size_of::<usize>());
     assert_eq!(size_of::<CapBox<u64>>(), size_of::<usize>());

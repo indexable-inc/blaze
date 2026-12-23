@@ -1,6 +1,6 @@
 //! High-throughput, zero-bounds-check LZ77 block match finders (`lz77_scan_fast` and
 //! `lz77_scan_default`), Huffman literal encoders, and reverse FSE sequence packers backing
-//! `bstd::zstd`.
+//! `blaze_zstd`.
 //!
 //! - `lz77_scan_fast`: 64 KiB 10-bit-tagged 7-byte prime hash table (`LZ77_FAST_HASH_LOG = 14`,
 //!   half of M5 Max L1D size matching C `zstd -1`, 1 MiB window, 22-bit position + 1-bit non-zero

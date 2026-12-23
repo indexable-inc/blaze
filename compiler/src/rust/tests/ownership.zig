@@ -19,6 +19,8 @@ const base = closure[0..std.mem.indexOf(u8, closure, "#[unsafe(no_mangle)]").?] 
     \\pub enum Result<T,E> { #[lang="Ok"] Ok(T), #[lang="Err"] Err(E) }
     \\pub use Result::*;
     \\#[lang="iterator"] pub trait Iterator { type Item; #[lang="next"] fn next(&mut self) -> Option<Self::Item>; }
+    \\#[lang="panic_const_add_overflow"] fn add_overflow()->!{loop{}}
+    \\#[lang="panic_const_sub_overflow"] fn sub_overflow()->!{loop{}}
     \\pub fn sum(a:i32,b:i32)->i32 { a+b }
     \\pub fn tick(n:&mut i32)->i32 { *n = *n+1; *n }
     \\
@@ -59,7 +61,7 @@ fn runPair(rows: *programs.Rows, comptime pair: Pair) void {
 }
 
 test "rust.ownership an upstream generic copies a caller-defined type during instance flow" {
-    // A linear type in the dependency enables instance checks, as in bstd.
+    // A linear type in the dependency enables instance checks, as in blaze_runtime.
     const library = base ++
         \\#[blaze::linear] pub struct Token(pub i32);
         \\pub fn copied<T: Duplicable>(value: &T) -> T { *value }
@@ -675,6 +677,10 @@ test "rust.ownership a callback row checks the closure even without a row on the
         var session = try rust.session.Session.init(a, &.{});
         var product: rust.mono.Product = .{};
         const dep = try rust.compile.add(&session, base, &product, .rust2024, &.{});
+        // What a pointer does can change from one call to the next, so nobody may keep its answer.
+        const held = source ++ "type Held(g:extern \"C\" fn()->i32) extern \"C\" fn seven()->i32 { 37 } fn f()->i32 { let h = Held(g: seven); run(||(h.g)()) }" ++ entry;
+        try std.testing.expectError(error.EffectViolation, rust.compile.onTop(a, &session, held, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }}));
+        try std.testing.expectEqualStrings("Forbidden effect given in callback to run", product.fault.?);
         const bad = source ++ "fn spin()->i32 { loop {} } fn f()->i32 { let x = true; run(||if x { spin() } else { 37 }) }" ++ entry;
         try std.testing.expectError(error.EffectViolation, rust.compile.onTop(a, &session, bad, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }}));
     }
@@ -774,7 +780,7 @@ test "rust.ownership text keeps typed holes and a constant template without allo
         \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
         \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
         \\#[rustc_intrinsic] const fn blaze_text_template<F>() -> &'static str;
-        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] fn size_of_val<T: PointeeSized>(v: &T) -> usize;
         \\#[rustc_diagnostic_item="blaze_text"]
         \\pub trait Text { type Holes; const TEMPLATE: &'static str; fn holes(&self)->&Self::Holes; }
         \\impl<F,H> Text for (F,H) {
@@ -784,7 +790,7 @@ test "rust.ownership text keeps typed holes and a constant template without allo
         \\}
         \\pub struct Id(pub i32);
         \\pub fn sql<'a,T:Text<Holes=(&'a Id,&'a i32)>>(t:T)->i32 {
-        \\    let (_,len): (*const u8,usize) = unsafe { transmute(T::TEMPLATE) };
+        \\    let len = size_of_val(T::TEMPLATE);
         \\    if len != 17 { return 1; }
         \\    sum(t.holes().0.0, *t.holes().1)
         \\}
@@ -797,7 +803,7 @@ test "rust.ownership text keeps typed holes and a constant template without allo
         \\    if print(f"{x}") != 4 { return 2; }
         \\    let id = Id(32);
         \\    let answer = sql(f"id={id} and n={x | 1:>4}");
-        \\    sum(answer, id.0 - 32)
+        \\    sum(answer, id.0 ^ 32)
         \\}
         \\
     ++ entry;
@@ -947,7 +953,7 @@ test "rust.ownership a returned value widens through Try on either exit" {
         \\    if fail { return read(true); }
         \\    read(false)
         \\}
-        \\fn f()->i32 { score(get(true)) + score(get(false)) }
+        \\fn f()->i32 { sum(score(get(true)), score(get(false))) }
     ++ entry;
     try programs.expectAcross(library, source, .{ .rust2024, .blaze2027 }, 37);
 }
@@ -1205,7 +1211,7 @@ test "rust.ownership given operations use written field methods on the active va
         \\    if after.same(before) { return -1; }
         \\    if after.same(Event::Empty) { return -2; }
         \\    if !after.same(Event::Data(Pair { first: Number(11), second: Number(26) })) { return -3; }
-        \\    match after { Event::Empty => 0, Event::Data(p) => p.first.0 + p.second.0 }
+        \\    match after { Event::Empty => 0, Event::Data(p) => sum(p.first.0, p.second.0) }
         \\}
     ++ entry, .{ .rust2024, .blaze2027 }, 37);
 }

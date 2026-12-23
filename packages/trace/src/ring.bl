@@ -183,6 +183,7 @@ pub struct Lines<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Lines<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let erased = Erased::new(&self.alloc);
         replace_linear(&mut self.lines, Vec::new()).drop_with(erased.handle());
@@ -563,6 +564,7 @@ pub struct Emitter<A: Allocator, const W: usize> {
 }
 
 impl<A: Allocator, const W: usize> Drop for Emitter<A, W> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let erased = Erased::new(&self.cells.alloc);
         replace_linear(&mut self.states, Vec::new()).drop_with(erased.handle());

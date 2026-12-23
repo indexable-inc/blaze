@@ -124,6 +124,7 @@ pub fn variant(ts: ty.Types, q: anytype, t: T, which: enum { blaze_variant_of, b
 /// What a domain ranges over, in declaration order: the fields of a struct, a
 /// tuple or a variant's view, or the variants of an enum.
 pub const Members = struct {
+    names: ids.Symbol = .empty,
     container: T,
     kind: union(enum) {
         tuple: ty.List,
@@ -141,7 +142,7 @@ pub const Members = struct {
         const view = try variant(ts, q, container, .blaze_variant_of);
         const owner = if (view) |v| v.base else container;
         switch (ts.get(owner)) {
-            .tuple => |t| return .{ .container = container, .kind = .{ .tuple = t.elems } },
+            .tuple => |t| return .{ .container = container, .names = t.names, .kind = .{ .tuple = t.elems } },
             .adt => |x| {
                 const adt = try q.adt(x.def);
                 if (variants)
@@ -164,7 +165,13 @@ pub const Members = struct {
     pub fn name(f: Members, q: anytype, i: u32) !ids.Symbol {
         if (comptime !@hasField(std.meta.Child(@TypeOf(q)), "db")) return error.MemberFacts;
         switch (f.kind) {
-            .tuple => {},
+            .tuple => {
+                if (f.names != .empty) {
+                    var names = std.mem.splitScalar(u8, q.text(f.names)[1..], ',');
+                    for (0..i) |_| _ = names.next();
+                    return q.symbol(names.next().?);
+                }
+            },
             .fields => |s| {
                 const label = q.name(s.defs[i]);
                 if (label != .empty) return label;

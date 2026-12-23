@@ -8,14 +8,14 @@ use std::{
 use core::num::{NonZeroU32, NonZeroUsize};
 
 use ast::{HasModuleItem, HasName};
-use bstd::{
-    io::{Io, Limits, SimWorld},
-    par::{self, Grain},
-};
-use test_utils::expect_file;
+use blaze_entry::par;
+use blaze_runtime::io::{Io, Limits, SimWorld};
+use blaze_entry::par::Grain;
+use blaze_snapshot::expect_file;
 use parser::Edition;
 use core::fmt::Write as _;
-use test_utils::{bench, bench_fixture, repo_root};
+use blaze_benchmark::bench;
+use blaze_workspace_root::repo_root;
 
 mod uniq;
 
@@ -35,7 +35,7 @@ const GRAIN_ITEMS: NonZeroUsize = match NonZeroUsize::new(4) {
 const CHUNK_FRAME: usize = 1 << 16;
 
 /// `make` of every item, the items at once on a pool of [`WORKERS`] test workers
-/// (`bstd::par::map_into`): the results in the items' order. An item that panics fails the
+/// (`blaze_entry::par::map_into`): the results in the items' order. An item that panics fails the
 /// loop, and this panics naming the chunk's failure.
 pub(crate) fn par_map<T: Sync, O: Send>(items: &[T], make: impl Fn(&T) -> O + Sync) -> Vec<O> {
     let io = Io::simulated(SimWorld::new(0, Limits::USUAL));
@@ -175,7 +175,7 @@ fn benchmark_parser() {
         return;
     }
 
-    let data = bench_fixture::glorious_old_parser();
+    let data = include_str!("tests/glorious_old_parser").to_owned();
     let tree = {
         let _b = bench("parsing");
         let p = SourceFile::parse(&data, Edition::CURRENT);
@@ -235,13 +235,13 @@ fn own_gates(text: &str) -> crate::Extensions {
         .fold(crate::Extensions::NONE, |on, (_, gate)| on.with(*gate))
 }
 
-/// Test that Rust-analyzer can parse and validate the rust-analyzer
+/// Parse the workspace package sources with their declared extensions.
 #[test]
 fn self_hosting_parsing() -> std::io::Result<()> {
-    let crates_dir = repo_root()?.join("crates");
+    let packages = repo_root()?.join("packages");
 
     let mut files = Vec::new();
-    let mut work = vec![crates_dir];
+    let mut work = vec![packages];
     while let Some(dir) = work.pop() {
         for entry in dir.read_dir()? {
             let entry = entry?;
@@ -252,7 +252,7 @@ fn self_hosting_parsing() -> std::io::Result<()> {
             if !is_hidden {
                 if file_type.is_dir() {
                     work.push(path);
-                } else if file_type.is_file() && file_name.ends_with(".rs") {
+                } else if file_type.is_file() && file_name.ends_with(".bl") {
                     files.push(path);
                 }
             }

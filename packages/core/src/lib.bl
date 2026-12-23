@@ -226,8 +226,7 @@ pub use crate::boot::{Boot, NoBoot};
 // The plant seam (D165), for crates that name blaze-core and not blaze-own: one home, in blaze-own.
 pub use blaze_own::planted;
 pub use crate::os::{Os, native_in, system_wall_ns_in};
-/// `blaze_core::testing::os()`: a test's root of real-OS authority (the `testing` feature).
-#[cfg(any(test, feature = "testing"))]
+/// `blaze_core::testing::os()`: a test's root of real-OS authority.
 pub use crate::os::testing;
 
 /// Makes the sandbox of a process: given to a driver by whoever owns the platform's sandbox
@@ -543,7 +542,7 @@ impl FileName {
         self.join_text(rest.as_str())
     }
 
-    /// `rest`, text a caller was given (bstd's `Path::join`, a `beneath()` of fs), beneath
+    /// `rest`, text a caller was given (`blaze_path::Path::join`, a `beneath()` of fs), beneath
     /// `self`. Refused by name: an absolute `rest`, a `..` in it (it would climb out of
     /// `self`), an empty part or `.`, a NUL, Windows path syntax on Windows, and a result
     /// past [`FileName::JOINED_MOST`].
@@ -686,7 +685,7 @@ impl FileName {
 
 /// A directory an effect names as a whole ([`Effect::List`], [`Effect::SyncDir`]): the driver's
 /// root itself, or a directory beneath it. A [`FileName`] is never empty, so the root has a
-/// value of its own here: the folder a program was started in (bstd's driver root) is listed
+/// value of its own here: the folder a program was started in (the runtime's driver root) is listed
 /// and synced as any other, and nothing of its path is in the value, so none enters a key.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)] // clone: a refcount at most
 pub enum DirName {
@@ -837,7 +836,7 @@ struct EffectMeta {
 /// made, none where the folders are there. So a durable call is durable from the root down
 /// by its own last steps (the file synced, its name synced into its folder), whichever effect
 /// made the folder and however long before. Only [`Effect::MakeDir`], a folder asked for by
-/// name, is not: it is durable once its parent is synced, as the caller chooses (bstd's
+/// name, is not: it is durable once its parent is synced, as the caller chooses (the runtime's
 /// `make_dir_synced`).
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: tests' logs of what was asked (blaze-vfs's); a driver takes each by value
 pub enum Effect {
@@ -924,7 +923,7 @@ pub enum Effect {
     WriteBack { file: FileName, tag: Tag },
     /// The names in the directory `dir` made durable: every create, rename and remove in it
     /// that completed before this was asked for survives a crash once it completes. What a
-    /// `_synced` remove, create or `sync_names` of bstd waits for; a file's bytes are
+    /// `_synced` remove, create or `sync_names` of the runtime waits for; a file's bytes are
     /// [`Effect::Sync`]'s. Unix: `fsync` of the directory (Apple's: `F_FULLFSYNC`, through
     /// `sync_all`). Windows has no such call yet and fails, naming that. A `dir` that is not
     /// there fails. The root ([`DirName::Root`]) is synced as any directory. Completes with
@@ -1240,7 +1239,7 @@ pub enum Effect {
     /// or [`Done::Untrusted`] naming every place looked and what each gave. `cert_file` and
     /// `cert_dir` are the asker's `SSL_CERT_FILE` and `SSL_CERT_DIR` (rule 75: passed in, never
     /// read here; Linux reads them, macOS reads its keychains). Text, not `OsString`, so
-    /// `#![no_std]` askers (bstd) can name it; an environment's values are text there already.
+    /// `#![no_std]` askers (the runtime) can name it; an environment's values are text there already.
     /// Asked on a client's first connection, never at start. Windows and WASI refuse it by
     /// name. The simulation answers with the roots its world was given.
     Roots { cert_file: Option<String>, cert_dir: Option<String>, tag: Tag },
@@ -1463,7 +1462,7 @@ impl Effect {
         self.meta().metered
     }
 
-    /// A lent driver (bstd `io::LentDriver`) uses this to assign the backend's tag
+    /// A lent driver (the runtime `io::LentDriver`) uses this to assign the backend's tag
     /// to each effect and map its completion back to the original tag.
     pub fn tag_mut(&mut self) -> &mut Tag {
         match self {
@@ -2079,7 +2078,7 @@ enum Held {
     /// A file mapped by [`Effect::Map`].
     File(fs::Mapped),
     /// Bytes copied into blocks of sixteen-byte alignment: an image's records need their buffer
-    /// that aligned (`blaze_format::ALIGN`), as a mapped file's page is.
+    /// that aligned (`blaze_format_core::ALIGN`), as a mapped file's page is.
     Copied(raw::Aligned),
 }
 
@@ -2306,7 +2305,7 @@ impl fmt::Display for Access {
 ///
 /// The effects themselves still say it in their names ([`Effect::Write`] and
 /// [`Effect::Rename`] are `Yes`, [`Effect::WriteUnsynced`] and [`Effect::RenameUnsynced`]
-/// `No`, [`Effect::WriteBack`] after either `Started`); one argument on each is bstd's shape
+/// `No`, [`Effect::WriteBack`] after either `Started`); one argument on each is the runtime's shape
 /// (packages/runtime/std.md, "Files: whether bytes reached the disk is in the type"), and
 /// folding the variants is a port of every constructor in the workspace of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

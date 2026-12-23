@@ -515,7 +515,7 @@ fn Uses(comptime Q: type) type {
                 .bound_trait => |x| self.walk(x.path, pos),
                 .bound_use => |x| self.list(x.args, pos),
                 .lifetime => self.mark(self.t.token(n), pos),
-                .param => |x| self.walk(x.ty, pos),
+                inline .field, .param => |x| self.walk(x.ty, pos),
                 inline .param_self, .ty_ref => |x| {
                     if (x.lifetime.unwrap()) |tok| self.mark(tok, pos) else if (pos.counting()) {
                         self.elided +|= 1;
@@ -529,7 +529,7 @@ fn Uses(comptime Q: type) type {
                     self.walk(x.elem, pos);
                     if (pos == .anonymous and self.t.tag(x.len) == .expr_infer) self.addHole(x.len, .usize);
                 },
-                inline .ty_union, .ty_tuple => |x| self.list(x.elems, pos),
+                inline .ty_record, .ty_union, .ty_tuple => |x| self.list(x.elems, pos),
                 .ty_dyn => |x| self.list(x.bounds, pos),
                 .ty_impl => |x| switch (pos) {
                     .result, .storage => self.list(x.bounds, pos),

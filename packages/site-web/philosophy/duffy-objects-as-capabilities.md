@@ -17,11 +17,11 @@ read the clock, and mutable statics were banned because they are a way to share 
 Functions without such objects were deterministic and could be cached. The author admits that long
 lists of capabilities grew, and that the model never met real attackers at scale.
 
-bstd follows it closely: [`main` receives everything](/packages/runtime/std.md#capabilities), a clock
+The runtime follows it closely: [`main` receives everything](/packages/runtime/std.md#capabilities), a clock
 is a value, and a static with interior mutability is an
 [error](/compiler/design/edition.md#what-the-edition-removes).
 
 Midori grouped capabilities into larger objects to shorten the lists. Blaze passes them by type with
 `using`, which shortens calls but keeps [each one named](/compiler/design/edition.md#the-changes). An
-object could also refuse later, as revocation; bstd [puts that off](/packages/runtime/std.md#decided)
+object could also refuse later, as revocation; the runtime [puts that off](/packages/runtime/std.md#decided)
 until needed.

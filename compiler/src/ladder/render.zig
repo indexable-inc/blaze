@@ -893,7 +893,7 @@ pub const Render = struct {
                 try r.opt(" -> ", x.ret);
             },
             .ty_macro => |x| try r.macro(n, x.path, x.args, x.open, "", ""),
-            .ty_typeof, .ty_unsafe_binder, .ty_via => return error.UnprintableConstruct,
+            .ty_record, .ty_const, .ty_typeof, .ty_unsafe_binder, .ty_via => return error.UnprintableConstruct,
             .ty_pattern => |x| {
                 try r.node(x.ty);
                 if (x.pat == .none) try r.w(" is !null") else try r.wrapped(" is ", x.pat, "");

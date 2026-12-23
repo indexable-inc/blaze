@@ -246,8 +246,8 @@ impl<S: 'static, F: 'static, const OFFSET: usize> FieldAt<S, F, OFFSET> {
 /// [`Verified::field`] at the field's offset.
 ///
 /// ```ignore
-/// let root = blaze_format::open::<Node>(&buffer)?;
-/// let children = blaze_format::field!(root, Node, children).items();
+/// let root = blaze_format_core::open::<Node>(&buffer)?;
+/// let children = blaze_format_core::field!(root, Node, children).items();
 /// ```
 #[macro_export]
 macro_rules! field {

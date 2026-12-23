@@ -8,7 +8,7 @@
 //! compute, not of memory.
 
 use core::hint::black_box;
-// The clock: the example cannot run on bstd (bstd's facade depends on this crate: two copies).
+// The clock: the example cannot run on the runtime (the runtime depends on this crate: two copies).
 use std::time::Instant;
 
 const SIZES: &[usize] = &[16, 64, 256, 1024, 2048, 3072, 4096, 8192, 65536, 16 << 20];

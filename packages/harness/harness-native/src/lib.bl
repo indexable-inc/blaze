@@ -93,9 +93,9 @@ fn pixel(value: f64) -> i32 {
 /// What `main` (src/main.bl) was granted and read, handed to the app whole: the heap its long-lived state is made in and
 /// every environment variable it reads. The app keeps both ([`app::App::alloc`], `App::config`).
 pub struct Grants {
-    /// From `main`'s `Heap` grant (`bstd::mem::Heap::alloc`).
+    /// From `main`'s `Heap` grant (`blaze_runtime::mem::Heap::alloc`).
     pub alloc: blaze_own::Alloc<'static>,
-    /// The same heap as a value that crosses threads (`bstd::mem::Heap::shared`): what a terminal and the Ghostty config's
+    /// The same heap as a value that crosses threads (`blaze_runtime::mem::Heap::shared`): what a terminal and the Ghostty config's
     /// watch thread are made in.
     pub shared: blaze_own::SharedAlloc<'static>,
     /// Read once from `main`'s `Env` grant ([`config::Config::read`]).

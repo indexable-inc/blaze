@@ -5,8 +5,8 @@
 //! silently falling back to CPU execution (Rule 3).
 
 use blaze_text::Put;
-use bstd::int::Int;
-use bstd::safety::truncate_utf8;
+use blaze_int::Int;
+use blaze_safety::truncate_utf8;
 use core::fmt::{self, Write as _};
 
 /// Fixed UTF-8 byte capacity of [`ErrorMsg`].

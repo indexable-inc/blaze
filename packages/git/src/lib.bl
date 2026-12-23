@@ -19,7 +19,7 @@
 //! - [`objects`]: tree entry parser, cache-tree-pruned `HEAD`-vs-index staged diff, and bounded
 //!   symmetric ahead/behind graph distance solver (via `commit-graph` or `blaze-git-fetch::store`).
 //! - [`machine`]: batched sans-IO state machine emitting [`Want`] batches (`ReadFiles`, `MapFiles`,
-//!   `ListDirs`, `StatPaths`, `ReadLinks`, `ReadRanges`) so a driver like `bstd::git` can execute
+//!   `ListDirs`, `StatPaths`, `ReadLinks`, `ReadRanges`) so a driver like `blaze_git_status` can execute
 //!   one `getattrlistbulk` per directory and verify both tracked and untracked files in one pass.
 //! - [`format`]: zero-allocation Starship-style prompt formatter over `core::fmt::Write`.
 
@@ -156,9 +156,7 @@ pub(crate) fn valid_symlink_target(target: &[u8], parent_depth: usize) -> bool {
 /// Read a fixed-width field without consuming any following bytes.
 #[inline]
 fn read_array<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
-    let mut field = [0; N];
-    field.copy_from_slice(bytes.get(..N)?);
-    Some(field)
+    bytes.first_chunk().copied()
 }
 
 /// Split byte-oriented metadata on LF and strip one trailing CR per line.
@@ -371,7 +369,7 @@ impl FileStat {
         self.mode & 0o111 != 0
     }
 
-    /// Construct from nanosecond timestamps (as `blaze-core` / `bstd::fs::Stamp` provides).
+    /// Construct from nanosecond timestamps (as `blaze-core` / `blaze_entry::fs::Stamp` provides).
     #[inline]
     pub const fn from_ns(
         kind: FileKind,

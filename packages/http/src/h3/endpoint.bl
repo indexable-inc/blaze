@@ -274,6 +274,7 @@ pub struct Endpoint<'a> {
 }
 
 impl Drop for Endpoint<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.alloc.local() {
             let _conns = replace_linear(&mut self.conns, BTreeMap::new());
@@ -300,6 +301,7 @@ impl<'a> Cx<'_, 'a> {
 }
 
 impl Drop for Conn<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.alloc.local() {
             let _name = replace_linear(&mut self.server_name, cap::String::new());

@@ -1,28 +1,9 @@
-//! Mutable instruction order over a fixed pool of ValueIds. The block marker
+//! Mutable instruction order over a stable pool of ValueIds. The block marker
 //! and terminator stay put. Each terminator's unused link holds its tail.
 const std = @import("std");
 const ssa = @import("mod.zig");
 const Id = ssa.ValueId;
 const Order = @This();
-
-/// Grow a dense result around replaced IDs without copying unchanged runs.
-/// Fill each reserved slot once, after forward references have a destination.
-pub const Expansion = struct {
-    slots: []Id,
-
-    pub fn initSlots(a: std.mem.Allocator, len: usize) !Expansion {
-        const slots = try a.alloc(Id, len);
-        @memset(slots, ssa.NONE);
-        return .{ .slots = slots };
-    }
-
-    pub fn reserve(e: Expansion, a: std.mem.Allocator, out: *ssa.Function, begin: usize, end: usize) !void {
-        if (begin == end) return;
-        const first = out.insts.len;
-        try out.insts.resize(a, first + (end - begin));
-        for (e.slots[begin..end], first..) |*slot, id| slot.* = @intCast(id);
-    }
-};
 
 scratch: std.mem.Allocator,
 blocks: []const ssa.BlockInfo,
@@ -38,7 +19,7 @@ pub fn init(scratch: std.mem.Allocator, blocks: []const ssa.BlockInfo, len: usiz
 fn materialize(o: *Order) ![]Id {
     if (o.links) |links| return links;
     const links = try o.scratch.alloc(Id, o.owner.len);
-    for (links, 0..) |*link, i| link.* = @intCast(i + 1);
+    linear(links);
     for (o.blocks) |blk| links[blk.inst_end - 1] = blk.inst_end - 2;
     o.links = links;
     return links;
@@ -82,10 +63,42 @@ pub const Cursor = struct {
     }
 };
 
-/// Consume the links as an old ID -> dense slot map. Only this boundary
-/// changes ranges. An unchanged pass needs neither links nor a remap.
-pub fn finish(o: Order, blocks: []ssa.BlockInfo) ?[]Id {
-    const links = o.links orelse return null;
+fn linear(links: []Id) void {
+    for (links, 0..) |*link, i| link.* = @intCast(i + 1);
+}
+
+/// Virtual IDs [first,end) are emitted before an original. A replacement
+/// binds that original to result (NONE for a removed void instruction).
+pub const Splice = struct {
+    at: Id,
+    first: Id,
+    end: Id,
+    result: ?Id,
+};
+
+pub const Redirect = struct { old: Id, to: Id };
+
+/// The edits are sorted by site. Walking backwards leaves the predecessor
+/// in place even for adjacent removals. Block markers and terminators stay.
+pub fn splice(links: []Id, edits: []const Splice) void {
+    linear(links);
+    var i = edits.len;
+    while (i != 0) {
+        i -= 1;
+        const e = edits[i];
+        const successor = if (e.result != null) links[e.at] else links[e.at - 1];
+        if (e.first == e.end) {
+            links[e.at - 1] = successor;
+        } else {
+            links[e.at - 1] = e.first;
+            links[e.end - 1] = successor;
+        }
+    }
+}
+
+/// Consume the links as a stable ID -> dense slot map. Block ranges change
+/// only here. Detached IDs are bound by the caller before operand remapping.
+pub fn finish(links: []Id, blocks: []ssa.BlockInfo) Id {
     var dest: Id = 0;
     for (blocks) |*blk| {
         var id = blk.inst_start;
@@ -101,8 +114,7 @@ pub fn finish(o: Order, blocks: []ssa.BlockInfo) ?[]Id {
         dest += 1;
         blk.inst_end = dest;
     }
-    std.debug.assert(dest == links.len);
-    return links;
+    return dest;
 }
 
 test "LICM order moves a chain twice without changing its IDs or block ranges" {
@@ -115,7 +127,7 @@ test "LICM order moves a chain twice without changing its IDs or block ranges" {
     };
     const original = blocks;
     var order = try init(arena.allocator(), &blocks, 9);
-    try std.testing.expect(order.finish(&blocks) == null);
+    try std.testing.expect(order.links == null);
     var middle = order.body(1);
     for ([_]Id{ 3, 4 }) |id| {
         try std.testing.expectEqual(id, middle.next().?);
@@ -136,66 +148,9 @@ test "LICM order moves a chain twice without changing its IDs or block ranges" {
     }
     try std.testing.expect(last.next() == null);
     try std.testing.expectEqualDeep(original, blocks);
-    const map = order.finish(&blocks).?;
+    const map = order.links.?;
+    try std.testing.expectEqual(map.len, finish(map, &blocks));
     try std.testing.expectEqualSlices(Id, &.{ 0, 1, 2, 6, 7, 4, 5, 3, 8 }, map);
     try std.testing.expectEqual(5, blocks[1].inst_end);
     try std.testing.expectEqual(5, blocks[2].inst_start);
-}
-
-/// Each edit places a nonempty range of virtual IDs before an original slot.
-/// A replacement binds the original ID to the last inserted instruction.
-pub const Splice = struct {
-    at: Id,
-    first: Id,
-    end: Id,
-    replace: bool,
-};
-
-/// Move an existing definition to an insertion in a different block.
-pub const Redirect = struct { old: Id, to: Id };
-
-/// Edits are sorted by distinct original slots. Only the virtual ID ranges
-/// may be out of order. All storage is reserved before editing starts.
-pub fn splice(f: *ssa.Function, code: []const ssa.Inst, edits: []const Splice, move: ?Redirect, map: []Id, len: usize) void {
-    if (map.len == 0) {
-        for (edits) |e| f.insts.set(e.at, code[e.first]);
-        return;
-    }
-    const base = f.insts.len;
-    const drop = if (move) |m| m.old else ssa.NONE;
-    // In non-topological layout the removed value can precede every
-    // insertion. Close that hole before the reverse walk can overwrite it.
-    const compact = drop < edits[0].at;
-    if (compact) f.insts.orderedRemove(drop);
-    f.insts.len = len;
-    var i = base;
-    var dst = len;
-    var cursor = edits.len;
-    while (i != 0) {
-        i -= 1;
-        if (i == drop) continue;
-        const edit = if (cursor != 0 and edits[cursor - 1].at == i) edits[cursor - 1] else null;
-        map[i] = @intCast(dst - 1);
-        if (edit == null or !edit.?.replace) {
-            dst -= 1;
-            const source = i - @intFromBool(compact and i > drop);
-            if (source != dst) f.insts.set(dst, f.insts.get(source));
-        }
-        if (edit) |e| {
-            cursor -= 1;
-            var n = e.end;
-            while (n > e.first) {
-                n -= 1;
-                dst -= 1;
-                map[base + n] = @intCast(dst);
-                f.insts.set(dst, code[n]);
-            }
-        }
-    }
-    std.debug.assert(dst == 0 and cursor == 0);
-    if (move) |m| map[m.old] = map[m.to];
-    for (f.blocks.items) |*b| {
-        b.inst_start = map[b.inst_start];
-        b.inst_end = map[b.inst_end - 1] + 1;
-    }
 }

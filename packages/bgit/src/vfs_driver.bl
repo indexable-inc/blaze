@@ -31,9 +31,9 @@ use blaze_git::{
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
 use blaze_own::Alloc;
-use bstd::cli::Matches;
-use bstd::int::Int;
-use bstd::safety::ScopeGuard;
+use blaze_cli::Matches;
+use blaze_int::Int;
+use blaze_safety::ScopeGuard;
 
 use crate::{
     IoStreams, check_dir, read_bounded, read_bounded_text,
@@ -743,7 +743,7 @@ fn serve_vfs_mount<'a>(
             while let Some((stream, conn)) = conns.get_mut(i) {
                 let mut drop_conn = false;
                 loop {
-                    match bstd::safety::eintr_retry(
+                    match blaze_safety::eintr_retry(
                         64,
                         || stream.read(rx_chunk.as_mut_slice()),
                         |e| e.kind() == io::ErrorKind::Interrupted,

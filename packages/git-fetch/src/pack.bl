@@ -32,7 +32,7 @@ use core::{alloc::Allocator, fmt};
 
 use blaze_deflate::ZlibInto;
 use blaze_own::{
-    Alloc, AllocFailure, Erased, Int, Vec, cap, swap_linear,
+    Alloc, AllocFailure, Erased, Int, LinearGuard, Vec, cap, swap_linear,
     blaze_int::idx,
     planted::{NoPlant, Planted},
 };
@@ -296,7 +296,13 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
         if count > limits.most_objects {
             return Err(fail(8, None, PackWhy::ObjectsOver { count, most: limits.most_objects }));
         }
-        let mut index = PlantedIndex {
+        // Every entry needs a header and a zlib wrapper, even for empty output.
+        let rows = idx(count);
+        if rows > (end - 12) / 7 {
+            return Err(fail(8, None, PackWhy::Header));
+        }
+        // On any early return, run the index's Drop while it still owns its allocator.
+        let mut guard = LinearGuard::new(PlantedIndex {
             plant,
             pack: &pack[..end],
             limits,
@@ -311,19 +317,15 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
             next: cap::Vec::new(),
             delta: cap::Vec::new(),
             alloc: Erased::new(alloc),
-        };
-        // Every entry needs a header and a zlib wrapper, even for empty output.
-        let rows = idx(count);
-        if rows > (end - 12) / 7 {
-            return Err(fail(8, None, PackWhy::Header));
-        }
+        }, core::mem::drop);
+        let index = &mut *guard;
         with alloc = index.alloc.handle() {
             index.entries.try_reserve_exact(rows).map_err(|e| fail(8, None, PackWhy::Alloc(e)))?;
         }
         let total = index.walk(count)?;
         index.resolve_all(total)?;
         index.stats.inflated = 0;
-        Ok(index)
+        Ok(LinearGuard::dismiss(guard))
     }
 
     /// Pass 1: every entry's header, base and payload size; a whole object's id. Returns the

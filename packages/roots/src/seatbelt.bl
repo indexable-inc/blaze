@@ -1,6 +1,6 @@
 //! macOS Seatbelt SBPL profile renderer (one home, rule 30; sans-IO, `#![no_std]`).
 //!
-//! `bstd::procs::hermetic::seatbelt` uses this profile for every `Level::Inputs` run on macOS.
+//! `blaze_sandbox_plan::plan::profile` uses this profile for every `Level::Inputs` run on macOS.
 
 #![blaze::sans_io]
 

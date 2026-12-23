@@ -1,6 +1,6 @@
 //! The sampler's memory and its frame-pointer walk (D178): what the per-OS drivers
 //! (`macos_sample`, `linux::sample`) write between a thread's suspend and resume or in a signal
-//! handler, kept here so that every `unsafe` of the sampler is in blaze-sys and bstd's core and
+//! handler, kept here so that every `unsafe` of the sampler is in blaze-sys and the runtime's core and
 //! drivers have none. Pure: no system call in this file; every function is `noalloc` and
 //! `nopanic` (indexing is bounded by the checks before it).
 //!
@@ -34,6 +34,7 @@ pub const ADDRESS: u64 = (1 << 48) - 1;
 /// A frame record's alignment: 16 on aarch64 (x29 is set from a 16-aligned sp) and on x86-64
 /// (`push rbp` at a call boundary leaves rsp 16-aligned before `mov rbp, rsp`).
 pub const ALIGN: u64 = 16;
+const ALIGN_MASK: u64 = ALIGN - 1;
 
 /// The readable stack of a stopped thread: from its stack pointer (nothing below it is the
 /// thread's) up to the top recorded when it started.
@@ -195,7 +196,7 @@ pub(crate) fn walk_with_records<
         if !stack.holds_record(at) && plant != SamplePlant::WalkUnbounded {
             break Stop::Bounds;
         }
-        if (at & (ALIGN - 1)) != 0 {
+        if (at & ALIGN_MASK) != 0 {
             break Stop::Unaligned;
         }
         let Some((next, ret)) = read(at) else {
@@ -215,7 +216,7 @@ pub(crate) fn walk_with_records<
     (depth, stop)
 }
 
-/// The bugs a control plants in [`take`] and [`walk`] (bstd's `SamplerPlant` maps onto it).
+/// The bugs a control plants in [`take`] and [`walk`] (the runtime's `SamplerPlant` maps onto it).
 /// No driver passes anything but `None`: the drivers' reads rely on the bounds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SamplePlant {
@@ -242,7 +243,7 @@ pub struct Sample {
     pub frames: [u64; FRAMES],
     pub depth: u8,
     pub stop: Stop,
-    /// The worker's top-level span id (bstd's), 0 for none.
+    /// The worker's top-level span id (the runtime's), 0 for none.
     pub span: u64,
     /// The driver's tick: the pass on macOS, the worker's own CPU-time tick on Linux.
     pub tick: u64,
@@ -350,7 +351,7 @@ impl Ring {
     }
 }
 
-/// One tick of one worker, as both drivers and bstd's simulation take it: a parked worker's
+/// One tick of one worker, as both drivers and the runtime's simulation take it: a parked worker's
 /// tick is counted apart; an on-CPU one is walked from `regs` inside `[regs.sp, top)` and
 /// offered.
 #[inline]

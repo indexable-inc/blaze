@@ -14,11 +14,15 @@ on:
 permissions:
   contents: read
 
+env:
+  WINDOWS_INSTALLER: packages/site-web/install.ps1
+
 jobs:
   breaks:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: test -s "$WINDOWS_INSTALLER"
       - run: for shell in dash bash; do echo "== $shell"; sh compiler/tools/ci/install-test.sh $shell; done
 
   install:
@@ -50,7 +54,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install
         shell: powershell
-        run: Get-Content -Raw site\install.ps1 | Invoke-Expression
+        run: Get-Content -Raw $env:WINDOWS_INSTALLER | Invoke-Expression
       - uses: ./.github/actions/zig
       - name: Use it as a new user does, on a small program and on ripgrep
         shell: bash

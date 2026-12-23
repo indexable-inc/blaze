@@ -150,6 +150,7 @@ pub struct Table<'a> {
 }
 
 impl Drop for Table<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.entries, VecDeque::new()).drop_with(self.bytes.alloc());
     }

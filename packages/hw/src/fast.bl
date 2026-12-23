@@ -1,4 +1,4 @@
-//! Hardware-floor networking ladder (`bstd::net::fast`):
+//! Hardware-floor networking ladder (`blaze_entry::net::fast`):
 //!
 //! ```text
 //! BareMetalMlx5Dv  (ConnectX mlx5_dv + BlueFlame MMIO <= 256B + 1-sided RDMA)
@@ -99,7 +99,7 @@ pub const DEFAULT_TOEPLITZ_RSS_KEY: [u8; 40] = [
     0xf2, 0x0c, 0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
 ];
 
-/// Typed errors returned by `bstd::net::fast` planners, ring state machines, and solvers.
+/// Typed errors returned by `blaze_entry::net::fast` planners, ring state machines, and solvers.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(any(test, feature = "testing"), derive(Debug))]
 pub enum FastNetError {
@@ -642,7 +642,7 @@ impl FastDatapathCap {
         }
     }
 
-    /// Projects this runtime fast-datapath capability report into `bstd::hw::NicCaps` so
+    /// Projects this runtime fast-datapath capability report into `blaze_hw::NicCaps` so
     /// `NicCaps::plan_datapath` and `RdmaSqBatch::try_new` consume live hardware-probe facts.
     #[inline]
     #[must_use]
@@ -1880,7 +1880,7 @@ impl<'a> Iterator for UdpGroSliceIter<'a> {
 }
 
 // ============================================================================
-// Part 4: `RdmaNativeEscape` (Bridging `bstd::hw` & `blaze_sys::linux::rdma`)
+// Part 4: `RdmaNativeEscape` (Bridging `blaze_hw` & `blaze_sys::linux::rdma`)
 // ============================================================================
 
 /// `mlx5` UAR / BlueFlame MMIO doorbell ownership policy (SMART, ASPLOS '24).
@@ -2095,7 +2095,7 @@ pub enum RdmaTransportMode {
 /// Sealed `mlx5` BlueFlame doorbell burst ready for `blaze_sys::linux::rdma::write_blueflame_doorbell`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct BlueFlameSubmission {
-    /// Hardware doorbell batch summary produced by `bstd::hw::RdmaSqBatch::seal_doorbell`.
+    /// Hardware doorbell batch summary produced by `blaze_hw::RdmaSqBatch::seal_doorbell`.
     pub doorbell: RdmaDoorbellBatch,
     /// 64-byte cache-line-sized `mlx5` BlueFlame WQE control segment (little-endian words).
     pub wqe_ctrl_bytes: [u8; 64],
@@ -2103,7 +2103,7 @@ pub struct BlueFlameSubmission {
     pub all_inline: bool,
 }
 
-/// Typed native RDMA escape hatch bridging `bstd::hw::{MrRegion, RdmaSqBatch, RdmaDoorbellBatch}`
+/// Typed native RDMA escape hatch bridging `blaze_hw::{MrRegion, RdmaSqBatch, RdmaDoorbellBatch}`
 /// with `blaze_sys::linux::rdma` (`Mlx5BlueFlame` inline <= 256 B, 1-sided `RDMA_READ`, `AwsEfaSrd`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RdmaNativeEscape {
@@ -2241,7 +2241,7 @@ impl RdmaNativeEscape {
         }
     }
 
-    /// Stages a send into `bstd::hw::RdmaSqBatch`, routing payloads `<= inline_max_bytes()` to
+    /// Stages a send into `blaze_hw::RdmaSqBatch`, routing payloads `<= inline_max_bytes()` to
     /// `IBV_SEND_INLINE` (BlueFlame) and larger transfers to registered [`MrRegion`] DMA.
     pub fn stage_send<const CAP: usize>(
         &self,

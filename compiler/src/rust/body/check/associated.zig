@@ -169,13 +169,16 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     return headed(c, env, tr, self);
 }
 
-/// Whether an impl or a where clause names a type with this constructor.
+/// Whether a written impl, field recipe or where clause could apply to this constructor.
 /// Reads the index only, so a "no" costs no proof.
 pub fn headed(c: anytype, env: T, tr: Def, self: T) !bool {
     const Key = @import("../../types/query.zig").SelfKey;
     const key = Key.of(c.ts, self);
     var it = c.q.implsOf(c.table.home, tr, key);
     if (it.next() != null) return true;
+    if (comptime @hasDecl(@TypeOf(c.q.*), "recipe")) {
+        if (c.ts.tag(self) == .adt and c.q.recipe(tr, key.def) != null) return true;
+    }
     // A where clause on a concrete constructor can imply a supertrait.
     for (c.ts.items(env)) |entry| {
         const p = c.ts.get(entry.term());
@@ -432,7 +435,7 @@ pub fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
         .fn_, .assoc_fn => c.ts.make(.{ .fn_def = .{ .def = def, .args = args } }),
         .constructor => instantiate(c, def, args),
         // The written type can name a constant or a projection in any part: `[u8; N]`.
-        .static, .const_, .assoc_const => calls.deferProjections(c, e, try instantiate(c, def, args)),
+        .static, .anon_const, .const_, .assoc_const => calls.deferProjections(c, e, try instantiate(c, def, args)),
         else => error.ValueItemKind,
     };
 }
