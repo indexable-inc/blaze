@@ -8,6 +8,20 @@ const S = []const u8;
 
 pub const max_bytes = 64 << 20;
 
+const mach_prefix = "blaze-macho-v1 ";
+
+/// Relative PCs survive ASLR and symbol stripping. Keep the sampler metadata
+/// on a separate line so the same template also accepts manual counts.
+pub fn machMap(a: A, template: S, uuid: [16]u8, start: u32, size: u64, offsets: []const u32) !S {
+    var text: std.Io.Writer.Allocating = .init(a);
+    try text.writer.print(mach_prefix ++ "{s} {x}", .{ std.fmt.bytesToHex(uuid, .lower), try std.math.add(u64, start, size) });
+    for (offsets) |offset| try text.writer.print(" {x}", .{@as(u64, start) + offset});
+    try text.writer.writeByte('\n');
+    if (text.written().len > max_bytes -| template.len) return error.ProfileTooLarge;
+    try text.writer.writeAll(template);
+    return text.written();
+}
+
 pub const Program = struct {
     module: *const ssa.Module,
     target: S,
@@ -35,7 +49,9 @@ pub const Program = struct {
     // malformed profile, a successful build or a subsequent unprofiled build.
     pub fn apply(p: Program, a: A, text: S) !ssa.Module {
         var lines = std.mem.splitScalar(u8, text, '\n');
-        if (!std.mem.eql(u8, lines.first(), try p.header(a))) return error.StaleProfile;
+        const first = lines.first();
+        const key = if (std.mem.startsWith(u8, first, mach_prefix)) lines.next() orelse return error.IncompleteProfile else first;
+        if (!std.mem.eql(u8, key, try p.header(a))) return error.StaleProfile;
         var view = p.module.*;
         view.functions = try p.module.functions.clone(a);
         var measured = false;
@@ -73,7 +89,9 @@ test "native samples reject stale bodies and keep unmeasured functions unchanged
     const key = try p.header(a);
     try t.expectError(error.EmptyProfile, p.apply(a, try p.template(a)));
     const counts = try std.mem.concat(a, u8, &.{ key, "\n0\tf\n30\tg\n-\th\n" });
-    const view = try p.apply(a, counts);
+    const mapped = try machMap(a, counts, @splat(0xab), 0x4000, 0x30, &.{ 0, 16, 32 });
+    try t.expect(std.mem.startsWith(u8, mapped, "blaze-macho-v1 abababababababababababababababab 4030 4000 4010 4020\n"));
+    const view = try p.apply(a, mapped);
     try t.expect(view.functions.items[0].attrs.cold);
     try t.expect(!view.functions.items[1].attrs.cold);
     try t.expect(view.functions.items[2].attrs.cold);

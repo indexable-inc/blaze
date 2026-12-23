@@ -347,7 +347,7 @@ test "native MFunc schedules a bit field across an add only with a live source" 
         const body = f.blocks.items[0];
         var m = try mir.MFunc.init(t.allocator, f.blocks.items);
         defer m.deinit(t.allocator);
-        selection.block(&m, &f, alloc, &.{}, body.inst_start + 1, body.inst_end);
+        selection.block(&m, &f, alloc, &.{}, &.{}, body.inst_start + 1, body.inst_end);
         try t.expectEqual(mir.Op.add, m.op(shift + 1));
         if (live) {
             try t.expectEqual(mir.Op.folded, m.op(shift));
