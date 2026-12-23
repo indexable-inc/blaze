@@ -168,6 +168,8 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             try out.append(a, "-r");
         } else if (std.mem.eql(u8, arg, "-Wl,-single_module")) {
             // Apple's linker does so always, and only still knows the word.
+        } else if (std.mem.eql(u8, arg, "-Wl,-no_fixup_chains")) {
+            // Zig's linker writes the older tables (LC_DYLD_INFO_ONLY) for every version of macOS.
         } else if (starts(arg, &.{ "-Wl,-force_load,", "-Wl,-install_name,", "-Wl,-exported_symbols_list," })) |prefix| {
             if (arg.len == prefix.len or std.mem.findScalarPos(u8, arg, prefix.len, ',') != null) return error.UnsupportedNativeFlag;
             // Zig takes the list and exports the rest too. In a program nobody can tell, in a library it is another library.
@@ -333,7 +335,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "x86_64-linux-gnu-gcc", "-fsanitize-undefined-strip-path-components=-1 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -fsanitize-undefined-strip-path-components=-1 -c a.c" },
         .{ "cc", "--param ssp-buffer-size=4 -c a.c", "cc -target aarch64-macos " ++ head ++ " --param ssp-buffer-size=4 -c a.c" },
         .{ "cc", "-Wp,-MD,sub/a.d -c a.c", "cc -target aarch64-macos " ++ head ++ " -MD -MF sub/a.d -c a.c" },
-        .{ "cc", "-dynamiclib -Wl,-single_module -Wl,-install_name,/x a.c", "cc -target aarch64-macos " ++ head ++ " -dynamiclib -Wl,-install_name,/x a.c" },
+        .{ "cc", "-dynamiclib -Wl,-single_module -Wl,-no_fixup_chains -Wl,-install_name,/x a.c", "cc -target aarch64-macos " ++ head ++ " -dynamiclib -Wl,-install_name,/x a.c" },
         .{ "cc", "-nostdlib -Wl,-r -o /o/a.o b.o", "cc -target aarch64-macos " ++ head ++ " -nostdlib -r -o /o/a.o b.o" },
         .{ "cc", "-Wl,-exported_symbols_list,l a.c", "cc -target aarch64-macos " ++ head ++ " -Wl,-exported_symbols_list,l a.c" },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
