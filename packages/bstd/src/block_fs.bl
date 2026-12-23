@@ -23,7 +23,7 @@
 //!   `(name_bytes -> InodeId)` entries giving O(log N) binary-search lookup and single-commit
 //!   atomic POSIX `rename`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use alloc::collections::{BTreeMap, BTreeSet};

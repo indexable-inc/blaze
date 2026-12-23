@@ -61,7 +61,7 @@
 //! [`hot_safepoint`] / `#[blaze::hot_loop]`.
 
 #![forbid(unsafe_code)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{hash, marker::PhantomData, mem::size_of, time::Duration};
 

@@ -15,7 +15,7 @@
 //!   [`WorldFork::commit`], or rolls back in O(1) via [`WorldFork::abort`] returning the exact
 //!   [`WorldDiff`] audit trail.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use alloc::boxed::Box;

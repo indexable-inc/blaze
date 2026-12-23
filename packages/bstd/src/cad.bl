@@ -26,7 +26,7 @@
 //! | [`cloth`] | (`cad-cloth`) Parametric garment CAD, XPBD cloth simulation & skinned glTF 2.0 export |
 //! | [`prelude`] | Curated single-`use` modeling surface |
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 pub use blaze_cad::{
     ColliderMode, DecimatePartOpts, ExportLodOpts, ExportOpts, ExportStlOpts, Exported, ExportedStl, LodProjection,

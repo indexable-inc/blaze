@@ -26,7 +26,7 @@
 //!      (drop, tear `[1..4095]` bytes, or early-persist reorder), plus bit-flip and misdirected
 //!      write injection and a [`CowPlant::SkipPreSuperblockBarrier`] planted-bug control.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use core::cell::RefCell;

@@ -167,10 +167,7 @@ unsafe impl<T: Send, Y: Yield + Sync> Sync for SpinMutex<T, Y> {}
 
 impl<T, Y: Yield> SpinMutex<T, Y> {
     /// Unlocked, over `value`. Const: a `static` of these is made as the program loads.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn new(opts: SpinMutexOpts<T, Y>) -> SpinMutex<T, Y> {
         // A const fn may not run a generic destructor, and the const checker counts a
         // destructured parameter as one that may still drop (E0493). Suppress drop *before*
@@ -185,17 +182,13 @@ impl<T, Y: Yield> SpinMutex<T, Y> {
     }
 
     /// Its name.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn name(&self) -> &'static str {
         self.name
     }
 
     /// The lock now, or `None` when another holds it. One compare-and-swap; never waits.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn try_lock(&self) -> Option<SpinGuard<'_, T, Y>> {
         self.try_take(NoPlant).then(|| SpinGuard { lock: self, _value: PhantomData })
     }
@@ -233,9 +226,7 @@ impl<T, Y: Yield> SpinMutex<T, Y> {
     }
 
     /// The value, through the only reference: no lock taken.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn get_mut(&mut self) -> &mut T {
         // SAFETY: `&mut self` is the only reference to the lock, so no guard is live.
         unsafe { &mut *cell_ptr(&self.value) }
@@ -331,10 +322,7 @@ unsafe impl<T: Send + Sync, Y: Yield + Sync> Sync for OnceCell<T, Y> {}
 
 impl<T, Y: Yield> OnceCell<T, Y> {
     /// Empty. Const: a `static` table of these is a constant.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn new(opts: OnceCellOpts<Y>) -> OnceCell<T, Y> {
         // As in `SpinMutex::new`: no destructor of a generic type runs in a const fn (E0493).
         let (name, rounds) = (opts.name, opts.rounds);
@@ -351,17 +339,13 @@ impl<T, Y: Yield> OnceCell<T, Y> {
     }
 
     /// Its name.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn name(&self) -> &'static str {
         self.name
     }
 
     /// The value, once made; never waits. One acquire load.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn get(&self) -> Option<&T> {
         // Acquire: the value's bytes, written before the release store of DONE, are seen.
         (self.state.load(Ordering::Acquire) == DONE).then(|| {

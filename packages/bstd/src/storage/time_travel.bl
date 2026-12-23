@@ -9,7 +9,7 @@
 //! persistence, O(1) instant snapshots, non-destructive O(1) rollback, WORM retention locks,
 //! ZFS-style dead-list pruning, and O(changed blocks) `BZTD01` incremental delta streaming.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use core::mem::size_of;

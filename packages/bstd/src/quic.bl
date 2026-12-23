@@ -16,7 +16,7 @@
 //! not here either. The driver that runs an endpoint over a `Net` datagram socket and the
 //! `Clock` waits on blaze-core's datagram effects, which do not exist yet ([`crate::net`]).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
 use core::time::Duration;
