@@ -143,7 +143,7 @@ pub inline fn lslImm(rd: u5, rn: u5, shift: u6) u32 {
 }
 
 fn atomicFields(width: types.AtomicWidth, rt: u5, rn: u5) u32 {
-    return (@as(u32, @intFromEnum(width)) << 30) | (@as(u32, rn) << 5) | rt;
+    return (@as(u32, @backingInt(width)) << 30) | (@as(u32, rn) << 5) | rt;
 }
 
 pub inline fn ldar(width: types.AtomicWidth, rt: u5, rn: u5) u32 {
