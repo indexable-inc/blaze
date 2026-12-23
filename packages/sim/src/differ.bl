@@ -570,10 +570,16 @@ pub fn cache_edits<I: Clone, O: PartialEq>(
         }
         let want = fresh(&input);
         if kept(&input) != want {
-            return Err(crate::broke!(oracle: "stale answer after edit ", step));
+            return Err(Broke::oracle_parts(&[
+                &|out| out.put_str("stale answer after edit "),
+                &|out| blaze_text::Show::show(&step, out),
+            ]));
         }
         if kept(&input) != want {
-            return Err(crate::broke!(oracle: "stale answer on repeat after edit ", step));
+            return Err(Broke::oracle_parts(&[
+                &|out| out.put_str("stale answer on repeat after edit "),
+                &|out| blaze_text::Show::show(&step, out),
+            ]));
         }
     }
     Ok(())
