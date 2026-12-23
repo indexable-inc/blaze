@@ -205,7 +205,9 @@ pub fn Context(comptime Q: type) type {
         /// The types of `said` are resolved.
         pub fn add(c: *C, said: t.Fault) Refused {
             const code = said.code;
-            const found = comptime_check.blamed(c, said);
+            var found = comptime_check.blamed(c, said);
+            found.output = c.output;
+            found.closure = c.lambda.scope != null;
             if (c.failures.items.len != 0) {
                 if (follows(c.ts, code, said.a, said.b)) return error.Reported;
                 // The branches of an `if` are coerced once for their own type and once for the whole.
