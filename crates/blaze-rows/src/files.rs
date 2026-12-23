@@ -1,12 +1,14 @@
-//! List entries first and read sizes only for survivors.
+//! Listings supply sorted names, kinds and sizes together.
 use crate::code::{Code, Id, Node, Op, Value};
 use crate::query::{Error, Query, Source};
-use std::cmp::{Ordering, Reverse};
-use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
-use std::ops::Neg;
-use std::path::{Path, PathBuf};
+use alloc::{string::{String, ToString}, vec, vec::Vec};
+use bstd::cx::Cx;
+use bstd::fs::{Dir, Entries, EntryKind, Flat, FsKind, FsOp, ReadOnly, Rights, Scope};
+use bstd::path::Path;
+use core::borrow::Borrow;
+use core::cmp::{Ordering, Reverse};
+use core::fmt;
+use core::ops::Neg;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Size(pub u64);
@@ -70,72 +72,83 @@ impl fmt::Display for Size {
 #[derive(Debug)]
 pub struct File {
     pub name: String,
-    pub path: String,
+    pub path: Path,
     pub size: Size,
     pub is_dir: bool,
 }
 
-pub struct Entry {
-    pub name: String,
-    pub is_dir: bool,
+/// Only a subtree handle borrows as `Dir<P>`. Flat handles list their own entries.
+pub trait Listing<P: Rights> {
+    fn ls_all<'a>(&self) -> Query<'a, Files>;
+
+    fn ls<'a>(&self, path: &Path) -> Query<'a, Files>
+    where
+        Self: Borrow<Dir<P>>,
+    {
+        let dir: &Dir<P> = self.borrow();
+        Files::query(Root::Named(dir.read_only(), path.clone()), false)
+    }
+
+    fn walk<'a>(&self, path: &Path) -> Query<'a, Files>
+    where
+        Self: Borrow<Dir<P>>,
+    {
+        let dir: &Dir<P> = self.borrow();
+        Files::query(Root::Named(dir.read_only(), path.clone()), true)
+    }
 }
 
-pub trait Disk {
-    fn list(&self, path: &Path) -> Result<Vec<Entry>, Error>;
-    fn stat(&self, path: &Path) -> Result<u64, Error>;
+impl<P: Rights, S: Scope> Listing<P> for Dir<P, S> {
+    fn ls_all<'a>(&self) -> Query<'a, Files> {
+        Files::query(Root::Own(self.read_only().flat()), false)
+    }
 }
 
-pub struct RealDisk;
+pub fn ls_all<'a>() -> Query<'a, Files> using dir: &Dir<ReadOnly> {
+    dir.ls_all()
+}
 
-impl Disk for RealDisk {
-    fn list(&self, path: &Path) -> Result<Vec<Entry>, Error> {
-        if !fs::symlink_metadata(path)?.is_dir() {
-            return Err(Error::new(ErrorKind::NotADirectory, "expected a directory without following links"));
+pub fn ls<'a>(path: &Path) -> Query<'a, Files> using dir: &Dir<ReadOnly> {
+    dir.ls(path)
+}
+
+pub fn walk<'a>(path: &Path) -> Query<'a, Files> using dir: &Dir<ReadOnly> {
+    Listing::walk(dir, path)
+}
+
+enum Root {
+    Own(Dir<ReadOnly, Flat>),
+    Named(Dir<ReadOnly>, Path),
+}
+
+impl Root {
+    fn error(&self, kind: FsKind) -> Error {
+        let path = match self {
+            Self::Own(dir) => dir.name().clone(),
+            Self::Named(dir, path) => dir.subdir(path).name().clone(),
+        };
+        Error { op: FsOp::Entries, path, kind }
+    }
+
+    fn list(&self, cx: &Cx) -> Result<Entries, Error> {
+        match self {
+            Self::Own(dir) => dir.own_entries(cx),
+            Self::Named(dir, path) => dir.entries_confined(cx, path)?
+                .ok_or_else(|| self.error(FsKind::NotFound)),
         }
-        fs::read_dir(path)?.map(|result| {
-            let entry = result?;
-            let name = entry.file_name().into_string().map_err(|name| {
-                Error::new(ErrorKind::InvalidData, String::from("non-UTF-8 entry ") + &name.to_string_lossy())
-            })?;
-            let is_dir = entry.file_type().map_err(|error| at(&entry.path(), error))?.is_dir();
-            Ok(Entry { name, is_dir })
-        }).collect()
-    }
-
-    fn stat(&self, path: &Path) -> Result<u64, Error> {
-        Ok(fs::symlink_metadata(path)?.len())
     }
 }
 
-fn at(path: &Path, error: Error) -> Error {
-    Error::new(error.kind(), path.display().to_string() + ": " + &error.to_string())
-}
-
-pub fn ls<'a>(path: impl AsRef<Path>) -> Query<'a, Files<RealDisk>> {
-    Query::new(Files::new(RealDisk, path, false))
-}
-
-pub fn walk<'a>(path: impl AsRef<Path>) -> Query<'a, Files<RealDisk>> {
-    Query::new(Files::new(RealDisk, path, true))
-}
-
-pub struct Files<D> {
-    disk: D,
-    root: PathBuf,
+pub struct Files {
+    root: Root,
     recursive: bool,
     early: Vec<Filter>,
     sizes: Vec<(Comparison, i128)>,
 }
 
-impl<D> Files<D> {
-    pub fn new(disk: D, path: impl AsRef<Path>, recursive: bool) -> Self {
-        Self {
-            disk,
-            root: path.as_ref().to_owned(),
-            recursive,
-            early: Vec::new(),
-            sizes: Vec::new(),
-        }
+impl Files {
+    fn query<'a>(root: Root, recursive: bool) -> Query<'a, Self> {
+        Query::new(Self { root, recursive, early: Vec::new(), sizes: Vec::new() })
     }
 }
 
@@ -158,12 +171,12 @@ enum TextTest {
 }
 
 impl Filter {
-    fn matches(&self, entry: &Entry, path: &str) -> bool {
+    fn matches(&self, name: &str, is_dir: bool, path: &str) -> bool {
         match self {
-            Self::Directory(want) => entry.is_dir == *want,
+            Self::Directory(want) => is_dir == *want,
             Self::Text(field, test, value) => {
                 let text = match field {
-                    TextField::Name => entry.name.as_str(),
+                    TextField::Name => name,
                     TextField::Path => path,
                 };
                 match test {
@@ -256,6 +269,16 @@ fn text_operand(code: &Code, id: Id) -> Id {
 }
 
 fn text_field(code: &Code, id: Id) -> Option<TextField> {
+    if let Node::Call { path, args } = code.node(id) {
+        if path == "bstd::path::Path::as_str" {
+            if let [receiver] = args.as_slice() {
+                if field(code, *receiver) == Some("path") {
+                    return Some(TextField::Path);
+                }
+            }
+        }
+        return None;
+    }
     match field(code, text_operand(code, id))? {
         "name" => Some(TextField::Name),
         "path" => Some(TextField::Path),
@@ -353,11 +376,11 @@ fn recognize(code: &Code, id: Id, captured: &dyn Fn(Id) -> Option<Value>) -> Opt
 }
 
 enum Pending {
-    List(PathBuf),
-    Visit(PathBuf, Vec<Entry>),
+    List(Root),
+    Visit(Root, Entries, usize),
 }
 
-impl<D: Disk> Source for Files<D> {
+impl Source for Files {
     type Row = File;
 
     fn accept(&mut self, code: &Code, id: Id, captured: &dyn Fn(Id) -> Option<Value>) -> bool {
@@ -371,12 +394,15 @@ impl<D: Disk> Source for Files<D> {
 
     fn explain(&self) -> String {
         let mut plan = String::from(if self.recursive { "walk " } else { "list " });
-        plan.push_str(&self.root.to_string_lossy());
+        plan.push_str(match &self.root {
+            Root::Own(_) => ".",
+            Root::Named(_, path) => path.as_str(),
+        });
+        plan.push_str(" with sizes");
         for filter in &self.early {
             plan.push_str("\nkeep ");
             filter.describe(&mut plan);
         }
-        plan.push_str("\nstat");
         for (cmp, n) in &self.sizes {
             plan.push_str("\nkeep size ");
             plan.push_str(cmp.symbol());
@@ -386,49 +412,41 @@ impl<D: Disk> Source for Files<D> {
         plan
     }
 
-    fn rows(self) -> impl Iterator<Item = Result<File, Error>> {
-        let mut pending = Vec::from([Pending::List(self.root)]);
-        std::iter::from_fn(move || loop {
+    fn rows(self, cx: Cx) -> impl Iterator<Item = Result<File, Error>> {
+        let mut pending = vec![Pending::List(self.root)];
+        core::iter::from_fn(move || loop {
             match pending.pop()? {
-                Pending::List(dir) => {
-                    let mut entries = match self.disk.list(&dir) {
-                        Ok(entries) => entries,
-                        Err(error) => return Some(Err(at(&dir, error))),
-                    };
-                    entries.sort_unstable_by(|a, b| b.name.cmp(&a.name));
-                    pending.push(Pending::Visit(dir, entries));
-                }
-                Pending::Visit(dir, mut entries) => {
-                    let Some(entry) = entries.pop() else { continue };
-                    let path = dir.join(&entry.name);
-                    if !entries.is_empty() {
-                        pending.push(Pending::Visit(dir, entries));
-                    }
-                    // Traverse directories even when their own row is filtered out.
-                    if self.recursive && entry.is_dir {
-                        pending.push(Pending::List(path.clone()));
-                    }
-                    let Some(text) = path.to_str() else {
-                        return Some(Err(at(&path, Error::new(ErrorKind::InvalidData, "non-UTF-8 path"))));
-                    };
-                    if !self.early.iter().all(|filter| filter.matches(&entry, text)) {
+                Pending::List(root) => match root.list(&cx) {
+                    Ok(entries) => pending.push(Pending::Visit(root, entries, 0)),
+                    Err(error) => return Some(Err(error)),
+                },
+                Pending::Visit(root, entries, i) => {
+                    if i == entries.len() {
                         continue;
                     }
-                    let size = if entry.is_dir {
-                        0
-                    } else {
-                        match self.disk.stat(&path) {
-                            Ok(bytes) => bytes,
-                            Err(error) => return Some(Err(at(&path, error))),
-                        }
+                    let path = match entries.path(i) {
+                        Ok(path) => path,
+                        Err(error) => return Some(Err(root.error(FsKind::Driver(error.to_string())))),
                     };
-                    if self.sizes.iter().all(|(cmp, n)| cmp.matches(i128::from(size), *n)) {
-                        return Some(Ok(File {
-                            name: entry.name,
-                            path: text.to_owned(),
-                            size: Size(size),
-                            is_dir: entry.is_dir,
-                        }));
+                    let is_dir = entries.kind(i) == EntryKind::Dir;
+                    let size = if is_dir { 0 } else { entries.len_of(i) };
+                    let name = path.file_name();
+                    let keep = self.early.iter().all(|filter| filter.matches(name, is_dir, path.as_str()))
+                        && self.sizes.iter().all(|(cmp, n)| cmp.matches(i128::from(size), *n));
+                    // A rejected directory still has children. Open it only on the next pull.
+                    let child = match &root {
+                        Root::Named(dir, _) if self.recursive && is_dir =>
+                            Some(Root::Named(dir.clone(), path.clone())),
+                        Root::Own(_) | Root::Named(_, _) => None,
+                    };
+                    if i + 1 < entries.len() {
+                        pending.push(Pending::Visit(root, entries, i + 1));
+                    }
+                    if let Some(child) = child {
+                        pending.push(Pending::List(child));
+                    }
+                    if keep {
+                        return Some(Ok(File { name: name.into(), path, size: Size(size), is_dir }));
                     }
                 }
             }

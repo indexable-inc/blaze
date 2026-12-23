@@ -512,7 +512,7 @@ pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
 
 /// `blaze run`'s words before `--`: those of a build, and what the program is given.
 pub const RunOptions = struct {
-    /// Use the same read-only defaults as a fetched package for generated code.
+    /// Generated code supplies its own read roots, including any start folder.
     restricted: bool = false,
     build: BuildOptions,
     net: bool = false,
@@ -577,9 +577,9 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
         return 1;
     }
     try w.flush();
-    const started: []const S = if (others) &.{"."} else &.{};
+    const started: []const S = if (others and !given.restricted) &.{"."} else &.{};
     return confined.run(a, io, .{
-        .package = if (made.alone) null else made.dir,
+        .package = if (made.alone or given.restricted) null else made.dir,
         .keep = others,
         .read = try std.mem.concat(a, S, &.{ started, given.read }),
         .write = given.write,

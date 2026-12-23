@@ -1,6 +1,9 @@
 //! Version 1 of the closure text in docs/plan/design/quoted-code.md.
-use std::fmt;
-use std::mem::size_of;
+use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
+#[cfg(test)]
+use alloc::{format, string::ToString};
+use core::fmt;
+use core::mem::size_of;
 
 #[rustc_intrinsic]
 const fn blaze_code_of<F>() -> &'static str;
@@ -114,7 +117,7 @@ impl fmt::Display for ParseError {
     }
 }
 
-impl std::error::Error for ParseError {}
+impl core::error::Error for ParseError {}
 
 struct Parser<'a> {
     text: &'a str,
@@ -409,7 +412,7 @@ pub fn capture<F>(f: &F, node: &Node) -> Option<Value> {
         if offset.checked_add(size)? > size_of::<F>() {
             return None;
         }
-        let slot = std::ptr::from_ref(f).cast::<u8>().wrapping_add(offset);
+        let slot = core::ptr::from_ref(f).cast::<u8>().wrapping_add(offset);
         // SAFETY: f is live. The compiler for exactly F identifies this offset
         // as an initialized field of the T selected below, or a reference to
         // that T. In the latter case read the reference first. Both borrows

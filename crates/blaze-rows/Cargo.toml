@@ -1,8 +1,14 @@
 [package]
 name = "blaze-rows"
 version = "0.1.0"
-edition = "2024"
+edition = "blaze-2026.11"
 publish = false
 
 # Built by the new compiler only: the older one has no `blaze_code_of`.
 [workspace]
+
+[dependencies]
+blaze-std = { path = "../blaze-std", default-features = false }
+
+[dev-dependencies]
+blaze-meter = { path = "../blaze-meter" }

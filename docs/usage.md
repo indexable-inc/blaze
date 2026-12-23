@@ -45,13 +45,17 @@ the reason and is not handed to cargo. Each is a bug
 
 ```sh
 blaze eval 'ls("src").where(.size > 10k).sort(-.size)'
+blaze eval --grant fs=ro:src 'ls_all().where(.name.ends_with(".rs"))'
 ```
 
-`blaze eval` compiles the expression as the last expression of `main` with the
-`blaze-rows` prelude in scope. By default the sandbox allows reads from the
-working directory and denies writes and network access. The command prints
-the result. Here it prints a table of entries larger than 10,000 bytes,
-largest first.
+`blaze eval` evaluates one expression with the `blaze-rows` prelude and prints
+the result. The first example lists entries larger than 10,000 bytes, largest
+first. The second lists Rust files directly in the granted folder.
+
+By default the command grants read access to the folder where you run it.
+Writes and network access are denied by default. One `--grant fs=ro:PATH`
+selects a different read root. `ls_all()` lists that root. Paths for `ls` and
+`walk` are relative to it and cannot contain `..`.
 
 ## Plain `cargo build`
 
