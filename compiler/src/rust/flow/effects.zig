@@ -14,6 +14,7 @@ pub fn globals(b: *const g.Body, r: g.Range) bool {
 
 /// Whether a cast of pointers hides nothing: it does not make a pointer that writes from one that only reads, and it
 /// shows the same type as before or goes between plain values. The text in a `String` is reached by such casts.
+/// `MaybeUninit<T>` and `ManuallyDrop<T>` show what a `T` does.
 /// Cells are reached by others: `UnsafeCell::get` makes a writer from a reader.
 fn harmless(sink: anytype, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) error{OutOfMemory}!bool {
     const value = try sink.whole(g.operandType(sink.ts(), b.locals, b.projections, c.value) catch return false) orelse return false;
@@ -24,7 +25,9 @@ pub fn shows(sink: anytype, value: ty.Ty, made: ty.Ty) bool {
     const from = pointee(sink, value) orelse return false;
     const to = pointee(sink, made) orelse return false;
     if (to.writes and !from.writes) return false;
-    return element(ts, from.ty) == element(ts, to.ty) or (plain(ts, from.ty) and plain(ts, to.ty));
+    const a = unwrapped(sink, from.ty);
+    const b = unwrapped(sink, to.ty);
+    return element(ts, a) == element(ts, b) or (plain(ts, a) and plain(ts, b));
 }
 /// What a pointer shows. `NonNull<T>` has the bytes and the rights of `*mut T`; no other wrapper says what it holds.
 fn pointee(sink: anytype, t: ty.Ty) ?struct { ty: ty.Ty, writes: bool } {
@@ -34,6 +37,12 @@ fn pointee(sink: anytype, t: ty.Ty) ?struct { ty: ty.Ty, writes: bool } {
         .adt => |x| if (sink.isNonNull(x.def)) .{ .ty = ts.items(x.args)[0].term(), .writes = true } else null,
         else => null,
     };
+}
+fn unwrapped(sink: anytype, t: ty.Ty) ty.Ty {
+    const ts = sink.ts();
+    var x = t;
+    while (ts.tag(x) == .adt and sink.isWrapper(ts.get(x).adt.def)) x = ts.items(ts.get(x).adt.args)[0].term();
+    return x;
 }
 fn element(ts: ty.Types, t: ty.Ty) ty.Ty {
     return switch (ts.get(t)) {

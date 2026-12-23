@@ -81,14 +81,124 @@ jobs:
           $wrong = try { Get-Content -Raw ..\packages\site-web\install.ps1 | Invoke-Expression; 'installed' } catch { "$_" }
           if ($wrong -notmatch 'checksum' -or (Test-Path "$HOME\.blaze\bin\blaze.exe")) { throw "a wrong checksum: $wrong" }
           Set-Content "$www\v$env:VERSION\SHA256SUMS" "$sum  $file"
+          # Archive CI runs before release signing. Only this fixture substitutes the verifier.
+          $mock = "$env:RUNNER_TEMP\mock verifier"
+          New-Item -ItemType Directory $mock | Out-Null
+          Add-Type -OutputAssembly "$mock\gh.exe" -OutputType ConsoleApplication -TypeDefinition @'
+          using System;
+          using System.IO;
+          using System.Linq;
+          public class Verify {
+            static string Env(string name) { return Environment.GetEnvironmentVariable(name); }
+            public static int Main(string[] args) {
+              if (Env("GH_HOST") != "github.com" || Env("GH_NO_UPDATE_NOTIFIER") != "1" ||
+                  Env("GH_NO_EXTENSION_UPDATE_NOTIFIER") != "1" || args.Length < 12) return 1;
+              string manifest = args[2];
+              if (Path.GetFileName(manifest) != "SHA256SUMS" || manifest == Env("TEST_SUMS") ||
+                  !File.ReadAllBytes(manifest).SequenceEqual(File.ReadAllBytes(Env("TEST_SUMS")))) return 2;
+              string[] expected = { "attestation", "verify", manifest, "-R", "indexable-inc/blaze",
+                "--signer-workflow", "indexable-inc/blaze/.github/workflows/release.yaml",
+                "--source-ref", "refs/heads/main", "--deny-self-hosted-runners", "--hostname", "github.com" };
+              if (Env("BLAZE_ARCHIVE") != null) {
+                expected = expected.Concat(new[] { "--bundle", Env("BLAZE_BUNDLE"),
+                  "--custom-trusted-root", Env("BLAZE_TRUSTED_ROOT") }).ToArray();
+                if (File.ReadAllText(Env("BLAZE_BUNDLE")).Trim() != "valid") return 3;
+              }
+              if (!args.SequenceEqual(expected)) return 4;
+              File.WriteAllText(Env("TEST_VERIFIED"), "ok");
+              return 0;
+            }
+          }
+          '@
+          $env:PATH = "$mock;$env:PATH"
+          $env:GH_HOST = 'ignored.invalid'
+          $env:TEST_SUMS = "$www\v$env:VERSION\SHA256SUMS"
+          $env:TEST_VERIFIED = "$mock\verified"
+          $env:BLAZE_VERIFY = '1'
           # Windows PowerShell installs. PowerShell 7 must replace it without duplicating PATH.
           Get-Content -Raw ..\packages\site-web\install.ps1 | Invoke-Expression
+          if ($env:GH_HOST -ne 'ignored.invalid' -or -not (Test-Path $env:TEST_VERIFIED)) { throw 'Online verification did not run in isolation' }
           pwsh -NoProfile -NonInteractive -File ..\packages\site-web\install.ps1
           if ($LASTEXITCODE -ne 0) { throw 'PowerShell 7 could not reinstall Blaze' }
           $path = (Get-Item HKCU:\Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
           if (@($path -split ';' | Where-Object { $_ -eq "$HOME\.blaze\bin" }).Count -ne 1) { throw "PATH: $path" }
           if (Get-ChildItem -Force "$HOME\.blaze" -Filter '.install.*') { throw 'temporary files stay' }
           Stop-Process $server
+          # A local bundle and trusted root must suffice even with online verification disabled.
+          $env:BLAZE_VERIFY = '0'
+          $env:BLAZE_VERSION = $env:VERSION
+          $env:BLAZE_MINIMAL = '1'
+          $env:BLAZE_HOME = "$env:RUNNER_TEMP\offline install"
+          $env:BLAZE_ARCHIVE = "$env:RUNNER_TEMP\out\$file"
+          $env:BLAZE_SHA256SUMS = "$www\v$env:VERSION\SHA256SUMS"
+          $installer = Join-Path $env:GITHUB_WORKSPACE 'packages\site-web\install.ps1'
+          $bin = "$env:BLAZE_HOME\bin"
+          function Assert-Clean($step) {
+            # Missing inputs are rejected before the installer creates its root.
+            if (-not (Test-Path -LiteralPath $env:BLAZE_HOME)) { return }
+            $left = Get-ChildItem -Force -LiteralPath $env:BLAZE_HOME -Filter '.install.*'
+            if ($left) { throw "Staging files after $step include $($left.FullName -join ', ')" }
+          }
+          function Expect-Failure($pattern) {
+            $message = try { & $installer; 'installed' } catch { "$_" }
+            if ($message -notmatch $pattern) { throw "Expected $pattern, got $message" }
+            if (Test-Path "$bin\blaze.exe") { throw 'Activated a failed installation' }
+            Assert-Clean $pattern
+          }
+          $row = "$sum  $file"
+          Expect-Failure 'Offline installation needs'
+          $env:BLAZE_BUNDLE = "$mock\bundle.jsonl"
+          $env:BLAZE_TRUSTED_ROOT = "$mock\root.jsonl"
+          Set-Content $env:BLAZE_TRUSTED_ROOT 'fixture'
+          Set-Content $env:BLAZE_BUNDLE 'invalid'
+          Expect-Failure 'could not verify'
+          pwsh -NoProfile -NonInteractive -File $installer
+          if ($LASTEXITCODE -eq 0 -or (Test-Path "$bin\blaze.exe")) { throw 'PowerShell 7 accepted an invalid attestation' }
+          Set-Content $env:BLAZE_BUNDLE 'valid'
+          $env:BLAZE_VERIFY = 'maybe'
+          Expect-Failure 'BLAZE_VERIFY must be'
+          $env:BLAZE_VERIFY = '0'
+          Remove-Item $env:TEST_VERIFIED
+          Set-Content $env:BLAZE_SHA256SUMS @($row, $row)
+          Expect-Failure 'Duplicate checksum'
+          if (-not (Test-Path $env:TEST_VERIFIED)) { throw 'Offline verification was skipped' }
+          Set-Content $env:BLAZE_SHA256SUMS "$row.extra"
+          Expect-Failure 'No Windows checksum'
+          Set-Content $env:BLAZE_SHA256SUMS "$row extra"
+          Expect-Failure 'Invalid checksum'
+          Set-Content $env:BLAZE_SHA256SUMS $row
+          $env:BLAZE_VERSION = ''
+          Expect-Failure 'Offline installation needs'
+          # The correct checksum cannot turn one release into another.
+          $env:BLAZE_VERSION = '9.9.9'
+          $other = "blaze-v9.9.9-$env:TRIPLE.tar.gz"
+          Set-Content $env:BLAZE_SHA256SUMS "$sum  $other"
+          Expect-Failure 'Unexpected archive layout'
+          zig build release -- archive 9.9.9 $env:TRIPLE "$env:RUNNER_TEMP\built\bin" $www
+          if ($LASTEXITCODE -ne 0) { throw 'Could not prepare wrong-version archive' }
+          $env:BLAZE_ARCHIVE = "$www\$other"
+          Set-Content $env:BLAZE_SHA256SUMS "$((Get-FileHash $env:BLAZE_ARCHIVE).Hash)  $other"
+          Expect-Failure 'Expected blaze 9.9.9'
+          Set-Content $env:BLAZE_SHA256SUMS $row
+          $env:BLAZE_ARCHIVE = "$env:RUNNER_TEMP\out\$file"
+          $env:BLAZE_VERSION = $env:VERSION
+          & $installer
+          $old = (Get-FileHash "$bin\blaze.exe").Hash
+          Set-Content "$bin\LICENSE-MIT" 'previous release'
+          # A sharing violation after both licences moved must restore them.
+          $held = [IO.File]::Open("$bin\README.md", 'Open', 'Read', 'None')
+          try {
+            $failed = $false
+            try { & $installer } catch { $failed = $true }
+            if (-not $failed) { throw 'Replaced a locked file' }
+          } finally { $held.Dispose() }
+          Assert-Clean 'rollback'
+          if ((Get-Content "$bin\LICENSE-MIT") -ne 'previous release' -or (Get-FileHash "$bin\blaze.exe").Hash -ne $old) {
+            throw 'Failed update changed the previous install'
+          }
+          pwsh -NoProfile -NonInteractive -File $installer
+          if ($LASTEXITCODE -ne 0 -or (Get-Content "$bin\LICENSE-MIT" -Raw).Trim() -eq 'previous release') { throw 'Offline replacement failed' }
+          Assert-Clean 'offline replacement'
       - name: Install it
         id: unix_install
         if: runner.os != 'Windows'
