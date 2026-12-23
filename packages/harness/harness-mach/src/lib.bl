@@ -515,6 +515,7 @@ struct Ctx {
 }
 
 impl Drop for Ctx {
+    #[blaze::consumes]
     fn drop(&mut self) {
         take_option(&mut self.buf).drop_with(self.alloc);
     }

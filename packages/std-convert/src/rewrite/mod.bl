@@ -472,10 +472,10 @@ fn collect_dependencies(code: &str, dependencies: &mut BTreeMap<String, BTreeSet
             None => continue,
             Some(_) => {}
         }
-        let features = dependencies.entry(ident.replacen('_', "-", 1)).or_default();
+        let features = dependencies.entry(ident.replace('_', "-")).or_default();
         match (ident, tokens.peek().copied()) {
             ("blaze_entry", Some("requests")) => { features.insert("requests".to_owned()); }
-            ("blaze_runtime" | "blaze_entry", Some("test")) => { features.insert("testing".to_owned()); }
+            ("blaze_runtime", Some("test")) => { features.insert("testing".to_owned()); }
             ("blaze_own", Some("Alloc")) => {
                 let mut tail = tokens.clone().skip_while(|s| matches!(*s, ":" | "::"));
                 if tail.next() == Some("global") {

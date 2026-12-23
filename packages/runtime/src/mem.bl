@@ -37,7 +37,7 @@
 //! # The heap is a grant
 //!
 //! Memory that outlives every task (a `'static` store, a pinned box) is the process's heap,
-//! [`Heap`]: a `main` or a `#[blaze_entry::test]` names it in its signature (`heap: Heap`) and its
+//! [`Heap`]: a `main` or a `#[blaze_sim_test::test]` names it in its signature (`heap: Heap`) and its
 //! entry hands it over, as it hands `out: Out` (D120). Nothing else makes one: runtime's entry
 //! takes the process's heap in one function (`entry::process_heap`) and nowhere else, so a
 //! function that allocates for the long term says so by taking a `Heap` (or the [`Alloc`] it
@@ -101,7 +101,7 @@ pub const TASK_FRAME: usize = 64 << 20;
 
 /// The process's heap, as a grant (D120): one word, `Copy`; each call goes to the global
 /// allocator through blaze-own's handle (two loads and an indirect call). What `main` or a
-/// `#[blaze_entry::test]` names as `heap: Heap`; it fills itself ([`blaze_entry::grant::Kind::Heap`]).
+/// `#[blaze_sim_test::test]` names as `heap: Heap`; it fills itself ([`blaze_grant::grant::Kind::Heap`]).
 ///
 /// It is the allocator for what lives as long as the program: a `'static` store
 /// (`heap.alloc()`, an `Alloc<'static>`), a value that crosses threads (`heap.shared()`), and

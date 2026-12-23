@@ -291,7 +291,9 @@ impl Registry {
             return ptr::null_mut();
         }
         self.vacant = slot.next.take();
-        slot.live = Some(LinearGuard::dismiss(pending));
+        if let Some(old) = replace_linear(&mut slot.live, Some(LinearGuard::dismiss(pending))) {
+            Handle::release(old, capability);
+        }
         ptr::without_provenance_mut((usize::from(slot.generation) << 16) | index)
     }
 

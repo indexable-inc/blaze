@@ -196,6 +196,7 @@ pub struct OsrPlan<'a> {
 }
 
 impl Drop for OsrPlan<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.alloc {
             self.headers.clear_and_free();

@@ -1,9 +1,9 @@
 //! refused: `Maybe<Maybe<..>>` is refused: a grant is optional once
 // An optional grant of an optional grant says nothing more and is refused as the crate
-// compiles (blaze_entry::grant::compose `maybe_form`, a const panic at the manifest's static).
+// compiles (blaze_grant::grant::compose `maybe_form`, a const panic at the manifest's static).
 
 use blaze_runtime::Cx;
-use blaze_entry::{grant::Maybe};
+use blaze_grant::{grant::Maybe};
 use blaze_file_system::{Dir, ReadOnly};
 
 #[blaze_entry::main]

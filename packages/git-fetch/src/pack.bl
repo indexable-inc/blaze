@@ -250,6 +250,7 @@ pub struct PlantedIndex<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> {
 }
 
 impl<A: Allocator + Clone, P: Planted<GitFetchPlant>> Drop for PlantedIndex<'_, A, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.alloc.handle() {
             while let Some(slot) = self.slots.pop() {

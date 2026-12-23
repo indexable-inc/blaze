@@ -47,6 +47,7 @@ impl<'a, T> V<'a, T> {
         self.data.as_mut_slice()
     }
 
+    #[blaze::nopanic]
     pub(crate) fn into_vec(mut self) -> cap::Vec<T> {
         replace_linear(&mut self.data, cap::Vec::new())
     }

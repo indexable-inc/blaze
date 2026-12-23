@@ -116,6 +116,7 @@ impl fmt::Write for RenderBuffer<'_> {
 }
 
 impl Drop for RenderBuffer<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         if let Ok((text, alloc)) = &mut self.state {
             replace_linear(text, String::new()).drop_with(*alloc);

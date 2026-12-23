@@ -74,6 +74,7 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     /// Transfer the completed column to its caller without copying its backing storage.
+    #[blaze::nopanic]
     fn into_vec(self) -> cap::Vec<T> {
         LinearGuard::dismiss(self.0).0
     }

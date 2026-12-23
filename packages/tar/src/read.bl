@@ -311,6 +311,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
 }
 
 impl<A: Allocator, P> Drop for PlantedReader<A, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let erased = Erased::new(&self.alloc);
         with alloc = erased.handle() {

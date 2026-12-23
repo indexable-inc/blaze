@@ -282,7 +282,7 @@ fn the_oracle_catches_a_recorder_that_drops_an_answers_bytes() {
 /// The run spec says how a hosted run is held: its provider and its layers.
 #[test]
 fn the_run_spec_picks_the_holding() {
-    use crate::spec::{Layer, Layers, Provider, RunSpec};
+    use blaze_grant::spec::{Layer, Layers, Provider, RunSpec};
     use crate::{
         hosting::HoldError,
         layers::{Decide, Decision, Fakes, Question},

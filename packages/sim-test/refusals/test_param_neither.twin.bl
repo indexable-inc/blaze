@@ -1,0 +1,8 @@
+// The twin: the same test taking a capability in the type's place, which compiles.
+use blaze_runtime::Cx;
+use blaze_clock::Clock;
+
+#[blaze_sim_test::test]
+fn keeps_what_it_committed(_cx: &Cx, clock: Clock) {
+    let _ = clock;
+}

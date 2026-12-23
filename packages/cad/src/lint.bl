@@ -128,7 +128,7 @@ pub struct LintOpts {
 }
 
 /// Deterministic craftsmanship lint report (zero stored allocators).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct LintReport {
     pub findings: FixedVec<LintFinding, MAX_LINT_FINDINGS>,
     pub total_found: u32,

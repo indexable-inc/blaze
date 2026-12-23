@@ -597,7 +597,8 @@ mod tests {
     use blaze_git::ObjectKind;
 
     use super::{Divergence, Oid, Path, PromptStyle, Repo, StatusOpts, format_status};
-    use blaze_entry::test::{BUDGET, expect_ok};
+    use blaze_sim_test::test::BUDGET;
+    use blaze_runtime::test::expect_ok;
     use blaze_file_system::{Content, Durable};
     use blaze_runtime::{io::{Io, Limits as IoLimits, SimWorld}, mem::TASK_FRAME};
 

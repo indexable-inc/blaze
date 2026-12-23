@@ -232,8 +232,11 @@ pub fn synthesize_cc0_pack<'a>(
     fn release(#[blaze::consumes] (maps, alloc): (PackTextures, Alloc<'_>)) {
         maps.drop_with(alloc);
     }
-    let empty = || OwnedTexture { width: resolution, height: resolution, pixels: cap::CompactVec::new() };
-    let maps = PackTextures { albedo: empty(), normal: empty(), orm: empty() };
+    let maps = PackTextures {
+        albedo: OwnedTexture { width: resolution, height: resolution, pixels: cap::CompactVec::new() },
+        normal: OwnedTexture { width: resolution, height: resolution, pixels: cap::CompactVec::new() },
+        orm: OwnedTexture { width: resolution, height: resolution, pixels: cap::CompactVec::new() },
+    };
     let mut pack = SynthesizedPack(LinearGuard::new((maps, alloc), release));
     let maps = &mut pack.0.0;
     with alloc = alloc {
