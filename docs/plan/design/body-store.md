@@ -130,6 +130,26 @@ own lock file. A build unit misses when no earlier root had it:
 A finer key can save at most the step from the second row to the last: 4.4% of the units, 6.2% over all 5,000. Of
 3,830 crates with features, 3,284 have one key. Outputs of build scripts were not in the count and can add misses.
 
+## Would stored instances be found by other crates
+
+Seldom. Measured on 2026-12-22: machine code of 53 crates around arrow, datafusion and lance, each root with its own
+lock file, 10.9 million instances. A repeat is an instance that another program of the set has under the same key. The
+saving is what is left after taking an instance costs its median, so it comes on top of today's sharing in one process.
+
+| key | instances that repeat | saves of all instructions | of it, a dependency of the set has the record |
+|---|---|---|---|
+| the crate's key, one job | 5.2 of 9.9 million | 7.4% | not known |
+| the crate's key, three jobs | 5.5 of 10.9 million | 9.9% | 6.0% |
+| the crate's name, any version and features: a bound that no correct key reaches | 8.9 of 10.9 million | 64.2% | 64.3% |
+
+- For most edges the record does not exist when the later crate asks. `lance` takes 26 programs of the set below it and
+  finds 0.4 of its 627 G instructions there. Its lock file gives those crates other features or other versions.
+- `CARGO_PRIMARY_PACKAGE` is part of a root's key, so a crate that was built as a root never has the key it has as a
+  dependency. The run with three jobs left it out. The run with one job had it and found next to nothing on edges.
+- A second build of the same root is the case that pays: 85% of the instructions are in instances that name no item of
+  the root (2,174 of 2,562 G).
+- Ranks 1-300 are not measured.
+
 ## Limits
 
 - The key holds absolute directories: published crates are shared, two checkouts of one path dependency are not.
