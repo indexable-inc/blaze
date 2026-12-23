@@ -477,7 +477,7 @@ const Packet = struct {
                 },
                 // Canonicalizing a scaled address can leave an unused shift.
                 // The backwards walk still rejects shifts reaching stored data.
-                .shl, .add, .sub, .mul, .bit_xor, .bit_and, .bit_or, .fadd => {},
+                .shl, .add, .sub, .mul, .bit_xor, .bit_and, .bit_or, .fadd, .reinterpret => {},
                 else => return null,
             }
         }
@@ -507,8 +507,16 @@ const Packet = struct {
             const x = f.insts.get(id);
             switch (x.op) {
                 .load64, .load32, .load16, .load8, .const_u64 => {},
+                .reinterpret => {
+                    // A scalar load carries its bits in a word. The packet
+                    // already has that layout when the float fills one lane.
+                    const from = f.insts.items(.ty)[x.lhs];
+                    const float = if (from == .u64) x.ty else if (x.ty == .u64) from else return null;
+                    if (!float.isFloat() or float.byteWidth() != p.size) return null;
+                    p.mark(x.lhs);
+                },
                 .add, .sub, .mul, .bit_xor, .bit_and, .bit_or, .fadd => {
-                    if (x.op == .fadd and p.size != 8) return null;
+                    if (x.op == .fadd and x.ty.byteWidth() != p.size) return null;
                     if (x.op == .mul and p.size == 1) return null;
                     p.mark(x.lhs);
                     p.mark(x.rhs);
@@ -623,6 +631,10 @@ const Packet = struct {
                 .const_u64 => {},
                 else => {
                     if (p.live[offset] == none) continue;
+                    if (x.op == .reinterpret) {
+                        p.slots[offset] = p.slot(x.lhs).*;
+                        continue;
+                    }
                     const op: ssa.VectorOp = switch (x.op) {
                         .add => p.laneAdd(),
                         .sub => switch (p.size) {
@@ -639,7 +651,7 @@ const Packet = struct {
                             8 => .vmul_u64x2,
                             else => unreachable,
                         },
-                        .fadd => .vadd_f64x2,
+                        .fadd => if (p.size == 4) .vadd_f32x4 else .vadd_f64x2,
                         .bit_xor => .vxor128,
                         .bit_and => .vand128,
                         else => unreachable,
@@ -1855,4 +1867,44 @@ test "autovec defers embedded NEON reductions and unrolls multiple sequential em
             );
         }
     }
+}
+
+test "autovec adds two f32 views with a shared count" {
+    const a = std.testing.allocator;
+    var b = try Builder.init(a, "add", &.{ .ptr, .ptr, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const dst = try b.param(0);
+    const src = try b.param(1);
+    const len = try b.param(2);
+    const one = try b.constU64(1);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    try b.branch(try b.cmp(.cmp_ult, i, len), body, exit);
+    b.switchToBlock(body);
+    const out = try b.gep(dst, i, 4);
+    const x = try b.reinterpret(try b.load32(out, 0), .f32);
+    const y = try b.reinterpret(try b.load32(try b.gep(src, i, 4), 0), .f32);
+    try b.store32(out, try b.reinterpret(try b.fadd(x, y), .u64), 0);
+    try b.writeVar(0, body, try b.add(i, one));
+    try b.jump(head);
+    b.switchToBlock(exit);
+    try b.ret(i);
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const id = try m.addFunction(a, try b.finish());
+    const f = &m.functions.items[id];
+    f.param_noalias_mask = 1;
+    try std.testing.expect(try unroll(a, f, a));
+    try @import("validate.zig").validateModule(a, &m);
+    for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
+        if (op == .vector and ssa.VectorOp.decode(aux) == .vadd_f32x4) return;
+    }
+    return error.TestExpectedEqual;
 }
