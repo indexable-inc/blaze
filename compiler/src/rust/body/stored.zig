@@ -300,7 +300,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
             } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
         } else {
             const faults = try q.a.alloc(Checked.Fault, b.t.faults.len);
-            for (faults, b.t.faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member };
+            for (faults, b.t.faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = if (f.code == .sealed_field) q.text(f.name) else try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member };
             out.* = .{ .faults = faults };
             final = q.cycles == cycles;
         }

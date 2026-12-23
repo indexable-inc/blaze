@@ -62,7 +62,7 @@ pub fn check(c: anytype, t: *const typed.Typed) !?typed.Fault {
             }
         } else {
             // Rust checks the constructor even if a rest skips every field.
-            if (c.b.edition != .blaze2027 and fields.len != 0) return .{ .origin = c.b.pat_origins[i], .code = .private_constructor };
+            if (!sealed.blaze(c) and fields.len != 0) return .{ .origin = c.b.pat_origins[i], .code = .private_constructor };
             const children = c.b.list(node.tuple_struct.elems);
             var j: usize = 0;
             for (children) |child| {
