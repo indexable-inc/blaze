@@ -1240,10 +1240,11 @@ test "rust.names no_implicit_prelude leaves the crates and the compiler's macros
         // The number of faults in edition 2021 and in 2015, as rustc counts errors.
         .{ "#![no_std] #![no_implicit_prelude] const A: ::provider::X = line!();", 0, 0 },
         .{ "#![no_std] #![no_implicit_prelude] const A: X = line!();", 1, 1 },
-        .{ "#![no_std] #![no_implicit_prelude] fn f() { own!() }", 1, 0 },
+        .{ "#![no_std] #![no_implicit_prelude] fn f() { own!() }", 1, 1 },
+        .{ "#![no_std] #![no_implicit_prelude] #[macro_use] extern crate provider as p; fn f() { own!() }", 1, 0 },
         .{ inside ++ "const A: ::provider::X = line!(); } } const B: X = own!();", 0, 0 },
         .{ inside ++ "const A: X = line!(); } }", 1, 1 },
-        .{ inside ++ "fn f() { own!() } } }", 1, 0 },
+        .{ inside ++ "fn f() { own!() } } }", 1, 1 },
     }) |row| inline for (.{ ids.Edition.rust2021, ids.Edition.rust2015 }, .{ row[1], row[2] }) |edition, faults| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();

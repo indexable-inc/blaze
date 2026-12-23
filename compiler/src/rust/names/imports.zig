@@ -208,7 +208,7 @@ pub const Table = struct {
     underscore: Symbol,
     prelude: ?Def = null,
     macro_prelude: ?Def = null,
-    /// Edition 2015, where `no_implicit_prelude` leaves the macros of `#[macro_use]`.
+    /// Edition 2015, where `no_implicit_prelude` leaves the macros of a `#[macro_use]` in the source, not the library's.
     old_macros: bool = false,
     macro_imports: Map(Symbol, Def) = .empty,
     /// Without a row: a macro of the compiler, which says its sort itself.
@@ -591,8 +591,7 @@ pub const Table = struct {
             }
             if (result == null and lexical and i == 0 and ns == .macros and t.macro_prelude != null and q.use == null) {
                 key.scope = t.macro_prelude.?;
-                result = t.fits(q, try t.read(key, null));
-                if (!t.old_macros) result = t.fromPrelude(q, result);
+                result = t.fromPrelude(q, t.fits(q, try t.read(key, null)));
             }
             if (result == null and i == 0 and lexical and ns == .types and q.use != null) {
                 const word = t.symbols.get(first);
