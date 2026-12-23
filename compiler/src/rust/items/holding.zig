@@ -36,6 +36,12 @@ const Node = struct {
     parts: struct { start: u32 = 0, len: u32 = 0 } = .{},
     /// What its marks and parts were read from, then those of its parts.
     from: reads.Ref = .none,
+    fn inherit(n: *Node, part: Bits) bool {
+        const joined = n.held.join(part);
+        if (joined == n.held) return false;
+        n.held = joined;
+        return true;
+    }
     pub fn bits(n: Node) Bits {
         return n.mark.join(n.held);
     }
@@ -178,7 +184,7 @@ pub const Holding = struct {
         for (h.nodes.items[base..], base..) |*node, id| {
             for (h.parts(@intCast(id))) |p| {
                 if (p.node < base) {
-                    node.held = node.held.join(h.nodes.items[p.node].bits());
+                    _ = node.inherit(h.nodes.items[p.node].bits());
                     continue;
                 }
                 try links.append(a, .{ .owner = @intCast(id), .next = heads[p.node - base] });
@@ -191,10 +197,7 @@ pub const Holding = struct {
             var l = heads[id - base];
             while (l != none) : (l = links.items[l].next) {
                 const owner = &h.nodes.items[links.items[l].owner];
-                const joined = owner.held.join(bits);
-                if (joined == owner.held) continue;
-                owner.held = joined;
-                try work.append(a, links.items[l].owner);
+                if (owner.inherit(bits)) try work.append(a, links.items[l].owner);
             }
         }
     }
