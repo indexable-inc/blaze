@@ -44,6 +44,46 @@ const Item = @FieldType(ty.Kind, "fn_def");
 /// A function with its arguments. `env` has what is known of the type parameters in them.
 const Key = struct { term: T, env: T };
 
+pub const Signature = struct {
+    bits: row.Row,
+    unknown: bool,
+
+    pub fn from(found: Rows, extra: row.Row) Signature {
+        var bits = extra;
+        for (std.enums.values(symbols.Effect)) |e| {
+            if (found.yes & bit(e) == 0) continue;
+            bits |= row.bit(switch (e) {
+                .panics => .panic,
+                .allocates => .alloc,
+                .blocks => .block,
+                .files, .network, .clock, .environment, .process, .random => .io,
+                .abort => .diverge,
+            });
+        }
+
+        return .{ .bits = bits, .unknown = found.perhaps != 0 };
+    }
+};
+
+/// One root, including all of its callees, unwind paths and cycles.
+pub fn signatureOf(backing: A, q: *Database.Worker, ts: ty.Types, cache: *types.solve.Cache, term: T, bounds: ?Def) anyerror!Signature {
+    var arena: std.heap.ArenaAllocator = .init(backing);
+    defer arena.deinit();
+    var extra: row.Row = 0;
+    var ask: Effects = .{
+        .a = arena.allocator(),
+        .q = q,
+        .ts = ts,
+        .cache = cache,
+        .keep = null,
+        .signature = &extra,
+    };
+    const root = try ask.node(term, if (bounds) |d| try ask.given(d) else T.no_args);
+    const found = (try ask.finish(backing))[@backingInt(root)];
+
+    return .from(found, extra);
+}
+
 pub const Effects = struct {
     a: A,
     q: *Database.Worker,
