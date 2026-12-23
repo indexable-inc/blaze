@@ -16,7 +16,7 @@ pub const description =
     \\
     \\Declarations stay for later calls; computed values do not. A failed cell changes nothing.
     \\
-    \\Unlike Rust: where + - * may overflow, write checked_mul, wrapping_add and so on. Methods take `self`, `mut self` or `move self`, never `&self`. A parameter only looks at its argument unless marked: fn f(mut a: A, move b: B), called f(mut a, move b).
+    \\Unlike Rust: + - * never wrap; a result that does not fit stops the cell with a panic, in every build. Methods take `self`, `mut self` or `move self`, never `&self`. A parameter only looks at its argument unless marked: fn f(mut a: A, move b: B), called f(mut a, move b).
     \\
     \\Project, one direct call each: project.check() has a row for each error, project.build(), project.test("name") runs tests whose name has that text, project.sig("module::item") shows a signature. Narrow rows with .where(.code == "E0507"), .sort(.line), .take(20). ls(dir) and walk(dir) have name, path, size, is_dir.
     \\

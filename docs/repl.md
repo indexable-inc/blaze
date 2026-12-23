@@ -12,8 +12,8 @@ let n = 84
 half(n)
 ```
 
-The last cell prints `42`. Cells follow `blaze-2027`, where arithmetic that may overflow is an error, so
-`fn double(x: i32) -> i32 { x + x }` is refused.
+The last cell prints `42`. Cells follow `blaze-2027`, so `n + n` gives the right number or stops the cell
+with a panic; it never wraps.
 
 Open braces, parentheses and brackets continue a cell
 on the next line. Use Up and Down to recall lines, Left and Right to edit,

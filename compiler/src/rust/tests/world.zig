@@ -373,6 +373,22 @@ test "rust.world what only a build with checks does is not counted in callees" {
     try std.testing.expectEqualStrings("panics @split: call, crate::split\n", try r.facts(a, "crate::over"));
 }
 
+test "rust.world in the blaze edition every build has the overflow checks, so callers count them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try Records.inEdition(a,
+        \\fn add(a: i32, b: i32) -> i32 { a + b }
+        \\fn run() -> i32 { add(1, 2) }
+        \\fn small(a: u32) -> u32 { a % 8 + 1 }
+        \\fn over() -> u32 { small(2) }
+    , .blaze2027);
+    try std.testing.expectEqualStrings("panics @+: overflow of add\n", try r.facts(a, "crate::add"));
+    try std.testing.expectEqualStrings("panics @add: call, crate::add\n", try r.facts(a, "crate::run"));
+    try std.testing.expectEqualStrings("", try r.facts(a, "crate::small"));
+    try std.testing.expectEqualStrings("", try r.facts(a, "crate::over"));
+}
+
 test "rust.world associated types have refs, and the end of a type parameter is unknown" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
