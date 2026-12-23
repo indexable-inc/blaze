@@ -76,17 +76,21 @@ fn constant(sink: anytype, op: g.Operand) !void {
     if (op == .constant) try sink.constant(op.constant);
 }
 
-/// Whether a value of type `t` shows a function that nobody can name: a pointer or a `dyn`.
-pub fn hides(ts: ty.Types, t: ty.Ty) bool {
+/// Whether a value made from bits can be a function that nobody made: `to` has a pointer to one or a `dyn`, and `from`
+/// has none, not even behind a pointer. An address of a place is none, since who filled the place made what is there.
+pub fn conjures(ts: ty.Types, from: ty.Ty, to: ty.Ty) bool {
+    return hides(ts, to, false) and !hides(ts, from, true);
+}
+fn hides(ts: ty.Types, t: ty.Ty, places: bool) bool {
     return switch (ts.get(t)) {
         .fn_ptr, .dynamic => true,
-        inline .ref, .ptr => |x| ts.tag(x.ty) == .dynamic,
-        inline .array, .slice => |x| hides(ts, x.elem),
+        inline .ref, .ptr => |x| if (places) hides(ts, x.ty, places) else ts.tag(x.ty) == .dynamic,
+        inline .array, .slice => |x| hides(ts, x.elem, places),
         .tuple => |x| for (ts.items(x.elems)) |e| {
-            if (hides(ts, e.term())) break true;
+            if (hides(ts, e.term(), places)) break true;
         } else false,
         .adt => |x| for (ts.items(x.args)) |e| {
-            if (e.sort == .ty and hides(ts, e.term())) break true;
+            if (e.sort == .ty and hides(ts, e.term(), places)) break true;
         } else false,
         else => false,
     };

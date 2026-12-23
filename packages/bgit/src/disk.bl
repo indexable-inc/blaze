@@ -2655,7 +2655,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let root = std::env::temp_dir().join(format!("bgit-publish-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let _removed = crate::removed::Removed(root.clone());
         let path = root.join("script.sh");
         let sibling = root.join("script.tmp.bgit");
         fs::write(&sibling, b"untouched").unwrap();
@@ -2680,7 +2680,7 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("bgit-wal-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let _removed = crate::removed::Removed(root.clone());
         let erased = Erased::new(Global);
         let alloc = erased.handle();
         let mut store = BgitVfsDiskStore::init(&root, alloc).unwrap();
@@ -2750,7 +2750,7 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("bgit-slab-race-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let _removed = crate::removed::Removed(root.clone());
         fs::write(root.join("VERSION"), b"something else").unwrap();
         fs::write(root.join("refs.bgref"), b"tracked").unwrap();
         let erased = Erased::new(Global);
@@ -2776,7 +2776,7 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("bgit-list-objects-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let _removed = crate::removed::Removed(root.clone());
         let erased = Erased::new(Global);
         let alloc = erased.handle();
         let mut store = BgitDiskStore::init(&root, alloc).unwrap();
@@ -2820,7 +2820,7 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("bgit-rm-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let _removed = crate::removed::Removed(root.clone());
         let root = fs::canonicalize(&root).unwrap();
         let erased = Erased::new(Global);
         let alloc = erased.handle();
@@ -2847,7 +2847,7 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("bgit-stash-log-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let _removed = crate::removed::Removed(root.clone());
         let erased = Erased::new(Global);
         let alloc = erased.handle();
         drop(BgitDiskStore::init(&root, alloc).unwrap());
@@ -2879,11 +2879,7 @@ mod tests {
         if root.exists() {
             fs::remove_dir_all(&root).unwrap();
         }
-        defer {
-            if root.exists() {
-                fs::remove_dir_all(&root).unwrap();
-            }
-        }
+        let _removed = crate::removed::Removed(root.clone());
         fs::create_dir_all(root.join(".git/refs")).unwrap();
         fs::write(root.join(".git/refs/heads"), b"planted").unwrap();
         let ref_path = root.join(".git/refs/heads/main");
@@ -2910,7 +2906,7 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("bgit-import-head-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let _removed = crate::removed::Removed(root.clone());
         fs::create_dir_all(root.join("src/.git/objects")).unwrap();
         fs::write(root.join("src/.git/HEAD"), b"truncated\n").unwrap();
         let erased = Erased::new(Global);
@@ -2929,7 +2925,7 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("bgit-stale-tx-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        defer { fs::remove_dir_all(&root).unwrap(); }
+        let _removed = crate::removed::Removed(root.clone());
         let erased = Erased::new(Global);
         let run = |args: &[&str]| crate::run_bgit_in_process(args, &root, false, erased.handle());
         fs::write(root.join("input"), b"outside edit").unwrap();

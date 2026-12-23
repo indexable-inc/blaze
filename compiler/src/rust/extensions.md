@@ -147,6 +147,12 @@ uses `(opaque "why" (ROW))` for statements, loops, matches, assignments, `return
 - An unmarked struct or tuple ends field by field, in declaration order, and each
   linear field finds its own context. Arrays, enums, types with `Drop` and
   marked types cannot use this field-by-field teardown.
+- [The context is the one named binding in scope that fits](tests/linear.zig). A binding that a later one of the
+  same name hides is no choice, and neither is a second name for the same unchanging value, as in
+  `with alloc = scratch`.
+- [A call that says it cannot panic](tests/linear.zig), by `nopanic`, `pure` or a row without `panic`, owes nothing on
+  a way out by a panic. So a value may live across it with several contexts in scope. A method of a
+  trait does not count, since its impl is not known yet.
 - [`#[blaze::consumes]` on the destructor](tests/linear_library.zig) promises
   to end the linear fields of an unmarked owner without `DropWith`, including
   on error exits. This is trusted. Type arguments and `must_handle` errors

@@ -284,6 +284,22 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> AtomicRefUpdateMachine<'io, 'a, P> {
             }
         }
     }
+
+    /// Asks `first` now and the two of `rest` after it, then fails with `message`.
+    fn clean_up(
+        dir: Dir<'io, ReadWrite>,
+        bytes: u64,
+        plant: P,
+        first: FsRequest<'io, 'a>,
+        rest: (Option<FsRequest<'io, 'a>>, Option<FsRequest<'io, 'a>>),
+        message: &'static str,
+    ) -> Turn<Self, FsRequest<'io, 'a>, RefUpdated, RefUpdateError> {
+        let (pending, second) = rest;
+        Turn::Ask {
+            request: first,
+            next: Self { dir, bytes, state: State::ClosingUnexpected { pending, second, message }, plant },
+        }
+    }
 }
 
 impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine<'io, 'a, P> {
@@ -554,9 +570,15 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                     }
                 }
             },
-            (State::ClosingBeforeRename { lock, .. }, FsAnswer::Closed(Err(err)))
-            | (State::Renaming { lock, .. }, FsAnswer::Renamed(Err(err)))
-            | (State::SyncingDir { lock, .. }, FsAnswer::SyncedDir(Err(err))) => {
+            // Three arms: as one with `|`, the compiler no longer knows which answer it was, and
+            // takes it for one that still holds a file.
+            (State::ClosingBeforeRename { lock, .. }, FsAnswer::Closed(Err(err))) => {
+                Self::unlock_or_fail_on_error(dir, bytes, plant, lock, err)
+            }
+            (State::Renaming { lock, .. }, FsAnswer::Renamed(Err(err))) => {
+                Self::unlock_or_fail_on_error(dir, bytes, plant, lock, err)
+            }
+            (State::SyncingDir { lock, .. }, FsAnswer::SyncedDir(Err(err))) => {
                 Self::unlock_or_fail_on_error(dir, bytes, plant, lock, err)
             }
             (State::Renaming { ref_path, lock, sync_dir }, FsAnswer::Renamed(Ok(()))) => {
@@ -656,42 +678,16 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                     | State::UnlockingOnCancel { .. } => (None, None),
                 };
                 let r3 = cleanup_unexpected_answer(answer);
-                // Pack up to 3 cleanup requests into `(first, pending, second)`.
-                let (first, pending, second) = match (r1, r2, r3) {
-                    (Some(a), b, c) => (Some(a), b, c),
-                    (None, Some(b), c) => (Some(b), c, None),
-                    (None, None, Some(c)) => (Some(c), None, None),
-                    (None, None, None) => (None, None, None),
-                };
-                match (first, pending, second) {
-                    (Some(req), pending, second) => Turn::Ask {
-                        request: req,
-                        next: Self {
-                            dir,
-                            bytes,
-                            state: State::ClosingUnexpected { pending, second, message: MSG },
-                            plant,
+                // Up to three cleanup requests: one is asked now, the others wait in the state.
+                match r1 {
+                    Some(first) => Self::clean_up(dir, bytes, plant, first, (r2, r3), MSG),
+                    None => match r2 {
+                        Some(first) => Self::clean_up(dir, bytes, plant, first, (r3, None), MSG),
+                        None => match r3 {
+                            Some(first) => Self::clean_up(dir, bytes, plant, first, (None, None), MSG),
+                            None => Turn::Fail(RefUpdateError::UnexpectedState(MSG)),
                         },
                     },
-                    (None, Some(req), second) => Turn::Ask {
-                        request: req,
-                        next: Self {
-                            dir,
-                            bytes,
-                            state: State::ClosingUnexpected { pending: None, second, message: MSG },
-                            plant,
-                        },
-                    },
-                    (None, None, Some(req)) => Turn::Ask {
-                        request: req,
-                        next: Self {
-                            dir,
-                            bytes,
-                            state: State::ClosingUnexpected { pending: None, second: None, message: MSG },
-                            plant,
-                        },
-                    },
-                    (None, None, None) => Turn::Fail(RefUpdateError::UnexpectedState(MSG)),
                 }
             }
         }
