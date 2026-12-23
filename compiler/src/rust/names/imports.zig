@@ -60,6 +60,8 @@ const Module = struct {
     associated: bool = false,
     parent: Def = .none,
     block: bool = false,
+    /// `#![no_implicit_prelude]`, which also holds for the modules inside.
+    bare: bool = false,
     keys: List(Key) = .empty,
     globs: List(u32) = .empty,
 };
@@ -177,6 +179,8 @@ pub const Table = struct {
     underscore: Symbol,
     prelude: ?Def = null,
     macro_prelude: ?Def = null,
+    /// Edition 2015, where `no_implicit_prelude` leaves the macros of `#[macro_use]`.
+    old_macros: bool = false,
     macro_imports: Map(Symbol, Def) = .empty,
     /// Without a row: a macro of the compiler, which says its sort itself.
     sorts: Map(Def, Sort) = .empty,
@@ -224,6 +228,19 @@ pub const Table = struct {
         const m = try t.ensureModule(def);
         m.parent = parent;
         m.block = true;
+    }
+
+    pub fn withoutPrelude(t: *const Table, def: Def) bool {
+        var scope = def;
+        while (t.home(scope).modules.get(scope)) |m| : (scope = m.parent) if (m.bare) return true;
+        return false;
+    }
+
+    /// As in rustc, a module without the prelude still has the macros of the compiler from it.
+    fn fromPrelude(t: *const Table, q: Search, found: ?Binding) ?Binding {
+        const b = found orelse return null;
+        if (q.ns == .macros and !t.home(b.def).sorts.contains(b.def)) return b;
+        return if (t.withoutPrelude(q.scope)) null else b;
     }
 
     pub fn enclosingModule(t: *const Table, def: Def) Def {
@@ -505,14 +522,16 @@ pub const Table = struct {
             }
             if (result == null and lexical and i == 0 and ns == .macros and q.use == null) {
                 if (t.macro_imports.get(key.name)) |d| result = t.fits(q, .{ .def = d, .vis = .{ .restricted = t.root } });
+                if (!t.old_macros) result = t.fromPrelude(q, result);
             }
             if (result == null and lexical and i == 0 and t.prelude != null) {
                 key.scope = t.prelude.?;
-                result = t.fits(q, try t.read(key, q.use));
+                result = t.fromPrelude(q, t.fits(q, try t.read(key, q.use)));
             }
             if (result == null and lexical and i == 0 and ns == .macros and t.macro_prelude != null and q.use == null) {
                 key.scope = t.macro_prelude.?;
                 result = t.fits(q, try t.read(key, null));
+                if (!t.old_macros) result = t.fromPrelude(q, result);
             }
             if (result == null and i == 0 and lexical and ns == .types and q.use != null) {
                 const word = t.symbols.get(first);
