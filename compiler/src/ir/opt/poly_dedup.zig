@@ -35,7 +35,7 @@ fn columns(f: *const ssa.Function) Columns {
     comptime {
         if (@import("builtin").cpu.arch.endian() != .little or
             @sizeOf(ssa.BlockInfo) != 16 or @sizeOf(ssa.PhiIncoming) != 8 or
-            @typeInfo(ssa.Function).@"struct".field_names.len != 13 or
+            @typeInfo(ssa.Function).@"struct".field_names.len != 14 or
             @typeInfo(ssa.Inst).@"struct".field_names.len != 5)
             @compileError("review SSA body key layout");
     }
