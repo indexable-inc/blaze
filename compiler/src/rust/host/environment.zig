@@ -126,7 +126,7 @@ test "rust.host script environment carries direct links across a target edge" {
             .edges = &.{},
         },
     };
-    const list = try units.emit(a, &nodes, .{});
+    const list = try units.emit(a, &nodes, .own);
     const dir = if (@import("builtin").os.tag == .windows) "C:\\bin" else "/bin";
     var runtime = Runtime{
         .out_dir = dir,

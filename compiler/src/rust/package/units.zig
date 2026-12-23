@@ -277,23 +277,23 @@ test "rust.package units order scripts, libraries, binaries and dev cycles" {
         },
     };
     const expect = std.testing.expect;
-    const result = try emit(a, &nodes, .{});
+    const result = try emit(a, &nodes, .own);
     try expect(result.len == 4 and result[1].host and result[2].build_script == 1);
     try std.testing.expectEqualStrings("build_tool", result[1].dependencies[0].extern_name);
     try expect(result[2].dependencies.len == 0 and result[3].dependencies[0].unit == 2);
     for (result[1].run_env) |v| {
         if (std.mem.eql(u8, v.name, "CARGO_FEATURE_A_B")) break;
     } else return error.MissingBuildFeature;
-    const tests = try emit(a, &nodes, .{ .testing = true });
+    const tests = try emit(a, &nodes, .{ .host = m.machine, .target = m.machine, .testing = true });
     try expect(tests.len == 5 and tests[4].harness);
     try std.testing.expectEqualStrings("tool_impl", tests[4].dependencies[0].extern_name);
     nodes[0].pkg.deps = &.{ nodes[0].pkg.deps[0], .{ .name = "tool", .package = "tool", .renamed = true, .kind = .dev } };
-    try std.testing.expectEqualStrings("tool", (try emit(a, &nodes, .{ .testing = true }))[4].dependencies[0].extern_name);
+    try std.testing.expectEqualStrings("tool", (try emit(a, &nodes, .{ .host = m.machine, .target = m.machine, .testing = true }))[4].dependencies[0].extern_name);
     nodes[1].pkg.deps = &.{.{ .name = "app", .package = "app" }};
     nodes[1].edges = &.{.{ .dep = 0, .node = 0 }};
-    try std.testing.expectError(error.PackageCycle, emit(a, &nodes, .{}));
+    try std.testing.expectError(error.PackageCycle, emit(a, &nodes, .own));
     nodes[0].edges = nodes[0].edges[1..];
-    _ = try emit(a, &nodes, .{ .testing = true });
+    _ = try emit(a, &nodes, .{ .host = m.machine, .target = m.machine, .testing = true });
     var buf: [2048]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buf);
     try debug(result, &writer);
@@ -303,7 +303,7 @@ test "rust.package units order scripts, libraries, binaries and dev cycles" {
 test "rust.package scripts compile for host and query target" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const opts = m.Options{ .target = "x86_64-unknown-linux-gnu" };
+    const opts = m.Options{ .host = "aarch64-apple-darwin", .target = "x86_64-unknown-linux-gnu" };
     const nodes = [_]m.Node{.{
         .pkg = .{
             .name = "cross",
@@ -363,7 +363,7 @@ test "rust.package a package for the host and the program is one crate where bot
             .{ .pkg = both, .root = false, .host = false, .features = &.{}, .edges = &.{} },
             .{ .pkg = both, .root = false, .host = true, .features = features, .edges = &.{} },
         };
-        const units = try emit(a, &nodes, .{});
+        const units = try emit(a, &nodes, .own);
         try std.testing.expectEqual(count, units.len);
         const app_lib = units[units.len - 1];
         const own = app_lib.dependencies[0].unit;

@@ -96,7 +96,7 @@ pub const Ask = struct { root: S, options: graph.Options };
 
 pub fn here(a: A, roots: []const names.Package, target: S) ![]const Ask {
     const list = try a.alloc(Ask, roots.len);
-    for (list, roots) |*to, pkg| to.* = .{ .root = pkg.root, .options = .{ .use_lock = false, .target = target } };
+    for (list, roots) |*to, pkg| to.* = .{ .root = pkg.root, .options = .{ .use_lock = false, .host = graph.machine, .target = target } };
     return list;
 }
 

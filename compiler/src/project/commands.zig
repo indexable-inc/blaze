@@ -26,6 +26,7 @@ const mono = @import("../rust/mono/mod.zig");
 const confined = @import("confined.zig");
 const remote = @import("../rust/package/gh_fetch.zig");
 const executable = @import("../codegen/executable.zig");
+const graph = @import("../rust/package/mod.zig");
 const Target = executable.Target;
 const pool = @import("../fast/work_pool.zig");
 const now = @import("../accel/platform.zig").now;
@@ -144,7 +145,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     var cache = try project.registry(a, io, how.until);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
-    const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple(), .testing = how.tests, .features = how.features, .all_features = how.all_features };
+    const options: graph.Options = .{ .host = graph.machine, .target = target.triple(), .testing = how.tests, .features = how.features, .all_features = how.all_features };
     if (!builtin.is_test) try inputs.need(a, io, pins.library, try session.pinned(a), w);
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
@@ -316,8 +317,8 @@ pub fn keep(l: *Library, w: *Io.Writer) void {
     if (l.keep(general)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
 }
 
-/// What `check` checks for. A system without native programs has the answers of Apple silicon, like the ladder.
-pub const checked: Target = Target.host orelse .aarch64_macos;
+/// What `check` checks for.
+pub const checked: Target = Target.parse(graph.machine).?;
 
 /// Why a package was not looked at. What this machine lacks is named with the place where it belongs.
 fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
@@ -1190,7 +1191,7 @@ test "rust.check a program that uses std runs" {
     defer lease.release();
     var out = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
-    var lib = try Library.open(a, general, t.io, source, .{ .host = checked.triple(), .target = host.triple() }, null, lease.pool);
+    var lib = try Library.open(a, general, t.io, source, .to(host.triple()), null, lease.pool);
     _ = try lib.index(a, general, @intCast(lease.pool.threadCount()));
     const file = try std.fs.path.join(a, &.{ dir, "hello" });
     const made = try make(a, t.io, dir, &lib, .{ .dir = try std.fs.path.join(a, &.{ dir, "hello.rs" }), .output = file, .target = host }, lease.pool, &out.writer);
@@ -1203,6 +1204,21 @@ test "rust.check a program that uses std runs" {
         "panic at line 21\ndrop thread\nSome(\"told 3\")\n" ++
         "panic at line 23\ndrop outer\nSome(\"in\")\n", got.stdout);
     try @import("../fast/exits.zig").expect(a, file, &.{ "one", "two" }, got.term, 37);
+    // Scripts ask about this machine, by its name or without one. What they ask is like the question of anyhow.
+    var live: @import("scripts.zig").Live = undefined;
+    live.probes = true;
+    live.library = &lib;
+    live.others = .empty;
+    const prober: @import("prober.zig").Prober = .{ .io = t.io, .source = source, .context = &live, .library = @import("scripts.zig").Live.probed };
+    const args = [_]S{ "--edition=2021", "--crate-name=asked", "--crate-type=lib", "--emit=dep-info,metadata", "--out-dir", "/out/probe", "/source/asked.rs", "--target", graph.machine };
+    const works = "#![feature(error_generic_member_access)]\nuse std::{backtrace::Backtrace, error::Request};\npub fn give<'a>(r: &mut Request<'a>, b: &'a Backtrace) { r.provide_ref(b); }\n";
+    for ([_]S{ works, works ++ "pub fn no() -> u8 { Backtrace::missing() }\n" }, [_]std.meta.Tag(@import("../rust/host/mod.zig").probes.Answer){ .stdout, .rejected }) |text, expected| {
+        for ([_][]const S{ &args, args[0 .. args.len - 2] }) |asked| {
+            const answer = try prober.compiler().answer(@constCast(&prober), a, .{ .host = graph.machine, .target = graph.machine, .args = asked, .files = &.{.{ .name = "/source/asked.rs", .text = text }} });
+            if (answer == .gap) std.debug.print("a probe has no answer: {s}\n", .{answer.gap});
+            try t.expectEqual(expected, std.meta.activeTag(answer));
+        }
+    }
 }
 
 test "rust.session a program that needs a system library that is not here is refused by its name" {

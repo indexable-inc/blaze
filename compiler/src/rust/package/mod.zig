@@ -145,6 +145,7 @@ fn readLock(a: A, io: std.Io, dir: S) !Lock {
     return Lock.parse(a, src);
 }
 pub const Options = m.Options;
+pub const machine = m.machine;
 pub const Together = m.Together;
 pub const resolve = solver.resolve;
 /// Borrows immutable sources and options. Unit emission can move across
@@ -290,7 +291,7 @@ test "rust.package backtrack a compatible selection and split build features" {
     try t.expectError(error.VersionConflict, resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .clash = &clash }));
     try t.expectEqualStrings("parent 0.1.0 needs child =1.0.0, which no version chosen for another package is: 1.1.0", clash);
     root.deps = &.{};
-    try t.expectError(error.UnknownFeature, resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .opts = .{ .features = &.{"absent"} }, .clash = &clash }));
+    try t.expectError(error.UnknownFeature, resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .opts = .{ .host = m.machine, .target = m.machine, .features = &.{"absent"} }, .clash = &clash }));
     try t.expectEqualStrings("parent 0.1.0 has no feature absent", clash);
 }
 
@@ -350,11 +351,11 @@ test "rust.package a published crate ignores its author's paths" {
     var c: Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = src_dir, .index_dir = "" };
     try c.headers.put(a, "middle", try index.parse(a, "{\"name\":\"middle\",\"vers\":\"1.0.0\",\"deps\":[{\"name\":\"inner\",\"req\":\"^1\",\"features\":[],\"optional\":false,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}],\"features\":{},\"yanked\":false}"));
     try c.headers.put(a, "inner", try index.parse(a, "{\"name\":\"inner\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{},\"yanked\":false}"));
-    const units = try plan(a, &c, try std.fs.path.join(a, &.{ src_dir, "outer-1.0.0" }), .{});
+    const units = try plan(a, &c, try std.fs.path.join(a, &.{ src_dir, "outer-1.0.0" }), .own);
     try t.expectEqual(3, units.len);
     var scratch = std.heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();
-    const saved = try snapshot(scratch.allocator(), &c, units[2].package.dir, .{});
+    const saved = try snapshot(scratch.allocator(), &c, units[2].package.dir, .own);
     _ = scratch.reset(.free_all);
     try t.expectEqualDeep(units, try saved.emit(scratch.allocator()));
 }

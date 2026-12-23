@@ -190,11 +190,11 @@ fn elsewhere(a: A, io: Io, registry: *graph.Cache, table: ledger.Table, chosen: 
     for (chosen) |pkg| {
         const root = table.getPtrConst(.corpus).getPtr(path.basename(pkg.root)) orelse continue;
         // The next score tries those again, and they can bring other crates.
-        const docs = if (root.class == .tried_features) try names.documented(a, registry, pkg.root, try registry.readPublished(pkg.root), .{ .use_lock = false }) else null;
+        const docs = if (root.class == .tried_features) try names.documented(a, registry, pkg.root, try registry.readPublished(pkg.root), .{ .use_lock = false, .host = graph.machine, .target = graph.machine }) else null;
         if (docs) |options| try list.append(a, .{ .root = pkg.root, .options = options });
         const manifest = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ pkg.root, "Cargo.toml" }), a, .limited(16 << 20));
         for (if (root.system.len != 0) &.{root.system} else try system.others(a, manifest, root, target)) |found| {
-            try list.append(a, .{ .root = pkg.root, .options = .{ .use_lock = false, .target = found } });
+            try list.append(a, .{ .root = pkg.root, .options = .{ .use_lock = false, .host = graph.machine, .target = found } });
             if (docs) |options| {
                 var there = options;
                 there.target = found;
@@ -239,7 +239,7 @@ pub fn run(gpa: A, io: Io, home: S, ranks: Ranks, programs: Programs, top: usize
     const setup: Setup = .{ .together = together, .home = builder.store.home, .tools = builder.store.tools, .library = builder.store.library, .earlier = builder.store.earlier, .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
     // Where the sources really lie.
     var src: S = undefined;
-    var queue = Queue{ .a = keep, .io = io, .w = w, .store = builder.store, .roots = if (ranks.first == 1) ranks.last else 0, .abroad = !std.mem.eql(u8, target, (graph.Options{}).target) };
+    var queue = Queue{ .a = keep, .io = io, .w = w, .store = builder.store, .roots = if (ranks.first == 1) ranks.last else 0, .abroad = !std.mem.eql(u8, target, graph.machine) };
     {
         var live: Live = undefined;
         const lease = try pool.acquirePool(io, threads);
@@ -262,7 +262,7 @@ pub fn run(gpa: A, io: Io, home: S, ranks: Ranks, programs: Programs, top: usize
         var registry: graph.Cache = .{ .until = graph.corpus_date, .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ dir, "index" }), .together = features };
         for (chosen) |pkg| {
             _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
-            try enqueue(&queue, scratch.allocator(), &cache, &registry, pkg.root, .{ .use_lock = false, .target = target }, programs);
+            try enqueue(&queue, scratch.allocator(), &cache, &registry, pkg.root, .{ .use_lock = false, .host = graph.machine, .target = target }, programs);
         }
         if (systems) |ledger_file| {
             const on_here = queue.plans.items.len;

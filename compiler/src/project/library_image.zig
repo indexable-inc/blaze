@@ -127,7 +127,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
     const Run = struct { code: S, mapped: bool, bodies: u32, instances: usize, refused: ?anyerror };
     const run = struct {
         fn run(mem: A, root: S, lib: S, program: S) !Run {
-            const place: Place = try .of(mem, t.io, root, lib, .{}, "");
+            const place: Place = try .of(mem, t.io, root, lib, .own, "");
             const Maker = struct {
                 a: A,
                 lib: S,
@@ -186,7 +186,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         try t.expectEqualSlices(u8, c.code, again.code);
     };
     // An image that is cut short or has a wrong byte is named, and the next one is whole.
-    const place: Place = try .of(a, io, home, dir, .{}, "");
+    const place: Place = try .of(a, io, home, dir, .own, "");
     for ([_]@FieldType(Place, "kind"){ .names, .library }) |kind| for ([_]enum { half, page, byte }{ .half, .page, .byte }) |damage| {
         const store = try place.open();
         defer store.close(io);
