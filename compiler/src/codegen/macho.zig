@@ -182,16 +182,18 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
         .frames_size = compiled.unwind.len,
         .personality = compiled.unwind.personality != null,
     } else null;
+    // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
+    if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
     const has_got = syms.len != 0 or pointers.len != 0 or compiled.unwind.personality != null;
-    var imports = try wire.Imports.init(allocator, syms, has_got, compiled.globals.len, thread_sections, unwind, compiled.sections, compiled.libraries, switch (kind) {
+    var imports = try wire.Imports.init(allocator, syms, has_got, compiled.globals.len, @max(compiled.globals_alignment, compiled.threads.alignment), thread_sections, unwind, compiled.sections, compiled.libraries, switch (kind) {
         .program => .program,
         .library => .{ .library = identifier },
     });
     defer imports.deinit(allocator);
-    // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
-    if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
     if (compiled.globals.len > std.math.maxInt(u32)) return error.ImageTooLarge;
-    const globals_size = wire.alignUp64(compiled.globals.len, wire.PAGE_SIZE);
+    const got_file_size = imports.links;
+    // To the end of their last page.
+    const globals_size = wire.alignUp64(got_file_size + compiled.globals.len, wire.PAGE_SIZE) - got_file_size;
     const code_off = imports.codeOffset();
     const code_end = code_off + payload.len + if (plan) |p| p.codeSize() else 0;
     if (unwind) |*u| {
@@ -203,7 +205,6 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
 
     // Chained binds have 24-bit ordinals and DYLD_CHAINED_IMPORT has 23-bit name offsets.
     if (syms.len > 1 << 24) return error.ImageTooLarge;
-    const got_file_size = wire.Image.linksSize(syms.len, thread_sections, unwind);
     var raw_bss: u64 = wire.PAGE_SIZE;
     if (@hasField(CompiledModule, "bss_size")) raw_bss = @max(raw_bss, @as(u64, compiled.bss_size));
     if (@hasField(CompiledModule, "globals_size")) raw_bss = @max(raw_bss, @as(u64, compiled.globals_size));
@@ -229,7 +230,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
     // A count and an offset for each segment, then a table for each that has pages with links.
     var chains: u32 = std.mem.alignForward(u32, starts_offset + 4 * (before + 2 + @as(u32, @intCast(imports.segments.len))), 8);
     const first_chain = chains;
-    const links_end = got_file_size + if (pointers.len == 0) 0 else (@as(u64, pointers[pointers.len - 1].at) / page + 1) * page;
+    const links_end = wire.alignUp64(got_file_size + if (pointers.len == 0) 0 else @as(u64, pointers[pointers.len - 1].at) + 8, page);
     const chainedPages = struct {
         fn of(segment: wire.Segment, end: u64) error{ImageTooLarge}!u16 {
             return std.math.cast(u16, (@min(segment.end, end) -| segment.start) / wire.PAGE_SIZE) orelse error.ImageTooLarge;
@@ -710,7 +711,8 @@ test "rust.code Mach-O initialized writable globals after GOT preserve literals 
             try std.testing.expectEqualStrings("__data", data.sectName());
             try std.testing.expectEqual(12, data.@"align");
             try std.testing.expectEqual(0, data.addr % 4096);
-            try std.testing.expectEqual(seg.fileoff + @as(u64, if (got) wire.PAGE_SIZE else 0), data.offset);
+            // The one imported address stands in the page before, as the alignment of the globals asks for no more.
+            try std.testing.expectEqual(seg.fileoff + @as(u64, if (got) 4096 else 0), data.offset);
             try std.testing.expect(data.offset + data.size <= seg.fileoff + seg.filesize);
             try std.testing.expectEqualSlices(u8, initial, image[data.offset..][0..data.size]);
             const bss = sections[sections.len - 1];

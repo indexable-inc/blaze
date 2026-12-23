@@ -163,7 +163,7 @@ pub const Segment = struct {
         if (start > links + globals - template) return error.UnsupportedSegment;
         // Globals of the compiler's own can stand before all sections.
         if (out.items.len != 0 and out.items[0].start != 0) try out.insert(a, 0, .{ .name = "__DATA_CONST", .start = 0, .end = out.items[0].start });
-        try out.append(a, .{ .name = "__DATA", .start = start, .end = links + alignUp64(globals, PAGE_SIZE) });
+        try out.append(a, .{ .name = "__DATA", .start = start, .end = alignUp64(links + globals, PAGE_SIZE) });
         return out.toOwnedSlice(a);
     }
 };
@@ -183,6 +183,8 @@ pub const Imports = struct {
     /// The libraries to load beside libSystem.
     paths: std.StringArrayHashMapUnmanaged(void),
     segments: []const Segment,
+    /// From the end of __TEXT to the globals: the addresses that the loader fills.
+    links: u64,
     commands: u32,
     /// Bytes of every symbol name and library path, with terminators.
     pool_size: u64,
@@ -191,11 +193,18 @@ pub const Imports = struct {
     pub const Kind = union(enum) { program, library: []const u8 };
     pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, UnsupportedSegment, UnsupportedLibrary, OutOfMemory };
 
-    /// `globals` is their size with the `threads` template at their end.
-    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, fixups: bool, globals: u64, threads: ?ThreadSections, unwind: ?UnwindSections, sections: []const ssa.Section, libraries: []const []const u8, kind: Kind) Error!Imports {
-        var self: Imports = .{ .ordinals = &.{}, .paths = .empty, .segments = &.{}, .commands = 0, .pool_size = 1 };
+    /// `globals` is their size with the `threads` template at their end, and `alignment` that of both.
+    pub fn init(a: std.mem.Allocator, symbols: []const []const u8, fixups: bool, globals: u64, alignment: u32, threads: ?ThreadSections, unwind: ?UnwindSections, sections: []const ssa.Section, libraries: []const []const u8, kind: Kind) Error!Imports {
+        var self: Imports = .{ .ordinals = &.{}, .paths = .empty, .segments = &.{}, .links = 0, .commands = 0, .pool_size = 1 };
         errdefer self.deinit(a);
-        self.segments = try Segment.all(a, sections, Image.linksSize(symbols.len, threads, unwind), globals, if (threads) |t| t.template else 0);
+        // Only a segment of the program's own has to start a page. Else the loader writes to a page that the program
+        // writes to anyway.
+        var unit: u64 = @max(alignment, 16);
+        for (sections) |s| if (s.global and s.len != 0 and !std.mem.eql(u8, s.segment, "__DATA")) {
+            unit = PAGE_SIZE;
+        };
+        self.links = alignUp64(Image.linksSize(symbols.len, threads, unwind), unit);
+        self.segments = try Segment.all(a, sections, self.links, globals, if (threads) |t| t.template else 0);
         self.ordinals = try a.alloc(u8, symbols.len);
         for (libraries) |path| _ = try self.load(a, path);
         for (symbols, self.ordinals) |symbol, *ordinal| {
@@ -442,12 +451,12 @@ pub const Image = struct {
     signature: Signature,
 
     pub fn globalsAddress(self: Image) u64 {
-        return PAGEZERO_SIZE + self.text_size + linksSize(self.symbols, self.threads, self.unwind);
+        return PAGEZERO_SIZE + self.text_size + self.imports.links;
     }
-    /// The pages of addresses that the loader fills, before the globals.
+    /// The bytes of addresses that the loader fills, before the globals.
     pub fn linksSize(symbols: usize, threads: ?ThreadSections, unwind: ?UnwindSections) u64 {
         const personality = unwind != null and unwind.?.personality;
-        return alignUp64(personalityAt(symbols, threads) + @as(u64, if (personality) 8 else 0), PAGE_SIZE);
+        return personalityAt(symbols, threads) + @as(u64, if (personality) 8 else 0);
     }
     /// Behind the imports and what the thread-locals need.
     pub fn personalityAt(symbols: usize, threads: ?ThreadSections) u64 {
@@ -463,9 +472,9 @@ pub const Image = struct {
         const bss_size = self.bss_size;
         // Pointers in __data need the loader's fixups even when nothing is imported.
         const has_got = self.symbols != 0 or self.fixups_size != 0;
-        const got_file_size = linksSize(self.symbols, self.threads, self.unwind);
+        const got_file_size = self.imports.links;
         const initialized = self.globals_len != 0;
-        const data_file_size = got_file_size + alignUp64(self.globals_len, PAGE_SIZE);
+        const data_file_size = alignUp64(got_file_size + self.globals_len, PAGE_SIZE);
         const fixups_off = text_seg_size + data_file_size;
         const fixups_size = self.fixups_size;
         const sig_off = self.signature.offset;
@@ -585,7 +594,7 @@ pub const Image = struct {
         var skip: u64 = segments[segments.len - 1].start -| got_file_size;
         for (segments, 0..) |segment, k| {
             const last = k == segments.len - 1;
-            // What the loader fills has the first pages to itself. Without any, an empty __got stands in __DATA.
+            // What the loader fills comes first. Without any, an empty __got stands in __DATA.
             const links = segment.start == 0 and got_file_size != 0 or last and got_file_size == 0;
             const loaded: ?ThreadSections = if (links) self.threads else null;
             const link_sections = @as(u32, @intFromBool(links and has_got)) + @intFromBool(loaded != null);
