@@ -151,3 +151,41 @@ fn refusal_keeps_the_previous_root() {
     assert_eq!(tree.get(i), None);
     assert_eq!(tree.get(i - 1), Some(i - 1));
 }
+
+impl<'a,K: Ord + Copy,V: Copy> Tree<'a,K,V> {
+    pub fn insert(mut self, key: K, value: V) -> Result<(),own::AllocFailure> {
+        self.put(key, Some(value))
+    }
+
+    pub fn remove(mut self, key: K) -> Result<(),own::AllocFailure> {
+        self.put(key, None)
+    }
+
+    pub fn values(self) -> impl Iterator<Item=V> + 'a {
+        self.iter().map(|row| row.1)
+    }
+
+    pub fn contains(self, key: K) -> bool { self.get(key).is_some() }
+}
+
+pub struct Change<K,V> {
+    pub key: K,
+    pub before: Option<V>,
+    pub after: Option<V>,
+}
+
+impl<'a,K: Ord + Copy,V: Copy + Eq> Tree<'a,K,V> {
+    pub fn changes(move self, move after: Self) -> impl Iterator<Item=Change<K,V>> + 'a {
+        let before = self;
+        let next = after;
+        let edits = next.iter().filter_map(move |(key, value)| {
+            let old = before.get(key);
+            if old == Some(value) { None }
+            else { Some(Change { key, before: old, after: Some(value) }) }
+        });
+        edits.chain(before.iter().filter_map(move |(key, value)| {
+            if next.contains(key) { None }
+            else { Some(Change { key, before: Some(value), after: None }) }
+        }))
+    }
+}

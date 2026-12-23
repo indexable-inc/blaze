@@ -5,7 +5,7 @@ struct Bank<'a> { accounts: crate::Map<'a,u64,u64> }
 enum Problem { Missing(u64), Funds(u64), Overflow, Allocation(own::AllocFailure) }
 
 impl From<own::AllocFailure> for Problem {
-    fn from(e: own::AllocFailure) -> Self { Self::Allocation(e) }
+    fn from(move e: own::AllocFailure) -> Self { Self::Allocation(e) }
 }
 
 fn transfer(bank: &mut Bank<'_>, from: u64, to: u64, amount: u64) -> Result<(),Problem> {
@@ -29,15 +29,15 @@ fn bank() {
         accounts.insert(2, 0).unwrap();
         let mut local = Bank { accounts };
         let world = crate::World::new(arena);
-        let mut bank = world.name("bank", local);
+        let mut bank = world.name("bank", local).unwrap();
         transfer(&mut local, 1, 2, 3).unwrap();
-        bank.land(|b| transfer(b, 1, 2, 3)).unwrap();
+        bank.land(|b| transfer(mut b, 1, 2, 3)).unwrap();
         assert_eq!(bank.read().accounts.get(1), local.accounts.get(1));
-        let p = bank.preview(|b| transfer(b, 1, 2, 3)).unwrap();
+        let p = bank.preview(|b| transfer(mut b, 1, 2, 3)).unwrap();
         assert_eq!(p.changes(|b| b.accounts).filter(|c| c.key == 1).count(), 1);
         assert_eq!(bank.read().accounts.get(1), Some(7));
-        bank.land(|b| transfer(b, 1, 2, 6)).unwrap();
-        assert!(matches!(bank.commit(p), Err(crate::LandError::Body(Problem::Funds(1)))));
+        bank.land(|b| transfer(mut b, 1, 2, 6)).unwrap();
+        assert!(matches!(bank.commit(move p), Err(crate::LandError::Body(Problem::Funds(1)))));
         assert_eq!(bank.read().accounts.get(1), Some(1));
     });
 }
@@ -67,10 +67,10 @@ fn board() {
             tasks.insert(id, Task { id, priority: 50 - id, owner: None }).unwrap();
         }
         let world = crate::World::new(arena);
-        let mut board = world.name("board", Board { tasks });
-        let pending = board.preview(|b| take(b, 2)).unwrap();
-        assert_eq!(board.land(|b| take(b, 1)).unwrap().id, 49);
-        assert_eq!(board.commit(pending).unwrap().id, 48);
+        let mut board = world.name("board", Board { tasks }).unwrap();
+        let pending = board.preview(|b| take(mut b, 2)).unwrap();
+        assert_eq!(board.land(|b| take(mut b, 1)).unwrap().id, 49);
+        assert_eq!(board.commit(move pending).unwrap().id, 48);
         assert_eq!(board.read().tasks.get(49).unwrap().owner, Some(1));
     });
 }

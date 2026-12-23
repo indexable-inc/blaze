@@ -1,0 +1,86 @@
+//! An opaque ordinary function observes the entire root. A newer revision
+//! invalidates that observation, even when the old result happens to fit.
+pub struct World<'a> { arena: own::Arena<'a> }
+
+pub struct Named<'a,S> {
+    identity: &'a &'a str,
+    head: S,
+    history: crate::Map<'a,usize,S>,
+    claim: Option<(&'static str, fn(&S) -> bool)>,
+}
+
+pub struct Preview<'a,S,F,T> {
+    identity: &'a &'a str,
+    revision: usize,
+    before: S,
+    after: S,
+    body: F,
+    pub output: T,
+}
+
+#[derive(Debug)]
+pub enum LandError<E> {
+    Body(E),
+    WrongName,
+    Broken(&'static str),
+    Allocation(own::AllocFailure),
+}
+
+impl<'a> World<'a> {
+    pub fn new(arena: own::Arena<'a>) -> Self { Self { arena } }
+
+    pub fn name<S: Copy>(self, label: &'a str, state: S) -> Result<Named<'a,S>,own::AllocFailure> {
+        let identity = self.arena.try_put(label).map_err(|e| e.why)?;
+        Ok(Named { identity, head: state, history: crate::Map::new(self.arena), claim: None })
+    }
+}
+
+impl<'a,S:Copy,F,T> Preview<'a,S,F,T> {
+    pub fn changes<K: Ord + Copy + 'a, V: Eq + Copy + 'a>(self, field: impl Fn(S) -> crate::Map<'a,K,V>)
+        -> impl Iterator<Item=crate::Change<K,V>> + 'a
+    {
+        field(self.before).changes(field(self.after))
+    }
+}
+
+type Predicate<S> = fn(&S) -> bool;
+
+impl<'a,S:Copy> Named<'a,S> {
+    pub fn read(self) -> S { self.head }
+
+    pub fn always(mut self, claim: &'static str, move holds: Predicate<S>) -> Result<(),LandError<()>> {
+        if !holds(&self.head) { return Err(LandError::Broken(claim)); }
+        self.claim = Some((claim, holds));
+        Ok(())
+    }
+
+    pub fn preview<T,E,F: Fn(&mut S) -> Result<T,E>>(self, move body: F)
+        -> Result<Preview<'a,S,F,T>,LandError<E>>
+    {
+        let mut after = self.head;
+        let output = body(&mut after).map_err(LandError::Body)?;
+        if let Some((claim, holds)) = self.claim {
+            if !holds(&after) { return Err(LandError::Broken(claim)); }
+        }
+        Ok(Preview { identity: self.identity, revision: self.history.len(),
+            before: self.head, after, body, output })
+    }
+
+    pub fn commit<T,E,F: Fn(&mut S) -> Result<T,E>>(mut self, move p: Preview<'a,S,F,T>)
+        -> Result<T,LandError<E>>
+    {
+        if !core::ptr::eq(self.identity, p.identity) { return Err(LandError::WrongName); }
+        if self.history.len() != p.revision { return self.land(move p.body); }
+        if let Some((claim, holds)) = self.claim {
+            if !holds(&p.after) { return Err(LandError::Broken(claim)); }
+        }
+        self.history.insert(self.history.len(), self.head).map_err(LandError::Allocation)?;
+        self.head = p.after;
+        Ok(p.output)
+    }
+
+    pub fn land<T,E,F: Fn(&mut S) -> Result<T,E>>(mut self, move body: F) -> Result<T,LandError<E>> {
+        let p = self.preview(move body)?;
+        self.commit(move p)
+    }
+}

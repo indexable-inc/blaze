@@ -500,3 +500,6 @@ pub mod rows;
 #[cfg(test)]
 mod ordinary;
 mod tree;
+pub use tree::{Tree as Map, Change};
+mod world;
+pub use world::{World, Named, Preview, LandError};
