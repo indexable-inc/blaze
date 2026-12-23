@@ -845,3 +845,38 @@ test "rust.check a check pauses only where a crate ends" {
     try t.expectEqual(ends[3], Pause.after(&defs_, ends[1]));
     try t.expectEqual(3, Pause.after(defs_[0..3], 0));
 }
+
+fn checkUnderPressure(backing: A) !void {
+    // Rebuild the session each time so interning and cached queries cannot
+    // remove an allocation from the next replay. Scratch uses backing directly.
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try @import("session.zig").Session.init(a, &.{});
+    const input = struct {
+        fn read(_: A, _: S) !S {
+            return @import("tests/programs.zig").items ++
+                \\#[lang="copy"] trait Copy {}
+                \\#[lang="drop"] trait Drop {}
+                \\struct Point { x: i32 }
+                \\fn choose(p: Point, b: bool) -> i32 { if b { p.x } else { 0 } }
+            ;
+        }
+    };
+    const c = try session.add(.{
+        .symbols = session.symbols,
+        .id = @fromBackingInt(0),
+        .name = "small",
+        .file = "small.rs",
+        .read = input.read,
+        .edition = .rust2024,
+    });
+    var db = try session.queries(1);
+    const report = try program(a, backing, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+    try std.testing.expectEqual(0, report.status());
+    try std.testing.expectEqual(1, report.checked);
+}
+
+test "rust.check allocation failure through names, types, bodies and flow" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkUnderPressure, .{});
+}
