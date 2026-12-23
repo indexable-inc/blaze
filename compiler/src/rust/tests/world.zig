@@ -68,6 +68,16 @@ const Records = struct {
         return .{ .lines = lines.items, .src = src };
     }
 
+    /// The bodies that nobody read, which say nothing of what they do: a test that wants no `?` asks this too.
+    fn unreadBodies(r: *const Records, a: std.mem.Allocator) !S {
+        var out: std.ArrayList(u8) = .empty;
+        for (r.lines[r.lines.len - 1].object.get("unread").?.array.items) |x| {
+            const why = x.object.get("why").?.string;
+            if (std.mem.startsWith(u8, why, "body: ")) try out.print(a, "{s} {s}\n", .{ x.object.get("id").?.string, why });
+        }
+        return out.items;
+    }
+
     fn item(r: *const Records, id: S) !std.json.ObjectMap {
         for (r.lines) |x| if (x.object.get("kind") != null and std.mem.eql(u8, x.object.get("id").?.string, id)) return x.object;
         return error.NoSuchItem;
@@ -228,7 +238,7 @@ test "rust.world what stands behind an impl Trait says what a call of it does" {
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
-        \\trait Go { fn go(&self) -> i32; }
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); } trait Go { fn go(&self) -> i32; }
         \\struct Loud; impl Go for Loud { fn go(&self) -> i32 { unsafe { missing() } } }
         \\struct Quiet; impl Go for Quiet { fn go(&self) -> i32 { 1 } }
         \\struct Around<T>(T); impl<T: Go> Go for Around<T> { fn go(&self) -> i32 { self.0.go() } }
@@ -239,6 +249,7 @@ test "rust.world what stands behind an impl Trait says what a call of it does" {
         \\fn loud() -> i32 { around(Loud).go() }
         \\fn run() -> i32 { 1 }
     );
+    try std.testing.expectEqualStrings("", try r.unreadBodies(a));
     for ([_]S{ "crate::quiet", "crate::deep" }) |id| try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, id), "?") == null);
     try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::loud"), "? reaches") != null);
 }
@@ -255,13 +266,14 @@ test "rust.world a closure behind an impl Trait brings what it does to who calls
         \\fn still() -> impl FnMut(i32) -> i32 { |x: i32| x }
         \\fn sleeper() -> impl FnMut(i32) -> i32 { |x: i32| unsafe { usleep(x) } }
         \\fn faller() -> impl FnMut(i32) -> i32 { |x: i32| 5 / x }
-        \\fn twice(mut f: impl FnMut(i32) -> i32) -> impl FnMut(i32) -> i32 { move |x: i32| f(f(x)) }
+        \\fn twice(mut f: impl FnMut(i32) -> i32) -> impl FnMut(i32) -> i32 { move |x: i32| { let y = f(x); f(y) } }
         \\fn neither() -> i32 { let mut f = still(); f(1) }
         \\fn sleeps() -> i32 { let mut f = sleeper(); f(1) }
         \\fn falls() -> i32 { let mut f = faller(); f(1) }
         \\fn deep() -> i32 { let mut f = twice(faller()); f(1) }
         \\fn run() -> i32 { 1 }
     );
+    try std.testing.expectEqualStrings("", try r.unreadBodies(a));
     const Case = struct { id: S, panics: bool, blocks: bool };
     for ([_]Case{
         .{ .id = "crate::neither", .panics = false, .blocks = false },
@@ -282,7 +294,7 @@ test "rust.world an impl Trait that nobody can look behind leaves a call unknown
     defer arena.deinit();
     const a = arena.allocator();
     const r: Records = try .of(a,
-        \\trait Go { fn go(&self) -> i32; } trait Make { fn make(&self) -> impl Go; }
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} trait Go { fn go(&self) -> i32; } trait Make { fn make(&self) -> impl Go; }
         \\struct Two<T, U>(T, U); impl<T: Go, U: Go> Go for Two<T, U> { fn go(&self) -> i32 { self.0.go() } }
         \\fn asked<M: Make>(m: &M) -> i32 { m.make().go() }
         \\fn first() -> impl Go { Two(second(), second()) }
@@ -292,6 +304,7 @@ test "rust.world an impl Trait that nobody can look behind leaves a call unknown
         \\fn lost() -> i32 { broken().go() }
         \\fn run() -> i32 { 1 }
     );
+    try std.testing.expectEqualStrings("crate::broken body: RefusedName\n", try r.unreadBodies(a));
     for ([_]S{ "crate::asked", "crate::circle", "crate::lost" }) |id| {
         const said = try r.facts(a, id);
         errdefer std.debug.print("{s}:\n{s}", .{ id, said });
