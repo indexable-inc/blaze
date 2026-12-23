@@ -19,8 +19,6 @@ pub const rows = [_]Row{
     .{ .command = "inspect", .why = absent, .proof = &.{ "inspect", "src/main.rs" } },
     .{ .command = "why", .why = absent, .proof = &.{ "why", "src/main.rs" } },
     .{ .command = "explain", .why = absent, .proof = &.{ "explain", "1" } },
-    .{ .command = "clean", .why = absent, .proof = &.{"clean"} },
-    .{ .command = "gc", .why = absent, .proof = &.{"gc"} },
     .{ .command = "completions", .why = absent, .proof = &.{ "completions", "zsh" } },
     .{ .command = "__complete", .why = absent, .proof = &.{ "__complete", "--shell", "bash", "--", "blaze", "si" } },
     .{ .command = "man", .why = absent, .proof = &.{"man"} },

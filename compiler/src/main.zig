@@ -2,6 +2,7 @@ const std = @import("std");
 const eq = @import("fast/command.zig").eq;
 const diagnose = @import("fast/command.zig").diagnose;
 const commands = @import("project/commands.zig");
+const store_cmd = @import("cli/store_cmd.zig");
 const older = @import("cli/older.zig");
 const repl_cmd = @import("cli/repl_cmd.zig");
 const eval_cmd = @import("cli/eval_cmd.zig");
@@ -134,6 +135,8 @@ const help =
     "blaze gpu run|emit ...\n" ++
     "blaze deploy --code FILE ...\n" ++
     "blaze self update [--check]\n" ++
+    store_cmd.clean_usage ++ "\n" ++
+    "blaze gc [--dry-run] [--max-bytes=N] [--reserve-free=N] [--min-age=SECONDS] [--json]\n" ++
     "blaze env | store ...\n" ++
     "blaze --version\n" ++
     "blaze --old | --new COMMAND   with the older compiler of a release, or with this one. The older one serves clean, explain and more: blaze --old --help\n";
@@ -193,7 +196,9 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     if (eq(cmd, "know")) return @import("know/mod.zig").command(a, io, .cwd(), args, stdout);
     if (eq(cmd, "self")) return @import("cli/self_cmd.zig").command(init, args, stdout);
     if (eq(cmd, "env")) return @import("cli/env_cmd.zig").command(init, args, stdout);
-    if (eq(cmd, "store")) return @import("cli/store_cmd.zig").cmdStore(init, args, stdout);
+    if (eq(cmd, "gc")) return store_cmd.cmdStore(init, argv, stdout);
+    if (eq(cmd, "clean")) return store_cmd.clean(init, args, stdout);
+    if (eq(cmd, "store")) return store_cmd.cmdStore(init, args, stdout);
     if (eq(cmd, "deploy")) return @import("cli/deploy_cmd.zig").run(init, args, stdout);
     if (eq(cmd, "gpu")) return @import("cli/gpu_cmd.zig").command(init.gpa, io, args, stdout);
     for ([_]Bytes{ "mcp", "climb" }) |name| if (eq(cmd, name)) {
