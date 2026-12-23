@@ -103,7 +103,10 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
             var buf: [5]u8 = undefined;
             const code = if (diagnosticCode(f)) |n| try std.fmt.bufPrint(&buf, "E{d:0>4}", .{n}) else if (f.certain) "error" else "incomplete";
             var message = Io.Writer.Allocating.init(a);
-            if (!result.count_only) try describe(&message.writer, f);
+            if (!result.count_only) {
+                try describe(&message.writer, f);
+                try requiredAt(a, &message.writer, dir, f);
+            }
             try result.add(.{
                 .crate = if (f.at) |at| at.crate.options.name else name,
                 .file = line.file,
@@ -118,12 +121,14 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
         if (diagnosticCode(line.fault.*)) |n| try w.print("[E{d:0>4}]", .{n});
         try w.writeAll(": ");
         try sentence(w, line.fault.*);
+        try requiredAt(a, w, dir, line.fault.*);
         try w.writeByte('\n');
         try show(a, w, line, line.fault.*);
     }
     for (open) |line| {
         try w.writeAll("not checked: ");
         try skip(w, line.fault.*);
+        try requiredAt(a, w, dir, line.fault.*);
         try w.writeByte('\n');
         try show(a, w, line, null);
     }
@@ -150,6 +155,7 @@ pub fn flat(a: A, w: *Io.Writer, dir: S, r: check.Report) !void {
         try w.print("{s}:{d}: ", .{ line.file, if (line.spot) |s| s.line() else 1 });
         if (!line.fault.certain) try w.writeAll("not checked: ");
         try describe(w, line.fault.*);
+        try requiredAt(a, w, dir, line.fault.*);
         try w.writeByte('\n');
     }
 }
@@ -157,6 +163,15 @@ pub fn flat(a: A, w: *Io.Writer, dir: S, r: check.Report) !void {
 /// A single diagnostic without its source frame. The caller omits dependent failures (.cut).
 pub fn describe(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
     return if (f.certain) sentence(w, f) else skip(w, f);
+}
+
+fn requiredAt(a: A, w: *Io.Writer, dir: S, f: check.Fault) !void {
+    const at = f.implied_by orelse return;
+    if (try at.crate.find(at.place, at.token)) |spot| {
+        try w.print(" (bound declared at {s}:{d})", .{ try paths.shown(a, dir, spot.file), spot.line() });
+    } else {
+        try w.print(" (bound declared in {s})", .{try paths.shown(a, dir, at.crate.options.file)});
+    }
 }
 
 /// What was checked only as far as anyone can without these. Once for the whole answer.
@@ -430,6 +445,8 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             // The evaluator says why after the number.
             if (code == 38 and std.mem.eql(u8, f.reason, "E0038 callback")) return w.writeAll("a method compiled per callback cannot be called through `dyn`. Use a concrete receiver");
             if (code == 80 and f.reason.len > "E0080 ".len) return w.print("this cannot be evaluated: {s}", .{f.reason["E0080 ".len..]});
+            // `items/error_set.zig` says what to write.
+            if (f.reason.len > "E0121 ".len and (code == 121 or code == 391 and !std.mem.eql(u8, f.reason, "E0391 ConstantCycle"))) return w.writeAll(f.reason["E0121 ".len..]);
             return w.writeAll(rule(code));
         },
         .script, .failed, .cut => return skip(w, f),

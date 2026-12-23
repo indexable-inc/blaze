@@ -8,6 +8,7 @@ const ty = @import("../rust/types/ty.zig");
 const query = @import("../rust/types/query.zig");
 const show = @import("../rust/types/show.zig");
 const facts = @import("sig_facts.zig");
+const error_set = @import("../rust/items/error_set.zig");
 const Def = ids.Def;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -216,6 +217,21 @@ const Printer = struct {
                 start = insert;
             }
         }
+        // The errors that the body says are what a caller has to know.
+        if (try error_set.hole(q, p.d)) |hole| {
+            const at = @backingInt(src.tree.token(hole));
+            try p.spelling(&out.writer, p.d, start, at);
+            if (at != start and !q.db.crates[p.d.crate].view(q.bufferOf(p.d)).adjacent(at - 1)) try out.writer.writeByte(' ');
+            const errors = try q.errorSet(p.d);
+            const one = [_]ty.Arg{.of(.ty, errors)};
+            const members = if (q.lang(.error_union)) |def| @import("../rust/types/unions.zig").members(q.types, def, errors) else null;
+            const to: Printer = .{ .q = q, .d = p.d, .w = &out.writer, .names = p.names };
+            for (members orelse &one, 0..) |member, i| {
+                if (i != 0) try out.writer.writeAll(" | ");
+                try to.term(member.term());
+            }
+            start = at + 1;
+        }
         try p.spelling(&out.writer, p.d, start, end);
         try out.writer.writeAll(if (blaze) " / " else " // effects: ");
         try out.writer.writeAll(effects);
@@ -253,6 +269,7 @@ const Printer = struct {
 
     fn generics(p: Printer) !void {
         const g = p.names.g;
+        const args = p.q.types.items(try p.q.identity(p.d));
         var first = true;
         for (0..p.names.end) |i| {
             try p.w.writeAll(if (first) "<" else ", ");
@@ -265,10 +282,10 @@ const Printer = struct {
             try p.w.writeAll(if (first) "<" else ", ");
             first = false;
             if (param.sort == .const_) try p.w.writeAll("const ");
-            try p.term(try p.q.param(param.def));
+            try p.term(args[i].term());
             if (param.sort == .const_) {
                 try p.w.writeAll(": ");
-                try p.term(try p.q.typeOf(param.def));
+                try p.term(try param.constType(p.q));
             }
             if (param.default) |arg| {
                 try p.w.writeAll(" = ");
@@ -306,6 +323,11 @@ const Printer = struct {
             try p.w.writeAll(sep.*);
             sep.* = ", ";
             try p.term(pred);
+            if (try p.q.predicateOrigin(d, pred)) |origin| {
+                try p.w.writeAll(" /* implied by ");
+                try show.path(p.w, p.q, origin);
+                try p.w.writeAll(" */");
+            }
         }
     }
 

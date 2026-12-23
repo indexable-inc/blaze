@@ -409,7 +409,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const quantified = try c.a.alloc(ty.Arg, x.params.len + 1);
     // What the function around the closure binds is one lifetime here. `'static` stands for it until all are erased.
     const around: []ty.Arg = switch (c.q.kind(c.b.owner)) {
-        .fn_, .assoc_fn => try c.a.alloc(ty.Arg, (try c.q.signature(c.b.owner)).regions),
+        .fn_, .assoc_fn => try c.a.alloc(ty.Arg, (try @import("../../types/query.zig").outline(c.q, c.b.owner)).regions),
         else => &.{},
     };
     @memset(around, .of(.region, .re_static));
@@ -885,7 +885,7 @@ pub fn copied(c: anytype, raw: T) anyerror!bool {
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
     const tr = c.q.lang(.copy) orelse return error.CaptureCopyFacts;
     const args = try c.ts.list(&.{.of(.ty, value)});
-    const goal = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .polarity = .positive, .regions = 0, .constness = .not } });
+    const goal = try c.ts.traitGoal(tr, args);
     const snap = c.table.snapshot();
     defer c.table.rollback(snap);
     var slv = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("calls.zig").environment(c));

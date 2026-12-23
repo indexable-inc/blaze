@@ -550,3 +550,39 @@ test "a landing pad is entered by one unwinding call and nothing else" {
         }
     }
 }
+
+test "LICM preserves instruction storage and call arguments across dependent hoists" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "hoist", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const header = try b.createBlock();
+    const latch = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    try b.jump(header);
+    b.switchToBlock(header);
+    const twice = try b.add(x, x);
+    try b.branch(twice, latch, exit);
+    b.switchToBlock(latch);
+    const product = try b.mul(twice, x);
+    _ = try b.call(0, .u64, &.{ product, twice });
+    try b.jump(header);
+    b.switchToBlock(exit);
+    try b.ret(twice);
+    var f = try b.finish();
+    defer f.deinit(a);
+    const storage = f.insts.items(.op).ptr;
+    try std.testing.expect(try @import("../licm.zig").runLicm(a, &f));
+    try std.testing.expect(storage == f.insts.items(.op).ptr);
+    try opt.validateFunc(a, &f, null);
+    const args = f.call_args.items;
+    try std.testing.expectEqual(2, args.len);
+    try std.testing.expect(args[0] < f.blocks.items[entry].inst_end);
+    try std.testing.expectEqual(ssa.Op.mul, f.insts.get(args[0]).op);
+    try std.testing.expectEqual(ssa.Op.add, f.insts.get(args[1]).op);
+    try std.testing.expectEqual(args[1], f.insts.get(args[0]).lhs);
+    try std.testing.expectEqual(args[1], f.insts.get(f.blocks.items[exit].inst_end - 1).lhs);
+    try std.testing.expect(!try @import("../licm.zig").runLicm(a, &f));
+}

@@ -2,6 +2,7 @@
 #![feature(intrinsics, lang_items)]
 #![allow(internal_features)]
 
+pub mod channel;
 pub mod code;
 mod explain;
 pub mod files;
@@ -9,10 +10,17 @@ pub mod plan;
 #[cfg(test)]
 pub mod project;
 pub mod query;
+pub mod storage;
+pub mod lines;
+pub mod edit;
 
 pub use query::{Error, Query, Source};
 
 pub mod prelude {
+    pub use crate::channel::{Channel, ChannelQuery, Codec, Disk, channel, channel_shape, channels, row_type};
+    pub use crate::edit::edit;
+    pub use crate::lines::Line;
+    pub use crate::storage::{read, write};
     pub use crate::files::{File, Size, ls, walk};
     pub use crate::{Query, Show};
 }
@@ -97,16 +105,30 @@ impl<T: Render> Render for Vec<T> {
     }
 }
 
-impl<S: Source<Row = File>, P: query::Checks<S>> Render for Query<S, P> {
+trait ListingRow {
+    fn measure(&self) -> String;
+    fn label(&self, out: &mut dyn Write) -> Result<(), Error>;
+}
+
+impl ListingRow for File {
+    fn measure(&self) -> String {
+        self.size.to_string()
+    }
+    fn label(&self, out: &mut dyn Write) -> Result<(), Error> {
+        out.write_all(self.path.as_bytes())
+    }
+}
+
+impl<S: Source, P: query::Checks<S>> Render for Query<S, P> where S::Row: ListingRow {
     fn render(self, out: &mut dyn Write) -> Result<(), Error> {
         let rows = self.run()?;
-        let width = rows.iter().map(|row| row.size.to_string().len()).max().unwrap_or(0);
+        let width = rows.iter().map(|row| row.measure().len()).max().unwrap_or(0);
         for row in &rows {
-            let size = row.size.to_string();
+            let size = row.measure();
             out.write_all(" ".repeat(width - size.len()).as_bytes())?;
             out.write_all(size.as_bytes())?;
             out.write_all(b"  ")?;
-            out.write_all(row.path.as_bytes())?;
+            row.label(out)?;
             out.write_all(b"\n")?;
         }
         rows.len().render(out)?;
@@ -144,5 +166,11 @@ mod tests {
         out.clear();
         Vec::from([Some("a"), None]).render(&mut out).unwrap();
         (out == b"[Some(a), None]").then_some(()).unwrap();
+    }
+}
+
+impl<T: Render> Render for Result<T, Error> {
+    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
+        self?.render(out)
     }
 }

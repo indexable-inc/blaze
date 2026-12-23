@@ -14,6 +14,7 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
 | Before a pull request | `zig build quick`; `main` runs `zig build test` afterwards |
+| Talk to `blaze mcp` as an agent does, with timings | `zig build test-mcp` |
 | After changing `codegen/` or hardware kernels | `zig build test-bench` |
 | Try it on a project | `zig build run -- check <dir>` |
 | Compile one file to a program | `zig build run -- mono <file.rs> -o <out>` |
@@ -70,7 +71,9 @@ What the main commands do (`blaze --help` lists all):
 - `blaze eval EXPR` (or `-` for stdin) prints a value. A cell can read the working directory; `--grant` gives it more.
   [`blaze repl`](../docs/repl.md) evaluates one cell after another.
 - `blaze mono` runs every step on one file without std.
-- `mcp` and `climb` are refused by name.
+- `blaze mcp` serves the REPL to an [agent](../docs/repl.md#give-it-to-an-agent). `cli/mcp.zig` is the protocol
+  without I/O, and `cli/mcp_cmd.zig` runs each cell in a process of its own.
+- `climb` is refused by name.
 
 Confinement needs macOS, or Linux 6.2 with Landlock. Other systems are refused by name. Tests have no
 network.
