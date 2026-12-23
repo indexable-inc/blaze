@@ -206,6 +206,7 @@ test "rust.names text expands at the literal through the library macro and built
             if (std.mem.eql(u8, file, "lib")) return
             \\#![no_core] pub mod pre { pub mod rust_2024 {} }
             \\#[prelude_import] use crate::pre::rust_2024::*;
+            \\#[macro_export] macro_rules! shadow { ($($x:tt)*) => { absent } }
             \\#[macro_export] #[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
             \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
             \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
@@ -220,12 +221,12 @@ test "rust.names text expands at the literal through the library macro and built
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
     const front = @import("crate.zig");
-    const lib = try front.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "lib", .file = "lib", .read = fixture.read, .edition = .rust2024 });
+    const lib = try front.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "std", .file = "lib", .read = fixture.read, .edition = .rust2024 });
     try t.expectEqual(0, lib.faults().len);
     const Case = struct { source: Str, edition: ids.Edition = .blaze2027, code: ?@import("defs.zig").Code = null, message: ?Str = null, library: bool = true };
     for ([_]Case{
         .{ .source =
-        \\macro_rules! format { ($($x:tt)*) => { absent } }
+        \\use std::shadow as format;
         \\mod m { pub fn id(x:u8)->u8{x} }
         \\fn f(n:u8,w:usize){let name = n; f"{{{name}}} {m::id(n + 1):>w$} {(|x| { x })(n)} {'}'} {n is 1} \n \" \u{41}"; }
         },

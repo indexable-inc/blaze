@@ -123,7 +123,12 @@ pub fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .dep = dep }, source));
 }
 
-const In = struct { dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false };
+const In = struct { standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false };
+
+pub fn withStd(comptime macros: []const u8, source: []const u8) !?typed.Code {
+    const lib = "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*; " ++ macros;
+    return (try told(run(.body, .{ .edition = .blaze2027, .library = true, .standard = true, .dep = lib }, source))).code;
+}
 /// How often the body's goals were tried until all were decided, and how many proofs they and what they rest on took.
 pub fn tries(source: []const u8) !struct { goals: usize, proofs: usize } {
     const out = try told(run(.body, .{}, source));
@@ -149,7 +154,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         }
     };
     Input.texts = .{ in.dep, source };
-    const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = Input.read, .edition = in.older });
+    const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = if (in.standard) "std" else "dep", .file = "dep.rs", .read = Input.read, .edition = in.older });
     try std.testing.expectEqual(0, lib.faults().len);
     const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = "ui.rs", .read = Input.read, .edition = in.edition, .program = in.program, .deps = if (in.library) &.{} else &.{.{ .name = "dep", .crate = &lib }}, .libraries = if (in.library) &.{&lib} else &.{} });
     for (names.faults()) |f| say("name fault: {t} {s}; ", .{ f.code, f.text });
@@ -2699,15 +2704,17 @@ test "rust.body a bound without variables that rests on itself is not taken apar
 }
 
 test "rust.types.solve text and format call the same non-const function" {
-    const header =
-        \\#[rustc_diagnostic_item="format_macro"]
+    const macros =
+        \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
         \\macro_rules! format { ($fmt:literal) => { allocate() } }
-        \\const fn f()->u8 {
     ;
+    const header = "const fn f()->u8 {";
     const tail = "} fn allocate()->u8{1} #[lang=\"sized\"] trait Sized{}";
-    try std.testing.expectEqual(.not_const, try checkIn(.blaze2027, header ++ "f\"text\"" ++ tail));
-    for ([_]Edition{ .rust2024, .blaze, .blaze2027 }) |edition|
-        try std.testing.expectEqual(.not_const, try checkIn(edition, header ++ "format!(\"text\")" ++ tail));
+    try std.testing.expectEqual(.not_const, try withStd(macros, header ++ "f\"text\"" ++ tail));
+    const call = header ++ "format!(\"text\")" ++ tail;
+    try std.testing.expectEqual(.not_const, try withStd(macros, call));
+    for ([_]Edition{ .rust2024, .blaze }) |edition|
+        try std.testing.expectEqual(.not_const, try checkIn(edition, macros ++ call));
 }
 
 test "rust.body declarative attribute keeps derives and associated functions" {

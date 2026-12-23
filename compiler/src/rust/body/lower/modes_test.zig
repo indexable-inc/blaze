@@ -6,6 +6,10 @@ const Symbols = @import("../../symbols.zig").Symbols;
 const A = std.mem.Allocator;
 
 fn fixture(a: A, edition: ids.Edition, comptime source: []const u8) !h.Body {
+    return withLibrary(a, edition, source, null);
+}
+
+fn withLibrary(a: A, edition: ids.Edition, comptime source: []const u8, comptime library: ?[]const u8) !h.Body {
     const File = struct {
         fn read(_: A, _: []const u8) anyerror![]const u8 {
             return source;
@@ -13,9 +17,13 @@ fn fixture(a: A, edition: ids.Edition, comptime source: []const u8) !h.Body {
     };
     const symbols = try a.create(Symbols);
     try symbols.init(a);
-    const names = try @import("../../names/crate.zig").build(a, .{
+    const front = @import("../../names/crate.zig");
+    const lib: ?front.Crate = if (library) |src| try front.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "std", .file = "std.rs", .source = src, .read = File.read, .edition = .rust2024 }) else null;
+    if (lib) |*l| try t.expectEqual(0, l.faults().len);
+    const names = try front.build(a, .{
         .symbols = symbols,
-        .id = @fromBackingInt(0),
+        .libraries = if (lib) |*l| &.{l} else &.{},
+        .id = @fromBackingInt(@as(u32, @intFromBool(lib != null))),
         .name = "sample",
         .file = "lib.rs",
         .read = File.read,
@@ -58,15 +66,18 @@ test "rust.body modes through names in assignment, borrow, macro, format and clo
     const source =
         \\struct S(u8);
         \\type Alias = u8;
-        \\macro_rules! read { ($x:ident) => { $x } }
-        \\#[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
         \\fn example(mut x:S, y:S, z:u8, a:Alias) {
         \\    x = y;
         \\    (&x, read!(x), render!("{x}"), || x, x.0, z, a)
         \\}
     ;
     for ([_]ids.Edition{ .rust2024, .blaze, .blaze2027 }) |ed| {
-        const b = try fixture(arena.allocator(), ed, source);
+        const b = try withLibrary(arena.allocator(), ed, source,
+            \\pub mod pre { pub mod rust_2024 {} }
+            \\#[prelude_import] use crate::pre::rust_2024::*;
+            \\#[macro_export] macro_rules! read { ($x:ident) => { $x } }
+            \\#[macro_export] #[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
+        );
         const active = ed == .blaze2027;
         const assign = node(&b, b.list(node(&b, b.value).block.stmts)[0].expr.value).assign;
         const x = try use(&b, assign.lhs, active);
