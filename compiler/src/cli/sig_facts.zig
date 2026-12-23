@@ -8,14 +8,6 @@ const world = @import("../rust/mono/effects/reach.zig");
 const effect = @import("../rust/effect.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
-const Crate = @import("../rust/names/crate.zig").Crate;
-
-fn collectTraits(a: A, defs: *std.ArrayList(Def), c: *const Crate) !void {
-    for (c.rows.items(.kind), 0..) |kind, index| {
-        if (kind != .trait or c.metadata.items[index].given == null) continue;
-        try defs.append(a, try Def.init(c.options.id, @intCast(index)));
-    }
-}
 
 /// Ask about the declaration under its own bounds. A conditional impl may
 /// still apply to a particular instantiation when this proof fails.
@@ -26,13 +18,8 @@ pub fn traits(a: A, q: *Worker, d: Def) !?S {
     var arena: std.heap.ArenaAllocator = .init(q.query_scratch orelse a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var defs: std.ArrayList(Def) = .empty;
-    try collectTraits(scratch, &defs, c);
-    for (c.foreign.items) |item| {
-        const lib = item orelse continue;
-        if (c.sees(lib.options.id)) try collectTraits(scratch, &defs, lib);
-    }
-    if (defs.items.len == 0 and blocked.len == 0) return null;
+    const defs = try c.givenTraits(scratch);
+    if (defs.len == 0 and blocked.len == 0) return null;
     var local: ty.Types.Local = undefined;
     try local.init(scratch);
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
@@ -45,7 +32,7 @@ pub fn traits(a: A, q: *Worker, d: Def) !?S {
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
     var sep: S = "";
-    for (defs.items) |tr| {
+    for (defs) |tr| {
         const given = q.db.crates[tr.crate].metadata.items[tr.index].given.?;
         const g = try q.generics(tr);
         const args: []const ty.Arg = if (given == .compare) &.{ self, self } else &.{self};

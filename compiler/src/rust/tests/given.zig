@@ -24,6 +24,11 @@ test "rust.ext_types given opt-outs belong to the declaring type" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const c = try collect(arena.allocator(),
+        \\#[blaze::given(marker)] trait Debug {}
+        \\#[blaze::given(marker)] trait Inspect {}
+        \\#[blaze::given(marker)] trait Eq {}
+        \\#[blaze::given(marker)] trait Hash {}
+        \\#[blaze::given(marker)] trait PartialEq {}
         \\#[blaze::no(Debug)] #[blaze::no(Inspect)] struct Secret(u8);
         \\#[blaze::no(Eq)] #[blaze::no(Hash)] #[blaze::no(PartialEq)] enum Event { Ready, Data(u32) }
     , .blaze2027);
@@ -76,6 +81,7 @@ test "rust.ext_types given attributes reject malformed arguments and wrong targe
         "#[blaze::given()] trait Inspect {}",
         "#[blaze::given(duplicate, other)] trait Inspect {}",
         "#[blaze::given(compare rhs)] trait Inspect {}",
+        "#[blaze::no(Debgu)] struct S;",
         "#[blaze::no()] struct S;",
         "#[blaze::no(Clone, Debug)] struct S;",
         "#[blaze::no(Debug)] union U { x: u8 }",
@@ -85,7 +91,7 @@ test "rust.ext_types given attributes reject malformed arguments and wrong targe
         try std.testing.expectEqual(1, c.faults().len);
         try std.testing.expect(c.faults()[0].code == .invalid_attribute);
     }
-    const dup = try collect(arena.allocator(), "#[blaze::no(Debug)] #[blaze::no(Debug)] struct S;", .blaze2027);
+    const dup = try collect(arena.allocator(), "#[blaze::given(marker)] trait Debug {} #[blaze::no(Debug)] #[blaze::no(Debug)] struct S;", .blaze2027);
     try std.testing.expectEqual(1, dup.faults().len);
     try std.testing.expect(dup.faults()[0].code == .duplicate);
 }
