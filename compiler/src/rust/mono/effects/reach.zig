@@ -168,8 +168,6 @@ pub const Effects = struct {
     exits: std.ArrayList(Signature.Exit) = .empty,
     seen_exits: Map(struct { local: g.Local, method: T }, void) = .empty,
     program: ?Program = null,
-    /// Calls from the first to the second that happen only when the caller picks a certain type.
-    special: std.ArrayList([2]u32) = .empty,
     /// Bodies that traits give, asked about themselves.
     bodies: Map(Node, void) = .empty,
     filter: ?flow.Filter = null,
@@ -710,16 +708,10 @@ const One = struct {
                 const found = o.solver.provider(f.def, f.args) catch |err| {
                     if (err != error.AmbiguousImpl or o.e.question == .world) return err;
                     // A specialized impl can fit too, once the caller has chosen the types.
-                    var several: std.ArrayList(Solver.Body) = .empty;
-                    if (!try o.solver.providers(f.def, f.args, &several)) return err;
-                    for (several.items) |x| {
-                        if (!x.special) {
-                            try o.edge(x.from.def, x.from.args);
-                            continue;
-                        }
-                        const to = try o.e.node(try o.e.ts.make(.{ .fn_def = .{ .def = x.from.def, .args = x.from.args } }), o.env);
-                        try o.e.special.append(o.e.a, .{ @intCast(o.e.owns.items.len), @backingInt(to) });
-                    }
+                    var several: std.ArrayList(types.solve.Instance) = .empty;
+                    const by_trait = try o.solver.providers(f.def, f.args, &several) orelse return err;
+                    for (several.items) |x| try o.edge(x.def, x.args);
+                    if (by_trait) break :given;
                     return;
                 };
                 const from = found orelse {
