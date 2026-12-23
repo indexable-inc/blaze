@@ -596,8 +596,27 @@ const One = struct {
         return error.UnknownCallee;
     }
 
+    fn callableEdge(o: *One, t: T) !void {
+        const kind = o.e.ts.get(t);
+        if (kind == .fn_def) return o.edge(kind.fn_def.def, kind.fn_def.args);
+        if (kind == .closure) return o.edge(kind.closure.def, kind.closure.args);
+        o.unknown();
+    }
+
     fn intrinsic(o: *One, rule: intrinsics.Rule, args: T) !void {
         switch (rule) {
+            .code_run => {
+                // Even calls eliminated by the library count toward the caller's contract.
+                o.rows.yes |= bit(.panics);
+                const ts = o.e.ts;
+                const given = ts.items(args);
+                if ((given.len != 4 and given.len != 5) or given[0].sort != .ty or given[1].sort != .ty) return o.unknown();
+                try o.callableEdge(given[0].term());
+                const projection = try programWords(o.e.q, ts, given[1].term()) orelse return o.unknown();
+                const words = ts.get(try o.instance(projection, T.no_args));
+                if (words != .tuple) return o.unknown();
+                for (ts.items(words.tuple.elems)) |word| try o.callableEdge(word.term());
+            },
             .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .type_name, .code_of, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .vendor, .distance, .raw_equal, .three_way => {},
             .barrier, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {
                 if (o.e.signature) |bits| bits.* |= row.bit(.state);
@@ -621,6 +640,15 @@ const One = struct {
         }
     }
 };
+
+pub fn programWords(q: *Database.Worker, ts: ty.Types, program: T) !?T {
+    const tr = q.lang(.blaze_program) orelse return null;
+    for (q.children(tr)) |item| {
+        if (q.kind(item) != .assoc_type or !std.mem.eql(u8, q.text(q.name(item)), "Words")) continue;
+        return try ts.make(.{ .alias = .{ .kind = .projection, .def = item, .args = try ts.list(&.{.of(.ty, program)}) } });
+    }
+    return null;
+}
 
 /// The type of a function that a call names. Null for a pointer or assembly.
 pub fn direct(ts: ty.Types, callee: g.Operand) ?T {

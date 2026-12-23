@@ -18,7 +18,16 @@ const Sink = struct {
     fn of(queue: anytype) Sink {
         return .{ .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .ts = queue.ts, .drops = &queue.drops, .jobs = @intCast(queue.jobs.items.len) };
     }
-    fn body(self: *Sink, work: anytype) !void {
+    fn body(self: *Sink, queue: anytype, i: usize) !void {
+        const work = queue.workOf(i);
+        const job_key = queue.jobs.items[i].key;
+        const f = self.ts.get(job_key).fn_def;
+        if (!f.def.isMade() and queue.made.contains(job_key) and queue.q.kind(f.def) == .fn_) {
+            if (try @import("../intrinsics.zig").find(queue.q, f.def)) |rule| {
+                // F and unused words need not have jobs. Keep their effects even on a record hit.
+                if (rule == .code_run) self.bits |= try @import("../../world/effects.zig").instanceRow(queue, f.def, f.args);
+            }
+        }
         try @import("flow.zig").scan(self.a, work.body.?, self);
         const hooks = work.assertions orelse return;
         var it = hooks.valueIterator();
@@ -74,7 +83,7 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
 /// What the prepared body of job `i` calls and does by itself. An edge past the jobs is a foreign function.
 pub fn own(queue: anytype, i: usize) !struct { edges: []const u32, bits: row.Row } {
     var sink = Sink.of(queue);
-    try sink.body(queue.workOf(i));
+    try sink.body(queue, i);
     return .{ .edges = sink.edges.items, .bits = sink.bits };
 }
 
@@ -123,7 +132,7 @@ pub fn check(queue: anytype) !void {
                     const p = linked.numbers[need];
                     try sink.edges.append(a, if (p.foreign) sink.jobs + p.number else p.number);
                 }
-            } else try sink.body(queue.workOf(i));
+            } else try sink.body(queue, i);
         }
         local[i] = sink.bits;
     }

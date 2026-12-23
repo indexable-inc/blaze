@@ -120,3 +120,20 @@ One crate, `std` only (the new compiler does not build bstd yet), no macros, no 
 
 `blaze eval 'EXPR'` compiles EXPR as the tail of `main` in the blaze-rows prelude, runs it confined
 with the working directory readable, and prints the value. `ls` rows print as a table.
+
+## Putting code back
+
+[Splice](../../../compiler/src/rust/mono/splice.zig) specializes a function of `(&F, A)`
+for `F, P, A, R` and the bytes of `P::TEXT`. The caller still evaluates both arguments once,
+even when the program repeats a field or omits every capture.
+
+For example, a planner can change `(field (arg 0) "size" 1)` to
+`(field (arg 0) "size" 0)` when it supplies a smaller row with `size` first.
+The new tuple determines that field's type. A call number still refers to the original
+closure, even when its call moves to the front.
+
+The reader consumes the text once and refuses nesting beyond 200. Positions in
+`bad_code` count UTF-8 bytes from zero. A syntax error points at the bad token and a
+type or identity error at the opening parenthesis of the expression. Opaque expressions,
+unsafe or variadic calls and closure words needing captures are refused. A word supplies
+only a type, so there is no environment from which to read those captures.

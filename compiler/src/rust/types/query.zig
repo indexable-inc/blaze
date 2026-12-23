@@ -463,6 +463,7 @@ pub const LangItem = enum {
     blaze_variant,
     blaze_variant_of,
     blaze_variant_representing_type,
+    blaze_program,
 };
 
 /// What evaluating a constant in a type gives.
