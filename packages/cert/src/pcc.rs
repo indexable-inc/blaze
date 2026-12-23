@@ -1,7 +1,7 @@
 //! Canonical Proof-Carrying Code (`PccEnvelope`) format and Rule-74 load-time / link-time
 //! verification gate ([`VerifiedArtifact`]).
 //!
-//! See `docs/v2/plan/design/software-2040-pcc.md` for the full three-tier PCC architecture:
+//! Three tiers:
 //!
 //! - [`CertKind::BitVecLrat`]: fixed-width bitvector / translation-validation UNSAT refutation
 //!   checked by [`crate::bv_lrat::verify_lrat_text`].

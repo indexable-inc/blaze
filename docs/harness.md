@@ -19,7 +19,7 @@ rustc or cargo. A rule of rustc's is proven ported by a crate whose own tests ex
 
 ## What each one checks
 
-- `dev docs check` checks front matter and the docs index.
+- `dev docs check` checks front matter.
 - `dev homes` checks the lists of homes and replacement switches.
 - `packages/manifest/tests/fixtures` holds workspaces (inheritance, members and targets discovered, a package
   outside its workspace's members, config and manifest errors) with their expected output beside them, so the crate's
