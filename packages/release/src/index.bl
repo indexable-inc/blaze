@@ -2,7 +2,7 @@
 //! hold only references, so looking up a signature never reads a body.
 fn tree<'a>(id: &crate::Digest, bytes: &'a [u8]) -> Result<blaze_store::Tree<'a>, blaze_store::Error> {
     let value = blaze_store::decode(id, bytes)?;
-    match value {
+    match move value {
         blaze_store::Value::Tree(value) => Ok(move value),
         blaze_store::Value::File(_) => Err(blaze_store::Error::Corrupt),
     }
