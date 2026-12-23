@@ -945,7 +945,7 @@ fn Analysis(comptime Q: type) type {
                     if (try s.follows(j, got)) continue;
                     if (try s.owe(j, i)) continue;
                     const to: constrain.Rigid = if (i == rigid.len) .{ .node = constrain.static } else rigid[i];
-                    if (rigid[j].placeholder == rigid[j].strict and to.placeholder == to.strict) try s.blame(if (rigid[j].thread) .thread_borrow else .lifetime, rigid[j].node, to.node);
+                    if (rigid[j].fault) |own| if (to.fault) |other| try s.blame(if (to.placeholder) other else own, rigid[j].node, to.node);
                     return false;
                 }
             }
@@ -966,7 +966,7 @@ fn Analysis(comptime Q: type) type {
                 };
                 for (s.set(@intCast(n)), mask, 0..) |word, m, i| if (word & m != 0) {
                     const r = rigid[i * 64 + @ctz(word & m)];
-                    if (r.strict) try s.blame(.lifetime, r.node, @intCast(n));
+                    if (r.fault) |code| try s.blame(code, r.node, @intCast(n));
                     return false;
                 };
             }

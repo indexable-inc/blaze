@@ -12,7 +12,8 @@ const receivers = @import("written.zig").receivers;
 fn table(cases: []const struct { []const u8, ?[]const u8 }) !void {
     for (cases) |case| {
         const got = items(try std.mem.concat(std.heap.page_allocator, u8, &.{ lang, case[0] })) catch |err| {
-            std.debug.print("{s}\n", .{case[0]});
+            const why = if (err == error.NameFault) "the row and the prelude `lang` may both define this name: use a longer one" else "";
+            std.debug.print("{s}\n{s}\n", .{ case[0], why });
             return err;
         };
         errdefer std.debug.print("{s}: {s}\n", .{ case[0], got orelse "accepted" });
@@ -470,6 +471,18 @@ test "rust.items an object type says the value of each associated type" {
         .{ "trait J<'a>{type Y;} fn f(x:&dyn for<'a> J<'a>){}", "E0191" },
         .{ "trait C{type Y;fn m()->Self;} fn f(x:&dyn C){}", "E0191" },
         .{ "trait C{type G<'a>;} fn f(x:&dyn C){}", "E0038" },
+        // A where clause without bounds still names a type.
+        .{ "trait Bad:Sized{} fn f() where dyn Bad:{}", "E0038" },
+        .{ "trait Bad:Sized{} struct K<T:?Sized>(*const T); fn f() where K<dyn Bad>:{}", "E0038" },
+        .{ "trait Bad:Sized{} struct K<T:?Sized>(*const T); struct S where K<dyn Bad>:;", "E0038" },
+        .{ "trait Bad{fn m() where dyn Bad:;}", "E0038" },
+        .{ "trait Bad{fn m() where for<'a> &'a mut dyn Bad:;}", "E0038" },
+        .{ "trait Fine{fn m(&self) where dyn Fine:;}", null },
+        .{ "struct K<T:?Sized>(*const T); fn f<T>() where for<'a> K<&'a T>:,T:,u8:{}", null },
+        .{ "#[rustc_dyn_incompatible_trait] trait Bad{} fn f(x:&dyn Bad){}", "E0038" },
+        .{ "const trait K{} trait Q:const K{} fn f(x:&dyn Q){}", "E0038" },
+        .{ "const trait K{} const trait Q:[const] K{} fn f(x:&dyn Q){}", null },
+        .{ "const trait K{} fn f(x:&dyn K){}", null },
         .{ "trait H<T>{type Y;} trait G<T>:H<T>{} fn f<T>(x:&dyn G<T,Y=T>){}", null },
         .{ "trait M<T:?Sized>{} trait C:M<dyn B<X=u8>>{} fn f(x:&dyn C){}", null },
         .{ "trait C{type Y;fn m(&self,x:&dyn C<Y=u8>);} fn f(x:&dyn C<Y=u8>){}", null },
@@ -698,6 +711,25 @@ test "rust.items an associated type is as visible as its trait and what the impl
     });
 }
 
+// As typenum has them: its number 2^63 is a type 64 deep.
+test "rust.items a type may be nested a hundred deep" {
+    const deep = comptime nested("W<", 100, "u8", ">");
+    const held = comptime nested("W<", 100, "&'l u8", ">");
+    const kept = comptime nested("W<", 100, "T", ">");
+    try table(&.{
+        .{ "pub struct W<T>(T); pub trait G{type O;} impl G for u8{type O=" ++ deep ++ ";}", null },
+        .{ "pub struct W<T>(T); pub trait G{type O;} impl<'l> G for &'l u8{type O=" ++ held ++ ";}", null },
+        .{ "pub struct W<T>(T); pub trait G{type O;} impl<T> G for W<T>{type O=" ++ kept ++ ";}", null },
+        .{ "pub struct W<T>(T); pub struct S<'l,T>(" ++ held ++ "," ++ kept ++ "); pub fn f<'l,T>(x:&'l S<'l,T>)->&'l " ++ kept ++ "{&x.1}", null },
+    });
+}
+
+fn nested(comptime open: []const u8, comptime n: usize, comptime inner: []const u8, comptime close: []const u8) []const u8 {
+    var out: []const u8 = inner;
+    for (0..n) |_| out = open ++ out ++ close;
+    return out;
+}
+
 // Every row was run through rustc.
 test "rust.items an impl has the supertraits of its supertraits" {
     try table(&.{
@@ -712,6 +744,27 @@ test "rust.items an impl has the supertraits of its supertraits" {
         .{ "trait G<T:A>{} trait K<T:A>=G<T>;", null },
         .{ "auto trait N{} impl<T> !N for [T]{} struct W<T:N+?Sized>(*const T); struct S(W<str>);", "E0277" },
         .{ "auto trait N{} struct W<T:N+?Sized>(*const T); struct S(W<str>);", null },
+    });
+}
+
+// Every row was run through rustc.
+test "rust.items a lifetime that only the bounds of an impl name is as short as they let it be" {
+    const more = "trait Dv<'a>{} trait Sq<'a>:Dv<'a>{} struct In<P,K>(P,K); trait Rf<'a>{} ";
+    try table(&.{
+        .{ more ++ "impl<'a:'k,'k,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", null },
+        .{ more ++ "impl<'a:'k,'k,P,K:'k+Rf<'k>> Dv<'a> for In<P,K>{} impl<'a,P,K:Rf<'a>> Sq<'a> for In<P,K>{}", "E0309" },
+        .{ more ++ "impl<'a:'k,'k,P,K:'k+Rf<'k>> Dv<'a> for In<P,K>{} impl<'a,P,K:Rf<'a>+'a> Sq<'a> for In<P,K>{}", null },
+        .{ more ++ "impl<'a:'k,'k:'a,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", "E0309" },
+        .{ more ++ "impl<'a:'k,'k:'a,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K:'a> Sq<'a> for In<P,K>{}", null },
+        .{ more ++ "impl<'a,'k:'a,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", "E0309" },
+        .{ more ++ "impl<'a,'k:'a,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K:'a> Sq<'a> for In<P,K>{}", null },
+        .{ more ++ "impl<'a,P,K:'a> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", "E0309" },
+        .{ more ++ "impl<'a,'k,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", null },
+        .{ more ++ "impl<'a,P,K:'static> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", "E0310" },
+        .{ more ++ "impl<'a:'k,'k,'j:'k,P,K:'j> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", null },
+        .{ more ++ "impl<'a,'k:'static,P,K:'k> Dv<'a> for In<P,K>{} impl<'a,P,K> Sq<'a> for In<P,K>{}", "E0310" },
+        .{ more ++ "impl<'a:'k,'k,P,K:'k> Dv<'a> for In<P,K>{} struct W<'a,X:Dv<'a>>(&'a X); fn f<'a,P,K>(x:W<'a,In<P,K>>){}", null },
+        .{ more ++ "impl<'a:'k,'k,P,K:'k> Dv<'a> for In<P,K>{} trait T{type X:Dv<'static>;} impl<P,K> T for (P,K){type X=In<P,K>;}", null },
     });
 }
 
@@ -741,6 +794,120 @@ test "rust.items an impl has its supertraits, and its types their bounds, for ev
 }
 
 // Every row was run through the pinned rustc.
+test "rust.items an impl has all that stands above its trait and what its associated types ask" {
+    const pre = " trait K{} trait P:K{} trait C:P{} impl<T> P for T where T:C{} trait Lk<'a>{} trait Ph:for<'a> Lk<'a>{} trait Ch:Ph{} impl<T> Ph for T where T:Ch{} trait It{type X;} trait Pi:It<X=u8>{} trait Ci:Pi{} impl<T> Pi for T where T:Ci{} trait Q<X:?Sized>:K{} trait Cq{type A:Q<Self>;} impl<T> Q<T> for T::A where T:Cq{} struct U; struct V; impl K for V{} impl<'a> Lk<'a> for V{} impl It for U{type X=u16;} impl It for V{type X=u8;} trait D{type G<T:K>;} trait E{type A where Self:K;} trait F{type A where Self:Sized;} ";
+    inline for (.{
+        .{ "impl<T> C for T{}", "E0277" },
+        .{ "impl<T:K> C for T{}", null },
+        .{ "impl C for U{}", "E0277" },
+        .{ "impl C for V{}", null },
+        .{ "impl Ch for U{}", "E0277" },
+        .{ "impl Ch for V{}", null },
+        .{ "impl Ci for U{}", "E0271" },
+        .{ "impl Ci for V{}", null },
+        .{ "impl<T> Cq for T{type A=T;}", "E0277" },
+        .{ "impl<T:K> Cq for T{type A=T;}", null },
+        .{ "impl Cq for V{type A=U;}", "E0277" },
+        .{ "impl Cq for U{type A=V;}", null },
+        .{ "impl D for U{type G<T>=u8;}", "E0277" },
+        .{ "impl D for U{type G<T:K>=T;}", null },
+        .{ "impl D for U{type G<T>=u8 where T:K;}", null },
+        .{ "impl E for U{type A=u8;}", "E0277" },
+        .{ "impl E for V{type A=u8;}", null },
+        .{ "impl<T> E for T{type A=u8;}", "E0277" },
+        .{ "impl<T:K> E for T{type A=u8;}", null },
+        .{ "impl<T:?Sized> F for T{type A=u8;}", "E0277" },
+        .{ "impl<T> F for T{type A=u8;}", null },
+        .{ "impl E for U{}", "E0046" },
+        .{ "impl<T> E for T{type A=u8 where Self:K;}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+test "rust.items a clause without parameters has to be true" {
+    const pre = " trait K{} struct U; struct V; impl K for V{} struct Al<T>(T); trait N{type X;} impl N for V{type X=u8;} trait L<'a>{} trait E{type A where Self:K;} ";
+    inline for (.{
+        .{ "fn f() where U:K{}", "E0277" },
+        .{ "struct S where U:K;", "E0277" },
+        .{ "impl Al<u8> where U:K{}", "E0277" },
+        .{ "trait T where U:K{}", "E0277" },
+        .{ "impl Al<u8>{fn m() where U:K{}}", "E0277" },
+        .{ "impl Al<u8>{fn m() where Self:K{}}", "E0277" },
+        .{ "type Aly where U:K=u8;", null },
+        .{ "fn f<'a>() where &'a U:K{}", null },
+        .{ "fn f() where for<'a> &'a U:K{}", null },
+        .{ "fn f<T>() where Al<U>:K{}", "E0277" },
+        .{ "trait T{fn m() where U:K;}", "E0277" },
+        .{ "trait T{type A where U:K;}", "E0277" },
+        .{ "enum S where U:K{A}", "E0277" },
+        .{ "fn f() where str:Sized{}", "E0277" },
+        .{ "fn f<T>() where T:K, U:K{}", "E0277" },
+        .{ "fn f() where V:K{}", null },
+        .{ "fn f() where fn(&u8):K{}", null },
+        .{ "fn f() where fn(u8):K{}", "E0277" },
+        .{ "fn f() where &'static U:K{}", "E0277" },
+        .{ "fn f() where V:N<X=u16>{}", "E0271" },
+        .{ "fn f() where V:N<X=u8>{}", null },
+        .{ "fn f() where <V as N>::X:K{}", "E0277" },
+        .{ "impl K for U where U:K{}", "E0275" },
+        .{ "impl N for U{type X=u8 where V:K;}", null },
+        .{ "impl E for U{type A=u8 where Self:K;}", "E0277" },
+        .{ "fn f<const M:usize>() where [u8;M]:K{}", null },
+        .{ "fn f() where U:for<'a> L<'a>{}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+// Every row was run through the pinned rustc.
+test "rust.items an impl for one lifetime serves each that is known to equal it" {
+    const pre = " struct F<'l>(&'l ()); trait Pr{} impl Pr for F<'static>{} trait C:Pr{} struct T2<'a,'b>(&'a u8,&'b u8); impl<'a> Pr for T2<'a,'a>{} trait Has{type X:Pr;} ";
+    // rustc says E0478 of the two.
+    inline for (.{
+        .{ "impl<'l:'static> C for F<'l>{}", null },
+        .{ "impl<'l> C for F<'l>{}", "E0308" },
+        .{ "impl<'l:'m,'m:'l> C for T2<'l,'m>{}", null },
+        .{ "impl<'l:'m,'m> C for T2<'l,'m>{}", "E0308" },
+        .{ "impl<'l:'m,'m:'n,'n:'l> C for T2<'l,'n>{}", null },
+        .{ "impl<'l:'m,'m:'static> C for T2<'l,'static>{}", null },
+        .{ "impl<'l:'static> Has for &'l u8{type X=F<'l>;}", null },
+        .{ "impl<'l> Has for &'static &'l u8{type X=F<'l>;}", null },
+        .{ "impl<'l> C for F<'l> where F<'l>:Pr{}", null },
+        .{ "impl<'l:'static> C for F<'l> where F<'l>:Pr{}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+// Every row was run through the pinned rustc.
+test "rust.items what a trait alias names meets its bounds" {
+    const pre = " trait K{} struct U; struct V; impl K for V{} trait A1<T:K>{} trait A2<T>{} struct Sk<T:K>(T); ";
+    inline for (.{
+        .{ "trait Both<T>=A1<T>;", "E0277" },
+        .{ "trait Both<T:K>=A1<T>;", null },
+        .{ "trait Both<T>=A1<T> where T:K;", null },
+        .{ "trait Both=A1<U>;", "E0277" },
+        .{ "trait Both=A1<V>;", null },
+        .{ "trait Both<T>=A2<Sk<T>>;", "E0277" },
+        .{ "trait Both=A2<Sk<U>>;", "E0277" },
+        .{ "trait Both<T>=A2<T> where Sk<T>:K;", "E0277" },
+        .{ "trait Both<T>=Sized where T:A1<T>;", "E0277" },
+        .{ "trait Both<T:K>=A1<T>; fn f<X:Both<U>>(){}", "E0277" },
+        .{ "trait Both<T:K>=A1<T>; fn f<X:Both<V>>(){}", null },
+        .{ "trait Both<T:K>=A1<T>; fn f<T,X:Both<T>>(){}", null },
+        .{ "trait Both=A2<[u8]>;", "E0277" },
+        .{ "trait Both=where U:K;", "E0277" },
+        // Where an alias is assumed, so is all it says. What names no parameter has to be true.
+        .{ "trait Both<T:K>=A1<T>; fn f<T,X:Both<T>>(t:Sk<T>){}", null },
+        .{ "trait Wh<T>=A2<T> where Al<T>:K; struct Al<T>(T); fn f<X:Wh<u8>>(){}", "E0277" },
+        .{ "trait Wh<T>=A2<T> where Al<T>:K; struct Al<T>(T); fn f<T,X:Wh<T>>(){}", null },
+        .{ "trait Both<T:K>=A1<T>; struct St<T,X:Both<T>>(T,X);", null },
+        .{ "trait Both<T:K>=A1<T>; struct St<T,X:Both<T>>(T,X); fn g<T,X>(s:St<T,X>){}", "E0277" },
+        .{ "trait Both<T:K>=A1<T>; trait D{type Y:Both<U>;}", "E0277" },
+        .{ "trait Both<T:K>=A1<T>; trait D<T>{type Y:Both<T>;}", "E0277" },
+        .{ "trait Both<T:K>=A1<T>; trait Q<T>:Both<T>{}", null },
+        .{ "trait Both<T:K>=A1<T>; trait Two<T>=Both<T>;", null },
+        .{ "trait Both<T:K>=A1<T>; trait Two<T>=Both<T>; fn f<T,X:Two<T>>(t:Sk<T>){}", null },
+        .{ "trait Both<T:K>=A1<T>; trait Two<T>=Both<T>; fn f<X:Two<U>>(){}", "E0277" },
+        .{ "trait Both<T:K>=A1<T>; fn f<T>() where for<'a> &'a T:Both<T>{}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
 test "rust.items a type written in an item has an end" {
     const pre = " trait N{type X;} trait I<T:?Sized>{} trait D{type V<T:D>;} impl<T> D for T{type V<U:D>=U::V<U>;} struct P<T:?Sized>(*const T); ";
     inline for (.{

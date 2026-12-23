@@ -292,7 +292,7 @@ const Rig = struct {
         const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ rig.root, "home" }), dir, .{}, "");
         var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, rig.lanes);
         defer l.close();
-        var cache: graph.Cache = .{ .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ rig.root, "src" }), .index_dir = rig.root };
+        var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ rig.root, "src" }), .index_dir = rig.root };
         const app = try std.fs.path.join(mem, &.{ rig.root, "app" });
         var options: project.Options = .{ .dir = app, .goal = .targets, .backing = t.allocator, .pool = rig.pool, .kept = .{ .library = &l, .published = cache.src_dir } };
         const ready: project.Ready = try .of(mem, &cache, null, options);

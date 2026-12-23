@@ -95,7 +95,7 @@ test "rust.check a package for another system has the macros of this one and not
         try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ crate[0], "src", "lib.rs" }), .data = crate[2] });
     }
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var cache: @import("../rust/package/mod.zig").Cache = .{ .a = a, .io = t.io, .src_dir = try std.fs.path.join(a, &.{ base, "src" }), .index_dir = try std.fs.path.join(a, &.{ base, "index" }) };
+    var cache: @import("../rust/package/mod.zig").Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = try std.fs.path.join(a, &.{ base, "src" }), .index_dir = try std.fs.path.join(a, &.{ base, "index" }) };
     var faces: Faces = .{ .io = t.io, .dir = null, .home = null };
     defer faces.deinit();
     var o: project.Options = .{ .dir = try std.fs.path.join(a, &.{ base, "app" }), .backing = t.allocator, .roots = &.{base}, .goal = .main, .graph = .{ .host = "aarch64-apple-darwin", .target = "x86_64-unknown-linux-gnu", .use_lock = false }, .faces = &faces };

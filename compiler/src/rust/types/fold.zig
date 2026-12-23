@@ -257,7 +257,7 @@ const Walk = struct {
 
     pub fn visit(self: *Walk, t: Term) Error!Term {
         if (!self.relevant(self.ts.flags(t))) return t;
-        if (self.nesting == 256) return error.FoldOverflow;
+        if (self.nesting == ty.nesting_limit) return error.FoldOverflow;
         self.nesting += 1;
         defer self.nesting -= 1;
         const kind = self.ts.tag(t);

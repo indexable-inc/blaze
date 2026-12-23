@@ -403,3 +403,12 @@ test "rust.session a package that refuses its default features is told from one 
         try t.expectEqual(case[3], try refusesItself(a, t.io, dir, "p", s));
     }
 }
+
+test "ladder commands what is fetched on the way is no part of a verdict" {
+    const t = std.testing;
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    try @import("../project/inputs.zig").begin(&out.writer, @import("../store/pins.zig").zig_macos);
+    try out.writer.writeAll("  ran 1 build script\nerror: found\n");
+    try t.expectEqualStrings("error: found\n", verdict(out.written()));
+}

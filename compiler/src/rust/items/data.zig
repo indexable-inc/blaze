@@ -262,6 +262,7 @@ pub fn trait(q: anytype, d: Def) Error!query.Trait {
             .{ "rustc_specialization_trait", "specialization" },
             .{ "rustc_unsafe_specialization_marker", "specialization" },
             .{ "rustc_deny_explicit_impl", "deny_explicit_impl" },
+            .{ "rustc_dyn_incompatible_trait", "no_object" },
         }) |entry| {
             if (attr.is(entry[0])) @field(out.flags, entry[1]) = true;
         }
