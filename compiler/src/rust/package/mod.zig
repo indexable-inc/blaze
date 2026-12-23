@@ -174,7 +174,7 @@ pub fn chosenDirs(a: A, c: *Cache, dir: S) ![]const S {
 
 fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
-    const w = try readWorkspace(a, c, dir);
+    const w = if (opts.single_package) try ws.readSelected(a, c.io, dir, .single) else try readWorkspace(a, c, dir);
     const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .together = c.together, .opts = opts, .cutoff = c.until, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
     c.clash = "";
     if (w.profile.len != 0) for (nodes) |*n| {

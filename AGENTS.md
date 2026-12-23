@@ -7,10 +7,12 @@ Start with [blaze](.agents/skills/blaze/SKILL.md). Read [philosophy](docs/philos
 All internal Markdown, memory, code, comments, tests and tools serve LLM maintainers. Minimize tokens to locate, change and verify.
 - One home per concept ([homes](tools/homes.txt) before adding), one unique searchable name. Comments only for why, invariants and traps.
 - Cut generic knowledge and repetition. Each instruction must change behavior. Checkable claims → `agents/know.md` with checks. Tool output short, stable, complete, next command included.
+- Judge language, API and tool designs by the model that writes and reads them, in replies too. Typing comfort, looks and editor completion are no argument. Order: [what a model needs](docs/philosophy.md#10-design-the-language-for-models).
 - Plain human prose only on human surfaces (README, [user guides](docs/README.md), diagnostics, issues, PRs, replies).
 
 ## Map
 
+- `pkgs/NAME/package.json` → [Blazepkgs](.agents/skills/blazepkgs/SKILL.md). Validate with `zig run compiler/catalog.zig`.
 - `compiler/` native Zig 0.17.1. [Rust front end](compiler/src/rust/README.md) for check and ladder.
 - `crates/blaze-std` exports bstd from `crates/blaze-*`. Older Rust compiler in `crates/` ships releases and runs scripts.
 - We ship our own std. Native compiler: official Rust source + `compiler/library.patch` (lines added only). Older compiler: `library/`, a full copy; regenerate its digest after edits. Public API stays Rust's; what is inside is ours to change.

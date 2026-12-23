@@ -148,7 +148,7 @@ fn buildBlaze(b: *std.Build) void {
     gate.dependOn(&layers.step);
     gate.dependOn(&lists.step);
     gate.dependOn(dev_tests);
-    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("../tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
+    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("../tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("catalog.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
     const systems = [_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },

@@ -206,6 +206,7 @@ pub fn main(init: std.process.Init) !u8 {
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(a, "//! Written by sources.zig.\n");
     try text.print(a, "pub const version = \"{s}\";\n", .{args[3]});
+    try @import("catalog.zig").emit(a, init.io, try std.fs.path.resolve(a, &.{ args[1], "../../pkgs" }), &text);
     // Both build.zig and dev fast run this generator with compiler/src as SRC.
     try text.appendSlice(a, "pub const rows = [_]struct { name: []const u8, text: []const u8 }{\n");
     for ([_]S{ "lib.rs", "code.rs", "query.rs", "files.rs" }) |name| {

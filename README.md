@@ -55,6 +55,8 @@ Blaze caches work for each Rust item, such as a function or a type. After an edi
 
 **What to expect.** On macOS and on Linux it checks, runs, builds and tests small programs, and [ripgrep](https://github.com/BurntSushi/ripgrep) with all of its own tests. `blaze run github:BurntSushi/ripgrep -- PATTERN` runs a program straight from GitHub. [What works today](docs/install.md#what-works-today) has the table.
 
+Use `blaze pkgs` to browse [Blazepkgs](docs/blazepkgs.md), the community catalog of pinned Rust tools. Try `blaze run ripgrep -- --version`.
+
 ## <img src="docs/brand/fire/target.svg" width="24" height="24" alt=""> Scorecard
 
 What we want from Blaze. A tick means that a check or a test in this repository shows it.

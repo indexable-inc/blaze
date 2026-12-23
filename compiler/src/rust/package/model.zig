@@ -57,6 +57,8 @@ pub const Options = struct {
     host: S,
     target: S,
     testing: bool = false,
+    /// Build the package in the selected directory even if it declares other default members.
+    single_package: bool = false,
     features: []const S = &.{},
     all_features: bool = false,
     default_features: bool = true,
