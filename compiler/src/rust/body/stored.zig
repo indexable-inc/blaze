@@ -446,18 +446,18 @@ fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
     return if (known.* == .body and known.body.from == null) &known.body else null;
 }
 
-fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
+pub fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
     const home = q.db.crates[d.crate];
     q.whole(d);
     const h = try a.create(hir.Body);
     // Each retry replaces one format call permanently. Rebuild before checking
     // its operands so unused formatting obligations never enter the solver.
-    var choices: lowering.TextChoices = .{};
+    var choices: lowering.Choices = .{};
     while (true) {
         choices.pending.clearRetainingCapacity();
-        h.* = try lowering.lowerWithText(a, home, d, home.symbols, &choices);
-        const result = checking.checkWithText(a, ts, q, h, solved, if (choices.pending.count() == 0) null else &choices) catch |err| {
-            if (err == error.BorrowText) continue;
+        h.* = try lowering.lowerWithChoices(a, home, d, home.symbols, &choices);
+        const result = checking.checkWithChoices(a, ts, q, h, solved, if (choices.pending.count() == 0) null else &choices) catch |err| {
+            if (err == error.RelowerBody) continue;
             return err;
         };
         return .{ .h = h.*, .t = result };

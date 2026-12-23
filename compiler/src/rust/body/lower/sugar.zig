@@ -47,7 +47,10 @@ pub fn isPattern(b: anytype, i: I, value: E, pat: P, look: h.Look) Error!h.Node 
     return .{ .match = .{ .value = value, .look = look, .arms = try twoArms(b, pat, yes, try b.pushPat(i, .wild), no), .source = .match } };
 }
 pub fn question(b: anytype, i: I, value: I, other: I) Error!h.Node {
-    const input = try call(b, i, .branch, try b.expr(value));
+    return branch(b, i, try b.expr(value), other);
+}
+fn branch(b: anytype, i: I, value: E, other: I) Error!h.Node {
+    const input = try call(b, i, .branch, value);
     const success = try temp(b, i, false);
     const failure: struct { pat: P, body: E } = if (other != .none)
         .{ .pat = try b.pushPat(i, .wild), .body = try b.expr(other) }

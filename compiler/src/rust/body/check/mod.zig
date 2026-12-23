@@ -20,7 +20,7 @@ const Leaving = @import("leaving.zig").Leaving;
 const A = std.mem.Allocator;
 const T = ty.Term;
 const E = h.Expr;
-const TextChoices = @import("../lower/mod.zig").TextChoices;
+const Choices = @import("../lower/mod.zig").Choices;
 fn fill(a: A, comptime V: type, n: usize, value: V) ![]V {
     const col = try a.alloc(V, n);
     @memset(col, value);
@@ -34,10 +34,10 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const h.Body) !t.Typed {
 
 /// Share only while the database and global type interner remain unchanged.
 pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache) !t.Typed {
-    return checkWithText(a, ts, q, b, cache, null);
+    return checkWithChoices(a, ts, q, b, cache, null);
 }
 
-pub fn checkWithText(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache, choices: ?*TextChoices) !t.Typed {
+pub fn checkWithChoices(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache, choices: ?*Choices) !t.Typed {
     var c = try initContext(a, ts, q, b, cache);
     c.choices = choices;
     c.run() catch |err| {
@@ -156,7 +156,7 @@ pub fn Context(comptime Q: type) type {
         ts: ty.Types,
         q: Q,
         b: *const h.Body,
-        choices: ?*TextChoices = null,
+        choices: ?*Choices = null,
         table: types.infer.Table,
         cache: *types.solve.Cache,
         env: ?T = null,
@@ -255,7 +255,7 @@ pub fn Context(comptime Q: type) type {
         /// A gap that comes first still ends the body. A snapshot has to end where it began.
         pub fn tolerates(c: *const C, err: anyerror) bool {
             return c.failures.items.len != 0 and c.table.level == 0 and switch (err) {
-                error.OutOfMemory, error.Canceled, error.BorrowText => false,
+                error.OutOfMemory, error.Canceled, error.RelowerBody => false,
                 else => true,
             };
         }
@@ -898,7 +898,7 @@ pub fn Context(comptime Q: type) type {
             if (c.choices) |choices| if (expected) |want| if (choices.pending.get(e)) |site| {
                 if (c.expectsText(want)) {
                     try choices.borrowed.put(c.a, site.literal, site.operands);
-                    return error.BorrowText;
+                    return error.RelowerBody;
                 }
             };
             const i = @backingInt(e);

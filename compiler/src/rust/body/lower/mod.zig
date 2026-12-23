@@ -53,16 +53,16 @@ pub const Error = A.Error || error{
 };
 
 pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Body {
-    return lowerWithText(a, names, owner, symbols, null);
+    return lowerWithChoices(a, names, owner, symbols, null);
 }
 
-pub const TextChoices = struct {
+pub const Choices = struct {
     const Site = struct { literal: Place, operands: Place };
     pending: IdMap(E, Site) = .empty,
     borrowed: IdMap(Place, Place) = .empty,
 };
 
-pub fn lowerWithText(a: A, names: anytype, owner: ids.Def, symbols: *Symbols, choices: ?*TextChoices) Error!h.Body {
+pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols, choices: ?*Choices) Error!h.Body {
     const row = names.row(owner);
     const place = row.place;
     var b: Builder(@TypeOf(names)) = .{ .a = a, .names = names, .symbols = symbols, .buffer = place.buffer, .scope = .{ .owner = owner } };
@@ -176,7 +176,7 @@ fn Builder(comptime Names: type) type {
         children: IdMap(Place, ids.Def) = .empty,
         unrolled: u32 = 0,
         builtins: builtin.State = .{},
-        choices: ?*TextChoices = null,
+        choices: ?*Choices = null,
         operands: ?Place = null,
         given: ?Given = null,
         capabilities: List(h.Capability) = .empty,
