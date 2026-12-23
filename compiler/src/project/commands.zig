@@ -1492,6 +1492,7 @@ test "rust.check tests run again only when something they can reach changed, and
         }
         if (!left) try expected.appendSlice(a, "ignored ");
         try expected.appendSlice(a, always);
+        errdefer for (p.record.tests) |x| if (x.outside) |why| std.debug.print("{s}: {s}\n", .{ x.path, why });
         try t.expectEqualStrings(expected.items, ran.items);
         try t.expectEqual(@as(u8, if (step[3]) 101 else 0), try runMade(a, t.io, made, .{}, &.{}, &out.writer));
         // All of them say the same.
