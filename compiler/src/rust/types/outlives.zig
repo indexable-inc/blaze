@@ -153,7 +153,7 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
         }
         fn children(w: *@This(), t: Term) anyerror!Term {
             if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) return t;
-            if (w.depth == 128) return error.FoldOverflow;
+            if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
             return fold.mapChildren(w.ts, t, w);
@@ -210,7 +210,7 @@ pub fn Evidence(comptime Q: type, comptime fields: bool) type {
 
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             if (w.found or (try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) return t;
-            if (w.depth == 128) return error.FoldOverflow;
+            if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
             switch (w.ts.get(t)) {
@@ -305,7 +305,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             if (!holds(w.ts, t)) return t;
             if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) return t;
-            if (w.depth == 128) return error.FoldOverflow;
+            if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
             switch (w.ts.get(t)) {
@@ -338,7 +338,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
         }
         /// `dyn Tr + 'r` is no more than `'r` if `Tr` or a trait above it asks its implementors, here `err`, for more.
         fn object(w: *@This(), tr: Def, args: ty.List, r: Term) anyerror!void {
-            if (w.depth == 128) return error.FoldOverflow;
+            if (w.depth == ty.nesting_limit) return error.FoldOverflow;
             w.depth += 1;
             defer w.depth -= 1;
             for (try w.q.superPredicates(tr)) |p| {
@@ -504,7 +504,7 @@ pub fn predicate(ts: ty.Types, subject: Term, bound: Term) !Term {
 /// `t: 'r` holds only when each component's does.
 pub fn component(ts: ty.Types, t: Term, part: Term, depth: u32) !bool {
     if (t == part) return true;
-    if (depth == 128) return error.FoldOverflow;
+    if (depth == ty.nesting_limit) return error.FoldOverflow;
     switch (ts.get(t)) {
         inline .ref, .slice, .array, .ptr, .pattern => |x, tag| {
             if (tag == .ref and x.region == part) return true;
@@ -544,7 +544,7 @@ pub const Permanent = struct {
     pub fn visit(w: *Permanent, t: Term) anyerror!Term {
         if (t == Term.re_static) w.here = true;
         if (!w.ts.flags(t).has_region) return t;
-        if (w.depth == 128) return error.FoldOverflow;
+        if (w.depth == ty.nesting_limit) return error.FoldOverflow;
         w.depth += 1;
         defer w.depth -= 1;
         // An argument list belongs to the type that holds it.

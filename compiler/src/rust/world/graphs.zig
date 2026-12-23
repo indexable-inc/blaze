@@ -84,14 +84,14 @@ pub const Graphs = struct {
         const why: S = if (w.graph(d, &graphs)) |made| switch (made) {
             .body => |b| {
                 try w.to.writeAll(",\"graph\":");
-                try w.body(&b);
+                try w.body(&b, true);
                 try w.to.writeAll(",\"closures\":[");
                 for (graphs.items, 0..) |*child, i| {
                     if (i != 0) try w.to.writeByte(',');
                     try w.to.writeAll("{\"id\":");
                     try w.def(child.owner);
                     try w.to.writeAll(",\"graph\":");
-                    try w.body(child);
+                    try w.body(child, true);
                     try w.to.writeByte('}');
                 }
                 return w.to.writeAll("]}\n");
@@ -181,7 +181,8 @@ pub const Graphs = struct {
         return null;
     }
 
-    fn body(w: *Graphs, b: *const g.Body) anyerror!void {
+    /// A promoted constant holds the list that it is in, to name its neighbours. So the list stands once, `outer`.
+    fn body(w: *Graphs, b: *const g.Body, outer: bool) anyerror!void {
         const v: View = .{ .w = w, .b = b };
         try w.to.print("{{\"args\":{d},\"spread\":{},\"locals\":[", .{ b.args, b.spread });
         for (b.locals, 0..) |l, i| {
@@ -207,9 +208,10 @@ pub const Graphs = struct {
             try w.to.print(",\"cleanup\":{}}}", .{x.cleanup});
         }
         try w.to.writeAll("],\"promoted\":[");
-        for (b.promoted, 0..) |p, i| {
+        const listed = if (outer) b.promoted else &.{};
+        for (listed, 0..) |p, i| {
             if (i != 0) try w.to.writeByte(',');
-            try w.body(p);
+            try w.body(p, false);
         }
         try w.to.writeAll("]}");
     }
@@ -356,7 +358,7 @@ fn bitsOf(n: anytype) u128 {
 }
 
 /// A constant as a number with its sign.
-fn signed(n: anytype) !i128 {
+pub fn signed(n: anytype) !i128 {
     const value = bitsOf(n);
     const bits: u7 = switch (n.ty) {
         ty.Ty.prim(.i8) => 8,

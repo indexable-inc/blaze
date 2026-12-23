@@ -392,7 +392,7 @@ test "rust.mono an image of the dependencies answers as they do" {
             const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ root, "home" }), dir, .{}, "");
             var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, 2);
             defer l.close();
-            var cache: graph.Cache = .{ .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
+            var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
             const options: project.Options = .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .backing = t.allocator, .pool = pool, .kept = if (kept_apart) .{ .library = &l, .published = cache.src_dir } else null };
             {
                 // A package whose memory is gone when the next one opens.
@@ -439,7 +439,7 @@ test "rust.mono an image of the dependencies answers as they do" {
         defer l.close();
         for ([_]S{ "outer", "outer-2" }) |version| {
             try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = try std.mem.concat(mem, u8, &.{ "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nouter={path='../src/", version, "'}\n" }) });
-            var cache: graph.Cache = .{ .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
+            var cache: graph.Cache = .{ .until = null, .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
             var p = try project.Package.open(mem, &l, &cache, null, .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .backing = t.allocator, .pool = pool, .kept = .{ .library = &l, .published = cache.src_dir } });
             defer p.release();
             try t.expectEqual(mapped, l.dependencies.?.image != null);

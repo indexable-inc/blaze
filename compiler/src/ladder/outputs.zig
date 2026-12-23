@@ -195,7 +195,7 @@ pub fn count(gpa: A, io: Io, corpus: S, src: S, asks: []const Ask, together: ?*c
         l.* = .{ .keep = .init(gpa), .scratch = .init(gpa), .registry = undefined, .replay = undefined };
         errdefer l.keep.deinit();
         const keep = l.keep.allocator();
-        l.registry = .{ .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ corpus, "index" }), .together = together };
+        l.registry = .{ .until = graph.corpus_date, .a = keep, .io = io, .src_dir = src, .index_dir = try path.join(keep, &.{ corpus, "index" }), .together = together };
         l.replay = try Replay.open(keep, io, corpus, null) orelse {
             l.keep.deinit();
             return null;

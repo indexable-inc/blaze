@@ -198,7 +198,7 @@ pub fn Front(comptime Above: type) type {
 
         pub fn vendored(a: A, io: std.Io, base: Str, aggregate: Str, o: graph.Options, read: Read) ![]const Unit {
             const src = try std.fs.path.join(a, &.{ base, "vendor" });
-            var cache: graph.Cache = .{ .a = a, .io = io, .src_dir = src, .index_dir = src };
+            var cache: graph.Cache = .{ .until = null, .a = a, .io = io, .src_dir = src, .index_dir = src };
             var dir = try std.Io.Dir.cwd().openDir(io, src, .{ .iterate = true });
             defer dir.close(io);
             var it = dir.iterate();

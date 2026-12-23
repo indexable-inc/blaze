@@ -265,7 +265,7 @@ test "rust.flow what a projection owns is what its value owns" {
     });
     // This one copies only for one lifetime.
     try sources(false, [_]struct { void, []const u8, u16 }{
-        .{ {}, "fn f<'a,M:D2>(x:<M::S as Y<'a>>::O)->i32 where <M::S as Y<'static>>::O:C {eat(x); eat(x); 1} trait Y<'a>{type O;} trait D2{type S:for<'b> Y<'b>;}" ++ tail, 0 },
+        .{ {}, "fn f<'a,M:D2>(x:<M::S as Y<'a>>::O)->i32 where <M::S as Y<'static>>::O:C {eat(x); eat(x); 1} trait Y<'a>{type O;} trait D2{type S:for<'b> Y<'b>;}" ++ tail, 1 },
     });
 }
 
@@ -1897,13 +1897,19 @@ test "rust.flow function pointers with unlike binders are one where each takes w
         // Where the types have to be equal, being subtypes of each other is not enough. The order of a binder is no part of it.
         .{ "fn f(x:Hc<for<'a> fn(&'a u8,&'a u8)>)->Hc<for<'a> fn(&'a u8,&'a u8)> {x}" ++ n, 0 },
         .{ "fn f(x:Hc<for<'a,'b> fn(&'a u8,&'b u8)>)->Hc<for<'a,'b> fn(&'b u8,&'a u8)> {x}" ++ n, 0 },
+        .{ "fn f(x:Hc<for<'a> fn(&'a u8,&'a u8)>)->Hc<for<'a,'b> fn(&'a u8,&'b u8)> {x}" ++ n, 308 },
+        .{ "fn f(x:Hc<for<'a,'b> fn(&'a u8,&'b u8)>)->Hc<for<'a> fn(&'a u8,&'a u8)> {x}" ++ n, 308 },
+        .{ "fn f(x:Hs<for<'a> fn(&'a u8,&'a u8)->&'a u8>)->Hs<for<'a,'b> fn(&'a u8,&'b u8)->&'a u8> {x}" ++ n, 308 },
+        .{ "fn f(x:Hc<for<'a,'b> fn(&'a u8,&'b u8)->&'a u8>)->Hc<for<'a> fn(&'a u8,&'a u8)->&'a u8> {x}" ++ n, 308 },
+        // Its binder does not say that `'a` and `'b` are one, though a caller could only ever give it one.
+        .{ "fn f(x:for<'a,'b> fn(Hc<&'a &'b u8>,Hc<&'b &'a u8>,Hc<&'a u8>))->for<'a,'b> fn(Hc<&'a &'b u8>,Hc<&'b &'a u8>,Hc<&'b u8>) {x}" ++ n, 308 },
+        .{ "fn f<'x>(x:fn(&'x u8))->for<'a,'b> fn(&'a u8) {x}" ++ n, 308 },
+        // The lifetimes that a const block may choose do not make up for it.
+        .{ "fn f<'x>(_:&'x u8) {const{let _p:for<'a> fn(&'a u8)->&'a u8=mk::<'x>();}} const fn mk<'x>()->for<'b> fn(&'b u8)->&'x u8{loop{}}" ++ n, 308 },
     });
     try sources(false, [_]struct { void, []const u8, u16 }{
-        .{ {}, "fn f(x:Hc<for<'a> fn(&'a u8,&'a u8)>)->Hc<for<'a,'b> fn(&'a u8,&'b u8)> {x}" ++ n, 0 },
-        .{ {}, "fn f(x:Hc<for<'a,'b> fn(&'a u8,&'b u8)>)->Hc<for<'a> fn(&'a u8,&'a u8)> {x}" ++ n, 0 },
-        .{ {}, "fn f(x:Hc<for<'a> fn(&'a u8)>)->Hc<fn(&'static u8)> {x}" ++ n, 0 },
-        .{ {}, "fn f(x:Hs<for<'a> fn(&'a u8,&'a u8)->&'a u8>)->Hs<for<'a,'b> fn(&'a u8,&'b u8)->&'a u8> {x}" ++ n, 0 },
-        .{ {}, "fn f(x:Hc<for<'a,'b> fn(&'a u8,&'b u8)->&'a u8>)->Hc<for<'a> fn(&'a u8,&'a u8)->&'a u8> {x}" ++ n, 0 },
+        .{ {}, "fn f(x:Hc<for<'a> fn(&'a u8)>)->Hc<fn(&'static u8)> {x}" ++ n, 308 },
+        .{ {}, "fn f(x:&dyn for<'a> Tw<&'a u8,&'a u8>)->&dyn for<'a,'b> Tw<&'a u8,&'b u8> {x} trait Tw<A,B>{}" ++ n, 308 },
     });
 }
 
@@ -2053,11 +2059,13 @@ test "rust.flow a lifetime that an object in a closure's parameter leaves out is
 }
 
 test "rust.flow a bound that names a projection whose impl it hides leaves its value to be found" {
-    const items = " trait At:S{} trait Rh:Add{} trait Add{type Out<N:At>:Rh; fn any<N:At>(self,n:N)->Self::Out<N> where Self:S,Self::Out<N>:Rh;} struct In<T>(T); impl<T:Rh> Rh for In<T>{} struct Ir<'a,T>(&'a u8,T); impl<'a,T:Rh> Rh for Ir<'a,T>{}";
+    const items = " trait At:S{} trait Rh:Add{} trait Add{type Out<N:At>:Rh; fn any<N:At>(self,n:N)->Self::Out<N> where Self:S,Self::Out<N>:Rh;}";
+    const in = " struct In<T>(T); impl<T:Rh> Rh for In<T>{}" ++ items;
+    const ir = " struct Ir<'a,T>(&'a u8,T); impl<'a,T:Rh> Rh for Ir<'a,T>{}" ++ items;
     try sources(false, [_]struct { []const u8, u16 }{
-        .{ "impl<T:Rh> Add for In<T>{type Out<N:At>=In<T::Out<N>>; fn any<N:At>(self,n:N)->Self::Out<N> where Self::Out<N>:Rh{In(self.0.any(n))}}" ++ items, 0 },
-        .{ "impl<'a,T:Rh> Add for Ir<'a,T>{type Out<N:At>=Ir<'a,T::Out<N>>; fn any<N:At>(self,n:N)->Self::Out<N> where Self::Out<N>:Rh{Ir(self.0,self.1.any(n))}}" ++ items, 0 },
-        .{ "impl<'a,T:Rh> Add for Ir<'a,T>{type Out<N:At>=Ir<'static,T::Out<N>>; fn any<N:At>(self,n:N)->Self::Out<N> where Self::Out<N>:Rh{Ir(self.0,self.1.any(n))}}" ++ items, 1 },
+        .{ "impl<T:Rh> Add for In<T>{type Out<N:At>=In<T::Out<N>>; fn any<N:At>(self,n:N)->Self::Out<N> where Self::Out<N>:Rh{In(self.0.any(n))}}" ++ in, 0 },
+        .{ "impl<'a,T:Rh> Add for Ir<'a,T>{type Out<N:At>=Ir<'a,T::Out<N>>; fn any<N:At>(self,n:N)->Self::Out<N> where Self::Out<N>:Rh{Ir(self.0,self.1.any(n))}}" ++ ir, 0 },
+        .{ "impl<'a,T:Rh> Add for Ir<'a,T>{type Out<N:At>=Ir<'static,T::Out<N>>; fn any<N:At>(self,n:N)->Self::Out<N> where Self::Out<N>:Rh{Ir(self.0,self.1.any(n))}}" ++ ir, 1 },
     });
 }
 
@@ -3010,6 +3018,7 @@ fn releases(ts: ty.Types, b: *const g.Body, from: ?g.Block) !struct { defs: [2]u
 const markers = " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"unsize\"] trait Unsize<X:?S> {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables;
 
 /// Runs every row, and names each one that fails on a line of its own.
+/// The number of a row is what rustc says. One with a first column is refused before flow, or as a gap.
 pub fn sources(comptime execute: bool, cases: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

@@ -144,7 +144,7 @@ fn Settled(comptime Q: type) type {
 
         pub fn visit(v: *@This(), t: Term) anyerror!Term {
             if (!v.ts.flags(t).has_via) return t;
-            if (v.depth == 128) return error.WitnessDepth;
+            if (v.depth == ty.nesting_limit) return error.WitnessDepth;
             v.depth += 1;
             defer v.depth -= 1;
             const k = v.ts.get(t);
