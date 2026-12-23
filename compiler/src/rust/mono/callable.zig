@@ -278,6 +278,13 @@ const Builder = struct {
     }
 
     /// Ends a block that holds every statement since the last one.
+    fn forward(b: *Builder, target: T, out: g.Local) !void {
+        const diverges = b.locals.items[@backingInt(out)].ty == T.never;
+        const args: g.Range = .{ .len = @intCast(b.operands.items.len) };
+        try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = target, .value = .zero_sized } }, .args = args, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
+        if (!diverges) try b.end(.return_);
+    }
+
     pub fn end(b: *Builder, terminator: g.Terminator) !void {
         const from = if (b.blocks.items.len == 0) 0 else blk: {
             const last = b.blocks.items[b.blocks.items.len - 1].statements;
@@ -355,9 +362,7 @@ pub fn byValue(queue: anytype, item: T, source: T) !T {
     const self = try b.local(try ts.make(.{ .ptr = .{ .ty = source, .mutability = .mut } }));
     try b.operands.append(b.a, .{ .move = try b.project(self, .deref) });
     for (written[1..n]) |t| try b.operands.append(b.a, .{ .move = .of(try b.local(t.term())) });
-    const diverges = written[n].term() == T.never;
-    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
-    if (!diverges) try b.end(.return_);
+    try b.forward(item, out);
     try b.finish(queue, key, n);
     return key;
 }
@@ -376,9 +381,7 @@ pub fn indirect(queue: anytype, item: T) !T {
     var b = try start(queue, key);
     const out = try b.local(types[n].term());
     for (types[0..n]) |t| try b.operands.append(b.a, .{ .move = .of(try b.local(t.term())) });
-    const diverges = types[n].term() == T.never;
-    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
-    if (!diverges) try b.end(.return_);
+    try b.forward(item, out);
     try b.finishAs(queue, key, n, sig.flags);
     return key;
 }
@@ -409,9 +412,7 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     }) });
     for (0..n) |i| try b.operands.append(b.a, .{ .move = .of(@fromBackingInt(@intCast(i + 1))) });
     const target = try ts.make(.{ .fn_def = .{ .def = c.def, .args = c.args } });
-    const diverges = types[n].term() == T.never;
-    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = target, .value = .zero_sized } }, .args = .{ .start = 0, .len = n + 1 }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
-    if (!diverges) try b.end(.return_);
+    try b.forward(target, out);
     try b.finishAs(queue, key, n, sig.flags);
     return key;
 }
