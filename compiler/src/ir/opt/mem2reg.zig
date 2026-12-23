@@ -254,21 +254,14 @@ fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: 
     var i = n;
     while (i != 0) {
         i -= 1;
-        var inst = func.insts.get(i);
-        remap.operands(&inst, map);
-        func.insts.set(map[i], inst);
+        func.insts.set(map[i], func.insts.get(i));
     }
     for (headers, 0..) |phi, idx| func.insts.set(map[n + idx], phi.inst);
     for (blocks) |*blk| {
         blk.inst_start = map[blk.inst_start];
         blk.inst_end = map[blk.inst_end - 1] + 1;
     }
-    for (func.phi_incomings.items) |*inc| {
-        if (inc.value != NONE) inc.value = map[inc.value];
-    }
-    for (func.call_args.items) |*arg| {
-        if (arg.* != NONE) arg.* = map[arg.*];
-    }
+    remap.values(func, map);
 }
 
 test "mem2reg truncates narrow fields at reads and isolates straddling writes" {
