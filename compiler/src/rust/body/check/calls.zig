@@ -40,6 +40,11 @@ pub const Goal = struct {
         return c.fault(g.at, code, left, right);
     }
 
+    fn fieldFault(g: Goal, c: anytype, f: @import("../../types/members.zig").Failure) anyerror {
+        c.table.loops.culprit = null;
+        return c.add(.{ .origin = c.b.expr_origins[@backingInt(g.at)], .code = .unsatisfied_bound, .member = true, .name = f.name, .a = try c.table.resolve(f.goal), .b = try c.table.resolve(f.ty) });
+    }
+
     fn source(c: anytype, def: Def, pred: T) query.Error!Def {
         if (comptime !@hasDecl(@TypeOf(c.q.*), "predicateOrigin")) return .none;
         return (try c.q.predicateOrigin(def, pred)) orelse .none;
@@ -573,8 +578,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
                 var failure: ?members.Failure = null;
                 _ = try members.checkFields(s, g.pred, &failure);
                 if (failure) |f| {
-                    c.table.loops.culprit = null;
-                    return c.add(.{ .origin = c.b.expr_origins[@backingInt(g.at)], .code = .unsatisfied_bound, .member = true, .name = f.name, .a = try c.table.resolve(f.goal), .b = try c.table.resolve(f.ty) });
+                    return g.fieldFault(c, f);
                 }
             };
             const failed = if (result.failed != null and result.failed.? != g.pred) result.failed.? else T.err;
