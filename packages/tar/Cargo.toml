@@ -22,8 +22,6 @@ blaze-own.workspace = true
 blaze-own = { workspace = true, features = ["testing"] }
 # Property tests and planted-bug controls.
 blaze-sim.workspace = true
-# The reference the tests compare against in both directions; a dev-dependency only.
-tar.workspace = true
 
 [lints]
 workspace = true

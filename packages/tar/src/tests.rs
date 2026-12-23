@@ -1,7 +1,7 @@
 //! The crate's promises, each with its oracle and a planted bug it catches:
 //!
-//! - read of write is the entries written, for any split of the input, and agrees with the
-//!   `tar` crate (a dev-dependency) in both directions;
+//! - read of write is the entries written for any split. An independent ustar/pax check
+//!   reads the output, and a GNU long-name fixture exercises the reader;
 //! - the writer's bytes are a function of the entries;
 //! - every escape is refused, naming its entry;
 //! - each bound refuses an archive past it, and only such an archive: the bounds are drawn down
@@ -237,28 +237,84 @@ fn round_trip(tape: &Tape, plant: impl Planted<TarPlant>) -> Result<(), Broken<T
     if got != want {
         return Err(Broken::Oracle(TripBroken::Differs { read: got.len(), written: want.len() }));
     }
-    // The reference reads ours the same.
-    let reference = |e| Broken::Oracle(TripBroken::Reference { error: format!("{e}") });
-    let mut theirs = tar::Archive::new(&archive[..]);
+    check_wire(&archive, &want).map_err(Broken::Oracle)
+}
+
+/// Verify the generated subset without the streaming reader's number, padding,
+/// name or extension routines. ROUND_TRIP only needs pax for paths.
+fn check_wire(mut archive: &[u8], want: &[Got]) -> Result<(), TripBroken> {
+    fn fail(why: &str) -> TripBroken {
+        TripBroken::Reference { error: String::from(why) }
+    }
+
+    fn field(bytes: &[u8]) -> Result<&str, TripBroken> {
+        core::str::from_utf8(bytes).map(|s| s.trim_end_matches('\0')).map_err(|_| fail("encoding"))
+    }
+
+    let mut pax = None;
     let mut n = 0;
-    for entry in theirs.entries().map_err(reference)? {
-        let entry = entry.map_err(reference)?;
-        let path = entry.path().map_err(reference)?;
-        let path = path.to_str().unwrap_or("").trim_end_matches('/').to_owned();
-        // The generator emits only contiguous files and directories. Use the
-        // reference reader's payload boundaries, including any PAX overrides.
-        let start = must_ok(usize::try_from(entry.raw_file_position()), "offset in the generated archive");
-        let len = must_ok(usize::try_from(entry.size()), "generated entry size");
-        let bytes = archive.get(start..).and_then(|tail| tail.get(..len));
-        if want.get(n).map_or(true, |w| w.path != path || Some(w.bytes.as_slice()) != bytes) {
-            return Err(Broken::Oracle(TripBroken::ReferenceDiffers { entry: n, path }));
+    while archive != &[0; 1024] {
+        let (h, rest) = archive.split_at_checked(512).ok_or_else(|| fail("short header"))?;
+        if &h[257..263] != b"ustar\0" || &h[263..265] != b"00" {
+            return Err(fail("ustar magic or version"));
+        }
+        let sum = 8 * 32 + h[..148].iter().chain(&h[156..]).map(|&b| usize::from(b)).sum::<usize>();
+        if usize::from_str_radix(field(&h[148..155])?, 8) != Ok(sum) {
+            return Err(fail("checksum"));
+        }
+        let len = usize::from_str_radix(field(&h[124..136])?, 8).map_err(|_| fail("size"))?;
+        let padded = len.checked_next_multiple_of(512).ok_or_else(|| fail("size overflow"))?;
+        let (body, tail) = rest.split_at_checked(padded).ok_or_else(|| fail("short data"))?;
+        archive = tail;
+        let bytes = &body[..len];
+        if h[156] == b'x' {
+            let text = core::str::from_utf8(bytes).map_err(|_| fail("pax encoding"))?;
+            let (count, record) = text.split_once(' ').ok_or_else(|| fail("pax record"))?;
+            if count.parse::<usize>() != Ok(len) || pax.is_some() {
+                return Err(fail("pax length or duplicate"));
+            }
+            let name = record.strip_prefix("path=").and_then(|s| s.strip_suffix('\n')).ok_or_else(|| fail("pax path"))?;
+            pax = Some(name);
+            continue;
+        }
+        let prefix = field(&h[345..500])?;
+        let name = field(&h[..100])?;
+        let path = match pax.take() {
+            Some(path) => path.to_owned(),
+            None if prefix.is_empty() => name.to_owned(),
+            None => format!("{prefix}/{name}"),
+        };
+        let what = match h[156] {
+            b'0' => format!("file {:o}", usize::from_str_radix(field(&h[100..108])?, 8).map_err(|_| fail("mode"))?),
+            b'5' => String::from("dir"),
+            _ => return Err(fail("entry type")),
+        };
+        if want.get(n).map_or(true, |w| {
+            w.path != path.trim_end_matches('/') || w.what != what || w.bytes.as_slice() != bytes
+        }) {
+            return Err(TripBroken::ReferenceDiffers { entry: n, path });
         }
         n += 1;
     }
+    if pax.is_some() {
+        return Err(fail("unused pax path"));
+    }
     if n != want.len() {
-        return Err(Broken::Oracle(TripBroken::ReferenceCount { read: n, written: want.len() }));
+        return Err(TripBroken::ReferenceCount { read: n, written: want.len() });
     }
     Ok(())
+}
+
+#[test]
+fn wire_check_rejects_corrupt_pax_length() {
+    with alloc = heap() {
+        let entries = [("p".repeat(101), Make::Dir, StdVec::new())];
+        let mut bytes = write_all(&entries, NoPlant);
+        let want = expected(&entries);
+        assert_eq!(check_wire(&bytes, &want), Ok(()));
+        bytes.as_mut_slice()[512] = b'9';
+        assert!(matches!(check_wire(&bytes, &want), Err(TripBroken::Reference { .. })));
+    }
 }
 
 #[test]
@@ -274,21 +330,27 @@ fn every_round_trip_plant_is_caught_by_its_invariant() {
 }
 
 #[test]
-fn reads_what_the_reference_writes() {
-    // GNU long names (`L`), as cargo's `tar` writes a `.crate` with a long path.
-    let long = format!("pkg-1.0.0/{}/lib.rs", "a".repeat(150));
-    let mut builder = tar::Builder::new(StdVec::new());
-    for (path, data) in [("pkg-1.0.0/Cargo.toml", &b"[package]"[..]), (&long[..], &b"fn f() {}"[..])] {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(data.len().widen_to::<u64>());
-        header.set_mode(0o644);
-        header.set_entry_type(tar::EntryType::Regular);
-        must_ok(builder.append_data(&mut header, path, data), "the reference writes");
+fn reads_gnu_long_names() {
+    // GNU L carries the NUL-terminated full path. The next header holds
+    // only the first 100 bytes, as in a .crate archive.
+    fn gnu(kind: u8, name: &[u8], data: &[u8]) -> StdVec<u8> {
+        let mut entry = raw(kind, name, b"", data);
+        entry[257..265].copy_from_slice(b"ustar  \0");
+        entry[148..156].fill(b' ');
+        let sum: u32 = entry[..512].iter().map(|&b| u32::from(b)).sum();
+        entry[148..156].copy_from_slice(format!("{sum:07o}\0").as_bytes());
+        entry
     }
-    let archive = must_ok(builder.into_inner(), "the reference finishes");
+    let long = format!("pkg-1.0.0/{}/lib.rs", "a".repeat(150));
+    let archive = archive(&[
+        gnu(b'0', b"pkg-1.0.0/Cargo.toml", b"[package]"),
+        gnu(b'L', b"././@LongLink", format!("{long}\0").as_bytes()),
+        gnu(b'0', &long.as_bytes()[..100], b"fn f() {}"),
+    ]);
     let got = must_ok(read_all(&archive, LIMITS, &[], NoPlant), "read");
     assert_eq!(got.len(), 2);
     assert_eq!(got[0].path, "pkg-1.0.0/Cargo.toml");
+    assert_eq!(got[0].bytes, b"[package]");
     assert_eq!(got[1].path, long);
     assert_eq!(got[1].bytes, b"fn f() {}");
 }

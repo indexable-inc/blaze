@@ -471,7 +471,6 @@ objc2-core-video = { version = "0.3.2", default-features = false, features = ["s
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "VTBase", "VTErrors", "VTSession", "VTCompressionSession", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
 parser = { path = "packages/parser", version = "0.0.0", features = ["trace", "mem"] }
 rustc_lexer = { path = "packages/rustc_lexer" }
-tar = { version = "0.4.46", default-features = false }
 test-utils = { path = "packages/test-utils", version = "0.0.0" }
 ast-merge-langs = { path = "tools/astlog/langs" }
 astlog = { path = "tools/astlog/cli" }
