@@ -55,6 +55,8 @@ mod defaults;
 mod made;
 mod one_device;
 
+pub(crate) use compose::prefix;
+
 pub use compose::{
     Alternatives, Chosen2, Chosen3, Chosen4, Connect, Form, Listen, Many, Maybe, Narrow, OneOf, START_FOLDER, is_grant_name, member_of,
 };

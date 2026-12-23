@@ -79,7 +79,7 @@ const pkgs_usage = "blaze pkgs [NAME]";
 const opt_usage = " [--opt build|speed|size]";
 const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
 const test_usage = "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]";
-const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
+const run_usage = "blaze run PACKAGE.FUNCTION [--grant SCOPE ...] [arguments]\nblaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
 
 fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
     if (args.len > 1) return diagnose("usage: " ++ pkgs_usage, .{});
@@ -197,6 +197,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     if (eq(cmd, "repl")) return repl_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "pkgs")) return pkgs(args, stdout);
     if (eq(cmd, "run")) {
+        if (try @import("cli/call.zig").shell(a, io, args, stderr)) |status| return status;
         const end = beforeArguments(args);
         var o = try commands.RunOptions.parse(a, args[0..end]) orelse return diagnose("usage: " ++ run_usage, .{});
         const name = o.build.dir;
@@ -240,6 +241,56 @@ test "pkgs: reject unsupported options" {
     const a = arena.allocator();
     for ([_][]const Bytes{ &.{"--caps-default"}, &.{ "--caps-default", "none", "--caps-default", "clock" }, &.{ "--caps-default", "all", "ripgrep" } }) |args| {
         try t.expect(try commands.RunOptions.parse(a, args) == null);
+    }
+}
+
+test "pkgs: run and session call an unmarked function by its parameter types" {
+    @import("project/confined.zig").supported() catch return error.SkipZigTest;
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='numbers'\nversion='1.0.0'\nedition='2024'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
+        \\#![feature(default_field_values)]
+        \\pub struct Pair { pub x: u32, pub y: u32 = 4 }
+        \\pub struct Scale(u32);
+        \\impl std::str::FromStr for Scale {
+        \\    type Err = ();
+        \\    fn from_str(s: &str) -> Result<Self, ()> {
+        \\        s.strip_suffix('x').ok_or(())?.parse().map(Scale).map_err(|_| ())
+        \\    }
+        \\}
+        \\pub fn total(pair: Pair, scale: Scale) -> Result<u32, u32> {
+        \\    if scale.0 == 0 { return Err(pair.x); }
+        \\    Ok((pair.x + pair.y) * scale.0)
+        \\}
+        \\pub fn callback(f: fn()) { f() }
+    });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const call = @import("cli/call.zig");
+    const target = try std.mem.concat(a, u8, &.{ dir, ".total" });
+    var err: std.Io.Writer.Allocating = .init(a);
+    try t.expectEqual(@as(?u8, 2), try call.shell(a, t.io, &.{ try std.mem.concat(a, u8, &.{ dir, ".totla" }), "--x", "1" }, &err.writer));
+    try t.expect(std.mem.find(u8, err.written(), "total") != null);
+    try t.expectEqual(@as(?u8, 1), try call.shell(a, t.io, &.{ target, "--x", "1", "--scale", "0x" }, &err.writer));
+    const Case = struct { input: Bytes, status: u8, contains: Bytes };
+    for ([_]Case{
+        .{ .input = ".total --x 2 --scale 3x", .status = 0, .contains = "Ok(18)" },
+        .{ .input = ".total '{x: 2, y: 7}' 3x", .status = 0, .contains = "Ok(27)" },
+        .{ .input = ".total --x 2", .status = 2, .contains = "scale" },
+        .{ .input = ".total --x bad --scale 3x", .status = 2, .contains = "u32" },
+        .{ .input = ".callback --unknown", .status = 2, .contains = "from code" },
+    }) |case| {
+        const text = try std.mem.concat(a, u8, &.{ "call ", dir, case.input });
+        const result = try @import("cli/cell.zig").evaluate(a, t.io, .{ .options = .{ .build = .{} }, .text = text });
+        errdefer std.debug.print("{s}{s}", .{ result.diagnostics_text, result.output });
+        try t.expectEqual(case.status, result.status);
+        try t.expect(std.mem.find(u8, if (case.status == 0) result.output else result.diagnostics_text, case.contains) != null);
     }
 }
 

@@ -72,6 +72,8 @@ pub const PatchSpec = struct {
 };
 
 pub const Manifest = struct {
+    call_grant: ?[]const u8 = null,
+    call_context: ?[]const u8 = null,
     patches: std.ArrayListUnmanaged(PatchSpec) = .empty,
     decoded: std.heap.ArenaAllocator.State = .init,
     feature_names: Strings = .empty,

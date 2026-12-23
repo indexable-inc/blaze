@@ -797,6 +797,7 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) 
 pub const RunOptions = struct {
     input: ?S = null,
     output: ?Io.File = null,
+    errors: ?Io.File = null,
     /// Generated cells retain their read-only workspace.
     restricted: bool = false,
     stdin: bool = false,
@@ -967,6 +968,7 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
         .keep = others,
         .input = if (isolated and !given.stdin) "" else given.input,
         .output = given.output,
+        .errors = given.errors,
         .read = try std.mem.concat(a, S, &.{ started, given.read }),
         .write = given.write,
         .net = given.net or !others,

@@ -52,6 +52,16 @@
 // (tests.bl): `blaze::cbor_field_order` looks only at serde derives, and the crate has none.
 
 mod data;
+mod demo;
+pub use demo::DemoError;
+pub use frame::{Background, Caps as FrameCaps};
+
+/// Render sample diagnostics with explicit terminal settings.
+/// `blaze run ./packages/report.demo --caps plain --width 100 --bg dark`
+pub fn demo(caps: FrameCaps, width: u16, bg: Background) -> Result<blaze_own::FixedString<32768>, DemoError> {
+    demo::render(FrameCaps { width, background: bg, ..caps })
+}
+
 pub mod finding;
 pub mod frame;
 pub mod palette;
