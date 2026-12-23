@@ -13,9 +13,14 @@ pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
 }
 
 const Attributes = struct {
+    footprint: ?effect.Footprint = null,
     marks: std.EnumSet(Mark) = .empty,
     checked: std.EnumSet(Mark) = .empty,
 };
+
+pub fn footprint(q: anytype, d: Def) !?effect.Footprint {
+    return (try read(q, d)).footprint;
+}
 
 fn read(q: anytype, d: Def) !Attributes {
     var result: Attributes = .{};
@@ -31,17 +36,23 @@ fn read(q: anytype, d: Def) !Attributes {
 
         result.marks.insert(m);
         if (attr.args.start == attr.args.end) {
+            if (m == .footprint) return error.GapEffectArguments;
             result.checked.insert(m);
             continue;
-        }
-        switch (m) {
-            .nopanic, .pure, .noalloc, .nonblocking => {},
-            .sans_io, .linear, .consumes, .must_handle, .drop_with, .reflect => return error.GapEffectArguments,
         }
         const i = @backingInt(attr.args.start);
         const tags = q.src(d, place).tokens.tags[i..@backingInt(attr.args.end)];
         if (tags.len == 0 or tags[0] != .l_paren) return error.GapEffectArguments;
-        try trustReason(q, words, i + 1, tags[1..]);
+        switch (m) {
+            .nopanic, .pure, .noalloc, .nonblocking => try trustReason(q, words, i + 1, tags[1..]),
+            .footprint => {
+                if (result.footprint != null or tags.len < 3 or tags[1] != .ident or tags[2] != .comma)
+                    return error.GapEffectArguments;
+                result.footprint = std.meta.stringToEnum(effect.Footprint, q.text(words.at(i + 1))) orelse return error.GapEffectArguments;
+                try trustReason(q, words, i + 3, tags[3..]);
+            },
+            .sans_io, .linear, .consumes, .must_handle, .drop_with, .reflect => return error.GapEffectArguments,
+        }
     }
     return result;
 }
