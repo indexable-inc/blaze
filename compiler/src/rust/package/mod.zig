@@ -53,6 +53,8 @@ pub const Cache = struct {
     until: ?S,
     /// Opt in with a thread-safe allocator. Each active frontier refreshes once per cache.
     online: ?A = null,
+    configure_registry: ?*const fn (*Cache, S) anyerror!void = null,
+    mirror: ?@import("fetch.zig").Mirror = null,
     headers: std.StringHashMapUnmanaged([]const index.Record) = .empty,
     missing: std.StringHashMapUnmanaged(void) = .empty,
     last_missing: ?S = null,
@@ -70,6 +72,8 @@ pub const Cache = struct {
     home: ?S = null,
     download: ?struct { allocator: A, log: *std.Io.Writer, env: *const std.process.Environ.Map } = null,
     sources: std.StringHashMapUnmanaged(m.Package) = .empty,
+    checkouts: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(?S)) = .empty,
+    git_sources: std.StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
 
     pub fn prepare(c: *Cache, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Patch) !void {
@@ -77,11 +81,11 @@ pub const Cache = struct {
         var names: std.StringArrayHashMapUnmanaged(void) = .empty;
         next: for (requests) |r| {
             const d = deps[r.dep];
-            if (d.path != null or c.headers.contains(d.package)) continue;
+            if (d.path != null or d.git != null or c.headers.contains(d.package)) continue;
             for (patches) |patch| if (std.mem.eql(u8, patch.package, d.package)) continue :next;
             try names.put(a, d.package, {});
         }
-        try fetch(allocator, c.io, c.index_dir, names.keys());
+        try @import("fetch.zig").batchFrom(allocator, c.io, c.index_dir, names.keys(), c.mirror);
         for (names.keys()) |name| _ = try c.records(name);
     }
     pub fn records(c: *Cache, name: S) ![]const index.Record {
@@ -101,6 +105,15 @@ pub const Cache = struct {
         return rs;
     }
     pub fn local(c: *Cache, dir: S) !m.Package {
+        var roots = c.checkouts.keyIterator();
+        while (roots.next()) |root| {
+            if (!ws.within(root.*, dir)) continue;
+            if (c.git_sources.get(dir)) |p| return p;
+            const p = try ws.singleBelow(c.a, c.io, dir, root.*);
+            try no_script.check(c, p.dir, p.edition, p.targets);
+            try c.git_sources.put(c.a, p.dir, p);
+            return p;
+        }
         if (c.sources.get(dir)) |p| return p;
         const key = try c.a.dupe(u8, dir);
         const p = ws.single(c.a, c.io, key) catch |err| blk: {
@@ -148,7 +161,10 @@ pub const Cache = struct {
 fn published(a: A, p: m.Package) !m.Package {
     var out = p;
     const deps = try a.dupe(m.Dep, p.deps);
-    for (deps) |*d| d.path = null;
+    for (deps) |*d| {
+        d.path = null;
+        d.git = null;
+    }
     out.deps = deps;
     // It has no workspace here.
     out.wanted_reads = &.{};
@@ -221,6 +237,7 @@ fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
     c.options = opts;
     const w = if (opts.single_package) try ws.readSelected(a, c.io, dir, .single) else try readWorkspace(a, c, dir);
+    if (c.configure_registry) |configure| try configure(c, w.dir);
     for (w.roots) |p| try no_script.check(c, p.dir, p.edition, p.targets);
     const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .together = c.together, .opts = opts, .cutoff = c.until, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
     c.clash = "";
@@ -279,6 +296,27 @@ pub fn missingSources(a: A, c: *Cache, dir: S, opts: Options) ![]const S {
 /// Reads the source when it is there and the index record otherwise.
 const Selection = struct {
     c: *Cache,
+    pub fn git(s: Selection, pin: Lock.GitPin) !S {
+        const remote = @import("gh_fetch.zig");
+        const c = s.c;
+        if (!std.mem.startsWith(u8, pin.url, "https://github.com/") or std.mem.indexOfScalar(u8, pin.url, '@') != null) return error.UnsupportedGitDependency;
+        var spec = try remote.parseRemoteSpec(pin.url) orelse return error.InvalidRemoteSpec;
+        if (spec.subpath.len != 0 or !remote.isCommit(pin.commit)) return error.InvalidRemoteSpec;
+        spec.ref = pin.commit;
+        const home = c.home orelse return error.MissingGitHome;
+        const checkout = try remote.cached(c.a, c.io, home, spec) orelse blk: {
+            const d = c.download orelse return error.MissingRegistrySource;
+            break :blk (try remote.checkout(c.a, c.io, d.env, home, spec, d.log)).path;
+        };
+        const root = try std.fs.path.resolveAlloc(c.a, &.{checkout});
+        if (!c.checkouts.contains(root)) try c.checkouts.put(c.a, root, try ws.gitPackages(c.a, c.io, root));
+        const packages = c.checkouts.get(root).?;
+        const folder = packages.get(pin.name) orelse return error.MissingGitPackage;
+        const dir = folder orelse return error.AmbiguousGitPackage;
+        const p = try c.local(dir);
+        if (!std.mem.eql(u8, p.version, pin.version)) return error.GitVersionMismatch;
+        return dir;
+    }
     pub fn prepare(s: Selection, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Patch) !void {
         return s.c.prepare(a, deps, requests, patches);
     }
@@ -474,4 +512,108 @@ test "rust.package Git patches apply only to active registry dependencies" {
     try t.expectError(error.UnsupportedPatchSource, select(a, &c, independent, opts));
     try t.expectError(error.UnsupportedPatchSource, select(a, &c, dependent, .own));
     try t.expectError(error.UnsupportedPatchSource, select(a, &c, root, .own));
+}
+
+test "rust.package locked git plans a nested proc macro from the pinned tree" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const rev = "abcdef0123456789abcdef0123456789abcdef01";
+    const root = ".blaze/gh/org/tool/" ++ rev;
+    for ([_]S{ "app", root, root ++ "/impl" }) |folder| {
+        try tmp.dir.createDirPath(t.io, try std.fs.path.join(a, &.{ folder, "src" }));
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ folder, "src/lib.rs" }), .data = "" });
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data =
+        \\[package]
+        \\name = "app"
+        \\version = "0.1.0"
+        \\[workspace.dependencies]
+        \\alias = { package = "tool", git = "https://github.com/org/tool", tag = "v1" }
+        \\[dependencies]
+        \\alias = { workspace = true }
+    });
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const app = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    var cache: Cache = .{ .until = null, .a = a, .io = t.io, .home = home, .src_dir = "", .index_dir = "" };
+    try t.expectError(error.MissingGitPin, plan(a, &cache, app, .own));
+    const lock = "[[package]]\nname = \"tool\"\nversion = \"1.0.0\"\nsource = \"git+https://github.com/org/tool?";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.lock", .data = lock ++ "branch=v1#" ++ rev ++ "\"\n" });
+    try t.expectError(error.MissingGitPin, plan(a, &cache, app, .own));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.lock", .data = lock ++ "tag=v1#" ++ rev ++ "\"\n" });
+    try t.expectError(error.MissingRegistrySource, plan(a, &cache, app, .own));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = root ++ "/.blaze-fetched-ok", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = root ++ "/Cargo.toml", .data =
+        \\[package]
+        \\name = "tool"
+        \\version = "1.0.0"
+        \\[dependencies]
+        \\tool-impl = { version = "=1.0.0", path = "impl" }
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = root ++ "/impl/Cargo.toml", .data =
+        \\[package]
+        \\name = "tool-impl"
+        \\version = "1.0.0"
+        \\[lib]
+        \\proc-macro = true
+    });
+    const units = try plan(a, &cache, app, .own);
+    try t.expectEqual(3, units.len);
+    try t.expect(units[0].host and units[0].target.kind == .proc_macro);
+    try t.expectEqualStrings("tool-impl", units[0].package.name);
+    try t.expectEqual(0, units[1].dependencies[0].unit);
+    try t.expectEqualStrings("alias", units[2].dependencies[0].extern_name);
+}
+
+test "rust.package locked git rejects checkout escapes before probing targets and workspaces" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]S{
+        "workspace = \"../other\"",
+        "[lib]\npath = \"../outside.rs\"",
+        "[dependencies]\nother = { path = \"../other\" }",
+    }) |snippet| {
+        const toml_text = try std.mem.concat(a, u8, &.{ "[package]\nname = \"tool\"\nversion = \"1.0.0\"\n", snippet });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = toml_text });
+        try t.expectError(error.OutsideGitCheckout, ws.singleBelow(a, t.io, root, root));
+    }
+}
+
+test "rust.package locked git permits links only to regular files in the same tree" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "repo/impl");
+    const root = try tmp.dir.realPathFileAlloc(t.io, "repo", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "repo/LICENSE", .data = "example" });
+    try tmp.dir.symLink(t.io, "../LICENSE", "repo/impl/LICENSE", .{});
+    _ = try ws.gitPackages(a, t.io, root);
+
+    const probe = "repo/impl/link";
+    for ([_]S{ "LICENSE", "missing", "../impl", "/LICENSE" }) |target| {
+        try tmp.dir.symLink(t.io, target, probe, .{});
+        try t.expectError(error.UnsupportedGitEntry, ws.gitPackages(a, t.io, root));
+        try tmp.dir.deleteFile(t.io, probe);
+    }
+    for ([_]S{ "../../LICENSE", "../impl/../LICENSE" }) |target| {
+        try tmp.dir.symLink(t.io, target, probe, .{});
+        try t.expectError(error.OutsideGitCheckout, ws.gitPackages(a, t.io, root));
+        try tmp.dir.deleteFile(t.io, probe);
+    }
+    try tmp.dir.symLink(t.io, "../LICENSE", "repo/impl/Cargo.toml", .{});
+    try t.expectError(error.UnsupportedGitEntry, ws.gitPackages(a, t.io, root));
 }

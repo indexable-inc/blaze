@@ -4,6 +4,9 @@
 #
 #   $env:BLAZE_VERSION = '0.20261224.0'   this release and not the latest
 #   $env:BLAZE_MINIMAL = '1'              only the programs: PATH stays as it is
+#   $env:BLAZE_VERIFY = '1'               verify the manifest with GitHub CLI
+#   Offline installs always verify. Set BLAZE_VERSION and four file paths:
+#   BLAZE_ARCHIVE, BLAZE_SHA256SUMS, BLAZE_BUNDLE and BLAZE_TRUSTED_ROOT.
 #
 # It asks nothing and replaces an older blaze. Nothing is installed until the archive matches the release's checksum.
 # Everything goes in .blaze in your user folder; to uninstall, delete that folder and its line in your PATH.
@@ -33,18 +36,44 @@ function Install-Blaze {
         return $body.Trim()
     }
 
+    function Verify-Manifest($manifest, $offline) {
+        $gh = Get-Command gh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $gh) { throw 'Install GitHub CLI to verify the Blaze release.' }
+        # Windows PowerShell 5 lacks ArgumentList. Each quoted argument is an absolute Windows file path.
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = $gh.Source
+        $start.UseShellExecute = $false
+        $start.EnvironmentVariables['GH_HOST'] = 'github.com'
+        $start.EnvironmentVariables['GH_NO_UPDATE_NOTIFIER'] = '1'
+        $start.EnvironmentVariables['GH_NO_EXTENSION_UPDATE_NOTIFIER'] = '1'
+        $start.EnvironmentVariables['GH_PROMPT_DISABLED'] = '1'
+        $start.Arguments = 'attestation verify "{0}" -R indexable-inc/blaze --signer-workflow indexable-inc/blaze/.github/workflows/release.yaml --source-ref refs/heads/main --deny-self-hosted-runners --hostname github.com' -f $manifest
+        if ($offline) {
+            $bundle = Get-Item -LiteralPath $env:BLAZE_BUNDLE
+            $root = Get-Item -LiteralPath $env:BLAZE_TRUSTED_ROOT
+            if ($bundle -isnot [IO.FileInfo] -or $root -isnot [IO.FileInfo]) { throw 'Expected a local attestation bundle and trusted root.' }
+            $start.Arguments += ' --bundle "{0}" --custom-trusted-root "{1}"' -f $bundle.FullName, $root.FullName
+        }
+        $process = [Diagnostics.Process]::Start($start)
+        try {
+            $process.WaitForExit()
+            if ($process.ExitCode -ne 0) { throw 'GitHub could not verify the Blaze release manifest.' }
+        } finally { $process.Dispose() }
+    }
+
     $version = $env:BLAZE_VERSION
+    if ($null -ne $env:BLAZE_VERIFY -and $env:BLAZE_VERIFY -notin @('0', '1')) { throw 'BLAZE_VERIFY must be 0 or 1.' }
+    $offline = $null -ne $env:BLAZE_ARCHIVE -or $null -ne $env:BLAZE_SHA256SUMS -or $null -ne $env:BLAZE_BUNDLE -or $null -ne $env:BLAZE_TRUSTED_ROOT
+    if ($offline -and (-not $version -or -not $env:BLAZE_ARCHIVE -or -not $env:BLAZE_SHA256SUMS -or -not $env:BLAZE_BUNDLE -or -not $env:BLAZE_TRUSTED_ROOT)) {
+        throw 'Offline installation needs BLAZE_VERSION, BLAZE_ARCHIVE, BLAZE_SHA256SUMS, BLAZE_BUNDLE and BLAZE_TRUSTED_ROOT.'
+    }
     if (-not $version) {
         try { $version = Get-Text "$releases/channels/stable" } catch { throw "could not reach ${releases}: $_" }
     }
     $version = $version -replace '^v', ''
-    if ($version -notmatch '^\d+(\.\d+)*$') { throw "not a blaze version: $version" }
+    if ($version -notmatch '\A[0-9]+(\.[0-9]+)*\z') { throw "not a blaze version: $version" }
 
     $folder = "blaze-v$version-x86_64-pc-windows-msvc"
-    try { $sums = Get-Text "$releases/v$version/SHA256SUMS" } catch { throw "there is no blaze release $version, or the network failed: $_" }
-    $want = $sums -split "`n" | ForEach-Object { $hash, $name = -split $_; if ($name -eq "$folder.tar.gz") { $hash } }
-    if (-not $want) { throw "blaze $version has no build for Windows. Others: https://github.com/indexable-inc/blaze/releases" }
-
     $root = if ($env:BLAZE_HOME) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:BLAZE_HOME) } else { Join-Path $env:USERPROFILE '.blaze' }
     $bin = Join-Path $root 'bin'
     New-Item -ItemType Directory -Force $bin | Out-Null
@@ -52,32 +81,89 @@ function Install-Blaze {
     $temp = Join-Path $root ('.install.' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory $temp | Out-Null
     try {
-        Write-Host "Downloading blaze $version for Windows"
-        $archive = Join-Path $temp 'archive.tar.gz'
-        for ($try = 1; ; $try++) {
-            try { Invoke-WebRequest -UseBasicParsing -Uri "$releases/v$version/$folder.tar.gz" -OutFile $archive; break }
-            catch { if ($try -eq 4) { throw "the download failed. Run this again to retry. $_" }; Start-Sleep $try }
+        # Verify exactly the bytes we parse, including the original line endings.
+        $manifest = Join-Path $temp 'SHA256SUMS'
+        if ($offline) {
+            Copy-Item -LiteralPath $env:BLAZE_SHA256SUMS -Destination $manifest
+        } else {
+            Invoke-WebRequest -UseBasicParsing -Uri "$releases/v$version/SHA256SUMS" -OutFile $manifest
         }
-        $got = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+        if ($offline -or $env:BLAZE_VERIFY -eq '1') { Verify-Manifest $manifest $offline }
+        $want = $null
+        # PowerShell 5.1 can leave a ReadLines enumerator open when a bad row throws.
+        $reader = [IO.File]::OpenText($manifest)
+        try {
+            while ($null -ne ($line = $reader.ReadLine())) {
+                if (-not $line) { continue }
+                if ($line -cnotmatch '^([a-fA-F0-9]{64})  ([A-Za-z0-9_.-]+)$') { throw 'Invalid checksum row in SHA256SUMS.' }
+                if ($Matches[2] -cne "$folder.tar.gz") { continue }
+                if ($want) { throw "Duplicate checksum for $folder.tar.gz." }
+                $want = $Matches[1]
+            }
+        } finally { $reader.Dispose() }
+        if (-not $want) { throw "No Windows checksum for $folder.tar.gz in SHA256SUMS." }
+        $archive = Join-Path $temp 'archive.tar.gz'
+        if ($offline) {
+            Copy-Item -LiteralPath $env:BLAZE_ARCHIVE -Destination $archive
+        } else {
+            Write-Host "Downloading blaze $version for Windows"
+            for ($try = 1; ; $try++) {
+                try { Invoke-WebRequest -UseBasicParsing -Uri "$releases/v$version/$folder.tar.gz" -OutFile $archive; break }
+                catch { if ($try -eq 4) { throw "the download failed. Run this again to retry. $_" }; Start-Sleep $try }
+            }
+        }
+        $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
         if ($got -ne $want) { throw "the download does not match the release's checksum, so nothing was installed. It is $got, and SHA256SUMS says $want." }
+
+        # The release writer emits one directory, then sorted regular files. Never extract links or extra paths.
+        $files = @('LICENSE-APACHE', 'LICENSE-MIT', 'README.md', 'blaze-user.pdb', 'blaze.exe')
+        $listing = @(& $tar -tzf $archive)
+        if ($LASTEXITCODE -ne 0 -or $listing.Count -ne $files.Count + 1 -or $listing[0] -cnotin @($folder, "$folder/")) {
+            throw "Unexpected archive layout for $folder."
+        }
+        for ($i = 0; $i -lt $files.Count; $i++) {
+            if ($listing[$i + 1] -cne "$folder/$($files[$i])") { throw "Unexpected archive entry for $folder." }
+        }
+        $kinds = @(& $tar -tvzf $archive | ForEach-Object { $_[0] })
+        if ($LASTEXITCODE -ne 0 -or ($kinds -join '') -cne ('d' + '-' * $files.Count)) { throw "Unexpected archive types for $folder." }
         & $tar -xzf $archive -C $temp
         if ($LASTEXITCODE -ne 0) { throw "could not unpack $folder.tar.gz" }
         $from = Join-Path $temp $folder
-        if (-not (Test-Path (Join-Path $from 'blaze.exe'))) { throw "$folder.tar.gz has no blaze.exe in it." }
+        $says = & (Join-Path $from 'blaze.exe') --version
+        if ($LASTEXITCODE -ne 0 -or @($says).Count -ne 1 -or $says -cne "blaze $version") { throw "Expected blaze $version in $folder.tar.gz." }
 
-        # Windows deletes no program that runs, but it renames one. The next install deletes these.
-        Get-ChildItem $bin -Filter '*.replaced' | Remove-Item -Force -ErrorAction SilentlyContinue
-        foreach ($file in Get-ChildItem $from -File) {
-            $to = Join-Path $bin $file.Name
-            if (Test-Path $to) { Move-Item $to "$to.$([Guid]::NewGuid().ToString('N')).replaced" }
-            Move-Item $file.FullName $to
-        }
-        Get-ChildItem $bin -Filter '*.replaced' | Remove-Item -Force -ErrorAction SilentlyContinue
+        # Serialize writers. Windows allows renaming a running program. Replace it last.
+        # Windows PowerShell 5.1 also sees a six-argument FileSystemRights overload.
+        $lock = [IO.FileStream]::new(
+            (Join-Path $root '.install.lock'), [IO.FileMode]::OpenOrCreate,
+            [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+        try {
+            $saved = @{}
+            $added = @()
+            try {
+                foreach ($file in $files) {
+                    $to = Join-Path $bin $file
+                    if ([IO.File]::Exists($to)) {
+                        $backup = "$to.$([Guid]::NewGuid().ToString('N')).replaced"
+                        [IO.File]::Move($to, $backup)
+                        $saved[$to] = $backup
+                    }
+                    [IO.File]::Move((Join-Path $from $file), $to)
+                    $added += $to
+                }
+            } catch {
+                foreach ($path in $added) { [IO.File]::Delete($path) }
+                foreach ($path in $saved.Keys) { [IO.File]::Move($saved[$path], $path) }
+                throw
+            }
+            foreach ($backup in $saved.Values) {
+                # A running executable may keep its backup open until it exits.
+                Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+            }
+        } finally { $lock.Dispose() }
     } finally {
-        Remove-Item -Recurse -Force $temp -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction Continue
     }
-    $says = & (Join-Path $bin 'blaze.exe') --version
-    if ($LASTEXITCODE -ne 0) { throw 'blaze is installed, but does not run on this machine.' }
     Write-Host "Installed $says in $bin"
 
     if (-not $env:BLAZE_MINIMAL) {

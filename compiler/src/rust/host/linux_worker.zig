@@ -130,6 +130,7 @@ fn parse(a: A, args: []const Z) !Job {
         if (rest.len > 1 and is(rest[0], "+library")) {
             try grants.append(a, .{ .path = rest[1], .rights = .{ .read_file = true }, .required = true });
             rest = rest[2..];
+            if (rest.len > 0 and is(rest[0], "+tools")) return error.HostArguments;
         }
         if (rest.len > 2 and is(rest[0], "+tools")) {
             job.forks = true;
