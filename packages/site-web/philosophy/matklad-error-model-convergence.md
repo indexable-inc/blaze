@@ -17,8 +17,8 @@ errors as values. What an error value should hold is still open. A full enum is 
 through the program and collects dead variants, and one universal error type is easy but unchecked.
 
 Blaze picks exact sets that are written or inferred per function, and `?` widens a small set into a
-larger one ([error sets](../../../compiler/design/error-sets.md)). That aims at the middle the author calls
+larger one ([error sets](/compiler/design/error-sets.md)). That aims at the middle the author calls
 poorly served.
 
 The author counts invisible panics as part of the agreement. Blaze disagrees there: `panic` is one
-of the [effects](../../../compiler/design/effects.md) a signature can be asked for.
+of the [effects](/compiler/design/effects.md) a signature can be asked for.

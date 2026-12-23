@@ -238,7 +238,7 @@ pub const Reuse = struct {
     pub fn after(a: A, backing: A, db: *Database, edit: Edit) !Reuse {
         const base = edit.base;
         const lower = db.base.?;
-        const facts: Facts = .{ .db = db, .crates = lower.crates.len, .below = lower.definitions.len, .names = base.names, .digests = base.digests };
+        const facts: Facts = .{ .db = db, .crates = lower.offsets.len, .below = lower.definitions.len, .names = base.names, .digests = base.digests };
         facts.call(base.names, edit.added);
         return .{ .a = a, .backing = backing, .db = db, .facts = facts, .buckets = .empty, .key = undefined, .holds = .{}, .old = base.graph, .places = base.places };
     }
@@ -323,8 +323,22 @@ pub const Reuse = struct {
         h.update(&.{ version, @intFromBool(db.obligations) });
         h.update(&key);
         for (std.enums.values(@import("types/query.zig").LangItem)) |item| h.update(std.mem.asBytes(&if (db.langs.get(item)) |d| r.facts.name(d) else @as(u128, 0)));
-        for (db.crates[r.facts.crates..]) |c| {
+        for (db.crates.unkept[r.facts.crates..]) |c| {
             h.update(&c.included);
+            // Knowing a dependency does not load its impls. A path can load it without changing any impl.
+            h.update(std.mem.asBytes(&c.loaded.items.len));
+            h.update(std.mem.sliceAsBytes(c.loaded.items));
+            h.update(&.{@intFromBool(c.procedural)});
+            // Foreign hooks are declarations, absent from the provider index above.
+            for (c.langItems()) |entry| {
+                const parent = c.column(entry.def, .parent);
+                if (parent == Def.none or c.column(parent, .kind) != .foreign_mod) continue;
+                h.update(std.mem.asBytes(&r.facts.name(entry.def)));
+                const name = c.symbols.get(entry.name);
+                h.update(std.mem.asBytes(&name.len));
+                h.update(name);
+            }
+            h.update(std.mem.asBytes(&@as(u128, 0)));
             for (c.foreign.items) |other| h.update(std.mem.asBytes(&if (other) |x| @as(u32, @backingInt(x.options.id)) else @as(u32, std.math.maxInt(u32))));
             // What a wrong name hides can be missing anywhere.
             for (c.faults()) |f| {

@@ -1503,65 +1503,38 @@ impl Painter {
             return Err(format!("Picture {handle:?}: this host has no media directory"));
         };
         let path = media.join(handle);
-        let file = std::fs::File::open(&path)
+        let mut file = std::fs::File::open(&path)
             .map_err(|e| format!("Picture {handle:?}: {}: {e}", path.display()))?;
-        let mut dec = png::Decoder::new(std::io::BufReader::new(file));
-        dec.set_transformations(
-            png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
-        );
-        let mut reader =
-            dec.read_info().map_err(|e| format!("Picture {handle:?}: {}: {e}", path.display()))?;
-        // PNG decoder limits exclude the caller's output and expanded RGBA sheets.
-        let header = reader.info();
-        let (header_width, header_height) = (header.width, header.height);
-        let pixels = u64::from(header_width) * u64::from(header_height);
-        if pixels > 16 * 1024 * 1024 {
-            return Err(format!("Picture {handle:?}: {pixels} pixels in {count} frames exceeds the sheet budget"));
+        // Bound encoded bytes independently of the sheet and its filtered rows.
+        const PIXELS: u32 = 16 * 1024 * 1024;
+        const ENCODED: u64 = 160 * 1024 * 1024;
+        let len = file.metadata().map_err(|e| format!("Picture {handle:?}: {}: {e}", path.display()))?.len();
+        if len > ENCODED {
+            return Err(format!("Picture {handle:?}: {len} encoded bytes exceeds the sheet budget"));
         }
-        let mut buf = vec![0; reader.output_buffer_size()];
-        let info = reader
-            .next_frame(&mut buf)
+        let len = usize::try_from(len).map_err(|e| format!("Picture {handle:?}: {e}"))?;
+        let mut bytes = blaze_own::Vec::new_in(self.alloc);
+        bytes.try_reserve_exact(len).map_err(|e| format!("Picture {handle:?}: allocating PNG input: {e}"))?;
+        bytes.resize(len, 0);
+        std::io::Read::read_exact(&mut file, &mut bytes)
             .map_err(|e| format!("Picture {handle:?}: {}: {e}", path.display()))?;
-        if info.width == 0 || info.height == 0 || info.width > header_width || info.height > header_height {
-            return Err(format!("Picture {handle:?}: invalid frame dimensions {} by {}", info.width, info.height));
-        }
-        let data = buf.get(..info.buffer_size())
-            .ok_or_else(|| format!("Picture {handle:?}: truncated PNG output"))?;
-        let rgba = match info.color_type {
-            png::ColorType::Rgba => data.to_vec(),
-            png::ColorType::GrayscaleAlpha => {
-                let mut rgba = Vec::new();
-                for pair in data.chunks(2) {
-                    let &[gray, alpha] = pair else {
-                        return Err(format!("Picture {handle:?}: truncated grayscale pixel"));
-                    };
-                    rgba.extend_from_slice(&[gray, gray, gray, alpha]);
-                }
-                rgba
-            }
-            other @ (png::ColorType::Grayscale | png::ColorType::Rgb | png::ColorType::Indexed) => {
-                return Err(format!(
-                    "Picture {handle:?}: {}: {other:?} pixels after expanding to 8-bit with alpha",
-                    path.display()
-                ));
-            }
-        };
-        // The frame fits the bounded header. Verify whole pixels before splitting into nonempty rows.
-        let expected = u64::from(info.width) * u64::from(info.height) * 4;
-        if usize::try_from(expected) != Ok(rgba.len()) {
-            return Err(format!("Picture {handle:?}: RGBA size disagrees with PNG dimensions"));
-        }
-        if info.height % count != 0 {
+        // At most eight source bytes, one row filter byte and four output bytes per pixel.
+        let limits = blaze_image::Limits { width: PIXELS, height: PIXELS, bytes: 208 * 1024 * 1024 };
+        let image = blaze_image::decode_rgba8(&bytes, self.alloc, limits, u64::from(PIXELS))
+            .map_err(|e| format!("Picture {handle:?}: {}: {e}", path.display()))?;
+        let (width, height) = (image.width(), image.height());
+        let rgba = image.pixels();
+        if height % count != 0 {
             return Err(format!(
                 "Picture {handle:?}: {} pixels tall, not a whole number of its {count} Frames",
-                info.height
+                height
             ));
         }
-        let h = info.height / count;
+        let h = height / count;
         let count = usize::try_from(count).map_err(|error| format!("frame count exceeds address space: {error}"))?;
         let per = rgba.len() / count;
         let frames = rgba.chunks_exact(per).map(Rc::from).collect();
-        let sheet = Rc::new(Sheet { w: info.width, h, frames, peak: None });
+        let sheet = Rc::new(Sheet { w: width, h, frames, peak: None });
         self.sheets.insert(key, sheet.clone());
         Ok(sheet)
     }

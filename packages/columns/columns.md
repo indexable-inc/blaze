@@ -2,7 +2,7 @@
 
 ## Today
 
-Add a column field to the [record format](../format-core/src/lib.rs).
+Add a column field to the [record format](/packages/format-core/src/lib.rs).
 Include the eight padding bytes in the field length. Open its integer or
 string view during deep validation so a verified record needs no second
 check. Store frequently scanned fields separately.

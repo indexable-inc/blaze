@@ -15,14 +15,16 @@ const index = @import("index.zig");
 const solver = @import("solve.zig");
 const project = @import("project.zig");
 pub const updateLock = project.updateLock;
-pub const visiblePackages = project.visiblePackages;
+pub const Project = project.Project;
 pub const locateProject = project.locate;
 const Lock = @import("lock.zig").Lock;
 pub const Unit = @import("units.zig").Unit;
 pub const debug = @import("units.zig").debug;
+pub const from_cargo = @import("from_cargo.zig");
 pub const fetch = @import("fetch.zig").batch;
 test {
     _ = fetch;
+    _ = from_cargo;
     _ = @import("oracle.zig");
     _ = @import("corpus.zig");
     _ = ws;
@@ -54,6 +56,8 @@ pub const Cache = struct {
     /// What `error.VersionConflict` or `error.UnknownFeature` is about.
     clash: S = "",
     note: S = "",
+    /// Read Cargo.toml also where a project.bl is around it.
+    cargo: bool = false,
     project_root: ?S = null,
     home: ?S = null,
     download: ?struct { allocator: A, log: *std.Io.Writer, env: *const std.process.Environ.Map } = null,

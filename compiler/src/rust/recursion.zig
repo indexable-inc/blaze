@@ -21,7 +21,7 @@ pub fn of(q: anytype) usize {
 }
 
 fn at(q: anytype, crate: usize) usize {
-    return if (crate < q.db.crates.len) ofCrate(q.db.crates[crate]) else default;
+    return if (crate < q.db.offsets.len) ofCrate(q.db.crates.inReuseKey()[crate]) else default;
 }
 
 /// A thread's stack holds `nesting.limit` steps, so a crate that asks for more gets that.

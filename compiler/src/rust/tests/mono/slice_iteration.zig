@@ -32,7 +32,7 @@ test "rust.mono slice iteration requires a library iterator and a closed map" {
         f.insts.items(.aux)[store] = 1;
         try std.testing.expectError(error.Mismatch, iter.match(f));
         f.* = try iter.counted(a, f, m.op);
-        const view = try @import("../../mono/native.zig").prepare(a, a, &product.module);
+        const view = try @import("../../../codegen/native.zig").prepare(a, a, &product.module);
         for (view.functions.items) |*g| {
             try @import("../../../ir/opt/validate.zig").validateFunc(a, g, &view);
             for (g.insts.items(.op), g.insts.items(.aux)) |op, aux| {

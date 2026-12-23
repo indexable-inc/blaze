@@ -16,7 +16,7 @@ The checker looks at one function at a time, so a method on `&self` seems to use
 author proposes a type that names the fields a reference may reach. Callers can then hold other
 fields. The open problems are private field names in public signatures and lists that repeat.
 
-Blaze plans this as [`&self.{a, b}`](../../../compiler/design/edition.md#selected-language-rules), with the
+Blaze plans this as [`&self.{a, b}`](/compiler/design/edition.md#selected-language-rules), with the
 same aim of keeping the check local to one signature.
 
 Blaze infers the view of a private method and asks for it in a public one, since narrowing it is a

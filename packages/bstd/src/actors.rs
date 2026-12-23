@@ -71,9 +71,9 @@ use blaze_machine::{Handler, Perform, Request};
 use blaze_own::FixedVec;
 use blaze_text::{Put, Show, Writes as _};
 
+use blaze_runtime::unfinished::Unfinished;
 use crate::{
     cx::{CancelSource, CancelToken},
-    unfinished::Unfinished,
 };
 
 /// Default maximum byte slice length requested by [`Tcp::recv`].
@@ -7544,7 +7544,7 @@ mod tests {
 
         // 5. Panic unwind inside `actors::scope` STILL stops all scoped children via
         //    `ActorScopeLive::drop`, leaving zero leaked actors!
-        let unwind_res = crate::rt::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        let unwind_res = crate::test::catch(core::panic::AssertUnwindSafe(|| {
             let _ = scope(
                 &mut rt,
                 ActorScopeOpts { deadline: Deadline::NEVER, cancel: CancelToken::never() },

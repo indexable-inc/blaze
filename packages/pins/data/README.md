@@ -29,4 +29,4 @@ The `const` checks in `packages/pins/src/lib.rs` hold the files to one another: 
 equals `rust.txt`'s release, and `answers/rustc.json`'s `version` and commit hash equal `rust.txt`'s.
 A bump that moves one file and not the others does not compile.
 
-Moving the pin: [packages/site-web/guides/toolchain.md, "Moving the pin"](../../site-web/guides/toolchain.md#moving-the-pin).
+Moving the pin: [packages/site-web/guides/toolchain.md, "Moving the pin"](/packages/site-web/guides/toolchain.md#moving-the-pin).

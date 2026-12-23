@@ -12,9 +12,9 @@ use std::{collections::BTreeMap, time::Duration};
 use blaze_core::sim::Faults;
 use blaze_sim::{Config, Tape};
 
-use super::{check, control, path, root};
+use super::{Plant, check, control, path, root};
 use crate::{
-    Cx, Plant,
+    Cx,
     fs::ReadWrite,
     io::{Io, Limits, SimWorld},
     kv::{Key, Kv},
@@ -89,11 +89,12 @@ fn agrees(cx: &Cx, kv: &Kv<ReadWrite>, model: &BTreeMap<usize, Vec<u8>>, at: usi
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let mut world = SimWorld::new(plan.seed, Limits::USUAL);
     world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
-    let io = Io::planted(world, plant);
+    let io = Io::simulated(world);
     let cx = root(&io);
     let fs = io.need_fs().map_err(|e| format!("harness: {e}"))?;
     let dir = fs.open_dir(&cx, &path("store")).map_err(|e| format!("harness: {e}"))?;
-    let kv = Kv::beneath(&dir);
+    let mut kv = Kv::beneath(&dir);
+    kv.unsynced = plant == Plant::KvPutUnsynced;
     let mut model: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
     let mut written: u8 = 0;
     for (at, &act) in plan.acts.iter().enumerate() {

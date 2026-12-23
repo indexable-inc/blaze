@@ -1,0 +1,11 @@
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sum = 0u64
+    for i in 0u64..67108864u64 {
+        let offset = i & 65535u64
+        let alignment = 1u64 << (i & 15u64)
+        sum += binfmt.align_up(offset, alignment)
+    }
+    std.sys.Stdio.write_out("$sum\n")?
+}

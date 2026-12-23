@@ -4,7 +4,7 @@
 
 On macOS for ARM64, `blaze build` writes `target/blaze/PACKAGE.FUNCTION.dylib` for each `#[blaze::module]` function of a
 package's library. Every other target refuses it. [`packages/live`](README.md) has
-`Code<F>` and `Live<F>`, and [the example game](../live-game/README.md) uses them. Not built: state that
+`Code<F>` and `Live<F>`, and [the example game](/packages/live-game/README.md) uses them. Not built: state that
 outlives its type, code from memory, and sealed modules.
 
 ```rust
@@ -39,7 +39,7 @@ that the compiler checks when it builds the module or the program that loads it.
 | a borrow of an argument that the function kept | the ordinary rules for `F`: its signature says so, or it did not keep it |
 
 These rules hold for safe code. A module with `unsafe` can break them, so `Code` is protection against mistakes. Code from
-someone you do not trust runs in WebAssembly or behind the [sandbox verifier](../proofs/formal-verification.md).
+someone you do not trust runs in WebAssembly or behind the [sandbox verifier](/packages/proofs/formal-verification.md).
 
 ### Borrows
 

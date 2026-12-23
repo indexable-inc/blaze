@@ -2,7 +2,7 @@
 
 ## Today
 
-[Field iteration](../src/rust/tests/comptime.zig) supplies the shared
+[Field iteration](/compiler/src/rust/tests/comptime.zig) supplies the shared
 primitive. Keep the following policies in packages so a user can choose a different one.
 
 ## What to derive

@@ -3,7 +3,7 @@
 ## Today
 
 A [pool](src/lib.rs) checks a link on every lookup. The
-[entity format](../ecs/src/id.rs) must keep its stable built-in ids.
+[entity format](/packages/ecs/src/id.rs) must keep its stable built-in ids.
 It uses the whole high word for a generation, so changing it to a pool id would break stored links.
 
 ## When a second check can go

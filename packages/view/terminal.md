@@ -1,6 +1,6 @@
 # A terminal view for builds
 
-Make progress a [view of session events](../session/session-layers.md).
+Make progress a [view of session events](/packages/session/session-layers.md).
 The same build should give the same answers and use the same cache keys
 regardless of terminal size or whether anyone watches.
 
