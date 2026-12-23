@@ -40,6 +40,9 @@ test "rust.code facts a match over every variant tests one variant less" {
     // Without `_` the type would have other values. With it, every value that is written has its test.
     const open = try probe(a, "fn probe(x:i32)->i32{match x{1=>1,2=>2,_=>3}}" ++ main ++ "probe(1)+probe(2)+probe(9)}");
     try t.expectEqual(2, count(open, .branch));
+    // A claim that there is no other value is no proof.
+    const claimed = try probe(a, "#[rustc_intrinsic] const unsafe fn unreachable()->!; fn probe(x:i32)->i32{match x{1=>1,2=>2,_=>unsafe{unreachable()}}}" ++ main ++ "probe(1)+probe(2)}");
+    try t.expectEqual(2, count(claimed, .branch));
 }
 
 /// The ways that the front end proved are never taken.

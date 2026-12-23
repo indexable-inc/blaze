@@ -314,6 +314,10 @@ test "rust.ext_safe only what is not proved keeps a check" {
         .{ "fn f(t: &[u8; 16], x: usize, n: usize) -> u8 { if n < 60 || n > 64 { return 0; } t[x >> n] }", .rust2021, .{ .checks = 1 } },
         .{ "fn f(t: &[u8; 1], x: i32, i: usize) -> u8 { if x > 0 || x < -9 { return 0; } if -x >= 0 { return 0; } t[i] }", .rust2021, .{} },
         .{ "fn f(t: &[u8; 1], x: i32, i: usize) -> u8 { if x > 0 { return 0; } if -x >= 0 { return 0; } t[i] }", .rust2021, .{ .checks = 1 } },
+        // A claim of the source is no proof, and neither is what a raw pointer may have changed.
+        .{ "unsafe fn assume(_: bool) {} fn f(a: &[u8], i: usize) -> u8 { unsafe { assume(i < a.len()) }; a[i] }", .rust2021, .{ .checks = 1 } },
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { let mut i = 1; let p = &raw mut i; unsafe { *p = n; } a[i] }", .rust2021, .{ .checks = 1 } },
+        .{ "fn f(a: &[u8; 4], n: usize) -> u8 { let mut i = 1; let mut k = 2; let p = &raw mut k; unsafe { *p = n; } a[i] }", .rust2021, .{} },
         // Both fields of the union are the same bytes.
         .{ "union U { a: usize, b: usize } fn f(t: &[u8; 4], n: usize) -> u8 { let mut u = U { a: 9 }; u.a = 1; u.b = n; t[unsafe { u.a }] }", .rust2021, .{ .checks = 1 } },
         .{ "struct U { a: usize, b: usize } fn f(t: &[u8; 4], n: usize) -> u8 { let mut u = U { a: 9, b: 9 }; u.a = 1; u.b = n; t[u.a] }", .rust2021, .{} },

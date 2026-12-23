@@ -84,6 +84,8 @@ The front end proves without a word from the author:
 A package in an older edition gets the first of these in an optimized build, and the conditions that it states. The proof
 refuses nothing there: a check that may fail stays. Where such an edition lets a sum wrap or takes a shift by its
 distance modulo the width, the proof says nothing of the result unless it fits.
+What it takes from the source, and why each holds without the newer rules, stands at `spares` in
+[the range proof](/compiler/src/rust/flow/range/mod.zig).
 
 A computation whose arguments are all constants belongs in `const { .. }`. It then runs while compiling, and no function
 around it can panic because of it.

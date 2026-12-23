@@ -39,6 +39,20 @@ pub fn follows(q: anytype, owner: ids.Def) bool {
 
 /// Whether an optimized build takes out the checks of an older edition that cannot fail. Nothing is refused there: what
 /// is not proved keeps its check, and what the proof does not know leaves the graph as it was.
+///
+/// What the proof takes from the source, and why it holds in an edition with fewer rules:
+/// - A condition on the way, or a check that stays before it. The code tests it.
+/// - The result of an operation, if it fits. A sum that may wrap, a shift that may pass the width and the negation of
+///   the least number say nothing, because an older edition has no check there.
+/// - `#[blaze::ensures]` of a function in the same crate, if its body proves it. One that was only tried says nothing.
+/// - What a type promises: the width of a number, 0 or 1 for `bool`, a length that fits `isize::MAX` bytes behind a
+///   reference, no other way to what `&mut` leads to, no change behind `&` outside of an `UnsafeCell`. The type and
+///   borrow checks of every edition prove these for safe code. Unsafe code that breaks one is undefined in Rust too.
+/// - What the core library means by a range's `next`, `into_iter`, a slice's `len` and `from` between numbers. No other
+///   crate can write those for these types.
+/// It takes nothing from `assert_unchecked` or `unreachable_unchecked`. Both become tests after the proof, and stay.
+/// What it cannot follow it does not name: a raw pointer, a union, a cell. A write through one ends what was known of
+/// every place whose address was taken.
 fn spares(q: anytype, owner: ids.Def) bool {
     if (!follows(q, owner)) return false;
     return !q.db.crates.inReuseKey()[owner.crate].options.cfg.overflow() and @import("../../../ir/opt.zig").passes.runs(.older_checks);
