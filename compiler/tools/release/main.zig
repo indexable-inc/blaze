@@ -226,11 +226,17 @@ const Use = struct {
     /// Where it is known to fail. It fails the run when it passes there, so that this list and docs/install.md stay true.
     fails: []const struct { version: S = "", os: std.Target.Os.Tag } = &.{},
 };
+/// Published before `blaze eval` had sessions and could ask about a project.
+const no_sessions = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .linux, .version = "0.20261222.1" }, .{ .os = .linux, .version = "0.20261222.2" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261222.1" }, .{ .os = .macos, .version = "0.20261222.2" } };
 const uses = [_]Use{
     .{ .of = .hello, .words = &.{"check"} },
     .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze" },
     .{ .of = .hello, .words = &.{ "build", "-o", "app" } },
     .{ .of = .hello, .words = &.{"test"}, .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
+    // A test build of the compiler loads no library, so cells are tested here.
+    .{ .of = .hello, .words = &.{ "eval", "--session", "release", "let n = 84" }, .fails = no_sessions },
+    .{ .of = .hello, .words = &.{ "eval", "--session", "release", "n / 2" }, .prints = "42", .fails = no_sessions },
+    .{ .of = .hello, .words = &.{ "eval", "project.check().where(.code == \"E0507\")" }, .prints = "[]", .fails = no_sessions },
     .{ .of = .ripgrep, .words = &.{"check"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" } } },
     .{ .of = .ripgrep, .words = &.{"build"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
     .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1", .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },

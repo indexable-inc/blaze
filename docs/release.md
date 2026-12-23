@@ -9,7 +9,7 @@ the reviewed formula. Two workflows publish and test the release archives.
 
 | workflow | does |
 |---|---|
-| `archive.yml` | builds an archive for each system, uses it as a new user does, and publishes nothing. Pull requests that touch a release run it too. |
+| `archive.yml` | builds an archive for each system, uses it as a new user does, and publishes nothing. It also runs on `main` when what a release ships changed. |
 | `release.yaml` | by hand, on `main`: runs `archive.yml`, signs the archives, publishes them to R2 and GitHub, runs `install.yml` for them, and then makes the version the latest. |
 
     gh workflow run release.yaml -f version=0.20261222.0
@@ -124,7 +124,8 @@ pinned checksum or the release's `SHA256SUMS`.
 
 ## Before a release
 
-`ci.yml` must pass on the commit. A version that fails `install.yml` is published but never becomes the
+`ci.yml` must pass on the commit. `main` tests only the newest commit of a queue, so take one that has a run,
+or start one with `gh workflow run ci.yml --ref main`. A version that fails `install.yml` is published but never becomes the
 latest: fix the cause and publish the next one. `ecosystem.yml` builds the projects in `ci/ecosystem.json`
 with the latest release every day.
 

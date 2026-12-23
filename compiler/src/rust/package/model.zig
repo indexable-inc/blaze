@@ -74,6 +74,7 @@ pub const Options = struct {
     /// For the packages of Rust's library, which has none of the features that a user names.
     pub fn library(o: Options) Options {
         var x = o;
+        x.testing = false;
         x.features = &.{};
         x.all_features = false;
         x.default_features = true;

@@ -6,8 +6,10 @@ const Dev = r.Dev;
 const S = []const u8;
 
 pub const usage =
-    \\dev land TITLE BODY.md        land the branch on main: merge main in, `dev gate`, push, pull request, squash merge
-    \\  From a clean checkout. It stops at the first failure and leaves the branch with main merged in.
+    \\dev land TITLE BODY.md        land the branch on main: merge main in, `zig build quick`, push, pull request, squash merge
+    \\  From a clean checkout. It runs no compiler test: CI runs them all on main afterwards, on every system. It stops
+    \\  at the first failure and leaves the branch with main merged in. When main moves meanwhile, it starts over, 3 times
+    \\  at most. It says when main fails its tests, since the next change may be the one that fixes them.
     \\  LAND=merge keeps the commits, for a branch whose author goes on working on it.
     \\
 ;
@@ -35,29 +37,27 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     // A stalled transfer fails in 15 s instead of hanging.
     for ([_][2]S{ .{ "GIT_TERMINAL_PROMPT", "0" }, .{ "GIT_HTTP_LOW_SPEED_LIMIT", "1000" }, .{ "GIT_HTTP_LOW_SPEED_TIME", "15" } }) |pair| try d.env.put(pair[0], pair[1]);
 
-    try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
-    // Squashed at the end, so a merge gives the same result and keeps resolved conflicts resolved.
-    try git.run(d, &.{ "merge", "-q", "--no-edit", "origin/main" });
-    if (!try git.is(d, &.{ "diff", "--quiet", "origin/main", "HEAD", "--", "compiler", "tools" })) {
-        // Merged branches are often unformatted. That is not a reason to run the gate twice.
-        d.run(.{ .argv = try d.self(&.{ "zig", "fmt", "compiler", "tools/dev" }), .log = if (@import("builtin").os.tag == .windows) "NUL" else "/dev/null" }) catch |err| if (err != error.StepFailed) return err else {
-            try d.note("land: a file does not parse\n", .{});
-            return .fail;
-        };
-        if (!try git.is(d, &.{ "diff", "--quiet" })) try git.run(d, &.{ "commit", "-qam", "Format" });
-        // What main brought may have changed these tools.
-        try d.run(.{ .argv = try d.self(&.{ "zig", "build", "dev" }), .cwd = d.compiler });
-        try d.run(.{ .argv = try d.self(&.{"gate"}) });
+    try mainState(d);
+    var merged = false;
+    for (0..3) |_| {
+        try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
+        // Squashed at the end, so a merge gives the same result and keeps resolved conflicts resolved.
+        try git.run(d, &.{ "merge", "-q", "--no-edit", "origin/main" });
+        try quick(d);
+        try twice(d, &.{ "git", "push", "-q", "-u", "origin", branch });
+        try request(d, branch, title, body);
+        const step: r.Step = .{ .argv = &.{ "gh", "pr", "merge", branch, try d.fmt("--{t}", .{how}), "--admin", "--subject", title } };
+        merged = try d.runFor(step, &.{ 0, 1 }) == 0;
+        if (merged) break;
+        try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
+        // GitHub refused it for another reason than a newer main.
+        if (try git.is(d, &.{ "merge-base", "--is-ancestor", "origin/main", "HEAD" })) break;
+        try d.note("land: main moved, again\n", .{});
     }
-    try twice(d, &.{ "git", "push", "-q", "-u", "origin", branch });
-    // Exit 1: the branch has no pull request yet.
-    const open = try d.textFor(.{ .argv = &.{ "gh", "pr", "view", branch, "--json", "url", "--jq", ".url" } }, &.{ 0, 1 });
-    if (open[0] == 0) {
-        try d.say("{s}\n", .{open[1]});
-        // Prints the address again.
-        _ = try d.text(.{ .argv = &.{ "gh", "pr", "edit", branch, "--title", title, "--body", body } });
-    } else try d.run(.{ .argv = &.{ "gh", "pr", "create", "--head", branch, "--base", "main", "--title", title, "--body", body } });
-    try d.run(.{ .argv = &.{ "gh", "pr", "merge", branch, try d.fmt("--{t}", .{how}), "--admin", "--subject", title } });
+    if (!merged) {
+        try d.note("land: GitHub did not merge it\n", .{});
+        return .fail;
+    }
     const state = try d.text(.{ .argv = &.{ "gh", "pr", "view", branch, "--json", "state", "--jq", ".state" } });
     if (!r.eql(state, "MERGED")) {
         try d.note("land: the pull request is {s}, not merged\n", .{state});
@@ -65,6 +65,38 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     }
     try d.say("land: merged\n", .{});
     return .ok;
+}
+
+/// What a change must pass before it is on main.
+fn quick(d: *Dev) !void {
+    if (try git.is(d, &.{ "diff", "--quiet", "origin/main", "HEAD", "--", "compiler", "tools" })) return;
+    // Merged branches are often unformatted. That is not a reason to run the checks twice.
+    d.run(.{ .argv = try d.self(&.{ "zig", "fmt", "compiler", "tools/dev" }), .log = if (@import("builtin").os.tag == .windows) "NUL" else "/dev/null" }) catch |err| {
+        if (err == error.StepFailed) try d.note("land: a file does not parse\n", .{});
+        return err;
+    };
+    if (!try git.is(d, &.{ "diff", "--quiet" })) try git.run(d, &.{ "commit", "-qam", "Format" });
+    // What main brought may have changed these tools.
+    try d.run(.{ .argv = try d.self(&.{ "zig", "build", "dev" }), .cwd = d.compiler });
+    try d.run(.{ .argv = try d.self(&.{ "zig", "build", "quick" }), .cwd = d.compiler });
+}
+
+fn request(d: *Dev, branch: S, title: S, body: S) !void {
+    // Exit 1: the branch has no pull request yet.
+    const open = try d.textFor(.{ .argv = &.{ "gh", "pr", "view", branch, "--json", "url", "--jq", ".url" } }, &.{ 0, 1 });
+    if (open[0] != 0) return d.run(.{ .argv = &.{ "gh", "pr", "create", "--head", branch, "--base", "main", "--title", title, "--body", body } });
+    try d.say("{s}\n", .{open[1]});
+    // Prints the address again.
+    _ = try d.text(.{ .argv = &.{ "gh", "pr", "edit", branch, "--title", title, "--body", body } });
+}
+
+/// Nobody waits for the tests on main, so each landing says when they fail. A run that a newer commit overtook in the
+/// queue counts as cancelled and says nothing.
+fn mainState(d: *Dev) !void {
+    const newest = "[.[] | select(.conclusion == \"success\" or .conclusion == \"failure\")][0] | select(.conclusion == \"failure\") | \"\\(.databaseId) at \\(.headSha[0:10])\"";
+    const red = try d.textFor(.{ .argv = &.{ "gh", "run", "list", "--workflow", "ci.yml", "--branch", "main", "--event", "push", "--status", "completed", "--limit", "20", "--json", "conclusion,databaseId,headSha", "--jq", newest } }, &.{ 0, 1 });
+    if (red[0] != 0 or red[1].len == 0) return;
+    try d.note("land: main fails its tests in run {s}; `dev ci {s}` says which\n", .{ red[1], red[1][0 .. std.mem.findScalar(u8, red[1], ' ') orelse red[1].len] });
 }
 
 /// For what fails when the network does.

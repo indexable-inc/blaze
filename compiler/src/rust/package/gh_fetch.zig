@@ -62,7 +62,7 @@ fn git(a: A, io: Io, env: *const std.process.Environ.Map, w: *Io.Writer, args: [
     return said.stdout;
 }
 
-fn isCommit(ref: S) bool {
+pub fn isCommit(ref: S) bool {
     if (ref.len != 40) return false;
     for (ref) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
     return true;

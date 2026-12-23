@@ -64,3 +64,9 @@ Run `zig build test -j2 -Dfilter='rust.world reached bodies'` in `compiler/` to 
 generic dispatch and repeatability. The library test uses the pinned rust-src tree on the Mac.
 Set `BLAZE_STD` to the unpacked rust-src library as CI does if the pin is absent. The checkout's
 `library/` is a different tree and can fail the source root check.
+
+`blaze world --both DIR` writes the default records followed by those of `--tests`.
+The plans share the standard library. Test dependencies can change feature resolution,
+so each plan keeps its own verdicts. Use separate commands for graphs.
+Run `zig build test -j3 -Dfilter='rust.world after any edits'` in `compiler/` to compare
+kept records with a fresh run. Set `BLAZE_SEED` and `BLAZE_SECONDS` to vary the sequence.

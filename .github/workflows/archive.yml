@@ -1,8 +1,10 @@
 # Builds the archives of a release and tests what is in them. It publishes nothing: release.yaml does.
+# It takes a quarter of an hour, so it runs on main after the merge, one run at a time as in ci.yml.
 name: archive
 
 on:
-  pull_request:
+  push:
+    branches: [main]
     paths: ['compiler/tools/release/**', 'compiler/src/cli/older.zig', 'compiler/src/store/pins.zig', 'compiler/src/project/inputs.zig', 'compiler/library.patch', 'compiler/build.zig', 'compiler/src/rust/host/**', 'compiler/src/macro_host_main.zig', 'compiler/src/host_tool_main.zig', 'compiler/src/project/scripts.zig', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
   workflow_call:
     inputs:
@@ -12,6 +14,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: archive-${{ github.event_name == 'push' && 'main' || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   archive:
