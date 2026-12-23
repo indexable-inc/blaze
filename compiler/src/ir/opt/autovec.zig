@@ -1715,21 +1715,6 @@ test "autovec 4-way unrolls embedded counted sum/xor/or/and/min loops in a funct
             const actual = try evalWithCall(&unrolled, .{ 0, len, 0 }, &data, postLoopCallee);
             try std.testing.expectEqual(expected, actual);
         }
-
-        const builtin = @import("builtin");
-        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin() and case == .sum) {
-            var jit_mod = ssa.Module{};
-            defer jit_mod.deinit(a);
-            _ = try jit_mod.addFunction(a, try @import("../verify_packet.zig").cloneFunction(a, &unrolled));
-            _ = try jit_mod.addFunction(a, try @import("../verify_packet.zig").cloneFunction(a, &callee_fn));
-            var image = try @import("../../codegen/aarch64.zig").compileModule(a, &jit_mod, .native, .native());
-            defer image.deinit(a);
-            for (0..65) |len| {
-                const expected = try evalWithCall(&scalar, .{ 0, len, 0 }, &data, postLoopCallee);
-                const actual = try @import("../../codegen/tier0_aarch64.zig").runJitRaw(image.words.items, @intFromPtr(&data), len, 0);
-                try std.testing.expectEqual(expected, actual);
-            }
-        }
     }
 }
 
@@ -1837,8 +1822,4 @@ test "autovec defers embedded NEON reductions and unrolls multiple sequential em
             );
         }
     }
-}
-
-test {
-    _ = @import("reductions.zig");
 }

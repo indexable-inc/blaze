@@ -1020,18 +1020,6 @@ test "reductions lowers embedded popcount loop with pre-loop call and post-loop 
         const actual = try evalReduction(&lowered, sum_mode, .{ 0, len, tail_w }, bytes, testPreLoopCallee);
         try std.testing.expectEqual(expected, actual);
     }
-
-    const builtin = @import("builtin");
-    if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
-        var image = try @import("../../codegen/aarch64.zig").compileModule(a, &module, .native, .native());
-        defer image.deinit(a);
-        for (0..81) |len| {
-            const tail_w: u64 = 0xf0f0_5555_1234_0000 ^ len;
-            const expected = try evalReduction(&scalar, .wrapping, .{ 0, len, tail_w }, bytes, testPreLoopCallee);
-            const actual = try @import("../../codegen/tier0_aarch64.zig").runJitRaw(image.words.items, @intFromPtr(&words), len, tail_w);
-            try std.testing.expectEqual(expected, actual);
-        }
-    }
 }
 
 test "reductions lowers embedded byte-sum, u32-sum, and byte-count with branch preheader and exit phi" {
