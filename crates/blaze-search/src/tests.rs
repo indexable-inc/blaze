@@ -1018,6 +1018,8 @@ fn score_rounding_at_subnormal_boundaries() {
         (0x3800_0000_0000_0000, 0x0040_0000),
         (0x3810_0000_0000_0000, 0x0080_0000),
         (0x3820_0000_0000_0000, 0x0100_0000),
+        (0x3fff_ffff_ffff_ffff, 0x4000_0000),
+        (0xc7ef_ffff_ffff_ffff, 0xff80_0000),
     ] {
         assert_eq!(crate::f64_to_f32(f64::from_bits(bits)).to_bits(), expected);
     }

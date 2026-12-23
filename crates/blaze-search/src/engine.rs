@@ -1080,8 +1080,8 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 cmp_f32_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0))
             });
 
-            for (rank_zero, &(doc_id, bm25f)) in ranked.iter().enumerate() {
-                let rank_one = u64_to_f64(u64::try_from(rank_zero + 1).unwrap_or(u64::MAX));
+            for (&(doc_id, bm25f), rank) in ranked.iter().zip(1u64..=u64::MAX) {
+                let rank_one = u64_to_f64(rank);
                 let weight = f64::from(branch.weight);
                 let rrf_contrib = weight / (f64::from(rrf_k) + rank_one);
                 if let Some(cand) = candidates.get_mut(&doc_id) {
@@ -1117,9 +1117,9 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             ranked.sort_unstable_by(|a, b| {
                 cmp_f32_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0))
             });
-            for (rank_zero, &(doc_id, score)) in ranked.iter().enumerate() {
+            for (&(doc_id, score), rank) in ranked.iter().zip(1u64..=u64::MAX) {
                 if let Some(cand) = candidates.get_mut(&doc_id) {
-                    let rank = u64_to_f64(u64::try_from(rank_zero + 1).unwrap_or(u64::MAX));
+                    let rank = u64_to_f64(rank);
                     let ext_rrf = (rrf_k + 1.0) / (rrf_k + narrow(rank));
                     cand.external_raw = blaze_math::lnf(1.0 + score) + ext_rrf;
                 }

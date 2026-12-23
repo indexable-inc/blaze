@@ -593,6 +593,13 @@ impl WalkPath {
     }
 }
 
+fn component<T>(parts: &[T], at: usize) -> Option<(&T, usize)> {
+    if at >= parts.len() {
+        return None;
+    }
+    Some((parts.get(at)?, at + 1))
+}
+
 /// Matched paths and directory listing errors in glob's alphabetical order.
 /// Release the returned vector and all its paths with `drop_with_alloc_elems(alloc)`.
 /// If several partitions of a path among recursive wildcards reach the same
@@ -650,6 +657,7 @@ pub fn glob_in<T: Tree>(
     let mut out = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_alloc_elems(alloc));
     let mut todo = LinearGuard::new(cap::Vec::<Todo>::new(), move |v| v.drop_with_alloc_elems(alloc));
     let mut expanded = LinearGuard::new(cap::BTreeSet::new(), move |s| s.drop_with(alloc));
+    let parts = parts.as_slice();
     let mut step = (!parts.is_empty()).then(|| (0, tree.is_dir(scope_str)));
     loop {
         if let Some((at, dir)) = step.take() {
@@ -658,14 +666,14 @@ pub fn glob_in<T: Tree>(
                     out.try_reserve(1)?;
                     out.push(GlobEntry { path: cap::String::try_from_str(&path.text)?, status: Ok(()) });
                 }
-            } else if let Some(part) = parts.get(at) {
+            } else if let Some((part, next)) = component(parts, at) {
                 let parent = if path.text.as_str() == "." { Prefix { len: 0, id: WalkPath::ROOT } } else { path.prefix() };
                 if !part.meta {
                     let s = part.as_str();
                     path.descend(parent, s)?;
                     let special = s == "." || s == "..";
                     if (special && dir) || (!special && tree.exists(path.text.as_str())) {
-                        step = Some((at + 1, special || tree.is_dir(path.text.as_str())));
+                        step = Some((next, special || tree.is_dir(path.text.as_str())));
                         continue;
                     }
                 } else if dir {
@@ -688,15 +696,15 @@ pub fn glob_in<T: Tree>(
                                 }
                                 // The zero-depth branch of ** matches the next
                                 // component against this very same listing.
-                                let dot_at = at + usize::from(part.recursive());
-                                if let Some(dot) = parts.get(dot_at).filter(|candidate| candidate.leading_dot()) {
+                                let dot_at = if part.recursive() { next } else { at };
+                                if let Some((dot, after)) = component(parts, dot_at).filter(|(candidate, _)| candidate.leading_dot()) {
                                     for special in [".", ".."] {
                                         if dot.try_matches(special)? {
                                             todo.try_reserve(1)?;
                                             todo.push(Todo {
                                                 parent: path.prefix(),
                                                 entry: DirEntry { name: cap::String::try_from_str(special)?, dir: true },
-                                                at: dot_at + 1,
+                                                at: after,
                                                 visit: Visit::Expand,
                                             });
                                         }
@@ -722,28 +730,27 @@ pub fn glob_in<T: Tree>(
         match visit {
             Visit::Expand => step = Some((at, dir)),
             Visit::Match => {
-                if parts.get(at).is_some_and(Pattern::recursive) {
+                let Some((part, next)) = component(parts, at) else { continue };
+                if part.recursive() {
                     // Schedule the deeper walk first so the zero-depth match
                     // runs before it. A final ** emits only directories.
-                    let matches_next = match parts.get(at + 1) {
-                        Some(part) => part.try_matches(&entry.name)?,
-                        None => false,
+                    let matched = match component(parts, next) {
+                        Some((candidate, after)) if candidate.try_matches(&entry.name)? => Some(after),
+                        Some(_) | None => None,
                     };
                     if entry.dir {
                         todo.push(Todo { parent, entry: LinearGuard::dismiss(entry), at, visit: Visit::Expand });
                     }
-                    if at + 1 == parts.len() {
+                    if next == parts.len() {
                         if dir {
                             out.try_reserve(1)?;
                             out.push(GlobEntry { path: cap::String::try_from_str(&path.text)?, status: Ok(()) });
                         }
-                    } else if matches_next {
-                        step = Some((at + 2, dir));
+                    } else if let Some(after) = matched {
+                        step = Some((after, dir));
                     }
-                } else if let Some(part) = parts.get(at) {
-                    if part.try_matches(&entry.name)? {
-                        step = Some((at + 1, dir));
-                    }
+                } else if part.try_matches(&entry.name)? {
+                    step = Some((next, dir));
                 }
             }
         }

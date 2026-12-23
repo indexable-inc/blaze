@@ -82,11 +82,14 @@ pub fn query_signature(query_text: &str) -> u64 {
         if hashes.iter().take(count).any(|&seen| seen == h) {
             return;
         }
-        if let Some(slot) = hashes.get_mut(count) {
-            *slot = h;
-            count += 1;
-        } else {
+        let index = count;
+        if index >= hashes.len() {
             overflow = true;
+            return;
+        }
+        if let Some(slot) = hashes.get_mut(index) {
+            *slot = h;
+            count = index + 1;
         }
     });
 
