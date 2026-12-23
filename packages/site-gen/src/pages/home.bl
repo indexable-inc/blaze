@@ -215,9 +215,9 @@ fn write_install_block<'a>(out: &mut RenderBuffer<'a>, served: Served, where_tag
     ));
     write_px(out, "px-copy", 16, 18, "cmd-mark");
     out.push_str("<span class=\"cmd-label\">Copy</span></span><span class=\"cmd-done\" aria-hidden=\"true\">Copied</span></button><span class=\"sr\" role=\"status\" data-cmd-said></span>");
-    out.push_str("<a class=\"repo\" href=\"");
+    out.push_str("<details class=\"install-help\"><summary>What does this command do?</summary><p>It runs a downloaded script, checks the archive checksum, installs Blaze under <code>.blaze</code> in your home folder and adds it to <code>PATH</code>.</p><a class=\"lnk\" href=\"");
     write_href(out, served, "/install");
-    out.push_str("\">Install guide and system requirements</a>");
+    out.push_str("\">Install guide and system requirements</a></details>");
     out.push_str("<a class=\"repo\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\" data-gh-endpoint=\"");
     write_href(out, served, "/github.json");
     out.push_str("\"><span class=\"repo-name\">indexable-inc/blaze on GitHub</span><span class=\"repo-stars\">");
@@ -363,14 +363,7 @@ pub(crate) fn render_home<'a>(
     write_px(&mut doc.buf, "px-play", 10, 18, "path-cur");
     doc.raw("I write Python, Go or TypeScript</a></nav></div></div></section>\n");
 
-    doc.raw("<div class=\"page\">\n<section class=\"score\" id=\"proof\" aria-labelledby=\"proof-heading\">");
-    doc.raw("<h2 class=\"view-title\" id=\"proof-heading\">From one edit to new output</h2>");
-    doc.raw("<p>On an Apple M5 Max with one worker, changing a function in a tiny Rust program took a median of <strong>140 ms</strong> to print the new answer. Running the same file again took <strong>25 ms</strong>.</p>");
-    doc.raw("<details><summary>What did we measure?</summary>");
-    doc.raw("<p>We ran 11 pairs after the first build. Each edit changed the number that one function returned. We timed the file write, starting Blaze, compiling and running the program, then checked the printed answer. The compiler store and OS caches persisted between runs.</p></details>");
-    doc.raw("<a class=\"lnk\" href=\"");
-    write_href(&mut doc.buf, served, "/benchmarks");
-    doc.raw("\">See the full timing range and repeat the benchmark</a></section>\n");
+    doc.raw("<div class=\"page\">\n");
 
     // Manual header + 7-entry contents tray
     doc.raw("<header class=\"series\" id=\"views\"><div class=\"series-head\"><div><p class=\"hud\" aria-hidden=\"true\">Contents</p><p class=\"series-title\">The blaze manual</p></div><img class=\"fox fox-sit\" src=\"");
@@ -442,10 +435,10 @@ pub(crate) fn render_home<'a>(
 fn write_manual_sections<'a>(out: &mut RenderBuffer<'a>, served: Served) {
     let entries: &[(&str, &str, &str, &str, &str, &[&str], Option<&str>)] = &[
         (
-            "instant", "01", "Rebuilds", "Check each edit.",
-            "Try the same command twice, then change one function and run it again.",
+            "instant", "01", "Rebuilds", "Run after each edit.",
+            "Run <code class=\"chip\">blaze run</code> twice. Change what one function returns and run it again.",
             &[
-                "Two agents on the same host might reuse work through the shared store. Our benchmark measures one process at a time.",
+                "Blaze can reuse earlier work when the inputs it read have stayed the same.",
             ],
             Some("tapes"),
         ),
@@ -492,7 +485,13 @@ fn write_manual_sections<'a>(out: &mut RenderBuffer<'a>, served: Served) {
         for &pt in points {
             format_into(out, format_args!("<li>{pt}</li>"));
         }
-        out.push_str("</ul></div><div class=\"view-fig\">");
+        out.push_str("</ul>");
+        if id == "instant" {
+            out.push_str("<a class=\"lnk\" href=\"");
+            write_href(out, served, "/benchmarks");
+            out.push_str("\">Measure an edit through to the new output</a>");
+        }
+        out.push_str("</div><div class=\"view-fig\">");
         if let Some(name) = art {
             out.push_str("<picture class=\"art\"><source media=\"(prefers-color-scheme: dark)\" srcset=\"");
             write_href(out, served, "/brand/world/");

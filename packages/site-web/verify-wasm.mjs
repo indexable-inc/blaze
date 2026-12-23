@@ -52,6 +52,8 @@ function verifySite(dist) {
     assert.ok(read(name + '.html').includes('<main'), 'missing guide body for ' + path);
   }
   assert.ok(home.includes('href="/blaze/benchmarks"'), 'missing benchmark method');
+  assert.ok(home.includes('<details class="install-help"><summary>'), 'missing installer explanation');
+  assert.ok(!home.includes('class="score"'), 'keep the benchmark table in its guide');
   for (const os of ['windows', 'unix']) {
     const [patch] = JSON.parse(invoke(client.site_wasm_dispatch, os, 1));
     assert.equal(patch.a, os);

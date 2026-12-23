@@ -265,9 +265,9 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
     s.rule(".path-on", &[("color", "#ffd676")]);
     s.rule(".path-on .path-cur", &[("opacity", "1")]);
 
-    s.rule(".score", &[("padding-top", "clamp(44px,5vw,72px)"), ("max-width", "68ch"), ("line-height", "1.5")]);
-    s.rule(".score summary", &[("cursor", "pointer"), ("padding", "12px 0"), ("font-weight", "600")]);
-    s.rule(".score a", &[("display", "inline-block"), ("padding", "12px 0"), ("text-decoration", "underline")]);
+    s.rule(".install-help", &[("margin", "4px var(--cmd-m)"), ("max-width", "54ch"), ("line-height", "1.5")]);
+    s.rule(".install-help summary", &[("cursor", "pointer"), ("padding", "12px 0"), ("font-weight", "600")]);
+    s.rule(".install-help a", &[("display", "inline-block"), ("padding", "12px 0"), ("text-decoration", "underline")]);
 
     // Community marquee
     s.rule(".community", &[("margin-top", "clamp(40px,4.6vw,68px)")]);
