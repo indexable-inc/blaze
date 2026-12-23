@@ -288,7 +288,7 @@ fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, kind: Signature, modes: bo
     }
     flags.variadic = p.eat(.dot_dot_dot);
     if (flags.variadic and mode == .keep) return p.fail("write `args: ...` without `move`");
-    const typ = if (flags.variadic) t.Index.none else try ty(p);
+    const typ = if (flags.variadic) t.Index.none else try callback(p, mode, try ty(p));
     return p.add(at, .{ .param = .{ .attrs = attrs, .pat = pat, .ty = typ, .mode = if (flags.variadic) .rust else mode } });
 }
 
@@ -445,4 +445,20 @@ pub fn effectRow(p: *P) E!t.Range {
         _ = try p.expect(.r_brace);
     }
     return .{ .start = start, .end = p.at() };
+}
+
+/// Only a whole parameter changes. A change parameter lends a writable pointer slot.
+fn callback(p: *P, mode: t.Mode, written: t.Index) E!t.Index {
+    if (mode == .rust or mode == .change or p.tree.tag(written) != .ty_fn) return written;
+    const f = p.tree.as(.ty_fn, written);
+    if (f.flags.is_unsafe or f.flags.is_extern or f.flags.variadic) return written;
+    const at = p.tree.token(written);
+    const effects = try effectRow(p);
+    const mark = p.mark();
+    for (p.tree.list(f.params)) |param| try p.push(p.tree.as(.param, param).ty);
+    const args = try p.add(at, .{ .paren_args = .{ .inputs = try p.finish(mark), .output = f.ret } });
+    const seg = try p.add(at, .{ .segment = .{ .args = args } });
+    const path = try p.add(at, .{ .path = .{ .global = .no, .qself = .none, .trait_len = 0, .segments = try p.tree.addList(p.a, &.{seg}) } });
+    const bound = try p.add(at, .{ .bound_trait = .{ .binder = f.binder, .flags = .{ .callback = true, .once = mode == .keep }, .path = path } });
+    return p.add(at, .{ .ty_impl = .{ .bounds = try p.tree.addList(p.a, &.{bound}), .callback = written, .effects = effects } });
 }
