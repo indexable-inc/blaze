@@ -96,6 +96,7 @@ pub const Product = struct {
     owners: []const Def = &.{},
     /// Of a harness or a program it starts, for `footprint.zig`.
     test_child: bool = false,
+    explain: bool = false,
     spans: []const footprint.Span = &.{},
     threads: []const footprint.Span = &.{},
     /// Code of the program itself or of C runs before or after `main`.
@@ -2060,8 +2061,8 @@ pub const Queue = struct {
                 break;
             };
         }
-        if (self.root) |root| if (root.harness != Def.none or self.out.test_child) {
-            self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
+        if (self.root) |root| if (root.harness != Def.none or self.out.test_child or self.out.explain) {
+            self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables, self.out.explain);
             self.out.begins = self.sections.natives.items.len != 0 or for (self.sections.starts) |s| {
                 for (root.options.libraries) |l| {
                     if (@backingInt(l.options.id) == s.def.crate) break;
