@@ -420,15 +420,5 @@ test "explain unwind removal includes a call-free entry graph under filtering" {
     var log = Explanation{ .symbols = &.{ "leaf", "caller" }, .filter = "caller" };
     _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, .{ .name = "caller", .goal = .speed }, &log);
     const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
-    const evidence = row.object.get("leaves").?.array.items;
-    try t.expectEqual(1, evidence.len);
-    try t.expectEqual(0, evidence[0].array.items[0].integer);
-    for (row.object.get("equal").?.array.items) |step| {
-        const reason = step.array.items[2].array.items;
-        if (std.mem.eql(u8, reason[0].string, "no_unwind")) {
-            try t.expectEqual(0, reason[1].integer);
-            return;
-        }
-    }
-    return error.MissingUnwindReason;
+    try @import("../../ir/explain_test.zig").checkUnwind(row);
 }

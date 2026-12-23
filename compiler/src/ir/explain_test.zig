@@ -400,3 +400,44 @@ pub fn check(a: A, bytes: S, mutate: bool) !void {
         try plant(a, row, loc.object.getPtr("val").?, .{ .integer = 29 });
     };
 }
+
+// Validate the eliminated exceptional edge independently of whether a
+// later pass can justify pruning the now unreachable cleanup.
+pub fn checkUnwind(row: V) !void {
+    const evidence = items(field(row, "leaves"));
+    try require(evidence.len == 1);
+    const entry = items(evidence[0]);
+    const callee = entry[0].integer;
+    const body = items(entry[1]);
+    try require(body.len > 0);
+    for (body) |b| for (items(field(b, "instructions"))) |inst| {
+        try require(!eq(op(inst), "call") and !eq(op(inst), "call_indirect"));
+    };
+    const stages = items(field(row, "stages"));
+    const maps = items(field(field(row, "roots"), "maps"));
+    var old = field(row, "before");
+    for (stages, maps) |new, map| {
+        if (eq(field(map, "pass").string, "unwind")) {
+            try require(items(old).len == items(new).len);
+            for (items(old), items(new)) |x, y| {
+                const src = field(x, "terminator");
+                const dst = field(y, "terminator");
+                if (!eq(op(src), "unwind") or !eq(op(dst), "jump")) continue;
+                const ins = items(field(x, "instructions"));
+                try require(ins.len != 0);
+                const call = ins[ins.len - 1];
+                try require(eq(op(call), "call") and raw(call)[2].integer == callee);
+                try require(raw(src)[2].integer == raw(dst)[2].integer);
+                for (items(field(row, "equal"))) |step| {
+                    const pair = items(step);
+                    const r = items(pair[2]);
+                    if (!eq(r[0].string, "no_unwind")) continue;
+                    try require(r[1].integer == callee and pair[0].integer == id(src) and pair[1].integer == id(dst));
+                    return;
+                }
+            }
+        }
+        old = new;
+    }
+    return error.InvalidProof;
+}
