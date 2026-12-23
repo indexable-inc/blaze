@@ -122,18 +122,3 @@ pub const Stored = struct {
         return .{ .io = s.io, .source = try session.pinned(s.a), .context = s, .library = library };
     }
 };
-
-/// `blaze-ladder --probe` with a question on standard input: for probes.py, which gives the same to rustc.
-pub fn command(a: A, io: std.Io, w: *std.Io.Writer) !u8 {
-    var buffer: [4096]u8 = undefined;
-    var in = std.Io.File.stdin().readerStreaming(io, &buffer);
-    var stored: Stored = .{ .a = a, .io = io };
-    const prober = try stored.prober();
-    while (try in.interface.takeDelimiter('\n')) |line| {
-        const q = try std.json.parseFromSliceLeaky(probes.Question, a, line, .{ .allocate = .alloc_always });
-        const c = prober.compiler();
-        try w.print("{f}\n", .{std.json.fmt(try c.answer(c.context, a, q), .{})});
-        try w.flush();
-    }
-    return 0;
-}

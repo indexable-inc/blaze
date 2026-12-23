@@ -217,6 +217,12 @@ fn devTool(b: *std.Build, target: std.Build.ResolvedTarget, users: []const *std.
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
     const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
     tests.step.dependOn(&b.addExecutable(.{ .name = "dev", .root_module = there }).step);
+    const rules = b.addRunArtifact(exe);
+    rules.addPrefixedDirectoryArg("--root=", b.path(".."));
+    rules.addArg("rules");
+    // It reads the whole checkout.
+    rules.has_side_effects = true;
+    tests.step.dependOn(&rules.step);
     return &tests.step;
 }
 

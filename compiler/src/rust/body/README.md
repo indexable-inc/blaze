@@ -5,13 +5,13 @@ From `compiler/`, use the installed Zig 0.17.1 toolchain.
 ```sh
 zig build check
 zig build test -Dfilter=rust.body
-python3 src/rust/body/ui.py
+BLAZE_ORACLE=1 zig build test -Dfilter=rust.body
 zig build ladder -Doptimize=ReleaseFast -- --rung=bodies --jobs=1 "$library/core"
 zig build ladder -Doptimize=ReleaseFast -- --rung=bodies --jobs=4 "$corpus"
 ```
 
-The Python oracle reads the test table in `mod.zig` and the codes in `typed.zig`.
-It checks each snippet separately with rustc and emits metadata only.
+`BLAZE_ORACLE=1`, on a Mac with the pinned toolchain, asks rustc about each snippet of the tests after our own check,
+and fails when one of the two accepts it and the other does not. Another code is printed. It emits metadata only.
 The ladder accepts package roots, directories of packages and a corpus directory
 containing `top5000.tsv`, `src/` and `index/`. It reads the corpus offline.
 Use `--unlocked` to measure a different resolution without lock files.

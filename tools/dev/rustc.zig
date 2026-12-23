@@ -7,7 +7,7 @@ const Dev = r.Dev;
 const S = []const u8;
 
 pub const usage =
-    \\dev rustc ARGS                the rustc of the toolchain that compiler/src/ladder/oracle.zig pins
+    \\dev rustc ARGS                the rustc of the toolchain that compiler/src/rust/rustc.zig pins
     \\dev rustc --toolchain         its folder
     \\
 ;
@@ -27,7 +27,7 @@ pub fn program(d: *Dev) !S {
 }
 
 pub fn toolchain(d: *Dev) !S {
-    const oracle = try d.path(&.{ d.compiler, "src", "ladder", "oracle.zig" });
+    const oracle = try d.path(&.{ d.compiler, "src", "rust", "rustc.zig" });
     const name = r.between(try d.read(oracle), "\nconst nightly = \"", "\";") orelse {
         try d.note("rustc: no toolchain is named in {s}\n", .{oracle});
         return error.Refused;

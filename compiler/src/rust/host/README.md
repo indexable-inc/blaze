@@ -1,12 +1,10 @@
 # Native host
 
-From compiler/ run `src/rust/host/verify.sh` on an AC-powered Mac. This builds the
+Run `dev host` on an AC-powered Mac. This builds the
 supervisor and two private Rust libraries, runs the filtered tests with
 `BLAZE_HOST_FIXTURE`, measures first-byte latency and wire throughput, and cross-compiles the Linux
 and Windows workers. The supervised fixture skips without the temporary tree.
-Only the coordinator scores real packages. Run
-`python3 -I src/rust/host/inventory.py cc` for the read-only dependency inventory.
-A declared dependency does not establish an actual tool invocation.
+Only the coordinator scores real packages.
 
 ## Entrypoints
 
@@ -175,7 +173,6 @@ library: raise it when the library could have given a wrong answer.
 only what lacks without one, and do not start while there is any.
 
 A probe answer that is wrong selects the wrong flag without a message. After a change to `probe.zig`,
-`names/gates.zig` or `names/stability.zig`, run `zig build ladder-score && python3 -I
-src/rust/host/probes.py`: it gives each source of `probes.rs` to the probe and to rustc. `gap` is a
-refusal by name. `WRONG` is a defect. After a `--scripts` run, `probes_stored.py` asks rustc everything
+`names/gates.zig` or `names/stability.zig`, run `zig build ladder -- --probes`: it gives each source of `probes.rs` to the probe and to rustc. `gap` is a
+refusal by name. `WRONG` is a defect. After a `--scripts` run, `--probes-stored` asks rustc everything
 that the scripts asked and compares it with the stored answers.

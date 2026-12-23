@@ -1,4 +1,4 @@
-// The macro crate of the confined tests. verify.sh compiles it without its attributes, which
+// The macro crate of the confined tests. `dev host` compiles it without its attributes, which
 // stand alone on their lines, as macros.zig does for a macro crate.
 extern crate proc_macro;
 use proc_macro::{Ident, Span, TokenStream, TokenTree};

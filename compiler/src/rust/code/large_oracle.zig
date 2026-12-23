@@ -1,4 +1,4 @@
-//! Called from c_oracle.py. Fold the returned fields in declaration order
+//! Called from `dev c-oracle`. Fold the returned fields in declaration order
 //! so losing or swapping a word changes the observable result.
 const std = @import("std");
 const ty = @import("../types/ty.zig");

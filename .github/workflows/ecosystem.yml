@@ -10,7 +10,7 @@ on:
     tags: ['v*']
   pull_request:
     # It tests a published blaze, not the one of this tree, so only a change to its own projects says anything.
-    paths: ['ci/ecosystem.json', 'ci/ecosystem.sh']
+    paths: ['ci/ecosystem.json', 'tools/dev/ecosystem.zig']
   workflow_dispatch:
 
 permissions:
@@ -29,4 +29,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/blaze
-      - run: ci/ecosystem.sh
+      - uses: ./.github/actions/zig
+      - run: cd compiler && zig build dev
+      - run: tools/bin/dev ecosystem
