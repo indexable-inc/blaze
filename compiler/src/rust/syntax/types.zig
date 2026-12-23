@@ -171,22 +171,24 @@ fn function(p: *P, at: t.Token, binder: t.List) E!t.Index {
     flags.is_extern = p.eat(.kw_extern);
     const abi: t.OptToken = if (flags.is_extern and (p.tag() == .str_lit or p.tag() == .raw_str_lit)) p.opt(p.bump()) else .none;
     _ = try p.expect(.kw_fn);
-    const params = try parameters(p, &flags, true);
+    const params = try parameters(p, &flags, .bare);
     const ret = if (p.eat(.arrow)) try noPlus(p) else t.Index.none;
     return p.add(at, .{ .ty_fn = .{ .binder = binder, .flags = flags, .abi = abi, .params = params, .ret = ret } });
 }
 
-pub fn parameters(p: *P, flags: *t.FnFlags, bare: bool) E!t.List {
+pub const Signature = enum { bare, foreign, item };
+
+pub fn parameters(p: *P, flags: *t.FnFlags, kind: Signature) E!t.List {
     _ = try p.expect(.l_paren);
     const mark = p.mark();
     var first = true;
     while (p.tag() != .r_paren) {
         if (flags.variadic) return p.fail("variadic parameter must be last");
         const attrs = try @import("attrs.zig").attrs(p, false);
-        if (first and !bare and isReceiver(p)) {
+        if (first and kind != .bare and isReceiver(p)) {
             try p.push(try receiver(p, attrs));
         } else {
-            try p.push(try parameter(p, attrs, flags, bare));
+            try p.push(try parameter(p, attrs, flags, kind));
         }
         first = false;
         if (!p.eat(.comma)) break;
@@ -238,14 +240,10 @@ fn receiver(p: *P, attrs: t.List) E!t.Index {
     } });
 }
 
-fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, bare: bool) E!t.Index {
+fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, kind: Signature) E!t.Index {
     const at = p.at();
     var pat: t.Index = .none;
-    if (p.tag() != .dot_dot_dot and (if (bare) p.peek(@as(u32, switch (p.tag()) {
-        // Names alone are allowed; `names/late.zig` refuses the others.
-        .amp, .amp_amp, .kw_mut => 2,
-        else => 1,
-    })) == .colon else namedParameter(p))) {
+    if (p.tag() != .dot_dot_dot and namedParameter(p, kind)) {
         pat = try patterns.single(p);
         _ = try p.expect(.colon);
     }
@@ -256,7 +254,15 @@ fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, bare: bool) E!t.Index {
 
 // A 2015 trait declaration can start a parameter with a type. Distinguish
 // patterns by a top-level colon without speculatively building two subtrees.
-fn namedParameter(p: *P) bool {
+fn namedParameter(p: *P, kind: Signature) bool {
+    if (kind == .bare) {
+        // Names alone are allowed; `names/late.zig` refuses the others.
+        const colon: u32 = switch (p.tag()) {
+            .amp, .amp_amp, .kw_mut => 2,
+            else => 1,
+        };
+        return p.peek(colon) == .colon;
+    }
     if (p.peek(1) == .colon or p.tokens.editionAt(p.pos) != .rust2015) return true;
     var depth: u32 = 0;
     var i: u32 = 0;

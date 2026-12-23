@@ -38,7 +38,7 @@ pub fn items(p: *P, home: Home) E!L {
     while (p.tag() != .eof and p.tag() != .r_brace) {
         const outer = try a.attrs(p, false);
         const at = p.pos;
-        const one = try item(p, outer);
+        const one = try itemIn(p, outer, home);
         if (home.refuses(p.tree.tag(one))) |why| {
             p.pos = at;
             p.message = why;
@@ -84,6 +84,10 @@ fn members(p: *P, attrs: *L, home: Home) E!L {
 }
 
 pub fn item(p: *P, outer: L) E!I {
+    return itemIn(p, outer, .module);
+}
+
+fn itemIn(p: *P, outer: L, home: Home) E!I {
     try p.enter();
     defer p.leave();
     const at = p.at();
@@ -156,7 +160,7 @@ pub fn item(p: *P, outer: L) E!I {
         if (f.is_unsafe and hazards == null) hazards = if (p.tokens.editionAt(@backingInt(at)).isBlaze()) return p.fail(hazard.unnamed) else .{ .contract = true };
         const name = try p.name();
         const g = try G.begin(p);
-        var params = try types.parameters(p, &ff, false);
+        var params = try types.parameters(p, &ff, if (home == .foreign) .foreign else .item);
         const ret: I = if (p.eat(.arrow)) try types.ty(p) else .none;
         const generics = try g.finish(p);
         const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;
