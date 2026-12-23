@@ -124,3 +124,7 @@ Package parse and names are part of read. World includes the outline, facts and 
 Read and parse lines are per file and can overlap. Types and flow sum worker times.
 Lower includes preparation, monomorphization, saving and test footprints. Compare native hits
 with the function count after an edit. Main excludes process startup and teardown.
+
+For `zig build test -j3 -Dfilter='rust.check tests run again'` on macOS, set `BLAZE_STD` to
+the unpacked library named by `src/store/pins.zig` and unset `RUST_BACKTRACE`,
+`RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. Otherwise the rerun checks can skip.
