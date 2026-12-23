@@ -353,6 +353,7 @@ pub(crate) struct TableWords<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for TableWords<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let erased = Erased::new(&self.alloc);
         replace_linear(&mut self.words, cap::Vec::new()).drop_with(erased.handle());

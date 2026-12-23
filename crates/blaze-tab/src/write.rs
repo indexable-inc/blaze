@@ -164,6 +164,7 @@ struct Columns<'v, 'a, A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Columns<'_, '_, A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.positions, cap::BTreeMap::new()).drop_with(self.alloc);
         replace_linear(&mut self.cells, cap::Vec::new()).drop_with_fn(&self.alloc, drop);

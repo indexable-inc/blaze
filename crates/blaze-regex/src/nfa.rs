@@ -70,6 +70,7 @@ impl<A: Allocator> core::fmt::Debug for Nfa<A> {
 }
 
 impl<A: Allocator> Drop for Nfa<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.states, Vec::new()).drop_with_fn(&self.storage, drop);
         replace_linear(&mut self.ranges, Vec::new()).drop_with_fn(&self.storage, drop);
