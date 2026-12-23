@@ -97,7 +97,7 @@ struct Child<'a> {
 }
 
 /// Called with ready spawn indices in wake order. Return a position in the queue.
-/// The callback must not block or wake tasks while choosing.
+/// Wakes during the choice enter the next batch.
 pub trait Order {
     fn choose(&mut self, ready: &VecDeque<usize>) -> usize;
 }
@@ -149,9 +149,14 @@ pub fn run<T: 'static, F: FnOnce() -> T + 'static>(
     let mut left = children.len();
     let mut stopping = false;
     let mut failure = None;
+    let mut ids = VecDeque::new();
     while left != 0 {
-        let mut ids = ready.changed.wait_while(lock(&ready.ids), |ids| ids.is_empty())
-            .unwrap_or_else(|e| e.into_inner());
+        {
+            let mut incoming = ready.changed.wait_while(lock(&ready.ids), |new| ids.is_empty() && new.is_empty())
+                .unwrap_or_else(|e| e.into_inner());
+            // Run user code outside the queue lock, including replay callbacks.
+            ids.append(&mut incoming);
+        }
         let position = if stopping { 0 } else {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| order.choose(&ids))) {
                 Ok(position) => position,
@@ -162,10 +167,10 @@ pub fn run<T: 'static, F: FnOnce() -> T + 'static>(
             }
         };
         let id = ids.remove(position);
-        drop(ids);
         if let Some(id) = id {
             let Some(child) = &mut children[id] else { continue };
-            child.signal.queued.store(false, Ordering::Release);
+            // Acquire writes from any wake coalesced into this dispatch.
+            child.signal.queued.swap(false, Ordering::Acquire);
             CURRENT.with(|slot| slot.replace(Some(child.signal.clone())));
             let outcome = child.stack.resume();
             CURRENT.with(|slot| slot.take());
@@ -200,6 +205,16 @@ pub fn run<T: 'static, F: FnOnce() -> T + 'static>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn replay_can_choose_the_second_ready_job() {
+        struct Last;
+        impl Order for Last {
+            fn choose(&mut self, ready: &VecDeque<usize>) -> usize { ready.len() - 1 }
+        }
+        let jobs = (0..2).map(|id| move || id);
+        assert_eq!(run(jobs, |_| true, &mut Last).unwrap(), [1]);
+    }
 
     #[test]
     fn first_drains_a_pending_sibling() {
