@@ -18,24 +18,37 @@ A name and a single colon after `(` or `,` name an element: `(a: 1)`. In a type,
 record without fields, so it is also all defaults. Elements without a name come first. No lookahead over an
 expression is needed, and an edit that removes a field never turns a record into something else.
 
-## Structs
+## All of these, one of these
 
-A struct is a record with a name of its own. It is declared, made and taken apart in one form:
+A type is made in two ways. Brackets hold parts that are all there. `|` stands between forms of which one is there. No
+other declaration of data is needed, so `struct` and `enum` become `type`.
 
 ```
-struct Project(name: str, license: str = "MIT")
+type Project(name: str, license: str = "MIT")
+type Shape = Circle(radius: f64) | Rect(width: f64, height: f64) | Empty()
 
 let p = Project(name: "blaze")
-let Project(name: n, ..) = p
-
-enum Shape { Circle(radius: f64), Rect(width: f64, height: f64), Empty }
+match shape {
+    Circle(radius: r) => PI * r * r,
+    Rect(width: w, height: h) => w * h,
+    Empty() => 0.0,
+}
 ```
 
-- The declaration reads like the parameters of a function, since making the value is a call. So a struct can later
-  become a function with that name, or the other way round, and no caller changes.
-- There are no longer two kinds, one with names and one without. `struct Meters(f64)` is the same form with one element
-  that has no name.
-- Braces hold what comes one after the other: statements in a body, declarations in `enum`, `trait` and `impl`.
+- **A declaration reads like the value and like the pattern.** The parts of a type are the parameters of the call that
+  makes it, so a type can become a function with that name and no caller changes.
+- **`|` means the same everywhere**: in a type, in a pattern, and in the errors of a function,
+  `fn open(p: Path) -> File ! NotFound | Denied`. [Error sets](/compiler/design/error-sets.md) are no feature of their own.
+- **Each form is a type.** A function can take only a `Circle`. A `Circle` fits where a `Shape` is expected, and
+  `Shape` where `Shape | Text(str)` is.
+- **With brackets a name is declared, without them it is used.** `Empty()` is new, `Empty` must exist, so a wrong
+  letter is an error and never a new form.
+- **Forms are told apart by name.** A type parameter alone is no form: `T | Failed()` is refused, `Found(T) | Failed()` is
+  not. So `Option<Option<T>>` keeps both levels.
+- Braces hold what comes one after the other: statements in a body, declarations in `trait` and `impl`.
+
+Still to be settled with our own 4668 enums: whether two types with the same forms are one type, where methods
+on such a type live, fixed numbers for forms (`A = 1`), and the layout of a form that is used alone and in several types.
 
 ## The form before
 
