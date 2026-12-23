@@ -114,7 +114,8 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
             allowed &= try written(q, d, range);
         } else allowed &= unwritten(q, d);
     }
-    if (!foreign) if (q.parent(d)) |p| if (try within(q, p)) {
+    // The promise is about what the crate gives others. A test may report what it saw, and what it calls is held to it.
+    if (!foreign and !tested(q, d)) if (q.parent(d)) |p| if (try within(q, p)) {
         allowed &= effect.limit(.sans_io);
         trusted &= effect.limit(.sans_io);
     };
