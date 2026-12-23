@@ -200,6 +200,16 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     };
     const trait = try q.trait(tr.def);
     if (trait.flags.deny_explicit_impl) return q.fail(d, "E0322");
+    if (q.types.tag(i.self) == .dynamic) for (q.types.items(q.types.field(i.self, .dynamic, .preds))) |p| {
+        const of = switch (q.types.get(p.term())) {
+            inline .exists_trait, .exists_auto => |x| x.trait,
+            else => continue,
+        };
+        // The object is one of these already, with any arguments.
+        var all = try @import("../types/witness.zig").above(q, a, of);
+        defer all.deinit(a);
+        if (all.contains(tr.def) and try q.objectSafe(tr.def)) return q.fail(d, "E0371");
+    };
     if (tr.polarity == .negative) {
         if (unsafe_) return q.fail(d, "E0198");
         if (i.items.len != 0) return q.fail(d, "E0749");
@@ -300,7 +310,13 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
             if (q.kind(d) == .enum_) try @import("discriminants.zig").check(q, d, try q.adt(d));
         },
         .type_alias => try unused.alias(q, d),
-        .fn_ => @import("entry.zig").handler(q, d) catch |err| return propagate(q, d, err),
+        .fn_ => {
+            if (q.parent(d)) |block| if (q.kind(block) == .foreign_mod) for ((try q.generics(d)).own) |p| {
+                // One symbol is one function.
+                if (p.sort != .region) return q.fail(d, if (p.synthetic) "E0562" else "E0044");
+            };
+            @import("entry.zig").handler(q, d) catch |err| return propagate(q, d, err);
+        },
         // A block without functions names a convention as well.
         .foreign_mod => _ = try @import("signature.zig").convention(q, d, true, q.node(d).item_foreign_mod.abi),
         else => {},

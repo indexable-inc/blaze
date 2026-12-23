@@ -24,7 +24,7 @@ test "rust.items a path to a trait is a trait object before edition 2021" {
         "fn f(x:&m::E,y:&'static mut E){}",
         "fn f(x:B<E>)->*const E{x.0}",
         "impl Has for B<E>{type X=B<m::E>;}",
-        "impl E for E{}",
+        "impl Has for E{type X=u8;}",
     }) |text| {
         try expectItems(.rust2015, defs ++ text, null);
         try expectItems(.rust2018, defs ++ text, null);

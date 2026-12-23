@@ -542,10 +542,7 @@ pub const Crate = struct {
             if (c.params.get(.{ .owner = d, .name = name })) |param| {
                 if ((kinds[param.index] == .param_const) == (ns == .values)) return .{ .def = param };
             }
-            if (name == @import("../symbols.zig").known("Self") and switch (kinds[d.index]) {
-                .trait, .impl, .struct_, .union_, .enum_ => true,
-                else => false,
-            })
+            if (name == @import("../symbols.zig").known("Self") and hasSelf(kinds[d.index]))
                 return if (ns == .values) .{ .self_constructor = d } else .{ .self_type = d };
         }
         if (c.table.resolve(d, ns, &.{name}, .scope)) |r| return r.res;
@@ -555,6 +552,12 @@ pub const Crate = struct {
         }
         return null;
     }
+    fn hasSelf(kind: defs.Kind) bool {
+        return switch (kind) {
+            .trait, .trait_alias, .impl, .struct_, .union_, .enum_ => true,
+            else => false,
+        };
+    }
     /// Whether an item around `owner` has the parameter, which no item inside may name.
     pub fn outerParameter(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) bool {
         const rows = c.home(owner).rows;
@@ -563,10 +566,7 @@ pub const Crate = struct {
         var d = owner;
         while (d != c.table.root) : (d = parents[d.index]) {
             if (c.params.get(.{ .owner = d, .name = name })) |param| if ((kinds[param.index] == .param_const) == (ns == .values)) return true;
-            if (name == @import("../symbols.zig").known("Self")) switch (kinds[d.index]) {
-                .trait, .impl, .struct_, .union_, .enum_ => return true,
-                else => {},
-            };
+            if (name == @import("../symbols.zig").known("Self") and hasSelf(kinds[d.index])) return true;
         }
         return false;
     }
