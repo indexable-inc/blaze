@@ -10,7 +10,7 @@ pub use languages::*;
 mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Region {
+pub type Region(
     pub open: &'static str,
     /// Empty for a line comment.
     pub close: &'static str,
@@ -18,19 +18,19 @@ pub struct Region {
     pub multiline: bool,
     pub nested: bool,
     pub escape: Option<char>,
-}
+)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct State {
+pub type State(
     active: Option<Region>,
     depth: usize,
-}
+)
 
 /// Word tables contain space-separated spellings and a capture name.
 /// A prefix or suffix matches punctuation adjacent to a word. A suffix
 /// can also follow horizontal space. Empty captures suppress a match.
 #[derive(Clone, Copy)]
-pub struct Language {
+pub type Language(
     pub regions: &'static [Region],
     pub words: &'static [(&'static str, &'static str)],
     pub following: &'static [(&'static str, &'static str)],
@@ -42,7 +42,7 @@ pub struct Language {
     /// A word after this sigil is a label unless a matching quote ends it.
     pub label: Option<char>,
     pub command_start: bool,
-}
+)
 
 pub const EMPTY: Language = Language {
     regions: &[],
@@ -133,13 +133,14 @@ impl Language {
         move mut state: State,
         move mut emit: impl FnMut(usize, usize, &'static str),
     ) -> State {
+        let bytes = text.as_bytes();
         let mut i = 0;
         let mut pending = None;
         let mut command = self.command_start;
-        while i < text.len() {
+        while i < bytes.len() {
             let mut start = i;
             let rest = &text[i..];
-            let b = text.as_bytes()[i];
+            let b = bytes[i];
             if state.active.is_none() {
                 if b.is_ascii_whitespace() {
                     i += 1;
@@ -148,7 +149,7 @@ impl Language {
                 if self.label.is_some() && rest.chars().next() == self.label {
                     let word = i + width(rest);
                     let mut end = word;
-                    while end < text.len() && identifier(text.as_bytes()[end]) {
+                    while end < bytes.len() && identifier(bytes[end]) {
                         end += 1;
                     }
                     if end > word && text[end..].chars().next() != self.label {
@@ -214,7 +215,7 @@ impl Language {
                 i += number(rest.as_bytes());
                 kind = "number";
             } else if identifier(b) {
-                while i < text.len() && identifier(text.as_bytes()[i]) {
+                while i < bytes.len() && identifier(bytes[i]) {
                     i += 1;
                 }
                 let word = &text[start..i];
@@ -272,16 +273,15 @@ pub fn update<T>(
     while let Some(source) = lines.next() {
         state = scan(source, state);
     }
-    while end < old.len() {
-        let incoming = if end == 0 {
-            State::default()
-        } else {
-            read(&old[end - 1]).1
+    while let Some(line) = old.get(end) {
+        let incoming = match end.checked_sub(1).and_then(|before| old.get(before)) {
+            Some(before) => read(before).1,
+            None => State::default(),
         };
         if state == incoming {
             break;
         }
-        state = scan(read(&old[end]).0, state);
+        state = scan(read(line).0, state);
         end += 1;
     }
     first..end

@@ -70,18 +70,8 @@ enum ARow {
 }
 
 /// Shared by the archive, plan and lesson clocks. Only the numeric fields are used.
-pub(super) fn local_time(secs: u64) -> Option<libc::tm> {
-    let Ok(t) = libc::time_t::try_from(secs) else { return None };
-    // SAFETY: Darwin tm contains only integers and a raw pointer, all valid at zero.
-    // The input and exclusive output are distinct and live for the call. Never
-    // inspect a failed conversion or dereference the borrowed zone name.
-    unsafe {
-        let mut tm: libc::tm = core::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            return None;
-        }
-        Some(tm)
-    }
+pub(super) fn local_time(secs: u64) -> Option<blaze_sys::posix::io::Tm> {
+    blaze_sys::posix::io::localtime(i64::try_from(secs).ok()?).ok()
 }
 
 /// Local midnight today (ms since the epoch).
@@ -90,7 +80,7 @@ fn midnight(now: u64) -> u64 {
         eprintln!("harness-native: archive: local midnight unavailable for {now} ms, using UTC");
         return now - now % DAY;
     };
-    let into = u64::try_from(tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec).unwrap_or(0) * 1000
+    let into = u64::try_from(tm.hour * 3600 + tm.min * 60 + tm.sec).unwrap_or(0) * 1000
         + now % 1000;
     now.saturating_sub(into)
 }
@@ -119,12 +109,12 @@ fn fmt_when(ms: u64, today: u64) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] =
         ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let hm = format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+    let hm = format!("{:02}:{:02}", tm.hour, tm.min);
     match section(ms, today) {
         "Today" => hm,
         "Yesterday" => format!("Yest. {hm}"),
-        "This week" => format!("{} {hm}", DAYS.get(usize::try_from(tm.tm_wday).unwrap_or(7)).copied().unwrap_or("?")),
-        _ => format!("{} {}", MONTHS.get(usize::try_from(tm.tm_mon).unwrap_or(12)).copied().unwrap_or("?"), tm.tm_mday),
+        "This week" => format!("{} {hm}", DAYS.get(usize::try_from(tm.wday).unwrap_or(7)).copied().unwrap_or("?")),
+        _ => format!("{} {}", MONTHS.get(usize::try_from(tm.mon).unwrap_or(12)).copied().unwrap_or("?"), tm.mday),
     }
 }
 
