@@ -660,6 +660,8 @@ test "rust.ownership a head releases its guards before the arm in 2027" {
         \\impl Drop for D {
         \\    fn drop(&mut self) { unsafe { *self.0 = *self.0 * 10 + self.1; } }
         \\}
+        \\pub fn digit(n:i32,d:i32)->i32 { n*10+d }
+        \\pub fn both(a:&D,b:&D)->i32 { a.1+b.1 }
         \\pub fn one(d:&D)->Items { Items(d.1) }
         \\#[macro_export] macro_rules! choose { ($v:expr,$body:block)=>{match $v {1=>$body,_=>{}}} }
     ;
@@ -668,13 +670,16 @@ test "rust.ownership a head releases its guards before the arm in 2027" {
     var rows: programs.Rows = .{};
     // The guard records 1 and the arm records 2. In the nested case the inner guard records 2.
     inline for (.{
-        .{ "match D(&raw mut n,1).1 {1=>{n=n*10+2;},_=>{}}", 21, 21, 12 },
-        .{ "if let 1=D(&raw mut n,1).1 {n=n*10+2;}", 21, 21, 12 },
-        .{ "if let 0=D(&raw mut n,1).1 {} else {n=n*10+2;}", 21, 12, 12 },
-        .{ "while let 1=D(&raw mut n,1).1 {n=n*10+2;break;}", 21, 21, 12 },
-        .{ "let 0=D(&raw mut n,1).1 else {return n*10+2;};", 12, 12, 12 },
-        .{ "match D(&raw mut n,1).1 {1=>{if let 2=D(&raw mut n,2).1 {n=n*10+3;}},_=>{}}", 321, 321, 123 },
-        .{ "dep::choose!(D(&raw mut n,1).1,{n=n*10+2;});", 21, 21, 21 },
+        .{ "match D(&raw mut n,1).1 {1=>{n=digit(n,2);},_=>{}}", 21, 21, 12 },
+        .{ "match D(&raw mut n,1) {_=>{n=digit(n,2);}}", 21, 21, 12 },
+        .{ "match D(&raw mut n,1).1 {1 if n==1=>{n=digit(n,2);},_=>{}}", 1, 1, 12 },
+        .{ "match both(&D(&raw mut n,1),&D(&raw mut n,2)) {3=>{n=digit(n,3);},_=>{}}", 321, 321, 213 },
+        .{ "if let 1=D(&raw mut n,1).1 {n=digit(n,2);}", 21, 21, 12 },
+        .{ "if let 0=D(&raw mut n,1).1 {} else {n=digit(n,2);}", 21, 12, 12 },
+        .{ "while let 1=D(&raw mut n,1).1 {n=digit(n,2);break;}", 21, 21, 12 },
+        .{ "let 0=D(&raw mut n,1).1 else {return digit(n,2);};", 12, 12, 12 },
+        .{ "match D(&raw mut n,1).1 {1=>{if let 2=D(&raw mut n,2).1 {n=digit(n,3);}},_=>{}}", 321, 321, 123 },
+        .{ "dep::choose!(D(&raw mut n,1).1,{n=digit(n,2);});", 21, 21, 21 },
     }) |row| {
         inline for (.{ rust.ids.Edition.rust2021, rust.ids.Edition.rust2024, rust.ids.Edition.blaze2027 }, .{ row[1], row[2], row[3] }) |edition, want| {
             rows.check(programs.expectAcross(library, start ++ row[0] ++ end, .{ .rust2024, edition }, want));
@@ -682,7 +687,7 @@ test "rust.ownership a head releases its guards before the arm in 2027" {
     }
     inline for (.{ rust.ids.Edition.rust2021, rust.ids.Edition.rust2024, rust.ids.Edition.blaze2027 }) |edition| {
         const mode = comptime if (edition == .blaze2027) "move " else "";
-        rows.check(programs.expectAcross(library, start ++ "for x in " ++ mode ++ "one(&D(&raw mut n,1)) {n=n*10+x+1;}" ++ end, .{ .rust2024, edition }, if (edition == .blaze2027) 12 else 21));
+        rows.check(programs.expectAcross(library, start ++ "for x in " ++ mode ++ "one(&D(&raw mut n,1)) {n=digit(n,sum(x,1));}" ++ end, .{ .rust2024, edition }, if (edition == .blaze2027) 12 else 21));
     }
     try rows.end();
 }
