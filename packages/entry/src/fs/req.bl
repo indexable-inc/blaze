@@ -1,0 +1,447 @@
+//! Driving atomic publication through a task context.
+use core::fmt;
+use blaze_core::{
+    FileName,
+    handle::{ExitKind, TaskId},
+    request::{DirectFsBackend, DirectFsHandler, DirectFsHandlerError, DmaBuf, FsAnswer, FsError, FsRequest, OpenWrite},
+};
+use blaze_file_effects::{AtomicPublishError, AtomicPublishMachine, AtomicPublishOpts};
+
+/// Options for [`publish_atomic_direct`] (`#[blaze::args]`, rule 83).
+#[blaze::args]
+pub struct DirectAtomicPublishOpts<'a> {
+    pub tmp: FileName,
+    pub target: FileName,
+    pub bytes: &'a [u8],
+    pub alloc: blaze_own::Alloc<'static>,
+    pub task: TaskId = TaskId(1),
+}
+
+/// Failure returned by [`publish_atomic_direct`] when driving [`AtomicPublishMachine`] over
+/// [`DirectFsHandler`] and [`blaze_runtime::cx::Cx::drive_machine`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DirectAtomicPublishError {
+    /// Driving [`AtomicPublishMachine`] failed (filesystem error, stop, handler error, or step
+    /// budget exhaustion).
+    Drive(blaze_machine::DriveError<AtomicPublishError, DirectFsHandlerError>),
+    /// Normal task exit detected leaked handles in [`DirectFsHandler::finish_task`].
+    Leaked(DirectFsHandlerError),
+}
+
+impl fmt::Display for DirectAtomicPublishError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DirectAtomicPublishError::Drive(err) => {
+                write!(f, "direct atomic publish failed: {err}")
+            }
+            DirectAtomicPublishError::Leaked(err) => {
+                write!(f, "direct atomic publish leaked handles: {err}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for DirectAtomicPublishError {}
+
+/// Thin zero-`Effect`/`Done`-bridge adapter dispatching the [`FsRequest`] steps emitted by
+/// [`AtomicPublishMachine`] directly onto [`DirectFsHandler`].
+struct DirectAtomicPublishAdapter<'io, 'b, 'h, B: DirectFsBackend> {
+    handler: &'h mut DirectFsHandler<'io, 'b, B>,
+}
+
+impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 'a>>
+    for DirectAtomicPublishAdapter<'io, 'b, 'h, B>
+{
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] request: FsRequest<'io, 'a>) -> Result<(), Self::Error> {
+        use blaze_machine::Handler as _;
+
+        match request {
+            FsRequest::OpenWrite(req) => self.handler.discard(req),
+            FsRequest::WriteFrom(req) => self.handler.discard(req),
+            FsRequest::Flush(req) => self.handler.discard(req),
+            FsRequest::Close(req) => self.handler.discard(req),
+            FsRequest::RenameFlushed(req) => self.handler.discard(req),
+            FsRequest::SyncDir(req) => self.handler.discard(req),
+            FsRequest::OpenRead(req) => self.handler.discard(req),
+            FsRequest::ReadInto(req) => self.handler.discard(req),
+            FsRequest::Stat(req) => self.handler.discard(req),
+            FsRequest::ReadAll(req) => {
+                req.into_parts().3.release();
+                Ok(())
+            }
+            FsRequest::WriteDurable(req) => {
+                req.into_parts().2.release();
+                Ok(())
+            }
+            FsRequest::Read(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::RenameUnsynced(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::List(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Remove(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::MakeDir(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::RemoveDir(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Truncate(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Lock(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Unlock(req) => { let _ = req.into_lock(); Ok(()) }
+            FsRequest::CopyData(req) => { let _ = req.into_parts(); Ok(()) }
+        }
+    }
+
+    fn finish_run(&mut self) -> Result<(), Self::Error> {
+        // All request types share one direct handler and one task table.
+        blaze_machine::Handler::<OpenWrite<'io>>::finish_run(self.handler)
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: FsRequest<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(blaze_machine::Perform<FsAnswer<'io, 'a, '_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        use blaze_machine::{Handler as _, Perform};
+
+        fn forward<#[blaze::linear] Answer, #[blaze::linear] Wrapped>(
+            #[blaze::consumes] outcome: Perform<Answer>,
+            wrap: impl FnOnce(Answer) -> Wrapped,
+        ) -> Perform<Wrapped> {
+            match outcome {
+                Perform::Answered(answer) => Perform::Answered(wrap(answer)),
+                Perform::Stopped(stop) => Perform::Stopped(stop),
+            }
+        }
+
+        fn unsupported() -> DirectFsHandlerError {
+            DirectFsHandlerError::TableFull(
+                blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+            )
+        }
+
+        match request {
+            FsRequest::OpenWrite(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::OpenedWrite))),
+            FsRequest::WriteFrom(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::Written))),
+            FsRequest::Flush(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::Flushed))),
+            FsRequest::Close(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::Closed))),
+            FsRequest::RenameFlushed(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::Renamed))),
+            FsRequest::SyncDir(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::SyncedDir))),
+            FsRequest::Remove(req) => {
+                let _ = req.into_parts();
+                Ok(deliver(Perform::Answered(FsAnswer::Removed(Err(
+                    FsError::StaleHandle(blaze_core::handle::HandleError::InvalidSlot {
+                        slot: u32::MAX,
+                    }),
+                )))))
+            }
+            unsupported_req @ (FsRequest::ReadInto(_) | FsRequest::ReadAll(_) | FsRequest::WriteDurable(_)
+                | FsRequest::OpenRead(_) | FsRequest::Read(_) | FsRequest::RenameUnsynced(_)
+                | FsRequest::Stat(_) | FsRequest::List(_) | FsRequest::MakeDir(_) | FsRequest::RemoveDir(_)
+                | FsRequest::Truncate(_) | FsRequest::Lock(_) | FsRequest::Unlock(_) | FsRequest::CopyData(_)) => {
+                self.discard(unsupported_req)?;
+                Err(unsupported())
+            }
+        }
+    }
+}
+
+/// Drives an [`AtomicPublishMachine`] over an existing [`DirectFsHandler`] through
+/// [`blaze_runtime::cx::Cx::drive_machine`] with zero `Effect`/`Done` bridge.
+pub fn publish_atomic_machine<'io, 'a, 'b, B: DirectFsBackend>(
+    cx: &blaze_runtime::cx::Cx,
+    handler: &mut DirectFsHandler<'io, 'b, B>,
+    machine: AtomicPublishMachine<'io, 'a>,
+    opts: blaze_machine::DriveOpts,
+) -> Result<(), blaze_machine::DriveError<AtomicPublishError, DirectFsHandlerError>> {
+    let mut adapter = DirectAtomicPublishAdapter { handler };
+    cx.drive_machine("runtime.fs.atomic_publish_direct", &mut adapter, &mut (), machine, opts)
+}
+
+/// Durably publishes `opts.bytes` to `opts.target` via `opts.tmp` by driving
+/// [`AtomicPublishMachine`] over any [`DirectFsBackend`] ([`NativeDirectFs`],
+/// [`blaze_core::sim::Sim`], or [`InMemoryDirectFs`]) through [`DirectFsHandler`] and
+/// [`blaze_runtime::cx::Cx::drive_machine`] with zero `Effect`/`Done` bridge, verifying zero leaked
+/// handles on normal exit.
+pub fn publish_atomic_direct<B: DirectFsBackend>(
+    cx: &blaze_runtime::cx::Cx,
+    backend: &mut B,
+    opts: DirectAtomicPublishOpts<'_>,
+) -> Result<(), DirectAtomicPublishError> {
+    let DirectAtomicPublishOpts { tmp, target, bytes, alloc, task } = opts;
+    blaze_own::with_brand(|brand| {
+        let mut handler = DirectFsHandler::new(backend, task, brand, alloc);
+        let dir = handler.root();
+        let buf = DmaBuf::from_slice_in(bytes, alloc);
+        let machine = AtomicPublishMachine::new(AtomicPublishOpts { dir, tmp, target, buf });
+        let driven =
+            publish_atomic_machine(cx, &mut handler, machine, blaze_machine::DriveOpts { max_steps: 16 });
+        let exit = if driven.is_ok() { ExitKind::Normal } else { ExitKind::Cancelled };
+        let finish = handler.finish_task(exit);
+        match driven {
+            Ok(()) => finish.map(|_| ()).map_err(DirectAtomicPublishError::Leaked),
+            Err(err) => Err(DirectAtomicPublishError::Drive(err)),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use blaze_core::{
+        FileName,
+        handle::{ExitKind, TaskId},
+        request::SimHandler,
+        sim::{Faults, Sim},
+    };
+    use blaze_machine::DriveOpts;
+    use blaze_own::{testing::heap, with_brand};
+
+    use blaze_file_effects::{AtomicPublishMachine, AtomicPublishOpts};
+    use blaze_core::request::DmaBuf;
+    use blaze_runtime::{
+        io::{Io, Limits, SimWorld},
+        mem::TASK_FRAME,
+    };
+
+    #[test]
+    fn atomic_publish_machine_runs_over_cx_drive_machine_and_sim_handler() {
+        let h = heap();
+        let io = Io::simulated(SimWorld::new(42, Limits::USUAL));
+        let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
+        let mut sim = Sim::new(42, Faults::default());
+
+        let tmp = FileName::new("manifest.tmp").expect("valid tmp name");
+        let target = FileName::new("manifest.bin").expect("valid target name");
+        let payload = b"blaze-sans-io-atomic-publish-payload";
+
+        with_brand(|brand| {
+            let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
+            let dir = handler.root();
+            let buf = DmaBuf::from_slice_in(payload, h.alloc());
+            let machine = AtomicPublishMachine::new(AtomicPublishOpts {
+                dir,
+                tmp: tmp.clone(),
+                target: target.clone(),
+                buf,
+            });
+
+            let res = cx.drive_machine(
+                "fs.atomic_publish",
+                &mut handler,
+                &mut (),
+                machine,
+                DriveOpts { max_steps: 16 },
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
+        });
+
+        // Durable publish survives a simulated crash intact and leaves no leftover temp file.
+        sim.crash();
+        assert!(sim.exists(&target), "published target must survive crash");
+        assert_eq!(sim.contents(&target).as_slice(), payload);
+        assert!(!sim.exists(&tmp), "temporary file must not remain after rename");
+    }
+
+    #[test]
+    fn runtime_fs_atomic_publish_machine_over_native_direct_fs() {
+        use blaze_core::{
+            request::{DirectFsHandler, NativeDirectFs, ReadIntoOpts},
+            temp::TempDir,
+        };
+        use blaze_machine::{Handler, Perform};
+
+        use blaze_core::request::{ByteLen, ByteOffset, DirectFsBackend};
+        use super::{
+            DirectAtomicPublishOpts, publish_atomic_direct,
+            publish_atomic_machine,
+        };
+
+        fn readback_direct<B: DirectFsBackend>(
+            backend: &mut B,
+            target: &FileName,
+            expected: &[u8],
+            alloc: blaze_own::Alloc<'static>,
+        ) {
+            with_brand(|brand| {
+                let mut handler = DirectFsHandler::new(backend, TaskId(22), brand, alloc);
+                let ro = handler.root().narrow_read_only();
+                let file = match handler.perform(ro.open_read(target.clone()), |p| match p {
+                    Perform::Answered(res) => res,
+                    _ => unreachable!(),
+                }) {
+                    Ok(Ok(file)) => file,
+                    Ok(Err(err)) => panic!("open_read ok: {err:?}"),
+                    Err(err) => panic!("open_read handler ok: {err:?}"),
+                };
+                let filled = match handler.perform(
+                    file.read_into(ReadIntoOpts {
+                        at: ByteOffset(0),
+                        buf: DmaBuf::with_capacity_in(
+                            ByteLen(u32::try_from(expected.len() + 32).expect("len fits u32")),
+                            alloc,
+                        ),
+                    }),
+                    |p| match p {
+                        Perform::Answered(res) => res,
+                        _ => unreachable!(),
+                    },
+                ) {
+                    Ok(Ok(filled)) => filled,
+                    Ok(Err(err)) => {
+                        let why = err.error;
+                        err.buf.release();
+                        panic!("read_into ok: {why:?}");
+                    }
+                    Err(err) => panic!("read_into handler ok: {err:?}"),
+                };
+                assert_eq!(filled.filled, ByteLen(u32::try_from(expected.len()).expect("len fits u32")));
+                assert_eq!(filled.buf.as_slice(), expected);
+                filled.buf.release();
+                assert_eq!(
+                    handler
+                        .perform(file.close(), |p| match p {
+                            Perform::Answered(res) => res,
+                            _ => unreachable!(),
+                        })
+                        .expect("close handler ok"),
+                    Ok(())
+                );
+                assert_eq!(handler.finish_checked(), Ok(()));
+            });
+        }
+
+        fn publish_and_readback<B: DirectFsBackend>(
+            cx: &blaze_runtime::cx::Cx,
+            backend: &mut B,
+            tmp: &FileName,
+            target: &FileName,
+            payload: &[u8],
+            alloc: blaze_own::Alloc<'static>,
+        ) {
+            with_brand(|brand| {
+                let mut handler = DirectFsHandler::new(backend, TaskId(21), brand, alloc);
+                let root = handler.root();
+                let buf = DmaBuf::from_slice_in(payload, alloc);
+                let machine = AtomicPublishMachine::new(AtomicPublishOpts {
+                    dir: root,
+                    tmp: tmp.clone(),
+                    target: target.clone(),
+                    buf,
+                });
+                assert_eq!(
+                    publish_atomic_machine(cx, &mut handler, machine, DriveOpts { max_steps: 16 }),
+                    Ok(())
+                );
+
+                let ro = root.narrow_read_only();
+                let file = match handler.perform(ro.open_read(target.clone()), |p| match p {
+                    Perform::Answered(res) => res,
+                    _ => unreachable!(),
+                }) {
+                    Ok(Ok(file)) => file,
+                    Ok(Err(err)) => panic!("open_read ok: {err:?}"),
+                    Err(err) => panic!("open_read handler ok: {err:?}"),
+                };
+                let filled = match handler.perform(
+                    file.read_into(ReadIntoOpts {
+                        at: ByteOffset(0),
+                        buf: DmaBuf::with_capacity_in(
+                            ByteLen(u32::try_from(payload.len() + 32).expect("len fits u32")),
+                            alloc,
+                        ),
+                    }),
+                    |p| match p {
+                        Perform::Answered(res) => res,
+                        _ => unreachable!(),
+                    },
+                ) {
+                    Ok(Ok(filled)) => filled,
+                    Ok(Err(err)) => {
+                        let why = err.error;
+                        err.buf.release();
+                        panic!("read_into ok: {why:?}");
+                    }
+                    Err(err) => panic!("read_into handler ok: {err:?}"),
+                };
+                assert_eq!(filled.filled, ByteLen(u32::try_from(payload.len()).expect("len fits u32")));
+                assert_eq!(filled.buf.as_slice(), payload);
+                filled.buf.release();
+                assert_eq!(
+                    handler
+                        .perform(file.close(), |p| match p {
+                            Perform::Answered(res) => res,
+                            _ => unreachable!(),
+                        })
+                        .expect("close handler ok"),
+                    Ok(())
+                );
+                assert_eq!(handler.finish_checked(), Ok(()));
+            });
+        }
+
+        let h = heap();
+        let io = Io::simulated(SimWorld::new(88, Limits::USUAL));
+        let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
+
+        let dir = TempDir::for_test("runtime-atomic-publish-direct-");
+        let root_path = dir.path().to_path_buf();
+        let mut native = NativeDirectFs::new(root_path.clone());
+        let mut sim = Sim::new(88, Faults::default());
+
+        let tmp = FileName::new("record.tmp").expect("valid tmp name");
+        let target = FileName::new("record.bin").expect("valid target name");
+        let mut payload = [0u8; 2048];
+        for (i, slot) in (0u8..=u8::MAX).cycle().zip(&mut payload) {
+            *slot = i.wrapping_mul(29).wrapping_add(11);
+        }
+
+        // 1. Publish durably via `publish_atomic_direct` over `NativeDirectFs` AND `Sim`
+        //    with zero `Effect`/`Done` bridge and zero leaked handles.
+        publish_atomic_direct(
+            &cx,
+            &mut native,
+            DirectAtomicPublishOpts {
+                tmp: tmp.clone(),
+                target: target.clone(),
+                bytes: &payload,
+                alloc: h.alloc(),
+                task: TaskId(11),
+            },
+        )
+        .expect("native publish_atomic_direct succeeds");
+
+        publish_atomic_direct(
+            &cx,
+            &mut sim,
+            DirectAtomicPublishOpts {
+                tmp: tmp.clone(),
+                target: target.clone(),
+                bytes: &payload,
+                alloc: h.alloc(),
+                task: TaskId(12),
+            },
+        )
+        .expect("sim publish_atomic_direct succeeds");
+
+        // Simulated crash keeps the durable publish intact and leaves no tmp file behind.
+        sim.crash();
+        assert!(sim.exists(&target), "sim target must survive crash");
+        assert!(!sim.exists(&tmp), "sim tmp must not remain after rename");
+        assert_eq!(sim.contents(&target).as_slice(), payload.as_slice());
+
+        // Real OS temp dir holds the exact published bytes and no leftover tmp file.
+        readback_direct(&mut native, &target, &payload, h.alloc());
+        assert!(!dir.join("record.tmp").exists(), "native tmp must not remain after rename");
+
+        // 2. Drive `AtomicPublishMachine` via `publish_atomic_machine` over caller-owned
+        //    `DirectFsHandler` + direct `ReadInto`, verifying byte-for-byte parity & zero leaks.
+        let tmp2 = FileName::new("record2.tmp").expect("valid tmp2 name");
+        let target2 = FileName::new("record2.bin").expect("valid target2 name");
+        let payload2 = b"blaze-direct-atomic-publish-machine-v2";
+
+        publish_and_readback(&cx, &mut native, &tmp2, &target2, payload2, h.alloc());
+        publish_and_readback(&cx, &mut sim, &tmp2, &target2, payload2, h.alloc());
+
+        drop(dir);
+        assert!(!root_path.exists(), "temp dir guard must clean up {}", root_path.display());
+    }
+}

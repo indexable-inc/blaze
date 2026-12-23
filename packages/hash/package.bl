@@ -1,4 +1,3 @@
-edition: "2024",
 features: (
     // (`serde`, serde's forms of `Map` and `Set`, was removed on 2026-11-20: `hash_set` says why.)
     // `SharedMap`, `SharedSet` and `SharedByHash`: sharded tables read with no lock (`shared`),

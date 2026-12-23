@@ -1,0 +1,180 @@
+//! Driving the process requests in a simulated world.
+
+#[cfg(test)]
+mod tests {
+    use core::{marker::PhantomData, time::Duration};
+
+    use blaze_machine::{CancelAction, DriveOpts, Machine, Stopped, Turn};
+    use blaze_own::{Brand, testing::heap, with_brand};
+
+    use blaze_process_effects::{
+        ExitCode, Signal, ProcsAns, ProcsReq, ProcsReqError, SimProcsHandler, SimProcsOpts, SpawnOpts,
+        SpawnReq,
+    };
+    use blaze_runtime::{
+        io::{Io, Limits, SimWorld},
+        mem::TASK_FRAME,
+    };
+
+    enum SpawnAndWaitMachine<'io, 'a> {
+        Init { program: &'a str, args: &'a [&'a str], _brand: PhantomData<Brand<'io>> },
+        Spawning,
+        Waiting,
+    }
+
+    impl<'io, 'a> Machine for SpawnAndWaitMachine<'io, 'a> {
+        type Req = ProcsReq<'io, 'a>;
+        type Out = ExitCode;
+        type Err = ProcsReqError;
+
+        fn start(self, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+            match self {
+                SpawnAndWaitMachine::Init { program, args, _brand: _ } => Turn::Ask {
+                    request: ProcsReq::Spawn(SpawnReq::new(SpawnOpts {
+                        program,
+                        args,
+                        env: &[],
+                    })),
+                    next: SpawnAndWaitMachine::Spawning,
+                },
+                SpawnAndWaitMachine::Spawning | SpawnAndWaitMachine::Waiting => {
+                    unreachable!("SpawnAndWaitMachine::start called on non-Init state")
+                }
+            }
+        }
+
+        fn resume(
+            self,
+            answer: ProcsAns<'io>,
+            _cx: &mut (),
+        ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+            match (self, answer) {
+                (SpawnAndWaitMachine::Spawning, ProcsAns::Spawned(Ok(child))) => Turn::Ask {
+                    request: ProcsReq::WaitExit(child.wait_exit()),
+                    next: SpawnAndWaitMachine::Waiting,
+                },
+                (SpawnAndWaitMachine::Spawning, ProcsAns::Spawned(Err(err))) => Turn::Fail(err),
+                (SpawnAndWaitMachine::Waiting, ProcsAns::Exited(Ok(code))) => Turn::Done(code),
+                (SpawnAndWaitMachine::Waiting, ProcsAns::Exited(Err(err))) => Turn::Fail(err),
+                _ => unreachable!("typed ProcsAns always matches active state"),
+            }
+        }
+
+        fn on_cancel(
+            self,
+            _stopped: Stopped,
+            _cx: &mut (),
+        ) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
+            CancelAction::Abandon
+        }
+    }
+
+    #[test]
+    fn cx_run_procs_spawn_and_wait_exit() {
+        let h = heap();
+        let io = Io::simulated(SimWorld::new(83, Limits::USUAL));
+        let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
+
+        with_brand(|brand| {
+            let mut handler = SimProcsHandler::new(SimProcsOpts {
+                brand,
+                max_children: 4,
+                alloc: h.alloc(),
+            });
+            handler.register("/bin/true", ExitCode::Code(0)).expect("register /bin/true");
+            handler.register("/bin/sleep", ExitCode::Code(0)).expect("register /bin/sleep");
+            handler.register("/bin/fail", ExitCode::Code(7)).expect("register /bin/fail");
+
+            // 1. Direct Cx::run lifecycle: SpawnReq -> WaitExitReq.
+            let child = cx
+                .run(
+                    "runtime.procs.spawn",
+                    &mut handler,
+                    SpawnReq::new(SpawnOpts {
+                        program: "/bin/true",
+                        args: &["--ok"],
+                        env: &[],
+                    }),
+                )
+                .expect("handler perform spawn")
+                .expect("spawn ok");
+            assert_eq!(handler.live_children(), 1);
+
+            let stale_kill = child.kill(Signal::Terminate);
+            let exit = cx
+                .run("runtime.procs.wait_exit", &mut handler, child.wait_exit())
+                .expect("handler perform wait_exit")
+                .expect("wait_exit ok");
+            assert_eq!(exit, ExitCode::Code(0));
+            assert!(exit.is_success());
+            assert_eq!(handler.live_children(), 0);
+
+            // Stale handle after reap must fail with StaleHandle.
+            let stale_res = cx
+                .run("runtime.procs.kill_stale", &mut handler, stale_kill)
+                .expect("handler perform stale kill");
+            assert!(matches!(stale_res, Err(ProcsReqError::StaleHandle { .. })));
+
+            // 2. SpawnReq -> KillReq(Signal::Kill) -> WaitExitReq yields Signaled(Signal::Kill).
+            let sleeper = cx
+                .run(
+                    "runtime.procs.spawn_sleep",
+                    &mut handler,
+                    SpawnReq::new(SpawnOpts {
+                        program: "/bin/sleep",
+                        args: &["60"],
+                        env: &[],
+                    }),
+                )
+                .expect("handler perform spawn sleeper")
+                .expect("spawn sleeper ok");
+            let kill_res = cx
+                .run("runtime.procs.kill", &mut handler, sleeper.kill(Signal::Kill))
+                .expect("handler perform kill");
+            assert_eq!(kill_res, Ok(()));
+            let killed_exit = cx
+                .run("runtime.procs.wait_killed", &mut handler, sleeper.wait_exit())
+                .expect("handler perform wait killed")
+                .expect("wait killed ok");
+            assert_eq!(killed_exit, ExitCode::Signaled(Signal::Kill));
+            assert!(!killed_exit.is_success());
+
+            // 3. Unknown program is refused with NotFound without leaking a slot.
+            let missing = cx
+                .run(
+                    "runtime.procs.spawn_missing",
+                    &mut handler,
+                    SpawnReq::new(SpawnOpts {
+                        program: "/bin/does-not-exist",
+                        args: &[],
+                        env: &[],
+                    }),
+                )
+                .expect("handler perform missing");
+            match missing {
+                Err(ProcsReqError::NotFound) => {}
+                Err(other) => panic!("expected NotFound, got {other:?}"),
+                Ok(child) => {
+                    _ = cx.run("runtime.procs.cleanup_unexpected", &mut handler, child.wait_exit());
+                    panic!("expected NotFound for missing program");
+                }
+            }
+
+            // 4. Driving SpawnAndWaitMachine over ProcsReq through Cx::drive_machine.
+            let machine = SpawnAndWaitMachine::Init {
+                program: "/bin/fail",
+                args: &[],
+                _brand: PhantomData,
+            };
+            let driven = cx.drive_machine(
+                "runtime.procs.spawn_and_wait_machine",
+                &mut handler,
+                &mut (),
+                machine,
+                DriveOpts { max_steps: 8 },
+            );
+            assert_eq!(driven, Ok(ExitCode::Code(7)));
+            assert_eq!(handler.finish_check(), Ok(()));
+        });
+    }
+}
