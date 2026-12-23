@@ -856,6 +856,18 @@ test "rust.items whether an impl gives an item cannot depend on that item" {
 }
 
 // Every row was run through the pinned rustc.
+test "rust.items a binder that binds nothing in a lifetime bound changes nothing" {
+    const pre = " trait Gq<'a>{} trait Bs:'static{} trait Mb{type B:Bs;} struct Rw<D>(D); ";
+    inline for (.{
+        .{ "impl<D> Bs for Rw<D> where for<'a> D:Gq<'a>+'static{} impl<D> Mb for Rw<D> where for<'a> D:Gq<'a>+'static{type B=Self;}", null },
+        .{ "impl<D> Bs for Rw<D> where for<'a> D:Gq<'a>+'static{} impl<D> Mb for Rw<D> where for<'a> D:Gq<'a>{type B=Self;}", "E0310" },
+        .{ "impl<D> Bs for Rw<D> where for<'a> D:Gq<'a>+'static{} impl<D:'static> Mb for Rw<D> where for<'a> D:Gq<'a>{type B=Self;}", null },
+        .{ "impl<D> Bs for Rw<D> where for<'a> D:Gq<'a>+'a,D:'static{} impl<D> Mb for Rw<D> where for<'a> D:Gq<'a>+'a{type B=Self;}", null },
+        .{ "impl<D> Bs for Rw<D> where for<'a> D:Gq<'a>+'a,D:'static{} impl<D> Mb for Rw<D> where for<'a> D:Gq<'a>{type B=Self;}", "E0310" },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+// Every row was run through the pinned rustc.
 test "rust.items an object has its own traits already, and a foreign function has one symbol" {
     const pre = " trait Kn{} trait Up:Kn{} trait Nn{fn n(&self);} trait Gn<T>{} trait Gp:Gn<u8>{} ";
     inline for (.{

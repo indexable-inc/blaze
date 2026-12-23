@@ -569,7 +569,14 @@ pub fn read(ts: ty.Types, pred: Term) !Said {
         .outlives_region => |p| .{ p.a, p.b, p.regions },
         else => return error.UnsupportedPredicate,
     };
-    if (regions != 0) return .{ .subject = subject, .bound = bound, .binder = true };
+    if (regions != 0) {
+        // `for<'a> T: P<'a> + 'static` says it once for all of them, and what outlives each `'a` outlives `'static`.
+        if (ts.flags(subject).outer == 0) {
+            if (ts.flags(bound).outer == 0) return .{ .subject = subject, .bound = bound, .binder = false };
+            if (ts.tag(bound) == .re_bound and ts.field(bound, .re_bound, .depth) == 0) return .{ .subject = subject, .bound = .re_static, .binder = false };
+        }
+        return .{ .subject = subject, .bound = bound, .binder = true };
+    }
     // A binder that binds nothing still shifts what is bound outside of it.
     return .{ .subject = try fold.open(ts, subject, .no_args), .bound = try fold.open(ts, bound, .no_args), .binder = false };
 }
