@@ -247,6 +247,15 @@ pub const Dev = struct {
         return std.fs.path.join(d.a, parts);
     }
 
+    /// The digest that names the patched Rust library which this compiler builds.
+    pub fn libraryDigest(d: *Dev) !S {
+        const pins = try d.path(&.{ d.compiler, "src", "store", "pins.zig" });
+        return between(try d.read(pins), "library_digest = \"", "\"") orelse {
+            try d.note("{s} names no library\n", .{pins});
+            return error.Refused;
+        };
+    }
+
     pub fn read(d: *Dev, name: S) !S {
         return std.Io.Dir.cwd().readFileAlloc(d.io, name, d.a, .unlimited);
     }
