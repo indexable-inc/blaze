@@ -12,6 +12,7 @@ const backing = std.heap.page_allocator;
 pub const supported = @import("../codegen/executable.zig").Target.host == .aarch64_macos;
 
 pub const Runtime = struct {
+    clock: @import("cell_events.zig").Clock = .{},
     active: ?*Active = null,
     replay: bool = false,
     requester: ?c_int = null,
@@ -46,6 +47,7 @@ pub const Active = struct {
     compiler: live.Session,
     host: client.Client,
     ready: ?live.Ready = null,
+    faults: []const live.Fault = &.{},
 
     fn start(io: Io, options: commands.RunOptions) !*Active {
         const self = try backing.create(Active);
@@ -62,6 +64,7 @@ pub const Active = struct {
         errdefer remove(io, dir);
         self.compiler = .{ .backing = backing, .io = io, .dir = dir, .cli = true };
         self.ready = null;
+        self.faults = &.{};
         const read = try std.mem.concat(a, S, &.{ &.{ ".", dir }, options.read });
         const exe = try std.process.executablePathAlloc(io, a);
         self.host = client.Client.start(a, io, .{
@@ -92,10 +95,12 @@ pub const Active = struct {
 
     pub fn abandon(self: *Active) void {
         self.ready = null;
+        self.faults = &.{};
         self.compiler.abandon();
     }
 
-    pub fn check(self: *Active, expr: S, w: *Io.Writer, rows: *Rows) !u8 {
+    pub fn check(self: *Active, id: u32, expr: S, rows: *Rows) !u8 {
+        self.compiler.next_number = id;
         self.compiler.rows = rows;
         switch (try self.compiler.add(expr)) {
             .ready => |ready| {
@@ -103,16 +108,7 @@ pub const Active = struct {
                 return 0;
             },
             .faults => |faults| {
-                for (faults) |fault| {
-                    try w.print("error in cell {d}", .{fault.cell});
-                    if (fault.cell == self.compiler.count() + 1) {
-                        const prefix = expr[0..@min(expr.len, fault.offset orelse 0)];
-                        const line_start = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |at| at + 1 else 0;
-                        try w.print(" --> cell:{d}:{d}", .{ 1 + std.mem.countScalar(u8, prefix, '\n'), prefix.len - line_start + 1 });
-                    } else if (fault.offset) |offset| try w.print(" byte {d}", .{offset});
-                    if (fault.related) |other| try w.print(" (see cell {d})", .{other});
-                    try w.print(": {s}\n", .{fault.message});
-                }
+                self.faults = faults;
                 return 1;
             },
         }

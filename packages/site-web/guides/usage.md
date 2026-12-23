@@ -23,7 +23,7 @@ Each goal keeps its own test results.
 
 ## Ask one process about several packages
 
-Use the `blaze session` protocol in `blaze --help`. Start in the directory
+Use the [`blaze session` protocol](session.md). Start in the directory
 where you would run the commands. Drain the process's stderr separately
 for crashes and optional `BLAZE_TIMES` traces. An invalid request can return
 status 1 with a null id. Discard incomplete replies and treat unanswered
@@ -57,9 +57,10 @@ Use `i32`, `u32`, `i64`, `u64`, `f32` or `f64` for arguments and results. JavaSc
 `BigInt` for 64-bit integers and `Number` for the other types. Use `>>> 0` to read a `u32`
 result as unsigned. Integer arithmetic uses release overflow rules.
 
-This target accepts one self-contained source file with scalar operations, direct calls,
-branches and loops. Host imports, packages, thread-local storage, function pointers and
-WASI are unsupported.
+This target accepts one self-contained source file with scalar operations, branches,
+loops, direct calls and function pointers. Indirect calls use a private table. A null
+pointer, invalid index or mismatched Wasm signature traps. Host imports, packages,
+thread-local storage and WASI are unsupported.
 
 Functions that use memory share a growable `memory` export. Use its first 64 KiB for host
 buffers. Blaze reserves the rest of the initial memory for stack frames, constants and

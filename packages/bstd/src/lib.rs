@@ -169,15 +169,15 @@
 extern crate alloc;
 
 pub mod actors;
-pub mod alloc_stacks;
+pub use blaze_alloc_stacks as alloc_stacks;
 pub use blaze_archive as archive;
 pub mod args;
 /// Zero-alloc ANSI escape sequence parsing, stripping, terminal display width, and styling.
-pub mod ansi;
+pub use blaze_terminal::ansi;
 /// Sound: `AudioOut` and `AudioIn`, PCM streams pulled by the device.
 pub mod audio;
 /// Library-based symbolic autodiff (`ReverseGrad`, `ForwardJvp`) and `IntervalBounds` over `PureIrV1`.
-pub mod autodiff;
+pub use blaze_autodiff as autodiff;
 /// Zero-alloc `const fn` multi-pattern automaton compiler (equivalence-class Glushkov `ByteDfa`
 /// and Tarjan-Yao comb-compressed Aho-Corasick `TokenDfa`, L1-resident).
 pub use blaze_automaton as automaton;
@@ -199,7 +199,7 @@ pub mod boot;
 #[cfg(any(test, feature = "std-bridge"))]
 pub mod bridge;
 /// Budgets: the byte limit of a `Net` and the quota of a `Dir`, and the `Over` each ends in.
-pub mod budget;
+pub use blaze_budget as budget;
 pub mod cache;
 /// Pure `#![no_std]` sans-IO CAD stack: implicit SDF/CSG modeling, verified meshing, DFM & 3D
 /// printing (`cad-print`), garment cloth physics (`cad-cloth`), PBR rendering, and GLB/STL/SVG export.
@@ -214,14 +214,14 @@ pub mod clock;
 /// Turning data into instructions: `Code`, executable memory and native modules.
 pub mod code;
 /// Strict RFC 6265 HTTP `Cookie` and `Set-Cookie` parser, validator, formatter, and matcher.
-pub mod cookie;
+pub use blaze_cookie as cookie;
 /// Zero-cost CPU ISA capability proofs (`Neon`) and safe register SIMD primitives.
-pub mod cpu;
+pub use blaze_cpu as cpu;
 /// Strict, bounded, zero-dependency RFC 4180 CSV / TSV reader and writer.
 pub use blaze_csv as csv;
 /// Authenticated encryption (ChaCha20-Poly1305 RFC 8439), key derivation (HKDF-SHA256 RFC 5869,
 /// PBKDF2-HMAC-SHA256 RFC 2898), and strict Ed25519 verification (`blaze-ed25519`).
-pub mod crypto;
+pub use blaze_crypto as crypto;
 /// Standard 5-field cron schedule parser and next-occurrence iterator over [`time::DateTime`].
 pub use blaze_cron as cron;
 pub mod cx;
@@ -230,9 +230,9 @@ pub mod cx;
 pub mod device;
 /// Text and slice diffing (Myers O(ND) linear-space & Patience), unified patch creation,
 /// parsing, forward/reverse application, ANSI highlighting, edit distance, and similarity.
-pub mod diff;
+pub use blaze_diff as diff;
 /// Cryptographic digests (BLAKE3, SHA-256), HMAC-SHA256, constant-time equality, and CRC-32 / Adler-32.
-pub mod digest;
+pub use blaze_digest as digest;
 /// The simulated disk's ledger: what file calls paid, and which names a crash may undo.
 pub mod disk;
 /// Sans-IO RFC 1035/3596/2782 DNS wire message encoder and loop-safe decoder.
@@ -244,21 +244,17 @@ pub use blaze_enum_int as enum_int;
 pub mod env;
 /// What may be done with an error: propagate it, match it, `absent_if` its named variants, or
 /// `ignored(err, why)`, the one counted sink.
-pub mod error;
+pub use blaze_error as error;
 /// Who decides how a pure function is computed: `Eval` and its providers, memo points, keys.
 pub mod eval;
 /// Zero-cost compile-time enum reflection traits (`Enum`, `UnitEnum`, `EnumMeta`,
 /// `FromVariantStr`, `FromLowercaseStr`, `FromSnakeStr`) and `const fn` introspection.
-pub mod reflect;
+pub use blaze_reflect as reflect;
 /// Flat values: `Flat`, bytes that mean the same on any thread, process or machine.
-#[expect(
-    unsafe_code,
-    reason = "`Flat` is an `unsafe` property trait: its plain blanket impl and its derived one, each with its SAFETY"
-)]
-pub mod flat;
+pub use blaze_flat as flat;
 /// Macro-free formatting to text, byte sinks and output streams.
 pub mod fmt;
-pub mod assert;
+pub use blaze_assert as assert;
 pub use assert::assert;
 pub use blaze_text::{Parts, Text};
 pub use out::{eprint, panic, print, todo, unreachable};
@@ -272,17 +268,17 @@ pub mod glob;
 pub mod gpu;
 /// `gql.tada`-style GraphQL SDL parser, strict query validator, and comptime struct synthesizer
 /// (`Type::struct_from` -> `GqlVars` & `GqlResult`).
-pub mod graphql;
+pub use blaze_graphql as graphql;
 /// Strict RFC 4648 §8 hexadecimal encoding and decoding (`blaze-hex`, the one home).
 pub use blaze_hex as hex;
 /// HTML/XML entity codec, zero-alloc streaming tokenizer, tag stripper, and allowlist XSS sanitizer.
-pub mod html;
+pub use blaze_markup::html;
 pub mod host;
-pub mod hw;
+pub use blaze_hw as hw;
 // The heavy areas, each behind its feature (Cargo.toml, "[features]"; std.md, "What a program
 // pays for at start"): a program that turns none on links none of their dependencies.
 #[cfg(feature = "image")]
-pub mod image;
+pub use blaze_image as image;
 /// Fast Starship-class Git prompt and status driven over `bstd::fs` (sans-IO core in `blaze-git`).
 #[cfg(feature = "git")]
 pub mod git;
@@ -296,7 +292,7 @@ pub mod io;
 /// single upfront length check, zero per-element bounds checks, zero silent truncation.
 pub use blaze_iter as iter;
 /// RFC 7519 JWT and RFC 7515 JWS (`HS256` & `EdDSA`) signing and verification with explicit clock.
-pub mod jwt;
+pub use blaze_jwt as jwt;
 pub use blaze_keyof as keyof;
 /// The keychain: `Keys`, by named key, and the `Secret` a fetch gives.
 pub mod keys;
@@ -308,17 +304,17 @@ pub mod local;
 /// The locale: time zone, language and formats, as plain data.
 pub use blaze_locale as locale;
 /// Bounded LZ4 Raw Block and LZ4 Frame v1.6.4 compression and decompression (`XXH32` checksums).
-pub mod lz4;
+pub use blaze_lz4 as lz4;
 /// Sans-IO state-machine and one-shot algebraic effect ABI (`Machine`, `Request`, `Waiting`,
 /// `Ask`, `Race`, `Batch`, `Call`, `TaskFrame`, `Handler`, `drive`, `Script`; `blaze-machine`).
 pub use blaze_machine as machine;
 /// Bounded, non-recursive CommonMark + GFM Markdown parser with HTML and ANSI terminal renderers.
-pub mod markdown;
+pub use blaze_markdown as markdown;
 pub mod mem;
-pub mod memo;
+pub use blaze_memo as memo;
 /// Safe `'module` unload capability (`with_loaded_module`, `ModuleScope`, `ModuleRef`, `ModuleFn`),
 /// `OwnedMarker` / `StableBacking` traits, and movable `Pin`-free `SelfCell` / `RelPtr` helpers.
-pub mod module_region;
+pub use blaze_module_region as module_region;
 /// Typed names: a key's, a device's, a module's, an application's.
 pub use blaze_name as name;
 pub mod namespace;
@@ -332,7 +328,7 @@ pub mod opener;
 /// `NaturalOrd`, `ReverseOrd`, `AsciiCaseInsensitiveOrd`, `WeightedOrd`, `StrategyMap`, `StrategySet`).
 pub use blaze_order as order;
 /// RFC 4226 HOTP, RFC 6238 TOTP (`otpauth://`), RFC 4648 & Crockford Base32, and RFC 7468 PEM armor.
-pub mod otp;
+pub use blaze_otp as otp;
 pub use crate::otp::{base32, pem};
 pub mod out;
 /// Data parallelism over disjoint chunks: `for_each`, `map_into`, `reduce`.
@@ -345,11 +341,7 @@ pub(crate) use blaze_core::chunks_for;
 pub use blaze_own::pod;
 /// Ownership properties derived by reflection (`Acyclic`, `NoCapability`), the walk they are
 /// instances of, and the handles built on them: `Shared`, `LocalShared`, `Shares`.
-#[expect(
-    unsafe_code,
-    reason = "the trusted assertions of how std's containers hold their contents, the derived \
-              impls of the `unsafe` property traits, and `Shares`' one pointer, each with its SAFETY"
-)]
+#[expect(unsafe_code, reason = "ownership and allocator assertions for Shared and LocalShared")]
 pub mod own;
 pub use blaze_ownership as ownership;
 pub mod path;
@@ -371,11 +363,9 @@ pub mod hosting;
 // The `dry` and `ask` layers and the `fake` providers, at the host's seam.
 pub mod layers;
 /// Enum metadata for generated reflection code.
-pub mod comptime;
-#[cfg(test)]
-mod pat_ty;
+pub use blaze_reflect::comptime;
 /// Interval, semantic version and IPv4 CIDR pattern domains.
-pub mod pattern_domain;
+pub use blaze_pattern_domain as pattern_domain;
 /// Zero-unsafe, sans-IO, Flecs 4.2-equivalent archetype Entity-Component-System (`World`,
 /// generational `Entity`, `(Rel, Target)` pairs with `ChildOf` cascade & `IsA` prefab inheritance,
 /// incrementally synced `CachedQuery`, reactive observers, and conflict-free phased `Pipeline`).
@@ -403,7 +393,7 @@ pub use blaze_regex as regex;
 /// Sans-IO explicit-clock rate limiters (`Gcra`, `TokenBucket`), `CircuitBreaker`, and jittered `Backoff`.
 pub use blaze_rate as rate;
 /// Deterministic `using`-capability recording and time-travel replay (`BZTR01\0\0`).
-pub mod replay_trace;
+pub use blaze_replay_trace as replay_trace;
 /// Making requests: `Http`, one type over a `Net`, the host or a handler. Behind `requests`.
 #[cfg(feature = "requests")]
 pub mod requests;
@@ -424,28 +414,26 @@ pub use blaze_router as router;
 /// recursion limits, bounded wire reads, portable relative paths, secrets and named atomics.
 pub mod safety;
 /// Compiler-enforced constant-time secrets (`Secret<T>`, `SecretBytes<N>`) and volatile zeroize-on-drop.
-pub mod secret;
-pub mod simd;
+pub use blaze_secret as secret;
+pub use blaze_memchr::simd;
 /// `#[bstd::test]`: a test shaped like `main`, run on the simulation under many seeds with its
 /// faults on. Its items are [`test`]'s.
 mod simtest;
 /// Bounded Google Snappy raw block and Snappy Framing Format compression (`crc32c` masked checksums).
-pub mod snappy;
+pub use blaze_snappy as snappy;
 /// SOTA ping-pong copy-on-write `BlockVol` database substrate, end-to-end checksummed 4 KiB
 /// `CheckedPage` envelope, embedded `CowKv`, and Rule-43 crash/torn-write `SimBlockVol` DST.
 pub mod storage;
 /// Streams to an origin: `Streams`, from the host or a handler.
 pub mod streams;
 /// Everyday text transformations: case conversions, Unicode `slugify_in`, `natural_cmp`, `dedent_in`/`indent_in`, and ANSI/CJK `truncate_width_in`.
-pub mod strx;
+pub use blaze_strx as strx;
 /// Sans-IO W3C Server-Sent Events (SSE) streaming parser and event formatter.
 pub use blaze_sse as sse;
 pub mod sync;
-mod logical_table;
-mod soa_reflect;
 /// ANSI-aware word wrapping (`wrap_ansi_in`), box-drawn Unicode/ASCII/Markdown tables, and the
 /// layout-free logical [`table::Table<T>`] + branded [`table::RowId<T>`] container.
-pub mod table;
+pub use blaze_terminal::table;
 pub mod task;
 // What a run used and where its time went, kept per worker and merged into one `Report` at
 // exit (D178): spans, distributions, effects by kind, the pool, the longest chain.
@@ -457,11 +445,11 @@ pub mod term;
 /// What `bstd::test::assert_eq!` / `assert_ne!` expand to call (both sides printed by
 /// reflection, no `Debug` bound), and `expect_ok` / `expect_err`: reached through `bstd::test`.
 #[doc(hidden)]
-pub mod test_asserts;
+pub use blaze_assert::{test_asserts, __bstd_test_assert_eq, __bstd_test_assert_ne};
 /// Arena-backed text and lists for tests, reached through `bstd::test`.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub mod test_kit;
+pub use blaze_test_kit as test_kit;
 /// Civil calendar dates, Unix epoch conversions, strict RFC 3339 parsing/formatting, and human durations.
 pub use blaze_time as time;
 pub mod trace;
@@ -475,7 +463,7 @@ pub use blaze_url as url;
 pub mod user;
 /// RFC 9562 UUIDs (v4 random, v7 Unix-millisecond time-ordered, deterministic v8 via BLAKE3)
 /// with zero ambient RNG or clock access.
-pub mod uuid;
+pub use blaze_uuid as uuid;
 /// Composable `#![no_std]` VFS capability layer (`FileSystem`, `ReadOnlyFileSystem`, `VfsPath`,
 /// `OsFs`, `ReadOnlyFs`, `SubtreeFs`, `OverlayFs`, `MemFs`).
 pub mod vfs;
@@ -486,7 +474,7 @@ pub mod window;
 /// Sans-IO RFC 6455 WebSocket handshake (`accept_key`) and frame encoder/decoder.
 pub use blaze_ws as ws;
 /// Bounded, iterative, XXE-proof XML 1.0 pull parser and canonical writer.
-pub mod xml;
+pub use blaze_markup::xml;
 /// Strict, bounded, non-recursive YAML 1.2 Core Schema parser and emitter over `blaze_data::Value`.
 pub use blaze_yaml as yaml;
 /// Bounded, traversal-safe Store/Deflate ZIP archive reader and writer over [`compress`] and [`digest::Crc32`].
@@ -587,10 +575,10 @@ pub mod soa {
         try_with_shared_len, with_shared_len, with_soa_branded, with_soa_branded_mut,
     };
     #[cfg(blaze)]
-    pub use crate::soa_reflect::{
+    pub use blaze_soa_reflect::{
         for_each_reflected_field, reflect_fields, soa_column_plan, verify_soa_row_schema,
     };
-    pub use crate::soa_reflect::{
+    pub use blaze_soa_reflect::{
         SOA_BIT_BLOCK, Soa, SoaBitCol, SoaBitColMut, SoaBitField, SoaColumnDesc, SoaColumnPlan,
         SoaColumnStorage, SoaField, SoaFieldMeta, SoaLayout, SoaPushError, SoaRow, SoaSchema,
         plan_soa_columns,
@@ -700,13 +688,13 @@ pub mod set {
 /// `Provide` / `with_alloc` / `LinearGuard`, and zero-alloc `ScratchBuf` / `SliceWriter`
 /// (`packages/own/using-alloc-unification.md`).
 pub mod cap {
-    pub use crate::logical_table::{
+    pub use blaze_logical_table::{
         FieldProj, FieldProjMut, LensProj, LensProjMut, RowId, RowIdIter, Table, TableEntries,
         TableEntriesMut, TableFieldProfile, TableLayoutChoice, TablePushError, TableRows,
         TableRowsMut, choose_layout_from_pgo,
     };
     pub use crate::mem::{Arena, Frame, FrameArena, Heap};
-    pub use crate::soa_reflect::Soa as StructSoa;
+    pub use blaze_soa_reflect::Soa as StructSoa;
     pub use blaze_hash::cap::{
         Entry as MapEntry, Map, OccupiedEntry as OccupiedMapEntry, OrderMap, OrderSet, Set,
         VacantEntry as VacantMapEntry,
@@ -1033,7 +1021,7 @@ pub mod test {
 
     pub use crate::simtest::{BUDGET, Outcome, seeded};
     /// Asserts that print both sides by reflection, and a `Result`'s side taken without `Debug`
-    /// on the other (test_asserts.rs).
+    /// on the other (packages/assert/src/test_asserts.rs).
     pub use crate::test_asserts::{assert_err, expect_err, expect_ok};
     pub use crate::{__bstd_test_assert_eq as assert_eq, __bstd_test_assert_ne as assert_ne};
     /// `#[bstd::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
@@ -1063,7 +1051,7 @@ pub mod test {
     pub use crate::rt::caught::{At, Caught, catch, expect_panic};
     #[cfg(any(test, feature = "testing"))]
     pub use crate::test_kit::{Disp, List, Text, collect};
-    /// The test arena the containers live in: never freed, the test process's (test_kit.rs).
+    /// The test arena the containers live in: never freed, the test process's (packages/test_kit/src/lib.rs).
     #[cfg(any(test, feature = "testing"))]
     pub use blaze_own::testing::arena;
     /// A test's own arena, reset between cases and freed when it ends: `with_arena(|arena| ..)`
@@ -1224,16 +1212,12 @@ pub(crate) enum Plant {
     /// `par::reduce` and `par::map_into` join their chunks in the order they ran, not by
     /// position.
     ParJoinsInRunOrder,
-    /// `Building::freeze` keeps one count of its own: the value is never dropped.
-    FreezeLeaks,
     /// `Swap::publish` drops the value it replaced at once, not after its grace.
     SwapFreesAtOnce,
     /// A `Flight` asked for a key already being computed starts a second computation.
     FlightComputesTwice,
     /// A full `Chan` takes one more value.
     ChanPassesCapacity,
-    /// A second `PublishOnce::set` replaces the value readers saw.
-    PublishOnceOverwrites,
     /// `Cx::lock_order` hands out a second token while the first is alive.
     OrderTokenTwice,
     /// A task resumed from a wait is put on another worker than the one it started on.

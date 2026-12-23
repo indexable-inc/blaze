@@ -29,5 +29,5 @@
 # Tier 2: Allocator, Dependency Pinning & Release Surface
 # -----------------------------------------------------------------------------
 /packages/mem/ @andrewgazelka
-/packages/bstd/src/secret* @andrewgazelka
+/packages/secret/ @andrewgazelka
 /Cargo.lock @andrewgazelka

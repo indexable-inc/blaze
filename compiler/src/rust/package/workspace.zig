@@ -307,6 +307,6 @@ test "rust.package a member listed by name is in the workspace below an excluded
     try t.expectEqual(1, roots.len);
     try t.expectEqualStrings("ui", roots[0].name);
     try t.expectEqualStrings(root, (try read(a, io, roots[0].dir)).dir);
-    const vendored = try path.join(a, &.{ root, "crates/app/vendored" });
+    const vendored = try path.join(a, &.{ root, "crates", "app", "vendored" });
     try t.expectEqualStrings(vendored, (try read(a, io, vendored)).dir);
 }
