@@ -25,9 +25,9 @@ pub const Said = union(enum) {
     }
 };
 
-/// It has the lang items of the row in its own library, and not our features.
+/// It has the lang items of the row in its own library, not our features, and types like `u32 is 1..=9` only from a macro.
 fn ours(text: S) bool {
-    return std.mem.find(u8, text, "#[lang") != null or std.mem.find(u8, text, "#![blaze::") != null;
+    return std.mem.find(u8, text, " is 1") != null or std.mem.find(u8, text, "#[lang") != null or std.mem.find(u8, text, "#![blaze::") != null;
 }
 
 pub const Rustc = struct {
@@ -131,7 +131,7 @@ pub const Rustc = struct {
 /// A row about `flow.markers`, with the library's own traits for them.
 pub fn real(a: A, row: S) !S {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a, "#![feature(auto_traits,dropck_eyepatch,fn_traits,intrinsics,negative_impls,rustc_attrs,super_let,type_alias_impl_trait,unboxed_closures,unsize,unsized_fn_params)] #![allow(internal_features)] ");
+    try out.appendSlice(a, "#![feature(auto_traits,dropck_eyepatch,fn_traits,intrinsics,negative_impls,rustc_attrs,super_let,tuple_trait,type_alias_impl_trait,unboxed_closures,unsize,unsized_fn_params)] #![allow(internal_features)] ");
     try out.appendSlice(a, try std.mem.replaceOwned(u8, a, row, "fn release(", "fn drop("));
     // What copies has to clone.
     var rest = row;
@@ -143,9 +143,19 @@ pub fn real(a: A, row: S) !S {
         if (std.mem.findAny(u8, before[head..], "{;") != null) continue;
         try out.print(a, " {s} Clone for {s}{{fn clone(&self)->Self{{loop{{}}}}}}", .{ before[head..], of });
     }
-    try out.appendSlice(a, " #[allow(unused_imports)] use std::{marker::{Copy as C,Sized as S,Unsize},ops::{Drop as D,Add as A,Deref}};");
+    try out.appendSlice(a, " #[allow(unused_imports)] use std::{marker::{Copy as C,Sized as S,Tuple,Unsize},ops::{Drop as D,Add as A,Deref}};");
     return out.items;
 }
+
+/// Errors that have no code there: of lifetimes, and of two bindings in one pattern.
+const without = [_]struct { S, u16 }{
+    .{ ": lifetime may not live long enough", Said.lifetime },
+    .{ ": borrow of moved value", 382 },
+    .{ ": cannot move out of value because it is borrowed", 505 },
+    .{ ": cannot borrow value as mutable more than once at a time", 499 },
+    .{ ": cannot borrow value as mutable because it is also borrowed as immutable", 502 },
+    .{ ": cannot borrow value as immutable because it is also borrowed as mutable", 502 },
+};
 
 /// The codes in what rustc printed, once for each error.
 fn codesOf(a: A, said: S) ![]const u16 {
@@ -156,7 +166,7 @@ fn codesOf(a: A, said: S) ![]const u16 {
         const at = std.mem.find(u8, line, "error") orelse continue;
         if (at != 0 and !std.mem.endsWith(u8, line[0..at], ": ")) continue;
         const rest = line[at + "error".len ..];
-        if (std.mem.startsWith(u8, rest, ": lifetime may not live long enough")) try codes.append(a, Said.lifetime);
+        for (without) |x| if (std.mem.startsWith(u8, rest, x[0])) try codes.append(a, x[1]);
         if (!std.mem.startsWith(u8, rest, "[E")) continue;
         const code, _ = std.mem.cutScalar(u8, rest["[E".len..], ']') orelse continue;
         try codes.append(a, try std.fmt.parseInt(u16, code, 10));
@@ -170,11 +180,12 @@ test "rust.oracle the codes in what rustc prints" {
         \\exited 1: error[E0382]: use of moved value: `x`
         \\ --> row.rs:1:1
         \\error: lifetime may not live long enough
+        \\error: borrow of moved value
         \\error: aborting due to 2 previous errors
         \\For more information about this error, try `rustc --explain E0382`.
     );
     defer t.allocator.free(codes);
-    try t.expectEqualSlices(u16, &.{ 382, Said.lifetime }, codes);
+    try t.expectEqualSlices(u16, &.{ 382, Said.lifetime, 382 }, codes);
 }
 
 test "rust.oracle what our rows about drops take for granted" {
