@@ -487,6 +487,7 @@ const Lane = struct {
             },
             .flow => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .flow = f.code },
+                .fixes = if (f.zip) try zipFix(l.keep, c, f.origin.place) else &.{},
                 .copy = f.copy,
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
@@ -505,6 +506,21 @@ const Lane = struct {
 const check = @This();
 
 /// Only repeat simple names in a guard. Evaluating a call twice could change the index.
+/// Only the resolved iterator call which failed its proof may be changed.
+pub fn zipFix(a: A, c: *const Crate, place: defs.Place) ![]const Fix {
+    const tr = c.ast(place.buffer);
+    if (place.node == .none or tr.tag(place.node) != .expr_method) return &.{};
+    const method = tr.as(.expr_method, place.node);
+    if (!std.mem.eql(u8, c.text(c.symbol(place, method.name)), "zip")) return &.{};
+    const spot = try c.find(place, @backingInt(method.name)) orelse return &.{};
+    if (spot.expanded or spot.len != 3) return &.{};
+    const edits = try a.alloc(Edit, 1);
+    edits[0] = .{ .file = spot.file, .start = spot.offset, .end = spot.offset + spot.len, .original = "zip", .text = "zip_shortest" };
+    const fixes = try a.alloc(Fix, 1);
+    fixes[0] = .{ .name = "stop at the shorter input", .kind = .choice, .edits = edits };
+    return fixes;
+}
+
 fn lengthGuard(a: A, c: *const Crate, o: defs.Origin, pair: [2]u32) !S {
     const tree = c.ast(o.place.buffer);
     const n = o.place.node;

@@ -66,6 +66,7 @@ pub const Choices = struct {
     update_fields: IdMap(Place, ids.Symbol) = .empty,
     rest_fields: IdMap(Place, ids.Symbol) = .empty,
     methods: IdMap(Place, ids.Def) = .empty,
+    paired: IdMap(Place, void) = .empty,
 };
 
 pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols, choices: ?*Choices) Error!h.Body {
@@ -547,7 +548,27 @@ fn Builder(comptime Names: type) type {
             return x.value;
         }
         pub fn iterable(b: *B, i: I, iter: I) Error!E {
+            const tr = b.tree();
+            if (b.choices) |choices| if (tr.tag(iter) == .expr_mode) {
+                const mode = tr.as(.expr_mode, iter);
+                if (choices.paired.contains(b.placeOf(mode.value)))
+                    return b.paired(mode.value, mode.mode);
+            };
             return b.passed(iter, b.implicitMode(i), true);
+        }
+
+        /// Apply the loop's mode to the first collection before making
+        /// either iterator. Both operands still evaluate once, left to right.
+        fn paired(b: *B, i: I, mode: t.Mode) Error!E {
+            const tr = b.tree();
+            const x = tr.as(.expr_method, i);
+            if (x.args.len != 1 or x.generics != .none) return error.ExpressionSyntax;
+            const arg = tr.list(x.args)[0];
+            const left = try sugar.call(b, i, .into_iter, try b.passed(x.receiver, mode, true));
+            const right = try sugar.call(b, i, .into_iter, try b.passed(arg, .look, true));
+            const at = try reserve(u32, b.a, &b.words, 1);
+            b.words.items[at] = @backingInt(right);
+            return b.call(i, .{ .method = .{ .receiver = left, .name = b.text(x.name), .args_generic = null, .args = .{ .start = at, .len = 1 } } });
         }
         const Pattern = struct { param: bool = false, look: h.Look = .moves };
         fn sequence(b: *B, comptime T: type, list: t.List, context: if (T == P) Pattern else ?t.Mode) Error!h.Range(T) {
@@ -1225,7 +1246,10 @@ fn Builder(comptime Names: type) type {
                     const callee = try b.expr(x.callee);
                     return b.call(i, .{ .call = .{ .callee = callee, .args = try b.callArguments(i, x, callee) } });
                 },
-                .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.methodArguments(i, x.args) } }),
+                .expr_method => |x| {
+                    if (b.choices) |choices| if (choices.paired.contains(b.placeOf(i))) return b.paired(i, .look);
+                    return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.methodArguments(i, x.args) } });
+                },
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },

@@ -103,6 +103,7 @@ fn Walk(comptime Q: type) type {
         returned_length: ?Id = null,
         promised: ?u32 = null,
         entry_length: ?Id = null,
+        zip_blocks: IdMap(u32, bool) = .empty,
         /// `tmp = &mut x` whose only use steps the range in `x`.
         steppers: IdMap(g.Local, u32) = .empty,
         /// How each node hangs below its parent.
@@ -206,13 +207,27 @@ fn Walk(comptime Q: type) type {
             if (list.items.len != 0) try w.requirements.put(w.a, d, list.items);
         }
 
+        fn strictZip(w: *W, d: ids.Def, origin: @import("../../body/hir.zig").Origin) bool {
+            const iterator = w.q.lang(.iterator) orelse return false;
+            if (w.q.parent(d) != iterator or !std.mem.eql(u8, w.q.text(w.q.name(d)), "zip")) return false;
+            if (@import("../../body/written.zig").edition(w.q, w.b.owner, origin) != .blaze2027) return false;
+            const home = w.q.fact(w.b.owner, .body);
+            const tree = home.ast(origin.place.buffer);
+            const n = origin.place.node;
+            if (n == .none or tree.tag(n) != .expr_method) return false;
+            return home.symbol(origin.place, tree.as(.expr_method, n).name) == w.q.name(d);
+        }
+
         fn measuredCalls(w: *W) !void {
             if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return;
-            for (w.b.blocks) |block| {
+            try w.namedLengths(w.b.owner);
+            for (w.b.blocks, 0..) |block, index| {
                 if (block.terminator != .call) continue;
                 const f = w.callee(block.terminator.call.callee) orelse continue;
                 const d = f.def;
                 if (d.isMade()) continue;
+                if (w.q.kind(d) == .assoc_fn and w.strictZip(d, block.origin))
+                    try w.zip_blocks.put(w.a, @intCast(index), true);
                 if (w.q.kind(d) == .fn_ or w.q.kind(d) == .assoc_fn) try w.namedLengths(d);
                 if (d.crate != w.b.owner.crate or w.q.kind(d) != .fn_ or w.slots.contains(d)) continue;
                 const item = w.q.node(d);
@@ -754,6 +769,34 @@ fn Walk(comptime Q: type) type {
             return w.t.make(.{ .kind = .len, .a = @backingInt(pointer), .lo = 0, .hi = primRange(.usize).?.hi });
         }
 
+        /// The remaining count is a property of this value. A mutable
+        /// borrow that steps the iterator invalidates it like any other write.
+        fn countOf(w: *W, arg: g.Operand) !?Id {
+            const type_ = try w.typeOf(arg);
+            const base = if (w.deref(type_)) |r| r.ty else type_;
+            if (w.ts.tag(base) == .array)
+                return try w.constant(.{ .ty = .usize, .value = .{ .term = w.ts.get(base).array.len } });
+            const value_id = try w.value(arg);
+            const k = w.t.get(value_id);
+            if (w.ts.tag(base) == .slice or k.kind == .fat) return try w.length(value_id);
+            if (k.kind == .open and w.rangeOver(type_)) {
+                const low: Id = @fromBackingInt(k.a);
+                const high: Id = @fromBackingInt(k.b);
+                w.t.ask();
+                if (w.t.gap(&w.now.facts, low, high, terms.Terms.deep) <= 0)
+                    return try w.t.op(.sub, high, low, 0, primRange(.usize).?.hi);
+            }
+            return null;
+        }
+
+        fn sameCount(w: *W, args: []const g.Operand) !bool {
+            if (args.len != 2) return false;
+            const left = try w.countOf(args[0]) orelse return false;
+            const right = try w.countOf(args[1]) orelse return false;
+            w.t.ask();
+            return w.t.decide(&w.now.facts, try w.t.truth(.eq, left, right)) orelse false;
+        }
+
         fn callBounds(w: *W, d: ids.Def, args: []const g.Operand) !?Id {
             const slots = w.slots.get(d) orelse return null;
             var output: ?Id = null;
@@ -799,6 +842,11 @@ fn Walk(comptime Q: type) type {
                     }
                 } else if (w.langIs(f.def, .into_iter) and args.len == 1 and w.rangeOver(try w.typeOf(args[0]))) {
                     result = try w.value(args[0]);
+                } else if (w.langIs(f.def, .into_iter) and args.len == 1 and w.zip_blocks.count() != 0) {
+                    if (try w.countOf(args[0])) |len| {
+                        const r = w.typeRange(try w.typeOf(.{ .copy = c.dest }));
+                        result = try w.t.make(.{ .kind = .fat, .a = @backingInt(len), .lo = r.lo, .hi = r.hi });
+                    }
                 } else if (w.langIs(f.def, .range_inclusive_new) and args.len == 2 and w.integer(try w.typeOf(args[0]))) {
                     result = try w.t.truth(.closed, try w.value(args[0]), try w.value(args[1]));
                 } else if (w.langIs(f.def, .from) and args.len == 1) {
@@ -1026,7 +1074,9 @@ fn Walk(comptime Q: type) type {
                     try w.edge(x.target, null);
                 },
                 .call => |c| {
+                    const missing_count = w.zip_blocks.contains(i) and !try w.sameCount(w.b.operands[c.args.start..][0..c.args.len]);
                     try w.call(c);
+                    if (missing_count) w.mismatch = .{ 0, 1 };
                     if (c.target) |to| try w.edge(to, null);
                 },
                 .assert => |x| {
@@ -1150,7 +1200,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
     const W = Walk(@TypeOf(q));
     var w: W = .{ .output = gpa, .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a } };
     try w.measuredCalls();
-    const measured = w.slots.count() != 0 or w.requirements.count() != 0;
+    const measured = w.slots.count() != 0 or w.requirements.count() != 0 or w.zip_blocks.count() != 0;
     if (!measured) {
         for (b.blocks) |block| {
             if (block.terminator == .assert) break;
@@ -1193,7 +1243,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         }
         if (x == .call and measured and w.entry[i] != null) {
             try w.walk(i);
-            if (w.mismatch) |pair| return .{ .fault = .{ .code = .length_mismatch, .origin = b.blocks[i].origin, .lengths = pair } };
+            if (w.mismatch) |pair| return .{ .fault = .{ .code = .length_mismatch, .origin = b.blocks[i].origin, .lengths = pair, .zip = w.zip_blocks.contains(i) } };
             if (w.missing_input and strict.at(b.blocks[i].origin))
                 return .{ .fault = .{ .code = .index_may_be_outside, .origin = b.blocks[i].origin } };
         }

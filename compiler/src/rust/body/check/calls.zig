@@ -1247,6 +1247,23 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
         if (!miss.retry()) break;
     }
     if (miss.private) return c.fault(e, .private_item, initial, .err);
+    // Keep ordinary methods with either spelling. Only the iterator
+    // operator has a second spelling for deliberate truncation.
+    if (comptime @import("../written.zig").known(@TypeOf(c.q))) {
+        if (c.b.editionAt(c.b.expr_origins[@backingInt(e)]) == .blaze2027 and
+            std.mem.eql(u8, c.q.text(x.name), "zip_shortest"))
+        {
+            if (c.q.lang(.iterator)) |iterator| {
+                var retry: assoc.Miss = .{};
+                if (try pick(c, &s, e, try c.q.symbol("zip"), &chain, &retry)) |found| {
+                    if (c.q.parent(found.candidate.item) == iterator) {
+                        chain.settle(c, found.depth);
+                        return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
+                    }
+                }
+            }
+        }
+    }
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
         const crate = c.q.fact(c.b.owner, .body);
         if (comptime @hasDecl(@TypeOf(crate.*), "foundTraits")) {
@@ -1256,6 +1273,16 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
                     return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
                 }
             }
+        }
+    }
+    if (comptime @hasField(@TypeOf(c.*), "choices") and @import("../written.zig").known(@TypeOf(c.q))) {
+        if (c.choices) |choices| {
+            const at = c.b.expr_origins[@backingInt(e)];
+            const word = c.q.text(x.name);
+            if (x.args.len == 1 and x.args_generic == null and c.b.editionAt(at) == .blaze2027 and
+                (std.mem.eql(u8, word, "zip") or std.mem.eql(u8, word, "zip_shortest")) and
+                c.q.lang(.into_iter) != null and c.q.lang(.iterator) != null and
+                !(try choices.paired.getOrPut(c.a, at.place)).found_existing) return error.RelowerBody;
         }
     }
     // Failed receiver probes roll back their types. Reconstruct a unique

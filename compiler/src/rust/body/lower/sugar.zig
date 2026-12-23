@@ -20,7 +20,7 @@ const Lang = @import("../../types/query.zig").LangItem;
 fn lang(b: anytype, item: Lang) Error!*const h.Path {
     return b.pathStore(.{ .base = .{ .lang = item }, .args = &.{}, .rest = &.{} });
 }
-fn call(b: anytype, i: I, item: Lang, v: E) Error!E {
+pub fn call(b: anytype, i: I, item: Lang, v: E) Error!E {
     const start = try reserve(u32, b.a, &b.words, 1);
     b.words.items[start] = @backingInt(v);
     return b.push(i, .{ .call = .{ .callee = try b.push(i, .{ .path = try lang(b, item) }), .args = .{ .start = start, .len = 1 } } });
