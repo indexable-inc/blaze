@@ -89,49 +89,29 @@ const Pick = struct {
     }
 };
 /// How each nominal type uses its parameters, two bits each.
-pub const Variance = struct {
-    const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: u32 = std.math.maxInt(u32), bits: u64 = 0 };
-    slots: [512]Slot = @splat(.{}),
-    pub fn at(def: u32) usize {
-        return (def *% 0x9e3779b9) >> 23;
-    }
-    fn take(v: *Variance, def: u32) ?*Slot {
-        const slot = &v.slots[at(def)];
-        return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
-    }
-    pub fn get(v: *Variance, def: u32) ?u64 {
-        const slot = v.take(def) orelse return null;
-        defer slot.busy.store(false, .release);
-        return if (slot.key == def) slot.bits else null;
-    }
-    pub fn put(v: *Variance, def: u32, bits: u64) void {
-        const slot = v.take(def) orelse return;
-        defer slot.busy.store(false, .release);
-        slot.key = def;
-        slot.bits = bits;
-    }
-};
+pub const Variance = Memo(u32, u64, 9, 0);
 /// The last answers to questions that a number names.
-fn Memo(comptime V: type, comptime bits: comptime_int) type {
+fn Memo(comptime K: type, comptime V: type, comptime bits: comptime_int, comptime empty: V) type {
     return struct {
         const S = @This();
         pub const Row = V;
         pub const len = 1 << bits;
-        const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: u64 = std.math.maxInt(u64), value: V = undefined };
+        const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: K = std.math.maxInt(K), value: V = empty };
         slots: [len]Slot = @splat(.{}),
-        pub fn at(key: u64) usize {
-            return (key *% 0x9e3779b97f4a7c15) >> (64 - bits);
+        pub fn at(key: K) usize {
+            const multiplier: K = 0x9e3779b97f4a7c15 >> (64 - @bitSizeOf(K));
+            return (key *% multiplier) >> (@bitSizeOf(K) - bits);
         }
-        fn take(m: *S, key: u64) ?*Slot {
+        fn take(m: *S, key: K) ?*Slot {
             const slot = &m.slots[at(key)];
             return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
         }
-        pub fn get(m: *S, key: u64) ?V {
+        pub fn get(m: *S, key: K) ?V {
             const slot = m.take(key) orelse return null;
             defer slot.busy.store(false, .release);
             return if (slot.key == key) slot.value else null;
         }
-        pub fn put(m: *S, key: u64, value: V) void {
+        pub fn put(m: *S, key: K, value: V) void {
             const slot = m.take(key) orelse return;
             defer slot.busy.store(false, .release);
             slot.key = key;
@@ -140,9 +120,9 @@ fn Memo(comptime V: type, comptime bits: comptime_int) type {
     };
 }
 /// Whether one impl specializes another, by the pair.
-const Orders = Memo(bool, 8);
+const Orders = Memo(u64, bool, 8, undefined);
 /// What a value of a nominal type without parameters owes: see `flow/build/facts.zig`.
-pub const Ends = Memo(struct {
+pub const Ends = Memo(u64, struct {
     copy: bool,
     /// Its proof as `Copy` ignored a lifetime.
     guarded: bool = false,
@@ -150,7 +130,7 @@ pub const Ends = Memo(struct {
     destructor: bool = false,
     /// Of a struct whose fields may end one by one.
     fields: ?Term = null,
-}, 10);
+}, 10, undefined);
 /// Room for the answers of a solver that lives as long as a crate. A program made of nested closures asks for
 /// tens of thousands of them again and again, and in a small table they evict each other.
 pub const Wide = struct {
@@ -170,8 +150,8 @@ pub const Wide = struct {
 pub const Sources = struct {
     slots: []Ref,
     forms: []Ref,
-    variance: [512]Ref,
-    reach: [512]Ref,
+    variance: [Variance.len]Ref,
+    reach: [Variance.len]Ref,
     orders: [Orders.len]Ref,
     ends: [Ends.len]Ref,
     picks: [1024]Ref,
