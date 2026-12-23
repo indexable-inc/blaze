@@ -399,3 +399,36 @@ test "rust.items a program needs a main that the runtime can call" {
         try expectVerdict(try source.itemsOfProgram(dep, row[0] ++ " " ++ defs), row[1]);
     }
 }
+
+test "rust.items a constant parameter has a type that values of it can be compared in" {
+    const defs = lang ++ "#[lang=\"const_param_ty\"] trait P{} impl P for u8{} impl P for usize{} impl P for i32{} impl P for str{} impl<T:P+?Sized> P for &T{} impl<T:P,const N:usize> P for [T;N]{} impl<T:P> P for (T,u8){} struct D; struct E(u8); impl P for E{} ";
+    const plain = "a constant parameter of this type";
+    const some = "#![feature(adt_const_params)] ";
+    const all = "#![feature(adt_const_params,unsized_const_params)] ";
+    inline for (.{
+        .{ "", "type I=u8; struct A<const N:I,const B:bool,const C:char>; fn f<const N:i128>(){} trait T{fn m<const N:usize>();}", null },
+        .{ "", "struct A<const N:f32>;", plain },
+        .{ "", "fn f<const N:&'static str>(){}", plain },
+        .{ "", "struct A; impl A{fn f<const N:()>(){}}", plain },
+        .{ "", "trait T{fn m<const N:E>();}", plain },
+        .{ "", "type A<const N:f32>=u8;", plain },
+        .{ "", "trait T{type X;} impl T for u8{type X=u8;} struct A<const N:<u8 as T>::X>;", plain },
+        .{ some, "struct A<const N:E,const M:[u8;2],const K:(E,u8)>;", null },
+        .{ some, "struct A<const N:D>;", "E0741" },
+        .{ some, "struct A<const N:f32>;", "E0741" },
+        .{ some, "fn f<const N:&'static str>(){}", "E0658" },
+        .{ some, "fn f<const N:(&'static u8,u8)>(){}", "E0658" },
+        .{ all, "fn f<const N:&'static str,const M:(&'static u8,u8)>(){}", null },
+        .{ all, "fn f<const N:&'static D>(){}", "E0741" },
+        // Each field too, whatever the impl says.
+        .{ some, "struct F(u8,D); impl P for F{}", "E0204" },
+        .{ some, "struct F(&'static u8); impl P for F{}", "E0204" },
+        .{ all, "struct F(&'static u8); impl P for F{}", null },
+        .{ some, "struct F<T>(T); impl<T> P for F<T>{}", "E0204" },
+        .{ some, "struct F<T>(T); impl<T:P> P for F<T>{}", null },
+        // `Self` can hide a parameter.
+        .{ some, "impl E{fn f<const N:Self>(){}}", null },
+        .{ some, "struct F<T>(T); impl<T> F<T>{fn f<const N:Self>(){}}", "E0770" },
+        .{ "", "trait T{fn f<const N:i32>();} impl T for i32{fn f<const N:Self>(){}}", null },
+    }) |case| try expectItems(.rust2024, case[0] ++ defs ++ case[1], case[2]);
+}

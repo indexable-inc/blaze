@@ -703,6 +703,7 @@ pub const Queue = struct {
         const ts = self.ts;
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
         const open = ts.flags(result);
+        if (!(open.has_param or open.has_infer or open.has_placeholder or open.has_unevaluated or open.has_alias or open.has_region or open.has_err)) return result;
         if (open.has_param or open.has_infer or open.has_placeholder) {
             result = try fold.eraseAll(ts, result);
             const left = ts.flags(result);
@@ -970,7 +971,7 @@ pub const Queue = struct {
         const result = flows.family(self.scratch, self.ts, q, if (part == .instance) &self.solve_cache else &self.proof_cache, h, t, output, q.db.crates[d.crate].options.edition, checks, &children, part) catch |err| return self.refused(.flow, err);
         return switch (result) {
             .fault => |f| .{ .fault = f },
-            .body => |b| .{ .family = try flows.stored.keep(self.a, self.a, self.scratch, self.ts, q, b, children.items) },
+            .body => |b| .{ .family = try flows.stored.keep(self.a, .stays, self.scratch, self.ts, q, b, children.items) },
         };
     }
 
@@ -1690,6 +1691,11 @@ pub const Measurement = struct { backing: A, coverage: *Coverage, from: enum { c
 pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.WorkPool, out: *Product, measurement: ?Measurement) !void {
     var q = db.worker(db.types.allocator(), 0);
     defer bodies.stored.release(&q);
+    if (db.passing) |p| if (p.until == .readers and p.until.readers.programs == 0) return error.GapPassedBody;
+    defer if (db.passing) |*p| switch (p.until) {
+        .readers => |*r| r.programs -= 1,
+        .file => {},
+    };
     q.current = root.options.id;
     q.program_limit = recursion.ofCrate(root);
     // A query reports its own reason and returns only that it did.

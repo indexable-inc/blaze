@@ -90,26 +90,25 @@ pub const Near = struct {
             };
             const low = @reduce(.Min, row);
             const high = @reduce(.Max, @select(u32, row == nothing, @as(Row, @splat(0)), row));
-            const to = past[g * group ..][0..here.len];
-            if (high > low and high - low >= elsewhere) {
-                base.* = crowd(row);
-                for (here, to, g * group..) |x, *p, i| {
-                    p.* = if (x == none) absent else if (x >= base.* and x - base.* < elsewhere) @intCast(x - base.*) else p: {
-                        try far.append(a, .{ @intCast(i), x });
-                        break :p elsewhere;
-                    };
-                }
-                // Each takes as much room as four that are close, and the search takes time.
-                if (far.items.len > list.len / 16) {
-                    far.deinit(a);
-                    a.free(words);
-                    return .{ .past = @ptrCast((try a.dupe(u32, list)).ptr), .n = n, .far = wide };
-                }
-                continue;
+            const wider = high > low and high - low >= elsewhere;
+            base.* = if (wider) crowd(row) else low;
+            // What is below the base wraps, and so is far too.
+            const distance = row -% @as(Row, @splat(base.*));
+            const close = distance < @as(Row, @splat(elsewhere));
+            const short: [group]u16 = @as(@Vector(group, u16), @truncate(@select(u32, row == nothing, nothing, @select(u32, close, distance, @as(Row, @splat(elsewhere))))));
+            @memcpy(past[g * group ..][0..here.len], short[0..here.len]);
+            if (!wider) continue;
+            var left = ~@as(u32, @bitCast(close)) & ~@as(u32, @bitCast(row == nothing));
+            while (left != 0) : (left &= left - 1) {
+                const i = @ctz(left);
+                try far.append(a, .{ @intCast(g * group + i), here[i] });
             }
-            base.* = low;
-            const near: [group]u16 = @as(@Vector(group, u16), @truncate(@select(u32, row == nothing, nothing, row -% @as(Row, @splat(low)))));
-            @memcpy(to, near[0..here.len]);
+            // Each takes as much room as four that are close, and the search takes time.
+            if (far.items.len > list.len / 16) {
+                far.deinit(a);
+                a.free(words);
+                return .{ .past = @ptrCast((try a.dupe(u32, list)).ptr), .n = n, .far = wide };
+            }
         }
         if (far.items.len == 0) return .{ .past = past, .n = n, .far = 0 };
         const all = try a.alloc(u32, 2 * far.items.len + words.len);
@@ -120,19 +119,24 @@ pub const Near = struct {
         return .{ .past = @ptrCast(all[2 * far.items.len + groups.len ..].ptr), .n = n, .far = @intCast(far.items.len) };
     }
 
-    /// The number of the row that has the most others close past it.
-    fn crowd(row: [group]u32) u32 {
-        var sorted = row;
-        std.mem.sort(u32, &sorted, {}, std.sort.asc(u32));
-        var best: u32 = sorted[0];
-        var most: usize = 0;
-        for (sorted, 0..) |low, i| {
-            var n = i;
-            while (n < group and sorted[n] != none and sorted[n] - low < elsewhere) n += 1;
-            if (n - i > most) {
-                most = n - i;
+    /// The lowest number of the largest crowd, where each crowd starts at the lowest number that is in none before it.
+    fn crowd(row: @Vector(group, u32)) u32 {
+        const Row = @Vector(group, u32);
+        var left = row;
+        var best: u32 = 0;
+        var most: u32 = 0;
+        var rest: u32 = group;
+        while (rest > most) {
+            const low = @reduce(.Min, left);
+            if (low == none) break;
+            const here = left -% @as(Row, @splat(low)) < @as(Row, @splat(elsewhere));
+            const n: u32 = @popCount(@as(u32, @bitCast(here)));
+            if (n > most) {
+                most = n;
                 best = low;
             }
+            rest -= n;
+            left = @select(u32, here, @as(Row, @splat(none)), left);
         }
         return best;
     }

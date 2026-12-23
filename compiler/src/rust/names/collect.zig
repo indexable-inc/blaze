@@ -47,6 +47,7 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
     var w: Walk = .{ .c = c, .harness = c.options.harness };
     const root = c.table.root;
     try w.list(.{ .parent = root, .scope = root, .dir = Dir.root(c.options.file) }, p.buffer, items);
+    if (c.options.again) try c.ends.put(c.a, root, c.current);
     try settle(&w);
 }
 
@@ -210,6 +211,13 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     return d;
 }
 
+/// Adds a function to a module of a crate that is done, for `splice.zig`.
+pub fn late(c: *Crate, module: Def, at: Place) !void {
+    var w: Walk = .{ .c = c };
+    try w.item(.{ .parent = module, .scope = module, .dir = Dir.root(c.options.file) }, at);
+    if (w.guarded.items.len != 0 or w.pending.items.len != 0 or w.calls.items.len != 0) return error.NotSpliced;
+}
+
 const Walk = struct {
     boundary: Def = .none,
     around: ?*@import("late.zig").Walk = null,
@@ -234,7 +242,12 @@ const Walk = struct {
 
     fn list(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
         try w.noteImports(ctx, b, l);
-        for (0..l.len) |i| try w.item(ctx, .{ .buffer = b, .node = w.c.ast(b).list(l)[i] });
+        for (0..l.len) |i| {
+            const p: Place = .{ .buffer = b, .node = w.c.ast(b).list(l)[i] };
+            const before = w.c.current;
+            try w.item(ctx, p);
+            if (w.c.options.again and w.c.owners.get(p) == null) try w.c.stops.put(w.c.a, p, before);
+        }
     }
     fn noteImports(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) !void {
         const t = w.c.ast(b);
@@ -529,6 +542,7 @@ const Walk = struct {
                 sub.scope = d;
                 const mark = w.changes.items.len;
                 try w.list(sub, module_buf, module_items);
+                if (c.options.again) try c.ends.put(c.a, d, c.current);
                 if (!m.macro_use) while (w.changes.items.len > mark) {
                     const change = w.changes.pop().?;
                     try c.mark(w.boundary, change.name, change.previous);

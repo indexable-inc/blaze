@@ -91,12 +91,24 @@ pub fn Database(comptime Names: type) type {
         pub const Passing = struct {
             a: A,
             until: union(enum) {
-                /// Each checked body until the last of its readers has left, for a program that is read once: see `Reader` in
-                /// `body/stored.zig`. By crate, whether `check.body` goes through its bodies.
-                readers: []const bool,
+                /// Each checked body until the last of its readers has left, and each graph that one instance has until that
+                /// instance is made: see `Reader` in `body/stored.zig` and `Stored.passed` in `flow/stored.zig`.
+                readers: Readers,
                 /// Checked bodies and graphs until a file has them: see `Bodies.settle` in `project/bodies.zig`.
                 file,
             },
+
+            pub const Readers = struct {
+                /// By crate, whether `check.body` goes through its bodies.
+                judged: []const bool,
+                /// How many programs are still to be made of these graphs. `mono.fromDatabase` counts down.
+                programs: u32,
+            };
+
+            /// Whether nobody reads a graph after the program that is made now.
+            pub fn last(p: Passing) bool {
+                return p.until == .readers and p.until.readers.programs == 1;
+            }
         };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
