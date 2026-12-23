@@ -27,7 +27,11 @@ const Answer = struct {
         const meta: Answer = .{ .status = r.status, .snapshot = r.snapshot, .did = r.did, .say = r.say, .output = r.output, .diagnostics_text = r.diagnostics_text };
         try std.json.Stringify.value(meta, .{}, &out.writer);
         try out.writer.writeByte('\n');
-        for (r.events) |event| try out.writer.writeAll(try events.line(a, event));
+        for (r.events) |event| {
+            const line = try events.line(std.heap.page_allocator, event);
+            defer std.heap.page_allocator.free(line);
+            try out.writer.writeAll(line);
+        }
         return out.written();
     }
 

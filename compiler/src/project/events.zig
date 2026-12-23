@@ -140,7 +140,11 @@ pub fn sample(a: A, raw: S) !Sample {
 }
 
 fn decode(comptime T: type, a: A, raw: S) !T {
-    const j = try std.json.parseFromSliceLeaky(Json, a, raw, .{ .parse_numbers = false });
+    // Drop the dynamic tree after each frame. A long stream would otherwise
+    // keep a JSON node per byte until the end of the cell.
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const j = try std.json.parseFromSliceLeaky(Json, scratch.allocator(), raw, .{ .parse_numbers = false });
     return read(T, a, j, false, 256);
 }
 
@@ -149,7 +153,7 @@ const ReadError = error{ InvalidSessionData, OutOfMemory };
 fn read(comptime T: type, a: A, j: Json, comptime bytes: bool, depth: u16) ReadError!T {
     const invalid = error.InvalidSessionData;
     if (depth == 0) return invalid;
-    if (T == S and !bytes) return if (j == .string) j.string else invalid;
+    if (T == S and !bytes) return if (j == .string) try a.dupe(u8, j.string) else invalid;
     if (T == bool) return if (j == .bool) j.bool else invalid;
     if (@typeInfo(T) == .int) {
         if (j != .number_string) return invalid;

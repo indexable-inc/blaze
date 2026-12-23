@@ -201,7 +201,7 @@ const Server = struct {
                 var memory = std.heap.ArenaAllocator.init(heap);
                 errdefer memory.deinit();
                 const a = memory.allocator();
-                const req = try events.request(a, try a.dupe(u8, partial.items));
+                const req = try events.request(a, partial.items);
                 if (req == .Stop) {
                     if (s.current != 0 and req.Stop.cell == s.current and c.shutdown(s.control, c.SHUT.WR) != 0 and c.errno(-1) != .NOTCONN) return error.HostPipe;
                     memory.deinit();
