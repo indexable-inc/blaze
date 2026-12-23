@@ -1,6 +1,6 @@
 //! harnessd: owns every agent PTY, mirrors each into a blaze-vt terminal (harness-vt) (so a re-attaching client or
 //! the web view can redraw the current screen), records the parent/child tree, and serves the
-//! socket API plus the web UI. Survives client exit like a tmux server. A driver (tokio, portable-pty, std fs and
+//! socket API plus the web UI. Survives client exit like a tmux server. A driver (tasks, PTYs, std fs and
 //! threads); the terminal and query filter it runs are cores (harness-vt, [`crate::queries`]).
 use crate::err::{Context, Error, Result, panic_text};
 use blaze_own::{DropWith, LinearGuard, cap};
@@ -12,7 +12,8 @@ use crate::sync::Mutex;
 use crate::{archive, chat, db, messages, paths, profiles, queries, runs};
 use blaze_data::value;
 use harness_proto::frame::{T_CBOR, T_DATA};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use blaze_sys::WindowSize;
+use std::os::unix::process::ExitStatusExt;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -21,8 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 
-// portable-pty sets FD_CLOEXEC on both ends after openpty returns. Keep
-// harnessd's other forks outside that interval, never across a child wait.
+// Serialize process setup, never a child wait.
 pub(crate) static PTY_EXEC: Mutex<()> = Mutex::new(());
 
 /// Only a run started in its own process group may address an entire group.
@@ -57,13 +57,13 @@ impl SignalTarget {
     }
 }
 
-/// Neither std nor portable-pty reaps a child on drop. Keep ownership across
+/// std does not reap a child on drop. Keep ownership across
 /// every fallible setup step, including moving into a failed thread spawn.
-pub(crate) struct WatchedChild<C: portable_pty::Child + ?Sized>(pub(crate) Box<C>);
+pub(crate) struct WatchedChild(pub(crate) Box<std::process::Child>);
 
-impl<C: portable_pty::Child + ?Sized> Drop for WatchedChild<C> {
+impl Drop for WatchedChild {
     fn drop(&mut self) {
-        // Both Unix backends cache a completed wait. Never signal a reaped PID.
+        // Child caches a completed wait. Never signal a reaped PID.
         loop {
             match self.0.try_wait() {
                 Ok(Some(_)) => return,
@@ -196,7 +196,7 @@ pub struct Session {
     /// The PTY's input, or a chat child's stdin.
     writer: Mutex<Box<dyn Write + Send>>,
     /// None for a chat session (no PTY).
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    master: Mutex<Option<blaze_process_terminal::Master>>,
     pub tx: broadcast::Sender<Ev>,
     pub exit: Mutex<Option<i32>>,
     /// How and when it ended, once it has: `exited` or `killed` (by a signal), ms since the epoch.
@@ -310,7 +310,7 @@ impl Session {
         let master = self.master.lock();
         let Some(master) = master.as_ref() else { return Ok(()) };
         validate_grid(cols, rows)?;
-        master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| Error::msg(format!("{e}")))?;
+        master.resize(WindowSize { rows, cols })?;
         self.term.lock().resize(cols, rows);
         Ok(())
     }
@@ -460,9 +460,14 @@ impl Session {
     }
 
     fn release_child(&self) {
-        // portable-pty writes EOF on drop. Never hold a session lock across it.
+        // Never hold a session lock across EOF delivery.
         let writer = core::mem::replace(&mut *self.writer.lock(), Box::new(NoAgent));
-        *self.master.lock() = None;
+        let master = self.master.lock().take();
+        if let Some(mut master) = master {
+            if let Err(e) = master.send_eof() {
+                eprintln!("session {}: PTY EOF: {e}", self.id);
+            }
+        }
         drop(writer);
     }
 }
@@ -583,13 +588,12 @@ impl Daemon {
         let cols = if cols == 0 { 80 } else { cols };
         let rows = if rows == 0 { 24 } else { rows };
         validate_grid(cols, rows)?;
-        let mut cmd = {
-            // With SHELL unset the builder consults a shared passwd record.
-            let _guard = PTY_EXEC.lock();
-            CommandBuilder::new(&launch.program)
-        };
+        let mut cmd = std::process::Command::new(&launch.program);
+        if std::env::var_os("SHELL").is_none() {
+            cmd.env("SHELL", profiles::login_shell()?);
+        }
         cmd.args(&launch.args);
-        cmd.cwd(&cwd);
+        cmd.current_dir(&cwd);
         // The profile's own variables are set below, over the daemon's less another agent's markers.
         for (k, _) in std::env::vars_os() {
             if agent_marker(&k) {
@@ -602,16 +606,6 @@ impl Daemon {
         if let Some(p) = parent {
             cmd.env("HARNESS_PARENT", p.to_string());
         }
-        let (pair, mut reader, writer) = {
-            let _guard = PTY_EXEC.lock();
-            let pair = native_pty_system()
-                .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
-                .map_err(|e| Error::msg(format!("openpty: {e}")))?;
-            // The clone implementation can fall back to dup followed by fcntl.
-            let reader = pair.master.try_clone_reader().map_err(|e| Error::msg(format!("clone PTY reader: {e}")))?;
-            let writer = pair.master.take_writer().map_err(|e| Error::msg(format!("take PTY writer: {e}")))?;
-            (pair, reader, writer)
-        };
         let (tx, _) = broadcast::channel(4096);
         let mut argv = vec![launch.program.clone()];
         argv.extend(launch.args.iter().cloned());
@@ -619,12 +613,13 @@ impl Daemon {
         std::fs::create_dir_all(raw_path.parent().context("session stream path has no parent")?)?;
         let mut raw = std::fs::OpenOptions::new().create(true).append(true).open(&raw_path)?;
         let term = new_term(cols, rows, SCROLLBACK_ROWS, self.heap)?;
-        let mut child = {
+        let blaze_process_terminal::Session { child, master, mut reader, writer } = {
             let _guard = PTY_EXEC.lock();
-            WatchedChild(pair.slave.spawn_command(cmd).map_err(|e| Error::msg(format!("spawn {}: {e}", launch.program)))?)
+            blaze_process_terminal::spawn(cmd, WindowSize { cols, rows })
+                .with_context(|| format!("spawn {} on PTY", launch.program))?
         };
-        drop(pair.slave);
-        let pid = child.0.process_id().context("spawned PTY has no pid")?;
+        let mut child = WatchedChild(Box::new(child));
+        let pid = child.0.id();
         db::session_start(&db::SessionRow {
             id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "pty",
         }, a);
@@ -632,7 +627,7 @@ impl Daemon {
             id, kind: kind.into(), name, label: Mutex::new(None), parent, cwd, argv, created_ms, pid: Mutex::new(Some(pid)),
             term: Mutex::new(term),
             heap: self.heap,
-            writer: Mutex::new(writer), master: Mutex::new(Some(pair.master)),
+            writer: Mutex::new(Box::new(writer)), master: Mutex::new(Some(master)),
             tx, exit: Mutex::new(None), ended: Mutex::new(None), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
             last_out: AtomicU64::new(0), busy: AtomicBool::new(false), chat: None, resuming: Mutex::new(()),
         });
@@ -720,7 +715,8 @@ impl Daemon {
             if let Err(e) = &st {
                 eprintln!("session {id}: waiting for PTY child: {e}");
             }
-            let code = st.as_ref().map(|st| i32::try_from(st.exit_code()).unwrap_or(-1)).unwrap_or(-1);
+            // Preserve the generic failure code for signal deaths.
+            let code = st.as_ref().map(|st| st.code().unwrap_or(1)).unwrap_or(-1);
             let signalled = st.as_ref().is_ok_and(|st| st.signal().is_some());
             let status = if signalled || s.killed.load(Ordering::Relaxed) { "killed" } else { "exited" };
             let ended = now_ms();

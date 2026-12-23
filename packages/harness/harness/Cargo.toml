@@ -23,7 +23,7 @@ blaze-base64.workspace = true
 harness-ghostty-config.workspace = true
 blaze-sys.workspace = true
 blaze-parquet = { path = "../../parquet" }
-portable-pty.workspace = true
+blaze-process-terminal = { path = "../../process-terminal" }
 blaze-terminal-list = { path = "../../terminal-list" }
 rusqlite.workspace = true
 tokio = { workspace = true, features = ["full"] }
