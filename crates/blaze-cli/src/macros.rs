@@ -386,9 +386,9 @@ pub(crate) fn macro_subjects<'g>(graph: &'g blaze_unit_graph::UnitGraph<'_>) -> 
     graph.units.iter().filter(|unit| matches!(unit.kind, UnitKind::ProcMacro)).map(subject)
 }
 
-/// Tracked read tags for proc-macro module source keys under [`MacroGrain`].
+/// Stable tags shared by the two MacroModule producers, separated by domain.
 const GRAPH_SOURCE_FACT_TAG: u16 = 1;
-const MACRO_FILES_FACT_TAG: u16 = 2;
+const FILES_FACT_TAG: u16 = 2;
 const DEP_PROBES_FACT_TAG: u16 = 3;
 const ELISION_FACT_TAG: u16 = 4;
 
@@ -416,32 +416,41 @@ pub(crate) fn part_source_with_elision(base_source: ContentId, reflect_patches: 
     })
 }
 
-/// Seals a proc-macro `MacroModule` task key proof under [`MacroGrain`] in snapshot `'s`, folding
-/// the explicit [`CoarseDigest`] unit-graph source through [`Tracked`].
-pub(crate) fn seal_part_source<'s>(
-    snap: Snapshot<'s>,
-    graph_source: CoarseDigest,
-    subject: ContentId,
-) -> KeyProof<'s, MacroGrain> {
-    let domain_subject = ContentId::of(SOURCE_DOMAIN, &subject.0);
-    let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), domain_subject);
-    let _ = tracked.read(GRAPH_SOURCE_FACT_TAG, subject, |_| ((), graph_source.as_content_id()));
-    tracked.seal(domain_subject)
+/// A macro subject can start with the graph alone. A build script must
+/// always carry either its checkout closure or its probe identity.
+pub(crate) enum ModuleSource<'a> {
+    Macro,
+    MacroFiles(ContentId),
+    ScriptClosure(ContentId),
+    ScriptProbes(&'a str),
 }
 
-/// Seals a proc-macro `MacroModule` task key proof under [`MacroGrain`] covering both the
-/// explicit [`CoarseDigest`] unit-graph source and post-graph `MacroFiles` rows (rules 21 and 60).
-pub(crate) fn seal_part_source_with_files<'s>(
-    snap: Snapshot<'s>,
-    graph_source: CoarseDigest,
-    macro_files_digest: ContentId,
-    subject: ContentId,
-) -> KeyProof<'s, MacroGrain> {
-    let domain_subject = ContentId::of(SOURCE_DOMAIN, &subject.0);
-    let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), domain_subject);
-    let _ = tracked.read(GRAPH_SOURCE_FACT_TAG, subject, |_| ((), graph_source.as_content_id()));
-    let _ = tracked.read(MACRO_FILES_FACT_TAG, subject, |_| ((), macro_files_digest));
-    tracked.seal(domain_subject)
+impl ModuleSource<'_> {
+    pub(crate) fn seal<'s>(self, snap: Snapshot<'s>, graph: CoarseDigest, subject: ContentId) -> KeyProof<'s, MacroGrain> {
+        use crate::script_modules::SOURCE_DOMAIN as SCRIPT_DOMAIN;
+        let (domain, extra) = match self {
+            Self::Macro => (SOURCE_DOMAIN, None),
+            Self::MacroFiles(files) => (SOURCE_DOMAIN, Some((FILES_FACT_TAG, files))),
+            Self::ScriptClosure(files) => (SCRIPT_DOMAIN, Some((FILES_FACT_TAG, files))),
+            Self::ScriptProbes(hex) => (SCRIPT_DOMAIN, Some((DEP_PROBES_FACT_TAG, ContentId::of(SCRIPT_DOMAIN, hex.as_bytes())))),
+        };
+        let domain_subject = ContentId::of(domain, &subject.0);
+        let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), domain_subject);
+        let _ = tracked.read(GRAPH_SOURCE_FACT_TAG, subject, |_| ((), graph.as_content_id()));
+        if let Some((tag, digest)) = extra {
+            let _ = tracked.read(tag, subject, |_| ((), digest));
+        }
+        tracked.seal(domain_subject)
+    }
+
+    pub(crate) fn key(self, graph: ContentId, subject: ContentId) -> ContentId {
+        scope(|snap| {
+            let proof = self.seal(snap, CoarseDigest::new(graph), subject);
+            let key = proof.key();
+            proof.discard();
+            key
+        })
+    }
 }
 
 /// Seals a proc-macro `MacroModule` task key proof under [`MacroGrain`] mixing in the dependency
@@ -466,7 +475,7 @@ pub(crate) fn parts_of_subjects<'s>(graph_source: ContentId, subjects: impl Iter
     let mut parts = with alloc = alloc { crate::guarded::Scratch::new() };
     scope(|snap| {
         for subject in subjects {
-            let proof = seal_part_source(snap, coarse_graph, subject);
+            let proof = ModuleSource::Macro.seal(snap, coarse_graph, subject);
             let source = proof.key();
             proof.discard();
             with alloc = alloc { parts.push((Name::new(Kind::MacroModule, subject), source)); }
@@ -481,13 +490,7 @@ pub(crate) fn parts_of_subjects<'s>(graph_source: ContentId, subjects: impl Iter
 /// (`macro_files::rows_digest`): covers both the unit graph and the post-graph `MacroFiles`
 /// rows of `[patch.*]` path deps reached by actual proc-macro crates (rules 21 and 60).
 pub(crate) fn part_source_with_files(graph_source: ContentId, macro_files_digest: ContentId, subject: ContentId) -> ContentId {
-    let coarse_graph = CoarseDigest::new(graph_source);
-    scope(|snap| {
-        let proof = seal_part_source_with_files(snap, coarse_graph, macro_files_digest, subject);
-        let key = proof.key();
-        proof.discard();
-        key
-    })
+    ModuleSource::MacroFiles(macro_files_digest).key(graph_source, subject)
 }
 
 /// Mixes the dependency build-script probe/pin digest (`probes_hex`) into a proc-macro
@@ -822,12 +825,30 @@ pub(crate) fn run<'b>(
 #[cfg(test)]
 mod tracked_key_tests {
     use super::{
-        part_source_with_dep_probes, part_source_with_files, parts_of_subjects, seal_part_source,
-        seal_part_source_with_files, subject_of,
+        ModuleSource, part_source_with_dep_probes, part_source_with_files, parts_of_subjects, subject_of,
     };
     use blaze_ids::ContentId;
     use blaze_keyed::proof::scope;
     use blaze_keyed::tracked::CoarseDigest;
+
+    #[test]
+    fn module_sources_separate_producers_and_probe_facts() {
+        let graph = ContentId::of("test graph", b"graph");
+        let subject = ContentId::of("test subject", b"shared");
+        let files = ContentId::of(crate::script_modules::SOURCE_DOMAIN, b"probe");
+        let closure = crate::script_modules::part_source(graph, subject, files);
+        let probes = crate::script_modules::part_source_with_dep_probes(graph, subject, "probe");
+        // Same graph, subject and file digest. Only the producer domain differs.
+        assert_ne!(part_source_with_files(graph, files, subject), closure);
+        // Same producer and answer digest. Only the fact tag differs.
+        assert_ne!(closure, probes);
+        scope(|snap| {
+            let proof = ModuleSource::ScriptProbes("probe").seal(snap, CoarseDigest::new(graph), subject);
+            assert_eq!(proof.read_count(), 2);
+            assert_eq!(proof.key(), probes);
+            proof.discard();
+        });
+    }
 
     #[test]
     fn macro_part_sources_seal_macro_grain_proofs_with_coarse_graph() {
@@ -848,12 +869,12 @@ mod tracked_key_tests {
         assert_ne!(part_source_with_dep_probes(wf_a, "p1"), part_source_with_dep_probes(wf_a, "p2"));
 
         scope(|snap| {
-            let p1 = seal_part_source(snap, CoarseDigest::new(graph_a), sub);
+            let p1 = ModuleSource::Macro.seal(snap, CoarseDigest::new(graph_a), sub);
             assert_eq!(p1.read_count(), 1);
             assert_eq!(p1.key(), parts_a[0].1);
             p1.discard();
 
-            let p2 = seal_part_source_with_files(snap, CoarseDigest::new(graph_a), files_a, sub);
+            let p2 = ModuleSource::MacroFiles(files_a).seal(snap, CoarseDigest::new(graph_a), sub);
             assert_eq!(p2.read_count(), 2);
             assert_eq!(p2.key(), wf_a);
             p2.discard();

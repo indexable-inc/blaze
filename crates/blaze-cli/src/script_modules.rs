@@ -13,11 +13,10 @@
 
 use blaze_drive::{Kind, Name, Task, TaskFailure, Why};
 use blaze_ids::ContentId;
-use blaze_keyed::proof::{Snapshot, scope};
-use blaze_keyed::tracked::{CoarseDigest, KeyProof, MacroGrain, Tracked};
 use bstd::cx::Cx;
 
 use crate::CliError;
+use crate::macros::ModuleSource;
 use crate::work::{Did, Made, held_str};
 
 use crate::scripts::RanAs;
@@ -37,7 +36,7 @@ const SUBJECT_DOMAIN: &str = "blaze-cli build-script module subject 5";
 // task records (Rule 21).
 // "9": source-first admission and complete Cargo directives for audited patches.
 // "10": audited build-dependency closures and isolated source attempts on warm modules.
-const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 10";
+pub(crate) const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 10";
 const OUT_DOMAIN: &str = "blaze-cli build-script module out 2";
 
 /// The rule a lookup's failure names.
@@ -69,57 +68,13 @@ pub(crate) fn module_out(digest: &str) -> ContentId {
     ContentId::of(OUT_DOMAIN, digest.trim().as_bytes())
 }
 
-/// Tracked read tags for build-script module source keys under [`MacroGrain`].
-const GRAPH_SOURCE_FACT_TAG: u16 = 1;
-const CLOSURE_FACT_TAG: u16 = 2;
-const DEP_PROBES_FACT_TAG: u16 = 3;
-
-/// Seals a build-script module lookup's key proof under [`MacroGrain`] in snapshot `'s`, folding
-/// the explicit [`CoarseDigest`] graph source and checkout `closure` digest through [`Tracked`]
-/// (rule 21).
-pub(crate) fn seal_part_source<'s>(
-    snap: Snapshot<'s>,
-    graph_source: CoarseDigest,
-    subject: ContentId,
-    closure: ContentId,
-) -> KeyProof<'s, MacroGrain> {
-    let domain_subject = ContentId::of(SOURCE_DOMAIN, &subject.0);
-    let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), domain_subject);
-    let _ = tracked.read(GRAPH_SOURCE_FACT_TAG, subject, |_| ((), graph_source.as_content_id()));
-    let _ = tracked.read(CLOSURE_FACT_TAG, subject, |_| ((), closure));
-    tracked.seal(domain_subject)
-}
-
 /// The lookup's part source: the graph's source (which holds the module store's listing and the
 /// script's own files, units.rs `lay`), the subject, and `closure`, the files digest of the
 /// checkout path packages the script's package reaches in `Cargo.lock` (units.rs
 /// `script_closure_digests`): every input the module is compiled from (rule 21). Made by names.rs
 /// `Names::script_module_source` alone, which holds the digests.
 pub(crate) fn part_source(graph_source: ContentId, subject: ContentId, closure: ContentId) -> ContentId {
-    let coarse_graph = CoarseDigest::new(graph_source);
-    scope(|snap| {
-        let proof = seal_part_source(snap, coarse_graph, subject, closure);
-        let key = proof.key();
-        proof.discard();
-        key
-    })
-}
-
-/// Seals a build-script module lookup's key proof under [`MacroGrain`] when its host-unit closure
-/// executes dependency build scripts, folding both the explicit [`CoarseDigest`] graph/closure
-/// source and the dependency-probe identity digest through [`Tracked`] (rules 21 and 60).
-pub(crate) fn seal_part_source_with_dep_probes<'s>(
-    snap: Snapshot<'s>,
-    graph_source: CoarseDigest,
-    subject: ContentId,
-    probes_hex: &str,
-) -> KeyProof<'s, MacroGrain> {
-    let domain_subject = ContentId::of(SOURCE_DOMAIN, &subject.0);
-    let probes_digest = ContentId::of(SOURCE_DOMAIN, probes_hex.as_bytes());
-    let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), domain_subject);
-    let _ = tracked.read(GRAPH_SOURCE_FACT_TAG, subject, |_| ((), graph_source.as_content_id()));
-    let _ = tracked.read(DEP_PROBES_FACT_TAG, subject, |_| ((), probes_digest));
-    tracked.seal(domain_subject)
+    ModuleSource::ScriptClosure(closure).key(graph_source, subject)
 }
 
 /// The lookup's part source when the build script's host-unit closure executes
@@ -130,13 +85,7 @@ pub(crate) fn part_source_with_dep_probes(
     subject: ContentId,
     probes_hex: &str,
 ) -> ContentId {
-    let coarse_graph = CoarseDigest::new(graph_source);
-    scope(|snap| {
-        let proof = seal_part_source_with_dep_probes(snap, coarse_graph, subject, probes_hex);
-        let key = proof.key();
-        proof.discard();
-        key
-    })
+    ModuleSource::ScriptProbes(probes_hex).key(graph_source, subject)
 }
 
 /// A module lookup a crate's script reads: its subject, the world index of the crate reading
@@ -440,7 +389,7 @@ mod tests {
     /// (so the lookup runs again). And two closures under one graph source never share a source.
     #[test]
     fn a_closure_edit_moves_the_lookup_s_source_and_not_its_subject() {
-        use super::{part_source, part_source_with_dep_probes, seal_part_source};
+        use super::{part_source, part_source_with_dep_probes, ModuleSource};
         use blaze_ids::ContentId;
         use blaze_keyed::proof::scope;
         use blaze_keyed::tracked::CoarseDigest;
@@ -457,7 +406,7 @@ mod tests {
             "distinct probe digests move the lookup's source"
         );
         scope(|snap| {
-            let proof = seal_part_source(snap, CoarseDigest::new(graph), one, before);
+            let proof = ModuleSource::ScriptClosure(before).seal(snap, CoarseDigest::new(graph), one);
             assert_eq!(proof.read_count(), 2);
             assert_eq!(proof.key(), part_source(graph, one, before));
             proof.discard();
