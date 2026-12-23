@@ -388,6 +388,7 @@ pub const Gap = error{
     GapTupleLayout,
     GapType,
     GapTypeDepth,
+    GapTypeInfo,
     GapTypeNameConstant,
     GapTypeNamePattern,
     GapUndecidedTrait,

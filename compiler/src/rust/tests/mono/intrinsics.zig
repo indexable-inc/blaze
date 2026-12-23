@@ -444,3 +444,50 @@ test "rust.code barriers and hints are the instructions that rustc emits" {
         try std.testing.expectError(case[0], @import("../../compile.zig").single(a, source, null, &product));
     }
 }
+
+test "rust.code reflected kinds carry dynamic predicate identities" {
+    try @import("../programs.zig").expectSource(reflective ++
+        \\struct Trait { ty: Id, auto: bool }
+        \\struct Predicate(Trait);
+        \\struct Dyn(&'static [Predicate]);
+        \\struct Str {}
+        \\enum Kind { Tuple, Array, Slice, DynTrait(Dyn), Struct, Enum, Union, Bool, Char, Int, Float, Str(Str), Reference, Pointer, FnPtr, Other }
+        \\struct Info { kind: Kind }
+        \\#[rustc_intrinsic] const fn type_id_type_of(id: Id) -> Info;
+        \\#[rustc_intrinsic] const fn type_id_size_of(id: Id) -> Opt<usize>;
+        \\#[rustc_intrinsic] const fn type_id_is_signed(id: Id) -> bool;
+        \\const fn probe() -> i32 {
+        \\    if !type_id_is_signed(type_id::<i16>()) || type_id_is_signed(type_id::<bool>()) { return 1; }
+        \\    match type_id_size_of(type_id::<u64>()) { Opt::S(8) => (), _ => return 2 }
+        \\    match type_id_size_of(type_id::<dyn Shape>()) { Opt::N => (), _ => return 3 }
+        \\    match type_id_type_of(type_id::<W<u8>>()).kind { Kind::Struct => (), _ => return 4 }
+        \\    match type_id_type_of(type_id::<dyn Shape>()).kind {
+        \\        Kind::DynTrait(d) => {
+        \\            if d.0[0].0.auto { return 5; }
+        \\            let i: &[u64;2] = unsafe { transmute(&d.0[0].0.ty) };
+        \\            if (i[0] as u128 | ((i[1] as u128) << 64)) == id::<dyn Shape>() { 37 } else { 6 }
+        \\        }
+        \\        _ => 7,
+        \\    }
+        \\}
+        \\const K: i32 = probe();
+        \\fn f() -> i32 { K }
+    , 37);
+}
+
+test "rust.code reflected vtables require an impl independent of erased lifetimes" {
+    try @import("../programs.zig").expectSource(reflective ++
+        \\#[lang="unsize"] trait Unsize<T:PointeeSized>: PointeeSized {}
+        \\impl Shape for i32 {}
+        \\impl Shape for &'static u8 {}
+        \\struct Metadata(*const ());
+        \\#[rustc_intrinsic] const fn type_id_vtable(source:Id, target:Id)->Opt<Metadata>;
+        \\const fn has<T>() -> bool {
+        \\    match type_id_vtable(type_id::<T>(), type_id::<dyn Shape>()) {
+        \\        Opt::S(_) => true, Opt::N => false,
+        \\    }
+        \\}
+        \\const K: bool = has::<i32>() && !has::<u32>() && !has::<&'static u8>();
+        \\fn f() -> i32 { if K { 37 } else { 0 } }
+    , 37);
+}
