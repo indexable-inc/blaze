@@ -111,8 +111,8 @@ const Walk = struct {
         const found = for (0..w.here.len) |_| {
             if (w.here[at] != NONE) break w.here[at];
             const preds = w.f.predsOf(at);
-            // The old definition dominated the use, so every way up ends at one.
-            std.debug.assert(preds.len != 0);
+            // The old definition dominated the use, so every way up ends at one, or in a block that lost its last way in.
+            if (preds.len == 0) break defs.value;
             if (preds.len != 1) {
                 const id: Id = w.base + @as(Id, @intCast(w.phis.items.len));
                 const inputs = try w.a.alloc(Id, preds.len);

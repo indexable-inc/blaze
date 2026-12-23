@@ -30,7 +30,10 @@ pub fn fits(f: *const F, tree: *const ssa.DomInfo, over: Block) bool {
 }
 
 fn header(f: *const F, tree: *const ssa.DomInfo, b: Block) bool {
-    for (f.predsOf(b)) |from| if (tree.dominates(b, from)) return true;
+    for (f.predsOf(b)) |from| {
+        // A copy that this run made is no way back: none is made of a header, and none goes to one.
+        if (from < tree.tin.len and tree.dominates(b, from)) return true;
+    }
     return false;
 }
 
