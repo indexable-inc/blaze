@@ -118,6 +118,8 @@ pub const Machine = struct {
     alignment: u32 = 1,
     refs: []Ref,
     frame: u32,
+    /// The compiler chose the instruction, for a vendor intrinsic. Only its registers change.
+    vendor: bool = false,
 
     pub const Ref = struct {
         /// The byte where the instruction (aarch64) or its four-byte field (x86-64) starts.

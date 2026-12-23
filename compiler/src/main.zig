@@ -122,7 +122,7 @@ fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
 /// One line a command, so that two branches can each add one.
 const help =
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
-    "blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\n" ++
+    "blaze build [DIR | FILE.rs] [--bin NAME | --module NAME] [--target TRIPLE] [-o PATH]\n" ++
     pkgs_usage ++ "\n" ++
     run_usage ++ "\n  LIST = none or a comma-separated subset of files,network,clock,environment,process,random\n" ++
     repl_cmd.usage ++ "\n" ++
@@ -161,7 +161,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         return commands.world(io, o, stdout, stderr);
     }
     if (eq(cmd, "build")) {
-        const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]", .{});
+        const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR | FILE.rs] [--bin NAME | --module NAME] [--target TRIPLE] [-o PATH]", .{});
         const status = try commands.buildRows(io, o, stderr, &rows);
         try rows.hint(stderr, json, ci);
         return status;

@@ -24,6 +24,7 @@ const ProgramImage = @import("program_image.zig").Program;
 const library_names = @import("library_names.zig");
 const Team = @import("../fast/team.zig").Team;
 const ids = @import("../rust/ids.zig");
+const Def = ids.Def;
 const archives = @import("archives.zig");
 const mono = @import("../rust/mono/mod.zig");
 const confined = @import("confined.zig");
@@ -606,6 +607,8 @@ pub const BuildOptions = struct {
     single_package: bool = false,
     dir: S = ".",
     bin: ?S = null,
+    /// Only the code of this `#[blaze::module]` function, for a running program.
+    module: ?S = null,
     output: ?S = null,
     /// Without it, this machine.
     target: ?Target = null,
@@ -635,7 +638,7 @@ pub const BuildOptions = struct {
                 o.target = Target.parse(args[i]) orelse return null;
                 continue;
             }
-            const value: *?S = if (std.mem.eql(u8, arg, "--bin")) &o.bin else if (std.mem.eql(u8, arg, "-o")) &o.output else {
+            const value: *?S = if (std.mem.eql(u8, arg, "--bin")) &o.bin else if (std.mem.eql(u8, arg, "--module")) &o.module else if (std.mem.eql(u8, arg, "-o")) &o.output else {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
                 given = true;
                 o.dir = arg;
@@ -645,7 +648,7 @@ pub const BuildOptions = struct {
             if (i == args.len or value.* != null) return null;
             value.* = args[i];
         }
-        return o;
+        return if (o.bin != null and o.module != null) null else o;
     }
 };
 
@@ -666,6 +669,7 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, rows: ?*Rows) !u8 {
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
     defer if (made.library) |l| done(l, w, o.stays);
     for (made.programs) |file| try w.print("built {s}\n", .{file});
+    for (made.modules) |file| try w.print("built {s}\n", .{file});
     try w.flush();
     return made.status;
 }
@@ -954,6 +958,8 @@ pub const Made = struct {
     programs: []const S = &.{},
     /// The package's own programs, which `programs` start when they are tests.
     started: []const S = &.{},
+    /// Code for running programs, one file for each `#[blaze::module]` function.
+    modules: []const S = &.{},
     plan: ?session.Plan = null,
     times: Times = .{},
     library: ?*Library = null,
@@ -974,32 +980,38 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    var built: Built = .{ .what = try std.fmt.allocPrint(a, "{s}{t} {} {} {} {s} {s}", .{ if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "" }) };
+    var built: Built = .{ .what = try std.fmt.allocPrint(a, "{s}{t} {} {} {} {s} {s} {s}", .{ if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "", o.module orelse "" }) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.limits.len != 0 or o.caps_default != null;
     const from: From = if (lib == null and o.output == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
-        if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started };
+        if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
         if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });
         try notDone(a, w, "built", o.dir, err);
         return .{ .status = 2 };
     };
     errdefer if (l.library) |x| keep(x, w);
     try report.writeRows(a, w, l.dir, l.name, l.report, o.rows);
+    // Also after an error: whoever waits for a module tries again when one of these files changes.
+    if (o.module) |name| if (l.settling) |s| for (l.package.roots) |i| {
+        const u = l.package.plan.units[i];
+        if (ownLibrary(&u, l.dir)) try writeInputs(a, io, try placeFor(a, io, l.dir, try std.fmt.allocPrint(a, "{s}/target/blaze/{s}.{s}.inputs", .{ l.dir, u.crate_name, name })), s.witness);
+    };
     if (l.own.status != 0) return .{ .status = l.own.status, .stopped = l.own.stopped, .plan = l.package.plan, .library = l.library };
     if (l.report.status() != 0 and !o.each) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
     const clean = try cleanUnits(a, &l.package.plan, l.report.clean);
     var bins: std.ArrayList(usize) = .empty;
     var starts = false;
     for (l.package.plan.units, 0..) |u, i| {
-        if (u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
+        if (o.module != null or u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
         if (o.bin) |name| if (!std.mem.eql(u8, name, u.target.name)) continue;
         starts = starts or u.target.kind == .@"test";
         try bins.append(a, i);
     }
-    if (bins.items.len == 0) {
-        if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no {s} to build\n", .{ l.dir, if (o.tests) "tests" else "program" });
+    const entries: []const Def = if (o.tests or o.bin != null) &.{} else try moduleEntries(a, l.db, &l.package, l.dir, o.module);
+    if (bins.items.len == 0 and entries.len == 0) {
+        if (o.module) |name| try w.print("there is no `#[blaze::module]` function `{s}` in {s}\n", .{ name, l.dir }) else if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no {s} to build\n", .{ l.dir, if (o.tests) "tests" else "program" });
         // As for cargo, a package without tests has passed them.
         const none = o.tests and o.bin == null;
         if (!none) if (o.rows) |result| try result.add(.{ .crate = o.bin orelse l.name, .file = l.dir, .code = "missing_target", .message = "no matching program to build" });
@@ -1007,8 +1019,12 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     }
     const asked = bins.items.len;
     if (starts) for (l.package.plan.units, 0..) |u, i| if (u.target.kind == .bin and !u.harness) try bins.append(a, i);
-    if (o.output != null and asked != 1) {
-        try w.writeAll("-o names one program, but the package has several: add --bin NAME\n");
+    if (entries.len != 0 and !executable.loads(target)) {
+        try w.print("not built: `{s}`: a module can be built for {s} only\n", .{ l.db.crates[entries[0].crate].text(l.db.crates[entries[0].crate].row(entries[0]).name), Target.aarch64_macos.triple() });
+        return .{ .status = 2, .plan = l.package.plan, .library = l.library };
+    }
+    if (o.output != null and asked + entries.len != 1) {
+        try w.writeAll("-o names one file, but the package has several: add --bin NAME or --module NAME\n");
         return .{ .status = 1, .library = l.library };
     }
     if (l.library) |x| if (x.dependencies) |*d| d.settle(general) catch |err| try w.print("the bodies of the dependencies stay in memory: {t}\n", .{err});
@@ -1024,7 +1040,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         const own = l.package.plan.units[i].target;
         const name = if (l.package.plan.units[i].harness) try testsOf(a, own) else own.name;
         const policy: ?caps.Policy = if (audit_caps) .{ .limits = o.limits, .default = o.caps_default, .plan = &l.package.plan, .root = i } else null;
-        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy) orelse {
+        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, null) orelse {
             status = 2;
             continue;
         };
@@ -1035,20 +1051,77 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         const out = (if (at < asked) o.output else null) orelse blk: {
             // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.
             const place = if (l.package.plan.units[i].harness) try std.fs.path.join(a, &.{ "deps", name }) else name;
-            const file = try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple());
-            try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(file).?);
-            // The package's own scripts and macros do not depend on what is in there.
-            Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ l.dir, "target", "CACHEDIR.TAG" }), .data = "Signature: 8a477f597d28d172789f06886806bc55\n# blaze and cargo can make all of this again.\n", .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
-            break :blk file;
+            break :blk try placeFor(a, io, l.dir, try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple()));
         };
         try p.image.write(a, io, out, p.product.entry, name);
         if (at < asked and o.tests) try passed.note(a, io, out, p.tests);
         times.write += now() - start;
         try (if (at < asked) &made else &started).append(a, out);
     }
+    var modules: std.ArrayList(S) = .empty;
+    for (entries) |d| {
+        const root = l.db.crates[d.crate];
+        const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ root.options.name, root.text(root.row(d).name) });
+        const p = try checkedProgram(a, io, home, target, l.db, root, workers, w, &stopped, &shelf, null, d) orelse {
+            status = 2;
+            continue;
+        };
+        times.lower += p.lower_ns;
+        times.native += p.native_ns;
+        const start = now();
+        const out = o.output orelse try placeFor(a, io, l.dir, try std.fmt.allocPrint(a, "{s}/target/blaze/{s}.dylib", .{ l.dir, name }));
+        try p.image.writeLibrary(a, io, out, p.product.loads.?.functions, &mono.loaded.given, name);
+        times.write += now() - start;
+        try modules.append(a, out);
+    }
     // Nobody notes the archives and the system's libraries that a script asked for.
-    if (status == 0 and !linked) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
-    return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .plan = l.package.plan, .times = times, .library = l.library };
+    if (status == 0 and !linked) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
+    return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
+}
+
+/// What a build read or looked for, one file on each line: its size, inode, and times of change in nanoseconds, or `-`
+/// where nothing was, then its path. `crates/blaze-live` compares them with what is there.
+fn writeInputs(a: A, io: Io, out: S, w: *const files.Witness) !void {
+    var text: std.ArrayList(u8) = .empty;
+    for (w.files.keys(), w.files.values()) |file, is| {
+        if (is) |x| {
+            try text.print(a, "{d} {d} {d} {d} {s}\n", .{ x.size, x.inode, @as(i128, @bitCast(x.mtime)), @as(i128, @bitCast(x.ctime)), file });
+        } else try text.print(a, "- {s}\n", .{file});
+    }
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = out, .data = text.items });
+}
+
+/// `file` in the folder of what is built, which is there afterwards.
+fn placeFor(a: A, io: Io, dir: S, file: S) !S {
+    try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(file).?);
+    // The package's own scripts and macros do not depend on what is in there.
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "target", "CACHEDIR.TAG" }), .data = "Signature: 8a477f597d28d172789f06886806bc55\n# blaze and cargo can make all of this again.\n", .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
+    return file;
+}
+
+/// Not one that a package in `dir` only uses.
+fn ownLibrary(u: *const project.Unit, dir: S) bool {
+    const at = u.package.dir;
+    return u.target.kind == .lib and !u.harness and std.mem.startsWith(u8, at, dir) and (at.len == dir.len or at[dir.len] == '/');
+}
+
+/// The `#[blaze::module]` functions of the package's own libraries, or the one with this name.
+fn moduleEntries(a: A, db: *session.Database, p: *const project.Package, dir: S, only: ?S) ![]const Def {
+    var q = db.worker(a, 0);
+    var out: std.ArrayList(Def) = .empty;
+    for (p.roots) |i| {
+        const u = p.plan.units[i];
+        if (!ownLibrary(&u, dir)) continue;
+        const root = p.plan.built[i] orelse continue;
+        for (root.rows.items(.kind), 0..) |kind, n| {
+            if (kind != .fn_ and kind != .assoc_fn) continue;
+            const d = try Def.init(root.options.id, @intCast(n));
+            if (!(try q.marks(d)).contains(.module)) continue;
+            if (only) |name| if (!std.mem.eql(u8, name, root.text(root.row(d).name))) continue;
+            try out.append(a, d);
+        }
+    }
+    return out.items;
 }
 
 /// The targets of `dir` whose tests their own `main` runs. We build none of them.
@@ -1095,10 +1168,10 @@ pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: e
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
 pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf) !?Program {
-    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null);
+    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null, null);
 }
 
-fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy) !?Program {
+fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy, entry: ?Def) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
         try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
@@ -1107,7 +1180,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const start = now();
     var absent: ?archives.Missing = null;
     const linked = try archives.find(a, io, root, target.convention(), &absent);
-    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .audit_caps = policy != null };
+    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
     if (absent) |x| {
         if (x.static) {
             try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
@@ -1123,6 +1196,14 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     // The program is made in any case, so this only costs the next build time.
     if (place) |p| instances.Shelf.close(p, a, refused == null) catch |err| try w.print("the next build makes the functions of `{s}` again, because their file is not written: {t}\n", .{ root.options.name, err });
     if (refused) |err| {
+        if (entry != null) {
+            try w.print("not built: {s}\n", .{product.fault orelse @errorName(err)});
+            if (product.at != Def.none and !product.at.isMade()) if (try db.crates[product.at.crate].find(db.crates[product.at.crate].row(product.at).place, null)) |at| {
+                if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
+                try w.print(" --> {s}:{d}\n", .{ at.file, at.line() });
+            };
+            return null;
+        }
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
     }
@@ -1225,7 +1306,8 @@ test "rust.check build options name one directory, one program and one output" {
     try t.expectEqualStrings("x", o.bin.?);
     try t.expectEqualStrings("y", o.output.?);
     try t.expectEqual(.aarch64_linux, BuildOptions.parse(&.{ "--target", "aarch64-unknown-linux-gnu" }).?.target.?);
-    for ([_][]const S{ &.{ "a", "b" }, &.{"--bin"}, &.{"--release"}, &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" } }) |bad| try t.expect(BuildOptions.parse(bad) == null);
+    try t.expectEqualStrings("step", BuildOptions.parse(&.{ "app", "--module", "step" }).?.module.?);
+    for ([_][]const S{ &.{ "--bin", "x", "--module", "y" }, &.{ "a", "b" }, &.{"--bin"}, &.{"--release"}, &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" } }) |bad| try t.expect(BuildOptions.parse(bad) == null);
 }
 
 test "rust.check workspace checks all targets and dependencies, separating faults from gaps" {
