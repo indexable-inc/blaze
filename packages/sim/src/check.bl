@@ -44,20 +44,55 @@ mod board_tests;
 #[cfg(test)]
 mod tests;
 
+/// Keep a test's typed cause available for inspection until the runner prints it.
+#[derive(Debug)]
+pub struct Report<E> {
+    pub cause: E,
+    path: String,
+}
+
+impl<E> From<E> for Report<E> {
+    fn from(cause: E) -> Self {
+        Self { cause, path: String::new() }
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for Report<E> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}{}", self.cause, self.path)
+    }
+}
+
+/// A failed operation in the setup of either kind of simulation.
+#[derive(Debug)]
+pub struct Harness(String);
+
+impl From<Harness> for Broke {
+    fn from(error: Harness) -> Self {
+        Self::Harness(error.0)
+    }
+}
+
+impl<E> From<Harness> for Broken<E> {
+    fn from(error: Harness) -> Self {
+        Self::Harness(error.0)
+    }
+}
+
 /// Turn a failed operation into a harness failure. Pass an inexpensive
 /// value or `format_args!` so success never formats the context.
 pub trait Context<T> {
-    fn context(self, value: impl fmt::Display) -> Result<T, Broke>;
-    fn harness(self) -> Result<T, Broke>;
+    fn context(self, value: impl fmt::Display) -> Result<T, Harness>;
+    fn harness(self) -> Result<T, Harness>;
 }
 
 impl<T, E: fmt::Display> Context<T> for Result<T, E> {
-    fn context(self, value: impl fmt::Display) -> Result<T, Broke> {
-        self.map_err(|cause| Broke::Harness(format!("{value}: {cause}")))
+    fn context(self, value: impl fmt::Display) -> Result<T, Harness> {
+        self.map_err(|cause| Harness(format!("{value}: {cause}")))
     }
 
-    fn harness(self) -> Result<T, Broke> {
-        self.map_err(|cause| Broke::Harness(cause.to_string()))
+    fn harness(self) -> Result<T, Harness> {
+        self.map_err(|cause| Harness(cause.to_string()))
     }
 }
 
@@ -88,12 +123,32 @@ impl<R> RecordFrame for R {
     default fn record(&mut self, _: &str, _: &Location<'_>) {}
 }
 
+fn frame(text: &mut String, function: &str, at: &Location<'_>) {
+    use core::fmt::Write;
+    // Writing static strings and integers into a String cannot fail.
+    write!(text, "\n  at {function} ({at})").expect("String accepts every frame");
+}
+
+impl<T, E> RecordFrame for Result<T, Report<E>> {
+    fn record(&mut self, function: &str, at: &Location<'_>) {
+        if let Err(report) = self {
+            frame(&mut report.path, function, at);
+        }
+    }
+}
+
+impl<T, E> RecordFrame for Result<T, Broken<E>> {
+    fn record(&mut self, function: &str, at: &Location<'_>) {
+        if let Err(Broken::Harness(text)) = self {
+            frame(text, function, at);
+        }
+    }
+}
+
 impl<T> RecordFrame for Result<T, Broke> {
     fn record(&mut self, function: &str, at: &Location<'_>) {
-        use core::fmt::Write;
         if let Err(Broke::Harness(text) | Broke::Oracle(text)) = self {
-            // Writing static strings and integers into a String cannot fail.
-            write!(text, "\n  at {function} ({at})").expect("String accepts every frame");
+            frame(text, function, at);
         }
     }
 }

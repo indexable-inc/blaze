@@ -113,7 +113,7 @@ pub mod unified;
 #[cfg(test)]
 mod tests;
 
-pub use check::{Context, Outcome, case, check, check_given, search};
+pub use check::{Context, Harness, Outcome, Report, case, check, check_given, search};
 /// Run a property in a plain `#[test]` using the same configuration and caller location as `check`.
 /// Name the test `kind_simulation` inside a module named after the property for tier selection.
 pub use check::check as check_prop;
