@@ -694,8 +694,12 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
     try std.testing.expect(c.lookup(c.table.root, .values, try c.intern("private_item")) == null);
     try std.testing.expectEqual(1, c.builtins.attributes.opaque_defs.count());
     try std.testing.expectEqual(4, std.mem.countScalar(@import("../defs.zig").Kind, c.rows.items(.kind), .impl));
-    try std.testing.expect(c.output(c.builtins.attributes.alloc_error.?) != null);
+    const failure = c.expansion(c.builtins.attributes.alloc_error.?) orelse return error.MissingShim;
     const b = c.expansion(c.builtins.attributes.allocator.?) orelse return error.MissingShim;
+    var uses: std.ArrayList(@import("../gates.zig").Use) = .empty;
+    try @import("../gates.zig").uses(a, &c, &uses);
+    // Their attributes are the compiler's own words, for which no crate needs a gate.
+    for (uses.items) |use| if (use.feature) try std.testing.expect(use.place.buffer != b and use.place.buffer != failure);
     const v = c.view(b);
     var count: usize = 0;
     for (0..v.tokens.text.len()) |i| {
