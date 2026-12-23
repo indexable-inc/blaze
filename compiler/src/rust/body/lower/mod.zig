@@ -68,7 +68,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
             params = try a.alloc(P, nodes.len);
             for (nodes, params) |param, *dest| {
                 dest.* = switch (tr.get(param)) {
-                    .param => |p| try b.pat(p.pat.unwrap() orelse return error.UnknownParameter, true),
+                    .param => |p| try b.pat(p.pat.unwrap() orelse return error.UnknownParameter, .{ .param = true }),
                     .param_self => |p| try b.bindSelf(param, p.by_ref == .no and p.mutability == .mut),
                     else => return error.UnknownParameter,
                 };
@@ -359,11 +359,12 @@ fn Builder(comptime Names: type) type {
         pub fn active(b: *B, list: t.List) Error![]const I {
             return defs.active(b.a, b.names, b.buffer, b.tree().list(list));
         }
-        fn sequence(b: *B, comptime T: type, list: t.List, param: bool) Error!h.Range(T) {
+        const Pattern = struct { param: bool = false };
+        fn sequence(b: *B, comptime T: type, list: t.List, context: if (T == P) Pattern else void) Error!h.Range(T) {
             const nodes = try b.active(list);
             const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len));
             for (nodes, start..) |n, j| {
-                const v = if (T == P) try b.pat(n, param) else try b.expr(n);
+                const v = if (T == P) try b.pat(n, context) else try b.expr(n);
                 b.words.items[j] = @backingInt(v);
             }
             return .{ .start = start, .len = @intCast(nodes.len) };
@@ -384,7 +385,7 @@ fn Builder(comptime Names: type) type {
             const lone = constructor or p.base == .expected or p.base == .lang;
             return .{ .path = .{ .path = p, .value = if (lone) .none else .of(try b.push(i, .{ .path = p })) } };
         }
-        pub fn pat(b: *B, i: I, param: bool) Error!P {
+        pub fn pat(b: *B, i: I, context: Pattern) Error!P {
             if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
@@ -393,9 +394,9 @@ fn Builder(comptime Names: type) type {
                 .pat_macro => {
                     const saved = b.buffer;
                     defer b.buffer = saved;
-                    return b.pat(try b.expand(i), param);
+                    return b.pat(try b.expand(i), context);
                 },
-                .pat_paren => |x| return b.pat(x.pat, param),
+                .pat_paren => |x| return b.pat(x.pat, context),
                 .pat_wild => .wild,
                 .pat_rest => .rest,
                 .pat_never => .never,
@@ -403,27 +404,27 @@ fn Builder(comptime Names: type) type {
                     const r = try b.lookup(i);
                     if (r.res != .local) break :blk try b.unit(i, try b.pathStore(.{ .base = .{ .res = r.res }, .args = &.{}, .rest = &.{} }));
                     const entry = try b.bindings.getOrPut(b.a, r.res.local);
-                    if (!entry.found_existing) entry.value_ptr.* = try b.addLocal(i, b.text(x.name), if (param) .param else .binding);
+                    if (!entry.found_existing) entry.value_ptr.* = try b.addLocal(i, b.text(x.name), if (context.param) .param else .binding);
                     const local = entry.value_ptr.*;
-                    break :blk .{ .bind = .{ .local = local, .mode = x.flags, .sub = if (x.sub == .none) .none else .of(try b.pat(x.sub, param)) } };
+                    break :blk .{ .bind = .{ .local = local, .mode = x.flags, .sub = if (x.sub == .none) .none else .of(try b.pat(x.sub, context)) } };
                 },
                 .pat_path => |x| try b.unit(i, try b.named(x.path)),
                 .pat_lit => |x| .{ .value = try b.expr(x.value) },
                 .pat_range => |x| .{ .range = .{ .start = try b.endpoint(x.start), .end = try b.endpoint(x.end), .closed = x.kind != .half_open } },
-                .pat_ref => |x| .{ .ref = .{ .mutability = @fromBackingInt(@backingInt(x.mutability)), .pat = try b.pat(x.pat, param) } },
-                .pat_deref => |x| .{ .deref = try b.pat(x.pat, param) },
-                .pat_box => |x| .{ .box = try b.pat(x.pat, param) },
-                .pat_tuple => |x| .{ .tuple = try b.sequence(P, x.elems, param) },
-                .pat_slice => |x| .{ .slice = try b.sequence(P, x.elems, param) },
-                .pat_or => |x| .{ .or_ = try b.sequence(P, x.alts, param) },
-                .pat_guard => |x| .{ .guard = .{ .pat = try b.pat(x.pat, param), .cond = try b.expr(x.cond) } },
-                .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.named(x.path), .elems = try b.sequence(P, x.elems, param) } },
+                .pat_ref => |x| .{ .ref = .{ .mutability = @fromBackingInt(@backingInt(x.mutability)), .pat = try b.pat(x.pat, context) } },
+                .pat_deref => |x| .{ .deref = try b.pat(x.pat, context) },
+                .pat_box => |x| .{ .box = try b.pat(x.pat, context) },
+                .pat_tuple => |x| .{ .tuple = try b.sequence(P, x.elems, context) },
+                .pat_slice => |x| .{ .slice = try b.sequence(P, x.elems, context) },
+                .pat_or => |x| .{ .or_ = try b.sequence(P, x.alts, context) },
+                .pat_guard => |x| .{ .guard = .{ .pat = try b.pat(x.pat, context), .cond = try b.expr(x.cond) } },
+                .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.named(x.path), .elems = try b.sequence(P, x.elems, context) } },
                 .pat_struct => |x| blk: {
                     const enabled = try b.active(x.fields);
                     const start = try reserve(h.FieldPat, b.a, &b.pattern_fields, @intCast(enabled.len));
                     for (enabled, start..) |n, j| {
                         const f = tr.as(.pat_field, n);
-                        const v = try b.pat(f.pat, param);
+                        const v = try b.pat(f.pat, context);
                         b.pattern_fields.items[j] = .{ .name = b.text(f.name), .pat = v };
                     }
                     break :blk .{ .struct_ = .{ .path = try b.named(x.path), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .rest = x.rest == .yes } };
@@ -495,7 +496,7 @@ fn Builder(comptime Names: type) type {
                         if (s.is_super == .yes) if (init.unwrap()) |v| {
                             init = .of(try b.push(n, .{ .use_temp = v }));
                         };
-                        break :blk .{ .let = .{ .pat = try b.pat(s.pat, false), .ty = try b.optType(s.ty), .init = init, .else_ = try b.opt(s.else_) } };
+                        break :blk .{ .let = .{ .pat = try b.pat(s.pat, .{}), .ty = try b.optType(s.ty), .init = init, .else_ = try b.opt(s.else_) } };
                     },
                     .stmt_expr, .stmt_macro => blk: {
                         const is_macro = tr.tag(n) == .stmt_macro;
@@ -577,7 +578,7 @@ fn Builder(comptime Names: type) type {
             } else {
                 const s = tr.as(.stmt_let, node);
                 const init = try b.expr(s.init);
-                const pat_ = try b.pat(s.pat, false);
+                const pat_ = try b.pat(s.pat, .{});
                 // A constant's name is a pattern that binds nothing.
                 if (b.pats.items[@backingInt(pat_)] != .bind) return error.PatternSyntax;
                 values[n] = b.pats.items[@backingInt(pat_)].bind.local;
@@ -623,21 +624,21 @@ fn Builder(comptime Names: type) type {
                 .expr_cast => |x| .{ .cast = .{ .value = try b.expr(x.value), .ty = try b.tyNode(x.ty) } },
                 .expr_call => |x| {
                     if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) if (try b.legacyCall(i, x)) |e| return e;
-                    return b.call(i, .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } });
+                    return b.call(i, .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, {}) } });
                 },
-                .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, false) } }),
+                .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, {}) } }),
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },
                 .expr_if => |x| .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.then), .else_ = try b.opt(x.else_) } },
-                .expr_let => |x| .{ .let_ = .{ .pat = try b.pat(x.pat, false), .value = try b.expr(x.value) } },
+                .expr_let => |x| .{ .let_ = .{ .pat = try b.pat(x.pat, .{}), .value = try b.expr(x.value) } },
                 .expr_match => |x| blk: {
                     const value = try b.expr(x.value);
                     const enabled = try b.active(x.arms);
                     const start = try reserve(h.Arm, b.a, &b.arms, @intCast(enabled.len));
                     for (enabled, start..) |n, j| {
                         const arm = tr.as(.arm, n);
-                        const v: h.Arm = .{ .pat = try b.pat(arm.pat, false), .guard = try b.opt(arm.guard), .body = try b.expr(arm.body) };
+                        const v: h.Arm = .{ .pat = try b.pat(arm.pat, .{}), .guard = try b.opt(arm.guard), .body = try b.expr(arm.body) };
                         b.arms.items[j] = v;
                     }
                     break :blk .{ .match = .{ .value = value, .arms = .{ .start = start, .len = @intCast(enabled.len) }, .source = .match } };
@@ -657,8 +658,8 @@ fn Builder(comptime Names: type) type {
                 .expr_break => |x| .{ .break_ = .{ .label = try b.label(i, x.label), .value = try b.opt(x.value) } },
                 .expr_become => |x| .{ .become_ = try b.expr(x.value) },
                 .expr_yield => |x| .{ .yield_ = try b.opt(x.value) },
-                .expr_tuple => |x| .{ .tuple = try b.sequence(E, x.elems, false) },
-                .expr_array => |x| .{ .array = try b.sequence(E, x.elems, false) },
+                .expr_tuple => |x| .{ .tuple = try b.sequence(E, x.elems, {}) },
+                .expr_array => |x| .{ .array = try b.sequence(E, x.elems, {}) },
                 .expr_repeat => |x| .{ .repeat = .{ .value = try b.expr(x.value), .len = try b.child(x.len) } },
                 .expr_struct => |x| blk: {
                     const enabled = try b.active(x.fields);

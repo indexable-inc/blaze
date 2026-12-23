@@ -71,7 +71,7 @@ pub fn forLoop(b: anytype, i: I, x: @FieldType(t.Node, "expr_for")) Error!h.Node
     b.scope.target = id;
     defer b.scope.target = old;
     const next = try call(b, i, .next, try b.push(i, .{ .borrow = .{ .value = iter.value, .raw = false, .mutability = .mut } }));
-    const yes = try variant(b, i, .Some, try b.pat(x.pat, false));
+    const yes = try variant(b, i, .Some, try b.pat(x.pat, .{}));
     const no = try b.pushPat(i, .{ .path = .{ .path = try lang(b, .None), .value = .none } });
     const exit = try b.push(i, .{ .break_ = .{ .label = id, .value = .none } });
     const arms = try twoArms(b, yes, try b.expr(x.body), no, exit);
@@ -128,7 +128,7 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     const pats = try b.a.alloc(P, nodes.len);
     for (nodes, params, pats) |n, *out, *pat| {
         const p = b.tree().as(.param, n);
-        pat.* = try b.pat(p.pat, true);
+        pat.* = try b.pat(p.pat, .{ .param = true });
         out.ty = try b.optType(p.ty);
     }
     const deferred: h.Range(h.Stmt) = if (x.flags.is_async) try asyncParameters(b, pats) else .{};
@@ -153,13 +153,17 @@ pub fn asyncParameters(b: anytype, params: []P) Error!h.Range(h.Stmt) {
     for (params) |*p| {
         const node = b.pats.items[@backingInt(p.*)];
         if (node == .bind and !node.bind.mode.by_ref and node.bind.sub == .none) continue;
-        const i = b.pat_origins.items[@backingInt(p.*)].place.node;
-        const input = try b.addLocal(i, .empty, .param);
-        const init = try b.push(i, .{ .local = input });
-        try b.stmts.append(b.a, .{ .let = .{ .pat = p.*, .init = .of(init), .ty = .none, .else_ = .none } });
-        p.* = try b.pushPat(i, .{ .bind = .{ .local = input, .mode = .{}, .sub = .none } });
+        try deferPattern(b, p);
     }
     return .{ .start = start, .len = @intCast(b.stmts.items.len - start) };
+}
+
+pub fn deferPattern(b: anytype, p: *P) Error!void {
+    const i = b.pat_origins.items[@backingInt(p.*)].place.node;
+    const input = try b.addLocal(i, .empty, .param);
+    const init = try b.push(i, .{ .local = input });
+    try b.stmts.append(b.a, .{ .let = .{ .pat = p.*, .init = .of(init), .ty = .none, .else_ = .none } });
+    p.* = try b.pushPat(i, .{ .bind = .{ .local = input, .mode = .{}, .sub = .none } });
 }
 
 pub fn coroutine(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
