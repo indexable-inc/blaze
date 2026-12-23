@@ -62,6 +62,6 @@ the OS.
 3. Switch the process-tree runner and the native script modules to it; delete `host_tools`
    and its readers; ban the name.
    The native compiler has the part of the set that needs no download: `compiler/src/base`, one
-   program of ours for sh, make, patch, nm, the core and the text tools (`base/names.zig`). What it
+   program of ours for sh, bash, make, m4, patch, nm, the core and the text tools (`base/names.zig`). What it
    does not do refuses the step by name.
 4. Real runs: tempo's jemalloc, rocksdb, aws-lc; turso's sqlite and mimalloc.
