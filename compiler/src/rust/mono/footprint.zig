@@ -56,7 +56,7 @@ fn scheduled(module: S, name: S) bool {
     // system calls still reach `asked`.
     if (eql(u8, module, "std::sys::paths::unix")) return eql(u8, name, "current_exe");
     if (eql(u8, module, "std::process")) {
-        for ([_]S{ "spawn", "output", "status", "wait", "wait_with_output", "write", "write_vectored", "read_to_end" }) |s| if (eql(u8, name, s)) return true;
+        for ([_]S{ "spawn", "output", "status", "wait", "wait_with_output", "write", "write_all", "write_vectored", "read_to_end" }) |s| if (eql(u8, name, s)) return true;
     }
     if (eql(u8, module, "std::sys::thread::unix")) {
         for ([_]S{ "new", "join", "drop", "yield_now", "available_parallelism" }) |s| if (eql(u8, name, s)) return true;
@@ -203,6 +203,10 @@ const Graph = struct {
                 out.clearRetainingCapacity();
                 show.path(&out.writer, g.q, up) catch return error.OutOfMemory;
                 const own = g.q.text(g.q.name(d));
+                // A complete read observes the input supplied at spawn. Short
+                // reads can still expose how the kernel filled a pipe.
+                if (g.child and g.schedules and std.mem.eql(u8, out.written(), "std::io::stdio") and
+                    (std.mem.eql(u8, own, "read_to_end") or std.mem.eql(u8, own, "read_to_string"))) break :role .closed;
                 if (g.schedules and scheduled(out.written(), own)) break :role .closed;
                 // Debug formatting exposes a descriptor number but does no I/O.
                 if (g.schedules and std.mem.eql(u8, out.written(), "std::os::fd::owned") and std.mem.eql(u8, own, "fmt")) break :role .native_process;

@@ -2104,22 +2104,55 @@ test "rust.check tests run again when a package program or its input changes" {
         \\}
     });
     try dir.writeFile(t.io, .{ .sub_path = "app/tests/start.rs", .data =
-        \\use std::process::{Child, Command, Stdio};
+        \\use std::{io::Write, process::{Child, Command, Stdio}, sync::Mutex, thread, time::Duration};
         \\fn start() -> Child {
         \\    Command::new(env!("CARGO_BIN_EXE_app")).stdin(Stdio::piped())
         \\        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
         \\}
-        \\#[test] fn full() {
-        \\    use std::io::Write;
+        \\fn feed(byte: u8, delay: Duration) {
         \\    let mut child = start();
         \\    let mut input = child.stdin.take().unwrap();
-        \\    let writer = std::thread::spawn(move || input.write_all(&vec![3; 500000]).unwrap());
+        \\    let writer = thread::spawn(move || {
+        \\        if !delay.is_zero() { thread::sleep(delay); }
+        \\        input.write_all(&vec![byte; 1 << 20]).unwrap();
+        \\    });
         \\    let out = child.wait_with_output().unwrap();
         \\    writer.join().unwrap();
         \\    assert!(out.status.success());
-        \\    assert_eq!(out.stdout.len(), 1000000);
+        \\    assert_eq!(out.stdout.len(), 500000 + (1 << 20));
         \\    assert_eq!(out.stderr.len(), 500000);
-        \\    assert!(out.stdout[500000..].iter().all(|b| *b == 3));
+        \\    assert!(out.stdout[500000..].iter().all(|b| *b == byte));
+        \\}
+        \\#[test] fn full() { feed(3, Duration::ZERO); }
+        \\#[test] fn two_feeders() {
+        \\    let first = thread::spawn(|| feed(3, Duration::ZERO));
+        \\    feed(4, Duration::ZERO);
+        \\    first.join().unwrap();
+        \\}
+        \\#[test] fn sleeping_writer() { feed(5, Duration::from_millis(1)); }
+        \\#[test] fn race_two_children() {
+        \\    let order = Mutex::new(Vec::new());
+        \\    thread::scope(|s| {
+        \\        for i in 0..3 {
+        \\            let order = &order;
+        \\            s.spawn(move || {
+        \\                assert!(start().wait_with_output().unwrap().status.success());
+        \\                order.lock().unwrap().push(i);
+        \\            });
+        \\        }
+        \\    });
+        \\    assert!(!std::fs::exists(format!("delivery-{:?}", order.into_inner().unwrap())).unwrap());
+        \\}
+        \\#[test] fn race_child_and_thread() {
+        \\    let count = Mutex::new(0);
+        \\    thread::scope(|s| {
+        \\        s.spawn(|| for _ in 0..2000 {
+        \\            *count.lock().unwrap() += 1;
+        \\            thread::yield_now();
+        \\        });
+        \\        assert!(start().wait_with_output().unwrap().status.success());
+        \\        assert_eq!(*count.lock().unwrap(), 2000);
+        \\    });
         \\}
         \\#[test] fn killed() {
         \\    let mut child = start();
@@ -2131,7 +2164,13 @@ test "rust.check tests run again when a package program or its input changes" {
     try t.expectEqual(0, pipes.status);
     for ((try trial.selection(pipes)).record.tests) |row| try t.expect(row.fixed);
     try t.expectEqual(0, try runMade(a, t.io, pipes, .{ .quiet = true }, &.{}, &out.writer));
-    try trial.runs(pipes, &.{"full killed"});
+    try trial.runs(pipes, &.{"killed sleeping_writer"});
+    try t.expect(std.mem.find(u8, out.written(), "sleeping_writer will run every time") != null);
+    const order = try trial.outcomes(pipes, "delivery-", 1);
+    for (0..5) |_| {
+        try t.expectEqual(0, try runMade(a, t.io, pipes, .{ .quiet = true, .rerun = true }, &.{}, &out.writer));
+        try t.expectEqualStrings(order, try trial.outcomes(pipes, "delivery-", 1));
+    }
 }
 
 test "rust.check tests run again after a bare atomic spin loses the fixed world" {

@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..9358a157ca603bbc4f1f59a4fbdfd0f7442d83a1
+index 0000000000000000000000000000000000000000..142c16a899cf3e12aecbf8631010a489ff7e48f3
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+48417f34779b776175fbd7e542582ab092d1390d85a78305dda105bc5638705f
++14688c2dfc867bdee1f686e44cded5778565fa3beb8e77d980e3d4f401fa8b36
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..bf322db7f5e41dd9c56e4f63bce001c58027e184
@@ -2163,71 +2163,96 @@ index 4a66d2c1d55f5cb4cf7018bdab958e356508694b..b5f9af70c41c876047da6bf3be234847
          // Some platforms (like wasm) know that printing to stderr won't ever actually
          // print anything, and if that's the case we can skip the default
 diff --git a/std/src/process.rs b/std/src/process.rs
-index feed6e1ad55a07c720b0cb3f76bb9d0ac7d7c315..35619a56b39caecb2adf24afabb2f863fa513ea6 100644
+index feed6e1ad55a07c720b0cb3f76bb9d0ac7d7c315..58729d67db8c8f7fd4d5b8ebfbc01d55e569facd 100644
 --- a/std/src/process.rs
 +++ b/std/src/process.rs
-@@ -344,10 +344,12 @@ impl Write for ChildStdin {
+@@ -323,6 +323,10 @@ pub struct ChildStdin {
+ 
+ #[stable(feature = "process", since = "1.0.0")]
+ impl Write for ChildStdin {
++    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
++        (&*self).write_all(buf)
++    }
++
+     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+         (&*self).write(buf)
+     }
+@@ -343,11 +347,26 @@ impl Write for ChildStdin {
+ 
  #[stable(feature = "write_mt", since = "1.48.0")]
  impl Write for &ChildStdin {
++    fn write_all(&mut self, mut buf: &[u8]) -> io::Result<()> {
++        let _child = crate::sys::world::schedule::child(true);
++        while !buf.is_empty() {
++            match self.inner.write(buf) {
++                Ok(0) => return Err(io::Error::WRITE_ALL_EOF),
++                Ok(n) => buf = &buf[n..],
++                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(())
++    }
++
      fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-+        let _child = crate::sys::world::schedule::child();
++        let _child = crate::sys::world::schedule::child(true);
          self.inner.write(buf)
      }
  
      fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-+        let _child = crate::sys::world::schedule::child();
++        let _child = crate::sys::world::schedule::child(true);
          self.inner.write_vectored(bufs)
      }
  
-@@ -410,14 +412,17 @@ pub struct ChildStdout {
+@@ -410,14 +429,17 @@ pub struct ChildStdout {
  #[stable(feature = "process", since = "1.0.0")]
  impl Read for ChildStdout {
      fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-+        let _child = crate::sys::world::schedule::child();
++        let _child = crate::sys::world::schedule::child(false);
          self.inner.read(buf)
      }
  
      fn read_buf(&mut self, buf: BorrowedCursor<'_, u8>) -> io::Result<()> {
-+        let _child = crate::sys::world::schedule::child();
++        let _child = crate::sys::world::schedule::child(false);
          self.inner.read_buf(buf)
      }
  
      fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-+        let _child = crate::sys::world::schedule::child();
++        let _child = crate::sys::world::schedule::child(false);
          self.inner.read_vectored(bufs)
      }
  
-@@ -427,6 +432,7 @@ impl Read for ChildStdout {
+@@ -427,6 +449,7 @@ impl Read for ChildStdout {
      }
  
      fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-+        let _child = crate::sys::world::schedule::child();
++        let _child = crate::sys::world::schedule::child(false);
          self.inner.read_to_end(buf)
      }
  }
-@@ -480,14 +486,17 @@ pub struct ChildStderr {
+@@ -480,14 +503,17 @@ pub struct ChildStderr {
  #[stable(feature = "process", since = "1.0.0")]
  impl Read for ChildStderr {
      fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-+        let _child = crate::sys::world::schedule::child();
++        let _child = crate::sys::world::schedule::child(false);
          self.inner.read(buf)
      }
  
      fn read_buf(&mut self, buf: BorrowedCursor<'_, u8>) -> io::Result<()> {
-+        let _child = crate::sys::world::schedule::child();
++        let _child = crate::sys::world::schedule::child(false);
          self.inner.read_buf(buf)
      }
  
      fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-+        let _child = crate::sys::world::schedule::child();
++        let _child = crate::sys::world::schedule::child(false);
          self.inner.read_vectored(bufs)
      }
  
-@@ -497,6 +506,7 @@ impl Read for ChildStderr {
+@@ -497,6 +523,7 @@ impl Read for ChildStderr {
      }
  
      fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-+        let _child = crate::sys::world::schedule::child();
++        let _child = crate::sys::world::schedule::child(false);
          self.inner.read_to_end(buf)
      }
  }
@@ -2841,24 +2866,24 @@ index cee799c36c79b5bb5a668d5e6552f4ac54c959bd..5712b0872667812df6a1432c51da1be5
          cfg_select! {
              target_vendor = "apple" => darwin_temp_dir(),
 diff --git a/std/src/sys/process/mod.rs b/std/src/sys/process/mod.rs
-index e0d52a6c5c295719ffdf8aefb3ce977778a50754..24a34df9e07fdb2a27bcfa26f8983aa47259c639 100644
+index e0d52a6c5c295719ffdf8aefb3ce977778a50754..1afa94832b02626ccb4df9130a9f19a98e9c40d3 100644
 --- a/std/src/sys/process/mod.rs
 +++ b/std/src/sys/process/mod.rs
 @@ -59,10 +59,12 @@ pub fn output(cmd: &mut Command) -> crate::io::Result<(ExitStatus, Vec<u8>, Vec<
      match (pipes.stdout.take(), pipes.stderr.take()) {
          (None, None) => {}
          (Some(out), None) => {
-+            let _child = crate::sys::world::schedule::child();
++            let _child = crate::sys::world::schedule::child(false);
              let res = out.read_to_end(&mut stdout);
              res.unwrap();
          }
          (None, Some(err)) => {
-+            let _child = crate::sys::world::schedule::child();
++            let _child = crate::sys::world::schedule::child(false);
              let res = err.read_to_end(&mut stderr);
              res.unwrap();
          }
 diff --git a/std/src/sys/process/unix/common.rs b/std/src/sys/process/unix/common.rs
-index 4f281a4d627518a5fc777d6bed42dd0c6530f017..9ec1c6f195e0e2ae5bb1397b55ca4da2d1ccf910 100644
+index 4f281a4d627518a5fc777d6bed42dd0c6530f017..1146301b297e4a61a3d5d26dc2b5abdf009a8ce8 100644
 --- a/std/src/sys/process/unix/common.rs
 +++ b/std/src/sys/process/unix/common.rs
 @@ -341,6 +341,13 @@ impl Command {
@@ -2875,16 +2900,27 @@ index 4f281a4d627518a5fc777d6bed42dd0c6530f017..9ec1c6f195e0e2ae5bb1397b55ca4da2
          let maybe_env = self.env.capture_if_changed();
          maybe_env.map(|env| construct_envp(env, &mut self.saw_nul))
      }
-@@ -643,6 +650,7 @@ pub fn read_output(
+@@ -365,6 +372,10 @@ impl Command {
+         let stdin = self.stdin.as_ref().unwrap_or(default_stdin);
+         let stdout = self.stdout.as_ref().unwrap_or(&default);
+         let stderr = self.stderr.as_ref().unwrap_or(&default);
++        // An inherited stream may belong to the caller of the harness.
++        if [stdin, stdout, stderr].iter().any(|s| matches!(s, Stdio::Inherit | Stdio::StaticFd(_))) {
++            crate::sys::world::unsupported();
++        }
+         let (their_stdin, our_stdin) = stdin.to_child_stdio(true)?;
+         let (their_stdout, our_stdout) = stdout.to_child_stdio(false)?;
+         let (their_stderr, our_stderr) = stderr.to_child_stdio(false)?;
+@@ -643,6 +654,7 @@ pub fn read_output(
      err: ChildPipe,
      stderr: &mut Vec<u8>,
  ) -> io::Result<()> {
-+    let _child = crate::sys::world::schedule::child();
++    let _child = crate::sys::world::schedule::child(false);
      // Set both pipes into nonblocking mode as we're gonna be reading from both
      // in the `select` loop below, and we wouldn't want one to block the other!
      out.set_nonblocking(true)?;
 diff --git a/std/src/sys/process/unix/unix.rs b/std/src/sys/process/unix/unix.rs
-index ab02c05ea49a957d0282087558d2b17c59c41b4b..e5f536aa4d2f5b23921bd662b69fede84d195556 100644
+index ab02c05ea49a957d0282087558d2b17c59c41b4b..1567f56b18330350ce7430d103215a318b391619 100644
 --- a/std/src/sys/process/unix/unix.rs
 +++ b/std/src/sys/process/unix/unix.rs
 @@ -37,6 +37,7 @@ cfg_select! {
@@ -2929,7 +2965,7 @@ index ab02c05ea49a957d0282087558d2b17c59c41b4b..e5f536aa4d2f5b23921bd662b69fede8
      }
  
      pub fn wait(&mut self) -> io::Result<ExitStatus> {
-+        let _child = crate::sys::world::schedule::child();
++        let _child = crate::sys::world::schedule::child(false);
          use crate::sys::cvt_r;
          if let Some(status) = self.status {
              return Ok(status);
@@ -3633,10 +3669,10 @@ index 0000000000000000000000000000000000000000..343bd5b1ec402e928c86f61268bf2071
 +}
 diff --git a/std/src/sys/world/schedule.rs b/std/src/sys/world/schedule.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7ec4d3995550b99adb58f28498b7c8cefa208cab
+index 0000000000000000000000000000000000000000..25dc35833929b7d5b08cf4275ac9e3dabc91f41b
 --- /dev/null
 +++ b/std/src/sys/world/schedule.rs
-@@ -0,0 +1,611 @@
+@@ -0,0 +1,607 @@
 +//! Only the owner runs user code. Native wake order never enters a choice,
 +//! even when a child starts late. Slots stay in spawn order.
 +use super::{Duration, Mutex, PathBuf, next};
@@ -3717,7 +3753,7 @@ index 0000000000000000000000000000000000000000..7ec4d3995550b99adb58f28498b7c8ce
 +
 +#[derive(Clone, Copy, PartialEq, Eq)]
 +enum Wait {
-+    Child,
++    Child(bool),
 +    Ready,
 +    Sleep,
 +    Join(usize),
@@ -3772,10 +3808,13 @@ index 0000000000000000000000000000000000000000..7ec4d3995550b99adb58f28498b7c8ce
 +            }
 +        }
 +        if ready == 0 {
-+            // A child can still deliver bytes or status when no slot can
-+            // wake another. Keep deadlines live for e.g. a delayed writer.
-+            if first.is_none() && self.threads.iter().any(|t| t.wait == Wait::Child) {
-+                self.owner = OFF;
++            // Select a native call before advancing time. A writer gets
++            // to close stdin before a reader waits for EOF.
++            if let Some((i, _)) = self.threads.iter().enumerate()
++                .filter(|(_, t)| matches!(t.wait, Wait::Child(_)))
++                .min_by_key(|(_, t)| t.wait != Wait::Child(true))
++            {
++                self.owner = i;
 +                self.epoch = self.epoch.wrapping_add(1);
 +                return;
 +            }
@@ -3822,7 +3861,7 @@ index 0000000000000000000000000000000000000000..7ec4d3995550b99adb58f28498b7c8ce
 +                    format!("{kind} #{id}")
 +                }
 +                Wait::Sleep => "sleep".to_owned(),
-+                Wait::Child => continue,
++                Wait::Child(_) => continue,
 +                Wait::Done | Wait::Ready => continue,
 +            };
 +            text.push_str(&format!("  thread #{i} {} waits for {why}\n", t.name));
@@ -3870,7 +3909,8 @@ index 0000000000000000000000000000000000000000..7ec4d3995550b99adb58f28498b7c8ce
 +            if timeout.timed_out() && epoch == state.epoch && !state.ended && !state.outside {
 +                // A long computation with everyone else waiting on it
 +                // cannot be helped by retrying with a different scheduler.
-+                if !state.threads.iter().enumerate().any(|(i, t)| {
++                if !matches!(state.threads[state.owner].wait, Wait::Child(_))
++                    && !state.threads.iter().enumerate().any(|(i, t)| {
 +                    i != state.owner && (t.wait == Wait::Ready || t.deadline.is_some())
 +                }) {
 +                    continue;
@@ -4174,7 +4214,7 @@ index 0000000000000000000000000000000000000000..7ec4d3995550b99adb58f28498b7c8ce
 +// Release the baton across the OS call and reacquire it before user code.
 +pub(crate) struct Child(usize);
 +
-+pub(crate) fn child() -> Option<Child> {
++pub(crate) fn child(writing: bool) -> Option<Child> {
 +    if SLOT.get() >= SINGLE {
 +        return None;
 +    }
@@ -4185,7 +4225,7 @@ index 0000000000000000000000000000000000000000..7ec4d3995550b99adb58f28498b7c8ce
 +        if PROCESS.get() != 0 || state.held.iter().any(|&(_, process)| process) {
 +            s.retry(&state);
 +        }
-+        state.threads[me].wait = Wait::Child;
++        state.threads[me].wait = Wait::Child(writing);
 +        state.choose();
 +        s.changed.notify_all();
 +        true
@@ -4199,17 +4239,9 @@ index 0000000000000000000000000000000000000000..7ec4d3995550b99adb58f28498b7c8ce
 +impl Drop for Child {
 +    fn drop(&mut self) {
 +        SLOT.set(self.0);
-+        with(|s, mut state, me| {
-+            state.threads[me].wait = Wait::Ready;
-+            if state.owner == OFF {
-+                state.choose();
-+                s.changed.notify_all();
-+            }
-+            drop(s.await_turn(state, me));
++        with(|s, state, me| {
++            s.await_turn(state, me).threads[me].wait = Wait::Ready;
 +        });
-+        // The OS can order a completion against another slot. Until this
-+        // order is replayable, never reuse a pass that can depend on it.
-+        super::unsupported();
 +    }
 +}
 +

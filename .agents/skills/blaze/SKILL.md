@@ -24,7 +24,7 @@ A fact is missing? Run `blaze know --check` and repair its [condition](../../kno
 - On Apple silicon keep Zig's default backend. `-fno-llvm` exhausts memory and `-fincremental` can crash the linker.
 - The queue of `tools/bin/zig` allows 4 test builds (`HEAVY=n`), 3 ladder builds and 2 optimized builds at once on the machine.
 - Run `dev mains` before you start a ladder that is already built. It waits for mains power and free memory, as the other heavy tools do by themselves.
-- Test reuse in `compiler/` with `env -u RUST_BACKTRACE -u RUST_LIB_BACKTRACE -u RUST_TEST_THREADS BLAZE_STD="$HOME/.blaze/library/$(awk -F'"' '/^pub const library_digest / {print $2}' src/store/pins.zig)/library" zig build test -Dfilter="rust.check tests run again"`. Those three variables turn reuse off and the case skips. Point BLAZE_STD at `lib` while you edit the library. Unset them for `blaze-user test` comparisons too.
+- Test reuse in `compiler/` with `env -u RUST_BACKTRACE -u RUST_LIB_BACKTRACE -u RUST_TEST_THREADS BLAZE_STD="$HOME/.blaze/library/$(awk -F'"' '/^pub const library_digest / {print $2}' src/store/pins.zig)/library" zig build test -Dfilter="rust.check tests run again"`. Those three variables turn reuse off and the case skips. Point BLAZE_STD at `lib` for Zig tests while you edit the library. `blaze-user test` always uses the digest built into the executable (`rust/front.zig`), so rebuild `zig build user` after changing the pin before measuring a CLI run. Unset them for `blaze-user test` comparisons too.
 
 ## Rebuild library.patch offline
 
