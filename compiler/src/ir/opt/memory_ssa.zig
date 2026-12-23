@@ -200,3 +200,48 @@ pub fn sweep(f: *ssa.Function, tracked: Bits, live: ?Bits) bool {
     }
     return changed;
 }
+
+/// At a loop header the entry version survives only if no backedge can
+/// reach it with a new definition. Union all store ranges, including
+/// conditional writes. Opaque effects or a full window lose the proof.
+pub const LoopWrites = struct {
+    defs: [8]Access = undefined,
+    len: usize = 0,
+
+    pub fn collect(f: *const ssa.Function, members: []const u32) ?LoopWrites {
+        var writes = LoopWrites{};
+        const ops = f.insts.items(.op);
+        for (members) |b| {
+            const blk = f.blocks.items[b];
+            for (blk.inst_start + 1..blk.inst_end - 1) |i| {
+                const op = ops[i];
+                if (op == .memchr) return null;
+                if (!op.isSideEffecting()) continue;
+                if (!op.isStore()) return null;
+                const store = f.insts.get(i);
+                const addr = Access.init(f, store.lhs, store.aux, op.accessWidth());
+                if (addr.base == .unknown) return null;
+                for (writes.defs[0..writes.len]) |*old| {
+                    if (old.covers(addr)) break;
+                    if (addr.covers(old.*)) {
+                        old.* = addr;
+                        break;
+                    }
+                } else {
+                    if (writes.len == writes.defs.len) return null;
+                    writes.defs[writes.len] = addr;
+                    writes.len += 1;
+                }
+            }
+        }
+        return writes;
+    }
+
+    pub fn unchanged(writes: *const LoopWrites, f: *const ssa.Function, load: ssa.Inst) bool {
+        if (writes.len == 0) return true;
+        const addr = Access.init(f, load.lhs, load.rhs, load.op.accessWidth());
+        if (addr.base == .unknown) return false;
+        for (writes.defs[0..writes.len]) |def| if (def.overlaps(addr, f)) return false;
+        return true;
+    }
+};
