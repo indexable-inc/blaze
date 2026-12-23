@@ -633,6 +633,7 @@ test "rust.world after any edits the records are those of a run from nothing" {
     var held: std.heap.ArenaAllocator = .init(t.allocator);
     defer held.deinit();
     var before: []align(16) const u8 = &.{};
+    var undo = state;
     var made: [3]usize = @splat(0);
     var all: [3]usize = @splat(0);
     var n: usize = 0;
@@ -642,7 +643,12 @@ test "rust.world after any edits the records are those of a run from nothing" {
         const a = arena.allocator();
         if (n % 40 == 39) state = .{ .order = order };
         const last = state;
-        _ = state.edit(random);
+        if (n % 7 == 6) {
+            state = undo;
+        } else {
+            undo = state;
+            _ = state.edit(random);
+        }
         const source = try state.source(a);
         errdefer std.debug.print("edit {d} of\n{s}\nto\n{s}\n", .{ n, last.source(a) catch "", source });
         const whole: Run = try .of(a, source, null);
