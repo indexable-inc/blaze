@@ -631,7 +631,6 @@ pub const Render = struct {
                 try r.w(";");
             },
             .item_impl => |x| {
-                if (x.name != .none) return error.UnprintableConstruct;
                 try r.attrs(n, x.attrs);
                 try r.vis(x.vis);
                 try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ "is_unsafe", "unsafe" } });
