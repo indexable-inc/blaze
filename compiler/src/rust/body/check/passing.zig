@@ -93,7 +93,7 @@ pub fn apply(c: anytype, call: E, e: E, param: T, hint: T) anyerror!bool {
         if (f == .ref and !mutable) return refuse(c, e, .needless_change, v, named(c, e) orelse .empty);
         const again = k == .ref and k.ref.mutability == .mut;
         actual = try lend(c, e, v, .mut, again);
-    } else if (v != .never) {
+    } else if (v != T.never) {
         const u = c.table.shallow(f.ref.ty);
         if (k != .ref or (c.ts.tag(u) == .infer and ops.pendingSize(c, u) and try calls.unsized(c, k.ref.ty)))
             actual = try lend(c, e, v, .not, false);

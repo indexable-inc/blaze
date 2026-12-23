@@ -145,6 +145,7 @@ comptime {
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
     _ = @import("rust/body/check/registers.zig");
+    _ = @import("rust/body/lower/modes_test.zig");
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/passes/mod.zig");
     _ = @import("rust/body/passes/product.zig");
@@ -247,8 +248,10 @@ comptime {
     _ = @import("rust/names/files.zig");
     _ = @import("rust/names/format.zig");
     _ = @import("rust/names/imports.zig");
+    _ = @import("rust/names/interpolation.zig");
     _ = @import("rust/names/late.zig");
     _ = @import("rust/names/match.zig");
+    _ = @import("rust/names/modes.zig");
     _ = @import("rust/names/modules.zig");
     _ = @import("rust/names/proc.zig");
     _ = @import("rust/names/replaced.zig");
@@ -283,6 +286,7 @@ comptime {
     _ = @import("rust/syntax/attrs.zig");
     _ = @import("rust/syntax/expr.zig");
     _ = @import("rust/syntax/lexer.zig");
+    _ = @import("rust/syntax/modes_test.zig");
     _ = @import("rust/syntax/nfc.zig");
     _ = @import("rust/syntax/parse.zig");
     _ = @import("rust/syntax/paths.zig");
