@@ -81,25 +81,44 @@ pub const Vendor = struct {
     pub fn records(v: *Vendor, name: S) ![]const Record {
         if (v.crates.get(name)) |entry| return entry.records.items;
         const entry = try v.candidates(name);
-        if (entry.records.items.len == 0) return v.cache.records(name);
+        if (entry.records.items.len == 0) {
+            if (v.cache.download) |download| {
+                if (!v.cache.headers.contains(name)) try @import("fetch.zig").batch(download.allocator, v.cache.io, v.cache.index_dir, &.{name});
+            }
+            return v.cache.records(name);
+        }
         try v.crates.put(v.a, name, entry);
         return entry.records.items;
     }
 
     pub fn registry(v: *Vendor, name: S, r: Record) !m.Package {
         if (v.crates.get(name)) |entry| return v.cache.local(entry.dirs.get(r.text) orelse return error.RegistryMismatch);
-        return v.cache.registry(name, r);
+        const c = v.cache;
+        return c.registry(name, r) catch |err| {
+            if (err != error.MissingRegistrySource) return err;
+            const download = c.download orelse return err;
+            const missing = c.last_missing orelse return err;
+            const base = std.fs.path.dirname(c.src_dir) orelse return error.InvalidPath;
+            try std.Io.Dir.cwd().createDirPath(c.io, c.src_dir);
+            try @import("corpus.zig").install(v.a, c.io, base, c.src_dir, c, &.{std.fs.path.basename(missing)}, download.log);
+            _ = c.missing.remove(missing);
+            c.last_missing = null;
+            return c.registry(name, r);
+        };
     }
 
     pub fn github(v: *Vendor, name: S, spec: S) !S {
         const parsed = try remote.parseRemoteSpec(spec) orelse return error.InvalidRemoteSpec;
         if (!remote.isCommit(parsed.ref) or parsed.subpath.len != 0) return error.InvalidRemoteSpec;
         const folder = try std.fmt.allocPrint(v.a, "{s}-{s}", .{ name, parsed.ref });
-        if (!v.folders.contains(folder)) {
-            v.cache.clash = try std.fmt.allocPrint(v.a, "place {s} in vendor/{s}", .{ spec, folder });
+        const path = if (v.folders.contains(folder)) try std.fs.path.join(v.a, &.{ v.root, folder }) else blk: {
+            if (v.cache.home) |home| {
+                if (try remote.cached(v.a, v.cache.io, home, parsed)) |dir| break :blk dir;
+                if (v.cache.download) |d| break :blk (try remote.checkout(v.a, v.cache.io, d.env, home, parsed, d.log)).path;
+            }
+            v.cache.clash = try std.fmt.allocPrint(v.a, "place {s} in vendor/{s} or run blaze lock", .{ spec, folder });
             return error.MissingRegistrySource;
-        }
-        const path = try std.fs.path.join(v.a, &.{ v.root, folder });
+        };
         if (!mem.eql(u8, (try v.cache.local(path)).name, name)) return error.RegistryMismatch;
         return path;
     }

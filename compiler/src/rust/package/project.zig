@@ -162,7 +162,20 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
     const chosen = try l.selected(a, all);
     const roots = try a.alloc(m.Package, chosen.len);
     for (chosen, roots) |member, *root| root.* = try provider.package(member, true, opts.testing);
-    const nodes = try graph.resolve(a, &provider, .{ .roots = roots, .opts = opts, .clash = &c.clash, .lock = try graph.readLock(a, c.io, l.root) });
+    const nodes = graph.resolve(a, &provider, .{ .roots = roots, .opts = opts, .clash = &c.clash, .lock = try graph.readLock(a, c.io, l.root) }) catch |err| {
+        if (!write and (err == error.MissingIndex or err == error.MissingRegistrySource or err == error.VersionConflict))
+            c.clash = try std.fmt.allocPrint(a, "{s}run blaze lock {s}", .{ if (c.clash.len == 0) "" else try std.mem.concat(a, u8, &.{ c.clash, "\n" }), l.root });
+        return err;
+    };
+    c.clash = "";
+    // Semver precedence ignores build metadata. An explicit pin includes it.
+    for (nodes) |node| {
+        if (!provider.by_dir.contains(node.pkg.dir)) continue;
+        for (node.edges) |edge| {
+            const dep = node.pkg.deps[edge.dep];
+            if (dep.path == null and !eq(dep.req[1..], nodes[edge.node].pkg.version)) return error.PathVersionMismatch;
+        }
+    }
     const result = try units.emitDiagnosed(a, nodes, opts, &c.clash);
     var external: std.ArrayList(m.Package) = .empty;
     for (nodes) |node| {

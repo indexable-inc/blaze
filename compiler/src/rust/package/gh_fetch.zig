@@ -123,6 +123,12 @@ pub fn checkout(a: A, io: Io, env: *const std.process.Environ.Map, home: S, s: R
 }
 
 const sentinel = "/.blaze-fetched-ok";
+
+pub fn cached(a: A, io: Io, home: S, spec: RemoteSpec) !?S {
+    if (!isCommit(spec.ref) or spec.subpath.len != 0) return error.InvalidRemoteSpec;
+    const dest = try destination(a, home, spec, spec.ref);
+    return if (try exists(io, try fmt(a, "{s}" ++ sentinel, .{dest}))) dest else null;
+}
 var stage_seq: std.atomic.Value(u64) = .init(0);
 
 pub fn stage(a: A, io: Io, dest: S) !S {

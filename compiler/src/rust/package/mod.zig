@@ -54,6 +54,8 @@ pub const Cache = struct {
     clash: S = "",
     note: S = "",
     project_root: ?S = null,
+    home: ?S = null,
+    download: ?struct { allocator: A, log: *std.Io.Writer, env: *const std.process.Environ.Map } = null,
     sources: std.StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
 

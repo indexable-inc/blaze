@@ -153,14 +153,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     if (eq(cmd, "lock")) {
         if (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))) return diagnose("usage: blaze lock [DIR]", .{});
         const dir = try std.Io.Dir.cwd().realPathFileAlloc(io, if (args.len == 0) "." else args[0], a);
-        var cache = try @import("project/package.zig").registry(a, io, null);
-        const result = @import("rust/package/mod.zig").updateLock(a, &cache, dir);
-        if (cache.note.len != 0) try stderr.print("{s}\n", .{cache.note});
-        result catch |err| {
-            if (cache.clash.len == 0) return err;
-            try stderr.print("{s}\n", .{cache.clash});
-            return 1;
-        };
+        try @import("project/package.zig").lock(a, io, dir, stderr);
         return 0;
     }
     if (eq(cmd, "check")) {
