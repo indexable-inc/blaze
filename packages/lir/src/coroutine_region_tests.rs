@@ -1,7 +1,4 @@
-//! A split into a state laid out BEFORE the LIR (coroutine_region.rs; ASYNC.md P8 option (b),
-//! main's rulings of 2026-11-16, async-P8-4: the flow layer is the one owner of what crosses a
-//! suspension; the builder names each slot that holds a saved local), on this file's
-//! interpreter.
+//! Check that the builder saves each local the flow layer marks as crossing a suspension.
 //!
 //! The body keeps one 8-byte slot (a saved local) across its one suspend. Laid from types
 //! (blaze-build coroutine_state.rs `lay_state((16, 3), &[(8, 3)], &[false], 1, ..)`): the upvars

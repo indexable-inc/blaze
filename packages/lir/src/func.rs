@@ -1828,7 +1828,7 @@ impl<'a> LirTablesView<'a> {
     }
 }
 
-/// The hot bytes per instruction: an op, flags, a type and one word. bottom.md section 13's budget.
+/// The hot bytes per instruction: an op, flags, a type and one word.
 const _: () = assert!(size_of::<crate::Op>() == 1);
 const _: () = assert!(size_of::<Value>() == 4);
 const _: () = assert!(size_of::<Block>() == 4);

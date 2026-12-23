@@ -34,8 +34,7 @@ fn ran(f: &Func<TestHeap>) -> Outcome<TestHeap> {
 }
 
 /// `0.1 + 0.2` in binary64 is the double just above 0.3, bits 0x3FD3333333333334, rounded to
-/// nearest as IEEE 754 asks (lir.md: "`f16`, `f32`, `f64`, `f128`, with their arithmetic as
-/// ops").
+/// nearest as IEEE 754 asks.
 /// Expected: `test eval::floats_tests::f64_addition_rounds_as_ieee_754 ... ok`.
 #[test]
 fn f64_addition_rounds_as_ieee_754() {

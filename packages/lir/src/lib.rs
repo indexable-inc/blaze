@@ -211,7 +211,7 @@ pub mod random;
 pub mod inline;
 /// In-process execution of verified LIR with isolated memory and explicit fuel.
 pub mod interp;
-/// Legalize (INTRINSICS.md 3.2, 3.5): vectors to scalars, `f16` widened, `f128` to
+/// Legalize: vectors to scalars, `f16` widened, `f128` to
 /// compiler_builtins calls, in front of the Reference and Fast tiers only.
 pub mod legalize;
 pub mod loop_entry;
@@ -231,7 +231,7 @@ pub use blaze_portable_pgo as portable_pgo;
 /// GVN-PRE / Knoop-Rüthing-Steffen Lazy Code Motion over pure non-trapping LIR expressions.
 pub mod pre;
 pub mod print;
-/// The linear simplify stage in front of the Fast tier (backend-next.md D100 point 1): scalar
+/// The linear simplify stage in front of the Fast tier: scalar
 /// replacement of slots that do not escape, then (S2) propagation and dead code.
 pub mod simplify;
 /// ThinLTO function summaries for cost-model inlining and incremental early cutoff.

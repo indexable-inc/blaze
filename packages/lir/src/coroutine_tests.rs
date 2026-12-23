@@ -54,7 +54,7 @@ const UNDEF: Fault = "a use of an undefined value";
 const OLD_FRAME: Fault = "a pointer into the frame of an earlier poll";
 const DIVERGED: &str = "the two runs diverged";
 const FAULTED: &str = "the machine run faulted";
-/// The machine's check after an unwind (ASYNC.md D-A5).
+/// The machine's check after an unwind.
 const POISONED: Fault = "after an unwind the tag must be PANICKED (2)";
 /// The exception `may_unwind` throws: what its landing block's parameter holds.
 const EXCEPTION: u64 = 0xe0;
@@ -1542,15 +1542,15 @@ fn mixed_type_disjoint_values_preserve_alignment_and_eval_bit_exact() {
     }
 }
 
-/// A panic inside a poll (ASYNC.md D-A5), on this file's interpreter.
+/// A panic inside a poll, on this file's interpreter.
 #[path = "coroutine_unwind_tests.rs"]
 mod unwind;
 
-/// Overlap of kept slots (ASYNC.md D-A6), on this file's interpreter.
+/// Overlap of kept slots, on this file's interpreter.
 #[path = "coroutine_overlap_tests.rs"]
 mod overlap;
 
 /// A split into a state laid out before the LIR, its slots named by the builder
-/// (coroutine_region.rs; ASYNC.md P8, async-P8-4).
+/// (coroutine_region.rs).
 #[path = "coroutine_region_tests.rs"]
 mod region;
