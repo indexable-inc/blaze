@@ -204,7 +204,7 @@ const Solver = struct {
         for (s.in.roots) |root| {
             const id = try s.add(root, false, true, null);
             try s.locals.put(s.a, root.dir, id);
-            try s.request(id, opts.features, opts.default_features);
+            try s.request(id, if (opts.all_features) try @import("features.zig").every(s.a, root) else opts.features, opts.default_features);
         }
         var at: usize = 0;
         while (at < s.queue.items.len) : (at += 1) {

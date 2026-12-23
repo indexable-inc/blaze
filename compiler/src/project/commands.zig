@@ -86,7 +86,7 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false, records: ?*Records = null };
+const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false, records: ?*Records = null, features: []const S = &.{}, all_features: bool = false };
 
 /// The crate of a package that `world` writes, which is chosen before the check: its records are made at the end of that.
 const Records = struct {
@@ -132,7 +132,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     var cache = try project.registry(a, io);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
-    const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple(), .testing = how.tests };
+    const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple(), .testing = how.tests, .features = how.features, .all_features = how.all_features };
     if (!builtin.is_test) try inputs.need(a, io, pins.library, try session.pinned(a), w);
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
@@ -339,23 +339,74 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
 }
 
+pub const WorldOptions = struct {
+    dir: S,
+    bin: ?S = null,
+    graphs: bool = false,
+    /// Beside the default ones.
+    features: []const S = &.{},
+    all_features: bool = false,
+
+    /// Null for what the usage does not have.
+    pub fn parse(a: A, args: []const S) !?WorldOptions {
+        var o: WorldOptions = .{ .dir = "" };
+        var features: std.ArrayList(S) = .empty;
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--graphs")) {
+                o.graphs = true;
+            } else if (std.mem.eql(u8, arg, "--all-features")) {
+                o.all_features = true;
+            } else if (std.mem.eql(u8, arg, "--bin") or std.mem.eql(u8, arg, "--features")) {
+                i += 1;
+                if (i == args.len or args[i].len == 0) return null;
+                if (std.mem.eql(u8, arg, "--bin")) {
+                    if (o.bin != null) return null;
+                    o.bin = args[i];
+                } else {
+                    var it = std.mem.tokenizeAny(u8, args[i], ", ");
+                    while (it.next()) |name| try features.append(a, name);
+                }
+            } else {
+                if (o.dir.len != 0 or arg.len == 0 or arg[0] == '-') return null;
+                o.dir = arg;
+            }
+        }
+        o.features = features.items;
+        return if (o.dir.len == 0) null else o;
+    }
+};
+
+test "project.commands what blaze world is asked" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = (try WorldOptions.parse(a, &.{ "x", "--features", "a,b", "--graphs", "--bin", "p", "--features", "c" })).?;
+    try t.expectEqualDeep(WorldOptions{ .dir = "x", .bin = "p", .graphs = true, .features = &.{ "a", "b", "c" } }, o);
+    try t.expectEqualDeep(WorldOptions{ .dir = "x", .all_features = true }, (try WorldOptions.parse(a, &.{ "--all-features", "x" })).?);
+    for ([_][]const S{ &.{}, &.{ "x", "y" }, &.{ "x", "--features" }, &.{ "x", "--other" }, &.{"--graphs"}, &.{ "x", "--bin", "a", "--bin", "b" } }) |args| try t.expectEqual(null, try WorldOptions.parse(a, args));
+}
+
 /// One crate of a package as records for a database, see `rust/world/`. All of it is written even where something is wrong
-/// or was not checked; then the answer is that of `check`. `graphs`: its checked bodies in their place.
-pub fn world(io: Io, dir: S, bin: ?S, graphs: bool, out: *Io.Writer, w: *Io.Writer) !u8 {
+/// or was not checked; then the answer is that of `check`. `o.graphs`: its checked bodies in their place.
+pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
+    const dir = o.dir;
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    var asking: Records = .{ .bin = bin, .graphs = graphs };
-    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = .main, .records = &asking }) catch |err| {
+    var asking: Records = .{ .bin = o.bin, .graphs = o.graphs };
+    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = .main, .records = &asking, .features = o.features, .all_features = o.all_features }) catch |err| {
         try notDone(a, w, "read", dir, err);
         return 2;
     };
     defer if (l.library) |x| keep(x, w);
     const chosen = asking.unit orelse return 2;
     const unit = l.package.plan.units[chosen];
-    if (graphs) {
+    if (o.graphs) {
         try @import("../rust/world/graphs.zig").Graphs.write(a, l.package.plan.built[chosen].?, l.db, out);
         try report.flat(a, w, l.dir, l.report);
         return l.report.status();

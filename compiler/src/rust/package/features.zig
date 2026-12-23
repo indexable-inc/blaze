@@ -88,6 +88,16 @@ fn less(_: void, left: S, right: S) bool {
     return std.mem.order(u8, left, right) == .lt;
 }
 
+/// The names of all that a package has.
+pub fn every(a: A, p: m.Package) ![]const S {
+    var c: Closure = .{ .a = a };
+    try c.index(p);
+    var all: Names = .empty;
+    for (c.declarations.keys()) |name| try all.put(a, name, {});
+    for (c.aliases.keys()) |name| if (c.implicit(name)) try all.put(a, name, {});
+    return all.keys();
+}
+
 /// All temporary storage and the returned slices live in the plan arena.
 pub fn expand(a: A, p: m.Package, requested: []const S, defaults: bool, testing: bool) !m.Expansion {
     var c: Closure = .{ .a = a };
@@ -158,6 +168,8 @@ test "rust.package feature closure, renamed and weak forwarding, implicit names 
             if (dep == 3) try t.expectEqualStrings("flag", req.features[0]);
         }
     }
+    const all = try every(a, p);
+    for ([_]S{ "default", "a", "b", "weak", "y" }, all) |want, got| try t.expectEqualStrings(want, got);
     try t.expectError(error.UnknownFeature, expand(a, p, &.{"x"}, false, false));
     try t.expectError(error.UnknownFeature, expand(a, p, &.{"absent"}, true, false));
     try t.expectError(error.WeakRequiredDependency, expand(a, p, &.{"z?/flag"}, false, true));

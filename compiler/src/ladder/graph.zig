@@ -371,18 +371,7 @@ pub fn docsOptions(a: A, manifest: S, pkg: Package, base: p.Options) !?p.Options
     var opts = base;
     opts.default_features = !try docsFlag(table, "no-default-features");
     if (try docsFlag(table, "all-features")) {
-        var all: std.StringArrayHashMapUnmanaged(void) = .empty;
-        var suppressed: std.StringHashMapUnmanaged(void) = .empty;
-        for (pkg.features) |f| {
-            try all.put(a, f.name, {});
-            for (f.values) |value| if (std.mem.startsWith(u8, value, "dep:")) {
-                try suppressed.put(a, value[4..], {});
-            };
-        }
-        for (pkg.deps) |dep| if (dep.optional and !suppressed.contains(dep.name)) {
-            try all.put(a, dep.name, {});
-        };
-        opts.features = all.keys();
+        opts.features = try @import("../rust/package/features.zig").every(a, pkg);
     } else if (table.field("features")) |f| {
         opts.features = f.array orelse return error.InvalidDocsFeatureList;
     }
