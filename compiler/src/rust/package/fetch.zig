@@ -396,11 +396,24 @@ test "rust.package sparse mirror binds the caller's endpoint before requesting c
         }
     };
     var note: S = "";
-    try t.expectError(error.UnapprovedMirror, Mirror.parse(a, src, true, Env.absent, &note));
+    // What only the project says changes nothing, and is said when something is fetched.
+    try t.expect(try Mirror.parse(a, src, false, Env.absent, &note) == null);
+    try t.expectEqualStrings("", note);
+    try t.expect(try Mirror.parse(a, src, true, Env.absent, &note) == null);
     try t.expect(std.mem.indexOf(u8, note, "CARGO_REGISTRIES_TEST_MIRROR_INDEX") != null);
     const redirected = try std.mem.replaceOwned(u8, a, src, "mirror.invalid", "untrusted.invalid");
-    try t.expectError(error.UnapprovedMirror, Mirror.parse(a, redirected, true, Env.trusted, &note));
+    try t.expect(try Mirror.parse(a, redirected, true, Env.trusted, &note) == null);
     try t.expect(std.mem.indexOf(u8, note, "synthetic") == null);
+    var none: S = "";
+    for ([_]S{ "directory = \"vendor\"", "local-registry = \"crates\"" }) |folder| {
+        const vendored = try std.mem.concat(a, u8, &.{ "[source.crates-io]\nreplace-with = \"vendored\"\n[source.vendored]\n", folder, "\n" });
+        try t.expect(try Mirror.parse(a, vendored, true, Env.trusted, &none) == null);
+    }
+    try t.expect(try Mirror.parse(a, "[source.crates-io]\nreplace-with = \"elsewhere\"\n", true, Env.trusted, &none) == null);
+    try t.expectEqualStrings("", none);
+    const git = try std.mem.replaceOwned(u8, a, src, "sparse+https", "https");
+    try t.expect(try Mirror.parse(a, git, true, Env.trusted, &none) == null);
+    try t.expect(std.mem.indexOf(u8, none, "sparse+https") != null);
     try t.expectError(error.InvalidRegistryToken, Mirror.parse(a, src, true, Env.malformed, &note));
     const offline = (try Mirror.parse(a, src, false, Env.malformed, &note)).?;
     try t.expect(offline.token == null);

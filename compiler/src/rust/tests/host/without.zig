@@ -36,7 +36,7 @@ const Case = struct {
         const units = [_]Unit{ script, target };
         const keys = try host.modules.plan(a, t.io, units[0..1], &.{null});
         const shims = try join(a, &.{ c.root, "shims" });
-        const image = host.Image{ .module_id = keys[0], .run = host.modules.run(keys[0], &env, &.{}), .library = try join(a, &.{ c.root, "tool_fixture" }), .reads = &.{}, .source = src, .program = .{ .tools = .{ .zig = c.root, .shims = shims, .digest = @splat(0), .libraries = libraries } }, .runtime = .{ .path = shims, .out_dir = out, .cargo = shims, .rustc_probe = shims, .rustdoc = shims, .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } };
+        const image = host.Image{ .module_id = keys[0], .run = host.modules.run(keys[0], &env, &.{}), .library = try join(a, &.{ c.root, "tool_fixture" }), .reads = &.{}, .source = src, .program = .{ .script = .{ .zig = c.root, .shims = shims, .digest = @splat(0), .libraries = libraries } }, .runtime = .{ .path = shims, .out_dir = out, .cargo = shims, .rustc_probe = shims, .rustdoc = shims, .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } };
         var cache = host.Cache{ .arena = a, .replay = replay, .store = c.records, .runner = .{ .io = t.io, .worker = try join(a, &.{ c.root, "worker" }), .probes = if (c.by) |by| .{ .io = t.io, .dir = c.records, .compiler = .{ .context = c, .answer = silent }, .by = @splat(by) } else null } };
         defer {
             c.said = cache.runner.diagnostic;

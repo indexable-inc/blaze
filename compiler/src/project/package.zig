@@ -361,6 +361,7 @@ pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Write
     const corpus = @import("../rust/package/corpus.zig");
     var env = try @import("../fast/os_fast.zig").environment(a);
     try env.put("GIT_TERMINAL_PROMPT", "0");
+    var said = false;
     while (true) {
         var cache = try registry(a, io, null);
         cache.configure_registry = configureRegistry;
@@ -368,6 +369,9 @@ pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Write
         cache.download = .{ .allocator = general, .log = w, .env = &env };
         const missing = graph.missingSources(a, &cache, dir, o) catch |err| return registryFailure(&cache, err, w);
         if (missing.len == 0) return;
+        if (cache.note.len != 0 and !said) try w.print("{s}", .{cache.note});
+        said = true;
+        cache.note = "";
         try std.Io.Dir.cwd().createDirPath(io, cache.src_dir);
         corpus.install(a, io, path.dirname(cache.src_dir) orelse return error.MissingRegistrySource, cache.src_dir, &cache, missing, w) catch |err| return registryFailure(&cache, err, w);
     }

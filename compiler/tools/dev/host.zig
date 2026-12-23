@@ -92,8 +92,8 @@ const Fixture = struct {
         try f.zig(&.{ "build-obj", "-j2", "-OReleaseFast", "-fPIC", "-lc", "entry.zig", "-femit-bin=oracle.o" });
         try f.rust(&.{ "-O", "--crate-type=cdylib", try f.source("client.rs"), "-Clink-arg=oracle.o", "-o", "client.dylib" }, &.{});
         try f.rust(&.{ "--edition=2021", try f.source("program.rs"), "-o", "program" }, &.{});
-        try f.d.run(.{ .cwd = f.d.compiler, .argv = &.{ "zig", "build", "host-macros", "-j2", "-p", try f.at("tools") } });
-        try std.Io.Dir.cwd().rename(try f.at("compiler/tools/bin/libblaze-macro-host.dylib"), std.Io.Dir.cwd(), try f.at("macros.dylib"), f.d.io);
+        try f.d.run(.{ .cwd = f.d.compiler, .argv = &.{ "zig", "build", "host-fixture", "-j2", "-p", try f.at("tools") } });
+        try std.Io.Dir.cwd().rename(try f.at("tools/bin/libblaze-macro-host.dylib"), std.Io.Dir.cwd(), try f.at("macros.dylib"), f.d.io);
     }
 
     /// The tools that a build script finds, ours and a hostile one, and C sources for them.
@@ -101,11 +101,8 @@ const Fixture = struct {
         for ([_]S{ "csrc", "shims", "hostile", "hostile/lib" }) |dir| _ = try f.d.makeDir(try f.at(dir));
         try f.zig(&.{ "cc", "-O2", try f.source("tool_fixture.c"), "-o", "tool_fixture" });
         try f.d.copy(try f.at("tool_fixture"), try f.at("hostile/zig"));
-        const src = try f.d.path(&.{ f.d.compiler, "src" });
-        try f.zig(&.{ "run", try f.d.path(&.{ f.d.compiler, "sources.zig" }), "--", src, "sources.zig" });
-        try f.zig(&.{ "build-exe", "-OReleaseSafe", "-lc", "--dep", "sources", "-Mroot=compiler/host_tool_main.zig", "-Msources=sources.zig", "-femit-bin=shim" });
         const shims = try std.mem.concat(f.d.a, S, &.{ &tools, try f.programs() });
-        for (shims) |name| try f.d.copy(try f.at("shim"), try f.d.path(&.{ f.top, "shims", name }));
+        for (shims) |name| try f.d.copy(try f.at("tools/bin/blaze-host-tool"), try f.d.path(&.{ f.top, "shims", name }));
         try f.zig(&.{ "cc", "-O2", "-shared", try f.source("parents.c"), "-o", "shims/libblaze-host-parents.dylib" });
         try f.put("secret", "SECRET\n");
         try f.put("csrc/t.c", "int f(int x) { return x + 1; }\n");
