@@ -86,13 +86,16 @@ pub fn rootOf(init: std.process.Init) !Bytes {
 }
 
 pub fn cmdStore(init: std.process.Init, args: []const Bytes, stdout: *Io.Writer) !u8 {
-    const env = init.minimal.environ;
-    const opts = try StoreOptions.parse(env, args);
+    const opts = try StoreOptions.parse(init.minimal.environ, args);
+    return collect(init, args[0], opts, stdout);
+}
+
+fn collect(init: std.process.Init, name: Bytes, opts: StoreOptions, stdout: *Io.Writer) !u8 {
     const a = init.arena.allocator();
     const root = try rootOf(init);
     const start = Io.Clock.Timestamp.now(init.io, .boot);
     const r = gc.run(a, init.io, root, opts.config, if (opts.status) .status else if (opts.dry_run) .dry_run else .live) catch |err|
-        return diagnose("store {s} failed for '{s}' ({s})", .{ args[0], root, @errorName(err) });
+        return diagnose("store {s} failed for '{s}' ({s})", .{ name, root, @errorName(err) });
     const ms = elapsedMs(start, .now(init.io, .boot));
     if (opts.json) {
         try std.json.Stringify.value(.{
