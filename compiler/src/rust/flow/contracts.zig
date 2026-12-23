@@ -208,7 +208,27 @@ const Input = struct {
     }
 };
 
+/// The local whose value `e` is. The name of a lent parameter stands for what its reference leads to: lowering wrote
+/// that as a dereference. The reference is shared, and the generator admits only values that nothing can change there.
+fn valueOf(b: *const h.Body, t: *const Typed, e: h.Expr) ?h.Local {
+    const node = b.exprs[@backingInt(e)];
+    if (node == .local) return if (b.locals[@backingInt(node.local)].through) null else node.local;
+    if (node != .unary or node.unary.op != .deref) return null;
+    const i = @backingInt(node.unary.value);
+    const base = b.exprs[i];
+    if (base != .local or !b.locals[@backingInt(base.local)].through or t.adjust_at[i] != t.adjust_at[i + 1]) return null;
+    return base.local;
+}
+
+/// The type of the value that a parameter names. Null for one that its function may change.
+fn parameterType(ts: ty.Types, b: *const h.Body, local: h.Local, written: ty.Term) ?ty.Term {
+    if (!b.locals[@backingInt(local)].through) return written;
+    const k = ts.get(written);
+    return if (k == .ref and k.ref.mutability == .not) k.ref.ty else null;
+}
+
 const Model = struct {
+    ts: ty.Types,
     b: *const h.Body,
     t: *const Typed,
     args: []Input,
@@ -226,16 +246,33 @@ const Model = struct {
         const body = m.calls[i] orelse return null;
         const actual = m.b.list(m.b.exprs[i].call.args);
         if (actual.len != body.h.params.len or actual.len > 8) return null;
-        var child: Model = .{ .b = &body.h, .t = &body.t, .args = &.{} };
+        var child: Model = .{ .ts = m.ts, .b = &body.h, .t = &body.t, .args = &.{} };
         for (body.h.params, actual) |id, e| {
             const pat = body.h.pats[@backingInt(id)];
-            if (pat != .bind or pat.bind.sub != .none or body.t.pat_ty[@backingInt(id)] != m.t.expr_ty[@backingInt(e)]) return null;
-            child.bindings[child.bound] = .{ .local = pat.bind.local, .value = m.eval(e, depth - 1) orelse return null };
+            if (pat != .bind or pat.bind.sub != .none) return null;
+            const local = pat.bind.local;
+            const formal = parameterType(m.ts, &body.h, local, body.t.pat_ty[@backingInt(id)]) orelse return null;
+            if (formal != m.t.expr_ty[@backingInt(e)]) return null;
+            if (body.h.locals[@backingInt(local)].through != m.lends(e)) return null;
+            child.bindings[child.bound] = .{ .local = local, .value = m.value(e, depth - 1) orelse return null };
             child.bound += 1;
         }
         child.fuel = m.fuel;
         defer m.fuel = child.fuel;
         return child.eval(body.h.value, depth - 1);
+    }
+
+    /// Whether the call takes a shared reference to `e`, and changes nothing else about it.
+    fn lends(m: *const Model, e: h.Expr) bool {
+        const i = @backingInt(e);
+        const steps = m.t.adjusts[m.t.adjust_at[i]..m.t.adjust_at[i + 1]];
+        return steps.len == 1 and steps[0].kind == .borrow and steps[0].kind.borrow.mutability == .not;
+    }
+
+    fn known(m: *const Model, local: h.Local) ?Int {
+        for (m.args) |*p| if (p.local == local and p.field == null) return p.value;
+        for (m.bindings[0..m.bound]) |binding| if (binding.local == local) return binding.value;
+        return null;
     }
 
     fn edge(m: *Model, i: usize, taken: bool) void {
@@ -246,11 +283,16 @@ const Model = struct {
     }
 
     fn eval(m: *Model, e: h.Expr, depth: usize) ?Int {
+        const i = @backingInt(e);
+        return if (m.t.adjust_at[i] == m.t.adjust_at[i + 1]) m.value(e, depth) else null;
+    }
+
+    /// The value of `e` before its adjustments, for which the caller answers.
+    fn value(m: *Model, e: h.Expr, depth: usize) ?Int {
         if (depth == 0 or m.fuel == 0) return null;
         m.fuel -= 1;
         const i = @backingInt(e);
         const d = Domain.of(m.t.expr_ty[i]) orelse return null;
-        if (m.t.adjust_at[i] != m.t.adjust_at[i + 1]) return null;
         if (m.b.exprs[i] == .call) return d.fit(m.invoke(i, depth) orelse return null);
         if (m.t.resolution[i] == .item) return null;
         const v: Int = switch (m.b.exprs[i]) {
@@ -260,19 +302,14 @@ const Model = struct {
                 .byte => |x| x,
                 .float, .char, .str, .byte_str, .c_str => return null,
             },
-            .local => |l| for (m.args) |*p| {
-                if (p.local == l and p.field == null) break p.value;
-            } else for (m.bindings[0..m.bound]) |binding| {
-                if (binding.local == l) break binding.value;
-            } else return null,
+            .local => m.known(valueOf(m.b, m.t, e) orelse return null) orelse return null,
             inline .field, .index => |x| blk: {
-                const base = m.b.exprs[@backingInt(x.value)];
-                if (base != .local) return null;
+                const base = valueOf(m.b, m.t, x.value) orelse return null;
                 const field: usize = if (m.b.exprs[i] == .index)
                     std.math.cast(usize, m.eval(m.b.exprs[i].index.index, depth - 1) orelse return null) orelse return null
                 else if (m.t.resolution[i] == .field) m.t.resolution[i].field else return null;
                 for (m.args) |*arg| {
-                    if (arg.local == base.local and arg.field == field) break :blk arg.value;
+                    if (arg.local == base and arg.field == field) break :blk arg.value;
                 }
                 return null;
             },
@@ -298,6 +335,7 @@ const Model = struct {
                 .neg => -(m.eval(x.value, depth - 1) orelse return null),
                 .not => if (d.boolean) 1 - (m.eval(x.value, depth - 1) orelse return null) else return null,
                 .deref => blk: {
+                    if (valueOf(m.b, m.t, e)) |l| break :blk m.known(l) orelse return null;
                     const n = m.b.exprs[@backingInt(x.value)];
                     if (n != .local or m.result != n.local) return null;
                     break :blk m.out;
@@ -397,10 +435,13 @@ const Proof = struct {
         const d = Domain.of(t.expr_ty[i]) orelse return null;
         if (t.adjust_at[i] != t.adjust_at[i + 1] or t.resolution[i] == .item) return null;
         const s = &p.table;
-        switch (b.exprs[i]) {
-            .local => |l| for (p.m.args) |*arg| {
+        if (valueOf(b, t, e)) |l| {
+            for (p.m.args) |*arg| {
                 if (arg.local == l) return try s.make(.{ .kind = .free, .b = @backingInt(l), .lo = d.lo, .hi = d.hi });
-            },
+            }
+            return null;
+        }
+        switch (b.exprs[i]) {
             .lit => {
                 p.m.fuel = 1;
                 return try s.int(p.m.eval(e, 1) orelse return null);
@@ -442,7 +483,7 @@ const Proof = struct {
                 if (bound.lo < d.lo or bound.hi > d.hi) return null;
                 return try s.op(k, l, r, d.lo, d.hi);
             },
-            .if_, .path, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .field, .index, .let_, .match, .loop, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => return null,
+            .local, .if_, .path, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .field, .index, .let_, .match, .loop, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => return null,
         }
         return null;
     }
@@ -477,8 +518,8 @@ fn reflect(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, sl
         const i = @backingInt(id);
         const pat = b.pats[i];
         if (pat != .bind or pat.bind.sub != .none or used == slots.len) return null;
-        const v = t.pat_ty[i];
         const local = pat.bind.local;
+        const v = parameterType(ts, b, local, t.pat_ty[i]) orelse return null;
         if (Domain.of(v)) |d| {
             slots[used] = .{ .local = local, .domain = d };
             used += 1;
@@ -589,7 +630,7 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
         const d = p.domain;
         total = @min(budget + 1, total * @as(usize, @intCast(@min(budget + 1, d.hi - d.lo + 1))));
     }
-    var model: Model = .{ .args = args, .b = b, .t = t };
+    var model: Model = .{ .ts = ts, .args = args, .b = b, .t = t };
     for (b.contracts, 0..) |clause, index_of_clause| {
         if (!clause.law and (!clause.native or !clause.ensures)) continue;
         var finding: Finding = .{ .law = clause.law, .index = @intCast(index_of_clause), .origin = clause.origin, .tried = 0, .call = "" };
@@ -779,6 +820,10 @@ const Fold = struct {
     }
 };
 
+fn isSelf(k: anytype) bool {
+    return k == .param and k.param.index == 0;
+}
+
 pub fn premises(a: A, body: *const h.Body) A.Error![]const u32 {
     var indices: std.ArrayList(u32) = .empty;
     for (body.contracts, 0..) |c, i| {
@@ -790,7 +835,7 @@ pub fn premises(a: A, body: *const h.Body) A.Error![]const u32 {
 pub const Obligation = struct { declaration: Def, finding: Finding, assumes: []const u32 };
 
 /// Check the trait's original predicate even if the impl shadows it. Only
-/// substitute bare Self slots. A generic term, associated type or unresolved
+/// substitute Self and a shared reference to it, which is how a lent Self arrives. A generic term, associated type or unresolved
 /// dispatch remains outside the model and cannot produce proof.
 pub fn obligations(a: A, scratch: A, ts: ty.Types, q: anytype, d: Def) ![]const Obligation {
     const imp = try q.impl(d);
@@ -817,7 +862,9 @@ pub fn obligations(a: A, scratch: A, ts: ty.Types, q: anytype, d: Def) ![]const 
         for ([_][]ty.Term{ expr, pat }) |slots| {
             for (slots) |*slot| {
                 const k = ts.get(slot.*);
-                if (k == .param and k.param.index == 0) slot.* = imp.self;
+                if (isSelf(k)) slot.* = imp.self;
+                if (k == .ref and k.ref.mutability == .not and isSelf(ts.get(k.ref.ty)))
+                    slot.* = try ts.make(.{ .ref = .{ .ty = imp.self, .region = k.ref.region, .mutability = .not } });
             }
         }
         t.expr_ty = expr;
@@ -833,7 +880,7 @@ pub fn obligations(a: A, scratch: A, ts: ty.Types, q: anytype, d: Def) ![]const 
 /// A total primitive term has no calls, loops or effects. Require scalar
 /// parameters too, since even an unused parameter can run a destructor.
 /// A contract guard itself may call or panic. Leave those bodies open.
-pub fn totalScalar(scratch: A, b: *const h.Body, t: *const Typed) A.Error!bool {
+pub fn totalScalar(scratch: A, ts: ty.Types, b: *const h.Body, t: *const Typed) A.Error!bool {
     if (b.contracts.len != 0 or b.params.len > 8 or t.faults.len != 0) return false;
     for (b.params) |id| {
         const i = @backingInt(id);
@@ -845,7 +892,7 @@ pub fn totalScalar(scratch: A, b: *const h.Body, t: *const Typed) A.Error!bool {
         const i = @backingInt(id);
         arg.* = .{ .local = b.pats[i].bind.local, .domain = Domain.of(t.pat_ty[i]).? };
     }
-    var model: Model = .{ .args = args, .b = b, .t = t };
+    var model: Model = .{ .ts = ts, .args = args, .b = b, .t = t };
     var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
     const term = proof.term(b.value, 64) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else return false;
     return term != null;

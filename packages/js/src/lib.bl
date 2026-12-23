@@ -1,7 +1,7 @@
 //! `blaze-js`: Blaze's idiomatic ES2024 JavaScript & TypeScript `.d.ts` backend with first-class
 //! Cloudflare Edge Worker (`using` -> `env`, `.do` -> `await`, `R2Bucket`, `EdgeCache`) lowering.
 //!
-//! - **`#![no_std]`**, **`#![forbid(unsafe_code)]`**, **`#![blaze::sans_io]`**, zero `core::fmt`,
+//! - **`#![no_std]`**, **`#![forbid(unsafe_code)]`**, **`#![blaze::limit(io)]`**, zero `core::fmt`,
 //!   zero `as` casts, zero ambient state.
 //! - Reuses Blaze's own `parser` crate (Rule 30) with all Blaze syntax extensions enabled
 //!   (`#![blaze::records]`, `#![blaze::error_unions]`, `#![blaze::uniq]`, `.do`, `using`).
@@ -13,9 +13,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]

@@ -15,7 +15,7 @@
 //! `(vertices, part, role)`. Normals are the smooth area-weighted ones of
 //! [`crate::vertex_normals`]; split them with [`crate::shade()`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith};
 

@@ -3,7 +3,7 @@
 //! the name shipped code uses, [`Decoder`](crate::Decoder), is it with `NoPlant`, whose every
 //! `has` is `false`, so each check compiles away. The tests' controls pass a value.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::Plants;
 

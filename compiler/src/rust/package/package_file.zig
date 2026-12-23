@@ -5,6 +5,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 
 pub const Package = struct {
+    limit: @import("../effect.zig").PackageLimit = .{},
     /// A pin to a program elsewhere. Null for a package with its source in this folder.
     source: ?S = null,
     bin: ?S = null,
@@ -35,6 +36,17 @@ pub fn parse(a: A, bytes: S, why: ?*S) !Package {
         return err;
     }) |field| {
         switch (field) {
+            .limit => {
+                const effect = @import("../effect.zig");
+                const offset = r.lexed.tokens.items(.start)[r.i - 2];
+                out.limit.line = @intCast(1 + std.mem.countScalar(u8, bytes[0..offset], '\n'));
+                if (!r.take(.l_bracket)) return error.GapEffectArguments;
+                while (!r.take(.r_bracket)) {
+                    const word = r.name() orelse return error.UnknownEffect;
+                    try effect.addWord(&out.limit.bits, word);
+                    if (r.tag() != .r_bracket and !r.take(.comma)) return error.ExpectedComma;
+                }
+            },
             .source => out.source = try r.string(),
             .bin => out.bin = try r.string(),
             .summary => out.summary = try r.string(),
@@ -62,10 +74,12 @@ pub fn read(a: A, io: std.Io, dir: S, why: *S) !?Package {
         if (err == error.FileNotFound) return null;
         return err;
     };
-    return parse(a, bytes, why) catch |err| {
+    var package = parse(a, bytes, why) catch |err| {
         why.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ name, if (why.len != 0) why.* else @errorName(err) });
         return err;
     };
+    if (package.limit.bits != 0) package.limit.file = name;
+    return package;
 }
 
 fn features(r: *Reader) ![]const Feature {
@@ -86,6 +100,12 @@ test "package.bl holds a pin or the facts of a source package" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const effect = @import("../effect.zig");
+    const limits = try parse(a, "\n limit: [panic, alloc, block]", null);
+    try t.expectEqual(effect.bit(.panic) | effect.bit(.alloc) | effect.bit(.block), limits.limit.bits);
+    try t.expectEqual(2, limits.limit.line);
+    try t.expectError(error.DuplicateEffect, parse(a, "limit: [io, io]", null));
+    try t.expectError(error.UnknownEffect, parse(a, "limit: [other]", null));
     var why: S = "";
     const p = try parse(a,
         \\features: (std: [], "h-3": ["std", "quic/fast"]), default: ["std"], test: ["h-3"]

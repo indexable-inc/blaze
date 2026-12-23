@@ -5,7 +5,7 @@
 //! declaration order, every field always written; a [`Step`] is that map with `kind` first naming the variant in snake
 //! case. Reading skips keys it does not know, as the old derive did, and reads a missing (or null) `code`, `accept` and
 //! `steps` as empty.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

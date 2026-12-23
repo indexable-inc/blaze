@@ -163,7 +163,7 @@ fn buildBlaze(b: *std.Build) void {
     lists.has_side_effects = true;
     structure.dependOn(&lists.step);
     // main runs the tests after the merge, so a change waits only for this.
-    const quick = b.step("quick", "Format, layers, cross-system type checks and a short cache simulation");
+    const quick = b.step("quick", "Format, layers, cross-system type checks and cache and generated smoke tests");
     quick.dependOn(check);
     quick.dependOn(&b.addRunArtifact(converter_tests).step);
     quick.dependOn(dev_tests);
@@ -216,7 +216,15 @@ fn buildBlaze(b: *std.Build) void {
             suite_check.step.dependOn(structure);
             check.dependOn(&suite_check.step);
         }
+        const run_step = b.step(step, description);
+        // Zig discovers fuzz targets through its server protocol. Our parallel runner
+        // speaks a different protocol and replays the corpus in ordinary runs.
         if (correctness) {
+            const swarm = b.addTest(.{ .name = "swarm", .root_module = tests, .filters = &.{"test.swarm "} });
+            swarm.stack_size = stack_bytes;
+            const replay = b.addRunArtifact(swarm);
+            quick.dependOn(&replay.step);
+            if (filters.len == 0) run_step.dependOn(&replay.step);
             const simulation = "rust.world cache simulation";
             const smoke = b.addTest(.{
                 .name = "cache-smoke",
@@ -249,7 +257,6 @@ fn buildBlaze(b: *std.Build) void {
         // Timings need the machine to themselves.
         if (bench) runner.setEnvironmentVariable("BLAZE_TEST_JOBS", "1");
         if (correctness) gate.dependOn(&runner.step);
-        const run_step = b.step(step, description);
         run_step.dependOn(&runner.step);
         // CI runs only this step.
         if (correctness and filters.len == 0) {

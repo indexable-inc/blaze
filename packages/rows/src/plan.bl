@@ -305,6 +305,16 @@ impl<S: Source, P: Checks<S>, F, const STAGE: u8> Program for Predicate<S, P, F,
 
 pub type Key<F>(PhantomData<F>)
 impl<F> Key<F> {
+    pub const QUIET: bool = {
+        let c = &Self::CODE;
+        let mut i = 0;
+        let mut effects = 0u16;
+        while i < c.len() {
+            effects |= c.node(i).effects;
+            i += 1;
+        }
+        effects & !QUIET == 0
+    };
     pub const CODE: Code = code::of::<F>();
     pub const COLUMN: Option<usize> = {
         let c = &Self::CODE;

@@ -1,7 +1,5 @@
 //! A program receives the grants it requests through `#[blaze_entry::main]`.
 
-#![feature(macro_attr)]
-
 use core::time::Duration;
 
 use blaze_runtime::Cx;

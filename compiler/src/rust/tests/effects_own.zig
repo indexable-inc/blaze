@@ -88,9 +88,9 @@ test "rust.ext_effects a generic function is held to what its definition does by
         .{ "fn f<F:Fn()->i32>(f:F)->i32 / {} { call(|| grows() ^ f()) } " ++ entry ++ "{ f(||reads()) }", .{ .fault = "Forbidden effect alloc in f -> call -> <closure in f> -> grows -> grow" } },
         .{ "fn f<F:Fn()->i32>(f:F)->i32 / {io} { both(f, || waits()) } " ++ entry ++ "{ f(||waits()) }", .{ .fault = "Forbidden effect block in f -> both -> <closure in f> -> waits -> wait" } },
         .{ "fn f<F:Fn()->i32,G:Fn()->i32>(f:F,g:G)->i32 / {} { both(f,g) } " ++ entry ++ "/ {io,block} { f(||reads(), ||waits()) }", .{ .row = io | block } },
-        // A row that nobody wrote allows no panic.
+        // Without a row the effects are inferred.
         .{ "fn f<F:Fn()->i32>(f:F)->i32 { f() } " ++ entry ++ "/ {panic} { f(||booms()) }", .{ .row = effect.bit(.panic) } },
-        .{ "fn f<F:Fn()->i32>(f:F)->i32 { f() } " ++ entry ++ "{ f(||booms()) }", .{ .fault = "Forbidden effect panic in main -> f -> <closure in main> -> booms -> boom" } },
+        .{ "fn f<F:Fn()->i32>(f:F)->i32 { f() } " ++ entry ++ "/ {} { f(||booms()) }", .{ .fault = "Forbidden effect panic in main -> f -> <closure in main> -> booms -> boom" } },
     });
 }
 
@@ -271,7 +271,14 @@ test "rust.ext_effects trust is about the function's own code, not about what it
         // A given method can be one that needs no call.
         .{ "#[blaze::nopanic(trusted = \"never fails\")] fn keep<T:Duplicable+Step>(x:T)->i32 { let y=x; booms() ^ x.step() } impl Step for i32 { fn step(&self)->i32 { *self } } " ++ entry ++ "/ {} { keep(3) }", .{ .row = 0 } },
         .{ safe ++ "fn f<F:Fn()->i32>(f:F)->i32 / {} { safe(f) } " ++ entry ++ "/ {panic} { f(||booms()) }", .{ .row = effect.bit(.panic) } },
-        .{ safe ++ "fn f<F:Fn()->i32>(f:F)->i32 / {} { safe(||booms() ^ f()) } " ++ entry ++ "{ f(||3) }", .{ .fault = "Forbidden effect panic in main -> f -> safe -> <closure in f> -> booms -> boom" } },
+        .{ safe ++ "fn f<F:Fn()->i32>(f:F)->i32 / {} { safe(||booms() ^ f()) } " ++ entry ++ "/ {} { f(||3) }", .{ .fault = "Forbidden effect panic in main -> f -> safe -> <closure in f> -> booms -> boom" } },
+    });
+}
+
+test "rust.ext_effects shortest witness crosses from a generic definition into concrete callees" {
+    try expect(.{
+        "fn longer()->i32 { reads() } fn choose<T>(_:&T)->i32 / {} { longer() ^ reads() } " ++ entry ++ "/ {io} { choose(&3) }",
+        .{ .fault = "Forbidden effect io in choose -> reads -> read" },
     });
 }
 

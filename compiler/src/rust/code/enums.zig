@@ -268,6 +268,13 @@ pub fn discriminant(c: *C, p: g.Place) !wide.Pair {
             return .{ .lo = lo, .hi = try b.asr(lo, try b.constU64(63)) };
         },
         .niche => |n| {
+            // One value of the niche stands for the only variant without a payload, so its test is the discriminant.
+            if (n.first == n.last and n.first + n.payload == 1) {
+                const mask: u64 = @truncate(layout.mask(n.width));
+                const word = if (n.width == e.info.size or e.memory or s.projected()) raw else try b.bitAnd(raw, try b.constU64(mask));
+                const bits = try b.constU64(@as(u64, @truncate(n.value)) & mask);
+                return .{ .lo = try b.cmp(if (n.first == 1) .cmp_eq else .cmp_ne, word, bits), .hi = zero };
+            }
             const delta = try b.bitAnd(try b.sub(raw, try b.constU64(@truncate(n.value))), try b.constU64(@truncate(layout.mask(n.width))));
             const other = try b.cmp(.cmp_ule, delta, try b.constU64(n.last - n.first));
             return .{ .lo = try b.select(.u64, other, try b.add(delta, try b.constU64(n.first)), try b.constU64(n.payload)), .hi = zero };

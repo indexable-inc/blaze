@@ -5,7 +5,7 @@
 //! shadows, smooth vertex normals) in pure Rust with zero GPU or Blender dependency so garment
 //! silhouettes, folds, seams, pockets, and clearance can be visually inspected in ~1 second!
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::geom::P3;
 use blaze_cad_mesh::{Columns, MaterialRole, MeshView, PartId, ShapeError};

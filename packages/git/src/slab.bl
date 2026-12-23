@@ -13,7 +13,7 @@
 //!   topological generation numbers, directly readable by [`crate::commit_graph::CommitGraphLayer`]
 //!   and standard `git`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_deflate::crc32;
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};

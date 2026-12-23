@@ -5,6 +5,7 @@ const ssa = @import("ssa/mod.zig");
 // One function by itself.
 const pipeline = @import("opt/pipeline.zig");
 pub const OptStats = pipeline.OptStats;
+pub const OptLevel = pipeline.OptLevel;
 pub const optimizeFunc = pipeline.optimizeFunc;
 pub const optimizeFuncDev = pipeline.optimizeFuncDev;
 pub const optimizeScalar = pipeline.optimizeScalar;

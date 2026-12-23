@@ -89,7 +89,7 @@ pub fn advice(err: anyerror) ?S {
         error.InvalidProjectCall, error.UnsupportedProjectCall => "the calls are project.check(), project.build(\"BINARY\"), project.test(\"FILTER\") and project.sig(\"PATH\"), alone in their cell",
         error.InvalidProjectArgument => "a call of project takes at most one string literal, which does not start with -",
         error.ExpectedSignaturePath => "write project.sig(\"PATH\")",
-        error.ExpectedProjectQuery, error.UnsupportedProjectQuery => "only .where(...), .sort(...) and .take(...) can follow a call of project",
+        error.ExpectedProjectQuery, error.UnsupportedProjectQuery => "use .where(...), .sort(...) or .take(...) after a project call, optionally ending in .count() or .explain()",
         error.SessionTooLarge, error.CellTooLarge => "the session and the cell may have 64 MiB together",
         error.CellOutputTooLarge => "the cell printed more than 64 MiB",
         else => null,

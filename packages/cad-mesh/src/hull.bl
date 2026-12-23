@@ -27,7 +27,7 @@
 //! plane on the hull, no repeated point) the output's positions and triangles are ORDER-FREE;
 //! where four hull points are coplanar, which diagonal splits their face follows the input order.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};

@@ -1,4 +1,4 @@
-//! Pure-Blaze front page remake (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`):
+//! Pure-Blaze front page remake (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`):
 //! - Relational ECS (`blaze-ecs` `ChildOf` + Flecs 4.2 `DontFragment` hover/focus/press tags)
 //! - Fine-grained glitch-free signals (`blaze_ecs::ReactiveGraph`)
 //! - `den` Slug GPU quadratic Bézier outline font rendering via dogfooded Rust GPU (`gpu::slug`)
@@ -7,9 +7,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::std_use)]
 
 // Bound initial allocation from input lengths. Larger vectors grow fallibly via try_push.

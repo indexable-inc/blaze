@@ -15,7 +15,7 @@
 //! With the feature off only [`Leak`] and [`NAME_ALPHABET`] exist: the plain `name` draw reads
 //! the alphabet, and `text_from` passes [`Leak::None`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 #[cfg(feature = "edge-first")]
 use core::ops::RangeInclusive;

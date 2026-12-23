@@ -33,6 +33,7 @@ impl crate::ListingRow for ChannelInfo {
 }
 
 impl Source for Channels {
+    fn previewable(self) -> bool { true }
     type Row = ChannelInfo;
     type Entry = ();
     type Size = ();
@@ -41,7 +42,7 @@ impl Source for Channels {
         String::from("list channels")
     }
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
         move mut emit: impl FnMut(ChannelInfo) -> bool,
@@ -86,7 +87,7 @@ impl<T: Codec, S: Storage> Source for Stream<'_, T, S> {
         String::from(if self.follow { "watch channel" } else { "scan channel" })
     }
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
         move mut emit: impl FnMut(T) -> bool,

@@ -20,7 +20,7 @@
 //! written. Every operation is deterministic IEEE arithmetic in triangle order, with no scratch
 //! allocation and no `core::fmt`, so two exports of one mesh are byte-identical on every machine.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::Verified;
 use blaze_cad_mesh::geom::{P3, dot, narrow, plus_zeros, tri_normal, unit, wide};

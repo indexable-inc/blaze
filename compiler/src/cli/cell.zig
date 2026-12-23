@@ -79,7 +79,7 @@ pub fn publish(a: A, io: Io, files: []const File, digest: [32]u8) !S {
 }
 
 pub const limit = (64 << 20) - prefix.len - suffix.len;
-pub const Result = struct { report: S = "", events: []const ev.Event = &.{}, say: bool = true, did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
+pub const Result = struct { eval_skip: ?u64 = null, report: S = "", events: []const ev.Event = &.{}, say: bool = true, did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
 /// Says why a cell was refused before the compiler read it.
 pub fn refuse(w: *Io.Writer, err: anyerror) !void {
     if (session.advice(err)) |text| try w.print("blaze: {t}: {s}\n", .{ err, text }) else try w.print("blaze: {t}\n", .{err});
@@ -328,7 +328,10 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
             } else plan.skip = plan.body.len;
             const value = if (answer_path) |path| try query.liveExpression(a, path) else try query.expression(a);
             plan.start = if (answer_path != null) value.len else query_prefix.len + before.len + value.len;
-            if (req.result == .rows) plan.start -= query.chain.len + "\n.run()?".len;
+            if (req.result == .rows) {
+                plan.start -= query.chain.len;
+                if (answer_path == null or !query.keepsQuery()) plan.start -= query.suffix().len;
+            }
             break :blk value;
         } else plan.body;
         expr = try std.mem.concat(a, u8, &.{ before, generated });
@@ -472,21 +475,23 @@ test "eval tries two imports together, never runs trials and keeps the original 
     defer arena.deinit();
     const a = arena.allocator();
     // Use the real diagnostic and trial paths with a self-contained crate.
-    // A cell finds a name that only one item has. The older form asks for its import.
     const Driver = struct {
         executions: usize = 0,
         searches: usize = 0,
         checks: usize = 0,
+        edition: @import("../rust/ids.zig").Edition = generated_source.edition,
         fn read(_: A, _: S) anyerror!S {
             return error.FileNotFound;
         }
         fn check(self: *@This(), alloc: A, _: Io, _: *commands.RunOptions, expr: S, _: bool, w: *Io.Writer, rows: *Rows) !u8 {
             self.checks += 1;
             var front: @import("../rust/session.zig").Session = try .init(alloc, &.{});
-            // Only what stands after the first line is the person's.
-            var padding: [prefix.len]u8 = undefined;
-            for (prefix, &padding) |c, *x| x.* = if (c == '\n') c else ' ';
-            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.bl", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = .blaze });
+            // The generated lines stay apart from the cell's: a report never repairs what the author did not write.
+            var padding: [prefix.len]u8 = prefix[0..prefix.len].*;
+            for (&padding) |*byte| if (byte.* != '\n') {
+                byte.* = ' ';
+            };
+            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.bl", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = self.edition });
             var db = try front.queries(1);
             const report = try @import("../rust/check.zig").program(alloc, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
             try @import("../project/report.zig").diagnose(alloc, w, ".", "cell", report, rows, &db);
@@ -509,7 +514,15 @@ test "eval tries two imports together, never runs trials and keeps the original 
     try t.expectEqual(0, driver.searches);
     try t.expectEqual(1, driver.executions);
     const lib = "mod m { pub fn x() -> bool {true} pub fn y() -> bool {false} } ";
-    const result = try driver.submit(a, &state, lib ++ "fn f() -> bool { x() && y() }");
+    const two = lib ++ "fn f() -> bool { x() && y() }";
+    // The edition of a cell finds a name that only one item has, so nothing is left to repair.
+    const found = try driver.submit(a, &state, two);
+    try t.expectEqual(0, found.did.len);
+    try t.expectEqual(0, driver.searches);
+    try t.expectEqual(2, driver.executions);
+    try t.expectEqual(2, driver.checks);
+    driver = .{ .edition = .blaze, .executions = 1, .checks = 1 };
+    const result = try driver.submit(a, &state, two);
     try t.expectEqual(2, result.did.len);
     try t.expectEqual(2, driver.executions);
     try t.expectEqual(3, driver.checks);
@@ -519,9 +532,13 @@ test "eval tries two imports together, never runs trials and keeps the original 
     try t.expect(failed.status != 0);
     try t.expect(std.mem.indexOf(u8, failed.diagnostics_text, "tried: use crate::m::x  then") != null);
     try t.expectEqual(2, driver.executions);
-    const choice = try driver.submit(a, &state, lib ++ "mod n {pub fn x() -> u8 {1}} fn f() -> bool { x() }");
-    try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "blaze eval '") != null);
-    try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "b  use crate::n::x  then") != null);
+    // No edition chooses between two items for the author.
+    for ([_]@import("../rust/ids.zig").Edition{ .blaze, generated_source.edition }) |edition| {
+        driver.edition = edition;
+        const choice = try driver.submit(a, &state, lib ++ "mod n {pub fn x() -> u8 {1}} fn f() -> bool { x() }");
+        try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "blaze eval '") != null);
+        try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "b  use crate::n::x  then") != null);
+    }
     try t.expectEqual(2, driver.executions);
 }
 

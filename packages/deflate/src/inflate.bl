@@ -44,7 +44,7 @@
 //! ends, the whole bytes it read past it are kept in [`Inflate::tail`]: they are the next thing's
 //! (a zlib or gzip trailer, the next object of a git pack), and the framings feed them on.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

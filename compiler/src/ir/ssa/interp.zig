@@ -139,7 +139,10 @@ pub fn binary(m: *const Interp, op: ssa.Op, ty: ssa.IrType, l: Value, r: Value) 
     } else {
         // Two pointers into one object differ by their offsets, wherever it is.
         if (op != .sub and op != .cmp_eq and op != .cmp_ne and op != .cmp_ult and op != .cmp_ule) return error.Unknown;
-        if (l == .rodata and r == .rodata) {
+        // Nothing lies at address zero.
+        if (op != .sub and (l == .word and l.word == 0 or r == .word and r.word == 0) and l != .unknown and r != .unknown) {
+            words = .{ @intFromBool(l != .word), @intFromBool(r != .word) };
+        } else if (l == .rodata and r == .rodata) {
             words = .{ l.rodata, r.rodata };
         } else if (l == .slot and r == .slot and l.slot.base == r.slot.base) {
             const anywhere = 1 << 40;

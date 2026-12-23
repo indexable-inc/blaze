@@ -1,7 +1,7 @@
 //! Identifier-aware tokenization, ASCII case folding, path stem extraction, and
 //! boundary-aware match classification (`ExactName` > `ExactToken` > `PrefixToken` > `Substring`).
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, zero `unsafe`, explicit allocators.
 
 use bfind_expr::GuardedVec;
 use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};

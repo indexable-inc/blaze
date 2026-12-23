@@ -3,7 +3,7 @@
 //! parameter `P: Planted<VtPlant>`; shipped code uses `NoPlant`, whose every `has` is `false`,
 //! so each check compiles away. The model check's controls (`sim_tests.bl`) pass a value.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::Plants;
 

@@ -1,6 +1,5 @@
 //! Thin CLI entry point over `libbgit` (`bgit::run_bgit_to_writers`).
 
-#![feature(allocator_api)]
 #![forbid(unsafe_code)]
 
 use std::{

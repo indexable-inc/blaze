@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! `Win32::System::Threading` and `Win32::System::JobObjects`: processes and their start-up
 //! records, waits, fibers, thread-pool waits, NUMA, and the job objects a child runs in.
 
@@ -577,8 +578,6 @@ pub const CONDITION_VARIABLE_INIT: CONDITION_VARIABLE =
     CONDITION_VARIABLE { Ptr: core::ptr::null_mut() };
 
 /// `GetCurrentThreadStackLimits`: returns `(low, high)` stack bounds for the calling thread.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn current_thread_stack_limits() -> (usize, usize) {
     let mut low = 0usize;
     let mut high = 0usize;
@@ -642,15 +641,11 @@ pub enum Wait {
 /// passed on as `WinError` of that raw value, never read as one of the three.
 /// The handle must support duplication. A private duplicate keeps the wait valid even
 /// if another thread drops the original owner. Duplication errors are returned directly.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn wait_for_single_object(handle: Handle, timeout_ms: u32) -> Result<Wait, WinError> {
     let owned = super::foundation::duplicate_handle(handle, false)?;
     wait_owned(&owned, timeout_ms)
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn wait_owned(owned: &super::OwnedHandle, timeout_ms: u32) -> Result<Wait, WinError> {
     // SAFETY: the borrowed owner keeps the handle open throughout the wait.
     // Windows checks the object type and SYNCHRONIZE access. Capture errors before drop.
@@ -665,24 +660,18 @@ fn wait_owned(owned: &super::OwnedHandle, timeout_ms: u32) -> Result<Wait, WinEr
 
 /// `GetCurrentProcess`: this process's pseudo-handle ([`Handle::INVALID`]'s value), valid
 /// everywhere in this process and never closed.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_current_process() -> Handle {
     // SAFETY: the call takes nothing and returns a constant pseudo-handle.
     unsafe { GetCurrentProcess() }
 }
 
 /// `GetCurrentProcessId`: the calling process's numeric PID.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_current_process_id() -> u32 {
     // SAFETY: `GetCurrentProcessId` reads the calling process's TEB/PEB PID and takes no arguments.
     unsafe { GetCurrentProcessId() }
 }
 
 /// `GetCurrentThreadId`: the calling thread's OS thread identifier.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_current_thread_id() -> u32 {
     // SAFETY: `GetCurrentThreadId` reads the calling thread's TEB TID and takes no arguments.
     unsafe { GetCurrentThreadId() }
@@ -690,8 +679,6 @@ pub fn get_current_thread_id() -> u32 {
 
 /// Immediately aborts the calling process without running destructors or DLL unload handlers
 /// (Windows counterpart to POSIX `abort(3)`).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn abort() -> ! {
     // `STATUS_FATAL_APP_EXIT` / CRT abort exit code `3`.
     const ABORT_EXIT_CODE: u32 = 3;
@@ -703,15 +690,11 @@ pub fn abort() -> ! {
 }
 
 /// `ExitProcess`: immediately terminates the calling process with exit code `code`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn exit_process(code: u32) -> ! {
     // SAFETY: every DWORD is a valid exit code. ExitProcess does not return.
     unsafe { ExitProcess(code) }
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn query_exit_code(owned: &super::OwnedHandle) -> Result<u32, WinError> {
     let mut code = 0u32;
     // SAFETY: the owner keeps the handle live and code is a writable DWORD.
@@ -721,8 +704,6 @@ fn query_exit_code(owned: &super::OwnedHandle) -> Result<u32, WinError> {
 
 /// Returns `Ok(None)` while running and `Ok(Some(code))` on exit, including exit code 259.
 /// Requires a duplicable process handle with query and synchronization access.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn process_exit_code(process: Handle) -> Result<Option<u32>, WinError> {
     let owned = super::foundation::duplicate_handle(process, false)?;
     // Query first to reject non-process handles before waiting (e.g. a mutex).
@@ -735,9 +716,7 @@ pub fn process_exit_code(process: Handle) -> Result<Option<u32>, WinError> {
     exit_after_poll(wait_owned(&owned, 0)?, || query_exit_code(&owned))
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn exit_after_poll<#[blaze::noalloc] #[blaze::nopanic] F: FnOnce() -> Result<u32, WinError>>(
+fn exit_after_poll<#[blaze::limit(panic, alloc)] F: FnOnce() -> Result<u32, WinError>>(
     poll: Wait,
     query: F,
 ) -> Result<Option<u32>, WinError> {
@@ -750,6 +729,7 @@ fn exit_after_poll<#[blaze::noalloc] #[blaze::nopanic] F: FnOnce() -> Result<u32
 
 #[cfg(test)]
 #[test]
+#[blaze::may(panic, alloc)]
 fn signaled_process_can_exit_with_still_active() {
     assert_eq!(exit_after_poll(Wait::Signaled, || Ok(STILL_ACTIVE)), Ok(Some(259)));
     assert_eq!(exit_after_poll(Wait::Signaled, || Ok(42)), Ok(Some(42)));
@@ -758,16 +738,12 @@ fn signaled_process_can_exit_with_still_active() {
 }
 
 /// `TerminateProcess`: forcibly ends `process` with `exit_code`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn terminate_process(process: Handle, exit_code: u32) -> Result<(), WinError> {
     // SAFETY: `TerminateProcess` takes only a process handle and an integer exit code.
     super::foundation::check_bool(unsafe { TerminateProcess(process, exit_code) })
 }
 
 /// `ResumeThread`: decrements `thread`'s suspend count and returns the previous count.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn resume_thread(thread: Handle) -> Result<u32, WinError> {
     // SAFETY: `ResumeThread` takes only a thread handle; `u32::MAX` signals failure.
     let prev = unsafe { ResumeThread(thread) };
@@ -796,6 +772,7 @@ pub struct SpawnStdio<'a> {
 struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
 
 impl Drop for AttrListGuard {
+    #[blaze::may(panic, alloc)]
     fn drop(&mut self) {
         // SAFETY: the sole guard is installed after initialization and drops before
         // the backing array and the borrowed handle list go out of scope.
@@ -805,8 +782,6 @@ impl Drop for AttrListGuard {
 
 /// Safe, zero-allocation `CreateProcessW` wrapper with explicit standard handles and an optional
 /// stack-allocated `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so no unrelated parent handles leak.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, WinError> {
     // CreateProcessW counts the terminator in the 32,767 UTF-16 unit limit.
     if spec.command_line.len() > 32_767 || spec.command_line.last() != Some(&0) {
@@ -970,8 +945,6 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
 /// `OpenProcess(PROCESS_SYNCHRONIZE)` and a zero-duration wait.
 /// If synchronization is denied, limited query access can still prove exit
 /// for codes other than 259. Treat ambiguous or inaccessible PIDs as alive.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn is_process_alive(pid: u32) -> Result<bool, WinError> {
     if pid == 0 {
         return Ok(false);
@@ -1008,8 +981,6 @@ pub fn is_process_alive(pid: u32) -> Result<bool, WinError> {
 }
 
 /// `Sleep` for `ms` milliseconds ([`INFINITE`] never returns).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn sleep(ms: u32) {
     // SAFETY: the call takes a number and touches no memory of ours.
     unsafe { Sleep(ms) }
@@ -1017,16 +988,12 @@ pub fn sleep(ms: u32) {
 
 /// `SwitchToThread`: yields execution to another thread ready to run on the current processor,
 /// if one waits.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn switch_to_thread() {
     // SAFETY: `SwitchToThread` takes no arguments and touches no memory of ours.
     unsafe { SwitchToThread() };
 }
 
 /// `GetNumaHighestNodeNumber`: the highest NUMA node number (0 on a machine with one node).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn numa_highest_node() -> Result<u32, WinError> {
     let mut highest = 0u32;
     // SAFETY: `highest` is a live `u32` the call writes; it keeps no pointer.
@@ -1053,8 +1020,6 @@ pub struct SystemTimes {
 }
 
 /// `GetProcessTimes`: queries creation, exit, kernel, and user times for `process`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_process_times(process: Handle) -> Result<ProcessTimes, WinError> {
     let zero = super::foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     let mut creation = zero;
@@ -1080,8 +1045,6 @@ pub fn get_process_times(process: Handle) -> Result<ProcessTimes, WinError> {
 }
 
 /// `GetSystemTimes`: queries aggregate system idle, kernel (including idle), and user times.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn get_system_times() -> Result<SystemTimes, WinError> {
     let zero = super::foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     let mut idle = zero;

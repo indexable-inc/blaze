@@ -57,6 +57,7 @@ const Body = struct {
     args: []const ssa.ValueId,
 };
 const Written = struct {
+    summary: ?record.Summary,
     needs: []const Wanted,
     deepest: u64,
     body: Body,
@@ -85,6 +86,7 @@ pub const Kept = struct {
     rows: IdMap(u128, u32) = .empty,
     /// Those that this build used.
     used: std.ArrayList(Used) = .empty,
+    summaries: record.Summaries = .empty,
     /// Instances that could not be kept when the file was written.
     lost: u32,
     /// The final unit covers the program outside individual instance records.
@@ -109,7 +111,7 @@ pub const Kept = struct {
 
     const From = record.From;
     const Used = struct { name: u128, key: T, record: *const Record, from: From };
-    const Head = extern struct { magic: u64 = 0x32736e69_6f625a42, graph: u64, lost: u32, program: u32 = 0 };
+    const Head = extern struct { magic: u64 = 0x33736e69_6f625a42, graph: u64, lost: u32, program: u32 = 0 };
 
     /// What one thread needs. Its worker asks what `reuse.zig` compares, and its reads are those of the thread's lane too.
     pub const Side = struct {
@@ -199,7 +201,7 @@ pub const Kept = struct {
     pub fn keeper(k: *Kept) !record.Keeper {
         const lanes = try k.a.alloc(*reads.Reads, k.sides.len);
         for (lanes, k.sides) |*to, *s| to.* = &s.reads;
-        return .{ .of = k, .first_lane = k.checked.len, .positions = &k.positions, .lanes = lanes, .main = &k.main, .take = take, .begin = begin, .use = use };
+        return .{ .of = k, .first_lane = k.checked.len, .positions = &k.positions, .lanes = lanes, .main = &k.main, .take = take, .begin = begin, .use = use, .summaries = &k.summaries, .allocator = k.a };
     }
 
     /// The numbers of the crates below stay as long as the key is the same.
@@ -276,7 +278,7 @@ pub const Kept = struct {
         f.phi_incomings = .fromOwnedSlice(@constCast(b.phis));
         f.call_args = .fromOwnedSlice(@constCast(b.args));
         const out = try k.a.create(Record);
-        out.* = .{ .needs = needs, .deepest = @intCast(x.deepest), .result = .{ .code = .{ .needs = needs, .function = f, .sites = x.sites, .data = x.data, .calls = x.calls, .pure = x.pure, .effects = x.effects, .made = x.made } } };
+        out.* = .{ .needs = needs, .deepest = @intCast(x.deepest), .result = .{ .code = .{ .needs = needs, .function = f, .summary = x.summary, .sites = x.sites, .data = x.data, .calls = x.calls, .pure = x.pure, .effects = x.effects, .made = x.made } } };
         return .{ .record = out, .from = .{ .held = i } };
     }
 
@@ -293,6 +295,7 @@ pub const Kept = struct {
     fn use(of: *anyopaque, key: T, r: *const Record, from: From) A.Error!void {
         const k: *Kept = @ptrCast(@alignCast(of));
         if (r.result != .code or r.result.code == null) return;
+        try k.summaries.put(k.a, key, null);
         try k.used.append(k.a, .{ .name = try k.sides[0].name(key) orelse return, .key = key, .record = r, .from = from });
     }
 
@@ -323,6 +326,7 @@ pub const Kept = struct {
             inline .bounds, .personality, .@"resume" => |_, tag| @unionInit(Wanted, @tagName(tag), {}),
         };
         const row: Written = .{
+            .summary = k.summaries.get(x.key).?,
             .needs = needs,
             .deepest = x.record.deepest,
             .body = .{

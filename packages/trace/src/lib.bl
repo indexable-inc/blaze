@@ -24,8 +24,8 @@
 //! that one static ([`record::PROFILE`], with its per-thread half [`record`]'s `THREAD`), the
 //! CPU counter read that is the ring's clock, and the C runtime's thread-exit hook that gives a
 //! lane back. Nothing else in it has state outside a value: its cores are [`ring`] (the rings'
-//! protocol and the drain's step machine, `#![blaze::sans_io]`) and the field values
-//! ([`Value`], `#![blaze::sans_io]`); [`capture`] is a sink over an allocator and a clock it
+//! protocol and the drain's step machine, `#![blaze::limit(io)]`) and the field values
+//! ([`Value`], `#![blaze::limit(io)]`); [`capture`] is a sink over an allocator and a clock it
 //! is handed.
 //!
 //! # The one ambient hook
@@ -74,10 +74,7 @@
 //! of 64 entries, not once a slot ([`ring`]: that fence was 1.2 ns of a 2.6 ns push).
 
 #![no_std]
-#![feature(thread_local, allocator_api)]
-// `#![blaze::sans_io]` on the core modules (`ring`, `value`); inert under rustc.
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
+// `#![blaze::limit(io)]` on the core modules (`ring`, `value`); inert under rustc.
 
 // Only `value`'s `ToValue` impls for `alloc`'s `String`, `Cow`, `Box`, `Arc` and `Rc` name it:
 // callers give such values as fields today (the module says when they go).

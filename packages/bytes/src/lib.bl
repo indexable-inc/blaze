@@ -19,9 +19,6 @@
 //! ASCII the bytes start with is skipped 64 bytes at a time.
 
 #![no_std]
-#![feature(allocator_ext, ptr_metadata)]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
     reason = "immutable slice pointers pinned by their owners, zeroed byte initialization, and checked UTF-8 views as str and Arc<str>"

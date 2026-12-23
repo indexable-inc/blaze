@@ -107,8 +107,8 @@ macro_rules! impl_vec_slice_traits {
             type Output = Idx::Output;
 
             #[inline]
-            #[blaze::pure(trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
-            #[blaze::noalloc(trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
+            #[blaze::limit(block, io, suspend, positions, state, trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
+            #[blaze::limit(alloc, trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
             fn index(&self, index: Idx) -> &Self::Output {
                 Index::index(self.as_slice(), index)
             }
@@ -116,8 +116,8 @@ macro_rules! impl_vec_slice_traits {
 
         impl<T, I: $bound, Idx: SliceIndex<[T]>> IndexMut<Idx> for $vec {
             #[inline]
-            #[blaze::pure(trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
-            #[blaze::noalloc(trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
+            #[blaze::limit(block, io, suspend, positions, state, trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
+            #[blaze::limit(alloc, trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
             fn index_mut(&mut self, index: Idx) -> &mut Self::Output {
                 IndexMut::index_mut(self.as_mut_slice(), index)
             }

@@ -1,5 +1,4 @@
 //! Exercise the public contract from a reader's crate.
-#![feature(specialization)]
 extern crate alloc;
 use blaze_session::{Ask, Describe, Sample, Step};
 fn page() -> blaze_session::Ask {

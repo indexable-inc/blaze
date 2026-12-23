@@ -15,8 +15,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![feature(custom_inner_attributes, register_tool)]
-#![register_tool(blaze)]
 extern crate alloc;
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
@@ -104,8 +102,8 @@ impl Streams {
     }
 
     /// Streams whose peer is `handler`: each send is answered by what it adds.
-    #[blaze::pure(trusted = "Arc::new allocates a fresh Arc for the handler and never mutates ambient state")]
-    #[blaze::nonblocking]
+    #[blaze::limit(block, io, suspend, positions, state, trusted = "Arc::new allocates a fresh Arc for the handler and never mutates ambient state")]
+    #[blaze::limit(block)]
     pub fn handler(
         handler: impl Fn(&Cx, &Origin, &[u8], &mut Bytes<'_>) -> Result<(), Stopped> + Send + Sync + 'static,
     ) -> Streams {
@@ -174,9 +172,7 @@ pub struct Stream {
 }
 
 impl Stream {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn origin(&self) -> &Origin {
         &self.origin
     }

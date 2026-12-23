@@ -5,7 +5,7 @@
 //! the next reading is not earlier. A timer is the same rule from the other side: it is told
 //! fired at a reading that is not before its deadline.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 /// The reference model: a monotonic clock, as the last reading a core was given, in
 /// nanoseconds since the clock's start.

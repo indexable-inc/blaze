@@ -345,7 +345,27 @@ fn make(a: A, io: Io, dir: S) !S {
     try cwd().deleteTree(io, at);
     try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src" }));
     try put(a, io, at, "project.bl", "name: \"hello\",\n");
-    try put(a, io, at, "src/main.rs", "fn main() { println!(\"hello from blaze\"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n");
+    try put(a, io, at, "src/main.rs",
+        \\fn main() {
+        \\    #[cfg(target_os = "linux")]
+        \\    creation_mode();
+        \\    println!("hello from blaze");
+        \\}
+        \\#[test] fn adds() { assert_eq!(1 + 1, 2); }
+        \\#[cfg(target_os = "linux")]
+        \\fn creation_mode() {
+        \\    use std::fs::{self, OpenOptions, Permissions};
+        \\    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        \\    let path = std::env::temp_dir().join("new-script");
+        \\    let file = OpenOptions::new().write(true).create_new(true).mode(0o700).open(&path).unwrap();
+        \\    let denied = fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap_err();
+        \\    assert_eq!(denied.raw_os_error(), Some(1)); // EPERM
+        \\    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        \\    fs::remove_file(path).unwrap();
+        \\}
+        \\#[cfg(target_os = "linux")]
+        \\#[test] fn new_script() { creation_mode(); }
+    );
     return at;
 }
 

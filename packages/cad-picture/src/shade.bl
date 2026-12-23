@@ -2,7 +2,7 @@
 //! lights, render modes (`Shaded`, `Normals`, `Depth`, `Matcap`, `Zebra`), and gamma-aware
 //! supersample resolve.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{Scratch, Tape, eval_point};
 use blaze_math::{Aabb3, Vec3};

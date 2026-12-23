@@ -6,9 +6,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![feature(contracts, custom_inner_attributes, register_tool)]
-#![allow(incomplete_features, reason = "nightly contracts")]
-#![register_tool(blaze)]
 extern crate alloc;
 
 use alloc::{format, string::String, sync::Arc};
@@ -25,10 +22,7 @@ pub struct Instant(Duration);
 
 impl Instant {
     /// Time since the driver began.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn since_start(self) -> Duration {
         self.0
     }
@@ -38,38 +32,29 @@ impl Instant {
     ///
     /// The contract: it answers exactly when `earlier` is not the later one.
     #[core::contracts::ensures(move |r: &Option<Duration>| r.is_some() == (earlier.0 <= self.0))]
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, io, suspend, positions, state)]
     pub fn since(self, earlier: Instant) -> Option<Duration> {
         self.0.checked_sub(earlier.0)
     }
 
     /// The deadline at this moment.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub fn deadline(self) -> Deadline {
         Deadline::at(self.0)
     }
 
     /// The moment `by` after this one (std's `Instant + Duration`); `None` past the clock's
     /// range, never wrapped.
-    #[blaze::pure]
-    #[blaze::nopanic(trusted = "core::time::Duration::checked_add returns None on overflow and never panics")]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, trusted = "core::time::Duration::checked_add returns None on overflow and never panics")]
+    #[blaze::limit(alloc, block, io, suspend, positions, state)]
     pub fn checked_add(self, by: Duration) -> Option<Instant> {
         self.0.checked_add(by).map(Instant)
     }
 
     /// The moment `by` before this one (std's `Instant - Duration`); `None` before the
     /// driver began.
-    #[blaze::pure]
-    #[blaze::nopanic(trusted = "core::time::Duration::checked_sub returns None on underflow and never panics")]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, trusted = "core::time::Duration::checked_sub returns None on underflow and never panics")]
+    #[blaze::limit(alloc, block, io, suspend, positions, state)]
     pub fn checked_sub(self, by: Duration) -> Option<Instant> {
         self.0.checked_sub(by).map(Instant)
     }
@@ -153,19 +138,14 @@ impl core::fmt::Display for SleepError {
 impl core::error::Error for SleepError {}
 
 impl From<Stopped> for SleepError {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     fn from(stopped: Stopped) -> SleepError {
         SleepError::Stopped(stopped)
     }
 }
 
 impl Clock {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn new(io: Io) -> Clock {
         Clock { io }
     }
