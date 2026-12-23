@@ -30,6 +30,10 @@ const Machine = struct {
             return error.UnknownFunction;
         }
         const f = &s.m.functions.items[@intCast(id & ~@as(u64, code))];
+        // Multiword calls pass the caller's result slot before the parameters.
+        // Only a normal return writes it, never an unwind.
+        const parts = f.ret_type.parts();
+        const params = args[@intFromBool(parts != 0)..];
         const v = try s.a.alloc(u64, f.insts.len);
         var from: ssa.BlockId = 0;
         var at: ssa.BlockId = 0;
@@ -53,7 +57,7 @@ const Machine = struct {
                 switch (x.op) {
                     .block, .nop, .phi => {},
                     .const_u64 => v[i] = x.constVal(),
-                    .param => v[i] = args[x.aux],
+                    .param => v[i] = params[x.aux],
                     .fn_ptr => v[i] = code | @as(u64, x.aux),
                     .extern_addr => v[i] = foreign | @as(u64, x.lhs),
                     .copy, .reinterpret => v[i] = l,
@@ -94,7 +98,14 @@ const Machine = struct {
                     .caught => v[i] = s.object,
                     .jump => next = x.aux,
                     .branch => next = if (l != 0) x.rhs else x.aux,
-                    .ret => return l,
+                    .ret => {
+                        if (parts == 0) return l;
+                        for (0..parts) |word| {
+                            const offset: u32 = @intCast(word * @sizeOf(u64));
+                            at8(u64, args[0], offset).* = at8(u64, l, offset).*;
+                        }
+                        return args[0];
+                    },
                     .trap => return error.Trapped,
                     else => {
                         std.debug.print("unknown instruction {t}\n", .{x.op});
@@ -221,21 +232,23 @@ test "rust.code an image whose frames have cleanups needs unwind tables" {
     }
 }
 
+const panicSupport =
+    \\#[lang="panic_cannot_unwind"] fn cannot()->!{unsafe{stop()}}
+    \\#[lang="panic_in_cleanup"] fn twice()->!{unsafe{stop_cleanup()}}
+    \\#[rustc_intrinsic] unsafe fn catch_unwind<D>(f:unsafe fn(*mut D),d:*mut D,c:unsafe fn(*mut D,*mut u8))->bool;
+    \\unsafe extern "C" {fn throw()->!; fn stop()->!; fn stop_cleanup()->!;}
+    \\pub fn raise()->! {unsafe{throw()}}
+    \\fn caught(p:*mut i32,_:*mut u8){record(p,4)}
+    \\pub fn invoke(f:fn(*mut i32))->i32 {
+    \\    let mut n=0;
+    \\    unsafe { catch_unwind(f,&raw mut n,caught); }
+    \\    n
+    \\}
+;
+
 test "rust.ownership panic abandons End values in reverse order" {
     const fixtures = @import("ownership.zig");
-    const library = fixtures.ending ++
-        \\#[lang="panic_cannot_unwind"] fn cannot()->!{unsafe{stop()}}
-        \\#[lang="panic_in_cleanup"] fn twice()->!{unsafe{stop_cleanup()}}
-        \\#[rustc_intrinsic] unsafe fn catch_unwind<D>(f:unsafe fn(*mut D),d:*mut D,c:unsafe fn(*mut D,*mut u8))->bool;
-        \\unsafe extern "C" {fn throw()->!; fn stop()->!; fn stop_cleanup()->!;}
-        \\pub fn raise()->! {unsafe{throw()}}
-        \\fn caught(p:*mut i32,_:*mut u8){record(p,4)}
-        \\pub fn invoke(f:fn(*mut i32))->i32 {
-        \\    let mut n=0;
-        \\    unsafe { catch_unwind(f,&raw mut n,caught); }
-        \\    n
-        \\}
-    ;
+    const library = fixtures.ending ++ panicSupport;
     const src = fixtures.guard ++
         \\fn work(move p:*mut i32)->Result<(),i32> {
         \\    let a=Guard(p,1,true);
@@ -245,6 +258,10 @@ test "rust.ownership panic abandons End values in reverse order" {
         \\fn run(move p:*mut i32) { let _result=work(p); }
         \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { invoke(run) }
     ;
+    try checkEnd(library, src, 764);
+}
+
+fn checkEnd(library: []const u8, src: []const u8, want: u64) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -255,6 +272,52 @@ test "rust.ownership panic abandons End values in reverse order" {
     if (no_runtime) return std.testing.expectError(error.GapUnwindRuntime, compiled);
     try compiled;
     try ssa.validateModule(a, &product.module);
+    compiled catch |err| {
+        std.debug.print("{?s}\n", .{product.fault});
+        return err;
+    };
+    try ssa.validateModule(a, &product.module);
     var machine: Machine = .{ .a = a, .m = &product.module };
-    try std.testing.expectEqual(764, try machine.call(product.entry, &.{}));
+    try std.testing.expectEqual(want, try machine.call(product.entry, &.{}));
+}
+
+test "rust.ownership nested Vec uses the End provider at the brace, return and panic" {
+    // Two one-slot allocations in a stack arena. Only the vectors own the
+    // initialized slots. The allocator records one digit per returned slot.
+    const library = @import("ownership.zig").provided ++ panicSupport ++
+        \\#[rustc_intrinsic] unsafe fn read_via_copy<T>(p:*const T)->T;
+        \\#[rustc_intrinsic] unsafe fn write_via_move<T>(p:*mut T,v:T);
+        \\pub unsafe fn put<T>(p:*mut T,x:T){unsafe{write_via_move(p,x)}}
+        \\pub unsafe fn take<T>(p:*mut T)->T{unsafe{read_via_copy(p)}}
+    ;
+    const src =
+        \\#![no_main] use dep::*;
+        \\type Vec<T>(*mut T,usize,usize)
+        \\impl<T> End for Vec<T> {
+        \\    type With=*mut i32;
+        \\    fn end(move self,move a:*mut i32)->Result<(),!>{
+        \\        {let item=unsafe(contract){take(self.0)};}
+        \\        record(a,1); Ok(())
+        \\    }
+        \\    fn abandon(move self,move a:*mut i32){
+        \\        {let item=unsafe(contract){take(self.0)};}
+        \\        record(a,2);
+        \\    }
+        \\}
+        \\fn work(move a:*mut i32,move route:i32){
+        \\    let mut cell=7i32;
+        \\    let mut storage=(0usize,0usize,0usize);
+        \\    let slot=&raw mut storage as *mut Vec<i32>;
+        \\    let inner=Vec(&raw mut cell,1,1);
+        \\    unsafe(contract){put(slot,move inner);}
+        \\    let outer=Vec(slot,1,1);
+        \\    if route==1 {return;}
+        \\    if route==2 {raise()}
+        \\    record(a,3);
+        \\}
+        \\fn run(move a:*mut i32){work(a,0);work(a,1);work(a,2);}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 {invoke(run)}
+    ;
+    // The inner vector ends normally inside abandon, then the catch logs 4.
+    try checkEnd(library, src, 31111124);
 }

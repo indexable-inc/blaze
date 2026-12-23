@@ -66,12 +66,16 @@ pub const Facts = struct {
         const t = behind(q.types, locals[0]);
         return if (q.types.tag(t) == .adt) try fold.erase(q.types, t) else null;
     }
-    pub fn collect(solver: anytype, behavior: anytype, resolutions: anytype, owner: Def, output: Ty, locals: []const Ty) !Facts {
+    pub fn collect(solver: anytype, build: *const Build, resolutions: anytype, owner: Def, output: Ty, locals: []const Ty) !Facts {
         const q = solver.q;
-        if (!q.db.obligations) return .{};
-        const h = &q.holding;
+        if (!q.db.obligations and build.contexts.count() == 0) return .{};
+        const h = if (build.contexts.count() == 0) &q.holding else local: {
+            const graph = try solver.table.a.create(holding.Holding);
+            graph.* = .{ .contexts = build.contexts };
+            break :local graph;
+        };
         const receiver = try received(q, owner, locals);
-        try h.collect(solver, behavior, receiver, @import("check/reach.zig"));
+        try h.collect(solver, &build.behavior, receiver, @import("check/reach.zig"));
         var out: Facts = .{ .types = h, .receiver = receiver, .residual = q.lang(.from_residual) };
         var seen: IdMap(Def, void) = .empty;
         for (resolutions) |r| if (r == .item) switch (q.kind(r.item.def)) {
@@ -86,7 +90,8 @@ pub const Facts = struct {
             else => {},
         };
         if ((try q.marks(owner)).contains(.consumes)) out.consumer = owner;
-        out.teardown = try teardown.collect(solver, behavior, h, locals, &out.ends);
+        out.teardown = try teardown.collect(solver, build, h, locals, &out.ends);
+        if (owner == build.end_receiver) out.consumer = owner;
         // The impl of the teardown is what ends its receiver.
         if (q.lang(.drop_with)) |tr| if (q.parent(owner)) |p| if (q.kind(p) == .impl) if ((try q.impl(p)).trait) |t| if (t.def == tr) {
             out.consumer = owner;
@@ -182,11 +187,11 @@ pub const Plan = struct {
         return if (b.linear) .linear_drop else .unhandled;
     }
 
-    fn child(p: *const Plan, id: u32, step: Step) ?u32 {
+    pub fn child(p: *const Plan, id: u32, step: Step) ?u32 {
         const c = p.children.get(.{ .parent = id, .step = step }) orelse return null;
         return if (c == none) null else c;
     }
-    fn locate(p: *const Plan, place: g.Place) Target {
+    pub fn locate(p: *const Plan, place: g.Place) Target {
         var id = p.roots[@backingInt(place.local)];
         for (p.body.projection(place), 0..) |s, i| {
             if (i == 0 and s == .deref and p.receiver == place.local) continue;

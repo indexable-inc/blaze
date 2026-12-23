@@ -2,7 +2,9 @@ const State = @import("../state.zig").State;
 const Origin = @import("../body/hir.zig").Origin;
 const Symbol = @import("../ids.zig").Symbol;
 pub const Copy = struct { name: Symbol = .empty, origin: Origin, size: u64 };
+pub const Provider = struct { name: Symbol, origin: Origin };
 pub const Fault = struct {
+    providers: []const Provider = &.{},
     moved_name: Symbol = .empty,
     taken: ?Origin = null,
     taken_type: ?@import("../types/ty.zig").Ty = null,
@@ -128,6 +130,9 @@ pub const Code = enum(u16) {
     linear_context = 9006,
     code_once = 9007,
     code_effect = 9008,
+    wrong_provider = 9009,
+    provider_gone = 9010,
+    provider_signature = 9011,
 
     /// Flow reports what it does not support as an error, never as a fault.
     pub fn state(_: Code) State {

@@ -965,13 +965,7 @@ test "rust.ownership a returned value widens through Try on either exit" {
     try programs.expectAcross(library, source, .{ .rust2024, .blaze2027 }, 37);
 }
 
-pub const ending = base ++
-    \\impl<T:PointeeSized> Duplicable for *mut T {}
-    \\#[lang="end"] pub trait End: Sized {
-    \\    #[lang="end_error"] type Error = !;
-    \\    #[lang="end_fn"] fn end(self)->Result<(),Self::Error>;
-    \\    #[lang="abandon"] fn abandon(self);
-    \\}
+const endingSupport =
     \\pub enum Route<B,C> { #[lang="Break"] Stop(B), #[lang="Continue"] Go(C) }
     \\#[lang="Try"] pub trait Try {
     \\    type Output;
@@ -995,6 +989,49 @@ pub const ending = base ++
     \\
 ;
 
+pub const ending = base ++
+    \\impl<T:PointeeSized> Duplicable for *mut T {}
+    \\#[lang="end"] pub trait End: Sized {
+    \\    #[lang="end_error"] type Error = !;
+    \\    #[lang="end_fn"] fn end(self)->Result<(),Self::Error>;
+    \\    #[lang="abandon"] fn abandon(self);
+    \\}
+++ endingSupport;
+
+pub const provided = base ++
+    \\impl<T:PointeeSized> Duplicable for *mut T {}
+    \\#[lang="end"] pub trait End: Sized {
+    \\    #[lang="end_error"] type Error = !;
+    \\    type With = ();
+    \\    #[lang="end_fn"] fn end(self, cx:Self::With)->Result<(),Self::Error>;
+    \\    #[lang="abandon"] fn abandon(self, cx:Self::With);
+    \\}
+++ endingSupport;
+
+test "rust.ownership End takes a provider on both success and failure" {
+    const library = provided;
+    const source = imports ++
+        \\type Ticket(i32)
+        \\impl End for Ticket {
+        \\    type Error=i32;
+        \\    type With=*mut i32;
+        \\    fn end(move self,move p:*mut i32)->Result<(),i32>{record(p,self.0);Err(self.0)}
+        \\    fn abandon(move self,move p:*mut i32){record(p,sum(self.0,5));}
+        \\}
+        \\fn make(move p:*mut i32,move n:i32)->Ticket{Ticket(n)}
+        \\fn work(move p:*mut i32,move other:*mut i32)->Result<(),i32>{
+        \\    let pair=(make(p,1),make(p,2));
+        \\    Ok(())
+        \\}
+        \\fn f()->i32{
+        \\    let mut n=0;
+        \\    let mut scratch=0;
+        \\    match move work(&raw mut n,&raw mut scratch){Ok(())=>0,Err(e)=>{record(&raw mut n,e);n}}
+        \\}
+    ++ entry;
+    try programs.expectAcross(library, source, .{ .rust2024, .blaze2027 }, 171);
+}
+
 // Each digit identifies a call. Abandon adds five to distinguish it from end.
 pub const guard = imports ++
     \\type Guard(*mut i32,i32,bool)
@@ -1008,6 +1045,24 @@ pub const guard = imports ++
     \\}
     \\
 ;
+
+test "rust.ownership Rust drops an End-only payload by abandoning it" {
+    const library = ending ++
+        \\pub struct Token(pub *mut i32);
+        \\impl End for Token {
+        \\    type Error=i32;
+        \\    fn end(self)->Result<(),i32>{record(self.0,1); Err(1)}
+        \\    fn abandon(self){record(self.0,2);}
+        \\}
+    ;
+    try programs.expectAcross(library, imports ++
+        \\fn f()->i32 {
+        \\    let mut n=0;
+        \\    { let token=Some(Token(&raw mut n)); }
+        \\    n
+        \\}
+    ++ entry, .{ .rust2024, .rust2024 }, 2);
+}
 
 test "rust.ownership End runs once on each exit and the first error wins" {
     const start = guard ++ "fn work(move p:*mut i32,move take:bool)->Result<(),i32>{";
@@ -1032,7 +1087,34 @@ test "rust.ownership End runs once on each exit and the first error wins" {
     try rows.end();
 }
 
+test "rust.ownership End visits the active payload in field order and abandons the rest" {
+    const source = guard ++
+        \\type Pack<T>(T,Guard)
+        \\type Slot<T>{Vacant | Full(T)}
+        \\fn work(move p:*mut i32)->Result<(),i32>{
+        \\    let a=Guard(p,4,false);
+        \\    let b=Slot::Full(Pack(([Guard(p,1,false),Guard(p,2,true)],),Guard(p,3,false)));
+        \\    Ok(())
+        \\}
+        \\fn f()->i32{
+        \\    let mut n=0;
+        \\    match move work(&raw mut n){Ok(())=>0,Err(e)=>{record(&raw mut n,e);n}}
+        \\}
+    ++ entry;
+    try programs.expectAcross(ending, source, .{ .rust2024, .blaze2027 }, 12892);
+}
+
 test "rust.ownership a failed End abandons the value already made for return" {
+    try programs.expectAcross(ending, guard ++
+        \\fn work(move p:*mut i32)->Result<(Guard,Guard),i32> {
+        \\    let a=Guard(p,1,true);
+        \\    Ok((Guard(p,2,false),Guard(p,3,false)))
+        \\}
+        \\fn f()->i32 {
+        \\    let mut n=0;
+        \\    match move work(&raw mut n) { Ok((g,h))=>{g.abandon();h.abandon();0}, Err(e)=>{record(&raw mut n,e);n} }
+        \\}
+    ++ entry, .{ .rust2024, .blaze2027 }, 1781);
     try programs.expectAcross(ending, guard ++
         \\fn make(move p:*mut i32)->Guard { record(p,3); Guard(p,2,false) }
         \\fn work(move p:*mut i32)->Result<Guard,i32> {
@@ -1092,14 +1174,25 @@ test "rust.ownership End errors join the inferred set and must fit a written set
         \\fn yes()->bool{true}
         \\
     ;
+    try std.testing.expectEqual(.fallible_static, try check(.blaze2027, "static H:(Handle,)=(Handle(),);" ++ defs));
+    try std.testing.expectEqual(null, try check(.blaze2027, "static H:[Handle;0]=[];" ++ defs));
     inline for (.{
         "fn f(){ let h=Handle(); }",
+        "fn f(move x:Envelope<(Handle,)>){ } type Envelope<T>{Empty | Full(T)}",
+        "fn f(move x:Pair)->Result<(),Read|Write>{ Result::Ok(()) } type Pair([Handle;2])",
+        "fn f(move x:(Handle,Handle))->Handle{x.0}",
         "fn f()->Result<(),Read|Write>{ let h=Handle(); Result::Ok(()) }",
     }) |body| try std.testing.expectEqual(.end_error, try check(.blaze2027, body ++ defs));
     inline for (.{
         "fn f()->Result<(),Read|Close>{ let h=Handle(); Result::Ok(()) }",
         "fn f(){ let h=Handle(); match move h.end(){ Result::Err(_)=>{},Result::Ok(())=>{} } }",
         "fn f()->Handle{ let h=Handle(); h }",
+        "fn f(move x:[Handle;0]){}",
+        "fn f(move x:(Handle,))->(Handle,){x}",
+        "fn f(move x:(Handle,))->Handle{x.0}",
+        "fn f(move x:Bundle)->Handle{x.h} type Bundle(h:Handle)",
+        "fn f(move x:(Handle,)){match move x.0.end(){Result::Err(_)=>{},Result::Ok(())=>{}}}",
+        "fn caller(){ let _:Result<(),Close>=f(Bundle(Handle())); } type Bundle(Handle) fn f(move x:Bundle)->Result<(),_>{Result::Ok(())}",
         "fn caller(){ let _:Result<(),Read|Close>=f(); } fn f()->Result<(),_>{ let h=Handle(); if yes(){return Result::Err(Read());} Result::Ok(()) }",
     }) |body| try std.testing.expectEqual(null, try check(.blaze2027, body ++ defs));
 }
@@ -1156,6 +1249,94 @@ test "rust.ownership infallible End has the Drop graph including unwind edges" {
         } else try std.testing.expectEqualDeep(left.terminator, other);
     }
     try std.testing.expect(calls >= 2);
+}
+
+test "rust.ownership infallible End and Drop emit identical optimized arm64 instructions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A release with no payload has the same inputs under both receiver ABIs.
+    const release = imports ++
+        \\unsafe extern "C" { fn release(); }
+        \\type Write()
+        \\fn f()->i32 { let w=Write(); 0 }
+    ++ entry;
+    const identical = try cleanupWords(a, release, "unsafe(ffi){release();}");
+    // Where the callee ends up in the image is no difference between the two.
+    for (identical) |words| for (words) |*word| {
+        if (word.* & 0xfc00_0000 == 0x9400_0000) word.* = 0x9400_0000; // BL
+    };
+    try std.testing.expectEqualSlices(u32, identical[0], identical[1]);
+}
+
+test "rust.ownership a moved End payload costs no extra arm64 instructions or calls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const main = imports ++
+        \\type Write(*mut i32,i32)
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(x:i32,_:*const u8)->i32 {
+        \\    let mut n=0;
+        \\    { let w=Write(&raw mut n,x); }
+        \\    n
+        \\}
+    ;
+    // Drop takes an address, whereas End can use the fields in registers.
+    const words = try cleanupWords(arena.allocator(), main, "record(self.0,self.1);");
+    try std.testing.expect(words[1].len <= words[0].len);
+    for (words[1]) |word| {
+        try std.testing.expect(word & 0xfc00_0000 != 0x9400_0000); // BL
+        try std.testing.expect(word & 0xffff_fc1f != 0xd63f_0000); // BLR
+    }
+}
+
+fn cleanupWords(a: std.mem.Allocator, main: S, comptime action: S) ![2][]u32 {
+    var words: [2][]u32 = undefined;
+    for ([_]S{
+        "impl Drop for Write { fn drop(mut self){" ++ action ++ "} }",
+        "impl End for Write { type Error=!; fn end(move self)->Result<(),!>{" ++ action ++ " Ok(())} fn abandon(move self){" ++ action ++ "} }",
+    }, &words) |implementation, *instructions| {
+        var session = try rust.session.Session.init(a, &.{});
+        var out: rust.mono.Product = .{};
+        const dep = try rust.compile.add(&session, ending, &out, .rust2024, &.{});
+        try rust.compile.onTop(a, &session, try std.mem.concat(a, u8, &.{ main, implementation }), null, &out, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
+        const image = (try @import("../../codegen/native.zig").emit(a, .aarch64_macos, &out.module, .speed)).aarch64_macos;
+        const offsets = image.fn_byte_offsets.items;
+        const stop = if (out.entry + 1 < offsets.len) offsets[out.entry + 1] / 4 else image.code_words;
+        instructions.* = try a.dupe(u32, image.words.items[offsets[out.entry] / 4 .. stop]);
+        try std.testing.expect(instructions.len != 0);
+    }
+    return words;
+}
+
+test "rust.ownership a wait in a field's End counts against its owner's effect row" {
+    const source = imports ++
+        \\unsafe extern "C" { fn wait_for_device() / {block}; }
+        \\type Ticket()
+        \\type Owner(Ticket)
+        \\impl End for Ticket {
+        \\    type Error=!;
+        \\    fn end(move self)->Result<(),!>{unsafe(ffi){wait_for_device();} Ok(())}
+        \\    fn abandon(move self){}
+        \\}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32
+    ;
+    for ([_]S{ "/ {block}", "/ {}" }, 0..) |row, i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var session = try rust.session.Session.init(a, &.{});
+        var out: rust.mono.Product = .{ .audit_rows = true };
+        const dep = try rust.compile.add(&session, ending, &out, .rust2024, &.{});
+        const program = try std.mem.concat(a, u8, &.{ source, row, " {let owner=Owner(Ticket()); 0}" });
+        const result = rust.compile.onTop(a, &session, program, null, &out, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
+        if (i == 0) {
+            try result;
+            try std.testing.expectEqual(@import("../effect.zig").bit(.block), out.effects[out.entry]);
+        } else {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expect(std.mem.startsWith(u8, out.fault.?, "Forbidden effect block"));
+        }
+    }
 }
 
 test "rust.ownership End after a wait can fail the body that waited" {
