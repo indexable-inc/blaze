@@ -518,7 +518,7 @@ pub const LangItem = enum {
 };
 
 /// The one definition that code made by the compiler names as `item`. `drop_with` is never one: a program can have several.
-pub fn named(q: anytype, item: LangItem) error{MissingLangItem}!@import("../names/ids.zig").Def {
+pub fn named(q: anytype, item: LangItem) error{MissingLangItem}!Def {
     return switch (item) {
         .drop_with => error.MissingLangItem,
         inline else => |x| q.lang(x) orelse error.MissingLangItem,
