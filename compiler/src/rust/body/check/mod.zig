@@ -526,8 +526,15 @@ pub fn Context(comptime Q: type) type {
                         const sig = try c.table.resolve(c.lambda.closures.items[n].signature.sig);
                         for (c.ts.items(c.ts.field(sig, .sig, .tys))) |v| try c.holds(&s, &proven, at, v.term(), .unsatisfied_bound);
                     },
-                    .path => if (try c.unproven(i)) |v| try c.holds(&s, &proven, at, v, .unsatisfied_bound),
-                    .method => if (try c.unproven(i) != null) try c.holds(&s, &proven, at, c.expr_ty[i], .unsized_move),
+                    .path => if (c.unproven(i)) |f| {
+                        const sig = (try c.q.signature(f.def)).sig;
+                        const tys = c.ts.items(c.ts.field(sig, .sig, .tys));
+                        const output = tys[tys.len - 1].term();
+                        if (!try c.loose(output)) continue;
+                        const v = try calls.normalized(c, try types.fold.substErase(c.ts, output, try c.table.resolve(f.args)));
+                        try c.holds(&s, &proven, at, v, .unsatisfied_bound);
+                    },
+                    .method => if (try c.loose(c.expr_ty[i]) and c.unproven(i) != null) try c.holds(&s, &proven, at, c.expr_ty[i], .unsized_move),
                     .call => |call| if (c.ts.tag(c.expr_ty[@backingInt(call.callee)]) == .fn_ptr) try c.holds(&s, &proven, at, c.expr_ty[i], .unsized_move),
                     else => {},
                 }
@@ -538,25 +545,29 @@ pub fn Context(comptime Q: type) type {
                 _ = try w.visit(try c.table.resolve(l.ty));
             }
         }
-        /// What the function that this names returns, if it has no body: `items/wf.zig` asks for the size only where one
-        /// makes the value.
-        fn unproven(c: *C, i: usize) !?T {
+        /// The function that this names, if it has no body: `items/wf.zig` asks for the size only where one makes the value.
+        fn unproven(c: *C, i: usize) ?@FieldType(t.Resolution, "item") {
             if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
             const f = switch (c.resolution[i]) {
                 .item => |f| f,
                 else => return null,
             };
-            if (c.q.kind(f.def) != .assoc_fn or c.q.node(f.def) != .item_fn or c.q.node(f.def).item_fn.body != .none) return null;
-            const tys = c.ts.items(c.ts.field(try calls.signature(c, f.def, try c.table.resolve(f.args)), .sig, .tys));
-            return try calls.normalized(c, tys[tys.len - 1].term());
+            if (c.q.kind(f.def) != .assoc_fn) return null;
+            const node = c.q.node(f.def);
+            return if (node == .item_fn and node.item_fn.body == .none) f else null;
+        }
+        /// Whether a type may lack a known size, by a look at its outside.
+        fn loose(c: *C, v: T) !bool {
+            return switch (c.ts.get(v)) {
+                .prim => |p| p == .str,
+                .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure, .arbitrary_int => false,
+                .tuple => |x| x.elems != T.no_args,
+                .adt => |x| if (comptime @hasField(@TypeOf(c.q.*), "db")) try c.q.unsizedTail(x.def) else true,
+                else => true,
+            };
         }
         fn holds(c: *C, s: anytype, proven: *std.AutoHashMapUnmanaged(T, void), at: h.Origin, v: T, code: t.Code) !void {
-            switch (c.ts.get(v)) {
-                .prim => |p| if (p != .str) return,
-                .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .arbitrary_int => return,
-                .tuple => |x| if (x.elems == T.no_args) return,
-                else => {},
-            }
+            if (!try c.loose(v)) return;
             if ((try proven.getOrPut(c.a, v)).found_existing) return;
             const goal = try s.traitGoal(c.q.lang(.sized).?, try c.ts.list(&.{.of(.ty, v)}));
             const result = try s.prove(goal);
