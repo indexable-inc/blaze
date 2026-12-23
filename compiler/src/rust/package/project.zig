@@ -37,8 +37,6 @@ pub const Project = struct {
         const name = try path.join(a, &.{ root, "project.bl" });
         const bytes = try cwd().readFileAlloc(c.io, name, a, .limited(4 << 20));
         const text = try file.parse(a, bytes, &c.clash);
-        const edition = editions.manifest(text.edition) orelse return error.InvalidEdition;
-        if (!edition.isBlaze()) return error.InvalidEdition;
         return .{ .file = text, .members = try discover.members(a, c.io, root, text.name, &c.clash) };
     }
 
@@ -118,6 +116,9 @@ const Provider = struct {
     github_dirs: std.StringHashMapUnmanaged(S) = .empty,
     vendor: Vendor,
 
+    /// "PACKAGE -> PACKAGE" and the first place that names it.
+    named: std.StringHashMapUnmanaged(references.Place) = .empty,
+
     const Names = std.StringArrayHashMapUnmanaged(void);
 
     fn init(a: A, c: *graph.Cache, root: S) !Provider {
@@ -187,8 +188,9 @@ const Provider = struct {
         }
     }
 
+    /// The ending of a file says the language. An `edition` in package.bl is for code that has not moved yet.
     fn edition(p: *const Provider, member: Member, source: S) !m.Edition {
-        const name = p.factsOf(member).edition orelse if (std.mem.endsWith(u8, source, ".rs")) "2024" else p.project.file.edition;
+        const name = p.factsOf(member).edition orelse return if (std.mem.endsWith(u8, source, ".rs")) .rust2024 else .blaze2027;
         return editions.manifest(name) orelse {
             p.c.clash = try std.fmt.allocPrint(p.a, "{s} has the unknown edition {s}", .{ member.dir, name });
             return error.InvalidEdition;
@@ -221,12 +223,13 @@ const Provider = struct {
             const flags = try std.mem.concat(a, S, &.{ try cfg.flags(triple, side), enabled, if (kind == .dev) &.{"test"} else &.{} });
             result.* = try references.of(a, p.c.io, member.dir, files, flags);
         }
-        for (results, triples, 0..) |result, triple, i| for (result.names.keys()) |name| {
+        for (results, triples, 0..) |result, triple, i| for (result.names.keys(), result.names.values()) |name, place| {
             const other = two and results[1 - i].names.contains(name);
             if (other and i == 1) continue;
             const candidate = p.visible.get(name) orelse continue;
             if (candidate == .member and eq(candidate.member.dir, member.dir)) continue;
             var dep = try p.dependency(name, candidate);
+            if (candidate == .member) _ = try p.named.getOrPutValue(a, try std.fmt.allocPrint(a, "{s} -> {s}", .{ member.name, candidate.member.name }), place);
             dep.kind = kind;
             if (two and !other) dep.target = triple;
             for (before) |x| {
@@ -278,7 +281,7 @@ const Provider = struct {
         var out: m.Package = .{
             .dir = member.dir,
             .name = member.name,
-            .alias = if (eq(member.short, member.name)) null else member.short,
+            .alias = if (eq(member.short, member.name) or !p.isShort(member)) null else member.short,
             .version = "0.0.0",
             .resolver = 3,
             .edition = try p.edition(member, member.lib orelse targets[targets.len - 1].path),
@@ -286,8 +289,35 @@ const Provider = struct {
             .deps = deps.items,
             .features = features.items,
         };
-        out.env = try @import("build_inputs.zig").environment(a, out, .{ .path = &.{}, .fields = if (known.summary) |text| try a.dupe(@import("toml.zig").Field, &.{.{ .key = "description", .value = text, .quoted = true }}) else &.{} });
+        const said = p.project.file;
+        const Field = @import("toml.zig").Field;
+        out.env = try @import("build_inputs.zig").environment(a, out, .{ .path = &.{}, .fields = try a.dupe(Field, &.{
+            .{ .key = "description", .value = known.summary orelse "", .quoted = true },
+            .{ .key = "license", .value = said.license, .quoted = true },
+            .{ .key = "repository", .value = said.repository, .quoted = true },
+            .{ .key = "authors", .array = said.authors },
+        }) });
         return out;
+    }
+
+    /// Whether the short name of `member` means it, and not a crate from outside.
+    fn isShort(p: *Provider, member: Member) bool {
+        const found = p.visible.get(units.normalized(p.a, member.short) catch return false) orelse return false;
+        return found == .member and eq(found.member.dir, member.dir);
+    }
+
+    /// The cycle "a -> b -> a", then where each names the next.
+    fn places(p: *Provider, cycle: S) !S {
+        var out: std.Io.Writer.Allocating = .init(p.a);
+        const w = &out.writer;
+        w.writeAll(cycle) catch return error.OutOfMemory;
+        var names = std.mem.splitSequence(u8, cycle, " -> ");
+        var from = names.first();
+        while (names.next()) |to| : (from = to) {
+            const at = p.named.get(try std.fmt.allocPrint(p.a, "{s} -> {s}", .{ from, to })) orelse continue;
+            w.print("\n{s} uses {s} at {f}", .{ from, to, at }) catch return error.OutOfMemory;
+        }
+        return out.written();
     }
 
     pub fn local(p: *Provider, dir: S) !m.Package {
@@ -314,6 +344,14 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
             c.clash = try std.fmt.allocPrint(a, "{s} needs an exact version, got {s}{s}{s}", .{ use.name, use.version, if (newest != null) ", try " else "", newest orelse "" });
             return error.ExpectedExactVersion;
         };
+    }
+    if (eq(l.dir, l.root)) {
+        var older: usize = 0;
+        for (provider.project.members) |member| {
+            const file_ = member.lib orelse member.main orelse "";
+            older += @intFromBool(std.mem.endsWith(u8, file_, ".bl") and provider.factsOf(member).edition != null);
+        }
+        if (older != 0) c.note = try std.fmt.allocPrint(a, "{s}{s}note: {d} of {d} packages in .bl name an older edition in their package.bl.", .{ c.note, if (c.note.len == 0) "" else "\n", older, provider.project.members.len });
     }
     const chosen = try l.selected(a, provider.project.members);
     var external: std.ArrayList(m.Package) = .empty;
@@ -361,7 +399,10 @@ fn resolve(provider: *Provider, l: Location, chosen: []const Member, opts: m.Opt
             if (dep.path == null and !eq(dep.req[1..], nodes[edge.node].pkg.version)) return error.PathVersionMismatch;
         }
     }
-    const result = try units.emitDiagnosed(a, nodes, opts, &c.clash);
+    const result = units.emitDiagnosed(a, nodes, opts, &c.clash) catch |err| {
+        if (err == error.PackageCycle) c.clash = try provider.places(c.clash);
+        return err;
+    };
     for (nodes) |node| {
         var pkg = node.pkg;
         if (provider.by_dir.contains(pkg.dir)) continue;
@@ -411,7 +452,8 @@ test "rust.package project reaches two of three members and prints a cycle" {
     try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/src/lib.bl", .data = "pub fn add() { app::run(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/lib.bl", .data = "pub fn run() {}" });
     try t.expectError(error.PackageCycle, graph.plan(a, &cache, app, .own));
-    try t.expectEqualStrings("app -> math-core -> app", cache.clash);
+    try t.expect(std.mem.startsWith(u8, cache.clash, "app -> math-core -> app\napp uses math-core at /"));
+    try t.expect(std.mem.endsWith(u8, cache.clash, "/modules/math-core/src/lib.bl:1"));
 }
 
 test "rust.package project reads folders of Rust packages with names, features, tests, scripts and macros" {
@@ -425,7 +467,7 @@ test "rust.package project reads folders of Rust packages with names, features, 
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
     for ([_][2]S{
-        .{ "project.bl", "Project { name: \"top\", packages: { json: { features: [\"fast\"] } }, .. }" },
+        .{ "project.bl", "Project { name: \"top\", license: \"MIT\", packages: { json: { features: [\"fast\"] } }, .. }" },
         .{ "packages/json/package.bl", "Package { edition: \"blaze-2026.11\", features: { fast: [\"core/wide\"], slow: [], \"for-tests\": [] }, test: [\"for-tests\"], .. }" },
         .{ "packages/json/src/lib.rs", "#[cfg(feature = \"slow\")] use slow::x; pub use top_core::y; #[cfg(test)] mod tests { use bench::z; }" },
         .{ "packages/core/package.bl", "Package { features: { wide: [] }, .. }" },

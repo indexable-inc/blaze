@@ -96,8 +96,8 @@ pub mod rows;
 mod schema;
 mod verified;
 mod writer;
-#[cfg(test)]
-mod test_writer;
+#[cfg(any(test, feature = "testing"))]
+pub mod test_writer;
 #[cfg(test)]
 mod verified_tests;
 #[cfg(test)]

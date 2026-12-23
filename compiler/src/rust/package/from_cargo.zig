@@ -148,7 +148,7 @@ const Conversion = struct {
         const file = for (p.targets) |t| {
             if (t.kind != .build) break t.path;
         } else "";
-        const said: m.Edition = if (std.mem.endsWith(u8, file, ".bl")) .blaze2027 else .rust2024;
+        const said: m.Edition = if (std.mem.endsWith(u8, file, ".rs")) .rust2024 else .blaze2027;
         if (p.edition != said) facts.edition = if (p.edition == .blaze) "blaze-2026.11" else p.edition.name();
         var features: std.ArrayList(m.Feature) = .empty;
         for (p.features) |feature| {
@@ -200,6 +200,21 @@ const Conversion = struct {
         }
     }
 
+    /// What most packages say.
+    fn common(c: *Conversion, name: S) !S {
+        var votes: std.StringArrayHashMapUnmanaged(usize) = .empty;
+        for (c.packages) |p| for (p.env) |env| if (eq(env.name, name) and env.value.len != 0) {
+            (try votes.getOrPutValue(c.a, env.value, 0)).value_ptr.* += 1;
+        };
+        var most: usize = 0;
+        var out: S = "";
+        for (votes.keys(), votes.values()) |value, count| if (count > most) {
+            most = count;
+            out = value;
+        };
+        return out;
+    }
+
     fn list(w: *std.Io.Writer, items: []const S) !void {
         try w.writeByte('[');
         for (items, 0..) |item, i| try w.print("{s}\"{s}\"", .{ if (i == 0) "" else ", ", item });
@@ -218,6 +233,17 @@ const Conversion = struct {
     fn project(c: *Conversion, w: *std.Io.Writer) !void {
         try w.writeAll("Project {\n");
         if (c.name.len != 0) try w.print("    name: \"{s}\",\n", .{c.name});
+        const license = try c.common("CARGO_PKG_LICENSE");
+        if (license.len != 0) try w.print("    license: \"{s}\",\n", .{license});
+        const authors = try c.common("CARGO_PKG_AUTHORS");
+        if (authors.len != 0) {
+            var each = std.mem.splitScalar(u8, authors, ':');
+            try w.writeAll("    authors: [");
+            while (each.next()) |author| try w.print("{s}\"{s}\"", .{ if (author.ptr == authors.ptr) "" else ", ", author });
+            try w.writeAll("],\n");
+        }
+        const repository = try c.common("CARGO_PKG_REPOSITORY");
+        if (repository.len != 0) try w.print("    repository: \"{s}\",\n", .{repository});
         if (c.uses.count() != 0) {
             try w.writeAll("    uses: {\n");
             for (try sorted(c.a, c.uses.keys())) |name| {

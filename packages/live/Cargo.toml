@@ -5,4 +5,3 @@ edition = "2024"
 publish = false
 
 # Built by the new compiler only: the older one has neither modules nor `blaze_module_type`.
-[workspace]

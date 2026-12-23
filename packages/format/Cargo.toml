@@ -33,6 +33,7 @@ blaze-own.workspace = true
 
 [dev-dependencies]
 blaze-alloc-count.workspace = true
+blaze-format-core = { workspace = true, features = ["testing"] }
 # `Alloc::global()`, the allocator a test names at its top (blaze-own's `std` feature).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 blaze-sim.workspace = true

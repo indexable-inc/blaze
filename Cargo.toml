@@ -40,12 +40,12 @@ members = [
     "packages/harness/harness-proto",
     "packages/harness/harness-video",
     "packages/harness/harness-vt",
-    "packages/astlog/cli",
-    "packages/astlog/core",
+    "packages/astlog/astlog",
+    "packages/astlog/astlog-core",
     "packages/astlog/edit-applier",
-    "packages/astlog/engine",
+    "packages/astlog/astlog-engine",
     "packages/astlog/error-chain",
-    "packages/astlog/langs",
+    "packages/astlog/ast-merge-langs",
 ]
 exclude = [
     "packages/live",
@@ -326,7 +326,7 @@ debug = false
 incremental = false
 
 [patch.'crates-io']
-cef-dll-sys = { path = "packages/harness/vendor/cef-dll-sys" }
+cef-dll-sys = { path = "vendor/cef-dll-sys" }
 
 [workspace.dependencies]
 blaze-codemod = { path = "packages/codemod" }
@@ -514,10 +514,10 @@ objc2-video-toolbox = { version = "0.3.2", default-features = false, features = 
 parser = { path = "packages/parser", version = "0.0.0", features = ["trace", "mem"] }
 rustc_lexer = { path = "packages/rustc_lexer" }
 test-utils = { path = "packages/test-utils", version = "0.0.0" }
-ast-merge-langs = { path = "packages/astlog/langs" }
-astlog = { path = "packages/astlog/cli" }
-astlog-core = { path = "packages/astlog/core" }
-astlog-engine = { path = "packages/astlog/engine" }
+ast-merge-langs = { path = "packages/astlog/ast-merge-langs" }
+astlog = { path = "packages/astlog/astlog" }
+astlog-core = { path = "packages/astlog/astlog-core" }
+astlog-engine = { path = "packages/astlog/astlog-engine" }
 bgit = { path = "packages/bgit" }
 blaze-diag-parse = { path = "packages/diag-parse" }
 blaze-dust = { path = "packages/dust" }
@@ -589,11 +589,11 @@ harness-native-ui-view = { path = "packages/harness/harness-native-ui-view" }
 harness-proto = { path = "packages/harness/harness-proto" }
 harness-video = { path = "packages/harness/harness-video" }
 harness-vt = { path = "packages/harness/harness-vt" }
-hyperion-abi = { path = "packages/harness/vendor/hyperion-abi" }
-hyperion-api-layouts = { path = "packages/harness/vendor/hyperion-api-layouts" }
-hyperion-layout = { path = "packages/harness/vendor/hyperion-layout", package = "hyperion-abi-layout" }
-hyperion-manifest-types = { path = "packages/harness/vendor/hyperion-manifest-types" }
-hyperion-panic = { path = "packages/harness/vendor/hyperion-panic" }
+hyperion-abi = { path = "packages/harness/hyperion-abi" }
+hyperion-api-layouts = { path = "packages/harness/hyperion-api-layouts" }
+hyperion-layout = { path = "packages/harness/hyperion-layout", package = "hyperion-abi-layout" }
+hyperion-manifest-types = { path = "packages/harness/hyperion-manifest-types" }
+hyperion-panic = { path = "packages/harness/hyperion-panic" }
 icu_properties = "=2.3.0"
 icu_segmenter = "=2.3.0"
 intern = { path = "packages/intern", version = "0.0.0" }

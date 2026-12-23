@@ -22,6 +22,8 @@ doctest = false
 # blaze-format turns it on (its `std` feature), for the crates that still hold their buffers in
 # `alloc` (D25, 2026-11-11; D170).
 alloc = []
+# A growing buffer on the test heap, for the tests of the writers here and in blaze-format.
+testing = ["blaze-own/testing"]
 
 [dependencies]
 blaze-ids = { path = "../ids", default-features = false }

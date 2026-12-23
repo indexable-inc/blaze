@@ -231,9 +231,6 @@ mod own_tests;
 #[cfg(test)]
 mod placed_tests;
 #[cfg(test)]
-#[path = "../../format-core/src/test_writer.rs"]
-mod test_writer;
-#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
