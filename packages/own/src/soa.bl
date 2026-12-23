@@ -1,10 +1,25 @@
 //! A struct-of-arrays vector, as Zig's `MultiArrayList`: one packed column per field, all in one
 //! allocation, so a loop over one field reads only that field's bytes.
 //!
-//! [`Soa<C, A>`] is the vector over a tuple `C` of up to [`MOST_FIELDS`] field types; the
-//! [`soa!`] macro names it: a row struct, the vector, a row of references and one slice
-//! accessor per field. Reflected rows can use [`SoaSlab`] directly with any number of
-//! [`Field`] descriptors in declaration order.
+//! [`Soa<C, A>`] takes a tuple `C` of up to [`MOST_FIELDS`] field types. Push tuples,
+//! then borrow all columns at once with [`Soa::columns`] or [`Soa::columns_mut`].
+//! For an existing struct, [soa_reflect](/packages/soa_reflect/src/lib.bl) requires
+//! an explicit `SoaRow` implementation.
+//!
+//! In blaze-2027, user macros are disabled. For a fixed batch of existing records,
+//! project each field into an array:
+//!
+//! ```blaze
+//! pub type Point(pub x: f32, pub y: f32)
+//! pub type Points<const N: usize>(pub xs: [f32; N], pub ys: [f32; N])
+//!
+//! pub fn columns<const N: usize>(rows: &[Point; N]) -> Points<N> {
+//!     Points(xs: rows.each_ref().map(|p| p.x),
+//!            ys: rows.each_ref().map(|p| p.y))
+//! }
+//! ```
+//!
+//! In Rust editions, [`soa!`] declares a new row, vector, row of references and named slices.
 //!
 //! ```ignore
 //! soa! {

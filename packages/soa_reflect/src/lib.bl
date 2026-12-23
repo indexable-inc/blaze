@@ -1,6 +1,7 @@
-//! Store reflected rows in a single slab of columns. Use reflect for type information alone.
-//!
-//! Single-slab columns for plain structs with a verified [`SoaRow`] layout.
+//! Store an existing struct in one slab of columns. [`Soa<T>`] requires an
+//! [unsafe implementation of SoaRow](slab.bl) that describes every field.
+//! Reflection alone cannot prove that the fields can move independently.
+//! See the [Point example](column_tests.bl).
 //! Dense columns reserve exactly one element per logical row of capacity.
 //! Only boolean columns round up to whole words, with one bit per row.
 //! Only the optional reflection plan owns a descriptor buffer.
