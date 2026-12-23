@@ -31,6 +31,10 @@ const Printer = struct {
             inline .item_fn, .item_static => |kind| {
                 const item = self.tree.as(kind, n);
                 self.emit(first);
+                if (kind == .item_fn and item.from.len != 0) {
+                    const source = self.tree.list(item.from)[0];
+                    self.emit(@backingInt(self.tree.token(source)) - 1);
+                }
                 if (kind == .item_fn and item.flags.names_hazard) {
                     for (first..@backingInt(item.name)) |i| if (self.source.tags[i] == .ident) self.emit(i);
                 }
@@ -54,6 +58,14 @@ const Printer = struct {
                     var i = first - 2;
                     while (self.source.tags[i] != .l_paren) : (i -= 1) self.emit(i);
                 }
+            },
+            .expr_text => {
+                self.emit(first - 1);
+                self.emit(first);
+            },
+            .expr_is => {
+                self.emit(first);
+                self.emit(@backingInt(self.tree.token(self.tree.as(.expr_is, n).pat)) - 1);
             },
             .ty_pattern => {
                 self.emit(first);
@@ -158,4 +170,16 @@ test "rust.syntax print includes opaque tokens and rejects a missing item" {
     var empty: t.Tree = .{};
     _ = try empty.add(a, @fromBackingInt(0), .{ .root = .{ .attrs = .{}, .items = .{} } });
     try std.testing.expectError(error.MissingLeaf, print(a, &empty, &input));
+}
+
+test "rust.syntax print retains contextual words in 2027 expressions and signatures" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    try roundTrip(a, symbols,
+        \\fn f(x: T) -> &str from x.field { g(move x, f"{x}", x is Some(_) ?? false) }
+    , .blaze2027);
 }

@@ -182,6 +182,9 @@ test "rust.syntax modes operators bind at comparison and between disjunction and
     try equal(.pat_tuple_struct, cond.tree.tag(test_pat.pat));
     const head = try fixture.read(.blaze2027, .whole_expr, "if x is None {}", null);
     try equal(.expr_is, head.tree.tag(head.tree.as(.expr_if, head.node).cond));
+    const record = try fixture.read(.blaze2027, .whole_expr, "if x is S { a } && a {}", null);
+    const chain = record.tree.as(.expr_binary, record.tree.as(.expr_if, record.node).cond);
+    try equal(.pat_struct, record.tree.tag(record.tree.as(.expr_is, chain.lhs).pat));
     const or_pat = try fixture.read(.blaze2027, .whole_expr, "x is (A | B)", null);
     try equal(.pat_or, or_pat.tree.tag(or_pat.tree.as(.pat_paren, or_pat.tree.as(.expr_is, or_pat.node).pat).pat));
     const text = try fixture.read(.blaze2027, .whole_expr, "f\"{x}\"", null);
@@ -227,4 +230,26 @@ test "rust.syntax modes diagnostics and edition boundaries" {
         for ([_][]const u8{ "fn f(move x: X);", "fn f(move self);", "fn f() -> T from a;" }) |bad|
             _ = try fixture.read(ed, .file, bad, "");
     }
+}
+
+test "rust.syntax modes follow each expansion token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = try Fixture.init(a);
+    var tokens = try @import("source.zig").lex(a, fixture.syms, "fn f(mut a: T, mut b: T) -> from from b;", .rust2024);
+    const origins = try a.alloc(@import("tokens.zig").Tokens.Origin, tokens.tags.len);
+    for (origins, 0..) |*o, i| o.* = .{
+        .context = .root,
+        .span = .{ .buffer = @fromBackingInt(0), .token = @intCast(i) },
+        .edition = if (i == 8 or i == 15) .blaze2027 else .rust2024,
+    };
+    tokens.origin = .{ .loose = origins };
+    const parsed = try @import("parse.zig").parse(a, &tokens, .file, 0);
+    try equal(0, parsed.tree.faults().len);
+    const s: Sample = .{ .tree = parsed.tree, .node = parsed.node, .tokens = tokens, .syms = fixture.syms };
+    const params = s.tree.list(s.item().params);
+    try s.binding(params[0], .rust, true);
+    try s.binding(params[1], .change, false);
+    try equal(1, s.item().from.len);
 }

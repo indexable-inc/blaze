@@ -26,7 +26,7 @@ pub fn atom(p: *P, restricted: bool) E!t.Index {
             const pat = try patterns.pat(p);
             _ = try p.expect(.eq);
             // A logical operator introduces the next condition in a chain.
-            const value = try expr.rhs(p, restricted, expr.comparison_prec);
+            const value = try expr.marked(p, restricted, expr.comparison_prec);
             return p.add(at, .{ .expr_let = .{ .pat = pat, .value = value } });
         },
         .kw_return => {
@@ -125,7 +125,7 @@ fn ifExpr(p: *P) E!t.Index {
 
 fn matchExpr(p: *P) E!t.Index {
     const at = try p.expect(.kw_match);
-    const value = try expr.condition(p);
+    const value = try expr.marked(p, true, 0);
     _ = try p.expect(.l_brace);
     const inner = try attrs.attrs(p, true);
     const mark = p.mark();
@@ -168,7 +168,7 @@ pub fn loop(p: *P) E!t.Index {
     const is_await = !unrolled and p.eat(.kw_await);
     const pat = try patterns.pat(p);
     _ = try p.expect(.kw_in);
-    const iter = try expr.condition(p);
+    const iter = try expr.marked(p, true, 0);
     const body = try stmts.block(p, .plain, .none);
     return p.add(at, .{ .expr_for = .{ .label = label, .pat = pat, .iter = iter, .body = body, .kind = if (unrolled) .@"inline" else if (is_await) .await else .plain } });
 }
@@ -183,9 +183,11 @@ fn closureOrBlock(p: *P, restricted: bool) E!t.Index {
     flags.is_const = p.eat(.kw_const);
     if (!bound and flags.is_const and p.tag() == .l_brace) return stmts.block(p, .const_, .none);
     flags.is_static = p.eat(.kw_static);
+    const move_async = p.tag() == .kw_move and p.peek(1) == .kw_async and @import("../edition.zig").enabled(.modes, p.tokens.editionAt(p.pos));
+    if (move_async) _ = p.bump();
     flags.is_async = p.eat(.kw_async);
     flags.is_gen = p.eat(.kw_gen);
-    flags.is_move = p.eat(.kw_move);
+    flags.is_move = move_async or p.eat(.kw_move);
     if (!bound and !flags.is_const and !flags.is_static and (flags.is_async or flags.is_gen) and p.tag() == .l_brace) {
         const kind: t.BlockKind = if (flags.is_async and flags.is_gen)
             (if (flags.is_move) .async_gen_move else .async_gen)

@@ -1,3 +1,4 @@
+const edition = @import("../edition.zig");
 const P = @import("parse.zig").Parser;
 const E = @import("parse.zig").Error;
 const t = @import("tree.zig");
@@ -19,6 +20,24 @@ pub fn stmtExpr(p: *P) E!I {
 pub fn rhs(p: *P, r: bool, m: u8) E!I {
     return parse(p, r, m, false);
 }
+fn modes(p: *P) bool {
+    return edition.enabled(.modes, p.tokens.editionAt(p.pos));
+}
+
+// A mark belongs to the whole operand, including any infix operators.
+pub fn marked(p: *P, restricted: bool, min: u8) E!I {
+    const change = p.tag() == .kw_mut;
+    const keep = p.tag() == .kw_move and p.peek(1) != .pipe and p.peek(1) != .pipe_pipe and p.peek(1) != .kw_async;
+    if (!(change or keep) or !modes(p)) return rhs(p, restricted, min);
+    const at = p.bump();
+    const value = try rhs(p, restricted, min);
+    return p.add(at, .{ .expr_mode = .{ .mode = if (change) .change else .keep, .value = value } });
+}
+
+fn atDefault(p: *P) bool {
+    return p.tag() == .question and p.peek(1) == .question and modes(p) and p.tokens.touchesNext(p.pos);
+}
+
 pub fn withBlock(p: *P, n: I) bool {
     return switch (p.tree.tag(n)) {
         .block, .expr_if, .expr_match, .expr_for, .expr_while, .expr_loop, .expr_with => true,
@@ -39,12 +58,13 @@ const ops = blk: {
     for ([_]Tag{ .eq, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq, .amp_eq, .pipe_eq, .caret_eq, .shl_eq, .shr_eq }, [_]?t.Binary{ null, .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr }) |tag, op|
         a[@backingInt(tag)] = .{ .prec = 1, .op = op };
     for ([_]Tag{ .dot_dot, .dot_dot_eq }) |tag| a[@backingInt(tag)] = .{ .prec = 2 };
-    for ([_]Tag{ .pipe_pipe, .amp_amp, .eq_eq, .bang_eq, .lt, .lt_eq, .gt, .gt_eq, .pipe, .caret, .amp, .shl, .shr, .plus, .minus, .star, .slash, .percent }, [_]t.Binary{ .or_, .and_, .eq, .ne, .lt, .le, .gt, .ge, .bit_or, .bit_xor, .bit_and, .shl, .shr, .add, .sub, .mul, .div, .rem }, [_]u8{ 3, 4, 5, 5, 5, 5, 5, 5, 6, 7, 8, 9, 9, 10, 10, 11, 11, 11 }) |tag, op, prec|
+    for ([_]Tag{ .pipe_pipe, .amp_amp, .eq_eq, .bang_eq, .lt, .lt_eq, .gt, .gt_eq, .pipe, .caret, .amp, .shl, .shr, .plus, .minus, .star, .slash, .percent }, [_]t.Binary{ .or_, .and_, .eq, .ne, .lt, .le, .gt, .ge, .bit_or, .bit_xor, .bit_and, .shl, .shr, .add, .sub, .mul, .div, .rem }, [_]u8{ 4, 5, 6, 6, 6, 6, 6, 6, 7, 8, 9, 10, 10, 11, 11, 12, 12, 12 }) |tag, op, prec|
         a[@backingInt(tag)] = .{ .prec = prec, .op = op };
-    a[@backingInt(Tag.kw_as)] = .{ .prec = 12 };
+    a[@backingInt(Tag.kw_as)] = .{ .prec = 13 };
     break :blk a;
 };
 const range_prec = ops[@backingInt(Tag.dot_dot)].prec;
+const default_prec = range_prec + 1;
 pub const comparison_prec = ops[@backingInt(Tag.eq_eq)].prec;
 const cast_prec = ops[@backingInt(Tag.kw_as)].prec;
 
@@ -60,17 +80,33 @@ fn parse(p: *P, r: bool, m: u8, stmt: bool) E!I {
     lhs = try wrap(p, at, outer, try postfix(p, start, lhs));
     var last: u8 = 0;
     while (true) {
-        const o = ops[@backingInt(p.tag())];
+        const is_pattern = p.tag() == .ident and p.word("is") and modes(p);
+        const o: Op = if (is_pattern) .{ .prec = comparison_prec } else if (atDefault(p)) .{ .prec = default_prec } else ops[@backingInt(p.tag())];
         if (o.prec == 0 or o.prec < m) return lhs;
-        if (last == comparison_prec and o.prec == comparison_prec) return p.fail("chained comparison");
+        if (last == comparison_prec and o.prec == comparison_prec) {
+            if (is_pattern or p.tree.tag(lhs) == .expr_is) return p.fail("use parentheses around a comparison before comparing again");
+            return p.fail("chained comparison");
+        }
         last = o.prec;
         const tok = p.bump();
+        if (is_pattern) {
+            if (p.tag() == .pipe) return p.fail("write alternatives in parentheses after `is`");
+            const pat = try @import("patterns.zig").singleRestricted(p, r);
+            if (p.tag() == .pipe) return p.fail("write alternatives in parentheses after `is`");
+            lhs = try p.add(at, .{ .expr_is = .{ .value = lhs, .pat = pat } });
+            continue;
+        }
         switch (o.prec) {
             1 => {
                 const value = try rhs(p, r, 1);
                 lhs = if (o.op) |op| try p.add(at, .{ .expr_assign_op = .{ .op = op, .op_token = tok, .lhs = lhs, .rhs = value } }) else try p.add(at, .{ .expr_assign = .{ .lhs = lhs, .rhs = value } });
             },
             range_prec => return range(p, at, lhs, tok, r),
+            default_prec => {
+                _ = p.bump();
+                if (!starts(p, r) and p.tag() != .dot) return p.fail("expected an expression after `??`. To apply `?` twice, write `(x?)?`");
+                lhs = try p.add(at, .{ .expr_default = .{ .value = lhs, .other = try rhs(p, r, default_prec) } });
+            },
             cast_prec => lhs = try p.add(at, .{ .expr_cast = .{ .value = lhs, .ty = try @import("types.zig").cast(p) } }),
             else => lhs = try p.add(at, .{ .expr_binary = .{ .op = o.op.?, .op_token = tok, .lhs = lhs, .rhs = try rhs(p, r, o.prec + 1) } }),
         }
@@ -128,6 +164,10 @@ fn prefix(p: *P, r: bool) E!I {
         else => {},
     }
     if (p.literal()) return literal(p);
+    if (p.tag() == .ident and p.peek(1) == .str_lit and p.word("f") and modes(p) and p.tokens.touchesNext(p.pos)) {
+        _ = p.bump();
+        return p.add(p.bump(), .{ .expr_text = .{} });
+    }
     if (p.word("_")) {
         _ = p.bump();
         return p.add(at, .{ .expr_infer = .{} });
@@ -264,6 +304,7 @@ fn postfix(p: *P, at: t.Token, base: I) E!I {
     while (true) {
         switch (p.tag()) {
             .question => {
+                if (atDefault(p)) return lhs;
                 _ = p.bump();
                 lhs = try p.add(at, .{ .expr_try = .{ .value = lhs } });
             },
@@ -311,7 +352,7 @@ fn arguments(p: *P) E!t.List {
         const saved = p.setRow(false);
         defer p.row = saved;
         const at = p.at();
-        const body = try expr(p);
+        const body = try marked(p, false, 0);
         const arg = if (p.row == true) try p.add(at, .{ .expr_closure = .{
             .binder = .{},
             .flags = .{ .row = true },

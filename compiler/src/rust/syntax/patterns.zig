@@ -27,6 +27,23 @@ fn guarded(p: *P) E!t.Index {
 }
 
 pub fn single(p: *P) E!t.Index {
+    return singleRestricted(p, false);
+}
+
+// In `if x is A { ... }`, the brace opens the body unless another
+// condition or body follows the record. Parentheses remove the ambiguity.
+fn bodyBrace(p: *P, offset: u32) E!bool {
+    const pos = p.pos;
+    const tag = p.current;
+    if (offset != 0) _ = p.bump();
+    _ = try p.group();
+    const next = p.tag();
+    p.pos = pos;
+    p.current = tag;
+    return next != .l_brace and next != .amp_amp and next != .pipe_pipe;
+}
+
+pub fn singleRestricted(p: *P, restricted: bool) E!t.Index {
     try p.enter();
     defer p.leave();
     const at = p.at();
@@ -42,14 +59,14 @@ pub fn single(p: *P) E!t.Index {
             const mutable = p.eat(.kw_mut);
             return p.add(at, .{ .pat_ref = .{
                 .mutability = if (mutable) .mut else .not,
-                .pat = try single(p),
+                .pat = try singleRestricted(p, restricted),
             } });
         },
         .bang => {
             _ = p.bump();
             return p.add(at, .{ .pat_never = .{} });
         },
-        .kw_ref, .kw_mut => return binding(p),
+        .kw_ref, .kw_mut => return binding(p, restricted),
         .l_paren, .l_bracket => return sequence(p, at, .none),
         .dot_dot, .dot_dot_eq => return range(p, at, .none),
         .kw_const, .minus => return range(p, at, try literal(p)),
@@ -62,7 +79,7 @@ pub fn single(p: *P) E!t.Index {
     }
     if (p.word("box")) {
         _ = p.bump();
-        return p.add(at, .{ .pat_box = .{ .pat = try single(p) } });
+        return p.add(at, .{ .pat_box = .{ .pat = try singleRestricted(p, restricted) } });
     }
     if (p.word("builtin") and p.peek(1) == .pound) {
         _ = p.bump();
@@ -76,15 +93,20 @@ pub fn single(p: *P) E!t.Index {
     }
 
     // A plain identifier might name a constant. Only resolution can decide.
+    const plain_record = p.ident() and p.peek(1) == .l_brace;
     if (p.ident()) switch (p.peek(1)) {
-        .colon_colon, .l_paren, .l_brace, .bang, .dot_dot, .dot_dot_eq, .dot_dot_dot => {},
-        else => if (!paths.captured(p, 1)) return binding(p),
+        .l_brace => if (restricted and try bodyBrace(p, 1)) return binding(p, restricted),
+        .colon_colon, .l_paren, .bang, .dot_dot, .dot_dot_eq, .dot_dot_dot => {},
+        else => if (!paths.captured(p, 1)) return binding(p, restricted),
     };
     const omitted = p.tag() == .dot;
     const path = if (omitted) try paths.omitted(p) else try paths.path(p, .expr);
     return switch (p.tag()) {
         .l_paren => sequence(p, at, path),
-        .l_brace => record(p, at, path),
+        .l_brace => if (restricted and !plain_record and !(omitted and p.tree.as(.path, path).segments.len == 0) and try bodyBrace(p, 0))
+            p.add(at, .{ .pat_path = .{ .path = path } })
+        else
+            record(p, at, path),
         .bang => blk: {
             if (omitted) return p.fail("a macro needs its full path");
             _ = p.bump();
@@ -101,11 +123,11 @@ fn modifiers(p: *P) t.BindingFlags {
     return .{ .is_mut = mutable, .by_ref = by_ref, .ref_mut = by_ref and p.eat(.kw_mut) };
 }
 
-fn binding(p: *P) E!t.Index {
+fn binding(p: *P, restricted: bool) E!t.Index {
     const at = p.at();
     const flags = modifiers(p);
     const name = try p.name();
-    const sub = if (p.eat(.at)) try single(p) else t.Index.none;
+    const sub = if (p.eat(.at)) try singleRestricted(p, restricted) else t.Index.none;
     return p.add(at, .{ .pat_bind = .{ .flags = flags, .name = name, .sub = sub } });
 }
 

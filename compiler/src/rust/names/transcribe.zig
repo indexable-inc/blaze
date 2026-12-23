@@ -130,6 +130,13 @@ const State = struct {
         }
         switch (s.template.tokens.tags[i]) {
             .l_paren, .r_paren, .l_brace, .r_brace, .l_bracket => {},
+            // The space in `f "text"` changes the expression in a 2027 template.
+            .ident => {
+                const ts = s.template.tokens;
+                if (ts.text.at(i) != @import("../symbols.zig").known("f") or
+                    !@import("../edition.zig").enabled(.modes, origin.edition) or
+                    i + 1 >= ts.tags.len or ts.tags[i + 1] != .str_lit) origin.spacing = .alone;
+            },
             // rustc forgets it after a bracket too.
             else => origin.spacing = .alone,
         }
@@ -439,6 +446,12 @@ test "rust.names transcribe nested repetition, counts, identifier construction a
             try t.expectEqual(if (spliced) ids.Context.root else context, origin.context);
             try t.expectEqual(if (spliced) ids.Edition.rust2018 else ids.Edition.rust2021, origin.edition);
         }
+    }
+    for ([_]ids.Edition{ .rust2024, .blaze, .blaze2027 }) |ed| {
+        const template = try tt.lex(a, symbols, "f\"x\" f \"y\"", ed);
+        const got = try run(a, a, template, 0, 4, input, captures, context);
+        try t.expectEqual(ed == .blaze2027, got.origin.at(0).spacing == .joined);
+        try t.expectEqual(Tokens.Spacing.alone, got.origin.at(2).spacing);
     }
     const bad = try tt.lex(a, symbols, "$($x)*", .rust2021);
     try t.expectError(error.MetavariableStillRepeating, run(a, a, bad, 0, @intCast(bad.tokens.tags.len - 1), input, captures, context));
