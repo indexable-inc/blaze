@@ -349,56 +349,6 @@ mod enum_from_tests {
     }
 }
 
-// For strings whose private byte vector is always valid UTF-8. Only the owner
-// decides how to grow, shrink or release the allocation.
-macro_rules! utf8_buffer_methods {
-    () => {
-        /// Views the string contents as `&str`.
-        #[inline(always)]
-        pub fn as_str(&self) -> &str {
-            // SAFETY: `self.bytes` maintains the valid-UTF-8 invariant across all mutations.
-            unsafe { str::from_utf8_unchecked(self.bytes.as_slice()) }
-        }
-
-        /// Views the string contents as `&mut str`.
-        #[inline(always)]
-        pub fn as_mut_str(&mut self) -> &mut str {
-            // SAFETY: `self.bytes` is valid UTF-8, and `&mut str` preserves UTF-8 validity.
-            unsafe { str::from_utf8_unchecked_mut(self.bytes.as_mut_slice()) }
-        }
-
-        /// Views the underlying UTF-8 bytes as `&[u8]`.
-        #[inline(always)]
-        pub fn as_bytes(&self) -> &[u8] {
-            self.bytes.as_slice()
-        }
-
-        /// Length of the string in bytes.
-        #[inline(always)]
-        pub fn len(&self) -> usize {
-            self.bytes.len()
-        }
-
-        /// Returns `true` if the string has a byte length of `0`.
-        #[inline(always)]
-        pub fn is_empty(&self) -> bool {
-            self.bytes.is_empty()
-        }
-
-        /// Allocated capacity in bytes.
-        #[inline(always)]
-        pub fn capacity(&self) -> usize {
-            self.bytes.capacity()
-        }
-
-        /// Clears the string to length `0` while keeping its allocated buffer.
-        #[inline]
-        pub fn clear(&mut self) {
-            self.bytes.clear();
-        }
-    };
-}
-
 // A borrowed str and its owner must agree on equality, order and hashing.
 // The two type parameters allow comparing across allocators or index widths.
 macro_rules! impl_str_traits {
