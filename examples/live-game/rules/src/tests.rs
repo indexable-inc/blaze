@@ -55,3 +55,18 @@ fn drawing_clears_old_cells() {
     assert_eq!(w.cells[0][0], b' ');
     assert_eq!(w.cells[1][WIDTH - 1], ROCK);
 }
+
+#[test]
+fn replay_continues_from_a_snapshot() {
+    let mut w = World::new(42);
+    simulate(&mut w, Input { steer: -1 });
+    let mut resumed = w;
+    for _ in 0..40 {
+        simulate(&mut w, Input { steer: 1 });
+        simulate(&mut resumed, Input { steer: 1 });
+    }
+    assert_eq!(resumed.tick, 41);
+    assert_eq!(resumed.rng, w.rng);
+    assert_eq!(resumed.score, w.score);
+    assert!(resumed.cells == w.cells);
+}

@@ -8,6 +8,10 @@ const ROCK: u8 = b'@';
 const REWARD: i64 = 5;
 
 pub fn step(world: &mut World, input: Input) / {alloc, panic} {
+    simulate(mut world, input);
+}
+
+fn simulate(world: &mut World, input: Input) {
     advance(mut world, input);
     if world.tick % SPAWN_EVERY == 0 {
         spawn(mut world);
