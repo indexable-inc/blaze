@@ -99,6 +99,20 @@ test "rust.reuse checked arithmetic owes nothing beside a linear type" {
     try std.testing.expect(std.mem.indexOf(u8, r.report, "GapLinearType") == null);
 }
 
+test "rust.reuse changing a declared bound rechecks just the headers that inherit it" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = "#![feature(blaze_anon_params)]\n" ++ prelude ++ "trait A{} trait B{} struct W<T:";
+    const rest = ">(T); fn named<T>(x:&W<T>){} fn unnamed(x:&W<_>){} fn apart<T>(x:&T){}";
+    const first: Run = try .of(a, start ++ "A" ++ rest, &.{});
+    try t.expectEqual(0, first.status);
+    const again: Run = try .of(a, start ++ "B" ++ rest, try first.left(a, &.{}));
+    try t.expectEqual(0, again.status);
+    try t.expectEqualStrings("named unnamed", again.bodies);
+}
+
 test "rust.reuse an edit checks the bodies that read what it changed" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
