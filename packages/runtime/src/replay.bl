@@ -6,7 +6,10 @@
 use core::{any::Any, cell::{Cell, RefCell}, fmt::Debug, panic::AssertUnwindSafe};
 use blaze_machine::StepCopy;
 use blaze_own::{AllocFailure, Box, Rc, SharedAlloc, Vec};
-use crate::own::{AnyCapability, AnySecret, none};
+use crate::{
+    keys::AnySecret,
+    own::{AnyCapability, none},
+};
 
 type Heap = SharedAlloc<'static>;
 

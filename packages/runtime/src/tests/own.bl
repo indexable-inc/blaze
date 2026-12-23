@@ -25,7 +25,7 @@ const _: () = assert!(none::<List, AnySecret>());
 
 #[derive(Clone, Copy)]
 struct Credential;
-impl crate::own::Sensitive for Credential {}
+impl crate::keys::Sensitive for Credential {}
 
 const _: () = {
     use crate::own::{Verdict, reaches};
