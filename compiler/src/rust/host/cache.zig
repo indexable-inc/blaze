@@ -298,11 +298,50 @@ test "rust.host two roots share a run whatever the order of what it may read" {
     try t.expect(!std.mem.eql(u8, &keys[0], &keys[2]));
 }
 
+test "rust.host 5014 a missing input in a granted sibling stays in the cache key" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]S{ "app", "data" }) |name| try tmp.dir.createDirPath(t.io, name);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "worker", .data = "" });
+    const app = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const data = try tmp.dir.realPathFileAlloc(t.io, "data", a);
+    const worker = try tmp.dir.realPathFileAlloc(t.io, "worker", a);
+    const input = "data/input.txt";
+    // A narrower rerun list for app cannot narrow the grant for data.
+    const Edit = union(enum) { write: S, delete, repeat };
+    const steps = [_]Edit{ .{ .write = "first" }, .repeat, .{ .write = "other" }, .delete, .{ .write = "again" }, .repeat, .{ .write = "third" } };
+    for ([_]?Digest{ null, @as(Digest, @splat(1)) }) |own| {
+        var previous: ?Digest = null;
+        for (steps) |edit| {
+            switch (edit) {
+                .write => |value| try tmp.dir.writeFile(t.io, .{ .sub_path = input, .data = value }),
+                .delete => try tmp.dir.deleteFile(t.io, input),
+                .repeat => {},
+            }
+            var cache = Cache{ .arena = a, .runner = .{ .io = t.io, .worker = worker, .reads = &.{data} }, .immutable = true };
+            const key = try cache.inputs(a, worker, app, own, "/out");
+            var buffer = std.Io.Writer.Allocating.init(a);
+            var report: @import("script_inputs.zig").Report = .{ .a = a, .out = &buffer.writer };
+            cache.script_inputs = &report;
+            try t.expectEqual(key, try cache.inputs(a, worker, app, own, "/out"));
+            try t.expectEqualStrings(data, report.current.items[1].path);
+            try t.expectEqual(try snapshot(a, t.io, data, .package, null), report.current.items[1].digest);
+            if (previous) |old| try t.expectEqual(edit == .repeat, std.mem.eql(u8, &old, &key));
+            previous = key;
+        }
+    }
+}
+
 const Transcript = @import("records.zig").Transcript;
 /// Raise it when `Cache.inputs`, `said`, `modules.run` or `Store.image` puts other parts into a key.
 pub const version = "script-v5";
 const Record = struct { result: host.Output, generated: Digest };
 pub const Cache = struct {
+    script_inputs: ?*@import("script_inputs.zig").Report = null,
     arena: A,
     runner: host.Runner,
     store: ?Dir = null,
@@ -375,7 +414,12 @@ pub const Cache = struct {
             }
         }
         add(&h, source);
-        add(&h, &(tree orelse try self.hashed(a, source, .tree)));
+        const own = tree orelse try self.hashed(a, source, .tree);
+        add(&h, &own);
+        if (self.script_inputs) |report| {
+            report.current.clearRetainingCapacity();
+            try report.tree(source, own);
+        }
         var count: [8]u8 = undefined;
         std.mem.writeInt(u64, &count, self.runner.reads.len, .little);
         add(&h, &count);
@@ -388,7 +432,9 @@ pub const Cache = struct {
         }.before);
         for (reads) |path| {
             add(&h, path);
-            add(&h, &try self.hashed(a, path, .tree));
+            const digest = try self.hashed(a, path, .tree);
+            add(&h, &digest);
+            if (self.script_inputs) |report| try report.tree(path, digest);
         }
         add(&h, out);
         return finish(&h);
@@ -705,6 +751,12 @@ pub const Cache = struct {
     /// run. When it returns, that script and everything that needs its output
     /// stay null.
     pub fn collect(self: *Cache, a: A, units: []const Unit, targets: []const bool, supply: anytype) !Collected {
+        // A miss in the replay pass starts another pass over the entire plan.
+        if (self.script_inputs) |report| {
+            report.runs.clearRetainingCapacity();
+            report.watches.clearRetainingCapacity();
+        }
+        if (self.reruns) |r| r.script_inputs = self.script_inputs;
         const need = try required(a, units, targets);
         const outputs = try a.alloc(?host.Output, units.len);
         const metadata = try a.alloc(?[]const Env, units.len);
@@ -776,7 +828,12 @@ pub const Cache = struct {
             } else try reads.append(a, dir);
         }
         granted.reads = reads.items;
+        const before_run = self.executions;
         var result = try self.output(a, units, index, granted, metadata[0..index]);
+        if (self.script_inputs) |report| {
+            const seen = if (self.reruns) |r| r.seen.get(index) else null;
+            try report.ran(index, image.module_id, image.run, if (seen) |s| s.seed else null, self.executions != before_run);
+        }
         var without: std.ArrayList(S) = .empty;
         try without.appendSlice(self.arena, result.without);
         for (unit.metadata_sources) |src| for (outputs[src.script].?.without) |name| {

@@ -1,0 +1,4 @@
+features: (
+    testing: ["core/testing", "own/testing"],
+),
+test: ["testing"],

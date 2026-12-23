@@ -6,11 +6,10 @@ The harness daemon and CLI (`harness`) and its native macOS app (`harness-native
 on den's flecs stack, libghostty for terminal state). Imported with its history from the standalone
 `indexable-inc/harness` repository on 2026-11-03.
 
-Every `harness*` crate here is a member of blaze's one workspace (the root `Cargo.toml` lists each; one
-`Cargo.lock` at the root). Build it with the
+Every `harness*` crate here is a package of blaze's one project (`/project.bl`). Build it with the
 current blaze, on the Mac, from the repository root:
 
-    blaze build --release -p harness -p harness-native -p harness-video
+    for package in harness harness-native harness-video; do blaze build packages/harness/$package --opt speed; done
 
 The app is macOS (and iOS) only: off Apple targets harness-vt, harness-native-model,
 harness-native-render and harness-native are empty crates, and the `harness`, `harness-browser`,

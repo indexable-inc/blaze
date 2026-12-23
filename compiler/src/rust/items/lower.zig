@@ -222,7 +222,7 @@ pub fn recordType(q: anytype, d: Def, columns: []Column, path: []const u8) Error
     for (columns, values, 0..) |column, *arg, i| {
         if (i != 0) {
             if (std.mem.eql(u8, column.name, columns[i - 1].name)) {
-                const msg = try std.fmt.allocPrint(q.a, "{s}Record[{d}].name: duplicate field `{s}`", .{ path, column.index, column.name });
+                const msg = try std.fmt.allocPrint(q.a, "E0124 {s}Record[{d}].name: duplicate field `{s}`", .{ path, column.index, column.name });
                 defer q.a.free(msg);
                 return q.fail(d, msg);
             }
@@ -255,7 +255,13 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
             defer q.a.free(fields);
             for (tr.list(x.elems), fields, 0..) |child, *field, i| {
                 const name = q.source(d).tokens.text.at(@backingInt(tr.token(child)));
-                field.* = .{ .name = q.text(name), .value = try lower(q, d, c, tr.as(.field, child).ty), .index = i };
+                const member = tr.as(.field, child);
+                const value = try lower(q, d, c, member.ty);
+                if (member.default != .none) {
+                    if (!c.input and q.kind(d) != .type_alias) return q.fail(d, "record defaults require a parameter or type alias");
+                    try q.expectConst(d, member.default, value);
+                }
+                field.* = .{ .name = q.text(name), .value = value, .index = i };
             }
             return recordType(q, d, fields, "");
         },

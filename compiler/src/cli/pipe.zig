@@ -29,7 +29,7 @@ pub const Pipe = struct {
             .Undo => |v| v.cell,
             .Stop => return &.{},
         };
-        var batch: Batch = .{ .a = a, .id = id };
+        var batch: Batch = .{ .a = a, .id = id, .audit_replay = true };
         if (req == .Cell) {
             clock.cells = id;
             const what: ev.What = .{ .Started = req.Cell };

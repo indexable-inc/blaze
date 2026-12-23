@@ -141,7 +141,7 @@ fn applyTo(s: anytype, e: h.Expr, from: g.Place, d: g.Place, steps: []const type
                 try s.assign(dst, .{ .ref = .{ .place = p, .region = @fromBackingInt(s.region), .kind = if (b.two_phase) .two_phase else if (b.mutability == .mut) .mutable else .shared } }, o);
             },
             .borrow_raw => |mut| try s.assign(dst, .{ .raw_ref = .{ .mutability = mut, .place = p } }, o),
-            .union_widen => |def| {
+            .convert => |def| {
                 const args = try s.ts.list(&.{ .of(.ty, t), .of(.ty, adj.target) });
                 const ft = try s.ts.make(.{ .fn_def = .{ .def = def, .args = args } });
                 const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;

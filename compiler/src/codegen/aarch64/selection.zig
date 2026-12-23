@@ -252,12 +252,17 @@ fn forward(m: *mir.MFunc, a: regalloc.Allocation, scalars: []const Scalar, first
 
 pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars: []const Scalar, vectors: []const u5, first: u32, end: u32) void {
     if (m.rows.len == 0) prepare(m, f);
+    const ops = f.insts.items(.op);
     const lhs = f.insts.items(.lhs);
     const rhs = f.insts.items(.rhs);
     var i = first;
     var has_fp = false;
     while (i < end) : (i += 1) {
         if (scalars.len != 0 and scalars[i] != .ordinary) continue;
+        switch (ops[i]) {
+            .u64_to_f64, .i64_to_f64, .float_resize, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .f64_to_u64, .f64_to_i64 => has_fp = true,
+            else => {},
+        }
         switch (m.op(i)) {
             .fp => {
                 has_fp = true;
@@ -293,7 +298,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
     }
     if (has_fp) {
         forward(m, a, scalars, first, end);
-        @import("../regalloc.zig").floatSlots(m, f, a, first, end);
+        @import("../regalloc.zig").floatSlots(m, f, a, vectors.len == 0 and !a.has_calls, first, end);
     }
 }
 

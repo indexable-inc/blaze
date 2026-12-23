@@ -284,7 +284,7 @@ const Bytes = std.ArrayListUnmanaged(u8);
 const Relocation = image.Relocation;
 const patch = image.patch;
 
-fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, result: *image.FunctionCode) CodegenError!u32 {
+fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, result: *image.FunctionCode, trace: ?*@import("../ir/explain.zig").Trace) CodegenError!u32 {
     if (f.machine) |m| {
         if (mode.isSfi()) return error.UnsupportedOp;
         try result.bytes.appendSlice(a, m.code);
@@ -310,7 +310,8 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
         .refs = &result.refs,
         .landings = &result.landings,
     };
-    try c.run();
+    if (trace) |t| if (homes != null) try t.lower(c.f);
+    try c.run(trace);
     if (!c.strict) result.unwinding = c.unwinding();
     return @intCast(c.frame);
 }
@@ -564,7 +565,7 @@ const Lower = struct {
         try c.hop(to);
     }
 
-    fn run(c: *Lower) !void {
+    fn run(c: *Lower, trace: ?*@import("../ir/explain.zig").Trace) !void {
         const machine: mir.MFunc = if (c.strict) .{} else try selectScalar(c.tmp, c.f);
         try c.plan();
         const b = c.b;
@@ -804,7 +805,7 @@ const Lower = struct {
             .frame = @intCast(c.frame),
             .alignment = c.alignment,
             .landings = c.landings.items,
-        });
+        }, trace);
     }
 };
 

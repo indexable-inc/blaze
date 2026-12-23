@@ -35,6 +35,7 @@ pub mod cell;
 mod clock;
 #[expect(unsafe_code, reason = "stack switching and OS fiber ownership are confined to coro")]
 mod coro;
+pub use coro::stack;
 mod explore;
 mod held;
 pub mod hint;

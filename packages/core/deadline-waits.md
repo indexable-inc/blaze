@@ -15,7 +15,7 @@ missing fact. Never try a different operation after an error.
 
 ## Linux sampling
 
-The [sampler](/packages/runtime/src/telemetry/sampler.bl) uses a signal because
+The [sampler](/packages/telemetry/src/sampler.bl) uses a signal because
 perf may be forbidden. To avoid disturbing workers even when a signal mask is absent,
 use one task-clock event per worker with user call chains and context switches.
 When perf is unavailable, report why sampling is off.

@@ -1,0 +1,4 @@
+features: (
+    native: ["toml/data"],
+),
+test: ["native"],

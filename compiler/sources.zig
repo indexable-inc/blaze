@@ -29,6 +29,7 @@ const entries = [_]Entry{
     .{ .name = "probes", .writer = "project/prober.zig", .apart = &.{ "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
     // What these ask of the stages above them goes through `DB.Above`, and `types/asked.zig` keeps the answers.
     .{ .name = "checked", .writer = "rust/body/stored.zig", .apart = &(above_bodies ++ .{"rust/flow/"}), .also = &.{"project/bodies.zig"} },
+    .{ .name = "contracts", .writer = "rust/flow/contracts.zig", .apart = &above_bodies, .also = &.{"project/bodies.zig"} },
     .{ .name = "graphs", .writer = "rust/flow/stored.zig", .apart = &above_bodies, .also = &.{"project/bodies.zig"} },
     // Which instances a crate needs and what becomes of each. Bodies and graphs reach these stages through `DB.Above`, and
     // `ladder/carry.zig` compares what came through it. The unseen files give them that, and `flow.family` for the bodies
@@ -188,14 +189,16 @@ fn digest(t: *Tree, e: Entry) !?[32]u8 {
 }
 
 fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), packages: S, comptime crate: S, names: []const S) !void {
-    const path_name = try std.fs.path.join(a, &.{ packages, crate, "Cargo.toml" });
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path_name, a, .limited(1 << 20));
-    const manifest = try @import("src/rust/package/manifest.zig").parse(a, bytes);
-    const expected = @import("src/rust/edition.zig").cell.name();
-    if (!std.mem.eql(u8, manifest.package.edition, expected)) {
-        std.debug.print("{s}: embedded cell dependencies use {s}, found {s}\n", .{ path_name, expected, manifest.package.edition });
+    const project = try std.fs.path.join(a, &.{ packages, "..", "project.bl" });
+    var why: S = "";
+    const known = @import("src/rust/package/project_file.zig").parse(a, try std.Io.Dir.cwd().readFileAlloc(io, project, a, .limited(1 << 20)), &why) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ project, why });
+        return err;
+    };
+    for (known.older) |older| if (std.mem.eql(u8, older.package, crate)) {
+        std.debug.print("project.bl: {s} is a dependency of each cell, so it cannot be in `older`\n", .{crate});
         return error.WrongEmbeddedEdition;
-    }
+    };
     try text.print(a, "pub const {s} = [_]struct {{ name: []const u8, text: []const u8 }}{{\n", .{crate});
     for (names) |name| {
         const path = try std.fs.path.join(a, &.{ packages, crate, "src", name });

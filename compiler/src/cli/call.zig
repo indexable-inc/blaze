@@ -6,7 +6,7 @@ const generated = @import("../rust/live_source.zig");
 const std = @import("std");
 const commands = @import("../project/commands.zig");
 const cell = @import("cell.zig");
-const manifest = @import("../rust/package/manifest.zig");
+const graph = @import("../rust/package/mod.zig");
 const Crate = @import("../rust/names/crate.zig").Crate;
 const Worker = @import("../rust/session.zig").Database.Worker;
 const Def = @import("../rust/ids.zig").Def;
@@ -30,12 +30,12 @@ pub const Target = struct {
     }
 };
 
-fn readManifest(a: A, io: Io, dir: S) !manifest.Manifest {
-    const path = try std.fs.path.join(a, &.{ dir, "Cargo.toml" });
-    return manifest.parse(a, try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20)));
+fn about(a: A, io: Io, dir: S) !graph.About {
+    var cache = try @import("../project/package.zig").registry(a, io, null);
+    return graph.about(a, &cache, dir);
 }
 
-fn dependency(a: A, w: *W, alias: S, name: S, path: S) !void {
+pub fn dependency(a: A, w: *W, alias: S, name: S, path: S) !void {
     try w.print("{s} = {{ package = {s}, path = {s} }}\n", .{ alias, try std.json.Stringify.valueAlloc(a, name, .{}), try std.json.Stringify.valueAlloc(a, path, .{}) });
 }
 
@@ -50,11 +50,11 @@ const Runtime = struct {
         for (c.options.deps) |dep| {
             const src = std.fs.path.dirname(dep.crate.options.file) orelse continue;
             const dir = std.fs.path.dirname(src) orelse continue;
-            const m = readManifest(a, io, dir) catch |e| if (e == error.FileNotFound) continue else return e;
+            const m = about(a, io, dir) catch |e| if (e == error.FileNotFound) continue else return e;
             const path = m.call_grant orelse continue;
             const grant = try resolve(q, dep.crate, path) orelse return error.InvalidCallRuntime;
             if (q.kind(grant) != .trait or (try q.generics(grant)).count() != 1) return error.InvalidCallRuntime;
-            return .{ .grant = grant, .context = if (m.call_context) |ctx| try resolve(q, dep.crate, ctx) else null, .crate = dep.crate, .dir = dir, .name = m.package.name };
+            return .{ .grant = grant, .context = if (m.call_context) |ctx| try resolve(q, dep.crate, ctx) else null, .crate = dep.crate, .dir = dir, .name = m.name };
         }
         return null;
     }
@@ -111,7 +111,7 @@ const Param = struct {
     text: S,
     kind: enum { data, context, grant } = .data,
     fields: []const Field = &.{},
-    change: bool = false,
+    mode: enum { look, change, keep } = .look,
 
     fn reflect(a: A, q: *Worker, d: Def, name: S, t: ty.Term, runtime: ?Runtime) !Param {
         var p: Param = .{ .name = name, .text = try spelling(a, q, d, t) };
@@ -233,7 +233,11 @@ const Request = struct {
             const t = if (through) q.types.get(input).ref.ty else input;
             p.* = try Param.reflect(a, q, d, name, input, runtime);
             if (through and p.kind == .data) p.* = try Param.reflect(a, q, d, name, t, runtime);
-            p.change = through and arg.mode == .change;
+            p.mode = switch (arg.mode) {
+                .keep, .rust => .keep,
+                .change => if (through) .change else .keep,
+                .look => .look,
+            };
             if (p.kind != .data) grants = true;
             // Preserve a root re-export's spelling even when its definition has another name.
             if (p.kind == .data and q.types.tag(t) == .adt and q.types.items(q.types.get(t).adt.args).len == 0) {
@@ -277,7 +281,7 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, r
     try w.print("], arguments::words({d}))?;\n", .{count});
     for (params, 0..) |p, i| {
         if (p.kind != .data) continue;
-        try w.print("let {s}p{d} = ", .{ if (p.change) "mut " else "", i });
+        try w.print("let {s}p{d} = ", .{ if (p.mode == .change) "mut " else "", i });
         if (p.fields.len != 0) try w.print("if scalar{d} {{ ", .{i});
         try w.print("(&&&arguments::probe::<{s}>()).read_text(\"{s}\", args.get(\"{s}\")?)?", .{ p.text, p.name, p.name });
         if (p.fields.len != 0) {
@@ -301,17 +305,21 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, r
         try w.writeAll("static MANIFEST: runtime::grant::Manifest = runtime::grant::Manifest::new(&[");
         for (params) |p| if (p.kind == .grant) try w.print("runtime::grant::Param::of::<{s}>(\"{s}\"),", .{ p.text, p.name });
         try w.print("]);\nlet grants: Vec<_> = std::env::args().skip(1).take({d}).collect();\n", .{count});
-        try w.writeAll("let exit = runtime::entry::launch_call(&MANIFEST, &grants, |given| { let checking = given.checking();\n");
+        try w.writeAll("let exit = runtime::entry::launch_call(runtime::entry::Os::process(), &MANIFEST, &grants, |given| { let checking = given.checking();\n");
         for (params) |p| if (p.kind == .grant) try w.print("let checking = checking.check::<{s}>(\"{s}\");\n", .{ p.text, p.name });
         try w.writeAll("let filled = checking.filled()?; let cx = filled.cx(); let values = filled.hand_out();\n");
         var i = params.len;
         while (i != 0) {
             i -= 1;
-            if (params[i].kind == .grant) try w.print("let (values, {s}p{d}) = values;\n", .{ if (params[i].change) "mut " else "", i });
+            if (params[i].kind == .grant) try w.print("let (values, {s}p{d}) = values;\n", .{ if (params[i].mode == .change) "mut " else "", i });
         }
     }
     try w.print("let answer = target::{s}(", .{name});
-    for (params, 0..) |p, i| if (p.kind == .context) try w.writeAll("cx,") else try w.print("{s}p{d},", .{ if (p.change) "mut " else "", i });
+    for (params, 0..) |p, i| if (p.kind == .context) try w.writeAll("cx,") else try w.print("{s}p{d},", .{ switch (p.mode) {
+        .look => "",
+        .change => "mut ",
+        .keep => "move ",
+    }, i });
     try w.print("); let code = view::finish(answer, arguments::{s});\n", .{if (report) "reply" else "send"});
     if (grants) try w.writeAll("Ok(runtime::entry::Status(code)) }); Ok(exit.0.0) }\n") else try w.writeAll("Ok(code) }\n");
 }
@@ -322,11 +330,11 @@ fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows
         if (e != error.FileNotFound or std.mem.findScalar(u8, target.package, '/') != null) return e;
         break :blk try here.realPathFileAlloc(io, try std.fs.path.join(a, &.{ "packages", target.package }), a);
     };
-    const m = try readManifest(a, io, dir);
+    const m = try about(a, io, dir);
     var cargo: W.Allocating = .init(a);
     var source: W.Allocating = .init(a);
     try cargo.writer.writeAll(call_manifest);
-    try dependency(a, &cargo.writer, "target", m.package.name, dir);
+    try dependency(a, &cargo.writer, "target", m.name, dir);
     try source.writer.writeAll(features);
     const request: Request = .{ .io = io, .function = target.function, .cargo = &cargo.writer, .source = &source.writer, .grant_count = count, .report = report };
     if (try commands.inspect(a, io, dir, null, err, request) != 0) return null;
@@ -361,7 +369,7 @@ fn refused(message: S) cell.Result {
     return .{ .diagnostics_text = message, .status = 2 };
 }
 
-fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S, data: []const S) !cell.Result {
+pub fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S, data: []const S) !cell.Result {
     var options = request.options;
     options.restricted = true;
     if (request.interactive) options.input = "";
@@ -391,7 +399,7 @@ fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S,
     return result;
 }
 
-pub fn shell(a: A, io: Io, args: []const S, err: *W) !?u8 {
+pub fn shell(a: A, io: Io, args: []const S, err: *W, capture: ?*W) !?u8 {
     if (args.len == 0 or args[0].len == 0 or args[0][0] == '-' or @import("../rust/package/gh_fetch.zig").isRemoteSpec(args[0])) return null;
     const target = Target.parse(args[0]) orelse return null;
     if (Io.Dir.cwd().access(io, args[0], .{})) |_| return null else |e| if (e != error.FileNotFound) return e;
@@ -406,8 +414,9 @@ pub fn shell(a: A, io: Io, args: []const S, err: *W) !?u8 {
         if (@import("../project/grants.zig").parse(args[i + 1]) != null) try flags.appendSlice(a, args[i..][0..2]) else try named.append(a, args[i + 1]);
     }
     const options = try commands.RunOptions.parse(a, flags.items) orelse return 2;
-    const result = try invoke(a, io, .{ .options = options, .text = args[0], .stream_stdout = true }, target, named.items, args[i..]);
+    const result = try invoke(a, io, .{ .options = options, .text = args[0], .stream_stdout = capture == null }, target, named.items, args[i..]);
     try err.writeAll(result.diagnostics_text);
+    if (capture) |out| try out.writeAll(result.output);
     return result.status;
 }
 
@@ -450,7 +459,7 @@ test "cell edition checks a call with embedded arguments, session and view" {
             .{ .name = "x", .text = "u32", .default = false },
             .{ .name = "y", .text = "u32", .default = true },
         } },
-        .{ .name = "scale", .text = "u32", .change = true },
+        .{ .name = "scale", .text = "u32", .mode = .change },
     }, false, 0, false);
     const files = try package(a, call_manifest ++ "target = { path = \"numbers\" }\n", source.written());
     const target = [_]cell.File{
@@ -475,4 +484,110 @@ test "cell edition parses the grant and session reply branches of a call" {
         .{ .name = "source", .text = "Input", .kind = .grant },
     }, true, 1, true);
     try generated.expectTemplate(a, generated.main_file, source.written());
+}
+
+/// Read signatures through the same worker and Grant proof as invocation.
+/// Each package's query arena dies before the next one opens.
+pub fn collect(a: A, io: Io, err: *W, rows: *Rows, filter: S) !u8 {
+    var status: u8 = 0;
+    for (try @import("command_index.zig").members(a, io)) |m| {
+        const prefix = try @import("../rust/package/units.zig").normalized(a, m.short);
+        if (!std.mem.startsWith(u8, prefix, filter) and !(std.mem.startsWith(u8, filter, prefix) and std.mem.startsWith(u8, filter[prefix.len..], "::"))) continue;
+        if (m.main != null) try rows.add(.{ .crate = prefix, .message = "Run the package program", .code = "?" });
+        if (m.lib == null) continue;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const list: Listing = .{ .io = io, .prefix = prefix, .rows = rows };
+        const code = try commands.inspect(arena.allocator(), io, m.dir, null, err, list);
+        status = @max(status, code);
+    }
+    return status;
+}
+
+const Listing = struct {
+    io: Io,
+    prefix: S,
+    rows: *Rows,
+
+    pub fn write(self: Listing, a: A, _: S, roots: []const *const Crate, q: *Worker, _: *W) !u8 {
+        for (roots) |c| {
+            if (c.options.program) continue;
+            q.current = c.options.id;
+            const root = c.rootModule() orelse continue;
+            const rt = try Runtime.discover(a, self.io, q, c);
+            for (c.rows.items(.kind), 0..) |kind, i| {
+                if (kind != .fn_) continue;
+                const d = try Def.init(c.options.id, @intCast(i));
+                if (!visible(q, d, root)) continue;
+                var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer scratch.deinit();
+                try self.add(scratch.allocator(), q, c, d, rt);
+            }
+        }
+        return 0;
+    }
+
+    fn visible(q: *Worker, d: Def, root: Def) bool {
+        var at = d;
+        while (at != root) {
+            if (q.column(at, .vis) != .public) return false;
+            at = q.parent(at) orelse return false;
+            if (at != root and (q.kind(at) != .module or q.text(q.name(at)).len == 0)) return false;
+        }
+        return true;
+    }
+
+    fn add(self: Listing, a: A, q: *Worker, c: *const Crate, d: Def, rt: ?Runtime) !void {
+        var path: W.Allocating = .init(a);
+        try types.show.path(&path.writer, q, d);
+        const full = path.written();
+        const suffix = std.mem.find(u8, full, "::") orelse return error.MissingSourceLocation;
+        const name = try std.mem.concat(a, u8, &.{ self.prefix, full[suffix..] });
+        const sig = try q.signature(d);
+        const parts = q.types.items(q.types.get(sig.sig).sig.tys);
+        const nodes = try q.active(d, q.node(d).item_fn.params);
+        const tr = &q.source(d).tree;
+        const view = c.view(q.bufferOf(d));
+        var params: W.Allocating = .init(a);
+        var caps: W.Allocating = .init(a);
+        for (parts[0 .. parts.len - 1], 0..) |part, i| {
+            const t = part.term();
+            var word: S = "_";
+            if (i < nodes.len) {
+                const pat = tr.as(.param, nodes[i]).pat;
+                if (pat != .none and tr.tag(pat) == .pat_bind) word = view.word(@backingInt(tr.as(.pat_bind, pat).name));
+            }
+            const grant = if (rt) |runtime| runtime.accepts(a, q, d, t) catch |e| {
+                if (e != error.UnresolvedCallGrant) return e;
+                try caps.writer.writeAll("? ");
+                continue;
+            } else false;
+            const out = if (grant) &caps else &params;
+            if (out.written().len != 0) try out.writer.writeAll(", ");
+            try out.writer.print("{s}: ", .{word});
+            try types.show.write(&out.writer, q.types, q, t);
+        }
+        const spot = try c.find(q.column(d, .place), null);
+        const help = if (spot) |s| doc(try s.text.read(a, c.options.read), s.offset) else "";
+        try self.rows.add(.{ .crate = name, .file = params.written(), .code = caps.written(), .message = help });
+    }
+};
+
+fn doc(source: S, offset: usize) S {
+    var lines = std.mem.splitBackwardsScalar(u8, source[0..offset], '\n');
+    _ = lines.next();
+    var first: S = "";
+    while (lines.next()) |line| {
+        const text = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, text, "#[")) continue;
+        const content = std.mem.cutPrefix(u8, text, "///") orelse break;
+        const trimmed = std.mem.trim(u8, content, " \t");
+        if (trimmed.len != 0) first = trimmed;
+    }
+    return first;
+}
+
+test "command help takes the first line above attributes" {
+    const src = "/// Read a page.\n/// Details\n#[inline]\npub fn page() {}";
+    try std.testing.expectEqualStrings("Read a page.", doc(src, std.mem.find(u8, src, "fn page").?));
 }

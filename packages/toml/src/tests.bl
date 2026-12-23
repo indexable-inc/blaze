@@ -596,8 +596,8 @@ path = "src/a.rs"
 }
 
 #[test]
-fn this_workspace_manifest_reads_and_round_trips_untouched() {
-    let text = include_str!("../../../Cargo.toml");
+fn a_workspace_manifest_reads_and_round_trips_untouched() {
+    let text = "# Members.\n[workspace]\nresolver = \"2\" # kept\nmembers = [\n    \"crates/a\", # first\n    \"crates/b\",\n]\n\n[workspace.dependencies]\na = { path = \"crates/a\", features = [\"x\"] }\n\n[profile.release]\nlto = 'fat'\n";
     with_doc(text, |doc| {
         let members = some(doc.root().get("workspace").and_then(|w| w.get("members")));
         assert!(members.is_array() && !members.is_empty());

@@ -13,13 +13,15 @@ pub fn of(x: anytype) u64 {
 /// The data of a module: everything but its functions.
 pub fn data(m: *const ssa.Module) u64 {
     var h: Hash = .init(0);
-    inline for (comptime std.meta.fieldNames(ssa.Module)) |name| if (comptime !std.mem.eql(u8, name, "functions") and !std.mem.eql(u8, name, "extern_sym_map") and !std.mem.eql(u8, name, "callee_attrs")) add(&h, @field(m, name));
+    inline for (comptime std.meta.fieldNames(ssa.Module)) |name| if (comptime !std.mem.eql(u8, name, "functions") and !std.mem.eql(u8, name, "extern_sym_map")) add(&h, @field(m, name));
     return h.final();
 }
 
 /// `h` is a hasher with `update`.
 pub fn add(h: anytype, x: anytype) void {
     const V = @TypeOf(x);
+    // A per-build observer is never part of the module content.
+    if (V == @FieldType(ssa.Module, "traces")) return;
     switch (@typeInfo(V)) {
         .void => {},
         .bool, .int, .float, .@"enum" => std.hash.autoHash(h, if (@typeInfo(V) == .float) @as(@Int(.unsigned, @bitSizeOf(V)), @bitCast(x)) else x),

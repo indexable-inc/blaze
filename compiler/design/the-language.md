@@ -38,6 +38,10 @@ compiler know all three.
   with the function it was given. Only a function behind a pointer has to say its row in its type.
 - **Whether a call waits.** Every function is called the same way. That it can block is an effect to ask
   for or forbid, not a second kind of function.
+  A Blaze caller writes `let n = socket.read(buf)?;` even when Rust declares the method
+  `async fn read`. The call waits for the output. A Rust caller sees a Blaze function as an
+  ordinary blocking function. Calling it on an executor worker can hold that worker until it returns.
+  See [waiting and cancellation](/compiler/design/effects.md#waiting-and-cancellation).
 - **What a derive writes.** One generic function over the fields of a type replaces the macro.
 
 ## Numbers
@@ -66,7 +70,7 @@ loop can be vectorized. That is a reason to give the range, not a duty.
 | not added | because |
 |---|---|
 | `x \|> f` | `x.f()` says it, and a second way must be chosen between each time |
-| `x.match { .. }` | the same: `match x { .. }` is what models write |
+| `x.match { .. }` | the same: `match x { .. }` says it |
 | `fails { A, B }` beside `Result` | an error that cannot be stored needs a second form to store it |
 | variables for effects | see above: checking each use needs none |
 | levels of verification for a project | one function is worth proving long before its project is |

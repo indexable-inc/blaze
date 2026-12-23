@@ -1,3 +1,5 @@
+//! Fetch commits and decode packs. Use git-status to inspect local changes.
+//!
 //! A commit of a git repository, as Cargo's git dependencies need it, with no `git2`, `gix` or
 //! `git` binary: smart HTTP protocol v2's requests and answers (`fetch_request`,
 //! `fetched_pack` under feature `fetch`; blaze-fetch carries them over HTTPS), the pack indexed in place and read

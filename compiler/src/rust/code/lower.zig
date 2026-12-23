@@ -647,7 +647,13 @@ test "rust.code exclusive inputs reject ambiguous loans and hidden arguments" {
     const exclusive = try ts.make(.{ .ref = .{ .ty = array, .region = .re_erased, .mutability = .mut } });
     locals[1].ty = exclusive;
     locals[2].ty = shared;
-    try t.expectEqual(1, (try lower(a, ts, &body)).param_noalias_mask);
+    const lowered = try lower(a, ts, &body);
+    try t.expectEqual(1, lowered.param_noalias_mask);
+    const first = lowered.borrow(1).?;
+    const second = lowered.borrow(2).?;
+    try t.expect(first.exclusive and !first.frozen);
+    try t.expect(second.frozen and !second.exclusive);
+    try t.expectEqual(1, second.alignment);
     try t.expectEqual(0, (try lowerWith(a, ts, &body, .{ .location = true })).param_noalias_mask);
     try t.expectEqual(0, (try lowerWith(a, ts, &body, .{ .export_c = .sysv, .target = .sysv })).param_noalias_mask);
     locals[0].ty = array;

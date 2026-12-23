@@ -1,0 +1,4 @@
+features: (
+    // Keep the feature for callers. The compiler supplies core.
+    "rustc-dep-of-std": [],
+),

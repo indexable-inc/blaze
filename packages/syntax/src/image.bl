@@ -374,7 +374,7 @@ mod tests {
     use std::{collections::BTreeMap, fs, sync::Arc};
 
     use blaze_bytes::Bytes;
-    use test_utils::repo_root;
+    use blaze_workspace_root::repo_root;
 
     use super::{ImageError, TREE_VERSION, read, write};
     use crate::{
