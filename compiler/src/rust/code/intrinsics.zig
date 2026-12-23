@@ -19,7 +19,8 @@ const measure = @import("measure.zig");
 pub const heap = @import("heap.zig");
 pub const float_calls = @import("float_calls.zig");
 pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment, catch_panic };
-pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec, barrier: ssa.Barrier.Kind, heap: heap.Op, float: float_calls.Op };
+pub const Reflection = enum { info, size, signed, vtable };
+pub const Binding = union(enum) { reflection: Reflection, simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec, barrier: ssa.Barrier.Kind, heap: heap.Op, float: float_calls.Op };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
     pub const empty: Table = .{};
@@ -182,7 +183,7 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
     if (binding == .vector) return vectors.emit(c, binding.vector, dest, args);
     if (binding == .transfer) return transfer.emit(c, binding.transfer, args);
     if (binding == .barrier) return barrier(c, binding.barrier, args);
-    if (binding == .heap or binding == .float) return error.InvalidIntrinsic;
+    if (binding == .heap or binding == .float or binding == .reflection) return error.InvalidIntrinsic;
     const op = binding.simple;
     switch (op) {
         .caller_location => {
@@ -264,6 +265,11 @@ fn accessed(ts: @import("../types/ty.zig").Types, records: ?*const @import("reco
 }
 
 pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const g.Operand) !void {
+    if (binding == .reflection) {
+        const host = f.source orelse return error.NonConstCall;
+        const reflect = host.reflect orelse return error.GapTypeInfo;
+        return reflect(host.context, f, binding.reflection, dest, args);
+    }
     if (binding == .atomic) return atomic.evaluate(f, binding.atomic, dest, args);
     // A body for the evaluator has its lanes spelled out.
     if (binding == .vector) return error.InvalidVectorEvaluation;

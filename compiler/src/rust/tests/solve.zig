@@ -2673,3 +2673,18 @@ test "rust.types.solve text and format call the same non-const function" {
     for ([_]Edition{ .rust2024, .blaze, .blaze2027 }) |edition|
         try std.testing.expectEqual(.not_const, try checkIn(edition, header ++ "format!(\"text\")" ++ tail));
 }
+
+test "rust.solve try_as_dyn requires an object without projection bounds" {
+    var t: Table = .{ .after =
+        \\ #[lang="sized"] trait Sized{}
+        \\ #[lang="try_as_dyn"] #[rustc_deny_explicit_impl] trait Marker<'a>{}
+        \\ trait Form{} trait With{type Part;} auto trait Send{}
+        \\ fn need<'a,T:Marker<'a>+?Sized>(){}
+    };
+    t.row("fn f(){need::<dyn Form>(); need::<dyn Form+Send>();}", null);
+    t.row("fn f(){need::<u8>();}", .unsatisfied_bound);
+    t.row("fn f(){need::<[u8]>();}", .unsatisfied_bound);
+    t.row("fn f(){need::<dyn With<Part=u8>>();}", .unsatisfied_bound);
+    t.items("impl Marker<'static> for u8{}", "E0322");
+    try t.end();
+}

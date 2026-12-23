@@ -47,6 +47,9 @@ const Sink = struct {
     pub fn reify(self: *Sink, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) !void {
         if (!self.purePointer(c.ty)) return;
         const key = try g.operandType(self.ts, b.locals, b.projections, c.value);
+        try self.requirePure(key);
+    }
+    fn requirePure(self: *Sink, key: @import("../../types/ty.zig").Ty) !void {
         const target = self.ids.get(key) orelse return error.GapPureFunctionInstance;
         try self.pure.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
     }
@@ -66,7 +69,7 @@ const Sink = struct {
             },
             .vector => {},
             .atomic, .transfer, .barrier => self.seed(.state),
-            .heap, .float => unreachable,
+            .heap, .float, .reflection => unreachable,
         };
         const target = self.ids.get(op.constant.ty) orelse return self.unknown();
         try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
@@ -89,9 +92,10 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
 }
 
 /// What the prepared body of job `i` calls and does by itself. An edge past the jobs is a foreign function.
-pub fn own(queue: anytype, i: usize) !struct { edges: []const u32, pure: []const u32, bits: row.Row } {
+pub fn own(queue: anytype, i: usize, pure_constants: []const @import("../../types/ty.zig").Ty) !struct { edges: []const u32, pure: []const u32, bits: row.Row } {
     var sink = Sink.of(queue);
     try sink.body(queue.workOf(i));
+    for (pure_constants) |key| try sink.requirePure(key);
     return .{ .edges = sink.edges.items, .pure = sink.pure.items, .bits = sink.bits };
 }
 
@@ -159,6 +163,11 @@ pub fn check(queue: anytype) !void {
         local[i] = allowed[i];
     }
     starts[n] = sink.edges.items.len;
+    var images = queue.pool.pure.keyIterator();
+    while (images.next()) |id| {
+        const image = queue.pool.image(id.*);
+        if (image.state == .placed) try sink.requirePure(image.function() orelse return error.GapPureFunctionInstance);
+    }
     for (sink.pure.items) |target| allowed[target] = 0;
     const rows = try graph.settleMasked(row.Row, a, starts, sink.edges.items, local, row.cycle, trusted);
     queue.out.effects = rows[0..jobs.len];
