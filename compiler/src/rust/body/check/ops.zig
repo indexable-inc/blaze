@@ -735,6 +735,81 @@ fn pointerCast(c: anytype, a: T, b: T) !bool {
     return x == .fn_ptr or (x == .ptr and try knownThin(c, x.ptr.ty));
 }
 
+fn validateCast(c: anytype, e: E, value: E) !void {
+    const a = c.expr_ty[@backingInt(value)];
+    const b = c.expr_ty[@backingInt(e)];
+    if (a == b or @TypeOf(c.*).coerces(c.ts.get(b))) return;
+    const from = castClass(c.ts, a);
+    const to = castClass(c.ts, b);
+    if (from == .other or to == .other) {
+        const left = c.ts.get(a);
+        const right = c.ts.get(b);
+        if (left == .fn_def and (integer(to) or right == .ptr)) {
+            if (!calls.addressed(c.q, left.fn_def.def)) return c.fault(e, .invalid_cast, a, b);
+            if (right == .ptr and !try knownThin(c, right.ptr.ty)) return c.fault(e, .invalid_cast, a, b);
+            try c.adjust(value, .reify_fn, try calls.pointer(c, left.fn_def.def, left.fn_def.args));
+            return;
+        }
+        if ((left == .ptr or left == .ref) and right == .ptr) {
+            const from_ty = if (left == .ptr) left.ptr.ty else left.ref.ty;
+            const mut = if (left == .ptr) left.ptr.mutability else left.ref.mutability;
+            const src = c.ts.get(from_ty);
+            const dst = c.ts.get(right.ptr.ty);
+            const widen = (src == .array and dst == .slice and src.array.elem == dst.slice.elem) or
+                // One object as another can also be a plain cast, which `pointerCast` judges.
+                (dst == .dynamic and from_ty != right.ptr.ty and (src != .dynamic or left != .ptr or try @import("join.zig").proves(c, .unsize, from_ty, right.ptr.ty))) or
+                (src == .param and dst == .param and from_ty != right.ptr.ty and try @import("join.zig").proves(c, .unsize, from_ty, right.ptr.ty));
+            if ((widen or (left == .ref and from_ty == right.ptr.ty)) and (mut == .mut or right.ptr.mutability == .not)) {
+                // Both types are written back. A cast to an inferred
+                // pointer can now select the same coercion as a let.
+                _ = try coerce(c, value, a, b);
+                try calls.solve(c, true);
+                return;
+            }
+        }
+        if (try pointerCast(c, a, b)) {
+            if (left == .ptr and right == .ptr) {
+                const start = try metadataTail(c, left.ptr.ty);
+                const end = try metadataTail(c, right.ptr.ty);
+                if (start != end and c.ts.tag(end) == .dynamic) {
+                    // A method of the trait can ask for the auto trait, and the table can hold it.
+                    const plain = try @import("../../types/solve/bounds.zig").table(c.a, c.ts, c.ts.get(end).dynamic) == T.no_args;
+                    if (!plain and !try @import("join.zig").proves(c, .unsize, start, end)) return c.fault(e, .added_auto_trait, a, b);
+                }
+            }
+            // `&mut [T; 2] as *mut T` lends the array as a pointer first.
+            if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty) {
+                try c.adjust(value, .{ .deref = null }, left.ref.ty);
+                try c.adjust(value, .{ .borrow_raw = right.ptr.mutability }, try pointer(c.ts, left.ref.ty, right.ptr.mutability));
+            }
+            return;
+        }
+        if (left == .ref and (integer(to) or right == .ptr)) return c.fault(e, .invalid_cast, a, b);
+        if (left == .adt and integer(to)) {
+            if (try enumCast(c, left.adt.def)) return;
+            return c.fault(e, .non_primitive_cast, a, b);
+        }
+        if ((left == .ptr and lengthMetadata(c.ts, left.ptr.ty) and integer(to)) or (right == .ptr and lengthMetadata(c.ts, right.ptr.ty) and integer(from)))
+            return c.fault(e, .invalid_cast, a, b);
+        if (left == .ptr and right == .ptr) {
+            const end = try metadataTail(c, right.ptr.ty);
+            const rigid = c.ts.tag(end) == .param or c.ts.tag(end) == .alias;
+            if ((lengthMetadata(c.ts, end) or rigid) and try knownThin(c, left.ptr.ty))
+                return c.fault(e, .thin_to_wide, a, b);
+            // Nobody knows the metadata of a type that no value replaces, so it is only its own.
+            const start = try metadataTail(c, left.ptr.ty);
+            if (!start.isLocal() and !end.isLocal() and c.ts.tag(start) == .dynamic and c.ts.tag(end) == .dynamic) return c.fault(e, .invalid_cast, a, b);
+            const known = !start.isLocal() and !end.isLocal() and c.ts.tag(start) != .dynamic;
+            if (known and (rigid or c.ts.tag(start) == .param or c.ts.tag(start) == .alias)) return c.fault(e, .invalid_cast, a, b);
+        }
+        return error.NonScalarCast;
+    }
+    if ((numeric(from) and numeric(to)) or ((from == .bool or from == .char) and integer(to)) or (a == T.prim(.u8) and to == .char)) return;
+    if (to == .char) return c.fault(e, .cast_to_char, a, b);
+    if (to == .bool) return c.fault(e, .cast_to_bool, a, b);
+    return c.fault(e, .invalid_cast, a, b);
+}
+
 pub fn validate(c: anytype) !void {
     for (c.b.exprs, 0..) |node, i| {
         const e: E = @fromBackingInt(@as(u32, @intCast(i)));
@@ -752,80 +827,7 @@ pub fn validate(c: anytype) !void {
                 if (r == .item and (c.q.kind(r.item.def) == .const_ or c.q.kind(r.item.def) == .assoc_const)) continue;
                 if (!try @import("closure.zig").copied(c, arr.elem)) return c.fault(e, .unsatisfied_bound, .err, arr.elem);
             },
-            .cast => |x| {
-                const a = c.expr_ty[@backingInt(x.value)];
-                const b = c.expr_ty[i];
-                if (a == b or @TypeOf(c.*).coerces(c.ts.get(b))) continue;
-                const from = castClass(c.ts, a);
-                const to = castClass(c.ts, b);
-                if (from == .other or to == .other) {
-                    const left = c.ts.get(a);
-                    const right = c.ts.get(b);
-                    if (left == .fn_def and (integer(to) or right == .ptr)) {
-                        if (!calls.addressed(c.q, left.fn_def.def)) return c.fault(e, .invalid_cast, a, b);
-                        if (right == .ptr and !try knownThin(c, right.ptr.ty)) return c.fault(e, .invalid_cast, a, b);
-                        try c.adjust(x.value, .reify_fn, try calls.pointer(c, left.fn_def.def, left.fn_def.args));
-                        continue;
-                    }
-                    if ((left == .ptr or left == .ref) and right == .ptr) {
-                        const from_ty = if (left == .ptr) left.ptr.ty else left.ref.ty;
-                        const mut = if (left == .ptr) left.ptr.mutability else left.ref.mutability;
-                        const src = c.ts.get(from_ty);
-                        const dst = c.ts.get(right.ptr.ty);
-                        const widen = (src == .array and dst == .slice and src.array.elem == dst.slice.elem) or
-                            // One object as another can also be a plain cast, which `pointerCast` judges.
-                            (dst == .dynamic and from_ty != right.ptr.ty and (src != .dynamic or left != .ptr or try @import("join.zig").proves(c, .unsize, from_ty, right.ptr.ty))) or
-                            (src == .param and dst == .param and from_ty != right.ptr.ty and try @import("join.zig").proves(c, .unsize, from_ty, right.ptr.ty));
-                        if ((widen or (left == .ref and from_ty == right.ptr.ty)) and (mut == .mut or right.ptr.mutability == .not)) {
-                            // Both types are written back. A cast to an inferred
-                            // pointer can now select the same coercion as a let.
-                            _ = try coerce(c, x.value, a, b);
-                            try calls.solve(c, true);
-                            continue;
-                        }
-                    }
-                    if (try pointerCast(c, a, b)) {
-                        if (left == .ptr and right == .ptr) {
-                            const start = try metadataTail(c, left.ptr.ty);
-                            const end = try metadataTail(c, right.ptr.ty);
-                            if (start != end and c.ts.tag(end) == .dynamic) {
-                                // A method of the trait can ask for the auto trait, and the table can hold it.
-                                const plain = try @import("../../types/solve/bounds.zig").table(c.a, c.ts, c.ts.get(end).dynamic) == T.no_args;
-                                if (!plain and !try @import("join.zig").proves(c, .unsize, start, end)) return c.fault(e, .added_auto_trait, a, b);
-                            }
-                        }
-                        // `&mut [T; 2] as *mut T` lends the array as a pointer first.
-                        if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty) {
-                            try c.adjust(x.value, .{ .deref = null }, left.ref.ty);
-                            try c.adjust(x.value, .{ .borrow_raw = right.ptr.mutability }, try pointer(c.ts, left.ref.ty, right.ptr.mutability));
-                        }
-                        continue;
-                    }
-                    if (left == .ref and (integer(to) or right == .ptr)) return c.fault(e, .invalid_cast, a, b);
-                    if (left == .adt and integer(to)) {
-                        if (try enumCast(c, left.adt.def)) continue;
-                        return c.fault(e, .non_primitive_cast, a, b);
-                    }
-                    if ((left == .ptr and lengthMetadata(c.ts, left.ptr.ty) and integer(to)) or (right == .ptr and lengthMetadata(c.ts, right.ptr.ty) and integer(from)))
-                        return c.fault(e, .invalid_cast, a, b);
-                    if (left == .ptr and right == .ptr) {
-                        const end = try metadataTail(c, right.ptr.ty);
-                        const rigid = c.ts.tag(end) == .param or c.ts.tag(end) == .alias;
-                        if ((lengthMetadata(c.ts, end) or rigid) and try knownThin(c, left.ptr.ty))
-                            return c.fault(e, .thin_to_wide, a, b);
-                        // Nobody knows the metadata of a type that no value replaces, so it is only its own.
-                        const start = try metadataTail(c, left.ptr.ty);
-                        if (!start.isLocal() and !end.isLocal() and c.ts.tag(start) == .dynamic and c.ts.tag(end) == .dynamic) return c.fault(e, .invalid_cast, a, b);
-                        const known = !start.isLocal() and !end.isLocal() and c.ts.tag(start) != .dynamic;
-                        if (known and (rigid or c.ts.tag(start) == .param or c.ts.tag(start) == .alias)) return c.fault(e, .invalid_cast, a, b);
-                    }
-                    return error.NonScalarCast;
-                }
-                if ((numeric(from) and numeric(to)) or ((from == .bool or from == .char) and integer(to)) or (a == T.prim(.u8) and to == .char)) continue;
-                if (to == .char) return c.fault(e, .cast_to_char, a, b);
-                if (to == .bool) return c.fault(e, .cast_to_bool, a, b);
-                return c.fault(e, .invalid_cast, a, b);
-            },
+            .cast => |x| try validateCast(c, e, x.value),
             .unary => |x| {
                 if (c.resolution[i] == .item) continue;
                 if (x.op == .deref) continue;
