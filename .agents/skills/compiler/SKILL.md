@@ -34,10 +34,6 @@ Splice in record order (call and pointer indices). Keep borrows within the lifet
 - Save both streams of `zig-out/bin/blaze check DIR` cold, unchanged and after one edit. Alternate the two builds in both orders, with fixed workers and cache state.
 - At a fixed item size compare 10 and 100 items. Require constant bytes hashed and outlined per item, and a scaling exponent of at most 1.15. The Rust curriculum alone allows 1.35.
 
-```sh
-blaze run -q -p scripts --bin perfladder -- scale --stressor cfg-borrow --sizes 10,32,100
-```
-
 ## Design hot code
 
 Try in this order: a better algorithm, less memory, dense L1 columns with small IDs and no pointer chasing, batching and prefetch, SIMD, then parallelism or GPU. [What to report](../../../AGENTS.md#fast).

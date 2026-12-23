@@ -20,7 +20,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 
 - **Be highly opinionated.** One way to do each thing, one format, no style options or config files for taste. Choose the best default and delete the knob. Drop what only served human habit (editor and vendor folders, badges, alternative spellings). Keep a setting only where the correct answer differs between users.
 - Keep agent files vendor-neutral: `AGENTS.md` and `.agents/`. No folder for one vendor's agent.
-- Give each concept one home and one unique, searchable name. Check [homes](tools/homes.txt) before you add one.
+- Give each concept one home and one unique, searchable name. Check [homes](tools/homes.txt) before you add one. Run `dev homes` after changing a home or switch.
 - Comment only why, invariants and traps.
 - Before you write docs, instructions, tool output or a report, read the [writing skill](.agents/skills/writing/SKILL.md).
 - Judge a language, API or tool design by the model that writes and reads it, in replies too. Typing comfort, looks and editor completion are no argument. [What counts, in order](docs/philosophy.md#10-design-the-language-for-models).
@@ -113,7 +113,7 @@ What counts as evidence:
 ## Map
 
 - `compiler/`: native compiler, Zig 0.17.1. [Rust front end](compiler/src/rust/README.md) for check and ladder.
-- `crates/blaze-std` exports bstd from `crates/blaze-*`. `crates/` also holds the older Rust compiler, which releases ship as `blaze-old` and which runs `scripts/`.
+- `crates/blaze-std` exports bstd from `crates/blaze-*`. `crates/` also holds the older Rust compiler, which releases ship as `blaze-old`.
 - std is ours: official Rust source plus [`compiler/library.patch`](.agents/skills/blaze/SKILL.md#rebuild-librarypatch-offline) for the native compiler, `library/` for the older one. Its public API stays Rust's. What is inside is ours to change.
 - `catalog/NAME/package.bl`: a pinned tool. [Blazepkgs](.agents/skills/blazepkgs/SKILL.md).
 

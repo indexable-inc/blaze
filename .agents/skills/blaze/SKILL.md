@@ -5,7 +5,7 @@ description: Start any Blaze task here. Select a toolchain, focus checks, isolat
 
 # Start here
 
-Find which compiler serves the failing command before you port a fix: the native one in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)) or the older one in Rust ([commands it still serves](../../../compiler/src/cli/older.zig), [workspace and codegen tiers](../../LIVE_REALITY.md)).
+Find which compiler serves the failing command before you port a fix: the native one in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)) or the older one in Rust ([commands it still serves](../../../compiler/src/cli/older.zig)).
 A fact is missing? Run `blaze know --check` and repair its [condition](../../know.md). A search hides facts whose check fails.
 
 - [compiler](../compiler/SKILL.md) — semantics, cache, ladder scores, profiling, hangs, hot code
@@ -40,4 +40,4 @@ The diff exits 1 when there are changes. An external diff tool gives output that
 1. With the seven-line DIGEST hunk first, run `sed '1,7d' patch | shasum -a 256 | cut -d' ' -f1 >lib/DIGEST` and regenerate.
 2. Require that `rg '^-[^-]' patch` finds nothing and `git -C base apply --check "$PWD/patch"` passes.
 3. Update the patch and `library_digest` in pins.zig. Clone `lib` as library under the new digest only.
-4. Pin the archive as `blaze know library` says. After an edit in `library/`, the older compiler's full copy, regenerate its digest with the command there.
+4. Pin the archive as `blaze know library` says.

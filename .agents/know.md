@@ -74,17 +74,6 @@ holds: library/std/src/sys/provider/caps.rs has `pub trait HostHooks`
 Look at the first before adding a seam to the second.
 
 ## Editing library/ means regenerating its digest
-about: library
-holds: library/DIGEST
-holds: scripts/release/src/bin/library_archive.rs has `digest`
-Run `blaze run -q -p scripts-release --bin library_archive -- '{"command":"digest"}'`.
-A stale digest makes every fresh home fail at startup.
-
-## Lean proofs are checked by lean_gate
-about: lean, docs/plan/proofs.md
-holds: scripts/src/bin/lean_gate.rs has `sorry`
-`{"command":"sources"}` needs no Lean. `check` builds the proofs. `write` regenerates docs/plan/proofs.md.
-
 ## LIR passes that emit blocks out of order must patch forward operands
 about: crates/blaze-lir/src/simplify
 holds: crates/blaze-lir/src/simplify/dce.rs has `copy_remapped_with_fixups`
@@ -130,11 +119,6 @@ about: crates/rustc_lexer
 holds: Cargo.toml has `std-vendored-upstream`
 Edits there are lost unless the bump script changes too.
 
-## tools/gate.txt is the only list of checks
-about: scripts
-holds: scripts/src/bin/gate.rs has `const LIST: &str = "tools/gate.txt"`
-Unlisted checks fail the gate.
-
 ## Status regions leak into scrollback, not the visible screen
 about: crates/blaze-screen
 seen: 2026-11-30
@@ -157,7 +141,7 @@ Tried: `--version` stayed at 3.2 ms. macOS process start alone is about 2 ms.
 
 ## The homes checker requires a Cargo.toml even for Zig modules
 about: tools/homes.txt compiler
-holds: scripts/src/bin/homes.rs has `root.join(dir).join("Cargo.toml").is_file()`
+holds: tools/dev/homes.zig has `Cargo.toml`
 For a compiler intrinsic list its consuming crate and put the Zig module path in the last column.
 
 ## Every done extension links to a named Zig test

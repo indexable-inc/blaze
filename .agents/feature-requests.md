@@ -58,7 +58,7 @@ Find reports with `rg -n -i <symbol> .agents/feature-requests.md`. Verify dated 
 
 ### 2026-11-27 — A doc claim of "built" is checked against a caller
 
-- `tooling` + `strictness/lint` · `scripts/src/bin/docs.rs`, `docs/`
+- `tooling` + `strictness/lint` · `tools/dev/doc_index.zig`, `docs/`
 - A docs audit found about forty `current` or `plan` docs calling a design "built" whose crate was deleted or whose only callers are tests (`blaze-stage`, `blaze-malloc`, `blaze-test-reach`, `blaze-store-check`, `blaze-world-api`, `blaze-format-tiers`, `blaze-rel`, `blaze-profile` from the `blaze` binary, blaze-http's `h3` wire, `blaze_run::{heat, registry, tier}`); the docs check holds paths, not reachability.
 - → A gate check that fails for a workspace crate no binary reaches (with a dated allowlist), and for a `current` doc naming such a crate without the words "built, not wired"; delete or wire each crate on the list.
 
@@ -70,21 +70,15 @@ Find reports with `rg -n -i <symbol> .agents/feature-requests.md`. Verify dated 
 
 ### 2026-11-27 — Deleting a doc that code cites
 
-- `tooling` · `scripts/src/bin/docs.rs`
+- `tooling` · `tools/dev/doc_index.zig`
 - 154 comments and `clippy.toml` reasons cited one design doc by path and section title, so merging that doc meant editing about 290 files; cited section titles and decision ids are not checked at all, so a comment can cite a heading that was cut.
-- → `docs check` also resolves a cited heading or `D<n>` id after a doc path in code comments, and code cites a decision id (stable) in preference to a doc section.
+- → `dev docs check` also resolves a cited heading or `D<n>` id after a doc path in code comments, and code cites a decision id (stable) in preference to a doc section.
 
 ### 2026-11-27 — `BLAZE_HOME` does not hold all of a run's state, so a second smoke on one machine fails
 
-- `strictness/lint` + `tooling` · `crates/blaze-cli` (`store::open_for_command` and callers reading `HOME`), `scripts/src/bin/smoke.rs`
+- `strictness/lint` + `tooling` · `crates/blaze-cli` (`store::open_for_command` and callers reading `HOME`)
 - The smoke gives each project a fresh `BLAZE_HOME` but passes the machine's `HOME`; the release blaze wrote `~/.blaze/v2/{runs,journal,test}` during the run. A second smoke of the same hello-world code on the same Mac then printed `ran 0: 0 passed ... 1 reused from kept results` (cold step 0.5 s instead of 3 to 4 s) and the harness, which rightly demands one executed test, gave `verdict FAILED` for a tree whose only change was Markdown.
 - → One `Home` value names every place (D162): with `BLAZE_HOME` set nothing is read or written under `HOME`; the smoke asserts its `BLAZE_HOME` is the only directory the run touched.
-
-### 2026-11-27 — `blaze run` cannot start the gate's own scripts
-
-- `tooling` · `crates/blaze-cli` (`run`, `check`), `scripts`, `syntax`, `tools/astlog/*`
-- `blaze run -q -p scripts --bin docs -- check` with the release blaze of 2026-11-27 exits 125 after 38 s without starting the program. `blaze check` on the same tree reports 218 errors (mostly `std-not-bstd` on `scripts`, `syntax` and `tools/astlog/*`), 1,438 items unchecked, and 8 heads failing on `icu_properties` paths. So the gate's scripts can only be built with cargo, against rule 2 (blaze builds blaze).
-- → `blaze run` of a workspace binary whose crates are on the `std-not-bstd` ratchet runs it (the ratchet is a lint, not a refusal to build), the `icu_properties` heads resolve, and the gate runs its scripts through `blaze run`.
 
 ### 2026-11-27 — The site's Flecs build fails on `const-macro-trees.flecs`
 
@@ -94,13 +88,13 @@ Find reports with `rg -n -i <symbol> .agents/feature-requests.md`. Verify dated 
 
 ### 2026-11-27 — Deleting a crate or a doc leaves rows and citations nothing checks
 
-- `tooling` + `strictness/lint` · `tools/ratchets/*.txt`, `scripts/layouts.txt`, `harness/v2/nostd.json`, `crates/blaze-report/tests/{prints,backticks}.txt`, `tools/ratchets/dups-not.json`, the hot crates' `clippy.toml` bans, `crates/blaze-ctx/src/tree.rs`, `docs/plan/design/caches.md`, `agents/kb/facts.jsonl`, `record` docs, code comments
+- `tooling` + `strictness/lint` · `tools/ratchets/*.txt`, `harness/v2/nostd.json`, `crates/blaze-report/tests/{prints,backticks}.txt`, the hot crates' `clippy.toml` bans, `crates/blaze-ctx/src/tree.rs`, `docs/plan/design/caches.md`, `agents/kb/facts.jsonl`, `record` docs, code comments
 - Deleting ten crates (D216, D218) meant hand-editing about twenty per-crate tables, a `match` of crate names in blaze-ctx, caches.md's domain lists (a domain string, `=blaze-bench-protocol`, only the deleted crate wrote), clippy bans on `blaze_profile::` paths, and about fifty comments citing deleted crates, paths (`crates/blaze-profile/src/schema.rs`) or docs (`no-tracing.md`, `profiling.md`). Nothing fails for a row or a citation of a path that no longer exists, so every missed one stays: `agents/kb/facts.jsonl` facts anchored on deleted files, and `record` docs linking to deleted docs.
 - → Every per-crate table fails on a row whose crate directory does not exist (and its `write` drops it); blaze-ctx derives its crate grouping from data, not a Rust `match`; one "names a tracked path" check covers comments, `clippy.toml` reasons, kb facts and every doc status including `record`; and a `git rm -r crates/<x>` helper lists what still names it.
 
 ### 2026-11-27 — A test that reads another crate's files, and a script that calls a command the CLI does not have
 
-- `strictness/lint` · `crates/blaze-sql/src/tests/query.rs` (deleted), `scripts/src/bin/smoke.rs`, `crates/blaze-script/src/engine.rs`
+- `strictness/lint` · `crates/blaze-sql/src/tests/query.rs` (deleted), `crates/blaze-script/src/engine.rs`
 - blaze-sql's test did `include_str!("../../../blaze-profile/sql/views.sql")`, so a crate's tests depended on another crate's files with no dependency edge to say so; the graph showed blaze-profile with no users while one existed. The smoke harness diagnosed a failed step with `blaze debug sql`, a command the CLI no longer has, so its diagnosis always failed; blaze-script's list of expected commands still names `debug sql` and `daemon`.
 - → A lint refuses `include_str!`/`include_bytes!` of a path outside the crate's own directory; a script's `blaze` subcommands are checked against blaze-cli's one command table at build time.
 
@@ -193,7 +187,7 @@ Find reports with `rg -n -i <symbol> .agents/feature-requests.md`. Verify dated 
 ### 2026-11-27 — `[workspace.metadata.blaze.sandbox]` and `.native` have no reader in the engine
 
 - `strictness/lint` + `diagnostic` · root `Cargo.toml` (`sandbox.unsandboxed-build-scripts`, `native.llvm`), `crates/blaze-report/src/rules.rs` (`sandbox:link-arg`, `sandbox:link-dir`, `sandbox:rustc-env`), `crates/blaze-world`, `crates/blaze-proc-macro/src/script_sandbox.rs`
-- `harness-native-render` is listed in `unsandboxed-build-scripts` and is still stopped by the path rule: no Rust in `crates/` reads the list (only `scripts/src/bin/proc_macro_modules.rs` has a flag of that name, from its own JSON input), nor `[workspace.metadata.blaze.native.*]`. Both were read by the layer deleted in 8e87a017ff. Yet three blaze-report rule texts still point users to the opt-out as their way out. Unknown manifest metadata is silently accepted.
+- `harness-native-render` is listed in `unsandboxed-build-scripts` and is still stopped by the path rule: no Rust in `crates/` reads the list, nor `[workspace.metadata.blaze.native.*]`. Both were read by the layer deleted in 8e87a017ff. Yet three blaze-report rule texts still point users to the opt-out as their way out. Unknown manifest metadata is silently accepted.
 - → The engine parses `[workspace.metadata.blaze]` into a typed struct that refuses unknown keys, so a table nothing reads cannot be written. Either build the native-input table (below) or delete it from the manifest. Delete `unsandboxed-build-scripts` and the rule texts' "way out" sentence (D192 and rule 9 leave no unsandboxed runner to opt into).
 
 ### 2026-11-27 — pinned native inputs for build scripts (CEF, LLVM) on the new engine
@@ -319,9 +313,9 @@ Running exposed these silent failures. Coordinator model was claude-fable-5-2.
 
 ### 2026-11-29 — `#[comptime]` / `blaze_format_core::persisted!` auto-generates layout version checks + previous-version rejection tests
 
-- `language` + `bstd` + `strictness/lint` · `crates/blaze-format-core`, `scripts/src/bin/layouts.rs`, `scripts/layouts.txt`
-- Every persisted record (`BZTR`, `BZG3`, `BLZMEMB\x04`, `BodyRoot`, `BZCL`, `BELA`) hand-writes its magic/version constant, hand-writes a repetitive `rejects_previous_version`/`rejects_previous_magic` unit test, and manually maintains a tab-separated row in `scripts/layouts.txt`.
-- → Provide a single declarative `blaze_format_core::persisted!` (or `#[comptime]` reflection attribute) declaring `(magic, version, previous)` in one place that generates the header encoder/decoder AND the previous-layout rejection test automatically, eliminating manual boilerplate and `scripts/layouts.txt` drift.
+- `language` + `bstd` + `strictness/lint` · `crates/blaze-format-core`
+- Every persisted record (`BZTR`, `BZG3`, `BLZMEMB\x04`, `BodyRoot`, `BZCL`, `BELA`) hand-writes its magic/version constant, hand-writes a repetitive `rejects_previous_version`/`rejects_previous_magic` unit test.
+- → Provide a single declarative `blaze_format_core::persisted!` (or `#[comptime]` reflection attribute) declaring `(magic, version, previous)` in one place that generates the header encoder/decoder AND the previous-layout rejection test automatically, eliminating manual boilerplate.
 
 ### 2026-11-29 — `blaze build --features` / `--no-default-features` + `build.rs` keys scoped to `build-dependencies`
 
@@ -373,7 +367,7 @@ Running exposed these silent failures. Coordinator model was claude-fable-5-2.
 
 ### 2026-12-01 — Multi-bin `blaze build --bins` shared dep check, store GC partial answer eviction, and `Result::expect` linear ergonomics
 
-- **`blaze build -p <pkg> --bins` shared dep check (`perf`)**: Building 27 separate `--bin` targets in `scripts` via sequential `blaze build --jit -p scripts --bin <name>` re-checked all 86,214 dependency items for each `--bin` because the answer root key includes `--bin <name>`. Request: support `--bins` and share dependency `CrateScope`/`BodyCheck` answer cells across bin targets of the same package.
+- **`blaze build -p <pkg> --bins` shared dep check (`perf`)**: Building 27 separate `--bin` targets in one package sequentially. Request: support `--bins` and share dependency `CrateScope`/`BodyCheck` answer cells across bin targets of the same package.
 - **`blaze gc` partial page eviction on older answer roots (`durability/store`)**: After building 27 separate `--bin` targets sequentially into `~/.blaze`, background GC evicted individual pages (`page 6930 is not in the store`) of earlier answer roots (`docs`) while leaving the root pointer live, causing `blaze run` to fail instead of treating an evicted root cleanly or evicting whole answer roots atomically.
 - **`Result::expect` / `Result::unwrap` linear error ergonomics in tests (`strictness/ergonomics`)**: Calling `.expect()` / `.unwrap()` on `Result<T, E>` where `E` is `#[blaze::must_handle]` triggers `linear.md rule 4` (~1,687 test-only sites in `blaze-cli`). Request: allow diverging `expect`/`unwrap` (which format and panic on `Err(e)`) to count as consuming `#[blaze::must_handle]` errors, or provide a `bstd::test_ok!` helper.
 
@@ -385,7 +379,7 @@ Running exposed these silent failures. Coordinator model was claude-fable-5-2.
 ### 2026-12-02 — JIT function-local `static AtomicUsize` in nested `impl Drop` reads 0; `engine_body_plan::reached` missing outline after `git rebase`
 
 - **JIT function-local `static` shared with nested `impl Drop` (`correctness/jit`)**: Under `blaze test`, tests with a function-local `static DROPS: AtomicUsize = AtomicUsize::new(0)` incremented inside a local `struct`'s `impl Drop` (e.g. `blaze-own` `lists::tests::*`, `thin_arc::tests::zst_drop_count`, `thin_vec::tests::zst_drop_counts`) execute `Drop::drop` (panicking drops fire), yet the outer function reads `0` from `DROPS.load(Relaxed)` — indicating the nested `Drop` and enclosing function resolve different static storage under JIT.
-- **`engine_body_plan.rs` `reached` missing outline after rebase/edit (`correctness/incremental`)**: Running `blaze run -q -p scripts --bin rules` after `git rebase origin/main` + editing `scripts/src/bin/rules.rs` failed with `Name { kind: FileItems, subject: feb2c1726593 }: the module tree of the crate rooted at ... reaches this file, and none of the request's outlines holds it (engine_body_plan.rs reached)`. Request: invalidate stale module-tree / outline sets cleanly when a package's files shift across a rebase.
+- **`engine_body_plan.rs` `reached` missing outline after rebase/edit (`correctness/incremental`)**: Running a binary after rebasing and editing its source failed with `Name { kind: FileItems, subject: feb2c1726593 }: the module tree of the crate rooted at ... reaches this file, and none of the request's outlines holds it (engine_body_plan.rs reached)`. Request: invalidate stale module-tree / outline sets cleanly when a package's files shift across a rebase.
 - **Strictness win — `#[blaze::linear]` excluded from `AUTO_COPY_PUB` (`strictness/linear`)**: Fixing `front2/heads.rs` so `#[blaze::linear]` structs are never treated as auto-`Copy` immediately caught `crates/blaze-hash/src/unmanaged_map.rs:299` (`UnmanagedMap::try_with_capacity_and_hasher_in` dropping a live linear `UnmanagedMap` on `map.try_reserve(alloc, capacity)?`). Note also that `blaze-hash`'s `DropWith<&'a BrandedAlloc<'id, A>>` impl was not auto-elaborated at that `?` site under `src-bfa0629d` (emitted `LinearKind::Dropped` rather than resolving `alloc`); verify whether generic `A: Allocator` on `DropWith` impls needs pattern matching support in `borrow_linear.rs`.
 
 
@@ -421,9 +415,3 @@ Running exposed these silent failures. Coordinator model was claude-fable-5-2.
 - `strictness/lint` + `tooling` · `crates/blaze-cli` / `crates/blaze-ladder` (`Heads` wave 0 key `e5771fc7f10481c9`), `tools/bfind/Cargo.lock`
 - (1) After running `blaze test --manifest-path tools/bfind/Cargo.toml` and then adding fields to `QueryTerm`/`PathMatchSummary` and helpers in `tokenize.rs`, incremental `blaze test` failed in `Heads` wave 0 with `TwoValues` under key `e5771fc7f10481c9` (496 B now vs 40 B committed in `.blaze/store/f6s3`, first diff at byte 4), requiring `blaze clean --store`. (2) Updating `crates/gpu/Cargo.toml` on `main` without updating `tools/bfind/Cargo.lock` broke `tools/bfind`'s unit graph silently until the next `tools/bfind` build.
 - → Ensure `Heads` keys hash all inputs that affect record form (rule 21), and check sub-workspace lockfiles (`tools/bfind/Cargo.lock`) in CI when shared path crates change.
-
-### 2026-12-04 — `scripts` cold-build & startup latency (why we almost reached for Python for `tasks.py`)
-
-- `perf` + `dogfooding` (Rule 101 `no-python-dogfood-blaze`) · `scripts/Cargo.toml`, `crates/blaze-cli-spec`, `crates/blaze-lint`, `crates/blaze-std`, `blaze run -q -p scripts --bin <name>`
-- Cold `blaze run -q -p scripts --bin <name>` for `tasks` under `scripts/src/bin/` was orders of magnitude slower than a standalone CLI, tempting a Python `tools/tasks.py`. `scripts/Cargo.toml` pulls ~50 transitive battery crates through `blaze-cli-spec` / `blaze-lint` → `blaze-std` and `blaze-fetch` / `blaze-toolchain` / `blaze-unit-graph`.
-- → Split heavy compiler/release/lint bins or narrow `blaze-cli-spec`/`blaze-lint` into leaves. Trim unused `scripts` dependencies. Prune `scripts/Cargo.toml` per bin and item so cold `blaze run -p scripts --bin <name>` checks and compiles only referenced crates. Cache binaries for single-digit millisecond warm `blaze run -q -p scripts --bin <name>`.
