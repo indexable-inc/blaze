@@ -381,9 +381,9 @@ fn array(ts: ty.Types, elem: T, n: u32) !T {
 
 pub fn borrowedValue(c: anytype, e: E, target: ?T) anyerror!T {
     const want: ?T = if (target) |t| switch (c.b.exprs[@backingInt(e)]) {
-        .array, .repeat => if (c.ts.tag(t) == .adt) t else if (element(c.ts.get(t))) |elem| try c.ts.make(.{ .slice = .{ .elem = elem } }) else null,
+        .array, .repeat => if (c.ts.tag(t) == .adt and c.b.editionAt(c.b.expr_origins[@backingInt(e)]) == .blaze2027) t else if (element(c.ts.get(t))) |elem| try c.ts.make(.{ .slice = .{ .elem = elem } }) else null,
         .closure => t,
-        else => if (c.ts.tag(t) == .infer) null else try c.demand(t),
+        .lit, .path, .local, .unary, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .field, .index, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .tuple, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => if (c.ts.tag(t) == .infer) null else try c.demand(t),
     } else null;
     return c.hinted(e, want);
 }
@@ -395,9 +395,9 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             .bool => .bool,
             .char => .prim(.char),
             .byte => .prim(.u8),
-            .int => |x| if (x.width) |w| try c.ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = w.bits, .signed = w.signed } } }) else if (x.suffix) |p| .prim(p) else try literals.convert(c, e, expected, .number, null) orelse try c.fresh(.int),
+            .int => |x| if (x.width) |w| try c.ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = w.bits, .signed = w.signed } } }) else if (x.suffix) |p| .prim(p) else try literals.convert(c, e, expected, .number) orelse try c.fresh(.int),
             .float => |x| if (x.suffix) |p| .prim(p) else try c.fresh(.float),
-            .str => try literals.convert(c, e, expected, .text, null) orelse try reference(c.ts, .prim(.str), .not),
+            .str => try literals.convert(c, e, expected, .text) orelse try reference(c.ts, .prim(.str), .not),
             .byte_str => |s| blk: {
                 const n = std.math.cast(u32, c.q.text(s).len) orelse return error.ByteStringLength;
                 break :blk try reference(c.ts, try array(c.ts, .prim(.u8), n), .not);
@@ -412,7 +412,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .unary => |x| {
             const child = c.b.exprs[@backingInt(x.value)];
             if (x.op == .neg and child == .lit and child.lit == .int and child.lit.int.suffix == null and child.lit.int.width == null)
-                if (try literals.convert(c, e, expected, .number, null)) |v| return v;
+                if (try literals.convert(c, e, expected, .number)) |v| return v;
             const v = try calls.known(c, try c.hinted(x.value, if (x.op == .deref) null else expected));
             if (v == T.err) return v;
             if (x.op == .deref and operator.mutating(c, e)) try operator.mutateValue(c, x.value);
@@ -496,7 +496,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const children = c.b.list(r);
             if (hint != null and (hint.? == .adt or hint.? == .ref)) {
                 const len = try arrayLength(c.ts, r.len);
-                if (try literals.convert(c, e, expected, .list, len)) |v| return v;
+                if (try literals.convert(c, e, expected, .{ .list = len })) |v| return v;
             }
             if (element(hint)) |elem| {
                 for (children) |child| _ = try c.expr(child, elem);
@@ -563,7 +563,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 break :blk try @import("../../items/lower.zig").constant(c.q, c.b.owner, &context, place_.node, .usize);
             };
             const len = try @import("opaque.zig").declared(c, raw);
-            if (try literals.convert(c, e, expected, .list, len)) |v| return v;
+            if (try literals.convert(c, e, expected, .{ .list = len })) |v| return v;
             const elem = try c.expr(x.value, element(hint));
             return c.ts.make(.{ .array = .{ .elem = elem, .len = len } });
         },

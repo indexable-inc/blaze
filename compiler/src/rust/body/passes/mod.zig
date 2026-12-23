@@ -36,7 +36,7 @@ fn signature(ts: ty.Types, q: anytype, t: *const typed.Typed, node: hir.Node, i:
             if (node == .method) return error.MethodSafety;
             return null;
         },
-        else => return null,
+        .path, .local, .assign, .assign_pat, .borrow, .cast, .field, .if_, .let_, .match, .loop, .const_block, .break_, .continue_, .become_, .pin_mut, .task_context, .suspend_, .yield_, .closure, .tuple, .struct_, .offset_of, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => return null,
     }
 }
 
