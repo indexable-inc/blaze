@@ -158,7 +158,8 @@ pub const Runner = struct {
     }
 
     pub fn expand(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, packet: S) !std.process.RunResult {
-        if (self.program == null or self.program.? != .macro_library) return error.ExpectedMacroRuntime;
+        // A library entry can serve either protocol and has no command grant.
+        if (self.program) |p| if (p != .macro_library) return error.ExpectedMacroRuntime;
         var dir = try std.Io.Dir.cwd().openDir(self.io, out, .{ .follow_symlinks = false, .iterate = true });
         defer dir.close(self.io);
         var it = dir.iterate();
