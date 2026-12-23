@@ -325,7 +325,8 @@ impl Store<'_> {
         let file = object(&target)?;
         let mut buf = self.cx.bytes();
         if self.dir.stat(self.cx, &file).map_err(Error::Fs)?.is_some() {
-            let Value::File(_) = self.get(&target, mut buf)? else { return Err(Error::Corrupt); };
+            let stored = self.get(&target, mut buf)?;
+            let Value::File(_) = stored else { return Err(Error::Corrupt); };
         }
         let mut mapped = blaze_hash::HashMap::new_in(self.cx.frame());
         mapped.try_reserve(1).map_err(|_| Error::Scratch)?;
@@ -341,7 +342,8 @@ impl Store<'_> {
                 while let Some((id, visited)) = work.pop() {
                     if mapped.get(&id).is_some() { continue; }
                     let mut new = id;
-                    if let Value::Tree(tree) = self.get(&id, mut buf)? {
+                    let stored = self.get(&id, mut buf)?;
+                    if let Value::Tree(tree) = stored {
                         if !visited {
                             work.try_push((id, true)).map_err(|_| Error::Scratch)?;
                             for child in tree.ids.table() {

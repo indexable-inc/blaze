@@ -257,7 +257,8 @@ fn link(tree: &blaze_store::Tree<'_>, i: usize) -> Result<Link, Error> {
 
 fn page(cx: &Cx, store: &Store<'_>, root: Digest) -> Result<(Link, Option<Link>), Error> {
     let mut buf = cx.bytes();
-    let blaze_store::Value::Tree(tree) = store.get(&root, mut buf)? else {
+    let stored = store.get(&root, mut buf)?;
+    let blaze_store::Value::Tree(tree) = stored else {
         return Err(Error::Corrupt);
     };
     match tree.len() {
@@ -307,7 +308,8 @@ pub struct Index {
 pub fn index(cx: &Cx, store: &Store<'_>, head: Root) -> Result<Index, Error> {
     let Some(id) = head else { return Ok(Index { root: None }); };
     let mut buf = cx.bytes();
-    let blaze_store::Value::Tree(tree) = store.get(&id, mut buf)? else {
+    let stored = store.get(&id, mut buf)?;
+    let blaze_store::Value::Tree(tree) = stored else {
         return Err(Error::Corrupt);
     };
     let root = required(&tree, "index")?;
@@ -316,7 +318,8 @@ pub fn index(cx: &Cx, store: &Store<'_>, head: Root) -> Result<Index, Error> {
 
 impl Index {
     pub fn get(self, cx: &Cx, store: &Store<'_>, id: Id) -> Result<Option<super::Value>, Error> {
-        let Some(mut at) = self.root else { return Ok(None); };
+        let Some(start) = self.root else { return Ok(None); };
+        let mut at = start;
         for _step in 0..129 {
             let (a, right) = page(cx, store, at)?;
             let Some(b) = right else {
@@ -339,7 +342,8 @@ pub fn open<'a>(
     while read.is_some() && cursor != read {
         let Some(id) = cursor else { return Ok(Open::Unrelated); };
         let log = record(cx, store, id)?;
-        let blaze_store::Value::Tree(tree) = store.get(&log.changes, mut buf)? else {
+        let stored = store.get(&log.changes, mut buf)?;
+        let blaze_store::Value::Tree(tree) = stored else {
             return Err(Error::Corrupt);
         };
         for i in 0..tree.len() {
@@ -385,7 +389,8 @@ pub fn why(cx: &Cx, store: &Store<'_>, head: Root, id: Id) -> Result<Option<(Dig
     let key = blaze_hex::encode_array_str(&id.to_be_bytes(), mut name);
     while let Some(at) = cursor {
         let log = record(cx, store, at)?;
-        let blaze_store::Value::Tree(tree) = store.get(&log.changes, mut buf)? else {
+        let stored = store.get(&log.changes, mut buf)?;
+        let blaze_store::Value::Tree(tree) = stored else {
             return Err(Error::Corrupt);
         };
         if tree.child(key)?.is_some() { return Ok(Some((at, log))); }
@@ -502,11 +507,13 @@ pub fn keep(store: &Store<'_>, name: &str, hold: Hold) -> Result<super::Landing,
 
 pub fn held(cx: &Cx, store: &Store<'_>, root: Digest) -> Result<Hold, Error> {
     let mut buf = cx.bytes();
-    let blaze_store::Value::Tree(tree) = store.get(&root, mut buf)? else {
+    let stored = store.get(&root, mut buf)?;
+    let blaze_store::Value::Tree(tree) = stored else {
         return Err(Error::Corrupt);
     };
     let mut time = cx.bytes();
-    let blaze_store::Value::File(bytes) = store.get(&required(&tree, "until")?, mut time)? else {
+    let stored = store.get(&required(&tree, "until")?, mut time)?;
+    let blaze_store::Value::File(bytes) = stored else {
         return Err(Error::Corrupt);
     };
     Ok(Hold {
