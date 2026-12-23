@@ -759,16 +759,20 @@ impl TerminalSession {
         if count < 3 || count >= scratch.len() {
             return Err(Errno::Overflow);
         }
-        for entry in scratch.get(..count).ok_or(Errno::Overflow)? {
+        let mut entries = scratch.get(..count).ok_or(Errno::Overflow)?;
+        while let Some((entry, rest)) = entries.split_first() {
+            entries = rest;
             if entry.proc_fd > 2 {
                 io::set_close_on_exec(Fd::new(entry.proc_fd), true)?;
             }
         }
         // Darwin signal.h: 1 through NSIG - 1, except the two immutable actions.
-        for number in 1..32 {
+        let mut number = 1_i32;
+        while number < 32 {
             if number != signal::SIGKILL && number != signal::SIGSTOP {
                 signal::reset_default(number)?;
             }
+            number = number.wrapping_add(1);
         }
         signal::set_mask(signal::SIG_SETMASK, &signal::SIGSET_EMPTY)?;
         Ok(())
