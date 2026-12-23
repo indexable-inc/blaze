@@ -506,7 +506,7 @@ fn package(a: Allocator, io: Io, path: []const u8, of: ?packages.Written, crates
     const edition = if (of == null) try readEdition(io, path) orelse .rust2015 else null;
     const src = try std.fs.path.join(a, &.{ path, "src" });
     // A small package can have its one file beside package.bl.
-    const found = pool.collectSources(a, io, src) catch |err| if (err == error.FileNotFound and of != null) try beside(a, io, path) else return err;
+    const found = @import("../rust/paths.zig").collectSources(a, io, src) catch |err| if (err == error.FileNotFound and of != null) try beside(a, io, path) else return err;
     try crates.append(a, path);
     for (found) |file| try files.append(a, .{ .crate = id, .edition = edition orelse of.?.edition(file), .path = file });
 }
@@ -607,7 +607,7 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]c
         try owners.put(a, x.dir, .{ .id = @intCast(crates.items.len), .edition = x.older });
         try crates.append(a, x.dir);
     };
-    for (try pool.collectSources(a, io, base)) |path| {
+    for (try @import("../rust/paths.zig").collectSources(a, io, base)) |path| {
         if (std.mem.endsWith(u8, path, "/package.bl") or std.mem.endsWith(u8, path, "/project.bl")) continue;
         var dir = std.fs.path.dirname(path) orelse base;
         const owner = while (true) {
