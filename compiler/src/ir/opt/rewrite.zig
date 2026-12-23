@@ -55,6 +55,13 @@ pub fn emit(p: *Plan, inst: ssa.Inst) !Id {
     return @intCast(id);
 }
 
+/// Takes back what was emitted since the last edit. An attempt that is given up calls this: the next edit would take its
+/// instructions along, to where their operands need not exist, and after the last edit they have no place at all.
+pub fn giveUp(p: *Plan) void {
+    const end: usize = if (p.edits.items.len != 0) p.edits.getLast().end else p.base;
+    p.code.shrinkRetainingCapacity(end - p.base);
+}
+
 pub fn binary(p: *Plan, op: ssa.Op, lhs: Id, rhs: Id) !Id {
     return p.emit(.{ .op = op, .ty = .u64, .lhs = lhs, .rhs = rhs });
 }
@@ -122,6 +129,8 @@ fn resolve(p: *Plan, aliases: []Id) !void {
 pub fn prepare(p: *Plan, a: A, f: *ssa.Function) !Prepared {
     std.debug.assert(p.base == f.insts.len);
     if (p.move) |m| try p.replace(m.old, m.to);
+    // An instruction of no edit has no place in the function. `giveUp` takes such back.
+    std.debug.assert(p.code.items.len == 0 or p.edits.items.len != 0 and p.edits.getLast().end == p.base + p.code.items.len);
     if (p.direct) return .{ .plan = p, .f = f, .links = &.{} };
     var removed: usize = 0;
     var sorted = true;

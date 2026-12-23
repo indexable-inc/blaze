@@ -236,13 +236,21 @@ fn word(s: *const Store, id: Id) bool {
 }
 
 pub fn learn(s: *Store, id: Id, r: Range, because: Because) !void {
-    if (!s.word(id)) return;
-    const old = s.ranges[id];
-    const new = old.meet(r);
-    if (new.eql(old)) return;
-    try s.undo.append(s.a, .{ .id = id, .range = old, .because = s.why[id] });
-    s.ranges[id] = new;
-    s.why[id] = because;
+    var at = id;
+    // A pointer and its address are one word under two names, and so is a copy.
+    for (0..8) |_| {
+        if (!s.word(at)) return;
+        const old = s.ranges[at];
+        const new = old.meet(r);
+        if (!new.eql(old)) {
+            try s.undo.append(s.a, .{ .id = at, .range = old, .because = s.why[at] });
+            s.ranges[at] = new;
+            s.why[at] = because;
+        }
+        const op = s.f.insts.items(.op)[at];
+        if (op != .copy and op != .reinterpret) return;
+        at = s.f.insts.items(.lhs)[at];
+    }
 }
 
 /// The definition of `id` runs now. What an earlier walk settled stays true.

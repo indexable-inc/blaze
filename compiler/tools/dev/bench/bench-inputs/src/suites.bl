@@ -1,0 +1,137 @@
+//! The files of Blood's own command line suites (`cli-suite-corpus-v3`): scale 1 is byte for byte what its runner writes,
+//! and a larger scale goes on with the same two generators.
+
+/// Blood's paired congruential generators.
+type Lcg(a: u64, b: u64)
+
+impl Lcg {
+    fn next(mut self) -> u64 {
+        self.a = (self.a * 251 + 11) % 32_749;
+        self.b = (self.b * 241 + 7) % 32_719;
+        self.a * 32_719 + self.b
+    }
+}
+
+/// `log50m.txt`: structured log lines, a twentieth of them errors.
+fn log(scale: u64) -> Vec<u8> {
+    let words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu"];
+    let mut lcg = Lcg { a: 7, b: 11 };
+    let mut out = String::new();
+    for i in 0..rows(scale, 500_000) {
+        let r = lcg.next();
+        let level = match r % 20 { 0 => "ERROR", 1 => "WARN", 2 => "DEBUG", _ => "INFO" };
+        let word = words[(r % 12) as usize];
+        let needle = if i % 997 == 0 { " NEEDLE_A" } else { "" };
+        out.push_str(&format!(
+            "2026-12-10T12:{:02}:{:02}Z level={level} svc=svc-{:02} host=node-{:03} req={:07} ms={:03} trace={r:08x} msg={word}{needle}\n",
+            i / 60 % 60, i % 60, r % 32, r % 128, i % 10_000_000, r % 900 + 1,
+        ));
+    }
+    out.into_bytes()
+}
+
+/// `events.ndjson`: one request in each line.
+fn events(scale: u64) -> Vec<u8> {
+    let mut lcg = Lcg { a: 23, b: 17 };
+    let mut out = String::new();
+    for i in 1..=rows(scale, 100_000) {
+        event(i, lcg.next(), mut out);
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+/// `array15m.json`: the same requests as one array.
+fn array(scale: u64) -> Vec<u8> {
+    let mut lcg = Lcg { a: 23, b: 17 };
+    let mut out = String::from("[");
+    for i in 1..=rows(scale, 100_000) {
+        if i > 1 { out.push(','); }
+        event(i, lcg.next(), mut out);
+    }
+    out.push_str("]\n");
+    out.into_bytes()
+}
+
+fn event(i: u64, r: u64, mut out: String) {
+    let level = match r % 4 { 0 => "info", 1 => "warn", 2 => "error", _ => "debug" };
+    let status = if r % 10 == 0 { 500 } else if r % 5 == 0 { 404 } else { 200 };
+    out.push_str(&format!(
+        "{{\"id\":{i},\"level\":\"{level}\",\"status\":{status},\"ms\":{},\"user\":\"u{:05}\",\"path\":\"/api/v1/items/{}\",\"shard\":{},\"ok\":{},\"message\":\"request {i} completed\"}}",
+        r % 900 + 1, r % 99_999, r % 5_000, r % 64, status == 200,
+    ));
+}
+
+/// `rows500k.tsv` and, with a header, `rows500k.csv`.
+fn table(scale: u64, separator: char) -> Vec<u8> {
+    let regions = ["us-east", "us-west", "eu-west", "eu-central", "ap-south"];
+    let mut lcg = Lcg { a: 41, b: 29 };
+    let mut out = String::from(if separator == ',' { "id,region,bytes,ms,status\n" } else { "" });
+    let s = separator;
+    for i in 1..=rows(scale, 500_000) {
+        let r = lcg.next();
+        let status = if r % 10 == 0 { 500 } else { 200 };
+        out.push_str(&format!("{i}{s}{}{s}{}{s}{}{s}{status}\n", regions[(r % 5) as usize], r % 100_000, r % 2_000));
+    }
+    out.into_bytes()
+}
+
+/// `old50k.txt`, or `new50k.txt` with its changed, deleted and inserted lines.
+fn edited(scale: u64, new: bool) -> Vec<u8> {
+    let mut out = String::new();
+    for i in 1..=rows(scale, 50_000) {
+        let line = format!("base line {i:06} value={}", i * 37 % 1000);
+        let kept = !new || i % 97 == 0 || i % 4999 != 0;
+        if kept {
+            out.push_str(&line);
+            out.push_str(if new && i % 97 == 0 { " CHANGED\n" } else { "\n" });
+        }
+        if new && i % 1000 == 0 { out.push_str(&format!("inserted line {i:06}\n")); }
+    }
+    out.into_bytes()
+}
+
+/// `nums500k.txt`: whole numbers from -50,000 to 50,000, many of them twice.
+fn numbers(scale: u64) -> Vec<u8> {
+    let mut lcg = Lcg { a: 53, b: 31 };
+    let mut out = String::new();
+    for _ in 0..rows(scale, 500_000) {
+        out.push_str(&format!("{}\n", (lcg.next() % 100_001) as i64 - 50_000));
+    }
+    out.into_bytes()
+}
+
+/// `tree`: folders of 100 small files each.
+fn tree(scale: u64, folder: &str) -> std::io::Result<()> {
+    for d in 0..rows(scale, 100) {
+        std::fs::create_dir_all(format!("{folder}/d{d:02}"))?;
+        for f in 0..100 {
+            let i = d * 100 + f;
+            let kind = match i % 10 { 0..=3 => "log", 4..=6 => "txt", 7 | 8 => "blood", _ => "json" };
+            let text = if i % 37 == 0 { format!("alpha beta gamma\nNEEDLE_A file {i}\n") } else { format!("alpha beta gamma delta {i}\n") };
+            std::fs::write(format!("{folder}/d{d:02}/file_{f:03}.{kind}"), move text)?;
+        }
+    }
+    Ok(())
+}
+
+/// `measurements.txt` of the one billion row challenge: its 413 stations, tenths of a degree about each one's mean.
+/// Blood's C generator draws from a normal distribution, we from the sum of three dice.
+fn measurements(scale: u64) -> Vec<u8> {
+    let stations: Vec<(&str, i64)> = include_str!("stations.txt").lines()
+        .filter_map(|line| line.split_once(';'))
+        .filter_map(|(name, mean)| Some((name, mean.parse().ok()?)))
+        .collect();
+    let mut rng = rng::SplitMix64::new(0x1b2c_2026);
+    let mut out = String::new();
+    for _ in 0..rows(scale, 10_000_000) {
+        let Some((name, mean)) = rng.pick(&stations) else { break };
+        let near = (rng.below(201) + rng.below(201) + rng.below(201)) as i64 - 300;
+        let tenths = (*mean + near).clamp(-999, 999);
+        out.push_str(&format!("{name};{}{}.{}\n", if tenths < 0 { "-" } else { "" }, tenths.abs() / 10, tenths.abs() % 10));
+    }
+    out.into_bytes()
+}
+
+/// One row where nothing is measured but the start.
+fn rows(scale: u64, each: u64) -> u64 { if scale == 0 { 1 } else { scale * each } }

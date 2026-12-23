@@ -1,0 +1,23 @@
+//! The colours of a style sheet, one per line (`#rgb`, `#rrggbb`, `#rrggbbaa` or a name), each as `#rrggbbaa`.
+type Failure = Box<dyn std::error::Error>;
+
+fn color(text: &str) -> Option<[u8; 4]> {
+    term_api::parse_hex_color(text).or_else(|| {
+        let opaque = vt::color::parse(text.as_bytes()).ok()?;
+        Some([opaque.r, opaque.g, opaque.b, 255])
+    })
+}
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: color FILE")?;
+    let text = std::fs::read_to_string(move name)?;
+    let mut out = String::new();
+    for line in text.lines() {
+        let rgba = color(line).ok_or("not a colour")?;
+        out.push('#');
+        out.push_str(hex::encode_array_str(&rgba, mut [0; 8]));
+        out.push('\n');
+    }
+    std::io::Write::write_all(mut std::io::stdout(), out.as_bytes())?;
+    Ok(())
+}

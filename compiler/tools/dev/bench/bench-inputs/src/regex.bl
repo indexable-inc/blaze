@@ -1,0 +1,20 @@
+//! An access log: a client, a time, a request with and without a query, a status, a size, an agent.
+fn make(scale: u64) -> Vec<u8> {
+    let mut rng = rng::SplitMix64::new(2);
+    let mut out = String::new();
+    let paths = ["/api/v1/users/", "/assets/app-", "/search/", "/orders/2026-03/", "/health", "/login/", "/static/img_"];
+    let agents = ["Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0", "curl/8.9.1", "Go-http-client/2.0", "Prometheus/3.1"];
+    for i in 0..scale * 350_000 {
+        let method = rng.pick(&["GET", "GET", "GET", "POST", "PUT", "HEAD", "DELETE"]).unwrap_or(&"GET");
+        let query = if rng.one_in(3) { format!("?q={:x}&page={}", rng.next_u32(), rng.below(90)) } else { String::new() };
+        let status = rng.pick(&[200, 200, 200, 204, 301, 304, 404, 429, 500, 503]).unwrap_or(&200);
+        out.push_str(&format!(
+            "10.{}.{}.{} - - [{:02}/Mar/2026:{:02}:{:02}:{:02} +0000] \"{method} {}{:x}{query} HTTP/{}\" {status} {} \"-\" \"{}\"\n",
+            rng.below(256), rng.below(256), rng.below(256), i % 28 + 1, i / 3600 % 24, i / 60 % 60, i % 60,
+            rng.pick(&paths).unwrap_or(&"/"), rng.below(1 << 24), if rng.coin() { "1.1" } else { "2.0" }, rng.below(90_000),
+            rng.pick(&agents).unwrap_or(&"-"),
+        ));
+    }
+    if scale == 0 { out.push_str("10.0.0.1 \"GET /a?b HTTP/1.1\" 500 1\n"); }
+    out.into_bytes()
+}

@@ -1,0 +1,5 @@
+//! One LZ4 frame of text, with the size and the checksum of its content, in blocks of 64 KiB.
+fn make(scale: u64) -> Vec<u8> {
+    let text = crate::corpus::text(2, usize::try_from(scale).unwrap_or(0) * (96 << 20));
+    lz4::compress_frame_in(&text, lz4::Lz4FrameOpts::DEFAULT, own::Heap::process().shared()).map_or(Vec::new(), |frame| frame.as_slice().to_vec())
+}

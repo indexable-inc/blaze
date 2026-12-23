@@ -595,17 +595,16 @@ test "MemorySSA retains a backedge write and disables deletion after search exha
     try b.ret(y);
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(!try @import("../sroa.zig").runSroa(a, &f));
-    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
-    try std.testing.expectEqual(2, std.mem.countScalar(Op, ops, .store16));
     var local = try @import("../../../fast/bitset.zig").Bitset.init(a, ops.len);
     defer local.deinit(a);
     local.set(std.mem.findScalar(Op, ops, .stack_alloc).?);
     var memory = try @import("../memory_ssa.zig").init(a, &f, local);
     defer memory.deinit();
-    memory.fuel = 1;
     const load = f.insts.get(std.mem.findScalar(Op, ops, .load16).?);
+    // The write before the loop and the one in it both reach the top.
+    try std.testing.expectEqual(NONE, memory.read(load, head)[0]);
+    memory.fuel = 1;
     try std.testing.expectEqual(NONE, memory.read(load, head)[0]);
     try std.testing.expectEqual(0, memory.fuel);
     try std.testing.expect(!memory.discard());

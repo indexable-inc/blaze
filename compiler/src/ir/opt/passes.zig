@@ -1,5 +1,5 @@
 //! The passes by name. Each leaves a valid function that does the same, so a build may go without any of them, and
-//! halving the list finds the one that makes a program wrong: `blaze build --opt speed --without flow,loads`.
+//! halving the list finds the one that makes a program wrong: `blaze build --opt speed --without facts,loads`.
 //! Tests read the names from BLAZE_WITHOUT. What the others need to hold together, such as removing dead code, has no
 //! name here.
 const std = @import("std");
@@ -11,6 +11,7 @@ pub const Pass = enum {
     vector_maps,
     diamonds,
     slots,
+    halves,
     loads,
     facts,
     threading,
@@ -25,6 +26,7 @@ pub const Pass = enum {
     // A module.
     evaluation,
     inlining,
+    transfers,
     tail_cycles,
     dispatch,
     local_slots,
