@@ -549,6 +549,35 @@ fn ten(alloc: &Counting) -> Vec<Token, &Counting> {
     v
 }
 
+/// Against a loop that copies one value at a time: every length up to one past a DEFLATE match, from near and far.
+#[test]
+fn copy_back_repeats_like_a_byte_loop() {
+    let far = [100, 257, 258, 259, 300];
+    for distance in (1..=66).chain(far) {
+        for length in (0..=70).chain(250..=259) {
+            for (at, room) in [(distance, length), (distance + 7, length + 9)] {
+                let mut ours: StdVec<u8> = (0..at + room).map(|i| (i * 37 % 251) as u8).collect();
+                let mut model = ours.clone();
+                for i in at..at + length {
+                    model[i] = model[i - distance];
+                }
+                assert!(crate::copy_back(&mut ours, at, distance, length));
+                assert!(ours == model, "distance {distance}, length {length}, at {at}");
+
+                let alloc = Counting::new();
+                let mut vec = Vec::with_capacity_in(at + length, &alloc);
+                vec.extend_from_slice(&model[..at]);
+                assert!(vec.extend_back(distance, length) && vec[..] == model[..at + length]);
+            }
+        }
+    }
+    let mut held = [1u8, 2, 3, 4];
+    for (at, distance, length) in [(2, 0, 1), (2, 3, 1), (5, 1, 0), (2, 1, 3), (0, 1, 1), (2, usize::MAX, 1), (2, 1, usize::MAX)] {
+        assert!(!crate::copy_back(&mut held, at, distance, length), "at {at}, distance {distance}, length {length}");
+    }
+    assert_eq!(held, [1, 2, 3, 4]);
+}
+
 #[test]
 fn vec_zeroed_holds_zeros() -> Result<(), Broke> {
     let alloc = Counting::new();

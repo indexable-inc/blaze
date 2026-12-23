@@ -5837,24 +5837,13 @@ impl<'a> ByteCursor<'a> {
     /// capacity without allocating.
     #[inline]
     pub fn copy_match_within_cap(&mut self, offset: usize, match_len: usize) -> bool {
-        if offset == 0 || offset > self.vec.len() || match_len > self.spare() {
+        let at = self.vec.len();
+        // SAFETY: the slots are the buffer's, and `copy_back` writes only those from `at` on, with values from before.
+        let slots = unsafe { slice::from_raw_parts_mut(self.vec.as_mut_ptr().cast::<MaybeUninit<u8>>(), self.vec.capacity()) };
+        if !crate::copy_back(slots, at, offset, match_len) {
             return false;
         }
-        let mut remaining = match_len;
-        while remaining > 0 {
-            let cur_len = self.vec.len();
-            let src_start = cur_len - offset;
-            let step = remaining.min(offset);
-            let base = self.vec.as_mut_ptr();
-            // SAFETY: Each step reads only initialized bytes (step <= offset <=
-            // cur_len) and writes to disjoint spare slots (step <= remaining).
-            // Publish those bytes before using them as a source in the next step.
-            unsafe {
-                ptr::copy_nonoverlapping(base.add(src_start), base.add(cur_len), step);
-                self.vec.raw.len = cur_len + step;
-            }
-            remaining -= step;
-        }
+        self.vec.raw.len = at + match_len;
         true
     }
 }

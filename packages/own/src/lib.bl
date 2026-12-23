@@ -22,7 +22,8 @@
 //! | [`VecDeque`] | a ring buffer |
 //! | [`SortedSlice`] | a zero-allocation borrowed proof wrapper over `&[(K, V)]` sorted ascending by key for O(log N) lookup |
 //! | [`DisjointRanges`] | a zero-allocation borrowed proof wrapper over sorted disjoint inclusive `(u32, u32)` intervals with O(\|small\| log \|large\|) overlap |
-//! | [`BTreeMap`], [`BTreeSet`] | sorted ranges and O(log n) lookup, insertion and removal. Each node holds up to 15 keys and values in separate columns |
+//! | [`copy_back()`] | repeats earlier values of a buffer, as every LZ77 format does |
+//! | [`BTreeMap`], [`BTreeSet`] | sorted ranges and O(log n) lookup, insertion and removal. Each node holds up to 31 keys and values in separate columns |
 //! | [`cap::FlatMap`], [`cap::FlatSet`] | sorted arrays for O(log n) lookup after construction, with no stored allocator |
 //! | [`Heap4`] | a 4-ary min-heap in one vector, the priority queue; its plant on the [`planted`] seam |
 //! | [`CloneIn`], [`Share`], [`DefaultIn`], [`FromIn`], [`IntoIn`], [`FromStrIn`], [`ToOwnedIn`] | std's `Clone`, `Default`, `From`, `Into`, `FromStr`, and `ToOwned` with the allocator named; `Share` the copy that is another handle ([`make`]) |
@@ -142,6 +143,7 @@ pub mod buckets;
 pub mod byte_cursor;
 pub mod cache_padded;
 pub mod cap;
+pub mod copy_back;
 pub mod cow;
 pub mod deque;
 pub mod disjoint_ranges;
@@ -223,6 +225,7 @@ pub use lz77::{
     fse_pack_sequences_fast, huff_encode_stream_checked_raw, huff_encode_stream_raw,
     lz77_preload_default, lz77_preload_fast, lz77_scan_default, lz77_scan_fast,
 };
+pub use copy_back::copy_back;
 pub use cow::ToOwnedIn;
 pub use deque::VecDeque;
 pub use disjoint_ranges::DisjointRanges;

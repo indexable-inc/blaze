@@ -247,6 +247,23 @@ impl<T, A: Allocator> Vec<T, A> {
         // SAFETY: slots `len..capacity` are in the buffer; `MaybeUninit` needs no value there.
         unsafe { slice::from_raw_parts_mut(self.buf.ptr().add(self.len).cast(), spare) }
     }
+
+    /// Appends `length` values, those that start `distance` before the end, as [`crate::copy_back()`] does. False, with
+    /// the vector as it was, when `distance` is 0 or more than the length, or the values do not fit the capacity.
+    #[inline]
+    pub fn extend_back(&mut self, distance: usize, length: usize) -> bool
+    where
+        T: Copy,
+    {
+        let at = self.len;
+        // SAFETY: the slots are the buffer's, and `copy_back` writes only those from `at` on, with values from before.
+        let slots = unsafe { slice::from_raw_parts_mut(self.buf.ptr().cast::<MaybeUninit<T>>(), self.buf.capacity()) };
+        if !crate::copy_back(slots, at, distance, length) {
+            return false;
+        }
+        self.len = at + length;
+        true
+    }
 }
 
 impl<A: Allocator> Vec<u8, A> {

@@ -49,7 +49,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Erased, Vec, cap, replace_linear,
+    Erased, Vec, cap, copy_back, replace_linear,
     planted::{NoPlant, Planted},
 };
 
@@ -365,8 +365,12 @@ impl<B: Allocator> Out for Ring<'_, B> {
 
     fn put_match(&mut self, at: u64, distance: usize, length: usize) -> Result<(), Why> {
         let dst = window_offset(at);
-        let src = dst.wrapping_sub(distance) & WMASK;
         let full = Why::OutputOver { most: at };
+        if copy_back(&mut self.window[..], dst, distance, length) {
+            return Ok(());
+        }
+        // Only where the source or the copy goes over the window's end.
+        let src = dst.wrapping_sub(distance) & WMASK;
         if distance >= length && src + length <= self.window.len() && dst + length <= self.window.len() {
             self.window.copy_within(src..src + length, dst);
         } else {
@@ -428,21 +432,8 @@ impl Out for Flat<'_> {
         let Ok(dst) = usize::try_from(at) else {
             return Err(self.full());
         };
-        if dst > self.out.len() || length > self.out.len() - dst {
+        if !copy_back(self.out, dst, distance, length) {
             return Err(self.full());
-        }
-        let src = dst - distance;
-        if distance >= length {
-            self.out.copy_within(src..src + length, dst);
-        } else {
-            // An overlapping copy repeats the last `distance` bytes: copy them a period at a
-            // time, each copy twice as long as the last.
-            let mut done = 0;
-            while done < length {
-                let n = (length - done).min(distance + done);
-                self.out.copy_within(src..src + n, dst + done);
-                done += n;
-            }
         }
         Ok(())
     }
@@ -930,7 +921,9 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             }
             bits = rest >> (dlen + dextra);
             nbits -= used + dlen + dextra;
-            copy_match(out, w, distance, length, full)?;
+            if !copy_back(out, w, distance, length) {
+                return Err(full);
+            }
             w += length;
         }
         self.bits = match nbits {
@@ -959,41 +952,6 @@ fn lookup(table: &[u32], bits: u64, width: u32, tree: Tree) -> Result<u32, Why> 
     }
     let index = field(bits >> width, (entry >> 8) & 15);
     table.get(usize::from(packed_base(entry)) + usize::from(index)).copied().ok_or(Why::BadCode(tree))
-}
-
-/// Exactly `length` bytes from `distance` back. A distance under 16 first doubles the
-/// pattern until a whole period of 16 or more lies behind the write position.
-#[inline(always)]
-fn copy_match(out: &mut [u8], at: usize, distance: usize, length: usize, full: Why) -> Result<(), Why> {
-    if length > out.len().saturating_sub(at) {
-        return Err(full);
-    }
-    let src = at - distance;
-    let mut done = 0;
-    if distance == 1 {
-        let byte = *out.get(src).ok_or(full)?;
-        out.get_mut(at..at + length).ok_or(full)?.fill(byte);
-        return Ok(());
-    }
-    while done < length && distance + done < 16 {
-        let n = (length - done).min(distance + done);
-        out.copy_within(src..src + n, at + done);
-        done += n;
-    }
-    // Every full doubling preserves a multiple of distance. A partial
-    // doubling finishes the match, so no subsequent copy uses its period.
-    let period = distance + done;
-    while done + 16 <= length {
-        let from = at + done - period;
-        // As a value, since the ways to copy a range ask first whether it lies over itself.
-        let part: [u8; 16] = *out.get(from..).and_then(<[u8]>::first_chunk).ok_or(full)?;
-        *out.get_mut(at + done..).and_then(<[u8]>::first_chunk_mut).ok_or(full)? = part;
-        done += 16;
-    }
-    if done < length {
-        out.copy_within(at + done - period..at + length - period, at + done);
-    }
-    Ok(())
 }
 
 /// A streaming inflater appending to the caller's vector: see the module. `P` is the plant seam

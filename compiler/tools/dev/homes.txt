@@ -73,6 +73,7 @@ pools and links	packages/pool	blaze_pool::Pool
 portable PGO profiles	packages/portable-pgo	blaze_portable_pgo
 radix sort	packages/radix	blaze_radix::Radix
 ragged rows (CSR)	packages/own	blaze_own::cap::Lists
+repeating earlier output (an LZ77 match)	packages/own	blaze_own::copy_back
 row queries	packages/rows	blaze_rows
 secrets and constant-time equality	packages/secret	blaze_secret
 semver	packages/semver	blaze_semver::Version
