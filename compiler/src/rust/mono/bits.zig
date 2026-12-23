@@ -8,7 +8,7 @@ const T = ty.Term;
 pub const Op = @import("../code/lanes.zig").Bit;
 
 const Int = struct { bits: u8, signed: bool, unsigned: T };
-fn int(ts: ty.Types, t: T) !Int {
+pub fn int(ts: ty.Types, t: T) !Int {
     if (ts.tag(t) == .arbitrary_int) {
         const v = ts.get(t).arbitrary_int.value;
         return .{ .bits = v.bits, .signed = v.signed, .unsigned = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = v.bits, .signed = false } } }) };

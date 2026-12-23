@@ -31,7 +31,7 @@ pub const Shape = struct {
         const def = try queue.q.adt(adt.def);
         if (def.repr.scalable) return error.GapScalableVector;
         if (!def.repr.simd or def.kind != .struct_ or def.variants[0].fields.len != 1) return error.InvalidVector;
-        const array = try fold.eraseAll(ts, try queue.layout.fieldType(def.variants[0].fields[0], adt.args));
+        const array = try fold.forCode(ts, try queue.layout.fieldType(def.variants[0].fields[0], adt.args));
         if (ts.tag(array) != .array) return error.InvalidVector;
         const info = ts.get(array).array;
         const len = std.math.cast(u32, try @import("../code/arrays.zig").length(ts, info.len)) orelse return error.InvalidVector;

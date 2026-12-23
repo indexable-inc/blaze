@@ -1,4 +1,4 @@
-// What `tools/fast.sh steady` builds: constants with padding and with parts that have no value.
+// What `dev fast steady` builds: constants with padding and with parts that have no value.
 use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
 

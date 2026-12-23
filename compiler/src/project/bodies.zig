@@ -40,6 +40,8 @@ pub const Bodies = struct {
         fresh: std.heap.ArenaAllocator,
         /// Files that a newer one replaced while something was read from them.
         maps: std.ArrayList(Io.File.MemoryMap) = .empty,
+        /// Since the files were last pruned.
+        written: Kept = .{},
     };
 
     /// Puts the files of the crates of `db` in their place. `keys` are those of the crates from `first` on, by
@@ -198,11 +200,13 @@ pub const Bodies = struct {
         @memset(errors, null);
         team.each(n, Writing{ .b = b, .backing = backing, .sizes = sizes, .errors = errors }, Writing.one);
         var out: Kept = .{};
-        for (sizes, errors) |size, err| {
-            if (err) |e| return e;
+        for (sizes) |size| {
             out.files += @intFromBool(size != 0);
             out.bytes += size;
         }
+        b.past.written.files += out.files;
+        b.past.written.bytes += out.bytes;
+        for (errors) |err| if (err) |e| return e;
         return out;
     }
 
@@ -235,6 +239,30 @@ pub const Bodies = struct {
         _ = past.fresh.reset(.free_all);
         return out;
     }
+
+    /// For the pauses of a check: `settle` once that frees a good deal.
+    pub const Relief = struct {
+        b: *const Bodies,
+        backing: A,
+        team: Team,
+        /// Then the rest stays in memory until the last `settle`, which says so.
+        failed: bool = false,
+
+        /// `settle` looks at each item of the program, so it is not worth less.
+        const worth = 128 << 20;
+
+        pub fn pause(r: *Relief) @import("../rust/check.zig").Pause {
+            return .{ .of = r, .call = call };
+        }
+
+        fn call(of: *anyopaque) void {
+            const r: *Relief = @ptrCast(@alignCast(of));
+            if (r.failed or r.b.past.fresh.queryCapacity() < worth) return;
+            _ = r.b.settle(r.backing, r.team) catch {
+                r.failed = true;
+            };
+        }
+    };
 
     /// Takes everything of crate `i` that is in `Past.fresh` out of it.
     fn move(b: *const Bodies, backing: A, i: usize) !void {

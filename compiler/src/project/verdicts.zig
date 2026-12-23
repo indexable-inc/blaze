@@ -79,9 +79,9 @@ pub const Own = struct {
 
 /// Checks what no earlier run found right on the same library. `roots` are all built crates of `plan`, in its order.
 /// Without `at` nothing is stored.
-pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, own: ?*Own, team: Team, depth: check.Depth) !check.Report {
+pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, own: ?*Own, team: Team, depth: check.Depth, pause: ?check.Pause) !check.Report {
     if (own) |o| if (o.edit) |edit| return check.edited(a, backing, db, roots, team, edit, depth);
-    const place = at orelse return check.program(a, backing, db, roots, team, null, depth);
+    const place = at orelse return check.program(a, backing, db, roots, team, null, depth, pause);
     const stored = try Verdicts.open(io, place.home);
     defer stored.close();
     const all = try keys(a, plan, plan_keys, place, team);
@@ -96,7 +96,7 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
     var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, for (asked) |root| {
         if (!root.known) break true;
     } else false);
-    const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth);
+    const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth, pause);
     for (mine, asked, found.clean) |key, root, clean| if (clean and !root.known) try stored.put(key);
     try bodies.keep(io);
     if (own) |o| o.past = bodies.past;

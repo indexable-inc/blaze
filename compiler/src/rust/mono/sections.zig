@@ -195,6 +195,7 @@ pub const Sections = struct {
         while (n != 0) {
             n -= 1;
             const crate = queue.q.db.crates[n];
+            if (!queue.holds(crate)) continue;
             // In an object file they stand before the statics.
             for (queue.globals.blocks.items) |*x| if (x.def.crate == @backingInt(crate.options.id)) for (x.block.o.data.items) |*piece| {
                 const spec = (if (Os.of(crate)) |os| pushed(os, piece.section) else |err| err) catch |err| {

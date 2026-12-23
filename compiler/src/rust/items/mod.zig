@@ -533,8 +533,10 @@ pub fn Database(comptime Names: type) type {
             pub fn links(q: *Q, from: Def, item: Def) bool {
                 return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
             }
+            /// Whether the crate of `user` has `#![feature(..)]` for it.
             pub fn enables(q: *Q, user: Def, feature: []const u8) A.Error!bool {
-                return if (comptime @hasDecl(Names, "enables")) q.db.crates[user.crate].enables(try q.symbol(feature)) else false;
+                q.read(.{ .crate = user.crate, .index = 0 }, .shell);
+                return q.db.crates[user.crate].enables(try q.symbol(feature));
             }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);
@@ -725,6 +727,7 @@ pub fn Database(comptime Names: type) type {
                         if (!flags.has_param and !flags.has_region and !flags.has_alias) return declared;
                     },
                     .argument => {},
+                    .block => return q.fail(d, "a block is no constant"),
                 }
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
                 if (q.kind(owner) == .field or q.kind(owner) == .param_const) return q.typeOf(owner);

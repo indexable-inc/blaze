@@ -28,7 +28,7 @@ Stage only the agreed files and inspect the staged diff before committing.
 Credit each contributor's diagnosis, suggestion or patch in the message.
 Keep each `Co-authored-by: Name <id+login@users.noreply.github.com>` trailer through the squash.
 
-Then `tools/land.sh "Title" body.md` rebases, runs the compiler gate, pushes and merges
+Then `dev land "Title" body.md` rebases, runs the compiler gate, pushes and merges
 ([contributing](../../../docs/contributing.md#landing-a-change)).
 
 - For changes under `crates/`, run the affected tests and the [gate runner](../../../scripts/src/bin/gate.rs).
