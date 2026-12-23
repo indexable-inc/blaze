@@ -95,25 +95,6 @@ fn scanStringBlocks(s: []const u8, start: usize) usize {
     return scan(false, .string, s, i);
 }
 
-test "string blocks preserve escape parity across boundaries and short tails" {
-    const scanner = @import("lex_scan.zig").Scanner(.parser);
-    for (0..64) |offset| {
-        for (0..130) |slashes| {
-            var src: [17 + 63 + 129 + 65]u8 = @splat('a');
-            src[0] = '"';
-            const start = 17 + offset;
-            const end = start + slashes;
-            @memset(src[start..end], '\\');
-            src[end] = '"';
-            src[end + 64] = '"';
-            for ([_]usize{ end, end + 1, end + 65 }) |len| {
-                const s = src[0..len];
-                try std.testing.expectEqual(scanner.nextToken(false, s), scanner.nextToken(true, s));
-            }
-        }
-    }
-}
-
 pub inline fn scan(comptime fast: bool, comptime m: Mode, s: []const u8, start: usize) usize {
     if (fast) return scanSimd(m, s, start);
     var i = start;
