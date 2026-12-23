@@ -510,7 +510,10 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         const loops = [_]Loop{ try before.getFn(Loop, 0), try after.getFn(Loop, 0) };
         for (data, 0..) |*v, index| v.* = if (index % 7 == 3) 'z' else 255;
         const elements = if (kind == .sum32) data.len / 4 else data.len;
-        for ([_]usize{ 0, 1, 3, 4, 5, 15, 16, 17, 31, 32, 63, 64, 1025, 4096, elements }) |n| {
+        // Every tail after zero, one and two 64-byte batches, on unaligned input.
+        const long = [_]usize{ 1025, 4096, elements };
+        for (0..193 + long.len) |sample| {
+            const n = if (sample < 193) sample else long[sample - 193];
             var expected: u64 = if (kind == .search) miss else 0;
             for (data[0..n], 0..) |v, index| switch (kind) {
                 .sum => expected += v,
