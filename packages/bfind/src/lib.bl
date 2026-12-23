@@ -1,6 +1,6 @@
 //! `bfind` — Google-style unified filesystem & content search core.
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero third-party deps,
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, zero third-party deps,
 //! explicit allocators (`blaze_own::Alloc`).
 //!
 //! - [`query`]: Google-style query parser (free text, `a|b` OR groups, `"exact phrases"`,

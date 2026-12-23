@@ -1,4 +1,4 @@
-//! Zero-import, `#![no_std]`, `#![blaze::sans_io]` WebAssembly (`wasm32-unknown-unknown`)
+//! Zero-import, `#![no_std]`, `#![blaze::limit(io)]` WebAssembly (`wasm32-unknown-unknown`)
 //! client runtime over [`blaze_ecs::World`] for the Blaze website.
 //!
 //! Replaces all legacy client TypeScript (`site/client/*.ts`, `site/client/lib/*.ts`) with one

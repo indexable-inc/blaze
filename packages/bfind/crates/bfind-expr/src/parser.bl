@@ -9,7 +9,7 @@
 //!    `(expr)`, `fn:`, `sym:`, `ext:`, `kind:`, `size:`, `mtime:`, `depth:`, `duration:`,
 //!    `res:`, `width:`, `height:`, `pages:`, `similar:`, `"..."~N`, `~fuzzy`, `word~N`, `/regex/i`, `^boost`.
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, zero manual indexed slice loops,
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, zero `unsafe`, zero manual indexed slice loops,
 //! bounded recursion depth ([`MAX_PARSE_DEPTH`]).
 
 use crate::GuardedVec;

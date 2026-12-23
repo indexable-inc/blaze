@@ -15,7 +15,7 @@
 //! - The one wait ([`Cx::wait`]): every call in bstd that waits (IO, sleeps) waits through it,
 //!   until the deadline, ending ready or in [`Stopped::Deadline`] or [`Stopped::Cancelled`].
 //! - Effects: what only reads the context ([`Cx::deadline`], [`Cx::name`],
-//!   [`Cx::cancelled`], [`Cx::check`]) is `#[blaze::noalloc]` and `#[blaze::nonblocking]`,
+//!   [`Cx::cancelled`], [`Cx::check`]) is `#[blaze::limit(alloc, block)]`,
 //!   checked: the one line a long computation calls never waits and never allocates.
 //!   [`Cx::span`] and [`Cx::event`] take the world's lock to record, and [`Cx::wait`] is the
 //!   wait; none of the three is marked.

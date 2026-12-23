@@ -1,4 +1,4 @@
-//! Zero-import, `#![no_std]`, `#![blaze::sans_io]` `wasm32-unknown-unknown` C-ABI wrapper over
+//! Zero-import, `#![no_std]`, `#![blaze::limit(io)]` `wasm32-unknown-unknown` C-ABI wrapper over
 //! [`blaze_ecs_explorer::ui::ExplorerApp`].
 //!
 //! All relational ECS state (`ChildOf` / `IsA` pairs, `GraphNode`, `SpatialBody`), compact

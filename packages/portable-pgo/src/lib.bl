@@ -36,7 +36,7 @@
 //! strict ascending canonical sort order **once**, returning a zero-copy [`VerifiedPortablePgo`]
 //! proof wrapper.
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, no production
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, no production
 //! formatting or stored allocators (`cap::Vec` + `BrandedAlloc` + `DropWith`).
 
 #![no_std]

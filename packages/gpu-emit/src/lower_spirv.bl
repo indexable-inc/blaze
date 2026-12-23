@@ -2,7 +2,7 @@
 //! [`AirGpuModule`] — **ZERO Relooper**.
 //!
 //! Walks RVSDG regions iteratively (no recursion, no stored allocators, `#![no_std]`,
-//! `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`):
+//! `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`):
 //! - [`NodeKind::If`] -> `OpSelectionMerge %merge` + `OpBranchConditional`
 //! - [`NodeKind::Switch`] -> `OpSelectionMerge %merge` + `OpSwitch`
 //! - [`NodeKind::For`] / [`NodeKind::While`] / [`NodeKind::FusedPipeline`] -> `OpLoopMerge %merge %cont`

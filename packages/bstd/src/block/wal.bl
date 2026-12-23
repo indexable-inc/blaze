@@ -1,4 +1,4 @@
-//! Block-aligned ring Write-Ahead Log (WAL) over [`BlockIo`], `#![no_std]` and `#![blaze::sans_io]`.
+//! Block-aligned ring Write-Ahead Log (WAL) over [`BlockIo`], `#![no_std]` and `#![blaze::limit(io)]`.
 //!
 //! # Layout (`LBA base_lba .. base_lba + wal_blocks`, default `LBA 2..4098` = 16 MiB)
 //!

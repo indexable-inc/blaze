@@ -6,7 +6,7 @@
 //! and `kill(2)`.
 //!
 //! `#![no_std]`, zero dependencies beyond `core`, no allocation and no panics
-//! (`#[blaze::noalloc]`, `#[blaze::nopanic]`). Reuses `crate::macos::cold` for symbols already
+//! (`#[blaze::limit(panic, alloc)]`). Reuses `crate::macos::cold` for symbols already
 //! bound through the cold table (`sysctlbyname`, `mach_timebase_info`, `proc_pid_rusage`,
 //! `kill`) and `crate::posix` for already-imported symbols (`mach_task_self_`, `proc_pidinfo`,
 //! `getloadavg`, `__error`).

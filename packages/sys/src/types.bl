@@ -89,7 +89,7 @@ pub(crate) struct Winsize {
 /// with bytes and no NUL makes one in a buffer of its own ([`Path::in_buffer`]).
 ///
 /// Held as the bytes with their NUL, not as a `&CStr`: `CStr`'s own accessors go through
-/// unchecked slicing whose precondition check is an abort path, which a `#[blaze::nopanic]`
+/// unchecked slicing whose precondition check is an abort path, which a `#[blaze::limit(panic)]`
 /// function cannot call. The invariant: the last byte is the only NUL.
 #[derive(Clone, Copy)]
 pub struct Path<'a>(&'a [u8]);

@@ -6,8 +6,8 @@
 //! A budget made from a capability that has one already is inside it: bytes are taken from
 //! both, so a narrowing can only lower what is left, never raise it.
 //!
-//! Counting is atomics only: every take, give-back and look is `#[blaze::noalloc]` and
-//! `#[blaze::nonblocking]`, checked, so a budget never adds a wait or an allocation to the
+//! Counting is atomics only: every take, give-back and look is `#[blaze::limit(alloc)]` and
+//! `#[blaze::limit(block)]`, checked, so a budget never adds a wait or an allocation to the
 //! call it meters.
 
 #![cfg_attr(not(test), no_std)]

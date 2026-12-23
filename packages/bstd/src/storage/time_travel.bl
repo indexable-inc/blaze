@@ -1,6 +1,6 @@
 //! Time-Travel Copy-on-Write Block Volume Primitive (`bstd::storage::time_travel`).
 //!
-//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocations,
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero heap allocations,
 //! zero stored allocators, zero `core::fmt`, and zero `as` casts.
 //!
 //! Wraps any raw [`BlockDriver`] (including [`super::BlockIoDriver`] over `MappedFileIo` /
@@ -1177,7 +1177,7 @@ impl DeadListAppender {
 // Core Time-Travel CoW Block Volume (`TimeTravelVolume<D>`)
 // ============================================================================
 
-/// Power-loss-safe, `#![no_std]`, `#![blaze::sans_io]` Copy-on-Write Time-Travel Block Volume.
+/// Power-loss-safe, `#![no_std]`, `#![blaze::limit(io)]` Copy-on-Write Time-Travel Block Volume.
 ///
 /// Wraps any [`BlockDriver`] and itself implements [`BlockDriver`], providing:
 /// - 3-level CoW Radix-128 Merkle tree (up to `2,097,152` logical 4 KiB blocks = 8 GiB)

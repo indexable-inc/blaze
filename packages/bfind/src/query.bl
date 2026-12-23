@@ -10,7 +10,7 @@
 //!   - `type:dir` or `type:file`
 //!   - `depth:3` (max depth override)
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, zero `unsafe`, explicit allocators.
 
 use bfind_expr::{GuardedVec, ParseError, QueryHints};
 use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};

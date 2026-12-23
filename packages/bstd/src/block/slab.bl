@@ -1,4 +1,4 @@
-//! Append-only 8-byte-aligned content slab over [`BlockIo`], `#![no_std]` and `#![blaze::sans_io]`.
+//! Append-only 8-byte-aligned content slab over [`BlockIo`], `#![no_std]` and `#![blaze::limit(io)]`.
 //!
 //! # Layout (`LBA base_lba .. base_lba + max_blocks`, default `LBA 2 + wal_blocks ..`)
 //!

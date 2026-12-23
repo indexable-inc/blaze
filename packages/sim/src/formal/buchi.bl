@@ -1,6 +1,6 @@
 //! Generalized & standard Büchi liveness automata with iterative nested-DFS lasso detection.
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` liveness model checker:
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` liveness model checker:
 //!
 //! - Represents both standard Büchi automata (`acceptance_sets == 1`) and transition/state
 //!   Generalized Büchi Automata (TGBA/GBA, `acceptance_sets` in `1..=64`) with automatic

@@ -1,4 +1,4 @@
-//! `blaze-preview`: `#![no_std]` `#![blaze::sans_io]` `#![forbid(unsafe_code)]` rich file
+//! `blaze-preview`: `#![no_std]` `#![blaze::limit(io)]` `#![forbid(unsafe_code)]` rich file
 //! preview engine powering `blaze-shell`'s `y` (Yazi) file manager and hover popovers.
 //!
 //! Turns raw file bytes + filename into the best structured visual representation:

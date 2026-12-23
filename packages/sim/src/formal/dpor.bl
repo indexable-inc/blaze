@@ -1,6 +1,6 @@
 //! Optimal Source-DPOR (Dynamic Partial-Order Reduction) concurrent explorer.
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` implementation of
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` implementation of
 //! Abdulla, Aronis, Jonsson & Sagonas (POPL 2014 / JACM 2017):
 //!
 //! - Models concurrent executions as transitions tagged with `(ThreadId, Access)` where

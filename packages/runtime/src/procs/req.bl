@@ -12,7 +12,7 @@ use super::Signal;
 
 /// Inert 8-byte generational handle to a spawned child process, branded to driver scope `'io`.
 ///
-/// Allowed inside `#![blaze::sans_io]` state structs (`#[blaze::handle]`); carries zero executing
+/// Allowed inside `#![blaze::limit(io)]` state structs (`#[blaze::handle]`); carries zero executing
 /// authority and must be reaped via [`ChildHandle::wait_exit`] (`#[blaze::linear]`).
 #[blaze::handle]
 #[blaze::linear]

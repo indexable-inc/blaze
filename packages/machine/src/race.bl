@@ -1,7 +1,7 @@
 //! Zero-alloc stackless [`VerifiedRace`] combinator and linear [`TransferHandle`] pattern for
 //! `blaze-machine` (`Race<A, B>`).
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocation,
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero heap allocation,
 //! zero `Pin`, zero `core::fmt`, zero `as` casts, strictly bounded by `max_steps` (Rule 18).
 //!
 //! ## Exact-Microsecond Linear Cancellation Semantics

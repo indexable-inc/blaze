@@ -1,7 +1,7 @@
 //! Per-actor Plan-9 namespaces (`MountTable`), live virtual filesystems (`SyntheticFs`), and
 //! transactional speculative sandboxes (`WorldFork`) over [`crate::vfs`].
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`:
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`:
 //! - [`SyntheticFs`]: live virtual read-only [`ReadOnlyFileSystem`] backed by static byte buffers
 //!   or dynamic generator closures (e.g. exposing `/proc/stats`, `/db/tables.tab`, or actor
 //!   metrics as ordinary files readable by any [`ReadOnlyFileSystem`] consumer or [`MountTable`]).

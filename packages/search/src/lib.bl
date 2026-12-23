@@ -1,7 +1,7 @@
 //! Generic, multi-signal, cross-script search engine (`blaze-search`, re-exported as
 //! `bstd::search::engine`).
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, explicit-allocator,
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, explicit-allocator,
 //! zero third-party dependencies.
 //!
 //! # Architecture

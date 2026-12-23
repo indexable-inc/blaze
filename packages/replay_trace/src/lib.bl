@@ -1,6 +1,6 @@
 //! Deterministic `using`-capability recording and time-travel replay (`BZTR01\0\0`).
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` compact wire format:
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` compact wire format:
 //! - Fixed 80-byte [`TraceHeader`] (`magic = BZTR01\0\0`, `code_id: [u8; 32]`, `event_count: u64`,
 //!   `trace_blake3: [u8; 32]`) where `trace_blake3` authenticates both the header metadata and the
 //!   entire canonical event stream.

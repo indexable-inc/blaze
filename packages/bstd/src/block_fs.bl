@@ -1,4 +1,4 @@
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]` Copy-on-Write block
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]` Copy-on-Write block
 //! filesystem (`BlockFs<D: BlockDriver>`) over any 4 KiB [`crate::storage::BlockDriver`].
 //!
 //! Implements [`crate::vfs::ReadOnlyFileSystem`] and [`crate::vfs::FileSystem`] directly, so

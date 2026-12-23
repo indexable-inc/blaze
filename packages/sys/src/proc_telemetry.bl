@@ -3,7 +3,7 @@
 //!
 //! Captures point-in-time cumulative CPU time, physical memory footprint (Rule 50), disk I/O
 //! read/write bytes, and live thread count for a single process ID — with zero allocations,
-//! zero subprocesses, and zero panics (`#[blaze::noalloc]`, `#[blaze::nopanic]`):
+//! zero subprocesses, and zero panics (`#[blaze::limit(panic, alloc)]`):
 //!
 //! - **macOS:** delegates to existing [`crate::macos_proc`] wrappers (`proc_rusage_v4`,
 //!   `proc_task_info`, `mach_timebase`), adding zero new `libSystem` imports (Rule 30).
@@ -81,7 +81,7 @@ pub(crate) const fn percent(used: u128, total: u128) -> u8 {
 /// over `elapsed_ms` milliseconds.
 ///
 /// Returns zero rates when `elapsed_ms == 0`. Uses `u128` intermediates and `checked_div` so
-/// neither overflow nor div-by-zero panic paths exist under `#[blaze::nopanic]`.
+/// neither overflow nor div-by-zero panic paths exist under `#[blaze::limit(panic)]`.
 pub const fn compute_proc_rates(prev: ProcTelemetry, curr: ProcTelemetry, elapsed_ms: u64) -> ProcRates {
     if elapsed_ms == 0 {
         return ProcRates { proc_cpu_pct: 0, io_read_bps: 0, io_write_bps: 0 };

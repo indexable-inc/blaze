@@ -14,7 +14,7 @@
 //! - [`wav`]: pure `#![no_std]` deterministic `PCM16` and `IEEE Float32` RIFF/WAVE encoder and
 //!   header verifier over `bstd::audio::Pcm`.
 //!
-//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero external deps,
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero external deps,
 //! explicit `Alloc` (zero stored allocators), 0 `core::fmt`, and 0 `as` casts.
 
 #![no_std]

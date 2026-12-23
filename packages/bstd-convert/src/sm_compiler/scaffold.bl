@@ -24,7 +24,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
         cand.line,
         cand.reason()
     ));
-    out.push_str("// Core state machine is `#![blaze::sans_io]`: owns zero sockets, files, or clocks.\n\n");
+    out.push_str("// Core state machine is `#![blaze::limit(io)]`: owns zero sockets, files, or clocks.\n\n");
 
     // The generated sibling module cannot see private aliases, source
     // lifetimes or generic parameters. Let the caller supply those types.

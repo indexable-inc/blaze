@@ -1,7 +1,7 @@
 //! Semantic, accessible HTML projection of the live `blaze_ecs::World` (`ChildOf` +
 //! `SiteNodeKind` + `DontFragment` tags) for browsers without WebGPU (or `?renderer=html`).
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero recursion, zero stops.
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero recursion, zero stops.
 
 use core::alloc::Allocator;
 use core::fmt;

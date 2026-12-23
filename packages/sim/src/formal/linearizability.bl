@@ -12,7 +12,7 @@
 //!   [`OpId`]s (independently auditable via [`verify_linearization_proof`]), OR a
 //!   [`NonLinearizableWitness`] delta-minimized to the smallest violating sub-history.
 //! - Zero stored allocators (`CompactVec` + `Alloc` + `DropWith`), zero `core::fmt`,
-//!   zero `as` casts, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`.
+//!   zero `as` casts, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`.
 
 #![blaze::limit(io)]
 

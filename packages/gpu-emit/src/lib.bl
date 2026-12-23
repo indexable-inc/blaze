@@ -13,7 +13,7 @@
 //! and minimal live shader + `#[comptime]` LUT hot-reload deltas ([`compile_shader_blob`],
 //! [`diff_shader_blobs`], [`diff_shader_and_const_blobs`]).
 //!
-//! The emitter is `#![no_std]`, `#![blaze::sans_io]`, and `#![forbid(unsafe_code)]`.
+//! The emitter is `#![no_std]`, `#![blaze::limit(io)]`, and `#![forbid(unsafe_code)]`.
 //! GPU buffers use [`blaze_own::cap`] collections with an [`blaze_own::Alloc`] capability.
 
 #![no_std]

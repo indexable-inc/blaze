@@ -77,7 +77,7 @@
 #![no_std]
 #![feature(min_specialization, rustc_attrs, portable_simd)]
 #![expect(internal_features, reason = "`min_specialization` and `rustc_specialization_trait`, within the subset std itself uses (the specializing impls' notes)")]
-// `#![blaze::sans_io]` on each module and `#![blaze::trust]` below name blaze's tool; inert
+// `#![blaze::limit(io)]` on each module and `#![blaze::trust]` below name blaze's tool; inert
 // under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]

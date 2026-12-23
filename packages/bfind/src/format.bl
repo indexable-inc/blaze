@@ -6,7 +6,7 @@
 //! - `Paths`: newline-separated paths for shell pipelines.
 //! - `Spill`: complete untruncated plain-text report saved automatically when matches exceed limit.
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, zero `unsafe`, explicit allocators.
 
 use core::fmt::{self, Write as _};
 use core::hash::{Hash, Hasher};

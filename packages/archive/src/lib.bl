@@ -1,6 +1,6 @@
 //! Zero-copy verify-once `rkyv`-style binary archives (`bstd::archive`).
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` relative-pointer wire
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` relative-pointer wire
 //! format with deterministic zeroed padding and zero proc macros:
 //! - Little-endian unaligned wire primitives ([`LeU16`], [`LeU32`], [`LeU64`], [`LeI16`],
 //!   [`LeI32`], [`LeI64`], [`LeF32`], [`LeF64`]) with lossless `from_native` / `to_native`

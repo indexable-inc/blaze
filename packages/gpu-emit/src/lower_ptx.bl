@@ -1,6 +1,6 @@
 //! Direct **NVIDIA PTX 8.4 / 8.7** emitter over verified RVSDG [`AirGpuModule`] — **ZERO Relooper**.
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero stored allocators:
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero stored allocators:
 //! - Emits `.version 8.4` (Ampere `sm_80`, Ada `sm_89`) or `.version 8.7` (Hopper `sm_90a`,
 //!   Blackwell `sm_100a`) and `.address_size 64`.
 //! - Exact IEEE-754 hex float literals (`0fXXXXXXXX`) with zero decimal rounding loss.

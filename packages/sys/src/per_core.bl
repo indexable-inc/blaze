@@ -73,7 +73,7 @@ pub fn compute_per_core_pct(prev: &[CoreTicks], curr: &[CoreTicks], out_pct: &mu
 /// Samples current cumulative per-core CPU ticks into `out`, returning the number of cores
 /// written (`<= out.len().min(MAX_CORES)`).
 ///
-/// Zero-alloc and panic-free (`#[blaze::noalloc]`, `#[blaze::nopanic]`).
+/// Zero-alloc and panic-free (`#[blaze::limit(panic, alloc)]`).
 pub fn sample_per_core_ticks(out: &mut [CoreTicks]) -> Result<usize, Errno> {
     #[cfg(target_os = "macos")]
     {

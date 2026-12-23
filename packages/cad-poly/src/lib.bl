@@ -1,4 +1,4 @@
-//! Direct polyhedral B-Rep CAD kernel (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`,
+//! Direct polyhedral B-Rep CAD kernel (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`,
 //! zero external deps, explicit `Alloc<'_>`, `blaze_units::Length`, bit-deterministic).
 //!
 //! - [`mesh`]: `f64` n-gon [`PolyMesh`] with persistent topological lineage (`LineageId`, `FaceTag`,

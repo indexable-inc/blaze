@@ -1,5 +1,5 @@
 //! 4 KiB-aligned 2-slot alternating superblock (`LBA 0` / `LBA 1`), `#![no_std]` and
-//! `#![blaze::sans_io]`.
+//! `#![blaze::limit(io)]`.
 //!
 //! # On-disk wire layout (4,096 bytes, little-endian)
 //!

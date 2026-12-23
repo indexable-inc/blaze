@@ -185,7 +185,7 @@ impl Handler<KvRequest> for LiveKvHandler {
     }
 }
 
-/// The invariant: running a `#![blaze::sans_io]` Machine for N steps, serializing its
+/// The invariant: running a `#![blaze::limit(io)]` Machine for N steps, serializing its
 /// `DurableJournal` to canonical CBOR, dropping the machine completely (scale-to-zero / crash),
 /// restoring from bytes, replaying via `DurableReplayHandler`, and continuing to completion
 /// produces bit-for-bit identical output AND identical final CBOR journal bytes to an

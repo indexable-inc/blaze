@@ -1,5 +1,5 @@
 //! Blaze's native zero-third-party-dependency, `#![no_std]`, `#![forbid(unsafe_code)]`,
-//! `#![blaze::sans_io]` RFC 9000 / 9001 / 9002 / 9221 QUIC core.
+//! `#![blaze::limit(io)]` RFC 9000 / 9001 / 9002 / 9221 QUIC core.
 //!
 //! Built exclusively over Blaze's in-house cryptography and collections (`blaze-tls`,
 //! `blaze-pqc`, `blaze-sha256`, `blaze-own`) with zero ambient RNG, zero ambient clock,

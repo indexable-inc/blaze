@@ -4,7 +4,7 @@
 //! register-resident chaining (`is_compatible_as_left_input` + `get_left_input_cooperative_tensor`)
 //! for fused `QK^T -> softmax -> PV` attention with zero `threadgroup`-memory spills.
 //!
-//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero stored allocators.
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, zero stored allocators.
 
 use core::fmt;
 

@@ -22,7 +22,7 @@ use crate::{
 ///
 /// Used with [`crate::cap::BrandedVecIdx`] and [`crate::cap::BrandedBox`] to tie growth and [`DropWith`]
 /// teardown to a brand. Use [`BrandedAlloc::scope`] to bind a fresh brand to a live allocator.
-/// Marked `#[blaze::capability]` so `#![blaze::sans_io]` ADTs cannot store it as a field and
+/// Marked `#[blaze::capability]` so `#![blaze::limit(io)]` ADTs cannot store it as a field and
 /// must accept `&BrandedAlloc<'id, A>` as a method argument instead.
 ///
 /// Cloning the capability requires [`AllocatorClone`]. A plain `Clone` could
@@ -123,7 +123,7 @@ impl<'a, 'id, 'b> Provide<'a, Alloc<'b>> for BrandedAlloc<'id, Alloc<'b>> {
 /// branded container's brand is always the lifetime its memory is borrowed for. (A generative
 /// `with_brand` brand paired with a bump handle let an arena container outlive the arena
 /// borrow, since `'id` was free of it; that constructor is gone.) Marked `#[blaze::capability]`
-/// so `#![blaze::sans_io]` ADTs cannot store it as a field and must accept `&BrandedBump<'id, A>`
+/// so `#![blaze::limit(io)]` ADTs cannot store it as a field and must accept `&BrandedBump<'id, A>`
 /// as a method argument instead.
 #[blaze::capability]
 #[blaze::bump_alloc]

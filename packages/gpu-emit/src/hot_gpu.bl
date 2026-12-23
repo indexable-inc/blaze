@@ -11,7 +11,7 @@
 //! layouts match live, while reporting detailed uniform-buffer field diffs whenever a uniform
 //! struct changed.
 //!
-//! Strictly `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, and **zero stored
+//! Strictly `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, and **zero stored
 //! allocators**. Growth and teardown use the caller's allocation capability.
 
 use core::fmt;

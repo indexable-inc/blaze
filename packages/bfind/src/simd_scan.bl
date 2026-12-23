@@ -10,7 +10,7 @@
 //!    or `Substring`, detects multi-term line co-occurrence and ordered phrases, and extracts the
 //!    highest-signal 1-based line snippets!
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, zero `unsafe`, explicit allocators.
 
 use bfind_expr::GuardedVec;
 use blaze_memchr::{memchr, memrchr};

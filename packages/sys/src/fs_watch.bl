@@ -1,5 +1,5 @@
 #![blaze::limit(panic, alloc)]
-//! `#![no_std]` zero-alloc OS file watcher and `#![blaze::sans_io]` debounce core.
+//! `#![no_std]` zero-alloc OS file watcher and `#![blaze::limit(io)]` debounce core.
 //!
 //! Built on this crate's typed kernel bindings (Rule 30, Rule 87):
 //! - **macOS:** `kqueue` + `EVFILT_VNODE` (`O_EVTONLY | O_CLOEXEC`, `NOTE_WRITE | NOTE_RENAME |
@@ -10,7 +10,7 @@
 //!   (`IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF |
 //!   IN_ATTRIB`) + timeout-bounded `poll`, bounded watch table, and clean `Drop`.
 //! - **Windows:** overlapped `ReadDirectoryChangesW` with one manual-reset event per directory.
-//! - **Debounce core ([`debounce::WatchDebouncer`]):** `#![blaze::sans_io]` state machine that
+//! - **Debounce core ([`debounce::WatchDebouncer`]):** `#![blaze::limit(io)]` state machine that
 //!   collapses editor save bursts (write + atomic rename + chmod) within a configurable quiet
 //!   window (default 40 ms, capped at 250 ms) into one deterministic sorted batch of changed
 //!   tokens.
@@ -114,7 +114,7 @@ impl fmt::Display for WatchError {
 
 impl core::error::Error for WatchError {}
 
-/// Pure `#![blaze::sans_io]` debounce and coalescing core for OS file-change events.
+/// Pure `#![blaze::limit(io)]` debounce and coalescing core for OS file-change events.
 ///
 /// Zero allocations, zero ambient clock reads: callers pass monotonic `now_ns` explicitly
 /// (Rule 14, Rule 75). Collapses editor save bursts (atomic temp-file write + rename + chmod)

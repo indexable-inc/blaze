@@ -1,7 +1,7 @@
 //! Deterministic 3D printing DFM audit, hardware/material/insert catalogs, multi-objective
 //! [`auto_orient`] optimizer, and per-face DFM severity heatmap PNG renderer.
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, explicit [`Alloc`],
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`, explicit [`Alloc`],
 //! typed [`blaze_units`] quantities, zero `core::fmt`, zero `as` casts, zero stored-allocator
 //! ADTs, and zero third-party dependencies.
 //!

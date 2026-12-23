@@ -1,6 +1,6 @@
 //! Thin OS runtime probe for [`FsCaps`] (`bstd::fs::probe`).
 //!
-//! Kept outside `#![blaze::sans_io]` `fs::opts` (Rule 14) because it invokes the kernel via
+//! Kept outside `#![blaze::limit(io)]` `fs::opts` (Rule 14) because it invokes the kernel via
 //! already-existing safe `blaze-sys` calls (Rule 87: zero new raw syscalls in `bstd`, zero
 //! `unsafe`, zero heap allocations, zero `core::fmt`, zero `as` casts).
 //!

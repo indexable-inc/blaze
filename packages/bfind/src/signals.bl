@@ -1,7 +1,7 @@
 //! Persistent behavioral frecency, dwell-time, and live Navboost voting bridge over
 //! `blaze-search`'s BLAKE3-verified `BSG1` [`SignalLedger`].
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, explicit allocators.
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, explicit allocators.
 
 use bfind_expr::GuardedVec;
 use blaze_data::{Map as DataMap, Value};

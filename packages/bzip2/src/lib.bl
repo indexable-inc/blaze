@@ -25,7 +25,7 @@
 
 #![no_std]
 #![cfg_attr(test, feature(allocator_api))]
-// `#![blaze::sans_io]` names blaze's tool; inert under rustc.
+// `#![blaze::limit(io)]` names blaze's tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::limit(io)]

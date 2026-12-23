@@ -1,4 +1,4 @@
-//! `blaze-html`: `#![no_std]` `#![blaze::sans_io]` `#![forbid(unsafe_code)]` HTML5 tokenizer,
+//! `blaze-html`: `#![no_std]` `#![blaze::limit(io)]` `#![forbid(unsafe_code)]` HTML5 tokenizer,
 //! flat arena-indexed DOM, and layout-ready visual document renderer.
 //!
 //! Designed for both standalone `.html` documents and embedded HTML inside Markdown (`README.md`,

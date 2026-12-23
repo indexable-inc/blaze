@@ -1,6 +1,6 @@
 //! GPU compute scoring & perceptual similarity integration over `bfind-gpu` and `bfind-extract`.
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, explicit `SharedAlloc`.
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, explicit `SharedAlloc`.
 //!
 //! Wires all three `#[gpu::kernel]` compute kernels from `bfind-gpu`:
 //! - `cosine_similarity_64` via [`rank_similar_via_gpu`] for `similar:<path>` visual search

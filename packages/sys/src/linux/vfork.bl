@@ -38,7 +38,7 @@
 //!   `errno`), plain loads and stores to the data the parent lent through `arg`, and its own
 //!   stack. No allocation, no lock (another thread of the parent may hold any), no panic: a
 //!   panic would run the process's panic handler in the child on the parent's memory. `entry`
-//!   should carry `#[blaze::noalloc] #[blaze::nopanic]`; the trampoline calls it through
+//!   should carry `#[blaze::limit(panic, alloc)]`; the trampoline calls it through
 //!   the `extern "C"` shim `launch`, so an unwind cannot leave it (it aborts at that boundary).
 //! - The parent's calling thread is suspended until the child execs or exits
 //!   (`CLONE_VFORK`; the kernel's wait is killable only, and a fatal signal ends the parent

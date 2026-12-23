@@ -2153,7 +2153,7 @@ pub struct GpuDispatchOutcome {
 /// Sans-IO description of a verified GPU compute or ray-query dispatch.
 ///
 /// Implements [`blaze_machine::Request`] with `Answer<'s> = GpuDispatchOutcome`, letting
-/// `#![blaze::sans_io]` serverless tenants yield verified GPU work without touching Metal,
+/// `#![blaze::limit(io)]` serverless tenants yield verified GPU work without touching Metal,
 /// Vulkan, or CUDA directly while metering exact GPU fuel and VRAM usage.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GpuDispatchNeed {

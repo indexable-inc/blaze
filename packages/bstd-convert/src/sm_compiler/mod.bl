@@ -1,5 +1,5 @@
 //! Compiler pass that lowers imperative / blocking / async Rust functions into explicit
-//! `#![blaze::sans_io]` state machines with exact forward-availability + backward-liveness
+//! `#![blaze::limit(io)]` state machines with exact forward-availability + backward-liveness
 //! dataflow analysis, mutability tracking, intra-file return-type inference, and cycle-safe
 //! control-flow lowering (`if`/`else`, `if let`, `match`, `loop`/`while`/`for`, `?`, nested
 //! effect hoisting), plus an implicit-state struct splitter and a custom proc-macro ->

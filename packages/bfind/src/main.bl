@@ -3,7 +3,7 @@
 //! All query parsing (`bfind-expr`), multimodal extraction (`bfind-extract`), GPU compute kernels
 //! (`bfind-gpu`), tokenization, NEON/SSE2 SIMD scanning, persistent per-chunk Merkle-verified
 //! trigram + directory indexing (`BFX1` v4), BM25F + MMR ranking, and output formatting live in
-//! the `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]` `bfind` library core.
+//! the `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]` `bfind` library core.
 //! `driver.bl` handles parallel `getattrlistbulk`/`getdents64` + `pread` over `blaze-sys`, and
 //! this file handles only argv, index lifecycle routing, stdout/stderr, and overflow spill writing.
 

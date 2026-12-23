@@ -1,7 +1,7 @@
 //! Bridge driver exposing any D182 [`super::Block<D, P>`] grant + [`Cx`] as a 4 KiB
 //! [`BlockIo`] + [`BlockIoExt`].
 //!
-//! Kept outside `#![blaze::sans_io]` `block::io` (Rule 14) because it borrows the `#[blaze::capability]`
+//! Kept outside `#![blaze::limit(io)]` `block::io` (Rule 14) because it borrows the `#[blaze::capability]`
 //! task context [`Cx`].
 
 use blaze_core::DirName;

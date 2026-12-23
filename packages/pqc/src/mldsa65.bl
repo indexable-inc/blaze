@@ -1,6 +1,6 @@
 //! Complete FIPS 204 (August 2024 final standard) `ML-DSA-65` post-quantum digital signatures.
 //!
-//! Pure `#![no_std]`, safe Rust, `#![blaze::sans_io]`, zero heap allocation,
+//! Pure `#![no_std]`, safe Rust, `#![blaze::limit(io)]`, zero heap allocation,
 //! zero integer narrowing `as` casts, zero panicking slice indexing, and zero ambient RNG.
 //!
 //! # Parameters (`ML-DSA-65`, FIPS 204 Table 1 & Table 2)

@@ -27,7 +27,7 @@
 //! # OS Syscall Boundary (Rule 15)
 //!
 //! `bstd` never invokes raw `libc` or OS syscalls directly (`blaze-sys` owns all kernel FFI).
-//! This module is `#![blaze::sans_io]` with zero stored allocators and delegates concrete OS
+//! This module is `#![blaze::limit(io)]` with zero stored allocators and delegates concrete OS
 //! execution through [`BootDriver`], with [`SimBootDriver`] providing a zero-allocation
 //! deterministic implementation for simulation and unit tests.
 

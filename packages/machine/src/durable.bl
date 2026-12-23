@@ -2,7 +2,7 @@
 //! scale-to-zero replay handler (`blaze_machine::durable`).
 //!
 //! Extends [`crate::RecordHandler`]'s deterministic transcript model with a `#![no_std]`,
-//! zero-heap, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` canonical CBOR event/transcript
+//! zero-heap, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` canonical CBOR event/transcript
 //! log ([`DurableJournal`]) so ANY sans-IO [`crate::Machine`] can:
 //!
 //! 1. Record every `(Request, Answer)` transition and lifecycle `Event` into a monotonic

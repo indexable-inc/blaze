@@ -1,4 +1,4 @@
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` Relational ECS Explorer
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` Relational ECS Explorer
 //! UI and WebGPU Scene Engine built directly on [`World`].
 //!
 //! Designed to run inside `wasm32-unknown-unknown` (`blaze-ecs-wasm`) with a minimal JS/WebGPU
