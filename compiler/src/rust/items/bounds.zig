@@ -293,7 +293,8 @@ pub fn predicates(q: anytype, d: Def) Error!@import("../types/cache.zig").Predic
             _ = try header.visit(tr.args);
         } else _ = try header.visit(block.self);
     } else {
-        const sig = try q.signature(d);
+        // The body that says the errors of `Result<T, _>` is checked under these bounds.
+        const sig = try q.outline(d);
         _ = try header.visit(sig.sig);
         if (sig.is_async) _ = try header.visit(try @import("signature.zig").declared(q, d));
     }

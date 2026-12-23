@@ -956,7 +956,7 @@ pub fn Database(comptime Names: type) type {
                         _ = try q.typeOf(d);
                     },
                     // An async closure has a second definition in its place, for the future of `call_once`. Few need it.
-                    .closure => if (!q.spare(d)) {
+                    .closure => if (!try @import("signature.zig").made(q, if (q.spare(d)) q.parent(d).? else d)) {} else if (!q.spare(d)) {
                         _ = try q.signature(d);
                     } else if ((try q.callable(q.parent(d).?)).moved != null) {
                         _ = try q.signature(d);

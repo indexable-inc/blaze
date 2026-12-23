@@ -236,7 +236,7 @@ fn locate(src: source.Source, pos: ?u32, current: u32) u32 {
 
 // Report is host-owned. It grants exactly capacity writable bytes for this
 // call. End formatting on the first short write, even inside a collection.
-/// `block` opens an unsafe block that uses a raw pointer. Blaze 2027 names that hazard, and Rust has no word for it.
+/// `block` opens an unsafe block that calls Rust functions. Blaze 2027 names that hazard, and Rust has no word for it.
 fn common(comptime block: S) S {
     return
     \\#[repr(C)]
@@ -273,7 +273,7 @@ const prelude = common("unsafe") ++ "\n" ++
 
 // Only the generated tail sets complete. An explicit return cannot commit
 // a prefix whose remaining locals have already been dropped.
-const cli_prelude = common("unsafe(ptr)") ++ "\n" ++
+const cli_prelude = common("unsafe(contract)") ++ "\n" ++
     \\use blaze_rows::prelude::*;
     \\fn __blaze_show<T: std::fmt::Debug>(report: *mut __BlazeReport, value: &T) {
     \\    use std::fmt::Write;

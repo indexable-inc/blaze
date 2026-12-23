@@ -147,8 +147,8 @@ pub fn syntaxMessage(a: A, input: S, cli: bool) !S {
     return "Write complete statements and optionally a final expression.";
 }
 
-/// The caller owns the arena. A transient result is borrowed for Debug inside
-/// the match, before the scrutinee's temporaries go away.
+/// The caller owns the arena. A transient result is borrowed for Debug in
+/// one statement, before its temporaries go away.
 pub fn generateWithTransient(a: A, cells: []const S, prelude: S, transient: []const bool) !Source {
     return body(a, cells, prelude, transient, false);
 }
@@ -213,13 +213,11 @@ fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bool) 
             if (newest) result = name;
             const temporary = transient.len != 0 and transient[i];
             // An ordinary let can extend the lifetime of a temporary in &expr.
-            // Naming an answer implicitly must not keep that temporary alive.
-            if (temporary) try out.appendSlice(a, "match (") else try out.print(a, "let {s} = ::std::convert::identity(", .{name});
+            // Naming an answer implicitly must not keep that temporary alive, or move a binding that the cell only names.
+            if (temporary) try out.appendSlice(a, "__blaze_show(__blaze_report, &(") else try out.print(a, "let {s} = ::std::convert::identity(", .{name});
             ranges[i].inserted = @intCast(out.items.len - starts[i] - split);
             try out.appendSlice(a, text[split..]);
-            if (temporary) try out.print(a, "\n) {{ {s} => ", .{name}) else try out.appendSlice(a, "\n); ");
-            try out.print(a, "__blaze_show(__blaze_report, &{s})", .{name});
-            if (temporary) try out.appendSlice(a, " }");
+            if (temporary) try out.appendSlice(a, "\n))") else try out.print(a, "\n); __blaze_show(__blaze_report, &{s})", .{name});
             try out.append(a, ';');
         }
         try out.appendSlice(a, if (cell.semi) "\n;\n" else "\n");
@@ -259,5 +257,5 @@ test "rust.live source confines input to one cell" {
     try t.expectError(error.InvalidCellSyntax, generate(a, &.{"} fn escaped() {"}, ""));
     try t.expectError(error.ReservedCellName, generate(a, &.{"r#__blaze_end()"}, ""));
     const source = try generateWithTransient(a, &.{"vec![1].first()"}, "", &.{true});
-    try t.expect(std.mem.find(u8, source.text, "match (vec![1].first()") != null);
+    try t.expect(std.mem.find(u8, source.text, "&(vec![1].first()") != null);
 }

@@ -36,6 +36,7 @@ pub const Fault = struct {
     end: ?u32 = null,
     related: ?u32 = null,
     open_type: bool = false,
+    /// The answer can still be shown, by a borrow that ends with the cell.
     temporary: bool = false,
 };
 
@@ -61,7 +62,11 @@ fn diagnostics(a: A, root: *const names.Crate, result: check.Report) ![]const Fa
         var fault: Fault = .{
             .message = text.written(),
             .open_type = open,
-            .temporary = f.cause == .flow and f.cause.flow == .temporary,
+            .temporary = switch (f.cause) {
+                .flow => |code| code == .temporary,
+                .typed => |code| code == .unmarked_keep,
+                else => false,
+            },
         };
         if (try locate(root, f.at)) |spot| {
             fault.start = spot.offset;

@@ -302,6 +302,48 @@ test "rust.ext_comptime refuses by name and names the field" {
     try std.testing.expectEqual(0, failed);
 }
 
+// Checks the generic function itself: no instance of it exists.
+test "rust.ext_comptime a borrow of a member holds the whole value" {
+    const help =
+        \\ fn keep<V>(v: &V) -> &i32 { loop {} } fn look<V>(v: &V) {} fn change<V>(v: &mut V) {} fn take<V>(v: V) {}
+        \\
+    ;
+    var rows: @import("programs.zig").Rows = .{};
+    for ([_]struct { bool, []const u8 }{
+        .{ true, "fn f<T: Struct>(x: &T) { inline for m in fields::<T>() { let item = &x.[m]; look(item); } }" },
+        // No bound says yet that a member lives as long as the value, so the loop is refused although nothing is wrong.
+        .{ false, "fn f<'a, T: Struct>(x: &'a T, y: &'a i32) -> &'a i32 { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } held }" },
+        .{ true, "fn f<T: Struct>(mut x: T) { inline for m in fields::<T>() { look(&x.[m]); change(&mut x); } }" },
+        // It outlives the value.
+        .{ false, "fn f<'a, T: Struct>(x: T, y: &'a i32) -> &'a i32 { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } held }" },
+        .{ false, "fn f<'a, 'b, T: Struct>(x: &'b T, y: &'a i32) -> &'a i32 { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } held }" },
+        .{ false, "fn f<T: Struct>(x: T, y: &i32) { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } take(x); look(held); }" },
+        // The value changes while it is held.
+        .{ false, "fn f<T: Struct>(mut x: T) { inline for m in fields::<T>() { let item = &x.[m]; change(&mut x); look(item); } }" },
+        .{ false, "fn f<T: Struct>(mut x: T, y: &i32) { let mut held = y; inline for m in fields::<T>() { look(held); held = keep(&x.[m]); change(&mut x); } }" },
+        // A member is not moved out of a borrow, or used after the value went.
+        .{ false, "fn f<T: Struct>(x: &T) { inline for m in fields::<T>() { take(x.[m]); } }" },
+        .{ false, "fn f<T: Struct>(x: T) { take(x); inline for m in fields::<T>() { look(&x.[m]); } }" },
+        // The payload of the active variant follows the same rules.
+        .{ true, "fn f<E: Enum>(x: &E) { inline for arm in x { let p = arm.payload; inline for m in p { look(m); } } }" },
+        .{ false, "fn f<'a, E: Enum>(x: &'a E, y: &'a i32) -> &'a i32 { let mut held = y; inline for arm in x { let p = arm.payload; inline for m in p { held = keep(m); } } held }" },
+        .{ false, "fn f<'a, 'b, E: Enum>(x: &'b E, y: &'a i32) -> &'a i32 { let mut held = y; inline for arm in x { let p = arm.payload; inline for m in p { held = keep(m); } } held }" },
+        .{ false, "fn f<'a, 'b, E: Enum>(x: &'b E, y: &'a i32) -> &'a i32 { let mut held = y; inline for arm in x { let p = arm.payload; inline for m in p { held = keep(m.value); } } held }" },
+        .{ false, "fn f<E: Enum>(mut x: E) { inline for arm in &x { let p = arm.payload; inline for m in p { change(&mut x); look(m); } } }" },
+        .{ false, "fn f<E: Enum>(mut x: E, y: &i32) { let mut held = y; inline for arm in &x { let p = arm.payload; inline for m in p { held = keep(m); } } change(&mut x); look(held); }" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const at = comptime std.mem.findScalarLast(u8, header[0..std.mem.find(u8, header, "#[lang").?], ']').? + 1;
+        const text = try std.mem.concat(arena.allocator(), u8, &.{ header[0..at], case[1], help, header[at..] });
+        const got = @import("solve.zig").acceptsIn(.blaze, text);
+        if (got) |yes| {
+            if (yes != case[0]) rows.wrong(case[1], if (case[0]) "accepted" else "refused", if (yes) "accepted" else "refused", "");
+        } else |err| rows.wrong(case[1], if (case[0]) "accepted" else "refused", @errorName(err), "");
+    }
+    try rows.end();
+}
+
 test "rust.ext_comptime Rust 2024 inline domains need no imports" {
     const items =
         \\fn count<E: Enum, T: Struct>() -> i32 {
