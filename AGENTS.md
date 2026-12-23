@@ -1,6 +1,6 @@
 # Blaze
 
-Start with [blaze](.agents/skills/blaze/SKILL.md). Read [philosophy](docs/philosophy.md) once. Query facts with `blaze know <path|words>`.
+Start with [blaze](.agents/skills/blaze/SKILL.md). Read [philosophy](docs/philosophy.md) once. Find pages via `dev docs WORD...` (`--summary` first for details). Query facts with `blaze know <path|words>`.
 
 ## Audience
 
