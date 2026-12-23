@@ -199,7 +199,9 @@ pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: us
 
 // Last use is a traversal position, independent of the caller's ID.
 const CallOrder = struct {
-    ids: []const u32 = &.{},
+    ids: []const u32,
+    uses: []const u32,
+    size: usize,
 
     fn hotter(funcs: []const ssa.Function, lhs: u32, rhs: u32) bool {
         const l = funcs[lhs].profile_count;
@@ -208,21 +210,52 @@ const CallOrder = struct {
     }
 
     fn init(a: Allocator, funcs: []const ssa.Function, measured: usize) !CallOrder {
-        if (measured == 0) return .{};
+        const roots = try a.alloc(u32, funcs.len);
         const ids = try a.alloc(u32, funcs.len);
-        var head: usize = 0;
-        var tail = measured;
-        for (funcs, 0..) |*f, id| {
-            const next = if (f.profile_count > 0) &head else &tail;
-            ids[next.*] = @intCast(id);
-            next.* += 1;
+        const uses = try a.alloc(u32, funcs.len);
+        @memset(uses, 0);
+        var size: usize = 0;
+        for (roots, funcs, 0..) |*root, *f, i| {
+            root.* = @intCast(i);
+            size += f.insts.len;
         }
-        std.mem.sortUnstable(u32, ids[0..measured], funcs, hotter);
-        return .{ .ids = ids };
+        if (measured != 0) std.mem.sortUnstable(u32, roots, funcs, hotter);
+
+        // Postorder without recursion. An address use also rules out sole use.
+        const Edges = @import("remap.zig").Edges;
+        const Frame = struct { id: u32, edges: Edges };
+        const stack = try a.alloc(Frame, funcs.len);
+        const seen = try l1.DenseBitset.init(a, funcs.len);
+        var n: usize = 0;
+        for (roots) |root| {
+            if (seen.get(root)) continue;
+            seen.set(root);
+            stack[0] = .{ .id = root, .edges = .{ .ops = funcs[root].insts.items(.op) } };
+            var depth: usize = 1;
+            while (depth != 0) {
+                const top = &stack[depth - 1];
+                if (top.edges.next(true)) |site| {
+                    const f = &funcs[top.id];
+                    const id = f.insts.items(.aux)[site];
+                    if (id >= funcs.len) continue;
+                    uses[id] +|= 1;
+                    if (seen.get(id) or f.insts.items(.op)[site] != .call) continue;
+                    seen.set(id);
+                    stack[depth] = .{ .id = id, .edges = .{ .ops = funcs[id].insts.items(.op) } };
+                    depth += 1;
+                } else {
+                    ids[n] = top.id;
+                    n += 1;
+                    depth -= 1;
+                }
+            }
+        }
+        std.debug.assert(n == funcs.len);
+        return .{ .ids = ids, .uses = uses, .size = size };
     }
 
     fn at(order: CallOrder, rank: usize) usize {
-        return if (order.ids.len == 0) rank else order.ids[rank];
+        return order.ids[rank];
     }
 };
 
@@ -332,11 +365,9 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
 
     const last_use = try scratch.alloc(usize, if (specialize and team != null) n_fns else 0);
     @memset(last_use, 0);
-    const order = try CallOrder.init(scratch, module.functions.items, measured);
     const graphs = if (work) |w| w.graphs[0..n_fns] else try scratch.alloc(?Graph, n_fns);
     var silent: ?l1.DenseBitset = null;
-    for (0..n_fns) |rank| {
-        const i = order.at(rank);
+    for (0..n_fns) |i| {
         const f = &module.functions.items[i];
         if (work) |w| if (!w.active[i]) continue;
         graphs[i] = null;
@@ -354,7 +385,13 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
             total += 1;
         }
         if (f.attrs.inlining != .never) graphs[i] = classify(f, i);
-        if (last_use.len != 0) {
+    }
+    const order = try CallOrder.init(scratch, module.functions.items, measured);
+    var budget = @max(call_graph.growth_limit, order.size / 2);
+    if (work) |w| budget = w.program_remaining orelse budget;
+    if (last_use.len != 0) {
+        for (order.ids, 0..) |i, rank| {
+            const f = &module.functions.items[i];
             var edges = @import("remap.zig").Edges{ .ops = f.insts.items(.op) };
             while (edges.next(false)) |site| {
                 const target = f.insts.items(.aux)[site];
@@ -376,6 +413,9 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (insts.len > 8192) continue;
         var stable = true;
         var added: usize = 0;
+        var available = @min(budget, call_graph.growth_limit);
+        if (work) |w| available = @min(available, w.remaining[id]);
+        const initial = available;
         var selected: std.ArrayList(u16) = .empty;
         var edges = @import("remap.zig").Edges{ .ops = insts.items(.op) };
         while (edges.next(false)) |i| {
@@ -392,17 +432,21 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
             if (graphs[target]) |g| if (g.call != NONE) {
                 stable = false;
             };
-            added += module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
+            const raw = module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
+            const charge = @max(1, raw);
+            if (charge > available or insts.len + added + raw > 8192) continue;
+            available -= charge;
+            added += raw;
             try selected.append(scratch, @intCast(i));
-            if (added > call_graph.growth_limit) break;
         }
         // Appending variants may relocate Function records, but never their SSA columns.
         const caller = &module.functions.items[id];
-        if (selected.items.len == 0 or added > call_graph.growth_limit or caller.insts.len + added > 8192) continue;
+        if (selected.items.len == 0) continue;
+        const spent = initial - available;
+        budget -= spent;
         if (work) |w| {
-            const charge: u16 = @intCast(@max(1, added));
-            if (charge > w.remaining[id]) continue;
-            w.remaining[id] -= charge;
+            w.remaining[id] -= @intCast(spent);
+            w.program_remaining = budget;
         }
         // Only defer callers that cannot themselves be read by a later
         // inline or specialization. Graphs with calls may change before
