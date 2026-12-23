@@ -1309,7 +1309,9 @@ fn char_matches(expected: char, actual: char, case_insensitive: bool) -> bool {
 
 #[inline]
 fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    let letter = (b | 0x20).wrapping_sub(b'a') < 26;
+    let digit = b.wrapping_sub(b'0') < 10;
+    letter | digit | (b == b'_')
 }
 
 #[inline]
@@ -1379,5 +1381,12 @@ fn try_fill_vec<T: Copy, A: Allocator>(
             out.try_push(value).map_err(|r| RegexError::alloc(r.why))?;
         }
         Ok(())
+    }
+}
+
+#[test]
+fn word_byte_matches_ascii_for_all_bytes() {
+    for byte in 0..=u8::MAX {
+        assert_eq!(is_word_byte(byte), byte.is_ascii_alphanumeric() || byte == b'_');
     }
 }
