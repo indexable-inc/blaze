@@ -8,7 +8,7 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const blaze = args[1];
-    var paths: [15][]const u8 = undefined;
+    var paths: [18][]const u8 = undefined;
     for (&paths, args[2..]) |*path, arg| path.* = arg;
     for ([_]bool{ true, false }) |quit| {
         var client = try Client.start(a, init.io, .{ .package = null, .read = &paths }, blaze);
@@ -17,6 +17,19 @@ pub fn main(init: std.process.Init) !void {
         try checked;
         try expect(code == 0);
     }
+    var broken = try Client.start(a, init.io, .{ .package = null }, blaze);
+    const result = malformed(&broken);
+    const exit = try broken.close();
+    try result;
+    try expect(exit != 0);
+}
+
+fn malformed(client: *Client) !void {
+    const wire = @import("project/live_wire.zig");
+    try wire.write(client.input, &.{ 255, 255, 255, 255 });
+    try expect(try client.frame.receive(client.output));
+    try expect(try client.frame.tag(wire.Status) == .broken_frame);
+    try expect(!try client.frame.receive(client.output));
 }
 
 fn exercise(client: *Client, paths: []const []const u8, quit: bool) !void {
@@ -29,6 +42,16 @@ fn exercise(client: *Client, paths: []const []const u8, quit: bool) !void {
         try expect((try client.run(paths[2], &.{}, .{})).status == .crash);
         try expect((try client.run(paths[3], &.{}, .{ .cpu_ms = 100 })).status == .cpu);
         try expect((try client.run(paths[4], &.{}, .{ .output = 2 })).status == .output_limit);
+        try expect((try client.run(paths[4], &.{}, .{ .output = 3 })).status == .output_limit);
+        try expect((try client.run(paths[4], &.{}, .{ .memory = 1 })).status == .memory);
+        try expect((try client.run(paths[4], &.{.{ .id = 1, .size = 1, .alignment = 3 }}, .{})).status == .slots);
+        try expect((try client.run(paths[0], &.{}, .{})).status == .module);
+        try expect((try client.run(paths[15], &.{}, .{})).status == .crash);
+        try expect((try client.run(paths[16], &.{}, .{})).status == .threads);
+        const threaded = try client.run(paths[17], &.{}, .{});
+        if (@import("builtin").os.tag == .linux) {
+            try expect(threaded.status == .panic_cell);
+        } else try expect(threaded.status == .threads);
         const state = try client.state();
         try expect(state.status == .ok and state.depth == 1 and state.slots.len == 1);
         try expect(state.slots[0].size == 16 and state.slots[0].alignment == 64);

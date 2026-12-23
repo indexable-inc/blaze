@@ -220,8 +220,8 @@ fn liveHostTest(b: *std.Build, target: std.Build.ResolvedTarget, sources: std.Bu
     const driver = b.createModule(.{ .root_source_file = b.path("src/live_host_test.zig"), .target = target, .imports = &.{sources}, .link_libc = true });
     const run = b.addRunArtifact(b.addExecutable(.{ .name = "live-host-test", .root_module = driver }));
     run.addArtifactArg2(exe, .{ .make_absolute = true });
-    const Fixture = enum { first, fail, crash, loop, increment };
-    for ([_]Fixture{ .first, .fail, .crash, .loop, .increment }) |which| {
+    const Fixture = enum { first, fail, crash, loop, increment, killed, forks, threads };
+    for ([_]Fixture{ .first, .fail, .crash, .loop, .increment, .killed, .forks, .threads }) |which| {
         const module = b.createModule(.{ .root_source_file = b.path("test/live_cell.zig"), .target = target, .optimize = .small, .link_libc = true });
         const options = b.addOptions();
         options.addOption(Fixture, "which", which);
