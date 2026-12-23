@@ -110,6 +110,12 @@ pub const Persistent = struct {
     }
 };
 
+// Workers allocate scratch that the caller frees. The SMP allocator can strand
+// those pages on the caller's free list for the lifetime of a session.
+fn scratchBacking() A {
+    return if (active != null) std.heap.c_allocator else general;
+}
+
 fn acquire(io: Io) !pool.SharedPoolLease {
     if (active) |x| return .{ .pool = x.lease.pool, .from = .borrowed };
     return pool.acquirePool(io, try threads());
@@ -195,7 +201,7 @@ const Records = struct {
         x.units = chosen.items;
         if (x.o.graphs) return null;
         x.asked = try a.alloc(rust_world.Asked, x.units.len);
-        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = general, .c = p.plan.built[i].?, .dir = units[i].package.dir, .read = files.again };
+        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = scratchBacking(), .c = p.plan.built[i].?, .dir = units[i].package.dir, .read = files.again };
         return .{ .of = x, .run = each };
     }
 
@@ -225,7 +231,7 @@ const Opened = struct {
 };
 
 fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Loaded {
-    const backing = general;
+    const backing = scratchBacking();
     const opened = try openQueries(a, io, shared, given, target, workers, w, how);
     errdefer if (opened.library) |l| done(l, w, false);
     errdefer if (opened.program) |p| p.close();
@@ -263,7 +269,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
 }
 
 fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Opened {
-    const backing = general;
+    const backing = scratchBacking();
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
     const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
@@ -457,7 +463,7 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
 
 /// `stays`: see `BuildOptions`.
 pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, rows: ?*Rows, stays: bool) !u8 {
-    var arena: Arena = .init(general);
+    var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try acquire(io);
@@ -593,7 +599,7 @@ test "project.commands what blaze world is asked" {
 /// One crate of a package, or of each member of a workspace, as records for a database, see `rust/world/`. All of it is written even where something is wrong
 /// or was not checked; then the answer is that of `check`. `o.graphs`: its checked bodies in their place.
 pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    var arena = std.heap.ArenaAllocator.init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try acquire(io);
@@ -884,7 +890,7 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
 }
 
 pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, rows: ?*Rows) !u8 {
-    var arena: Arena = .init(general);
+    var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
     var o = asked.build;

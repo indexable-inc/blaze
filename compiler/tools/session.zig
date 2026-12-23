@@ -15,6 +15,7 @@ fn ask(a: A, input: std.Io.File, r: *std.Io.Reader, i: usize, question: S, args:
     try input.writeStreamingAll(io, &size);
     try input.writeStreamingAll(io, bytes);
     const n = std.mem.readInt(u32, try r.takeArray(4), .little);
+    try t.expect(n <= r.buffer.len);
     const h = try std.json.parseFromSliceLeaky(Header, a, try r.take(n), .{});
     try t.expectEqual(i, h.id);
     return h;
@@ -24,6 +25,7 @@ fn compare(a: A, input: std.Io.File, r: *std.Io.Reader, i: usize, question: S, a
     const h = try ask(a, input, r, i, question, args);
     const fresh = try std.process.run(a, io, .{ .argv = try std.mem.concat(a, S, &.{ &.{ exe, question }, args }) });
     try t.expectEqual(fresh.term.exited, h.status);
+    if (i / 2 % 10 != 6) try t.expectEqual(0, h.status);
     for (h.parts, [_]S{ "stdout", "stderr" }, [_]S{ fresh.stdout, fresh.stderr }) |part, kind, want| {
         try t.expectEqualStrings(kind, part.kind);
         const got = try a.alloc(u8, part.length);
@@ -32,13 +34,22 @@ fn compare(a: A, input: std.Io.File, r: *std.Io.Reader, i: usize, question: S, a
     }
 }
 
-fn rss(a: A, pid: std.posix.pid_t) !usize {
+// Clean pages from library images can enter and leave RSS under system pressure.
+fn footprint(a: A, pid: std.posix.pid_t) !usize {
+    if (@import("builtin").os.tag == .macos) {
+        const result = try std.process.run(a, io, .{ .argv = &.{ "footprint", "-f", "bytes", "-p", try std.fmt.allocPrint(a, "{d}", .{pid}) } });
+        if (!result.term.success()) return error.NoFootprint;
+        const mark = "Footprint: ";
+        const start = (std.mem.find(u8, result.stdout, mark) orelse return error.NoFootprint) + mark.len;
+        var words = std.mem.tokenizeScalar(u8, result.stdout[start..], ' ');
+        return try std.fmt.parseInt(usize, words.next() orelse return error.NoFootprint, 10) / 1024;
+    }
     const result = try std.process.run(a, io, .{ .argv = &.{ "ps", "-o", "rss=", "-p", try std.fmt.allocPrint(a, "{d}", .{pid}) } });
     if (!result.term.success()) return error.NoResidentSize;
     return std.fmt.parseInt(usize, std.mem.trim(u8, result.stdout, " \t\r\n"), 10);
 }
 
-test "session matches fresh commands after edits and bounds resident memory" {
+test "session matches fresh commands after edits and bounds memory after warmup" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var child = try std.process.spawn(io, .{ .argv = &.{ exe, "session" }, .stdin = .pipe, .stdout = .pipe });
@@ -60,7 +71,7 @@ test "session matches fresh commands after edits and bounds resident memory" {
         const step = i / 2 % 10;
         const version: u8 = if (step == 8) 2 else 1;
         try dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = try std.fmt.allocPrint(a, "[package]\nname='{s}'\nversion='0.0.{d}'\nedition='2021'\n[features]\nx=[]\n", .{ name, version }) });
-        const body = try std.fmt.allocPrint(a, "pub fn value() -> {s} {{ {d} }}\n", .{ if (step == 2) "u32" else "u8", if (step == 0 or step == 7 or step >= 8) @as(u8, 1) else seed.random().int(u8) });
+        const body = try std.fmt.allocPrint(a, "pub fn value() -> {s} {{ {d} }}\n", .{ if (step == 2) "u32" else "u8", if (step == 0 or step == 7 or step == 8) @as(u8, 1) else if (step == 9) @as(u8, 2) else seed.random().intRangeAtMost(u8, 3, 255) });
         const code: S = switch (step) {
             3, 4 => blk: {
                 try dir.writeFile(io, .{ .sub_path = "src/item.rs", .data = body });
@@ -91,10 +102,10 @@ test "session matches fresh commands after edits and bounds resident memory" {
             for (h.parts) |part| try r.discardAll(part.length);
         }
         if (i % 100 == 99 and i >= 199) {
-            const kb = try rss(a, child.id.?);
+            const kb = try footprint(a, child.id.?);
             if (i == 199) baseline = kb;
             std.debug.print("{d} questions {d} KiB\n", .{ i + 1, kb });
-            try t.expect(kb <= baseline + 32768);
+            try t.expect(kb <= baseline + 4096);
         }
     }
     child.stdin.?.close(io);
