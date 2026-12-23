@@ -1,5 +1,5 @@
-//! Snapshot tests, in place of the expect-test crate and with its behaviour: `expect![[r#"..."#]]`
-//! holds the expected text in the test's own source, `expect_file!["x.txt"]` in a file beside
+//! [`expect_text`] keeps the expected text in the test's own source and
+//! `expect_file!["x.txt"]` in a file beside
 //! it, and a run with `UPDATE_EXPECT=1` set rewrites each one that differs to what the test saw
 //! instead of failing.
 //!
@@ -34,25 +34,11 @@ You can update all snapshot tests by running:
 
     env UPDATE_EXPECT=1 blaze test
 
-To update a single test, place the cursor on `expect` token and use `run` feature of rust-analyzer.
+To update a single test, place the cursor on `expect_text` call and use `run` feature of rust-analyzer.
 ";
 
 fn update_expect() -> bool {
     std::env::var_os("UPDATE_EXPECT").as_deref() == Some(std::ffi::OsStr::new("1"))
-}
-
-/// An expected text written in the test's source: `expect![[r#"..."#]]`, `expect!["..."]` or
-/// `expect![[]]`.
-#[macro_export]
-macro_rules! expect {
-    [$data:literal] => { $crate::expect![[$data]] };
-    [[$data:literal]] => { $crate::Expect {
-        position: $crate::expect::Position { file: file!(), line: line!(), column: column!() },
-        data: $data,
-        indent: true,
-    } };
-    [] => { $crate::expect![[""]] };
-    [[]] => { $crate::expect![[""]] };
 }
 
 /// An expected text in a file, its path relative to the test's source file.
@@ -64,7 +50,7 @@ macro_rules! expect_file {
     } };
 }
 
-/// What `expect!` makes; see the module's text.
+/// A snapshot with explicit source coordinates for legacy inline assertions.
 #[derive(Debug)]
 pub struct Expect {
     #[doc(hidden)]
