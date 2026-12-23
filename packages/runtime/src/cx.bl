@@ -12,12 +12,12 @@
 //!   came from ([`crate::Io::trace`]), never into a global one.
 //! - The frame: the task's bump allocator ([`blaze_mem::Frame`]), freed whole when the task
 //!   and every context made from it are gone.
-//! - The one wait ([`Cx::wait`]): every call in runtime that waits (IO, sleeps) waits through it,
+//! - The one wait ([`Io::wait`]): every call in runtime that waits (IO, sleeps) waits through it,
 //!   until the deadline, ending ready or in [`Stopped::Deadline`] or [`Stopped::Cancelled`].
 //! - Effects: what only reads the context ([`Cx::deadline`], [`Cx::name`],
 //!   [`Cx::cancelled`], [`Cx::check`]) is `#[blaze::noalloc]` and `#[blaze::nonblocking]`,
 //!   checked: the one line a long computation calls never waits and never allocates.
-//!   [`Cx::span`] and [`Cx::event`] take the world's lock to record, and [`Cx::wait`] is the
+//!   [`Cx::span`] and [`Cx::event`] take the world's lock to record, and [`Io::wait`] is the
 //!   wait; none of the three is marked.
 //! - Tasks: [`Cx::scope`] makes a scope of tasks, a linear [`Scope`] value joined with
 //!   [`Scope::join`] ([`crate::task`]); [`Cx::scope_with`] runs a closure as one. There is no
@@ -911,7 +911,7 @@ impl Cx {
     pub fn until(&self, deadline: Deadline) -> Cx {
         let deadline = match self.plant {
             Plant::UntilWidens => deadline,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.deadline().min(deadline),
+            Plant::None | Plant::WaitIgnoresDeadline | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => self.deadline().min(deadline),
         };
         Cx { deadline: Some(deadline), ..self.child() }
     }
@@ -987,6 +987,11 @@ impl Cx {
             Some(deadline) => deadline,
             None => Deadline::NEVER,
         }
+    }
+
+    /// A deadline on this context's driver clock, without lending its world.
+    pub fn deadline_after(&self, timeout: core::time::Duration) -> Deadline {
+        Deadline::after(self.io().now(), timeout)
     }
 
     /// The span's name.
@@ -1269,8 +1274,10 @@ impl Cx {
     {
         self.run_with(span_name, handler, request, |ans| ans)
     }
+}
 
-    /// The one wait: the next completion of `tag` from `io`, until this context's deadline.
+impl Io {
+    /// Wait for the next completion of `tag` until the deadline of `cx`.
     /// It ends ready, or with [`Stopped::Cancelled`] once the scope is cancelled, or
     /// [`Stopped::Deadline`] once the deadline passes on the driver's clock, or
     /// [`Stopped::Stalled`] if the driver keeps answering early (rule bounded-progress). A
@@ -1281,10 +1288,12 @@ impl Cx {
     ///
     /// In S1's `Inline` layout it polls the driver on the calling thread ([`Io::poll`]); a
     /// fiber layout parks the task here instead.
-    pub(crate) fn wait(&self, io: &Io, tag: Tag, ends: Ends) -> Result<Done, Stopped> {
-        self.charged(io, self.span, None, || self.wait_now(io, tag, ends))
+    pub fn wait(&self, cx: &Cx, tag: Tag, ends: Ends) -> Result<Done, Stopped> {
+        cx.charged(self, cx.span, None, || cx.wait_now(self, tag, ends))
     }
+}
 
+impl Cx {
     /// Waits for any tag in `tags` to complete, returning `(index, done)` for the first ready
     /// op, or `Err(stopped)` without abandoning any tag (so linear callers can finish or cancel
     /// every still-in-flight `Pending` explicitly).
@@ -1368,7 +1377,7 @@ impl Cx {
     fn wait_now(&self, io: &Io, tag: Tag, ends: Ends) -> Result<Done, Stopped> {
         let deadline = match self.plant {
             Plant::WaitIgnoresDeadline => Deadline::NEVER,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.deadline(),
+            Plant::None | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => self.deadline(),
         };
         self.waits();
         let mut idle = 0;
@@ -1419,7 +1428,7 @@ impl Cx {
     /// The one wait, for a condition runtime keeps itself rather than a completion of the
     /// driver's (bytes in an in-memory pipe, a key the simulated terminal will send): until
     /// `ready` gives a value, or this context's deadline or cancellation, with the same typed
-    /// stops as [`Cx::wait`]. `ready` is asked before each poll of the driver.
+    /// stops as [`Io::wait`]. `ready` is asked before each poll of the driver.
     ///
     /// In S1's `Inline` layout nothing else runs while a task waits, so a condition only
     /// another task could make true ends here at the deadline; a fiber layout parks the task
@@ -1438,7 +1447,7 @@ impl Cx {
     fn wait_for_now<T>(&self, io: &Io, mut ready: impl FnMut() -> Option<T>) -> Result<T, Stopped> {
         let deadline = match self.plant {
             Plant::WaitIgnoresDeadline => Deadline::NEVER,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.deadline(),
+            Plant::None | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => self.deadline(),
         };
         self.waits();
         let mut idle = 0;

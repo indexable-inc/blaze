@@ -49,7 +49,7 @@ impl Opener {
 
     /// Only URLs of the scheme `scheme`, if this opens them already.
     pub fn only(&self, scheme: &Scheme) -> Opener {
-        Opener { io: self.io.clone(), allowed: self.allowed.one(scheme, self.io.plant()) }
+        Opener { io: self.io.clone(), allowed: self.allowed.one(scheme, self.io.control()) }
     }
 
     /// `url` handed to the user's default application for its scheme.

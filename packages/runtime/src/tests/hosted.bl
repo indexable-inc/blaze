@@ -361,8 +361,9 @@ fn local_sockets_beneath_a_directory_connect_and_a_read_only_one_does_not_listen
     let io = sim();
     let cx = root(&io);
     let dir = crate::fs::Fs::need(&io).expect("a file tree").open_dir(&cx, &path("run")).expect("a directory");
-    let local = Local::beneath(&dir);
-    let reader = Local::beneath(&dir.read_only());
+    let net = crate::net::Net::need(&io).expect("network");
+    let local = Local::beneath(&net, &dir).expect("same world");
+    let reader = Local::beneath(&net, &dir.read_only()).expect("same world");
     let refused = match reader.listen(&cx, &path("daemon.sock")) {
         Ok(listener) => {
             let _ = listener.close(&cx);

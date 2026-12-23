@@ -5,6 +5,15 @@ Use a glibc image on Linux ARM64 or x86-64. The host kernel must meet the
 review the [example seccomp profile](docker/seccomp-blaze.json) before using it.
 It also allows io_uring, namespace and mount operations.
 
+Start with `blaze --version` and `blaze --help` under Docker's default profile.
+Neither command needs to start a build. The [archive workflow](/.github/workflows/archive.yml)
+also checks a source file with the example profile, without network access.
+
+On rootless Podman, check the host's SELinux audit log for access denials
+and compare `ulimit -Sl` with `ulimit -Hl` inside the container. SELinux
+can deny an operation that seccomp permits, and a rootless process cannot
+raise its locked-memory limit past the hard limit inherited from the host.
+
 From the Blaze checkout, substitute an image with Blaze installed for `my-builder`
 and the path to your project for `/path/to/project`.
 
