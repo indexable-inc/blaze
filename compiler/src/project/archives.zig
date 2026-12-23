@@ -64,10 +64,10 @@ const Walk = struct {
 
     fn visit(w: *Walk, c: *const names.Crate, missing: *?Missing) !void {
         if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
-        each: for (c.options.links) |text| {
+        each: for (c.unkeyed.links) |text| {
             const wanted = Wanted.parse(text) orelse continue;
             const files = try archiveNames(w.a, w.target, wanted.name);
-            if (wanted.kind == .any or wanted.kind == .static) for (c.options.link_dirs) |dir| for (files) |file| {
+            if (wanted.kind == .any or wanted.kind == .static) for (c.unkeyed.link_dirs) |dir| for (files) |file| {
                 const path = try std.fs.path.join(w.a, &.{ place(dir) orelse continue, file });
                 if ((try w.paths.getOrPut(w.a, path)).found_existing) continue :each;
                 const bytes = Io.Dir.cwd().readFileAlloc(w.io, path, w.a, .limited(1 << 30)) catch |err| switch (err) {

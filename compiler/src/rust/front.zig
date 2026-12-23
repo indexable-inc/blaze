@@ -440,8 +440,19 @@ pub const Plan = struct {
     }
 
     /// By unit: its sources by their path, its configuration, what its script printed and the same of all that it
-    /// depends on. Equal keys build equal crates.
+    /// depends on. Equal keys build equal crates, so who keeps an expanded crate, or an answer about all of one, needs
+    /// these.
     pub fn keys(p: *const Plan, a: A) ![]const Key {
+        return p.digests(a, true);
+    }
+
+    /// The same without what the scripts printed, so an edit that lets one print something else keeps them. Who keeps
+    /// answers piece by piece finds them by these, and compares the expanded crates: see `names/settings.zig`.
+    pub fn asked(p: *const Plan, a: A) ![]const Key {
+        return p.digests(a, false);
+    }
+
+    fn digests(p: *const Plan, a: A, comptime printed: bool) ![]const Key {
         const out = try a.alloc(Key, p.units.len);
         for (p.units, p.needed, out, 0..) |u, need, *key, i| {
             if (!need) {
@@ -472,7 +483,7 @@ pub const Plan = struct {
                 put.text(&h, v.value);
             }
             put.number(&h, if (u.build_script == null) 0 else if (p.missingOutput(i)) 1 else 2);
-            if (u.build_script) |script| if (!p.missingOutput(i)) {
+            if (printed) if (u.build_script) |script| if (!p.missingOutput(i)) {
                 h.update(&p.scripts[script].?.digest);
                 put.text(&h, p.scripts[script].?.out_dir);
             };
@@ -506,8 +517,8 @@ pub const Plan = struct {
         const c = try a.create(Crate);
         c.* = try checked(a, o, p.units[index].triple);
         // It is the plan's.
-        c.options.expander = null;
-        c.options.lane = null;
+        c.unkeyed.expander = null;
+        c.unkeyed.lane = null;
         return c;
     }
     fn texts(a: A, list: []const Str) ![]const Str {

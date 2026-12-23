@@ -48,7 +48,7 @@ fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
 fn testing(c: *const Crate) bool {
-    for (c.options.cfg.flags) |flag| if (eq(flag, "test")) return true;
+    for (c.unkeyed.cfg.flags) |flag| if (eq(flag, "test")) return true;
     return false;
 }
 const Partial = @import("../defs.zig").Partial;
@@ -155,7 +155,7 @@ pub fn settleDerive(c: *Crate, scope: ids.Def, item: Place, at: Place) !?bool {
     }
     const t = c.ast(at.buffer);
     const q = t.as(.path, t.as(.attr, at.node).path);
-    if (c.options.expander != null and q.segments.len == 1 and q.global == .no) {
+    if (c.unkeyed.expander != null and q.segments.len == 1 and q.global == .no) {
         try proc.candidate(c, item, at, entry.value);
     } else try c.fault(at, .gap, entry.value);
     return null;
@@ -216,7 +216,7 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
                 try c.fault(at, .invalid_attribute, name);
                 return .keep;
             }
-            for (c.options.cfg.flags) |flag| if (eq(flag, "contract_checks")) {
+            for (c.unkeyed.cfg.flags) |flag| if (eq(flag, "contract_checks")) {
                 try c.fault(at, .gap, "runtime contract checks");
                 return .keep;
             };
@@ -230,7 +230,7 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
     if (attr.args.start != attr.args.end) try c.fault(at, .invalid_attribute, name);
     // Collection already applies nested cfg before derives run.
     if (kind == .cfg_eval) return .keep;
-    for (c.options.cfg.flags) |flag| if (std.mem.eql(u8, flag, "test")) {
+    for (c.unkeyed.cfg.flags) |flag| if (std.mem.eql(u8, flag, "test")) {
         if (kind != .test_case and t.tag(place.node) != .item_fn) try c.fault(at, .invalid_attribute, name);
         try c.builtins.tests.append(c.a, .{ .place = place, .kind = switch (kind) {
             .@"test" => .unit,
@@ -394,7 +394,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
         const found = try named(c, scope, at);
         slot.* = if (found) |r| builtin(c, at, r) else null;
         // Even without a proc-macro host, wait for imports to identify a refused call.
-        const resolve_macros = c.options.expander != null or @import("../../edition.zig").enabled(.no_user_macros, c.view(at.buffer).tokens.editionAt(@backingInt(t.token(at.node))));
+        const resolve_macros = c.unkeyed.expander != null or @import("../../edition.zig").enabled(.no_user_macros, c.view(at.buffer).tokens.editionAt(@backingInt(t.token(at.node))));
         const imported = macros and resolve_macros and awaited(c, scope, at);
         if (slot.* != null and !last and imported) return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
         const resolved = slot.* orelse {
@@ -404,7 +404,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
             if (!macros or x.inner == .inner or c.proc(at) != null or ((!imported or (last and found == null)) and @import("../attrs.zig").own(c, at))) continue;
             const r = found orelse blk: {
                 if (!last) {
-                    if (c.options.expander == null and c.options.edition != .blaze2027) continue;
+                    if (c.unkeyed.expander == null and c.options.edition != .blaze2027) continue;
                     return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
                 }
                 if (c.options.edition != .blaze2027) continue;
@@ -429,7 +429,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
                 try c.macros.refused_attrs.put(c.work, at, {});
                 continue;
             }
-            if (!declarative and c.options.expander == null) continue;
+            if (!declarative and c.unkeyed.expander == null) continue;
             try c.record(.{ .buffer = at.buffer, .node = x.path }, r);
             if (d.owner() != c.options.id and c.home(d).table.sorts.get(d) == .both) try @import("scope.zig").requireAttribute(c, at);
             if (derived) try c.builtins.attributes.before.put(c.a, at, .{ .scope = scope, .places = try c.a.dupe(Place, places[0..n]) });

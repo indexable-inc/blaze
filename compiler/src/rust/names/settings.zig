@@ -1,0 +1,152 @@
+//! What a crate is given beside its text, in two parts. `Settings` is what the stages after its expansion read, and
+//! `reuse.zig` has all of it in the key of what it keeps. `Unkeyed` is what only the expansion reads, such as what a
+//! build script printed. All that it decided stands in the expanded crate, whose definitions are compared one by one:
+//! a script that prints another value changes what is made from that value, and nothing else.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const cfg = @import("cfg.zig");
+const crate = @import("crate.zig");
+const Options = crate.Options;
+const A = std.mem.Allocator;
+const Str = []const u8;
+
+fn Given(comptime name: Str) type {
+    return @FieldType(Options, name);
+}
+
+pub const Settings = struct {
+    pub const unsaved = .{"read"};
+    /// Not in the key: numbers and stores of this run, and the crates around this one, which have keys of their own.
+    /// Where `printed` counts, `kept.zig` has it with the names of the files.
+    pub const elsewhere = .{ "symbols", "id", "read", "deps", "prelude", "libraries", "again", "shown", "printed" };
+
+    symbols: Given("symbols"),
+    file: Str,
+    name: Str,
+    id: ids.Crate,
+    read: Given("read"),
+    edition: ids.Edition,
+    limit: Given("limit"),
+    program: bool,
+    proc_macro_target: bool,
+    printed: Given("printed"),
+    deps: Given("deps"),
+    prelude: Given("prelude"),
+    libraries: Given("libraries"),
+    harness: bool,
+    published: bool,
+    again: bool,
+    shown: Given("shown"),
+
+    // What the later stages ask of the configuration, each answer by itself. Who needs another adds it here.
+    /// The features of its package.
+    features: []const Str,
+    /// Null for one that does not exist: see `panics`.
+    panic: ?@import("../package/cfg.zig").Panic,
+    /// `+` and the like panic in this crate's code where the result does not fit.
+    overflow: bool,
+    /// `target_os`.
+    os: ?Str,
+    /// The features of the processor that the crate is made for.
+    processor: []const Str,
+    /// The processor swaps sixteen bytes at once.
+    wide_atomics: bool,
+    package_name: Str,
+    package_version: Str,
+
+    pub fn of(a: A, o: Options) A.Error!Settings {
+        var processor: std.ArrayList(Str) = .empty;
+        for (o.cfg.values) |v| if (std.mem.eql(u8, v.key, "target_feature")) try processor.append(a, v.value);
+        const made = .{
+            .features = o.cfg.features,
+            .panic = o.cfg.panic() catch null,
+            .overflow = o.cfg.overflow(),
+            .os = o.cfg.first("target_os"),
+            .processor = @as([]const Str, processor.items),
+            .wide_atomics = for (o.cfg.values) |v| {
+                if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) break true;
+            } else false,
+            .package_name = variable(o, "CARGO_PKG_NAME"),
+            .package_version = variable(o, "CARGO_PKG_VERSION"),
+        };
+        var s: Settings = undefined;
+        inline for (comptime std.meta.fieldNames(Settings)) |name| @field(s, name) = @field(if (comptime @hasField(Options, name)) o else made, name);
+        return s;
+    }
+
+    pub fn panics(s: *const Settings) error{InvalidCfg}!@import("../package/cfg.zig").Panic {
+        return s.panic orelse error.InvalidCfg;
+    }
+
+    fn variable(o: Options, key: Str) Str {
+        return for (o.env) |v| {
+            if (std.mem.eql(u8, v.key, key)) break v.value;
+        } else "";
+    }
+};
+
+/// No key has it, so an answer about the crate must not follow from it. The test below names who may read it.
+pub const Unkeyed = struct {
+    pub const unsaved = .{ "queue", "expander", "lane" };
+
+    source: Given("source"),
+    queue: Given("queue") = null,
+    cfg: cfg.Set,
+    env: Given("env"),
+    outputs: Given("outputs"),
+    without: Given("without"),
+    links: Given("links"),
+    link_dirs: Given("link_dirs"),
+    expander: Given("expander") = null,
+    lane: Given("lane") = null,
+
+    pub fn of(o: Options) Unkeyed {
+        var u: Unkeyed = undefined;
+        inline for (comptime std.meta.fieldNames(Unkeyed)) |name| @field(u, name) = @field(o, name);
+        return u;
+    }
+};
+
+comptime {
+    for (std.meta.fieldNames(Options)) |name| if (@hasField(Settings, name) == @hasField(Unkeyed, name))
+        @compileError("an option is in the key or it is not: " ++ name);
+}
+
+/// To read the crate again.
+pub fn options(c: *const crate.Crate) Options {
+    var o: Options = undefined;
+    inline for (comptime std.meta.fieldNames(Options)) |name| @field(o, name) = @field(if (comptime @hasField(Settings, name)) c.options else c.unkeyed, name);
+    return o;
+}
+
+test "rust.names only these files read what no key has" {
+    const t = std.testing;
+    const readers = [_]struct { file: Str, why: Str }{
+        .{ .file = "all_tests.zig", .why = "runs this test" },
+        .{ .file = "rust/front.zig", .why = "gives it" },
+        .{ .file = "rust/reuse.zig", .why = "has the settings in its key" },
+        .{ .file = "project/recheck.zig", .why = "reads the crate again with an edit" },
+        .{ .file = "project/archives.zig", .why = "links, and looks for the archives in each build" },
+        .{ .file = "rust/world/mod.zig", .why = "shows the configuration to a person" },
+        .{ .file = "ladder/reduce.zig", .why = "makes a smaller program of the same configuration" },
+    };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var dir = try std.Io.Dir.cwd().openDir(t.io, "src", .{ .iterate = true });
+    defer dir.close(t.io);
+    var walk = try dir.walk(arena.allocator());
+    var found: usize = 0;
+    while (try walk.next(t.io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const path = try @import("../paths.zig").slashed(arena.allocator(), entry.path);
+        if (std.mem.startsWith(u8, path, "rust/names/")) continue;
+        const text = try dir.readFileAlloc(t.io, entry.path, arena.allocator(), .limited(4 << 20));
+        if (std.mem.find(u8, text, "unkeyed") == null and std.mem.find(u8, text, "settings.zig") == null) continue;
+        errdefer std.debug.print("{s} reads what a build script printed, and no key says so\n", .{path});
+        for (readers) |r| {
+            if (std.mem.eql(u8, r.file, path)) break;
+        } else return error.ReadWithoutKey;
+        found += 1;
+    }
+    try t.expectEqual(readers.len, found);
+}

@@ -185,7 +185,7 @@ test "rust.mono native two programs share a new instance and save its original r
     for (0..2) |i| {
         const k = try Kept.open(a, t.allocator, &db, &past, @splat(9), &.{}, .{ .pool = pool });
         defer k.close();
-        shared.join(k, .{ .panic = try c.options.cfg.panic(), .target = null, .code = true });
+        shared.join(k, .{ .panic = try c.options.panics(), .target = null, .code = true });
         var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }}, .kept = try k.keeper() };
         try mono.fromDatabase(a, &db, c, pool, &product, null);
         k.watch(product.owners);
