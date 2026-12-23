@@ -943,6 +943,25 @@ test "rust.items two impls are apart if a nested goal refutes one" {
 }
 
 // Every row was run through the pinned rustc.
+test "rust.items a projection with a value from a clause lives as long as that value" {
+    const pre = " trait Exx{type St;} trait Bnx{} struct Inx<'p,X:Exx>{s:&'p X::St} trait Nmx<Y>{} ";
+    inline for (.{
+        .{ "fn f<'p,'s,X:Exx,Z,O:Nmx<Inx<'s,Z>>>(a:&'s Inx<'p,X>,o:O) where 'p:'s,Z:Exx<St=X::St>{}", null },
+        .{ "fn f<'p,'s,X:Exx,Z,O:Nmx<Inx<'s,Z>>>(a:&'s Inx<'p,X>,o:O) where 'p:'s,Z:Exx{}", "E0309" },
+        .{ "fn f<'p,'s,X:Exx,Z,O:Nmx<Inx<'s,Z>>>(a:&'p u8,o:O) where 'p:'s,Z:Exx<St=X::St>{}", "E0309" },
+        .{ "fn f<'s,T,Z,O:Nmx<Inx<'s,Z>>>(a:&'s T,o:O) where Z:Exx<St=T>{}", null },
+        .{ "fn f<'s,T,Z,O:Nmx<Inx<'s,Z>>>(a:&'s u8,o:O) where Z:Exx<St=T>{}", "E0309" },
+        .{ "fn f<'s,T,Z,O:Nmx<Inx<'s,Z>>>(a:&'s u8,o:O) where Z:Exx<St=(T,u8)>{}", "E0309" },
+        .{ "fn f<'s,T,Z,O:Nmx<Inx<'s,Z>>>(a:&'s T,o:O) where Z:Exx<St=(T,u8)>{}", null },
+        .{ "fn f<'s,Z,O:Nmx<Inx<'s,Z>>>(o:O) where Z:Exx<St=u8>{}", null },
+        .{ "fn f<'s,'t,Z,O:Nmx<Inx<'s,Z>>>(o:O) where Z:Exx<St=&'t u8>{}", "E0477" },
+        .{ "fn f<'s,'t:'s,Z,O:Nmx<Inx<'s,Z>>>(o:O) where Z:Exx<St=&'t u8>{}", null },
+        .{ "struct Qx<'s,T,Z:Exx<St=T>>(Inx<'s,Z>,&'s T);", null },
+        .{ "fn f<'s,T,Z,O:Nmx<&'s T>>(a:&'s Inx<'s,Z>,o:O) where Z:Exx<St=T>{}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+// Every row was run through the pinned rustc.
 test "rust.items an impl repeats the lifetime clauses of an associated type" {
     const pre = " struct Cu<'t>(&'t u8); struct Db<'d>(&'d u8); struct Ow<T>(T); trait Pl<'t>{} impl<'t> Pl<'t> for Cu<'t>{} impl<'t> Pl<'t> for u8{} trait Mk{} impl Mk for u8{} trait Ls{type X;} impl Ls for u8{type X=u8;} trait Gn{type C<'t> where Self:'t;} trait Gm{type C<'t>:Mk where Self:'t;} trait Gp{type C<'t>:Pl<'t> where Self:'t;} trait Gz{type C<'t>:Ls<X=u8> where Self:'t;} trait Go{type C<'t>:'t where Self:'t;} trait Gd<'d>{type C<'t>:Mk where 'd:'t;} trait Gt{type C<T>:Mk where T:Mk;} trait Gs{type C<'t> where Self:'t; fn g<'t>(&'t self)->Self::C<'t>;} trait Gy{type C<'t>:?Sized where Self:'t;} ";
     inline for (.{

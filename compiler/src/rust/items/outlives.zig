@@ -102,8 +102,10 @@ fn Checker(comptime Q: type) type {
         at: Def,
         refused: bool = false,
         built: bool = false,
-        /// A projection in a header could be a type that says more.
-        hidden: bool = false,
+        /// The projections in headers and signatures, which could stand for types that say more.
+        hidden: std.AutoArrayHashMapUnmanaged(Term, void) = .empty,
+        /// The projections that a clause gives a value.
+        values: IdMap(Term, Term) = .empty,
         facts: Facts = .empty,
         /// How many of them `close` is through with.
         closed: usize = 0,
@@ -191,7 +193,7 @@ fn Checker(comptime Q: type) type {
                     .adt => |x| for ([_][]const ty.Pred{ try c.q.predicates(x.def), try c.q.inferredOutlives(x.def) }) |list|
                         for (list) |p| try w.declared(p, x.args),
                     .alias => |x| {
-                        if (w.learn) c.hidden = true;
+                        if (w.learn) try c.hidden.put(c.a, t, {});
                         for (try c.q.predicates(x.def)) |p| try w.declared(p, x.args);
                         if (x.kind == .projection) {
                             const tr = c.q.parent(x.def) orelse return error.MissingProjectionParent;
@@ -271,6 +273,10 @@ fn Checker(comptime Q: type) type {
                     else => {},
                 }
                 if ((try w.seen.getOrPut(c.a, t)).found_existing) return t;
+                if (k == .alias) {
+                    const value = try c.valued(t);
+                    if (value != t) return w.visit(value);
+                }
                 switch (k) {
                     .param, .re_param, .re_bound => {
                         w.code = try c.atom(t, w.bound, w.wrong);
@@ -320,10 +326,40 @@ fn Checker(comptime Q: type) type {
                 if (c.closed == c.facts.count()) break;
                 try c.close();
             } else return null;
-            if (c.hidden) return .{ .state = .gap, .text = "outlives evidence behind a projection" };
+            for (c.hidden.keys()) |x| if (try c.tells(x)) return .{ .state = .gap, .text = "outlives evidence behind a projection" };
             if (c.region(t)) return .{ .state = .wrong, .text = wrong };
             return .{ .state = .wrong, .text = if (bound == Term.re_static) "E0310" else "E0309" };
         }
+        /// Whether the projection `x` stands for a type whose lifetimes or arguments a clause could speak of.
+        fn tells(c: *Self, x: Term) anyerror!bool {
+            const t = try c.valued(x);
+            if (c.ts.flags(t).outer != 0) return true;
+            const of = try @import("wf.zig").standsFor(c.q, c.a, c.ts, c.owner, t);
+            const flags = c.ts.flags(of);
+            return c.ts.tag(of) != .alias and c.ts.tag(of) != .param and (flags.has_param or flags.has_region);
+        }
+
+        /// `t` with the value that a clause gives in place of each projection: under `Z: Tr<X = T>`, `Z::X` is `T`.
+        fn valued(c: *Self, t: Term) anyerror!Term {
+            if (!c.built) try c.build();
+            if (c.values.count() == 0 or !c.ts.flags(t).has_alias) return t;
+            var walk: Given = .{ .ts = c.ts, .values = &c.values };
+            return walk.visit(t);
+        }
+        const Given = struct {
+            ts: ty.Types,
+            values: *const IdMap(Term, Term),
+            depth: u32 = 0,
+            pub fn visit(w: *Given, t: Term) anyerror!Term {
+                if (!w.ts.flags(t).has_alias) return t;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
+                w.depth += 1;
+                defer w.depth -= 1;
+                const known = w.values.get(t);
+                return if (known != null and known.? != t) w.visit(known.?) else fold.mapChildren(w.ts, t, w);
+            }
+        };
+
         /// Follows `t: 'x`, `'x: 'y` until the bound appears.
         fn reaches(c: *Self, t: Term, bound: Term) anyerror!bool {
             const a = c.a;
@@ -384,6 +420,19 @@ fn Checker(comptime Q: type) type {
                 if (c.q.kind(d) == .trait) for (try c.q.superPredicates(d)) |p| try c.learn(p);
                 d = c.q.parent(d) orelse break;
             } else return error.PredicateParentDepth;
+            for (c.facts.keys()) |p| switch (c.ts.get(p)) {
+                .is_projection => |x| if (x.regions == 0 and x.term.sort == .ty)
+                    try c.values.put(c.a, try c.ts.make(.{ .alias = .{ .kind = .projection, .def = x.def, .args = x.args } }), x.term.term()),
+                else => {},
+            };
+            if (c.values.count() == 0) return;
+            for (0..c.facts.count()) |i| switch (c.ts.get(c.facts.keys()[i])) {
+                .outlives_ty => |x| {
+                    const of = try c.valued(x.ty);
+                    if (of != x.ty) try c.learn(try outlives.predicate(c.ts, of, x.region));
+                },
+                else => {},
+            };
         }
 
         fn close(c: *Self) anyerror!void {
