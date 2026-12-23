@@ -35,7 +35,7 @@ use blaze_lex::{Cpu, DocStyle, FrontmatterAllowed, LiteralKind, TokenKind, token
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, cap, replace_linear};
 
-fn scratch<'a, T>(alloc: Alloc<'a>) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a> {
+fn scratch<'a, T>(move alloc: Alloc<'a>) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a> {
     LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc))
 }
 
@@ -58,11 +58,11 @@ pub const BUILTIN_MIGRATE_USING_ALLOC: &str = "migrate-using-alloc";
 /// Built-in deterministic multi-pattern codemod rules shipped with `blaze-codemod`
 /// (closed vocabulary, Rule 30).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuiltinRule {
+pub type BuiltinRule {
     /// Mechanically migrates legacy `<A: Allocator>`, `A*`/`B*`, `Frame*`, and `Unmanaged*`
     /// container types and `*_in(..., alloc)` calls onto the canonical zero-stored-allocator
     /// `using alloc: Alloc<'_>` container surface.
-    MigrateUsingAlloc,
+    MigrateUsingAlloc
 }
 
 impl BuiltinRule {
@@ -80,7 +80,7 @@ impl BuiltinRule {
 
     /// Canonical kebab-case CLI/RPC name of this built-in rule.
     #[inline]
-    pub const fn name(self) -> &'static str {
+    pub const fn name(move self) -> &'static str {
         match self {
             Self::MigrateUsingAlloc => BUILTIN_MIGRATE_USING_ALLOC,
         }
@@ -97,39 +97,39 @@ pub fn builtin_rule(name: &str) -> Result<RuleKind<'static>, CodemodError> {
 
 /// Rewrite rule evaluated over a single Rust source file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RuleKind<'a> {
+pub type RuleKind<'a> {
     /// Syntax-aware token pattern rewrite supporting `$x`/`$ident`, `$lit`, and `$...args`.
-    TokenPattern {
+    TokenPattern(
         pattern: &'a str,
         replace: &'a str,
-    },
+    ) |
     /// Token-exact Rust path rename (`a::b::C` -> `x::y::Z`), whitespace/comment-safe around `::`.
-    RenamePath {
+    RenamePath(
         from: &'a str,
         to: &'a str,
-    },
+    ) |
     /// String literal rewrite matching exact text or a prefix (binding `$rest` in `replace_expr`).
-    StringLiteral {
+    StringLiteral(
         match_kind: StringMatch<'a>,
         replace_expr: &'a str,
         skip_attrs: bool,
-    },
+    ) |
     /// Built-in deterministic AST/token migration pass (e.g. `migrate-using-alloc`).
-    Builtin(BuiltinRule),
+    Builtin(BuiltinRule)
 }
 
 /// How [`RuleKind::StringLiteral`] matches decoded Rust string literal values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StringMatch<'a> {
+pub type StringMatch<'a> {
     /// Match string literals whose decoded value equals this exact text.
-    Exact(&'a str),
+    Exact(&'a str) |
     /// Match string literals whose decoded value starts with this prefix, binding the suffix to
     /// `$rest` during replacement expansion.
-    Prefix(&'a str),
+    Prefix(&'a str)
 }
 
 /// One matched rewrite hunk within a file.
-pub struct MatchHunk<A: Allocator> {
+pub type MatchHunk<A: Allocator>(
     /// 1-based line number where the match begins.
     pub line: u32,
     /// Text replacing only the matched byte span.
@@ -139,10 +139,10 @@ pub struct MatchHunk<A: Allocator> {
     pub byte_start: usize,
     /// Exclusive end byte offset in the original source.
     pub byte_end: usize,
-}
+)
 
 impl<A: Allocator> fmt::Debug for MatchHunk<A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MatchHunk")
             .field("line", &self.line)
             .field("replacement", &self.replacement.as_str())
@@ -153,7 +153,7 @@ impl<A: Allocator> fmt::Debug for MatchHunk<A> {
 }
 
 impl<A: Allocator> PartialEq for MatchHunk<A> {
-    fn eq(&self, other: &Self) -> bool {
+    fn eq(self, other: &Self) -> bool {
         self.line == other.line
             && self.lines == other.lines
             && self.replacement.as_str() == other.replacement.as_str()
@@ -165,13 +165,14 @@ impl<A: Allocator> PartialEq for MatchHunk<A> {
 impl<A: Allocator> Eq for MatchHunk<A> {}
 
 /// Source-ordered matches sharing one immutable copy of the original source.
-pub struct MatchHunks<A: Allocator> {
+pub type MatchHunks<A: Allocator>(
     source: String<A>,
     entries: Vec<MatchHunk<A>>,
-}
+)
 
 impl<A: Allocator> Drop for MatchHunks<A> {
-    fn drop(&mut self) {
+    #[blaze::consumes]
+    fn drop(mut self) {
         // Both buffers are built from the same grant. Release entries before the source.
         let owner = Erased::new(self.source.allocator());
         replace_linear(&mut self.entries, Vec::new()).drop_with(owner.handle());
@@ -180,13 +181,13 @@ impl<A: Allocator> Drop for MatchHunks<A> {
 
 impl<A: Allocator> MatchHunks<A> {
     /// Borrow the matches in source order without copying their replacements.
-    pub fn as_slice(&self) -> &[MatchHunk<A>] {
+    pub fn as_slice(self) -> &[MatchHunk<A>] {
         self.entries.as_slice()
     }
 
     /// Iterate over each match with its original lines and the three parts of its
     /// rewritten preview (prefix, replacement, suffix), excluding the line ending.
-    pub fn previews(&self) -> impl Iterator<Item = (&MatchHunk<A>, &str, [&str; 3])> {
+    pub fn previews(self) -> impl Iterator<Item = (&MatchHunk<A>, &str, [&str; 3])> {
         let src = self.source.as_str();
         self.as_slice().iter().filter_map(move |hunk| {
             let original = src.get(hunk.lines.clone())?;
@@ -198,7 +199,7 @@ impl<A: Allocator> MatchHunks<A> {
 }
 
 /// Complete rewrite plan for a single Rust source file that had at least one match.
-pub struct FilePlan<A: Allocator> {
+pub type FilePlan<A: Allocator>(
     /// Display path of the file.
     pub path: String<A>,
     /// Non-overlapping match hunks in ascending source order.
@@ -207,10 +208,10 @@ pub struct FilePlan<A: Allocator> {
     pub rewritten: String<A>,
     /// Whether `add_use` inserted a new `use <path>;` line.
     pub added_use: bool,
-}
+)
 
 impl<A: Allocator> fmt::Debug for FilePlan<A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FilePlan")
             .field("path", &self.path.as_str())
             .field("matches", &self.matches.as_slice())
@@ -221,7 +222,7 @@ impl<A: Allocator> fmt::Debug for FilePlan<A> {
 }
 
 impl<A: Allocator> PartialEq for FilePlan<A> {
-    fn eq(&self, other: &Self) -> bool {
+    fn eq(self, other: &Self) -> bool {
         self.path.as_str() == other.path.as_str()
             && self.matches.as_slice() == other.matches.as_slice()
             && self.matches.source.as_str() == other.matches.source.as_str()
@@ -234,47 +235,47 @@ impl<A: Allocator> Eq for FilePlan<A> {}
 
 /// Typed failure returned when compiling or executing a codemod rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CodemodError {
+pub type CodemodError {
     /// Pattern or string prefix/exact input was empty or had no significant tokens.
-    EmptyPattern,
+    EmptyPattern |
     /// A pattern or replacement metavariable was invalid or lacked a required binding.
-    InvalidMetavar { byte_offset: usize },
+    InvalidMetavar(byte_offset: usize) |
     /// A pattern exceeded a matcher bound before completion.
-    PatternLimit { token_index: usize },
+    PatternLimit(token_index: usize) |
     /// The built-in migration exceeded its nesting or scan budget.
-    MigrationLimit,
+    MigrationLimit |
     /// A source or rule exceeds the lexer's 32-bit token length domain.
-    InputTooLong { bytes: usize },
+    InputTooLong(bytes: usize) |
     /// A lexer token length could not be represented as a byte offset.
-    TokenLength { byte_offset: usize, cause: core::num::TryFromIntError },
+    TokenLength(byte_offset: usize, cause: core::num::TryFromIntError) |
     /// Two `$...name` variadic metavariables appeared immediately adjacent in a pattern.
-    AdjacentVariadicMetavar { byte_offset: usize },
+    AdjacentVariadicMetavar(byte_offset: usize) |
     /// A pattern or replacement contained unbalanced delimiters or an open comment or literal.
-    UnbalancedPatternDelimiters,
+    UnbalancedPatternDelimiters |
     /// `RenamePath::from` is not a valid Rust path (`[::]ident(::ident)*`).
-    InvalidPath,
+    InvalidPath |
     /// `RenamePath::to` is empty or whitespace-only.
-    EmptyReplacementPath,
+    EmptyReplacementPath |
     /// `add_use` path is empty or contains no valid Rust path tokens.
-    InvalidUsePath,
+    InvalidUsePath |
     /// Delimiter token index did not point to a balanced opening delimiter (`(`, `[`, `{`).
-    UnbalancedDelimiters { token_index: usize },
+    UnbalancedDelimiters(token_index: usize) |
     /// Span edit had out-of-bounds, inverted, non-UTF-8-boundary, or overlapping byte offsets.
-    InvalidSpanEdit { byte_start: usize, byte_end: usize },
+    InvalidSpanEdit(byte_start: usize, byte_end: usize) |
     /// Built-in rule name was not recognized.
-    UnknownBuiltinRule,
+    UnknownBuiltinRule |
     /// Caller's allocator refused an allocation.
-    Alloc(AllocFailure),
+    Alloc(AllocFailure)
 }
 
 impl From<AllocFailure> for CodemodError {
-    fn from(err: AllocFailure) -> Self {
+    fn from(move err: AllocFailure) -> Self {
         Self::Alloc(err)
     }
 }
 
 impl fmt::Display for CodemodError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyPattern => f.write_str("codemod pattern is empty"),
             Self::InvalidMetavar { byte_offset } => {
@@ -326,8 +327,8 @@ impl core::error::Error for CodemodError {}
 /// zero source files are scanned.
 pub fn validate_rule<A: Allocator + Copy>(
     rule: &RuleKind<'_>,
-    add_use: Option<&str>,
-    alloc: A,
+    move add_use: Option<&str>,
+    move alloc: A,
 ) -> Result<(), CodemodError> {
     if let Some(raw_use) = add_use {
         normalize_use_path(raw_use)?;
@@ -356,7 +357,7 @@ pub fn validate_rule<A: Allocator + Copy>(
 pub fn apply_migrate_using_alloc_in<A: Allocator + Copy>(
     path: &str,
     src: &str,
-    alloc: A,
+    move alloc: A,
 ) -> Result<Option<FilePlan<A>>, CodemodError> {
     apply_rule_to_file_in(path, src, &RuleKind::Builtin(BuiltinRule::MigrateUsingAlloc), None, alloc)
 }
@@ -367,8 +368,8 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
     path: &str,
     src: &str,
     rule: &RuleKind<'_>,
-    add_use: Option<&str>,
-    alloc: A,
+    move add_use: Option<&str>,
+    move alloc: A,
 ) -> Result<Option<FilePlan<A>>, CodemodError> {
     let normalized_use = match add_use {
         Some(raw) => Some(normalize_use_path(raw)?),
@@ -385,7 +386,7 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
                 with_token_pattern(pattern, replace, |compiled| {
                     let tokens = tokenize_source(src, grant)?;
                     with alloc = grant {
-                        find_token_pattern_edits(src, tokens.as_slice(), compiled, &mut edits, output)
+                        find_token_pattern_edits(src, tokens.as_slice(), move compiled, &mut edits, output)
                     }
                 })?;
             }
@@ -395,7 +396,7 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
                     let labels = argument_labels(src, tokens.as_slice(), grant)?;
                     with alloc = grant {
                         find_rename_path_edits(
-                            src, tokens.as_slice(), labels.as_slice(), path_pat, to.trim(), &mut edits, output,
+                            src, tokens.as_slice(), labels.as_slice(), move path_pat, to.trim(), &mut edits, output,
                         )
                     }
                 })?;
@@ -460,8 +461,8 @@ pub fn format_plan_text_into<A: Allocator>(
         }
         for (hunk, original, rewritten) in plan.matches.previews() {
             writeln!(out, "{}:{}", plan.path.as_str(), hunk.line)?;
-            write_prefixed_lines(out, "  - ", &[original])?;
-            write_prefixed_lines(out, "  + ", &rewritten)?;
+            write_prefixed_lines(mut out, "  - ", &[original])?;
+            write_prefixed_lines(mut out, "  + ", &rewritten)?;
         }
         if plan.added_use {
             writeln!(out, "{}: (+use)", plan.path.as_str())?;
@@ -521,7 +522,7 @@ pub fn format_plan_json_into<A: Allocator>(
             out.write_char(',')?;
         }
         out.write_str("{\"path\":")?;
-        write_json_str(out, &[plan.path.as_str()])?;
+        write_json_str(mut out, &[plan.path.as_str()])?;
         write!(
             out,
             ",\"added_use\":{},\"match_count\":{},\"hunks\":[",
@@ -537,9 +538,9 @@ pub fn format_plan_json_into<A: Allocator>(
                 "{{\"line\":{},\"byte_start\":{},\"byte_end\":{},\"old_line\":",
                 hunk.line, hunk.byte_start, hunk.byte_end
             )?;
-            write_json_str(out, &[original])?;
+            write_json_str(mut out, &[original])?;
             out.write_str(",\"new_line\":")?;
-            write_json_str(out, &rewritten)?;
+            write_json_str(mut out, &rewritten)?;
             out.write_char('}')?;
         }
         out.write_str("]}")?;
@@ -554,7 +555,7 @@ pub fn format_plan_json_into<A: Allocator>(
 /// One non-trivia Rust token from [`blaze_lex::tokenize`] with precomputed delimiter matching
 /// and attribute membership (`#[...]` / `#![...]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SignificantToken {
+pub type SignificantToken(
     /// Lexical kind reported by [`blaze_lex`].
     pub kind: TokenKind,
     /// Inclusive start byte offset in the original source.
@@ -568,52 +569,52 @@ pub struct SignificantToken {
     pub in_attr: bool,
     /// Whether this token continues the preceding punctuation operator.
     pub joint_with_prev: bool,
-}
+)
 
 impl SignificantToken {
     /// Returns the original source slice covered by this token.
     #[inline]
-    pub fn text<'s>(self, src: &'s str) -> &'s str {
+    pub fn text<'s>(move self, src: &'s str) -> &'s str {
         src.get(self.start..self.end).unwrap_or("")
     }
 
     /// Returns `true` when this token is an opening delimiter with a resolved matching close.
     #[inline]
-    pub const fn has_matching_close(self) -> bool {
+    pub const fn has_matching_close(move self) -> bool {
         self.matching_close != usize::MAX
     }
 }
 
 // Private rewrite metadata indexed alongside the public token slice.
 #[derive(Clone, Copy)]
-struct LexTok {
+type LexTok(
     is_argument_label: bool,
-}
+)
 
 /// One byte-span replacement to splice into a source string via [`splice_span_edits`].
-pub struct SpanEdit<A: Allocator> {
+pub type SpanEdit<A: Allocator>(
     /// Inclusive start byte offset in the original source.
     pub byte_start: usize,
     /// Exclusive end byte offset in the original source.
     pub byte_end: usize,
     /// Replacement text inserted in place of `byte_start..byte_end`.
     pub replacement: String<A>,
-}
+)
 
 type Edit<A> = SpanEdit<A>;
 
 /// Result of splicing non-overlapping [`SpanEdit`]s into a source string.
-pub struct SpliceOutcome<A: Allocator> {
+pub type SpliceOutcome<A: Allocator>(
     /// Rewritten source string with every edit applied.
     pub rewritten: String<A>,
     /// Line-annotated [`MatchHunk`]s in ascending source order.
     pub hunks: MatchHunks<A>,
-}
+)
 
 /// One argument or parameter span returned by [`split_delimited_args`] /
 /// [`split_top_level_commas`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ArgSpan {
+pub type ArgSpan(
     /// Inclusive start byte offset of the argument's first significant token.
     pub byte_start: usize,
     /// Exclusive end byte offset of the argument's last significant token.
@@ -622,31 +623,31 @@ pub struct ArgSpan {
     pub tok_start: usize,
     /// Exclusive end index in the [`SignificantToken`] slice.
     pub tok_end: usize,
-}
+)
 
 impl ArgSpan {
     /// Returns the trimmed argument source slice from `src`.
     #[inline]
-    pub fn text<'s>(self, src: &'s str) -> &'s str {
+    pub fn text<'s>(move self, src: &'s str) -> &'s str {
         src.get(self.byte_start..self.byte_end).unwrap_or("")
     }
 }
 
 /// Header- and `use`-block-aware insertion site returned by [`find_use_insertion_point`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UseInsertionPoint {
+pub type UseInsertionPoint(
     /// Byte offset in the source where `use <path>;` should be inserted.
     pub offset: usize,
     /// Whether a leading `\n` is needed before `use <path>;`.
     pub leading_newline: bool,
     /// Whether a trailing blank line `\n` should follow `use <path>;\n`.
     pub trailing_newline: bool,
-}
+)
 
 type UseInsertion = UseInsertionPoint;
 
 impl<A: Allocator> SpanEdit<A> {
-    fn borrowed(&self) -> (usize, usize, &str) {
+    fn borrowed(self) -> (usize, usize, &str) {
         (self.byte_start, self.byte_end, self.replacement.as_str())
     }
 }
@@ -660,7 +661,7 @@ impl<A: Allocator> SpanEdit<A> {
 pub fn splice_span_edits<A: Allocator + Copy>(
     src: &str,
     edits: &[SpanEdit<A>],
-    alloc: A,
+    move alloc: A,
 ) -> Result<SpliceOutcome<A>, CodemodError> {
     let owner = Erased::new(alloc);
     let mut hunks = MatchHunks { source: String::new_in(alloc), entries: Vec::new() };
@@ -715,7 +716,7 @@ pub fn splice_span_edits<A: Allocator + Copy>(
 pub fn splice_borrowed_edits<A: Allocator + Copy>(
     src: &str,
     edits: &[(usize, usize, &str)],
-    alloc: A,
+    move alloc: A,
 ) -> Result<String<A>, CodemodError> {
     splice_range(src, 0..src.len(), edits, |edit| *edit, |_, _, _| Ok(()), alloc)
 }
@@ -726,18 +727,18 @@ fn checked_span(src: &str, byte_start: usize, byte_end: usize) -> Result<&str, C
 
 fn splice_range<'a, A: Allocator + Copy, E>(
     src: &str,
-    range: core::ops::Range<usize>,
+    move range: core::ops::Range<usize>,
     edits: &'a [E],
-    view: impl Fn(&'a E) -> (usize, usize, &'a str),
-    mut preview: impl FnMut(usize, usize, &str) -> Result<(), CodemodError>,
-    alloc: A,
+    move view: impl Fn(&'a E) -> (usize, usize, &'a str),
+    move mut preview: impl FnMut(usize, usize, &str) -> Result<(), CodemodError>,
+    move alloc: A,
 ) -> Result<String<A>, CodemodError> {
     if src.get(range.clone()).is_none() {
         return Err(CodemodError::InvalidSpanEdit { byte_start: range.start, byte_end: range.end });
     }
     // The rule engine emits ordered edits. Allocate a permutation only for unsorted input.
     let key = |i: usize| {
-        let (start, end, _) = view(edits.get(i)?);
+        let (start, end, _) = view(&*edits.get(i)?);
         Some((start, end, i))
     };
     let owner = Erased::new(alloc);
@@ -757,7 +758,7 @@ fn splice_range<'a, A: Allocator + Copy, E>(
     for i in 0..edits.len() {
         let invalid = CodemodError::InvalidSpanEdit { byte_start: cursor, byte_end: range.end };
         let index = if order.is_empty() { i } else { *order.as_slice().get(i).ok_or(invalid)? };
-        let (byte_start, byte_end, replacement) = view(edits.get(index).ok_or(invalid)?);
+        let (byte_start, byte_end, replacement) = view(&*edits.get(index).ok_or(invalid)?);
         if byte_start < cursor || byte_end > range.end || src.get(byte_start..byte_end).is_none() {
             return Err(CodemodError::InvalidSpanEdit { byte_start, byte_end });
         }
@@ -783,7 +784,7 @@ fn splice_range<'a, A: Allocator + Copy, E>(
 pub fn split_delimited_args<'a>(
     tokens: &[SignificantToken],
     open_delim_idx: usize,
-    alloc: Alloc<'a>,
+    move alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Vec<ArgSpan>, impl FnOnce(Vec<ArgSpan>) + 'a>, CodemodError> {
     split_delimited_args_impl(None, tokens, open_delim_idx, alloc)
 }
@@ -794,16 +795,16 @@ pub fn split_delimited_args_in<'a>(
     src: &str,
     tokens: &[SignificantToken],
     open_delim_idx: usize,
-    alloc: Alloc<'a>,
+    move alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Vec<ArgSpan>, impl FnOnce(Vec<ArgSpan>) + 'a>, CodemodError> {
     split_delimited_args_impl(Some(src), tokens, open_delim_idx, alloc)
 }
 
 fn split_delimited_args_impl<'a>(
-    src: Option<&str>,
+    move src: Option<&str>,
     tokens: &[SignificantToken],
     open_delim_idx: usize,
-    alloc: Alloc<'a>,
+    move alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Vec<ArgSpan>, impl FnOnce(Vec<ArgSpan>) + 'a>, CodemodError> {
     let Some(&open_tok) = tokens.get(open_delim_idx) else {
         return Err(CodemodError::UnbalancedDelimiters { token_index: open_delim_idx });
@@ -817,7 +818,7 @@ fn split_delimited_args_impl<'a>(
 fn checked_close(
     tokens: &[SignificantToken],
     index: usize,
-    open: SignificantToken,
+    move open: SignificantToken,
     end: usize,
 ) -> Result<usize, CodemodError> {
     let close = open.matching_close;
@@ -853,7 +854,7 @@ fn is_expr_prefix_keyword(word: &str) -> bool {
     )
 }
 
-fn allows_expression_before(before: &[SignificantToken], src: Option<&str>) -> bool {
+fn allows_expression_before(before: &[SignificantToken], move src: Option<&str>) -> bool {
     let Some((prev, prefix)) = before.split_last() else { return true };
     (prev.kind == TokenKind::Ident && src.is_some_and(|s| {
         let word = prev.text(s);
@@ -875,7 +876,7 @@ fn closure_end(
     start: usize,
     pipe: usize,
     end: usize,
-    src: Option<&str>,
+    move src: Option<&str>,
     after_closure: bool,
 ) -> Option<(usize, bool)> {
     let before = tokens.get(start..pipe)?;
@@ -915,7 +916,7 @@ pub fn split_top_level_commas<'a>(
     start_idx: usize,
     end_idx: usize,
     track_angles: bool,
-    alloc: Alloc<'a>,
+    move alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Vec<ArgSpan>, impl FnOnce(Vec<ArgSpan>) + 'a>, CodemodError> {
     split_commas(tokens, start_idx, end_idx, track_angles, None, alloc)
 }
@@ -925,8 +926,8 @@ fn split_commas<'a>(
     start_idx: usize,
     end_idx: usize,
     track_angles: bool,
-    src: Option<&str>,
-    alloc: Alloc<'a>,
+    move src: Option<&str>,
+    move alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Vec<ArgSpan>, impl FnOnce(Vec<ArgSpan>) + 'a>, CodemodError> {
     let mut args = scratch(alloc);
     if tokens.get(start_idx..end_idx).is_none() {
@@ -1035,7 +1036,7 @@ pub fn find_use_insertion_point(src: &str) -> UseInsertionPoint {
 pub fn has_top_level_use<A: Allocator + Copy>(
     src: &str,
     use_path: &str,
-    alloc: A,
+    move alloc: A,
 ) -> Result<bool, CodemodError> {
     let normalized = normalize_use_path(use_path)?;
     contains_top_level_use(src, normalized, alloc)
@@ -1048,7 +1049,7 @@ pub fn has_top_level_use<A: Allocator + Copy>(
 pub fn add_use_idempotent<A: Allocator + Copy>(
     src: &str,
     use_path: &str,
-    alloc: A,
+    move alloc: A,
 ) -> Result<(String<A>, bool), CodemodError> {
     let normalized = normalize_use_path(use_path)?;
     if contains_top_level_use(src, normalized, alloc)? {
@@ -1058,7 +1059,7 @@ pub fn add_use_idempotent<A: Allocator + Copy>(
     Ok((rewritten, true))
 }
 
-fn is_trivia(kind: TokenKind) -> bool {
+fn is_trivia(move kind: TokenKind) -> bool {
     matches!(
         kind,
         TokenKind::Whitespace
@@ -1069,12 +1070,12 @@ fn is_trivia(kind: TokenKind) -> bool {
     )
 }
 
-fn is_doc_comment(kind: TokenKind) -> bool {
+fn is_doc_comment(move kind: TokenKind) -> bool {
     matches!(kind, TokenKind::LineComment { doc_style: Some(_) }
         | TokenKind::BlockComment { doc_style: Some(_), .. })
 }
 
-fn close_for_open(kind: TokenKind) -> Option<TokenKind> {
+fn close_for_open(move kind: TokenKind) -> Option<TokenKind> {
     if kind == TokenKind::OpenParen {
         Some(TokenKind::CloseParen)
     } else if kind == TokenKind::OpenBracket {
@@ -1086,7 +1087,7 @@ fn close_for_open(kind: TokenKind) -> Option<TokenKind> {
     }
 }
 
-fn is_close_delim(kind: TokenKind) -> bool {
+fn is_close_delim(move kind: TokenKind) -> bool {
     matches!(
         kind,
         TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace
@@ -1133,7 +1134,7 @@ fn token_length(len: u32, byte_offset: usize) -> Result<usize, CodemodError> {
 
 fn tokenize_source<'a>(
     src: &str,
-    alloc: Alloc<'a>,
+    move alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Vec<SignificantToken>, impl FnOnce(Vec<SignificantToken>) + 'a>, CodemodError> {
     tokenize_at(src, source_body_offset(src), alloc)
 }
@@ -1143,15 +1144,15 @@ fn tokenize_source<'a>(
 /// `#[...]` / `#![...]` attributes (`in_attr`).
 pub fn tokenize_significant<'a>(
     src: &str,
-    alloc: Alloc<'a>,
+    move alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Vec<SignificantToken>, impl FnOnce(Vec<SignificantToken>) + 'a>, CodemodError> {
     tokenize_at(src, 0, alloc)
 }
 
 fn tokenize_at<'a>(
     src: &str,
-    mut offset: usize,
-    alloc: Alloc<'a>,
+    move mut offset: usize,
+    move alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Vec<SignificantToken>, impl FnOnce(Vec<SignificantToken>) + 'a>, CodemodError> {
     if u32::try_from(src.len()).is_err() {
         return Err(CodemodError::InputTooLong { bytes: src.len() });
@@ -1244,12 +1245,12 @@ fn tokenize_at<'a>(
 }
 
 #[inline]
-fn tok_str<'s>(src: &'s str, tok: SignificantToken) -> &'s str {
+fn tok_str<'s>(src: &'s str, move tok: SignificantToken) -> &'s str {
     src.get(tok.start..tok.end).unwrap_or("")
 }
 
 #[inline]
-fn is_ident_tok(kind: TokenKind) -> bool {
+fn is_ident_tok(move kind: TokenKind) -> bool {
     matches!(kind, TokenKind::Ident | TokenKind::RawIdent)
 }
 
@@ -1264,7 +1265,7 @@ fn is_double_colon(tokens: &[SignificantToken], idx: usize) -> bool {
 fn is_call_paren(src: &str, before: &[SignificantToken]) -> bool {
     let Some((&callee, prefix)) = before.split_last() else { return false };
     if is_ident_tok(callee.kind) {
-        let prefix = match prefix {
+        let prefix = match move prefix {
             [.., dollar, name]
                 if dollar.kind == TokenKind::Dollar && name.kind == TokenKind::Ident => return false,
             [.., dollar, name, colon]
@@ -1314,7 +1315,7 @@ fn is_call_paren(src: &str, before: &[SignificantToken]) -> bool {
 fn argument_labels<'a>(
     src: &str,
     tokens: &[SignificantToken],
-    alloc: Alloc<'a>,
+    move alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Vec<LexTok>, impl FnOnce(Vec<LexTok>) + 'a>, CodemodError> {
     let mut labels = scratch::<LexTok>(alloc);
     with alloc = alloc { labels.try_resize(tokens.len(), LexTok { is_argument_label: false }) }?;
@@ -1402,35 +1403,35 @@ fn argument_labels<'a>(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CaptureKind {
-    Any,
-    IdentOrGroup,
-    Literal,
-    Variadic,
+type CaptureKind {
+    Any |
+    IdentOrGroup |
+    Literal |
+    Variadic
 }
 
 #[derive(Clone, Copy, Debug)]
-enum PatElem<'a> {
-    Literal {
+type PatElem<'a> {
+    Literal(
         kind: TokenKind,
         text: &'a str,
         joint_with_prev: bool,
-    },
-    Capture {
+    ) |
+    Capture(
         slot: usize,
         kind: CaptureKind,
-    },
+    )
 }
 
-enum TemplatePart<'a> {
-    Text(&'a str),
-    Binding(usize),
+type TemplatePart<'a> {
+    Text(&'a str) |
+    Binding(usize)
 }
 
-struct CompiledPattern<'a> {
+type CompiledPattern<'a>(
     elems: &'a [PatElem<'a>],
     template: &'a [TemplatePart<'a>],
-}
+)
 
 // The formatter glues adjacent punctuation. Use the same operator table
 // for matching and for separating the output at newly created boundaries.
@@ -1488,7 +1489,7 @@ fn placeholder<'a>(
 fn rule_tokens<'a>(
     text: &str,
     replacement: bool,
-    alloc: Alloc<'a>,
+    move alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Vec<SignificantToken>, impl FnOnce(Vec<SignificantToken>) + 'a>, CodemodError> {
     let tokens = tokenize_significant(text, alloc)?;
     let bad = CodemodError::UnbalancedPatternDelimiters;
@@ -1534,7 +1535,7 @@ fn rule_tokens<'a>(
 fn with_token_pattern(
     pattern: &str,
     replace: &str,
-    visit: impl FnOnce(CompiledPattern<'_>) -> Result<(), CodemodError>,
+    move visit: impl FnOnce(CompiledPattern<'_>) -> Result<(), CodemodError>,
 ) -> Result<(), CodemodError> using alloc: Alloc<'_> {
     let ptoks = rule_tokens(pattern, false, alloc)?;
     if ptoks.is_empty() {
@@ -1627,7 +1628,7 @@ fn with_token_pattern(
         } else {
             TemplatePart::Text("$")
         };
-        template.try_push(part).map_err(|r| r.why)?;
+        template.try_push(move part).map_err(|r| r.why)?;
         pos = rtoks.as_slice().get(j - 1)
             .ok_or(CodemodError::InvalidMetavar { byte_offset: cur.start })?.end;
     }
@@ -1643,20 +1644,20 @@ fn with_token_pattern(
 // Only alternatives consume stack space. A retry restores the exact binding
 // prefix that was live before the capture. The stack never uses native recursion.
 #[derive(Clone, Copy)]
-struct Choice {
+type Choice(
     pat: usize,
     start: usize,
     end: usize,
     units: usize,
     bound: usize,
-}
+)
 
 #[derive(Clone, Copy)]
-struct Binding {
+type Binding(
     start: usize,
     end: usize,
     used: bool,
-}
+)
 
 fn needs_separator(left: &str, right: &str) -> bool {
     let (Some(a), Some(b)) = (left.chars().next_back(), right.chars().next()) else {
@@ -1686,7 +1687,7 @@ fn needs_separator(left: &str, right: &str) -> bool {
 fn separate_token_edges<A: Allocator + Copy>(
     src: &str,
     edits: &mut [Edit<A>],
-    alloc: A,
+    move alloc: A,
 ) -> Result<(), CodemodError> {
     let mut edits = edits.iter_mut().peekable();
     let mut left = "";
@@ -1758,9 +1759,9 @@ fn preserve_comments<A: Allocator>(
 fn find_token_pattern_edits<A: Allocator + Copy>(
     src: &str,
     tokens: &[SignificantToken],
-    compiled: CompiledPattern<'_>,
+    move compiled: CompiledPattern<'_>,
     edits: &mut Vec<Edit<A>>,
-    output: A,
+    move output: A,
 ) -> Result<(), CodemodError> using alloc: Alloc<'_> {
     let pat = compiled.elems;
     let mut bindings = scratch(alloc);
@@ -1872,7 +1873,7 @@ fn match_pattern_at(
             }
             PatElem::Capture { slot, kind } => {
                 let candidate = Choice { pat: p, start: t, end: t, units: 0, bound: bindings.len() };
-                if let Some(end) = capture_end(tokens, kind, retry.take().unwrap_or(candidate), choices)? {
+                if let Some(end) = capture_end(tokens, kind, retry.take().unwrap_or(candidate), mut choices)? {
                     let lo = tokens.get(t).map_or(src.len(), |tok| tok.start);
                     let hi = if end == t {
                         lo
@@ -1911,11 +1912,11 @@ fn match_pattern_at(
 
 fn capture_end(
     tokens: &[SignificantToken],
-    kind: CaptureKind,
-    choice: Choice,
+    move kind: CaptureKind,
+    move choice: Choice,
     choices: &mut Vec<Choice>,
 ) -> Result<Option<usize>, CodemodError> using alloc: Alloc<'_> {
-    let Choice { start, mut end, mut units, .. } = choice;
+    let Choice { start, mut end, mut units, .. } = move choice;
     let limit = CodemodError::PatternLimit { token_index: start };
     if kind == CaptureKind::Variadic {
         if units > MAX_VARIADIC_TOKENS {
@@ -1973,16 +1974,16 @@ fn capture_end(
 // Rule 2: RenamePath
 // ---------------------------------------------------------------------------
 
-struct PathPattern<'a> {
+type PathPattern<'a>(
     leading_colons: bool,
     segments: &'a [&'a str],
     replacement: &'a [SignificantToken],
-}
+)
 
 fn with_path_pattern(
     from: &str,
     to: &str,
-    visit: impl FnOnce(PathPattern<'_>) -> Result<(), CodemodError>,
+    move visit: impl FnOnce(PathPattern<'_>) -> Result<(), CodemodError>,
 ) -> Result<(), CodemodError> using alloc: Alloc<'_> {
     if to.trim().is_empty() {
         return Err(CodemodError::EmptyReplacementPath);
@@ -2001,7 +2002,7 @@ fn with_path_pattern(
     for &seg in slice.iter().skip(start).step_by(3) {
         segments.try_push(tok_str(from, seg)).map_err(|r| r.why)?;
     }
-    drop(toks);
+    drop(move toks);
     visit(PathPattern {
         leading_colons: start != 0,
         segments: segments.as_slice(),
@@ -2036,10 +2037,10 @@ fn find_rename_path_edits<A: Allocator + Copy>(
     src: &str,
     tokens: &[SignificantToken],
     labels: &[LexTok],
-    pat: PathPattern<'_>,
+    move pat: PathPattern<'_>,
     to: &str,
     edits: &mut Vec<Edit<A>>,
-    output: A,
+    move output: A,
 ) -> Result<(), CodemodError> using alloc: Alloc<'_> {
     let segs = pat.segments;
     let Some(&first_seg) = segs.first() else {
@@ -2146,7 +2147,7 @@ fn find_rename_path_edits<A: Allocator + Copy>(
                 }
                 cursor = token.end;
             }
-            for &extra in dest {
+            for &extra in move dest {
                 replacement.try_push_str("::")?;
                 replacement.try_push_str(tok_str(to, extra))?;
             }
@@ -2171,11 +2172,11 @@ fn find_rename_path_edits<A: Allocator + Copy>(
 fn find_string_literal_edits<A: Allocator + Copy>(
     src: &str,
     tokens: &[SignificantToken],
-    match_kind: StringMatch<'_>,
+    move match_kind: StringMatch<'_>,
     replace_expr: &str,
     skip_attrs: bool,
     edits: &mut Vec<Edit<A>>,
-    output: A,
+    move output: A,
 ) -> Result<(), CodemodError> using alloc: Alloc<'_> {
     let mut decoded = LinearGuard::new(cap::String::new(), move |s| s.drop_with(alloc));
 
@@ -2226,7 +2227,7 @@ fn find_string_literal_edits<A: Allocator + Copy>(
 
 fn decode_rust_string_literal(
     raw: &str,
-    kind: LiteralKind,
+    move kind: LiteralKind,
     out: &mut cap::String,
 ) -> Result<bool, CodemodError> using alloc: Alloc<'_> {
     match kind {
@@ -2373,7 +2374,7 @@ fn decode_rust_string_literal(
 fn expand_string_rest_template<A: Allocator + Copy>(
     template: &str,
     rest: &str,
-    alloc: A,
+    move alloc: A,
 ) -> Result<String<A>, CodemodError> {
     // Lex the template so quotes in comments, chars and byte strings cannot
     // affect interpolation. A standalone capture is itself a string literal.
@@ -2434,7 +2435,7 @@ fn expand_string_rest_template<A: Allocator + Copy>(
 
 fn interpolate_string<A: Allocator>(
     out: &mut String<A>,
-    mut text: &str,
+    move mut text: &str,
     rest: &str,
     raw: bool,
 ) -> Result<(), CodemodError> {
@@ -2450,7 +2451,7 @@ fn interpolate_string<A: Allocator>(
             if tokenize(checked_span(text, 1, text.len())?, FrontmatterAllowed::No, Cpu::BASELINE)
                 .next().is_some_and(|token| token.len == 4)
             {
-                push_rust_escaped_str(out, rest)?;
+                push_rust_escaped_str(mut out, rest)?;
                 text = tail;
                 continue;
             }
@@ -2469,7 +2470,7 @@ fn interpolate_string<A: Allocator>(
                 text = tail;
                 continue;
             }
-            push_rust_escaped_str(out, checked_span(text, 0, ch.len_utf8())?)?;
+            push_rust_escaped_str(mut out, checked_span(text, 0, ch.len_utf8())?)?;
         } else {
             out.try_push(ch)?;
         }
@@ -2518,12 +2519,12 @@ fn normalize_use_path(raw: &str) -> Result<&str, CodemodError> {
     // Validate the import grammar before splicing it verbatim. Depth is
     // sufficient because every group finishes one branch of its parent.
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Position {
-        Start,
-        AfterSeparator,
-        Path,
-        Alias,
-        Complete,
+    type Position {
+        Start |
+        AfterSeparator |
+        Path |
+        Alias |
+        Complete
     }
     let mut position = Position::Start;
     let mut depth = 0usize;
@@ -2576,7 +2577,7 @@ fn normalize_use_path(raw: &str) -> Result<&str, CodemodError> {
 fn contains_top_level_use<A: Allocator + Copy>(
     src: &str,
     use_path: &str,
-    alloc: A,
+    move alloc: A,
 ) -> Result<bool, CodemodError> {
     let owner = Erased::new(alloc);
     let alloc = owner.handle();
@@ -2643,7 +2644,7 @@ fn use_tree_imports(
     tree: &[SignificantToken],
     target_src: &str,
     target: &[SignificantToken],
-    alloc: Alloc<'_>,
+    move alloc: Alloc<'_>,
 ) -> Result<bool, CodemodError> {
     let same = |a: &[SignificantToken], b: &[SignificantToken]| {
         a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| {
@@ -2656,7 +2657,7 @@ fn use_tree_imports(
     // `a::b::{self as C}` imports `a::b as C`. A self leaf replaces
     // the group's final separator, leaving the alias to compare separately.
     let path_len = if let [path @ .., keyword, _] = target
-        && tok_str(target_src, *keyword) == "as"
+        && tok_str(target_src, keyword) == "as"
     {
         path.len()
     } else {
@@ -2820,7 +2821,7 @@ fn find_use_insertion(src: &str) -> UseInsertion {
         loop {
             let t = match pending.take() {
                 Some(tok) => tok,
-                None => next_raw(iter, off)?,
+                None => next_raw(mut iter, mut off)?,
             };
             // Look through outer documentation only to locate the item's
             // terminator. Never insert between a doc attribute and its item.
@@ -2997,7 +2998,7 @@ fn advance_past_line_end(src: &str, from: usize) -> usize {
 fn insert_use_line<A: Allocator + Copy>(
     src: &str,
     use_path: &str,
-    alloc: A,
+    move alloc: A,
 ) -> Result<String<A>, CodemodError> {
     let plan = find_use_insertion(src);
     let extra = use_path.len().saturating_add(10);
@@ -3036,13 +3037,13 @@ fn insert_use_line<A: Allocator + Copy>(
 /// Maximum recursive nesting depth for `migrate-using-alloc` generic/call rewrites (Rule 18).
 const MAX_MIGRATE_DEPTH: usize = 32;
 
-struct LegacyTypeSpec {
+type LegacyTypeSpec(
     legacy: &'static str,
     canonical: &'static str,
     /// When `Some(n)`, truncates non-lifetime generic arguments to at most `n` (stripping a
     /// trailing `<..., A>` allocator parameter on aliases like `HashMap<K, V, A>`).
     max_type_args: Option<usize>,
-}
+)
 
 const LEGACY_TYPE_SPECS: &[LegacyTypeSpec] = &[
     LegacyTypeSpec { legacy: "SmallFrameVec", canonical: "SmallVec", max_type_args: None },
@@ -3108,11 +3109,11 @@ const LEGACY_TYPE_SPECS: &[LegacyTypeSpec] = &[
     LegacyTypeSpec { legacy: "CapFlatSet", canonical: "FlatSet", max_type_args: None },
 ];
 
-struct CallInRewrite {
+type CallInRewrite(
     legacy: &'static str,
     canonical: &'static str,
     min_args: usize,
-}
+)
 
 const ASSOC_IN_REWRITES: &[CallInRewrite] = &[
     CallInRewrite { legacy: "new_in", canonical: "new", min_args: 1 },
@@ -3173,7 +3174,7 @@ fn lookup_call_in(table: &'static [CallInRewrite], ident: &str) -> Option<&'stat
 }
 
 #[inline]
-fn is_lifetime_arg(tokens: &[SignificantToken], arg: ArgSpan) -> bool {
+fn is_lifetime_arg(tokens: &[SignificantToken], move arg: ArgSpan) -> bool {
     arg.tok_end == arg.tok_start + 1
         && tokens
             .get(arg.tok_start)
@@ -3232,7 +3233,7 @@ fn rewrite_migrate_subrange<A: Allocator + Copy>(
     byte_start: usize,
     byte_end: usize,
     depth: usize,
-    output: A,
+    move output: A,
 ) -> Result<String<A>, CodemodError> using alloc: Alloc<'_> {
     let mut sub_edits = scratch(alloc);
     if depth >= MAX_MIGRATE_DEPTH {
@@ -3291,7 +3292,7 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
     end_idx: usize,
     depth: usize,
     edits: &mut Vec<SpanEdit<A>>,
-    output: A,
+    move output: A,
 ) -> Result<(), CodemodError> using alloc: Alloc<'_> {
     let clamped_end = end_idx.min(tokens.len());
     let mut i = start_idx;
@@ -3569,16 +3570,16 @@ mod tests {
     };
 
     #[track_caller]
-    fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
-        match result {
+    fn ok<T, E: core::fmt::Debug>(move result: Result<T, E>) -> T {
+        match move result {
             Ok(value) => value,
             Err(error) => panic!("unexpected error: {error:?}"),
         }
     }
 
     #[track_caller]
-    fn some<T>(value: Option<T>) -> T {
-        match value {
+    fn some<T>(move value: Option<T>) -> T {
+        match move value {
             Some(value) => value,
             None => panic!("expected a value"),
         }
@@ -4353,7 +4354,7 @@ fn paths() {
                 if prefix == "B" && family == "Soa" {
                     assert!(plan.is_none());
                 } else {
-                    let plan = some(plan);
+                    let plan = some(move plan);
                     assert_eq!(plan.matches.as_slice().len(), 1);
                     let rewritten = plan.rewritten.as_str()
                         .strip_prefix("type Items = ")

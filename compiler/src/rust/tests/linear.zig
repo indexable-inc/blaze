@@ -74,7 +74,7 @@ const cases = [_]Case{
     .{ "linear_drop", "fn f(b: bool)->Result<(), i32> { let g = Guard(1); if b { return Ok(()); } close(g); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
     .{ "linear_drop", "fn f(b: bool)->Result<(), i32> { let g = Token(1); if b { return Err(1); } consume(g); Ok(()) }", "match f(true) { Ok(_) => 1, Err(n) => n }" },
     // A place that does not own its contents would lose the value.
-    .{ "linear_lost", "", "let _k = Keep { value: open() }; 0" },
+    .{ "linear_drop", "", "let _k = Keep { value: open() }; 0" },
     .{ "linear_overwrite", "fn set(p: &mut Token) { *p = Token(2); }", "let mut t = open(); set(&mut t); end(t)" },
     .{ null, "fn peek(p: &Token)->i32 { p.0 }", "let t = open(); let n = peek(&t); consume(t); n" },
     .{ "linear_drop", "struct V<T> { p: *const T, o: Owns<T> } fn ends(v: V<Token>)->i32 { 0 }", "0" },
@@ -91,7 +91,7 @@ const instances = [_]Case{
     .{ "conflict", contexts ++ "fn f<T>(h: &mut Heap, value: T) -> &i32 { &h.0 }", "let mut h = Heap(0); *f(&mut h, Buf(1))" },
     .{ "linear_drop", "", "drop(open()); 0" },
     .{ "linear_drop", "", "drop(Wrap { t: open(), n: 1 }); 0" },
-    .{ "linear_lost", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
+    .{ "linear_drop", "fn forget<T>(x: T) { let _k = Keep { value: x }; }", "forget(open()); 0" },
     .{ null, "fn pass<T>(x: T)->T { let y = x; y }", "end(pass(open()))" },
 };
 
@@ -125,6 +125,10 @@ const teardowns = [_]Case{
     // Two could, and none is preferred.
     .{ "linear_context", "", "let mut g = Heap(0); let mut h = Heap(0); let _b = Buf(1); 0" },
     .{ "linear_context", "fn f(g: &Heap, h: &Heap) { let _s = Slot(1); }", "0" },
+    // A hidden binding is no second choice.
+    .{ null, "fn f(h: &Heap) { let h = h; let _s = Slot(1); }", "f(&Heap(0)); 0" },
+    .{ null, "", "let mut g = Heap(0); let mut g = Heap(0); let _b = Buf(1); 0" },
+    .{ "linear_context", "fn f(g: &Heap, h: &Heap, k: &Heap) { let g = h; let _s = Slot(1); }", "0" },
     .{ null, "fn f(g: &mut Heap, h: &mut Heap) { let b = Buf(1); free(b, g); }", "0" },
     // The context is used where the value ends, and only if it is still owed.
     .{ "moved", "fn eat(_h: Heap) {}", "let mut h = Heap(0); let _b = Buf(1); eat(h); 0" },
@@ -252,7 +256,7 @@ test "rust.ext_effects drop_with takes the only binding that provides its contex
     for (&table) |*case| case[1] = try std.mem.concat(std.testing.allocator, u8, &.{ contexts, case[1] });
     defer for (table) |case| std.testing.allocator.free(case[1]);
     try run(&table, false);
-    try audit.expect(.{ .drop_with = 19 });
+    try audit.expect(.{ .drop_with = 21 });
 }
 test "rust.ext_effects drop_with ends each value once, in reverse order" {
     for (orders) |case| {
@@ -339,6 +343,23 @@ test "rust.ext_effects glue cannot settle an ambiguous context" {
     }, false);
 }
 
+test "rust.ext_effects nothing is owed where a call cannot panic" {
+    const setup = contexts ++
+        \\#[blaze::nopanic] fn calm() {}
+        \\fn loud() {}
+        \\trait Says { #[blaze::nopanic] fn say(&self); } impl Says for i32 { fn say(&self) {} }
+        \\
+    ;
+    const two = "let mut g=Heap(0); let mut h=Heap(0); let v=Buf(1); ";
+    try run(&.{
+        .{ null, setup, two ++ "calm(); v.end(&mut h); 0" },
+        .{ "linear_context", setup, two ++ "calm(); loud(); v.end(&mut h); 0" },
+        .{ "linear_context", setup, two ++ "5i32.say(); v.end(&mut h); 0" },
+        // The end of the scope is still an end.
+        .{ "linear_context", setup, two ++ "calm(); 0" },
+    }, false);
+}
+
 test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind context" {
     const setup = contexts ++
         \\impl Duplicable for Heap {}
@@ -347,7 +368,11 @@ test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind con
     ;
     try run(&.{
         .{ null, setup, "let rollback = &Heap(0); let alloc = *rollback; let t = open(); call(); t.end(alloc); 0" },
-        .{ "linear_context", setup, "let rollback = Heap(0); let alloc = rollback; let t = open(); call(); t.end(alloc); 0" },
+        // Two names for one value leave nothing to choose, unless one of them can change.
+        .{ null, setup, "let rollback = Heap(0); let alloc = rollback; let t = open(); call(); t.end(alloc); 0" },
+        .{ null, setup, "let first = Heap(0); let scratch = Heap(1); { let first = scratch; let t = open(); call(); t.end(first); } 0" },
+        .{ "linear_context", setup, "let mut rollback = Heap(0); let alloc = rollback; rollback = Heap(1); let t = open(); call(); t.end(alloc); 0" },
+        .{ "linear_context", setup, "let first = Heap(0); let scratch = Heap(1); let alloc = scratch; let t = open(); call(); t.end(alloc); 0" },
     }, false);
-    try audit.expect(.{ .drop_with = 1 });
+    try audit.expect(.{ .drop_with = 3 });
 }

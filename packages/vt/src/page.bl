@@ -292,6 +292,7 @@ struct Page<'a> {
 }
 
 impl Drop for Page<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.cells, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.rows, Vec::new()).drop_with(self.alloc);
@@ -351,6 +352,7 @@ pub struct PageList<'a, P> {
 }
 
 impl<P> Drop for PageList<'_, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.pages, VecDeque::new()).drop_with(self.alloc);
     }

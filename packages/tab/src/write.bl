@@ -99,6 +99,7 @@ impl<A: Allocator> WriteError<A> {
 }
 
 impl<A: Allocator> Drop for WriteError<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(&self.storage);
         replace_linear(&mut self.path, cap::String::new()).drop_with(storage.handle());

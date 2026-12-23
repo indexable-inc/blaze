@@ -12,7 +12,7 @@ use blaze_sys::linux_net_abi::{
 #[test]
 fn live_probe_fast_datapath_executes_on_host() {
     let cap = probe_fast_datapath();
-    // Verify projection into `bstd::hw::NicCaps` and live datapath planning (Rule 102).
+    // Verify projection into `blaze_hw::NicCaps` and live datapath planning (Rule 102).
     let nic = cap.to_nic_caps(100, 1500, 8, NumaNode(0));
     let plan = nic.plan_datapath(NetWorkload::PacketDatagram, BypassPolicy::AllowKernelSocket);
     assert!(plan.is_ok(), "probed NicCaps must always produce a valid datapath plan");

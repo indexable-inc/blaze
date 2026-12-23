@@ -47,15 +47,15 @@ impl fmt::Display for UuidError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             UuidError::InvalidLength { len } => {
-                write!(f, "bstd::uuid: invalid UUID length ({len} bytes)")
+                write!(f, "uuid: invalid UUID length ({len} bytes)")
             }
             UuidError::ExpectedHyphen { offset, found } => {
-                write!(f, "bstd::uuid: expected `-` at byte offset {offset}, found 0x{found:02x}")
+                write!(f, "uuid: expected `-` at byte offset {offset}, found 0x{found:02x}")
             }
             UuidError::InvalidHexByte { offset, byte } => {
-                write!(f, "bstd::uuid: invalid hex byte 0x{byte:02x} at byte offset {offset}")
+                write!(f, "uuid: invalid hex byte 0x{byte:02x} at byte offset {offset}")
             }
-            UuidError::UnclosedBrace => f.write_str("bstd::uuid: missing closing `}`"),
+            UuidError::UnclosedBrace => f.write_str("uuid: missing closing `}`"),
         }
     }
 }

@@ -6,7 +6,7 @@ fn alloc() -> Alloc<'static> {
 }
 
 // -----------------------------------------------------------------------------
-// Live `bstd::data` Reflection & Sans-IO Flecs Explorer HTTP/JSON/TAB Tests
+// Live `blaze_data` Reflection & Sans-IO Flecs Explorer HTTP/JSON/TAB Tests
 // -----------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Debug)]

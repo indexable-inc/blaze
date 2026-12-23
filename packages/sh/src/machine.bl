@@ -1,4 +1,4 @@
-//! Sans-IO resumable shell execution machine (`bstd::sh`).
+//! Sans-IO resumable shell execution machine (`blaze_sh`).
 //!
 //! [`Machine`] evaluates a parsed [`Block`] using **deterministic effect-log replay** on top of
 //! [`EngineState`]'s O(1) copy-on-write fork:

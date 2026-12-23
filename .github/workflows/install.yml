@@ -4,7 +4,7 @@ name: install
 on:
   # These reach users as soon as they are on main, so they are tested before the merge. archive.yml tests the tools.
   pull_request:
-    paths: ['packages/site-web/install.sh', 'compiler/tools/ci/install-test.sh', '.github/workflows/install.yml']
+    paths: ['packages/site-web/install.sh', 'packages/site-web/install.ps1', 'compiler/tools/ci/install-test.sh', '.github/workflows/install.yml']
   workflow_call:
     inputs:
       version:
@@ -14,11 +14,15 @@ on:
 permissions:
   contents: read
 
+env:
+  WINDOWS_INSTALLER: packages/site-web/install.ps1
+
 jobs:
   breaks:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: test -s "$WINDOWS_INSTALLER"
       - run: for shell in dash bash; do echo "== $shell"; sh compiler/tools/ci/install-test.sh $shell; done
 
   install:
@@ -32,27 +36,56 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Without a version, the latest
-        run: echo "VERSION=${ASKED:-$(curl -fsS https://blaze-releases.ix.dev/channels/stable)}" >> "$GITHUB_ENV"
+        id: selected
+        run: |
+          version=${ASKED:-$(curl -fsS https://blaze-releases.ix.dev/channels/stable)}
+          [[ "$version" =~ ^0\.20[0-9]{6}\.[0-9]+$ ]]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Install
         run: time sh packages/site-web/install.sh --version "$VERSION"
+      # The PR installer must install stable. Its package syntax and tests belong to that tag.
+      # Release and archive jobs keep the candidate checkout and all its new tests.
+      - name: Use the matching stable compiler fixtures
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/tags/v${{ steps.selected.outputs.version }}
+          persist-credentials: false
       - uses: ./.github/actions/zig
       - name: Use it as a new user does, on a small program and on ripgrep
         working-directory: compiler
         run: zig build release -- installed "$HOME/.blaze/bin/blaze" "$VERSION" "$RUNNER_TEMP/use"
 
-  # Not in a pull request: it installs the last release there, and that one may have no build for Windows.
+  # A PR may predate the first published Windows archive. Check both shells without downloading.
   windows:
-    if: inputs.version
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
     runs-on: windows-2025
     env:
       BLAZE_VERSION: ${{ inputs.version }}
+      PS_HOST: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Reject a malformed version before contacting the release service
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          $env:BLAZE_VERSION = 'invalid'
+          $result = & $env:PS_HOST -NoProfile -NonInteractive -Command 'try { Get-Content -Raw $env:WINDOWS_INSTALLER | Invoke-Expression } catch { $_.Exception.Message }'
+          if ($LASTEXITCODE -ne 0 -or "$result" -ne 'not a blaze version: invalid') { throw "Unexpected response $result" }
       - name: Install
-        shell: powershell
-        run: Get-Content -Raw site\install.ps1 | Invoke-Expression
+        if: inputs.version
+        shell: pwsh
+        run: |
+          & $env:PS_HOST -NoProfile -NonInteractive -Command 'Get-Content -Raw $env:WINDOWS_INSTALLER | Invoke-Expression'
+          if ($LASTEXITCODE -ne 0) { throw "Install failed under $env:PS_HOST" }
       - uses: ./.github/actions/zig
-      - name: Use it as a new user does, on a small program and on ripgrep
+        if: inputs.version
+      - name: Build and test a program, and check the Windows diagnostic for ripgrep
+        if: inputs.version
         shell: bash
         working-directory: compiler
         run: zig build release -- installed "$HOME/.blaze/bin/blaze.exe" "$BLAZE_VERSION" "$RUNNER_TEMP/use"

@@ -1,3 +1,5 @@
+//! Record spans and events. Use replay_trace to reproduce capability results.
+//!
 //! blaze's spans and events: the one home of tracing in blaze. The `tracing` and `tracing-subscriber`
 //! crates are gone; every crate writes these macros, and a sink the program's entry installs
 //! keeps what they say.
@@ -38,8 +40,8 @@
 //! from its allocator, the clock and the caps in the [`RingConfig`], the sink. A thread a pool or a test spawns reaches the entry's rings and sink with no step
 //! of its own: the flight recorder must see every thread. A task that wants its own record (a
 //! test, a simulation) sets its thread's sink and gets the entry's back when it is done
-//! ([`with_thread_sink`]). bstd's runtime has no thread-local of its own yet; when its
-//! current-worker pointer lands, this state moves into it, and code with a `bstd::Cx` records
+//! ([`with_thread_sink`]). The runtime's runtime has no thread-local of its own yet; when its
+//! current-worker pointer lands, this state moves into it, and code with a `blaze_runtime::cx::Cx` records
 //! through it.
 //!
 //! # What a site costs
@@ -66,7 +68,7 @@
 //! (rule 67 wants 1.1x). Disabled: 0.53x `tracing`'s. The fixes, each found by the ladder in
 //! `examples/cost.bl` and the disassembly: a span finds its thread's state once, at its enter,
 //! and its guard keeps it; the rings' config is taken once, at open; the tick is the counter with
-//! no branch (the simulation clock is the `sim-clock` feature); a guard's drop is one test of
+//! no branch (the simulation clock is only in this crate's tests); a guard's drop is one test of
 //! the thread pointer it holds, the edge out of line (it was an out-of-line drop with a
 //! six-register prologue, calling `stamp`, `span_id` and `Site::id`, at every site); the push
 //! writes through the ring's own words without bounds checks; and the ring fences once a block
@@ -627,7 +629,7 @@ pub struct Installed;
 /// the rings do not. The program's entry calls it once, before it starts work; a second call
 /// is refused and changes nothing.
 pub fn install(sink: &'static dyn Sink) -> Result<(), Installed> {
-    record::PROFILE.entry.set(sink)
+    record::PROFILE.entry.set(sink).map_err(|_| Installed)
 }
 
 /// The entry's sink, kept in the profile ring's static ([`record::PROFILE`]).

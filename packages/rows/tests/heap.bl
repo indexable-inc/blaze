@@ -2,15 +2,15 @@ use blaze_rows::query::Checks;
 use blaze_rows::{Error, Query, Source};
 use std::cell::Cell;
 
-struct Stream<'a>(&'a Cell<usize>);
+type Stream<'a>(&'a Cell<usize>)
 
-struct Row<'a> {
+type Row<'a>(
     live: &'a Cell<usize>,
     key: usize,
-}
+)
 
 impl Drop for Row<'_> {
-    fn drop(&mut self) {
+    fn drop(mut self) {
         self.live.set(self.live.get() - 1);
     }
 }
@@ -22,22 +22,22 @@ impl<'a> Source for Stream<'a> {
     type Size = ();
     fn size(_: &Self::Row) {}
 
-    fn explain(&self) -> String {
+    fn explain(self) -> String {
         String::from("stream")
     }
 
     fn scan(
-        self,
+        move self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
-        mut emit: impl FnMut(Self::Row) -> bool,
+        move mut emit: impl FnMut(Self::Row) -> bool,
     ) -> Result<(), Error> {
         for key in (0..100).rev() {
             // Only the heap can still own rows when it asks for the next one.
             (self.0.get() <= 3).then_some(()).expect("sort retained more than three rows");
             self.0.set(self.0.get() + 1);
             let row = Row { live: self.0, key };
-            if tests.row(&row) && !emit(row) {
+            if tests.row(&row) && !emit(move row) {
                 break;
             }
         }

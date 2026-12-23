@@ -7,22 +7,22 @@ use std::io::{ErrorKind, Result};
 use std::path::Path;
 
 #[derive(Default)]
-struct Table {
+type Table(
     files: RefCell<Vec<(String, Vec<u8>)>>,
     reads: RefCell<Vec<String>>,
     renamed: RefCell<Vec<String>>,
     crash: Cell<bool>,
     fail_second: Cell<bool>,
-}
+)
 
 impl Table {
-    fn put(&self, name: &str, bytes: &[u8]) {
+    fn put(self, name: &str, bytes: &[u8]) {
         let mut files = self.files.borrow_mut();
         files.retain(|(path, _)| path != name);
         files.push((name.into(), bytes.to_vec()));
     }
 
-    fn bytes(&self, name: &str) -> Result<Vec<u8>> {
+    fn bytes(self, name: &str) -> Result<Vec<u8>> {
         for (path, bytes) in self.files.borrow().iter() {
             if path == name {
                 return Ok(bytes.clone());
@@ -31,8 +31,8 @@ impl Table {
         Err(ErrorKind::NotFound.into())
     }
 
-    fn walk(&self) -> Query<Files<&Self>> {
-        Query::new(Files::new(self, "src", true))
+    fn walk(self) -> Query<Files<&Self>> {
+        Query::new(Files::new(&self, "src", true))
     }
 }
 
@@ -42,7 +42,7 @@ fn name(path: &Path) -> &str {
 
 impl Disk for &Table {
     type Handle = ();
-    fn list(&self, path: &Path) -> Result<Vec<Entry>> {
+    fn list(self, path: &Path) -> Result<Vec<Entry>> {
         assert!(path == Path::new("src"));
         Ok(self
             .files
@@ -51,24 +51,24 @@ impl Disk for &Table {
             .map(|(name, _)| Entry { name: name.clone(), is_dir: false, handle: () })
             .collect())
     }
-    fn stat(&self, entry: &Entry) -> Result<u64> {
+    fn stat(self, entry: &Entry) -> Result<u64> {
         Ok(self.bytes(&entry.name)?.len() as u64)
     }
 }
 
 impl Storage for &Table {
-    fn load(&self, path: &Path) -> Result<Vec<u8>> {
+    fn load(self, path: &Path) -> Result<Vec<u8>> {
         self.reads.borrow_mut().push(name(path).into());
         self.bytes(name(path))
     }
-    fn create(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+    fn create(self, path: &Path, bytes: &[u8]) -> Result<()> {
         if self.bytes(name(path)).is_ok() {
             return Err(ErrorKind::AlreadyExists.into());
         }
         self.put(name(path), bytes);
         Ok(())
     }
-    fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+    fn rename(self, from: &Path, to: &Path) -> Result<()> {
         assert!(from.parent() == to.parent() && from != to);
         let bytes = self.bytes(name(from))?;
         if self.renamed.borrow().len() == 1 && self.fail_second.replace(false) {
@@ -82,7 +82,7 @@ impl Storage for &Table {
         self.put(name(to), &bytes);
         self.remove(from)
     }
-    fn remove(&self, path: &Path) -> Result<()> {
+    fn remove(self, path: &Path) -> Result<()> {
         self.files.borrow_mut().retain(|(p, _)| p != name(path));
         Ok(())
     }

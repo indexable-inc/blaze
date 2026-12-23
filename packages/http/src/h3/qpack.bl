@@ -295,6 +295,7 @@ const _: () = assert!(MOST_FRAME <= 65_536 && FIELD_OVERHEAD > 0 && MOST_FIELDS 
 const _: () = assert!(core::mem::size_of::<Section<'static, 'static>>() == 32);
 
 impl Drop for Section<'_, '_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let lines = replace_linear(&mut self.lines, cap::SmallVec::new());
         let decoded = replace_linear(&mut self.decoded, cap::SmallString::new());

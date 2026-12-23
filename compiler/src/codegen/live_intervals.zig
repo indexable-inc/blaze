@@ -153,7 +153,7 @@ pub const Intervals = struct {
 
 /// Instructions other than ordinary calls that require call-clobber tracking.
 pub fn slowClobber(op: Op) bool {
-    return op == .syscall or op == .memchr or op == .atomic_cas or op == .atomic_rmw_add or op == .atomic_rmw_sub or op == .atomic_rmw_xchg or op == .atomic_rmw_and or op == .atomic_rmw_or or op == .atomic_rmw_xor;
+    return op == .vector or op == .syscall or op == .memchr or op == .atomic_cas or op == .atomic_rmw_add or op == .atomic_rmw_sub or op == .atomic_rmw_xchg or op == .atomic_rmw_and or op == .atomic_rmw_or or op == .atomic_rmw_xor;
 }
 
 pub fn analyze(scratch: Allocator, func: *const Function, native: bool, callee_clobbers: ?[]const u32, comptime callMask: fn (*const Function, usize, usize, ?[]const u32) u16) !Intervals {

@@ -202,14 +202,14 @@ pub fn tryFixes(a: A, dir: S, wrong: []Line, budget: *Rows, db: ?*const Database
     var previous: ?Line = null;
     for (wrong) |*line| {
         const spot = line.spot orelse continue;
-        if (spot.expanded) continue;
+        if (spot.expanded or atSource(line.file, spot.line(), spot.offset, budget.replay).generated) continue;
         if (previous) |p| {
             if (!std.mem.eql(u8, p.file, line.file) or p.spot.?.line() != spot.line()) label = 0;
         }
         previous = line.*;
         const f = line.fault.*;
         if (budget.cell) |cell| {
-            if (budget.tried >= cell.limit or !std.mem.eql(u8, line.file, "src/main.rs") or spot.offset < cell.start or spot.offset >= cell.end) continue;
+            if (budget.tried >= cell.limit or !std.mem.eql(u8, line.file, "src/main.bl") or spot.offset < cell.start or spot.offset >= cell.end) continue;
         }
         const written = if (f.wrapper != .none or budget.cell != null) try spot.text.read(a, files.again) else null;
         const proposals = try proposalsFor(a, f, written orelse "", budget.cell != null);
@@ -243,23 +243,40 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
     const open = lines.open;
     const cut = lines.cut;
     try tryFixes(a, dir, wrong, budget, db);
+    // A failed obligation can be attached to the wrapper that requested
+    // it, with the argument as its related site. Never try an edit there.
+    if (budget.replay) |replay| {
+        for ([_][]Line{ wrong, open }) |group| for (group) |*line| {
+            if (line.fault.cause == .item) continue;
+            const other = line.fault.related orelse continue;
+            const primary = line.spot orelse continue;
+            if (!atSource(line.file, primary.line(), primary.offset, replay).generated) continue;
+            const spot = try other.crate.find(other.place, other.token) orelse continue;
+            const file = try paths.shown(a, dir, spot.file);
+            if (atSource(file, spot.line(), spot.offset, replay).generated) continue;
+            line.spot = spot;
+            line.file = file;
+        };
+    }
     if (rows) |result| {
         for ([_][]Line{ wrong, open }) |group| for (group) |line| {
             const f = line.fault.*;
             var buf: [5]u8 = undefined;
             const code = if (diagnosticCode(f)) |n| try std.fmt.bufPrint(&buf, "E{d:0>4}", .{n}) else if (f.certain) "error" else "incomplete";
+            const mapped = if (line.spot) |spot| atSource(line.file, spot.line(), spot.offset, budget.replay) else position(line.file, 1, budget.replay);
             var message = Io.Writer.Allocating.init(a);
             if (!result.count_only) {
+                if (mapped.generated) try message.writer.writeAll("Compiler fault in generated source: ");
                 try describe(&message.writer, f);
                 try requiredAt(a, &message.writer, dir, f);
             }
             try result.add(.{
                 .crate = if (f.at) |at| at.crate.options.name else name,
-                .file = line.file,
-                .line = if (line.spot) |spot| spot.line() else 1,
-                .code = code,
+                .file = mapped.file,
+                .line = mapped.line,
+                .code = if (mapped.generated) "CompilerFault" else code,
                 .message = message.written(),
-                .fixes = f.fixes,
+                .fixes = if (mapped.generated) &.{} else f.fixes,
             });
         };
     }
@@ -304,7 +321,9 @@ fn remedies(w: *Io.Writer, file: S, number: usize, fixes: []const check.Fix) !vo
             try w.writeAll("  sure  ");
         } else {
             try w.print("  {s}  ", .{fix.label});
-            if (accept == null and (fix.outcome == .checks or fix.outcome == .then)) accept = fix.label;
+            // Saving a regression intentionally leaves the failed clause in place.
+            if (accept == null and (fix.outcome == .checks or fix.outcome == .then or
+                (fix.regression and fix.outcome == .unchanged and fix.adds == 0))) accept = fix.label;
         }
         try w.print("{s}  ", .{fix.name});
         switch (fix.outcome) {
@@ -350,11 +369,13 @@ pub fn describe(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
 }
 
 fn requiredAt(a: A, w: *Io.Writer, dir: S, f: check.Fault) !void {
-    const at = f.implied_by orelse return;
+    const conflict = f.cause == .item;
+    const at = (if (conflict) f.related else f.implied_by) orelse return;
+    const label: S = if (conflict) "other impl" else "bound declared";
     if (try at.crate.find(at.place, at.token)) |spot| {
-        try w.print(" (bound declared at {s}:{d})", .{ try paths.shown(a, dir, spot.file), spot.line() });
+        try w.print(" ({s} at {s}:{d})", .{ label, try paths.shown(a, dir, spot.file), spot.line() });
     } else {
-        try w.print(" (bound declared in {s})", .{try paths.shown(a, dir, at.crate.options.file)});
+        try w.print(" ({s} in {s})", .{ label, try paths.shown(a, dir, at.crate.options.file) });
     }
 }
 
@@ -377,44 +398,66 @@ fn sorted(lines: []Line) ![]Line {
     return lines[0..n];
 }
 
-const Position = struct { file: S, line: usize, wrapper_column: ?usize = null };
+const Position = struct { file: S, line: usize, generated: bool = false, source: ?S = null, column: usize = 0 };
+
+fn atSource(file: S, number: usize, offset: usize, replay: ?Rows.Replay) Position {
+    const mapped = position(file, number, replay);
+    if (mapped.generated or !std.mem.eql(u8, mapped.file, "cell")) return mapped;
+    const input = (replay orelse return mapped).input orelse return mapped;
+    const byte = input.offset(offset) orelse return .{ .file = file, .line = number, .generated = true };
+    const before = input.text[0..byte];
+    const start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |i| i + 1 else 0;
+    return .{ .file = mapped.file, .line = 1 + std.mem.countScalar(u8, before, '\n'), .source = input.text[start..], .column = byte - start };
+}
+
+test "a query diagnostic points into the original chain and excludes generated setup" {
+    const replay: Rows.Replay = .{ .expr = "setup\nquery.take(2)", .earlier = 0, .input = .{ .text = "p().take(2)", .start = 30, .skip = 3 } };
+    const call = atSource("src/main.bl", 3, 31, replay);
+    try std.testing.expectEqual(4, call.column);
+    try std.testing.expectEqual(1, call.line);
+    try std.testing.expect(atSource("src/main.bl", 2, 12, replay).generated);
+}
 
 // Generated main has one line before the declarations and one after the cell.
 fn position(file: S, number: usize, replay: ?Rows.Replay) Position {
     const raw: Position = .{ .file = file, .line = number };
     const source = replay orelse return raw;
-    if (!std.mem.eql(u8, file, "src/main.rs")) return raw;
-    if (number <= 1) return .{ .file = "cell", .line = 1, .wrapper_column = 1 };
+    const generated: Position = .{ .file = file, .line = number, .generated = true };
+    for (source.generated) |path| if (std.mem.eql(u8, file, path)) return generated;
+    if (!std.mem.eql(u8, file, "src/main.bl")) return raw;
+    if (number <= 1) return generated;
     const n = number - 1;
     if (n <= source.earlier) return .{ .file = "session", .line = n };
-    const last = 1 + std.mem.countScalar(u8, source.expr, '\n');
-    if (n <= last) return .{ .file = "cell", .line = n - source.earlier };
-    const start = if (std.mem.lastIndexOfScalar(u8, source.expr, '\n')) |i| i + 1 else 0;
-    return .{ .file = "cell", .line = last - source.earlier, .wrapper_column = width(source.expr[start..]) + 1 };
+    if (n > 1 + std.mem.countScalar(u8, source.expr, '\n')) return generated;
+    return .{ .file = "cell", .line = n - source.earlier };
 }
 
-test "replay positions ignore the wrappers and preserve dependency locations" {
+test "replay positions identify wrappers and preserve dependency locations" {
     const t = std.testing;
     const src: Rows.Replay = .{ .expr = "fn f() {}\n1 +\n é", .earlier = 1 };
-    const file = "src/main.rs";
-    try t.expectEqualDeep(Position{ .file = "cell", .line = 1, .wrapper_column = 1 }, position(file, 1, src));
+    const file = "src/main.bl";
+    try t.expect(position("helper.bl", 7, .{ .expr = "", .earlier = 0, .generated = &.{"helper.bl"} }).generated);
+    try t.expectEqualDeep(Position{ .file = file, .line = 1, .generated = true }, position(file, 1, src));
     try t.expectEqualDeep(Position{ .file = "session", .line = 1 }, position(file, 2, src));
     try t.expectEqualDeep(Position{ .file = "cell", .line = 1 }, position(file, 3, src));
-    try t.expectEqualDeep(Position{ .file = "cell", .line = 2, .wrapper_column = 3 }, position(file, 5, src));
+    try t.expectEqualDeep(Position{ .file = file, .line = 5, .generated = true }, position(file, 5, src));
     try t.expectEqualDeep(Position{ .file = "dep/lib.rs", .line = 7 }, position("dep/lib.rs", 7, src));
 }
 
 fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault, replay: ?Rows.Replay) !void {
-    const spot = line.spot orelse return w.print(" --> {s}\n\n", .{line.file});
+    const spot = line.spot orelse {
+        if (position(line.file, 1, replay).generated) try w.writeAll("Compiler fault in generated source\n");
+        return w.print(" --> {s}\n\n", .{line.file});
+    };
     const original = spot.line();
-    const mapped = position(line.file, original, replay);
+    const mapped = atSource(line.file, original, spot.offset, replay);
     const number = mapped.line;
     const file = mapped.file;
-    if (mapped.wrapper_column) |column| return w.print(" --> {s}:{d}:{d}\n\n", .{ file, number, column });
+    if (mapped.generated) try w.writeAll("Compiler fault in generated source\n");
     const start = spot.text.lines[original - 1];
-    const rest = (try spot.text.read(a, files.again))[start..];
+    const rest = mapped.source orelse (try spot.text.read(a, files.again))[start..];
     const text = std.mem.trimEnd(u8, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], " \t\r");
-    const at = spot.offset - start;
+    const at = if (mapped.source != null) mapped.column else spot.offset - start;
     const margin = std.fmt.count("{d}", .{number});
     try w.splatByteAll(' ', margin);
     try w.print("--> {s}:{d}:{d}\n", .{ file, number, 1 + width(text[0..@min(at, text.len)]) });
@@ -433,7 +476,7 @@ fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault, replay: ?Rows.Repl
     const end = @min(text.len, at + spot.len);
     try w.splatByteAll('^', @max(1, if (end > at) width(text[at..end]) else 0));
     if (label) |f| if (f.cause == .typed and f.left.len != 0 and f.right.len != 0) switch (f.cause.typed) {
-        .mismatched_types => try w.print(" expected `{s}`, found `{s}`", .{ f.right, f.left }),
+        .mismatched_types => if (f.record_hint.len != 0) try w.print(" {s}", .{f.record_hint}) else try w.print(" expected `{s}`, found `{s}`", .{ f.right, f.left }),
         else => {},
     };
     if (spot.expanded) try w.writeAll(" in the code that this macro makes");
@@ -452,11 +495,11 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             try w.writeAll("this crate needs the output of its build script, ");
             if (f.left.len == 0) try w.writeAll(if (@import("builtin").os.tag == .windows) "and no build script runs on Windows yet" else "and blaze-host-worker, which confines scripts, is not installed beside blaze") else try w.print("which was refused: {s}", .{f.left});
         },
-        .names => |code| if (code == .gap or code == .missing_library) try sentence(w, f) else {
+        .names => |code| if (code.state() == .gap) try sentence(w, f) else {
             try sentence(w, f);
             try w.writeAll(", unless something that is not supported yet defines it");
         },
-        .typed => |code| if (code == .gap) try w.writeAll("blaze does not check this expression yet") else {
+        .typed => |code| if (code == .unproved) try w.writeAll(f.reason) else if (code == .gap) try w.writeAll("blaze does not check this expression yet") else {
             try sentence(w, f);
             try w.writeAll(", unless something that is not supported yet changes it");
         },
@@ -471,6 +514,7 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
 }
 
 fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
+    if (f.record_hint.len != 0) return w.writeAll(f.record_hint);
     switch (f.cause) {
         .names => |code| switch (code) {
             .compile_error => return w.writeAll(f.reason),
@@ -509,6 +553,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .invalid_attribute => return w.print("this attribute is not valid here ({s})", .{f.reason}),
             .feature_gate => return w.print("this is not stable: add `#![feature({s})]` to the crate", .{f.reason}),
             .missing_library => return w.print("its build script makes this only with {s}, which is not on this machine", .{f.reason}),
+            .missing_env => return w.writeAll(f.reason),
             .gap => return w.print("blaze does not support this yet ({s})", .{f.reason}),
         },
         .typed => |code| {
@@ -566,6 +611,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .expected_sequence => return if (one) w.print("a slice pattern needs an array or a slice, not `{s}`", .{l}) else w.writeAll("a slice pattern needs an array or a slice"),
                 .no_object => return w.print("`{s}` is not dyn compatible", .{l}),
                 .opaque_parameters => return w.writeAll("an item that defines an `impl Trait` alias names it with its own parameters, and its type can have no others"),
+                .unproved, .counterexample => return w.writeAll(f.reason),
                 .literal_panic => return w.print("the literal constructor panicked with {s}", .{f.reason}),
                 .bad_code => return w.print("cannot run this quoted code ({s})", .{f.reason}),
                 .open_constant => return w.writeAll("a pattern cannot depend on a generic parameter"),
@@ -660,8 +706,11 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 return w.print("this `{s}` may overflow, which is a panic, and this function must not panic: write {s}{s}, or check the operands first", .{ o.sign(), o.explicit(), wider });
             },
             .divisor_may_be_zero => "this divisor may be zero",
-            .index_may_be_outside => "this index may lie outside",
-            .linear_drop => "this value must be used up and is dropped instead",
+            .index_may_be_outside => {
+                const guard = if (f.right.len == 0) "index < slice.len()" else f.right;
+                return w.print("cannot prove `{s}`. Guard the access with `if {s} {{ … }}`", .{ guard, guard });
+            },
+            .linear_drop => "this value must be used up and is dropped instead. To give it up on purpose, write `unsafe(contract) { std::mem::abandon(value) }`",
             .linear_overwrite => "this value must be used up and is overwritten instead",
             .linear_lost => "this value must be used up and is lost on one path",
             .linear_suspend => "this value must be used up before the function suspends",
@@ -866,6 +915,51 @@ test "project. arithmetic that does not fit names the operation and the forms th
         try sentence(&w, row[0]);
         try std.testing.expectEqualStrings(row[1], w.buffered());
     }
+}
+
+test "project one overlap names both impls across crates" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = struct {
+        fn read(_: A, _: S) !S {
+            return error.FileNotFound;
+        }
+    };
+    var front: @import("../rust/session.zig").Session = try .init(a, &.{});
+    const dep = try front.add(.{
+        .symbols = front.symbols,
+        .id = @fromBackingInt(0),
+        .name = "dep",
+        .file = "dep.bl",
+        .read = fixture.read,
+        .edition = .blaze,
+        .source = "#[lang=\"sized\"] pub trait Sized {}\npub trait Rank {}\nimpl<T> Rank for T {}",
+    });
+    const app = try front.add(.{
+        .symbols = front.symbols,
+        .id = @fromBackingInt(1),
+        .name = "app",
+        .file = "app.bl",
+        .read = fixture.read,
+        .edition = .blaze,
+        .deps = &.{.{ .name = "dep", .crate = dep }},
+        .source = "struct Score;\nimpl dep::Rank for Score {}",
+    });
+    var db = try front.queries(1);
+    const report = try check.program(a, t.allocator, &db, &.{.{ .crate = app }}, .{}, null, .flow, null);
+    var rows: Rows = .{ .a = a };
+    var out = Io.Writer.Allocating.init(a);
+    try writeRows(a, &out.writer, ".", "app", report, &rows);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(1, rows.items.items.len);
+    const row = rows.items.items[0];
+    try t.expectEqualStrings("E0119", row.code);
+    try t.expectEqualStrings("app.bl", row.file);
+    try t.expectEqual(2, row.line);
+    try t.expect(std.mem.find(u8, row.message, "other impl at dep.bl:3") != null);
+    try t.expect(std.mem.find(u8, out.written(), row.message) != null);
 }
 
 test "project rows share the report's deduplication and code selection" {

@@ -5,7 +5,7 @@
 //! The rule (`absolute_position`): a position that reaches code or a kept value
 //! is item-relative, and the absolute `file:line:column` is made only where it is printed. In
 //! code blaze builds, a `core::panic::Location` is a record the link places for one span of one
-//! item (`blaze_codegen::Target::Position`, a `blaze_format::SpanRef`: the item's anchor and the
+//! item (`blaze_codegen::Target::Position`, a `blaze_format_core::SpanRef`: the item's anchor and the
 //! span's index in its table), and a line added above the function rewrites that record's line
 //! in place, in the image and in a running program's live patch, compiling nothing. A `Site` is
 //! that record by reference, so it is item-relative as the code is: it reads the line the link

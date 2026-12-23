@@ -3,7 +3,6 @@
 
 use crate::runtime::{Handle, Queue};
 use std::future::{Future, poll_fn};
-use std::pin::Pin;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
@@ -20,12 +19,8 @@ impl Sleep {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         Self { deadline, id: NEXT.fetch_add(1, Ordering::Relaxed), queue: Weak::new() }
     }
-}
 
-impl Future for Sleep {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         // Deadlines past the clock's representable range cannot arrive.
         let Some(deadline) = self.deadline else { return Poll::Pending };
         if Instant::now() >= deadline {
@@ -64,15 +59,16 @@ pub fn sleep(duration: Duration) -> Sleep {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Elapsed;
 
-pub async fn timeout<F: Future>(duration: Duration, future: F) -> Result<F::Output, Elapsed> {
-    let mut future = std::pin::pin!(future);
-    let mut delay = sleep(duration);
-    poll_fn(|cx| {
+pub fn timeout<F: Future>(duration: Duration, future: F) -> impl Future<Output = Result<F::Output, Elapsed>> {
+    let mut future = Box::pin(future);
+    let mut timer = None;
+    poll_fn(move |cx| {
+        let delay = timer.get_or_insert_with(|| sleep(duration));
         if let Poll::Ready(output) = future.as_mut().poll(cx) {
             return Poll::Ready(Ok(output));
         }
-        Pin::new(&mut delay).poll(cx).map(|()| Err(Elapsed))
-    }).await
+        delay.poll_ready(cx).map(|()| Err(Elapsed))
+    })
 }
 
 pub struct Interval {
@@ -87,34 +83,39 @@ pub fn interval(period: Duration) -> Interval {
 impl Interval {
     /// Tick immediately, then at fixed offsets from creation. Dropping a
     /// pending tick leaves the next deadline unchanged.
-    pub async fn tick(&mut self) {
-        Sleep::until(self.next).await;
-        self.next = self.next.and_then(|when| when.checked_add(self.period));
+    pub fn tick(&mut self) -> impl Future<Output = ()> {
+        let mut delay = Sleep::until(self.next);
+        poll_fn(move |cx| {
+            core::task::ready!(delay.poll_ready(cx));
+            self.next = self.next.and_then(|when| when.checked_add(self.period));
+            Poll::Ready(())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scope::wait_future;
 
     #[test]
     fn ready_wins_ties_and_pending_expires() {
-        crate::runtime::Runtime::new().unwrap().block_on(async {
-            assert_eq!(timeout(Duration::ZERO, async { 7 }).await, Ok(7));
+        crate::runtime::Runtime::new().unwrap().enter(|| {
+            assert_eq!(wait_future(timeout(Duration::ZERO, core::future::ready(7))), Ok(7));
             let start = Instant::now();
             let wait = Duration::from_millis(2);
-            assert_eq!(timeout(wait, std::future::pending::<()>()).await, Err(Elapsed));
+            assert_eq!(wait_future(timeout(wait, std::future::pending::<()>())), Err(Elapsed));
             assert!(start.elapsed() >= wait);
         });
     }
 
     #[test]
     fn cancelled_tick_keeps_deadline() {
-        crate::runtime::Runtime::new().unwrap().block_on(async {
+        crate::runtime::Runtime::new().unwrap().enter(|| {
             let mut ticks = interval(Duration::from_secs(60));
-            ticks.tick().await;
+            wait_future(ticks.tick());
             let deadline = ticks.next;
-            assert_eq!(timeout(Duration::ZERO, ticks.tick()).await, Err(Elapsed));
+            assert_eq!(wait_future(timeout(Duration::ZERO, ticks.tick())), Err(Elapsed));
             assert_eq!(ticks.next, deadline);
         });
     }

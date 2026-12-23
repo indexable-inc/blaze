@@ -1,7 +1,7 @@
 //! Typed errors for what `bgit` reads and writes in a user's `.git` / `.bgit` directories, its
 //! in-process file-system monitor, and its network transports.
 //!
-//! The crate's drivers still return `io::Result` (the `std` → bstd move replaces that layer); a
+//! The crate's drivers still return `io::Result` (the `std` → the runtime move replaces that layer); a
 //! [`BgitError`] travels inside the `io::Error` (`io::Error::new(kind, BgitError)`), keeps the
 //! underlying `io::ErrorKind`, and names the operation, the path or peer, and the cause, so one
 //! failing run lists exactly which file or ref bgit could not write.

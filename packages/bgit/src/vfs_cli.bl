@@ -30,10 +30,10 @@ use blaze_git::{
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, oid_of, store::Commit};
 use blaze_own::{Alloc, planted::NoPlant};
-use bstd::cli::Matches;
-use bstd::int::Int;
-use bstd::safety::ScopeGuard;
-use bstd::secret::{SecretBytes, zeroize_slice_volatile};
+use blaze_cli::Matches;
+use blaze_int::Int;
+use blaze_safety::ScopeGuard;
+use blaze_secret::{SecretBytes, zeroize_slice_volatile};
 
 use crate::{
     IoStreams, check_dir, read_bounded, read_bounded_text,
@@ -1623,7 +1623,7 @@ fn transaction_preserves_base_index_and_excludes_other_writers() {
 
     let root = std::env::temp_dir().join(format!("bgit-tx-index-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    defer { fs::remove_dir_all(&root).unwrap(); }
+    let _removed = crate::removed::Removed(root.clone());
     let erased = Erased::new(Global);
     let run = |args: &[&str]| crate::run_bgit_in_process(args, &root, false, erased.handle());
     fs::write(root.join("input"), b"content").unwrap();

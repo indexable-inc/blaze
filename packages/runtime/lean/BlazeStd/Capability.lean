@@ -1,22 +1,22 @@
 /-!
-Capability monotonicity and bounded-channel invariants for `blaze-runtime`, re-exported by `bstd`:
-- `bstd::fs::Dir<P, Scope>` (`Scope := Subtree | Flat | Leaf`): narrowing a directory capability
+Capability monotonicity and bounded-channel invariants for `blaze-runtime`:
+- `blaze_file_system::Dir<P, Scope>` (`Scope := Subtree | Flat | Leaf`): narrowing a directory capability
   never grants access to paths previously disallowed, and `Flat` rejects nested paths.
-- `bstd::sync::Chan`: bounded FIFO channel push/pop preserve the fixed capacity bound and
+- `blaze_runtime::sync::Chan`: bounded FIFO channel push/pop preserve the fixed capacity bound and
   deliver messages in strict FIFO order.
 -/
 
 namespace BlazeStd.Capability
 
-/-! ### Directory capability scopes (`bstd::fs::Dir<P, Scope>`) -/
+/-! ### Directory capability scopes (`blaze_file_system::Dir<P, Scope>`) -/
 
-/-- Access permission parameter `P` of `bstd::fs::Dir<P, Scope>`. -/
+/-- Access permission parameter `P` of `blaze_file_system::Dir<P, Scope>`. -/
 inductive Perm where
   | ReadOnly
   | ReadWrite
   deriving DecidableEq, Repr
 
-/-- Path traversal scope parameter of `bstd::fs::Dir<P, Scope>`:
+/-- Path traversal scope parameter of `blaze_file_system::Dir<P, Scope>`:
     - `Subtree`: any non-empty relative path beneath the directory root,
     - `Flat`: direct child entries only (no nested subdirectories),
     - `Leaf`: narrowed to a leaf handle permitting no further relative path lookups. -/
@@ -31,7 +31,7 @@ structure RelPath where
   segments : List String
   deriving DecidableEq, Repr
 
-/-- Capability handle modeling `bstd::fs::Dir<P, Scope>`. -/
+/-- Capability handle modeling `blaze_file_system::Dir<P, Scope>`. -/
 structure Dir where
   perm : Perm
   scope : Scope
@@ -73,9 +73,9 @@ theorem dir_narrow_transitive (s₁ s₂ s₃ : Scope)
     Narrowed s₃ s₁ :=
   fun p hp => h12 p (h23 p hp)
 
-/-! ### Bounded FIFO channel (`bstd::sync::Chan`) -/
+/-! ### Bounded FIFO channel (`blaze_runtime::sync::Chan`) -/
 
-/-- Sans-IO model of a bounded FIFO channel (`bstd::sync::Chan`) with fixed capacity `cap`. -/
+/-- Sans-IO model of a bounded FIFO channel (`blaze_runtime::sync::Chan`) with fixed capacity `cap`. -/
 structure BoundedChan (α : Type) where
   cap : Nat
   buf : List α

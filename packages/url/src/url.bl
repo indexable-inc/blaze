@@ -1,7 +1,7 @@
 //! Addresses as types (packages/runtime/std.md, "Names are typed, and authority is
-//! stored"): a [`Scheme`], an [`Origin`] (a scheme, a host and a port: what bstd's
+//! stored"): a [`Scheme`], an [`Origin`] (a scheme, a host and a port: what the runtime's
 //! `requests::Http::only` narrows to) and a [`Url`], each checked as it is made. A `Url` of any
-//! scheme is what bstd's `opener::Opener` hands to the user's default application; one with an
+//! scheme is what the runtime's `opener::Opener` hands to the user's default application; one with an
 //! authority also has its [`Url::origin`] and its [`Url::target`], which is what an HTTP request
 //! needs.
 //!

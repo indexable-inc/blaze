@@ -6,11 +6,11 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 pub trait Storage: Disk {
-    fn load(&self, path: &Path) -> Result<Vec<u8>, Error>;
+    fn load(self, path: &Path) -> Result<Vec<u8>, Error>;
     /// Create exclusively. On failure leave no new file behind.
-    fn create(&self, path: &Path, bytes: &[u8]) -> Result<(), Error>;
-    fn rename(&self, from: &Path, to: &Path) -> Result<(), Error>;
-    fn remove(&self, path: &Path) -> Result<(), Error>;
+    fn create(self, path: &Path, bytes: &[u8]) -> Result<(), Error>;
+    fn rename(self, from: &Path, to: &Path) -> Result<(), Error>;
+    fn remove(self, path: &Path) -> Result<(), Error>;
 }
 
 fn regular(path: &Path) -> Result<fs::Metadata, Error> {
@@ -22,12 +22,12 @@ fn regular(path: &Path) -> Result<fs::Metadata, Error> {
 }
 
 impl Storage for RealDisk {
-    fn load(&self, path: &Path) -> Result<Vec<u8>, Error> {
+    fn load(self, path: &Path) -> Result<Vec<u8>, Error> {
         regular(path)?;
         fs::read(path)
     }
 
-    fn create(&self, path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    fn create(self, path: &Path, bytes: &[u8]) -> Result<(), Error> {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -37,15 +37,16 @@ impl Storage for RealDisk {
         }
         let mut file = options.open(path)?;
         if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
-            drop(file);
+            drop(move file);
             self.remove(path)?;
             return Err(error);
         }
         Ok(())
     }
 
-    fn rename(&self, from: &Path, to: &Path) -> Result<(), Error> {
-        match regular(to) {
+    fn rename(self, from: &Path, to: &Path) -> Result<(), Error> {
+        let present = regular(to);
+        match move present {
             Ok(info) => {
                 #[cfg(unix)]
                 {
@@ -60,23 +61,23 @@ impl Storage for RealDisk {
         fs::rename(from, to)
     }
 
-    fn remove(&self, path: &Path) -> Result<(), Error> {
+    fn remove(self, path: &Path) -> Result<(), Error> {
         fs::remove_file(path)
     }
 }
 
 pub fn read(path: &str) -> Result<String, Error> {
     let path = Path::new(path);
-    let bytes = RealDisk.load(path).map_err(|error| at(path, error))?;
-    String::from_utf8(bytes)
+    let bytes = RealDisk().load(path).map_err(|error| at(path, move error))?;
+    String::from_utf8(move bytes)
         .map_err(|_| at(path, Error::new(ErrorKind::InvalidData, "expected UTF-8 text")))
 }
 
 pub fn write(path: &str, text: &str) -> Result<(), Error> {
-    publish(&RealDisk, Path::new(path), None, text)
+    publish(&RealDisk(), Path::new(path), None, text)
 }
 
-pub(crate) fn write_error(path: &Path, error: Error) -> Error {
+pub(crate) fn write_error(path: &Path, move error: Error) -> Error {
     if error.kind() == ErrorKind::PermissionDenied {
         return at(
             path,
@@ -87,7 +88,7 @@ pub(crate) fn write_error(path: &Path, error: Error) -> Error {
             ),
         );
     }
-    at(path, error)
+    at(path, move error)
 }
 
 pub(crate) fn verify(disk: &impl Storage, path: &Path, before: &str) -> Result<(), Error> {
@@ -100,19 +101,19 @@ pub(crate) fn verify(disk: &impl Storage, path: &Path, before: &str) -> Result<(
 pub(crate) fn publish(
     disk: &impl Storage,
     path: &Path,
-    expected: Option<&str>,
+    move expected: Option<&str>,
     text: &str,
 ) -> Result<(), Error> {
     let temp = stage(disk, path, text)?;
     let result = (|| {
-        if let Some(before) = expected {
+        if let Some(before) = move expected {
             verify(disk, path, before)?;
         }
         disk.rename(&temp, path)
     })();
-    if let Err(error) = result {
-        disk.remove(&temp).map_err(|cleanup| write_error(&temp, cleanup))?;
-        return Err(write_error(path, error));
+    if let Err(error) = move result {
+        disk.remove(&temp).map_err(|cleanup| write_error(&temp, move cleanup))?;
+        return Err(write_error(path, move error));
     }
     Ok(())
 }
@@ -125,10 +126,11 @@ pub(crate) fn stage(disk: &impl Storage, path: &Path, text: &str) -> Result<Path
     let prefix = if name.as_encoded_bytes().starts_with(b".") { "blaze-" } else { ".blaze-" };
     for index in 0..128 {
         let temp = path.with_file_name(String::from(prefix) + &index.to_string() + ".tmp");
-        match disk.create(&temp, text.as_bytes()) {
+        let created = disk.create(&temp, text.as_bytes());
+        match move created {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(write_error(path, error)),
-            Ok(()) => return Ok(temp),
+            Err(error) => return Err(write_error(path, move error)),
+            Ok(()) => return Ok(move temp),
         }
     }
     Err(at(path, Error::new(ErrorKind::AlreadyExists, "no free temporary file name")))

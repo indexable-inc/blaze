@@ -32,7 +32,7 @@ pub(crate) fn encode(t: u8, payload: &[u8], alloc: H) -> io::Result<Bytes> {
 /// header `frame::check` refuses (`InvalidData`, with its reason).
 pub fn read<R: Read + ?Sized>(r: &mut R, alloc: H) -> io::Result<Option<(u8, impl Deref<Target = cap::Vec<u8>> + use<R>)>> {
     let mut h = [0u8; HEAD];
-    let n = bstd::safety::eintr_retry(usize::MAX, || r.read(&mut h), |e| e.kind() == io::ErrorKind::Interrupted)?;
+    let n = blaze_safety::eintr_retry(usize::MAX, || r.read(&mut h), |e| e.kind() == io::ErrorKind::Interrupted)?;
     if n == 0 {
         return Ok(None);
     }

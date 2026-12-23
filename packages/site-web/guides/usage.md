@@ -4,7 +4,7 @@
 
 ## Use it on your project
 
-Run these in the folder of a `Cargo.toml`. No daemon stays behind, and no cargo or rustc runs.
+Run these in the folder of a `project.bl` or a `Cargo.toml`. No daemon stays behind, and no cargo or rustc runs.
 
 ```sh
 cd my-project

@@ -19,8 +19,8 @@
 //!   zero-allocation encoder unifying compute `dispatch`, `draw_indirect`, `kick_meshlets`,
 //!   split timeline signals, and TDR-safe bounded `spawn_wave`.
 
-use bstd::int::Int;
-use bstd::safety::{Align, SliceSafeExt};
+use blaze_int::Int;
+use blaze_safety::{Align, SliceSafeExt};
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};

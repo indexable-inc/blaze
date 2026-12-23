@@ -8,29 +8,29 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::rc::Rc;
 
-pub struct Line {
+pub type Line(
     pub path: String,
     pub number: usize,
     pub text: String,
-}
+)
 
-pub struct Scan<S, P> {
+pub type Scan<S, P>(
     input: Query<S, P>,
     skipped: Rc<Cell<usize>>,
-}
+)
 
 impl<S: FileSource, P: Checks<S>> Query<S, P>
 where
     S::Disk: Storage,
 {
-    pub fn lines(self) -> Lines<Scan<S, P>> {
+    pub fn lines(move self) -> Lines<Scan<S, P>> {
         let skipped = Rc::new(Cell::new(0));
         Lines(Query::new(Scan { input: self, skipped: skipped.clone() }), skipped)
     }
 
     pub(crate) fn texts(
-        self,
-        mut visit: impl FnMut(String, String) -> Result<bool, Error>,
+        move self,
+        move mut visit: impl FnMut(String, String) -> Result<bool, Error>,
     ) -> Result<usize, Error> {
         let disk = self.source.disk();
         let mut skipped = 0;
@@ -39,13 +39,14 @@ where
                 return Ok(true);
             }
             let path = Path::new(&file.path);
-            let bytes = match disk.load(path) {
+            let loaded = disk.load(path);
+            let bytes = match move loaded {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == ErrorKind::InvalidInput => return Ok(true),
-                Err(error) => return Err(at(path, error)),
+                Err(error) => return Err(at(path, move error)),
             };
-            match String::from_utf8(bytes) {
-                Ok(text) => visit(file.path, text),
+            match String::from_utf8(move bytes) {
+                Ok(text) => visit(move file.path, move text),
                 Err(_) => {
                     skipped += 1;
                     Ok(true)
@@ -64,19 +65,19 @@ where
     type Entry = ();
     type Size = ();
     fn size(_: &Line) {}
-    fn explain(&self) -> String {
+    fn explain(self) -> String {
         self.input.explain() + "\nlines"
     }
     fn scan(
-        self,
+        move self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
-        mut emit: impl FnMut(Line) -> bool,
+        move mut emit: impl FnMut(Line) -> bool,
     ) -> Result<(), Error> {
         let n = self.input.texts(|path, text| {
             for (i, s) in text.lines().enumerate() {
                 let row = Line { path: path.clone(), number: i + 1, text: s.into() };
-                if tests.row(&row) && !emit(row) {
+                if tests.row(&row) && !emit(move row) {
                     return Ok(false);
                 }
             }
@@ -87,34 +88,34 @@ where
     }
 }
 
-pub struct Lines<S, P = All>(Query<S, P>, Rc<Cell<usize>>);
-pub struct Collected {
+pub type Lines<S, P = All>(Query<S, P>, Rc<Cell<usize>>)
+pub type Collected(
     pub rows: Vec<Line>,
     pub skipped: usize,
-}
+)
 
-pub struct Count {
+pub type Count(
     pub rows: usize,
     pub skipped: usize,
-}
+)
 
 impl<S: Source<Row = Line>, P: Checks<S>> Lines<S, P> {
-    pub fn r#where<F: Fn(&Line) -> bool>(self, f: F) -> Lines<S, Then<P, F>> {
-        Lines(self.0.r#where(f), self.1)
+    pub fn r#where<F: Fn(&Line) -> bool>(move self, move f: F) -> Lines<S, Then<P, F>> {
+        Lines(self.0.r#where(move f), self.1)
     }
-    pub fn sort<K: Ord, F: Fn(&Line) -> K>(self, key: F) -> Lines<Sorted<S, P, F>> {
-        Lines(self.0.sort(key), self.1)
+    pub fn sort<K: Ord, F: Fn(&Line) -> K>(move self, move key: F) -> Lines<Sorted<S, P, F>> {
+        Lines(self.0.sort(move key), self.1)
     }
-    pub fn take(self, n: usize) -> Lines<Limited<S, P>> {
+    pub fn take(move self, n: usize) -> Lines<Limited<S, P>> {
         Lines(self.0.take(n), self.1)
     }
-    pub fn explain(&self) -> String {
+    pub fn explain(self) -> String {
         self.0.explain()
     }
-    pub fn count(self) -> Result<Count, Error> {
+    pub fn count(move self) -> Result<Count, Error> {
         Ok(Count { rows: self.0.count()?, skipped: self.1.get() })
     }
-    pub fn run(self) -> Result<Collected, Error> {
+    pub fn run(move self) -> Result<Collected, Error> {
         Ok(Collected { rows: self.0.run()?, skipped: self.1.get() })
     }
 }
@@ -127,25 +128,25 @@ pub(crate) fn skips(n: usize, out: &mut dyn Write) -> Result<(), Error> {
 }
 
 impl Render for Collected {
-    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
+    fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
         let n = self.rows.len();
-        for line in self.rows {
-            line.render(out)?;
+        for line in move self.rows {
+            line.render(mut out)?;
             out.write_all(b"\n")?;
         }
-        total(n, self.skipped, out)
+        total(n, self.skipped, mut out)
     }
 }
 
 fn total(n: usize, skipped: usize, out: &mut dyn Write) -> Result<(), Error> {
     write!(out, "{} rows", n)?;
-    skips(skipped, out)
+    skips(skipped, mut out)
 }
 
 impl Render for Count {
-    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
-        self.rows.render(out)?;
-        skips(self.skipped, out)
+    fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
+        self.rows.render(mut out)?;
+        skips(self.skipped, mut out)
     }
 }
 
@@ -159,22 +160,22 @@ pub(crate) fn clipped(s: &str, out: &mut dyn Write) -> Result<(), Error> {
 }
 
 impl Render for Line {
-    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
+    fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
         write!(out, "{}:{}: ", self.path, self.number)?;
-        clipped(&self.text, out)
+        clipped(&self.text, mut out)
     }
 }
 
 impl<S: Source<Row = Line>, P: Checks<S>> Render for Lines<S, P> {
-    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
+    fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
         let mut rows = 0usize;
         self.0.try_drive(|line| {
-            line.render(out)?;
+            line.render(mut out)?;
             out.write_all(b"\n")?;
             rows += 1;
             Ok(true)
         })?;
-        total(rows, self.1.get(), out)
+        total(rows, self.1.get(), mut out)
     }
 }
 
@@ -188,7 +189,7 @@ mod tests {
         let line = Line { path: "a".into(), number: 7, text };
         let mut out = Vec::new();
         Collected { rows: Vec::from([line]), skipped: 2 }.render(&mut out).unwrap();
-        let s = String::from_utf8(out).unwrap();
+        let s = String::from_utf8(move out).unwrap();
         assert!(s.starts_with("a:7: é") && s.contains("…") && s.contains("skipped 2"));
     }
 }

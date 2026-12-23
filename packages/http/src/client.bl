@@ -734,6 +734,7 @@ pub struct Client<'a> {
 }
 
 impl Drop for Client<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let io = replace_linear(&mut self.io, cap::VecDeque::new());
         let events = replace_linear(&mut self.events, cap::VecDeque::new());
@@ -1076,14 +1077,13 @@ impl<'a> Client<'a> {
         };
         let mut written = Scratch::new(alloc);
         let over = blaze_h1::Error { at: 0, why: blaze_h1::Why::HeadOver { most: ANSWER.most_head } };
-        let result = with alloc = alloc.local() {
+        let result = with alloc = alloc.local() { 'head: {
             // One per exchange, its headers as blaze-h1 takes them: the client's, then the
             // caller's, names as given (the client's in lower case, as hyper wrote them).
             let mut headers = cap::Vec::new();
             // At most three generated headers in addition to those from the caller.
             if let Err(failure) = headers.try_reserve(exchange.request.headers.len().saturating_add(3)) {
-                let error = blaze_h1::Error { at: 0, why: blaze_h1::Why::Alloc(failure) };
-                return self.fail(id, Kind::Header(HeaderRefused::Written(error)));
+                break 'head Err(blaze_h1::Error { at: 0, why: blaze_h1::Why::Alloc(failure) });
             }
             if let Some(credentials) = proxy_authorization.as_deref() {
                 headers.push(("proxy-authorization", credentials));
@@ -1113,7 +1113,7 @@ impl<'a> Client<'a> {
                 n.saturating_add(name.len()).saturating_add(value.len()).saturating_add(4)
             });
             if fields > MAX_HEAD { Err(over) } else { blaze_h1::write_request(&head, &mut written) }
-        };
+        } };
         if let Err(e) = result {
             return self.fail(id, Kind::Header(HeaderRefused::Written(e)));
         }

@@ -23,7 +23,7 @@ use blaze_git::{
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of, store::Commit};
 use blaze_git::guarded::Scratch;
 use blaze_own::{Alloc, Erased, cap::Vec as CapVec, planted::NoPlant};
-use bstd::safety::{IntNarrowExt, WireSlice};
+use blaze_safety::{IntNarrowExt, WireSlice};
 
 use crate::{
     disk::{
@@ -253,9 +253,7 @@ fn index_round_trip_rejects_corruption_and_unmerged_stages() {
     let alloc = erased.handle();
     let root = std::env::temp_dir().join(format!("bgit-dirc-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    defer {
-        fs::remove_dir_all(&root).unwrap();
-    }
+    let _removed = crate::removed::Removed(root.clone());
     fs::create_dir(root.join(".git")).unwrap();
     assert!(load_index(&root, alloc).unwrap().is_empty());
     fs::write(root.join("a"), b"unstaged").unwrap();
@@ -666,9 +664,7 @@ fn checkout_preflights_replacements_and_gitlinks() {
     let oid = store.write_object(ObjectKind::Blob, b"tracked").unwrap();
     let root = std::env::temp_dir().join(format!("bgit-checkout-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    defer {
-        fs::remove_dir_all(&root).unwrap();
-    }
+    let _removed = crate::removed::Removed(root.clone());
     let mut file = BTreeMap::new();
     file.insert("a".to_owned(), (0o100644, oid));
     let mut nested = BTreeMap::new();
@@ -846,9 +842,7 @@ fn utf8_failure_keeps_context_and_decoder_offset() {
     let oid = store.write_object(ObjectKind::Blob, b"a\xff").unwrap();
     let dst = std::env::temp_dir().join(format!("bgit-invalid-link-{}", std::process::id()));
     let mut file = fs::File::create_new(&dst).unwrap();
-    defer {
-        remove_file_if_present(&dst, FsOp::RemoveFile).unwrap();
-    }
+    let _removed = crate::removed::Removed(dst.clone());
     std::io::Write::write_all(&mut file, b"original").unwrap();
     let mut buf = Scratch::new_in(alloc);
     let err = with alloc = alloc {

@@ -1,7 +1,9 @@
+//! Intern by content with collision checks. Use hash for ordinary key lookup.
+//!
 //! blaze v2's values stored once by content: [`Consed`], what a value's content is;
 //! [`content_of`], its [`ContentId`] (the BLAKE3 of the type's domain, then what
 //! [`Consed::hash_content`] feeds); and [`ContentMap`], the single-owner map of values found by
-//! that id, in an allocator its caller names. bstd re-exports the four (`bstd::map::{Content,
+//! that id, in an allocator its caller names. The runtime re-exports the four (`blaze_hash::{Content,
 //! ContentMap, Mismatch, content_of}`).
 //!
 //! - [`ContentMap::insert`] rejects unequal values with one ID as a collision,
@@ -23,7 +25,7 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
-// Below bstd (bstd's `map` re-exports it): core and blaze-own only outside the tests.
+// Below the runtime (the runtime's `map` re-exports it): core and blaze-own only outside the tests.
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 

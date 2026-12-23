@@ -12,7 +12,8 @@ fn wrap(a: A, src: *S, comptime signature: S, comptime body: S) !void {
     src.* = try std.mem.replaceOwned(u8, a, src.*, head, head ++ "\nuse crate::__blaze_effects::{self as log, Act};\n" ++ body ++ "\n}\nfn observed_" ++ head[at..]);
 }
 
-pub fn source(a: A, file: S, input: S) !S {
+pub fn source(a: A, path: S, input: S) !S {
+    const file = try @import("../rust/paths.zig").slashed(a, path);
     var src = input;
     if (std.mem.endsWith(u8, file, "/std/src/lib.rs")) {
         return std.mem.concat(a, u8, &.{ input, "\n", @embedFile("live_effects.rs") });
@@ -49,10 +50,10 @@ pub fn source(a: A, file: S, input: S) !S {
     } else if (std.mem.endsWith(u8, file, "/std/src/sys/net/connection/socket/mod.rs")) {
         inline for (.{ "TcpStream", "TcpListener", "UdpSocket" }) |ty| {
             const act = if (comptime std.mem.eql(u8, ty, "TcpStream")) "Connect" else "Listen";
-            try wrap(a, &src, "fn inner(addr: &SocketAddr) -> io::Result<" ++ ty ++ ">", "log::observe(Act::" ++ act ++ ", crate::format!(\"{}\", addr), observed_inner(addr))");
+            try wrap(a, &src, "fn inner(addr: &SocketAddr) -> io::Result<" ++ ty ++ ">", "log::observe(Act::" ++ act ++ ", crate::string::ToString::to_string(addr), observed_inner(addr))");
         }
-        try wrap(a, &src, "pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream>", "log::observe(Act::Connect, crate::format!(\"{}\", addr), Self::observed_connect_timeout(addr, timeout))");
-        try wrap(a, &src, "pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost>", "log::observe(Act::Connect, crate::format!(\"{}:{}\", host, port), observed_lookup_host(host, port))");
+        try wrap(a, &src, "pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream>", "log::observe(Act::Connect, crate::string::ToString::to_string(addr), Self::observed_connect_timeout(addr, timeout))");
+        try wrap(a, &src, "pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost>", "log::observe(Act::Connect, log::endpoint(host, port), observed_lookup_host(host, port))");
     }
     return src;
 }
@@ -68,4 +69,10 @@ test "live library rejects changed or ambiguous hook signatures" {
     try t.expectEqual(1, std.mem.count(u8, result, "fn observed_getenv"));
     try t.expectError(error.LiveLibraryMismatch, source(a, path, ""));
     try t.expectError(error.LiveLibraryMismatch, source(a, path, src ++ src));
+}
+
+test "live library hooks parse in the edition of std" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try @import("../rust/live_source.zig").expectParsed(arena.allocator(), .rust2024, "live_effects.rs", @embedFile("live_effects.rs"));
 }

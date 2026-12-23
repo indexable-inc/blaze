@@ -1334,7 +1334,7 @@ pub struct ComponentMeta {
     pub(crate) enable_reflect_sparse: Option<fn(&mut dyn AnySparseColumn)>,
     pub(crate) enable_codec_sparse: Option<fn(&mut dyn AnySparseColumn)>,
     pub can_copy: bool,
-    /// Whether live `bstd::data` reflection is enabled for this component.
+    /// Whether live `blaze_data` reflection is enabled for this component.
     pub reflected: bool,
     /// Optional deterministic comptime [`TypeReflect`] metadata.
     pub type_reflect: Option<&'static TypeReflect>,

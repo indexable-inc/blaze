@@ -10,7 +10,7 @@ use blaze_json::{Limits, Duplicates, WriteError, WriteOptions};
 use blaze_own::{AllocFailure, String};
 use harness_proto::OwnedVec;
 use blaze_text::{Put, PutDisplay, Show, Writes, text_in};
-use bstd::time::{DateTime, TimeError};
+use blaze_time::{DateTime, TimeError};
 use harness_proto::event::{Body, Event, Kind};
 use harness_proto::frame::{FrameError, HEAD, T_EVENT};
 

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn reopen_and_resume() {
-    let path = std::path::PathBuf::from(format!("target/channel-{}", std::process::id()));
+    let path = std::path::PathBuf::from(String::from("target/channel-") + &std::process::id().to_string());
     std::fs::create_dir(&path).unwrap();
     let open = || Channel::<(String, bool)>::open(Disk::new(path.clone(), true), "builds").unwrap();
     let c = open();
@@ -26,26 +26,26 @@ fn reopen_and_resume() {
     assert_eq!(entries[0].rows, 1);
     assert_eq!(entries[1].shape, "u64");
     assert_eq!(entries[1].rows, 0);
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(move path).unwrap();
 }
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-struct Sim {
+type Sim(
     files: RefCell<BTreeMap<String, Vec<u8>>>,
     // Interrupt after writing this many bytes, or one step later after rename.
     crash: Cell<Option<usize>>,
     before_publish: Cell<Option<fn(&Sim)>>,
-}
+)
 
 impl Storage for &Sim {
-    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    fn get(self, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.files.borrow().get(key).cloned())
     }
 
-    fn publish(&self, key: &str, old: Option<&[u8]>, bytes: &[u8]) -> Result<bool> {
+    fn publish(self, key: &str, move old: Option<&[u8]>, bytes: &[u8]) -> Result<bool> {
         if let Some(step) = self.before_publish.take() {
             step(self);
         }
@@ -143,7 +143,7 @@ fn every_order_of_two_senders_and_two_subscribers() {
         if at < order.len() {
             for i in at..order.len() {
                 order.swap(i, at);
-                schedule(order, at + 1);
+                schedule(mut order, at + 1);
                 order.swap(i, at);
             }
             return;
@@ -204,5 +204,7 @@ fn inspect_without_opening_or_creating() {
     assert!(row_type(&"Vec<".repeat(100)).is_none());
     let ty = row_type("Build{target:String,failed:bool}").unwrap();
     assert_eq!(ty.ty, "Build");
-    assert_eq!(ty.declarations, ["struct Build{target:String,failed:bool}"]);
+    assert_eq!(ty.declarations, ["type Build(target:String,failed:bool)"]);
+    let nested = row_type("Pair{a:Item{id:u64},b:Item{id:u64}}").unwrap();
+    assert_eq!(nested.declarations, ["type Item(id:u64)", "type Pair(a:Item,b:Item)"]);
 }

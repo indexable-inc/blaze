@@ -40,21 +40,26 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try b.call(callee, .u64, &.{n});
     _ = try b.callIndirect(try b.fnPtr(callee), .u64, &.{n});
     _ = try b.syscall(39, &.{});
-    const binary = comptime std.EnumSet(ssa.Op).initMany(&.{ .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .smulh, .adds_c, .subs_b, .fadd, .fsub, .fmul, .fdiv });
-    for (std.enums.values(ssa.Op)) |op| {
-        if (op.isCompare()) {
+    const packet = try b.load128(.u8x16, ptr);
+    _ = try b.vector(.vstore128, try b.binary128(.vxor128, packet, packet), ptr, ssa.NONE);
+    const fp = try b.reinterpret(n, .f64);
+    const g = try b.constTyped(.f64, @bitCast(@as(f64, 3)));
+    for (std.enums.values(ssa.Op)) |op| switch (op) {
+        .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => _ = try b.select(.u64, try b.cmp(op, fp, g), d, n),
+        .fadd, .fsub, .fmul, .fdiv => _ = try b.binop(op, .f64, fp, g),
+        else => if (op.isCompare()) {
             _ = try b.select(.u64, try b.cmp(op, n, d), d, n);
-        } else if (binary.contains(op)) {
+        } else if (op.isBinary()) {
             _ = try b.binop(op, .u64, n, d);
-        }
-    }
-    _ = try b.convertFloat(try b.reinterpret(n, .f64), .f32, false);
-    _ = try b.fneg(n);
-    _ = try b.fsqrt(n);
-    _ = try b.i64ToF64(n);
-    _ = try b.u64ToF64(n);
-    _ = try b.f64ToI64(n);
-    _ = try b.f64ToU64(n);
+        },
+    };
+    _ = try b.convertFloat(fp, .f32, false);
+    _ = try b.fneg(fp);
+    _ = try b.fsqrt(fp);
+    _ = try b.convertFloat(n, .f64, true);
+    _ = try b.convertFloat(n, .f64, false);
+    _ = try b.convertFloat(fp, .u64, true);
+    _ = try b.convertFloat(fp, .u64, false);
     _ = try b.memchr(ptr, n, d);
     _ = try b.atomicLoad(.u64, ptr);
     try b.atomicStore(.u64, ptr, n);
@@ -225,24 +230,24 @@ test "x86 live SSE2 arithmetic comparisons sqrt and integer conversions" {
         errdefer std.debug.print("{s}\n", .{@tagName(case.op)});
         var b = try builder(@tagName(case.op));
         defer b.deinit();
-        const v = try b.param(0);
-        const two = try b.constU64(@bitCast(@as(f64, 2)));
-        try b.ret(switch (case.op) {
+        const input = try b.param(0);
+        const v = try b.reinterpret(input, .f64);
+        const two = try b.constTyped(.f64, @bitCast(@as(f64, 2)));
+        const result = switch (case.op) {
             .fsqrt => try b.fsqrt(v),
             .fneg => try b.fneg(v),
-            .i64_to_f64 => try b.i64ToF64(v),
-            .f64_to_i64 => try b.f64ToI64(v),
-            .u64_to_f64 => try b.u64ToF64(v),
-            .f64_to_u64 => try b.f64ToU64(v),
+            .i64_to_f64, .u64_to_f64 => try b.convertFloat(input, .f64, case.op == .i64_to_f64),
+            .f64_to_i64, .f64_to_u64 => try b.convertFloat(v, .u64, case.op == .f64_to_i64),
             .fcmp_eq => try b.cmp(.fcmp_eq, v, two),
             .fcmp_ne => try b.cmp(.fcmp_ne, v, two),
             .fcmp_lt => try b.cmp(.fcmp_lt, v, two),
             .fcmp_le => try b.cmp(.fcmp_le, v, two),
-            .fadd => try b.binop(.fadd, .u64, v, two),
-            .fsub => try b.binop(.fsub, .u64, v, two),
-            .fmul => try b.binop(.fmul, .u64, v, two),
-            .fdiv => try b.binop(.fdiv, .u64, v, two),
-        });
+            .fadd => try b.fadd(v, two),
+            .fsub => try b.fsub(v, two),
+            .fmul => try b.fmul(v, two),
+            .fdiv => try b.fdiv(v, two),
+        };
+        try b.ret(if (b.insts.items(.ty)[result].isFloat()) try b.reinterpret(result, .u64) else result);
         _ = try m.addFunction(a, try b.finish());
     }
     var arena = try publish(&m);

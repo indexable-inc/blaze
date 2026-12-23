@@ -1,7 +1,6 @@
-//! Checked operations, paths, secrets and atomic publication.
+//! Checked operations, secrets and atomic publication.
 
 pub use blaze_safety::*;
-pub use crate::path::{RelPath, RelPathError};
 pub use crate::sync::{MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize};
 
 /// Fixed-size secret bytes with redacted debug output and volatile erasure on drop.

@@ -1,4 +1,4 @@
-//! Software-Pipelined Hardware Prefetcher (`insert_software_prefetch`) & `bstd` Compiler-Intrinsic
+//! Software-Pipelined Hardware Prefetcher (`insert_software_prefetch`) & the runtime Compiler-Intrinsic
 //! Builders (`build_swisstable_probe_16b`, `build_fast_utoa_u64`).
 //!
 //! 1. **Software-Pipelined Hardware Prefetcher (`insert_software_prefetch`)**: detects counted

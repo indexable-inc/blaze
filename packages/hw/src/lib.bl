@@ -1,5 +1,7 @@
+//! Plan hardware queues and encode device commands. Use cpu for instruction capabilities.
+//!
 //! Hardware-floor capability probes, datapath planners, and zero-C-library RDMA / NVMe wire ring
-//! batchers (`bstd::hw`).
+//! batchers (`blaze_hw`).
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero heap allocations,
 //! zero stored allocators, zero `core::fmt`, and zero `as` casts:
@@ -27,7 +29,7 @@
 //!    [`NvmeSqBatch`], [`NvmeSqWriter`]):**
 //!    - Validates Linux 7.0 `RWF_ATOMIC` untorn hardware atomic writes
 //!      ([`BlockHwCaps::supports_untorn_atomic`], [`BlockHwCaps::validate_atomic_write`]) proving
-//!      when `bstd::storage::CowBlockStore` receives hardware-untorn 4 KiB superblock commits.
+//!      when `blaze_storage::CowBlockStore` receives hardware-untorn 4 KiB superblock commits.
 //!    - 100% pure-Rust NVMe 2.0 wire descriptors (`size_of::<NvmeSqe>() == 64`,
 //!      `size_of::<NvmeCqe>() == 16`) with zero `libspdk` / `liburing` / `libibverbs` FFI and
 //!      Rule-91 narrow [`NvmeSqWriter`] single-doorbell batching.
@@ -822,7 +824,7 @@ impl Show for NetDatapath {
 }
 
 impl NicCaps {
-    /// Projects a probed [`FastDatapathCap`] (from `bstd::net::fast::probe_fast_datapath`) into
+    /// Projects a probed [`FastDatapathCap`] (from `blaze_entry::net::fast::probe_fast_datapath`) into
     /// a [`NicCaps`] profile ready for [`NicCaps::plan_datapath`] and [`RdmaSqBatch::try_new`].
     #[inline]
     #[must_use]
@@ -1569,7 +1571,7 @@ impl Show for BlockHwKind {
 /// Block I/O workload profile guiding submission/polling datapath selection.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockWorkload {
-    /// Latency-critical 4 KiB ping-pong CoW superblock commit (`bstd::storage::CowBlockStore`).
+    /// Latency-critical 4 KiB ping-pong CoW superblock commit (`blaze_storage::CowBlockStore`).
     CowSuperblockCommit,
     /// High-IOPS random 4 KiB database/actor page reads and writes.
     RandomPageIops,
@@ -1726,7 +1728,7 @@ impl BlockHwCaps {
     /// Validates an `RWF_ATOMIC` untorn write at `(byte_offset, bytes)` including natural
     /// power-of-two offset alignment (`byte_offset % bytes == 0`).
     ///
-    /// Proves when `bstd::storage::CowBlockStore` receives hardware-untorn 4 KiB superblock commits.
+    /// Proves when `blaze_storage::CowBlockStore` receives hardware-untorn 4 KiB superblock commits.
     pub const fn validate_atomic_write(&self, byte_offset: u64, bytes: u32) -> Result<(), HwError> {
         if !self.supports_untorn_atomic(bytes) {
             return Err(HwError::AtomicWriteUnsupported {

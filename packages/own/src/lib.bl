@@ -1,3 +1,5 @@
+//! Own collections with explicit allocators. Use ownership for borrowed projections.
+//!
 //! blaze's own owning types, in place of Rust's `alloc` crate.
 //!
 //! Use [`cap::Vec`], [`cap::String`], [`cap::Box`] and [`cap::Soa`] for sans-IO data.
@@ -12,21 +14,28 @@
 //! | type | what |
 //! |---|---|
 //! | [`RawBuf`] | an uninitialized buffer of `T` and its allocator: the one place a buffer is allocated, grown, shrunk and freed |
-//! | [`Vec`] | a growable array ([`vec_in!`]) |
-//! | [`Box`] | one value, sized or not; unsizes to `Box<dyn Trait, A>` and `Box<[T], A>` |
-//! | [`Arc`], [`arc::Weak`] | an atomically counted shared value |
-//! | [`Rc`], [`rc::Weak`] | the same, counted on one thread |
+//! | [`Vec`] | one growable block ([`vec_in!`]), O(1) indexing and amortized O(1) push. Growth may move every element. `insert_shift`, `remove_shift` and `scan_for` take linear time |
+//! | [`SharedSegs`], [`Appender`] | one appender and lock-free readers. Segments double in size and stay in place |
+//! | [`Box`] | one block for a nonzero-sized value. Unsizes to `Box<dyn Trait, A>` and `Box<[T], A>` |
+//! | [`Arc`], [`arc::Weak`] | one shared block. Each clone and drop updates an atomic count. Borrow from a scope when many workers only read the value |
+//! | [`Rc`], [`rc::Weak`] | one block on one thread. A clone increments a plain count |
 //! | [`VecDeque`] | a ring buffer |
 //! | [`SortedSlice`] | a zero-allocation borrowed proof wrapper over `&[(K, V)]` sorted ascending by key for O(log N) lookup |
 //! | [`DisjointRanges`] | a zero-allocation borrowed proof wrapper over sorted disjoint inclusive `(u32, u32)` intervals with O(\|small\| log \|large\|) overlap |
-//! | [`BTreeMap`], [`BTreeSet`] | ordered by key, a B-tree of 15-entry nodes, keys and values in separate columns: for large or insert-heavy maps |
+//! | [`BTreeMap`], [`BTreeSet`] | sorted ranges and O(log n) lookup, insertion and removal. Each node holds up to 15 keys and values in separate columns |
+//! | [`cap::FlatMap`], [`cap::FlatSet`] | sorted arrays for O(log n) lookup after construction, with no stored allocator |
 //! | [`Heap4`] | a 4-ary min-heap in one vector, the priority queue; its plant on the [`planted`] seam |
 //! | [`CloneIn`], [`Share`], [`DefaultIn`], [`FromIn`], [`IntoIn`], [`FromStrIn`], [`ToOwnedIn`] | std's `Clone`, `Default`, `From`, `Into`, `FromStr`, and `ToOwned` with the allocator named; `Share` the copy that is another handle ([`make`]) |
 //! | [`Soa`], [`soa!`] | a struct-of-arrays vector: one packed column per field in one allocation; the macro names its rows and columns |
 //! | [`cap::BitCol`], [`cap::SmallTagCol`] | packed booleans and small integer tags |
+//! | [`cap::Soa`] | tuple columns in one alignment-sorted slab with a 16-byte header on 64-bit targets. For struct rows, `blaze_soa_reflect::Soa` packs each boolean into one bit |
+//! | [`with_soa_branded`], [`BrandedIdx`] | check column lengths once on scope entry and reuse a four-byte index across columns |
+//! | [`cap::Lists`], [`cap::Buckets`] | ragged rows in two arrays and bucketed partition buffers, freed through [`DropWith`] |
+//! | [`PathsView`] | read sealed path columns in place. Directory rows store a parent and name, file rows a directory and name |
 //! | [`ArchetypeHandle`] | packed variant tag and row index |
 //! | [`String`], [`format_in!`], [`format_into!`] | UTF-8 text over [`Vec<u8, A>`](Vec); `blaze_mem` re-exports it, keeping only `OsString` and `PathBuf` |
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
+//! | [`FixedString`] | up to `N` bytes inline. A write past the bound is refused and records [`Overflow`] |
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types |
@@ -36,9 +45,9 @@
 //! | [`OsStr`], [`HostPath`], [`RootedPath`], [`EnvView`] | text and paths as the host spells them (any bytes), unsized and borrowed; a rooted path is a checked proof; an environment handed down as pairs ([`os_str`]) |
 //! | [`Alloc`], [`Erased`] | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
 //!
-//! The cargo feature `std` (off by default; blaze-mem turns it on) adds what only this crate
+//! The module `bridge` has what only this crate
 //! may write by the orphan rule and only std has: `AsRef<OsStr>` and `AsRef<Path>` for
-//! [`String`], the process heap bridge, and `HeapArena`. The feature `testing` adds the module `testing`: a leak-
+//! [`String`], the process heap bridge, and `HeapArena`. The module `testing` has a leak-
 //! and misuse-counting allocator, one that refuses the n-th allocation, and `every_failure`,
 //! which runs a closure once per allocation with that one refused (after Zig's
 //! `std.testing.allocator` and `checkAllAllocationFailures`).
@@ -102,7 +111,7 @@
 #![feature(default_field_values)]
 #![register_tool(blaze)]
 // The ambient lint reads crate attributes. Outside tests, no_std keeps std scoped to mod host.
-#![expect(blaze::std_use, reason = "the std feature bridges std::alloc::Global, OsStr, and Path in mod host")]
+#![expect(blaze::std_use, reason = "bridges std::alloc::Global, OsStr, and Path in mod host")]
 #![blaze::trust(
     unsafe,
     reason = "the owning types themselves: a buffer's allocation and its initialized prefix (`RawBuf`, `soa::RawSoa`), a box's block, a counted block's header and value; each block names the invariant it relies on"
@@ -112,12 +121,10 @@
 #[cfg(test)]
 extern crate std;
 
-#[cfg(any(test, feature = "std"))]
 mod host {
     extern crate std;
 
     pub(super) use self::std::alloc::Global;
-    #[cfg(feature = "std")]
     pub(super) use self::std::{ffi::OsStr, path::Path};
 }
 
@@ -135,6 +142,7 @@ pub mod arena_ptr;
 mod bit_col;
 pub mod boxed;
 pub mod brand;
+pub mod bridge;
 pub mod btree;
 pub mod buckets;
 pub mod byte_cursor;
@@ -143,7 +151,7 @@ pub mod cap;
 pub mod cow;
 pub mod deque;
 pub mod disjoint_ranges;
-mod error;
+pub mod error;
 pub mod fixed;
 // A lookup's answer across a crate: Known, Absent or Unknown (D193 point 5).
 pub mod found;
@@ -153,7 +161,7 @@ pub mod heap4;
 pub mod lists;
 pub mod lz77;
 pub mod make;
-// Text and paths as the host spells them, below bstd: `OsStr`, `HostPath`, `RootedPath`,
+// Text and paths as the host spells them, below the runtime: `OsStr`, `HostPath`, `RootedPath`,
 // and `EnvView`, an environment handed down as pairs.
 pub mod os_str;
 pub mod out_ref;
@@ -177,12 +185,9 @@ pub mod sorted;
 pub mod spin;
 pub mod sorted_slice;
 pub mod spec;
-#[cfg(any(test, feature = "std"))]
 mod heap_arena;
-#[cfg(feature = "std")]
 pub use heap_arena::{HeapArena, HeapArenaOpts};
 
-#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod text;
 pub mod thin_arc;
@@ -198,7 +203,6 @@ pub use alloc_ref::{
     ABTreeMap, ABTreeSet, ARc, Alloc, Bump, BumpAlloc, Erased,
     ExtendTop, Extension, Headed, Header, Provide, SharedAlloc, with_alloc,
 };
-#[cfg(any(test, feature = "std"))]
 pub use alloc_ref::Heap;
 pub use paths::{DirId, PathId, PathsView};
 pub use segs::{Appender, SharedSegs};

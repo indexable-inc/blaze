@@ -201,7 +201,7 @@ pub(crate) fn single<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'sta
 }
 
 fn single_value<A: Allocator + Clone>(c: &Cursor<'_, '_, A>) -> Result<f32, ShapeError<A>> {
-    bstd::ecs::guarded::f64_to_f32_no_cast(c.f64_or_int()?).ok_or_else(|| c.error(Shape::OutOfRange { ty: "f32" }))
+    blaze_ecs::guarded::f64_to_f32_no_cast(c.f64_or_int()?).ok_or_else(|| c.error(Shape::OutOfRange { ty: "f32" }))
 }
 
 /// A pair of `u32`s, written as a list of two (`[u32; 2]`).

@@ -72,66 +72,37 @@ const Pick = struct {
     };
     /// `ignores`: finding it ignored a lifetime. `owes`: it left a debt, which has no room here.
     const Answer = struct { inst: ?Instance, ignores: bool, owes: bool };
-    busy: std.atomic.Value(bool) = .init(false),
-    key: u128 = std.math.maxInt(u128),
-    answer: Answer = undefined,
-
-    fn get(slot: *Pick, key: u128) ?Answer {
-        if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return null;
-        defer slot.busy.store(false, .release);
-        return if (slot.key == key) slot.answer else null;
-    }
-    fn put(slot: *Pick, key: u128, answer: Answer) void {
-        if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return;
-        defer slot.busy.store(false, .release);
-        slot.key = key;
-        slot.answer = answer;
-    }
+    const Table = Memo(u128, Answer, 10, undefined);
 };
 /// How each nominal type uses its parameters, two bits each.
-pub const Variance = struct {
-    const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: u32 = std.math.maxInt(u32), bits: u64 = 0 };
-    slots: [512]Slot = @splat(.{}),
-    pub fn at(def: u32) usize {
-        return (def *% 0x9e3779b9) >> 23;
-    }
-    fn take(v: *Variance, def: u32) ?*Slot {
-        const slot = &v.slots[at(def)];
-        return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
-    }
-    pub fn get(v: *Variance, def: u32) ?u64 {
-        const slot = v.take(def) orelse return null;
-        defer slot.busy.store(false, .release);
-        return if (slot.key == def) slot.bits else null;
-    }
-    pub fn put(v: *Variance, def: u32, bits: u64) void {
-        const slot = v.take(def) orelse return;
-        defer slot.busy.store(false, .release);
-        slot.key = def;
-        slot.bits = bits;
-    }
-};
+pub const Variance = Memo(u32, u64, 9, 0);
+// Multiply by the golden ratio at the key width and keep the high bits.
+fn cacheIndex(key: anytype, shift: u6) usize {
+    if (@TypeOf(key) == u128) return cacheIndex(@as(u64, @truncate(key ^ (key >> 64))), shift);
+    const multiplier: @TypeOf(key) = 0x9e3779b97f4a7c15 >> (64 - @bitSizeOf(@TypeOf(key)));
+    return (key *% multiplier) >> @intCast(shift);
+}
 /// The last answers to questions that a number names.
-fn Memo(comptime V: type, comptime bits: comptime_int) type {
+fn Memo(comptime K: type, comptime V: type, comptime bits: comptime_int, comptime empty: V) type {
     return struct {
         const S = @This();
         pub const Row = V;
         pub const len = 1 << bits;
-        const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: u64 = std.math.maxInt(u64), value: V = undefined };
+        const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: K = std.math.maxInt(K), value: V = empty };
         slots: [len]Slot = @splat(.{}),
-        pub fn at(key: u64) usize {
-            return (key *% 0x9e3779b97f4a7c15) >> (64 - bits);
+        pub fn at(key: K) usize {
+            return cacheIndex(key, @min(64, @bitSizeOf(K)) - bits);
         }
-        fn take(m: *S, key: u64) ?*Slot {
+        fn take(m: *S, key: K) ?*Slot {
             const slot = &m.slots[at(key)];
             return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
         }
-        pub fn get(m: *S, key: u64) ?V {
+        pub fn get(m: *S, key: K) ?V {
             const slot = m.take(key) orelse return null;
             defer slot.busy.store(false, .release);
             return if (slot.key == key) slot.value else null;
         }
-        pub fn put(m: *S, key: u64, value: V) void {
+        pub fn put(m: *S, key: K, value: V) void {
             const slot = m.take(key) orelse return;
             defer slot.busy.store(false, .release);
             slot.key = key;
@@ -140,9 +111,9 @@ fn Memo(comptime V: type, comptime bits: comptime_int) type {
     };
 }
 /// Whether one impl specializes another, by the pair.
-const Orders = Memo(bool, 8);
+const Orders = Memo(u64, bool, 8, undefined);
 /// What a value of a nominal type without parameters owes: see `flow/build/facts.zig`.
-pub const Ends = Memo(struct {
+pub const Ends = Memo(u64, struct {
     copy: bool,
     /// Its proof as `Copy` ignored a lifetime.
     guarded: bool = false,
@@ -150,7 +121,7 @@ pub const Ends = Memo(struct {
     destructor: bool = false,
     /// Of a struct whose fields may end one by one.
     fields: ?Term = null,
-}, 10);
+}, 10, undefined);
 /// Room for the answers of a solver that lives as long as a crate. A program made of nested closures asks for
 /// tens of thousands of them again and again, and in a small table they evict each other.
 pub const Wide = struct {
@@ -170,11 +141,11 @@ pub const Wide = struct {
 pub const Sources = struct {
     slots: []Ref,
     forms: []Ref,
-    variance: [512]Ref,
-    reach: [512]Ref,
+    variance: [Variance.len]Ref,
+    reach: [Variance.len]Ref,
     orders: [Orders.len]Ref,
     ends: [Ends.len]Ref,
-    picks: [1024]Ref,
+    picks: [Pick.Table.len]Ref,
 
     comptime {
         for (Cache.keeps.recorded) |name| if (!@hasField(Sources, name) and !std.mem.eql(u8, name, "wide")) @compileError("the table '" ++ name ++ "' of Cache needs a field of that name in Sources, and met() and made()");
@@ -182,8 +153,8 @@ pub const Sources = struct {
 
     pub fn create(a: std.mem.Allocator, size: enum { small, wide }) error{OutOfMemory}!*Sources {
         const s = try a.create(Sources);
-        s.slots = try a.alloc(Ref, if (size == .wide) 1 << Wide.slot_bits else @typeInfo(@FieldType(Cache, "slots")).array.len);
-        s.forms = try a.alloc(Ref, if (size == .wide) 1 << Wide.form_bits else @typeInfo(@FieldType(Cache, "forms")).array.len);
+        s.slots = try a.alloc(Ref, if (size == .wide) 1 << Wide.slot_bits else 1 << Cache.slot_bits);
+        s.forms = try a.alloc(Ref, if (size == .wide) 1 << Wide.form_bits else 1 << Cache.form_bits);
         inline for (.{ s.slots, s.forms, &s.variance, &s.reach, &s.orders, &s.ends, &s.picks }) |list| @memset(list, .faulty);
         return s;
     }
@@ -204,6 +175,8 @@ pub const Making = struct {
 };
 /// Its answers hold for one view of opaque types, so what looks through them has its own.
 pub const Cache = struct {
+    const slot_bits = 12;
+    const form_bits = 10;
     pub const keeps: recording.Keeps = .{
         // `wide` has the places of `slots` and `forms`.
         .recorded = &.{ "variance", "reach", "orders", "ends", "picks", "forms", "slots", "wide" },
@@ -221,31 +194,27 @@ pub const Cache = struct {
     reach: Variance = .{},
     orders: Orders = .{},
     ends: Ends = .{},
-    picks: [1024]Pick = @splat(.{}),
+    picks: Pick.Table = .{},
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
-    forms: [1024]Normal = @splat(.{}),
+    forms: [1 << form_bits]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     /// Goals of any depth whose answer was not known yet.
     proofs: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     /// How often a body tried one of its goals.
     settled: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
-    slots: [4096]std.atomic.Value(u64) = @splat(.init(0)),
+    slots: [1 << slot_bits]std.atomic.Value(u64) = @splat(.init(0)),
     /// Set before the first question by an owner that keeps the cache. The small tables are for one that does not.
     wide: ?*Wide = null,
     /// What each answer was made from, where a check keeps that and the cache outlives one of its questions.
     sources: ?*Sources = null,
     fn slotAt(c: *const Cache, k: u64) usize {
-        return (k *% 0x9e3779b97f4a7c15) >> if (c.wide != null) 64 - Wide.slot_bits else 52;
+        return cacheIndex(k, if (c.wide != null) 64 - Wide.slot_bits else 64 - slot_bits);
     }
     fn formAt(c: *const Cache, k: u64) usize {
-        return (k *% 0x9e3779b97f4a7c15) >> if (c.wide != null) 64 - Wide.form_bits else 54;
+        return cacheIndex(k, if (c.wide != null) 64 - Wide.form_bits else 64 - form_bits);
     }
     fn slot(c: *Cache, k: u64) *std.atomic.Value(u64) {
         return if (c.wide) |w| &w.slots[c.slotAt(k)] else &c.slots[c.slotAt(k)];
-    }
-    fn pickAt(k: u128) usize {
-        const h = (@as(u64, @truncate(k)) ^ @as(u64, @truncate(k >> 64))) *% 0x9e3779b97f4a7c15;
-        return h >> 54;
     }
     fn form(c: *Cache, k: u64) *Normal {
         return if (c.wide) |w| &w.forms[c.formAt(k)] else &c.forms[c.formAt(k)];
@@ -1064,6 +1033,8 @@ pub fn Solver(comptime Q: type) type {
                 }
             }
             if (in_scope) if (try bounds.search(s, g, t)) |r| return r;
+            if (kind == .is_projection and query.describes(s.q, kind.is_projection.def))
+                return (try builtin.evaluate(s, g)) orelse ambiguous;
             // Only the last field decides a size. The arguments' own values may need it:
             // `struct S(Cell<<*mut S as P>::X>)`, where `impl<T: Sized> P for *mut T`.
             if (kind == .is_trait and ts.flags(args).has_alias) if (s.q.langOf(kind.is_trait.trait)) |l| if (l == .sized or l == .meta_sized) switch (ts.tag(t)) {
@@ -1503,8 +1474,8 @@ pub fn Solver(comptime Q: type) type {
                 .erased = s.table.erased,
                 .intercrate = s.table.intercrate,
             }) else 0;
-            const at = Cache.pickAt(key);
-            if (shared) if (s.cache.picks[at].get(key)) |hit| if (!hit.owes or debts == .ignored) {
+            const at = Pick.Table.at(key);
+            if (shared) if (s.cache.picks.get(key)) |hit| if (!hit.owes or debts == .ignored) {
                 s.cache.met(s.q, .picks, at);
                 s.regional = s.regional or hit.ignores;
                 return hit.inst;
@@ -1519,7 +1490,7 @@ pub fn Solver(comptime Q: type) type {
             const owed = s.table.owed.items.len;
             const inst = try s.selected(tr, args);
             if (shared and reads == s.closure_reads and cycles == s.cycles and (inst == null or !inst.?.args.isLocal())) {
-                s.cache.picks[at].put(key, .{ .inst = inst, .ignores = s.regional, .owes = s.table.owed.items.len != owed });
+                s.cache.picks.put(key, .{ .inst = inst, .ignores = s.regional, .owes = s.table.owed.items.len != owed });
                 s.cache.made(s.q, .picks, at);
             }
             return inst;
@@ -1566,10 +1537,13 @@ pub fn Solver(comptime Q: type) type {
         /// Commits to the only impl that can still apply to an undecided goal.
         /// Its header fixes variables now; its conditions become goals.
         pub fn expand(s: *Self, input: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
+            return s.tryExpansion(input, goals, expandOnly);
+        }
+        fn tryExpansion(s: *Self, input: Term, goals: *std.ArrayList(Term), comptime attempt: anytype) anyerror!?Expansion {
             // A goal that stays undecided must not leave bindings: they would wake it forever.
             const before = s.table.snapshot();
             const had = goals.items.len;
-            const found = s.expandOnly(try s.table.resolve(input), goals) catch |err| {
+            const found = attempt(s, try s.table.resolve(input), goals) catch |err| {
                 s.table.rollback(before);
                 return err;
             };
@@ -1585,21 +1559,9 @@ pub fn Solver(comptime Q: type) type {
         /// one about their values: more than one impl may fit it, while the parts still have one answer.
         /// False when nothing in it waits.
         pub fn split(s: *Self, input: Term, goals: *std.ArrayList(Term)) anyerror!bool {
-            const before = s.table.snapshot();
-            const had = goals.items.len;
-            const parted = s.splitOnly(try s.table.resolve(input), goals) catch |err| {
-                s.table.rollback(before);
-                return err;
-            };
-            if (parted) {
-                s.table.commit(before);
-            } else {
-                s.table.rollback(before);
-                goals.shrinkRetainingCapacity(had);
-            }
-            return parted;
+            return try s.tryExpansion(input, goals, splitOnly) != null;
         }
-        fn splitOnly(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!bool {
+        fn splitOnly(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
             var kind = s.ts.get(written);
             const had = goals.items.len;
             switch (kind) {
@@ -1607,18 +1569,18 @@ pub fn Solver(comptime Q: type) type {
                     // A variable can stand for no lifetime of the goal's binder. `for<'a> F: FnMut<(&'a P::Output,)>`
                     // still gives up `P::Output`.
                     const escaping: relate.Escaping = if (p.regions != 0) .keep else .refuse;
-                    if (s.ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals, escaping) orelse return false;
+                    if (s.ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals, escaping) orelse return null;
                     // `<T as Tr>::X == <(?A, ?B) as Tr>::X`, where T's bound gives no value.
                     if (@hasField(@TypeOf(p.*), "term")) if (s.ts.flags(p.term.term()).has_alias) {
-                        const value = try s.spread(try s.ts.list(&.{p.term}), goals, escaping) orelse return false;
+                        const value = try s.spread(try s.ts.list(&.{p.term}), goals, escaping) orelse return null;
                         p.term = s.ts.items(value)[0];
                     };
                 },
-                else => return false,
+                else => return null,
             }
-            if (goals.items.len == had) return false;
+            if (goals.items.len == had) return null;
             try goals.append(s.table.a, try s.ts.make(kind));
-            return true;
+            return .{};
         }
         /// Answers the projection `g`, whose value is `value`, for the type `expected`. Where an associated type there waits
         /// for a variable, the rest is compared first: in `Result<<?R as Role>::Final, Error<?R>>` it says what R is.

@@ -164,7 +164,7 @@ fn bits_named(bits: u8, named: &[(u8, &str)], out: &mut impl fmt::Write) -> fmt:
     Ok(())
 }
 
-fn span_ref(span: &blaze_format::SpanRef, out: &mut impl fmt::Write) -> fmt::Result {
+fn span_ref(span: &blaze_format_core::SpanRef, out: &mut impl fmt::Write) -> fmt::Result {
     write!(out, "{:x} {}", span.anchor, span.index)
 }
 

@@ -2,12 +2,12 @@
 //! its own `Cx` (std.md, "Concurrency: what to reach for"); Rust std's `OnceLock`, as a value.
 //!
 //! ```text
-//! let table = Once::new("bstd.table");
+//! let table = Once::new("runtime.table");
 //! let built = table.get_or_make(cx, |cx| build(cx, &inputs))?;   // made once, by one asker
 //! ```
 //!
 //! - **A value, never a `static`.** A `Once` is owned and passed (in a struct a task holds, in a
-//!   `Shared`): bstd keeps no global mutable state, so a program's "init once" is a field of
+//!   `Shared`): runtime keeps no global mutable state, so a program's "init once" is a field of
 //!   what its entry made, and a test makes a fresh one.
 //! - **One maker at a time; no lock across the making.** The first asker claims the making (one
 //!   atomic flag, [`OnceCore`]) and runs `make` holding no lock, so `make` may wait (read a
@@ -32,8 +32,8 @@ use blaze_check::sync::atomic::{AtomicBool, Ordering};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::fmt;
 
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     sync::{Lock, PublishOnce, Signal, wait_ready},
 };
@@ -124,12 +124,12 @@ impl<'a, T, W: Wake> Making<'a, T, W> {
         if core.done.set(value).is_err() {
             // The flag is held by one asker and only its holder publishes: a value already
             // there means two makers held it (the planted bug), never the code as it is.
-            unreachable!("bstd::sync::Once: a second value published: the making was claimed twice");
+            unreachable!("blaze_runtime::sync::Once: a second value published: the making was claimed twice");
         }
         drop(self);
         match core.done.get() {
             Some(value) => value,
-            None => unreachable!("bstd::sync::Once: the value published above is not there"),
+            None => unreachable!("blaze_runtime::sync::Once: the value published above is not there"),
         }
     }
 }
@@ -173,8 +173,8 @@ pub enum OnceError<E> {
 impl<E: fmt::Display> fmt::Display for OnceError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            OnceError::Stopped(stopped) => write!(f, "bstd::sync::Once: waiting for its maker: {stopped}"),
-            OnceError::Failed { once, error } => write!(f, "bstd::sync::Once {once}: making it failed: {error}"),
+            OnceError::Stopped(stopped) => write!(f, "blaze_runtime::sync::Once: waiting for its maker: {stopped}"),
+            OnceError::Failed { once, error } => write!(f, "blaze_runtime::sync::Once {once}: making it failed: {error}"),
         }
     }
 }
@@ -223,7 +223,7 @@ impl<T> Once<T> {
                 Claim::Done(value) => return Ok(value),
                 Claim::Claimed(making) => {
                     let Some(make) = make.take() else {
-                        unreachable!("bstd::sync::Once: an asker claims the making at most once: it returns after")
+                        unreachable!("blaze_runtime::sync::Once: an asker claims the making at most once: it returns after")
                     };
                     return match make(&cx) {
                         Ok(value) => Ok(making.publish(value)),

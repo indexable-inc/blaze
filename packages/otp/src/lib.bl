@@ -89,22 +89,22 @@ pub mod base32 {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match *self {
                 Base32Error::InvalidByte { offset, byte } => {
-                    write!(f, "bstd::otp::base32: invalid byte {byte:#04x} at offset {offset}")
+                    write!(f, "otp::base32: invalid byte {byte:#04x} at offset {offset}")
                 }
                 Base32Error::InvalidPadding { offset } => {
-                    write!(f, "bstd::otp::base32: invalid padding at offset {offset}")
+                    write!(f, "otp::base32: invalid padding at offset {offset}")
                 }
                 Base32Error::InvalidLength { len } => {
-                    write!(f, "bstd::otp::base32: invalid Base32 symbol count {len}")
+                    write!(f, "otp::base32: invalid Base32 symbol count {len}")
                 }
                 Base32Error::NonZeroTrailingBits { offset } => {
                     write!(
                         f,
-                        "bstd::otp::base32: non-zero trailing bits at offset {offset} (non-canonical)"
+                        "otp::base32: non-zero trailing bits at offset {offset} (non-canonical)"
                     )
                 }
                 Base32Error::Alloc(err) => {
-                    write!(f, "bstd::otp::base32: allocation failed ({err})")
+                    write!(f, "otp::base32: allocation failed ({err})")
                 }
             }
         }
@@ -532,25 +532,25 @@ pub mod pem {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match *self {
                 PemError::InputTooLarge { bytes, limit } => {
-                    write!(f, "bstd::otp::pem: input size {bytes} bytes exceeds limit {limit}")
+                    write!(f, "otp::pem: input size {bytes} bytes exceeds limit {limit}")
                 }
                 PemError::InvalidLabel => {
-                    f.write_str("bstd::otp::pem: label violates RFC 7468 label charset")
+                    f.write_str("otp::pem: label violates RFC 7468 label charset")
                 }
                 PemError::UnexpectedEnd { line } => {
-                    write!(f, "bstd::otp::pem: unexpected END boundary at line {line}")
+                    write!(f, "otp::pem: unexpected END boundary at line {line}")
                 }
                 PemError::MismatchedEnd { line } => {
-                    write!(f, "bstd::otp::pem: END label does not match BEGIN label at line {line}")
+                    write!(f, "otp::pem: END label does not match BEGIN label at line {line}")
                 }
                 PemError::UnterminatedBlock { start_line } => {
-                    write!(f, "bstd::otp::pem: unterminated BEGIN block opened at line {start_line}")
+                    write!(f, "otp::pem: unterminated BEGIN block opened at line {start_line}")
                 }
                 PemError::InvalidBase64 { line, error } => {
-                    write!(f, "bstd::otp::pem: invalid base64 body ending at line {line} ({error})")
+                    write!(f, "otp::pem: invalid base64 body ending at line {line} ({error})")
                 }
-                PemError::Write(_) => f.write_str("bstd::otp::pem: output formatter failed"),
-                PemError::Alloc(err) => write!(f, "bstd::otp::pem: allocation failed ({err})"),
+                PemError::Write(_) => f.write_str("otp::pem: output formatter failed"),
+                PemError::Alloc(err) => write!(f, "otp::pem: allocation failed ({err})"),
             }
         }
     }
@@ -808,16 +808,16 @@ blaze_own::enum_from!(OtpError { Alloc(AllocFailure) });
 impl fmt::Display for OtpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            OtpError::Format(error) => write!(f, "bstd::otp: cannot format provisioning URI ({error})"),
-            OtpError::EmptySecret => f.write_str("bstd::otp: shared secret must not be empty"),
+            OtpError::Format(error) => write!(f, "otp: cannot format provisioning URI ({error})"),
+            OtpError::EmptySecret => f.write_str("otp: shared secret must not be empty"),
             OtpError::InvalidDigits { digits } => {
-                write!(f, "bstd::otp: digit count {digits} is outside 6..=8")
+                write!(f, "otp: digit count {digits} is outside 6..=8")
             }
-            OtpError::ZeroPeriod => f.write_str("bstd::otp: TOTP period_secs must be greater than zero"),
+            OtpError::ZeroPeriod => f.write_str("otp: TOTP period_secs must be greater than zero"),
             OtpError::SkewTooLarge { skew_steps, max } => {
-                write!(f, "bstd::otp: skew_steps {skew_steps} exceeds maximum {max}")
+                write!(f, "otp: skew_steps {skew_steps} exceeds maximum {max}")
             }
-            OtpError::Alloc(err) => write!(f, "bstd::otp: allocation failed ({err})"),
+            OtpError::Alloc(err) => write!(f, "otp: allocation failed ({err})"),
         }
     }
 }

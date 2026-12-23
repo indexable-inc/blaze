@@ -1,5 +1,5 @@
 //! `blaze-tts` — Pure-Rust `#![no_std]` sans-IO Text-to-Speech engine dogfooding
-//! `bstd::gpu` and `blaze-gpu-emit`.
+//! `blaze_gpu_device` and `blaze-gpu-emit`.
 //!
 //! Architecture:
 //! - [`frontend`]: deterministic text normalizer (numbers, decimals, tech/audio abbreviations,
@@ -7,12 +7,12 @@
 //!   planner.
 //! - [`synth`]: built-in zero-weight parallel Klatt formant + LF glottal-pulse + fricative +
 //!   plosive synthesizer (`24,000 Hz` mono `f32`, 0 MB weights, 100% offline).
-//! - [`gpu_vocoder`]: CPU implementation of a five-stage `bstd::gpu` dispatch graph
+//! - [`gpu_vocoder`]: CPU implementation of a five-stage `blaze_gpu_device` dispatch graph
 //!   (`Conv1D`, `LayerNorm`, `GELU`, `HarmonicOscillatorBank`, `OverlapAddIstft`) over a typed
 //!   `QuantizedWeightTable`, with a separate CPU reference. The verified WGSL and MSL
 //!   shaders probe bindings and bounded loops only. Hardware synthesis is unsupported.
 //! - [`wav`]: pure `#![no_std]` deterministic `PCM16` and `IEEE Float32` RIFF/WAVE encoder and
-//!   header verifier over `bstd::audio::Pcm`.
+//!   header verifier over `blaze_audio::Pcm`.
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero external deps,
 //! explicit `Alloc` (zero stored allocators), 0 `core::fmt`, and 0 `as` casts.
@@ -38,7 +38,8 @@ pub mod wav;
 mod tests;
 
 use blaze_own::{Alloc, DropWith, LinearGuard};
-use bstd::{audio::Pcm, gpu::GpuError};
+use blaze_audio::Pcm;
+use blaze_gpu_device::GpuError;
 
 pub use frontend::{
     BoundaryTone, FRAME_HOP_MS, FRAME_HOP_SAMPLES, PauseKind, Phoneme, PlannedPhoneme,
@@ -85,8 +86,8 @@ pub enum TtsError {
     /// Shader lowering rejected a verified stage.
     ShaderEmissionFailed { stage: &'static str, cause: blaze_gpu_emit::LowerGpuError },
     /// A submitted vocoder stage stopped before producing its output.
-    VocoderDispatchFailed { stage: &'static str, status: bstd::gpu::GpuDispatchStatus },
-    /// Underlying `bstd::gpu` error.
+    VocoderDispatchFailed { stage: &'static str, status: blaze_gpu_device::GpuDispatchStatus },
+    /// Underlying `blaze_gpu_device` error.
     Gpu(GpuError),
 }
 

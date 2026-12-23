@@ -1,0 +1,135 @@
+//! Program startup, grants and simulated programs.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+// A field marked `#[blaze::policy]` (a cost or a guarantee its maker decides) is never chosen
+// by a `Default` or a `new()` that takes nothing (std.md, "The second rule").
+#![warn(blaze::default_policy)]
+// Two builders (std.md, "Two builders"): what is plain Rust is compiled by rustc and by blaze;
+// what needs blaze's extensions is under `cfg(blaze)`, the cfg blaze sets for every crate it
+// compiles, each with a plain form under `cfg(not(blaze))` that says what the extension adds.
+#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
+#![feature(
+    allocator_ext,
+    atomic_internals,
+    auto_traits,
+    coerce_unsized,
+    const_cmp,
+    const_trait_impl,
+    contracts,
+    core_intrinsics,
+    custom_inner_attributes,
+    default_field_values,
+    fn_static,
+    freeze,
+    generic_atomic,
+    intrinsics,
+    macro_attr,
+    marker_trait_attr,
+    negative_impls,
+    portable_simd,
+    register_tool,
+    rustc_attrs,
+    specialization,
+    thread_local,
+    type_info,
+    unsize
+)]
+#![allow(
+    internal_features,
+    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
+              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
+              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
+              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
+              reflection's compile-time-only functions and so is compile-time-only itself"
+)]
+#![allow(
+    incomplete_features,
+    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
+              builders read"
+)]
+#![register_tool(blaze)]
+
+// Contracts (compiler/design/contracts.md): runtime's functions state what they
+// promise as nightly's `#[core::contracts::ensures(..)]`, which rustc and blaze both read (blaze
+// lowers it as the pinned nightly does: contracts.md, part 0), and which both run under
+// `cfg(contract_checks)` (`-Zcontract-checks`). The native `requires`/`ensures` clauses
+// (`blaze_verify`) are syntax rustc cannot parse, so they wait until blaze is the only builder;
+// `blaze::native_contracts` then rewrites these. The first are on `budget`, `clock`, `kv` and
+// `fs` (std.md, "Contracts"); each `ensures` names only its return and by-value arguments.
+extern crate alloc;
+
+/// Driving other applications: `Automation`, narrowed to one.
+pub mod automation;
+/// The device capabilities: `Camera`, `Screen`, `Location`, `Bluetooth`, `Usb`, `Serial`,
+/// `Clipboard`, `Notify`.
+pub mod device;
+pub mod entry;
+pub mod net;
+/// The whole network, a `main` grant narrowed by the program itself (`Network`, D104 B1).
+pub mod network;
+// `main`'s parameters as grants, and the run spec that grants them.
+pub mod grant;
+pub mod spec;
+#[expect(
+    unsafe_code,
+    reason = "the C table's entries, its pointer back to its host and views of the exchange, each with its SAFETY"
+)]
+pub mod hosting;
+// The `dry` and `ask` layers and the `fake` providers, at the host's seam.
+pub mod layers;
+/// Making requests: `Http`, one type over a `Net`, the host or a handler.
+pub mod requests;
+/// Name lookup alone: `Resolver`, from a `Net`, with no connect.
+pub mod resolver;
+/// `#[blaze_entry::test]`: a test shaped like `main`, run on the simulation under many seeds with its
+/// faults on. Its items are [`test`]'s.
+mod simtest;
+/// Writing a telemetry report to a granted file or stream.
+pub mod report_sink;
+/// Who is running: `User`, its name, ids and home directory.
+pub mod user;
+/// The program's windows: `Window`, a surface's size and its events.
+pub mod window;
+mod launch;
+pub use blaze_runtime::{Cx, Io, guest};
+pub use blaze_wire as wire;
+#[cfg(test)]
+mod tests;
+
+/// Testing. `#[blaze_entry::test]` (the attribute, [`test!`]) is the default test of a runtime program:
+/// a function shaped like `main` run on the simulation under [`test::Seeds`], 256 by default,
+/// with the [`test::Fault`] kinds its parameters can meet on unless it leaves one out by name, a failure saying its
+/// seed and the line that replays it ([`test::granted`]; packages/entry/sim-test.md).
+/// Then blaze-core's seeded simulation itself ([`test::Sim`]: a virtual clock, shuffled
+/// completions, failures, crashes), allocation counting
+/// (`test::Counting`, `test::measure`).
+/// A property test over generated inputs is `blaze_sim::check`, a direct dev-dependency
+/// (packages/sim/sim.md), not re-exported here: it is blaze's own tests' engine.
+pub mod test {
+    pub use blaze_alloc_count::{Counting, Used, assert_at_most, installed, measure};
+    pub use blaze_core::sim::{
+        Faults, Journal, KILLED, Program, Ran, Sim, SimAbove,
+        seeds::{Broke, Counts, Ended, Failed, Fault, Given, Passed, Plan, Replay, Run, Seeds},
+    };
+
+    pub use blaze_runtime::rt::BUDGET;
+    /// `#[blaze_entry::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
+    /// the test entry, and its one-block report.
+    pub use crate::simtest::granted::{
+        ALL_FAULTS, Broken, Endpoint, File, Files, MOST_GRANTS, Planned, Setup, SetupError, Test, Var, bit, granted,
+        one_seed, reach, report, simulated, spec_of,
+    };
+    /// What makes each parameter of a `#[blaze_entry::test]` (D109): a capability or a drawn value.
+    pub use crate::simtest::param::{
+        Draws, DrawnReport, From, Making, Param, Slot, drawn, grant_count, grants, slot,
+    };
+    /// The drawn half (D109).
+    pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
+    pub use blaze_sim::{Any, AnyIn};
+}
+
+pub use crate::{
+    net::HostPort,
+};
+pub use crate::requests::Http;

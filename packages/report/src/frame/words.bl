@@ -163,24 +163,7 @@ pub const WORDINGS: &[Wording] = &[
         args: 1,
         kind: Kind::Error,
     },
-    Wording {
-        area: Area::Cli,
-        number: 8,
-        name: "std-is-named-std",
-        headline: "under edition blaze-2026.11 this crate is named `std`",
-        label: "write `std` here",
-        args: 0,
-        kind: Kind::Error,
-    },
-    Wording {
-        area: Area::Cli,
-        number: 9,
-        name: "toolchain-crate-named",
-        headline: "under edition blaze-2026.11 blaze gives this package {code:0}: this line names another copy",
-        label: "delete this line; the crate is `std` with no line",
-        args: 1,
-        kind: Kind::Error,
-    },
+    // 8 and 9 retired with the implicit standard library alias.
     // 10, `dependencies-not-read`, retired 2026-11-16: the unit-graph job reads the
     // dependencies. Its number is not reused.
     Wording {
@@ -562,17 +545,7 @@ pub const WORDINGS: &[Wording] = &[
         args: 3,
         kind: Kind::Error,
     },
-    // An internal workspace member whose `std` is Rust's `std` while
-    // `[workspace.metadata.blaze] std = "bstd"` requires bstd (blaze-cli units.rs `STD_NOT_BSTD`).
-    Wording {
-        area: Area::Cli,
-        number: 49,
-        name: "std-not-bstd",
-        headline: "workspace member {code:0} uses Rust edition {code:1} (`std`), but `[workspace.metadata.blaze] std = \"bstd\"` requires bstd",
-        label: "set `edition = \"blaze-2026.11\"` (or `[workspace.package] edition = \"blaze-2026.11\"`)",
-        args: 2,
-        kind: Kind::Error,
-    },
+    // 49 retired with the workspace standard library setting.
     // `#[cfg(version(..))]` or `#[cfg_attr(version(..), ..)]` used without `#![feature(cfg_version)]`
     // (RFC 2523, rustc E0658; blaze-cli names/module_missing.rs `CFG_VER_GATE_RULE`).
     Wording {
@@ -620,7 +593,7 @@ pub const WORDINGS: &[Wording] = &[
         number: 54,
         name: "external-crate-dep",
         headline: "Blaze-edition package {code:0} depends on external crate {code:1}",
-        label: "prefer `bstd`, `blaze-sys`, or a workspace crate instead of {code:1}",
+        label: "prefer `blaze-runtime`, `blaze-sys`, or a workspace crate instead of {code:1}",
         args: 2,
         kind: Kind::Warning,
     },
@@ -631,7 +604,7 @@ pub const WORDINGS: &[Wording] = &[
         number: 55,
         name: "external-crate-dep",
         headline: "Blaze-edition package {code:0} depends on external crate {code:1}",
-        label: "prefer `bstd`, `blaze-sys`, or a workspace crate instead of {code:1}",
+        label: "prefer `blaze-runtime`, `blaze-sys`, or a workspace crate instead of {code:1}",
         args: 2,
         kind: Kind::Error,
     },
@@ -728,8 +701,6 @@ pub enum HelpKind {
     SpelledAlike,
     /// Two candidates equal on every count, no fix: `{0}` and `{1}` their names.
     Tied,
-    /// A manifest line naming the toolchain's crate again, deleted: `{0}` the name it gave.
-    ToolchainLine,
     /// A mechanical fix from a lint rule: `{0}` names the rule.
     LintFix,
     /// A manifest line naming an unused dependency, deleted: `{0}` the dependency key.
@@ -764,12 +735,6 @@ pub const HELPS: &[HelpWording] = &[
         name: "help-tied",
         template: "{code:0} and {code:1} are both in scope and fit equally well: no fix is offered",
         args: 2,
-    },
-    HelpWording {
-        kind: HelpKind::ToolchainLine,
-        name: "help-toolchain-line",
-        template: "under edition blaze-2026.11 the package is given {code:0} with no line",
-        args: 1,
     },
     HelpWording {
         kind: HelpKind::LintFix,

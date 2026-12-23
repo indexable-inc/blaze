@@ -595,46 +595,46 @@ impl fmt::Display for DnsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             DnsError::PacketTooLarge { bytes, limit } => {
-                write!(f, "bstd::dns: packet size {bytes} bytes exceeds limit {limit}")
+                write!(f, "dns: packet size {bytes} bytes exceeds limit {limit}")
             }
-            DnsError::Truncated => f.write_str("bstd::dns: truncated wire packet"),
+            DnsError::Truncated => f.write_str("dns: truncated wire packet"),
             DnsError::TooManyRecords { count, limit } => {
-                write!(f, "bstd::dns: record count {count} exceeds limit {limit}")
+                write!(f, "dns: record count {count} exceeds limit {limit}")
             }
             DnsError::InvalidHeaderField => {
-                f.write_str("bstd::dns: header opcode or rcode exceeds 4-bit range (0..=15)")
+                f.write_str("dns: header opcode or rcode exceeds 4-bit range (0..=15)")
             }
             DnsError::InvalidName => {
-                f.write_str("bstd::dns: invalid domain name (empty label, NUL, or non-UTF-8)")
+                f.write_str("dns: invalid domain name (empty label, NUL, or non-UTF-8)")
             }
             DnsError::LabelTooLong { len } => {
-                write!(f, "bstd::dns: label length {len} exceeds RFC 1035 limit of 63 octets")
+                write!(f, "dns: label length {len} exceeds RFC 1035 limit of 63 octets")
             }
             DnsError::NameTooLong { len } => {
-                write!(f, "bstd::dns: wire name length {len} exceeds RFC 1035 limit of 255 octets")
+                write!(f, "dns: wire name length {len} exceeds RFC 1035 limit of 255 octets")
             }
             DnsError::UnsupportedLabelType { tag } => {
-                write!(f, "bstd::dns: unsupported DNS label tag 0x{tag:02x}")
+                write!(f, "dns: unsupported DNS label tag 0x{tag:02x}")
             }
             DnsError::CompressionLoop { offset } => {
-                write!(f, "bstd::dns: compression pointer cycle at packet offset {offset}")
+                write!(f, "dns: compression pointer cycle at packet offset {offset}")
             }
             DnsError::CompressionOutOfBounds { offset } => {
-                write!(f, "bstd::dns: compression pointer target {offset} is out of bounds")
+                write!(f, "dns: compression pointer target {offset} is out of bounds")
             }
             DnsError::TooManyNameJumps { jumps, limit } => {
-                write!(f, "bstd::dns: name compression jumps {jumps} exceeds limit {limit}")
+                write!(f, "dns: name compression jumps {jumps} exceeds limit {limit}")
             }
             DnsError::InvalidRData { rtype } => {
-                write!(f, "bstd::dns: malformed or mismatched RDATA for record type {rtype}")
+                write!(f, "dns: malformed or mismatched RDATA for record type {rtype}")
             }
             DnsError::InvalidTxtChunkLen { len } => {
-                write!(f, "bstd::dns: TXT chunk length {len} exceeds 255 octets")
+                write!(f, "dns: TXT chunk length {len} exceeds 255 octets")
             }
             DnsError::RDataTooLarge { len } => {
-                write!(f, "bstd::dns: encoded RDATA length {len} exceeds 65535 bytes")
+                write!(f, "dns: encoded RDATA length {len} exceeds 65535 bytes")
             }
-            DnsError::Alloc(err) => write!(f, "bstd::dns: allocation failed ({err})"),
+            DnsError::Alloc(err) => write!(f, "dns: allocation failed ({err})"),
         }
     }
 }

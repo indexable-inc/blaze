@@ -169,6 +169,7 @@ impl Problem<'_> {
 }
 
 impl Drop for Problem<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.at, cap::String::new()).drop_with(self.alloc);
     }
@@ -286,6 +287,7 @@ impl<'a> Report<'a> {
 }
 
 impl Drop for Report<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = self.alloc;
         replace_linear(&mut self.renamed, cap::Vec::new()).drop_with_alloc_elems(alloc);

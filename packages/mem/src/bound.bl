@@ -18,7 +18,7 @@
 //!
 //! What cannot be said yet: a child of a frame made on another thread (a parallel worker's
 //! per-call frame) needs a `Sync` budget, an atomic grant taken by compare-and-swap with its own
-//! blaze-check model; a spawned task's frame as a share of its spawner's needs bstd's `Scope` to
+//! blaze-check model; a spawned task's frame as a share of its spawner's needs the runtime's `Scope` to
 //! take [`ChildOpts`]; a share that grows while its siblings idle is not one: shares are fixed
 //! when made.
 

@@ -35,15 +35,15 @@ test "neural backend SSA matrix multiply and elementwise CPU parity" {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var b = try ir_ssa.SsaBuilder.init(a, "kernel", &.{ .u64, .u64 }, .u64);
+    var b = try ir_ssa.SsaBuilder.init(a, "kernel", &.{ .f64, .f64 }, .f64);
     defer b.deinit();
     const block = try b.createBlock();
     b.switchToBlock(block);
     try b.sealBlock(block);
     const x = try b.param(0);
     const y = try b.param(1);
-    const m = try b.call(7, .u64, &.{ x, y });
-    try b.ret(try b.fadd(m, try b.constU64(@bitCast(@as(f64, 1)))));
+    const m = try b.call(7, .f64, &.{ x, y });
+    try b.ret(try b.fadd(m, try b.constTyped(.f64, @bitCast(@as(f64, 1)))));
     var f = try b.finish();
     defer f.deinit(a);
     const bindings = [_]ane.mil.Binding{.{ .callee = 7, .op = .matmul }};
@@ -91,11 +91,11 @@ test "neural backend poly dedup measures emitted AArch64 bytes and redirects cal
     for (&sizes, 0..) |*s, i| s.* = (if (i + 1 < sizes.len) offsets[i + 1] else before.code_words * 4) - offsets[i];
     for (module.functions.items[0..3], [_]u64{ 5, 0, 7 }) |*f, count| f.profile_count = count;
     const report = try poly.deduplicateModule(allocator, &module, .{ .code_sizes = &sizes });
+    try equal(@as(u64, 12), module.functions.items[0].profile_count);
     defer report.deinit(allocator);
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1, 2 }, report.aliases);
     try equal(@as(usize, 2), report.folded);
     try equal(@as(usize, 3), module.functions.items.len);
-    try equal(@as(u64, 12), module.functions.items[0].profile_count);
     try expect(sizes[0] > 0);
     try equal(2 * (sizes[0] + sizes[1] + sizes[2]), 3 * report.code_bytes_saved.?);
     const caller = &module.functions.items[2];
@@ -182,7 +182,10 @@ test "neural backend poly dedup pins observable function identities" {
         _ = try m.addFunction(allocator, try b.finish());
     }
     try std.testing.expectError(error.InvalidFunctionReference, poly.deduplicateModule(allocator, &m, .{ .roots = &.{6} }));
+    m.functions.items[0].profile_count = std.math.maxInt(u64);
+    m.functions.items[1].profile_count = 1;
     const folded = try poly.deduplicateModule(allocator, &m, .{ .roots = &.{4} });
+    try equal(@as(u64, std.math.maxInt(u64)), m.functions.items[0].profile_count);
     defer folded.deinit(allocator);
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1, 2, 3 }, folded.aliases);
     const addr = &m.functions.items[3];

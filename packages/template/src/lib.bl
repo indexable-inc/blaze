@@ -88,37 +88,37 @@ impl fmt::Display for TemplateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             TemplateError::TemplateTooLarge { bytes, limit } => {
-                write!(f, "bstd::template: template size {bytes} bytes exceeds limit {limit}")
+                write!(f, "template: template size {bytes} bytes exceeds limit {limit}")
             }
             TemplateError::TooManyNodes { limit } => {
-                write!(f, "bstd::template: compiled node count exceeds limit {limit}")
+                write!(f, "template: compiled node count exceeds limit {limit}")
             }
             TemplateError::TooDeep { limit } => {
-                write!(f, "bstd::template: section nesting depth exceeds limit {limit}")
+                write!(f, "template: section nesting depth exceeds limit {limit}")
             }
             TemplateError::OutputTooLarge { limit } => {
-                write!(f, "bstd::template: rendered output exceeds limit of {limit} bytes")
+                write!(f, "template: rendered output exceeds limit of {limit} bytes")
             }
             TemplateError::StepLimitExceeded { limit } => {
-                write!(f, "bstd::template: render execution exceeded step limit of {limit}")
+                write!(f, "template: render execution exceeded step limit of {limit}")
             }
             TemplateError::UnclosedTag { offset } => {
-                write!(f, "bstd::template: unclosed tag starting at byte {offset}")
+                write!(f, "template: unclosed tag starting at byte {offset}")
             }
             TemplateError::EmptyTag { offset } => {
-                write!(f, "bstd::template: empty tag expression at byte {offset}")
+                write!(f, "template: empty tag expression at byte {offset}")
             }
             TemplateError::UnexpectedClose { offset } => {
-                write!(f, "bstd::template: unexpected closing section tag at byte {offset}")
+                write!(f, "template: unexpected closing section tag at byte {offset}")
             }
             TemplateError::MismatchedSection { offset } => {
-                write!(f, "bstd::template: mismatched closing section tag at byte {offset}")
+                write!(f, "template: mismatched closing section tag at byte {offset}")
             }
             TemplateError::UnclosedSection { offset } => {
-                write!(f, "bstd::template: unclosed section opened at byte {offset}")
+                write!(f, "template: unclosed section opened at byte {offset}")
             }
-            TemplateError::Fmt => f.write_str("bstd::template: output writer returned fmt::Error"),
-            TemplateError::Alloc(err) => write!(f, "bstd::template: allocation failed ({err})"),
+            TemplateError::Fmt => f.write_str("template: output writer returned fmt::Error"),
+            TemplateError::Alloc(err) => write!(f, "template: allocation failed ({err})"),
         }
     }
 }

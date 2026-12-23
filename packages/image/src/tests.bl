@@ -1,4 +1,4 @@
-//! `bstd::image`: PNG decode and encode, and the deflate beneath them.
+//! `blaze_image`: PNG decode and encode, and the deflate beneath them.
 //!
 //! - `decode(encode(img)) == img` for random images of every colour type at both depths,
 //!   with pixels random, in runs and in ramps (so filters, matches and stored blocks all run).

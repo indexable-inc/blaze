@@ -77,7 +77,6 @@ impl<'a> TextOutput<'a> {
         Self { alloc, text: cap::String::new(), status: Ok(()) }
     }
 
-    #[cfg(feature = "json")]
     pub(crate) fn as_str(&self) -> Result<&str, AllocFailure> {
         self.status?;
         Ok(self.text.as_str())
@@ -98,6 +97,7 @@ impl Put for TextOutput<'_> {
 }
 
 impl Drop for TextOutput<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.text, cap::String::new()).drop_with(self.alloc);
     }

@@ -1,5 +1,5 @@
 //! Whether a standard stream of the process is a terminal, and its size in cells: what
-//! [`crate::out::Out::is_terminal`] and [`crate::out::Out::size`] answer in a native world, read
+//! `Out::is_terminal` and `Out::size` answer in a native world, read
 //! once per stream at the first ask (the native backend's `tty`; the world keeps it).
 //!
 //! - macOS: `isatty` and `ioctl(TIOCGWINSZ)` through blaze-sys, which finds both at their first
@@ -12,10 +12,7 @@
 //! size, [`Tty::Terminal`]`(None)`; a terminal that says 0 by 0 (a serial line nobody sized) is
 //! the same.
 
-use crate::{
-    out::Stream,
-    term::{Size, Tty},
-};
+use crate::io::{Size, Stream, Tty};
 
 /// The facts of `stream` (descriptor 1 or 2) as the kernel says them now.
 pub(crate) fn read(stream: Stream) -> Tty {

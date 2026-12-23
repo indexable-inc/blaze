@@ -11,6 +11,11 @@ pub const Timer = struct {
         return .{ .started = if (timing()) now() else 0 };
     }
 
+    pub fn lap(t: *Timer, comptime phase: []const u8) void {
+        t.report(phase);
+        t.* = start();
+    }
+
     pub fn report(t: Timer, comptime phase: []const u8) void {
         if (t.started != 0) std.debug.print("us " ++ phase ++ " {d}\n", .{(now() - t.started) / 1000});
     }

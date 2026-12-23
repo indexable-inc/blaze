@@ -166,10 +166,10 @@ impl Edition {
     /// effect forms `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`,
     /// `#[blaze::nonblocking]`, `#[blaze::expect(..)]` and `! {..}`.
     /// They drop inferred enum variants (`.Variant`), Elvis (`?:`) and string
-    /// interpolation (`f"..."`). They retain macro-free `bstd::fmt::format` and
+    /// interpolation (`f"..."`). They retain macro-free `blaze_format_text::format` and
     /// `println`, the `|>` pipe and postfix `.match`.
     ///
-    /// `bstd::Vec`, `bstd::Box` and `bstd::Soa` form the single container family
+    /// `blaze_own::cap::Vec`, `blaze_own::cap::Box` and `blaze_own::cap::Soa` form the single container family
     /// replacing `ABox`, `CapVec`, `blaze_own::Vec<T, A>` and `LinearGuard`.
     pub const fn forces_single_canonical_syntax(self) -> bool {
         match self {
@@ -354,17 +354,16 @@ impl fmt::Display for Edition {
 /// compiler/design/edition.md): a package opts in with `edition = "blaze-2026.11"` in
 /// its manifest, which is the Rust edition [`BlazeEdition::rust`] plus the crate attribute
 /// [`BlazeEdition::crate_attr`] on each of the package's crates. Both Blaze editions forbid
-/// build scripts and proc-macro targets. The crate's `std` is the dependency named
-/// [`BlazeEdition::STD`], its prelude is that crate's `prelude::` module
+/// build scripts and proc-macro targets. Their prelude is named by
 /// [`BlazeEdition::prelude`], and a program's `main` takes its world as parameters. A crate
 /// without the attribute is Rust's, unchanged. The one home of every spelling: the manifest's
 /// value, the attribute, the prelude's name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum BlazeEdition {
-    /// `blaze-2026.11`: Rust 2024, `std` is bstd, `main` takes `&Cx` and `Io`.
+    /// `blaze-2026.11`: Rust 2024, `main` takes `&Cx` and `Io`.
     Blaze2026_11 = 0,
-    /// `blaze-2027`: Rust 2024, `std` is bstd, closed effects by default, and
+    /// `blaze-2027`: Rust 2024, closed effects by default, and
     /// [`Extensions::BLAZE_2027`] on by default.
     Blaze2027 = 1,
 }
@@ -411,9 +410,6 @@ impl BlazeEdition {
     pub const ALL: [BlazeEdition; 2] = [BlazeEdition::Blaze2026_11, BlazeEdition::Blaze2027];
     /// What a manifest's `edition` starts with when it names a blaze edition.
     pub const MANIFEST_PREFIX: &'static str = "blaze-";
-    /// The name of the dependency a crate of a blaze edition calls `std`: blaze's standard
-    /// library's lib (packages/bstd).
-    pub const STD: &'static str = "bstd";
     /// The path of the crate attribute that says a crate's blaze edition.
     pub const ATTR: &'static str = "blaze::edition";
     /// The module blaze appends to the root of a program of a blaze edition, whose `main`
@@ -444,8 +440,8 @@ impl BlazeEdition {
         }
     }
 
-    /// The module of its `std`'s `prelude` a crate of it has in scope: `blaze_2026_11`.
-    /// `Blaze2027` shares `bstd::prelude::blaze_2026_11` until `bstd` ships a distinct 2027 prelude.
+    /// The prelude module a crate of it has in scope: `blaze_2026_11`.
+    /// `Blaze2027` shares `blaze_prelude::blaze_2026_11` until it has a distinct 2027 prelude.
     pub const fn prelude(self) -> &'static str {
         match self {
             BlazeEdition::Blaze2026_11 => "blaze_2026_11",
@@ -750,7 +746,7 @@ impl BlazeEdition {
 }
 
 /// What a package's `edition` means for the code under it: the Rust edition its files are
-/// parsed and resolved in, and for a blaze edition that its `std` is bstd. The one reading
+/// parsed and resolved in and the optional Blaze edition. The one reading
 /// of a manifest's `edition` value ([`PackageEdition::of_manifest`]); every reader of a
 /// manifest (blaze-manifest's workspace reader, the driver) asks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1071,15 +1067,6 @@ impl PackageEdition {
             }
         };
         Ok(PackageEdition { syntax, blaze: None })
-    }
-
-    /// The name its code calls `std` by: [`BlazeEdition::STD`] (`bstd`) for a blaze edition,
-    /// `std` for a Rust one.
-    pub const fn std_crate(self) -> &'static str {
-        match self.blaze {
-            Some(_) => BlazeEdition::STD,
-            None => "std",
-        }
     }
 }
 

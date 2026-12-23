@@ -1,21 +1,26 @@
 //! One View per reader. Feed one complete cell at a time, in session order.
+#![feature(specialization)]
+pub mod call;
 mod layout;
 mod problems;
 pub mod reader;
 
-pub struct View {
+/// How long a text is for the reader, in its own unit.
+pub type Count = fn(&str) -> usize;
+
+pub type View(
     pub budget: usize,
-    pub count: fn(&str) -> usize,
+    pub count: Count,
     told: Vec<problems::Key>,
-}
+)
 
 #[derive(Debug, PartialEq)]
-pub struct Reply {
+pub type Reply(
     pub text: String,
     /// A transport must surface this separately if even the cut notice did
     /// not fit alongside the effects and ending.
     pub overflow: Option<String>,
-}
+)
 
 fn line(text: &str) -> String {
     escape(text.as_bytes()).replace('\n', "\\n")
@@ -97,13 +102,13 @@ fn fixes(options: &[blaze_session::Fix]) -> String {
     lines.join("\n")
 }
 
-struct Parts {
+type Parts(
     cell: u32,
     required: Vec<String>,
     actions: Vec<String>,
     output: Vec<String>,
     values: Vec<(String, blaze_session::Sample)>,
-}
+)
 
 impl Parts {
     fn collect(events: &[blaze_session::Event], budget: usize,
@@ -116,6 +121,9 @@ impl Parts {
         while let Some(event) = events.next() {
             match &event.what {
                 blaze_session::What::Started { .. } | blaze_session::What::Problem(_) => {}
+                blaze_session::What::Compiled(program) => {
+                    parts.actions.push(format!("{} {} {} bytes", line(&program.digest), line(&program.target), program.size_bytes));
+                }
                 blaze_session::What::Edited { behavior, edit } => {
                     let label = format!("did: {} {}", line(behavior), place(&edit.at));
                     parts.actions.push(bordered(&label, &escape(edit.new.as_bytes())));
@@ -195,7 +203,7 @@ impl Parts {
 }
 
 impl View {
-    pub fn new(budget: usize, count: fn(&str) -> usize) -> Self {
+    pub fn new(budget: usize, count: Count) -> Self {
         Self { budget, count, told: Vec::new() }
     }
 

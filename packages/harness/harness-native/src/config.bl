@@ -1,5 +1,5 @@
 //! The app's configuration: every environment variable it reads, named once ([`Var`]), read once by `main` through
-//! bstd's `Env` grant ([`Config::read`]) into a [`Config`] value that is handed down (`App::config`). Nothing below
+//! the runtime's `Env` grant ([`Config::read`]) into a [`Config`] value that is handed down (`App::config`). Nothing below
 //! `main` reads the environment: a site that wants `HARNESS_NATIVE_SHOT_SECS` asks `config.get(Var::ShotSecs)`.
 //!
 //! A core: [`Config::from_lookup`] builds one from any lookup (a test's table, a shot's), and the value is plain text
@@ -225,10 +225,10 @@ impl Var {
 /// Reading the environment or retaining the configuration failed.
 #[cfg_attr(test, derive(Debug))]
 pub enum ConfigError {
-    /// `main`'s `Env` was narrowed away from `var` (bstd::env::Env::only).
-    NotAllowed { var: Var, why: bstd::env::NotAllowed },
+    /// `main`'s `Env` was narrowed away from `var` (blaze_env::Env::only).
+    NotAllowed { var: Var, why: blaze_env::NotAllowed },
     /// `var`'s name was refused as a variable name (it never is: the names are this file's literals).
-    BadName { var: Var, why: bstd::env::VarNameError },
+    BadName { var: Var, why: blaze_env::VarNameError },
     NoMemory { why: AllocFailure },
 }
 
@@ -248,7 +248,7 @@ impl Show for ConfigError {
     }
 }
 
-/// The bridge `main`'s `Result` needs (bstd's `Outcome` takes `Display`): the text is `Show`'s.
+/// The bridge `main`'s `Result` needs (the runtime's `Outcome` takes `Display`): the text is `Show`'s.
 impl core::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Display::fmt(&blaze_text::Shown(self), f)
@@ -268,6 +268,7 @@ struct Values {
 }
 
 impl Drop for Values {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = self.heap.local();
         for slot in &mut self.slots {
@@ -305,9 +306,9 @@ impl Config {
     }
 
     /// The configuration from `main`'s `Env` grant: each of [`Var::ALL`] asked for once, the text kept in `alloc`.
-    pub fn read(env: &bstd::env::Env, alloc: SharedAlloc<'static>) -> Result<Config, ConfigError> {
+    pub fn read(env: &blaze_env::Env, alloc: SharedAlloc<'static>) -> Result<Config, ConfigError> {
         Config::from_lookup(alloc, |var| {
-            let named = bstd::env::VarName::new(var.name()).map_err(|why| ConfigError::BadName { var, why })?;
+            let named = blaze_env::VarName::new(var.name()).map_err(|why| ConfigError::BadName { var, why })?;
             env.get(&named).map_err(|why| ConfigError::NotAllowed { var, why })
         })
     }

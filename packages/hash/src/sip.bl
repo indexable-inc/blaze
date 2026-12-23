@@ -66,11 +66,11 @@ impl SipKey {
     /// (rule no-fallback): there is no weaker source to fall back to.
     ///
     /// Ambient (rule 75, nothing-ambient): it reads the operating system from inside a library
-    /// call, so no simulation repeats a table keyed by it. The capability form is bstd's
+    /// call, so no simulation repeats a table keyed by it. The capability form is the runtime's
     /// `Io::sip_key` (one `Effect::Random` through the world's driver), its key handed to the
     /// table's maker. Deleted by batch P4-random once its callers take a key from their maker.
     ///
-    /// Deprecated: take the key from bstd's `Io::sip_key` and hand it to [`SipKey::new`] (or
+    /// Deprecated: take the key from the runtime's `Io::sip_key` and hand it to [`SipKey::new`] (or
     /// [`LazyKey::get_or`]). Callers: intern/src/table.rs:48, and through [`LazyKey::get`]
     /// intern/src/intern.rs:62 and intern/src/intern_slice.rs:60.
     pub fn random() -> SipKey {

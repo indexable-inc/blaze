@@ -1,3 +1,5 @@
+//! Split, transform and sort strings. Use text to render values.
+//!
 //! Pure `#![no_std]` string transformation utilities:
 //!
 //! - Word splitting and case conversions ([`split_words`], [`to_snake_case_in`],

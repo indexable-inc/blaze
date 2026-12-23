@@ -37,7 +37,7 @@ fn named(q: anytype, d: Def) bool {
 }
 
 /// Why `program` cannot run `d`. The impls that count are those that `program` sees: `d` can be of a crate below it.
-fn refusal(q: anytype, d: Def, program: ids.Crate) anyerror!?[]const u8 {
+pub fn refusal(q: anytype, d: Def, program: ids.Crate) anyerror!?[]const u8 {
     const own = d.owner() == program;
     if (q.parent(d)) |holder| if (q.kind(holder) == .foreign_mod) return "`main` is declared in an `extern` block";
     const signature = try q.signature(d);

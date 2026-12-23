@@ -42,7 +42,7 @@ fn result_error_arguments_and_sibling_clauses() {
         ("Result<Config, _>", INFER_TYPE, &[]),
         ("core::result::Result<Config, _>", INFER_TYPE, &[]),
         ("std::result::Result<Config, _>", INFER_TYPE, &[]),
-        ("bstd::Result<Config, _>", INFER_TYPE, &[]),
+        ("core::result::Result<Config, _>", INFER_TYPE, &[]),
         ("Result<Config, _> / {io}", INFER_TYPE, &[EFFECT_ROW]),
         ("Result<Config, _> / {io} where Config: Copy", INFER_TYPE, &[EFFECT_ROW, WHERE_CLAUSE]),
         ("Result<Config, ErrA | ErrB>", UNION_TYPE, &[]),

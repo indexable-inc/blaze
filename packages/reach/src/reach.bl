@@ -23,7 +23,7 @@
 //! `List<u8>` and `List<Node>` are two entries. More than [`NODES`] entries is a refusal that
 //! says so.
 //!
-//! This file is the walk alone, with no item of bstd or std in it, so the front end's tests
+//! This file is the walk alone, with no item of the runtime or std in it, so the front end's tests
 //! evaluate this very text over a fixture's types (`crates/hir-ty-mir/src/tests/consteval/reach.rs`).
 
 use super::raw::{self, TypeId};
@@ -626,7 +626,7 @@ impl Question for Cycle {
 /// No chain of owning references leads from a value of the type back to that value, so a
 /// counted pointer to one is freed when its last handle is released.
 ///
-/// It is derived: bstd's one blanket impl holds for every type the [`Cycle`] walk clears
+/// It is derived: the runtime's one blanket impl holds for every type the [`Cycle`] walk clears
 /// (`where const { none::<T, Cycle>() }`), decided per instance, and a bound that fails shows
 /// the field path the walk found. It is a `#[marker]` trait, so the impls below may overlap
 /// the derived one:

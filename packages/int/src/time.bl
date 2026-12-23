@@ -14,7 +14,7 @@
 //!
 //! | trait | its `now` | becomes | its impls and users |
 //! |---|---|---|---|
-//! | blaze-core `wait::retry::Clock` (wait/retry.rs:17), with its `Deadline(Duration)` (:24) | `Duration` | `Nanos` (`Nanos::from_duration`); its `Deadline` is this [`Deadline`], the same methods (`PASSED`, `NEVER`, `at`, `after`, `get`, `left`, `passed`, `finite`) | impls: wait.rs:156 `Monotonic`, sim.rs:2950 and wait/tests.rs:101 `Virtual`, wait/parking.rs:194 `Still` and :292 `Shown`, blaze-std procs/linked.rs:82 `DriverClock`, blaze-cli engine_scripts.rs:252 `WaitClock`, blaze-ladder's two `Mono`, blaze-real examples/check.rs:218; takers: every `clock: &impl Clock` of wait.rs (:174, :208, :232, :267, :319, :336), busy.rs, host.rs, fanotify.rs, lock/raw.rs, world/clock.rs, iocp/sys.rs, blaze-spin, blaze-std io/fast.rs and task/help.rs. blaze-core must first take blaze-int as a dependency (it has none today) |
+//! | blaze-core `wait::retry::Clock` (wait/retry.rs:17), with its `Deadline(Duration)` (:24) | `Duration` | `Nanos` (`Nanos::from_duration`); its `Deadline` is this [`Deadline`], the same methods (`PASSED`, `NEVER`, `at`, `after`, `get`, `left`, `passed`, `finite`) | impls: wait.rs:156 `Monotonic`, sim.rs:2950 and wait/tests.rs:101 `Virtual`, wait/parking.rs:194 `Still` and :292 `Shown`, /packages/process/src/linked.bl `DriverClock`, blaze-cli engine_scripts.rs:252 `WaitClock`, blaze-ladder's two `Mono`, blaze-real examples/check.rs:218; takers: every `clock: &impl Clock` of wait.rs (:174, :208, :232, :267, :319, :336), busy.rs, host.rs, fanotify.rs, lock/raw.rs, world/clock.rs, iocp/sys.rs, blaze-spin, blaze-std io/fast.rs and task/help.rs. blaze-core must first take blaze-int as a dependency (it has none today) |
 //! | blaze-typeck `asks::Clock` (asks.rs:19) | `now_ns() -> u64` | `now() -> Nanos` | impls: tests.bl:357, suite/op_fast_path.rs:35, suite/op_literal_vars.rs:59 (`Ticks`), examples/cost.rs:43 `Wall` |
 //! | blaze-trace `capture::Clock: Sync` (capture.rs:23) | `ticks() -> u64` | `Nanos` read as ticks (a count, not a time: `Counter` keeps counting) | impl: capture.rs:43 `Counter` |
 //! | blaze-launch-rt `zygote::Clock` (zygote.rs:58) | `Result<Nanos, i32>` | `Nanos`: `clock_gettime(CLOCK_MONOTONIC)` does not fail on a supported host, so the driver stops once at start if it does | impls: zygote.rs:65 `Monotonic`, stub_wait_model.rs:46 and stub_wait_tests.rs:112 `Steps` |
@@ -22,7 +22,7 @@
 //!
 //! Not a trait and not replaced: blaze-std's `clock::Clock` (clock.rs:97) is a capability
 //! STRUCT over its `Io` whose `now()` gives an `Instant`; it implements this trait (its `now`
-//! as nanoseconds since its origin), and bstd's `Instant` keeps its own type.
+//! as nanoseconds since its origin), and the runtime's `Instant` keeps its own type.
 //!
 //! The `Nanos` newtypes this one replaces: blaze-watch lib.bl:71, blaze-core claim_watch.rs:38,
 //! blaze-run lib.bl:131, blaze-sim flight.rs:20 and blaze-launch-rt's (each `Nanos(pub u64)`,

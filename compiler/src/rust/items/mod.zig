@@ -455,6 +455,8 @@ pub fn Database(comptime Names: type) type {
                 return error.Reported;
             }
             pub fn failed(q: *Q, d: Def, err: anyerror) Error {
+                // Memory pressure is not a verdict that another query can reuse.
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 // Its own fault says why already.
                 if (err == error.Reported) return error.Reported;
                 return q.report(d, .of(err), @errorName(err));
@@ -893,7 +895,7 @@ pub fn Database(comptime Names: type) type {
                         const flags = q.types.flags(declared);
                         if (!flags.has_param and !flags.has_region and !flags.has_alias) return declared;
                     },
-                    .argument => {},
+                    .argument, .record_default => {},
                     .block => return q.fail(d, "a block is no constant"),
                 }
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
@@ -959,7 +961,7 @@ pub fn Database(comptime Names: type) type {
                         _ = try q.typeOf(d);
                     },
                     // An async closure has a second definition in its place, for the future of `call_once`. Few need it.
-                    .closure => if (!q.spare(d)) {
+                    .closure => if (!try @import("signature.zig").made(q, if (q.spare(d)) q.parent(d).? else d)) {} else if (!q.spare(d)) {
                         _ = try q.signature(d);
                     } else if ((try q.callable(q.parent(d).?)).moved != null) {
                         _ = try q.signature(d);

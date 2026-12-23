@@ -1,6 +1,0 @@
-[package]
-name = "blaze-highlight"
-description = "Incremental lexical highlighting from delimiter and word tables"
-version = "0.1.0"
-edition = "blaze-2027"
-publish = false

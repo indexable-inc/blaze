@@ -7,27 +7,27 @@ use crate::{Error, Query, Render, Write};
 use std::io::ErrorKind;
 use std::path::Path;
 
-pub(crate) struct Change {
+pub(crate) type Change(
     pub(crate) path: String,
     pub(crate) before: String,
     pub(crate) after: String,
     pub(crate) replacements: usize,
-}
+)
 
-pub struct Edit<D> {
+pub type Edit<D>(
     disk: D,
     changes: Result<Vec<Change>, Error>,
     skipped: usize,
-}
+)
 
-pub struct Summary {
+pub type Summary(
     pub files: usize,
     pub replacements: usize,
     pub skipped: usize,
-}
+)
 
 pub fn edit(path: &str) -> Edit<RealDisk> {
-    Edit::new(RealDisk, path)
+    Edit::new(RealDisk(), path)
 }
 
 fn invalid(path: &str, reason: &str) -> Error {
@@ -35,7 +35,7 @@ fn invalid(path: &str, reason: &str) -> Error {
 }
 
 impl Change {
-    fn apply(&mut self, old: &str, new: &str, once: bool) -> Result<(), Error> {
+    fn apply(mut self, old: &str, new: &str, once: bool) -> Result<(), Error> {
         if old.is_empty() {
             return Err(invalid(&self.path, "empty search text"));
         }
@@ -70,7 +70,7 @@ impl Change {
         Ok(())
     }
 
-    fn preview(&self, out: &mut dyn Write) -> Result<(), Error> {
+    fn preview(self, out: &mut dyn Write) -> Result<(), Error> {
         writeln!(
             out,
             "{} ({} replacement{})",
@@ -94,9 +94,9 @@ impl Change {
                 break;
             }
             for (sign, line) in [("-", pair.0), ("+", pair.1)] {
-                if let Some(s) = line {
+                if let Some(s) = move line {
                     write!(out, "{}{} ", sign, number)?;
-                    clipped(s.trim_end_matches('\n'), out)?;
+                    clipped(s.trim_end_matches('\n'), mut out)?;
                     if !s.ends_with('\n') {
                         out.write_all(b" [no newline]")?;
                     }
@@ -110,15 +110,15 @@ impl Change {
 }
 
 impl<D: Storage> Edit<D> {
-    pub(crate) fn batch(disk: D, changes: Vec<Change>, skipped: usize) -> Self {
+    pub(crate) fn batch(move disk: D, move changes: Vec<Change>, skipped: usize) -> Self {
         Self { disk, changes: Ok(changes), skipped }
     }
 
-    pub fn new(disk: D, path: &str) -> Self {
+    pub fn new(move disk: D, path: &str) -> Self {
         let changes =
-            disk.load(Path::new(path)).map_err(|e| at(Path::new(path), e)).and_then(|bytes| {
+            disk.load(Path::new(path)).map_err(|e| at(Path::new(path), move e)).and_then(|bytes| {
                 let before =
-                    String::from_utf8(bytes).map_err(|_| invalid(path, "expected UTF-8 text"))?;
+                    String::from_utf8(move bytes).map_err(|_| invalid(path, "expected UTF-8 text"))?;
                 Ok(Vec::from([Change {
                     path: path.into(),
                     after: before.clone(),
@@ -129,13 +129,13 @@ impl<D: Storage> Edit<D> {
         Self { disk, changes, skipped: 0 }
     }
 
-    pub fn replace(self, old: &str, new: &str) -> Self {
+    pub fn replace(move self, old: &str, new: &str) -> Self {
         self.apply(old, new, true)
     }
-    pub fn replace_all(self, old: &str, new: &str) -> Self {
+    pub fn replace_all(move self, old: &str, new: &str) -> Self {
         self.apply(old, new, false)
     }
-    fn apply(mut self, old: &str, new: &str, once: bool) -> Self {
+    fn apply(move mut self, old: &str, new: &str, once: bool) -> Self {
         self.changes = self.changes.and_then(|mut changes| {
             for change in &mut changes {
                 change.apply(old, new, once)?;
@@ -146,8 +146,8 @@ impl<D: Storage> Edit<D> {
     }
 
     fn finish(
-        self,
-        mut visit: impl FnMut(&D, &Change) -> Result<(), Error>,
+        move self,
+        move mut visit: impl FnMut(&D, &Change) -> Result<(), Error>,
     ) -> Result<Summary, Error> {
         let mut summary = Summary { files: 0, replacements: 0, skipped: self.skipped };
         for change in self.changes? {
@@ -160,7 +160,7 @@ impl<D: Storage> Edit<D> {
         Ok(summary)
     }
 
-    pub fn write(self) -> Result<Summary, Error> {
+    pub fn write(move self) -> Result<Summary, Error> {
         if let Ok(changes) = &self.changes {
             if changes.len() > 1 {
                 let changed: Vec<_> = changes.iter().filter(|c| c.before != c.after).collect();
@@ -176,7 +176,7 @@ impl<D: Storage> Edit<D> {
 fn publish_batch(disk: &impl Storage, changes: &[&Change]) -> Result<(), Error> {
     for c in changes {
         let path = Path::new(&c.path);
-        verify(disk, path, &c.before).map_err(|e| at(path, e))?;
+        verify(disk, path, &c.before).map_err(|e| at(path, move e))?;
     }
     let mut staged = Vec::new();
     let mut backups = Vec::new();
@@ -189,8 +189,8 @@ fn publish_batch(disk: &impl Storage, changes: &[&Change]) -> Result<(), Error> 
         }
         for (c, temp) in changes.iter().zip(&staged) {
             let path = Path::new(&c.path);
-            verify(disk, path, &c.before).map_err(|e| at(path, e))?;
-            disk.rename(temp, path).map_err(|e| write_error(path, e))?;
+            verify(disk, path, &c.before).map_err(|e| at(path, move e))?;
+            disk.rename(temp, path).map_err(|e| write_error(path, move e))?;
             written += 1;
         }
         Ok(())
@@ -200,22 +200,22 @@ fn publish_batch(disk: &impl Storage, changes: &[&Change]) -> Result<(), Error> 
         for (c, backup) in changes.iter().zip(&backups).take(written).rev() {
             let path = Path::new(&c.path);
             if let Err(e) = verify(disk, path, &c.after).and_then(|_| disk.rename(backup, path)) {
-                cleanup = Err(at(backup, e));
+                cleanup = Err(at(backup, move e));
             }
         }
     }
     let keep = if result.is_err() { written } else { 0 };
     for temp in staged.iter().skip(written).chain(backups.iter().skip(keep)) {
         if let Err(e) = disk.remove(temp) {
-            cleanup = Err(at(temp, e));
+            cleanup = Err(at(temp, move e));
         }
     }
-    cleanup.and(result)
+    cleanup.and(move result)
 }
 
 impl<D: Storage> Render for Edit<D> {
-    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
-        self.finish(|_, c| c.preview(out))?.render(out)
+    fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
+        self.finish(|_, c| c.preview(mut out))?.render(mut out)
     }
 }
 
@@ -224,7 +224,7 @@ fn plural(n: usize) -> &'static str {
 }
 
 impl Render for Summary {
-    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
+    fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
         write!(
             out,
             "{} replacement{} in {} file{}",
@@ -233,17 +233,17 @@ impl Render for Summary {
             self.files,
             plural(self.files)
         )?;
-        skips(self.skipped, out)
+        skips(self.skipped, mut out)
     }
 }
 
-pub struct Batch<S, P>(Query<S, P>);
+pub type Batch<S, P>(Query<S, P>)
 
 impl<S: FileSource, P: Checks<S>> Query<S, P>
 where
     S::Disk: Storage,
 {
-    pub fn edit(self) -> Batch<S, P> {
+    pub fn edit(move self) -> Batch<S, P> {
         Batch(self)
     }
 }
@@ -252,19 +252,19 @@ impl<S: FileSource, P: Checks<S>> Batch<S, P>
 where
     S::Disk: Storage,
 {
-    pub fn replace_all(self, old: &str, new: &str) -> Edit<S::Disk> {
+    pub fn replace_all(move self, old: &str, new: &str) -> Edit<S::Disk> {
         let disk = self.0.source.disk();
         let mut changes = Vec::new();
         let result = self.0.texts(|path, before| {
             if before.contains(old) {
                 let mut change = Change { path, after: before.clone(), before, replacements: 0 };
                 change.apply(old, new, false)?;
-                changes.push(change);
+                changes.push(move change);
             }
             Ok(true)
         });
-        match result {
-            Ok(skipped) => Edit::batch(disk, changes, skipped),
+        match move result {
+            Ok(skipped) => Edit::batch(move disk, move changes, skipped),
             Err(error) => Edit { disk, changes: Err(error), skipped: 0 },
         }
     }
@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn preview_shows_the_final_result_and_omits_unchanged_files() {
         let plan = Edit {
-            disk: RealDisk,
+            disk: RealDisk(),
             skipped: 0,
             changes: Ok(Vec::from([
                 Change {
@@ -296,7 +296,7 @@ mod tests {
         };
         let mut out = Vec::new();
         plan.replace_all("b", "temp").replace_all("temp", "c").render(&mut out).unwrap();
-        let s = String::from_utf8(out).unwrap();
+        let s = String::from_utf8(move out).unwrap();
         assert!(s.contains("changed") && s.contains("-2 b") && s.contains("+2 c"));
         assert!(
             s.contains("2 replacements in 1 file") && !s.contains("same") && !s.contains("temp")

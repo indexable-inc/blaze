@@ -143,7 +143,7 @@ fn async_command_refuses_unscoped_write() -> Result<(), SiliconError> {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn command_capacity_fails_without_partial_registration() -> Result<(), SiliconError> {
-    let mut buffers = bstd::vec::FixedVec::<MetalBuffer, { crate::metal::COMMAND_BUFFERS }>::new();
+    let mut buffers = blaze_own::FixedVec::<MetalBuffer, { crate::metal::COMMAND_BUFFERS }>::new();
     for _slot in 0..crate::metal::COMMAND_BUFFERS {
         buffers.push(MetalBuffer::test_buffer()?).map_err(|full| {
             SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!("{full}")))
@@ -1486,12 +1486,9 @@ kernel void pass3_wave_bias(
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hardware {
-    use bstd::gpu::{
-        AccelStruct, Backend, DispatchEncoder, Gpu, GpuBackend, GpuBuf, GpuDispatchNeed,
-        GpuDispatchStatus, GpuError, GpuLimits, MemoryKind, SafeKernelDesc, SafeKernelRef,
-    };
-    use bstd::int::{Cast, idx};
-    use bstd::machine::{Handler, Perform};
+    use blaze_gpu_device::{AccelStruct, Backend, DispatchEncoder, Gpu, GpuBackend, GpuBuf, GpuDispatchNeed, GpuDispatchStatus, GpuError, GpuLimits, MemoryKind, SafeKernelDesc, SafeKernelRef};
+    use blaze_int::{Cast, idx};
+    use blaze_machine::{Handler, Perform};
     use core::mem::size_of;
 
     use super::{ErrorMsg, MetalLanguageVersion, MetalPipelineCache};
@@ -1943,26 +1940,26 @@ program(1.3)
         use AcceleratorTarget::{AppleAne, CpuSme2, Cuda, ExternalNpu, MetalGpu, Vulkan};
 
         let host = SiliconHost::discover();
-        bstd::test::assert_eq!(host.status_for(MetalGpu), if host.metal.is_some() { Available } else { Unavailable });
+        blaze_runtime::test::assert_eq!(host.status_for(MetalGpu), if host.metal.is_some() { Available } else { Unavailable });
         for (target, status) in [
             (CpuSme2, CpuInline), (Cuda, DriverNotPresent), (Vulkan, DriverNotPresent),
             (ExternalNpu, DriverNotPresent),
         ] {
-            bstd::test::assert_eq!(host.status_for(target), status);
+            blaze_runtime::test::assert_eq!(host.status_for(target), status);
             let err = SiliconHost::refuse_unsupported_target(target);
             assert!(matches!(err, SiliconError::UnsupportedPlatform(_)));
             assert!(err.message().contains(target.as_str()));
         }
 
         if host.ane.is_none() {
-            bstd::test::assert_eq!(host.status_for(AppleAne), Unavailable);
+            blaze_runtime::test::assert_eq!(host.status_for(AppleAne), Unavailable);
             assert!(matches!(
                 SiliconHost::open_ane(),
                 Err(SiliconError::AneUnavailable(_) | SiliconError::UnsupportedPlatform(_))
             ));
             return;
         }
-        bstd::test::assert_eq!(host.status_for(AppleAne), Available);
+        blaze_runtime::test::assert_eq!(host.status_for(AppleAne), Available);
         let backend = AneGraphBackend::open().expect("open the discovered ANE");
         let desc = AneTensorDesc::new_nchw(1, 1, 32, 32);
         let graph = backend.compile_graph(&AneGraphSpec {

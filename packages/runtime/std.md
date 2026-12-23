@@ -2,16 +2,16 @@
 
 ## Today
 
-See [the runtime](src/lib.bl).
+See [the runtime](/packages/runtime/src/lib.bl).
 
-As [packages](/packages/bstd/packages.md) replace bstd, keep these guarantees across
+Keep these guarantees across
 package boundaries. A call should say which resources it needs and when
 it can wait, copy input or commit a change to disk.
 
 ## The blaze edition: opting in
 
 The edition supplies the prelude. A Rust caller must be able to use the
-same package implementation through a [migration adapter](/packages/bstd-convert/std-bstd-bridge.md).
+same package implementation through a [migration adapter](/packages/std-convert/bridge.md).
 Moving a package must never change what a Rust edition program can observe.
 
 ## Capabilities
@@ -50,7 +50,7 @@ writes without a durability policy. Distinguish writing from waiting for
 a device. A function can promise the first without paying for the second.
 To flag hidden copies, first track which argument bytes reach an allocation.
 
-## What Rust's std got wrong, and what bstd does
+## What Rust's std got wrong, and what the runtime does
 
 A machine-sized index says neither which table owns it nor how large that
 table can be. Use a distinct index type per table and a checked width at

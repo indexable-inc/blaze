@@ -156,6 +156,7 @@ impl Abbreviations<'_> {
 }
 
 impl Drop for Abbreviations<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.entries, Vec::new()).drop_with_alloc_elems(self.alloc);
     }
@@ -178,6 +179,7 @@ impl<'a> RejectedValue<'a> {
 }
 
 impl Drop for RejectedValue<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.text, String::new()).drop_with(self.alloc);
     }
@@ -307,6 +309,7 @@ impl<'a> DropWith<Alloc<'a>> for CompletionSpecOverride {
 }
 
 impl Drop for UserConfig<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.host, SymbolRule::empty()).drop_with(self.alloc);
         replace_linear(&mut self.hosts, Vec::new()).drop_with_alloc_elems(self.alloc);

@@ -36,6 +36,7 @@ pub(crate) struct Pool<'a> {
 }
 
 impl Drop for Pool<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.idle, cap::VecDeque::new()).drop_with(self.alloc.local());
     }

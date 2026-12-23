@@ -23,7 +23,6 @@ use blaze_own::{Erased, cap::Vec};
 
 // The `alloc` feature's two names, each once: the feature goes whole when its callers are ported
 // (compiler/tools/dev/switches.txt).
-#[cfg(feature = "alloc")]
 use alloc::{alloc::Global, vec::Vec as AllocVec};
 
 use crate::{ALIGN, HEADER_LEN, LEN_AT, MAGIC, ROOT_AT, Record, SchemaHash, raw};
@@ -88,7 +87,6 @@ impl<A: Allocator> WriteBuffer for blaze_own::Vec<u8, A> {
 /// `alloc`'s `Vec<u8, A>` as a buffer, in the allocator `A` the caller names: kept until the
 /// crates the module's comment names hold their record buffers in `blaze_own::Vec`, then
 /// deleted with the `alloc` feature.
-#[cfg(feature = "alloc")]
 impl<A: Allocator> WriterIn for A {
     type Buffer = AllocVec<u8, A>;
     fn buffer(self, capacity: usize) -> AllocVec<u8, A> {
@@ -96,7 +94,6 @@ impl<A: Allocator> WriterIn for A {
     }
 }
 
-#[cfg(feature = "alloc")]
 impl<A: Allocator> WriteBuffer for AllocVec<u8, A> {
     type In = A;
     fn len(&self) -> usize {
@@ -129,7 +126,6 @@ pub struct Writer<P: WriterIn> {
     pub bytes: P::Buffer,
 }
 
-#[cfg(feature = "alloc")]
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
 const _: () = assert!(size_of::<Writer<Global>>() == 24);
 
@@ -347,7 +343,6 @@ pub struct AlignedIn<A: Allocator> {
     alloc: A,
 }
 
-#[cfg(feature = "alloc")]
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
 const _: () = assert!(size_of::<AlignedIn<Global>>() == 32);
 
@@ -402,11 +397,9 @@ impl<A: Allocator> core::fmt::Debug for AlignedIn<A> {
 /// allocator was named (D170 C1): left in blaze-expand (src/failed.rs and its tests) and
 /// blaze-surface (src/testing.rs and its tests), each moved to [`AlignedIn::copy_from`] with its
 /// own allocator by its crate's conversion (compiler/tools/dev/switches.txt). No new caller may use it.
-#[cfg(feature = "alloc")]
 #[derive(Clone)]
 pub struct Aligned(AlignedIn<Global>);
 
-#[cfg(feature = "alloc")]
 impl Aligned {
     /// DEPRECATED: [`AlignedIn::copy_from`] with the caller's allocator replaces it.
     pub fn copy_from(bytes: &[u8]) -> Aligned {
@@ -414,7 +407,6 @@ impl Aligned {
     }
 }
 
-#[cfg(feature = "alloc")]
 impl core::ops::Deref for Aligned {
     type Target = [u8];
 
@@ -423,7 +415,6 @@ impl core::ops::Deref for Aligned {
     }
 }
 
-#[cfg(feature = "alloc")]
 impl core::fmt::Debug for Aligned {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Aligned").field("len", &self.0.len).finish()

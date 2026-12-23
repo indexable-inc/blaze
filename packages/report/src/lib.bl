@@ -1,3 +1,5 @@
+//! Build structured diagnostics for readers. Use trace for runtime events.
+//!
 //! Everything blaze says, as data (packages/report/structured-output.md): a [`Report`] is one
 //! thing blaze tells a person or an agent (an error, a warning, a note), with no text made
 //! ahead of time. Its parts are typed ([`Span`]: a package, a path, a hash, a piece of code),

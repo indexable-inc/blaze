@@ -10,7 +10,7 @@ with a sender and a reader in separate sessions.
 
 When neither a send nor a result annotation fixes the row type, read the
 schema without creating the channel. Insert the reconstructed type and
-its struct declarations in the cell. Diagnose a missing schema at the read.
+its record declarations in the cell. Diagnose a missing schema at the read.
 
 Generate the shape, encoder and decoder from one ordered field list. Check
 that a derived row can read a channel written with the equivalent hand-written

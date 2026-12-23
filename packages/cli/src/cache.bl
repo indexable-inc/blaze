@@ -132,33 +132,33 @@ pub enum CacheCodecError {
 impl fmt::Display for CacheCodecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            CacheCodecError::EmptyInput => f.write_str("bstd::cli::cache: empty cache entry"),
+            CacheCodecError::EmptyInput => f.write_str("cli::cache: empty cache entry"),
             CacheCodecError::TooLarge { len, max } => {
-                write!(f, "bstd::cli::cache: cache entry size {len} exceeds maximum {max} bytes")
+                write!(f, "cli::cache: cache entry size {len} exceeds maximum {max} bytes")
             }
             CacheCodecError::BadMagic => {
-                write!(f, "bstd::cli::cache: invalid cache header magic (expected {CACHE_MAGIC})")
+                write!(f, "cli::cache: invalid cache header magic (expected {CACHE_MAGIC})")
             }
             CacheCodecError::BadHeader => {
-                f.write_str("bstd::cli::cache: malformed cache header line")
+                f.write_str("cli::cache: malformed cache header line")
             }
             CacheCodecError::BadTimestamp => {
-                f.write_str("bstd::cli::cache: invalid fetched_at timestamp in header")
+                f.write_str("cli::cache: invalid fetched_at timestamp in header")
             }
             CacheCodecError::BadTtl => {
-                f.write_str("bstd::cli::cache: invalid ttl_secs value in header")
+                f.write_str("cli::cache: invalid ttl_secs value in header")
             }
             CacheCodecError::BadEscape { line } => {
-                write!(f, "bstd::cli::cache: invalid escape sequence on line {line}")
+                write!(f, "cli::cache: invalid escape sequence on line {line}")
             }
             CacheCodecError::BadLine { line } => {
-                write!(f, "bstd::cli::cache: malformed candidate record on line {line}")
+                write!(f, "cli::cache: malformed candidate record on line {line}")
             }
             CacheCodecError::TooManyCandidates { max } => {
-                write!(f, "bstd::cli::cache: candidate count exceeds maximum {max}")
+                write!(f, "cli::cache: candidate count exceeds maximum {max}")
             }
             CacheCodecError::Alloc(err) => {
-                write!(f, "bstd::cli::cache: allocation failed ({err})")
+                write!(f, "cli::cache: allocation failed ({err})")
             }
         }
     }
@@ -239,7 +239,7 @@ pub fn encode_cache_entry_in<A: Allocator + Copy>(
     if res.is_err() {
         let len = writer.buf.len();
         return Err(writer.err.unwrap_or(AllocFailure::CapacityOverflow {
-            what: "bstd::cli::cache::encode_cache_entry_in",
+            what: "blaze_cli::cache::encode_cache_entry_in",
             len,
             additional: 1,
         }));

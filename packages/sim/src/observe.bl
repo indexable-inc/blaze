@@ -112,7 +112,7 @@ impl EdgeTable for NoEdges {
 
 /// The edge tables the tally asks, under the cargo feature `edge-first`: the one line the edge
 /// writers change to their table.
-pub static EDGES: &dyn EdgeTable = &NoEdges;
+pub static EDGES: NoEdges = NoEdges;
 
 /// What the passing cases drew under one label.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

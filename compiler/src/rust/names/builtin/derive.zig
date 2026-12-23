@@ -50,6 +50,25 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
             continue;
         }
         const path = t.as(.path, attr.path);
+        if (path.global == .no and path.segments.len == 2 and c.options.edition.isBlaze()) {
+            const words = t.list(path.segments);
+            const v = c.view(at.buffer);
+            if (eq(v.word(@backingInt(t.token(words[0]))), "blaze") and eq(v.word(@backingInt(t.token(words[1]))), "intercept")) {
+                const start = @backingInt(attr.args.start);
+                if (@backingInt(attr.args.end) != start + 3 or v.tokens.tags[start] != .l_paren or v.tokens.tags[start + 1] != .ident or c.column(d, .kind) != .trait) {
+                    try c.fault(at, .invalid_attribute, "expected #[blaze::intercept(Wrapper)] on a trait");
+                    continue;
+                }
+                const builtin = @import("../builtin.zig");
+                const scope = c.scope(d);
+                if (try generics.intercept(c, c.column(d, .place), v.word(start + 1), try builtin.moduleName(c, scope))) |source| {
+                    // The signatures are copied from the trait. Reparse them
+                    // with their own receiver and parameter modes.
+                    try walk.derived(scope, at, try builtin.generatedAt(c.work, v, v.origin(start), source));
+                }
+                continue;
+            }
+        }
         if (path.segments.len != 1 or path.global == .yes) continue;
         const name = c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0])));
         if (!deferred(name)) continue;
@@ -585,6 +604,7 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
         /// The macros and what they name, then the items. Blaze 2027 has no macros of its own, so there they are two crates.
         fn read(a: std.mem.Allocator, file: Str) !Str {
             var out: Bytes = .empty;
+            if (std.mem.eql(u8, file, "macros.rs")) try out.appendSlice(a, "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*;");
             if (!std.mem.eql(u8, file, "items.rs")) try out.appendSlice(a,
                 \\#[lang="sized"] pub trait Size {}
                 \\#[lang="unsize"] pub trait Widen<T:?Size> {}
@@ -643,7 +663,7 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
         const build = @import("../crate.zig").build;
         const apart = edition == .blaze2027;
         const macros = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "core", .file = "macros.rs", .read = fixture.read, .edition = .rust2024 });
-        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = if (apart) "items.rs" else "lib.rs", .read = fixture.read, .edition = edition, .libraries = if (apart) &.{&macros} else &.{} });
+        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = if (apart) "items.rs" else "lib.rs", .read = fixture.read, .edition = edition, .deps = if (apart) &.{.{ .name = "core", .crate = &macros }} else &.{}, .libraries = if (apart) &.{&macros} else &.{} });
         for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
         try t.expectEqual(0, c.faults().len);
         const expected = if (edition == .blaze2027) ids.Edition.blaze else edition;

@@ -221,6 +221,7 @@ fn rebuild<'a>(
 }
 
 impl<A: Allocator> Drop for ShrinkerIn<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = handle(&self.alloc);
         replace_linear(&mut self.best, Vec::new()).drop_with(alloc);

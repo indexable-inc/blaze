@@ -1,3 +1,5 @@
+//! Whole-buffer reference for deflate tests. Use deflate for bounded streams.
+//!
 //! Adopted from miniz_oxide 0.9.1 (https://crates.io/crates/miniz_oxide/0.9.1), MIT, LICENSE.
 //! Only the whole-buffer paths used by blaze-deflate's tests and benchmark.
 

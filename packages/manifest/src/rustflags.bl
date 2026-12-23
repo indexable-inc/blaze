@@ -93,6 +93,7 @@ pub struct RustflagsConfig<'a> {
 }
 
 impl Drop for RustflagsConfig<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         take_option(&mut self.build).drop_with(self.alloc);
         let alloc = self.alloc;

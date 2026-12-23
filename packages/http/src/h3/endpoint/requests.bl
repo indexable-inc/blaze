@@ -292,6 +292,7 @@ pub(super) struct Requests<'a> {
 }
 
 impl Drop for Requests<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.grant.local() {
             let _gets = replace_linear(&mut self.gets, BTreeMap::new());

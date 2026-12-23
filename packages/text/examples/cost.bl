@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use core::{fmt::Write as _, hint::black_box};
-// The clock is std's: bstd's facade depends on blaze-text, so an example on bstd would link two
+// The clock is std's: the runtime depends on blaze-text, so an example on the runtime would link two
 // copies of this crate.
 use std::time::Instant;
 

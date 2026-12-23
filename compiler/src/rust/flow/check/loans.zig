@@ -100,6 +100,7 @@ fn fieldStep(variant: u32, index: u32) u64 {
 const deref_step = std.math.maxInt(u64);
 const element_step = deref_step - 1;
 
+const Delta = enum(u32) { add = 1, remove = std.math.maxInt(u32) };
 const Counts = struct {
     total: u32 = 0,
     exclusive: u32 = 0,
@@ -113,8 +114,8 @@ const Counts = struct {
         n.reserved += c.reserved;
         n.fake += c.fake;
     }
-    fn count(c: *Counts, class: Class, plus: bool) void {
-        const d: u32 = if (plus) 1 else std.math.maxInt(u32);
+    fn count(c: *Counts, class: Class, change: Delta) void {
+        const d = @backingInt(change);
         if (class != .fake) c.total +%= d;
         switch (class) {
             .shared => {},
@@ -870,6 +871,13 @@ fn Analysis(comptime Q: type) type {
                 try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
                 return true;
             }
+            // A mutable input or result can equate an outer lifetime to a hidden one. If that
+            // one already outlives the call, holdsAll checks the stronger obligation separately.
+            // Asking for every other upper bound too would order unrelated input lifetimes.
+            for (rigid, 0..) |r, i| {
+                if (i == from or i == to or !try s.outlives(i, to, 0)) continue;
+                if (try s.outside(i) != null and try s.leads(rigid[from].node, r.node)) return true;
+            }
             // Only this closure knows `to`, a lifetime of one call. Whatever the body around it can
             // name and is known to outlive `to` is enough: each shortest one.
             var any = false;
@@ -1377,8 +1385,8 @@ fn Analysis(comptime Q: type) type {
                 while (changed != 0) : (changed &= changed - 1) {
                     const bit = changed & ~(changed - 1);
                     const id: u32 = @intCast(64 * w + @ctz(changed));
-                    if (counted & bit != 0) s.tallyAs(id, s.classAs(id, sharp & bit != 0), false);
-                    if (now & bit != 0) s.tally(id, true);
+                    if (counted & bit != 0) s.tallyAs(id, s.classAs(id, sharp & bit != 0), .remove);
+                    if (now & bit != 0) s.tally(id, .add);
                 }
             }
         }
@@ -1403,11 +1411,11 @@ fn Analysis(comptime Q: type) type {
             while (it.next()) |l| {
                 if (on) {
                     s.hold(l);
-                    if (s.holders[l] == 1 and s.scope.has(l)) s.tally(l, true);
+                    if (s.holders[l] == 1 and s.scope.has(l)) s.tally(l, .add);
                 } else {
                     s.release(l);
                     if (s.holders[l] != 0 or !s.scope.has(l)) continue;
-                    s.tally(l, false);
+                    s.tally(l, .remove);
                     try s.lost.append(s.a, l);
                 }
             }
@@ -1426,10 +1434,10 @@ fn Analysis(comptime Q: type) type {
                 .issue => {
                     const id = ev.path;
                     const held = s.holders[id] != 0;
-                    if (held and s.scope.has(id)) s.tally(id, false);
+                    if (held and s.scope.has(id)) s.tally(id, .remove);
                     s.scope.put(id, true);
                     s.active.put(id, false);
-                    if (held) s.tally(id, true) else try s.lost.append(s.a, id);
+                    if (held) s.tally(id, .add) else try s.lost.append(s.a, id);
                 },
                 .write, .live, .dead => {
                     try s.settle();
@@ -1446,7 +1454,7 @@ fn Analysis(comptime Q: type) type {
                         const x = s.below.items[link];
                         link = x.next;
                         if (!s.scope.has(x.to)) continue;
-                        if (s.holders[x.to] != 0) s.tally(x.to, false);
+                        if (s.holders[x.to] != 0) s.tally(x.to, .remove);
                         s.scope.put(x.to, false);
                     }
                 },
@@ -1477,12 +1485,12 @@ fn Analysis(comptime Q: type) type {
                 next = loan.next;
                 if (!s.scope.has(id) or s.active.has(id)) continue;
                 const held = s.holders[id] != 0;
-                if (held) s.tally(id, false);
+                if (held) s.tally(id, .remove);
                 s.scope.put(id, false);
                 const other = s.clash(loan.place, loan.path, .deep, .any);
                 s.scope.put(id, true);
                 s.active.put(id, true);
-                if (held) s.tally(id, true);
+                if (held) s.tally(id, .add);
                 if (other) |x| return .{ .code = switch (s.class(x)) {
                     .shared => .conflict,
                     .fake => .tested,
@@ -1504,13 +1512,13 @@ fn Analysis(comptime Q: type) type {
             };
         }
         /// Adds or removes a loan in scope with a holder.
-        fn tally(s: *S, id: u32, plus: bool) void {
-            if (s.totals != null) s.tallyAs(id, s.class(id), plus);
+        fn tally(s: *S, id: u32, change: Delta) void {
+            if (s.totals != null) s.tallyAs(id, s.class(id), change);
         }
-        fn tallyAs(s: *S, id: u32, c: Class, plus: bool) void {
+        fn tallyAs(s: *S, id: u32, c: Class, change: Delta) void {
             const totals = s.totals.?;
             const loan = s.loans.items[id];
-            const d: u32 = if (plus) 1 else std.math.maxInt(u32);
+            const d = @backingInt(change);
             if (!loan.through) {
                 s.open +%= d;
                 if (s.pinned.has(id)) s.kept +%= d;
@@ -1519,12 +1527,12 @@ fn Analysis(comptime Q: type) type {
             var shallow = true;
             var ended = true;
             // An access below the place leaves the value there.
-            if (c != .fake) totals[at].exact.count(c, plus);
-            totals[at].below.getPtr(.itself).count(c, plus);
+            if (c != .fake) totals[at].exact.count(c, change);
+            totals[at].below.getPtr(.itself).count(c, change);
             while (at != none) {
-                totals[at].below.getPtr(.deep).count(c, plus);
-                if (shallow) totals[at].below.getPtr(.shallow).count(c, plus);
-                if (ended) totals[at].below.getPtr(.dropped).count(c, plus);
+                totals[at].below.getPtr(.deep).count(c, change);
+                if (shallow) totals[at].below.getPtr(.shallow).count(c, change);
+                if (ended) totals[at].below.getPtr(.dropped).count(c, change);
                 const x = s.steps.items[at];
                 shallow = shallow and !x.deref;
                 ended = x.owner or ended and !x.reference;

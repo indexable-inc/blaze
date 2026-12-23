@@ -1194,6 +1194,7 @@ impl PendingOpens {
 }
 
 impl Drop for PendingOpens {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.queue, cap::VecDeque::new()).drop_with(self.grant.local());
     }
@@ -1285,6 +1286,7 @@ fn serve(
 }
 
 impl Drop for Routes {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.closing, cap::Vec::new()).drop_with(self.alloc.local());
     }

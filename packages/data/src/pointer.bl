@@ -104,45 +104,45 @@ impl fmt::Display for PointerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             PointerError::MissingLeadingSlash => {
-                f.write_str("bstd::pointer: non-empty JSON Pointer must start with `/`")
+                f.write_str("pointer: non-empty JSON Pointer must start with `/`")
             }
             PointerError::InvalidEscape { offset } => {
-                write!(f, "bstd::pointer: invalid `~` escape sequence at byte {offset}")
+                write!(f, "pointer: invalid `~` escape sequence at byte {offset}")
             }
             PointerError::InvalidArrayIndex => {
-                f.write_str("bstd::pointer: invalid RFC 6901 array index")
+                f.write_str("pointer: invalid RFC 6901 array index")
             }
             PointerError::IndexOutOfBounds { index, len } => {
-                write!(f, "bstd::pointer: array index {index} out of bounds for length {len}")
+                write!(f, "pointer: array index {index} out of bounds for length {len}")
             }
             PointerError::NotContainer => {
-                f.write_str("bstd::pointer: target value is not a map or list container")
+                f.write_str("pointer: target value is not a map or list container")
             }
             PointerError::MissingParent => {
-                f.write_str("bstd::pointer: intermediate parent container does not exist")
+                f.write_str("pointer: intermediate parent container does not exist")
             }
             PointerError::CannotRemoveRoot => {
-                f.write_str("bstd::pointer: cannot remove the root document (`\"\"`)")
+                f.write_str("pointer: cannot remove the root document (`\"\"`)")
             }
             PointerError::TokenTooLong { limit } => {
-                write!(f, "bstd::pointer: escaped map key exceeds {limit}-byte decode limit")
+                write!(f, "pointer: escaped map key exceeds {limit}-byte decode limit")
             }
             PointerError::MaxDepthExceeded { limit } => {
-                write!(f, "bstd::pointer: merge patch nesting depth exceeds limit {limit}")
+                write!(f, "pointer: merge patch nesting depth exceeds limit {limit}")
             }
             PointerError::InvalidPathSyntax { offset } => {
-                write!(f, "bstd::pointer: invalid JSONPath syntax at byte {offset}")
+                write!(f, "pointer: invalid JSONPath syntax at byte {offset}")
             }
             PointerError::TooManySegments { limit } => {
-                write!(f, "bstd::pointer: JSONPath segment count exceeds limit {limit}")
+                write!(f, "pointer: JSONPath segment count exceeds limit {limit}")
             }
             PointerError::TooManyMatches { limit } => {
-                write!(f, "bstd::pointer: JSONPath match count exceeds limit {limit}")
+                write!(f, "pointer: JSONPath match count exceeds limit {limit}")
             }
             PointerError::StepLimitExceeded { limit } => {
-                write!(f, "bstd::pointer: JSONPath evaluation exceeded step limit of {limit}")
+                write!(f, "pointer: JSONPath evaluation exceeded step limit of {limit}")
             }
-            PointerError::Alloc(err) => write!(f, "bstd::pointer: allocation failed ({err})"),
+            PointerError::Alloc(err) => write!(f, "pointer: allocation failed ({err})"),
         }
     }
 }

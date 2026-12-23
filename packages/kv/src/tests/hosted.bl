@@ -1,0 +1,27 @@
+use super::{path, write_synced};
+use crate::blobs::{BlobId, Blobs, BlobsKind};
+use blaze_file_system::{Dir, ReadWrite};
+use blaze_runtime::Cx;
+use blaze_sim::{Broke, Context};
+
+// This case injects the exact corruption it wants to observe.
+#[blaze_entry::test(without(Crashes, IoFailures, Delays))]
+fn blobs_are_kept_under_what_they_are_and_checked_as_they_are_read(cx: &Cx) -> Result<(), Broke> using objects: Dir<ReadWrite> {
+    let blobs = Blobs::beneath(&objects);
+    let id = blobs.put_synced(cx, b"some bytes").harness()?;
+    assert_eq!(id, BlobId::of(b"some bytes"));
+    let mut read = cx.bytes();
+    assert_eq!(blobs.get(cx, &id, &mut read).harness()?, Some(10));
+    assert_eq!(read.as_slice(), b"some bytes");
+    assert!(blobs.has(cx, &id).harness()?);
+    assert_eq!(blobs.list(cx, cx.frame()).harness()?.as_slice(), [id]);
+    assert_eq!(blobs.get(cx, &BlobId::of(b"other"), &mut read).harness()?, None);
+    // Bytes under an id that are not its are refused, and nothing of them is handed back.
+    write_synced(cx, &objects, &path(&id.to_string()), b"tampered").harness()?;
+    let corrupt = blobs.read_only().get(cx, &id, &mut read).expect_err("the bytes are not the blob");
+    assert_eq!(corrupt.kind, BlobsKind::Corrupt { found: BlobId::of(b"tampered") });
+    assert_eq!(read.as_slice(), b"some bytes");
+    blobs.delete_synced(cx, &id).harness()?;
+    assert!(!blobs.has(cx, &id).harness()?);
+    Ok(())
+}

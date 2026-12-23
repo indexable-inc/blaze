@@ -155,6 +155,7 @@ impl<'a, T> Rows<'a, T> {
 }
 
 impl<T> Drop for Rows<'_, T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.lists, Vec::new()).drop_with_alloc_elems(self.alloc);
     }

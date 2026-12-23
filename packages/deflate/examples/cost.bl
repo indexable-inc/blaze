@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use core::hint::black_box;
-// The edge left on std: bstd's facade depends on blaze-deflate, so an example on bstd would
+// The edge left on std: the runtime depends on blaze-deflate, so an example on the runtime would
 // link two copies of this crate. Std's here: the command line, the directory walk and reads,
 // the clock, and `miniz_oxide`'s own `Vec` (its API's return type).
 use std::{path::Path, time::Instant};

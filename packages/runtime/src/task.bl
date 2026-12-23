@@ -29,8 +29,8 @@
 //!
 //! **A started task never changes its thread**. rustc checks `Send` across an `.await`, not across a fiber's wait: a
 //! task that holds an `Rc`, a lock guard or a thread-local borrow, waits and resumes on another
-//! thread is a data race rustc accepts. So, as rustc builds bstd: a new task may be placed on
-//! any worker ([`Scope::may_overlap`] places it, and `bstd::par` spreads its chunks that way), and
+//! thread is a data race rustc accepts. So, as rustc builds runtime: a new task may be placed on
+//! any worker ([`Scope::may_overlap`] places it, and `par` spreads its chunks that way), and
 //! once it has started, every wait it resumes from resumes it there. Under `Inline` that holds
 //! by construction (a task runs on its spawner's thread to its end); a debug build checks it at
 //! every resume, and the simulation test `placement` holds a planted migration against it. The
@@ -63,7 +63,7 @@
 //!   [`Scope::may_overlap`] runs its task to completion before it returns, in spawn order, so
 //!   nothing else runs while a task waits, and [`Scope::must_overlap`] always returns
 //!   [`NoParallelism`] `{ needed: 2, have: 1 }`.
-//! - `Threads` (task/threads.bl), the root `crate::entry::run` gives `main`: a thread-per-core
+//! - `Threads` (task/threads.bl), the root `crate::rt::run_with` gives `main`: a thread-per-core
 //!   pool. A `may_overlap` task is queued on the spawner's worker (or an injection queue from
 //!   outside the pool) and taken by whichever worker starts it, which keeps it to its end; a
 //!   full queue, or a scope narrowed to one worker, runs it inline as under `Inline`. Its
@@ -83,18 +83,15 @@
 
 #![blaze::bound_root = "the scheduler: each spawned task's frame is a root the scope reserves at the size its spawn names (Scope::prepare), the bound every allocation inside the task is a share of"]
 
-mod claim;
-mod deque;
 mod help;
-mod idle;
 #[expect(unsafe_code, reason = "per-worker slots handed to the worker that owns them: each `unsafe` states why")]
 mod per_worker;
-#[expect(unsafe_code, reason = "a batch's ring written by the tasks that end into it: each `unsafe` states its invariant")]
 mod ring;
 #[expect(unsafe_code, reason = "a running task's name read back from its pointer and length: the `unsafe` states why")]
 mod seat;
+/// The worker pool used to run a program on its chosen topology.
 #[expect(unsafe_code, reason = "type-erased tasks shared with the pool's workers: each `unsafe` states its invariant")]
-pub(crate) mod threads;
+pub mod threads;
 #[cfg(all(test, not(blaze_check)))]
 pub(crate) mod tests;
 /// Which worker a task runs on, and its thread's name.
@@ -131,14 +128,15 @@ use blaze_int::Int as _;
 use blaze_mem::Frame;
 use blaze_own::{Alloc, Arc, DropWith, Erased, LinearGuard, cap};
 
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::{Canceller, Cx, Here},
-    host::Exit,
+    io::Exit,
     rt::{catch_unwind, resume_unwind},
-    unfinished::Unfinished,
 };
-use claim::Start;
+use blaze_work_queue::claim::Start;
 use threads::{Full, Pool, Queued, Ran, Tally};
 
 /// How a waiting task's frames are stored (std.md, "Layouts").
@@ -191,7 +189,7 @@ impl fmt::Display for NoParallelism {
         let NoParallelism { scope, task, needed, have, layout } = *self;
         write!(
             f,
-            "bstd::task {task} of a scope in {scope}: must_overlap needs {needed} tasks running at once, and the \
+            "blaze_runtime::task {task} of a scope in {scope}: must_overlap needs {needed} tasks running at once, and the \
              scope has {have} worker(s) ({layout:?} layout, narrowed by the scope's budget); it never ran. Start \
              it with may_overlap only if it is correct when run inline"
         )
@@ -226,16 +224,16 @@ impl fmt::Display for TaskError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (scope, task) = (self.scope, self.task);
         match &self.why {
-            TaskWhy::Failed(said) => write!(f, "bstd::task {task} of a scope in {scope} failed: {said}"),
+            TaskWhy::Failed(said) => write!(f, "blaze_runtime::task {task} of a scope in {scope} failed: {said}"),
             TaskWhy::Panicked(said) => {
-                write!(f, "bstd::task {task} of a scope in {scope} panicked: {said} (rule panics-fail-one-job)")
+                write!(f, "blaze_runtime::task {task} of a scope in {scope} panicked: {said} (rule panics-fail-one-job)")
             }
             TaskWhy::OutOfMemory(stopped) => {
-                write!(f, "bstd::task {task} of a scope in {scope} got no frame: {stopped}")
+                write!(f, "blaze_runtime::task {task} of a scope in {scope} got no frame: {stopped}")
             }
             TaskWhy::Unended { running, stopped } => write!(
                 f,
-                "bstd::task the scope in {scope} was joined with {running} tasks still running (the last \
+                "blaze_runtime::task the scope in {scope} was joined with {running} tasks still running (the last \
                  spawned is {task}): {stopped}"
             ),
         }
@@ -478,23 +476,23 @@ impl Live {
     }
 
     #[track_caller]
-    fn may_overlap<T: Send, E: fmt::Display>(
-        &self,
+    fn may_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.spawn_optional(None, name, scratch, task)
     }
 
     #[track_caller]
-    fn spawn_optional<T: Send, E: fmt::Display>(
-        &self,
+    fn spawn_optional<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         group: Option<u32>,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         let (index, frame) = match self.prepare(name, scratch) {
             Ok(prepared) => prepared,
             Err(failed) => return failed,
@@ -529,12 +527,12 @@ impl Live {
     }
 
     #[track_caller]
-    fn must_overlap<T: Send, E: fmt::Display>(
-        &self,
+    fn must_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Result<Task<'_, T>, NoParallelism> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Result<Task<'loan, T>, NoParallelism> {
         // The task and its spawner.
         let needed = 2;
         let have = self.workers();
@@ -551,7 +549,7 @@ impl Live {
             Err(failed) => return Ok(failed),
         };
         // Reserved: only the worker it is handed to may start it, never its joiner, so it runs
-        // beside its spawner however soon the join comes (task/claim.bl).
+        // beside its spawner however soon the join comes (/packages/work-queue/src/claim.bl).
         let (queued, job) = self.pool_job(tally, name, index, frame, Start::Reserved, task);
         match pool.reserve(self.cx.here(), job) {
             Ok(_) => Ok(Scope::handle(name, Held::Queued(self.pending(pool, queued)))),
@@ -578,7 +576,7 @@ fn outlast(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, until: Deadl
 
 fn outlast_now(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, until: Deadline, mut ready: impl FnMut() -> bool) {
     let io = cx.io();
-    let waited = pool.wait(cx.here(), tally, "bstd.task.join", &mut ready, || until.left(io.now()));
+    let waited = pool.wait(cx.here(), tally, "runtime.task.join", &mut ready, || until.left(io.now()));
     match waited {
         Ok(true) => return,
         Ok(false) => {}
@@ -593,7 +591,7 @@ fn outlast_now(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, until: D
     tally.cancel();
     let clock = *pool.clock();
     let grace = Deadline::after(clock.now(), io.limits().abandon_wait);
-    match pool.wait(cx.here(), tally, "bstd.task.join.abandon", &mut ready, || grace.left(clock.now())) {
+    match pool.wait(cx.here(), tally, "runtime.task.join.abandon", &mut ready, || grace.left(clock.now())) {
         Ok(true) => {}
         Ok(false) | Err(_) => crate::rt::hang(cx.name(), task),
     }
@@ -659,6 +657,9 @@ pub struct SupervisorScope<'p> {
     unfinished: Unfinished,
 }
 
+/// The handle borrows the scope and bounds the lifetime of captured loans.
+/// Joining consumes the handle. Only scheduling state needs shared ownership.
+///
 /// One task of a scope, from [`Scope::may_overlap`] or [`Scope::must_overlap`]: finished by [`Task::join`], before its scope
 /// is. Linear for the scope's reason; dropping one in a panic drops its outcome, which its
 /// scope has seen already.
@@ -718,7 +719,7 @@ impl<T> Drop for Pending<T> {
         let ready = || self.queued.done();
         // These clocks have different origins. Compare only the durations left on each.
         let remaining = || deadline.left(world.now()).min(until.left(clock.now()));
-        match self.pool.wait(self.here, tally, "bstd.task.drop", ready, remaining) {
+        match self.pool.wait(self.here, tally, "runtime.task.drop", ready, remaining) {
             // A joined handle's result was taken already; an unjoined one's is dropped now.
             Ok(true) => self.queued.drop_out(),
             Ok(false) | Err(_) => crate::rt::hang(self.scope, self.queued.name()),
@@ -735,7 +736,7 @@ impl<'p> Scope<'p> {
     }
 
     /// A task's handle. `#[track_caller]` down from the spawn, so an unfinished task names the
-    /// line that spawned it (`crate::unfinished`).
+    /// line that spawned it (`blaze_stop::Unfinished`).
     #[track_caller]
     fn handle<T>(name: &'static str, held: Held<T>) -> Task<'_, T> {
         Task { name, held, scope: PhantomData, thread: PhantomData, unfinished: Unfinished::new("task::Task", "join(cx)") }
@@ -768,17 +769,17 @@ impl<'p> Scope<'p> {
     /// group: a spawn never waits for room and never grows a queue). The closure and its result
     /// are `Send` in every layout, so code proven under `Inline` runs unchanged on the pool.
     #[track_caller]
-    pub fn may_overlap<T: Send, E: fmt::Display>(
-        &self,
+    pub fn may_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.live.may_overlap(name, scratch, task)
     }
 
     /// How many L3-cache / core-class worker groups this scope's pool has (1 under `Inline` or
-    /// when narrowed to a single worker). Used by `bstd::par::by_group` to keep related work
+    /// when narrowed to a single worker). Used by `par::by_group` to keep related work
     /// (e.g. a crate or module shard) hot inside one L3 cache cluster.
     pub fn groups(&self) -> u32 {
         self.live.groups()
@@ -788,13 +789,13 @@ impl<'p> Scope<'p> {
     /// [`Scope::groups`]) so the task and any sub-tasks it spawns stay warm inside one L3/CCX
     /// cluster on multi-cluster CPUs (EPYC, Graviton, Apple Silicon).
     #[track_caller]
-    pub fn may_overlap_in_group<T: Send, E: fmt::Display>(
-        &self,
+    pub fn may_overlap_in_group<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         group: u32,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.live.spawn_optional(Some(group), name, scratch, task)
     }
 
@@ -812,12 +813,12 @@ impl<'p> Scope<'p> {
     /// `workers - 1` tasks out (its budget, the spawner being one): a spawn never waits for a
     /// worker.
     #[track_caller]
-    pub fn must_overlap<T: Send, E: fmt::Display>(
-        &self,
+    pub fn must_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Result<Task<'_, T>, NoParallelism> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Result<Task<'loan, T>, NoParallelism> {
         self.live.must_overlap(name, scratch, task)
     }
 
@@ -884,8 +885,8 @@ impl<'p> Scope<'p> {
                 why: TaskWhy::Unended { running, stopped },
             }),
             Settled::All => match (failed, cx.plant()) {
-                (Some(_), Plant::JoinDropsFailure) | (None, Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish) => Ok(()),
-                (Some(failed), Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish) => Err(failed),
+                (Some(_), Plant::JoinDropsFailure) | (None, Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates) => Ok(()),
+                (Some(failed), Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates) => Err(failed),
             },
         }
     }
@@ -906,12 +907,12 @@ impl<'p> SupervisorScope<'p> {
     /// Spawns `task` inside this supervisor scope. An error or panic in `task` is captured on its
     /// [`Task::join`] result WITHOUT cancelling healthy sibling tasks.
     #[track_caller]
-    pub fn may_overlap<T: Send, E: fmt::Display>(
-        &self,
+    pub fn may_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.live.may_overlap(name, scratch, task)
     }
 
@@ -922,25 +923,25 @@ impl<'p> SupervisorScope<'p> {
 
     /// Like [`SupervisorScope::may_overlap`], steering the task onto L3-cache `group`.
     #[track_caller]
-    pub fn may_overlap_in_group<T: Send, E: fmt::Display>(
-        &self,
+    pub fn may_overlap_in_group<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         group: u32,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.live.spawn_optional(Some(group), name, scratch, task)
     }
 
     /// Runs `task` concurrently beside its spawner inside this supervisor scope, isolating its
     /// failure from siblings.
     #[track_caller]
-    pub fn must_overlap<T: Send, E: fmt::Display>(
-        &self,
+    pub fn must_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Result<Task<'_, T>, NoParallelism> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Result<Task<'loan, T>, NoParallelism> {
         self.live.must_overlap(name, scratch, task)
     }
 
@@ -1191,7 +1192,7 @@ where
         return Err(TaskError {
             scope: cx.name(),
             task: "race",
-            why: TaskWhy::Failed(String::from("bstd::task::race requires at least 2 tasks")),
+            why: TaskWhy::Failed(String::from("blaze_runtime::task::race requires at least 2 tasks")),
         });
     }
     let count_u32 = count.narrow::<u32>().map_err(|err| TaskError {
@@ -1296,7 +1297,7 @@ where
         None => Err(TaskError {
             scope: cx.name(),
             task: "race",
-            why: TaskWhy::Failed(String::from("bstd::task::race produced no winning outcome")),
+            why: TaskWhy::Failed(String::from("blaze_runtime::task::race produced no winning outcome")),
         }),
     }
 }
@@ -1394,7 +1395,7 @@ impl<T> Task<'_, T> {
 /// it owns the payload.
 pub struct Panicked {
     task: &'static str,
-    /// The unwinder's box (Rust std's `catch_unwind` today; bstd's own unwinder entry when
+    /// The unwinder's box (Rust std's `catch_unwind` today; runtime's own unwinder entry when
     /// rt.bl's row goes).
     payload: Payload<dyn Any + Send>,
 }
@@ -1440,7 +1441,7 @@ impl Panicked {
 impl blaze_text::Show for Panicked {
     fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
         use blaze_text::Writes as _;
-        out.str("bstd::task ").str(self.task).str(" panicked: ").str(self.said()).str(" (rule panics-fail-one-job)");
+        out.str("blaze_runtime::task ").str(self.task).str(" panicked: ").str(self.said()).str(" (rule panics-fail-one-job)");
     }
 }
 
@@ -1479,7 +1480,7 @@ pub fn isolate<R>(cx: &Cx, f: impl FnOnce(&Cx) -> R) -> Result<R, Panicked> {
             // The process exits: not this job's failure, so it is passed on.
             Ok(exit) => resume_unwind(exit),
             Err(payload) => {
-                cx.event("bstd::task::isolate: the job panicked");
+                cx.event("blaze_runtime::task::isolate: the job panicked");
                 Err(Panicked { task: cx.name(), payload })
             }
         },

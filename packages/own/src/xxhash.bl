@@ -1,5 +1,5 @@
 //! 64-bit xxHash (`XXH64`) kernels backing `blaze-zstd`
-//! (RFC 8878 content checksums) and `bstd::digest`.
+//! (RFC 8878 content checksums) and `blaze_digest`.
 //!
 //! Each 32-byte stripe holds four little-endian lanes. Grouping bytes into arrays
 //! keeps the four accumulators independent and accepts any input alignment.
@@ -65,7 +65,7 @@ pub fn xxhash64_slice(data: &[u8], seed: u64) -> u64 {
 }
 
 /// Streaming 64-bit xxHash (`XXH64`), used by RFC 8878 Zstandard content checksums and
-/// `bstd::digest`.
+/// `blaze_digest`.
 #[derive(Clone, Copy, Debug)]
 pub struct Xxh64 {
     seed: u64,

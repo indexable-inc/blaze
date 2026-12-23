@@ -1,5 +1,7 @@
+//! Build multi-pattern machines at compile time. Use regex for runtime expressions.
+//!
 //! Zero-alloc, `#![no_std]`, `#![forbid(unsafe_code)]`, sans-IO `const fn` Multi-Pattern
-//! Automaton Compiler (`bstd::automaton`).
+//! Automaton Compiler (`blaze_automaton`).
 //!
 //! Compiles composable pattern sets at compile time into flat, L1-cache-resident deterministic
 //! finite automata (`<= 16 KB` for typical rule sets) with zero heap allocations and zero

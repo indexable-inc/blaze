@@ -34,7 +34,7 @@ pub use harness_chat as chat;
 
 use core::cell::RefCell;
 // The app shares these with the inbox system (`Terms`, `Chats`) and the link threads (`Mailbox`): they stay std until
-// harness-native hands them a field and a bstd channel (the report's gaps).
+// harness-native hands them a field and a runtime channel (the report's gaps).
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
@@ -93,6 +93,7 @@ impl<'a, T> Scratch<'a, T> {
 }
 
 impl<T> Drop for Scratch<'_, T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.grant);
     }
@@ -487,6 +488,7 @@ pub struct Rows {
 }
 
 impl Drop for Rows {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.records, cap::Vec::new()).drop_with(self.heap.local());
     }
@@ -770,14 +772,14 @@ pub fn install_on(
     mail: Mailbox,
     heap: SharedAlloc<'static>,
     look: TermLook,
-    clock: bstd::clock::Clock,
+    clock: blaze_clock::Clock,
 ) -> (Terms, Terms, Chats) {
     install_with(world, host, sock, mail, heap, look, move || now_ms_on(&clock))
 }
 
 /// Milliseconds since the epoch on `clock`: what [`now_ms`] reads, from a handed clock.
 #[must_use]
-pub fn now_ms_on(clock: &bstd::clock::Clock) -> u64 {
+pub fn now_ms_on(clock: &blaze_clock::Clock) -> u64 {
     u64::try_from(clock.wall().since_epoch().as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -912,7 +914,7 @@ fn hash_value<A: core::alloc::Allocator>(h: Fnv1a64, v: Option<&Value<A>>) -> Fn
     }
 }
 
-/// Milliseconds since the epoch: the app's one wall-clock read (a driver site; bstd's clock capability replaces it, see
+/// Milliseconds since the epoch: the app's one wall-clock read (a driver site; the runtime's clock capability replaces it, see
 /// the report's gaps). The core functions take `now_ms` as a value; this is what their callers pass.
 #[must_use]
 pub fn now_ms() -> u64 {

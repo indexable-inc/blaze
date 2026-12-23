@@ -113,6 +113,7 @@ pub struct Effects<'a> {
 }
 
 impl Drop for Effects<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.list, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.bytes, Vec::new()).drop_with(self.alloc);
@@ -362,6 +363,7 @@ struct StringBuf<'a> {
 }
 
 impl Drop for StringBuf<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.bytes, Vec::new()).drop_with(self.alloc);
     }
@@ -436,6 +438,7 @@ pub struct Terminal<'a, P: Planted<VtPlant> = NoPlant> {
 }
 
 impl<P: Planted<VtPlant>> Drop for Terminal<'_, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.tabstops, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.title, Vec::new()).drop_with(self.alloc);

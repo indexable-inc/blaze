@@ -35,7 +35,8 @@ use blaze_git::{
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of, store::Commit};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec, planted::NoPlant};
-use bstd::{int::Int, safety::{IntNarrowExt, WireSlice}};
+use blaze_int::Int;
+use blaze_safety::{IntNarrowExt, WireSlice};
 
 use crate::disk::{BgitDiskStore, tree_entry_name, write_file_atomic};
 use crate::error::{FsOp, fs_err};
@@ -1078,7 +1079,7 @@ impl NativeGitDriver {
                     io::Error::new(io::ErrorKind::InvalidData, "pack read offset overflow")
                 })?;
                 let remaining = buf.get_mut(n..).ok_or_else(|| io::Error::other("invalid pack read position"))?;
-                match bstd::safety::eintr_retry(
+                match blaze_safety::eintr_retry(
                     64,
                     || file.read_at(remaining, off),
                     |e| e.kind() == io::ErrorKind::Interrupted,

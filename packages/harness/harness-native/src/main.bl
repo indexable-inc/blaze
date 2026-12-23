@@ -2,8 +2,8 @@
 //! environment, read once into the app's config.
 #![feature(macro_attr)]
 #[cfg(target_vendor = "apple")]
-#[bstd::main]
-fn main(cx: &bstd::Cx, heap: bstd::mem::Heap, env: bstd::env::Env) -> Result<(), harness_native::config::ConfigError> {
+#[blaze_entry::main]
+fn main(cx: &blaze_runtime::cx::Cx, heap: blaze_runtime::mem::Heap, env: blaze_env::Env) -> Result<(), harness_native::config::ConfigError> {
     let _ = cx;
     let (alloc, shared) = (heap.alloc(), heap.shared());
     let config = harness_native::config::Config::read(&env, shared)?;

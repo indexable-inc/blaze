@@ -687,6 +687,7 @@ struct DecodeStacks<'a> {
 }
 
 impl Drop for DecodeStacks<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.slots, cap::Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.tys, cap::Vec::new()).drop_with(self.alloc);
@@ -1088,6 +1089,7 @@ impl<'a> Pool<'a> {
 }
 
 impl Drop for Pool<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.words, cap::Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.rows, cap::Vec::new()).drop_with(self.alloc);

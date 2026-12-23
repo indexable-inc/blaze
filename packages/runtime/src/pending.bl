@@ -1,6 +1,6 @@
 //! An op in flight (packages/runtime/std.md, "Tasks and waiting"): [`Pending`], what
-//! [`crate::fs::File::read_into`], [`crate::fs::File::write_from`],
-//! [`crate::net::Conn::read_into`] and [`crate::net::Conn::write_from`] return. The op is
+//! [`blaze_file_system::File::read_into`], [`blaze_file_system::File::write_from`],
+//! [`blaze_entry::net::Conn::read_into`] and [`blaze_entry::net::Conn::write_from`] return. The op is
 //! handed to the driver when the call returns; [`Pending::wait`] waits for its outcome and
 //! [`Pending::cancel`] gives it up, waiting for its end until a deadline its caller names. Both consume it, and both end only once the driver is done
 //! with the op, so nothing it does (a write landing, bytes read) happens after they return.
@@ -27,12 +27,13 @@ use core::{fmt, marker::PhantomData};
 use blaze_core::{Done, Effect, Tag, wait::Deadline};
 use blaze_own::Vec;
 
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::Cx,
     io::{Ends, Io},
     trace::RecordKind,
-    unfinished::Unfinished,
 };
 
 /// How a [`Pending`] turns its driver completion into its caller's outcome, inline with zero
@@ -86,7 +87,7 @@ impl Drop for Settle {
 /// `effect` handed to the driver now, its outcome made inline by `finish` once it ends
 /// (zero heap allocation).
 #[track_caller]
-pub(crate) fn start<'buf, C: Complete<'buf>>(
+pub fn start<'buf, C: Complete<'buf>>(
     io: &Io,
     span: &'static str,
     into: &'buf mut [u8],
@@ -107,7 +108,7 @@ pub(crate) fn start<'buf, C: Complete<'buf>>(
 /// to the driver, and waiting for it or cancelling it gives `finish`'s outcome at once
 /// (zero heap allocation).
 #[track_caller]
-pub(crate) fn refused<'buf, C: Complete<'buf>>(io: &Io, span: &'static str, finish: C) -> Pending<'buf, C> {
+pub fn refused<'buf, C: Complete<'buf>>(io: &Io, span: &'static str, finish: C) -> Pending<'buf, C> {
     Pending {
         into: &mut [],
         from: PhantomData,
@@ -126,7 +127,7 @@ impl<'buf, C: Complete<'buf>> Pending<'buf, C> {
         let Pending { into, from: _, finish, mut settle, unfinished } = self;
         unfinished.finished();
         let done = match settle.tag {
-            Some(tag) => cx.wait(&settle.io, tag, Ends::Once),
+            Some(tag) => settle.io.wait(cx, tag, Ends::Once),
             // Refused before it started: its outcome is made already and reads no completion.
             None => Err(Stopped::Cancelled { span: settle.span }),
         };
@@ -217,7 +218,7 @@ pub fn select2<'a, 'b, A: Complete<'a>, B: Complete<'b>>(
         return Ok(Either::Second((first, second.finish_with(Err(Stopped::Cancelled { span })))));
     };
     if !first.settle.io.shares_world(&second.settle.io) {
-        let stopped = Stopped::Stalled { span: "bstd::pending::select2: distinct driver worlds", polls: 0 };
+        let stopped = Stopped::Stalled { span: "blaze_runtime::pending::select2: distinct driver worlds", polls: 0 };
         return Err((stopped, first, second));
     }
     let io = first.settle.io.clone();
@@ -265,7 +266,7 @@ impl Drop for SettleMany<'_> {
         }
         let until = Deadline::after(self.io.now(), self.io.limits().abandon_wait);
         for &tag in &self.tags {
-            let _ = self.io.settle(tag, until, "bstd::pending::WaitSet");
+            let _ = self.io.settle(tag, until, "blaze_runtime::pending::WaitSet");
         }
         self.tags.clear();
         self.tag_to_slot.clear();
@@ -305,10 +306,10 @@ impl<'f, 'buf, C: Complete<'buf>> WaitSet<'f, 'buf, C> {
     /// another driver world returns `Stopped::Stalled` with zero polls and the same pending op.
     pub fn push(&mut self, id: usize, pending: Pending<'buf, C>) -> Result<(), (Stopped, Pending<'buf, C>)> {
         if pending.settle.tag.is_some() && !self.settle.io.shares_world(&pending.settle.io) {
-            let stopped = Stopped::Stalled { span: "bstd::pending::WaitSet: distinct driver worlds", polls: 0 };
+            let stopped = Stopped::Stalled { span: "blaze_runtime::pending::WaitSet: distinct driver worlds", polls: 0 };
             return Err((stopped, pending));
         }
-        let oom = |asked| Stopped::OutOfMemory { arena: "bstd::pending::WaitSet", asked };
+        let oom = |asked| Stopped::OutOfMemory { arena: "blaze_runtime::pending::WaitSet", asked };
         if self.slots.try_reserve(1).is_err() {
             return Err((oom(size_of::<Slot<'buf, C>>()), pending));
         }

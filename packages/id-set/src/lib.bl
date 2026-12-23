@@ -1,0 +1,23 @@
+//! Sparse, interval and copy-on-write sets of typed IDs.
+
+#![no_std]
+#![feature(allocator_ext, core_intrinsics)]
+// blaze's lints (`blaze::trust`) name their tool; inert under rustc.
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+#![blaze::trust(unsafe, reason = "ChunkedBitSet manages counted chunk blocks")]
+
+#[cfg(test)]
+extern crate std;
+
+pub mod sparse;
+pub mod interval;
+pub mod chunked;
+
+pub use chunked::ChunkedBitSet;
+pub use interval::IntervalSet;
+pub use sparse::SparseSet;
+
+#[cfg(test)]
+mod tests;

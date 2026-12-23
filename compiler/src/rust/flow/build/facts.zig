@@ -46,6 +46,9 @@ pub const Facts = struct {
     pub const Linear = linear.Facts;
     pub const Ending = struct { err: ty.Ty, finish: ty.Ty, abandon: ty.Ty, result: ty.Ty, context: ?ty.Ty };
     contexts: Destructors = .empty,
+    contracts: @import("../contracts.zig").Answer = .{},
+    contract_panic: ?ids.Def = null,
+    contract_message: ids.Symbol = .empty,
     cache: ?*types.solve.Cache = null,
     endings: IdMap(ty.Ty, Ending) = .empty,
     end_parts: @import("../../types/ending.zig").Parts = .{},
@@ -607,6 +610,14 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, part: Part) !Facts {
     var facts: Facts = .{ .part = part, .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
+    if (comptime @TypeOf(q) == *@import("../../items/mod.zig").CrateDatabase.Worker) {
+        if (h.hasContracts()) facts.contracts = (try @import("../contracts.zig").ask(q, h.owner)).*;
+    }
+    for (h.contracts, 0..) |clause, index| if (clause.native and !facts.contracts.proved(index)) {
+        facts.contract_panic = q.lang(.panic);
+        facts.contract_message = try q.symbol(try std.fmt.allocPrint(a, "contract failed in {s}", .{q.text(q.name(h.owner))}));
+        break;
+    };
     if (q.db.indexed) if (q.lang(.end)) |tr| {
         // A Rust crate seeing only the blanket End for Drop keeps the
         // ordinary cached path. An End-only owner needs abandon at every exit.
@@ -818,7 +829,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             const thread = @import("../../items/data.zig").hasAttribute(q, r.item.def, .thread_local);
             try facts.statics.put(a, r.item.def, .{ .mutability = if (node.item_static.flags.is_mut) .mut else .not, .thread = thread });
         },
-        .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
+        .anon_const, .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
         else => {},
     };
     switch (q.kind(h.owner)) {
@@ -870,22 +881,16 @@ fn keep(facts: *Facts, a: std.mem.Allocator, h: *const hir.Body, t: *const typed
 }
 
 pub fn arguments(s: anytype, exprs: []const hir.Expr) anyerror!g.Range {
-    return evaluate(s, exprs, null);
+    return evaluate(s, exprs, null, &.{});
 }
 
 pub fn operands(s: anytype, r: hir.Range(hir.Expr), receiver: ?hir.Expr) anyerror!g.Range {
-    if (r.labels != .empty) {
-        const children = s.h.list(r);
-        const order = s.h.extra[r.start + r.len ..][0..r.len];
-        const start = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-        _ = try s.operands.addManyAsSlice(s.a, r.len);
-        for (order) |index| {
-            const value = try s.queued(children[index]);
-            s.operands.items[start + index] = value;
-        }
-        return .{ .start = start, .len = r.len };
-    }
-    return evaluate(s, s.h.list(r), receiver);
+    return evaluate(s, s.h.list(r), receiver, writtenOrder(s, r));
+}
+
+fn writtenOrder(s: anytype, r: hir.Range(hir.Expr)) []const u32 {
+    if (r.labels == .empty) return &.{};
+    return s.h.extra[r.start + r.len ..][0..r.len];
 }
 
 /// The operands of `call`, then the ones it takes from its scope.
@@ -895,7 +900,7 @@ pub fn taking(s: anytype, call: hir.Expr, r: hir.Range(hir.Expr), receiver: ?hir
     const all = try s.a.alloc(hir.Expr, r.len + rows.len);
     @memcpy(all[0..r.len], s.h.list(r));
     for (all[r.len..], rows) |*value, row| value.* = row.value;
-    return evaluate(s, all, receiver);
+    return evaluate(s, all, receiver, writtenOrder(s, r));
 }
 
 /// A closure takes its arguments as they are written. A method of the
@@ -927,7 +932,7 @@ pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: ty
     return .{ method, .{ .start = at, .len = 2 } };
 }
 
-fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr) anyerror!g.Range {
+fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr, order: []const u32) anyerror!g.Range {
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     const count = try std.math.add(u32, @intCast(exprs.len), @intFromBool(receiver != null));
     _ = try s.operands.addManyAsSlice(s.a, count);
@@ -935,9 +940,11 @@ fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr) anyerror!g
         const v = try s.queued(e);
         s.operands.items[at] = v;
     }
-    for (exprs, at + @as(usize, @intFromBool(receiver != null))..) |e, i| {
-        const v = try s.queued(e);
-        s.operands.items[i] = v;
+    const start = at + @as(usize, @intFromBool(receiver != null));
+    for (0..exprs.len) |written| {
+        const index = if (written < order.len) order[written] else written;
+        const v = try s.queued(exprs[index]);
+        s.operands.items[start + index] = v;
     }
     return .{ .start = at, .len = count };
 }

@@ -193,65 +193,65 @@ impl From<AllocFailure> for Lz4Error {
 impl fmt::Display for Lz4Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Lz4Error::Truncated => f.write_str("bstd::lz4: truncated LZ4 block or frame"),
+            Lz4Error::Truncated => f.write_str("lz4: truncated LZ4 block or frame"),
             Lz4Error::BadMagic { found } => {
-                write!(f, "bstd::lz4: unrecognized frame magic 0x{found:08x}")
+                write!(f, "lz4: unrecognized frame magic 0x{found:08x}")
             }
             Lz4Error::UnsupportedVersion { version } => {
-                write!(f, "bstd::lz4: unsupported frame version {version} (expected 1)")
+                write!(f, "lz4: unsupported frame version {version} (expected 1)")
             }
             Lz4Error::ReservedBitSet => {
-                f.write_str("bstd::lz4: reserved bit set in LZ4 frame descriptor")
+                f.write_str("lz4: reserved bit set in LZ4 frame descriptor")
             }
             Lz4Error::InvalidBlockMaxSize { code } => {
-                write!(f, "bstd::lz4: invalid block max size code {code} (expected 4..=7)")
+                write!(f, "lz4: invalid block max size code {code} (expected 4..=7)")
             }
             Lz4Error::UnsupportedDictionary => {
-                f.write_str("bstd::lz4: preset dictionaries (DictID) are not supported")
+                f.write_str("lz4: preset dictionaries (DictID) are not supported")
             }
             Lz4Error::HeaderChecksumMismatch { expected, found } => {
                 write!(
                     f,
-                    "bstd::lz4: frame header checksum mismatch (expected 0x{expected:02x}, found 0x{found:02x})"
+                    "lz4: frame header checksum mismatch (expected 0x{expected:02x}, found 0x{found:02x})"
                 )
             }
             Lz4Error::BlockChecksumMismatch { expected, found } => {
                 write!(
                     f,
-                    "bstd::lz4: block XXH32 mismatch (expected 0x{expected:08x}, computed 0x{found:08x})"
+                    "lz4: block XXH32 mismatch (expected 0x{expected:08x}, computed 0x{found:08x})"
                 )
             }
             Lz4Error::ContentChecksumMismatch { expected, found } => {
                 write!(
                     f,
-                    "bstd::lz4: content XXH32 mismatch (expected 0x{expected:08x}, computed 0x{found:08x})"
+                    "lz4: content XXH32 mismatch (expected 0x{expected:08x}, computed 0x{found:08x})"
                 )
             }
             Lz4Error::ContentSizeMismatch { expected, found } => {
                 write!(
                     f,
-                    "bstd::lz4: content size mismatch (header declared {expected} bytes, decoded {found})"
+                    "lz4: content size mismatch (header declared {expected} bytes, decoded {found})"
                 )
             }
             Lz4Error::InvalidOffset { offset, available } => {
                 write!(
                     f,
-                    "bstd::lz4: invalid match offset {offset} with only {available} history bytes available"
+                    "lz4: invalid match offset {offset} with only {available} history bytes available"
                 )
             }
             Lz4Error::BlockTooLarge { size, limit } => {
-                write!(f, "bstd::lz4: block size {size} exceeds frame block max size {limit}")
+                write!(f, "lz4: block size {size} exceeds frame block max size {limit}")
             }
             Lz4Error::OutputLimitExceeded { bytes, limit } => {
-                write!(f, "bstd::lz4: output size {bytes} exceeds caller limit {limit}")
+                write!(f, "lz4: output size {bytes} exceeds caller limit {limit}")
             }
             Lz4Error::TooManyFrames { count, limit } => {
-                write!(f, "bstd::lz4: stream frame count {count} exceeds limit {limit}")
+                write!(f, "lz4: stream frame count {count} exceeds limit {limit}")
             }
             Lz4Error::InputTooLarge { bytes, limit } => {
-                write!(f, "bstd::lz4: raw block input size {bytes} exceeds maximum {limit}")
+                write!(f, "lz4: raw block input size {bytes} exceeds maximum {limit}")
             }
-            Lz4Error::Alloc(failure) => write!(f, "bstd::lz4: {failure}"),
+            Lz4Error::Alloc(failure) => write!(f, "lz4: {failure}"),
         }
     }
 }

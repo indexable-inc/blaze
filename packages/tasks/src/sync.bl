@@ -1,6 +1,5 @@
 //! Hosted channels for futures. Testing readiness and parking share the same
 //! lock. A cancelled wait removes just its own registration and consumes no item.
-use core::future::poll_fn;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -53,9 +52,9 @@ impl<T> Shared<T> {
         }
     }
 
-    async fn wait<R>(&self, mut attempt: impl FnMut(&mut T, bool) -> Option<R>) -> R {
+    fn waiter<R>(&self, mut attempt: impl FnMut(&mut T, bool) -> Option<R>) -> impl FnMut(&mut core::task::Context<'_>) -> Poll<R> {
         let mut registration = Registration { shared: self, key: None };
-        poll_fn(|cx| {
+        move |cx| {
             // A user-supplied waker may invoke arbitrary code on clone/drop.
             let mut incoming = cx.waker().clone();
             let mut state = self.lock();
@@ -63,20 +62,26 @@ impl<T> Shared<T> {
             if let Some(result) = attempt(&mut state.data, closed) {
                 return Poll::Ready(result);
             }
-            let key = registration.key.get_or_insert_with(|| Arc::new(()));
+            let key = registration.key();
             if let Some((_, waker)) = state.waiters.iter_mut().find(|(id, _)| Arc::ptr_eq(id, key)) {
                 core::mem::swap(waker, &mut incoming);
             } else {
                 state.waiters.push((key.clone(), incoming));
             }
             Poll::Pending
-        }).await
+        }
     }
 }
 
 struct Registration<'a, T> {
     shared: &'a Shared<T>,
     key: Option<Arc<()>>,
+}
+
+impl<T> Registration<'_, T> {
+    fn key(&mut self) -> &Arc<()> {
+        self.key.get_or_insert_with(|| Arc::new(()))
+    }
 }
 
 impl<T> Drop for Registration<'_, T> {

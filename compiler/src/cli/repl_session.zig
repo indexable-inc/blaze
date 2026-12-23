@@ -19,7 +19,7 @@ pub fn declaration(a: A, text: S) !?S {
     const symbols = try temp.create(Symbols);
     try symbols.init(temp);
     defer symbols.deinit();
-    const tokens = try @import("../rust/syntax/source.zig").lex(temp, symbols, text, .blaze2027);
+    const tokens = try @import("../rust/syntax/source.zig").lex(temp, symbols, text, @import("../rust/live_source.zig").edition);
     const tags = tokens.tags[0 .. tokens.tags.len - 1];
     if (tags.len == 0) return null;
     if (tags.len >= 2 and tags[1] == .l_brace and oneOf(tags[0], &.{ .kw_async, .kw_const, .kw_unsafe })) return null;
@@ -112,8 +112,8 @@ test "repl snapshots exclude effects and mixed cells" {
     try t.expect(try declaration(a, "fn f() {} f();") == null);
     try t.expectError(error.InvalidSession, restore(a, try append(a, "", "let x = 1; run();")));
     try t.expectError(error.CannotReplayLet, declaration(a, "let r = { run(); 1 };"));
-    for ([_]S{ "use std::fmt;", "#[derive(Clone)]\nstruct P { x: i32 }", "impl P { fn x(self) -> i32 { self.x } }" }) |kept| try t.expectEqualStrings(kept, (try declaration(a, kept)).?);
-    for ([_]S{ "use std::fmt; f()", "#[allow(unused)] { 1 }", "#[derive(Clone)] struct P; f()" }) |ran| try t.expectEqual(null, try declaration(a, ran));
+    for ([_]S{ "use std::fmt;", "#[derive(Clone)]\ntype P(x: i32)", "impl P { fn x(self) -> i32 { self.x } }" }) |kept| try t.expectEqualStrings(kept, (try declaration(a, kept)).?);
+    for ([_]S{ "use std::fmt; f()", "#[allow(unused)] { 1 }", "#[derive(Clone)] type P() f()" }) |ran| try t.expectEqual(null, try declaration(a, ran));
     try t.expectError(error.BrokenReplItem, declaration(a, "impl P { fn x(&self) -> i32 { self.x } }"));
     try t.expectError(error.BrokenReplItem, declaration(a, "fn f( {}"));
     try t.expectError(error.InvalidSession, restore(a, "4\nf();"));

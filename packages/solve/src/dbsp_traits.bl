@@ -70,7 +70,7 @@ pub enum TraitDbspError {
     ConflictingImplId { impl_id: ImplId },
 }
 
-/// Simulation fault plants for DST controls (`bstd` skill).
+/// Simulation fault plants for DST controls (simulation tests).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TraitDbspPlant {
     #[default]

@@ -39,7 +39,7 @@ test "rust.reuse adding a field invalidates a caller's finite proof" {
     defer arena.deinit();
     const a = arena.allocator();
     const prefix = prelude ++
-        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(mut self); }
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
         \\#[lang="blaze_field"] trait Member<Base> { type Value; }
         \\trait Mark {} impl Mark for i32 {}
         \\fn need<T>() where for<K: Member<T>> K::Value: Mark {}
@@ -48,6 +48,7 @@ test "rust.reuse adding a field invalidates a caller's finite proof" {
         \\struct Row { pub ok: i32,
     ;
     const first = try Run.in(a, .blaze, prefix ++ "}", &.{}, .flow);
+    errdefer std.debug.print("initial check:\n{s}", .{first.report});
     try std.testing.expectEqual(0, first.status);
     const edited = prefix ++ "pub bad: bool }";
     const again = try Run.in(a, .blaze, edited, try first.left(a, &.{}), .flow);
@@ -815,4 +816,35 @@ test "rust.reuse a link name reads its declaration and a crate search sees new i
     try t.expectEqualStrings("new", second.link);
     try t.expectEqualSlices(u8, &past.world, &next.world);
     try t.expect(second.count > first.count);
+}
+
+test "rust.reuse changing an omitted record default checks its caller again" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\fn omitted() -> i32 { choose() }
+        \\fn unrelated() {}
+        \\fn choose(opts: (value: i32 =
+    ;
+    const end = ")) -> i32 { opts.value }";
+    const first = try Run.in(a, .blaze, prefix ++ "1" ++ end, &.{}, .flow);
+    try std.testing.expectEqual(0, first.status);
+    const again = try Run.in(a, .blaze, prefix ++ "2" ++ end, try first.left(a, &.{}), .flow);
+    try std.testing.expectEqual(0, again.status);
+    try std.testing.expect(std.mem.indexOf(u8, again.bodies, "omitted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, again.bodies, "unrelated") == null);
+}
+
+test "rust.ext_named an unused default must be constant and have the declared type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = prelude ++ "fn runtime() -> bool { true } fn choose(opts: (hide: bool = ";
+    for ([_]S{ "1i32", "runtime()" }) |bad| {
+        const program_text = try std.mem.concat(a, u8, &.{ src, bad, ")) {}" });
+        const result = try Run.in(a, .blaze, program_text, null, .flow);
+        try std.testing.expectEqual(1, result.status);
+    }
 }

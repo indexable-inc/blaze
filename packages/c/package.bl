@@ -1,0 +1,7 @@
+features: (
+    // C preprocessing and syntax trees, independent of the model provider.
+    aro: [],
+    // `ModelFrontEnd`, the front end whose declarations and reads are given as data: for this crate's
+    // tests and for the tests of the expansion side (step 3), never for a shipped import.
+    "model-front-end": [],
+),

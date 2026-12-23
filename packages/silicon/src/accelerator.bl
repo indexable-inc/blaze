@@ -78,7 +78,7 @@ enum Ignore {
     OptionalAcceleratorProbe,
 }
 
-impl bstd::error::Why for Ignore {
+impl blaze_error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Self::OptionalAcceleratorProbe => "optional-accelerator-probe: discovery reports availability; opening the device returns its diagnostic",
@@ -92,14 +92,14 @@ impl SiliconHost {
             metal: match MetalDevice::system_default() {
                 Ok(device) => Some(device.info()),
                 Err(error) => {
-                    bstd::error::ignored(error, Ignore::OptionalAcceleratorProbe);
+                    blaze_error::ignored(error, Ignore::OptionalAcceleratorProbe);
                     None
                 }
             },
             ane: match AneDeviceInfo::query() {
                 Ok(info) => info.has_ane.then_some(info),
                 Err(error) => {
-                    bstd::error::ignored(error, Ignore::OptionalAcceleratorProbe);
+                    blaze_error::ignored(error, Ignore::OptionalAcceleratorProbe);
                     None
                 }
             },

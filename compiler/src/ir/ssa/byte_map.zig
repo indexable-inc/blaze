@@ -40,7 +40,7 @@ pub fn finish(b: *Builder, f: *const ssa.Function, base: ssa.ValueId, len: ssa.V
     try b.sealBlock(done);
     try b.ret(null);
     var result = try b.finish();
-    result.param_noalias_mask = f.param_noalias_mask;
+    result.inheritInputs(f);
     result.profile_count = f.profile_count;
     return result;
 }

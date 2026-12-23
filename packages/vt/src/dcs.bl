@@ -155,6 +155,7 @@ pub struct DcsHandler<'a> {
 }
 
 impl Drop for DcsHandler<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.buf, Vec::new()).drop_with(self.alloc);
     }

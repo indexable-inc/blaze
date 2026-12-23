@@ -17,7 +17,7 @@
 //!   index and borrowing the data from the scope, which costs no count.
 //!
 //! ```text
-//! let jobs = chan::bounded::<Job, _>("bstd.jobs", NonZeroUsize::new(64).unwrap(), cx.frame());
+//! let jobs = chan::bounded::<Job, _>("runtime.jobs", NonZeroUsize::new(64).unwrap(), cx.frame());
 //! scope.must_overlap("produce", TASK_FRAME, |cx| { for job in work { jobs.send(cx, job)?; } jobs.close(); Ok(()) })?;
 //! loop { match jobs.recv(cx) { Ok(job) => run(job), Err(RecvError::Closed { .. }) => break, Err(e) => return Err(e) } }
 //! ```
@@ -56,10 +56,12 @@ use core::sync::atomic::{AtomicUsize, Ordering, fence};
 use blaze_own::Vec;
 
 use blaze_flat::Flat;
+use blaze_stop::Stopped;
+use blaze_work_queue::CachePadded;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::Cx,
-    sync::{CachePadded, Lock, Signal, SpinWait, wait_ready},
+    sync::{Lock, Signal, SpinWait, wait_ready},
 };
 
 /// What a channel's messages may be: [`Copies`] (flat values, from [`bounded`]) or [`Moves`]
@@ -246,7 +248,7 @@ impl<T, A: Allocator> Queue<T, A> {
     pub(crate) fn slipped(capacity: NonZeroUsize, alloc: A, plant: Plant, slip: Slip) -> Queue<T, A> {
         let cap = match plant {
             Plant::ChanPassesCapacity => capacity.get().saturating_add(1),
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => capacity.get(),
+            Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::OrderTokenTwice | Plant::TaskMigrates => capacity.get(),
         };
         let mut slots = Vec::with_capacity_in(cap, alloc);
         for i in 0..cap {
@@ -536,7 +538,7 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
                 }
                 (Ok(Err(value)), _) => Err(SendError::Closed(Closed { chan, value })),
                 (Err(stopped), Some(value)) => Err(SendError::Stopped { value, stopped }),
-                (Err(stopped), None) => unreachable!("bstd::sync::chan {chan}: a stopped send kept its value ({stopped})"),
+                (Err(stopped), None) => unreachable!("blaze_runtime::sync::chan {chan}: a stopped send kept its value ({stopped})"),
             };
         }
         // Brief bounded spin before parking to catch tight producer/consumer handoffs lock-free.
@@ -555,7 +557,7 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
             if let Err(stopped) = cx.stopped(io) {
                 let value = match held {
                     Some(v) => v,
-                    None => unreachable!("bstd::sync::chan {chan}: a stopped send kept its value ({stopped})"),
+                    None => unreachable!("blaze_runtime::sync::chan {chan}: a stopped send kept its value ({stopped})"),
                 };
                 return Err(SendError::Stopped { value, stopped });
             }
@@ -583,7 +585,7 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
             }
             (Ok(Err(value)), _) => Err(SendError::Closed(Closed { chan, value })),
             (Err(stopped), Some(value)) => Err(SendError::Stopped { value, stopped }),
-            (Err(stopped), None) => unreachable!("bstd::sync::chan {chan}: a stopped send kept its value ({stopped})"),
+            (Err(stopped), None) => unreachable!("blaze_runtime::sync::chan {chan}: a stopped send kept its value ({stopped})"),
         }
     }
 
@@ -698,9 +700,9 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
 impl<T> fmt::Display for SendError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SendError::Closed(Closed { chan, .. }) => write!(f, "bstd::sync::chan {chan}: closed, the value given back"),
-            SendError::Full { chan, .. } => write!(f, "bstd::sync::chan {chan}: full, the value given back"),
-            SendError::Stopped { stopped, .. } => write!(f, "bstd::sync::chan: a send stopped waiting for room: {stopped}"),
+            SendError::Closed(Closed { chan, .. }) => write!(f, "blaze_runtime::sync::chan {chan}: closed, the value given back"),
+            SendError::Full { chan, .. } => write!(f, "blaze_runtime::sync::chan {chan}: full, the value given back"),
+            SendError::Stopped { stopped, .. } => write!(f, "blaze_runtime::sync::chan: a send stopped waiting for room: {stopped}"),
         }
     }
 }
@@ -710,9 +712,9 @@ impl<T: fmt::Debug> core::error::Error for SendError<T> {}
 impl fmt::Display for RecvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RecvError::Closed { chan } => write!(f, "bstd::sync::chan {chan}: closed and empty"),
-            RecvError::Empty { chan } => write!(f, "bstd::sync::chan {chan}: empty"),
-            RecvError::Stopped(stopped) => write!(f, "bstd::sync::chan: a receive stopped waiting: {stopped}"),
+            RecvError::Closed { chan } => write!(f, "blaze_runtime::sync::chan {chan}: closed and empty"),
+            RecvError::Empty { chan } => write!(f, "blaze_runtime::sync::chan {chan}: empty"),
+            RecvError::Stopped(stopped) => write!(f, "blaze_runtime::sync::chan: a receive stopped waiting: {stopped}"),
         }
     }
 }
@@ -840,56 +842,50 @@ mod vyukov_tests {
             let producers_done = CoreAtomicUsize::new(0);
             let scope = cx.scope();
 
-            let mut p_tasks = Vec::with_capacity_in(PRODUCERS, TestHeap);
-            for pid in 0..PRODUCERS {
+            let producer = |pid: usize| {
                 let chan_ref = &chan;
                 let done_ref = &producers_done;
-                p_tasks.push(
-                    scope
-                        .must_overlap("vyukov.prod", TASK_FRAME, move |cx| -> Result<(), &'static str> {
-                            for seq in 0..PER_PRODUCER {
-                                chan_ref
-                                    .send(cx, Tagged { producer: u16::try_from(pid).expect("pid"), seq })
-                                    .expect("send");
-                            }
-                            if done_ref.fetch_add(1, CoreOrd::AcqRel) + 1 == PRODUCERS {
-                                chan_ref.close();
-                            }
-                            Ok(())
-                        })
-                        .expect("producer task"),
-                );
-            }
+                scope
+                    .must_overlap("vyukov.prod", TASK_FRAME, move |cx| -> Result<(), &'static str> {
+                        for seq in 0..PER_PRODUCER {
+                            chan_ref
+                                .send(cx, Tagged { producer: u16::try_from(pid).expect("pid"), seq })
+                                .expect("send");
+                        }
+                        if done_ref.fetch_add(1, CoreOrd::AcqRel) + 1 == PRODUCERS {
+                            chan_ref.close();
+                        }
+                        Ok(())
+                    })
+                    .expect("producer task")
+            };
+            let (p0, p1, p2, p3) = (producer(0), producer(1), producer(2), producer(3));
 
-            let mut c_tasks = Vec::with_capacity_in(CONSUMERS, TestHeap);
-            for _ in 0..CONSUMERS {
+            let consumer = || {
                 let chan_ref = &chan;
-                c_tasks.push(
-                    scope
-                        .must_overlap("vyukov.cons", TASK_FRAME, move |cx| -> Result<Vec<Tagged, TestHeap>, &'static str> {
-                            let mut got = Vec::new_in(TestHeap);
-                            loop {
-                                match chan_ref.recv(cx) {
-                                    Ok(msg) => got.push(msg),
-                                    Err(RecvError::Closed { .. }) => break,
-                                    Err(other) => panic!("cap={cap}: unexpected recv error: {other:?}"),
-                                }
+                scope
+                    .must_overlap("vyukov.cons", TASK_FRAME, move |cx| -> Result<Vec<Tagged, TestHeap>, &'static str> {
+                        let mut got = Vec::new_in(TestHeap);
+                        loop {
+                            match chan_ref.recv(cx) {
+                                Ok(msg) => got.push(msg),
+                                Err(RecvError::Closed { .. }) => break,
+                                Err(other) => panic!("cap={cap}: unexpected recv error: {other:?}"),
                             }
-                            Ok(got)
-                        })
-                        .expect("consumer task"),
-                );
-            }
+                        }
+                        Ok(got)
+                    })
+                    .expect("consumer task")
+            };
+            let (c0, c1, c2, c3) = (consumer(), consumer(), consumer(), consumer());
 
-            while let Some(task) = p_tasks.pop() {
-                assert_eq!(task.join(&cx), Ok(()));
-            }
+            assert_eq!([p0.join(&cx), p1.join(&cx), p2.join(&cx), p3.join(&cx)], [Ok(()), Ok(()), Ok(()), Ok(())]);
             let per_prod = usize::try_from(PER_PRODUCER).expect("per_prod");
             let mut seen = Vec::with_capacity_in(PRODUCERS * per_prod, TestHeap);
             seen.resize(PRODUCERS * per_prod, 0u32);
             let mut total = 0usize;
-            while let Some(task) = c_tasks.pop() {
-                let items = task.join(&cx).expect("consumer");
+            for received in [c0.join(&cx), c1.join(&cx), c2.join(&cx), c3.join(&cx)] {
+                let items = received.expect("consumer");
                 // Within each single consumer's stream, any two messages from the same producer
                 // must arrive in strictly increasing sequence order (FIFO).
                 let mut last_seq = [None::<u32>; PRODUCERS];
@@ -963,66 +959,62 @@ mod vyukov_tests {
             let created = CoreAtomicUsize::new(0);
 
             let scope = cx.scope();
-            let mut p_tasks = Vec::with_capacity_in(4, TestHeap);
-            for pid in 0..4usize {
+            let producer = |pid: usize| {
                 let chan_ref = &chan;
                 let drops_ref = &drops;
                 let sent_ref = &sent_ok;
                 let rej_ref = &rejected;
                 let created_ref = &created;
-                p_tasks.push(
-                    scope
-                        .must_overlap("vyukov.race.p", TASK_FRAME, move |cx| -> Result<(), &'static str> {
-                            for seq in 0..250usize {
-                                let id = pid * 1000 + seq;
-                                created_ref.fetch_add(1, CoreOrd::Relaxed);
-                                let item = DropTrack { id, drops: drops_ref };
-                                let res = if seq % 3 == 0 {
-                                    chan_ref.try_send(item)
-                                } else {
-                                    chan_ref.send(cx, item)
-                                };
-                                match res {
-                                    Ok(()) => {
-                                        sent_ref.fetch_add(1, CoreOrd::Relaxed);
-                                    }
-                                    Err(SendError::Closed(Closed { value, .. })) => {
-                                        assert_eq!(value.id, id);
-                                        rej_ref.fetch_add(1, CoreOrd::Relaxed);
-                                        break;
-                                    }
-                                    Err(SendError::Full { value, .. }) => {
-                                        assert_eq!(value.id, id);
-                                        rej_ref.fetch_add(1, CoreOrd::Relaxed);
-                                    }
-                                    Err(other) => panic!("unexpected send error: {other:?}"),
+                scope
+                    .must_overlap("vyukov.race.p", TASK_FRAME, move |cx| -> Result<(), &'static str> {
+                        for seq in 0..250usize {
+                            let id = pid * 1000 + seq;
+                            created_ref.fetch_add(1, CoreOrd::Relaxed);
+                            let item = DropTrack { id, drops: drops_ref };
+                            let res = if seq % 3 == 0 {
+                                chan_ref.try_send(item)
+                            } else {
+                                chan_ref.send(cx, item)
+                            };
+                            match res {
+                                Ok(()) => {
+                                    sent_ref.fetch_add(1, CoreOrd::Relaxed);
                                 }
+                                Err(SendError::Closed(Closed { value, .. })) => {
+                                    assert_eq!(value.id, id);
+                                    rej_ref.fetch_add(1, CoreOrd::Relaxed);
+                                    break;
+                                }
+                                Err(SendError::Full { value, .. }) => {
+                                    assert_eq!(value.id, id);
+                                    rej_ref.fetch_add(1, CoreOrd::Relaxed);
+                                }
+                                Err(other) => panic!("unexpected send error: {other:?}"),
                             }
-                            Ok(())
-                        })
-                        .expect("producer"),
-                );
-            }
+                        }
+                        Ok(())
+                    })
+                    .expect("producer")
+            };
+            let (p0, p1, p2, p3) = (producer(0), producer(1), producer(2), producer(3));
 
-            let mut c_tasks = Vec::with_capacity_in(2, TestHeap);
-            for _ in 0..2usize {
+            let consumer = || {
                 let chan_ref = &chan;
-                c_tasks.push(
-                    scope
-                        .must_overlap("vyukov.race.c", TASK_FRAME, move |cx| -> Result<usize, &'static str> {
-                            let mut count = 0usize;
-                            loop {
-                                match chan_ref.recv(cx) {
-                                    Ok(_item) => count += 1,
-                                    Err(RecvError::Closed { .. }) => break,
-                                    Err(other) => panic!("unexpected recv error: {other:?}"),
-                                }
+                scope
+                    .must_overlap("vyukov.race.c", TASK_FRAME, move |cx| -> Result<usize, &'static str> {
+                        let mut count = 0usize;
+                        loop {
+                            match chan_ref.recv(cx) {
+                                Ok(_item) => count += 1,
+                                Err(RecvError::Closed { .. }) => break,
+                                Err(other) => panic!("unexpected recv error: {other:?}"),
                             }
-                            Ok(count)
-                        })
-                        .expect("consumer"),
-                );
-            }
+                        }
+                        Ok(count)
+                    })
+                    .expect("consumer")
+            };
+            let (c0, c1) = (consumer(), consumer());
 
             // Close mid-flight while producers and consumers are actively racing.
             let closer = {
@@ -1039,13 +1031,8 @@ mod vyukov_tests {
             };
 
             assert_eq!(closer.join(&cx), Ok(()));
-            let mut received = 0usize;
-            while let Some(task) = c_tasks.pop() {
-                received += task.join(&cx).expect("consumer");
-            }
-            while let Some(task) = p_tasks.pop() {
-                assert_eq!(task.join(&cx), Ok(()));
-            }
+            let received = c0.join(&cx).expect("consumer") + c1.join(&cx).expect("consumer");
+            assert_eq!([p0.join(&cx), p1.join(&cx), p2.join(&cx), p3.join(&cx)], [Ok(()), Ok(()), Ok(()), Ok(())]);
             assert_eq!(scope.join(&cx), Ok(()));
             assert_eq!(
                 received,

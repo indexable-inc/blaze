@@ -303,6 +303,7 @@ pub struct PlantedBdd<'a, P> {
 
 // Every column holds Copy rows in a live bump arena, even after a failed operation.
 impl<P> Drop for PlantedBdd<'_, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.node, CompactVec::new()).drop_in_bump();
         replace_linear(&mut self.unique, CompactVec::new()).drop_in_bump();

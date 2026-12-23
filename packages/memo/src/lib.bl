@@ -74,12 +74,12 @@ impl Hasher for FingerprintHasher {
 }
 
 pub fn fingerprint<T: Hash + ?Sized>(value: &T) -> Fingerprint {
-    let mut hasher = FingerprintHasher(Blake3::new_derive_key("bstd::memo::fingerprint::v1"));
+    let mut hasher = FingerprintHasher(Blake3::new_derive_key("blaze_memo::fingerprint::v1"));
     value.hash(&mut hasher);
     Fingerprint(hasher.0.finalize())
 }
 
-pub const QUERY_KEY_DOMAIN: &str = "bstd::memo::query_key::v1";
+pub const QUERY_KEY_DOMAIN: &str = "blaze_memo::query_key::v1";
 
 /// Lookup key for a concrete implementation and an input fingerprint.
 /// Equal keys do not imply equal inputs.

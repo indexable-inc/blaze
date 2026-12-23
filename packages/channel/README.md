@@ -7,13 +7,13 @@ ASCII letters, digits, hyphens and underscores. Case matters.
 ```rust
 use blaze_channel::{Channel, Disk};
 
-fn send(root: std::path::PathBuf) -> std::io::Result<u64> {
-    let builds = Channel::open(Disk::new(root, false), "builds")?;
+fn send(move root: std::path::PathBuf) -> std::io::Result<u64> {
+    let builds = Channel::open(Disk::new(move root, false), "builds")?;
     builds.send(("server".to_string(), true))
 }
 
-fn drain(root: std::path::PathBuf) -> std::io::Result<()> {
-    let builds = Channel::<(String, bool)>::open(Disk::new(root, false), "builds")?;
+fn drain(move root: std::path::PathBuf) -> std::io::Result<()> {
+    let builds = Channel::<(String, bool)>::open(Disk::new(move root, false), "builds")?;
     let reader = builds.reader("alerts")?;
     while reader.process(|number, (target, failed)| {
         if failed {
@@ -42,18 +42,18 @@ watch with `take` before collecting, counting or sorting it.
 ```rust
 use blaze_rows::prelude::*;
 
-struct Build { target: String, failed: bool }
+type Build(target: String, failed: bool)
 
 impl Codec for Build {
     fn shape() -> String {
         String::from("Build{target:String,failed:bool}")
     }
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.target.encode(out);
-        self.failed.encode(out);
+    fn encode(self, out: &mut Vec<u8>) {
+        self.target.encode(mut out);
+        self.failed.encode(mut out);
     }
     fn decode(input: &mut &[u8]) -> Option<Self> {
-        Some(Self { target: String::decode(input)?, failed: bool::decode(input)? })
+        Some(Self { target: String::decode(mut input)?, failed: bool::decode(mut input)? })
     }
 }
 
@@ -68,7 +68,7 @@ fn follow(builds: &Channel<Build>) -> std::io::Result<()> {
 ```
 
 The codec covers integers, bool, String, Vec, Option and tuples of one to
-three fields. Send a value or borrow it with `send(&row)` to keep using it.
+three fields. Use `send(move row)` to transfer a value or `send(&row)` to keep using it.
 A string slice encodes directly as a String row.
 Keep the type name, field names, field types and order in `shape`. Opening a
 different shape reports both. A handwritten codec can lie about its shape.
@@ -90,8 +90,8 @@ also works, as in `let jobs: Vec<String> = channel("jobs")?.rows().run()?;`.
 
 `channel_shape("jobs")?` returns the stored shape or `None` for an unknown
 name. From blaze-channel, call `channel_shape(&disk, "jobs")?`.
-`row_type(&shape)` returns the type spelling in `ty` and any struct definitions
-in `declarations`, or `None` for an unsupported shape. A struct still needs
+`row_type(&shape)` returns the type spelling in `ty` and any record definitions
+in `declarations`, or `None` for an unsupported shape. A record still needs
 its Codec implementation.
 
 Creating a channel, sending and acknowledging need write access. Existing

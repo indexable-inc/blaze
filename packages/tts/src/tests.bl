@@ -7,14 +7,14 @@
 //!    byte length (both `PCM16` and `IEEE Float32`).
 //! 3. Spectral formant verification via exact Goertzel DFT energy probes proving distinct F1/F2
 //!    formant peaks for vowels `/a/` (`AA`) vs `/i/` (`IY`) vs `/u/` (`UW`).
-//! 4. Real `bstd::gpu` + `blaze-gpu-emit` neural vocoder compute pipeline (`Conv1D`, `LayerNorm`,
+//! 4. Real `blaze_gpu_device` + `blaze-gpu-emit` neural vocoder compute pipeline (`Conv1D`, `LayerNorm`,
 //!    `GELU`, `HarmonicOscillatorBank`, `OverlapAddIstft`):
 //!    - Verifies all 5 Stage A AIR kernels via `blaze_gpu_emit::verify_safe_gpu_air` (non-zero
 //!      `AirGpuSafetyCert` digests) and emits verified structured WGSL & MSL shader code.
-//!    - Executes the 5-stage `bstd::gpu` dispatch graph (`Gpu`, `GpuBuf`, `DispatchEncoder`,
+//!    - Executes the 5-stage `blaze_gpu_device` dispatch graph (`Gpu`, `GpuBuf`, `DispatchEncoder`,
 //!      `GpuSubmission`, `GpuDispatchNeed`, `GpuDispatchOutcome`) and proves **bit-exact**
 //!      (`to_bits()` identical!) parity against `run_vocoder_cpu_reference`.
-//!    - Verifies `bstd::gpu::SimGpuBackend` metering + `bstd::machine::Handler<GpuDispatchNeed>`
+//!    - Verifies `blaze_gpu_device::SimGpuBackend` metering + `blaze_machine::Handler<GpuDispatchNeed>`
 //!      compatibility and zero leaked VRAM (`vram_bytes() == 0`, `live_buffers() == 0`,
 //!      `in_flight_dma() == 0`).
 //! 5. Double-run determinism check (bit-for-bit identical `.wav` BLAKE3 digest) and zero leaked
@@ -24,15 +24,10 @@ use blaze_own::{
     DropWith, Erased, LinearGuard,
     testing::{Counting, TestHeap},
 };
-use bstd::{
-    audio::Pcm,
-    gpu::{
-        Backend, Gpu, GpuBackend, GpuDispatchKind, GpuDispatchStatus, GpuLimits, MemoryKind,
-        SimGpuBackend,
-    },
-    machine::{Handler, Perform},
-    math::{cosf, sinf},
-};
+use blaze_machine::{Handler, Perform};
+use blaze_math::{cosf, sinf};
+use blaze_audio::Pcm;
+use blaze_gpu_device::{Backend, Gpu, GpuBackend, GpuDispatchKind, GpuDispatchStatus, GpuLimits, MemoryKind, SimGpuBackend};
 
 use crate::{
     BoundaryTone, Phoneme, ProsodyOpts, QuantizedWeightTable, SAMPLE_RATE_HZ, SynthOpts,
@@ -418,7 +413,7 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
         let plan = LinearGuard::new(plan, |v| v.drop_with(erased.handle()));
         let frames = &plan.frames()[..plan.frames().len().min(16)];
 
-        // 4. Execute full 5-stage graph via `bstd::gpu::{Gpu, GpuBuf, DispatchEncoder, GpuSubmission}`!
+        // 4. Execute full 5-stage graph via `blaze_gpu_device::{Gpu, GpuBuf, DispatchEncoder, GpuSubmission}`!
         let limits = GpuLimits {
             max_buffer_bytes: 65_536,
             max_workgroups_x: 1024,
@@ -452,8 +447,8 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
             assert!(outcome.gpu_fuel_used > 0);
         }
 
-        // Verify `bstd::machine::Handler<GpuDispatchNeed>` works on `VocoderComputeBackend`
-        // and `bstd::gpu::SimGpuBackend` validates our exact `GpuDispatchNeed` records too!
+        // Verify `blaze_machine::Handler<GpuDispatchNeed>` works on `VocoderComputeBackend`
+        // and `blaze_gpu_device::SimGpuBackend` validates our exact `GpuDispatchNeed` records too!
         let sim_backend = SimGpuBackend::new(limits);
         for need in gpu_res.dispatch_needs.iter() {
             assert!(need.validate(&limits).is_ok());

@@ -1,4 +1,4 @@
-//! Block devices and preallocation (D182): what bstd's `block` capability asks of Linux. The
+//! Block devices and preallocation (D182): what the runtime's `block` capability asks of Linux. The
 //! facts of a device opened from the `/dev` path its grant names (never discovered here), the
 //! preallocation of a file standing in for one, and the positional write that says how durable
 //! and how atomic it is.

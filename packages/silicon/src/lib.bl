@@ -1,3 +1,5 @@
+//! Drive Apple accelerators. Use hw-probe to turn measurements into schedules.
+//!
 //! Thin macOS Apple Silicon live hardware driver for Metal GPU compute, Apple Neural Engine
 //! (ANE) MIL execution over `IOSurface`, and live microbenchmark hardware calibration.
 //!

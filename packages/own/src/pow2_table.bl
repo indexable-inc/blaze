@@ -1,4 +1,4 @@
-//! Zero-bounds-check primitives for `bstd` hot loops:
+//! Zero-bounds-check primitives for the runtime hot loops:
 //!
 //! - [`low_u32`] and [`top_bits`]: infallible bit-slice helpers with zero `as` casts and zero
 //!   `try_from` panic paths.

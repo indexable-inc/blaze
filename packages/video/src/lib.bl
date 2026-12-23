@@ -1,3 +1,5 @@
+//! Represent frames and packets and mux MP4. Use video-encoder to compress frames.
+//!
 //! Video frames, HEVC packets and MP4 multiplexing.
 
 #![cfg_attr(not(test), no_std)]

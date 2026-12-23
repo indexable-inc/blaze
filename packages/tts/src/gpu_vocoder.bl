@@ -1,4 +1,4 @@
-//! Neural TTS vocoder compute pipeline using `bstd::gpu` and `blaze-gpu-emit`.
+//! Neural TTS vocoder compute pipeline using `blaze_gpu_device` and `blaze-gpu-emit`.
 //!
 //! [`VocoderComputeBackend`] executes the five DSP stages on the CPU. The Stage A
 //! `AirGpuModule` programs exercise the shader binding ABI and bounded control flow.
@@ -7,13 +7,13 @@
 //!   (lexical RVSDG scoping + linear state tokens + uniform barriers + Pod scalar checks +
 //!   static/fuel-bounded loops), producing unforgeable `VerifiedSafeGpuAir` proof tokens,
 //!   deterministic BLAKE3 `AirGpuSafetyCert`s, and direct zero-Relooper WGSL / MSL shader source.
-//! - Seals each kernel into `bstd::gpu::SafeKernelRef::from_verified` using the exact
+//! - Seals each kernel into `blaze_gpu_device::SafeKernelRef::from_verified` using the exact
 //!   `VerifiedSafeGpuAir::digest()` and `blaze_gpu_emit::hash_uniform_layout` schema hash.
 //! - Stores quantized weights (Kokoro / VITS / Piper compatible `Int8PerChannel`, `Int4Group32`,
 //!   `Fp32`) in a typed [`QuantizedWeightTable`] with deterministic BLAKE3 content digest.
-//! - Executes the full 5-stage compute dispatch graph through `bstd::gpu::{Gpu, GpuBuf,
+//! - Executes the full 5-stage compute dispatch graph through `blaze_gpu_device::{Gpu, GpuBuf,
 //!   DispatchEncoder, GpuDispatchNeed, GpuSubmission, GpuDispatchOutcome, GpuBackend}` (plus a
-//!   `bstd::machine::Handler<GpuDispatchNeed>` implementation), and provides a bit-exact
+//!   `blaze_machine::Handler<GpuDispatchNeed>` implementation), and provides a bit-exact
 //!   deterministic CPU reference executor (`run_vocoder_cpu_reference`) for dispatch parity.
 
 use blaze_gpu_emit::gpu::{
@@ -30,17 +30,11 @@ use blaze_own::{
     cap::{CompactVec, String},
     pod::{bytes_of, try_pod_read_unaligned},
 };
-use bstd::{
-    digest::Blake3,
-    gpu::{
-        AccelStructId, BindingAccess, Gpu, GpuBackend, GpuBufId, GpuDispatchKind, GpuDispatchNeed,
-        GpuDispatchOutcome, GpuDispatchStatus, GpuError, GpuLimits, GpuSubmission, SafeKernelDesc,
-        SafeKernelRef, SubmissionId,
-    },
-    machine::{Handler, Perform},
-    math::{cosf, expf, sinf, sqrtf},
-    sync::Lock,
-};
+use blaze_digest::Blake3;
+use blaze_machine::{Handler, Perform};
+use blaze_math::{cosf, expf, sinf, sqrtf};
+use blaze_gpu_device::{AccelStructId, BindingAccess, Gpu, GpuBackend, GpuBufId, GpuDispatchKind, GpuDispatchNeed, GpuDispatchOutcome, GpuDispatchStatus, GpuError, GpuLimits, GpuSubmission, SafeKernelDesc, SafeKernelRef, SubmissionId};
+use blaze_runtime::sync::Lock;
 
 use crate::{
     TtsError,
@@ -429,7 +423,7 @@ pub fn stage_uniform_schema_hash(stage: VocoderStage) -> UniformSchemaHash {
 }
 
 // =================================================================================================
-// 2. Stage A AIR Safe GPU Kernel Verification & `bstd::gpu::SafeKernelRef` Sealing
+// 2. Stage A AIR Safe GPU Kernel Verification & `blaze_gpu_device::SafeKernelRef` Sealing
 // =================================================================================================
 
 /// Verified kernel metadata + Rule-74 proof certificate for one vocoder stage.
@@ -443,7 +437,7 @@ pub struct VerifiedStageKernel {
 }
 
 /// Five verified vocoder dispatch probes compiled through
-/// `blaze_gpu_emit::{verify_module, verify_safe_gpu_air}` and sealed into `bstd::gpu::SafeKernelRef`.
+/// `blaze_gpu_emit::{verify_module, verify_safe_gpu_air}` and sealed into `blaze_gpu_device::SafeKernelRef`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VocoderKernelBundle {
     pub conv1d: VerifiedStageKernel,
@@ -455,7 +449,7 @@ pub struct VocoderKernelBundle {
 
 impl VocoderKernelBundle {
     /// Builds all five stage ABI probes in Stage A AIR and verifies them via
-    /// `blaze-gpu-emit`, returning sealed `bstd::gpu::SafeKernelRef` tokens with `AirGpuSafetyCert` digests.
+    /// `blaze-gpu-emit`, returning sealed `blaze_gpu_device::SafeKernelRef` tokens with `AirGpuSafetyCert` digests.
     pub fn compile_and_verify(
         max_gpu_fuel: u32,
     ) -> Result<Self, TtsError> using alloc: Alloc<'_> {
@@ -1334,7 +1328,7 @@ pub fn kernel_overlap_add_istft_exec(
 }
 
 // =================================================================================================
-// 5. Real `bstd::gpu::GpuBackend` + `bstd::machine::Handler<GpuDispatchNeed>` Compute Executor
+// 5. Real `blaze_gpu_device::GpuBackend` + `blaze_machine::Handler<GpuDispatchNeed>` Compute Executor
 // =================================================================================================
 
 #[derive(Clone, Copy)]
@@ -1416,8 +1410,8 @@ impl BackendState {
     }
 }
 
-/// Deterministic `#![no_std]` compute backend implementing `bstd::gpu::GpuBackend` and
-/// `bstd::machine::Handler<GpuDispatchNeed>` for verified neural TTS vocoder dispatches.
+/// Deterministic `#![no_std]` compute backend implementing `blaze_gpu_device::GpuBackend` and
+/// `blaze_machine::Handler<GpuDispatchNeed>` for verified neural TTS vocoder dispatches.
 pub struct VocoderComputeBackend {
     limits: GpuLimits,
     fuel_per_workgroup: u64,
@@ -1441,7 +1435,7 @@ impl VocoderComputeBackend {
     // Consuming a submission or buffer cannot be retried by its owner. Wait
     // through contention for these operations and for infallible snapshots.
     // No path holding the private state guard calls back into the backend.
-    fn state_guard(&self) -> bstd::sync::LockGuard<'_, BackendState> {
+    fn state_guard(&self) -> blaze_runtime::sync::LockGuard<'_, BackendState> {
         loop {
             if let Some(guard) = self.state.try_lock() {
                 return guard;
@@ -1791,7 +1785,7 @@ impl Handler<GpuDispatchNeed> for VocoderComputeBackend {
 // 6. End-to-End GPU Vocoder Dispatch Graph & Bit-Exact CPU Reference Executor
 // =================================================================================================
 
-/// Result of running the 5-stage neural TTS vocoder through `bstd::gpu`.
+/// Result of running the 5-stage neural TTS vocoder through `blaze_gpu_device`.
 #[derive(Debug)]
 #[blaze::linear]
 pub struct VocoderGpuResult {
@@ -1893,7 +1887,7 @@ const fn dispatch_grid(n: u32, workgroup_size: [u32; 3]) -> [u32; 3] {
 }
 
 /// Runs the full 5-stage neural TTS vocoder (`Conv1D` -> `LayerNorm` -> `GELU` ->
-/// `HarmonicOscillatorBank` -> `OverlapAddIstft`) using Blaze's CPU `bstd::gpu` capability,
+/// `HarmonicOscillatorBank` -> `OverlapAddIstft`) using Blaze's CPU `blaze_gpu_device` capability,
 /// linear `GpuBuf<f32>` VRAM handles, borrow-checked `DispatchEncoder`, and `GpuSubmission::wait`.
 /// The backend must implement the five stage IDs as [`VocoderComputeBackend`] does.
 /// Hardware execution is rejected because the emitted shaders only probe the ABI.
@@ -1907,7 +1901,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
     if frames.is_empty() {
         return Err(TtsError::EmptyInput);
     }
-    if gpu.backend() != bstd::gpu::Backend::Cpu {
+    if gpu.backend() != blaze_gpu_device::Backend::Cpu {
         return Err(TtsError::InvalidVocoderConfig);
     }
     // The public bundle can be rearranged after verification. A stage and its
@@ -1948,7 +1942,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         LinearGuard::new(weights.dequantize_tensor("layernorm.beta")?, |v| v.drop_with(alloc));
 
     // Guards release buffers on early returns. Normal releases propagate backend errors.
-    let release = |buf: bstd::gpu::GpuBuf<f32>| buf.drop_with((gpu, backend));
+    let release = |buf: blaze_gpu_device::GpuBuf<f32>| buf.drop_with((gpu, backend));
 
     // Stage 1: Conv1D on GPU
     let buf_in = LinearGuard::new(
@@ -1975,7 +1969,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         kernel_size: cfg.kernel_size,
     };
     let (need_conv, out_conv) = {
-        let mut enc = bstd::gpu::DispatchEncoder::new(&kernels.conv1d.kernel_ref);
+        let mut enc = blaze_gpu_device::DispatchEncoder::new(&kernels.conv1d.kernel_ref);
         enc.bind_ro(0, &buf_in).map_err(TtsError::Gpu)?;
         enc.bind_ro(1, &buf_cw).map_err(TtsError::Gpu)?;
         enc.bind_ro(2, &buf_cb).map_err(TtsError::Gpu)?;
@@ -2023,7 +2017,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         pad0: 0,
     };
     let (need_ln, out_ln) = {
-        let mut enc = bstd::gpu::DispatchEncoder::new(&kernels.layer_norm.kernel_ref);
+        let mut enc = blaze_gpu_device::DispatchEncoder::new(&kernels.layer_norm.kernel_ref);
         enc.bind_ro(0, &buf_conv_out).map_err(TtsError::Gpu)?;
         enc.bind_ro(1, &buf_lg).map_err(TtsError::Gpu)?;
         enc.bind_ro(2, &buf_lb).map_err(TtsError::Gpu)?;
@@ -2060,7 +2054,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         pad1: 0,
     };
     let (need_gelu, out_gelu) = {
-        let mut enc = bstd::gpu::DispatchEncoder::new(&kernels.gelu.kernel_ref);
+        let mut enc = blaze_gpu_device::DispatchEncoder::new(&kernels.gelu.kernel_ref);
         enc.bind_ro(0, &buf_ln_out).map_err(TtsError::Gpu)?;
         enc.bind_ro(1, &buf_in).map_err(TtsError::Gpu)?;
         enc.bind_rw(2, &mut buf_gelu_out).map_err(TtsError::Gpu)?;
@@ -2113,7 +2107,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         sample_rate_hz: cfg.sample_rate_hz,
     };
     let (need_harm, out_harm) = {
-        let mut enc = bstd::gpu::DispatchEncoder::new(&kernels.harmonic_osc.kernel_ref);
+        let mut enc = blaze_gpu_device::DispatchEncoder::new(&kernels.harmonic_osc.kernel_ref);
         enc.bind_ro(0, &buf_f0).map_err(TtsError::Gpu)?;
         enc.bind_ro(1, &buf_amps).map_err(TtsError::Gpu)?;
         enc.bind_rw(2, &mut buf_exc).map_err(TtsError::Gpu)?;
@@ -2157,7 +2151,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         n_bins: cfg.n_bins(),
     };
     let (need_istft, out_istft) = {
-        let mut enc = bstd::gpu::DispatchEncoder::new(&kernels.istft.kernel_ref);
+        let mut enc = blaze_gpu_device::DispatchEncoder::new(&kernels.istft.kernel_ref);
         enc.bind_ro(0, &buf_mag).map_err(TtsError::Gpu)?;
         enc.bind_ro(1, &buf_ph).map_err(TtsError::Gpu)?;
         enc.bind_ro(2, &buf_exc).map_err(TtsError::Gpu)?;

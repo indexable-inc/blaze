@@ -6,8 +6,8 @@
 //!   object the way git does and checks a pack was not corrupted in transit. What makes a
 //!   fetched git dependency trusted is the commit id the lock file pins, fetched over TLS from
 //!   the named host;
-//! - RFC 6455's `Sec-WebSocket-Accept` (bstd's `ws`, blaze-launch-rt's viewer);
-//! - RFC 4226 HOTP and RFC 6238 TOTP's default HMAC (bstd's `otp`), where HMAC-SHA-1 is still
+//! - RFC 6455's `Sec-WebSocket-Accept` (the runtime's `ws`, blaze-launch-rt's viewer);
+//! - RFC 4226 HOTP and RFC 6238 TOTP's default HMAC (the runtime's `otp`), where HMAC-SHA-1 is still
 //!   sound (HMAC does not rest on collision resistance).
 //!
 //! blaze's own records are keyed by BLAKE3 and SHA-256 (blaze-hash's `Blake3`, blaze-sha256).

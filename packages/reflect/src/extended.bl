@@ -204,7 +204,7 @@ pub fn reflect_fmt<T>(this: &T, out: &mut dyn fmt::Write) -> fmt::Result {
     Ok(())
 }
 
-/// Structural `core::fmt::Debug::fmt` for Blaze-edition all-`pub` structs, owned by `bstd` via
+/// Structural `core::fmt::Debug::fmt` for Blaze-edition all-`pub` structs, owned by the runtime via
 /// comptime `inline for (name, val) in this` reflection (zero proc macros, zero hardcoded
 /// compiler derive generator).
 ///
@@ -222,7 +222,7 @@ pub fn auto_debug_fmt<T>(this: &T, f: &mut core::fmt::Formatter<'_>) -> core::fm
     ds.finish()
 }
 
-/// Structural `core::cmp::PartialEq::eq` for Blaze-edition all-`pub` structs, owned by `bstd`
+/// Structural `core::cmp::PartialEq::eq` for Blaze-edition all-`pub` structs, owned by the runtime
 /// via lockstep `inline for (a, b) in zip_fields(lhs, rhs)` comptime reflection.
 ///
 /// The compiler resolves `<S as PartialEq>::eq` here on demand whenever `S` is a Blaze-edition
@@ -247,7 +247,7 @@ pub fn auto_partial_eq<T>(lhs: &T, rhs: &T) -> bool {
 #[inline]
 pub fn auto_eq_assert<T>(_this: &T) {}
 
-/// Structural `core::hash::Hash::hash` for Blaze-edition all-`pub` structs, owned by `bstd` via
+/// Structural `core::hash::Hash::hash` for Blaze-edition all-`pub` structs, owned by the runtime via
 /// comptime `inline for (_name, val) in this` reflection.
 ///
 /// The compiler resolves `<S as Hash>::hash` here on demand whenever `S` is a Blaze-edition

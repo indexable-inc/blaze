@@ -354,7 +354,7 @@ pub fn said(parts: &[SaidPart<'_>]) -> String {
 /// format string: `broke!(oracle: "len ", table.len(), " against ", model.len())` is
 /// `Broke::Oracle(format!("len {} against {}", table.len(), model.len()))`, and
 /// `broke!(harness: ..)` is `Broke::Harness(..)`. `{:?}` of a part is `blaze_text::Dbg(&x)`;
-/// a type with only `Display` is `blaze_text::Shown`'s other side, `bstd::test::Disp(&x)`.
+/// a type with only `Display` is `blaze_text::Shown`'s other side, `blaze_runtime::test::Disp(&x)`.
 /// The parts are evaluated in order, once, when the macro runs (a `Broke` is built only on a
 /// failure, so this is the failure's cost alone).
 #[macro_export]
@@ -589,6 +589,7 @@ pub struct Search {
 }
 
 impl Drop for Search {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = crate::root_alloc();
         replace_linear(&mut self.reached, CapVec::new()).drop_with(alloc);

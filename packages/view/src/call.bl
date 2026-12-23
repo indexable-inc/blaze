@@ -1,46 +1,42 @@
-// The generated start embeds this module. Resolve both methods at the concrete
-// call site so even an error with a private payload gets its failure status.
-pub struct Call<T>(pub T);
-
-pub trait Status {
+// The generated start embeds this module. Status depends only on the outer
+// result, even when its error has a private payload.
+trait Status {
     fn call_status(self) -> u8;
 }
 
-impl<T, E> Status for &&Call<Result<T, E>> {
+impl<T> Status for T {
+    default fn call_status(self) -> u8 { 0 }
+}
+
+impl<T, E> Status for Result<T, E> {
     fn call_status(self) -> u8 {
-        match &self.0 {
+        match self {
             Ok(_) => 0,
             Err(_) => 1,
         }
     }
 }
 
-impl<T> Status for &Call<T> {
-    fn call_status(self) -> u8 { 0 }
+/// Send one bounded session sample, including its line terminator.
+pub fn finish<T: blaze_session::Describe>(answer: T, move send: fn(&str, &[u8]) -> bool) -> u8 {
+    let ask = blaze_session::Ask {
+        path: Vec::new(), skip: 0, items: 10, text: 64, depth: 3,
+    };
+    let sample = blaze_session::Describe::describe(answer, ask);
+    let mut line = String::new();
+    if sample.report(mut line).is_err() { return 2; }
+    line.push('\n');
+    if !send(core::any::type_name::<T>(), line.as_bytes()) { return 2; }
+    Status::call_status(answer)
 }
 
-pub trait Render {
-    fn render_call(self);
-}
-
-impl<T: core::fmt::Debug> Render for &&Call<T> {
-    fn render_call(self) {
-        println!("{:?}", self.0);
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn call_sample_and_status() {
+        assert_eq!(super::finish(7u32, |_, line| line == b"{\"Number\":\"7\"}\n"), 0);
+        assert_eq!(super::finish(Ok::<u8, u8>(1), |_, _| true), 0);
+        assert_eq!(super::finish(Err::<u8, u8>(1), |_, _| true), 1);
+        assert_eq!(super::finish(7u32, |_, _| false), 2);
     }
-}
-
-impl<T> Render for &Call<T> {
-    fn render_call(self) {
-        println!("<{}>", core::any::type_name::<T>());
-    }
-}
-
-#[macro_export]
-macro_rules! show_call {
-    ($value:expr) => {{
-        use $crate::view::{Render, Status};
-        let answer = $crate::view::Call($value);
-        (&&answer).render_call();
-        (&&answer).call_status()
-    }};
 }

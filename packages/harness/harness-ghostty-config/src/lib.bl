@@ -9,7 +9,7 @@
 //!   dark:X,light:Y` (or one name) against `$XDG_CONFIG_HOME/ghostty/themes`, then Ghostty.app's themes, and
 //!   `$HARNESS_HOME/theme` (same syntax) last. Within a layer the theme's colours go down first and the layer's own
 //!   colour keys over them; later lines win.
-//! - [`driver`] (driver over the caller's `bstd::env::Env` grant, std's fs, threads and clock, and CoreFoundation): [`Live`] re-reads when any file it read (or
+//! - [`driver`] (driver over the caller's `blaze_env::Env` grant, std's fs, threads and clock, and CoreFoundation): [`Live`] re-reads when any file it read (or
 //!   looked for) changes; [`watch`] wakes a caller from a thread of its own; [`Appearance`] is the system appearance.
 //!
 //! Keys taken: background, foreground, palette (0..=255), cursor-color, cursor-text, selection-background,
@@ -68,6 +68,7 @@ impl<'a> OwnedVec<'a, u8> {
 }
 
 impl<T> Drop for OwnedVec<'_, T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.alloc);
     }
@@ -84,7 +85,7 @@ impl<T: Eq> Eq for OwnedVec<'_, T> {}
 #[cfg(test)]
 mod tests {
     use blaze_own::HostPath;
-    use bstd::test::expect_ok;
+    use blaze_assert::test_asserts::expect_ok;
 
     use super::{Alloc, BUILTIN_ANSI, Cadence, OwnedVec, Places, Sources, builtin, config, parse_rgb};
     #[cfg(unix)]
@@ -219,7 +220,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn places_follow_the_env_grant() {
-        use bstd::env::{Env, EnvVar, Vars};
+        use blaze_env::{Env, EnvVar, Vars};
 
         const HOME: EnvVar<'static> = EnvVar::new("HOME");
         let shared = blaze_own::testing::heap().shared();

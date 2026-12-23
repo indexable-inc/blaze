@@ -1,4 +1,4 @@
-//! A test's panic as a value: `bstd::test::catch`, `expect_panic` and [`Caught`] (packages/test_kit/src/lib.bl
+//! A test's panic as a value: `crate::test::catch`, `expect_panic` and [`Caught`] (packages/test-collections/src/lib.bl
 //! has the surface's doc and its table). Here because it names Rust std's unwinding and panic
 //! hook, which only this module (`rt`) may (S4's ban list).
 //!
@@ -16,10 +16,9 @@
 //! while panicking, or under `panic = "abort"`, ends the process, as it does under std's
 //! `catch_unwind`.
 //!
-//! The one process-wide hook and the per-thread depth are state outside any value, which bstd
+//! The one process-wide hook and the per-thread depth are state outside any value, which runtime
 //! otherwise never keeps: Rust std's hook is process-wide by its design, and this is the form
-//! libtest's own output capture takes. It exists only with the `testing` feature (and bstd's own
-//! tests), never in a shipped program.
+//! libtest's own output capture takes. Only a test may call it.
 
 use core::cell::Cell;
 
@@ -228,10 +227,10 @@ pub fn expect_panic<R>(body: impl FnOnce() -> R, containing: &str) -> Caught {
     match catch(body) {
         Err(caught) if caught.message().contains(containing) => caught,
         Err(caught) => panic!(
-            "bstd::test::expect_panic: the body {}, whose message does not contain {containing:?}",
+            "crate::test::expect_panic: the body {}, whose message does not contain {containing:?}",
             blaze_text::Shown(&caught)
         ),
-        Ok(_) => panic!("bstd::test::expect_panic: the body returned with no panic; a panic containing {containing:?} was expected"),
+        Ok(_) => panic!("crate::test::expect_panic: the body returned with no panic; a panic containing {containing:?} was expected"),
     }
 }
 

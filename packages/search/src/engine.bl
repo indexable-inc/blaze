@@ -543,6 +543,7 @@ struct InvertedIndex<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for InvertedIndex<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let owner = Erased::new(&self.alloc);
         let alloc = owner.handle();

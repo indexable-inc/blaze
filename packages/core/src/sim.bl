@@ -125,7 +125,7 @@ pub struct Ran {
 /// A simulated program: given the command it was spawned with and the simulation's random
 /// numbers, what its run is.
 // dyn: a test's program, given once per path and called once per spawn of it. `Send`: a
-// simulated world is an `Io` like a native one, and an `Io` crosses to bstd's pool workers.
+// simulated world is an `Io` like a native one, and an `Io` crosses to the runtime's pool workers.
 pub type Program = Box<dyn FnMut(&Command, &mut Rng) -> Ran + Send>;
 
 /// The signal a kill or a passed memory limit ends a process with.
@@ -2855,7 +2855,7 @@ impl Sim {
             // its looks, so a test of the store sees no difference. What a crash keeps of the
             // bytes is the inode's, under either name: a link makes nothing durable, so a link
             // of a file whose bytes were never synced keeps of them what that file would (a
-            // publish that links a temporary file and removes it: bstd `Dir::publish_new`).
+            // publish that links a temporary file and removes it: the runtime `Dir::publish_new`).
             Effect::Link { from, to, .. } => {
                 // clone: the second name's own record of the file: its durable bytes and the
                 // changes no sync covered yet.
@@ -3776,7 +3776,7 @@ impl Sim {
             }
         }
         // A directory the user may not read fails both listings: names alone, and names
-        // with stamps (bstd's `Dir::facts_of` lists folders by the second).
+        // with stamps (the runtime's `Dir::facts_of` lists folders by the second).
         if let (Effect::List { dir, tag } | Effect::Entries { dir, tag }, Some((failing, left))) =
             (&effect, &mut self.fail_lists) {
             if dir.name() == Some(&*failing) && *left > 0 {
