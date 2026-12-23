@@ -1,8 +1,5 @@
 //! The reference evaluator's memory: one store of bytes for the whole run, every stack slot of
-//! every frame an allocation in it, and pointers as provenance plus offset (docs/plan/design
-//! /lir.md, "Memory, pointers and provenance": "`ptr` [is] the target's pointer, distinct from
-//! its integer. This is what carries provenance"; "Bytes may be uninitialized and pointers carry
-//! provenance, as in Rust's abstract machine").
+//! every frame an allocation in it, and pointers as provenance plus offset.
 //!
 //! A slot is named by a run-wide id: a frame's slot `k` is the frame's base plus `k`, and a call
 //! opens its callee's slots at the next free ids, which are never used again in the run. So

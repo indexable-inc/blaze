@@ -1,8 +1,7 @@
 //! The program's data and functions in the evaluator ([`super::data`]): a string datum read
 //! by byte, a static whose relocation points at a second datum, read-only data refused a write
 //! and a mutable static keeping one, a table of function pointers called through, a signature
-//! mismatch, and function pointer equality. Each expectation is from LIR's own semantics
-//! (docs/plan/design/lir.md), quoted at the test.
+//! mismatch, and function pointer equality. Each expectation is from LIR's own semantics, quoted at the test.
 
 use blaze_own::testing::TestHeap;
 

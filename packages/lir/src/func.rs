@@ -653,7 +653,7 @@ pub enum RefKind {
     /// The function's own data (a constant, a `file!()` text, a panic location): `place` is
     /// its row of `datas`.
     Data,
-    /// A vtable (docs/plan/design/codegen.md, "Trait objects"), by place: the builder's
+    /// A vtable, by place: the builder's
         /// `Built::vtables` names the (concrete type, principal trait) record at each place. Its
     /// address is a relocation, like a static's.
     Vtable,
