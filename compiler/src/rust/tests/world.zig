@@ -1,14 +1,17 @@
 //! `blaze world` on small programs, from their text to the records.
 const std = @import("std");
 const rust = @import("../mod.zig");
+const check = @import("../check.zig");
 const World = @import("../world/mod.zig").World;
 const header = rust.mono.fixture[0..std.mem.indexOf(u8, rust.mono.fixture, "fn leaf").?];
 const S = []const u8;
 
 threadlocal var text: S = "";
+/// Another crate of the same check, which has nothing wrong.
+const beside = "#![feature(no_core)] #![no_core] pub struct Beside;";
 
-fn read(_: std.mem.Allocator, _: S) !S {
-    return text;
+fn read(_: std.mem.Allocator, file: S) !S {
+    return if (std.mem.eql(u8, file, "beside.rs")) beside else text;
 }
 
 const Records = struct {
@@ -19,9 +22,11 @@ const Records = struct {
         const src = try std.mem.concat(a, u8, &.{ header, own });
         text = src;
         var s = try @import("../session.zig").Session.init(a, &.{});
-        var out: rust.mono.Product = .{};
-        const c = try rust.compile.add(&s, src, &out, .rust2024, &.{});
+        const other = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "beside", .file = "beside.rs", .read = read, .edition = .rust2024 });
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = .rust2024 });
         var db = try s.queries(1);
+        // As the command does.
+        _ = try check.program(a, std.testing.allocator, &db, &.{ .{ .crate = other }, .{ .crate = c } }, .{}, null, .flow, null);
         const w = try World.of(a, std.testing.allocator, &db, c, "", read);
         try std.testing.expectEqual(null, try w.outline.broken());
         var to: std.Io.Writer.Allocating = .init(a);
@@ -297,4 +302,17 @@ test "rust.world an impl is named by its trait, whatever word the source has for
     const r: Records = try .of(a, "mod m { pub trait Clone<X> {} pub trait Plain {} } use m::Clone as __Trait; use m::Plain as __P; struct V; struct r#type; impl __Trait<i32> for r#V {} impl __P for r#type {} fn run() -> i32 { 1 }");
     _ = try r.item("crate::<impl Clone<i32> for V>");
     _ = try r.item("crate::<impl Plain for r#type>");
+}
+
+test "rust.world a wrong name in a crate hides none of its impls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\struct P(i32);
+        \\impl P { fn get(&self) -> i32 { self.0 } }
+        \\fn wrong() -> i32 { nowhere() }
+        \\fn run(p: &P) -> i32 { let x = p.get(); x }
+    );
+    try std.testing.expectEqualStrings("lifetime @&: its own\ntype @x: i32\n", try r.facts(a, "crate::run"));
 }

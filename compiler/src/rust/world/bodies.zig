@@ -90,7 +90,7 @@ pub const Bodies = struct {
         const ts: ty.Types = .{ .global = db.types.global, .local = &local };
         var b: Bodies = .{ .a = a, .o = o, .uses = uses, .q = &q, .ts = ts, .effects = .{ .a = a, .q = &q, .ts = ts, .cache = &cache } };
         q.current = c.options.id;
-        q.buildIndex() catch |err| switch (err) {
+        q.buildWholeIndex() catch |err| switch (err) {
             error.OutOfMemory => return err,
             // Each body that needs what is missing says so.
             else => {},
