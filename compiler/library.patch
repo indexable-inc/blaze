@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..063d6a184b7f952276b99c15c34187d984667d82
+index 0000000000000000000000000000000000000000..67dbeb49d6d327b7067845d488e0b6c1d08b8bfe
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+cdbdff0ae911885894fe4e59e6ab38c0d82c924bc230ce1896726e047eb2c525
++c00a7f5f98a5d635a4a5266087590c018e7fc1f80f324f0ff311c253dfe2c07f
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..bf322db7f5e41dd9c56e4f63bce001c58027e184
@@ -55,6 +55,38 @@ index 0000000000000000000000000000000000000000..bf322db7f5e41dd9c56e4f63bce001c5
 +#   named in fixed by the compiler. test/src/unchanged.rs snapshots their inputs
 +#   and test/src/lib.rs brackets the test body. Thread spawn inherits the world.
 +# - std/src/sys/world/schedule.rs orders threads and advances timed waits in fixed tests.
+diff --git a/alloc/src/string.rs b/alloc/src/string.rs
+index 56d260c871d33fd2fb5ee864d0ccf35fd79496e9..e33e23f6784b5021c755c72a12959896c52ac56b 100644
+--- a/alloc/src/string.rs
++++ b/alloc/src/string.rs
+@@ -428,4 +428,11 @@
+ impl String {
++    #[cfg(not(no_global_oom_handling))]
++    #[blaze::literal]
++    #[inline]
++    fn from_literal(s: &'static str) -> Self {
++        Self::from(s)
++    }
++
+     /// Creates a new empty `String`.
+     ///
+     /// Given that the `String` is empty, this will not allocate any initial
+diff --git a/alloc/src/vec/mod.rs b/alloc/src/vec/mod.rs
+index 03702b19f92c76eb222d1d4056941ffbfcc9958b..b2915643d67c39d7cceec547837b976c98fb23a6 100644
+--- a/alloc/src/vec/mod.rs
++++ b/alloc/src/vec/mod.rs
+@@ -451,4 +451,11 @@
+ impl<T> Vec<T> {
++    #[cfg(not(no_global_oom_handling))]
++    #[blaze::literal]
++    #[inline]
++    fn from_literal<const N: usize>(s: [T; N]) -> Self {
++        Self::from(s)
++    }
++
+     /// Constructs a new, empty `Vec<T>`.
+     ///
+     /// The vector will not allocate until elements are pushed onto it.
 diff --git a/core/src/blaze.rs b/core/src/blaze.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..ea4c6b613f806f08f3bc11c3988104132583b033
