@@ -10,8 +10,9 @@ const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn i
     \\#[lang="add_assign"] trait AddTo<R = Self> { fn add_assign(&mut self, r: R); }
     \\#[lang="blaze_struct"] trait Struct {}
     \\#[lang="blaze_fields"] struct Fields<T, P = ()> { t: Owns<T>, p: Owns<P> }
-    \\#[lang="field_representing_type"] struct Field<T, const V: u32, const I: u32> { t: Owns<T> }
-    \\impl<T, const V: u32, const I: u32> Duplicable for Field<T, V, I> {}
+    \\#[lang="field_representing_type"] struct Key<T, const V: u32, const I: u32> { t: Owns<T> }
+    \\impl<T, const V: u32, const I: u32> Duplicable for Key<T, V, I> {}
+    \\#[lang="blaze_field"] trait Field<Base> { type Type; }
     \\fn fields_of<T: Struct>() -> Fields<T> { Fields { t: Owns, p: Owns } }
     \\fn all<T: Struct>(_x: &T) -> Fields<T> { fields_of::<T>() }
     \\#[lang="deref"] trait Deref { #[lang="deref_target"] type Target: ?Sized; fn deref(&self) -> &Self::Target; }
@@ -158,6 +159,105 @@ const refused = [_]Refused{
 
 fn source(a: std.mem.Allocator, items: []const u8, main: []const u8) ![]const u8 {
     return std.mem.concat(a, u8, &.{ header, items, "\n", entry, "{ ", main, " }" });
+}
+
+// Reduced Debug writes the last three formatted values, in order.
+const print_fields =
+    \\struct Output(&'static str, &'static str, &'static str);
+    \\impl Output {
+    \\    fn push(&mut self, text: &'static str) {
+    \\        self.0 = self.1;
+    \\        self.1 = self.2;
+    \\        self.2 = text;
+    \\    }
+    \\}
+    \\trait Debug { fn fmt(&self, out: &mut Output); }
+    \\impl Debug for bool { fn fmt(&self, out: &mut Output) { out.push(if *self { "true" } else { "false" }); } }
+    \\impl Debug for i32 { fn fmt(&self, out: &mut Output) { out.push(if *self == 3 { "3" } else { "?" }); } }
+    \\impl Debug for u8 { fn fmt(&self, out: &mut Output) { out.push(if *self == 7 { "7" } else { "?" }); } }
+    \\impl Debug for (i32, bool) { fn fmt(&self, out: &mut Output) { print(self, out); } }
+    \\fn print<T: Struct>(values: &T, out: &mut Output) where for<F: Field<T>> F::Type: Debug {
+    \\    inline for f in fields_of::<T>() { values.[f].fmt(out); }
+    \\}
+    \\fn forward<T: Struct>(values: T, out: &mut Output) where each T: Debug { print(&values, out); }
+    \\fn bytes(s: &'static str) -> &'static [u8] { unsafe(ptr) { &*(s as *const str as *const [u8]) } }
+    \\fn check(out: Output) -> i32 {
+    \\    match (bytes(out.0), bytes(out.1), bytes(out.2)) {
+    \\        ([b'3'], [b't', b'r', b'u', b'e'], [b'7']) => 1,
+    \\        _ => 0
+    \\    }
+    \\}
+;
+
+test "rust.ext_comptime each field implements Debug" {
+    const start = "let mut out = Output(\"\", \"\", \"\"); ";
+    const finish = " check(out)";
+    for ([_]Case{
+        .{ 1, print_fields, start ++ "forward((3i32, true, 7u8), &mut out);" ++ finish },
+        .{ 1, print_fields, start ++ "forward(((3i32, true), 7u8), &mut out);" ++ finish },
+        .{ 1, print_fields, start ++ "forward(p(), &mut out); forward((), &mut out); forward((7u8,), &mut out);" ++ finish },
+        .{ 1, print_fields, start ++ "forward(Shown { a: 3 }, &mut out); forward((true, 7u8), &mut out);" ++ finish },
+        .{ 103, "fn score<T: Struct>(v: T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields_of(v) { n += v.[f].weigh(); } n }", "score(p())" },
+        .{ 103, "fn score<T: Struct>(v: &T) -> i32 where each T: Weigh + Sized { let mut n = 0; inline for f in fields_of(v) { n += v.[f].weigh(); } n }", "score(&p())" },
+        .{ 2, "fn sized<V: Sized>(_: &V) -> i32 { 1 } fn count<T: Struct>(v: T) -> i32 { let mut n = 0; inline for f in fields_of(v) { n += sized(&v.[f]); } n }", "count((3i32, false))" },
+        .{ 5, "#[rustc_intrinsic] fn size_of_val<T: MetaSized>(v: &T) -> usize; fn total<T: Struct>(v: T) -> i32 { let mut n = 0; inline for f in fields_of::<T>() { n += size_of_val(&v.[f]) as i32; } n }", "total(p())" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}\n  {?s}\n", .{ case[2], out.fault });
+        try rust.compile.singleEdition(a, try source(a, case[1], case[2]), null, &out, .blaze);
+        var code = try @import("../code/native_test.zig").publish(a, &out.module);
+        defer code.deinit();
+        try std.testing.expectEqual(case[0], (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
+    }
+}
+
+test "rust.ext_comptime field bounds reject the first failing field at the call" {
+    for ([_]Refused{
+        .{ "unsatisfied_bound", print_fields, "forward(M { loud: 3, mute: Mute(0) }, &mut Output(\"\", \"\", \"\")); 0", "mute" },
+        .{ "unsatisfied_bound", print_fields, "print(&(3i32, Mute(0)), &mut Output(\"\", \"\", \"\")); 0", "1" },
+        .{ "unsatisfied_bound", print_fields, "forward(Hidden { a: 3 }, &mut Output(\"\", \"\", \"\")); 0", "" },
+        .{ "unsatisfied_bound", print_fields ++ "fn missing<T: Struct>(v: &T, out: &mut Output) { print(v, out); }", "missing(&p(), &mut Output(\"\", \"\", \"\")); 0", "" },
+        .{ "unsatisfied_bound", "fn need<T: Weigh>(_: &T) {} fn missing<T: Struct>(v: &T) { inline for f in fields_of::<T>() { need(&v.[f]); } }", "missing(&p()); 0", "" },
+        .{ "unsatisfied_bound", "fn need<T: Weigh>(_: &T) {} fn wrong<T: Struct, U: Struct>(_: T, v: U) where each T: Weigh { inline for f in fields_of(v) { need(&v.[f]); } }", "wrong(p(), p()); 0", "" },
+        .{ "unsatisfied_bound", "fn need<T: Weigh>(_: &T) {} fn wrong<T: Struct>(v: T) where each T: Weigh { need(&v); }", "wrong((3i32, true)); 0", "" },
+        .{ "gap", "fn invalid<T>() where for<F: Weigh> F: Weigh {}", "invalid::<P>(); 0", "" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        const got = if (rust.compile.singleEdition(a, try source(a, case[1], case[2]), null, &out, .blaze)) |_| "accepted" else |err| out.fault orelse @errorName(err);
+        errdefer std.debug.print("{s}\n  {s} {s}\n", .{ case[2], got, out.member });
+        try std.testing.expectEqualStrings(case[0], got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len]);
+        try std.testing.expectEqualStrings(case[3], out.member);
+        if (case[3].len != 0) try std.testing.expect(std.mem.indexOf(u8, got, "Mute") != null);
+    }
+}
+
+test "rust.ext_comptime two fields emit the same instructions as two calls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const main =
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(x: i32, _: *const u8) -> i32 {
+        \\    score(&(x, x == 0))
+        \\}
+    ;
+    var words: [2][]const u32 = undefined;
+    for ([_][]const u8{
+        "fn score(v: &(i32, bool)) -> i32 { let mut n = 0; n += v.0.weigh(); n += v.1.weigh(); n }",
+        "fn score<T: Struct>(v: &T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields::<T>() { n += v.[f].weigh(); } n }",
+    }, &words) |items, *result| {
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}\n  {?s}\n", .{ items, out.fault });
+        try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ header, items, main }), null, &out, .blaze);
+        const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        result.* = image.words.items[0..image.code_words];
+    }
+    try std.testing.expectEqualSlices(u32, words[0], words[1]);
 }
 
 test "rust.ext_comptime loops over fields run natively" {

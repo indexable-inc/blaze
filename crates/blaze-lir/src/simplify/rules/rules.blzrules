@@ -1,5 +1,4 @@
 # Blaze declarative E-Graph rewrite rules (zero-TCB Lean 4 certified).
-# Auto-maintained by `blaze run -q -p scripts --bin superopt -- run --write-rules`.
 # Paired with `crates/blaze-lir/src/simplify/rules/verified_rules.blzrules` & `verified_rules.rs` (30 rules proved
 # by `BlazeSemantics.RewriteVerify.verifiedRules_all_sound` running live in `simplify::rules`).
 # Every committed rule MUST carry zero-TCB certification (`proof=lean:<theorem>` or

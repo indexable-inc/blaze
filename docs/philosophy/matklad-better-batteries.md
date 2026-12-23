@@ -2,12 +2,14 @@
 status: record
 summary: "The size of a standard library matters less than who has the capacity to keep it good."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2026/08/20/better-batteries.html
 author: Alex Kladov (matklad)
 year: 2026
 principles: [4]
 stance: partly
----
+-->
 # Better Batteries
 
 Whether a standard library should be small or large is the wrong question. Python's is large and

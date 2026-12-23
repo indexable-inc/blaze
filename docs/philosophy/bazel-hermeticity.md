@@ -2,12 +2,14 @@
 status: record
 summary: "If a build sees only declared inputs, its results can be cached, shared and repeated."
 date: 2026-12-23
+---
+<!--
 url: https://bazel.build/basics/hermeticity
 author: the Bazel authors
 year: 2026
 principles: [5, 8]
 stance: partly
----
+-->
 # Hermeticity
 
 A hermetic build gives the same output for the same source, whatever is installed on the machine. It

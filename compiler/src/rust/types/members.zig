@@ -10,7 +10,16 @@ const query = @import("query.zig");
 const solver = @import("solve/root.zig");
 const T = ty.Term;
 
+pub fn domainOf(ts: ty.Types, q: anytype, container: T, variants: bool) !T {
+    const def = (if (variants) q.lang(.blaze_variants) else q.lang(.blaze_fields)) orelse return error.MissingMemberDomain;
+    const list = [_]ty.Arg{ .of(.ty, container), .of(.ty, T.unit) };
+    return ts.make(.{ .adt = .{ .def = def, .args = try ts.list(list[0..@as(usize, if (variants) 1 else 2)]) } });
+}
+
 pub const Unroll = struct {
+    /// fields_of(value) evaluates a shared borrow once. A bare borrow
+    /// instead dispatches on an enum's active variant.
+    from_value: bool = false,
     /// Counts the unrolled loops of the body.
     index: u32,
     pat: ids.Pat,
@@ -20,6 +29,12 @@ pub const Unroll = struct {
     first: Mark,
     last: Mark,
     pub const Mark = struct { expr: u32, pat: u32, local: u32 };
+    pub fn borrowedDomain(x: *const Unroll, ts: ty.Types, q: anytype, pointee: T) !T {
+        if (!x.from_value) return domainOf(ts, q, pointee, true);
+        var base = pointee;
+        while (ts.tag(base) == .ref) base = ts.field(base, .ref, .ty);
+        return domainOf(ts, q, base, false);
+    }
     pub fn holds(x: *const Unroll, e: ids.Expr) bool {
         return @backingInt(e) >= x.first.expr and @backingInt(e) < x.last.expr;
     }
@@ -120,13 +135,16 @@ pub const Members = struct {
         if (ts.tag(domain) != .adt) return null;
         const d = ts.get(domain).adt;
         const container = ts.items(d.args)[0].term();
+        return ofContainer(ts, q, container, q.lang(.blaze_variants) == d.def);
+    }
+    pub fn ofContainer(ts: ty.Types, q: anytype, container: T, variants: bool) !?Members {
         const view = try variant(ts, q, container, .blaze_variant_of);
         const owner = if (view) |v| v.base else container;
         switch (ts.get(owner)) {
             .tuple => |t| return .{ .container = container, .kind = .{ .tuple = t.elems } },
             .adt => |x| {
                 const adt = try q.adt(x.def);
-                if (q.lang(.blaze_variants) == d.def)
+                if (variants)
                     return if (adt.kind == .enum_) .{ .container = container, .kind = .{ .variants = adt.variants } } else null;
                 if (adt.kind != @as(@TypeOf(adt.kind), if (view == null) .struct_ else .enum_)) return null;
                 const index = if (view) |v| v.index else 0;
@@ -167,11 +185,17 @@ pub const Members = struct {
         }
         return .{
             .key = try fieldKey(ts, q, f.container, 0, i),
-            .value = switch (f.kind) {
-                .tuple => |elems| ts.items(elems)[i].term(),
-                .fields => |s| try fold.substErase(ts, try q.typeOf(s.defs[i]), s.args),
-                .variants => unreachable,
-            },
+            .value = try f.fieldType(ts, q, i),
+        };
+    }
+    pub fn fieldType(f: Members, ts: ty.Types, q: anytype, i: u32) !T {
+        return f.fieldTypeWithRegions(ts, q, i, .erase);
+    }
+    pub fn fieldTypeWithRegions(f: Members, ts: ty.Types, q: anytype, i: u32, comptime regions: enum { keep, erase }) !T {
+        return switch (f.kind) {
+            .tuple => |elems| ts.items(elems)[i].term(),
+            .fields => |s| try (if (regions == .keep) fold.subst else fold.substErase)(ts, try q.typeOf(s.defs[i]), s.args),
+            .variants => unreachable,
         };
     }
 };
@@ -209,6 +233,42 @@ pub fn reflectable(ts: ty.Types, q: anytype, t: T, from: ?ids.Def) !?bool {
         .param, .placeholder, .alias, .infer => return null,
         else => return false,
     }
+}
+
+const Each = @FieldType(ty.Kind, "each_field");
+
+pub fn instance(ts: ty.Types, p: Each, value: T) !T {
+    const args = try solver.concat(ts, &.{.of(.ty, value)}, ts.items(p.args)[1..]);
+    return ts.make(.{ .is_trait = .{ .trait = p.trait, .args = args, .regions = 0, .polarity = .positive, .constness = .not } });
+}
+
+pub const Failure = struct { name: ids.Symbol, ty: T, goal: T };
+
+/// Replay on a diagnostic probe because a cached rejection has no field index.
+pub fn checkFields(s: anytype, goal: T, failed: ?*?Failure) anyerror!solver.Result {
+    if (comptime !@hasField(@TypeOf(s.q.*), "db")) return error.MemberFacts;
+    const p = s.ts.get(goal).each_field;
+    var base = s.ts.items(p.args)[0].term();
+    const normal = try s.normalize(&base);
+    if (normal.status != .yes) return normal;
+    if (s.ts.tag(base) == .infer) return solver.ambiguous;
+    const visible = try reflectable(s.ts, s.q, base, null) orelse {
+        for (s.ts.items(s.env)) |fact| if (fact.term() == goal) return solver.yes;
+        return if (s.ts.flags(goal).has_infer) solver.ambiguous else solver.no(goal);
+    };
+    if (!visible) return solver.no(goal);
+    const fields = try Members.ofContainer(s.ts, s.q, base, false) orelse return solver.no(goal);
+    for (0..fields.count(s.ts)) |i| {
+        const value = try fields.fieldType(s.ts, s.q, @intCast(i));
+        const need = try instance(s.ts, p, value);
+        const result = try s.prove(need);
+        if (result.status == .yes) continue;
+        if (result.status == .no) {
+            if (failed) |out| out.* = .{ .name = try fields.name(s.q, @intCast(i)), .ty = value, .goal = need };
+        }
+        return result;
+    }
+    return solver.yes;
 }
 
 /// Proves a goal for each member in one table, so that a variable gets one

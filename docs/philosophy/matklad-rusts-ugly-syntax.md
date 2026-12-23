@@ -2,12 +2,14 @@
 status: record
 summary: "What looks like ugly Rust syntax is mostly Rust saying things that other languages hide."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2023/01/26/rusts-ugly-syntax.html
 author: Alex Kladov (matklad)
 year: 2023
 principles: [2, 3]
 stance: agree
----
+-->
 # Rust's Ugly Syntax
 
 The author rewrites one noisy standard library function in the style of five other languages, and it

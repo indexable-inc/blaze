@@ -1,6 +1,12 @@
 const State = @import("../state.zig").State;
 const Origin = @import("../body/hir.zig").Origin;
+const Symbol = @import("../ids.zig").Symbol;
+pub const Copy = struct { name: Symbol = .empty, origin: Origin, size: u64 };
 pub const Fault = struct {
+    moved_name: Symbol = .empty,
+    taken: ?Origin = null,
+    taken_type: ?@import("../types/ty.zig").Ty = null,
+    copy: ?Copy = null,
     code: Code,
     origin: Origin,
     /// The move or loan that made this access invalid.
@@ -120,6 +126,8 @@ pub const Code = enum(u16) {
     unhandled = 9005,
     /// More than one binding could end the value.
     linear_context = 9006,
+    code_once = 9007,
+    code_effect = 9008,
 
     /// Flow reports what it does not support as an error, never as a fault.
     pub fn state(_: Code) State {

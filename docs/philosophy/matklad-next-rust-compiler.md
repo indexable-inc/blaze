@@ -2,12 +2,14 @@
 status: record
 summary: "A better Rust compiler would drop object files, work in parallel within a crate, and be hermetic."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2023/01/25/next-rust-compiler.html
 author: Alex Kladov (matklad)
 year: 2023
 principles: [1, 5, 8]
 stance: agree
----
+-->
 # Next Rust Compiler
 
 Compiling to object files and then linking wastes work, since generic code is compiled many times

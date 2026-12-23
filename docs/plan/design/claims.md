@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: A promise in a doc comment is derived by the compiler, checked by an attribute, or points at what proves it; never only asserted. The one written form (`# Guarantees` / `# Invariants` items ending in `Evidence:` or `Unverified:`), the six lints that would enforce it (declared in blaze-lint-defs, not built), and the ledger in scripts/src/bin/invariants.rs (built) that lists every claim with its evidence and level and that the gate holds.
+summary: How to record evidence for a promise in a doc comment, the six proposed lints and a snapshot of the claims.
 date: 2026-11-13
 ---
 # Claims
@@ -81,11 +81,11 @@ test-observation lane's analysis; when it lands, a claim about a result asks it.
 `doc_names_nothing` (a backticked path that names nothing) skips the text after `Evidence:`,
 which these lints check.
 
-## The ledger (built)
+## The ledger
 
-scripts/src/bin/invariants.rs (`check`, `write`, `claims`) reads every claim with its evidence and
-level into the Claims section of docs/plan/invariants.md, and its `check` holds the gate: every
-pointer found, no crate's unverified count up, no claim's level down.
+[Invariants](../invariants.md) records a snapshot of claims and evidence. The former check
+required every pointer to resolve and refused any rise in unverified claims per crate
+or drop in a claim’s level.
 
 ## Floor
 

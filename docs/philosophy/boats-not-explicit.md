@@ -2,12 +2,14 @@
 status: record
 summary: "\"Explicit\" mixes up five wishes: to be noisy, burdensome, manual, local, or simply knowable."
 date: 2026-12-23
+---
+<!--
 url: https://without.boats/blog/things-explicit-is-not/
 author: withoutboats
 year: 2017
 principles: [3]
 stance: agree
----
+-->
 # Not Explicit
 
 Arguments for being explicit rarely say what they want. The source may allow an answer without

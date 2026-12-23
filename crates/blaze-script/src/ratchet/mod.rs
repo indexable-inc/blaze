@@ -1,7 +1,4 @@
-//! What a per-crate ratchet of scripts/ shares: reading Rust as text (comments, strings and
-//! characters skipped), which code is a test's, the walk of crates/, the list of rows and the
-//! comparison with a base (AGENTS.md one-concept-one-home). `recursion`, `stops`, `casts`,
-//! `clones`, `allocs` and `untyped` are built on it; `ambient` still holds its own walk.
+//! Per-crate analysis of Rust text, test code and changes from a base revision.
 //!
 //! Against a base, every ratchet holds its rows by one rule, [`Moves`]'s: a crate's row only
 //! falls, except by a file moved in whole from another crate (a rename git finds, read from the

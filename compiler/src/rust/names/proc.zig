@@ -65,6 +65,9 @@ const Candidate = struct { place: Place, at: Place, name: Str };
 const Helper = struct { item: Def, name: Symbol };
 const Given = struct { by: Place, name: Symbol };
 pub const State = struct {
+    refused: Map(ids.Span, void) = .empty,
+    refused_attrs: Map(Place, void) = .empty,
+    refused_proc: bool = false,
     /// Attributes that the derives of an item claim for the item and its parts.
     helpers: Map(Helper, void) = .empty,
     /// Attributes that the derives in front of an attribute macro claim in all it answers.
