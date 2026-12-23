@@ -208,6 +208,38 @@ test "rust.world code that cfg turned off has no refs and is named as unread" {
     try std.testing.expect(named);
 }
 
+test "rust.world a statement that cfg turned off is named as unread, and so are its words" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "struct S { #[cfg(nothing)] f: Gone } fn run() -> i32 { #[cfg(nothing)] x.count(g(1)); #[cfg(nothing)] { y.count() } 1 }");
+    for ([_]S{ "crate::S", "crate::run" }) |id| for ((try r.item(id)).get("refs").?.array.items) |x| try std.testing.expect(!std.mem.eql(u8, x.array.items[2].string, "unresolved"));
+    const wanted = [_]S{ "#[cfg(nothing)] f: Gone", "#[cfg(nothing)] x.count(g(1));", "#[cfg(nothing)] { y.count() }" };
+    const unread = r.lines[r.lines.len - 1].object.get("unread").?.array.items;
+    try std.testing.expectEqual(wanted.len, unread.len);
+    for (wanted, unread) |want, x| {
+        try std.testing.expectEqualStrings("cfg off", x.object.get("why").?.string);
+        try std.testing.expectEqualStrings(want, r.cut(x.object.get("span").?));
+    }
+}
+
+test "rust.world memory that runs out ends the program, which is not what others can see of it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\extern "C" { fn abort() -> !; fn getpid() -> i32; }
+        \\fn out() -> i32 { unsafe { abort() } }
+        \\fn number() -> i32 { unsafe { getpid() } }
+        \\fn both() -> i32 { out(); number() }
+        \\fn run() -> i32 { 1 }
+    );
+    const said = try r.facts(a, "crate::both");
+    try std.testing.expect(std.mem.indexOf(u8, said, "reaches @out: abort, crate::out") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "reaches @number: process, crate::number") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "@out: process") == null);
+}
+
 test "rust.world what only a build with checks does is not counted in callees" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -231,8 +263,20 @@ test "rust.world associated types have refs, and the end of a type parameter is 
         \\trait Has { type Item; }
         \\fn one<T: Has>(x: &T::Item) -> &T::Item { x }
         \\fn two<T: Has<Item = i32>>(x: T) {}
+        \\trait Made { fn make() -> i32; }
+        \\trait Deep { type Item: Made; }
+        \\fn three<T: Deep>() -> i32 { T::Item::make() + <T as Deep>::Item::make() }
         \\fn run() -> i32 { 1 }
     );
+    {
+        const refs = (try r.item("crate::three")).get("refs").?.array.items;
+        var n: usize = 0;
+        for (refs) |x| {
+            try std.testing.expect(!std.mem.eql(u8, x.array.items[2].string, "unresolved"));
+            n += @intFromBool(std.mem.eql(u8, x.array.items[2].string, "crate::Deep::Item"));
+        }
+        try std.testing.expectEqual(2, n);
+    }
     for ([_]S{ "crate::one", "crate::two" }, [_]usize{ 2, 1 }) |id, times| {
         var n: usize = 0;
         for ((try r.item(id)).get("refs").?.array.items) |x| n += @intFromBool(std.mem.eql(u8, x.array.items[2].string, "crate::Has::Item"));
@@ -276,6 +320,28 @@ test "rust.world the checked bodies: one line each, with the types that they nam
         };
     }
     try std.testing.expect(body and data and kept);
+}
+
+test "rust.world the checked bodies say which trait an impl is for, where two have one name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try @import("../session.zig").Session.init(a, &.{});
+    var out: rust.mono.Product = .{};
+    const c = try rust.compile.add(&s, header ++ "mod a { pub trait T { fn f(&self) -> i32; } } mod b { pub trait T<X> { fn f(&self) -> X; } } struct P; impl a::T for P { fn f(&self) -> i32 { 1 } } mod other { use crate::b::T; impl T<i32> for crate::P { fn f(&self) -> i32 { 2 } } } impl P { fn g(&self) -> i32 { a::T::f(self) + b::T::f(self) } } fn run() -> i32 { P.g() }", &out, .rust2024, &.{});
+    var db = try s.queries(1);
+    var to: std.Io.Writer.Allocating = .init(a);
+    try @import("../world/graphs.zig").Graphs.write(a, c, &db, &to.writer);
+    const wanted = [_]S{
+        \\{"impl":"crate::<impl a::T for P>","trait":"crate::a::T","args":[{"adt":"crate::P","args":[]}],"for":{"adt":"crate::P","args":[]},"generics":[]}
+        ,
+        \\{"impl":"crate::other::<impl T<i32> for crate::P>","trait":"crate::b::T","args":[{"adt":"crate::P","args":[]},"i32"],"for":{"adt":"crate::P","args":[]},"generics":[]}
+        ,
+        \\{"impl":"crate::<impl P>","trait":null,"for":{"adt":"crate::P","args":[]},"generics":[]}
+        ,
+    };
+    for (wanted) |line| try std.testing.expectEqual(1, std.mem.count(u8, to.written(), line));
+    try std.testing.expectEqual(wanted.len, std.mem.count(u8, to.written(), "{\"impl\":"));
 }
 
 test "rust.world global assembly is one call" {

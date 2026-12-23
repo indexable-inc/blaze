@@ -29,8 +29,8 @@ const T = ty.Term;
 const A = std.mem.Allocator;
 
 /// A bit for each `symbols.Effect`.
-pub const Row = row.Row;
-pub const all: Row = row.all;
+pub const Row = @Int(.unsigned, std.enums.values(symbols.Effect).len);
+pub const all = std.math.maxInt(Row);
 /// `yes` can happen, and `perhaps` could.
 pub const Rows = struct { yes: Row = 0, perhaps: Row = 0 };
 
@@ -262,8 +262,8 @@ pub const Effects = struct {
         }
         try starts.append(e.a, e.edges.items.len);
         const out = try e.a.alloc(Rows, i);
-        const can = try settle(e.a, starts.items, e.edges.items, yes.items, 0);
-        const could = try settle(e.a, starts.items, e.edges.items, perhaps.items, 0);
+        const can = try settle(Row, e.a, starts.items, e.edges.items, yes.items, 0);
+        const could = try settle(Row, e.a, starts.items, e.edges.items, perhaps.items, 0);
         for (out, can, could) |*to, x, y| to.* = .{ .yes = x, .perhaps = y & ~x };
         return out;
     }
@@ -453,7 +453,7 @@ const One = struct {
         switch (rule) {
             .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .type_name, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .barrier, .vendor, .distance, .raw_equal, .three_way, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {},
             .valid => o.rows.yes |= bit(.panics),
-            .abort => o.rows.yes |= bit(.process),
+            .abort => o.rows.yes |= bit(.abort),
             // Only a constant asks the evaluator for memory; a program that runs never does.
             .heap => {},
             // What the C library computes is a number.

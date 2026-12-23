@@ -17,16 +17,21 @@ pub fn all(q: *Database.Worker, uses: *Uses) !void {
         for (0..t.len()) |i| {
             const p: Place = .{ .buffer = buffer, .node = @fromBackingInt(@as(u32, @intCast(i))) };
             switch (t.tag(p.node)) {
-                .ty_path => {
-                    const n = t.as(.ty_path, p.node).path;
+                inline .ty_path, .expr_path, .expr_struct, .pat_path, .pat_tuple_struct, .pat_struct => |tag| {
+                    const n = t.as(tag, p.node).path;
                     if (t.tag(n) != .path) continue;
                     const at: Place = .{ .buffer = buffer, .node = n };
                     const r = c.path(at) orelse continue;
-                    const segments = t.list(t.as(.path, n).segments);
+                    const x = t.as(.path, n);
+                    const segments = t.list(x.segments);
                     if (r.unresolved == 0 or segments.len == 0) continue;
                     const owner = c.owners.get(at) orelse continue;
-                    const token = @backingInt(t.token(segments[segments.len - 1]));
-                    if (try last(q, owner, buffer, at)) |d| try say(uses, buffer, token, d);
+                    // The body's own types say what the last word of a value is.
+                    const end = segments.len - @intFromBool(tag != .ty_path);
+                    for (@min(end, @max(segments.len - @min(r.unresolved, segments.len), x.trait_len))..end) |k| {
+                        const d = try nth(q, owner, at, k + 1) orelse break;
+                        try say(uses, buffer, @backingInt(t.token(segments[k])), d);
+                    }
                 },
                 .path => {
                     const r = c.path(p) orelse continue;
@@ -56,13 +61,13 @@ fn say(uses: *Uses, buffer: ids.Buffer, token: u32, d: Def) !void {
     try uses.word(buffer, token, d);
 }
 
-/// The item that the last word of a type's path names.
-fn last(q: *Database.Worker, owner: Def, buffer: ids.Buffer, at: Place) !?Def {
+/// The associated type that the first `len` words of a path name.
+fn nth(q: *Database.Worker, owner: Def, at: Place, len: usize) !?Def {
     // Another buffer means that a macro of the body gave it. The body's own types say what it is.
-    if (q.bufferOf(owner) != buffer) return null;
+    if (q.bufferOf(owner) != at.buffer) return null;
     // Lifetimes do not change which item it is, so all that are left out count as new.
     var c: Context = .{ .input = true };
-    const t = paths.path(q, owner, &c, at.node) catch |err| switch (err) {
+    const t = paths.pathTo(q, owner, &c, at.node, len) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
