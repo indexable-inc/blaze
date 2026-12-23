@@ -71,7 +71,7 @@ impl<'a> Tree<'a> {
     }
 
     pub fn entry<'b>(self, index: usize, buf: &'b mut [u8]) -> Result<Entry<'b>, Error> {
-        let raw = self.names.get(index, buf).map_err(Error::Column)?;
+        let raw = self.names.get(index, mut buf).map_err(Error::Column)?;
         let name = core::str::from_utf8(raw).map_err(|_| Error::Corrupt)?;
         Ok(Entry { name, child: *self.ids.get(index) })
     }
@@ -87,12 +87,12 @@ fn encode_tree(
     columns: &mut blaze_own::cap::Vec<u8>,
     record: &mut blaze_own::cap::Vec<u8>,
 ) -> Result<(), Error> using alloc: blaze_own::Alloc<'_> {
-    let n = blaze_columns::enc::front::encode_front(names, columns).map_err(Error::Names)?;
+    let n = blaze_columns::enc::front::encode_front(names, mut columns).map_err(Error::Names)?;
     let n = u32::try_from(n).map_err(|_| Error::Scratch)?;
-    blaze_columns::enc::encode_ids(children, columns).map_err(Error::Column)?;
+    blaze_columns::enc::encode_ids(children, mut columns).map_err(Error::Column)?;
     let len = columns.len().checked_add(HEADER + 4).ok_or(Error::Scratch)?;
     let len = u64::try_from(len).map_err(|_| Error::Scratch)?;
-    blaze_format_core::derive_record::write_preamble(record, TREE, 1, 0, len, SCHEMA)
+    blaze_format_core::derive_record::write_preamble(mut record, TREE, 1, 0, len, SCHEMA)
         .map_err(|_| Error::Scratch)?;
     record.try_extend_from_slice(&n.to_le_bytes()).map_err(|_| Error::Scratch)?;
     record.try_extend_from_slice(columns.as_slice()).map_err(|_| Error::Scratch)
@@ -195,15 +195,15 @@ impl Store<'_> {
         };
         let result = encoded.and_then(|()| self.publish(record.as_slice()));
         with alloc = erased.handle() {
-            columns.clear_and_free();
-            record.clear_and_free();
+            columns.free();
+            record.free();
         }
         result
     }
 
     pub fn get<'a>(self, id: &Digest, into: &'a mut Bytes<'_>) -> Result<Value<'a>, Error> {
         into.clear();
-        self.dir.read_all(self.cx, &object(id)?, into).map_err(Error::Fs)?;
+        self.dir.read_all(self.cx, &object(id)?, mut into).map_err(Error::Fs)?;
         decode(id, into.as_slice())
     }
 }
@@ -274,7 +274,8 @@ impl Store<'_> {
             }
             live.try_reserve(1).map_err(|_| Error::Scratch)?;
             live.insert(id);
-            if let Value::Tree(tree) = self.get(&id, &mut bytes)? {
+            let value = self.get(&id, &mut bytes)?;
+            if let Value::Tree(tree) = value {
                 for child in tree.ids.table() {
                     work.try_push(*child).map_err(|_| Error::Scratch)?;
                 }

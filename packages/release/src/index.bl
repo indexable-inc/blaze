@@ -1,7 +1,8 @@
 //! Resolve ordinary store trees one verified response at a time. Trees
 //! hold only references, so looking up a signature never reads a body.
 fn tree<'a>(id: &crate::Digest, bytes: &'a [u8]) -> Result<blaze_store::Tree<'a>, blaze_store::Error> {
-    match blaze_store::decode(id, bytes)? {
+    let value = blaze_store::decode(id, bytes)?;
+    match value {
         blaze_store::Value::Tree(value) => Ok(move value),
         blaze_store::Value::File(_) => Err(blaze_store::Error::Corrupt),
     }
