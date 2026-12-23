@@ -84,7 +84,7 @@ const Built = struct {
     /// Set with `error.Unchanged`.
     dir: S = "",
     alone: bool = false,
-    programs: []const S = &.{},
+    programs: @import("settled.zig").Programs = .{},
 };
 
 /// What `load` does beside loading.
@@ -187,7 +187,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
                 if (how.from == .built) {
                     how.from.built.dir = dir;
                     how.from.built.alone = file != null;
-                    how.from.built.programs = record.programs;
+                    how.from.built.programs = record.built;
                 }
                 return error.Unchanged;
             },
@@ -598,7 +598,7 @@ pub fn runTests(io: Io, given: BuildOptions, args: []const S, w: *Io.Writer) !u8
     for (made.programs) |file| {
         try w.print("running {s}\n", .{file});
         try w.flush();
-        const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir }, file, args);
+        const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started }, file, args);
         if (status == 0) status = said;
     }
     return status;
@@ -611,6 +611,8 @@ pub const Made = struct {
     dir: S = "",
     alone: bool = false,
     programs: []const S = &.{},
+    /// The package's own programs, which `programs` start when they are tests.
+    started: []const S = &.{},
     plan: ?session.Plan = null,
     times: Times = .{},
     library: ?*Library = null,
@@ -635,7 +637,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     const from: From = if (lib == null and o.output == null) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .from = from, .depth = .graph, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
-        if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs };
+        if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started };
         try notDone(a, w, "built", o.dir, err);
         return .{ .status = 2 };
     };
@@ -645,9 +647,11 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     if (l.report.status() != 0 and !o.each) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
     const clean = try cleanUnits(a, &l.package.plan, l.report.clean);
     var bins: std.ArrayList(usize) = .empty;
+    var starts = false;
     for (l.package.plan.units, 0..) |u, i| {
         if (u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
         if (o.bin) |name| if (!std.mem.eql(u8, name, u.target.name)) continue;
+        starts = starts or u.target.kind == .@"test";
         try bins.append(a, i);
     }
     if (bins.items.len == 0) {
@@ -656,21 +660,24 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         const none = o.tests and o.bin == null;
         return .{ .status = if (none) l.report.status() else 1, .plan = l.package.plan, .library = l.library };
     }
-    if (o.output != null and bins.items.len != 1) {
+    const asked = bins.items.len;
+    if (starts) for (l.package.plan.units, 0..) |u, i| if (u.target.kind == .bin and !u.harness) try bins.append(a, i);
+    if (o.output != null and asked != 1) {
         try w.writeAll("-o names one program, but the package has several: add --bin NAME\n");
         return .{ .status = 1, .library = l.library };
     }
     if (l.library) |x| if (x.dependencies) |*d| d.settle(general) catch |err| try w.print("the bodies of the dependencies stay in memory: {t}\n", .{err});
     var made: std.ArrayList(S) = .empty;
+    var started: std.ArrayList(S) = .empty;
     var times = l.times;
     var status = l.report.status();
     var stopped: std.ArrayList(report.Where) = .empty;
     var linked = false;
     var shelf: instances.Shelf = .{ .io = io, .home = home, .own = l.judged };
-    for (bins.items) |i| {
+    for (bins.items, 0..) |i, at| {
         if (o.each and !clean[i]) continue;
         const own = l.package.plan.units[i].target;
-        const name = if (o.tests) try testsOf(a, own) else own.name;
+        const name = if (l.package.plan.units[i].harness) try testsOf(a, own) else own.name;
         const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf) orelse {
             status = 2;
             continue;
@@ -679,20 +686,20 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         times.lower += p.lower_ns;
         times.native += p.native_ns;
         const start = now();
-        const out = o.output orelse blk: {
-            const dir = try std.fs.path.join(a, &.{ l.dir, "target", "blaze" });
-            try Io.Dir.cwd().createDirPath(io, dir);
+        const out = (if (at < asked) o.output else null) orelse blk: {
+            const file = try @import("../rust/package/units.zig").program(a, l.dir, name);
+            try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(file).?);
             // The package's own scripts and macros do not depend on what is in there.
             Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ l.dir, "target", "CACHEDIR.TAG" }), .data = "Signature: 8a477f597d28d172789f06886806bc55\n# blaze and cargo can make all of this again.\n", .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
-            break :blk try std.fs.path.join(a, &.{ dir, name });
+            break :blk file;
         };
         try p.image.write(a, io, out, p.product.entry, name);
         times.write += now() - start;
-        try made.append(a, out);
+        try (if (at < asked) &made else &started).append(a, out);
     }
     // Nobody notes the archives and the system's libraries that a script asked for.
-    if (status == 0 and !linked) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, made.items) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
-    return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times, .library = l.library };
+    if (status == 0 and !linked) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
+    return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
 
 /// The targets of `dir` whose tests their own `main` runs. We build none of them.
@@ -1001,6 +1008,98 @@ test "rust.check the words of run: grants beside those of a build" {
     try t.expectEqualStrings("x", o.read[0]);
     try t.expectEqualStrings("y", o.write[0]);
     for ([_][]const S{ &.{"--grant"}, &.{ "--grant", "all" }, &.{"--quiet"} }) |bad| try t.expectEqual(null, try RunOptions.parse(a, bad));
+}
+
+test "rust.check a test starts its package's programs, and they are as confined as it is" {
+    confined.supported() catch return error.SkipZigTest;
+    if (Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src/bin");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    // It stands for a test. The status is the number of the first line that went wrong.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\#![no_main]
+        \\unsafe extern "C" {
+        \\    fn fork() -> i32;
+        \\    fn execv(p: *const u8, args: *const *const u8) -> i32;
+        \\    fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
+        \\    fn getppid() -> i32;
+        \\    fn kill(pid: i32, signal: i32) -> i32;
+        \\    fn pause() -> i32;
+        \\    fn getenv(name: *const u8) -> *const u8;
+        \\    fn open(p: *const u8, flags: i32) -> i32;
+        \\    fn _exit(status: i32) -> !;
+        \\}
+        \\#[repr(C)] struct Args { program: *const u8, other: *const u8, outside: *const u8, end: *const u8 }
+        \\unsafe fn status(program: *const u8, args: *const Args) -> i32 {
+        \\    unsafe {
+        \\        let child = fork();
+        \\        if child < 0 { return -1; }
+        \\        if child == 0 { execv(program, args as *const *const u8); _exit(99); }
+        \\        let mut status = 0;
+        \\        if waitpid(child, &mut status, 0) != child { return -2; }
+        \\        status
+        \\    }
+        \\}
+        \\#[unsafe(no_mangle)] extern "C" fn main(n: i32, args: *const Args) -> i32 {
+        \\    unsafe {
+        \\        if n != 3 { return 100; }
+        \\        let helper = getenv(c"CARGO_BIN_EXE_helper".as_ptr() as *const u8);
+        \\        if helper as usize == 0 { return 1; }
+        \\        if status(helper, args) != 7 << 8 { return 2; }
+        \\        if status((*args).other, args) != 99 << 8 { return 3; }
+        \\        if kill(getppid(), 0) == 0 { return 4; }
+        \\        if open(c"Cargo.toml".as_ptr() as *const u8, 0) < 0 { return 5; }
+        \\        let child = fork();
+        \\        if child == 0 { pause(); _exit(0); }
+        \\        if kill(child, 9) != 0 { return 6; }
+        \\        let mut end = 0;
+        \\        if waitpid(child, &mut end, 0) != child || end != 9 { return 8; }
+        \\        42
+        \\    }
+        \\}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/bin/helper.rs", .data =
+        \\#![no_main]
+        \\unsafe extern "C" {
+        \\    fn creat(p: *const u8, mode: u32) -> i32;
+        \\    fn socket(a: i32, b: i32, c: i32) -> i32;
+        \\    fn bind(fd: i32, to: *const u32, len: u32) -> i32;
+        \\    fn calloc(n: usize, size: usize) -> *mut u32;
+        \\}
+        \\#[cfg(target_os = "macos")] const FAMILY: u32 = 0x210;
+        \\#[cfg(target_os = "linux")] const FAMILY: u32 = 2;
+        \\#[repr(C)] struct Args { program: *const u8, other: *const u8, outside: *const u8 }
+        \\#[unsafe(no_mangle)] extern "C" fn main(_: i32, args: *const Args) -> i32 {
+        \\    unsafe {
+        \\        if creat((*args).outside, 420) >= 0 { return 1; }
+        \\        let any = calloc(1, 16);
+        \\        *any = FAMILY;
+        \\        if bind(socket(2, 1, 0), any, 16) == 0 { return 2; }
+        \\        7
+        \\    }
+        \\}
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const outside = try std.fs.path.join(a, &.{ std.fs.path.dirname(root).?, "outside" });
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(0, try build(t.io, .{ .dir = root }, &out.writer));
+    const units = @import("../rust/package/units.zig");
+    const app = try units.program(a, root, "app");
+    const helper = try units.program(a, root, "helper");
+    // Before Linux 6.12 it cannot end what it started.
+    const all: u8 = if (builtin.os.tag == .linux and !@import("../rust/host/linux_rules.zig").scopes()) 6 else 42;
+    const other: S = if (builtin.os.tag == .macos) "/usr/bin/true" else "/bin/true";
+    try t.expectEqual(all, try confined.run(a, t.io, .{ .package = root, .test_of = &.{helper} }, app, &.{ other, outside }));
+    // A program that is no test starts nothing.
+    try t.expectEqual(1, try confined.run(a, t.io, .{ .package = root }, app, &.{ other, outside }));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "outside", .{}));
 }
 
 test "rust.check run builds a program and confines it" {

@@ -78,26 +78,41 @@ pub fn emit(a: A, nodes: []const m.Node, opts: m.Options) ![]const Unit {
     }
     for (nodes, state) |n, s| {
         if (!n.root) continue;
-        var active: std.StringHashMapUnmanaged(void) = .empty;
-        targets: for (n.pkg.targets) |t| {
+        var starts = false;
+        for (n.pkg.targets) |t| {
             switch (t.kind) {
                 .build => continue,
                 .lib, .proc_macro => if (!opts.testing or t.tests != .harness) continue,
-                .bin, .@"test" => if (opts.testing and t.tests != .harness) continue else if (t.required.len != 0) {
-                    if (active.count() == 0) {
-                        for (n.features) |feature| try active.put(a, feature, {});
-                    }
-                    for (t.required) |feature| {
-                        if (std.mem.findScalar(u8, feature, '/') != null) return error.DependencyRequiredFeature;
-                        if (!active.contains(feature)) continue :targets;
-                    }
-                },
+                .bin, .@"test" => if ((opts.testing and t.tests != .harness) or !try enabled(n, t)) continue,
             }
+            starts = starts or t.kind == .@"test";
             _ = try plan.add(n, t, s.script, if (t.kind == .bin or t.kind == .@"test") s.lib else null, opts.testing);
         }
+        // Tests in files of their own start the package's programs.
+        if (opts.testing and starts) for (n.pkg.targets) |t| if (t.kind == .bin and try enabled(n, t)) {
+            _ = try plan.add(n, t, s.script, s.lib, false);
+        };
     }
     return plan.units.items;
 }
+
+/// Whether the package has the features that the target asks for.
+fn enabled(n: m.Node, t: m.Target) !bool {
+    for (t.required) |feature| {
+        if (std.mem.findScalar(u8, feature, '/') != null) return error.DependencyRequiredFeature;
+        for (n.features) |f| {
+            if (std.mem.eql(u8, f, feature)) break;
+        } else return false;
+    }
+    return true;
+}
+
+/// Where a build writes the program `name` of the package in `dir`.
+pub fn program(a: A, dir: S, name: S) !S {
+    return std.fs.path.join(a, &.{ dir, "target", "blaze", name });
+}
+/// With a program's name after it: what tells a test where that program is, as it is compiled and as it runs.
+pub const program_env = "CARGO_BIN_EXE_";
 
 fn normalized(a: A, name: S) !S {
     if (std.mem.findScalar(u8, name, '-') == null) return name;
@@ -157,6 +172,9 @@ const Plan = struct {
         try env.appendSlice(a, n.pkg.env);
         try env.append(a, .{ .name = "CARGO_CRATE_NAME", .value = name });
         if (t.kind == .bin) try env.append(a, .{ .name = "CARGO_BIN_NAME", .value = t.name });
+        if (t.kind == .@"test") for (n.pkg.targets) |p| if (p.kind == .bin and try enabled(n, p)) {
+            try env.append(a, .{ .name = try std.mem.concat(a, u8, &.{ program_env, p.name }), .value = try program(a, n.pkg.dir, p.name) });
+        };
         if (n.root) try env.append(a, .{ .name = "CARGO_PRIMARY_PACKAGE", .value = "1" });
         var flags: std.ArrayList(S) = .empty;
         for (try cfg.flags(triple, if (host) .host else .target)) |flag| if (host or (self.opts.profile.has(flag) and n.checks.has(flag))) try flags.append(a, flag);
@@ -287,6 +305,19 @@ test "rust.package units order scripts, libraries, binaries and dev cycles" {
     const tests = try emit(a, &nodes, .{ .testing = true });
     try expect(tests.len == 5 and tests[4].harness);
     try std.testing.expectEqualStrings("tool_impl", tests[4].dependencies[0].extern_name);
+    // A test in a file of its own also needs the programs that it can start, and is told where they are.
+    const targets = nodes[0].pkg.targets;
+    nodes[0].pkg.targets = try std.mem.concat(a, m.Target, &.{ targets, &.{.{ .kind = .@"test", .name = "cli", .path = "tests/cli.rs" }} });
+    const starting = try emit(a, &nodes, .{ .testing = true });
+    nodes[0].pkg.targets = targets;
+    try expect(starting.len == 7 and starting[5].target.kind == .@"test" and starting[6].target.kind == .bin and !starting[6].harness);
+    var told: usize = 0;
+    for (starting[5].env) |v| if (std.mem.startsWith(u8, v.name, program_env)) {
+        try std.testing.expectEqualStrings(program_env ++ "run-app", v.name);
+        try std.testing.expectEqualStrings(try program(a, "app", "run-app"), v.value);
+        told += 1;
+    };
+    try expect(told == 1);
     nodes[0].pkg.deps = &.{ nodes[0].pkg.deps[0], .{ .name = "tool", .package = "tool", .renamed = true, .kind = .dev } };
     try std.testing.expectEqualStrings("tool", (try emit(a, &nodes, .{ .testing = true }))[4].dependencies[0].extern_name);
     nodes[1].pkg.deps = &.{.{ .name = "app", .package = "app" }};

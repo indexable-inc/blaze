@@ -48,11 +48,19 @@ pub fn supported() bool {
     return version() >= 3;
 }
 
+/// Whether signals can stay among the processes of one confinement.
+pub fn scopes() bool {
+    return version() >= 6;
+}
+
 pub const Landlock = union(enum) { done, failed: struct { step: Step, result: usize } };
-/// Confines the calling thread for good. Only system calls, as after a fork no other code is safe.
-pub fn landlock(grants: []const Grant) Landlock {
-    const handled: u64 = Rights.all;
-    const set = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&handled), @sizeOf(u64), 0);
+/// Confines the calling thread for good. Only system calls, as after a fork no other code is safe. With `scoped`, which
+/// needs `scopes()`, it and what it starts signal only each other.
+pub fn landlock(grants: []const Grant, scoped: bool) Landlock {
+    const signals = 1 << 1;
+    // Files, the network, and what stays inside. An older kernel only knows the first.
+    const handled = [3]u64{ Rights.all, 0, signals };
+    const set = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&handled), if (scoped) @sizeOf([3]u64) else @sizeOf(u64), 0);
     if (linux.errno(set) != .SUCCESS) return .{ .failed = .{ .step = .rules, .result = set } };
     for (grants) |g| {
         // The kernel refuses the rights of a directory on a file.
@@ -168,6 +176,8 @@ const asked =
     \\stat lstat newfstatat statx access faccessat faccessat2 readlink readlinkat chdir
     \\chmod fchmodat fchmodat2 utimensat kill tkill tgkill execve
 ;
+/// The flags of `clone` for a new view of the system.
+pub const namespaces = 0x7E020000;
 /// Of a build script or a macro. Without `forks` it can only become another program that its grants let it start.
 pub fn guest(a: A, forks: bool) ![]const Filter {
     var out: std.ArrayList(Filter) = .empty;
@@ -176,7 +186,6 @@ pub fn guest(a: A, forks: bool) ![]const Filter {
     try each(a, &out, asked, .ask);
     // The supervisor counts them.
     if (forks) try each(a, &out, "fork vfork", .ask);
-    const namespaces = 0x7E020000;
     const foreign_rights = 0o6000;
     const path: u32 = @bitCast(linux.O{ .PATH = true });
     // Both hide their flags in memory, and libc knows how to do without them.

@@ -391,7 +391,7 @@ fn readText(pid: u32, from: u64, to: *[4096]u8) ?[:0]const u8 {
 pub const Ends = struct { tell: Fd, hear: Fd };
 /// In the child, which leads a session: confined when it returns. `null`: no failure. Only system calls.
 pub fn enter(grants: []const rules.Grant, program: []const rules.Filter, ends: Ends) ?rules.Step {
-    switch (rules.landlock(grants)) {
+    switch (rules.landlock(grants, false)) {
         .done => {},
         .failed => |f| return f.step,
     }
