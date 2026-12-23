@@ -806,6 +806,34 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) 
     return made.status;
 }
 
+const grants = @import("grants.zig");
+
+const Permissions = struct {
+    read: std.ArrayList(S) = .empty,
+    write: std.ArrayList(S) = .empty,
+    env: std.ArrayList(S) = .empty,
+    net: bool = false,
+    stdin: bool = false,
+
+    fn add(self: *Permissions, a: A, grant: grants.Grant) !void {
+        switch (grant) {
+            .net => self.net = true,
+            .stdin => self.stdin = true,
+            .read => |path_name| try self.read.append(a, path_name),
+            .write => |path_name| try self.write.append(a, path_name),
+            .env => |name| try self.env.append(a, name),
+        }
+    }
+
+    fn apply(self: Permissions, o: *RunOptions) void {
+        o.read = self.read.items;
+        o.write = self.write.items;
+        o.env = self.env.items;
+        o.net = self.net;
+        o.stdin = self.stdin;
+    }
+};
+
 /// `blaze run`'s words before `--`: those of a build, and what the program is given.
 pub const RunOptions = struct {
     input: ?S = null,
@@ -826,9 +854,7 @@ pub const RunOptions = struct {
     /// Null when the words do not fit.
     pub fn parse(a: A, args: []const S) !?RunOptions {
         var rest: std.ArrayList(S) = .empty;
-        var read: std.ArrayList(S) = .empty;
-        var write: std.ArrayList(S) = .empty;
-        var env: std.ArrayList(S) = .empty;
+        var permissions: Permissions = .{};
         var limits: std.ArrayList(caps.Limit) = .empty;
         var caps_default: ?u16 = null;
         var o: RunOptions = .{ .build = .{} };
@@ -858,18 +884,10 @@ pub const RunOptions = struct {
                     try limits.append(a, limit);
                 },
                 .@"--use-grants" => o.saved = if (o.saved) return null else true,
-                .@"--grant" => switch (@import("grants.zig").parse(words.next() orelse return null) orelse return null) {
-                    .net => o.net = true,
-                    .stdin => o.stdin = true,
-                    .read => |granted| try read.append(a, granted),
-                    .write => |granted| try write.append(a, granted),
-                    .env => |granted| try env.append(a, granted),
-                },
+                .@"--grant" => try permissions.add(a, grants.parse(words.next() orelse return null) orelse return null),
             }
         }
-        o.read = read.items;
-        o.write = write.items;
-        o.env = env.items;
+        permissions.apply(&o);
         if (o.saved and (o.net or o.stdin or o.read.len != 0 or o.write.len != 0 or o.env.len != 0 or o.member != null)) return null;
         o.build = BuildOptions.parseArgs(rest.items, o.member == null) orelse return null;
         if (o.build.profile != null) return null;
@@ -883,15 +901,10 @@ pub const RunOptions = struct {
         if (!std.fs.path.isAbsolute(home)) return error.ExpectedAbsoluteHome;
         const file_name = try std.fs.path.join(a, &.{ home, ".blaze", "grants.bl" });
         const bytes = try Io.Dir.cwd().readFileAlloc(io, file_name, a, .limited(64 * 1024));
-        const selected = try @import("grants.zig").select(a, bytes, name, o.build.dir, o.build.bin orelse return error.MissingPinnedBinary);
-        var flags: std.ArrayList(S) = .empty;
-        for (selected) |item| try flags.appendSlice(a, &.{ "--grant", item });
-        const options = try parse(a, flags.items) orelse return error.InvalidGrant;
-        o.read = options.read;
-        o.write = options.write;
-        o.net = options.net;
-        o.env = options.env;
-        o.stdin = options.stdin;
+        const selected = try grants.select(a, bytes, name, o.build.dir, o.build.bin orelse return error.MissingPinnedBinary);
+        var permissions: Permissions = .{};
+        for (selected) |grant| try permissions.add(a, grant);
+        permissions.apply(o);
         o.saved = false;
     }
 };
