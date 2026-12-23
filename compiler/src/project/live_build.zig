@@ -11,6 +11,8 @@ const executable = @import("../codegen/executable.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 const sources = @import("sources");
+const Rows = @import("rows.zig").Rows;
+const Source = @import("../rust/live_source.zig").Source;
 
 // The session root cannot open files. Only dependency modules have this reader.
 fn embedded(_: A, path: S) !S {
@@ -92,7 +94,67 @@ pub const Base = struct {
     }
 };
 
-pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: *mono.Product, dir: S, path: S, cli: bool) ![]const Fault {
+pub const Repairs = struct {
+    rows: *Rows,
+    input: S,
+    src: Source,
+    retry_temporary: bool,
+
+    // Edits use half-open ranges. Even their end may be at the end of
+    // the input. A replacement must stay on one side of the result binding.
+    fn local(r: Repairs, edit: *check.Edit, imports: bool) bool {
+        if (!std.mem.eql(u8, edit.file, "src/main.rs") or edit.start > edit.end) return false;
+        const i = r.src.starts.len - 1;
+        const first: usize = r.src.starts[i];
+        const split = first + r.src.ranges[i].split;
+        const inserted = r.src.ranges[i].inserted;
+        if (imports and edit.start == edit.end and edit.start < first) {
+            // A method's trait import was tried at the enclosing brace.
+            edit.start = 0;
+            edit.end = 0;
+        } else {
+            const base = if (edit.start >= split + inserted) first + inserted else if (edit.end <= split) first else return false;
+            if (edit.start < base or edit.end > base + r.input.len) return false;
+            edit.start -= base;
+            edit.end -= base;
+        }
+        edit.original = r.input;
+        return true;
+    }
+
+    fn collect(r: Repairs, a: A, result: check.Report, db: *const @import("../rust/session.zig").Database) !void {
+        const cell = r.rows.cell orelse return;
+        const i = r.src.starts.len - 1;
+        const start: usize = r.src.starts[i];
+        var trials: Rows = .{ .a = a, .cell = .{
+            .start = start,
+            .end = start + r.input.len + r.src.ranges[i].inserted,
+            .limit = cell.limit,
+            .enabled = cell.enabled,
+        } };
+        var log = std.Io.Writer.Allocating.init(a);
+        try report.diagnose(a, &log.writer, ".", "session", result, &trials, db);
+        r.rows.tried = trials.tried;
+        for (trials.items.items) |row| {
+            var fixes: std.ArrayList(check.Fix) = .empty;
+            next: for (row.fixes) |fix| {
+                if (fix.outcome == .untried) continue;
+                const edits = try a.dupe(check.Edit, fix.edits);
+                for (edits) |*edit| if (!r.local(edit, fix.producer == .imports)) continue :next;
+                var mapped = fix;
+                mapped.edits = edits;
+                try fixes.append(a, mapped);
+            }
+            if (fixes.items.len != 0) {
+                var mapped = row;
+                mapped.fixes = fixes.items;
+                try r.rows.add(mapped);
+            }
+        }
+    }
+};
+
+pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: *mono.Product, dir: S, path: S, cli: bool, repairs: ?Repairs) ![]const Fault {
     if (source.len > 64 << 20) return error.SessionTooLarge;
     if (executable.Target.host != .aarch64_macos) return error.GapModuleTarget;
     var front = try lib.program(a, backing);
@@ -143,7 +205,13 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
     const roots = try a.alloc(check.Root, front.crates.items.len - first);
     for (roots, front.crates.items[first..]) |*target, crate| target.* = .{ .crate = crate };
     const result = try check.program(a, backing, &db, roots, .{}, null, .graph, null);
-    if (result.status() != 0) return diagnostics(a, root, result);
+    if (result.status() != 0) {
+        const errors = try diagnostics(a, root, result);
+        if (repairs) |r| {
+            if (!r.retry_temporary or !errors[0].temporary) try r.collect(a, result, &db);
+        }
+        return errors;
+    }
     out.bytes = source.len;
     mono.fromDatabase(a, &db, root, null, out, null) catch |err| {
         const why = out.fault orelse return err;
@@ -161,4 +229,26 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
     defer image.deinit(a);
     try executable.writeCell(&image, a, io, path, out.entry);
     return &.{};
+}
+
+test "rust.live repairs map both sides of result binding and reject edits to earlier cells" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = "let y = x; f(y)";
+    const src = try @import("../rust/live_source.zig").generateCli(a, &.{ "let x = 1;", input }, "", &.{});
+    var rows: Rows = .{ .a = a };
+    const repairs: Repairs = .{ .rows = &rows, .input = input, .src = src, .retry_temporary = false };
+    for ([_]S{ "x;", "f(y)" }) |part| {
+        const start = std.mem.lastIndexOf(u8, src.text, part) orelse return error.TestUnexpectedResult;
+        var edit: check.Edit = .{ .file = "src/main.rs", .start = start, .end = start + part.len, .text = "" };
+        try t.expect(repairs.local(&edit, false));
+        try t.expectEqualStrings(input, edit.original);
+        try t.expectEqualStrings(part, edit.original[edit.start..edit.end]);
+    }
+    var earlier: check.Edit = .{ .file = "src/main.rs", .start = src.starts[0], .end = src.starts[0], .text = "mut " };
+    try t.expect(!repairs.local(&earlier, false));
+    var spanning: check.Edit = .{ .file = "src/main.rs", .start = src.starts[1], .end = src.starts[1] + src.ranges[1].split + src.ranges[1].inserted, .text = "" };
+    try t.expect(!repairs.local(&spanning, false));
 }

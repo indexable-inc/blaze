@@ -64,6 +64,8 @@ pub const Session = struct {
     /// A private directory for this session. The caller removes it after host exit.
     dir: S,
     cli: bool = false,
+    /// Optional repair budget and owned results for the next proposal only.
+    rows: ?*@import("rows.zig").Rows = null,
     serial: u64 = 0,
     current: ?State = null,
     // Match the host's retained parents. The first parent is the empty session.
@@ -125,6 +127,8 @@ pub const Session = struct {
     /// Ready metadata lives until abandoned or superseded by a commit. Faults
     /// last until the next proposal. No allocation is needed after execution.
     pub fn add(s: *Session, input: S) !Proposal {
+        const rows = s.rows;
+        s.rows = null;
         if (s.pending != null) return error.CellPending;
         var memory = Arena.init(s.backing);
         errdefer memory.deinit();
@@ -169,9 +173,11 @@ pub const Session = struct {
             var plan: cell.Cell = .{ .before = before, .fallible = s.cli };
             var product: @import("../rust/mono/mod.zig").Product = .{ .cell = &plan };
             if (s.base == null) s.base = try driver.Base.open(s.backing, s.io);
-            const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path, s.cli);
+            const retry_temporary = !transient[old] and src.result != null;
+            const repairs: ?driver.Repairs = if (rows) |dest| .{ .rows = dest, .input = input, .src = src, .retry_temporary = retry_temporary } else null;
+            const errors = try driver.build(&s.base.?.lib, temp, s.backing, s.io, src.text, &product, s.dir, path, s.cli, repairs);
             if (errors.len != 0) {
-                if (!transient[old] and src.result != null and errors[0].temporary) {
+                if (retry_temporary and errors[0].temporary) {
                     transient[old] = true;
                     continue;
                 }
