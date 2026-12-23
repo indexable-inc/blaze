@@ -123,12 +123,10 @@ fn Emit(comptime R: type) type {
     };
 }
 
-/// Counts the bits of an odd width in the integer that stores it.
+/// Counts the bits of an odd or narrow width in an integer that machines count in. `ir/opt/bit_count.zig` knows its form.
 fn count(r: anytype, block: *g.BlockInfo, op: Op, x: g.Operand, info: Int, dest: T) !g.Rvalue {
-    const size = std.math.ceilPowerOfTwoAssert(u8, @max(8, info.bits));
+    const size = std.math.ceilPowerOfTwoAssert(u8, @max(32, info.bits));
     const word: T = switch (size) {
-        8 => .prim(.u8),
-        16 => .prim(.u16),
         32 => .prim(.u32),
         64 => .prim(.u64),
         128 => .prim(.u128),
@@ -154,7 +152,8 @@ fn count(r: anytype, block: *g.BlockInfo, op: Op, x: g.Operand, info: Int, dest:
 pub fn lower(r: anytype, block: *g.BlockInfo, op: Op, args: []const g.Operand, t: T, dest: T) !g.Rvalue {
     const info = try int(r.ts, t);
     const saturating = op == .saturating_add or op == .saturating_sub;
-    if (!saturating and r.ts.tag(t) == .arbitrary_int) return count(r, block, op, args[0], info, dest);
+    const counts = op == .count_ones or op == .leading_zeros or op == .trailing_zeros;
+    if (!saturating and r.ts.tag(t) == .arbitrary_int or counts and info.bits < 32) return count(r, block, op, args[0], info, dest);
     // Counts and rotations are the same for either sign.
     const e: Emit(@TypeOf(r)) = .{ .r = r, .block = block, .t = if (saturating) t else info.unsigned, .width = info.bits };
     const x = if (e.t == t) args[0] else try e.cast(e.t, args[0]);

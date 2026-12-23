@@ -721,3 +721,36 @@ test "hot layout keeps loop body contiguous after header before post-loop exit a
     try t.expectEqual(Op.ret, f.terminator(3).op);
     try t.expect(!try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, &.{}));
 }
+
+test "a branch that says a proof removes the same check after it, then itself" {
+    const a = std.testing.allocator;
+    for ([_]enum { proved, tested, silent }{ .proved, .tested, .silent }, [_]usize{ 0, 1, 1 }) |kind, left| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "proof", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const said = try b.createBlock();
+        const inside = try b.createBlock();
+        const away = try b.createBlock();
+        const outside = try b.createBlock();
+        b.switchToBlock(entry);
+        const i = try b.param(0);
+        const n = try b.param(1);
+        if (kind == .silent) try b.jump(said) else try b.branch(try b.cmp(.cmp_ult, i, n), said, away);
+        b.switchToBlock(said);
+        try b.branch(try b.cmp(.cmp_ult, i, n), inside, outside);
+        b.switchToBlock(inside);
+        try b.ret(try b.sub(n, i));
+        b.switchToBlock(away);
+        if (kind == .proved) try b.never() else try b.trap();
+        b.switchToBlock(outside);
+        try b.trap();
+        _ = try m.addFunction(a, try b.finish());
+        _ = try opt.optimizeModule(a, &m);
+        try opt.validateModule(a, &m);
+        const ops = m.functions.items[0].insts.items(.op);
+        try std.testing.expectEqual(left, std.mem.countScalar(Op, ops, .branch));
+        try std.testing.expectEqual(left, std.mem.countScalar(Op, ops, .trap));
+    }
+}
