@@ -34,6 +34,7 @@ const Pending = struct {
     /// What the path means, if that is known. The call waits for another reason: a builtin reads what
     /// another call is still to declare, as `global_asm!(m!())` does, or the walk is `deep`.
     target: ?Def = null,
+    eager_discovery: bool = false,
 };
 /// A chain of calls this long goes on from the queue, so that the crate's limit bounds it and not the stack.
 const deep = 256;
@@ -127,7 +128,18 @@ fn discover(w: *Walk, discovered: *List(Pending)) !bool {
         slot.*.?.target = r.def;
         try discovered.append(c.work, slot.*.?);
     }
-    if (before == discovered.items.len) return false;
+    if (before == discovered.items.len) {
+        // An already resolved builtin can still be waiting for an argument.
+        // Give it one final pass with the settled module names.
+        var again = false;
+        for (w.pending.items) |*slot| if (slot.*) |*call| {
+            if (call.target != null and !call.eager_discovery) {
+                call.eager_discovery = true;
+                again = true;
+            }
+        };
+        return again;
+    }
     if (w.boundary == .none) c.invalidateFound();
     return true;
 }
@@ -744,11 +756,17 @@ const Walk = struct {
             try w.calls.append(c.work, .{ .snapshot = call.snapshot, .ctx = call.ctx, .call = try proc.function(c, d, p, x.args) });
             return true;
         }
-        const tokens = invoke(c, d, p, x.args, call.ctx.scope) catch |err| {
-            if (err == error.UnresolvedEagerMacro) return false;
-            try rejected(c, d, p, err);
-            return true;
+        const tokens = blk: {
+            const previous = c.eager_discovery;
+            c.eager_discovery = call.eager_discovery;
+            defer c.eager_discovery = previous;
+            break :blk invoke(c, d, p, x.args, call.ctx.scope) catch |err| {
+                if (err == error.UnresolvedEagerMacro) return false;
+                try rejected(c, d, p, err);
+                return true;
+            };
         };
+        if (call.eager_discovery and w.boundary == .none) c.invalidateFound();
         try w.output(call.ctx, p, tokens);
         return true;
     }
