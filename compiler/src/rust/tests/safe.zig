@@ -144,6 +144,8 @@ test "rust.ext_safe a match on a finite enum names every variant" {
 
 test "rust.ext_safe arithmetic and indexing are proved or refused" {
     const accepted = [_][]const u8{
+        "fn f(s: &[u8; 16], i: usize) -> u8 { s[(i & 15) ^ 9] }",
+        "fn f(x: u8, y: u8) -> u8 { ((x & 63) ^ (y & 127)) + 128 }",
         "fn f(a: u8, b: u8) -> u8 { if a < 100 && b < 100 { a + b } else { 0 } }",
         "fn f(a: usize, b: usize) -> usize { if b <= a { a - b } else { b - a } }",
         "fn f(a: u32, b: u32) -> u32 { if b == 0 { return 0; } a / b + 0 }",
@@ -165,6 +167,7 @@ test "rust.ext_safe arithmetic and indexing are proved or refused" {
         .{ "fn f(a: u32, b: u32) -> u32 { a / b }", "divisor_may_be_zero" },
         .{ "fn f(a: i32, b: i32) -> i32 { if b != 0 { a / b } else { 0 } }", "arithmetic_may_overflow" },
         .{ "fn f(s: &[u8], i: usize) -> u8 { s[i] }", "index_may_be_outside" },
+        .{ "fn f(s: &[u8; 15], i: usize) -> u8 { s[(i & 15) ^ 9] }", "index_may_be_outside" },
         .{ "fn f(s: &[u8], i: usize) -> u8 { if i <= s.len() { s[i] } else { 0 } }", "index_may_be_outside" },
         .{ "fn f(s: &[u8], mut i: usize) -> u8 { if i < s.len() { i += 1; s[i] } else { 0 } }", "index_may_be_outside" },
         .{ "fn f(s: &[u8]) -> u8 { let mut i = 0; let mut n = 0; while i < 10 { n = s[i]; i += 1; } n }", "index_may_be_outside" },
@@ -623,4 +626,15 @@ test "rust.safety a function that became unsafe in 2024 is called as before by o
     try each(.rust2015, &older);
     try each(.rust2021, &older);
     try each(.rust2024, &.{.{ src ++ "fn f() { late() }", "needs_unsafe" }});
+}
+
+test "rust.contracts only a proved return bound removes caller arithmetic checks" {
+    const caller =
+        \\fn caller(n: u8) -> u8 { small(n) + 1 }
+        \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
+    ;
+    try each(.blaze, &.{
+        .{ caller ++ "#[blaze::ensures(|out| *out < 10)] fn small(n: u8) -> u8 { n % 10 }", null },
+        .{ caller ++ "#[blaze::ensures(|out| *out < 10)] fn small(n: u8) -> u8 { n }", "arithmetic_may_overflow" },
+    });
 }

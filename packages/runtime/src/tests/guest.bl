@@ -6,9 +6,9 @@
 
 use std::time::Duration;
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control};
+use super::control_case;
 use blaze_wire::{self as wire, Answer, HostTable, code};
 use crate::{
     Plant,
@@ -252,7 +252,7 @@ fn inside(at: usize, len: usize) -> bool {
 /// Every call is answered with the code an independent reading of the wire says, and the
 /// simulated standard output holds exactly the bytes of the writes that were in range to a
 /// known stream.
-fn run(calls: &Vec<Call>, plant: Plant) -> Result<(), String> {
+fn run(calls: &Vec<Call>, plant: Plant) -> Result<(), Broke> {
     let io = super::world(9, Plant::None);
     // The host's plant is its own (`Hosting`'s), carried here by any plant the control sets.
     let hosting = match plant {
@@ -307,12 +307,12 @@ fn run(calls: &Vec<Call>, plant: Plant) -> Result<(), String> {
             }
         };
         if answer.code != expected {
-            return Err(format!("{call:?} answered {answer:?}, and the wire says code {expected}"));
+            return Err(Broke::Oracle(format!("{call:?} answered {answer:?}, and the wire says code {expected}")));
         }
     }
     let written = io.script(|host| host.out.clone()).unwrap_or_default();
     if written != out {
-        return Err(format!("standard output holds {} bytes; the in-range writes were {}", written.len(), out.len()));
+        return Err(Broke::Oracle(format!("standard output holds {} bytes; the in-range writes were {}", written.len(), out.len())));
     }
     Ok(())
 }
@@ -320,11 +320,11 @@ fn run(calls: &Vec<Call>, plant: Plant) -> Result<(), String> {
 /// The invariant: the hosted world refuses every hostile guest call (including unknown streams, out-of-bounds ranges, and invalid escapes) with a typed error without corrupting host state.
 #[test]
 fn a_hostile_programs_calls_are_each_refused_with_a_typed_answer() {
-    blaze_sim::check(Config::cases(300), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(300), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_host_that_takes_an_unknown_stream() {
     // `OffersIgnored` stands for the host's own plant (see `run`): a handle not checked.
-    control(Plant::OffersIgnored, plan, run);
+    control_case(Plant::OffersIgnored, plan, run);
 }

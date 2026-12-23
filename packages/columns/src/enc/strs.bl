@@ -26,7 +26,7 @@
 //! tie going to the earlier of [`StrScheme::ALL`]; then only the winner is encoded.
 
 use blaze_int::Int;
-use blaze_column_codec::Dict;
+use crate::Dict;
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
 use super::block::GetCost;
@@ -204,7 +204,7 @@ pub fn encode_strs(
 using alloc: Alloc<'_> {
     let count = len32(strs.len(), "a string column")?;
     let start = out.len();
-    let codes_policy = IntPolicy { max_get: policy.max_get, dict: DictUse::Never, only: None };
+    let codes_policy = IntPolicy { max_get: policy.max_get.min(GetCost::Log), dict: DictUse::Never, only: None };
     let wants_dict = !matches!(policy.only, Some(StrScheme::Plain | StrScheme::Fsst));
     let mut dict = Dict::<u32, &[u8], Alloc<'_>>::new_in(alloc);
     if wants_dict {
@@ -312,24 +312,32 @@ impl<'a> Flat<'a> {
             return Err(corrupt("offsets of another size or count", offsets_at));
         }
         let data_at = offsets_at + size;
-        let past_end = || corrupt("strings past the column's end", data_at);
-        let Ok(data_len) = usize::try_from(offsets.get(n)) else { return Err(past_end()) };
-        let end = data_at.checked_add(data_len).ok_or_else(past_end)?;
-        let data = bytes.get(data_at..end).ok_or_else(past_end)?;
-        Ok((Flat { offsets, bytes: data, fsst }, end))
+        if offsets.get(0) != 0 {
+            return Err(corrupt("a nonzero first string offset", offsets_at));
+        }
+        let mut start = data_at;
+        for i in 1..=n {
+            let end = usize::try_from(offsets.get(i)).ok().and_then(|off| data_at.checked_add(off))
+                .ok_or(corrupt("a string offset past the address space", offsets_at))?;
+            let row = bytes.get(start..end).ok_or(corrupt("invalid string offsets", offsets_at))?;
+            if let Some(decoder) = &fsst {
+                decoder.check(row, at + start)?;
+            }
+            start = end;
+        }
+        let data = bytes.get(data_at..start).ok_or(corrupt("missing string data", data_at))?;
+        Ok((Flat { offsets, bytes: data, fsst }, start))
     }
 
     pub fn len(&self) -> usize {
         self.offsets.len() - 1
     }
 
-    /// Where string `i`'s bytes or codes are, clamped inside them.
+    /// Where string `i`'s bytes or codes are.
     #[inline(always)]
     fn range(&self, i: usize) -> Option<&'a [u8]> {
-        let clamp = |v: u64| usize::try_from(v).unwrap_or(usize::MAX).min(self.bytes.len());
         let (start, end) = self.offsets.offsets(i);
-        let end = clamp(end);
-        self.bytes.get(clamp(start).min(end)..end)
+        self.bytes.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
     }
 
     /// The buffer string `i` may need, or zero for an absent row.
@@ -349,7 +357,7 @@ impl<'a> Flat<'a> {
         match &self.fsst {
             None => Ok(bytes),
             Some(decoder) => {
-                let n = decoder.decode(bytes, buf, i)?;
+                let n = decoder.decode_checked(bytes, buf, i)?;
                 buf.get(..n).ok_or(EncError::Buffer { index: i, need: n, have: buf.len() })
             }
         }
@@ -377,9 +385,10 @@ impl<'a> StrView<'a> {
                 }
                 let encoded = rest.get(size..).ok_or(EncError::Corrupt { what: "missing dictionary codes", at: 9 + size })?;
                 let (codes, codes_size) = IntView::open_at(encoded, 9 + size)?;
-                if codes.len() != n || (strings.len() == 0 && n > 0) {
+                if codes.len() != n {
                     return Err(EncError::Corrupt { what: "a dictionary's codes of another count", at: 1 });
                 }
+                codes.check_codes(strings.len(), 9 + size)?;
                 (StrView::Dict { strings, codes }, 9 + size + codes_size)
             }
             _ => {
@@ -414,8 +423,8 @@ impl<'a> StrView<'a> {
         match self {
             StrView::Flat(flat) => Some((flat, i)),
             StrView::Dict { strings, codes } => {
-                let code = usize::try_from(codes.get(i)).unwrap_or(usize::MAX).min(strings.len().saturating_sub(1));
-                Some((strings, code))
+                let code = usize::try_from(codes.get(i)).ok()?;
+                (code < strings.len()).then_some((strings, code))
             }
         }
     }
@@ -437,8 +446,41 @@ impl<'a> StrView<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EncError, Flat, IntPolicy, IntView, StrView, encode_ints, fsst, fsst_estimate, write_fsst};
+    use super::{EncError, Flat, IntPolicy, IntView, Output, StrView, encode_ints, fsst, fsst_estimate, patch32, write_fsst};
     use crate::enc::tests::{buffer, global};
+
+    #[test]
+    fn opening_checks_each_offset_and_each_symbol_within_its_row() {
+        for (ends, codes) in [
+            ([2, 2, 2], [255, 1]),
+            ([0, 3, 2], [255, 1]),
+            ([0, 1, 2], [255, 1]),
+            ([0, 0, 2], [0, 0]),
+        ] {
+            let mut data = buffer();
+            with alloc = global() {
+                // Two rows, empty symbol table. Only escapes are legal.
+                data.put(&[super::KIND_FSST, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+                let offsets = encode_ints(&ends, IntPolicy::CONSTANT, &mut *data).unwrap();
+                patch32(&mut data, 9, u32::try_from(offsets.bytes).unwrap()).unwrap();
+                data.put(&codes).unwrap();
+            };
+            assert!(matches!(StrView::open(&data), Err(EncError::Corrupt { .. })));
+        }
+    }
+
+    #[test]
+    fn opening_refuses_a_code_past_the_strings() {
+        let mut data = buffer();
+        with alloc = global() {
+            data.put(&[super::KIND_DICT, 1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+            super::write_plain(&[b"x"], &mut *data).unwrap();
+            let size = u32::try_from(data.len() - 9).unwrap();
+            patch32(&mut data, 5, size).unwrap();
+            encode_ints(&[1], IntPolicy::CONSTANT, &mut *data).unwrap();
+        };
+        assert!(matches!(StrView::open(&data), Err(EncError::Corrupt { .. })));
+    }
 
     #[test]
     fn the_initial_offset_must_fit_the_count() {
