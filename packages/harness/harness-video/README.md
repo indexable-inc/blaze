@@ -9,13 +9,13 @@ fixed clock (never the wall clock), so the same scene gives the same pixels ever
     blaze run --release -p harness-video -- harness-video/scene/launch.flecs frames/ 0.5        # a frame each 0.5 s
     blaze run --release -p harness-video -- harness-video/scene/launch.flecs sound.wav          # the soundtrack alone
 
-The mp4 is a YouTube HDR master, made natively with no ffmpeg (`src/encode.rs`): H.265 Main 10 encoded by VideoToolbox
+The mp4 is a YouTube HDR master, made natively with no ffmpeg (`src/encode.bl`): H.265 Main 10 encoded by VideoToolbox
 on the media engine (hardware required; there is no software path), constant quality 0.85, 4:2:0 10-bit, HDR10 (PQ over
 BT.2020, the mastering display P3-D65 at 1000 nits as SEI), a half-second GOP, tagged `hvc1`, written by AVAssetWriter
 with the moov first, and the soundtrack lossless: Apple Lossless (ALAC), 24-bit stereo at 48 kHz (YouTube re-encodes
-the audio anyway, so the master keeps all of it; Apple's AAC encoder also tops out at 320 kb/s for 48 kHz stereo). No frame is copied: `src/hdr.rs` writes each frame's Y and
+the audio anyway, so the master keeps all of it; Apple's AAC encoder also tops out at 320 kb/s for 48 kHz stereo). No frame is copied: `src/hdr.bl` writes each frame's Y and
 CbCr straight into the encoder's own IOSurface-backed pixel buffer, mapped into Metal by CoreVideo. The renderer draws
-extended range (sRGB-encoded half floats; 1.0 is SDR white), and `src/hdr.rs` puts SDR white at 203 nits (BT.2408), so the UI looks as
+extended range (sRGB-encoded half floats; 1.0 is SDR white), and `src/hdr.bl` puts SDR white at 203 nits (BT.2408), so the UI looks as
 it does in SDR and only what is drawn brighter than white (the fire, white-hot letters) goes past it. Stills and frame
 sheets stay 8-bit sRGB PNG, clipped to SDR. `scene/launch.flecs` is 960 x 540 points at scale 8: 7680 x 4320, 60 fps.
 

@@ -2,7 +2,7 @@
 
 ## Today
 
-The [test runner](src/simtest.rs) creates the simulated world.
+The [test runner](src/simtest.bl) creates the simulated world.
 Let a test supply a world with scripted peers or a withheld capability and still
 use the same seed loop. Add full disks as a fault scoped to a directory.
 

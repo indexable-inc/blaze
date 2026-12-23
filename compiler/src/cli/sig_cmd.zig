@@ -27,7 +27,7 @@ const Options = struct {
                 i += 1;
                 if (i == args.len or o.member != null or args[i].len == 0 or args[i][0] == '-') return null;
                 o.member = args[i];
-            } else if (arg.len == 0 or arg[0] == '-') return null else if (std.mem.endsWith(u8, arg, ".rs")) {
+            } else if (arg.len == 0 or arg[0] == '-') return null else if (@import("../rust/paths.zig").isSource(arg)) {
                 if (!std.mem.eql(u8, o.dir, ".")) return null;
                 o.dir = arg;
             } else if (o.path.len == 0) o.path = arg else return null;

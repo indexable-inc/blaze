@@ -7,7 +7,7 @@
 | `published.txt` | Both files above as one line per vector, with the reason blaze refuses each | written by `convert.py` | | as its sources |
 | `edge.py` | The Python reference: checks RFC 8032 section 7.1's five Ed25519 vectors from their secret keys, generates `EDGE`, `TORSION` and `MIXED_KEYS`, and gives `convert.py` its expected reasons | written here | | the workspace's |
 | `convert.py` | The converter: `python3 -I packages/ed25519/tests/data/convert.py` | written here | | the workspace's |
-| `mod.rs` | The vectors typed in, shared by the crate's tests and `examples/cost.rs` | written here; `RFC` from RFC 8032 section 7.1 (https://www.rfc-editor.org/rfc/rfc8032), the rest from `edge.py` | | the workspace's |
+| `mod.bl` | The vectors typed in, shared by the crate's tests and `examples/cost.bl` | written here; `RFC` from RFC 8032 section 7.1 (https://www.rfc-editor.org/rfc/rfc8032), the rest from `edge.py` | | the workspace's |
 
 The JSON files are kept byte for byte as fetched. Neither the paper's cases nor Wycheproof's
 vectors carry blaze's reasons: `convert.py` computes each with `edge.py`'s strict check and asserts

@@ -2,7 +2,7 @@
 
 ## Today
 
-The [checker](src/lib.rs) and drivers for
+The [checker](src/lib.bl) and drivers for
 [SQLite](/packages/sqlite) and [Postgres](/packages/pg)
 need a typed interface. Derive parameters and results with [types from
 constants](/compiler/design/type-of.md) so a build needs no live database.

@@ -2,7 +2,7 @@
 
 ## Today
 
-Have the solver emit a [certificate](src/lib.rs).
+Have the solver emit a [certificate](src/lib.bl).
 Before repeating a search after an edit or accepting a fetched answer,
 check the recorded questions and replay the derivation against current
 facts. Solve again if either fails. Compare every reused result with a
