@@ -227,3 +227,37 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_shows_the_final_result_and_omits_unchanged_files() {
+        let plan = Edit {
+            disk: RealDisk,
+            skipped: 0,
+            changes: Ok(Vec::from([
+                Change {
+                    path: "same".into(),
+                    before: "a".into(),
+                    after: "a".into(),
+                    replacements: 0,
+                },
+                Change {
+                    path: "changed".into(),
+                    before: "a\nb".into(),
+                    after: "a\nb".into(),
+                    replacements: 0,
+                },
+            ])),
+        };
+        let mut out = Vec::new();
+        plan.replace_all("b", "temp").replace_all("temp", "c").render(&mut out).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("changed") && s.contains("-2 b") && s.contains("+2 c"));
+        assert!(
+            s.contains("2 replacements in 1 file") && !s.contains("same") && !s.contains("temp")
+        );
+    }
+}

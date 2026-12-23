@@ -129,3 +129,15 @@ pub(crate) fn publish(
     }
     Err(at(path, Error::new(ErrorKind::AlreadyExists, "no free temporary file name")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_write_names_the_target_and_directory_grant() {
+        let error = write_error(Path::new("a.txt"), ErrorKind::PermissionDenied.into());
+        let text = error.to_string();
+        assert!(text.contains("a.txt") && text.contains("--grant fs=rw:PATH"));
+    }
+}
