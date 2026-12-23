@@ -96,6 +96,8 @@ const Interp = struct {
     }
 
     fn store(self: *Interp, ptr: Val, off: u32, width: u32, val: Val) EvalError!void {
+        // A value here is one word.
+        if (width > 8) return error.Abort;
         const s = switch (ptr) {
             .slot => |sr| sr,
             else => return error.Abort,
@@ -128,6 +130,7 @@ const Interp = struct {
     }
 
     fn load(self: *const Interp, ptr: Val, off: u32, width: u32) EvalError!Val {
+        if (width > 8) return error.Abort;
         switch (ptr) {
             .rodata => |base| {
                 const start: u64 = @as(u64, base) + off;

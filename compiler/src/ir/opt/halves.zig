@@ -82,9 +82,10 @@ pub fn widen(a: Allocator, f: *Function, tracked: Bits, scratch: Allocator) !boo
         const width = op.accessWidth();
         if (width == 0 or !tracked.get(lhs[i])) continue;
         const offset = offsetOf(f, i);
-        var at = offset -| 15;
-        while (at < @as(u64, offset) + width) : (at += 1) {
-            const known = fields.getPtr(.{ .slot = lhs[i], .offset = at }) orelse continue;
+        var at: u64 = offset -| 15;
+        // A field has room for its 16 bytes, so none starts at the end of the range.
+        while (at < @min(@as(u64, offset) + width, 1 << 32)) : (at += 1) {
+            const known = fields.getPtr(.{ .slot = lhs[i], .offset = @intCast(at) }) orelse continue;
             if (at + 16 <= offset) continue;
             const inside = offset >= at and offset + width <= at + 16;
             const half = inside and (offset - at) / 8 == (offset - at + width - 1) / 8;

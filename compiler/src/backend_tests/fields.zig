@@ -18,6 +18,8 @@ const slot_sizes = [_]u32{ 16, 32, 48, 24 };
 
 const vector_ops = [_]ssa.VectorOp{ .vadd_u8x16, .vsub_u64x2, .vadd_u32x4, .vxor128, .vand128, .veq_u8x16, .vlow_u8x16, .vhigh_u8x16, .vqadd_u8x16, .vmul_u64x2 };
 
+const types = [_]ssa.IrType{ .u8x16, .u32x4, .u64x2, .f64x2 };
+
 const Generator = struct {
     b: *ssa.SsaBuilder,
     r: std.Random,
@@ -66,7 +68,11 @@ const Generator = struct {
                 const ops = [_]ssa.Op{ .add, .sub, .bit_xor, .bit_and, .bit_or, .mul };
                 try g.setWord(try b.binop(ops[g.r.uintLessThan(usize, ops.len)], .u64, try g.word(), try g.word()));
             },
-            1 => try g.setWord(try b.add(try g.word(), try b.constU64(g.r.int(u64)))),
+            1 => if (g.r.boolean()) try g.setWord(try b.add(try g.word(), try b.constU64(g.r.int(u64)))) else {
+                const bit = try b.cmp(.cmp_ult, try g.word(), try g.word());
+                const to = g.place(8);
+                try b.store64(to.base, bit, to.offset);
+            },
             2, 3 => {
                 const width = @as(u32, 1) << g.r.uintLessThan(u5, 4);
                 const to = g.place(width);
@@ -94,7 +100,7 @@ const Generator = struct {
             },
             8, 9 => {
                 const from = g.place(16);
-                try g.setVector(try b.load128(.u8x16, from.base, from.offset));
+                try g.setVector(try b.load128(types[g.r.uintLessThan(usize, types.len)], from.base, from.offset));
             },
             10 => try g.setVector(try b.v128(vector_ops[g.r.uintLessThan(usize, vector_ops.len)], try g.vector(), try g.vector())),
             11 => try g.setVector(if (g.r.boolean()) try b.v128(.vsplat64, try g.word(), ssa.NONE) else try b.v128(.vwords, try g.word(), try g.word())),

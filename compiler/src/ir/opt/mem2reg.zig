@@ -18,9 +18,9 @@ const Slot = struct {
 };
 const Access = struct { block: u32, next: u32 };
 
-/// Vectors of 16 bytes are one type here.
+/// Vectors of 16 bytes are one type here, and a comparison fills a word.
 fn kind(ty: ssa.IrType) ssa.IrType {
-    return if (ty.isVector()) .u8x16 else ty;
+    return if (ty.isVector()) .u8x16 else if (ty == .i1) .u64 else ty;
 }
 const State = struct {
     last: u32 = NONE,
@@ -65,7 +65,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
         widths |= width;
         tiled = tiled and width <= 8 and rhs[i] & (width - 1) == 0;
         const entry = try slots.getOrPut(scratch, .{ .addr = lhs[i], .offset = rhs[i] });
-        if (!entry.found_existing) entry.value_ptr.* = .{ .ty = tys[i], .width = width };
+        if (!entry.found_existing) entry.value_ptr.* = .{ .ty = kind(tys[i]), .width = width };
         if (entry.value_ptr.width != width) entry.value_ptr.valid = false;
     }
     if (slots.count() == 0) return false;
@@ -86,9 +86,9 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
             if (!tracked.get(addr)) continue;
             const off = if (store) aux[i] else rhs[i];
             if (store and !tiled) {
-                var pos = off -| 15;
-                while (pos < @as(u64, off) + width) : (pos += 1) {
-                    const hit = slots.getPtr(.{ .addr = addr, .offset = pos }) orelse continue;
+                var pos: u64 = off -| 15;
+                while (pos < @min(@as(u64, off) + width, 1 << 32)) : (pos += 1) {
+                    const hit = slots.getPtr(.{ .addr = addr, .offset = @intCast(pos) }) orelse continue;
                     if (pos + hit.width > off and (pos != off or hit.width != width)) hit.valid = false;
                 }
             } else if (store) {
@@ -110,7 +110,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
                 // The field has the type that its writes agree on. A read converts.
                 const ty = kind(tys[rhs[i]]);
                 if (!slot.stores) slot.ty = ty;
-                if (!slot.ty.sameRegister(ty)) slot.valid = false;
+                if (!slot.ty.sameRegister(ty) or (ty.isInt() and ty.byteWidth() != 8)) slot.valid = false;
                 if (slot.ty != ty) slot.ty = .u64;
                 slot.stores = true;
             }
