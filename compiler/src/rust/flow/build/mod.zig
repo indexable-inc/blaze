@@ -199,6 +199,10 @@ const Builder = struct {
     pub fn drops(s: *Builder, l: g.Local) bool {
         return !s.unmade.contains(l) and s.owns(l);
     }
+    fn anyDrops(s: *Builder, locals: []const g.Local) bool {
+        for (locals) |l| if (s.drops(l)) return true;
+        return false;
+    }
     fn owns(s: *Builder, l: g.Local) bool {
         return s.teardowns.contains(l) or s.facts.behavior.count() != 0 and s.facts.behavior.get(s.locals.items[@backingInt(l)].ty) == .drop;
     }
@@ -247,9 +251,7 @@ const Builder = struct {
         s.waiting = x.waiting;
         const left = s.active.items[x.base..];
         if (x.waiting == 0 or left.len == 0) return;
-        const drop = for (left) |l| {
-            if (s.drops(l)) break true;
-        } else false;
+        const drop = s.anyDrops(left);
         const at = x.base - x.waiting;
         std.mem.rotate(g.Local, s.active.items[at..], x.waiting);
         if (drop) try s.rechain(at, o);
@@ -463,9 +465,7 @@ const Builder = struct {
             while (kept < temps.len and tail + kept < x.live.len and x.live[tail + kept] == temps[kept]) kept += 1;
             _ = try s.arrange(x.live[mark .. tail + kept], locals.len);
         }
-        const ordered = for (locals) |l| {
-            if (s.drops(l)) break true;
-        } else false;
+        const ordered = s.anyDrops(locals);
         s.active.items.len = mark;
         const kept = mark + try s.arrange(all, tail - mark);
         for (all) |l| try s.activate(l, o);
@@ -483,9 +483,7 @@ const Builder = struct {
     /// Ends the temporaries of a `let`, from `mark` to `bindings`. The bindings outlive them, also where the end of one unwinds.
     pub fn endBelow(s: *Builder, bindings: usize, mark: usize, o: O) !void {
         const kept = s.active.items.len - bindings;
-        const drop = for (s.active.items[mark..bindings]) |l| {
-            if (s.drops(l)) break true;
-        } else false;
+        const drop = s.anyDrops(s.active.items[mark..bindings]);
         std.mem.rotate(g.Local, s.active.items[mark..], bindings - mark);
         try s.endReordered(mark, mark + kept, drop, o);
     }
@@ -1144,9 +1142,7 @@ const Builder = struct {
                 }
                 const jumps = s.waits.items.len;
                 const legacy = s.h.longTemporaries(o);
-                const waits = legacy and for (s.active.items[begin..]) |l| {
-                    if (s.drops(l)) break true;
-                } else false;
+                const waits = legacy and s.anyDrops(s.active.items[begin..]);
                 if (waits) try s.tails.append(s.a, tail);
                 if (!legacy) s.root = v.tail.unwrap();
                 // A block that never ends has no value, whatever type it stands for.
@@ -1199,9 +1195,7 @@ const Builder = struct {
             .yield_, .suspend_ => {
                 const payload = if (s.h.exprs[i] == .yield_) if (s.h.exprs[i].yield_.unwrap()) |x| try s.operand(x) else unit else unit;
                 const next = try s.block();
-                const dropped: ?g.Block = for (s.active.items) |l| {
-                    if (s.drops(l)) break try s.block();
-                } else null;
+                const dropped: ?g.Block = if (s.anyDrops(s.active.items)) try s.block() else null;
                 s.finish(.{ .yield = .{ .value = payload, .resume_at = next, .resume_arg = if (s.context) |l| .of(l) else d, .on_drop = dropped } }, o);
                 if (dropped) |b| {
                     s.start(b);
