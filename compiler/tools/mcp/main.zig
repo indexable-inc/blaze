@@ -1,5 +1,7 @@
 //! Talks to a real `blaze mcp` as an agent's client does, on a package of its own, and prints how long the answers take.
-//! Usage: mcp BLAZE DIR   (`zig build test-mcp`). It runs each example of the tool's description.
+//! Usage: mcp BLAZE DIR [few]   (`zig build test-mcp`). It runs each example of the tool's description.
+//! On Linux each cell is compiled in a new process, which takes a compiler built without optimization half a minute. So
+//! `zig build test` asks a few, and archive.yml asks all of the optimized program that it built.
 //! Without the source of the standard library, as on the Mac of CI, no cell can run, and it checks the protocol alone.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -151,6 +153,15 @@ fn expect(want: S, got: S, whole: bool) !void {
     return error.WrongAnswer;
 }
 
+/// The protocol, what one cell leaves to the next, a file that is read and one that must not be written.
+fn few(c: *Client, dir: Io.Dir) !void {
+    try c.wants("fn double(x: i32) -> Option<i32> { x.checked_mul(2) }", false, &.{});
+    try c.wants("double(21)", false, &.{"Some(42)\n"});
+    try c.wants("std::fs::read_to_string(\"project.bl\").lines().count()", false, &.{"1\n"});
+    try c.wants("std::fs::write(\"new.txt\", \"text\")?", true, &.{});
+    if (dir.access(c.io, "new.txt", .{})) return error.WroteWithoutGrant else |err| if (err != error.FileNotFound) return err;
+}
+
 fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, c: *Client, description: S) !void {
     // The examples stand between the first two empty lines after "one cell each".
     const from = std.mem.find(u8, description, "one cell each:\n\n").? + "one cell each:\n\n".len;
@@ -277,8 +288,9 @@ pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(a);
-    if (args.len != 3) {
-        print("usage: mcp BLAZE DIR\n", .{});
+    const short = args.len == 4 and std.mem.eql(u8, args[3], "few");
+    if (args.len != 3 and !short) {
+        print("usage: mcp BLAZE DIR [few]\n", .{});
         return 2;
     }
     const cwd = Io.Dir.cwd();
@@ -306,7 +318,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (tools.len != 1) return error.ExpectedOneTool;
     try expect("blaze", tools[0].object.get("name").?.string, true);
     // Cells on Windows are not confined to what this checks.
-    if (builtin.os.tag != .windows) cells(a, io, &env, program, dir, &c, tools[0].object.get("description").?.string) catch |err| {
+    if (builtin.os.tag != .windows) (if (short) few(&c, root) else cells(a, io, &env, program, dir, &c, tools[0].object.get("description").?.string)) catch |err| {
         if (err != error.NoLibrary) return err;
         print("mcp: no cell ran, because the source of the standard library is not on this machine\n", .{});
     };
