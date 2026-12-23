@@ -356,6 +356,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
     if (how.from == .shared_source and (file != null or active != null)) return error.SourceNeedsLocalPackage;
     var cache = try project.registry(a, io, how.until);
+    if (how.until == null) cache.configure_registry = project.configureRegistry;
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
     const options: graph.Options = .{ .host = graph.machine, .target = target.triple(), .testing = how.tests, .single_package = how.single_package, .features = how.features, .all_features = how.all_features };
@@ -398,6 +399,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
             if (builtin.is_test or how.until != null or cache.project_root != null) return err;
             try project.fetchMissing(a, io, dir, options, w);
             cache = try project.registry(a, io, null);
+            cache.configure_registry = project.configureRegistry;
             break :blk try .of(a, &cache, from, o);
         },
         else => return err,
@@ -2781,6 +2783,13 @@ test "rust.check a confined program changes a file by its path only where it may
         \\    fn pthread_create(id: *mut usize, how: *const u8, f: extern "C" fn(*const Args) -> *const u8, x: *const Args) -> i32;
         \\}
         \\#[repr(C)] struct Args { program: *const u8, own: *const u8, outside: *const u8, link: *const u8, other: *const u8, set: *const u8 }
+        \\// Its mode lies in memory, where no filter sees it. So it must make no file at all.
+        \\#[cfg(target_os = "macos")] unsafe extern "C" fn openat2(p: *const u8) -> i64 { -1 }
+        \\#[cfg(not(target_os = "macos"))] unsafe extern "C" { fn syscall(n: i64, dir: i64, p: *const u8, how: *const u64, size: usize) -> i64; }
+        \\#[cfg(not(target_os = "macos"))] unsafe extern "C" fn openat2(p: *const u8) -> i64 {
+        \\    let how = [65u64, 2541, 0];
+        \\    unsafe { syscall(437, -100, p, &how as *const [u64; 3] as *const u64, 24) }
+        \\}
         \\// The name is now an own file and now a link to the other one.
         \\extern "C" fn swap(args: *const Args) -> *const u8 {
         \\    unsafe {
@@ -2817,6 +2826,7 @@ test "rust.check a confined program changes a file by its path only where it may
         \\        unlink(a.link);
         \\        if link(a.outside, a.link) == 0 && chmod(a.link, 511) == 0 { return 12; }
         \\        unlink(a.link);
+        \\        if openat2(a.set) != -1 { return 13; }
         \\        close(creat(a.set, 2541));
         \\        close(creat(a.set, 448));
         \\        chmod(a.set, 2541);

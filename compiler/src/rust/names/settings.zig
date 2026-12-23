@@ -7,6 +7,7 @@ const ids = @import("../ids.zig");
 const cfg = @import("cfg.zig");
 const crate = @import("crate.zig");
 const Options = crate.Options;
+const PackageLimit = @import("../effect.zig").PackageLimit;
 const A = std.mem.Allocator;
 const Str = []const u8;
 
@@ -74,6 +75,21 @@ pub const Settings = struct {
         return s;
     }
 
+    /// By content, which is the same in the next run while no address is.
+    pub fn hash(s: *const Settings, h: *std.crypto.hash.Blake3) void {
+        inline for (comptime std.meta.fieldNames(Settings)) |name| if (comptime !apart(name)) {
+            const x = @field(s, name);
+            // Where a limit is written only a report says.
+            std.hash.autoHashStrat(h, if (@TypeOf(x) == PackageLimit) x.bits else x, .DeepRecursive);
+        };
+    }
+
+    fn apart(comptime name: Str) bool {
+        @setEvalBranchQuota(10_000);
+        for (elsewhere) |x| if (std.mem.eql(u8, x, name)) return true;
+        return false;
+    }
+
     pub fn panics(s: *const Settings) error{InvalidCfg}!@import("../package/cfg.zig").Panic {
         return s.panic orelse error.InvalidCfg;
     }
@@ -119,12 +135,70 @@ pub fn options(c: *const crate.Crate) Options {
     return o;
 }
 
+test "rust.names the key of the settings has their content and no address" {
+    const t = std.testing;
+    const Other = struct {
+        fn digest(s: Settings) [32]u8 {
+            var h: std.crypto.hash.Blake3 = .init(.{});
+            s.hash(&h);
+            var out: [32]u8 = undefined;
+            h.final(&out);
+            return out;
+        }
+        /// The same at another address.
+        fn copy(a: A, x: anytype) !@TypeOf(x) {
+            return switch (@TypeOf(x)) {
+                Str => a.dupe(u8, x),
+                []const Str => all: {
+                    const out = try a.alloc(Str, x.len);
+                    for (x, out) |from, *to| to.* = try a.dupe(u8, from);
+                    break :all out;
+                },
+                ?Str => try a.dupe(u8, x.?),
+                else => x,
+            };
+        }
+        fn another(x: anytype) @TypeOf(x) {
+            return switch (@TypeOf(x)) {
+                bool => !x,
+                Str, ?Str => "another",
+                []const Str => &.{ "one", "another" },
+                ids.Edition => .rust2018,
+                PackageLimit => .{ .bits = x.bits + 1 },
+                ?@import("../package/cfg.zig").Panic => null,
+                else => |T| @compileError("give another " ++ @typeName(T)),
+            };
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var given: Settings = undefined;
+    inline for (comptime std.meta.fieldNames(Settings)) |name| if (comptime !Settings.apart(name)) {
+        @field(given, name) = switch (@FieldType(Settings, name)) {
+            bool => false,
+            Str, ?Str => "text",
+            []const Str => &.{ "one", "two" },
+            ids.Edition => .rust2024,
+            PackageLimit => .{},
+            else => .unwind,
+        };
+    };
+    const digest = Other.digest(given);
+    inline for (comptime std.meta.fieldNames(Settings)) |name| if (comptime !Settings.apart(name)) {
+        errdefer std.debug.print("{s}\n", .{name});
+        var next = given;
+        @field(next, name) = try Other.copy(arena.allocator(), @field(given, name));
+        try t.expectEqual(digest, Other.digest(next));
+        @field(next, name) = Other.another(@field(given, name));
+        try t.expect(!std.meta.eql(digest, Other.digest(next)));
+    };
+}
+
 test "rust.names only these files read what no key has" {
     const t = std.testing;
     const readers = [_]struct { file: Str, why: Str }{
         .{ .file = "all_tests.zig", .why = "runs this test" },
         .{ .file = "rust/front.zig", .why = "gives it" },
-        .{ .file = "rust/reuse.zig", .why = "has the settings in its key" },
         .{ .file = "project/recheck.zig", .why = "reads the crate again with an edit" },
         .{ .file = "project/archives.zig", .why = "links, and looks for the archives in each build" },
         .{ .file = "rust/world/mod.zig", .why = "shows the configuration to a person" },

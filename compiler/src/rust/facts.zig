@@ -523,8 +523,11 @@ fn Walk(comptime To: type) type {
                     };
                 }
                 try w.f.scalars(&w.out, w.to, w.d, d);
+                // The node of a variant with a constructor is the constructor's, and the attributes are the variant's.
+                const named = if (c.row(d).kind == .constructor) c.row(d).parent else d;
+                if (named != d) try w.f.scalars(&w.out, w.to, w.d, named);
                 // The node has each `cfg_attr` as it is written, and this what it gave.
-                for (c.attrs(d)) |x| try w.node(x);
+                for (c.attrs(named)) |x| try w.node(x);
                 w.to.stands(d, w.d, w.part);
             };
             w.out.word(@backingInt(kind));
@@ -806,6 +809,7 @@ test "rust.facts another environment or configuration changes the parts that it 
         .{ .source = "#[link_section = env!(\"X\")] static ONE: u8 = 1;", .changes = "s.ONE" },
         .{ .source = "struct One { #[cfg_attr(on, allow(dead_code))] a: u8 }", .changes = "s.One" },
         .{ .source = "enum One { #[cfg_attr(on, allow(dead_code))] A, B }", .changes = "s.One" },
+        .{ .source = "enum One { #[cfg_attr(on, allow(dead_code))] A(u8), #[cfg_attr(on, allow(dead_code))] B { b: u8 } }", .changes = "s.One" },
         .{ .source = "global_asm!(env!(\"X\"));", .changes = "s.global_asm" },
     }) |case| {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
