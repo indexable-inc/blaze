@@ -37,7 +37,7 @@
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
-This installs the latest release, for macOS on Apple silicon and for Linux on ARM64 and x86-64. There is no build for Windows yet. [More about installing](docs/install.md).
+This installs the latest release, for macOS on Apple silicon and for Linux on ARM64 and x86-64. The next release also has a first [build for Windows](docs/install.md#windows). [More about installing](docs/install.md).
 
 ## <img src="docs/brand/fire/edit.svg" width="24" height="24" alt=""> The edit loop
 
@@ -93,7 +93,7 @@ Agents now write most code, so the whole stack should be built for them. Rust yo
 | macOS (Apple Silicon) | Released | `aarch64-apple-darwin` |
 | Linux ARM64 | Released | `aarch64-unknown-linux-gnu` |
 | Linux x86-64 | Released | `x86_64-unknown-linux-gnu` |
-| Windows x86-64 | [No release yet](https://github.com/indexable-inc/blaze/issues/1389) | `x86_64-pc-windows-msvc` |
+| Windows x86-64 | [From the next release](docs/install.md#windows), without build scripts and procedural macros | `x86_64-pc-windows-msvc` |
 
 <details>
 <summary>How Blaze compares with Flint and Forge</summary>

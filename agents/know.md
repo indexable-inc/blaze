@@ -163,3 +163,10 @@ holds: compiler/src/ladder/reject.zig has `twice_as_deep`
 Ask `tools/bin/dev rustc`, the build that the UI corpus comes from. An older nightly answers differently.
 It uses the new solver, which goes twice as deep and past the limit often only warns. `-Znext-solver=no` gives the
 recorded E0275. Where the default solver accepts, add the file to `decided` in `reject.zig`.
+
+## A Windows container needs a profile to start, and registryRead to open a socket or start a process
+about: compiler/src/rust/host/windows_box.zig, windows
+holds: compiler/src/rust/host/windows_box.zig has `capability("registryRead")`
+Seen on windows-2025, 2026-12-23. Without a profile `CreateProcessW` says 2. Without the right WSAStartup says 10107 and a
+start says 5. An AppContainer that is not less privileged reaches the manager of services, so do not turn that off.
+A draft pull request with only the Windows rows answers such questions: tests in 7 minutes, the archive in 14.

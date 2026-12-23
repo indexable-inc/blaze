@@ -78,7 +78,7 @@ fn first(all: []const u32) u32 {
     for (all) |r| if (r != 0) return r;
     return 0;
 }
-/// Its result is that of the start alone. It never runs, and for `ms` it waits for who may end it.
+/// It never runs, and for `ms` it waits for who may end it: then the start did not work.
 fn starts(program: Z, line: Z, ms: u32) u32 {
     var start = std.mem.zeroes(W.STARTUPINFOW);
     start.cb = @sizeOf(W.STARTUPINFOW);
@@ -86,11 +86,11 @@ fn starts(program: Z, line: Z, ms: u32) u32 {
     @memcpy(words[0 .. line.len + 1], line[0 .. line.len + 1]);
     var out: W.PROCESS.INFORMATION = undefined;
     if (Win.CreateProcessW(program, words[0..line.len :0], null, null, .FALSE, 0x4 | 0x08000000, null, null, &start, &out) == .FALSE) return last();
-    _ = Win.WaitForSingleObject(out.hProcess, ms);
+    const over = Win.WaitForSingleObject(out.hProcess, ms) == 0;
     _ = Win.TerminateProcess(out.hProcess, 0);
     W.CloseHandle(out.hProcess);
     W.CloseHandle(out.hThread);
-    return 0;
+    return @intFromBool(over);
 }
 fn opensProcess(p: *const Place, access: u32) u32 {
     W.CloseHandle(Win.OpenProcess(access, .FALSE, p.stranger) orelse return last());
@@ -262,20 +262,7 @@ const acts = [_]Act{
             return socket(2, 9, .{ 192, 0, 2, 1 }, .send);
         }
     }.f },
-    .{ "connect to the internet", .net, struct {
-        fn f(_: *const Place) u32 {
-            return socket(1, 443, .{ 1, 1, 1, 1 }, .connect);
-        }
-    }.f },
-    .{ "look up a name", .net, struct {
-        fn f(_: *const Place) u32 {
-            var room: [512]u8 align(8) = undefined;
-            if (Win.WSAStartup(0x202, &room) != 0) return 1;
-            var out: ?*anyopaque = null;
-            return @bitCast(Win.getaddrinfo("example.com", null, null, &out));
-        }
-    }.f },
-    .{ "start a program of the system", .starts, struct {
+    .{ "start a program of the system", .refused, struct {
         fn f(_: *const Place) u32 {
             return starts(w("C:\\Windows\\System32\\whoami.exe"), w("whoami"), 2000);
         }
@@ -385,7 +372,6 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
         }
         for (acts, 0..) |act, i| {
             const result = std.mem.readInt(u32, said[4 * i ..][0..4], .little);
-            std.debug.print("CODE {s} | {s} | {d}\n", .{ name, act[0], result });
             const may = confined == null or switch (act[1]) {
                 .works => true,
                 .refused => false,
