@@ -250,7 +250,7 @@ where
         path.str(&listed).str("@").int(seed);
         match kept::write_line(out, path.as_str(), kept::PRIMITIVES, values, kept::DATE_TO_FILL, why) {
             Ok(()) => {
-                out.str("\n  add it to ").str(kept::FILE_NAME).str(" beside the Cargo.toml of ").str(self.test.package);
+                out.str("\n  add it to ").str(kept::FILE_NAME).str(" in the folder of the package ").str(self.test.package);
                 out.str(", with today's date for ").str(kept::DATE_TO_FILL).str(", and write `kept` in the test's attribute");
             }
             Err(_) => {

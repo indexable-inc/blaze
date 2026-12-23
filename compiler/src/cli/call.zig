@@ -2,7 +2,7 @@
 const std = @import("std");
 const commands = @import("../project/commands.zig");
 const cell = @import("cell.zig");
-const manifest = @import("../rust/package/manifest.zig");
+const graph = @import("../rust/package/mod.zig");
 const Crate = @import("../rust/names/crate.zig").Crate;
 const Worker = @import("../rust/session.zig").Database.Worker;
 const Def = @import("../rust/ids.zig").Def;
@@ -26,9 +26,9 @@ pub const Target = struct {
     }
 };
 
-fn readManifest(a: A, io: Io, dir: S) !manifest.Manifest {
-    const path = try std.fs.path.join(a, &.{ dir, "Cargo.toml" });
-    return manifest.parse(a, try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20)));
+fn about(a: A, io: Io, dir: S) !graph.About {
+    var cache = try @import("../project/package.zig").registry(a, io, null);
+    return graph.about(a, &cache, dir);
 }
 
 fn dependency(a: A, w: *W, alias: S, name: S, path: S) !void {
@@ -46,11 +46,11 @@ const Runtime = struct {
         for (c.options.deps) |dep| {
             const src = std.fs.path.dirname(dep.crate.options.file) orelse continue;
             const dir = std.fs.path.dirname(src) orelse continue;
-            const m = readManifest(a, io, dir) catch |e| if (e == error.FileNotFound) continue else return e;
+            const m = about(a, io, dir) catch |e| if (e == error.FileNotFound) continue else return e;
             const path = m.call_grant orelse continue;
             const grant = try resolve(q, dep.crate, path) orelse return error.InvalidCallRuntime;
             if (q.kind(grant) != .trait or (try q.generics(grant)).count() != 1) return error.InvalidCallRuntime;
-            return .{ .grant = grant, .context = if (m.call_context) |ctx| try resolve(q, dep.crate, ctx) else null, .crate = dep.crate, .dir = dir, .name = m.package.name };
+            return .{ .grant = grant, .context = if (m.call_context) |ctx| try resolve(q, dep.crate, ctx) else null, .crate = dep.crate, .dir = dir, .name = m.name };
         }
         return null;
     }
@@ -322,11 +322,11 @@ fn prepare(a: A, io: Io, target: Target, count: usize, err: *W) !?S {
         if (e != error.FileNotFound or std.mem.findScalar(u8, target.package, '/') != null) return e;
         break :blk try here.realPathFileAlloc(io, try std.fs.path.join(a, &.{ "packages", target.package }), a);
     };
-    const m = try readManifest(a, io, dir);
+    const m = try about(a, io, dir);
     var cargo: W.Allocating = .init(a);
     var source: W.Allocating = .init(a);
     try cargo.writer.writeAll("[package]\nname = \"blaze-call\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\n");
-    try dependency(a, &cargo.writer, "target", m.package.name, dir);
+    try dependency(a, &cargo.writer, "target", m.name, dir);
     try source.writer.writeAll("#![feature(default_field_values)]\n#![allow(unused, incomplete_features)]\n");
     const request: Request = .{ .io = io, .function = target.function, .cargo = &cargo.writer, .source = &source.writer, .grant_count = count };
     if (try commands.inspect(a, io, dir, null, err, request) != 0) return null;

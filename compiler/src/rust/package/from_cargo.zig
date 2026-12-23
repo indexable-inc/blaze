@@ -26,7 +26,7 @@ fn sorted(a: A, names: []const S) ![]const S {
 }
 
 const Use = struct { version: S, features: Names = .empty, defaults: bool = false };
-const Facts = struct { edition: ?S = null, features: []const m.Feature = &.{}, default: []const S = &.{}, on: Names = .empty, tests: Names = .empty };
+const Facts = struct { call_grant: ?S = null, call_context: ?S = null, manifest: S = "", edition: ?S = null, features: []const m.Feature = &.{}, default: []const S = &.{}, on: Names = .empty, tests: Names = .empty };
 
 const Conversion = struct {
     a: A,
@@ -150,6 +150,10 @@ const Conversion = struct {
         } else "";
         const said: m.Edition = if (std.mem.endsWith(u8, file, ".rs")) .rust2024 else .blaze2027;
         if (p.edition != said) facts.edition = if (p.edition == .blaze) "blaze-2026.11" else p.edition.name();
+        facts.manifest = try std.Io.Dir.cwd().readFileAlloc(c.io, try path.join(a, &.{ p.dir, "Cargo.toml" }), a, .limited(16 << 20));
+        const manifest = try @import("manifest.zig").parse(a, facts.manifest);
+        facts.call_grant = manifest.call_grant;
+        facts.call_context = manifest.call_context;
         var features: std.ArrayList(m.Feature) = .empty;
         for (p.features) |feature| {
             var values: std.ArrayList(S) = .empty;
@@ -279,14 +283,39 @@ const Conversion = struct {
         try w.writeAll("    ..\n}\n");
     }
 
+    /// The lines of comment right above the feature `name`.
+    fn comments(w: *std.Io.Writer, manifest: S, name: S) !void {
+        const table = std.mem.find(u8, manifest, "[features]") orelse return;
+        var lines = std.mem.splitScalar(u8, manifest[table..], '\n');
+        _ = lines.first();
+        var above: ?usize = null;
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            const start = @intFromPtr(raw.ptr) - @intFromPtr(manifest.ptr);
+            if (std.mem.startsWith(u8, line, "#")) {
+                above = above orelse start;
+                continue;
+            }
+            const from = above orelse start;
+            above = null;
+            if (std.mem.startsWith(u8, line, "[")) return;
+            const equals = std.mem.findScalar(u8, line, '=') orelse continue;
+            if (!eq(std.mem.trim(u8, line[0..equals], " \t\"'"), name)) continue;
+            var said = std.mem.tokenizeAny(u8, manifest[from..start], "\r\n");
+            while (said.next()) |text| try w.print("        // {s}\n", .{std.mem.trimStart(u8, std.mem.trim(u8, text, " \t"), "# ")});
+            return;
+        }
+    }
+
     /// Whether the package has something to say.
     fn describe(c: *Conversion, facts: Facts, w: *std.Io.Writer) !bool {
-        if (facts.edition == null and facts.features.len == 0) return false;
+        if (facts.edition == null and facts.features.len == 0 and facts.call_grant == null) return false;
         try w.writeAll("Package {\n");
         if (facts.edition) |edition| try w.print("    edition: \"{s}\",\n", .{edition});
         if (facts.features.len != 0) {
             try w.writeAll("    features: {\n");
             for (facts.features) |feature| {
+                try comments(w, facts.manifest, feature.name);
                 try w.writeAll("        ");
                 try key(w, feature.name);
                 try list(w, feature.values);
@@ -304,6 +333,8 @@ const Conversion = struct {
             try list(w, try sorted(c.a, facts.tests.keys()));
             try w.writeAll(",\n");
         }
+        if (facts.call_grant) |name| try w.print("    call_grant: \"{s}\",\n", .{name});
+        if (facts.call_context) |name| try w.print("    call_context: \"{s}\",\n", .{name});
         try w.writeAll("    ..\n}\n");
         return true;
     }
@@ -487,7 +518,7 @@ test "rust.package a converted workspace plans what its Cargo manifests plan" {
     defer tmp.cleanup();
     for ([_][2]S{
         .{ "Cargo.toml", "[workspace]\nmembers = ['packages/*']\n[workspace.dependencies]\nours-json = { path = 'packages/json', features = ['fast'] }\nours-check = { path = 'packages/check' }\n" },
-        .{ "packages/json/Cargo.toml", "[package]\nname = 'ours-json'\nversion = '1.0.0'\nedition = '2021'\n[features]\ndefault = ['base']\nbase = []\nfast = ['dep:ours-check', 'ours-check/deep']\ntesting = []\n[dependencies]\nours-check = { workspace = true, optional = true }\n[dev-dependencies]\nours-app = { path = '../app' }\n" },
+        .{ "packages/json/Cargo.toml", "[package]\nname = 'ours-json'\nversion = '1.0.0'\nedition = '2021'\n[features]\ndefault = ['base']\n# What each needs.\nbase = []\nfast = ['dep:ours-check', 'ours-check/deep']\ntesting = []\n[dependencies]\nours-check = { workspace = true, optional = true }\n[dev-dependencies]\nours-app = { path = '../app' }\n" },
         .{ "packages/json/src/lib.bl", "#[cfg(feature = \"fast\")] pub use ours_check::Check; #[cfg(test)] use ours_app::x;" },
         .{ "packages/check/Cargo.toml", "[package]\nname = 'ours-check'\nversion = '1.0.0'\nedition = '2024'\n[features]\ndeep = []\n[lib]\nproc-macro = true\n" },
         .{ "packages/check/src/lib.bl", "#[proc_macro_derive(Check)] pub fn check(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }" },
@@ -518,6 +549,7 @@ test "rust.package a converted workspace plans what its Cargo manifests plan" {
         \\Package {
         \\    edition: "2021",
         \\    features: {
+        \\        // What each needs.
         \\        base: [],
         \\        fast: ["check/deep"],
         \\        testing: [],

@@ -73,7 +73,7 @@ pub fn locate(a: A, c: *graph.Cache, dir: S) !?Location {
     while (true) {
         if (try exists(c.io, try path.join(a, &.{ here, "project.bl" }))) return .{ .root = here, .dir = abs };
         // As in `discover.members`: what the project does not have is not of it.
-        if (eq(path.basename(here), "vendor") or try discover.workspace(a, c.io, here)) return null;
+        if (!discover.searched(path.basename(here)) or try discover.workspace(a, c.io, here)) return null;
         here = path.dirname(here) orelse return null;
     }
 }
@@ -103,7 +103,28 @@ fn visiblePackages(a: A, project: Project, why: *S) !Visible {
     return out;
 }
 
-const Provider = struct {
+/// The package in `dir` of a project, for a program outside it that has a path to it. Null when no project has it.
+pub fn fromOutside(c: *graph.Cache, dir: S) anyerror!?m.Package {
+    const l = try locate(c.a, c, dir) orelse return null;
+    const slot = try c.projects.getOrPut(c.a, l.root);
+    if (!slot.found_existing) {
+        const p = try c.a.create(Provider);
+        p.* = Provider.init(c.a, c, l.root) catch |err| {
+            _ = c.projects.remove(l.root);
+            return err;
+        };
+        slot.value_ptr.* = p;
+        var opts = c.options;
+        // These are of the package that the command is about.
+        opts.features = &.{};
+        opts.all_features = false;
+        try p.start(&.{}, opts);
+    }
+    const p = slot.value_ptr.*;
+    return try p.package(p.by_dir.get(l.dir) orelse return null, false);
+}
+
+pub const Provider = struct {
     a: A,
     c: *graph.Cache,
     project: Project,
@@ -517,7 +538,7 @@ test "rust.package project reads folders of Rust packages with names, features, 
     }.check;
     const run = try path.join(a, &.{ root, "packages", "run" });
     try check(try graph.plan(a, &cache, run, .own), &.{
-        .{ .crate = "top_core", .kind = .lib, .edition = .rust2024, .features = &.{"wide"} },
+        .{ .crate = "top_core", .kind = .lib, .edition = .blaze2027, .features = &.{"wide"} },
         .{ .crate = "top_json", .kind = .lib, .edition = .blaze, .features = &.{"fast"}, .uses = &.{"top_core"} },
         .{ .crate = "top_run", .kind = .lib, .edition = .rust2024, .uses = &.{"top_json"} },
         .{ .crate = "run", .kind = .bin, .edition = .rust2024, .uses = &.{ "run", "top_run", "top_json" } },
@@ -531,7 +552,7 @@ test "rust.package project reads folders of Rust packages with names, features, 
         .{ .crate = "top_slow", .kind = .lib, .edition = .rust2024 },
         .{ .crate = "build_script_build", .kind = .build, .edition = .rust2024, .uses = &.{"slow"} },
         .{ .crate = "top_derive", .kind = .proc_macro, .edition = .rust2024 },
-        .{ .crate = "top_core", .kind = .lib, .edition = .rust2024, .features = &.{"wide"} },
+        .{ .crate = "top_core", .kind = .lib, .edition = .blaze2027, .features = &.{"wide"} },
         .{ .crate = "top_json", .kind = .lib, .edition = .blaze, .features = &.{ "fast", "for-tests" }, .uses = &.{"top_core"} },
         .{ .crate = "top_bench", .kind = .lib, .edition = .blaze2027, .uses = &.{ "json", "derive" } },
         .{ .crate = "top_json", .kind = .lib, .edition = .blaze, .features = &.{"fast"}, .uses = &.{ "top_core", "bench" }, .harness = true },

@@ -361,6 +361,12 @@ const Source = struct {
                             continue;
                         }
                     }
+                    if (!inner and s.is(open + 1, "test") and tags[open + 2] == .r_bracket) {
+                        i = if (for (w.flags) |flag| {
+                            if (eq(flag, "test")) break true;
+                        } else false) end else s.afterItem(end);
+                        continue;
+                    }
                     if (s.is(open + 1, "path") and tags[open + 2] == .eq) explicit = try s.string(open + 3) orelse explicit;
                     if (depth == 0 and std.mem.startsWith(u8, s.word(open + 1), "proc_macro")) w.proc_macro = true;
                     i = open + 1;
@@ -474,6 +480,7 @@ test "rust.package references leave out what the crate declares and what its con
             \\#[cfg_attr(windows, derive(win::Derive))] struct Plain { #[cfg(windows)] w: win::Handle, u: posix::Fd }
             \\fn f() { { use g::text; text::h(); } text::i(); match 1 { #[cfg(windows)] 1 => win::a(), _ => every::b(), _ => direct::<u8>() } }
             \\macro_rules! m { ($t:ident) => { $crate::x(); $t::y(); made::z(); far::w(); quote!{ ::user::v() } } }
+            \\#[test] #[ignore] fn only_a_test() { tested::go(); }
             \\fn q() { <T as Tr>::new::<u8>(); ::rooted::k(); self::nope::l(); Vec::<u8>::new(); } // comment::n
             \\include!("part.inc");
         },
@@ -483,7 +490,7 @@ test "rust.package references leave out what the crate declares and what its con
     };
     for (files) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    const both = [_]S{ "alias", "a", "d", "e", "outside", "json", "nix", "posix", "g", "text", "every", "made", "Tr", "rooted", "Vec", "type", "parts" };
+    const both = [_]S{ "alias", "a", "d", "e", "outside", "json", "nix", "posix", "g", "text", "every", "made", "Tr", "rooted", "type", "parts" };
     // `Tr` follows no path, so it is not among them.
     const want = try std.mem.concat(a, S, &.{ both[0..12], both[13..] });
     try expectNames(a, t.io, root, &.{ "unix", "feature=\"fast\"" }, try std.mem.concat(a, S, &.{ want, &.{"quick"} }));
