@@ -14,9 +14,9 @@ pub const usage =
     \\dev fast test FILTER...       the edit loop on a Mac, 4 s: run the tests whose name contains a filter (`gate`: all)
     \\dev fast ladder ROOT --rung=bodies    run the ladder (any arguments of `zig build ladder --`)
     \\dev fast steady [PROGRAM.rs]          build it twice from nothing, compare every byte (ladder/steady.zig)
-    \\dev fast random SECONDS [SEED]        edit a program at random and compare each check with one from nothing
-    \\dev fast random SECONDS SEED DIR...   `blaze check` against `blaze check --fresh` on copies of real packages, two
-    \\                                      minutes each in turn
+    \\dev fast random EDITS [SEED]        edit a program at random and compare each check with one from nothing
+    \\dev fast random EDITS SEED DIR...   `blaze check` against `blaze check --fresh` on copies of real packages,
+    \\                                      EDITS attempts per package
     \\  It needs a Zig of its own, built once per Mac: dev zig-fast
     \\
 ;
@@ -30,8 +30,8 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     const What = enum { @"test", ladder, steady, random };
     const what = std.meta.stringToEnum(What, args[0]) orelse return error.Usage;
     const rest = args[1..];
-    const seconds = if (what != .random) 0 else if (rest.len == 0) return error.Usage else std.fmt.parseInt(i64, rest[0], 10) catch return error.Usage;
-    if (what == .random and seconds <= 0 or what == .@"test" and rest.len == 0) return error.Usage;
+    const fuel = if (what != .random) 0 else if (rest.len == 0) return error.Usage else std.fmt.parseUnsigned(u64, rest[0], 10) catch return error.Usage;
+    if (what == .random and fuel == 0 or what == .@"test" and rest.len == 0) return error.Usage;
     try mains.wait(d);
     // The scoring build goes first; see slot.zig. `random` runs for hours beside other work.
     slot.niceTo(if (what == .random) 20 else 10);
@@ -41,7 +41,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     try d.env.put("ROSETTA_ADVERTISE_AVX", "1");
     try std.Io.Dir.cwd().createDirPath(d.io, dir);
     try leftovers(d);
-    if (what == .random and rest.len > 2) return packages(d, seconds, rest[1], rest[2..]);
+    if (what == .random and rest.len > 2) return packages(d, fuel, rest[1], rest[2..]);
     const zig = try @import("zig_fast.zig").place(d);
     if (!try d.exists(zig)) {
         try d.note("fast: this Mac has no fast Zig for this checkout's patch; build it once with dev zig-fast\n", .{});
@@ -83,15 +83,10 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
             try scored(d, &command, rest);
         },
         .random => {
-            var seed = if (rest.len > 1) std.fmt.parseInt(u64, rest[1], 10) catch return error.Usage else @as(u64, @intCast(d.now().toSeconds()));
-            const end = d.now().toSeconds() + seconds;
-            while (true) : (seed += 1) {
-                // A budget of time, which load cannot turn into a failure.
-                const left = end - d.now().toSeconds();
-                if (left <= 0) return .ok;
-                try d.say("seed {d}\n", .{seed});
-                try d.run(.{ .argv = &.{ program, "--filter=" ++ any }, .env = &.{ .{ "BLAZE_SECONDS", try d.fmt("{d}", .{@min(left, 40)}) }, .{ "BLAZE_SEED", try d.fmt("{d}", .{seed}) } } });
-            }
+            const seed = if (rest.len > 1) std.fmt.parseUnsigned(u64, rest[1], 10) catch return error.Usage else 1;
+            try d.say("{d} edits, seed {d}\n", .{ fuel, seed });
+            try d.run(.{ .argv = &.{ program, "--filter=" ++ any }, .env = &.{ .{ "BLAZE_EDIT_FUEL", try d.fmt("{d}", .{fuel}) }, .{ "BLAZE_SEED", try d.fmt("{d}", .{seed}) } } });
+            return .ok;
         },
     }
     try d.run(.{ .argv = command.items, .input = true });
@@ -162,8 +157,8 @@ fn scored(d: *Dev, command: *std.ArrayList(S), args: []const S) !void {
     }
 }
 
-fn packages(d: *Dev, seconds: i64, first: S, dirs: []const S) !r.Exit {
-    var seed = std.fmt.parseInt(u64, first, 10) catch return error.Usage;
+fn packages(d: *Dev, fuel: u64, first: S, dirs: []const S) !r.Exit {
+    const seed = std.fmt.parseUnsigned(u64, first, 10) catch return error.Usage;
     // These need the optimised ones, which other builds of this checkout replace.
     try d.run(.{ .argv = try d.self(&.{ "zig", "build", "ladder-score", "user", "host-scripts" }) });
     const own = try d.fmt("{s}/random.{d}", .{ dir, std.c.getpid() });
@@ -173,11 +168,10 @@ fn packages(d: *Dev, seconds: i64, first: S, dirs: []const S) !r.Exit {
         try std.Io.Dir.cwd().copyFile(try d.path(&.{ "zig-out/bin", name }), .cwd(), try d.path(&.{ own, name }), d.io, .{});
     const ladder = try d.path(&.{ own, "blaze-ladder" });
     const user = try d.path(&.{ own, "blaze-user" });
-    const end = d.now().toSeconds() + seconds;
     var exit: r.Exit = .ok;
-    while (true) : (seed += 1000) for (dirs) |package| {
-        if (d.now().toSeconds() >= end) return exit;
+    for (dirs) |package| {
         // 1: a difference, which stays on disk. All others end the run.
-        if (try d.runFor(.{ .argv = &.{ ladder, "--edits", user, package, "120", try d.fmt("{d}", .{seed}) } }, &.{ 0, 1 }) == 1) exit = .fail;
-    };
+        if (try d.runFor(.{ .argv = &.{ ladder, "--edits", user, package, try d.fmt("{d}", .{fuel}), try d.fmt("{d}", .{seed}) } }, &.{ 0, 1 }) == 1) exit = .fail;
+    }
+    return exit;
 }

@@ -612,15 +612,11 @@ test "rust.world an edit makes again what reads it, and nothing else" {
     try t.expectEqual([3]usize{ 1, 1, 0 }, (try Run.of(a, try std.mem.replaceOwned(u8, a, owing, "let b = a; b", "let b = 1; b"), due.left)).made);
 }
 
-// `BLAZE_SECONDS` and `BLAZE_SEED` make it longer or another one.
 test "rust.world after any edits the records are those of a run from nothing" {
     const t = std.testing;
-    var env = try t.environ.createMap(t.allocator);
-    defer env.deinit();
-    const given = env.get("BLAZE_SECONDS");
-    const budget = if (given) |n| try std.fmt.parseInt(u64, n, 10) else 4;
-    const start = std.Io.Clock.awake.now(t.io).nanoseconds;
-    var prng: std.Random.DefaultPrng = .init(if (env.get("BLAZE_SEED")) |n| try std.fmt.parseInt(u64, n, 10) else 1);
+    const trial = try edits.EditRun.init();
+    errdefer std.debug.print("BLAZE_EDIT_FUEL={d} BLAZE_SEED={d}\n", .{ trial.count, trial.seed });
+    var prng: std.Random.DefaultPrng = .init(trial.seed);
     const random = prng.random();
     const order = std.simd.iota(u8, edits.pieces.len);
     var state: edits.State = .{ .order = order };
@@ -630,7 +626,7 @@ test "rust.world after any edits the records are those of a run from nothing" {
     var made: [3]usize = @splat(0);
     var all: [3]usize = @splat(0);
     var n: usize = 0;
-    while (std.Io.Clock.awake.now(t.io).nanoseconds - start < budget * std.time.ns_per_s) : (n += 1) {
+    while (n < trial.count) : (n += 1) {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -642,7 +638,7 @@ test "rust.world after any edits the records are those of a run from nothing" {
         const whole: Run = try .of(a, source, null);
         const again: Run = try .of(a, source, before);
         try t.expectEqualStrings(whole.text, again.text);
-        const fresh: Run = if (given != null) try .of(a, source, &.{}) else again;
+        const fresh: Run = if (trial.verbose) try .of(a, source, &.{}) else again;
         for (&made, &all, again.made, fresh.made) |*x, *y, m, f| {
             x.* += m;
             y.* += f;
@@ -652,5 +648,5 @@ test "rust.world after any edits the records are those of a run from nothing" {
         @memcpy(to, again.left);
         before = to;
     }
-    if (given != null) std.debug.print("{d} edits: of {d} heads, {d} bodies and {d} functions, {d}, {d} and {d} were read again\n", .{ n, all[0], all[1], all[2], made[0], made[1], made[2] });
+    if (trial.verbose) std.debug.print("{d} edits: of {d} heads, {d} bodies and {d} functions, {d}, {d} and {d} were read again\n", .{ n, all[0], all[1], all[2], made[0], made[1], made[2] });
 }

@@ -19,7 +19,6 @@ concurrency:
 jobs:
   what:
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
     permissions:
       contents: read
       pull-requests: read
@@ -93,7 +92,6 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.what.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -117,7 +115,6 @@ jobs:
     if: always()
     needs: [what, test]
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
     steps:
       - env:
           WHAT: ${{ needs.what.result }}

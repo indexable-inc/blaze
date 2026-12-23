@@ -42,6 +42,11 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 - `blaze-ladder --score [--since=OLD] [--limit=300]` records crashes and limits (300 G instructions, 4 GB). Interrupted ledger → `LEDGER.part/journal`. Inspect with `--rows LEDGER TEXT`, `--compare OLD NEW`, `--plan LEDGER` or `--slow LEDGER`.
 - Changed check → `blaze-ladder ~/.blaze/ui/*/tests/ui/DIR --rung=reject`. Compare confined tests against rustc with `blaze-ladder --rung=tests [--only=heck,strsim|--ranks=A-B] [--since=LEDGER]`. Compare check/build with score via `LEDGER=F dev commands OUT [A-B]` cold, warm and after edit.
 
+## Determinism (mandatory)
+
+- Same inputs and seed → same output, diagnostics and verdict regardless of clock, load, worker count or completion order. Sort observable results. Inject clocks and randomness.
+- Bound work by input size or explicit fuel per logical step. Test exhaustion. Never use elapsed time, sleeps or race winners for correctness. Cancellation → incomplete, never rejection or a cached answer. Measure speed separately.
+
 ## Code
 
 - Match rustc on frozen Rust editions. Breaking changes only in [Blaze edition](docs/plan/design/edition.md). Move all internal callers together.
