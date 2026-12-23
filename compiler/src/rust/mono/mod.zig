@@ -1463,13 +1463,13 @@ pub const Queue = struct {
                 prices[count] = if (ready.len == 1 and self.jobs.items[i].work.linked == null and !std.meta.isError(prepared)) 0 else meter.lap();
                 prepared catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
-                    try coverage.spent.append(self.a, .{ .def = d, .instructions = prices[count] });
+                    try coverage.spend(self.a, d, prices[count]);
                     try coverage.failed(self, d, err);
                     continue;
                 };
                 if (self.jobs.items[i].work.linked != null) {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
-                    try coverage.spent.append(self.a, .{ .def = d, .instructions = prices[count] });
+                    try coverage.spend(self.a, d, prices[count]);
                     try coverage.done.append(self.a, d);
                     continue;
                 }
@@ -1490,7 +1490,7 @@ pub const Queue = struct {
             for (batch.ids, prices[0..count]) |idx, price| {
                 const job = self.jobs.items[idx];
                 if (coverage.digests) |all| try all.code.append(all.a, job.work.digest);
-                try coverage.spent.append(self.a, .{ .def = self.ts.get(job.key).fn_def.def, .instructions = price });
+                try coverage.spend(self.a, self.ts.get(job.key).fn_def.def, price);
                 if (job.work.failure) |err| {
                     const d = self.ts.get(self.jobs.items[job.how().bounds orelse idx].key).fn_def.def;
                     self.q.why = if (err == error.Reported) try self.refusal(job, arena.allocator()) else null;
@@ -1578,8 +1578,16 @@ pub const Coverage = struct {
     texts: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Gets the digest of each instance's code, in the order in which they are demanded, and then that of the data.
     digests: ?*Digests = null,
-    /// What each instance took, failed or not.
-    spent: std.ArrayList(struct { def: Def, instructions: u64 }) = .empty,
+    /// What the instances of each function took, failed or not.
+    spent: IdMap(Def, Spent) = .empty,
+
+    pub const Spent = struct { instructions: u64 = 0, instances: u32 = 0 };
+
+    fn spend(c: *Coverage, a: A, d: Def, instructions: u64) !void {
+        const slot = try c.spent.getOrPutValue(a, d, .{});
+        slot.value_ptr.instructions += instructions;
+        slot.value_ptr.instances += 1;
+    }
 
     /// `reason: blocked by STEP: ...`, the same pointer for the same text.
     pub fn text(c: *Coverage, a: A, f: Failure) ![]const u8 {
