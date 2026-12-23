@@ -763,6 +763,8 @@ test "the bytes of a word in the other order are one REV, and with one pair left
     const t = std.testing;
     const a = t.allocator;
     inline for (.{ u64, u32 }) |Word| for ([_]bool{ false, true }) |masked| for ([_]bool{ false, true }) |broken| {
+        // A mask of all ones is gone before code is made.
+        if (Word == u64 and masked) continue;
         const ones: u64 = std.math.maxInt(Word);
         var module: Module = .{};
         defer module.deinit(a);

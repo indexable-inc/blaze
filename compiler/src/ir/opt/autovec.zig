@@ -822,11 +822,11 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
     return b.finish();
 }
 
-// A checked map needs at least entry, header, check, failure, body and exit.
+// A map needs an entry, a header, a body and an exit. One that checks its index has a check and a failure as well.
 // Skip local arrays: Packet only handles addresses based on parameters.
 pub fn mayMapElements(f: *const F) bool {
     const edges = f.phi_incomings.items.len;
-    if (edges < 2 or edges % 2 != 0 or edges > 14 or f.blocks.items.len < 6) return false;
+    if (edges < 2 or edges % 2 != 0 or edges > 14 or f.blocks.items.len < 4) return false;
     // Charge for guards before fusion. matchLoop bounds the final packet.
     if (f.insts.len > @typeInfo(Values).array.len / 2 * @max(2, edges / 2)) return false;
     const ops = f.insts.items(.op);

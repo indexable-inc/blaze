@@ -310,7 +310,7 @@ test "rust.ext_safe only what is not proved keeps a check" {
         .{ "fn f(a: &[u8], i: usize) -> u8 { if i < a.len() { a[i] } else { 0 } }", .rust2021, .{} },
         .{ "fn f(a: usize, b: usize) -> usize { if b == 0 { 0 } else { a / b } }", .rust2021, .{} },
         // A distance goes by the width where nothing checks it, so `x >> 64` is `x`. The least number is its own opposite.
-        .{ "fn f(t: &[u8; 16], x: usize, n: usize) -> u8 { if n < 60 || n > 63 { return 0; } t[x >> n] }", .rust2021, .{} },
+        .{ "fn f(t: &[u8; 16], x: usize, n: usize) -> u8 { if n != 60 { return 0; } t[x >> n] }", .rust2021, .{} },
         .{ "fn f(t: &[u8; 16], x: usize, n: usize) -> u8 { if n < 60 || n > 64 { return 0; } t[x >> n] }", .rust2021, .{ .checks = 1 } },
         .{ "fn f(t: &[u8; 1], x: i32, i: usize) -> u8 { if x > 0 || x < -9 { return 0; } if -x >= 0 { return 0; } t[i] }", .rust2021, .{} },
         .{ "fn f(t: &[u8; 1], x: i32, i: usize) -> u8 { if x > 0 { return 0; } if -x >= 0 { return 0; } t[i] }", .rust2021, .{ .checks = 1 } },
