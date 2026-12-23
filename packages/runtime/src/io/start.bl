@@ -42,7 +42,7 @@ impl HostFacts {
     pub fn simulated() -> HostFacts {
         HostFacts {
             pid: 1,
-            cores: NonZero::<usize>::MIN.saturating_add(3),
+            cores: const { NonZero::<usize>::new(4).unwrap() },
             // alloc: once per simulated world, its host's name.
             name: Arc::from("sim"),
             born: Born::Before(Duration::ZERO),
