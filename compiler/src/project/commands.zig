@@ -677,7 +677,42 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
 }
 
 const samples = @import("../ir/opt/profile.zig");
+pub const Artifact = struct {
+    pub const Info = struct {
+        digest: S,
+        functions: []const native.Inventory.Function,
+        size_bytes: u64,
+        target: S,
+        touches: []const S,
+    };
+    info: Info,
+    bytes: S,
+
+    fn link(inv: native.Inventory, image: *const executable.Image, product: *const mono.Product, name: S) !Artifact {
+        const a = inv.a;
+        const names_list = switch (image.*) {
+            inline .aarch64_linux, .aarch64_macos, .x86_64_linux, .x86_64_windows => |*machine| machine.names,
+        };
+        if (names_list.len != inv.functions.len) return error.InvalidSymbol;
+        for (inv.functions, names_list) |*row, symbol| row.name = try a.dupe(u8, symbol);
+        const bytes = try image.link(a, product.entry, name);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        const target: Target = std.meta.activeTag(image.*);
+        return .{ .bytes = bytes, .info = .{
+            .digest = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower)),
+            .functions = inv.functions,
+            .size_bytes = bytes.len,
+            .target = target.triple(),
+            .touches = try caps.touches(a, product.capabilities),
+        } };
+    }
+};
+
+pub const Result = struct { a: A, program: ?Artifact = null };
+
 const Optimization = struct {
+    inventory: ?*native.Inventory = null,
     goal: native.Goal,
     counts: ?S = null,
     map: ?*S = null,
@@ -689,6 +724,8 @@ const Optimization = struct {
 };
 
 pub const BuildOptions = struct {
+    /// Return one linked value in the caller's arena without publishing a file.
+    result: ?*Result = null,
     profile: ?S = null,
     profile_map: ?S = null,
     goal: native.Goal = .build,
@@ -1156,7 +1193,8 @@ fn store(o: BuildOptions) !S {
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     var map: S = "";
-    var optimization = Optimization{ .goal = o.goal, .map = if (o.profile_map != null) &map else null };
+    var inventory: native.Inventory = .{ .a = if (o.result) |result| result.a else a };
+    var optimization = Optimization{ .inventory = if (o.result != null) &inventory else null, .goal = o.goal, .map = if (o.profile_map != null) &map else null };
     if (o.profile != null or o.profile_map != null) {
         if (o.goal != .speed or o.module != null or o.tests or (o.profile != null and o.profile_map != null)) return error.InvalidProfileOptions;
         if (o.profile) |file| optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
@@ -1167,7 +1205,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
-    const audit_caps = o.limits.len != 0 or o.caps_default != null;
+    const audit_caps = o.result != null or o.limits.len != 0 or o.caps_default != null;
     const from: From = if (lib == null and o.output == null and o.profile_map == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
@@ -1214,6 +1252,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         try w.writeAll("A profile describes one program. Select it with --bin NAME.\n");
         return .{ .status = 1, .library = l.library };
     }
+    if (o.result != null and (asked != 1 or entries.len != 0 or o.tests or o.goal == .size or o.profile_map != null or o.output != null)) return error.InvalidTarget;
     if (o.output != null and asked + entries.len != 1) {
         try w.writeAll("-o names one file, but the package has several: add --bin NAME or --module NAME\n");
         return .{ .status = 1, .library = l.library };
@@ -1231,7 +1270,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         const own = l.package.plan.units[i].target;
         const name = if (l.package.plan.units[i].harness) try testsOf(a, own) else own.name;
         const policy: ?caps.Policy = if (audit_caps) .{ .limits = o.limits, .default = o.caps_default, .plan = &l.package.plan, .root = i } else null;
-        const out = (if (at < asked) o.output else null) orelse blk: {
+        const out = if (o.result != null) "" else (if (at < asked) o.output else null) orelse blk: {
             // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.
             const place = if (l.package.plan.units[i].harness) try std.fs.path.join(a, &.{ "deps", name }) else name;
             break :blk try placeFor(a, io, l.dir, try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple()));
@@ -1247,6 +1286,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
         if (p.image) |compiled| {
+            if (o.result) |result| {
+                result.program = try Artifact.link(inventory, &compiled, &p.product, name);
+                continue;
+            }
             var copy = compiled;
             const image = &copy;
             var failed: ?@import("../ir/ssa/mod.zig").Machine.Field.Origin = null;
@@ -1298,7 +1341,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         try modules.append(a, out);
     }
     // Nobody notes the archives and the system's libraries that a script asked for.
-    if (status == 0 and !linked) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
+    if (status == 0 and !linked and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
 
@@ -1480,10 +1523,10 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         try w.print("Cannot use profile ({t}). Rebuild with --opt speed --profile-map NEW_FILE and fill in fresh sample counts.\n", .{err});
         return null;
     } else product.module;
-    var image = try native.build(a, io, home, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name });
+    var image = try native.measured(a, io, home, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, optimization.inventory);
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
-        inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
+        inline .aarch64_linux, .aarch64_macos, .x86_64_linux, .x86_64_windows => |*machine| machine.names = try @import("../rust/mono/symbols.zig").expanded(a, symbols, machine.fn_byte_offsets.items.len),
     }
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;
