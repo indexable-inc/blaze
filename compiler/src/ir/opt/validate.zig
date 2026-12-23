@@ -252,17 +252,14 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 },
                 .trap => if (tys[i] != .void) return error.TypeMismatch,
                 .ret => {
-                    if (func.ret_type == .void) {
-                        if (lhss[i] != NONE) return error.TypeMismatch;
-                    } else {
-                        if (lhss[i] == NONE) return error.TypeMismatch;
-                        if (reachable) {
-                            try uses.check(i, b_idx, lhss[i]);
-                            if (func.ret_type.isPair()) {
-                                if (!func.pairSlot(lhss[i], func.ret_type)) return error.TypeMismatch;
-                            } else if (tys[lhss[i]] != func.ret_type and !(tys[lhss[i]].isIntOrPtr() and func.ret_type.isIntOrPtr())) return error.TypeMismatch;
-                        }
-                    }
+                    const value = lhss[i];
+                    const result = func.ret_type;
+                    if ((result == .void) != (value == NONE)) return error.TypeMismatch;
+                    if (!reachable or value == NONE) continue;
+                    try uses.check(i, b_idx, value);
+                    if (result.isPair()) {
+                        if (!func.pairSlot(value, result)) return error.TypeMismatch;
+                    } else if (tys[value] != result and !(tys[value].isIntOrPtr() and result.isIntOrPtr())) return error.TypeMismatch;
                 },
                 .phi => try uses.phi(i, b_idx, seen, live_preds),
                 .add,
@@ -318,12 +315,12 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (!tys[lhss[i]].isIntOrPtr() and !tys[lhss[i]].isFloat()) return error.TypeMismatch;
                     }
                 },
-                .select => {
+                .select, .memchr => {
                     if (reachable) {
                         try uses.check(i, b_idx, lhss[i]);
                         try uses.check(i, b_idx, rhss[i]);
                         try uses.check(i, b_idx, auxs[i]);
-                        if (!tys[lhss[i]].isInt()) return error.TypeMismatch;
+                        if (op == .select and !tys[lhss[i]].isInt()) return error.TypeMismatch;
                     }
                 },
                 .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => {
@@ -354,7 +351,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         if (!tys[lhss[i]].isIntOrPtr() or (!tys[rhss[i]].isIntOrPtr() and !tys[rhss[i]].isFloat())) return error.TypeMismatch;
                     }
                 },
-                .gep => {
+                .gep, .sfi_store8, .sfi_store64 => {
                     if (reachable) {
                         try uses.check(i, b_idx, lhss[i]);
                         try uses.check(i, b_idx, rhss[i]);
@@ -405,29 +402,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         }
                     }
                 },
-                .memchr => {
-                    if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                        try uses.check(i, b_idx, rhss[i]);
-                        try uses.check(i, b_idx, auxs[i]);
-                    }
-                },
-                .sfi_load8, .sfi_load64 => {
-                    if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                    }
-                },
-                .sfi_store8, .sfi_store64 => {
-                    if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                        try uses.check(i, b_idx, rhss[i]);
-                    }
-                },
-                .copy => {
-                    if (reachable) {
-                        try uses.check(i, b_idx, lhss[i]);
-                    }
-                },
+                .copy, .sfi_load8, .sfi_load64 => if (reachable) try uses.check(i, b_idx, lhss[i]),
             }
         }
     }
