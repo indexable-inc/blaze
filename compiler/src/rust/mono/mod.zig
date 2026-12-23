@@ -564,7 +564,7 @@ pub const Queue = struct {
         self.scratch = arena.allocator();
         if (self.known == null) self.known = .{ .a = self.a };
         const g = try instancing.make(self, generic, args, depth);
-        return code.evaluator.image(self.scratch, self.ts, &g, &self.called, code.evaluator.limit, .{ .known = &self.known.?, .source = .{ .context = &program, .load = Program.load, .enters = Program.enters, .tracked = Program.tracked, .located = Program.located, .frozen = Program.frozen }, .pool = &self.pool, .stage = if (self.q.kind(program.owner) == .static) .static else .constant, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
+        return code.evaluator.image(self.scratch, self.ts, &g, &self.called, .{ .known = &self.known.?, .source = .{ .context = &program, .load = Program.load, .enters = Program.enters, .tracked = Program.tracked, .located = Program.located, .frozen = Program.frozen }, .pool = &self.pool, .stage = if (self.q.kind(program.owner) == .static) .static else .constant, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
     }
 
     pub fn evaluate(self: *Queue, key: Item) anyerror!void {

@@ -201,6 +201,18 @@ impl<T, I: LenIdx> RawParts<T, I> {
         }
     }
 
+    /// Establish the allocation before creating a linear owner. On failure
+    /// there is no block to release, even if the allocator unwinds.
+    #[inline]
+    pub(crate) fn try_empty_in<A: Allocator>(alloc: &A, capacity: usize) -> Result<Self, AllocFailure> {
+        let mut raw = Self::new();
+        if raw.needs_to_grow(capacity) {
+            // SAFETY: A fresh buffer has no previous allocation.
+            unsafe { raw.try_grow_in(alloc, capacity, true)? };
+        }
+        Ok(raw)
+    }
+
     #[inline(always)]
     pub(crate) fn ptr_non_null(&self) -> NonNull<T> {
         I::Ptr::<T>::into_non_null(self.ptr)
@@ -611,16 +623,7 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
         alloc: &BrandedAlloc<'id, A>,
         capacity: usize,
     ) -> Result<Self, AllocFailure> {
-        let mut vec = Self::new();
-        match vec.try_reserve_exact(alloc, capacity) {
-            Ok(()) => Ok(vec),
-            Err(failure) => {
-                // The vector is linear: ended through its one end (`free`, which frees nothing
-                // of an empty one) before the refusal is returned.
-                vec.free(alloc);
-                Err(failure)
-            }
-        }
+        Ok(Self { raw: RawParts::try_empty_in(alloc.alloc(), capacity)?, _brand: PhantomData })
     }
 
     /// Like [`Self::try_with_capacity_in`], panicking on overflow or allocation failure.
@@ -633,15 +636,6 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
         }
     }
 
-    /// Unwraps the non-linear backing `RawParts` so internal constructors can guard partial writes
-    /// with `core::mem::DropGuard` without passing a `#[blaze::linear]` value to a generic
-    /// function lacking `#[blaze::linear]`.
-    #[inline]
-    #[blaze::consumes]
-    fn into_raw(self) -> RawParts<T, I> {
-        self.raw
-    }
-
     /// Creates a `BrandedVecIdx` containing `n` clones of `value` in `alloc`.
     pub fn try_from_elem_in<A: Allocator>(
         alloc: &BrandedAlloc<'id, A>,
@@ -651,11 +645,11 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     where
         T: Clone,
     {
-        let raw = Self::try_with_capacity_in(alloc, n)?.into_raw();
+        let raw = RawParts::try_empty_in(alloc.alloc(), n)?;
         // `RawParts` is non-linear: free the partial buffer if `T::clone` unwinds without passing
         // the linear `BrandedVecIdx` through generic `core::mem::DropGuard`.
         let mut guard = DropGuard::new(raw, |raw| {
-            // SAFETY: `raw` was allocated by `alloc.alloc()` via `try_with_capacity_in`.
+            // SAFETY: `raw` was allocated by `alloc.alloc()` via `RawParts::try_empty_in`.
             unsafe { raw.free_in(alloc.alloc()) };
         });
         // SAFETY: `guard` is empty and has capacity >= `n`.
@@ -683,11 +677,11 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     where
         T: Clone,
     {
-        let raw = Self::try_with_capacity_in(alloc, slice.len())?.into_raw();
+        let raw = RawParts::try_empty_in(alloc.alloc(), slice.len())?;
         // `RawParts` is non-linear: free the partial buffer if `T::clone` unwinds without passing
         // the linear `BrandedVecIdx` through generic `core::mem::DropGuard`.
         let mut guard = DropGuard::new(raw, |raw| {
-            // SAFETY: `raw` was allocated by `alloc.alloc()` via `try_with_capacity_in`.
+            // SAFETY: `raw` was allocated by `alloc.alloc()` via `RawParts::try_empty_in`.
             unsafe { raw.free_in(alloc.alloc()) };
         });
         // SAFETY: `try_with_capacity_in` ensured room for at least `slice.len()` elements.

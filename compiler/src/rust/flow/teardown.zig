@@ -61,11 +61,11 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
             for (ways[0..n]) |*way| {
                 const args = try ts.list(&.{ .of(.ty, value), .of(.ty, way.context) });
                 const chosen = try solver.selectImpl(tr, args) orelse continue;
-                const header = (try q.impl(chosen.def)).trait.?;
+                const implementation = try q.impl(chosen.def);
+                const header = implementation.trait.?;
                 // An erased context matches `&'static C`, which no binding is known to hold.
                 const wanted = ts.get(ts.items(header.args)[1].term());
                 if (wanted == .ref and ts.tag(wanted.ref.region) == .re_static) continue;
-                if (behavior.get(value) != .move) return error.GapTeardownGlue;
                 if (method == null) {
                     const items = (try q.trait(tr)).items;
                     if (items.len != 1 or q.kind(items[0]) != .assoc_fn) return error.GapTeardownTrait;
@@ -73,7 +73,7 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                     if (tys.len != 3 or tys[2].term() != Ty.unit) return error.GapTeardownTrait;
                     method = items[0];
                 }
-                if (!try branded(&shapes, q, chosen.def, header.args, value, way.context)) {
+                if (behavior.get(value) == .move and !try branded(&shapes, solver, chosen.def, implementation, value, way.context)) {
                     way.callee = try ts.make(.{ .fn_def = .{ .def = method.?, .args = args } });
                 }
                 if (found != null) several = true;
@@ -87,17 +87,91 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
 
 /// Keep the candidate even if we cannot generate its call. Only initialization
 /// knows whether a value still needs it on a normal or unwinding path.
-fn branded(shapes: *Shapes, q: anytype, impl_def: Def, args: ty.List, value: Ty, context: Ty) !bool {
+fn branded(shapes: *Shapes, solver: anytype, impl_def: Def, implementation: *const query.Impl, value: Ty, context: Ty) !bool {
     const ts = shapes.ts;
+    const q = solver.q;
+    const header = implementation.trait.?;
+    const head = ts.items(header.args);
+    const predicates = try q.predicates(impl_def);
+    for (predicates) |p| if (ts.flags(p).has_region) return true;
     const inner = if (ts.tag(context) == .ref) ts.get(context).ref.ty else context;
-    if (try shapes.holds(value) or try shapes.holds(inner)) return true;
-    for (try q.predicates(impl_def)) |p| if (ts.tag(p) == .outlives_region) return true;
-    for (ts.items(args), 0..) |arg, i| {
-        var t = arg.term();
-        if (i == 1 and ts.tag(t) == .ref) t = ts.get(t).ref.ty;
-        if (ts.flags(t).has_region) return true;
+    const wanted = ts.get(head[1].term());
+    if (!try shapes.holds(inner)) {
+        if (try shapes.holds(value) or ts.flags(head[0].term()).has_region) return true;
+        return ts.flags(if (wanted == .ref) wanted.ref.ty else head[1].term()).has_region;
+    }
+
+    // Both operands are live reads. Their lifetimes need no relation if the
+    // impl accepts each independently, including the bounds on its parameters.
+    if (ts.tag(context) != .adt or !header.any_lifetimes) return true;
+    const args = try ts.list(&.{.of(.ty, context)});
+    if (!try blanket(solver, q.lang(.copy) orelse return true, args)) return true;
+    if (wanted == .adt) {
+        if (!independent(ts, head[1].term())) return true;
+    } else if (wanted != .param) return true;
+    const owner = ts.get(head[0].term());
+    if (owner != .adt) return true;
+    const params = ts.items(owner.adt.args);
+    const values = ts.items(ts.get(value).adt.args);
+    if (params.len != values.len) return true;
+    for (params, values) |param, actual| switch (actual.sort) {
+        .region => if (ts.tag(param.term()) != .re_param) return true,
+        .ty => if (try shapes.holds(actual.term()) and ts.tag(param.term()) != .param) return true,
+        .const_ => if (ts.flags(param.term()).has_region) return true,
+    };
+
+    // A borrowed element of Vec<T, I> must be unconstrained, but an
+    // unrelated non-borrowed index I can have its own bounds.
+    var required: std.ArrayList(Def) = .empty;
+    defer required.deinit(shapes.a);
+    for (predicates) |p| {
+        const bound = unary(ts, p) orelse return true;
+        if (@import("../types/outlives.zig").indifferent(q.langOf(bound.tr))) continue;
+        if (wanted == .param and bound.index == wanted.param.index) {
+            try required.append(shapes.a, bound.tr);
+            continue;
+        }
+        for (params, values) |param, actual| {
+            if (ts.tag(param.term()) != .param or ts.get(param.term()).param.index != bound.index) continue;
+            if (try shapes.holds(actual.term())) return true;
+            break;
+        } else return true;
+    }
+    // A bound such as C: Release must hold for every lifetime of C,
+    // including each supertrait. Visit the same supertrait only once.
+    var i: usize = 0;
+    while (i < required.items.len) : (i += 1) {
+        const tr = required.items[i];
+        if (!try blanket(solver, tr, args)) return true;
+        for (try q.superPredicates(tr)) |p| {
+            const bound = unary(ts, p) orelse return true;
+            if (bound.index != 0) return true;
+            if (@import("../types/outlives.zig").indifferent(q.langOf(bound.tr))) continue;
+            if (std.mem.indexOfScalar(Def, required.items, bound.tr) == null) try required.append(shapes.a, bound.tr);
+        }
     }
     return false;
+}
+
+fn independent(ts: ty.Types, t: Ty) bool {
+    if (ts.tag(t) != .adt) return false;
+    for (ts.items(ts.get(t).adt.args)) |arg| if (arg.sort != .region or ts.tag(arg.term()) != .re_param) return false;
+    return true;
+}
+
+fn blanket(solver: anytype, tr: Def, args: ty.List) !bool {
+    const chosen = try solver.selectImpl(tr, args) orelse return false;
+    const impl = try solver.q.impl(chosen.def);
+    return impl.trait.?.any_lifetimes and independent(solver.ts, impl.self) and (try solver.q.predicates(chosen.def)).len == 0;
+}
+
+fn unary(ts: ty.Types, p: ty.Pred) ?struct { index: u32, tr: Def } {
+    if (ts.tag(p) != .is_trait) return null;
+    const pred = ts.get(p).is_trait;
+    if (pred.polarity != .positive or pred.constness != .not or pred.regions != 0) return null;
+    const args = ts.items(pred.args);
+    if (args.len != 1 or ts.tag(args[0].term()) != .param) return null;
+    return .{ .index = ts.get(args[0].term()).param.index, .tr = pred.trait };
 }
 
 /// What one drop ends. A struct or tuple without a teardown of its own ends
@@ -119,7 +193,7 @@ pub fn parts(s: anytype, l: g.Local) ![]Part {
 fn split(s: anytype, l: g.Local, place: g.Place, t: Ty, out: *std.ArrayList(Part), depth: u32) !void {
     if (depth >= 64) return error.GapAggregateDropDepth;
     if (s.facts.linear.holds(t)) {
-        if (try find(s, l, t)) |with| return out.append(s.a, .{ .place = place, .with = with });
+        if (try find(s, l, t)) |with| return out.append(s.a, .{ .place = place, .with = if (s.facts.behavior.get(t) == .drop) .glue else with });
         if (!s.facts.linear.unit(t)) if (s.facts.parts(s.ts, t)) |fields| {
             for (s.ts.items(fields), 0..) |f, i| {
                 const ft = f.term();
@@ -169,6 +243,11 @@ pub fn settle(a: A, b: *const g.Body, reached: []const bool) !g.Body {
     const blocks = try a.dupe(g.BlockInfo, b.blocks);
     for (blocks, reached) |*block, live| {
         if (block.terminator != .drop or block.terminator.drop.with == null or live) continue;
+        // A consumer can end the obligation but leave ordinary fields to drop.
+        if (block.terminator.drop.with.? == .glue) {
+            block.terminator.drop.with = null;
+            continue;
+        }
         const target = block.terminator.drop.target;
         block.terminator = .{ .goto = target };
     }

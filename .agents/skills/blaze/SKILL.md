@@ -23,6 +23,7 @@ If a known fact disappears from search, run `blaze know --check` and repair its
 
 - On Apple silicon keep Zig's default backend. `-fno-llvm` exhausts memory and
   `-fincremental` can crash the linker.
+- On Mac, `dev fast check DIR` checks a package with the edited compiler under Rosetta.
 - In `compiler/`, try the local executable with `zig build run -- check <dir>`.
   Repeat `-Dfilter` for a union. This replaces the default namespaces in
   [build.zig](../../../compiler/build.zig). A filter that names no test fails.

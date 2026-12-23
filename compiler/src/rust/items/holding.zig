@@ -23,6 +23,9 @@ pub const Bits = packed struct(u8) {
     pub fn join(a: Bits, b: Bits) Bits {
         return @bitCast(@as(u8, @bitCast(a)) | @as(u8, @bitCast(b)));
     }
+    pub fn afterDrop(b: Bits, managed: bool) Bits {
+        return if (managed) .{ .must_handle = b.must_handle, .bound = b.must_handle } else b;
+    }
 };
 pub const Part = struct { variant: u32 = 0, field: u32 = whole, node: u32 };
 /// Elements of a sequence and the owner behind `PhantomData` have no field path.
@@ -32,12 +35,13 @@ const Node = struct {
     mark: Bits = .{},
     /// Of the parts alone.
     held: Bits = .{},
+    drop_boundary: bool = false,
     is_enum: bool = false,
     parts: struct { start: u32 = 0, len: u32 = 0 } = .{},
     /// What its marks and parts were read from, then those of its parts.
     from: reads.Ref = .none,
     pub fn bits(n: Node) Bits {
-        return n.mark.join(n.held);
+        return n.mark.join(n.held.afterDrop(n.drop_boundary));
     }
 };
 
@@ -55,6 +59,9 @@ pub const Holding = struct {
     }
     pub fn marked(h: *const Holding, t: Ty) bool {
         return if (h.ids.get(t)) |id| h.nodes.items[id].mark.any() else false;
+    }
+    pub fn managesFields(h: *const Holding, t: Ty) bool {
+        return if (h.ids.get(t)) |id| h.nodes.items[id].drop_boundary else false;
     }
     pub fn parts(h: *const Holding, id: u32) []const Part {
         const r = h.nodes.items[id].parts;
@@ -82,6 +89,18 @@ pub const Holding = struct {
             else => return,
         }
         try h.list.append(solver.q.a, .{ .variant = variant, .field = field, .node = try h.intern(solver.q.a, t) });
+    }
+
+    // An ordinary destructor takes responsibility for the fields. A contextual
+    // teardown still needs its binding, and an explicit mark always survives.
+    fn dropBoundary(solver: anytype, t: Ty) bool {
+        const q = solver.q;
+        const drop = q.lang(.drop) orelse return false;
+        var impls = q.implsOf(solver.table.home, drop, .of(solver.ts, t));
+        if (impls.next() == null) return false;
+        const with = q.lang(.drop_with) orelse return true;
+        var contexts = q.implsOf(solver.table.home, with, .of(solver.ts, t));
+        return contexts.next() == null;
     }
 
     fn expand(h: *Holding, solver: anytype, id: usize) !void {
@@ -119,6 +138,8 @@ pub const Holding = struct {
                 } else if (info.kind != .union_ and !info.flags.manually_drop) {
                     for (info.variants, 0..) |variant, i| for (variant.fields, 0..) |field, j|
                         try h.part(solver, try fold.subst(ts, try q.typeOf(field), v.args), @intCast(i), @intCast(j));
+                    if (h.list.items.len != start and !mark.linear and !info.flags.owned_box)
+                        h.nodes.items[id].drop_boundary = dropBoundary(solver, t);
                 }
             },
             else => {},

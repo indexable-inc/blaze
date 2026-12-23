@@ -427,12 +427,12 @@ impl<'a> ReactiveGraph<'a> {
             return Ok(0);
         }
         self.prepare_memos()?;
-        let mut ran = 0;
+        let mut ran = 0usize;
         // Keep the queue intact on failure. Already completed effects are clean.
         for i in 0..self.pending_effects.len() {
             if let Some(&id) = self.pending_effects.get(i) {
                 if self.run_effect_node(id)? {
-                    ran += 1;
+                    ran = ran.saturating_add(1);
                 }
             }
         }
@@ -474,8 +474,8 @@ impl<'a> ReactiveGraph<'a> {
         self.push_stack.try_reserve(bound)?;
         let memos = self.pending_memos.len();
         let effects = self.pending_effects.len();
-        self.pending_memos.try_reserve(bound - memos)?;
-        self.pending_effects.try_reserve(bound - effects)?;
+        self.pending_memos.try_reserve(bound.saturating_sub(memos))?;
+        self.pending_effects.try_reserve(bound.saturating_sub(effects))?;
         Ok(())
     }
 
@@ -547,7 +547,7 @@ impl<'a> ReactiveGraph<'a> {
                 for (pos, &(dep, _)) in node.deps.as_slice().iter().enumerate().skip(cursor) {
                     if let Some(dn) = self.nodes.get(u32_to_usize(dep.0)) {
                         if dn.kind == NodeKind::Memo && dn.state.get() != DirtyState::Clean {
-                            next = Some((pos + 1, dep));
+                            next = Some((pos.saturating_add(1), dep));
                             break;
                         }
                     }

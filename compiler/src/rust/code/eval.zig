@@ -57,13 +57,30 @@ const Shape = struct {
     }
 };
 
-/// Calls and jumps back that one evaluation may make. A block costs nothing by itself, since a run
+/// Calls and jumps back that one small constant may make. A block costs nothing by itself, since a run
 /// without either ends. rustc counts blocks that call or jump back (`rustc_mir_transform/src/ctfe_limit.rs`), and its lint
 /// `long_running_const_eval` denies a constant at the same count (`LINT_TERMINATOR_LIMIT` in
 /// `rustc_const_eval/src/const_eval/machine.rs`). There a crate may allow the lint, and a dependency's
 /// lints are capped, so rustc then goes on without end: the hard stop is our own choice, and so is the
 /// price of moving bytes.
-pub const limit: u64 = 2_000_000;
+const limit: u64 = 2_000_000;
+
+/// A generated table does work for each entry. Allow one budget per KiB of
+/// output, up to one 4 KiB page: the inverse powers of five in blaze-text fit
+/// in four budgets. Even an endless loop returning a huge array stops there.
+/// Only the outer result sets the budget. Calls and temporaries never add fuel.
+fn imageLimit(bytes: u64) u64 {
+    return limit * std.math.clamp(bytes, 1024, 4096) / 1024;
+}
+
+test "rust.code.eval image fuel scales with the output up to one page" {
+    const expect = std.testing.expectEqual;
+    try expect(limit, imageLimit(0));
+    try expect(limit, imageLimit(1024));
+    try expect(3 * limit / 2, imageLimit(1536));
+    try expect(4 * limit, imageLimit(4096));
+    try expect(4 * limit, imageLimit(std.math.maxInt(u64)));
+}
 
 /// What frames ask again and again. A program whose bodies stay has one for all its evaluations, so that each body
 /// is decoded once: a constant in generic code is evaluated for every type, and calls the same functions each time.
@@ -1087,11 +1104,11 @@ pub const Stage = enum { running, static, constant };
 pub const Options = struct { source: ?Source = null, instances: ?*const @import("abi.zig").Instances = null, varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, stage: Stage = .running, drops: ?*const dispatch.Table = null, known: ?*Known = null };
 /// Call a function whose arguments and result are scalars.
 pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options) !u128 {
-    return (try start(a, ts, body, args, bodies, fuel, opts, null)).bits;
+    return (try start(a, ts, body, args, bodies, opts, .{ .bits = fuel })).bits;
 }
 /// Evaluate the body of a constant or static, and keep its memory in `pool`.
-pub fn image(a: A, ts: ty.Types, body: *const graph.Body, bodies: *const Bodies, fuel: u64, opts: Options, pool: *constants.Pool) !constants.ImageId {
-    return (try start(a, ts, body, &.{}, bodies, fuel, opts, pool)).image;
+pub fn image(a: A, ts: ty.Types, body: *const graph.Body, bodies: *const Bodies, opts: Options, pool: *constants.Pool) !constants.ImageId {
+    return (try start(a, ts, body, &.{}, bodies, opts, .{ .image = pool })).image;
 }
 /// The value that a type spells out: numbers at the leaves, and an enum starts with its variant.
 /// A reference has one part, what it points to.
@@ -1159,15 +1176,16 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
     return ts.make(.{ .ct_tree = .{ .ty = s.t, .fields = try ts.list(out.items) } });
 }
 
+const Output = union(enum) { bits: u64, image: *constants.Pool };
 const Result = union(enum) { bits: u128, image: constants.ImageId };
-fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options, into: ?*constants.Pool) !Result {
+fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, opts: Options, output: Output) !Result {
     var vtables: virtual.Loaded = .{ .registry = opts.vtables };
     defer vtables.deinit(a);
     var functions: dispatch.Functions = .{};
     defer functions.deinit(a);
     var loaded: constants.Loaded = .{ .pool = opts.pool, .stage = opts.stage };
     defer loaded.deinit(a);
-    var remaining = fuel;
+    var remaining: u64 = undefined;
     var own: Known = .{ .a = a };
     defer own.deinit();
     const known = opts.known orelse &own;
@@ -1187,6 +1205,10 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
     var frame: Frame = .{ .a = a, .ts = ts, .body = body, .rooms = rooms, .registers = registers, .about = about, .fuel = &remaining, .known = known, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions, .source = opts.source };
     defer frame.elements.deinit(a);
 
+    remaining = switch (output) {
+        .bits => |fuel| fuel,
+        .image => imageLimit((try frame.shape(body.locals[0].ty)).size),
+    };
     for (about.whole) |i| try frame.live(i);
     for (args, 1..) |value, i| {
         const t = body.locals[i].ty;
@@ -1198,6 +1220,6 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
     }
     try frame.run(&remaining, bodies, 0);
     const ret = try frame.place(.of(.ret));
-    if (into) |pool| return .{ .image = try loaded.capture(&frame, pool, ret.address.id) };
+    if (output == .image) return .{ .image = try loaded.capture(&frame, output.image, ret.address.id) };
     return .{ .bits = if ((try frame.shape(ret.t)).size == 0) 0 else try frame.read(ret) };
 }

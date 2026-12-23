@@ -563,7 +563,7 @@ using alloc: Alloc<'a> {
 
     // Each entity consumes at least a name flag. Never reserve from an unchecked count.
     let count = r.u32()?;
-    if count >= BUILTIN_FLAG || u32_to_usize(count) > bytes.len() - r.pos {
+    if count >= BUILTIN_FLAG || bytes.get(r.pos..).is_none_or(|rest| u32_to_usize(count) > rest.len()) {
         return Err(EcsError::InvalidSnapshot { reason: "invalid entity count" });
     }
     let mut names = guard(cap::Vec::new(), alloc);

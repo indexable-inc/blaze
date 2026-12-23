@@ -454,6 +454,7 @@ pub const LangItem = enum {
     va_list,
     type_id,
     dyn_metadata,
+    try_as_dyn,
 
     blaze_struct,
     blaze_fields,

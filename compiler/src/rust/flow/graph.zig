@@ -139,6 +139,8 @@ pub const Teardown = union(enum) {
     ambiguous,
     /// The impl requires a lifetime relation the erased body cannot prove.
     branded,
+    /// Contextual teardown cannot yet replace ordinary drop glue.
+    glue,
     /// `callee(move place, context)`, borrowing `context` when `by` says how.
     call: struct { callee: ty.Ty, context: Place, by: ?BorrowKind, ty: ty.Ty },
 };

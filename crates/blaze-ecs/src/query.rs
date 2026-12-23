@@ -302,7 +302,7 @@ impl CachedQuery {
                 self.matched_tables.try_push(table.id()).map_err(|r| EcsError::Alloc(r.why))?;
             }
             // Commit each inspected table so retries cannot append duplicate matches.
-            self.last_table_count += 1;
+            self.last_table_count = self.last_table_count.saturating_add(1);
         }
         Ok(scanned)
     }

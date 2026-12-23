@@ -190,6 +190,22 @@ const Analysis = struct {
         return @as(u64, 1) << @truncate(@backingInt(local));
     }
 
+    // Only whole locals use assigned. The next bits track whether a destructor
+    // can run: at a join both unavailable and initialized can be true.
+    fn setLive(self: *Analysis, local: g.Local, live: bool) void {
+        if (!self.cleanup) return;
+        const i = self.body.locals.len + @backingInt(local);
+        const mask = @as(u64, 1) << @truncate(i);
+        const w = self.states.at(i / 64);
+        if (live) w.assigned |= mask else w.assigned &= ~mask;
+    }
+
+    fn mayDrop(self: *Analysis, place: g.Place) bool {
+        if (!self.cleanup or place.path.len != 0) return true;
+        const i = self.body.locals.len + @backingInt(place.local);
+        return self.states.get(i / 64).assigned >> @truncate(i) & 1 != 0;
+    }
+
     fn bitOf(self: *Analysis, id: g.Local) u32 {
         const i = @backingInt(id);
         return if (i < self.body.locals.len) i else self.paths.nodes[i].bit;
@@ -266,6 +282,7 @@ const Analysis = struct {
     }
 
     fn kill(self: *Analysis, local: g.Local) void {
+        self.setLive(local, false);
         self.clear(local);
         const w = self.word(local);
         const mask = bit(local);
@@ -276,7 +293,10 @@ const Analysis = struct {
 
     fn consume(self: *Analysis, place: g.Place) !void {
         const id = self.part(place) orelse return error.PartialMove;
-        if (place.path.len == 0) self.word(id).unavailable |= bit(id);
+        if (place.path.len == 0) {
+            self.setLive(id, false);
+            self.word(id).unavailable |= bit(id);
+        }
         self.plan.move(self.states, place);
         const at = self.bitOf(id);
         self.states.at(at / 64).moved |= @as(u64, 1) << @truncate(at);
@@ -309,6 +329,7 @@ const Analysis = struct {
         w.unavailable &= ~mask;
         w.moved &= ~mask;
         w.assigned |= mask;
+        self.setLive(local, true);
     }
 
     fn operand(self: *Analysis, op: g.Operand) !void {
@@ -461,16 +482,17 @@ const Analysis = struct {
                 if (v.with) |with| if (owed != null) switch (with) {
                     .ambiguous => self.owe(.linear_context),
                     .branded => return error.GapTeardownBrand,
+                    .glue => return error.GapTeardownGlue,
                     .call => |c| {
                         self.plan.reached[@backingInt(id)] = true;
                         if (self.divided(v.place) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
                         self.read(c.context);
                     },
                 } else {} else self.owe(owed);
+                const can_unwind = owed != null or ((v.with == null or v.with.? == .glue) and self.mayDrop(v.place));
                 // What a place behind a reference or an index loses, the assignment after it puts back.
                 if (self.part(v.place) != null) try self.consume(v.place);
-                // An end of what is owed nowhere runs nothing, so nothing unwinds.
-                if (v.with == null or owed != null) try self.unwind(v.unwind);
+                if (can_unwind) try self.unwind(v.unwind);
                 try self.follow(v.target);
             },
             .assert => |v| {
@@ -523,13 +545,14 @@ pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan,
         for (b.operands) |op| try paths.collect(a, ts, b, op);
         if (paths.ids.count() != 0) try paths.number(a, b.locals.len);
     }
-    const width = (std.math.divCeil(usize, b.locals.len + paths.ids.count(), 64) catch return error.OutOfMemory) + plan.width();
     const order: Order = try .init(a, b);
     defer order.deinit(a);
     const contextual = for (b.blocks) |*block| {
         if (block.cleanup and block.terminator == .drop and block.terminator.drop.with != null) break true;
     } else false;
     const all = ends != null;
+    const extra = @max(paths.ids.count(), if (all or contextual) b.locals.len else 0);
+    const width = (std.math.divCeil(usize, b.locals.len + extra, 64) catch return error.OutOfMemory) + plan.width();
     const first = try pass(a, ts, b, plan, ends, paths, width, order, all or contextual, all);
     // Which fault comes first is read from the rows.
     if (first == null or all) return null;

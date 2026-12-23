@@ -65,6 +65,14 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             return check(try relate.eq(s.table, p.is_projection.term.term(), out orelse return maybe), goal);
         },
         .pointee_sized, .destruct => return yes,
+        .try_as_dyn => {
+            if (proj or args.len != 2 or args[1].sort != .region) return error.InvalidTraitArguments;
+            if (k != .dynamic) return null;
+            for (s.ts.items(k.dynamic.preds)) |pred| if (s.ts.tag(pred.term()) == .exists_projection) return check(false, goal);
+            // The body owes the same outlives bound as an unsizing coercion.
+            if (!s.table.erased) return try s.prove(try @import("../outlives.zig").predicate(s.ts, args[1].term(), k.dynamic.region));
+            return yes;
+        },
         .blaze_struct => return check(try @import("../members.zig").reflectable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
         .blaze_enum => return check(try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
         .blaze_variant => {

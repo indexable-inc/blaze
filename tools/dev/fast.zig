@@ -12,6 +12,7 @@ const S = []const u8;
 
 pub const usage =
     \\dev fast test FILTER...       the edit loop on a Mac, 4 s: run the tests whose name contains a filter (`gate`: all)
+    \\dev fast check DIR            check a package with this checkout (no native test execution under Rosetta)
     \\dev fast ladder ROOT --rung=bodies    run the ladder (any arguments of `zig build ladder --`)
     \\dev fast steady [PROGRAM.rs]          build it twice from nothing, compare every byte (ladder/steady.zig)
     \\dev fast random SECONDS [SEED]        edit a program at random and compare each check with one from nothing
@@ -27,11 +28,12 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         return .usage;
     }
     if (args.len == 0) return error.Usage;
-    const What = enum { @"test", ladder, steady, random };
+    const What = enum { @"test", check, ladder, steady, random };
     const what = std.meta.stringToEnum(What, args[0]) orelse return error.Usage;
     const rest = args[1..];
     const seconds = if (what != .random) 0 else if (rest.len == 0) return error.Usage else std.fmt.parseInt(i64, rest[0], 10) catch return error.Usage;
     if (what == .random and seconds <= 0 or what == .@"test" and rest.len == 0) return error.Usage;
+    const package = if (what == .check) (if (rest.len == 1) try d.real(rest[0]) else return error.Usage) else "";
     try mains.wait(d);
     // The scoring build goes first; see slot.zig. `random` runs for hours beside other work.
     slot.niceTo(if (what == .random) 20 else 10);
@@ -55,12 +57,12 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     var build: std.ArrayList(S) = .empty;
     const optimise: S = switch (what) {
         .@"test", .random => "-Odebug",
-        .ladder => "-Osafe",
+        .check, .ladder => "-Osafe",
         // Without safety checks, which fill all new memory with one byte and so hide what reads it unwritten.
         .steady => "-Ofast",
     };
     const tests = what == .@"test" or what == .random;
-    const root: S = if (tests) "-Mroot=src/all_tests.zig" else "-Mroot=src/ladder_main.zig";
+    const root: S = if (tests) "-Mroot=src/all_tests.zig" else if (what == .check) "-Mroot=src/main.zig" else "-Mroot=src/ladder_main.zig";
     // f16c: without it a conversion to f16 calls a routine that returns in ax, and this generator reads xmm0.
     try build.appendSlice(d.a, &.{ zig, if (tests) "test" else "build-exe", "-fno-llvm", "-target", "x86_64-macos", "-mcpu=baseline+f16c", "-lc", "--stack", "268435456", "--cache-dir", ".zig-cache", optimise, "--dep", "sources", root, sources });
     const any = "rust.reuse after any";
@@ -74,6 +76,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     try command.append(d.a, program);
     switch (what) {
         .@"test" => for (filters) |filter| try command.append(d.a, try d.fmt("--filter={s}", .{filter})),
+        .check => try command.appendSlice(d.a, &.{ "check", package }),
         .steady => {
             try command.append(d.a, "--steady");
             try command.appendSlice(d.a, if (rest.len > 0) rest else &.{"src/ladder/steady.rs"});
@@ -108,7 +111,7 @@ fn leftovers(d: *Dev) !void {
     while (try it.next(d.io)) |entry| {
         var parts = std.mem.splitScalar(u8, entry.name, '.');
         const name = parts.first();
-        for ([_]S{ "test", "ladder", "steady", "random" }) |tool| {
+        for ([_]S{ "test", "check", "ladder", "steady", "random" }) |tool| {
             if (r.eql(name, tool)) break;
         } else continue;
         const pid = std.fmt.parseInt(std.c.pid_t, parts.next() orelse continue, 10) catch continue;

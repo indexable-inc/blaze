@@ -1493,6 +1493,10 @@ pub fn Constraints(comptime Q: type) type {
             if (lang) |item| switch (item) {
                 .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => if (try s.callable(self, .proven, if (item == .fn_once or item == .async_fn_once) .given else .some, depth + 1)) |sig| return s.pass(items[1].term(), sig, .proven),
                 .unsize, .coerce_unsized, .dispatch_from_dyn => if (items.len == 2) return s.unsize(self, items[1].term(), depth + 1),
+                .try_as_dyn => if (s.ts.tag(self) == .dynamic) {
+                    if (items.len != 2 or items[1].sort != .region) return error.InvalidTraitArguments;
+                    return s.edge(try s.free(items[1].term()), try s.free(s.ts.get(self).dynamic.region));
+                },
                 else => {},
             };
             switch (s.ts.get(self)) {
@@ -1788,7 +1792,7 @@ pub fn Constraints(comptime Q: type) type {
             const args = try s.a.alloc(T, ops.len);
             for (args, ops) |*t, op| t.* = try s.operand(op);
             const into = try s.place(dest);
-            if (s.plain(callee)) |key| return s.apply(try s.replayed(key, callee), args, into);
+            if (s.plain(callee)) |key| return s.apply(try s.replayed(key, callee), args, into, callee);
             var t = try s.operand(callee);
             var given: []const T = args;
             if (s.ts.get(t) == .fn_def and s.q.kind(s.ts.get(t).fn_def.def) == .closure) {
@@ -1803,10 +1807,10 @@ pub fn Constraints(comptime Q: type) type {
                     try s.pass(given[0], sig, .called);
                     return s.sub(sig.output, into);
                 }
-                return s.apply(sig, given, into);
+                return s.apply(sig, given, into, null);
             }
             const sig = try s.callable(t, .called, .some, 0) orelse return error.GapRegionCallee;
-            try s.apply(sig, given, into);
+            try s.apply(sig, given, into, callee);
         }
         /// Null where the constraints of naming this function are not those of another call.
         fn plain(s: *S, op: g.Operand) ?Callee {
@@ -1920,10 +1924,40 @@ pub fn Constraints(comptime Q: type) type {
                 return out;
             }
         };
-        fn apply(s: *S, sig: Sig, args: []const T, into: T) !void {
+        fn mutableObjectPointer(s: *S, t: T) bool {
+            return s.ts.tag(t) == .ptr and s.ts.field(t, .ptr, .mutability) == .mut and s.ts.tag(s.ts.field(t, .ptr, .ty)) == .dynamic;
+        }
+
+        /// A concrete `*mut dyn Trait` can take a shorter object bound. For an inferred
+        /// `*mut T` the argument determines T, including its lifetime, before coercion.
+        fn inferredPointer(s: *S, callee: g.Operand, i: usize) !bool {
+            if (callee != .constant) return false;
+            const fn_ty = s.ts.get(callee.constant.ty);
+            if (fn_ty != .fn_def) return false;
+            const sig = try s.q.signature(fn_ty.fn_def.def);
+            const formal = s.ts.get(s.ts.items(s.ts.get(sig.sig).sig.tys)[i].term());
+            const index = switch (formal) {
+                .param => |p| p.index,
+                .ptr => |p| if (s.ts.tag(p.ty) == .param) s.ts.field(p.ty, .param, .index) else return false,
+                else => return false,
+            };
+            const r = callee.constant.written;
+            for (s.b.written[r.start..][0..r.len]) |w| if (w.is == .args) {
+                const args = s.ts.items(w.ty);
+                if (index < args.len and args[index].term() != T.err) return false;
+            };
+            return true;
+        }
+
+        fn apply(s: *S, sig: Sig, args: []const T, into: T, callee: ?g.Operand) !void {
             // C variadic arguments have no declared type.
             if (args.len < sig.inputs.len) return error.GapCallArguments;
-            for (args[0..sig.inputs.len], sig.inputs) |x, y| try s.sub(x, y.term());
+            for (args[0..sig.inputs.len], sig.inputs, 0..) |x, y, i| {
+                if (callee != null and s.mutableObjectPointer(y.term()) and try s.inferredPointer(callee.?, i))
+                    try s.relate(x, y.term(), .co, 0)
+                else
+                    try s.sub(x, y.term());
+            }
             try s.sub(sig.output, into);
         }
 
@@ -2334,7 +2368,11 @@ pub fn Constraints(comptime Q: type) type {
         fn assign(s: *S, at: usize, dest: g.Place, rv: g.Rvalue) !void {
             const into = try s.place(dest);
             switch (rv) {
-                .use => |op| try s.sub(try s.operand(op), into),
+                // A temporary that just carries an operand to a call is no coercion site.
+                .use => |op| if (dest.local != .ret and dest.path.len == 0 and s.b.locals[@backingInt(dest.local)].name == .empty and s.mutableObjectPointer(into))
+                    try s.relate(try s.operand(op), into, .co, 0)
+                else
+                    try s.sub(try s.operand(op), into),
                 .repeat => |v| {
                     const t = try s.operand(v.value);
                     const len = s.ts.get(v.len);

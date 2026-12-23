@@ -56,6 +56,13 @@ struct Pos {
     y: i32,
 }
 
+impl Pos {
+    fn integrate(&mut self, v: &Vel) {
+        self.x = self.x.strict_add(v.dx);
+        self.y = self.y.strict_add(v.dy);
+    }
+}
+
 impl SnapshotCodec for Pos {
     fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
         out.try_extend_from_slice(&self.x.to_le_bytes())?;
@@ -148,7 +155,7 @@ impl StepLog {
     fn push(&mut self, tag: u8) {
         if let Some(slot) = self.order.get_mut(self.len) {
             *slot = tag;
-            self.len += 1;
+            self.len = self.len.strict_add(1);
         }
     }
 }
@@ -200,8 +207,7 @@ fn archetype_transitions_edges_swap_remove_and_stale_entities() -> Result<(), Ec
             let (positions, velocities) =
                 tbl.columns_1_mut_1_ref::<Pos, Vel>(pos_id, vel_id)?;
             for (p, v) in positions.iter_mut().zip(velocities.iter()) {
-                p.x += v.dx;
-                p.y += v.dy;
+                p.integrate(v);
             }
         }
         assert_eq!(w.get::<Pos>(e1)?, Some(&Pos { x: 11, y: 22 }));
@@ -225,7 +231,7 @@ fn archetype_transitions_edges_swap_remove_and_stale_entities() -> Result<(), Ec
 
         let e4 = w.spawn()?;
         assert_eq!(e4.slot(), old_e1_slot);
-        assert_eq!(e4.generation(), old_e1_gen + 1);
+        assert_eq!(e4.generation(), old_e1_gen.strict_add(1));
         assert!(w.is_alive(e4));
         assert!(!w.is_alive(e1));
         w.verify_invariants()?;
@@ -354,7 +360,10 @@ fn hierarchy_exclusive_reparent_cycle_cascade_transforms_and_delete_cascade() ->
                 }
                 None => WorldPos { x: 0, y: 0 },
             };
-            w.set(e, WorldPos { x: parent_world.x + local.x, y: parent_world.y + local.y })?;
+            w.set(e, WorldPos {
+                x: parent_world.x.strict_add(local.x),
+                y: parent_world.y.strict_add(local.y),
+            })?;
         }
 
         assert_eq!(w.get::<WorldPos>(galaxy)?, Some(&WorldPos { x: 1000, y: 0 }));
@@ -481,10 +490,10 @@ fn cached_queries_incremental_sync_and_reactive_observers() -> Result<(), TestEr
         assert!(scanned_after_e1 > 0);
         let tids1 = w.query_tables(cached)?;
         assert_eq!(tids1.len(), 2);
-        let mut non_empty_1 = 0;
+        let mut non_empty_1 = 0usize;
         for &tid in tids1 {
             if !w.table(tid)?.is_empty() {
-                non_empty_1 += 1;
+                non_empty_1 = non_empty_1.strict_add(1);
             }
         }
         assert_eq!(non_empty_1, 1);
@@ -496,10 +505,10 @@ fn cached_queries_incremental_sync_and_reactive_observers() -> Result<(), TestEr
         w.add_tag(e2, tag_a)?;
         let tids2 = w.query_tables(cached)?;
         assert_eq!(tids2.len(), 3);
-        let mut non_empty_2 = 0;
+        let mut non_empty_2 = 0usize;
         for &tid in tids2 {
             if !w.table(tid)?.is_empty() {
-                non_empty_2 += 1;
+                non_empty_2 = non_empty_2.strict_add(1);
             }
         }
         assert_eq!(non_empty_2, 2);
@@ -571,8 +580,7 @@ fn sys_integrate_pos<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), 
                 let tbl = world.table_mut(tid)?;
                 let (positions, velocities) = tbl.columns_1_mut_1_ref::<Pos, Vel>(pos_id, vel_id)?;
                 for (p, v) in positions.iter_mut().zip(velocities.iter()) {
-                    p.x += v.dx;
-                    p.y += v.dy;
+                    p.integrate(v);
                 }
             }
             Ok(())
@@ -601,7 +609,7 @@ fn sys_regen_health<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), E
                 let tbl = world.table_mut(tid)?;
                 let hps = tbl.column_mut::<Health>(hp_id)?;
                 for h in hps.iter_mut() {
-                    h.0 += 1;
+                    h.0 = h.0.strict_add(1);
                 }
             }
             Ok(())
@@ -821,7 +829,7 @@ impl RefWorld {
         queue.push(root);
         let mut head = 0usize;
         while let Some(&cur) = queue.as_slice().get(head) {
-            head += 1;
+            head = head.strict_add(1);
             if let Some(rec) = self.entities.get_mut(&cur) {
                 if !rec.alive {
                     continue;
@@ -1466,7 +1474,7 @@ fn typed_prefab_hierarchy_fluent_entity_tags_and_relations() -> Result<(), EcsEr
 
         let mut health_count = 0usize;
         w.each::<&Health>(|_| {
-            health_count += 1;
+            health_count = health_count.strict_add(1);
         })?;
         assert_eq!(health_count, 1);
 
@@ -1509,8 +1517,7 @@ fn typed_queries_chunks_3_and_4_components_filters_and_aliasing_rejection() -> R
             .id();
 
         w.each::<(&mut Pos, &Vel)>(|(p, v)| {
-            p.x += v.dx;
-            p.y += v.dy;
+            p.integrate(v);
         })?;
         assert_eq!(w.get::<Pos>(e1)?, Some(&Pos { x: 11, y: 22 }));
         assert_eq!(w.get::<Pos>(e2)?, Some(&Pos { x: 7, y: 9 }));
@@ -1519,10 +1526,9 @@ fn typed_queries_chunks_3_and_4_components_filters_and_aliasing_rejection() -> R
 
         let mut chunk_tables = 0usize;
         w.each_chunk::<(&mut Pos, &Vel)>(|(ps, vs)| {
-            chunk_tables += 1;
+            chunk_tables = chunk_tables.strict_add(1);
             for (p, v) in ps.iter_mut().zip(vs.iter()) {
-                p.x += v.dx;
-                p.y += v.dy;
+                p.integrate(v);
             }
         })?;
         assert_eq!(chunk_tables, 3);
@@ -1539,22 +1545,22 @@ fn typed_queries_chunks_3_and_4_components_filters_and_aliasing_rejection() -> R
         assert!(visited.as_slice().contains(&e3));
 
         w.each::<(&mut Health, &Pos, &Armor)>(|(hp, pos, arm)| {
-            hp.0 += pos.x + arm.0;
+            hp.0 = hp.0.strict_add(pos.x.strict_add(arm.0));
         })?;
         assert_eq!(w.get::<Health>(e2)?, Some(&Health(40 + 9 + 7)));
         assert_eq!(w.get::<Health>(e3)?, Some(&Health(80 + 8 + 12)));
 
         w.each::<(&mut Pos, &Vel, &Health, &Armor)>(|(p, v, hp, arm)| {
-            p.x += v.dx + hp.0 - arm.0;
+            p.x = p.x.strict_add(v.dx.strict_add(hp.0).strict_sub(arm.0));
         })?;
         let mut sum_x = 0i32;
         w.each::<(&Pos, &Vel, &Health, &Armor)>(|(p, _, _, _)| {
-            sum_x += p.x;
+            sum_x = sum_x.strict_add(p.x);
         })?;
         assert_eq!(
             sum_x,
             w.get::<Pos>(e2)?.ok_or(TestErr::Missing("e2 position"))?.x
-                + w.get::<Pos>(e3)?.ok_or(TestErr::Missing("e3 position"))?.x
+                .strict_add(w.get::<Pos>(e3)?.ok_or(TestErr::Missing("e3 position"))?.x)
         );
 
         let non_stunned_alive = w
@@ -1598,7 +1604,7 @@ fn typed_queries_chunks_3_and_4_components_filters_and_aliasing_rejection() -> R
         let mut dup_read_hits = 0usize;
         w.each::<(&Pos, &Pos)>(|(x, y)| {
             assert_eq!(x, y);
-            dup_read_hits += 1;
+            dup_read_hits = dup_read_hits.strict_add(1);
         })?;
         assert_eq!(dup_read_hits, 3);
         w.verify_invariants()?;
@@ -1609,8 +1615,7 @@ fn typed_queries_chunks_3_and_4_components_filters_and_aliasing_rejection() -> R
 fn sys_typed_move<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), EcsError> {
     with alloc = alloc {
         world.each::<(&mut Pos, &Vel)>(|(p, v)| {
-            p.x += v.dx;
-            p.y += v.dy;
+            p.integrate(v);
         })
     }
 }
@@ -1618,7 +1623,7 @@ fn sys_typed_move<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), Ecs
 fn sys_typed_heal<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), EcsError> {
     with alloc = alloc {
         world.each::<&mut Health>(|hp| {
-            hp.0 += 5;
+            hp.0 = hp.0.strict_add(5);
         })
     }
 }
@@ -1627,7 +1632,7 @@ fn sys_typed_audit<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), Ec
     with alloc = alloc {
         let mut checksum = 0i32;
         world.each::<(&Pos, &Health)>(|(p, hp)| {
-            checksum += p.x + p.y + hp.0;
+            checksum = checksum.strict_add(p.x.strict_add(p.y).strict_add(hp.0));
         })?;
         if let Some(sink) = world.entity_by_name("AuditSink") {
             world.set(sink, Damage(checksum))?;
@@ -1734,11 +1739,11 @@ fn glitch_free_push_pull_signals_memos_diamonds_and_incremental_aggregates() -> 
         let other = g.signal(100i32)?;
 
         let b = g.memo(move |cx| cx.val(sig_a) % 2)?;
-        let c = g.memo(move |cx| cx.val(sig_a) * 2)?;
+        let c = g.memo(move |cx| cx.val(sig_a).strict_mul(2))?;
         let d = g
             .memo(move |cx| {
                 if cx.val(flag) {
-                    cx.memo_val(b) + cx.memo_val(c)
+                    cx.memo_val(b).strict_add(cx.memo_val(c))
                 } else {
                     cx.val(other)
                 }
@@ -1756,7 +1761,7 @@ fn glitch_free_push_pull_signals_memos_diamonds_and_incremental_aggregates() -> 
         let evals_before_even = g.memo_evals;
         assert!(g.set(sig_a, 4)?);
         assert_eq!(g.get_memo(parity_memo)?.copied(), Some(true));
-        assert_eq!(g.memo_evals - evals_before_even, 1);
+        assert_eq!(g.memo_evals.strict_sub(evals_before_even), 1);
 
         assert_eq!(g.get_memo(d)?.copied(), Some(8));
 
@@ -1772,7 +1777,7 @@ fn glitch_free_push_pull_signals_memos_diamonds_and_incremental_aggregates() -> 
         let mut filt_guard = guard_in(IncrementalFilter::<u32>::new(g)?, a);
         let filt = &mut filt_guard.0;
         let unread_sig = unread.signal();
-        let double_unread = g.memo(move |cx| cx.val(unread_sig) * 2)?;
+        let double_unread = g.memo(move |cx| cx.val(unread_sig).strict_mul(2))?;
 
         assert!(unread.upsert(g, 1, true)?);
         assert!(unread.upsert(g, 2, true)?);
@@ -1936,7 +1941,7 @@ fn flecs_4_2_parent_component_storage_1000_nodes_zero_fragmentation() -> Result<
         let branch = nodes.as_slice()[2];
         let old_depth = w.parent_depth_of(branch)?;
         w.set_parent(branch, first_child)?;
-        assert_eq!(w.parent_depth_of(branch)?, old_depth + 1);
+        assert_eq!(w.parent_depth_of(branch)?, old_depth.strict_add(1));
 
         // Despawning root cascades through `Parent` children index to despawn all 1,000 nodes.
         w.despawn(root)?;
@@ -2104,7 +2109,7 @@ fn flecs_4_2_explicit_deferral_nested_and_mid_query_mutation() -> Result<(), Ecs
             let mut visited = 0usize;
             let mut to_kill = Entity::NULL;
             w.each_with_entity::<(&Pos, &Health)>(|ent, (_pos, hp)| {
-                visited += 1;
+                visited = visited.strict_add(1);
                 if hp.0 <= 0 {
                     to_kill = ent;
                 }
@@ -2182,7 +2187,7 @@ fn flecs_4_2_sparse_components_and_can_toggle_zero_archetype_moves() -> Result<(
         // Typed query `each` skips disabled `e2`!
         let mut sum_dx = 0i32;
         w.each::<(&Pos, &Vel)>(|(_p, v)| {
-            sum_dx += v.dx;
+            sum_dx = sum_dx.strict_add(v.dx);
         })?;
         assert_eq!(sum_dx, 40, "e1(10) + e3(30); disabled e2(20) skipped");
 
@@ -2190,7 +2195,7 @@ fn flecs_4_2_sparse_components_and_can_toggle_zero_archetype_moves() -> Result<(
         let mut dsl_sum = 0i32;
         let dsl_n = w
             .exec_dsl_query("[in] Pos, [in] Vel", |row| {
-                dsl_sum += row.get::<Vel>()?.dx;
+                dsl_sum = dsl_sum.strict_add(row.get::<Vel>()?.dx);
                 Ok(())
             })?;
         assert_eq!(dsl_n, 2);
@@ -2202,7 +2207,7 @@ fn flecs_4_2_sparse_components_and_can_toggle_zero_archetype_moves() -> Result<(
         assert_eq!(w.archetype_moves(), moves_before, "CanToggle enable must perform 0 moves");
         let mut sum_after = 0i32;
         w.each::<(&Pos, &Vel)>(|(_p, v)| {
-            sum_after += v.dx;
+            sum_after = sum_after.strict_add(v.dx);
         })?;
         assert_eq!(sum_after, 60);
 
@@ -2287,7 +2292,7 @@ fn flecs_4_2_monitor_data_bearing_pairs_and_relationship_traits() -> Result<(), 
         assert_eq!(w.get_pair::<Amount>(e, gold)?, Some(&Amount(100)));
         assert_eq!(w.get_pair::<Amount>(e, wood)?, Some(&Amount(25)));
         if let Some(amt) = w.get_pair_mut::<Amount>(e, gold)? {
-            amt.0 += 50;
+            amt.0 = amt.0.strict_add(50);
         }
         assert_eq!(w.get_pair::<Amount>(e, gold)?, Some(&Amount(150)));
         assert!(w.remove_pair_data::<Amount>(e, wood)?);
@@ -2523,7 +2528,7 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() -> 
         ));
 
         w2.restore_snapshot(bytes1.as_slice())?;
-        assert_eq!(w2.sync_query(cached)?, w2.table_count() - prefix);
+        assert_eq!(w2.sync_query(cached)?, w2.table_count().strict_sub(prefix));
         assert_eq!(w2.sync_query(cached)?, 0);
         dsl.sync(w2)?;
         assert_eq!(dsl.last_exec_tick(), 0);

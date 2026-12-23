@@ -10,6 +10,9 @@ test "rust.ext_effects instances and witnesses" {
         .{ leaf ++ "#[blaze::noalloc] " ++ entry ++ "{ bridge() }", "Forbidden effect alloc in main -> bridge -> leaf" },
         .{ leaf ++ "#[blaze::nonblocking] " ++ entry ++ "{ bridge() }", "Forbidden effect block in main -> bridge -> leaf" },
         .{ leaf ++ "#[blaze::nopanic] " ++ entry ++ "{ bridge() }", "Forbidden effect panic in main -> bridge -> leaf" },
+        .{ leaf ++ "#[blaze::nopanic(trusted = \"checked\")] fn safe()->i32 { bridge() } #[blaze::nopanic] " ++ entry ++ "{ safe() }", null },
+        .{ leaf ++ "#[blaze::nopanic(trusted = r#\"checked\"#,)] fn safe()->i32 { bridge() } #[blaze::noalloc] " ++ entry ++ "{ safe() }", "Forbidden effect alloc in main -> safe -> bridge -> leaf" },
+        .{ leaf ++ "#[blaze::pure(trusted = \"unit enums\")] #[blaze::noalloc(trusted = \"inline\")] #[blaze::nopanic(trusted = \"checked\")] #[blaze::nonblocking(trusted = \"local\")] " ++ entry ++ "{ bridge() }", null },
         .{ leaf ++ "#[blaze::sans_io] " ++ entry ++ "{ bridge() }", "Forbidden effect io in main -> bridge -> leaf" },
         .{ leaf ++ entry ++ "/ { alloc } { bridge() }", "Forbidden effect block in main -> bridge -> leaf" },
         .{ "fn f()->i32 {g()} fn g()->i32 {f()} " ++ entry ++ "/ {} { f() }", "Forbidden effect diverge in main -> f" },
@@ -33,6 +36,40 @@ test "rust.ext_effects instances and witnesses" {
             try std.testing.expectEqualStrings(expected, out.fault.?);
         } else try result;
     }
+}
+
+test "rust.ext_effects trust requires one nonblank reason" {
+    for ([_][]const u8{ "", "trusted = \"\"", "trusted = \"\\n\\u{2003}\"", "trusted = \"invalid\\q\"", "trusted = \"\\x80\"", "trusted = \"\\u{0000041}\"", "trusted = 1", "trusted = \"why\", other = \"no\"", "reason = \"why\"" }) |args| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        const src = try std.mem.concat(a, u8, &.{ "#![feature(no_core)] #![no_core] #[blaze::pure(", args, ")] fn f() {}" });
+        var s = try @import("../session.zig").Session.init(a, &.{});
+        const c = try rust.compile.add(&s, src, &out, .rust2024, &.{});
+        var db = try s.queries(1);
+        var q = db.worker(a, 0);
+        try std.testing.expectError(error.InvalidEffectArguments, q.marks(c.children(c.rootModule().?)[0]));
+    }
+}
+
+test "rust.ext_effects trust splits a recursive component for only the promised effect" {
+    const row = @import("../effect.zig");
+    const graph = @import("../mono/effects/graph.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const panic = row.bit(.panic);
+    const alloc = row.bit(.alloc);
+    // 0 -> 1 -> 2 -> 1, 0 -> 3 -> 4 -> 2. Only the second path carries panic.
+    const starts = [_]usize{ 0, 2, 3, 4, 5, 6 };
+    const edges = [_]u32{ 1, 3, 2, 1, 4, 2 };
+    const trusted = [_]row.Row{ 0, panic, 0, 0, 0 };
+    var local = [_]row.Row{ 0, 0, panic | alloc, 0, 0 };
+    const rows = try graph.solve(row.Row, a, &starts, &edges, &local, row.cycle, &trusted);
+    const both = panic | alloc | row.cycle;
+    try std.testing.expectEqualSlices(row.Row, &.{ both, alloc | row.cycle, both, both, both }, rows);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 3, 4, 2 }, try graph.witness(a, &starts, &edges, &local, 0, panic, &trusted));
 }
 
 test "rust.ext_effects all three-function graphs agree with transitive closure" {

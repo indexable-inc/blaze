@@ -707,26 +707,17 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     /// `using alloc: Alloc<'_>` capability.
     #[inline]
     pub fn try_with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
-        let mut vec = Self::new();
-        match vec.try_reserve_exact(capacity) {
-            Ok(()) => Ok(vec),
-            Err(failure) => {
-                vec.free();
-                Err(failure)
-            }
-        }
+        Ok(Self { raw: RawParts::try_empty_in(&alloc, capacity)? })
     }
 
     /// [`Self::try_with_capacity`], panicking with [`AllocFailure`] on overflow or OOM.
     #[inline]
     #[track_caller]
     pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'_> {
-        let mut vec = Self::new();
-        if let Err(failure) = vec.try_reserve_exact(capacity) {
-            vec.free();
-            fail_in(failure, &alloc);
+        match Self::try_with_capacity(capacity) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, &alloc),
         }
-        vec
     }
 
     /// Creates a vector containing clones of `slice` in the active `using alloc: Alloc<'_>`.
@@ -735,11 +726,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: Clone,
     {
-        let mut raw = RawParts::new();
-        if raw.needs_to_grow(slice.len()) {
-            // SAFETY: `raw` is empty (no prior block).
-            unsafe { raw.try_grow_in(&alloc, slice.len(), true)? };
-        }
+        let raw = RawParts::try_empty_in(&alloc, slice.len())?;
         let mut guard = DropGuard::new(raw, |raw| {
             // SAFETY: `raw` was allocated by `alloc` above.
             unsafe { raw.free_in(&alloc) };
@@ -757,20 +744,10 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: Clone,
     {
-        let mut raw = RawParts::new();
-        if raw.needs_to_grow(slice.len()) {
-            // SAFETY: `raw` is empty (no prior block).
-            if let Err(failure) = unsafe { raw.try_grow_in(&alloc, slice.len(), true) } {
-                fail_in(failure, &alloc);
-            }
+        match Self::try_from_slice(slice) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, &alloc),
         }
-        let mut guard = DropGuard::new(raw, |raw| {
-            // SAFETY: `raw` was allocated by `alloc` above.
-            unsafe { raw.free_in(&alloc) };
-        });
-        // SAFETY: `try_grow_in` reserved at least `slice.len()` elements.
-        unsafe { guard.extend_from_slice_unchecked(slice) };
-        Self { raw: DropGuard::dismiss(guard) }
     }
 
     /// Creates a vector containing `n` clones of `value` in the active `using alloc: Alloc<'_>`.
@@ -779,11 +756,7 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: Clone,
     {
-        let mut raw = RawParts::new();
-        if raw.needs_to_grow(n) {
-            // SAFETY: `raw` is empty (no prior block).
-            unsafe { raw.try_grow_in(&alloc, n, true)? };
-        }
+        let raw = RawParts::try_empty_in(&alloc, n)?;
         let mut guard = DropGuard::new(raw, |raw| {
             // SAFETY: `raw` was allocated by `alloc` above.
             unsafe { raw.free_in(&alloc) };
@@ -801,20 +774,10 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     where
         T: Clone,
     {
-        let mut raw = RawParts::new();
-        if raw.needs_to_grow(n) {
-            // SAFETY: `raw` is empty (no prior block).
-            if let Err(failure) = unsafe { raw.try_grow_in(&alloc, n, true) } {
-                fail_in(failure, &alloc);
-            }
+        match Self::try_from_elem(value, n) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, &alloc),
         }
-        let mut guard = DropGuard::new(raw, |raw| {
-            // SAFETY: `raw` was allocated by `alloc` above.
-            unsafe { raw.free_in(&alloc) };
-        });
-        // SAFETY: `guard` is empty and has capacity >= `n`.
-        unsafe { guard.extend_elem_unchecked(value, n) };
-        Self { raw: DropGuard::dismiss(guard) }
     }
 
     #[inline]

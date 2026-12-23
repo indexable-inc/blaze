@@ -67,6 +67,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Held resources | `#[blaze::holds]` is merged into a `PhantomData<T>` field, which owes what `T` owes | names, flow | [rust.ext_effects linear values and errors end exactly once](tests/linear.zig) |
 | Required handling | `#[blaze::must_handle]` | names, flow | [rust.ext_effects linear values and errors end exactly once](tests/linear.zig) |
 | Program lifetime | `#[blaze::program_lifetime]` | pending | — |
+| Trusted effects | `#[blaze::nopanic(trusted = "reason")]`, also `pure`, `noalloc`, `nonblocking`. A nonblank reason exempts only the promised effects at that function boundary. | names, instance check | [rust.ext_effects trust splits a recursive component for only the promised effect](tests/effects.zig) |
 | Trust | `#![blaze::trust(...)]` | pending | — |
 | Canonical encoding | `#![blaze::canonical_cbor]` | pending | — |
 | Policy fields | `#[blaze::policy]` | pending | — |
@@ -104,11 +105,13 @@ applicable stages work and link the exact Zig test name to its file.
 - Parts behind an index, a dereference or a `Box` are not tracked one by one.
 - A returned value whose type holds an obligation counts as owed.
 - An unmarked struct or tuple ends field by field, in declaration order, and each
-  linear field finds its own context. An array, an enum, a struct with a `Drop`
-  and a struct marked linear without a `drop_with` impl do not: they stay
-  `linear_drop`.
-- A teardown is refused when the value or its context holds a loan
-  (`GapTeardownBrand`) or when the value also has drop glue (`GapTeardownGlue`).
+  linear field finds its own context. Arrays and enums require explicit consumption.
+- An ordinary destructor takes responsibility for its fields unless the owner is
+  explicitly linear or has contextual teardown. Required error handling survives.
+- An explicit move ends the obligation on that path. Implicit teardown still
+  needs proof that the context is live and that its lifetime is independent
+  of the owner (`GapTeardownBrand`). A live contextual obligation with ordinary
+  drop glue is refused (`GapTeardownGlue`).
 
 ## Limits of loops over members
 

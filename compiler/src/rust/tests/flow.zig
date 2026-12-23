@@ -1920,6 +1920,18 @@ test "rust.flow a closure that casts a reference to a pointer borrows what it po
     });
 }
 
+test "rust.flow a dyn reborrow lasts for its own uses" {
+    const decl = " trait Put{fn put(&mut self);} fn emit(x:&mut dyn Put){} struct W<'a>{out:&'a mut dyn Put} fn keep<'a>(x:&'a mut dyn Put)->W<'a>{W{out:x}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&mut dyn Put){emit(x); x.put();}" ++ decl, 0 },
+        .{ "fn f(x:&mut dyn Put){emit(&mut *x); emit(&mut *x);}" ++ decl, 0 },
+        .{ "fn f(x:&mut W<'_>){emit(&mut *x.out); x.out.put();}" ++ decl, 0 },
+        .{ "fn f<'a>(x:&mut W<'a>,write:impl FnOnce(&mut dyn Put)){write(&mut *x.out); x.out.put();}" ++ decl, 0 },
+        .{ "fn f(x:&mut W<'_>){keep(&mut *x.out).out.put(); x.out.put();}" ++ decl, 0 },
+        .{ "fn f(x:&mut W<'_>){let y=keep(&mut *x.out); x.out.put(); y.out.put();}" ++ decl, 499 },
+    });
+}
+
 test "rust.flow a pointer to an object goes to one with a shorter bound" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,X>(p:*mut (dyn T<O=X>+'a)) {g(p)} trait T{type O;} fn g<'b,X>(p:*mut (dyn T<O=X>+'b)){}", 0 },

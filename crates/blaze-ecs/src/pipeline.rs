@@ -95,11 +95,9 @@ impl SystemDesc {
 
     /// Validate that this system does not declare self-conflicting access.
     pub fn validate(&self) -> Result<(), EcsError> {
-        let writes = self.writes.as_slice();
-        for (i, &w) in writes.iter().enumerate() {
-            if writes.get(i + 1..).is_some_and(|rest| rest.contains(&w))
-                || self.reads.as_slice().contains(&w)
-            {
+        let mut writes = self.writes.as_slice().iter();
+        while let Some(&w) = writes.next() {
+            if writes.as_slice().contains(&w) || self.reads.as_slice().contains(&w) {
                 return Err(EcsError::SystemAccessConflict { system: self.name, id: w });
             }
         }
@@ -327,7 +325,7 @@ impl Pipeline {
                     }
                 }
                 // At most one new batch per registered system.
-                let next = batch + 1;
+                let next = batch.checked_add(1).ok_or(EcsError::TraversalBoundExceeded { limit: self.systems.len() })?;
                 for &id in sys.reads.as_slice() {
                     if let Some((_, after_access)) = barriers.0.get_mut(&id) {
                         *after_access = (*after_access).max(next);

@@ -235,30 +235,33 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
         }
         let chars = chars.as_slice();
         let mut meta = false;
-        let mut at = 0;
+        // All cursor advances consume characters of this slice, whose length fits isize.
+        let mut at = 0usize;
         while let Some(&ch) = chars.get(at) {
+            let first = at;
+            at = at.saturating_add(1);
             let token = match ch {
                 '?' => {
                     meta = true;
-                    at += 1;
                     Token::AnyChar
                 }
                 '*' => {
                     meta = true;
-                    let first = at;
                     while chars.get(at) == Some(&'*') {
-                        at += 1;
+                        at = at.saturating_add(1);
                     }
-                    match at - first {
+                    match at.saturating_sub(first) {
                         1 => Token::AnySequence,
                         2 => {
                             // `**` is a whole component: after a separator or at the start, and
                             // before a separator (taken with it) or at the end.
-                            if first != 0 && !chars.get(first - 1).copied().is_some_and(is_separator) {
-                                return Err(E::from(PatternError { pos: first - 1, refusal: Refusal::RecursiveWildcards }));
+                            if let Some(pos) = first.checked_sub(1) {
+                                if !chars.get(pos).copied().is_some_and(is_separator) {
+                                    return Err(E::from(PatternError { pos, refusal: Refusal::RecursiveWildcards }));
+                                }
                             }
                             if chars.get(at).copied().is_some_and(is_separator) {
-                                at += 1;
+                                at = at.saturating_add(1);
                             } else if at != chars.len() {
                                 return Err(E::from(PatternError { pos: at, refusal: Refusal::RecursiveWildcards }));
                             }
@@ -268,26 +271,24 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
                             }
                             Token::AnyRecursiveSequence
                         }
-                        _ => return Err(E::from(PatternError { pos: first + 2, refusal: Refusal::Wildcards })),
+                        _ => return Err(E::from(PatternError { pos: first.saturating_add(2), refusal: Refusal::Wildcards })),
                     }
                 }
                 '[' => {
                     meta = true;
                     // The class's first character may be `]`, so the closing one is looked for
                     // from the one after it.
-                    let negated = chars.get(at + 1) == Some(&'!');
-                    let from = at + 1 + usize::from(negated);
-                    let invalid = PatternError { pos: at, refusal: Refusal::InvalidRange };
-                    let tail = chars.get(from + 1..).ok_or(invalid)?;
-                    let close = from + 1 + tail.iter().position(|it| *it == ']').ok_or(invalid)?;
+                    let negated = chars.get(at) == Some(&'!');
+                    let from = at.saturating_add(usize::from(negated));
+                    let invalid = PatternError { pos: first, refusal: Refusal::InvalidRange };
+                    let tail = chars.get(from.saturating_add(1)..).ok_or(invalid)?;
+                    let offset = tail.iter().position(|it| *it == ']').ok_or(invalid)?;
+                    let close = from.saturating_add(1).saturating_add(offset);
                     let range = Class::parse::<E>(chars.get(from..close).ok_or(invalid)?, classes)?;
-                    at = close + 1;
+                    at = close.saturating_add(1);
                     if negated { Token::AnyExcept(range) } else { Token::AnyWithin(range) }
                 }
-                c => {
-                    at += 1;
-                    Token::Char(c)
-                }
+                c => Token::Char(c),
             };
             E::push(tokens, token)?;
         }
@@ -364,7 +365,7 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
         // One cell per character boundary, including the empty suffix.
         // Scan backwards, keeping the previous value of the next cell.
         let erased = Erased::new(&self.storage);
-        let row = make_row(erased.handle(), middle.chars().count() + 1, free_end)?;
+        let row = make_row(erased.handle(), middle.chars().count().saturating_add(1), free_end)?;
         let mut row = LinearGuard::new(row, |v| v.drop_with_fn(&self.storage, drop));
         let Some(end) = row.last_mut() else { return Ok(false) };
         *end = true;
@@ -521,9 +522,9 @@ impl<'a> DropWith<Alloc<'a>> for Todo {
 fn split_root(pattern: &str) -> (&str, &str, bool) {
     // A drive prefix and at most one following separator form the scope.
     let drive = matches!(pattern.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
-    let prefix = if drive { 2 } else { 0 };
+    let prefix = if drive { 2usize } else { 0 };
     let Some(rest) = pattern.get(prefix..) else { return (".", pattern, false) };
-    let end = prefix + usize::from(rest.starts_with(is_separator));
+    let end = prefix.saturating_add(usize::from(rest.starts_with(is_separator)));
     match pattern.get(..end) {
         Some(scope) if !scope.is_empty() => (scope, rest.trim_start_matches(is_separator), true),
         Some(_) | None => (".", pattern, false),
@@ -581,7 +582,11 @@ impl WalkPath {
                 self.id = *id;
                 key.1.free();
             } else {
-                self.id = edges.len() + 1;
+                let Some(id) = edges.len().checked_add(1) else {
+                    key.1.free();
+                    return Err(AllocFailure::CapacityOverflow { what: "glob edges", len: edges.len(), additional: 1 });
+                };
+                self.id = id;
                 if let Err(refused) = edges.try_insert(key, self.id) {
                     let ((_, name), _) = refused.value;
                     name.free();
@@ -611,7 +616,7 @@ pub fn glob_in<T: Tree>(
     let body = if drive_len == 0 { pattern } else { rest };
     Pattern::parse_in::<WalkError>(body, alloc).map_err(|error| match error {
         WalkError::Pattern(mut syntax) => {
-            syntax.pos += drive_len;
+            syntax.pos = syntax.pos.saturating_add(drive_len);
             WalkError::Pattern(syntax)
         }
         WalkError::Alloc(reason) => WalkError::Alloc(reason),
@@ -665,7 +670,7 @@ pub fn glob_in<T: Tree>(
                     path.descend(parent, s)?;
                     let special = s == "." || s == "..";
                     if (special && dir) || (!special && tree.exists(path.text.as_str())) {
-                        step = Some((at + 1, special || tree.is_dir(path.text.as_str())));
+                        step = Some((at.saturating_add(1), special || tree.is_dir(path.text.as_str())));
                         continue;
                     }
                 } else if dir {
@@ -688,7 +693,7 @@ pub fn glob_in<T: Tree>(
                                 }
                                 // The zero-depth branch of ** matches the next
                                 // component against this very same listing.
-                                let dot_at = at + usize::from(part.recursive());
+                                let dot_at = at.saturating_add(usize::from(part.recursive()));
                                 if let Some(dot) = parts.get(dot_at).filter(|candidate| candidate.leading_dot()) {
                                     for special in [".", ".."] {
                                         if dot.try_matches(special)? {
@@ -696,7 +701,7 @@ pub fn glob_in<T: Tree>(
                                             todo.push(Todo {
                                                 parent: path.prefix(),
                                                 entry: DirEntry { name: cap::String::try_from_str(special)?, dir: true },
-                                                at: dot_at + 1,
+                                                at: dot_at.saturating_add(1),
                                                 visit: Visit::Expand,
                                             });
                                         }
@@ -725,24 +730,24 @@ pub fn glob_in<T: Tree>(
                 if parts.get(at).is_some_and(Pattern::recursive) {
                     // Schedule the deeper walk first so the zero-depth match
                     // runs before it. A final ** emits only directories.
-                    let matches_next = match parts.get(at + 1) {
+                    let matches_next = match parts.get(at.saturating_add(1)) {
                         Some(part) => part.try_matches(&entry.name)?,
                         None => false,
                     };
                     if entry.dir {
                         todo.push(Todo { parent, entry: LinearGuard::dismiss(entry), at, visit: Visit::Expand });
                     }
-                    if at + 1 == parts.len() {
+                    if at.saturating_add(1) == parts.len() {
                         if dir {
                             out.try_reserve(1)?;
                             out.push(GlobEntry { path: cap::String::try_from_str(&path.text)?, status: Ok(()) });
                         }
                     } else if matches_next {
-                        step = Some((at + 2, dir));
+                        step = Some((at.saturating_add(2), dir));
                     }
                 } else if let Some(part) = parts.get(at) {
                     if part.try_matches(&entry.name)? {
-                        step = Some((at + 1, dir));
+                        step = Some((at.saturating_add(1), dir));
                     }
                 }
             }

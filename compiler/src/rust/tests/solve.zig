@@ -686,6 +686,24 @@ test "rust.body an object type that a body writes names a trait that has objects
     try table.end();
 }
 
+test "rust.body try_as_dyn requires an object without projections and a source that outlives it" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);}
+        \\ #[lang="try_as_dyn"] #[rustc_deny_explicit_impl] trait Compatible<'a>{}
+        \\ trait A{} trait B{type Item;} fn info<'a,T:?Sized+Compatible<'a>>(){}
+        \\ fn cast<'a,T:?Sized+Compatible<'a>>(_:&'a u8,_:*mut T){}
+    ;
+    var table: Table = .{ .after = decl };
+    try std.testing.expect(try accepts("fn f(){info::<dyn A>()}" ++ decl));
+    table.row("fn f(){info::<dyn B<Item=u8>>()}", .unsatisfied_bound);
+    table.row("fn f(){info::<u8>()}", .unsatisfied_bound);
+    try table.end();
+    try std.testing.expect(try accepts("fn f<'a:'b,'b>(x:&'a u8,p:*mut (dyn A+'b)){cast(x,p)}" ++ decl));
+    try std.testing.expect(!try accepts("fn f<'a,'b>(x:&'a u8,p:*mut (dyn A+'b)){cast(x,p)}" ++ decl));
+    try std.testing.expect(!try accepts("fn f<'a,'b>(x:&'a u8,p:*mut (dyn A+'b)){cast::<_>(x,p)}" ++ decl));
+    try std.testing.expect(try accepts("fn f<'a,'b:'a>(x:&'a u8,p:*mut (dyn A+'b)){cast::<dyn A+'a>(x,p)}" ++ decl));
+}
+
 test "rust.body a parameter that `cfg` removes is no parameter" {
     var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} trait T{fn m(&self,#[cfg(no)] x:Missing,y:u8)->u8; fn r<'a>(#[cfg(no)] x:&'a u8,y:&u8)->&u8;}" };
     table.row("fn f()->u8{g(#[cfg(no)] x,1)} fn g(#[cfg(no)] x:Missing,y:u8)->u8{y}", null);

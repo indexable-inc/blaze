@@ -105,6 +105,13 @@ const contexts =
     \\
 ;
 const branded_mem = "struct Dev<'a>(&'a i32); #[blaze::linear] struct Mem<'a>(&'a i32); impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } ";
+const count_glue =
+    \\struct Count(*mut i32);
+    \\impl D for Count { fn drop(&mut self) { unsafe { *self.0 = *self.0 + 1; } } }
+    \\#[blaze::linear] struct Managed(Count);
+    \\impl With<&Heap> for Managed { fn end(self, _h: &Heap) {} }
+    \\
+;
 const teardowns = [_]Case{
     .{ null, "", "let mut h = Heap(0); let _b = Buf(1); 0" },
     .{ null, "fn f(h: &mut Heap) { let _b = Buf(1); }", "0" },
@@ -144,7 +151,12 @@ const teardowns = [_]Case{
     // Neither an element nor the payload of a variant has a drop of its own.
     .{ "linear_drop", "", "let mut h = Heap(0); let _t = [Buf(1)]; 0" },
     .{ "linear_drop", "", "let mut h = Heap(0); let _t = Some(Buf(1)); 0" },
-    // Erased lifetimes matter only when the compiler must generate a call.
+    // Glue and erased lifetimes matter only when the compiler must generate a call.
+    .{ null, count_glue ++ "fn pass(h: &Heap, m: Managed)->Managed { m }", "0" },
+    .{ "GapTeardownGlue", count_glue ++ "fn f(h: &Heap, _m: Managed) {}", "0" },
+    .{ "GapTeardownGlue", count_glue ++ "fn other() {} fn f(h: &Heap, m: Managed) { other(); m.end(h); }", "0" },
+    // At the join the ordinary destructor may still run and unwind before m ends.
+    .{ "GapTeardownGlue", count_glue ++ "fn f(h: &Heap, m: Managed, p: *mut i32, b: bool) { { let d; if b { d = Count(p); } } m.end(h); }", "0" },
     .{ null, branded_mem ++ "fn f<'a>(d: &Dev<'a>, m: Mem<'a>) { m.end(d); }", "0" },
     .{ "GapTeardownBrand", branded_mem ++ "fn f<'a>(d: &Dev<'a>, m: Mem<'a>) {}", "0" },
     .{ "GapTeardownBrand", branded_mem ++ "fn other() {} fn f<'a>(d: &Dev<'a>, m: Mem<'a>) { other(); m.end(d); }", "0" },
@@ -156,6 +168,8 @@ const teardowns = [_]Case{
 
 /// The digits are the order in which values ended.
 const orders = [_]struct { i32, []const u8, []const u8 }{
+    // Explicit consumption leaves ordinary fields to drop exactly once.
+    .{ 1, count_glue, "let mut n = 0; let h = Heap(0); let m = Managed(Count(&mut n)); m.end(&h); n" },
     // Fields in declaration order, each at most once.
     .{ 123, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); { let _c = Buf(3); let _t = Two { a: Buf(1), b: Buf(2) }; } h.0" },
     .{ 21, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); { let t = Two { a: Buf(1), b: Buf(2) }; free(t.b, &mut h); } h.0" },
@@ -258,4 +272,58 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
 }
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);
+}
+
+test "rust.ext_effects ordinary Drop owns linear fields but cannot handle errors" {
+    const owner = "struct Managed<T>(T); impl<T> D for Managed<T> { fn drop(&mut self) {} } ";
+    try run(&.{
+        .{ null, owner, "let _m = Managed(open()); 0" },
+        .{ null, owner ++ "struct Outer(Managed<Token>); fn make(t: Token)->Outer { Outer(Managed(t)) }", "let _o = make(open()); 0" },
+        .{ null, owner ++ "fn set(m: &mut Managed<Token>) { *m = Managed(open()); }", "let mut m = Managed(open()); set(&mut m); 0" },
+        .{ "unhandled", owner, "let _m = Managed((open(), E::Lost)); 0" },
+        .{ "linear_drop", "#[blaze::linear] struct Marked(Token); impl D for Marked { fn drop(&mut self) {} }", "let _m = Marked(open()); 0" },
+        .{ "linear_drop", contexts ++ "struct Both(Token); impl D for Both { fn drop(&mut self) {} } impl With<&Heap> for Both { fn end(self, _h: &Heap) {} }", "let _m = Both(open()); 0" },
+    }, false);
+}
+
+const context_types = contexts ++
+    \\struct Dev<'a>(&'a i32);
+    \\impl<'a> Duplicable for Dev<'a> {}
+    \\#[blaze::linear] struct Mem<T>(T);
+    \\
+;
+const context_impl = "impl<'a,T> With<Dev<'a>> for Mem<T> { fn end(self, d: Dev<'a>) { let Mem(_) = self; } }";
+
+test "rust.ext_effects drop_with can copy a context at any independent lifetime" {
+    const borrowed = context_types ++ "fn f<'a>(d: Dev<'a>, m: Mem<i32>) {} ";
+    const body = " { fn end(self, d: Dev<'a>) { let Mem(_) = self; } }";
+    try run(&.{
+        .{ null, borrowed ++ context_impl, "0" },
+        .{ "borrowed_assign", context_types ++ context_impl, "let mut n = 0; let d = Dev(&n); let m = Mem(1); n = 2; 0" },
+        .{ "GapTeardownBrand", borrowed ++ "impl<T> With<Dev<'static>> for Mem<T> { fn end(self, d: Dev<'static>) { let Mem(_) = self; } }", "0" },
+        .{ "GapTeardownBrand", borrowed ++ "impl<'a: 'static,T> With<Dev<'a>> for Mem<T>" ++ body, "0" },
+        .{ "GapTeardownBrand", borrowed ++ "impl<'a,T: 'a> With<Dev<'a>> for Mem<T>" ++ body, "0" },
+    }, false);
+    try audit.expect(.{ .drop_with = 1 });
+}
+
+test "rust.ext_effects drop_with keeps element and context loans independent" {
+    const types = context_types ++
+        \\trait Sealed {}
+        \\impl Sealed for Dev<'_> {}
+        \\trait Release: Duplicable + Sealed {}
+        \\fn f<'a,'b>(d: Dev<'a>, m: Mem<&'b i32>) {}
+        \\
+    ;
+    const blanket = "impl<C: Release,T> With<C> for Mem<T> { fn end(self, d: C) { let Mem(_) = self; } }";
+    try run(&.{
+        .{ null, types ++ "impl Release for Dev<'_> {}" ++ blanket, "0" },
+        .{ null, types ++ context_impl, "0" },
+        .{ "GapTeardownBrand", types ++ "impl Release for Dev<'static> {}" ++ blanket, "0" },
+        .{ "GapTeardownBrand", types ++ "impl<'a: 'static> Release for Dev<'a> {}" ++ blanket, "0" },
+        .{ "GapTeardownBrand", types ++ "impl<'a> With<Dev<'a>> for Mem<&'a i32> { fn end(self, d: Dev<'a>) { let Mem(_) = self; } }", "0" },
+        .{ "GapTeardownBrand", context_types ++ "impl<T> With<T> for Mem<T> { fn end(self, d: T) { let Mem(_) = self; } } fn f<'a,'b>(d: Dev<'a>, m: Mem<Dev<'b>>) {}", "0" },
+        .{ "borrowed_assign", context_types ++ context_impl, "let mut n = 0; let a = 1; let d = Dev(&a); let m = Mem(&n); n = 2; 0" },
+    }, false);
+    try audit.expect(.{ .drop_with = 2 });
 }

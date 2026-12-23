@@ -522,11 +522,17 @@ impl<'a> DslCursor<'a> {
         self.bytes.get(self.pos.saturating_add(1)).copied()
     }
 
+    // Called only after matching these bytes. The input is capped at MAX_DSL_BYTES.
+    #[inline]
+    fn advance(&mut self, matched: usize) {
+        self.pos = self.pos.saturating_add(matched);
+    }
+
     fn skip_ws_and_comments(&mut self) {
         loop {
             while let Some(b) = self.peek() {
                 if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                    self.pos += 1;
+                    self.advance(1);
                 } else {
                     break;
                 }
@@ -535,7 +541,7 @@ impl<'a> DslCursor<'a> {
                 || (self.peek() == Some(b'/') && self.peek2() == Some(b'/'))
             {
                 while let Some(b) = self.peek() {
-                    self.pos += 1;
+                    self.advance(1);
                     if b == b'\n' {
                         break;
                     }
@@ -556,7 +562,7 @@ impl<'a> DslCursor<'a> {
     fn eat_byte(&mut self, expected: u8) -> bool {
         self.skip_ws_and_comments();
         if self.peek() == Some(expected) {
-            self.pos += 1;
+            self.advance(1);
             true
         } else {
             false
@@ -567,7 +573,7 @@ impl<'a> DslCursor<'a> {
     fn eat_two(&mut self, a: u8, b: u8) -> bool {
         self.skip_ws_and_comments();
         if self.peek() == Some(a) && self.peek2() == Some(b) {
-            self.pos += 2;
+            self.advance(2);
             true
         } else {
             false
@@ -579,7 +585,7 @@ impl<'a> DslCursor<'a> {
         let start = self.pos_u32();
         match self.peek() {
             Some(b) if b == expected => {
-                self.pos += 1;
+                self.advance(1);
                 Ok(())
             }
             Some(_) => Err(self.unexpected_token(label, start)),
@@ -610,20 +616,17 @@ impl<'a> DslCursor<'a> {
 
     fn peek_token_preview(&self) -> &'a str {
         let rest = self.src.get(self.pos..).unwrap_or("");
-        let mut end = 0usize;
-        for (idx, ch) in rest.char_indices() {
-            if idx == 0 {
-                end = ch.len_utf8();
-                if !is_ident_start_byte(u32::from(ch)) {
-                    break;
-                }
-            } else if is_ident_continue_byte(u32::from(ch)) {
-                end = idx + ch.len_utf8();
-            } else {
-                break;
+        let mut chars = rest.char_indices();
+        let Some((_, first)) = chars.next() else { return rest };
+        if !is_ident_start_byte(u32::from(first)) {
+            return rest.get(..first.len_utf8()).unwrap_or("");
+        }
+        for (end, ch) in chars {
+            if !is_ident_continue_byte(u32::from(ch)) {
+                return rest.get(..end).unwrap_or("");
             }
         }
-        rest.get(..end).unwrap_or("")
+        rest
     }
 
     fn parse_ident(&mut self, expected: &'static str) -> Result<(&'a str, DslSpan), EcsQueryError> {
@@ -636,10 +639,10 @@ impl<'a> DslCursor<'a> {
         if !is_ident_start_byte(u32::from(first)) {
             return Err(self.unexpected_token(expected, self.pos_u32()));
         }
-        self.pos += 1;
+        self.advance(1);
         while let Some(b) = self.peek() {
             if is_ident_continue_byte(u32::from(b)) {
-                self.pos += 1;
+                self.advance(1);
             } else {
                 break;
             }
@@ -660,7 +663,7 @@ impl<'a> DslCursor<'a> {
         let start = self.pos;
         let (_, first_span) = self.parse_ident(expected)?;
         while self.peek() == Some(b':') && self.peek2() == Some(b':') {
-            self.pos += 2;
+            self.advance(2);
             let seg_pos = self.pos_u32();
             let Some(next) = self.peek() else {
                 return Err(EcsQueryError::UnexpectedEof {
@@ -857,7 +860,7 @@ fn parse_single_term<'a>(cur: &mut DslCursor<'a>) -> Result<EcsQueryTerm<'a>, Ec
                 (parsed, access_label(parsed))
             }
             Some(op @ (b'!' | b'?')) => {
-                cur.pos += 1;
+                cur.advance(1);
                 if oper.is_some() {
                     return Err(EcsQueryError::InvalidModifier {
                         modifier: TextHead::of(if op == b'!' { "!" } else { "?" }),
@@ -869,7 +872,7 @@ fn parse_single_term<'a>(cur: &mut DslCursor<'a>) -> Result<EcsQueryTerm<'a>, Ec
                 continue;
             }
             Some(b'&') => {
-                cur.pos += 1;
+                cur.advance(1);
                 cur.skip_ws_and_comments();
                 if try_eat_keyword(cur, "mut") {
                     (TermAccess::InOut, "&mut")
@@ -1061,7 +1064,7 @@ fn parse_pair_elem<'a>(
     cur.skip_ws_and_comments();
     match cur.peek() {
         Some(b'*') => {
-            cur.pos += 1;
+            cur.advance(1);
             Ok(PairElem::Wildcard)
         }
         Some(b'$') => {
@@ -1355,7 +1358,8 @@ impl EcsSchema {
 
     fn push_item(&mut self, name: &str, kind: EcsItemKind) -> Result<(), EcsQueryError>
     using alloc: Alloc<'_> {
-        if self.names.len() >= MAX_SCHEMA_ITEMS {
+        let index = self.names.len();
+        if index >= MAX_SCHEMA_ITEMS {
             return Err(EcsQueryError::TooManySchemaItems { max: MAX_SCHEMA_ITEMS });
         }
         if self.lookup(name).is_some() {
@@ -1372,7 +1376,6 @@ impl EcsSchema {
             self.text.truncate(saved_text);
             return Err(EcsQueryError::AllocFailed);
         }
-        let index = self.names.len() - 1;
         if self.by_name.try_insert(TypeKey::of_named(name), index).is_err() {
             let _ = self.kinds.pop();
             let _ = self.names.pop();
@@ -2182,26 +2185,17 @@ using alloc: Alloc<'_> {
 
 fn push_u64_decimal(out: &mut cap::Vec<u8>, mut v: u64) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
-    let mut digits = [0u8; 20];
-    let mut len = 0usize;
-    if v == 0 {
-        return out.try_extend_from_slice(b"0");
-    }
-    while v > 0 {
-        let d = u8::try_from(v % 10).unwrap_or(0);
-        if let Some(slot) = digits.get_mut(len) {
-            *slot = b'0' + d;
-            len += 1;
-        }
+    // Every u64 fits in 20 digits. Fill from the end, including zero itself.
+    let mut digits = [b' '; 20];
+    for slot in digits.iter_mut().rev() {
+        let [digit, ..] = (v % 10).to_le_bytes();
+        *slot = b'0' | digit;
         v /= 10;
-    }
-    while len > 0 {
-        len -= 1;
-        if let Some(&ch) = digits.get(len) {
-            out.try_extend_from_slice(&[ch])?;
+        if v == 0 {
+            break;
         }
     }
-    Ok(())
+    out.try_extend_from_slice(digits.trim_ascii_start())
 }
 
 // ---------------------------------------------------------------------------
@@ -2864,7 +2858,7 @@ impl CachedDslQuery {
                 self.matched_tables
                     .try_push(table.id())?;
             }
-            self.last_table_count += 1;
+            self.last_table_count = self.last_table_count.saturating_add(1);
         }
         Ok(())
     }
@@ -2968,10 +2962,8 @@ pub fn compile_ecs_query(
 ) -> Result<CompiledEcsQuery, EcsQueryError>
 using alloc: Alloc<'_> {
     let schema = query_guard(EcsSchema::from_world(world)?, alloc);
-    let ast = parse_ecs_query(dsl)?;
-    let result = compile_parsed_ecs_query(world, &schema, &ast);
-    ast.drop_with(alloc);
-    result
+    let ast = query_guard(parse_ecs_query(dsl)?, alloc);
+    compile_parsed_ecs_query(world, &schema, &ast)
 }
 
 /// Parses, validates, synthesizes the typed iteration row struct into `arena` via
@@ -3691,20 +3683,19 @@ impl<'a> World<'a> {
     /// Compile and incrementally cache a Flecs 4.2 query DSL string against this world.
     pub fn compile_cached_dsl_query(&self, dsl: &str) -> Result<CachedDslQuery, EcsQueryError>
     using alloc: Alloc<'_> {
-        let compiled = compile_ecs_query(self, dsl)?;
-        let mut cached = CachedDslQuery {
-            compiled,
-            matched_tables: cap::Vec::new(),
-            last_table_count: 0,
-            restore_epoch: Some(self.restore_epoch),
-            last_exec_tick: 0,
-            table_sync_hits: 0,
-        };
-        if let Err(err) = cached.sync(self) {
-            cached.drop_with(alloc);
-            return Err(err);
-        }
-        Ok(cached)
+        let mut cached = query_guard(
+            CachedDslQuery {
+                matched_tables: cap::Vec::new(),
+                compiled: compile_ecs_query(self, dsl)?,
+                last_table_count: 0,
+                restore_epoch: Some(self.restore_epoch),
+                last_exec_tick: 0,
+                table_sync_hits: 0,
+            },
+            alloc,
+        );
+        cached.sync(self)?;
+        Ok(LinearGuard::dismiss(cached))
     }
 
     /// Execute a Flecs 4.2 query DSL string against this world, compiling once and invoking `f`
@@ -3863,12 +3854,9 @@ impl<'a> World<'a> {
                         let frame_v = cur_vars.as_slice().get(v_lo..v_hi).unwrap_or(&[]);
                         let frame_t = cur_trav.as_slice().get(t_lo..t_hi).unwrap_or(&[]);
 
+                        let mut traversal = None;
                         match step.op {
-                            CompiledOp::OptionalCheck => {
-                                next_vars.try_extend_from_slice(frame_v)?;
-                                next_trav.try_extend_from_slice(frame_t)?;
-                                next_frame_count += 1;
-                            }
+                            CompiledOp::OptionalCheck => {}
                             CompiledOp::NotId {
                                 subject,
                                 id,
@@ -3880,7 +3868,7 @@ impl<'a> World<'a> {
                                 else {
                                     continue;
                                 };
-                                if !entity_matches_id_full(
+                                if entity_matches_id_full(
                                     self,
                                     subj_ent,
                                     id,
@@ -3889,9 +3877,7 @@ impl<'a> World<'a> {
                                     is_transitive,
                                     wildcard,
                                 )? {
-                                    next_vars.try_extend_from_slice(frame_v)?;
-                                    next_trav.try_extend_from_slice(frame_t)?;
-                                    next_frame_count += 1;
+                                    continue;
                                 }
                             }
                             CompiledOp::NotPair {
@@ -3918,7 +3904,7 @@ impl<'a> World<'a> {
                                 } else {
                                     None
                                 };
-                                if !entity_matches_id_full(
+                                if entity_matches_id_full(
                                     self,
                                     subj_ent,
                                     Id::Pair(r_id, t_id),
@@ -3927,9 +3913,7 @@ impl<'a> World<'a> {
                                     false,
                                     wildcard,
                                 )? {
-                                    next_vars.try_extend_from_slice(frame_v)?;
-                                    next_trav.try_extend_from_slice(frame_t)?;
-                                    next_frame_count += 1;
+                                    continue;
                                 }
                             }
                             CompiledOp::RequireId {
@@ -3977,10 +3961,8 @@ impl<'a> World<'a> {
                                         ok
                                     }
                                 };
-                                if matched_id {
-                                    next_vars.try_extend_from_slice(frame_v)?;
-                                    next_trav.try_extend_from_slice(frame_t)?;
-                                    next_frame_count += 1;
+                                if !matched_id {
+                                    continue;
                                 }
                             }
                             CompiledOp::BindPair { subject, binding } => {
@@ -3999,6 +3981,7 @@ impl<'a> World<'a> {
                                     &mut next_trav,
                                 )?;
                                 next_frame_count = next_frame_count.saturating_add(produced);
+                                continue;
                             }
                             CompiledOp::OrGroup { start, len, .. } => {
                                 let lo = u32_to_usize(start);
@@ -4015,10 +3998,8 @@ impl<'a> World<'a> {
                                         break;
                                     }
                                 }
-                                if any_ok {
-                                    next_vars.try_extend_from_slice(frame_v)?;
-                                    next_trav.try_extend_from_slice(frame_t)?;
-                                    next_frame_count += 1;
+                                if !any_ok {
+                                    continue;
                                 }
                             }
                             CompiledOp::TraverseComponent {
@@ -4048,17 +4029,21 @@ impl<'a> World<'a> {
                                 if !keep {
                                     continue;
                                 }
-                                next_vars.try_extend_from_slice(frame_v)?;
-                                let out_t_start = next_trav.len();
-                                next_trav.try_extend_from_slice(frame_t)?;
-                                if let Some(slot) = next_trav
-                                    .get_mut(out_t_start.saturating_add(usize::from(traversed_slot)))
-                                {
-                                    *slot = found.unwrap_or(Entity::NULL);
-                                }
-                                next_frame_count += 1;
+                                traversal = Some((traversed_slot, found.unwrap_or(Entity::NULL)));
                             }
                         }
+                        // Only BindPair expands a frame. All other steps keep at most
+                        // the input frame, so the match limit still bounds this count.
+                        next_vars.try_extend_from_slice(frame_v)?;
+                        let out_t_start = next_trav.len();
+                        next_trav.try_extend_from_slice(frame_t)?;
+                        if let Some((index, found)) = traversal {
+                            let offset = out_t_start.saturating_add(usize::from(index));
+                            if let Some(slot) = next_trav.get_mut(offset) {
+                                *slot = found;
+                            }
+                        }
+                        next_frame_count = next_frame_count.saturating_add(1);
                     }
 
                     swap_linear(&mut *cur_vars, &mut *next_vars);
@@ -4448,12 +4433,12 @@ using alloc: Alloc<'_> {
     let table = world.table(tid)?;
     let mut emitted = 0usize;
 
-    let mut try_emit_pair = |r: Entity, t: Entity, count: usize| -> Result<bool, EcsQueryError> {
+    let mut try_emit_pair = |r: Entity, t: Entity, count: usize| -> Result<Option<usize>, EcsQueryError> {
         let mut rel_bind: Option<(usize, Entity)> = None;
         match rel_elem {
             CompiledPairElem::Concrete(expected) => {
                 if r != expected {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             CompiledPairElem::Var(slot) => {
@@ -4462,7 +4447,7 @@ using alloc: Alloc<'_> {
                 if existing.is_null() {
                     rel_bind = Some((idx, r));
                 } else if existing != r {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             CompiledPairElem::Wildcard | CompiledPairElem::Any => {}
@@ -4472,20 +4457,20 @@ using alloc: Alloc<'_> {
         match target_elem {
             CompiledPairElem::Concrete(expected) => {
                 if t != expected {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             CompiledPairElem::Var(slot) => {
                 let idx = usize::from(slot);
                 // Check consistency if the SAME `$var` appears in both slots `($x, $x)`.
                 if rel_bind.is_some_and(|(r_idx, r_val)| r_idx == idx && r_val != t) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let existing = frame_v.get(idx).copied().unwrap_or(Entity::NULL);
                 if existing.is_null() {
                     tgt_bind = Some((idx, t));
                 } else if existing != t {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             CompiledPairElem::Wildcard | CompiledPairElem::Any => {}
@@ -4497,6 +4482,7 @@ using alloc: Alloc<'_> {
                 limit: MAX_DSL_MATCH_FRAMES,
             }));
         }
+        let next = count + 1;
         let out_v_start = next_vars.len();
         with alloc = alloc {
             next_vars.try_extend_from_slice(frame_v)?;
@@ -4507,13 +4493,13 @@ using alloc: Alloc<'_> {
             let slot = next_vars.get_mut(index).ok_or(EcsQueryError::AllocFailed)?;
             *slot = val;
         }
-        Ok(true)
+        Ok(Some(next))
     };
 
     if let (true, CompiledPairElem::Concrete(rel_ent)) = (rel_is_sparse, rel_elem) {
         for t in world.relation_targets(subject, rel_ent)? {
-            if try_emit_pair(rel_ent, t, emitted)? {
-                emitted += 1;
+            if let Some(next) = try_emit_pair(rel_ent, t, emitted)? {
+                emitted = next;
                 if any_only {
                     return Ok(emitted);
                 }
@@ -4538,8 +4524,8 @@ using alloc: Alloc<'_> {
     // Dynamic relations can match both table pairs and non-fragmenting pairs.
     let sparse = if rel_is_sparse { Some(world.sparse_pairs_for(subject)) } else { None };
     for (r, t) in pairs.chain(sparse.into_iter().flatten()) {
-        if try_emit_pair(r, t, emitted)? {
-            emitted += 1;
+        if let Some(next) = try_emit_pair(r, t, emitted)? {
+            emitted = next;
             if any_only {
                 return Ok(emitted);
             }
@@ -4562,17 +4548,16 @@ using alloc: Alloc<'_> {
     visited.try_insert(start).map_err(|r| EcsError::Alloc(r.why))?;
     queue.try_push(start)?;
     let step_cap = world.live_count().saturating_add(1).min(MAX_TRAVERSAL_DEPTH);
-    let mut head = 0usize;
     let mut steps = 0usize;
 
-    while let Some(&cur) = queue.as_slice().get(head) {
-        head += 1;
+    for head in 0.. {
+        let Some(&cur) = queue.as_slice().get(head) else { break };
         // An excluded root seeds the search but never consumes a traversal step.
         if include_self || cur != start {
-            steps += 1;
-            if steps > step_cap {
+            if steps >= step_cap {
                 return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded { limit: step_cap }));
             }
+            steps += 1;
             let (tid, row) = world.entity_table(cur)?;
             let table = world.table(tid)?;
             if world.is_sparse_comp(cid) {
@@ -4760,6 +4745,12 @@ mod tests {
                 buf.as_slice(),
                 b"{ position: &Position, velocity: &mut Velocity, health: Option<&Health>, parent: Entity }"
             );
+
+            // Array lengths in row types use the full u64 range.
+            buf.clear();
+            super::push_u64_decimal(&mut buf, 0)?;
+            super::push_u64_decimal(&mut buf, u64::MAX)?;
+            assert_eq!(buf.as_slice(), b"018446744073709551615");
 
             // Reformatted equivalent query (using `&Position`, `mut Velocity`, comments & newlines)
             // MUST hit the exact SynthesizedStructKey cache (Rule 23: cache_hits increments!).
@@ -4961,8 +4952,8 @@ mod tests {
                     let _ = pos;
 
                     let (vel, pos_ref) = row.get_1_mut_1_ref::<Velocity, Position>()?;
-                    vel.dx += pos_ref.x;
-                    vel.dy += pos_ref.y;
+                    vel.dx = vel.dx.checked_add(pos_ref.x).expect("test fixture fits");
+                    vel.dy = vel.dy.checked_add(pos_ref.y).expect("test fixture fits");
 
                     if ent == e1 {
                         seen_e1 = true;
@@ -5020,9 +5011,9 @@ mod tests {
                     if let Some(slot) = order.get_mut(n) {
                         *slot = row.entity();
                     }
-                    n += 1;
+                    n = n.checked_add(1).expect("test fixture fits");
                     let tf = row.get_mut::<Transform>()?;
-                    tf.world_x *= 2;
+                    tf.world_x = tf.world_x.checked_mul(2).expect("test fixture fits");
                     Ok(())
                 })?;
             assert_eq!(count, 3);
@@ -5077,10 +5068,10 @@ mod tests {
             let n = world
                 .exec_dsl_query("Position || Velocity", |row| {
                     if let Some(p) = row.get_opt::<Position>()? {
-                        found_pos += p.x;
+                        found_pos = found_pos.checked_add(p.x).expect("test fixture fits");
                     }
                     if let Some(v) = row.get_opt::<Velocity>()? {
-                        found_vel += v.dx;
+                        found_vel = found_vel.checked_add(v.dx).expect("test fixture fits");
                     }
                     Ok(())
                 })?;
