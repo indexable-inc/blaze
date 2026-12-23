@@ -123,6 +123,8 @@ pub const Answers = struct {
     /// By number: a name of each crate that says what it was built from, down to what its macros gave.
     fn nameAll(s: *Answers, a: A, plan: *const rust.session.Plan, keys: []const rust.session.Key, crates: []const *const rust.names.Crate, first: usize) ![]const Key {
         const out = try a.alloc(Key, crates.len);
+        // A session can have numbers that stand for no crate of this plan. Nobody asks about those.
+        @memset(out, @splat(0));
         for (out[0..first], 0..) |*to, i| to.* = s.libraryName(i);
         const by_unit = try a.alloc(Key, plan.units.len);
         for (plan.built, keys, by_unit, plan.units) |built, key, *mine, unit| {
@@ -568,4 +570,18 @@ test "rust.session code rows are taken over only while every answer behind them 
             for (0..kept.len) |n| if (n != 0) try t.expectError(error.InvalidLedger, Old.open(a, kept[0..n]));
         } else try t.expectEqualSlices(u64, full.rows.ok.getPtr(.code).items, r.rows.ok.getPtr(.code).items);
     }
+}
+
+test "rust.session a number without a crate has a name that no answer has" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var answers: Answers = try .init(a, t.io, null, &.{}, "", null);
+    // What the memory held before is the name of another crate.
+    var room: [2 * @sizeOf(Key)]u8 align(8) = @splat(7);
+    var fixed: std.heap.FixedBufferAllocator = .init(&room);
+    const plan: rust.session.Plan = .{ .units = &.{}, .needed = &.{}, .built = &.{}, .ns = &.{}, .instructions = &.{} };
+    const crates: [2]*const rust.names.Crate = undefined;
+    for ((try answers.nameAll(fixed.allocator(), &plan, &.{}, &crates, 1))[1..]) |name| try t.expectEqual(@as(Key, @splat(0)), name);
 }

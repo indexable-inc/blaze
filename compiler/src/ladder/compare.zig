@@ -302,11 +302,13 @@ fn difference(x: *const ledger.Root, y: *const ledger.Root) ?S {
                 if (other) break false;
             } else true,
             .dir, .without, .system => std.mem.eql(u8, l.*, r.*),
-            .age, .inputs, .built, .class => l.* == r.*,
+            .age, .inputs, .class => l.* == r.*,
+            // Last: the others say why.
+            .built => true,
         };
         if (!is) return f;
     }
-    return null;
+    return if (x.built == y.built) null else "built";
 }
 
 fn sameRows(x: *const ledger.Rows, y: *const ledger.Rows) bool {

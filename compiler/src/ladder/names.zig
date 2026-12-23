@@ -492,7 +492,10 @@ const Lane = struct {
         if (r.slot) |slot| {
             slot.made += r.made;
             slot.read += r.read;
-            if (r.carried) slot.carried += r.code.total else slot.instances += r.code.total;
+            if (r.carried) {
+                slot.carried += r.code.total;
+                slot.saved += r.code.instructions;
+            } else slot.instances += r.code.total;
         }
     }
 };

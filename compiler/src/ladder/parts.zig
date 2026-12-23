@@ -34,6 +34,8 @@ pub const Slot = extern struct {
     read: u64 = 0,
     /// Instances on the code rung: taken over from an earlier score, and made.
     carried: u64 = 0,
+    /// Instructions that the ones taken over cost the earlier score.
+    saved: u64 = 0,
     instances: u64 = 0,
     /// How often `watch` looked, and how often the lane waited for something other than a core.
     looks: u32 = 0,
@@ -408,6 +410,8 @@ const Spent = struct {
     made: u64 = 0,
     read: u64 = 0,
     carried: u64 = 0,
+    /// Instructions that the ones taken over cost the earlier score.
+    saved: u64 = 0,
     instances: u64 = 0,
 
     fn add(s: *Spent, slots: []const Slot, start: u64, lanes: u32) void {
@@ -423,6 +427,7 @@ const Spent = struct {
             s.made += slot.made;
             s.read += slot.read;
             s.carried += slot.carried;
+            s.saved += slot.saved;
             s.instances += slot.instances;
         }
     }
@@ -435,7 +440,7 @@ const Spent = struct {
         }.seconds;
         try w.print("{d} workers, lanes {d:.0} s: {d:.0} with a crate, which is {d:.0} running, {d:.0} blocked ({d:.0} of that for another lane's crate) and the rest without a core; processors in all {d:.0} s\n", .{ s.workers, f(s.lanes_ns), f(s.busy_ns), f(s.ran_ns), f(s.blocked_ns), f(s.waited_ns), f(processor(.children) orelse 0) });
         if (s.made + s.read != 0) try w.print("{d} checked bodies and graphs were made, and {d} read from the store\n", .{ s.made, s.read });
-        if (s.carried != 0) try w.print("code rung: {d} instances were taken over, {d} were made\n", .{ s.carried, s.instances });
+        if (s.carried != 0) try w.print("code rung: {d} instances were taken over and {d} were made, which saved {d:.1} G instructions that the table counts as the earlier score did\n", .{ s.carried, s.instances, @as(f64, @floatFromInt(s.saved)) / 1e9 });
     }
 };
 
