@@ -63,7 +63,6 @@ const single = std.StaticStringMap(S).initComptime(.{
     .{ "rust/session.zig", "rust/session" },
     .{ "rust/state.zig", "rust/base" },
     .{ "rust/symbols.zig", "rust/syntax" },
-    .{ "x86_64_tests.zig", "main" },
 });
 
 fn rank(path: S) ?usize {

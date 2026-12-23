@@ -77,7 +77,7 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     const id = try m.addFunction(a, try b.finish());
     const insts = &m.functions.items[id].insts;
     insts.set(insts.len - 3, .{ .op = .nop, .ty = .void });
-    insts.set(insts.len - 2, .{ .op = .copy, .ty = .u64, .lhs = n });
+    insts.set(insts.len - 2, .{ .op = .copy, .ty = .u64, .lhs = insts.items(.lhs)[insts.len - 2] });
     var fault = try builder("fault");
     defer fault.deinit();
     try fault.trap();
