@@ -230,9 +230,20 @@ fn archiver(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
     if (std.mem.eql(u8, mode, "ar")) {
         if (files.len == 0) return error.InvalidNativeArgument;
         why.* = files[0];
-        for (std.mem.trimStart(u8, files[0], "-")) |c| if (std.mem.findScalar(u8, "rcqsuvDUS", c) == null) return error.UnsupportedNativeFlag;
+        const how = std.mem.trimStart(u8, files[0], "-");
+        const reads = equals(how, &.{ "x", "t" });
+        if (!reads) for (how) |c| if (std.mem.findScalar(u8, "rcqsuvDUS", c) == null) return error.UnsupportedNativeFlag;
+        // It writes where it runs.
+        if (std.mem.eql(u8, how, "x") and !std.mem.eql(u8, r.cwd, call.out) and !try within(a, call.out, "/", r.cwd)) return error.NativeOutputOutsideOutDir;
         try args.append(a, files[0]);
         files = files[1..];
+        if (reads) {
+            if (files.len != 1) return error.InvalidNativeArgument;
+            why.* = files[0];
+            if (files[0].len == 0 or files[0][0] == '-') return error.UnsupportedNativeFlag;
+            try args.append(a, files[0]);
+            return args.items;
+        }
     }
     for (files, 0..) |file, i| {
         why.* = file;
@@ -327,6 +338,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "-Wl,-exported_symbols_list,l a.c", "cc -target aarch64-macos " ++ head ++ " -Wl,-exported_symbols_list,l a.c" },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
+        .{ "ar", "t /s/liba.a", "ar t /s/liba.a" },
         .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },
     };
     var why: S = "";
@@ -334,6 +346,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         const args = try argv(a, call, .{ .program = case[0], .cwd = "/s", .args = try words(a, case[1]) }, &why);
         try t.expectEqualStrings(case[2], try std.mem.join(a, " ", args));
     }
+    try t.expectEqual(3, (try argv(a, call, .{ .program = "ar", .cwd = "/o/sub", .args = &.{ "x", "/o/liba.a" } }, &why)).len);
     const bad = [_]struct { S, S, anyerror }{
         .{ "ld", "", error.UnknownNativeTool },
         .{ "cc", "@flags", error.InvalidNativeArgument },
@@ -341,7 +354,9 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "-c a.c -o/s/a.o", error.NativeOutputOutsideOutDir },
         .{ "cc", "-c a.c -o /out/a.o", error.NativeOutputOutsideOutDir },
         .{ "ar", "cq liba.a a.o", error.NativeOutputOutsideOutDir },
-        .{ "ar", "x /o/liba.a", error.UnsupportedNativeFlag },
+        .{ "ar", "x /o/liba.a", error.NativeOutputOutsideOutDir },
+        .{ "ar", "xo /o/liba.a", error.UnsupportedNativeFlag },
+        .{ "ar", "t -M", error.UnsupportedNativeFlag },
         .{ "cc", "--target=wasm32-unknown-unknown -c a.c", error.UnsupportedNativeTarget },
         .{ "cc", "-arch i386 -c a.c", error.UnsupportedNativeTarget },
         .{ "x86_64-linux-gnu-gcc", "-arch x86_64 -c a.c", error.UnsupportedNativeTarget },
