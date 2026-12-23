@@ -183,7 +183,7 @@ pub fn stop(a: A, io: Io, dir: Io.Dir) !void {
 }
 
 fn accept() !?c_int {
-    var poll = [_]c.pollfd{.{ .fd = 0, .events = c.POLL.IN }};
+    var poll = [_]c.pollfd{.{ .fd = 0, .events = c.POLL.IN, .revents = 0 }};
     while (true) {
         const ready = c.poll(&poll, 1, 30 * 60 * 1000);
         if (ready == 0) return null;

@@ -39,16 +39,17 @@ pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer
     const line = std.mem.trim(u8, expr, " \t\r\n");
     if (flags.session != null and line.len != 0 and line[0] == ':') return repl.directive(a, io, &session, line, flags.json, stdout, stderr);
     const stream = flags.session == null and !flags.json;
-    const result = engine.evaluate(a, io, .{
+    const request: engine.Cell = .{
         .text = expr,
         .options = cell.options,
         .stream_stdout = stream,
         .stream_writer = if (stream) stdout else null,
-        .snapshot = if (flags.session != null) session.snapshot else null,
+        .seconds = flags.seconds orelse 60,
         .behaviors = flags.behaviors,
         .eval_flags = args[0 .. args.len - 1],
         .json = flags.json,
-    }) catch |failure| {
+    };
+    const result = (if (flags.session != null) session.evaluate(a, io, request) else engine.evaluate(a, io, request)) catch |failure| {
         if (flags.session != null) try session.forget(a);
         var message = Io.Writer.Allocating.init(a);
         try engine.refuse(&message.writer, failure);
