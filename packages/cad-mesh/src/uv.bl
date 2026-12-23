@@ -12,7 +12,7 @@
 //! exact turn trigonometry, with total sort orders broken by ids) and iterative (every loop
 //! bounded by the input or a fixed step count; no recursion, no `unsafe`, no `Global` allocator).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_math::{TurnUnit, sin_cos_turns};
 use blaze_own::planted::{NoPlant, Planted};

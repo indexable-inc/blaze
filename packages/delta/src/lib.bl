@@ -1,0 +1,231 @@
+//! Signed multisets. One apply is one logical instant.
+#![no_std]
+#![blaze::sans_io]
+#![forbid(unsafe_code)]
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Change<T>(
+    pub row: T,
+    pub count: i64,
+)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Error { Allocation | Overflow | NegativeGroup | RoundLimit }
+
+sealed type Bag<T, A: core::alloc::Allocator>(blaze_own::Vec<Change<T>, A>)
+
+impl<T: Eq + Clone, A: core::alloc::Allocator + Copy> Bag<T, A> {
+    pub fn new(move alloc: A) -> Self {
+        Self(blaze_own::Vec::new_in(alloc))
+    }
+
+    pub fn rows(self) -> &[Change<T>] {
+        &self.0
+    }
+
+    pub fn allocator(self) -> A {
+        *self.0.allocator()
+    }
+
+    pub fn contains(self, row: &T) -> bool {
+        self.rows().iter().any(|c| &c.row == row && c.count > 0)
+    }
+
+    /// Assign a set membership, returning whether the weight changed.
+    pub fn set(mut self, move row: T, present: bool) -> Result<bool, Error> {
+        self.update(move row, |_| Ok(i64::from(present)))
+    }
+
+    pub fn add(mut self, move row: T, count: i64) -> Result<(), Error> {
+        self.adjust(move row, i128::from(count))
+    }
+
+    fn adjust(mut self, move row: T, count: i128) -> Result<(), Error> {
+        if count == 0 { return Ok(()); }
+        self.update(move row, |old| i64::try_from(i128::from(old) + count).map_err(|_| Error::Overflow))?;
+        Ok(())
+    }
+
+    fn update(mut self, move row: T, move weight: impl FnOnce(i64) -> Result<i64, Error>) -> Result<bool, Error> {
+        for (i, entry) in self.0.as_mut_slice().iter_mut().enumerate() {
+            if entry.row != row { continue; }
+            let next = weight(entry.count)?;
+            if next == entry.count { return Ok(false); }
+            if next != 0 {
+                entry.count = next;
+            } else if let Some(last) = self.0.pop() {
+                // Removing the last row leaves no slot to fill.
+                if let Some(slot) = self.0.get_mut(i) { *slot = last; }
+            }
+            return Ok(true);
+        }
+        let count = weight(0)?;
+        if count == 0 { return Ok(false); }
+        self.0.try_push(Change { row, count }).map_err(|_| Error::Allocation)?;
+        Ok(true)
+    }
+
+    pub fn from_changes(move alloc: A, changes: &[Change<T>]) -> Result<Self, Error> {
+        let mut out = Self::new(alloc);
+        for c in changes { out.add(c.row.clone(), c.count)?; }
+        Ok(out)
+    }
+}
+
+impl<T: Eq + Clone, A: core::alloc::Allocator + Copy> Bag<T, A> {
+    pub fn union(self, other: &Self) -> Result<Self, Error> {
+        let mut out = self.filter(|_| true)?;
+        for c in other.rows() { out.add(c.row.clone(), c.count)?; }
+        Ok(out)
+    }
+
+    pub fn minus(self, other: &Self) -> Result<Self, Error> {
+        let mut out = self.filter(|_| true)?;
+        for c in other.rows() {
+            out.adjust(c.row.clone(), -i128::from(c.count))?;
+        }
+        Ok(out)
+    }
+
+    pub fn filter(self, move test: impl Fn(&T) -> bool) -> Result<Self, Error> {
+        let mut out = Self::new(self.allocator());
+        for c in self.rows() {
+            if test(&c.row) { out.0.try_push(c.clone()).map_err(|_| Error::Allocation)?; }
+        }
+        Ok(out)
+    }
+
+    pub fn map<U: Clone + Eq>(self, move f: impl Fn(&T) -> U) -> Result<Bag<U, A>, Error> {
+        let mut out = Bag::new(self.allocator());
+        for c in self.rows() { out.add(f(&c.row), c.count)?; }
+        Ok(out)
+    }
+
+    pub fn distinct(self) -> Result<Self, Error> {
+        let mut out = Self::new(self.allocator());
+        for c in self.rows() {
+            if c.count > 0 {
+                out.0.try_push(Change { row: c.row.clone(), count: 1 }).map_err(|_| Error::Allocation)?;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn join<U: Clone + Eq, V: Clone + Eq>(
+        self, right: &Bag<U, A>, move on: impl Fn(&T, &U) -> Option<V>,
+    ) -> Result<Bag<V, A>, Error> {
+        let mut out = Bag::new(self.allocator());
+        let mut pair = |l: &Change<T>, r: &Change<U>| -> Result<(), Error> {
+            if let Some(row) = on(&l.row, &r.row) {
+                out.add(move row, l.count.checked_mul(r.count).ok_or(Error::Overflow)?)?;
+            }
+            Ok(())
+        };
+        if self.rows().len() <= right.rows().len() {
+            for l in self.rows() { for r in right.rows() { pair(l, r)?; } }
+        } else {
+            for r in right.rows() { for l in self.rows() { pair(l, r)?; } }
+        }
+        Ok(out)
+    }
+
+    /// Bilinearity with simultaneous inputs. The new right side already
+    /// includes the cross term. Share this rule with two-source scans.
+    pub fn join_changes<U: Clone + Eq, V: Clone + Eq>(
+        self, left_delta: &Self, new_right: &Bag<U, A>, right_delta: &Bag<U, A>,
+        move on: impl Fn(&T, &U) -> Option<V>,
+    ) -> Result<Bag<V, A>, Error> {
+        left_delta.join(new_right, &on)?.union(&self.join(right_delta, &on)?)
+    }
+
+    pub fn group<K: Clone + Eq>(
+        self, move key: impl Fn(&T) -> K, move value: impl Fn(&T) -> i64,
+    ) -> Result<Bag<(K, Stats), A>, Error> {
+        let mut out: Bag<(K, Stats), A> = Bag::new(self.allocator());
+        for c in self.rows() {
+            if c.count < 0 { return Err(Error::NegativeGroup); }
+            let k = key(&c.row);
+            let v = value(&c.row);
+            let sum = v.checked_mul(c.count).ok_or(Error::Overflow)?;
+            if let Some(entry) = out.0.iter_mut().find(|e| e.row.0 == k) {
+                let s = &mut entry.row.1;
+                s.count = s.count.checked_add(c.count).ok_or(Error::Overflow)?;
+                s.sum = s.sum.checked_add(sum).ok_or(Error::Overflow)?;
+                s.min = s.min.min(v);
+                s.max = s.max.max(v);
+            } else {
+                out.add((k, Stats { count: c.count, sum, min: v, max: v }), 1)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Stats(
+    pub count: i64,
+    pub sum: i64,
+    pub min: i64,
+    pub max: i64,
+)
+
+/// A positive relation inside a recursive body. No subtraction, aggregation
+/// or observation of absence is available on the feedback path.
+sealed type Reach<T, A: core::alloc::Allocator>(Bag<T, A>)
+
+impl<T: Eq + Clone, A: core::alloc::Allocator + Copy> Reach<T, A> {
+    pub fn union(self, other: &Self) -> Result<Self, Error> {
+        Ok(Self(self.0.union(&other.0)?))
+    }
+
+    pub fn filter(self, move test: impl Fn(&T) -> bool) -> Result<Self, Error> {
+        Ok(Self(self.0.filter(move test)?))
+    }
+
+    pub fn map<U: Eq + Clone>(self, move f: impl Fn(&T) -> U) -> Result<Reach<U, A>, Error> {
+        Ok(Reach(self.0.map(move f)?))
+    }
+
+    pub fn join<U: Eq + Clone, V: Eq + Clone>(
+        self, right: &Reach<U, A>, move on: impl Fn(&T, &U) -> Option<V>,
+    ) -> Result<Reach<V, A>, Error> {
+        Ok(Reach(self.0.join(&right.0, move on)?))
+    }
+}
+
+impl<T: Clone + Eq, A: core::alloc::Allocator + Copy> Bag<T, A> {
+    /// Least set fixed point. Re-seed on deletion so cycles cannot support themselves.
+    pub fn fix<U: Clone + Eq>(
+        self, limit: usize,
+        move body: impl Fn(&Reach<T, A>, &Reach<U, A>) -> Result<Reach<U, A>, Error>,
+    ) -> Result<Bag<U, A>, Error> {
+        self.fix_from(limit, None, move body)
+    }
+
+    pub(crate) fn fix_from<U: Clone + Eq>(
+        self, limit: usize, move seed: Option<&Bag<U, A>>,
+        move body: impl Fn(&Reach<T, A>, &Reach<U, A>) -> Result<Reach<U, A>, Error>,
+    ) -> Result<Bag<U, A>, Error> {
+        let facts = Reach(self.distinct()?);
+        let mut known = Reach(match seed {
+            None => Bag::new(self.allocator()),
+            Some(rows) => rows.filter(|_| true)?,
+        });
+        rounds(limit, || Error::RoundLimit, |_| {
+            let next = body(&facts, &known)?.0.distinct()?;
+            let grew = next.rows().len() != known.0.rows().len();
+            known = Reach(next);
+            Ok(grew)
+        })?;
+        Ok(known.0)
+    }
+}
+
+mod plan;
+pub use plan::{input, Kept, Plan};
+#[cfg(test)]
+mod tests;
+mod rounds;
+pub use rounds::{indexed_join, rounds, stratum, Stratum};
+mod shape;
+pub use shape::Shape;

@@ -13,7 +13,7 @@
 //! element as `int32` length (-1 for null) and its bytes. Nothing else is read: a second
 //! dimension, another lower bound, another element type is refused by name.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use alloc::vec::Vec;
 use core::alloc::Allocator;
@@ -57,10 +57,7 @@ const TEXT_NAME: &str = "text";
 const BYTEA_NAME: &str = "bytea";
 
 /// The OID of a value of `storage`.
-#[blaze::pure]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block, suspend, positions, state)]
 pub fn scalar_oid(storage: Storage) -> u32 {
     match storage {
         Storage::Boolean => BOOL,
@@ -72,10 +69,7 @@ pub fn scalar_oid(storage: Storage) -> u32 {
 }
 
 /// The OID of a one-dimensional array of `storage`.
-#[blaze::pure]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block, suspend, positions, state)]
 pub fn array_oid(storage: Storage) -> u32 {
     match storage {
         Storage::Boolean => BOOL_ARRAY,
@@ -88,10 +82,7 @@ pub fn array_oid(storage: Storage) -> u32 {
 
 /// A type's name for messages; OIDs this crate does not speak are named by number by the
 /// caller.
-#[blaze::pure]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block, suspend, positions, state)]
 pub fn type_name(oid: u32) -> Option<&'static str> {
     Some(match oid {
         BOOL => BOOLEAN_NAME,
@@ -320,8 +311,7 @@ fn put_len<A: Allocator>(out: &mut Vec<u8, A>, size: Option<usize>) -> Result<()
 
 /// Writes `value` as a bind parameter or a column: its `int32` length (-1 for null), then its
 /// binary bytes.
-#[blaze::pure]
-#[blaze::nonblocking]
+#[blaze::limit(block, suspend, positions, state)]
 pub fn encode<A: Allocator>(value: ValueRef<'_>, out: &mut Vec<u8, A>) -> Result<(), EncodeError> {
     let len = body_len(value);
     if len > VALUE_MOST {
@@ -372,8 +362,7 @@ pub(crate) fn array_len(items: &[ValueRef<'_>]) -> usize {
 
 /// Writes a one-dimensional array of `storage` holding `items` (nulls allowed), with its
 /// `int32` length first, as a bind parameter.
-#[blaze::pure]
-#[blaze::nonblocking]
+#[blaze::limit(block, suspend, positions, state)]
 pub fn encode_array<A: Allocator>(
     storage: Storage,
     items: &[ValueRef<'_>],
@@ -416,9 +405,7 @@ pub fn encode_array<A: Allocator>(
 }
 
 /// The value of `storage` in `bytes` (`None` is the null).
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, suspend, positions, state)]
 pub fn decode(storage: Storage, bytes: Option<&[u8]>) -> Result<ValueRef<'_>, ValueError> {
     let Some(bytes) = bytes else {
         return Ok(ValueRef::Null);
@@ -456,10 +443,7 @@ pub fn decode(storage: Storage, bytes: Option<&[u8]>) -> Result<ValueRef<'_>, Va
 
 /// Splits one length-prefixed value off `bytes`: `None` for the null. `field` names it in
 /// errors.
-#[blaze::pure]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block, suspend, positions, state)]
 pub(crate) fn split_value<'a>(
     bytes: &mut &'a [u8],
     field: &'static str,
@@ -482,10 +466,7 @@ pub(crate) fn split_value<'a>(
 
 /// The elements of a one-dimensional array of `storage` whose binary bytes are `bytes`
 /// (without the value's own length). The header is checked here, each element as it is read.
-#[blaze::pure]
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(panic, alloc, block, suspend, positions, state)]
 pub fn decode_array(storage: Storage, bytes: &[u8]) -> Result<Elements<'_>, ValueError> {
     if bytes.len() > VALUE_MOST {
         return Err(ValueError::Length { storage, len: bytes.len() });
@@ -543,19 +524,13 @@ pub struct Elements<'a> {
 
 impl<'a> Elements<'a> {
     /// How many elements are still to come, as the header says.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub fn left(&self) -> u32 {
         self.left
     }
 
     /// After the last element: the array's bytes are used up.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub fn finish(&self) -> Result<(), ValueError> {
         if let Some(error) = self.failure {
             return Err(error);
@@ -577,9 +552,7 @@ impl<'a> Iterator for Elements<'a> {
         (usize::from(self.left > 0), Some(blaze_int::idx(self.left)))
     }
 
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, suspend, positions, state)]
     fn next(&mut self) -> Option<Self::Item> {
         if self.left == 0 {
             return None;

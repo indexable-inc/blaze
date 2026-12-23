@@ -16,7 +16,7 @@
 //!   computed in Round 2.
 //!
 //! # Transport Security Requirements
-//! This module is pure `#![blaze::sans_io]`. Callers MUST deliver:
+//! This module is pure `#![blaze::limit(io)]`. Callers MUST deliver:
 //! - Round 1 [`Round1Package`]s over an **authenticated consistent-broadcast** channel so every
 //!   honest participant receives the same Round 1 transcript.
 //! - Round 2 [`Round2Package`]s over an **authenticated, confidential** point-to-point channel.

@@ -59,8 +59,7 @@ pub const KVM_REG_ARM_CORE: u64 = 0x0010_0000;
 pub const KVM_REG_ARM64_SYSREG: u64 = 0x0013_0000;
 
 /// Core GP register ID for `x0..=x30` (word index `2 * reg` in `struct user_pt_regs`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn kvm_arm64_core_reg_x(idx: u64) -> u64 {
     KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE | ((idx & 0x1F) << 1)
 }
@@ -73,8 +72,7 @@ pub const KVM_REG_ARM64_ELR_EL1: u64 = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_RE
 pub const KVM_REG_ARM64_SPSR_EL1: u64 = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE | 72;
 
 /// Architectural system register ID (`(op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn kvm_arm64_sysreg(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
     KVM_REG_ARM64
         | KVM_REG_SIZE_U64
@@ -174,8 +172,7 @@ pub enum KvmError {
 include!("hv_guest_ram.bl");
 
 impl AnonymousPrivateGuestRam {
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn allocate(bytes: usize) -> Result<AnonymousPrivateGuestRam, KvmError> {
         let mask = HV_PAGE_SIZE_4K - 1;
         if bytes == 0 || (crate::usize_to_u64(bytes) & mask) != 0 {
@@ -196,8 +193,7 @@ pub struct KvmVm {
 
 impl KvmVm {
     /// Opens `/dev/kvm`, checks `KVM_GET_API_VERSION == 12`, and creates one VM.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn create() -> Result<KvmVm, KvmError> {
         let path = Path::from_bytes_with_nul(b"/dev/kvm\0").ok_or(KvmError::Os(Errno::Inval))?;
         let kvm_fd = openat(CWD, path, OpenFlags::READ_WRITE.with(OpenFlags::CLOSE_ON_EXEC), 0)
@@ -235,8 +231,7 @@ impl KvmVm {
     /// 1. Keep `ram` alive and unmoved until this slot is cleared (`memory_size = 0`) or `self` drops.
     /// 2. Ensure no Rust slice borrows (`as_slice`/`as_mut_slice`) of `ram` overlap concurrent
     ///    guest vCPU execution (`KvmVcpu::run`).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub unsafe fn set_user_memory_region(
         &self,
         slot: u32,
@@ -265,8 +260,7 @@ impl KvmVm {
     /// # Safety
     ///
     /// Same safety contract as [`Self::set_user_memory_region`].
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub unsafe fn set_user_memory_region_aligned(
         &self,
         slot: u32,
@@ -301,8 +295,7 @@ impl KvmVm {
     }
 
     /// Clears a previously mapped KVM guest physical memory slot (`memory_size = 0`).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn clear_user_memory_region(&self, slot: u32, guest_phys_addr: u64) -> Result<(), KvmError> {
         let mut region = KvmUserspaceMemoryRegion {
             slot,
@@ -318,8 +311,7 @@ impl KvmVm {
     }
 
     /// Creates and initializes one ARM64 KVM vCPU scoped to `&self`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn create_vcpu(&self, vcpu_id: u32) -> Result<KvmVcpu<'_>, KvmError> {
         // SAFETY: `KVM_CREATE_VCPU` takes the vCPU index as an integer argument.
         let vcpu_raw = unsafe {
@@ -364,8 +356,7 @@ pub struct KvmVcpu<'v> {
 
 impl KvmVcpu<'_> {
     /// Runs `KVM_RUN` until the next exit and returns the normalized [`HvExit`].
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn run(&mut self) -> Result<HvExit, KvmError> {
         // SAFETY: KVM_RUN has no pointer argument. This exclusive vCPU owns a live
         // run mapping, and slot installers must exclude host borrows during the call.
@@ -433,16 +424,14 @@ impl KvmVcpu<'_> {
     }
 
     /// Writes MMIO read response bytes into `kvm_run.mmio.data` before resuming after an MMIO read exit.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn write_mmio_read_result(&mut self, data: [u8; 8]) {
         let hdr_ptr = self.run_ptr.as_ptr().cast::<KvmRunHeader>();
         // SAFETY: `self.run_ptr` is uniquely mapped RW for this vCPU and covers `KvmRunHeader`.
         unsafe { core::ptr::write_volatile(addr_of_mut!((*hdr_ptr).mmio.data), data) };
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn get_one_reg(&self, id: u64) -> Result<u64, KvmError> {
         if (id & KVM_REG_SIZE_MASK) != KVM_REG_SIZE_U64 {
             return Err(KvmError::InvalidRegisterSize);
@@ -456,8 +445,7 @@ impl KvmVcpu<'_> {
         Ok(val)
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn set_one_reg(&mut self, id: u64, val: u64) -> Result<(), KvmError> {
         if (id & KVM_REG_SIZE_MASK) != KVM_REG_SIZE_U64 {
             return Err(KvmError::InvalidRegisterSize);
@@ -472,8 +460,7 @@ impl KvmVcpu<'_> {
         Ok(())
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn read_regs(&self) -> Result<HvAarch64Regs, KvmError> {
         let mut regs = HvAarch64Regs::default();
         let mut idx = 0u64;
@@ -495,8 +482,7 @@ impl KvmVcpu<'_> {
     /// Writes updated mutable EL0/EL1 execution registers (`x0..x30`, `pc`, `pstate`, `sp_el0`,
     /// `tpidr_el0`, `elr_el1`, `spsr_el1`) back into the KVM vCPU before resuming execution.
     /// Read-only exception syndrome registers (`esr_el1`, `far_el1`) are left untouched.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn write_regs(&mut self, regs: &HvAarch64Regs) -> Result<(), KvmError> {
         let mut idx = 0u64;
         for &val in &regs.x {

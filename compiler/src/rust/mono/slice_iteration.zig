@@ -67,16 +67,10 @@ const Cursor = struct {
         return id;
     }
 
-    // Rust niche discriminant: values in [0,0] encode None, all others Some.
-    fn option(c: *Cursor, ptr: u32, tag: u64, yes: u32, no: u32) Miss!void {
+    // The discriminant of an optional reference is its test against null.
+    fn some(c: *Cursor, ptr: u32) Miss!u32 {
         _ = try c.literal(0);
-        const offset = try c.take(.sub, ptr, try c.literal(0), null);
-        const bits = try c.take(.bit_and, offset, try c.literal(~@as(u64, 0)), null);
-        const empty = try c.take(.cmp_ule, bits, try c.literal(0), null);
-        const niche = try c.take(.add, bits, try c.literal(0), null);
-        const discr = try c.take(.select, empty, niche, try c.literal(1));
-        const cond = try c.take(.cmp_eq, discr, try c.literal(tag), null);
-        _ = try c.take(.branch, cond, yes, no);
+        return c.take(.cmp_ne, ptr, try c.literal(0), null);
     }
 };
 
@@ -107,7 +101,9 @@ pub fn match(f: *const F) Miss!Map {
     const step = try c.call(&.{receiver});
     try c.jump(3);
     try c.block(3);
-    try c.option(step, 1, 4, 5);
+    const found = try c.some(step);
+    const cond = try c.take(.cmp_eq, found, try c.literal(1), null);
+    _ = try c.take(.branch, cond, 4, 5);
     try c.block(4);
     const load = try c.take(.load8, step, 0, null);
     if (c.pos >= f.insts.len) return error.Mismatch;
@@ -117,7 +113,8 @@ pub fn match(f: *const F) Miss!Map {
     _ = try c.take(.store8, step, value, 0);
     try c.jump(2);
     try c.block(5);
-    try c.option(step, 0, 6, 7);
+    _ = try c.some(step);
+    try c.jump(6);
     try c.block(6);
     _ = try c.take(.ret, ssa.NONE, null, null);
     try c.block(7);

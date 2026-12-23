@@ -1,6 +1,6 @@
 //! Formal concurrency, linearizability, liveness, and quorum/FLP verification engines.
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` verification cores with
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` verification cores with
 //! **zero stored allocators** (`CompactVec` + `Alloc` + `DropWith`), **zero `core::fmt`**,
 //! **zero integer `as` casts**, and **zero recursion** (all explorers run on explicit bounded
 //! iterative stacks):
@@ -17,7 +17,7 @@
 //!   safety/liveness partitioning (zero timing assumptions for safety; explicit partial-synchrony
 //!   GST or randomization escape for liveness).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 pub mod buchi;
 pub mod dpor;
@@ -33,10 +33,8 @@ pub struct ThreadId(pub u16);
 
 impl ThreadId {
     /// Zero-based index of this thread as `usize`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     #[inline]
+    #[blaze::limit(panic, alloc, block)]
     pub fn index(self) -> usize {
         usize::from(self.0)
     }

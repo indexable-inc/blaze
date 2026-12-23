@@ -4,8 +4,6 @@
 //! Any numeric member of any reflected component can be cued, so layout, looks and motion need nothing new to be animated:
 //! a cued `Size` relays out its neighbours, a cued `Pose` moves only the node. `harness-native-ui-timeline` applies them.
 #![no_std]
-#![feature(register_tool)]
-#![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
 use blaze_math::{expf, powf};

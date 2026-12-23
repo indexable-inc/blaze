@@ -4,7 +4,7 @@
 //! with its open containers on such a stack. Every format's writer is a walk and every reader
 //! a build, so there is one iterative traversal, here.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::fmt;

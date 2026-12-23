@@ -26,7 +26,7 @@
 //!    down to its finer `min_feature`), producing per-feature [`FeatureReport`] metrics and
 //!    flagging [`FidelityFinding::FeatureMissed`] whenever a critical feature misses tolerance.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{CadPlant, Detail, Ex, Graph, Name, Scratch, eval_box_with, eval_grad, eval_point};
 use blaze_cad_mesh::{

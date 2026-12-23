@@ -1,0 +1,388 @@
+//! [`Picker`]: the values at a few paths of a JSON text, in one pass that keeps nothing else.
+//!
+//! A program that wants `.status` and `.user.id` of each record pays for a check of the rest of
+//! the record, not for building it. [`Paths`] names what is wanted, [`Picker::pick`] checks one
+//! whole value by RFC 8259 and says what stands at each path as the text spells it. Bytes after
+//! the value stay the caller's, so a text may hold one value after another.
+//!
+//! A picker only says that a text is no JSON. `json::Reader` over the same bytes says where and
+//! why, so the rules for messages stay in one place and the pass that keeps nothing stays short.
+
+#![cfg_attr(not(test), no_std)]
+
+use core::alloc::Allocator;
+
+use blaze_json::escape;
+use blaze_own::{String, Vec};
+
+#[cfg(test)]
+mod tests;
+
+/// The paths wanted, as a tree of keys. Each path has a slot, counted from 0 as they are added.
+pub type Paths<A: Allocator>(nodes: Vec<Node<A>, A>, slots: usize)
+
+/// One place in the tree: the slot of the path that ends here, and the keys wanted below.
+type Node<A: Allocator>(slot: Option<usize>, edges: Vec<Edge<A>, A>)
+
+type Edge<A: Allocator>(key: String<A>, node: usize)
+
+impl<A: Allocator + Clone> Paths<A> {
+    pub fn new_in(move alloc: A) -> Paths<A> {
+        let mut nodes = Vec::new_in(alloc.clone());
+        nodes.push(Node { slot: None, edges: Vec::new_in(move alloc) });
+        Paths { nodes, slots: 0 }
+    }
+
+    /// The slot of `path`, which is new unless the path was added before. The empty path is the
+    /// whole value.
+    pub fn add(mut self, path: [&str]) -> usize {
+        let alloc = self.nodes.allocator().clone();
+        let mut at = 0;
+        for &key in path {
+            let known = self.nodes[at].edges.iter().find(|edge| edge.key.as_str() == key).map(|edge| edge.node);
+            at = match known {
+                Some(node) => node,
+                None => {
+                    let node = self.nodes.len();
+                    self.nodes.push(Node { slot: None, edges: Vec::new_in(alloc.clone()) });
+                    let mut name = String::new_in(alloc.clone());
+                    name.push_str(key);
+                    self.nodes[at].edges.push(Edge { key: name, node });
+                    node
+                }
+            };
+        }
+        match self.nodes[at].slot {
+            Some(slot) => slot,
+            None => {
+                let slot = self.slots;
+                self.slots += 1;
+                self.nodes[at].slot = Some(slot);
+                slot
+            }
+        }
+    }
+
+    /// How many slots [`Picker::pick`] fills.
+    pub fn len(self) -> usize {
+        self.slots
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.slots == 0
+    }
+}
+
+/// What stands at a path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Picked<'t> {
+    /// Nothing: a key on the way is absent, or its value is `null`.
+    Missing |
+    /// This value, as written. A `plain` one is no string with escapes.
+    Found(text: &'t str, plain: bool) |
+    /// A value on the way that has no keys, reached after `keys` of the path's keys.
+    Blocked(by: &'t str, keys: usize)
+}
+
+/// Reads values by [`Paths`]. One picker serves many values.
+pub type Picker<'p, A: Allocator, S: Allocator>(
+    paths: &'p Paths<A>,
+    /// The lists and maps open in a value that is dropped, a bit each: set for a map.
+    open: Vec<u64, S>,
+    most_depth: usize,
+)
+
+impl<'p, A: Allocator, S: Allocator> Picker<'p, A, S> {
+    pub fn new_in(paths: &'p Paths<A>, most_depth: usize, move scratch: S) -> Picker<'p, A, S> {
+        Picker { paths, open: Vec::new_in(move scratch), most_depth }
+    }
+
+    /// Checks the value that starts at `at`, or after blanks there, and puts what each path holds
+    /// into its slot of `slots`. Returns where the value ends, or nothing if no whole JSON value
+    /// stands there. A key given twice counts the last time.
+    pub fn pick<'t>(mut self, text: &'t str, at: usize, mut slots: [Picked<'t>]) -> Option<usize> {
+        slots.fill(Picked::Missing);
+        self.wanted(text, blanks(text, at), 0, 0, mut slots)
+    }
+
+    /// The value at `at`, for the tree's `node`, which is `keys` keys below the top.
+    fn wanted<'t>(mut self, text: &'t str, at: usize, node: usize, keys: usize, mut slots: [Picked<'t>]) -> Option<usize> {
+        let paths = self.paths;
+        let here = &paths.nodes[node];
+        let mut plain = true;
+        let end = match at_byte(text, at) {
+            b'{' if !here.edges.is_empty() => self.object(text, at, here, keys, mut slots)?,
+            b'"' => {
+                let string = string(text, at)?;
+                plain = string.plain;
+                string.end
+            }
+            b'{' | b'[' => self.nested(text, at)?,
+            _ => scalar(text, at)?,
+        };
+        if let Some(place) = here.slot.and_then(|slot| slots.get_mut(slot)) {
+            *place = Picked::Found { text: text.get(at..end)?, plain };
+        }
+        if !here.edges.is_empty() && !matches!(at_byte(text, at), b'{' | b'n') {
+            settle(paths, here, Picked::Blocked { by: text.get(at..end)?, keys }, mut slots);
+        }
+        Some(end)
+    }
+
+    fn object<'t>(mut self, text: &'t str, at: usize, here: &Node<A>, keys: usize, mut slots: [Picked<'t>]) -> Option<usize> {
+        if keys == self.most_depth {
+            return None;
+        }
+        let mut at = blanks(text, at + 1);
+        if at_byte(text, at) == b'}' {
+            return Some(at + 1);
+        }
+        loop {
+            let key = key(text, at)?;
+            let edge = if key.plain {
+                let name = text.as_bytes().get(at + 1..key.end - 1)?;
+                here.edges.iter().find(|edge| edge.key.as_str().as_bytes() == name)
+            } else {
+                let name = text.get(at + 1..key.end - 1)?;
+                here.edges.iter().find(|edge| spells(name, edge.key.as_str()))
+            };
+            at = value_after(text, key.end)?;
+            at = match edge {
+                Some(edge) => {
+                    let below = &self.paths.nodes[edge.node];
+                    if !below.edges.is_empty() {
+                        settle(self.paths, below, Picked::Missing, mut slots);
+                    }
+                    self.wanted(text, at, edge.node, keys + 1, mut slots)?
+                }
+                None => self.skip(text, at)?,
+            };
+            at = blanks(text, at);
+            match at_byte(text, at) {
+                b',' => at = blanks(text, at + 1),
+                b'}' => return Some(at + 1),
+                _ => return None,
+            }
+        }
+    }
+
+    /// Where the value at `at` ends.
+    fn skip(mut self, text: &str, at: usize) -> Option<usize> {
+        match at_byte(text, at) {
+            b'"' => string(text, at).map(|string| string.end),
+            b'{' | b'[' => self.nested(text, at),
+            _ => scalar(text, at),
+        }
+    }
+
+    /// Where the list or map at `at` ends. What is open inside it is in `open`, not on the stack.
+    fn nested(mut self, text: &str, at: usize) -> Option<usize> {
+        let mut at = at;
+        let mut depth = 0;
+        loop {
+            // A value starts here.
+            let first = at_byte(text, at);
+            if first == b'{' || first == b'[' {
+                if depth == self.most_depth {
+                    return None;
+                }
+                let map = first == b'{';
+                self.enter(depth, map);
+                depth += 1;
+                at = blanks(text, at + 1);
+                let close = if map { b'}' } else { b']' };
+                if at_byte(text, at) != close {
+                    if map {
+                        at = value_after(text, key(text, at)?.end)?;
+                    }
+                    continue;
+                }
+            } else if first == b'"' {
+                at = string(text, at)?.end;
+            } else {
+                at = scalar(text, at)?;
+            }
+            // A value ended here, or its closing bracket is next.
+            loop {
+                at = blanks(text, at);
+                let map = self.is_map(depth - 1);
+                match at_byte(text, at) {
+                    b',' => {
+                        at = blanks(text, at + 1);
+                        if map {
+                            at = value_after(text, key(text, at)?.end)?;
+                        }
+                        break;
+                    }
+                    b'}' if map => {}
+                    b']' if !map => {}
+                    _ => return None,
+                }
+                at += 1;
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+        }
+    }
+
+    fn enter(mut self, depth: usize, map: bool) {
+        let (word, bit) = (depth / 64, depth % 64);
+        if word == self.open.len() {
+            self.open.push(0);
+        }
+        self.open[word] = self.open[word] & !(1 << bit) | u64::from(map) << bit;
+    }
+
+    fn is_map(self, depth: usize) -> bool {
+        self.open[depth / 64] >> (depth % 64) & 1 == 1
+    }
+}
+
+/// Says `what` for every path that goes on below `node`.
+fn settle<'t, A: Allocator>(paths: &Paths<A>, node: &Node<A>, what: Picked<'t>, mut slots: [Picked<'t>]) {
+    for edge in node.edges.iter() {
+        let below = &paths.nodes[edge.node];
+        if let Some(place) = below.slot.and_then(|slot| slots.get_mut(slot)) {
+            *place = what;
+        }
+        settle(paths, below, what, mut slots);
+    }
+}
+
+/// Whether the checked string content `raw`, with its escapes, is `text`.
+fn spells(raw: &str, text: &str) -> bool {
+    let mut rest = text;
+    let mut at = 0;
+    while let Some(next) = raw.get(at..).and_then(|raw| raw.chars().next()) {
+        let (ch, end) = match next {
+            '\\' => match escape(raw, at) {
+                Ok(found) => found,
+                Err(_) => return false,
+            },
+            _ => (next, at + next.len_utf8()),
+        };
+        match rest.strip_prefix(ch) {
+            Some(tail) => rest = tail,
+            None => return false,
+        }
+        at = end;
+    }
+    rest.is_empty()
+}
+
+/// The byte at `at`. Past the end it is 0, which stands in no JSON text outside of blanks.
+fn at_byte(text: &str, at: usize) -> u8 {
+    let bytes = text.as_bytes();
+    if at < bytes.len() { bytes[at] } else { 0 }
+}
+
+/// Where the blanks that start at `at` end.
+fn blanks(text: &str, at: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut at = at;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte > b' ' || !matches!(byte, b' ' | b'\n' | b'\t' | b'\r') {
+            break;
+        }
+        at += 1;
+    }
+    at
+}
+
+type Quoted(end: usize, plain: bool)
+
+/// The string whose quote is at `at`.
+fn string(text: &str, at: usize) -> Option<Quoted> {
+    let mut at = at + 1;
+    let mut plain = true;
+    loop {
+        // Most strings are short, so a machine word at a time beats a vector.
+        while let Some(word) = word_at(text, at) {
+            let special = specials(word);
+            if special != 0 {
+                at += special.trailing_zeros() as usize / 8;
+                break;
+            }
+            at += 8;
+        }
+        match at_byte(text, at) {
+            b'"' => return Some(Quoted { end: at + 1, plain }),
+            b'\\' => {
+                plain = false;
+                at = escape(text, at).ok()?.1;
+            }
+            0..0x20 => return None,
+            _ => at += 1,
+        }
+    }
+}
+
+/// The eight bytes from `at`, the first one lowest.
+fn word_at(text: &str, at: usize) -> Option<u64> {
+    text.as_bytes().get(at..)?.first_chunk::<8>().map(|bytes| u64::from_le_bytes(*bytes))
+}
+
+/// The high bit of each byte that ends a plain run in a string: a quote, a backslash, a control
+/// character. A bit above the first one set may be wrong.
+fn specials(word: u64) -> u64 {
+    const ONES: u64 = u64::MAX / 0xFF;
+    let zero_bytes = |word: u64| word.wrapping_sub(ONES) & !word;
+    let below_blank = word.wrapping_sub(ONES * 0x20) & !word;
+    (zero_bytes(word ^ ONES * 0x22) | zero_bytes(word ^ ONES * 0x5C) | below_blank) & ONES << 7
+}
+
+/// The string at `at`, which has to be one.
+fn key(text: &str, at: usize) -> Option<Quoted> {
+    if at_byte(text, at) == b'"' { string(text, at) } else { None }
+}
+
+/// Where the value starts that belongs to a key which ends at `at`.
+fn value_after(text: &str, at: usize) -> Option<usize> {
+    let at = blanks(text, at);
+    if at_byte(text, at) == b':' { Some(blanks(text, at + 1)) } else { None }
+}
+
+/// Where the number, `true`, `false` or `null` at `at` ends.
+fn scalar(text: &str, at: usize) -> Option<usize> {
+    match at_byte(text, at) {
+        b'-' | b'0'..=b'9' => number(text, at),
+        b't' => word(text, at, "true"),
+        b'f' => word(text, at, "false"),
+        b'n' => word(text, at, "null"),
+        _ => None,
+    }
+}
+
+fn word(text: &str, at: usize, word: &str) -> Option<usize> {
+    text.as_bytes().get(at..)?.starts_with(word.as_bytes()).then_some(at + word.len())
+}
+
+/// `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`
+fn number(text: &str, at: usize) -> Option<usize> {
+    let start = if at_byte(text, at) == b'-' { at + 1 } else { at };
+    let mut end = digits(text, start)?;
+    if at_byte(text, start) == b'0' && end > start + 1 {
+        return None;
+    }
+    if at_byte(text, end) == b'.' {
+        end = digits(text, end + 1)?;
+    }
+    if at_byte(text, end) | 0x20 == b'e' {
+        let sign = matches!(at_byte(text, end + 1), b'+' | b'-');
+        end = digits(text, end + 1 + usize::from(sign))?;
+    }
+    Some(end)
+}
+
+/// Where the digits at `at` end. There has to be one.
+fn digits(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut end = at;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    (end > at).then_some(end)
+}

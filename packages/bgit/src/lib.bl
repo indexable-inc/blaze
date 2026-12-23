@@ -4,8 +4,6 @@
 //! in-process inside `blaze-shell` (zero `fork`/`exec`, thread-safe captured stdout/stderr,
 //! explicit `cwd`, and Git CLI compatibility via [`try_run_git_via_bgit`]).
 
-#![feature(allocator_api, default_field_values, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
 mod cli;

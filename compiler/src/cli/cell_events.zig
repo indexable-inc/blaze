@@ -85,7 +85,7 @@ pub const Batch = struct {
         if (r.exit_status) |status| try b.add(.{ .Problem = .{ .code = "ProcessExit", .message = try std.fmt.allocPrint(b.a, "exit status {d}", .{status}), .at = place(b.id, "", 0, 0) } });
         b.ending = switch (r.status) {
             .ok => .Done,
-            .panic_cell => if (probe and r.code == 3) .Done else if (r.code == 2) .{ .Failed = .{ .ty = "blaze_rows::Error", .message = payload } } else .{ .Panicked = .{ .message = payload } },
+            .panic_cell => if (probe and r.code == 3) .Done else if (r.code == 2) .{ .Failed = .{ .ty = "Error", .message = payload } } else .{ .Panicked = .{ .message = payload } },
             .cpu => .{ .Stopped = .{ .limit = .Time } },
             .memory => .{ .Stopped = .{ .limit = .Memory } },
             .cancelled => .{ .Stopped = .{ .limit = .Asked } },
@@ -93,7 +93,11 @@ pub const Batch = struct {
             .crash => .{ .Crashed = .{ .signal = r.signal } },
             .piece, .prepared, .empty, .module, .slots, .threads, .system, .broken_frame => .{ .Failed = .{ .ty = "Host", .message = @tagName(r.status) } },
         };
-        if (b.ending == .Done and payload.len != 0) try b.value(ty, try e.sample(b.a, payload));
+        if (b.ending == .Done and payload.len != 0) {
+            const sample = try e.sample(b.a, payload);
+            const name = if (std.mem.find(u8, ty, "::") == null) ty else if (sample == .Record) sample.Record.name else @tagName(sample);
+            try b.value(name, sample);
+        }
     }
 
     pub fn edited(b: *Batch, did: []const behavior.Did) !void {

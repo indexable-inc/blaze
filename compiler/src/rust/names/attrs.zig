@@ -384,6 +384,12 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
                 return c.fault(at, .invalid_attribute, "unknown given trait recipe");
             return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         }
+        if (c.options.edition.isBlaze() and path.global == .no and word == known("blaze") and segments.len == 2 and eq(v.word(@backingInt(t.token(segments[1]))), "intercept")) {
+            // `builtin/derive.zig` reads the argument and writes the impl.
+            if (attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .item_trait)
+                return c.fault(at, .invalid_attribute, "expected #[blaze::intercept(Wrapper)] on a trait");
+            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+        }
         if (c.options.edition == .blaze2027 and word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "no")) {
             if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or
                 (t.tag(place.node) != .item_struct and t.tag(place.node) != .item_enum))
@@ -425,13 +431,27 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         // Sources written for the older compiler still opt in; the widths are always on.
         const widths = path.global == .no and attr.inner == .inner and segments.len == 2 and word == known("blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end;
         if (effect) |m| {
+            const effects = @import("../effect.zig");
+            if (c.options.edition == .blaze2027 and effects.limit(m) != effects.all)
+                return c.fault(at, .invalid_attribute, "use blaze::limit with the forbidden effects, for example #[blaze::limit(alloc, panic)]");
+            if (m == .limit or m == .may) {
+                const list = effects.arguments(c.symbols, v.tokens, attr.args, m) catch |err| return c.fault(at, .invalid_attribute, switch (err) {
+                    error.DuplicateEffect => "an effect may appear only once in this list",
+                    error.UnknownEffect => "unknown effect in this list",
+                    error.GapEffectArguments => "expected a list of effects such as (panic, alloc, block)",
+                });
+                if (m == .may and (attr.inner == .inner or t.tag(place.node) != .item_fn))
+                    return c.fault(at, .invalid_attribute, "#[blaze::may] requires a function");
+                if (list.trust != null and attr.inner == .inner)
+                    return c.fault(at, .invalid_attribute, "a module limit must be checked");
+            }
             if (m == .linear or m == .must_handle) c.obligations = true;
             if (m == .drop_with) {
                 if (out.lang != null) return c.fault(at, .duplicate, "lang");
                 out.lang = try c.symbols.intern("drop_with");
             }
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
-        } else if (widths or isTool(word) or c.builtins.attributes.tools.contains(name)) {
+        } else if (widths or isTool(word) or word == known("blaze") or c.builtins.attributes.tools.contains(name)) {
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         } else if (c.proc(at) == null) {
             try unresolved(c, place, at, v.word(@backingInt(t.token(segments[segments.len - 1]))));
@@ -860,6 +880,8 @@ test "rust.builtin registered tools, macro_escape and unregistered paths" {
     try symbols.init(a);
     defer symbols.deinit();
     for ([_]struct { Str, []const Str }{
+        .{ "#[blaze::limit(alloc, alloc)] fn f(){}", &.{"an effect may appear only once in this list"} },
+        .{ "#![blaze::may(io)]", &.{"#[blaze::may] requires a function"} },
         .{ "#[blaze::literal(x)] const fn f(){}", &.{"expected #[blaze::literal]"} },
         .{ "#[blaze::literal] #[blaze::literal] const fn f(){}", &.{"#[blaze::literal]"} },
         .{ "#[blaze::literal] struct S;", &.{"#[blaze::literal] requires an inherent fn"} },

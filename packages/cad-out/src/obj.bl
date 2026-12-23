@@ -16,7 +16,7 @@
 //! [`blaze_cad_mesh::check`], or fails loudly with exact 1-based line numbers on corrupt,
 //! non-finite, out-of-range, or oversized input.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::geom::{P3, narrow, plus_zero, plus_zeros, wide};
 use blaze_cad_mesh::ids::{MaterialRole, PartId};

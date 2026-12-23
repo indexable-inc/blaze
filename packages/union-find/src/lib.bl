@@ -28,9 +28,6 @@
 //! inside a snapshot that is rolled back.
 
 #![no_std]
-#![feature(allocator_ext, core_intrinsics)]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 

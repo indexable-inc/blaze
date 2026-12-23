@@ -380,7 +380,7 @@ pub const Bodies = struct {
             if (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) {
                 try b.rows.append(b.a, .{ .automatic = .{
                     .owner = @fromBackingInt(owner),
-                    .total = try flows.contracts.totalScalar(scratch, &x.h, &x.t),
+                    .total = try flows.contracts.totalScalar(scratch, b.ts, &x.h, &x.t),
                     .allowed = try flows.allowance(b.a, q, d),
                 } });
             }
@@ -560,15 +560,31 @@ pub const Bodies = struct {
         try b.say(owner, .unsafe, .{ .place = place, .token = token }, what);
     }
 
-    fn ambiguous(h: *const hir.Body, t: *const typed.Typed, args: hir.Range(hir.Expr)) bool {
+    /// Whether the call writes a parameter's name before this argument.
+    fn isNamed(b: *const Bodies, call: hir.Origin, arg: hir.Origin) bool {
+        if (call.place.buffer != arg.place.buffer) return false;
+        const tree = b.o.c.ast(call.place.buffer);
+        const args = switch (tree.tag(call.place.node)) {
+            .expr_call => tree.as(.expr_call, call.place.node).args,
+            .expr_method => tree.as(.expr_method, call.place.node).args,
+            else => return false,
+        };
+        for (tree.list(args)) |node| {
+            if (tree.tag(node) == .expr_struct_field and tree.as(.expr_struct_field, node).value == arg.place.node) return true;
+        }
+        return false;
+    }
+
+    /// Whether the reader of a call cannot tell which parameter a literal is for.
+    fn ambiguous(b: *const Bodies, h: *const hir.Body, t: *const typed.Typed, call: hir.Origin, args: hir.Range(hir.Expr)) bool {
         const values = h.list(args);
         for (values, 0..) |arg, i| {
             const j = @backingInt(arg);
-            if (h.exprs[j] != .lit) continue;
+            if (h.exprs[j] != .lit or b.isNamed(call, h.expr_origins[j])) continue;
             if (h.exprs[j].lit == .bool) return true;
             for (values[0..i]) |prior| {
                 const k = @backingInt(prior);
-                if (h.exprs[k] == .lit and t.expr_ty[k] == t.expr_ty[j]) return true;
+                if (h.exprs[k] == .lit and t.expr_ty[k] == t.expr_ty[j] and !b.isNamed(call, h.expr_origins[k])) return true;
             }
         }
         return false;
@@ -591,7 +607,7 @@ pub const Bodies = struct {
             const d = means.item.def;
             if (d.crate == h.owner.crate and h.editionAt(at).isBlaze() and (node.* == .call or node.* == .method)) {
                 const args = if (node.* == .call) node.call.args else node.method.args;
-                if ((q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and ambiguous(h, t, args))
+                if ((q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and b.ambiguous(h, t, at, args))
                     try b.fact(owner, .named_arguments, at, .{ .item = d });
             }
             const parent = q.parent(d) orelse continue;

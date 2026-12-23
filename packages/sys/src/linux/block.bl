@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Block devices and preallocation (D182): what the runtime's `block` capability asks of Linux. The
 //! facts of a device opened from the `/dev` path its grant names (never discovered here), the
 //! preallocation of a file standing in for one, and the positional write that says how durable
@@ -44,8 +45,6 @@ pub const RWF_ATOMIC: u32 = 0x0000_0040;
 // Preallocation is `super::fdctl::fallocate` with `FallocateFlags` (one home, rule 30).
 
 /// The logical block of the block device `fd`, in bytes.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn block_logical(fd: Fd) -> Result<u32, Errno> {
     let mut size: i32 = 0;
     // SAFETY: BLKSSZGET writes one `int` through the pointer given, a live `i32` here.
@@ -61,8 +60,6 @@ pub fn block_logical(fd: Fd) -> Result<u32, Errno> {
 }
 
 /// The physical block of the block device `fd`, in bytes.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn block_physical(fd: Fd) -> Result<u32, Errno> {
     let mut size: u32 = 0;
     // SAFETY: BLKPBSZGET writes one `unsigned int` through the pointer given, a live `u32`.
@@ -78,8 +75,6 @@ pub fn block_physical(fd: Fd) -> Result<u32, Errno> {
 }
 
 /// The size of the block device `fd`, in bytes.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn block_size(fd: Fd) -> Result<u64, Errno> {
     let mut size: u64 = 0;
     // SAFETY: BLKGETSIZE64 writes one `u64` (a `size_t` on the 64-bit targets blaze-sys
@@ -98,8 +93,6 @@ pub fn block_size(fd: Fd) -> Result<u64, Errno> {
 /// `len` bytes at `at` of the block device `fd` discarded (`BLKDISCARD`). What a read of them
 /// gives after is the device's (its facts say whether zeros); the kernel drops their cached
 /// pages first.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn block_discard(fd: Fd, at: u64, len: u64) -> Result<(), Errno> {
     let range: [u64; 2] = [at, len];
     // SAFETY: BLKDISCARD reads two `u64`s through the pointer given, a live array of two.
@@ -119,8 +112,6 @@ pub fn block_discard(fd: Fd, at: u64, len: u64) -> Result<(), Errno> {
 ///
 /// Needs [`super::Statx`]'s atomic fields and [`super::StatxMask::WRITE_ATOMIC`]: the D182
 /// edit to `linux/fs.bl` that names them (they are in its `spare3` today).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn atomic_write_bounds(fd: Fd) -> Result<Option<(u32, u32)>, Errno> {
     let stat = super::statx(fd, Path::EMPTY, super::AtFlags::EMPTY_PATH, super::StatxMask::WRITE_ATOMIC)?;
     let said = stat.mask & super::StatxMask::WRITE_ATOMIC.bits() != 0;
@@ -140,8 +131,6 @@ struct Iovec {
 /// `pwritev2` of one buffer: `bytes` at `at` of `fd` with `flags` ([`RWF_DSYNC`],
 /// [`RWF_ATOMIC`]). It may write fewer than asked, except with `RWF_ATOMIC`, which writes all or
 /// fails. Unknown flags fail `EOPNOTSUPP` (a kernel before the flag).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn pwrite_flagged(fd: Fd, bytes: &[u8], at: u64, flags: u32) -> Result<usize, Errno> {
     // pwritev2 treats -1 as a request to use and advance the file position.
     if i64::try_from(at).is_err() {
@@ -165,8 +154,6 @@ pub fn pwrite_flagged(fd: Fd, bytes: &[u8], at: u64, flags: u32) -> Result<usize
 }
 
 /// The device numbers of the block device `fd` (`statx`'s `rdev`), for its sysfs folder.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn block_numbers(fd: Fd) -> Result<(u32, u32), Errno> {
     let stat = super::statx(fd, Path::EMPTY, super::AtFlags::EMPTY_PATH, super::StatxMask::TYPE)?;
     Ok((stat.rdev_major, stat.rdev_minor))
@@ -188,6 +175,7 @@ pub enum QueueFact {
 }
 
 impl QueueFact {
+    #[blaze::may(panic, alloc)]
     const fn name(self) -> &'static [u8] {
         match self {
             QueueFact::Requests => b"nr_requests",
@@ -200,8 +188,6 @@ impl QueueFact {
 /// The first line of `/sys/dev/block/<major>:<minor>/queue/<fact>` into `into`, how many bytes
 /// (the newline cut); `Errno::NoEnt` where the kernel has no such file (older than the fact).
 /// The path is made in a fixed buffer: nothing is allocated.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Result<usize, Errno> {
     let mut path = [0u8; SYSFS_PATH];
     let mut at = 0usize;
@@ -243,8 +229,6 @@ pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Res
 }
 
 /// `n` in decimal, in `into`'s last bytes: the slice of them.
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn decimal(mut n: u32, into: &mut [u8; 10]) -> &[u8] {
     let mut at = into.len();
     loop {

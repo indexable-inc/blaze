@@ -18,81 +18,81 @@ use crate::{NONE, narrow};
 
 /// The bugs a control can plant in [`first_difference`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DifferPlant {
-    None,
+pub type DifferPlant {
+    None |
     /// A field's offset is not compared.
-    IgnoresFieldOffsets,
+    IgnoresFieldOffsets |
     /// The shared type rows are not compared.
-    IgnoresTypes,
+    IgnoresTypes |
     /// A macro's value is not compared.
-    IgnoresMacroValues,
+    IgnoresMacroValues
 }
 
 impl Plants for DifferPlant {}
 
 /// The column a difference is in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Column {
+pub type Column {
     /// The number of rows of the table, or of a declaration's parts.
-    Count,
-    Name,
-    Namespace,
-    Parent,
-    Path,
-    Root,
-    Kind,
-    Size,
-    Align,
-    Pack,
-    Complete,
-    Relocation,
-    Offset,
-    Type,
-    Width,
-    Bitfield,
-    Unit,
-    Base,
-    Underlying,
-    Scoped,
-    Value,
-    Symbol,
-    Owner,
-    Method,
-    Attrs,
-    Text,
-    Cause,
-    Quals,
-    Flags,
-    Extra,
+    Count |
+    Name |
+    Namespace |
+    Parent |
+    Path |
+    Root |
+    Kind |
+    Size |
+    Align |
+    Pack |
+    Complete |
+    Relocation |
+    Offset |
+    Type |
+    Width |
+    Bitfield |
+    Unit |
+    Base |
+    Underlying |
+    Scoped |
+    Value |
+    Symbol |
+    Owner |
+    Method |
+    Attrs |
+    Text |
+    Cause |
+    Quals |
+    Flags |
+    Extra |
     /// A type row's operands (what they mean is by its kind).
-    Operand,
+    Operand |
     /// Where the declaration is in its header: the header, the offset or the length.
-    Position,
-    PointerSize,
-    PointerAlign,
-    Endian,
-    CharSigned,
+    Position |
+    PointerSize |
+    PointerAlign |
+    Endian |
+    CharSigned |
     /// A function's or variable's [`crate::model::Linkage`].
-    Linkage,
+    Linkage |
     /// Whether a function's body is in the headers.
-    Body,
+    Body |
     /// A variable's initializer (its kind and bits).
-    Init,
+    Init |
     /// The variable a slot or address macro names.
-    Variable,
+    Variable
 }
 
 /// A part of a declaration: its index among the declaration's fields, constants, units, bases
 /// or parameters, and its name when it has one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Part<'b> {
+pub type Part<'b>(
     pub index: u32,
     pub name: Option<&'b str>,
-}
+)
 
 /// Where two records first differ.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Difference<'b> {
+pub type Difference<'b>(
     pub table: Table,
     /// The row in the first record ([`NONE`] for the target's facts).
     pub row: u32,
@@ -100,37 +100,37 @@ pub struct Difference<'b> {
     pub decl: Option<&'b str>,
     pub part: Option<Part<'b>>,
     pub column: Column,
-}
+)
 
 #[derive(Clone, Copy)]
-struct At<'b> {
+type At<'b>(
     table: Table,
     row: u32,
     decl: Option<&'b str>,
     part: Option<Part<'b>>,
-}
+)
 
 impl<'b> At<'b> {
-    fn at(&self, column: Column) -> Difference<'b> {
+    fn at(self, move column: Column) -> Difference<'b> {
         Difference { table: self.table, row: self.row, decl: self.decl, part: self.part, column }
     }
 
-    fn part(&self, index: usize, name: Option<&'b str>) -> At<'b> {
+    fn part(self, index: usize, move name: Option<&'b str>) -> At<'b> {
         At { table: self.table, row: self.row, decl: self.decl, part: Some(Part { index: narrow(index).unwrap_or(NONE), name }) }
     }
 }
 
 /// Returns `Err(difference)` when the two values differ.
-fn check_same<'b, T: PartialEq>(at: At<'b>, column: Column, x: T, y: T) -> Result<(), Difference<'b>> {
+fn check_same<'b, T: PartialEq>(move at: At<'b>, move column: Column, move x: T, move y: T) -> Result<(), Difference<'b>> {
     if x != y { Err(at.at(column)) } else { Ok(()) }
 }
 
 /// The first difference of `a` from `b`, `None` when they hold the same declarations.
-pub fn first_difference<'b>(a: &DeclsView<'b>, b: &DeclsView<'b>, plant: impl Planted<DifferPlant>) -> Option<Difference<'b>> {
+pub fn first_difference<'b>(a: &DeclsView<'b>, b: &DeclsView<'b>, move plant: impl Planted<DifferPlant>) -> Option<Difference<'b>> {
     first_difference_inner(a, b, plant).err()
 }
 
-fn first_difference_inner<'b>(a: &DeclsView<'b>, b: &DeclsView<'b>, plant: impl Planted<DifferPlant>) -> Result<(), Difference<'b>> {
+fn first_difference_inner<'b>(a: &DeclsView<'b>, b: &DeclsView<'b>, move plant: impl Planted<DifferPlant>) -> Result<(), Difference<'b>> {
     let row = |table: Table, k: usize, name_a: u32, name_b: u32| At {
         table,
         row: narrow(k).unwrap_or(NONE),

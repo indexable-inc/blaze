@@ -76,9 +76,10 @@ pub const Root = struct {
 };
 
 /// A function item can cross sessions without carrying an address or a local Def.
+/// Goes over the wire as `packages/session` declares it.
 pub const FunctionRef = struct {
-    path: S,
     digest: S,
+    path: S,
 
     fn resolve(ref: FunctionRef, queue: *Queue) !Def {
         const root = queue.root orelse return error.InvalidRoot;

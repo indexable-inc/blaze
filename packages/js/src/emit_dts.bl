@@ -9,7 +9,7 @@
 //!
 //! Zero `core::fmt`, zero `as` casts, zero ambient state.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::cap::String;
 use blaze_own::{Alloc, LinearGuard};

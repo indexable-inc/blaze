@@ -13,10 +13,9 @@
 //!   bounded by [`MOST_DEPTH`]).
 //! - [`parser`]: Parses preprocessed C declarations, statements, and expressions into the AST.
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, **zero stored allocators**
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, **zero stored allocators**
 //! (compact buffers grow through the allocator capability and release via [`DropWith`]).
 
-#![blaze::sans_io]
 
 use blaze_own::{Alloc, DropWith};
 
@@ -52,10 +51,10 @@ pub use source::{MAX_SOURCE_BYTES, SourceError, SourceFile, SourceMap, Span, Spl
 ///
 /// Stores **zero** allocators; free via [`AroFrontEnd::free`] or [`DropWith::drop_with`].
 #[blaze::linear]
-pub struct AroFrontEnd {
+pub type AroFrontEnd(
     pp: Preprocessor,
     ast: Ast,
-}
+)
 
 impl AroFrontEnd {
     /// Creates a fresh idle frontend with zero allocations.
@@ -66,53 +65,53 @@ impl AroFrontEnd {
 
     /// Current sans-IO machine state.
     #[inline]
-    pub const fn state(&self) -> FrontState {
+    pub const fn state(self) -> FrontState {
         self.pp.state()
     }
 
     /// Borrows the underlying sans-IO preprocessor.
     #[inline]
-    pub const fn preprocessor(&self) -> &Preprocessor {
+    pub const fn preprocessor(self) -> &Preprocessor {
         &self.pp
     }
 
     /// Mutably borrows the underlying sans-IO preprocessor.
     #[inline]
-    pub fn preprocessor_mut(&mut self) -> &mut Preprocessor {
+    pub fn preprocessor_mut(mut self) -> &mut Preprocessor {
         &mut self.pp
     }
 
     /// Borrows the compact SoA AST arena.
     #[inline]
-    pub const fn ast(&self) -> &Ast {
+    pub const fn ast(self) -> &Ast {
         &self.ast
     }
 
     /// Mutably borrows the compact SoA AST arena.
     #[inline]
-    pub fn ast_mut(&mut self) -> &mut Ast {
+    pub fn ast_mut(mut self) -> &mut Ast {
         &mut self.ast
     }
 
     /// Steps the frontend state machine with `input`.
     #[inline]
     pub fn step(
-        &mut self,
-        input: PpInput<'_>,
+        mut self,
+        move input: PpInput<'_>,
     ) -> Result<FrontState, PpError> using alloc: Alloc<'_> {
         self.pp.step(input)
     }
 
     /// Returns the pending include read request when in [`FrontState::Reading`].
     #[inline]
-    pub fn pending_read(&self) -> Option<PendingRead<'_>> {
+    pub fn pending_read(self) -> Option<PendingRead<'_>> {
         self.pp.pending_read()
     }
 
     /// Populates `search_buf` and returns [`FrontEffect::Read`] when in [`FrontState::Reading`].
     #[inline]
     pub fn next_front_effect<'a, 'b>(
-        &'a self,
+        self,
         search_buf: &'a mut SearchList<'b>,
     ) -> Option<Result<FrontEffect<'a>, PlaceError>> {
         self.pp.next_front_effect(search_buf)
@@ -121,28 +120,28 @@ impl AroFrontEnd {
     /// Preprocesses a single in-memory source buffer directly (no external includes).
     #[inline]
     pub fn preprocess_buffer(
-        &mut self,
-        target: CTarget<'_>,
-        dialect: CDialect,
-        lang: Lang,
-        filename: RelPath<'_>,
+        mut self,
+        move target: CTarget<'_>,
+        move dialect: CDialect,
+        move lang: Lang,
+        move filename: RelPath<'_>,
         source: &[u8],
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         self.pp.preprocess_buffer(target, dialect, lang, filename, source)
     }
 
     /// Parses the completed preprocessor output and appends a translation unit to the AST.
-    pub fn parse_preprocessed(&mut self) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+    pub fn parse_preprocessed(mut self) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         parse_tokens(&self.pp, &mut self.ast)
     }
 
     /// Preprocesses and parses a single in-memory source buffer with no external includes.
     pub fn preprocess_and_parse(
-        &mut self,
-        target: CTarget<'_>,
-        dialect: CDialect,
-        lang: Lang,
-        filename: RelPath<'_>,
+        mut self,
+        move target: CTarget<'_>,
+        move dialect: CDialect,
+        move lang: Lang,
+        move filename: RelPath<'_>,
         source: &[u8],
     ) -> Result<NodeId, FrontParseError> using alloc: Alloc<'_> {
         self.preprocess_buffer(target, dialect, lang, filename, source)
@@ -152,7 +151,7 @@ impl AroFrontEnd {
 
     /// Releases all buffers owned by the preprocessor and AST back to `alloc`.
     #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
+    pub fn free(move self) using alloc: Alloc<'_> {
         self.ast.free();
         self.pp.free();
     }
@@ -161,7 +160,7 @@ impl AroFrontEnd {
 impl<'a> DropWith<Alloc<'a>> for AroFrontEnd {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
+    fn drop_with(move self, move cx: Alloc<'a>) {
         with alloc = cx { self.free() }
     }
 }

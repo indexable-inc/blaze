@@ -180,14 +180,7 @@ fn Walk(comptime Q: type) type {
                 const f = w.callee(block.terminator.call.callee) orelse continue;
                 const d = f.def;
                 if (d.isMade() or d.crate != w.b.owner.crate or w.q.kind(d) != .fn_ or w.slots.contains(d)) continue;
-                const item = w.q.node(d);
-                if (item != .item_fn or item.item_fn.body == .none) continue;
-                const tree = &w.q.src(d, w.q.column(d, .place)).tree;
-                if (tree.measure(item.item_fn.ret) == null) {
-                    for (tree.list(item.item_fn.params)) |param| {
-                        if (tree.tag(param) == .param and tree.measure(tree.as(.param, param).ty) != null) break;
-                    } else continue;
-                }
+                if (!(try w.q.signature(d)).measured) continue;
                 w.q.read(d, .body);
                 const answer = try @import("../contracts.zig").ask(w.q, d);
                 try w.slots.put(w.a, d, answer.slots);

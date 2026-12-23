@@ -4,7 +4,7 @@
 //! `packfile` section rides in: each line's first byte is its band (1 data, 2 progress,
 //! 3 error).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

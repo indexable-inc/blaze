@@ -1,0 +1,40 @@
+//! What the front end proved and hands to the optimizer. Each fact has a program that needs it and one that lacks it.
+const std = @import("std");
+const ssa = @import("../../ir/ssa/mod.zig");
+const mono = @import("../mono/mod.zig");
+const t = std.testing;
+
+const items = @import("programs.zig").items ++
+    \\#[lang="copy"] trait Copy {}
+    \\#[lang="drop"] trait Drop {}
+    \\enum Maybe<T>{No,Yes(T)} enum Three{A,B,C}
+    \\
+;
+
+/// The code of `probe` as the front end writes it. It is the first function that `main` calls.
+fn probe(a: std.mem.Allocator, source: []const u8) !*const ssa.Function {
+    const product = try a.create(mono.Product);
+    product.* = .{};
+    try @import("../compile.zig").single(a, try std.mem.concat(a, u8, &.{ items, source }), null, product);
+    return &product.module.functions.items[1];
+}
+
+fn count(f: *const ssa.Function, op: ssa.Op) usize {
+    return std.mem.countScalar(ssa.Op, f.insts.items(.op), op);
+}
+
+test "rust.code facts a match over every variant tests one variant less" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{";
+    const reference = try probe(a, "fn probe(x:Maybe<&i32>)->i32{match x{Maybe::Yes(p)=>*p,Maybe::No=>3}}" ++ main ++ "probe(Maybe::Yes(&37))}");
+    try t.expectEqual(1, count(reference, .branch));
+    // The tag of a reference is its test against null, and no number is made of it.
+    try t.expectEqual(0, count(reference, .select));
+    const three = try probe(a, "fn probe(x:Three)->i32{match x{Three::A=>1,Three::B=>2,Three::C=>3}}" ++ main ++ "probe(Three::A)+probe(Three::B)+probe(Three::C)}");
+    try t.expectEqual(2, count(three, .branch));
+    // Without `_` the type would have other values. With it, every value that is written has its test.
+    const open = try probe(a, "fn probe(x:i32)->i32{match x{1=>1,2=>2,_=>3}}" ++ main ++ "probe(1)+probe(2)+probe(9)}");
+    try t.expectEqual(2, count(open, .branch));
+}

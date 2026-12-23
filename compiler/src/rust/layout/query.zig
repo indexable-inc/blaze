@@ -28,6 +28,18 @@ pub const Normalizer = struct {
     frame: ?*const fn (*anyopaque, ty.Ty) anyerror!Frame = null,
     /// Whether the bounds of a parameter or an associated type give it a size. Null where none is left.
     sized: ?*const fn (*anyopaque, ty.Ty) anyerror!bool = null,
+
+    /// Reads aliases and constants as `solver`, a pointer to one, does.
+    pub fn of(solver: anytype) Normalizer {
+        const Pointer = @TypeOf(solver);
+        return .{ .context = solver, .run = struct {
+            fn run(context: *anyopaque, t: ty.Term) anyerror!ty.Term {
+                const s: Pointer = @ptrCast(@alignCast(context));
+                var out = t;
+                return if ((try s.normalize(&out)).status == .yes) out else error.GapUnnormalizedAlias;
+            }
+        }.run };
+    }
 };
 
 fn integer(n: anytype) u128 {

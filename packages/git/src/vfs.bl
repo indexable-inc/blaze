@@ -10,7 +10,7 @@
 //! Also provides the `BGOV` v1 binary overlay-status manifest codec so `bgit status <mount>` can
 //! read exact dirty status in microseconds without walking the mounted tree.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
 use blaze_own::Alloc;

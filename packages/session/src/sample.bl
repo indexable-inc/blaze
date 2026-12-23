@@ -21,7 +21,7 @@ pub type Step {
     Item(u64)
 }
 
-/// Describing a value changes nothing, reads nothing from outside, and takes time by what `ask` allows and not by the size of the value.
+/// Descriptions may read through the cell’s grants. They must never publish writes.
 pub trait Describe {
     /// A step that does not fit returns `Sample::InvalidStep`.
     fn describe(self, ask: Ask) -> Sample;

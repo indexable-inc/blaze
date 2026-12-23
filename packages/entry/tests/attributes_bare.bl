@@ -5,8 +5,6 @@
 //! Run the generated `main` in a child so the parent can check both its returned status
 //! and the error written to standard error.
 
-#![feature(macro_attr)]
-
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 

@@ -14,7 +14,6 @@
 //!    weights in A-pose and mathematically inverts the bind transform back into T-pose for glTF 2.0!
 
 #![forbid(unsafe_code)]
-#![feature(default_field_values)]
 
 use std::path::PathBuf;
 use std::time::Instant;

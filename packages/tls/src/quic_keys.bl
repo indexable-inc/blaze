@@ -13,7 +13,7 @@
 //!   (`0x0039`), ALPN negotiation, `X25519MLKEM768` post-quantum hybrid key exchange, and
 //!   RFC 9001 §4.6 0-RTT PSK session tickets.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

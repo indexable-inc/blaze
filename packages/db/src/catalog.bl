@@ -5,7 +5,7 @@
 //! Supports authenticated page chains for large schemas and computes a canonical BLAKE3
 //! `schema_hash` recorded in the pager superblock.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 use core::str;

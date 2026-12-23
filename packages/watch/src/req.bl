@@ -1,7 +1,7 @@
 //! Zero-alloc typed linear directory watch requests (`WatchDirReq`, `NextChangeReq`,
 //! `UnwatchReq`), inert generational [`WatchHandle<'io>`], and deterministic [`SimWatchHandler`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{fmt, marker::PhantomData, mem::size_of, num::NonZeroU32};
 
@@ -11,7 +11,7 @@ use blaze_own::{Alloc, Brand, Vec};
 
 /// Inert 8-byte generational handle to an active directory watch, branded to driver scope `'io`.
 ///
-/// Allowed inside `#![blaze::sans_io]` state structs (`#[blaze::handle]`); carries zero executing
+/// Allowed inside `#![blaze::limit(io)]` state structs (`#[blaze::handle]`); carries zero executing
 /// authority and must be released via [`WatchHandle::unwatch`] (`#[blaze::linear]`).
 #[blaze::handle]
 #[blaze::linear]
