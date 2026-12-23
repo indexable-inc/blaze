@@ -36,6 +36,7 @@ comptime {
     _ = @import("cli/repl_session.zig");
     _ = @import("cli/repl_store.zig");
     _ = @import("cli/self_cmd.zig");
+    _ = @import("cli/session.zig");
     _ = @import("cli/sig_cmd.zig");
     _ = @import("cli/sig_facts.zig");
     _ = @import("cli/store_cmd.zig");
