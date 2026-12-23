@@ -35,11 +35,74 @@ test "rust.body inferred receivers and operands wait for the goals that decide t
         .{ "fn f()->bool{let o=none();let n=get(&o)==get(&o);put(&o,L{a:0});n}", null },
         .{ "fn f(){let o=none();let _=get(&o)+get(&o);put(&o,true);}", .unsatisfied_bound },
         .{ "fn f()->bool{let o=none();let n=M+get(&o);put(&o,L{a:0});n}", null },
+        // One impl fits a pair, so the literal beside `x` is a `u8` and not the default.
+        .{ "impl<A:Eq,B:Eq> Eq for (A,B){fn eq(&self,r:&(A,B))->bool{true} fn ne(&self,r:&(A,B))->bool{true}} impl Eq for i32{fn eq(&self,r:&i32)->bool{true} fn ne(&self,r:&i32)->bool{true}} fn f(x:u8)->bool{let n=1;(x,n)==(1,1)}", null },
+        // No number is a pointer, so `m` is a method of `W` itself.
+        .{ "fn f()->u8{W(1).m()} struct W<T>(T); impl<T> W<T>{fn m(&self)->u8{0}} impl<T:D> D for W<T>{type T=T::T;} impl<T:?S> D for &T{type T=T;}", null },
     };
     for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var source: [2048]u8 = undefined;
         try t.expectEqual(case[1], try check(try std.fmt.bufPrint(&source, "{s}{s}", .{ case[0], defs })));
     }
-    try t.expectError(error.InferredMethodReceiver, check("fn f<T:R<L>+R<M>>(x:&T)->u8{let s=x.r();s.n()}" ++ defs));
+    try t.expectEqual(.type_annotations_needed, try check("fn f<T:R<L>+R<M>>(x:&T)->u8{let s=x.r();s.n()}" ++ defs));
+}
+
+// Every row was run through the pinned rustc.
+test "rust.body a projection that a body writes needs what its trait asks, whatever it stands for" {
+    const defs = " #[lang=\"sized\"] trait Sized{} trait K{} struct U; struct V; impl K for V{} struct W<T>(*const T); trait D{type G<T:K>; type H<T> where T:K;} impl D for u8{type G<T:K>=T;type H<T>=u8 where T:K;} trait R<X:K>{type O;} impl<X:K> R<X> for u8{type O=u8;} type Tg<T>=<u8 as D>::G<T>; fn n<T>(){}";
+    inline for ([_]struct { []const u8, ?typed.Code }{
+        .{ "fn f(){let _:<u8 as D>::G<U>;}", .unsatisfied_bound },
+        .{ "fn f(){let _:<u8 as D>::G<V>;}", null },
+        .{ "fn f(){let _:<u8 as D>::H<U>;}", .unsatisfied_bound },
+        .{ "fn f(){let _:Tg<U>;}", .unsatisfied_bound },
+        .{ "fn f(){let _:W<<u8 as D>::H<U>>;}", .unsatisfied_bound },
+        .{ "fn f<T>(){let _:<u8 as D>::G<T>;}", .unsatisfied_bound },
+        .{ "fn f<T:K>(){let _:<u8 as D>::G<T>;}", null },
+        .{ "fn f(){let x=0u8 as <u8 as D>::H<U>;}", .unsatisfied_bound },
+        .{ "fn f(){let x=n::<<u8 as D>::H<U>>();}", .unsatisfied_bound },
+        .{ "fn f(){let x=n::<<u8 as D>::H<V>>();}", null },
+        .{ "fn f(){let x=|a:<u8 as D>::H<U>|{};}", .unsatisfied_bound },
+        .{ "fn f(){let _:<u8 as R<U>>::O;}", .unsatisfied_bound },
+        .{ "fn f(){let _:<u8 as D>::G<_>=V;}", null },
+        .{ "fn f(){let _:<u8 as D>::G<_>=U;}", .unsatisfied_bound },
+    }) |row| {
+        errdefer std.debug.print("{s}\n", .{row[0]});
+        try std.testing.expectEqual(row[1], try @import("../solve.zig").check(row[0] ++ defs));
+    }
+}
+
+// Every row was run through rustc.
+test "rust.body a type that only diverges is `!`, in every edition" {
+    const defs = " #[lang=\"sized\"] trait Sized{} trait D{fn d()->Self;} impl D for (){fn d(){}} trait Z{} impl Z for !{} impl Z for (){} enum R{A(u8),B} fn d<T:D>()->T{T::d()} fn z<T:Z>()->T{loop{}} fn n<T>()->T{loop{}}";
+    inline for ([_]struct { []const u8, ?typed.Code }{
+        .{ "fn f(r:R){match r{R::A(_)=>d(),R::B=>return};}", .unsatisfied_bound },
+        .{ "fn f(r:R){match r{R::A(_)=>z(),R::B=>return};}", null },
+        .{ "fn f(r:R){match r{R::A(_)=>n(),R::B=>return};}", null },
+        .{ "fn f(r:R){let x=match r{R::A(_)=>d(),R::B=>return};let ():()=x;}", null },
+        .{ "fn f(b:bool){let x=if b{d()}else{return};}", .unsatisfied_bound },
+        .{ "fn f(){let x=return;let y=d();let z=[x,y];}", .unsatisfied_bound },
+    }) |row| for ([_]@import("../../ids.zig").Edition{ .rust2015, .rust2021, .rust2024 }) |edition| {
+        errdefer std.debug.print("row failed {t} {s}\n", .{ edition, row[0] });
+        try std.testing.expectEqual(row[1], try @import("../solve.zig").checkIn(edition, row[0] ++ defs));
+    };
+}
+
+// Every row was run through rustc.
+test "rust.body a destructor is not called by name" {
+    const defs = " #[lang=\"sized\"] trait Sized{} #[lang=\"drop\"] trait Drop{fn drop(&mut self){Drop::pin(self)} fn pin(&mut self){}} struct S; impl Drop for S{fn drop(&mut self){}} trait U:Drop{fn m(&mut self);} struct W(S); impl W{fn drop(&mut self){}}";
+    inline for ([_]struct { []const u8, ?typed.Code }{
+        .{ "fn f(mut s:S){s.drop()}", .named_destructor },
+        .{ "fn f(mut s:S){Drop::drop(&mut s)}", .named_destructor },
+        .{ "fn f(mut s:S){S::drop(&mut s)}", .named_destructor },
+        .{ "fn f(){let g=<S as Drop>::drop;}", .named_destructor },
+        .{ "fn f(x:&mut dyn U){x.drop()}", .named_destructor },
+        .{ "fn f<T:U>(x:&mut T){T::drop(x)}", .named_destructor },
+        .{ "impl Drop for W{fn drop(&mut self){self.0.drop()}}", .named_destructor },
+        .{ "fn f(mut s:W){s.drop()}", null },
+        .{ "trait Q{fn drop(&mut self);} fn f<T:Q>(s:&mut T){s.drop()}", null },
+    }) |row| {
+        errdefer std.debug.print("row failed {s}\n", .{row[0]});
+        try std.testing.expectEqual(row[1], try @import("../solve.zig").check(row[0] ++ defs));
+    }
 }

@@ -1,65 +1,69 @@
 ---
 status: current
-summary: "Releases: what release.yaml builds and publishes, the R2 layout, the smoke corpus and installing a channel."
+summary: "Releases: the two workflows, what an archive holds, the R2 layout and the smoke corpus."
 ---
 # Releases
 
-`.github/workflows/release.yaml`, on a `v<version>` tag (`v[0-9]*`) or by hand, builds `blaze`
-(blaze-cli) for macOS ARM64 and Linux ARM64 with the stage 0 `.github/blaze-cli-version` names,
-publishes it to R2 and GitHub, and moves `canary` and `stable` to it (`stable` optional by hand).
-There is no yanking and no promotion apart from a release.
+There are no channels: the newest release that installs everywhere is the one that everybody gets. Two workflows:
 
-## Versioning
+| workflow | does |
+|---|---|
+| `archive.yml` | builds an archive for each system, uses it as a new user does, and publishes nothing. Pull requests that touch a release run it too. |
+| `release.yaml` | by hand, on `main`: runs `archive.yml`, signs the archives, publishes them to R2 and GitHub, runs `install.yml` for them, and then makes the version the latest. |
 
-Public `stable` drops use Minecraft-style `MAJOR.MINOR` milestones (`0.1` -> `0.2` -> `0.3`...,
-with `0.X.Y` for bugfix patches between drops), while daily bleeding-edge builds on `canary` keep
-dated `0.YYYYMMDD.N` tags (`promote_stable=false`) so engineering ships continuously without
-burning public version numbers. `1.0` is cut once the core Rust drop-in contract is stabilized
-with few bugs on real macOS/Linux Cargo workspaces (including native `build.rs` / `-sys` crates);
-after `1.0`, releases continue on `1.x` (or year-based drops) and `2.0` is reserved for a genuine
-full-stack paradigm shift. See [landing](../.agents/skills/landing/SKILL.md).
+    gh workflow run release.yaml -f version=0.20261222.0
+
+A version is `0.YYYYMMDD.N`. A version once published never changes; a bad one gets a successor.
+
+## What an archive holds
+
+`blaze` is the native compiler (`compiler/`). `blaze-old` beside it is the older Rust compiler, from the
+release `0.20261202.0`, the last one that it could build of itself. The native one starts it for each
+command in the table of `compiler/src/cli/older.zig`, and for options that it does not know itself.
+`release rows` fails when the native one passes what a row of the table is there for, so a row goes as
+soon as it can. `blaze --old COMMAND` and `blaze --new COMMAND` choose by hand.
+
+The native compiler alone is not complete. Without the older one, as on Linux on x86-64, there is no `ci`, `inspect`,
+`why`, `explain`, `clean`, `gc`, `completions`, `man`, `prof`, `query`, `codemod`, `rpc`, `peer` or `warm-toolchain`,
+and programs run confined to their package. On Linux neither compiler runs native build scripts yet, so ripgrep
+and other projects with one cannot be checked in full or run. There `blaze test` is the native one's too, and gives
+tests no network and no temporary directory; `blaze --old test` does on ARM64, where users may make namespaces.
+
+| system | archive holds |
+|---|---|
+| macOS on ARM64, Linux on ARM64 | both compilers |
+| Linux on x86-64 | the native compiler only: the older one was never published for it |
+| Windows | no archive |
+
+`compiler/tools/release` writes the archives and tests them. Nothing in it calls another program for
+that, and the same input gives the same bytes on every machine. It pins the older compiler's archives
+by SHA-256.
+
+The archive does not hold two things that the native compiler needs: the source of the standard library
+(9 MB) and, on macOS, Zig, whose C compiler build scripts use (54 MB). `compiler/src/store/pins.zig` pins
+both by SHA-256, and the first command that needs one fetches it into `~/.blaze`. The library is Rust's
+own with `compiler/library.patch`. After a change to the patch, run this and pin the checksum it prints:
+
+    cd compiler && zig build release -- library library.patch /tmp/native
 
 ## Where the bytes are
 
-Everything fetched from blaze's own releases comes from one place, the R2 bucket
-`blaze-releases` at its custom domain `https://blaze-releases.ix.dev`, served from Cloudflare's
-edge: a release's archive and sums, the channels' pointers, the standard library's source
-archive, install.sh's download (CI's stage 0 too, `.github/actions/blaze`) and the pinned LLVM
-(`pins/llvm.json`'s `release`, which `llvm.py fetch` reads). The v2 binary fetches none of it. GitHub's release CDN ran at 0.3 to 0.55 MB/s per download from a
-developer's Mac on 2026-11-05, minutes for a 155 MB archive. GitHub is no fallback: a key R2
-lacks is an error naming it (install.sh's `BLAZE_RELEASES` names another place laid out the same). Every
-byte is still checked against its pinned hash before use (the release's `SHA256SUMS` and
-`B3SUMS`, the library's digest, the pin's sha256), so the bucket and the edge are trusted for
-availability, not for content.
+Everything comes from one place, the R2 bucket `blaze-releases` at `https://blaze-releases.ix.dev`.
+GitHub has a copy of each release, for people; no program reads it. Every byte is checked against a
+pinned checksum or the release's `SHA256SUMS`.
 
 | key | what | `Cache-Control` |
 |---|---|---|
-| `v<version>/<asset>` | each asset of a release: `blaze-v<version>-<triple>.tar.gz` and its `.sha256`, `SHA256SUMS`, `B3SUMS`, `library-<digest>.tar.xz` | a year, `immutable` |
-| `channels/<channel>` | the version `stable` or `canary` names, and a newline | 60 s |
-| `native/<name>` | a pinned native input's archive (`llvm.json`'s targets), its name ending in its sha256's first 16 hex digits | a year, `immutable` |
-
-A version is one release for good, and a native archive's name carries its hash (a rebuild gets
-a new name), so the immutable keys never change bytes and are cached at the edge and by clients.
-
-`scripts-release/src/bin/r2_put.rs` owns the layout. The `release.yaml` workflow invokes
-`$BLAZE_SCRIPTS/r2_put` through `.github/scripts/release-publish.sh` with `"run": true` to upload
-release assets and channel pointers directly to R2. The uploader signs requests with pure-Rust AWS
-SigV4 and streams uploads through `curl` using `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, and
-`R2_SECRET_ACCESS_KEY`. A dry run without `"run": true` prints the planned `PUT` list.
-To backfill an existing release, set those variables and run these commands.
-
-    gh release download v0.2 -R indexable-inc/blaze -D out
-    blaze run -q -p scripts-release --bin r2_put -- '{"kind": "release", "tag": "v0.2", "dir": "out", "run": true}'
-
-R2 holds every release from v0.20261105.1 on (.1 and .4, the pin on 2026-11-05), v0.20261027.0
-(stable on 2026-11-05) and LLVM 23.1.4 at e152d9fa2bc2. A pin to an older release fails until it
-is put there the same way.
+| `v<version>/<asset>` | `blaze-v<version>-<triple>.tar.gz` and `SHA256SUMS` | a year, `immutable` |
+| `channels/stable` | the version of the latest release, and a newline; the name is from when there were channels | 60 s |
+| `channels/canary` | the same, for an installer from then | 60 s |
+| `native/<name>` | an input that blaze fetches; its name ends in the first 16 digits of its SHA-256 | a year, `immutable` |
+| `install.sh` | `site/install.sh` with the latest release's checksums in it | 60 s |
 
 ## The smoke corpus
 
 `harness/smoke/` holds small programs that must build and run correctly with `blaze run` and
-`blaze test`, each with the output it must print, and the projects (`smoke.json`); the release
-smoke gate runs via `scripts/src/bin/smoke.rs` (`harness/versus/`).
+`blaze test`, each with the output it must print, and the projects (`smoke.json`). They run by hand with `scripts/src/bin/smoke.rs` (`harness/versus/`).
 
 - **std** (no dependencies):
   `HashMap` insert and iterate, `thread::spawn` + `join`, `thread_local!`, `Mutex`/`OnceLock`/
@@ -96,30 +100,14 @@ smoke gate runs via `scripts/src/bin/smoke.rs` (`harness/versus/`).
   and codex-features, which need no model, network or credentials). What a runner without a
   GPU cannot build or test is listed with why in the entry's `excluded`.
 
-## Before a stable release
+## Before a release
 
-Both must pass on the commit being tagged:
-
-1. `ci.yml`: the native compiler's tests on macOS, Linux and Windows.
-2. `ecosystem.yml`: the released Rust compiler builds every `stable-required` project in
-   `ci/ecosystem.json` and runs its smoke commands. `climbing` projects are reported and block nothing.
-
-Then install the archive with `site/install.sh` in an empty home on each system and run
-`blaze run` and `blaze test` on a new project. Publish only after that works. Two releases in
-December 2026 were published without this step, and could not run on the Macs people had.
+`ci.yml` must pass on the commit. A version that fails `install.yml` is published but never becomes the
+latest: fix the cause and publish the next one. `ecosystem.yml` builds the projects in `ci/ecosystem.json`
+with the latest release every day.
 
 ## Hermetic CI
 
 Every external GitHub Action under `.github/` (workflows and composite actions) is pinned to an immutable 40-character
 commit SHA (zero floating major tags). The compiler under
 `compiler/` builds with Zig `0.17.1`; there is no C bootstrap.
-
-## Installing a channel
-
-```sh
-curl -fsSL https://ix.dev/blaze | sh                         # stable
-curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary  # the newest release
-curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.2
-```
-
-`BLAZE_CHANNEL=canary` is the same as `--channel canary`; `--version` wins over a channel.

@@ -262,6 +262,27 @@ pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
     return s.preds.items;
 }
 
+/// The types of `where T:` with no bound. No predicate comes of such a clause, but the type has to be one that can exist.
+pub fn unbounded(q: anytype, d: Def, out: *std.ArrayList(Term), a: std.mem.Allocator) Error!void {
+    const t = &q.source(d).tree;
+    const g = switch (q.node(d)) {
+        inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct" and @hasField(@TypeOf(x), "generics")) x.generics else return,
+    };
+    if (g == .none) return;
+    for (t.list(t.as(.generics, g).where_)) |n| if (t.tag(n) == .where_bound) {
+        const b = t.as(.where_bound, n);
+        if (b.bounds.len != 0) continue;
+        var c: Context = .{ .regions = b.binder.len, .binder = b.binder, .named = true };
+        const lowered = try lower.lower(q, d, &c, b.ty);
+        const regions = try a.alloc(ty.Arg, b.binder.len);
+        @memset(regions, .of(.region, .re_erased));
+        try out.append(a, if (regions.len == 0) lowered else @import("../types/fold.zig").open(q.types, lowered, try q.types.list(regions)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return q.gap(d, "binder of a where clause"),
+        });
+    };
+}
+
 pub fn traitBounds(q: anytype, d: Def) Error!tree.List {
     return switch (q.node(d)) {
         .item_trait => |x| x.bounds,
@@ -270,7 +291,9 @@ pub fn traitBounds(q: anytype, d: Def) Error!tree.List {
     };
 }
 
+/// What follows from `T: d`. An alias stands for all it says, of other types as well.
 pub fn superPredicates(q: anytype, d: Def) Error![]const ty.Pred {
+    if (q.kind(d) == .trait_alias) return q.predicates(d);
     var s: Set = .{};
     const sub = try lower.selfType(q, d);
     try s.bounds(q, d, .{}, sub, try traitBounds(q, d));
@@ -399,8 +422,11 @@ fn objectBound(q: anytype, d: Def, tr: paths.TraitRef, regions: u32) (Error || @
 }
 
 /// Refuses `dyn for<'a> A<&'a u8>` where `trait A<T>: B<X = T>`: `X` is one type of the object, and `'a` is any.
-fn objectBindings(q: anytype, d: Def, tr: paths.TraitRef, regions: u32) Error!void {
-    if (q.types.flags(tr.args).outer == 0) return;
+/// Takes out of `listed` what a supertrait says as well: `dyn B<X = u8, Y = i8>` is `dyn B<Y = i8>` where `trait B: A<X = u8>`.
+fn objectBindings(q: anytype, d: Def, tr: paths.TraitRef, regions: u32, listed: *std.ArrayList(ty.Arg)) Error!void {
+    // The trait itself is the first of `listed`.
+    const own = q.types.flags(tr.args).outer != 0;
+    if (!own and listed.items.len == 1) return;
     const Trait = @FieldType(ty.Kind, "is_trait");
     var above: std.array_hash_map.Auto(Trait, void) = .empty;
     try above.put(q.a, .{ .regions = regions, .trait = tr.def, .args = tr.args, .constness = .not, .polarity = .positive }, {});
@@ -420,11 +446,39 @@ fn objectBindings(q: anytype, d: Def, tr: paths.TraitRef, regions: u32) Error!vo
                     if (above.count() == 1024) return q.gap(d, "supertraits that grow without end");
                     try above.put(q.a, x, {});
                 },
-                .is_projection => |x| if (q.types.items(x.args)[0] == self) try constrained.check(q, d, .bound, q.types.items(x.args), x.term.term()),
+                .is_projection => |x| if (q.types.items(x.args)[0] == self) {
+                    if (own) try constrained.check(q, d, .bound, q.types.items(x.args), x.term.term());
+                    const same = try q.types.make(.{ .exists_projection = .{ .def = x.def, .args = try q.types.list(q.types.items(x.args)[1..]), .term = x.term } });
+                    if (std.mem.indexOfScalar(ty.Arg, listed.items, .of(.ty, same))) |at_| _ = listed.orderedRemove(at_);
+                },
                 else => {},
             }
         }
     }
+}
+
+/// An object type says the value of each associated type that a caller could name: no impl is there to ask.
+fn objectValues(q: anytype, d: Def, tr: paths.TraitRef, said: []const ty.Arg) Error!void {
+    if (q.kind(tr.def) != .trait) return;
+    const fold = @import("../types/fold.zig");
+    next: for (try q.valueless(tr.def)) |open| {
+        const want = q.types.get(try erased(q, d, fold.substErase(q.types, open, tr.args))).alias;
+        for (said) |x| switch (q.types.get(x.term())) {
+            .exists_projection => |v| if (v.def == want.def) {
+                const args = q.types.items(try erased(q, d, fold.erase(q.types, v.args)));
+                if (std.mem.eql(ty.Arg, args, q.types.items(want.args)[1..])) continue :next;
+            },
+            else => {},
+        };
+        return q.fail(d, "E0191");
+    }
+}
+
+fn erased(q: anytype, d: Def, t: anyerror!Term) Error!Term {
+    return t catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => q.fail(d, "object supertrait substitution"),
+    };
 }
 
 fn unbound(q: anytype, t: Term, regions: u32) !Term {
@@ -493,13 +547,14 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
             else => return q.gap(d, "object associated outlives bound"),
         };
     }
+    if (principal) |tr| try objectBindings(q, d, tr, regions, &out);
     std.mem.sort(Def, autos.items, {}, less);
     for (autos.items, 0..) |tr, i| {
         if (i != 0 and autos.items[i - 1] == tr) continue;
         try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_auto = .{ .trait = tr } })));
     }
     if (out.items.len == 0) return q.fail(d, "E0224");
-    if (principal) |tr| try objectBindings(q, d, tr, regions);
+    if (principal) |tr| try objectValues(q, d, tr, out.items);
     // A lifetime the trait asks of every implementor wins over the enclosing type's.
     const bound = if (explicit == null) if (principal) |tr| try objectDefault(q, d, tr, regions) else null else null;
     // The object's own binder encloses its lifetime too. A body infers what it leaves out.

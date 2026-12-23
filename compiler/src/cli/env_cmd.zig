@@ -66,7 +66,7 @@ pub fn command(init: std.process.Init, args: []const Bytes, out: *std.Io.Writer)
         return 0;
     }
     const a = init.arena.allocator();
-    const root = (try @import("../store/toolchain.zig").Store.init(init)).root;
+    const root = try @import("store_cmd.zig").rootOf(init);
     const store: env.Store = .{ .io = init.io, .arena = a, .root = root };
     const cmd = args[0];
     if (eq(cmd, "hook")) return hook(init, args[1..], out, store);

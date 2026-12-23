@@ -159,8 +159,8 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         .{ "fn add(n: i32) -> i32 { n + 1 } fn double(n: i32) -> i32 { n * 2 } const T: [fn(i32) -> i32; 3] = [add, double, add]; fn at(i: usize, n: i32) -> i32 { T[i](n) } fn run() -> i32 { at(0, 4) * 100 + at(1, 4) * 10 + at(2, 6) }", 587 },
         .{ "struct Ops { n: i32, run: fn(i32) -> i32, next: Next } enum Next { None, Some(&'static Ops) } fn same<T>(x: T) -> T { x } fn double(n: i32) -> i32 { n * 2 } static A: Ops = Ops { n: 7, run: double, next: Next::Some(&B) }; static B: Ops = Ops { n: 9, run: same::<i32>, next: Next::None }; fn go(o: &Ops) -> i32 { let n = (o.run)(o.n); match o.next { Next::None => n, Next::Some(o) => n * 10 + go(o) } } fn run() -> i32 { go(&A) }", 149 },
         .{ "enum Hook { Off, On(fn() -> i32) } fn seven() -> i32 { 7 } static mut H: Hook = Hook::Off; static G: Hook = Hook::On(seven); fn call(h: &Hook) -> i32 { match h { Hook::Off => 1, Hook::On(f) => f() } } fn run() -> i32 { unsafe { let n = call(&*(&raw const H)); H = Hook::On(seven); n * 100 + call(&*(&raw const H)) * 10 + call(&G) } }", 177 },
-        // Statics that point at themselves and at each other, by way of a constant and of unnamed memory.
-        .{ "enum Go { To(&'static [(i32, Go); 2]), End } const BACK: &[(i32, Go); 2] = &X; static X: [(i32, Go); 2] = [(1, Go::To(&Y)), (2, Go::To(&X))]; static Y: [(i32, Go); 2] = [(3, Go::To(BACK)), (4, Go::To(&[(5, Go::To(&Y)), (6, Go::End)]))]; fn walk(at: &[(i32, Go); 2], i: usize, left: i32) -> i32 { let n = at[i].0; match left { 0 => n, _ => match at[i].1 { Go::End => n, Go::To(next) => n + 10 * walk(next, 1 - i, left - 1) } } } fn run() -> i32 { walk(&X, 0, 4) }", 54541 },
+        // Statics that point at themselves and at each other, by way of unnamed memory, and a constant that points at one.
+        .{ "enum Go { To(&'static [(i32, Go); 2]), End } const BACK: &[(i32, Go); 2] = &X; static X: [(i32, Go); 2] = [(1, Go::To(&Y)), (2, Go::To(&X))]; static Y: [(i32, Go); 2] = [(3, Go::To(&X)), (4, Go::To(&[(5, Go::To(&Y)), (6, Go::End)]))]; fn walk(at: &[(i32, Go); 2], i: usize, left: i32) -> i32 { let n = at[i].0; match left { 0 => n, _ => match at[i].1 { Go::End => n, Go::To(next) => n + 10 * walk(next, 1 - i, left - 1) } } } fn run() -> i32 { walk(BACK, 0, 4) }", 54541 },
         .{ "static P: (i32, &i32) = (7, &P.0); fn run() -> i32 { *P.1 }", 7 },
         // An array without bytes, in a record without bytes, is copied, passed, indexed and borrowed.
         .{ "struct Z; impl Copy for Z {} struct D { at: [Z; 3] } fn own(z: [Z; 3], n: i32) -> i32 { let _y = z[2]; n } fn see(_z: &[Z; 3], n: i32) -> i32 { n } fn make() -> D { D { at: [Z, Z, Z] } } fn run() -> i32 { let d = make(); let e = D { at: d.at }; let _z = e.at[1]; own(e.at, 30) + see(&d.at, 7) }", 37 },
@@ -205,6 +205,36 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         var out: Product = .{};
         try t.expectError(case[0], single(a, try std.mem.concat(a, u8, &.{ head, case[1] }), null, &out));
     }
+}
+
+test "rust.mono what the program supplies is open in a library and missing in a program" {
+    const t = std.testing;
+    const cases = [_]struct { S, S }{
+        .{ "unsafe extern \"Rust\" { #[lang=\"panic_impl\"] fn asked(x:i32)->i32; }", "GapRuntimeHook" },
+        .{ "unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn asked(x:i32)->i32; }", "GapInternalSymbol" },
+        .{ "unsafe extern \"Rust\" { fn asked(x:i32)->i32; }", "UndefinedRustSymbol asked" },
+    };
+    const Text = struct {
+        var now: S = "";
+        fn readSource(_: A, _: S) !S {
+            return now;
+        }
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |program| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        Text.now = try std.mem.concat(a, u8, &.{ fixture_source, "\n", case[0], " pub fn asks()->i32 { unsafe { asked(37) } }" });
+        var session = try @import("../session.zig").Session.init(a, &.{});
+        const root = try session.add(.{ .symbols = session.symbols, .name = "sample", .file = "test.rs", .id = @fromBackingInt(0), .edition = .rust2024, .read = Text.readSource, .program = program });
+        var db = try session.queries(1);
+        var out: Product = .{};
+        var coverage: mono.Coverage = .{ .root = root.options.id };
+        try mono.fromDatabase(a, &db, root, null, &out, .{ .backing = t.allocator, .coverage = &coverage });
+        errdefer for (coverage.failures.items) |f| std.debug.print("{s} program {}: {t} {s}\n", .{ case[0], program, f.step, f.reason });
+        try t.expectEqual(@as(usize, if (program) 1 else 0), coverage.failures.items.len);
+        if (program) try t.expectEqualStrings(case[1], coverage.failures.items[0].reason);
+    };
 }
 
 test "rust.mono bounded parallel scoring retains only reached instances" {

@@ -1,4 +1,5 @@
-//! `recursion_limit` decides how deep the solver and auto-deref go. Expected results are rustc's.
+//! `recursion_limit` decides how deep the solver and auto-deref go. Expected results are those of the pinned rustc
+//! (`dev rustc`): its default solver goes twice as deep as the one before it, which `-Znext-solver=no` asks for.
 const std = @import("std");
 const compile = @import("../compile.zig");
 const mono = @import("../mono/mod.zig");

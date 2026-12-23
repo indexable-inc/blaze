@@ -389,6 +389,7 @@ pub fn assignment(b: anytype, x: @FieldType(t.Node, "expr_assign")) Error!h.Node
     while (b.tree().tag(lhs) == .expr_paren) lhs = b.tree().as(.expr_paren, lhs).value;
     switch (b.tree().tag(lhs)) {
         .expr_tuple, .expr_array, .expr_infer, .expr_struct, .expr_call => {},
+        .expr_path => if (!try constructor(b, b.tree().as(.expr_path, lhs).path)) return .{ .assign = .{ .lhs = try b.expr(lhs), .rhs = try b.expr(x.rhs) } },
         else => return .{ .assign = .{ .lhs = try b.expr(lhs), .rhs = try b.expr(x.rhs) } },
     }
     const rhs = try b.expr(x.rhs);
@@ -396,11 +397,21 @@ pub fn assignment(b: anytype, x: @FieldType(t.Node, "expr_assign")) Error!h.Node
     defer b.pending_stmts.shrinkRetainingCapacity(mark);
     _ = try b.pending_stmts.addOne(b.a);
     const p = try assignee(b, lhs);
-    b.pending_stmts.items[mark] = .{ .let = .{ .pat = p, .ty = .none, .init = .of(rhs), .else_ = .none } };
+    b.pending_stmts.items[mark] = .{ .let = .{ .pat = p, .ty = .none, .init = .of(rhs), .else_ = .none, .assigned = true } };
     const list = b.pending_stmts.items[mark..];
     const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(list.len));
     @memcpy(b.stmts.items[start..], list);
     return .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = .none, .is_unsafe = false, .labelled = false } };
+}
+/// `None = x` asks whether `x` is `None`, as a pattern does.
+fn constructor(b: anytype, path: I) Error!bool {
+    if (b.omitted(path)) return false;
+    const p = try b.lookup(path);
+    return p.unresolved == 0 and switch (p.res) {
+        .def => |d| b.names.column(d, .kind) == .constructor,
+        .self_constructor => true,
+        else => false,
+    };
 }
 fn assignee(b: anytype, i: I) Error!P {
     if (b.depth >= nesting.limit) return error.BodyDepth;
@@ -410,6 +421,7 @@ fn assignee(b: anytype, i: I) Error!P {
     switch (tr.get(i)) {
         .expr_infer => return b.pushPat(i, .wild),
         .expr_paren => |x| return assignee(b, x.value),
+        .expr_path => |x| if (try constructor(b, x.path)) return b.pushPat(i, try b.unit(i, try b.named(x.path))),
         .expr_range => |x| if (x.start == .none and x.end == .none and x.kind != .closed) return b.pushPat(i, .rest),
         .expr_struct => |x| {
             if (x.base != .none) return error.AssignmentPattern;

@@ -3,7 +3,7 @@ name: install
 
 on:
   pull_request:
-    paths: ['site/install.sh', 'ci/install-test.sh', '.github/workflows/install.yml', '.github/workflows/channel.yml']
+    paths: ['site/install.sh', 'ci/install-test.sh', 'compiler/tools/release/**', '.github/workflows/install.yml', 'action.yml']
   workflow_call:
     inputs:
       version:
@@ -25,26 +25,38 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04-arm]
+        os: [macos-15, ubuntu-24.04-arm, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 40
     env:
-      # The last release that runs on every supported machine.
-      VERSION: ${{ inputs.version || '0.20261202.0' }}
+      VERSION: ${{ inputs.version || '0.20261222.0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install
         run: time sh site/install.sh --version "$VERSION"
-      - name: Check, run and test a new program
-        run: |
-          export PATH="$HOME/.blaze/bin:$PATH"
-          test "$(blaze --version | awk '{print $2; exit}')" = "$VERSION"
-          mkdir -p "$RUNNER_TEMP/hello/src" && cd "$RUNNER_TEMP/hello"
-          printf '[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2024"\n' > Cargo.toml
-          printf 'fn main() { println!("hello from blaze"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n' > src/main.rs
-          time blaze run | tee out
-          grep -qx 'hello from blaze' out
-          time blaze check
-          time blaze run
-          # No release so far passes this on Linux arm64. Remove the exception with the first that does.
-          time blaze test || [ "$RUNNER_OS" = Linux ]
+      - uses: ./.github/actions/zig
+      - name: Use it as a new user does, on a small program and on ripgrep
+        working-directory: compiler
+        run: zig build release -- installed "$HOME/.blaze/bin/blaze" "$VERSION" "$RUNNER_TEMP/use"
+
+  # The action that other repositories use: `uses: indexable-inc/blaze@main`.
+  action:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ inputs.version || '0.20261222.0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: blaze
+        uses: ./
+        with:
+          version: ${{ env.VERSION }}
+      - run: |
+          test "${{ steps.blaze.outputs.version }}" = "$VERSION"
+          mkdir -p "$RUNNER_TEMP/hello" && cd "$RUNNER_TEMP/hello"
+          echo 'fn main() { println!("hello"); }' > hello.rs
+          test "$(blaze run hello.rs)" = hello

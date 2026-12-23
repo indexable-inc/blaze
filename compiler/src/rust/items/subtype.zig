@@ -9,6 +9,7 @@ const Cache = @import("../types/solve/root.zig").Cache;
 const Way = variance.Way;
 const T = ty.Term;
 
+/// `long` can be a type parameter as well.
 pub const Edge = struct { long: T, short: T };
 
 /// `sig` with its bound lifetimes open: any at all if `rigid`, otherwise to be chosen.
@@ -50,8 +51,10 @@ pub fn Relation(comptime Q: type) type {
         pub fn same(s: *S, x: T, y: T) !bool {
             return s.relate(x, y, .exact, 0);
         }
-        pub fn longer(s: *S, x: T, y: T) !void {
-            _ = try s.relate(x, y, .co, 0);
+        /// `subject`, a lifetime or a type parameter, outlives the lifetime `bound`.
+        pub fn longer(s: *S, subject: T, bound: T) !void {
+            const edge: Edge = .{ .long = s.table.shallow(subject), .short = s.table.shallow(bound) };
+            if (edge.long != edge.short and edge.long != T.err and edge.short != T.err) try s.edges.put(s.table.a, edge, {});
         }
 
         fn lists(s: *S, x: ty.List, y: ty.List, depth: usize) !bool {
@@ -75,7 +78,7 @@ pub fn Relation(comptime Q: type) type {
         }
 
         fn relate(s: *S, left: T, right: T, w: Way, above: usize) anyerror!bool {
-            if (above == 128) return error.RelationOverflow;
+            if (above == ty.nesting_limit) return error.RelationOverflow;
             const depth = above + 1;
             const ts = s.table.ts;
             const x = s.table.shallow(left);
@@ -177,7 +180,7 @@ pub fn Relation(comptime Q: type) type {
                 defer seen.deinit(a);
                 try s.reach(&seen, from);
                 for (seen.keys()) |to| if (!s.free(to) and !try s.follows(known, from, to))
-                    return if (s.edges.contains(.{ .long = from, .short = to })) "E0478" else "E0803";
+                    return if (s.table.ts.tag(from) == .param) if (to == T.re_static) "E0310" else "E0309" else if (s.edges.contains(.{ .long = from, .short = to })) "E0478" else "E0803";
             }
             return null;
         }

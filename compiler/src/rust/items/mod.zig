@@ -229,6 +229,8 @@ pub fn Database(comptime Names: type) type {
             revealed: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
+            /// Reports a constant or static without parameters that has no value.
+            judge: *const fn (*Worker, Def) Error!void,
             /// Releases `instances` when no program above runs any more.
             dismiss: *const fn (*DB) void,
             keeps: *const fn (*Worker, Def) Error!query.Keeps,
@@ -237,7 +239,7 @@ pub fn Database(comptime Names: type) type {
         pub const Worker = struct {
             const Q = @This();
             const keeps_worker: Keeps = .{
-                // `evaluator` takes all that it ever read for the source of each answer.
+                // `Queue` in `mono/mod.zig` names those of `evaluator`.
                 .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent" },
                 .unkept = &.{"holding"},
                 .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_memory", "cycles", "reads", "trail", "heard", "why" },
@@ -499,6 +501,10 @@ pub fn Database(comptime Names: type) type {
             pub fn objectSafe(q: *Q, d: Def) Error!bool {
                 return (try cache.ask(q, d, .objectSafe, @import("object.zig").compatible)).*;
             }
+            /// The associated types that `dyn d` has to give values.
+            pub fn valueless(q: *Q, d: Def) Error![]const ty.Term {
+                return (try cache.ask(q, d, .valueless, @import("object.zig").valueless)).*;
+            }
             pub fn impl(q: *Q, d: Def) Error!*const query.Impl {
                 return (try cache.ask(q, d, .impl, @import("data.zig").impl));
             }
@@ -545,8 +551,10 @@ pub fn Database(comptime Names: type) type {
             pub fn links(q: *Q, from: Def, item: Def) bool {
                 return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
             }
+            /// Whether the crate of `user` has `#![feature(..)]` for it.
             pub fn enables(q: *Q, user: Def, feature: []const u8) A.Error!bool {
-                return if (comptime @hasDecl(Names, "enables")) q.db.crates[user.crate].enables(try q.symbol(feature)) else false;
+                q.read(.{ .crate = user.crate, .index = 0 }, .shell);
+                return q.db.crates[user.crate].enables(try q.symbol(feature));
             }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);
@@ -737,6 +745,7 @@ pub fn Database(comptime Names: type) type {
                         if (!flags.has_param and !flags.has_region and !flags.has_alias) return declared;
                     },
                     .argument => {},
+                    .block => return q.fail(d, "a block is no constant"),
                 }
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
                 if (q.kind(owner) == .field or q.kind(owner) == .param_const) return q.typeOf(owner);

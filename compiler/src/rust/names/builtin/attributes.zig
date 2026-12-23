@@ -11,7 +11,7 @@ const derive = @import("derive.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 const Decision = enum { keep, remove, ordinary };
-const Key = enum { derive, derive_const, @"test", bench, test_case, cfg_eval, cfg_accessible, define_opaque, contract_test, global_allocator, alloc_error_handler, contracts_ensures, contracts_requires, eii, unsafe_eii, eii_declaration, autodiff_forward, autodiff_reverse, offload_kernel };
+pub const Key = enum { derive, derive_const, @"test", bench, test_case, cfg_eval, cfg_accessible, define_opaque, contract_test, global_allocator, alloc_error_handler, contracts_ensures, contracts_requires, eii, unsafe_eii, eii_declaration, autodiff_forward, autodiff_reverse, offload_kernel };
 const Import = struct { scope: ids.Def, name: ids.Symbol };
 const Derive = struct { scope: ids.Def, at: Place };
 const Before = struct { scope: ids.Def, places: []const Place };
@@ -664,11 +664,11 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
             \\mod nested { pub struct Present; struct Hidden; }
             \\type Later=u32;
             \\#[lang="alloc_layout"] struct Shape;
-            \\impl Shape {#[rustc_const_stable(feature="const_alloc_layout_unchecked")] unsafe fn make(a:usize,b:usize)->Self {Shape}}
+            \\impl Shape {#[rustc_const_stable(feature="const_alloc_layout_unchecked",since="1.0")] unsafe fn make(a:usize,b:usize)->Self {Shape}}
             \\#[rustc_builtin_macro(alloc_error_handler)] pub macro handle($t:tt){}
             \\struct Boundary;
             \\impl Shape {#[unstable(feature="ptr_alignment_type")] unsafe fn typed(a:usize,b:Boundary)->Self {Shape}}
-            \\#[stable(feature="global_alloc")] unsafe trait Memory {
+            \\#[stable(feature="global_alloc",since="1.0")] unsafe trait Memory {
             \\    unsafe fn clear(&self,s:Shape)->*mut u8 { loop{} }
             \\    unsafe fn give(&self,s:Shape)->*mut u8;
             \\    unsafe fn take(&self,p:*mut u8,s:Shape);

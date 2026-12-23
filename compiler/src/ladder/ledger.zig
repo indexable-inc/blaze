@@ -476,9 +476,25 @@ pub fn parse(a: A, bytes: S) !Table {
     return table;
 }
 
+/// Which builds of the packages a ledger is about: the id of a together.zig file, or zero where each root has its own.
+/// Two ledgers with other builds have nothing to say about each other.
+pub const Builds = [32]u8;
+pub const own_builds: Builds = @splat(0);
+/// Before the head of a ledger whose roots share their builds; then `Builds`.
+const together_magic = "blaze shared builds\n";
+
+pub fn buildsOf(io: Io, file: S) !Builds {
+    var head: [together_magic.len + @sizeOf(Builds)]u8 = undefined;
+    const f = try Io.Dir.cwd().openFile(io, file, .{});
+    defer f.close(io);
+    const n = try f.readPositionalAll(io, &head, 0);
+    return if (n == head.len and std.mem.startsWith(u8, &head, together_magic)) head[together_magic.len..].* else own_builds;
+}
+
 /// A ledger, or the journal of a score that was stopped: a ledger per finished crate, each after its length.
 pub fn load(a: A, io: Io, file: S) !Table {
-    const bytes = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(8 << 30));
+    const text = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(8 << 30));
+    const bytes = if (std.mem.startsWith(u8, text, together_magic) and text.len >= together_magic.len + @sizeOf(Builds)) text[together_magic.len + @sizeOf(Builds) ..] else text;
     var table: Table = .initFill(.empty);
     if (bytes.len < 8 + magic.len or !std.mem.eql(u8, bytes[8..][0..magic.len], magic)) table = try parse(a, bytes) else try join(a, bytes[0..whole(bytes)], &table);
     settle(&table);
@@ -510,11 +526,15 @@ pub fn join(a: A, journal: S, table: *Table) !void {
     }
 }
 
-pub fn save(a: A, io: Io, file: S, table: *const Table) !void {
+pub fn save(a: A, io: Io, file: S, table: *const Table, builds: Builds) !void {
     var output = try Io.Dir.cwd().createFileAtomic(io, file, .{ .replace = true });
     defer output.deinit(io);
     var buf: [1 << 16]u8 = undefined;
     var writer = output.file.writer(io, &buf);
+    if (!std.mem.eql(u8, &builds, &own_builds)) {
+        try writer.interface.writeAll(together_magic);
+        try writer.interface.writeAll(&builds);
+    }
     try write(a, &writer.interface, table);
     try writer.interface.flush();
     try output.replace(io);

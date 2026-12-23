@@ -15,6 +15,8 @@ pub const plan = library_names.plan;
 
 pub const Library = struct {
     front: session.Session,
+    /// The system that it is for.
+    triple: S = "",
     /// Null when the library came from an image.
     plan: ?session.Plan,
     /// The crates, on which `image` lies.
@@ -27,12 +29,13 @@ pub const Library = struct {
     refused: ?anyerror = null,
     /// Why the image of the names was not written.
     unsaved: ?anyerror = null,
+    /// The row and the bodies made of the last image that this process wrote. The next one goes on from there: with a row
+    /// of its own, what was saved above the last would lie on an image that nobody has.
+    written: struct { row: []const u64 = &.{}, bodies: u32 = 0 } = .{},
     /// The error in an answer that kept an image from being written, because no source names it.
     strange: ?anyerror = null,
     /// See `upcoming`.
     number: ?u64 = null,
-    /// The row of the image that `keep` wrote last.
-    row: ?[]const u64 = null,
     /// The outputs that its scripts have.
     uses: Uses = .{},
     /// What the program of this process has between the library and itself.
@@ -50,16 +53,18 @@ pub const Library = struct {
 
     /// Every crate of the library in `dir` with its names. `home` holds outputs of its build scripts.
     pub fn open(a: A, backing: A, io: std.Io, dir: S, o: graph.Options, home: ?S, pool: ?*WorkPool) !Library {
-        return of(try library_names.read(a, backing, io, dir, o, home, pool));
+        return of(try library_names.read(a, backing, io, dir, o, home, pool), o.target);
     }
 
     /// The library that `units` describes. The outputs of its scripts are below `roots`, as its sources are.
     pub fn build(a: A, backing: A, io: std.Io, given: session.Plan, roots: []const S, pool: ?*WorkPool) !Library {
-        return of(try library_names.build(a, backing, io, given, roots, pool));
+        // The last unit is what the others are for.
+        return of(try library_names.build(a, backing, io, given, roots, pool), given.units[given.units.len - 1].triple);
     }
 
-    fn of(r: library_names.Read) Library {
+    fn of(r: library_names.Read, triple: S) Library {
         return .{
+            .triple = triple,
             .front = .{ .a = r.front.a, .symbols = r.front.symbols, .libraries = r.front.libraries, .crates = r.front.crates, .lane = r.front.lane },
             .plan = r.plan,
             .uses = r.uses,
@@ -105,13 +110,15 @@ pub const Library = struct {
         const lanes: u32 = if (pool) |p| @intCast(p.threadCount()) else 1;
         // An image is not mapped on Windows yet, so there none is written either.
         if (@import("builtin").os.tag == .windows) {
-            var l = of(try maker.read(a));
+            var l = of(try maker.read(a), o.target);
             _ = try l.index(a, backing, lanes);
             return l;
         }
         const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
         const place: library_names.Place = try .of(a, io, home, maker.dir, o, try @import("replay.zig").identity(a, io, maker.home));
-        return on(a, backing, place, maker, lanes);
+        var l = try on(a, backing, place, maker, lanes);
+        l.triple = o.target;
+        return l;
     }
 
     /// The library whose names lie at `place`. `maker` reads them when none do, or when its scripts have other outputs.
@@ -136,7 +143,7 @@ pub const Library = struct {
                 }
                 break :made try maker.read(memory.allocator());
             };
-            var l = of(made);
+            var l = of(made, "");
             l.refused = refused;
             l.memory = memory;
             // With the address taken there is a good image, which another library of this process uses.
@@ -201,14 +208,15 @@ pub const Library = struct {
         if (l.unsaved) |err| return err;
         const place = l.place orelse return null;
         const more = if (l.dependencies) |*d| d.grown() else false;
-        if (l.image != null and l.db.?.memo.bodies.load(.monotonic) == 0 and !more) return null;
-        const old = l.row orelse if (l.image) |x| x.root.row else &.{};
+        const bodies = l.db.?.memo.bodies.load(.monotonic);
+        const old: []const u64 = if (l.written.row.len != 0) l.written.row else if (l.image) |x| x.root.row else &.{};
+        if (old.len != 0 and bodies == l.written.bodies and !more) return null;
         const row = try l.front.a.alloc(u64, old.len + 1);
         @memcpy(row[0..old.len], old);
         row[old.len] = l.upcoming(place.io);
         const size = try library_image.save(place, l.names.?, &l.strange, backing, .{ .global = l.front.global.?, .db = l.db.?, .symbols = .{ .it = l.front.symbols }, .row = row }, if (l.image) |x| x.memory.len else usual);
+        l.written = .{ .row = row, .bodies = bodies };
         // Names from now on can have symbols that this image lacks.
-        l.row = row;
         l.number = null;
         if (more) try l.dependencies.?.save(l, &l.strange, backing, row);
         return size;
@@ -251,6 +259,7 @@ pub const Library = struct {
         var front = try session.Session.init(a, l.front.crates.items);
         front.lane = .init(backing);
         front.base = l.db;
+        front.triple = l.triple;
         return front;
     }
 };

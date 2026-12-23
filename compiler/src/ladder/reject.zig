@@ -33,7 +33,7 @@ const Case = struct {
     name: S,
     edition: Edition,
     cfgs: []const S,
-    program: bool = true,
+    program: bool,
     wants: []const Want,
 };
 
@@ -63,8 +63,21 @@ const decided = std.StaticStringMap(S).initComptime([_]struct { S, S }{
     .{ "dropck/dropck-only-error-async.rs", sound_drop },
     .{ "dropck/dropck-only-error-gat.rs", sound_drop },
     .{ "dropck/dropck-only-error-ambiguity.rs", sound_drop },
+    .{ "did_you_mean/recursion_limit.rs", twice_as_deep },
+    .{ "traits/closure-capture-overflow-no-query-cycle.rs", twice_as_deep },
+    .{ "traits/next-solver/cycles/cycle-requires-resolving-regions.rs", new_solver },
 });
+const twice_as_deep = "the recorded E0275 is that of the old solver: the pinned rustc goes twice as deep as `recursion_limit` and only warns past it";
+const new_solver = "only the old solver refuses it: the test itself says that the new one, which the pinned rustc uses, accepts it";
 const sound_drop = "sound: the bound that a drop needs is implied by the item or has two proofs, and only rustc's drop check cannot see it";
+/// More such programs, which no test of rustc's has. Each is also a row of the test named.
+const untested = [_]struct { program: S, reason: S, row: S }{
+    .{
+        .program = "const fn f(mut x: S, c: bool) -> S { if c { let _r = &mut x; } x }",
+        .reason = "sound: `x` was moved out, so no destructor runs. rustc says E0493 if a block that borrows `x` is the second to reach the end of the `if`, and accepts the same program with `change(&mut x)`",
+        .row = "rust.flow a constant runs no destructor of its own and keeps no borrow that can change",
+    },
+};
 
 const Fault = struct {
     state: State,
@@ -295,6 +308,7 @@ const Corpus = struct {
             }
         }.before);
         for (files.items) |file| try c.add(a, io, file);
+        c.skipped.getPtr(.decided).* += untested.len;
     }
 };
 
@@ -656,7 +670,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
         try w.print("{t} {s} at line {d}\n", .{ f.state, f.reason, f.line });
     };
     if (output) |file| {
-        try ledger.save(a, io, file, &table);
+        try ledger.save(a, io, file, &table, ledger.own_builds);
         try w.print("saved {s}\n", .{file});
     }
     return @intFromBool(sum.verdicts.get(.accepted) + sum.stopped != 0);

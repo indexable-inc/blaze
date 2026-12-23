@@ -9,6 +9,7 @@ const session = @import("../../session.zig");
 const bodies = @import("../../body/mod.zig");
 const names = @import("../../names/crate.zig");
 const Budget = @import("../../../fast/budget.zig").Budget;
+const work = @import("../../../fast/work_pool.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 
@@ -60,6 +61,8 @@ const Library = struct {
     common: ?*record.Common = null,
     /// Has every number between those crates and the program's own, which is then the last.
     unused: ?*const names.Crate = null,
+    /// A build's, which makes instances on all of its threads and reads graphs as often as it wants.
+    pool: ?*work.WorkPool = null,
 
     fn init(l: *Library, source: S, lanes: u32) !void {
         l.* = .{ .arena = .init(t.allocator), .front = undefined, .db = undefined };
@@ -111,12 +114,18 @@ const Library = struct {
         const text = try std.mem.concat(a, u8, &.{ "#![feature(coroutines,extern_types,negative_impls,specialization)] #![no_main] use entry::*; ", if (n != 0) "use middle::*; " else "", "struct L(i32); ", source, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
         const root = try compile.add(&front, text, product, .rust2024, (&[_]names.Dependency{ .{ .name = "entry", .crate = library }, .{ .name = "middle", .crate = if (n != 0) l.beside.items[0] else library } })[0..@min(2, n + 1)]);
         var db = try front.queries(1);
+        // As in a score: the program frees what it has read.
+        const judged = try a.alloc(bool, db.crates.len);
+        @memset(judged, false);
+        var passing: @import("../../../fast/passing.zig") = .init(t.allocator);
+        defer passing.deinit();
+        if (l.pool == null) db.passing = .{ .until = .{ .readers = .{ .a = passing.allocator(), .judged = judged, .programs = 1 } } };
         var q = db.worker(a, 0);
         defer bodies.stored.release(&q);
         // A score goes on without the impls that have no place.
         q.buildIndex() catch |err| if (err != error.Reported) return err;
         if (coverage) |c| c.* = .{ .root = root.options.id };
-        return mono.fromDatabase(a, &db, root, null, product, if (coverage) |c| .{ .backing = t.allocator, .coverage = c } else null);
+        return mono.fromDatabase(a, &db, root, l.pool, product, if (coverage) |c| .{ .backing = t.allocator, .coverage = c } else null);
     }
 
     fn expect(l: *Library, source: S, expected: i32) !void {
@@ -190,6 +199,36 @@ test "rust.mono programs share the instances of the crates that all of them use,
         try rows.end();
     }
     try t.expectEqual(0, budget.used());
+}
+
+test "rust.mono threads make the instances of a program, and number them as one does" {
+    const lease = try work.acquirePool(t.io, 4);
+    defer lease.release();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // More instances of the program than are made one by one, a constant, a closure, an address and one more wave.
+    const source =
+        \\struct G<T>(T); impl<T:Size> Size for G<T> { fn size(&self)->i32 { self.0.size() + 1 } } impl Rank for L { fn rank(&self)->i32 {self.0} }
+        \\const START:i32 = 10; static KEPT:[i32;2]=[1,2]; trait Named { const N:i32; } impl<T> Named for G<T> { const N:i32=START+1; }
+        \\fn one<T:Size>(x:T)->i32 { two(G(x)) } fn two<T:Size>(x:T)->i32 { size(x) + <G<T> as Named>::N }
+        \\fn a0()->i32{one(1i32)} fn a1()->i32{one(1u8)} fn a2()->i32{one(G(1i32))} fn a3()->i32{one(G(1u8))} fn a4()->i32{rank(L(3))} fn a5()->i32{KEPT[1]}
+        \\fn a6()->i32{let g:fn()->i32=a5; g()} fn a7()->i32{one(Own(1i32))} fn a8()->i32{one(G(G(1u8)))} fn a9()->i32{each()}
+        \\fn f()->i32{a0()+a1()+a2()+a3()+a4()+a5()+a6()+a7()+a8()+a9()}
+    ;
+    const value = (2 + 1 + 11) + (3 + 1 + 11) + (2 + 2 + 11) + (3 + 2 + 11) + 3 + 2 + 2 + (5 + 1 + 11) + (3 + 3 + 11) + each;
+    var images: [2][]const u8 = undefined;
+    for (&images, [_]?*work.WorkPool{ null, lease.pool }) |*to, pool| {
+        var l: Library = undefined;
+        try l.init(shared, 8);
+        defer l.deinit();
+        l.pool = pool;
+        try l.expect(source, value);
+        var product: mono.Product = .{};
+        try l.program(a, source, &product);
+        to.* = (try @import("../../../codegen/x86_64.zig").compileModule(a, &product.module, .native)).bytes.items;
+    }
+    try t.expectEqualSlices(u8, images[0], images[1]);
 }
 
 // Reduced from a score of many crates. An impl for a refused type could be one for any type, so a search in a program

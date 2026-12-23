@@ -3,11 +3,12 @@
 //! library that it already holds. Most scripts ask the same few dozen
 //! questions, so an answer is stored for all of them.
 //!   DIR/<question>.json              the question
-//!   DIR/<question>-<compiler>        the answer of one build of this compiler
+//!   DIR/<question>-<by>              the answer of the sources and the library that `Records.by` names
 //! A script's output is used again only while every question it asked has the
 //! same answer. So the compiler is no input of the script, but its answers are.
 const std = @import("std");
 const cache = @import("cache.zig");
+const apple_sdk = @import("apple_sdk.zig");
 const Io = std.Io;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -70,7 +71,7 @@ pub const Records = struct {
     io: Io,
     dir: Io.Dir,
     compiler: Compiler,
-    /// Names the program that `compiler` runs in, and its library.
+    /// Names all that decides an answer: the sources of `compiler`, and its library.
     by: Digest,
 
     pub fn answer(r: Records, a: A, q: Question, asked: *Asked) !Answer {
@@ -90,17 +91,28 @@ pub const Records = struct {
         return given;
     }
 
+    /// For a person who wants to know which SDK stands behind a record.
+    pub fn named(r: Records, a: A, asked: Asked, version: S, build: S) !void {
+        try r.write(try std.mem.concat(a, u8, &.{ "apple-sdk-", std.fmt.bytesToHex(asked.answer, .lower)[0..16] }), try std.fmt.allocPrint(a, "{s} {s}\n", .{ version, build }));
+    }
+
     /// Whether the questions would be answered now as they were.
     pub fn same(r: Records, a: A, list: []const Asked) !bool {
-        for (list) |old| {
-            const text = try r.dir.readFileAlloc(r.io, try std.mem.concat(a, u8, &.{ &std.fmt.bytesToHex(old.question, .lower), ".json" }), a, .limited(32 << 20));
-            const q = std.json.parseFromSliceLeaky(Question, a, text, .{}) catch return error.CorruptProbeRecord;
-            var now: Asked = undefined;
-            _ = try r.answer(a, q, &now);
-            if (!std.mem.eql(u8, &now.question, &old.question)) return error.CorruptProbeRecord;
-            if (!std.mem.eql(u8, &now.answer, &old.answer)) return false;
-        }
+        for (list) |old| if (!std.mem.eql(u8, &try r.current(a, old.question), &old.answer)) return false;
         return true;
+    }
+
+    /// What a stored question is answered now.
+    fn current(r: Records, a: A, question: Digest) !Digest {
+        if (std.mem.eql(u8, &question, &apple_sdk.question)) return apple_sdk.asked(try apple_sdk.installed(a, r.io)).answer;
+        const name = std.fmt.bytesToHex(question, .lower);
+        if (r.stored(a, &name)) |given| return given.digest() else |err| if (err != error.FileNotFound) return err;
+        const text = try r.dir.readFileAlloc(r.io, try std.mem.concat(a, u8, &.{ &name, ".json" }), a, .limited(32 << 20));
+        const q = std.json.parseFromSliceLeaky(Question, a, text, .{}) catch return error.CorruptProbeRecord;
+        var now: Asked = undefined;
+        _ = try r.answer(a, q, &now);
+        if (!std.mem.eql(u8, &now.question, &question)) return error.CorruptProbeRecord;
+        return now.answer;
     }
 
     fn file(r: Records, a: A, name: S) !S {
@@ -153,4 +165,7 @@ test "rust.host a probe is compiled once for every crate, and again by another c
     fake.accepts = false;
     try t.expect(!try records.same(a, &asked));
     try t.expectEqual(3, fake.calls);
+    // An SDK that this machine does not have made the output.
+    try t.expect(!try records.same(a, &.{.{ .question = apple_sdk.question, .answer = @splat(7) }}));
+    try t.expect(try records.same(a, &.{apple_sdk.asked(try apple_sdk.installed(a, t.io))}));
 }

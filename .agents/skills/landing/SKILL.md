@@ -6,7 +6,6 @@ description: Load when triaging issues, reviewing contributions, preparing a pul
 # Triage
 
 Compare the reported command and platform on current main and the latest release.
-The pin in `.github/blaze-cli-version` is a bootstrap floor.
 Search open and closed reports by crate and diagnostic. Link exact duplicates to the
 original. Keep distinct reproductions open. Agree with a maintainer before closing
 or merging external contributions.
@@ -28,7 +27,7 @@ Stage only the agreed files and inspect the staged diff before committing.
 Credit each contributor's diagnosis, suggestion or patch in the message.
 Keep each `Co-authored-by: Name <id+login@users.noreply.github.com>` trailer through the squash.
 
-Then `tools/land.sh "Title" body.md` rebases, runs the compiler gate, pushes and merges
+Then `dev land "Title" body.md` rebases, runs the compiler gate, pushes and merges
 ([contributing](../../../docs/contributing.md#landing-a-change)).
 
 - For changes under `crates/`, run the affected tests and the [gate runner](../../../scripts/src/bin/gate.rs).
@@ -42,13 +41,5 @@ Then `tools/land.sh "Title" body.md` rebases, runs the compiler gate, pushes and
 
 ## Publish
 
-Before tagging stable, follow [Before a stable release](../../../docs/release.md#before-a-stable-release).
-
-Dispatch `.github/workflows/release.yaml` from the verified branch with the desired `tag`.
-Set `promote_stable=true` to update both channels or explicitly set `promote_stable=false` for canary only.
-Use `v0.YYYYMMDD.N` for canaries. Never push a canary tag directly. `.github/scripts/release-meta.sh` promotes tag pushes to stable.
-Check both channel pointers against `.github/scripts/release-publish.sh` after publication.
-
-Trace packaged binaries through `.github/scripts/release-build.sh`, which stamps `crates/blaze-cli/RELEASE`.
-For a new development cycle update that file to the next development version.
-`crates/blaze-tool-rt/src/lib.rs` reads it when `BLAZE_RELEASE` is unset.
+Follow [release.md](../../../docs/release.md): `release.yaml` publishes a version, installs it on clean machines and makes it the latest.
+Never upload by hand, and never call a version working before `install.yml` passed for it.

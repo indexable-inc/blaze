@@ -15,7 +15,7 @@ on:
       - "docs/paper/blaze.pdf"
       - "docs/brand/**"
       - ".github/workflows/site.yaml"
-      - ".github/scripts/verify-site-wasm.sh"
+      - "site/verify-wasm.mjs"
   workflow_dispatch:
 
 permissions: {}
@@ -46,15 +46,12 @@ jobs:
           test -z "$(find site -name '*.css' -not -path 'site/dist/*')"
           test -z "$(find site -name '*.html' -not -path 'site/dist/*')"
           test -z "$(find site -name '*.flecs')"
-      - uses: ./.github/actions/blaze
-        with:
-          cache-scope: site
-          affected-packages: blaze-site-gen blaze-site-wasm
+      - uses: ./
       - name: Build Blaze client WASM (`blaze-site-wasm`)
         run: |
           set -euo pipefail
           blaze build --target wasm32-unknown-unknown -p blaze-site-wasm -o site/static/blaze_site.wasm
-          .github/scripts/verify-site-wasm.sh site/static/blaze_site.wasm
+          node site/verify-wasm.mjs site/static/blaze_site.wasm
       - name: Generate site with Blaze (`blaze-site-gen`)
         run: |
           set -euo pipefail

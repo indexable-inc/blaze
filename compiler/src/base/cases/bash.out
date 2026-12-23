@@ -1,0 +1,54 @@
+[]
+1 2 3 1_2.3 z.2.3 1.2.z .. 1\/2\/3 1. 2.3 3 | w
+a?b?c? ab(c) 6 b(
+one a b
+3
+x more
+1
+one z
+gone
+3 4 4 3 id_3
+xy
+0 "" -ge 0
+0 abc < abd && ! ( b < a )
+0 a.c =~ "a.c"
+1 abc =~ "a.c"
+0 abc =~ ^a.c$ || x
+0 1.2 =~ ^[0-9]+\.[0-9]+$
+0 -z $x
+1 $x
+1 ! -z $x
+1 -f /nothing
+0 -d /
+0 a+b =~ (a|c)(\+b)?$
+0 "a b" == a*
+0 $s == 1.*3
+1 $s == "1.*3"
+0 foo(1) == *\(*
+0 a = b || c = c
+0 -n $s && ( -z $s || 1 -lt 2 )
+0 08x != 8*
+1 opt == --*
+1 x = *~
+0 x~ = *~
+0
+1
+number
+a\tb
+a	b[0m
+xy
+x=
+a b
+a b a b
+one:two three
+[body]
+127
+3002
+a	b'c\dA[0m\q  $'no'
+line
+2
+arg NAME
+there
+no
+0
+end

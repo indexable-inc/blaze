@@ -3,7 +3,8 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const query = @import("../types/query.zig");
-const types = @import("../types/mod.zig");
+const fold = @import("../types/fold.zig");
+const wf = @import("wf.zig");
 const ty = @import("../types/ty.zig");
 const reads = @import("../types/reads.zig");
 const names = @import("../names/crate.zig");
@@ -38,37 +39,54 @@ fn named(q: anytype, d: Def) bool {
     return written != .none and q.src(d, q.column(d, .place)).tree.as(.generics, written).params.len != 0;
 }
 
-/// Whether `program` can run `d`. The impls that count are those that `program` sees: `d` can be of a crate below it.
+/// Why `program` cannot run `d`. The impls that count are those that `program` sees: `d` can be of a crate below it.
 fn refusal(q: anytype, d: Def, program: ids.Crate) anyerror!?[]const u8 {
     const own = d.owner() == program;
+    if (q.parent(d)) |holder| if (q.kind(holder) == .foreign_mod) return "`main` is declared in an `extern` block";
     const signature = try q.signature(d);
     if (signature.is_async) return "E0752";
-    const count = (try q.generics(d)).count();
-    if (count != 0 or own and named(q, d)) return if (own) "E0131" else "E0580";
+    if (own and named(q, d)) return "E0131";
+    // An `impl Trait` argument is a parameter that is not written as one.
+    if ((try q.generics(d)).count() != 0) return "E0580";
     if ((try q.predicates(d)).len != 0) return "E0646";
+    if (hasAttribute(q, d, .target_feature)) return "`main` is `#[target_feature]`";
     if (hasAttribute(q, d, .track_caller)) return "`main` is `#[track_caller]`";
     const ts = q.types;
     const sig = ts.get(signature.sig).sig;
     const tys = ts.items(sig.tys);
+    const out = tys[tys.len - 1].term();
+    // It names a lifetime of a caller that is not there.
+    if (ts.flags(out).outer != 0) return "E0131";
     if (q.lang(.termination)) |tr| {
-        const out = tys[tys.len - 1].term();
         var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse ts.allocator());
         defer arena.deinit();
         const a = arena.allocator();
         var local: ty.Types.Local = undefined;
         try local.init(a);
         const own_ts: ty.Types = .{ .global = ts.global, .local = &local };
-        const goal = try own_ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try own_ts.list(&.{.of(.ty, try types.fold.erase(own_ts, out))}), .constness = .not, .polarity = .positive } });
-        var table = types.infer.Table.init(a, own_ts, program);
-        table.erased = true;
-        const cache = try a.create(types.solve.Cache);
-        cache.* = .{};
-        var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
-        switch ((try solver.prove(goal)).status) {
-            .yes => {},
-            .no => return if (try @import("wf.zig").unexpanded(q, own_ts, goal)) error.GapUnexpandedMacro else "E0277",
-            .ambiguous, .overflow => return error.GapMainResult,
-        }
+        if (!try wf.implemented(q, a, own_ts, program, .no_args, tr, try fold.eraseFree(own_ts, out))) return "E0277";
     }
     return if (tys.len != 1 or sig.abi != .empty or sig.flags.is_unsafe or sig.flags.variadic) "E0580" else null;
+}
+
+/// A `#[panic_handler]` is what the declaration `panic_impl` stands for, so it has the type that callers see there.
+pub fn handler(q: anytype, d: Def) anyerror!void {
+    if (!hasAttribute(q, d, .panic_handler)) return;
+    const wanted = try q.signature(hook(q) orelse return);
+    if ((try q.generics(d)).own.len != 0) return q.fail(d, "`#[panic_handler]` with parameters");
+    const own = try q.signature(d);
+    if (own.regions == wanted.regions and own.sig == wanted.sig) return;
+    const a = q.types.get(try fold.erase(q.types, own.sig)).sig;
+    const b = q.types.get(try fold.erase(q.types, wanted.sig)).sig;
+    // An `unsafe` one is allowed. A lifetime less asks more of the caller than the declaration says.
+    if (a.tys != b.tys or a.abi != b.abi or a.flags.variadic or own.regions != wanted.regions) return q.fail(d, "E0308");
+}
+
+/// Only its provider defines the language item, so the index of those has no foreign declaration.
+fn hook(q: anytype) ?Def {
+    for (q.db.crates) |c| for (c.langItems()) |entry| {
+        const owner = q.parent(entry.def) orelse continue;
+        if (q.kind(owner) == .foreign_mod and std.mem.eql(u8, q.text(entry.name), "panic_impl")) return entry.def;
+    };
+    return null;
 }

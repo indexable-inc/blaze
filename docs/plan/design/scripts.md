@@ -19,14 +19,11 @@ Rust replaces Python for every script, in two tiers, because of one rule.
 ### Stage 0 for scripts (the bootstrap rule)
 
 Stage 0 builds and runs the scripts that check, test, land or release blaze so they still
-work when the tree under test fails to compile. CI tracks the canary channel with
-`.github/blaze-cli-version` as its floor and fallback. A newer canary can therefore run
-the scripts. An explicit `blaze_version` input or `BLAZE_VERSION` overrides the default.
+work when the tree under test fails to compile. It is the latest release.
 
 - A script uses only the language and libraries available at the floor. One that needs a newer
   feature waits one release: the feature lands, a release is cut and pinned, then the script
-  uses it. The `.github/actions/script` action builds the scripts needed by each job
-  with the selected stage-0 binary.
+  uses it.
 - A script builds from its own file and its helper crate alone, never from blaze's crates: the
   helper (`crates/blaze-script`) depends on no compiler crate, so a broken one cannot stop `land` or the gate's checkers
   from building. A script that measures the tree's blaze takes it as data (the `engine` field

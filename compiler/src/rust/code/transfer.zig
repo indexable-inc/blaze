@@ -55,7 +55,7 @@ pub fn evaluate(f: *eval.Frame, s: Spec, args: []const g.Operand) !void {
         const byte = try f.operand(from);
         const n = try f.operand(args[2]);
         const info = try f.shape(try s.check(f.ts, f.table, held.t, byte.t, n.t));
-        const bytes = try std.math.mul(u64, info.size, @intCast(n.bits));
+        const bytes = std.math.mul(u64, info.size, @intCast(n.bits)) catch return error.OutOfBounds;
         try f.charge(bytes);
         return f.mem.fill(dest, bytes, info.alignment, @truncate(byte.bits));
     }
@@ -64,7 +64,7 @@ pub fn evaluate(f: *eval.Frame, s: Spec, args: []const g.Operand) !void {
     try f.consume(from, src);
     const n = try f.operand(args[2]);
     const info = try f.shape(try s.check(f.ts, f.table, held.t, src.t, n.t));
-    const bytes = try std.math.mul(u64, info.size, @intCast(n.bits));
+    const bytes = std.math.mul(u64, info.size, @intCast(n.bits)) catch return error.OutOfBounds;
     try f.charge(bytes);
     try f.mem.copy(dest, start, bytes, info.alignment, s.kind == .copy);
 }

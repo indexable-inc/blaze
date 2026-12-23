@@ -25,19 +25,51 @@ pub const Instance = struct {
     /// A function of the module, or with `symbol` a position in the list of foreign functions.
     id: ssa.FnId,
     signature: ty.Sig,
-    /// Another image defines it under C's convention: calls and pointers go straight to it.
-    symbol: ?u32 = null,
-    /// Takes the address of its caller's location as a hidden last argument. The signature omits it.
-    location: bool = false,
-    /// A shim without the hidden argument, once something takes the function's address.
-    address: ?ssa.FnId = null,
+    how: How = .plain,
 
+    comptime {
+        std.debug.assert(@sizeOf(Instance) == 12);
+    }
+    /// One word: a program has a million instances.
+    pub const How = packed struct(u32) {
+        kind: enum(u2) { plain, foreign, located, shimmed },
+        /// The symbol of a `foreign` one, the shim of a `shimmed` one.
+        number: u30 = 0,
+
+        pub const plain: How = .{ .kind = .plain };
+        /// Another image defines it under C's convention: calls and pointers go straight to it.
+        pub fn foreign(external: u32) error{TooManyInstances}!How {
+            return .{ .kind = .foreign, .number = std.math.cast(u30, external) orelse return error.TooManyInstances };
+        }
+        /// `yes`: it takes the address of its caller's location as a hidden last argument. The signature omits it.
+        pub fn located(yes: bool) How {
+            return .{ .kind = if (yes) .located else .plain };
+        }
+        /// `located`, and something takes its address: `shim` is the function without the hidden argument.
+        pub fn shimmed(shim: ssa.FnId) error{TooManyInstances}!How {
+            return .{ .kind = .shimmed, .number = std.math.cast(u30, shim) orelse return error.TooManyInstances };
+        }
+    };
+
+    pub fn symbol(self: Instance) ?u32 {
+        return if (self.how.kind == .foreign) self.how.number else null;
+    }
+    pub fn location(self: Instance) bool {
+        return switch (self.how.kind) {
+            .plain, .foreign => false,
+            .located, .shimmed => true,
+        };
+    }
     pub fn pointer(self: Instance) !ssa.FnId {
-        if (self.symbol != null) return error.GapForeignPointer;
-        return self.address orelse if (self.location) error.GapLocationShim else self.id;
+        return switch (self.how.kind) {
+            .plain => self.id,
+            .foreign => error.GapForeignPointer,
+            .located => error.GapLocationShim,
+            .shimmed => self.how.number,
+        };
     }
     pub fn callee(self: Instance, b: *ssa.SsaBuilder) !ssa.Callee {
-        return if (self.symbol) |s| .{ .indirect = try b.externAddr(s) } else .{ .direct = self.id };
+        return if (self.symbol()) |s| .{ .indirect = try b.externAddr(s) } else .{ .direct = self.id };
     }
 };
 pub const Instances = IdMap(ty.Ty, Instance);
@@ -191,6 +223,14 @@ pub fn empty(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !bool {
     return info.size == 0 and info.metadata == .none;
 }
 
+/// Rust holds it in words that are not its bytes in order: a tuple's, whose fields the layout may swap, and those of an
+/// enum with a value in it. C gets the bytes, so on that side it goes through memory.
+pub fn spread(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !bool {
+    const known = ts.tag(t) == .tuple or records_api.nominal(ts, t) and (try records_api.lookup(records, t)).enumeration != null;
+    if (!known or try empty(ts, records, t) or try values.inMemory(ts, records, t)) return false;
+    return ts.tag(t) == .tuple or (try records_api.lookup(records, t)).number() == null;
+}
+
 pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.Table) !u2 {
     const t = try carrier(ts, records, whole, c);
     const class = try values.classify(ts, records, t);
@@ -202,12 +242,12 @@ pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.T
     if (ts.tag(t) == .fn_def) return error.GapCFunctionItem;
     if (try empty(ts, records, t)) return 0;
     switch (ts.tag(t)) {
-        .array, .tuple => return error.GapCAggregate,
+        .array, .tuple => return 1,
         .adt, .closure, .coroutine, .coroutine_closure => {
             const rec = try records_api.lookup(records, t);
-            if (rec.enumeration) |e| return if (rec.number() != null or e.memory) 1 else error.GapCEnum;
+            if (rec.enumeration != null) return 1;
             // One field that is all of it is passed as the field, whatever the attribute.
-            const inner = if (rec.c) null else try wrapped(ts, records, rec) orelse return error.GapCRepresentation;
+            const inner = if (rec.c) null else try wrapped(ts, records, rec);
             return if (inner) |field| words(ts, ts.bare(field), c, records) else if (class == .pair and !rec.compact()) 2 else 1;
         },
         else => {},
@@ -285,6 +325,10 @@ pub const Passed = union(enum) {
     }
 };
 
+fn composite(ts: ty.Types, t: ty.Ty) bool {
+    return records_api.nominal(ts, t) or ts.tag(t) == .tuple or ts.tag(t) == .array;
+}
+
 fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !Registers {
     if (floats.kind(t)) |f| return .one(f);
     // All of the vector register's low half, with the rest clear.
@@ -293,7 +337,7 @@ fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const r
     if (lower.wideInteger(ts, t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
     // A slice pointer is a record of two words.
     if (slices.fat(ts, records, t)) return .{ .len = if (row.records == .integer) 0 else 2 };
-    if (!records_api.nominal(ts, t)) return .one(.u64);
+    if (!composite(ts, t)) return .one(.u64);
     return aggregate.registers(row, ts, records, t);
 }
 
@@ -348,10 +392,9 @@ pub const Cursor = struct {
         if (regs.len != 0 and cur.take(regs)) return .{ .registers = regs };
         if (lower.wide(ts, t)) return .{ .stack = try cur.push(16, 16) };
         if (slices.fat(ts, records, t)) return .{ .stack = try cur.push(16, 8) };
-        if (records_api.nominal(ts, t)) {
-            const rec = try records_api.lookup(records, t);
-            const info = rec.info;
-            if (rec.number() != null) return .{ .stack = try cur.push(info.size, info.alignment) };
+        if (composite(ts, t)) {
+            const info = try values.layoutOf(ts, records, t);
+            if (records_api.nominal(ts, t) and (try records_api.lookup(records, t)).number() != null) return .{ .stack = try cur.push(info.size, info.alignment) };
             // Only a record of floats packs. Any other one travels as whole words, even on Apple.
             const words_only = regs.len != 0 and regs.floats() == 0;
             // Only AAPCS64 itself ignores `repr(align)` here. Apple and x86-64 follow it.
@@ -394,7 +437,7 @@ pub const Plan = struct {
             1 => .u64,
             else => .pair64,
         } };
-        const memory = result != 0 and try values.inMemory(ts, opts.records, output);
+        const memory = result != 0 and (try values.inMemory(ts, opts.records, output) or foreign != null and try spread(ts, opts.records, output));
         const target = foreign orelse {
             plan.indirect = memory;
             if (memory) plan.output = .void;

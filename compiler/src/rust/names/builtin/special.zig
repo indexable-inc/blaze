@@ -31,7 +31,7 @@ pub fn trace(c: *Crate, p: Place, d: ids.Def) !void {
     if (diag.tracing) try diag.events.append(c.a, .{ .place = p, .value = .{ .expansion = d } });
 }
 
-const Key = enum {
+pub const Key = enum {
     iter,
     gca,
     view_type,

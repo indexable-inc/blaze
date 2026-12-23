@@ -293,7 +293,7 @@ fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: 
 }
 // DISK
 const host = @import("builtin");
-pub const target_tag = "aarch64-" ++ @tagName(host.os.tag) ++ "-" ++ @tagName(host.abi) ++ "/BZJIT03/" ++ @import("../store/toolchain.zig").current_version;
+pub const target_tag = "aarch64-" ++ @tagName(host.os.tag) ++ "-" ++ @tagName(host.abi) ++ "/BZJIT03/" ++ @import("sources").version;
 
 pub fn openDir(io: std.Io, home: []const u8) !std.Io.Dir {
     const parent = try std.Io.Dir.openDirAbsolute(io, home, .{});

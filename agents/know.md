@@ -150,3 +150,10 @@ holds: compiler/src/project/library_image.zig has `pub const Root = struct {`
 Builds save the library session as one mapped file (`~/.blaze/store/images-1`). `anyopaque`, functions and untagged
 unions do not compile there: see the head of `store/heap_image.zig`. Pointers into a value need `pointed`.
 Count new kinds of saved answers in `Table.bodies`, or no build writes them.
+
+## Recorded answers of UI tests can be the old trait solver's
+about: compiler/src/ladder/reject.zig, compiler/src/rust/types/solve
+holds: compiler/src/ladder/reject.zig has `twice_as_deep`
+Ask `tools/bin/dev rustc`, the build that the UI corpus comes from. An older nightly answers differently.
+It uses the new solver, which goes twice as deep and past the limit often only warns. `-Znext-solver=no` gives the
+recorded E0275. Where the default solver accepts, add the file to `decided` in `reject.zig`.

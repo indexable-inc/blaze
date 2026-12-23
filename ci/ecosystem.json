@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "description": "Public open-source projects built and smoke-tested against the released Rust compiler. Every stable release (v0.x, v1.0, release/*) blocks on all tier='stable-required' entries.",
-  "how_to_contribute": "Add a 5-line entry under projects[] with tier='climbing' (name, repo, ref, tier, smoke) and open a PR. Once green across stable-release checks, maintainers promote it to 'stable-required'.",
+  "description": "Public open-source projects built and smoke-tested against the released Rust compiler. All tier='required' entries must pass.",
+  "how_to_contribute": "Add a 5-line entry under projects[] with tier='climbing' (name, repo, ref, tier, smoke) and open a PR. A smoke command is words with single spaces, no quotes and no shell; `input` is what they read. Once green for some releases, maintainers promote it to 'required'.",
   "tiers": {
-    "stable-required": "MUST build and pass every smoke command on every stable release (v0.x, v1.0, release/*); blocks publishing if red.",
+    "required": "MUST build and pass every smoke command with every release.",
     "climbing": "Non-blocking on PRs and daily runs; openly tracks community open-source compatibility progress in CI job summaries."
   },
   "projects": [
@@ -11,19 +11,20 @@
       "name": "ripgrep",
       "repo": "https://github.com/BurntSushi/ripgrep",
       "ref": "14.1.1",
-      "tier": "stable-required",
+      "tier": "required",
       "lang": "rust",
       "smoke": [
         "blaze build --compile-all -o ./rg-blaze",
         "./rg-blaze --version",
-        "printf 'alpha\\nblaze-match-42\\nomega\\n' | ./rg-blaze 'blaze-match-[0-9]+'"
-      ]
+        "./rg-blaze blaze-match-[0-9]+"
+      ],
+      "input": "alpha\nblaze-match-42\nomega\n"
     },
     {
       "name": "hello",
       "repo": "https://github.com/indexable-inc/hello",
       "ref": "main",
-      "tier": "stable-required",
+      "tier": "required",
       "lang": "bl",
       "smoke": [
         "blaze check .",
@@ -33,7 +34,7 @@
     {
       "name": "bstd-bl",
       "path": "crates/blaze-std/bl",
-      "tier": "stable-required",
+      "tier": "required",
       "lang": "bl",
       "smoke": [
         "blaze check .",
