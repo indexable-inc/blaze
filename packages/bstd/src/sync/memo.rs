@@ -1,6 +1,6 @@
 //! [`Memo`]: a value per key, computed by a function that is checked pure, shared by every
-//! thread that holds the memo (docs/plan/design/shared-memo.md; D179's CLAIMED shape with
-//! each value PUBLISHED).
+//! thread that holds the memo. Keep captured inputs fixed for the life of the memo or include
+//! them in the key. Immutable captures alone cannot ensure that two callers supply the same inputs.
 //!
 //! ```text
 //! let found = Memo::new(MemoOpts { name: "names.beginnings", alloc, most: 1 << 20, agree: Agree::By(PartialEq::eq) });
@@ -422,8 +422,7 @@ impl<K: Hash + Eq, V, A: AllocatorClone, L: ShardLock, const S: usize> Core<K, V
                 if let Agree::By(eq) = &self.agree {
                     if !eq(kept, &ours.value) {
                         panic!(
-                            "bstd::sync::Memo {}: two computations of one key gave different values: its compute is not pure \
-                             (shared-memo.md, class 6)",
+                            "bstd::sync::Memo {}: two computations of one key gave different values: its compute is not pure",
                             self.name
                         );
                     }

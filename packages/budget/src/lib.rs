@@ -1,4 +1,4 @@
-//! Budgets (docs/plan/design/std.md, "Budgets ride the same way"): a capability with a
+//! Budgets (packages/bstd/std.md, "Budgets ride the same way"): a capability with a
 //! limit is narrower than one without, and exceeding it is a typed outcome, never a stall.
 //! Both `Net::limit` and `Dir::quota` count bytes in a [`Budget`] and report [`Over`].
 //!
@@ -50,6 +50,7 @@ impl Budget {
     /// A budget of `limit` bytes inside `outer`.
     #[blaze::nonblocking]
     pub fn new(limit: u64, outer: Option<Arc<Budget>>) -> Arc<Budget> {
+        // TODO: Pass the caller's allocator through Net::limit and Dir::quota for every nested budget.
         // alloc: once per limit set.
         Arc::new(Budget { limit, used: AtomicU64::new(0), outer })
     }

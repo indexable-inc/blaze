@@ -1,5 +1,4 @@
-//! Dead code and trivial branches (docs/plan/design/backend-next.md, D100 point 1: the
-//! last pass of the linear simplify stage), and the one rewrite every pass of the stage makes
+//! Dead code and trivial branches (the last pass of the linear simplify stage), and the one rewrite every pass of the stage makes
 //! its output with.
 //!
 //! [`dead`]: a `br` on a constant, a `br` whose two targets are one block with one argument

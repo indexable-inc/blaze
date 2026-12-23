@@ -1,4 +1,4 @@
-//! The answer of a lookup that crosses a crate (end-state.md D193 point 5): [`Found::Known`],
+//! The answer of a lookup that crosses a crate: [`Found::Known`],
 //! [`Found::Absent`] or [`Found::Unknown`] with its cause. Only `Absent` may become a "there is
 //! no such thing" error; `Unknown` fails the task that asked, naming what it asked for and why
 //! no answer came (rule 3, rule 19). `Option` at such a seam reads an unknown as an absence:

@@ -1,8 +1,7 @@
 # Blaze extensions in the Rust front end
 
-This tracks the [historical probes](../../../docs/plan/design/extensions.md#2-the-probe)
-and the additional forms in the [edition](../../../docs/plan/design/edition.md)
-and [contextual traits](../../../docs/plan/design/contextual-traits.md) plans.
+This tracks the forms in the [edition](../../design/edition.md)
+and [contextual traits](../../design/contextual-traits.md) plans.
 A stage names the coverage verified in this front end. Accepting an inert attribute
 does not count. `pending` means no verified coverage here. Use `done` only when all
 applicable stages work and link the exact Zig test name to its file.
@@ -11,16 +10,16 @@ applicable stages work and link the exact Zig test name to its file.
 |---|---|---|---|
 | User macros | `blaze-2027` refuses definitions and calls before expansion. The writer's edition and the defining crate decide. Only macros of core, alloc and std stay. | pending verification | [rust.names the writer's edition and resolved crate decide which macros may run](tests/solve.zig) |
 | Callback parameters | In `blaze-2027`, `f: fn(A) -> B` means `f: impl Fn(A) -> B` and `move f: fn(A) -> B` means `move f: impl FnOnce(A) -> B`. A row limits the callback. `mut f` still lends a writable pointer slot. | pending verification | [rust.ownership callback parameters accept captures, items and pointers](tests/ownership.zig) |
-| [Found names](../../../docs/plan/design/found-names.md) | `HashMap::new()` without `use` when only one item fits in `blaze-2027` | pending | [rust.names found names consider std and direct dependencies together](tests/solve.zig) |
+| [Found names](names/found-names.md) | `HashMap::new()` without `use` when only one item fits in `blaze-2027` | pending | [rust.names found names consider std and direct dependencies together](tests/solve.zig) |
 | Constant text literals | In `blaze-2027`, `ls("src")` can call a `#[blaze::literal] const fn` on the expected type | names, items, body, flow, code | [rust.body literal only converts tokens with a known expectation](tests/body/literal.zig) |
 | Literal constructors | In `blaze-2027`, one per type for text, lists and whole numbers. A non-constant call contributes its effects to the caller. | pending verification | [rust.body literal selects by kind and passes the element expectation](tests/body/literal.zig), [rust.body literal charges the caller for the constructor's effects](tests/body/literal.zig) |
 | Empty exits | In `blaze-2027`, falling through or a bare `return` calls `Try::from_output(())` for a known return type with unit output | pending verification | [rust.ownership omitted exits call the user's Try implementation](tests/ownership.zig) |
-| Collection methods | Import `bstd::prelude::blaze_2027::*`. `v.map(f)` borrows and `v.len()` stays available. Options and arrays keep their inherent `map`. Iterators use `Iterator::map`. If the reference itself is an iterator, qualify `Items::map` or `Iterator::map`. | library only, prelude integration pending | [borrowed_pipeline and iterator_precedes_borrow](../../../packages/bstd/src/iter/items/tests.rs), [borrowed_vector](../../../packages/bstd/src/prelude.rs) |
+| Collection methods | Import `bstd::prelude::blaze_2027::*`. `v.map(f)` borrows and `v.len()` stays available. Options and arrays keep their inherent `map`. Iterators use `Iterator::map`. If the reference itself is an iterator, qualify `Items::map` or `Iterator::map`. | library only, prelude integration pending | [borrowed_pipeline and iterator_precedes_borrow](../../../packages/iter/src/items/tests.rs), [borrowed_vector](../../../packages/bstd/src/prelude.rs) |
 | Omitted type | `.Foo`, `.Foo(x)`, `.Foo { a }`, `.{ a: 1, .. }` in expressions and patterns, every edition; the expected type's variants, inherent constants and inherent functions only. `return .Foo` and `break .Foo` need the blaze edition, where older ones read a field access; after a block statement `.foo` is still a method call; a constant is refused as a pattern | syntax, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
 | Default field values | `struct S { a: i32 = 1 }`, `S { .. }`; not for enum variants | names, body, flow | [rust.ext_safe a path without its type takes the expected type][safe] |
-| [Open and sealed](../../../docs/plan/design/open-and-sealed.md) | Public by default, `sealed struct` and `sealed union` in `blaze-2027` | pending | — |
+| [Open and sealed](body/sealed.zig) | Public by default, `sealed struct` and `sealed union` in `blaze-2027` | pending | — |
 | Edition | `edition = "blaze-2026.11"` | done | [rust.ext_types edition](edition.zig) |
-| [Traits given by fields](../../../docs/plan/design/given-traits.md) | `#[blaze::given(format)]` on a trait, `#[blaze::no(Debug)]` in `blaze-2027` | pending | [rust.ext_types given opt-outs belong to the declaring type](tests/given.zig) |
+| [Traits given by fields](types/solve/given-traits.md) | `#[blaze::given(format)]` on a trait, `#[blaze::no(Debug)]` in `blaze-2027` | pending | [rust.ext_types given opt-outs belong to the declaring type](tests/given.zig) |
 | Error unions | `A \| B` | syntax, names, items, body | [rust.ext_types canonical sets and injection paths](tests/unions.zig) |
 | Union widening | `f()?`, coercion | body, flow | [rust.ext_types canonical sets and injection paths](tests/unions.zig) |
 | Inferred errors | `fn f() -> Result<T, _>` | names, items, body ([how](items/error_set.zig)) | [rust.ext_types a body says the errors of its function](tests/unions.zig), [rust.reuse a caller reads the errors that a body says and not the body](tests/reuse.zig) |
@@ -53,7 +52,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Specializable traits | `#[blaze::specialization_trait]` | pending | — |
 | Drop policy | `#[blaze::drop(early)]`, `#[blaze::drop(scoped)]` | pending | — |
 | Early drop | `#![blaze::early_drop]` | pending | — |
-| Head temporaries | In `blaze-2027`, `match`, `if let`, `while let`, `let … else` and `for` release temporary guards before the body. Copy a field out or name the guard with `let` to borrow it. A temporary that [only frees memory](../../../docs/plan/design/early-drop.md#1-which-values) keeps its usual scope. | pending verification | [rust.ownership a head releases its guards before the arm in 2027](tests/ownership.zig), [rust.flow a head borrowing a guard names the guard, a vector of integers can stay](tests/flow/pattern.zig) |
+| Head temporaries | In `blaze-2027`, `match`, `if let`, `while let`, `let … else` and `for` release temporary guards before the body. Copy a field out or name the guard with `let` to borrow it. A temporary that [only frees memory](flow/early-drop.md#1-which-values) keeps its usual scope. | pending verification | [rust.ownership a head releases its guards before the arm in 2027](tests/ownership.zig), [rust.flow a head borrowing a guard names the guard, a vector of integers can stay](tests/flow/pattern.zig) |
 | Contextual teardown | `#[blaze::drop_with]` | names, flow, code | [rust.ext_effects drop_with ends each value once, in reverse order][linear] |
 | Pipes | `x \|> f(a, _)` | pending | — |
 | Postfix match | `x.match { ... }` | pending | — |
@@ -65,7 +64,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Code evaluation | Direct calls, once per path before effects | pending verification | [rust.flow code must run once on both arms and before a loop or effect](tests/flow.zig) |
 | Closure source and template | `blaze_source_of::<F>()` and `blaze_text_template::<F>()` | pending verification | [rust.code source tokens and decoded text belong to the closure type](tests/quote.zig) |
 | Effect checking | `#![blaze::effects]` | pending | — |
-| Effect rows | `fn f() -> T / {io}` in the blaze edition. A row limits the function's own code. What a value of a type parameter does, called or dropped, [counts for the caller](../../../docs/plan/design/effects.md#what-a-caller-gives). `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses][effects], [callbacks](tests/effects_own.zig) |
+| Effect rows | `fn f() -> T / {io}` in the blaze edition. A row limits the function's own code. What a value of a type parameter does, called or dropped, [counts for the caller](../../design/effects.md#what-a-caller-gives). `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses][effects], [callbacks](tests/effects_own.zig) |
 | Legacy effect declaration | `#[blaze::may(...)]` | pending | — |
 | Allocation | `#[blaze::noalloc]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Blocking | `#[blaze::nonblocking]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
@@ -116,7 +115,6 @@ applicable stages work and link the exact Zig test name to its file.
 | Differentiation | `#[blaze::differentiable]` | pending | — |
 | Loop dispatch | `#[loop_match]`, `#[const_continue]` | pending | — |
 | Tail calls | `become f()` | syntax, body lowering | — |
-| Extension crates | `blaze-ext` | retired with the old host, see [history](../../../docs/plan/design/extensions.md) | — |
 
 ## Test footprints
 
@@ -144,7 +142,7 @@ The result must be whole. `1.5k` gives 1500 and `0.0001k` is invalid.
 
 ## Limits of the code of a closure
 
-The crate declares the intrinsic. The [text format](../../../docs/plan/design/quoted-code.md#3-blaze_code_of)
+The crate declares the intrinsic. The [text format](flow/quoted-code.md#blaze_code_of)
 uses `(opaque "why" (ROW))` for statements, loops, matches, assignments, `return`,
 `?` and coroutines. Other types give `"not a closure"` with every effect.
 

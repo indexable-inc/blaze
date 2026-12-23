@@ -1,4 +1,4 @@
-;; std-to-core: mechanical Stage-3 codemod (docs/plan/design/std-bstd-bridge.md).
+;; std-to-core: mechanical Stage-3 codemod (packages/bstd-convert/std-bstd-bridge.md).
 ;; Covers a subset of STD_TO_CORE_MODULES in packages/bstd-convert/src/catalog.rs.
 ;;
 ;; Rewrites Rust `use` paths and qualified `scoped_identifier` / `scoped_type_identifier` paths

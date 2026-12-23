@@ -6,7 +6,7 @@
 //! as `crate::hv_macos` and `crate::hv_linux_kvm`, enabling Blaze's kernel-less EL0
 //! `LinuxSentry` to run identically on macOS (`HVF`), Linux (`KVM`), and Windows (`WHPX`).
 //!
-//! Memory safety contract (`hvbox.md`):
+//! Memory safety contract:
 //! - Only [`AnonymousPrivateGuestRam`] (`VirtualAlloc(MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)`)
 //!   may be mapped into GPA space; host pages remain strictly non-executable, private, and
 //!   anonymous.

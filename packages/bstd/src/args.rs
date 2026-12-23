@@ -1,8 +1,9 @@
-//! The command line (docs/plan/design/std.md, `Args`): the world's arguments. A native
+//! The command line (packages/bstd/std.md, `Args`): the world's arguments. A native
 //! world's are views over the process's start block, where the kernel left them (std.md, "What
 //! a program pays for at start"); a run spec's or a simulated world's are owned text. There is
 //! no arguments function: a holder of `Args` reads them, no one else.
 
+// TODO: Keep raw argument bytes at startup and check UTF-8 only when a caller asks for text.
 use alloc::{string::String, sync::Arc, vec::Vec};
 
 use blaze_own::SharedAlloc;

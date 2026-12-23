@@ -1,11 +1,11 @@
-//! LIR, blaze's low-level IR (docs/plan/design/lir.md): one monomorphized function after
+//! LIR, blaze's low-level IR: one monomorphized function after
 //! layout, the calling convention, drop elaboration and the UB checks, before instruction
 //! selection. It is the one input of code generation: the baseline/Optimizer emitters, copy-and-patch
 //! stencils and LLVM each read it, and none of them needs the front end.
 //!
 //! # Encoding
 //!
-//! A function ([`Func`]) is columns, Zig's tag plus one word ([docs/plan/design/bottom.md] section 13):
+//! A function ([`Func`]) is columns, Zig's tag plus one word:
 //! per instruction an [`Op`] (`ops`, a byte), its [`Flags`] (`flags`, a byte), its result
 //! type ([`Ty`], `tys`, two bytes) and one word (`data`): an operand, an immediate, or where
 //! its operands start in `extra`. Cold per-instruction columns sit apart: the memory-attribute
@@ -186,7 +186,7 @@ pub mod cfg;
 /// glue and the state's layout.
 pub mod coroutine;
 /// The zero-`Pin` sans-IO Machine ABI lowering and verification pass for one-shot lexical `.do`
-/// coroutines (docs/plan/design/sans-io-machines.md).
+/// coroutines (packages/machine/sans-io-machines.md).
 pub mod coroutine_machine;
 /// Whole-program defunctionalization of closed indirect-call sets into direct `Call` / dense `Switch`.
 pub mod defunc;
@@ -211,7 +211,7 @@ pub mod random;
 pub mod inline;
 /// In-process execution of verified LIR with isolated memory and explicit fuel.
 pub mod interp;
-/// Legalize (INTRINSICS.md 3.2, 3.5): vectors to scalars, `f16` widened, `f128` to
+/// Legalize: vectors to scalars, `f16` widened, `f128` to
 /// compiler_builtins calls, in front of the Reference and Fast tiers only.
 pub mod legalize;
 pub mod loop_entry;
@@ -231,7 +231,7 @@ pub use blaze_portable_pgo as portable_pgo;
 /// GVN-PRE / Knoop-Rüthing-Steffen Lazy Code Motion over pure non-trapping LIR expressions.
 pub mod pre;
 pub mod print;
-/// The linear simplify stage in front of the Fast tier (backend-next.md D100 point 1): scalar
+/// The linear simplify stage in front of the Fast tier: scalar
 /// replacement of slots that do not escape, then (S2) propagation and dead code.
 pub mod simplify;
 /// ThinLTO function summaries for cost-model inlining and incremental early cutoff.

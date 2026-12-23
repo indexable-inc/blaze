@@ -1,4 +1,4 @@
-//! The guard of rich text (docs/terminal.md, "Rich text"): a message that puts an
+//! The guard of rich text: a message that puts an
 //! interpolation between backticks by hand (`` format!("no package `{name}`") ``) is meaning
 //! written as punctuation, which a renderer then shows raw or parses back. Such a message is
 //! written with `blaze_report::say` and typed spans such as `Code(name).span()`.

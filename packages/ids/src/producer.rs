@@ -1,4 +1,4 @@
-//! A producer's identity (decision D105, docs/plan/design/producer-id.md): the code that makes
+//! A producer's identity (decision D105, compiler/src/store/producer-id.md): the code that makes
 //! a kind of value, as a digest the program's entry computes once and hands down. Never a
 //! version string a person bumps: a result filed by a key holds the id of the code that made it
 //! (rule 52), so other code is another key and an older record is never read as a fresh answer

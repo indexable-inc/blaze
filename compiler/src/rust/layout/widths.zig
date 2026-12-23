@@ -1,3 +1,4 @@
+//! Choose storage and niches for integers whose value width may differ from their ABI width.
 const std = @import("std");
 const layout = @import("mod.zig");
 const ty = @import("../types/ty.zig");

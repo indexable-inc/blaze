@@ -1,7 +1,6 @@
 //! The terminal: two screens, the modes, the scrolling region, tab stops and the state of a
 //! session, driven by the parser as its [`Sink`](crate::parser::Sink). Ports ghostty's
-//! Terminal.zig and the dispatch of stream.zig / stream_terminal.zig (vt-inventory.md §2–5,
-//! §11, §12).
+//! Terminal.zig and the dispatch of stream.zig / stream_terminal.zig.
 //!
 //! Sans-IO: [`Terminal::feed`] takes bytes and returns nothing. What the program asked to have
 //! written back (device attributes, cursor reports, mode reports, colour and kitty replies) is

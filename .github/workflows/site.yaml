@@ -12,8 +12,6 @@ on:
       - "packages/site-wasm/**"
       - "packages/ecs/**"
       - "README.md"
-      - "docs/paper/blaze.pdf"
-      - "docs/brand/**"
       - ".github/workflows/site.yaml"
       - "packages/site-web/verify-wasm.mjs"
   workflow_dispatch:

@@ -1,5 +1,4 @@
-//! One test per row of vt-inventory.md §2 (C0/C1), §3 (ESC), §4 (CSI but SGR), §5 (modes) and
-//! §11 (screen model) that terminal_tests.rs does not already cover. Each names its row.
+//! Control codes, ESC, CSI, modes and screen behaviour beyond terminal_tests.rs.
 
 use alloc::vec::Vec as StdVec;
 

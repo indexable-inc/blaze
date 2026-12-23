@@ -1,4 +1,4 @@
-//! `blaze mcp`: the REPL for a model, over stdin and stdout. See docs/repl.md.
+//! `blaze mcp`: the REPL for a model, over stdin and stdout. See packages/site-web/guides/repl.md.
 //! This process keeps the session and talks. Each cell runs in a process of its own, `blaze mcp --cell`, so that neither
 //! a crash nor what a test prints reaches the protocol, and so that a cell can be stopped. That process ends itself and
 //! its group when its stdin ends, so it also goes when this one is killed.

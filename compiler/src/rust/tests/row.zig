@@ -1,4 +1,4 @@
-//! docs/plan/design/quoted-code.md
+//! compiler/src/rust/flow/quoted-code.md
 const std = @import("std");
 const rust = @import("../mod.zig");
 const programs = @import("programs.zig");

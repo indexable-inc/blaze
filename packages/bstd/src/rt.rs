@@ -4,7 +4,7 @@
 //! few things Rust's `std` alone provides today are named here and nowhere else, and this
 //! module is a row of S4's ban list: it shrinks as `bstd::rt` (the
 //! process's entry, unwinding and exit on `blaze-sys`) is built, and is deleted with the row
-//! (docs/plan/design/sys.md, "Runtime" and "Migration").
+//! (packages/sys/sys.md, "Runtime" and "Migration").
 //!
 //! | here | used by | replaced by |
 //! |---|---|---|

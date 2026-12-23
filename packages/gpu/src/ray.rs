@@ -1,4 +1,4 @@
-//! Inline ray queries (docs/future/gpu/raytracing.md): both one-shot opaque queries
+//! Inline ray queries (packages/gpu/raytracing.md): both one-shot opaque queries
 //! ([`Tlas::trace`], [`Tlas::occluded`]) and full iterative inline [`RayQuery`] supporting
 //! non-opaque triangle alpha testing, procedural AABB intersections, face culling, and
 //! early termination.

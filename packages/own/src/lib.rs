@@ -1,5 +1,4 @@
-//! blaze's own owning types, in place of Rust's `alloc` crate (docs/plan/design/bottom.md,
-//! "Also decided on 2026-11-15": "no alloc! we should have our own").
+//! blaze's own owning types, in place of Rust's `alloc` crate.
 //!
 //! Use [`cap::Vec`], [`cap::String`], [`cap::Box`] and [`cap::Soa`] for sans-IO data.
 //! Their growing operations take `using alloc: Alloc<'_>`. A [`Provide`] implementation
@@ -30,7 +29,7 @@
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
-//! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/plan/design/drop-with.md`) |
+//! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types |
 //! | [`LenIdx`], [`cap::VecIdx`], [`cap::StringIdx`] | choose the width of the length and capacity fields |
 //! | [`Arena`] | borrowed arena storage |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |

@@ -1,7 +1,7 @@
 # blaze-live
 
 Runs a function that is built apart, and replaces it while the program runs.
-[The design](../../docs/plan/design/live-code.md) says why taking code away is safe.
+[The design](live-code.md) says why taking code away is safe.
 It needs the native compiler, and macOS on ARM64 so far.
 
 ```rust

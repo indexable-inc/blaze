@@ -1,5 +1,5 @@
 //! OSC tests: ghostty's parser tests, ported by name (one file per large ghostty parser file),
-//! the stream handler's colour tests for [`run_colors`], and one test per vt-inventory §7 row.
+//! the stream handler's colour tests for [`run_colors`].
 
 use super::*;
 use crate::color::{DEFAULT_PALETTE, DynamicRgb};
@@ -853,8 +853,8 @@ fn prefix_machine() {
     assert_eq!(reqs(&p(b"112").unwrap()), [Request::Reset(Target::Dynamic(Dynamic::Cursor))]);
 }
 
-// ghostty's machine accepts only `;` or `4` after `10`, so its OSC 105 parser is unreachable
-// (vt-inventory §7 "OSC 105 … UNREACHABLE"). Fixed here: 105 resets special colours.
+// ghostty's machine accepts only `;` or `4` after `10`, so its OSC 105 parser is unreachable.
+// Here 105 resets special colours.
 #[test]
 fn osc_105_is_reachable_here_unlike_ghostty() {
     assert_eq!(reqs(&p(b"105").unwrap()), [Request::ResetSpecial]);
@@ -901,7 +901,7 @@ fn capture_limits() {
     assert_eq!(p(&note), None);
 }
 
-// ---- vt-inventory §7, a test a row not covered above
+// ---- Additional OSC cases
 
 #[test]
 fn inventory_titles_and_icon() {

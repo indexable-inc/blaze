@@ -1,4 +1,4 @@
-//! Overlap of kept slots (coroutine_overlap.rs; ASYNC.md D-A6), tested as [`super`] tests the
+//! Overlap of kept slots (coroutine_overlap.rs), tested as [`super`] tests the
 //! pass: bodies run directly and as the machine, traces equal. A child of `coroutine_tests`,
 //! so it shares its interpreter, in which `slot_live` and `slot_dead` make a slot's bytes
 //! uninitialised in the direct run, while the machine's state keeps whatever was stored last:

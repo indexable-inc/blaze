@@ -1,6 +1,5 @@
 //! The process's chunks: 2 MB blocks of reserved spaces, handed to arenas and frames and taken
-//! back for the next (docs/plan/design/memory.md "back to the pool, never to the OS in the warm
-//! loop").
+//! back for the next.
 //!
 //! A space is reserved once ([`SPACE_BYTES`] of address space, nothing committed) and carved
 //! in order; a chunk given back goes on its space's stack and is the next one taken

@@ -1,4 +1,7 @@
 //! Per-function identity and the smaller set of facts observable by callers.
+//! On Arm, change a constant in a callee that stays out of line. Compare `native hits` before and after with
+//! `BLAZE_TIMES=1 zig-out/bin/blaze build FILE --opt build -o OUT`. A `kept` line means emission never ran.
+//! Check caller reuse and invalidation with `zig build test -Dfilter=fn_summary`.
 const std = @import("std");
 const dense = @import("../store/dense.zig");
 const CpuFeatures = @import("../cpu_features.zig").CpuFeatures;

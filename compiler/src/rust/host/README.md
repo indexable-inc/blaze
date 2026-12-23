@@ -110,7 +110,7 @@ profile. A script with the shims may also read `/dev/urandom` and `/dev/random`,
 libsodium aborts without them. No other device but `/dev/null`. The test "only a script with tools reads the random
 devices" holds each of these on macOS, `linux_acts.zig` on Linux.
 
-The base set (`src/base/`, D192, `docs/plan/design/base-tools.md`): `sh`, `make`, `m4`, `sed`, `awk`, `grep`, `cp`, `patch` and
+The base set (`src/base/`, D192, `compiler/src/base/base-tools.md`): `sh`, `make`, `m4`, `sed`, `awk`, `grep`, `cp`, `patch` and
 the others in `base/names.zig` are one program of ours, the shim itself. They run in the script's own sandbox and ask
 the driver nothing:
 - a run that fails leaves `<out>.log` in the program's directory: every compiler command, what it said, and the script's

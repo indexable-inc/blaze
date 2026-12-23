@@ -318,3 +318,49 @@ test "native byte fill preserves bounds, stride and final induction value" {
         };
     }
 }
+
+test "native MFunc schedules a bit field across an add only with a live source" {
+    const mir = @import("../mfunc.zig");
+    const selection = @import("selection.zig");
+    const regalloc = @import("regalloc.zig");
+    const t = std.testing;
+    for ([_]bool{ false, true }) |live| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "field", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const mask = try b.constU64(31);
+        const shifted = try b.lsr(x, try b.constU64(7));
+        const gap = try b.add(x, y);
+        const field = try b.bitAnd(shifted, mask);
+        try b.ret(try b.add(try b.add(gap, field), if (live) x else y));
+        const f = try b.finish();
+        const alloc = try regalloc.allocate(a, &f, .native, null);
+        const ops = f.insts.items(.op);
+        const shift: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .lsr).?);
+        const use: u32 = @intCast(std.mem.findScalar(ssa.Op, ops, .bit_and).?);
+        const source = f.insts.items(.lhs)[shift];
+        const body = f.blocks.items[0];
+        var m = try mir.MFunc.init(t.allocator, f.blocks.items);
+        defer m.deinit(t.allocator);
+        selection.block(&m, &f, alloc, &.{}, &.{}, body.inst_start + 1, body.inst_end);
+        try t.expectEqual(mir.Op.add, m.op(shift + 1));
+        if (live) {
+            try t.expectEqual(mir.Op.folded, m.op(shift));
+            const inst = m.get(use);
+            try t.expectEqual(mir.Op.ubfx, inst.op);
+            try t.expectEqual(source, inst.rhs.id());
+            try t.expectEqual(7, inst.shift.amount);
+            try t.expectEqual(11, inst.field_end);
+        } else {
+            try t.expectEqual(mir.Op.expand, m.op(shift));
+            try t.expectEqual(mir.Op.expand, m.op(use));
+        }
+        m.begin(0, 1);
+        try t.expectEqual(mir.Op.expand, m.get(0).op);
+    }
+}

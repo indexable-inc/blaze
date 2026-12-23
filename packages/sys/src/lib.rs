@@ -1,4 +1,4 @@
-//! blaze's one home for system calls (`docs/plan/design/sys.md`).
+//! blaze's one home for system calls (`packages/sys/sys.md`).
 //!
 //! `#![no_std]`, no dependency but `core`, and the only crate of blaze that may make a system
 //! call. blaze-core's drivers and waits are written on it; bstd never calls it (bstd speaks
@@ -13,7 +13,7 @@
 //!
 //! | target | how | built in slice 1 |
 //! |---|---|---|
-//! | Linux (aarch64, x86-64) | raw system calls by `asm!` ([`linux`]), numbers in [`linux::nr`] | every call of sys.md's table |
+//! | Linux (aarch64, x86-64) | raw system calls by `asm!` ([`linux`]), numbers in [`linux::nr`] | see [`linux`] |
 //! | macOS | libSystem's symbols, declared here ([`macos`]); private ones where they do more | the declarations and their symbol tests |
 //! | Windows | ntdll and kernel32 imports ([`windows`]) | the list of operations |
 //!
@@ -244,7 +244,7 @@ pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
 /// stands in for the call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Unbuilt {
-    /// The operation, as sys.md's table names it.
+    /// The operation name.
     pub operation: &'static str,
     /// The target that has no such call yet.
     pub target: &'static str,
@@ -256,7 +256,7 @@ impl core::fmt::Display for Unbuilt {
         write!(
             f,
             "blaze-sys has no `{operation}` on {target} yet: it is specified and not built \
-             (docs/plan/design/sys.md), and nothing stands in for it"
+             (packages/sys/sys.md), and nothing stands in for it"
         )
     }
 }
