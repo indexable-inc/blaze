@@ -37,6 +37,7 @@ pub const Change = struct { start: u32, end: u32, line: u32, new: S };
 pub const Did = struct { name: S, edit: S, changes: []const Change = &.{} };
 pub const Choice = struct { text: S, did: []const Did };
 pub const Record = struct {
+    imports: []@import("import.zig").Binding = &.{},
     declarations: S = "",
     replay: bool = false,
     modes: Settings = defaults,

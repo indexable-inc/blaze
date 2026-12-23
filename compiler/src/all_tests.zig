@@ -38,6 +38,7 @@ comptime {
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/eval_cmd.zig");
     _ = @import("cli/explain.zig");
+    _ = @import("cli/import.zig");
     _ = @import("cli/launchers.zig");
     _ = @import("cli/mcp.zig");
     _ = @import("cli/mcp_cmd.zig");
