@@ -480,6 +480,10 @@ pub fn Database(comptime Names: type) type {
             pub fn inferredOutlives(q: *Q, d: Def) Error![]const ty.Pred {
                 return (try cache.ask(q, d, .inferredOutlives, @import("outlives.zig").inferred)).*;
             }
+            /// How long an implementor of trait `d` lasts, by it and by every trait above it.
+            pub fn superOutlives(q: *Q, d: Def) Error![]const ty.Pred {
+                return (try cache.ask(q, d, .superOutlives, @import("outlives.zig").above)).*;
+            }
             /// See `formed` in `types/outlives.zig`.
             pub fn resultOutlives(q: *Q, d: Def) Error![]const @import("../types/outlives.zig").Bound {
                 return (try cache.ask(q, d, .resultOutlives, @import("outlives.zig").result)).*;

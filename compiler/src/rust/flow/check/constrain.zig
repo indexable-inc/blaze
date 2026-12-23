@@ -1250,6 +1250,8 @@ pub fn Constraints(comptime Q: type) type {
             try s.lists(header, args, .exact, header, args, 0);
             if (s.paid) |paid| try paid.put(s.a, .{ .def = it.def, .need = .header, .args = try s.erase(it.args) }, {});
             try s.demand(it.def, it.args, depth + 1);
+            // The impl may count on lifetimes that its header implies, and only a trait above says them.
+            for (try s.q.superOutlives(tr)) |p| try s.prove(try fold.subst(s.ts, p, args), depth + 1);
             return it;
         }
         /// The impl and its arguments. Nothing is owed yet.

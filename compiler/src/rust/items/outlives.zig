@@ -21,6 +21,22 @@ pub fn result(q: anytype, d: Def) query.Error![]const outlives.Bound {
     return outlives.formed(q.types, q, d, true) catch |err| return @import("coherence.zig").propagate(q, d, err);
 }
 
+pub fn above(q: anytype, d: Def) query.Error![]const ty.Pred {
+    return implementor(q, d) catch |err| return @import("coherence.zig").propagate(q, d, err);
+}
+fn implementor(q: anytype, d: Def) anyerror![]const ty.Pred {
+    var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.types.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    var facts: Facts = .empty;
+    var closed: usize = 0;
+    for (try q.superPredicates(d)) |p| try note(q.types, a, &facts, p);
+    try supers(q, q.types, a, &facts, &closed);
+    var out: std.ArrayList(ty.Pred) = .empty;
+    for (facts.keys()) |p| if (outlives.is(q.types, p)) try out.append(a, p);
+    return q.types.allocator().dupe(ty.Pred, out.items);
+}
+
 /// Every type that an item writes has the lifetimes its parts ask for: `&'a T` needs `T: 'a`.
 /// What a function's signature needs is not asked here, because its callers prove that.
 pub fn check(q: anytype, d: Def) !void {
@@ -38,11 +54,7 @@ pub fn check(q: anytype, d: Def) !void {
             const tr = imp.trait orelse return finish(c);
             for (try q.predicates(tr.def)) |p| try c.declared(p, tr.args, "E0478");
             // An impl of a trait above can hold only because of this one, so nothing else asks for what that trait says.
-            var above: Facts = .empty;
-            var closed: usize = 0;
-            for (try q.superPredicates(tr.def)) |p| try note(c.ts, a, &above, try fold.subst(c.ts, p, tr.args));
-            try supers(q, c.ts, a, &above, &closed);
-            for (above.keys()) |p| if (outlives.is(c.ts, p)) try c.owed(try outlives.read(c.ts, p), "E0478");
+            for (try q.superOutlives(tr.def)) |p| try c.declared(p, tr.args, "E0478");
             for ((try q.trait(tr.def)).items) |decl| {
                 if (q.kind(decl) != .assoc_type) continue;
                 const item = imp.provides(q, decl) orelse continue;

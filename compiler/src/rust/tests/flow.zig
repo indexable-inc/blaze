@@ -2473,6 +2473,22 @@ test "rust.flow a move closure takes a value with a destructor whole" {
     });
 }
 
+test "rust.flow who proves a trait by an impl owes the lifetimes that every trait above it asks for" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a i32){go::<&'a i32>()} trait St:'static{} impl<T> St for &'static T{} fn go<S>() where &'static S:St{}", 1 },
+        .{ "fn f<'a>(x:&'static &'a i32){go(x)} trait St:'static{} impl<T> St for &'static T{} fn go<S:St>(x:S){}", 0 },
+        .{ "fn f<'a>(x:&'a i32){go::<&'static &'a i32>()} trait St:'static{} impl<T> St for &'static T{} fn go<S:St>(){}", 1 },
+        .{ "fn f<'a>(x:&'a i32){let y=go::<&'static fn(&'a i32)>;} trait St:'static{} impl<T> St for &'static T{} fn go<S:St>(){}", 1 },
+        .{ "fn f<'a>(x:&'a i32){go::<&'a i32>()} trait Su:'static{} trait St:Su{} impl<T> Su for &'static T{} impl<T> St for &'static T{} fn go<S>() where &'static S:St{}", 1 },
+        .{ "fn f<'a>(x:&'a i32){go::<&'a i32>()} trait St<'b>{} impl<'b,T:'b> St<'b> for W<T>{} struct W<T>(T); trait Se:'static{} impl<T:'static> Se for W<T>{} fn go<S>() where W<S>:Se{}", 1 },
+        .{ "fn f<'a,'b>(x:&'a i32,y:&'b i32){go::<&'a i32>(x,y)} struct W<T>(T); trait Se<'b>:'b{} impl<'b,T> Se<'b> for &'b T{} fn go<'b,S>(x:S,y:&'b i32) where &'b S:Se<'b>{}", 0 },
+        .{ "fn f<'a>(x:&'a i32,y:&'static i32){go::<&'a i32>(x,y)} struct W<T>(T); trait Se<'b>:'b{} impl<'b,T> Se<'b> for &'b T{} fn go<'b,S>(x:S,y:&'b i32) where &'b S:Se<'b>{}", 0 },
+        .{ "fn f<'a>(x:&'a i32){go::<'static,&'a i32>(x)} struct W<T>(T); trait Se<'b>:'b{} impl<'b,T> Se<'b> for &'b T{} fn go<'b,S>(x:S) where &'b S:Se<'b>,'b:'b{}", 1 },
+        .{ "fn f<'a>(x:&'a i32){let y=W(x);} trait St:'static{} impl<T> St for &'static T{} struct W<S>(S) where &'static S:St;", 1 },
+        .{ "fn f<'a>(x:&'a i32){go(W(x))} trait St:'static{} impl<T> St for &'static T{} trait M{} impl<S> M for W<S> where &'static S:St{} struct W<S>(S); fn go<T:M>(x:T){}", 1 },
+    });
+}
+
 test "rust.flow an object owes the bounds of the items that it lists" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(p:&mut dyn Pa<U=Bx<dyn Un>>)->u8 {p.go()} trait Un:'static{} struct Bx<T:?S>(*const T); impl Un for Bx<dyn Un>{} trait Pa{type U:Un; fn go(&mut self)->u8;}", 0 },
