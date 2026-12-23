@@ -32,6 +32,10 @@ pub fn lower(a: Allocator, f: *const Function) !Lowered {
     return made;
 }
 
+fn vectors(f: *const Function) usize {
+    return std.mem.countScalar(ssa.Op, f.insts.items(.op), .vector);
+}
+
 /// Vectors for the loops that map one array to another, for builds that skip the other passes. Columns may belong
 /// to someone else, and only a function that got a map is replaced.
 pub fn mapModule(a: Allocator, temp: Allocator, module: *ssa.Module) !void {
@@ -44,7 +48,9 @@ pub fn mapModule(a: Allocator, temp: Allocator, module: *ssa.Module) !void {
         const scratch = arena.allocator();
         var candidate = try f.clone(scratch);
         if (!counted) _ = try pipeline.optimizeFunc(scratch, &candidate);
-        if (!try autovec.elementMap(scratch, &candidate)) continue;
+        // With the checks of the index gone, the optimizer has already made the map, and none is left to find.
+        const mapped = vectors(&candidate) > vectors(f);
+        if (!try autovec.elementMap(scratch, &candidate) and !mapped) continue;
         _ = try pipeline.optimizeFuncDev(scratch, &candidate);
         f.* = try candidate.clone(a);
     }

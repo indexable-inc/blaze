@@ -13,6 +13,8 @@ pub const Dep = struct {
     renamed: bool = false,
     req: S = "*",
     path: ?S = null,
+    /// Cargo source identity, including the selector but excluding the resolved commit.
+    git: ?S = null,
     features: []const S = &.{},
     optional: bool = false,
     default_features: bool = true,

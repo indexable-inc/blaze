@@ -10,7 +10,8 @@ const S = []const u8;
 
 pub const Pipe = @import("pipe.zig").Pipe;
 const ev = @import("../project/events.zig");
-const Batch = @import("cell_events.zig").Batch;
+const cell_events = @import("cell_events.zig");
+const Batch = cell_events.Batch;
 const behavior = @import("behavior.zig");
 const Rows = @import("../project/rows.zig").Rows;
 const project = @import("repl_project.zig");
@@ -90,12 +91,16 @@ const Active = @import("live_runtime.zig").Active;
 
 pub const Cell = struct {
     batch: ?*Batch = null,
+    /// Gets the events of a live cell up to its last output, as it prints. The result has the later ones.
+    publisher: ?cell_events.Publisher = null,
     runtime: ?*Runtime = null,
     seconds: u32 = 60,
     behaviors: []const S = &.{},
     eval_flags: []const S = &.{},
     json: bool = false,
     stream_writer: ?*Io.Writer = null,
+    /// Writes the output of a live cell to `stream_writer` as it comes.
+    stream_view: ?*@import("render.zig").Agent = null,
     text: S,
     options: commands.RunOptions,
     snapshot: ?S = null,
@@ -202,6 +207,14 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
         const started = Io.Clock.awake.now(io);
         var request = cell;
         request.batch = cell.batch orelse &local;
+        var listener: cell_events.Listener = undefined;
+        if (cell.publisher) |publisher| {
+            listener = .{ .clock = clock, .batch = request.batch.?, .publisher = publisher };
+            live.host.observer = .{ .context = &listener, .output = cell_events.Listener.output };
+        }
+        defer if (cell.publisher != null) {
+            live.host.observer = null;
+        };
         var result = try liveCell(a, io, request, live, &record, input);
         if (result.status != 0 and hint.len != 0) try request.batch.?.problem(hint);
         if (cell.batch == null) result.events = try local.finish(clock, elapsed(io, started));
@@ -243,12 +256,13 @@ fn elapsed(io: Io, started: Io.Timestamp) u64 {
 fn liveCell(a: A, io: Io, cell: Cell, live: *Active, record: *behavior.Record, input: behavior.Choice) !Result {
     defer live.abandon();
     const batch = cell.batch.?;
+    batch.say = record.say();
     var result = respond(Native{ .active = live, .id = batch.id, .audit_replay = batch.audit_replay }, a, io, cell, record, input) catch |err| blk: {
         try batch.failure(err);
         break :blk Result{ .status = 2, .diagnostics_text = "" };
     };
     if (cell.snapshot != null and result.snapshot == null) result.snapshot = try record.save(a);
-    result.say = record.say();
+    result.say = batch.say;
     return result;
 }
 

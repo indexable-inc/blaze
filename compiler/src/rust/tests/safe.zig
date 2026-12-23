@@ -264,12 +264,13 @@ test "rust.ext_safe arithmetic that may overflow keeps its check unless the func
     });
     // The cast of an enum whose variants count from zero is below their number.
     const outside = "index_may_be_outside";
+    const plain = "type Plain { A | B | C } impl Copy for Plain {} ";
     try each(.blaze2027, &.{
-        .{ "type Plain { A | B | C } fn f(k: Plain, t: &[u8; 3]) -> u8 / {} { t[k as usize] }", null },
-        .{ "type Plain { A | B | C } fn f(k: Plain) -> u8 / {} { k as u8 + 253 }", null },
-        .{ "type Plain { A | B | C } fn f(k: Plain, t: &[u8; 2]) -> u8 / {} { t[k as usize] }", outside },
-        .{ "type Plain { A | B | C } fn f(k: Plain) -> u8 / {} { k as u8 + 254 }", may },
-        .{ "type Plain { A = 1 | B = 2 | C = 3 } fn f(k: Plain, t: &[u8; 3]) -> u8 / {} { t[k as usize] }", outside },
+        .{ plain ++ "fn f(k: Plain, t: &[u8; 3]) -> u8 / {} { t[k as usize] }", null },
+        .{ plain ++ "fn f(k: Plain) -> u8 / {} { k as u8 + 253 }", null },
+        .{ plain ++ "fn f(k: Plain, t: &[u8; 2]) -> u8 / {} { t[k as usize] }", outside },
+        .{ plain ++ "fn f(k: Plain) -> u8 / {} { k as u8 + 254 }", may },
+        .{ "type Plain { A = 1 | B = 2 | C = 3 } impl Copy for Plain {} fn f(k: Plain, t: &[u8; 3]) -> u8 / {} { t[k as usize] }", outside },
     });
     // No value fits, so a row makes no difference.
     const never = [_][]const u8{
@@ -326,7 +327,10 @@ test "rust.ext_safe short circuit guards constrain the values actually read" {
         .{ "#[blaze::nopanic] fn f(a: usize, b: usize, c: usize) -> bool { if b <= a || b > c { return false; } b - a <= c - b }", null },
         .{ "#[blaze::nopanic] fn f(a: usize, b: usize, c: usize) -> bool { if b <= a || c > b { return false; } b - a <= c - b }", overflow },
         .{ "#[blaze::nopanic] fn f(s: &[u8], i: usize, b: bool) -> usize { if b || i >= s.len() { return 0; } i + 1 }", null },
-        .{ "#[blaze::nopanic] fn f(s: &[u8], i: usize, b: bool) -> usize { if b || i > s.len() { return 0; } i + 1 }", overflow },
+        // A slice of bytes is never longer than `isize::MAX`. One of values without a size can be.
+        .{ "#[blaze::nopanic] fn f(s: &[u8], i: usize, b: bool) -> usize { if b || i > s.len() { return 0; } i + 1 }", null },
+        .{ "#[blaze::nopanic] fn f(s: &[()], i: usize, b: bool) -> usize { if b || i > s.len() { return 0; } i + 1 }", overflow },
+        .{ "#[blaze::nopanic] fn f(s: &[u8], i: usize, b: bool) -> usize { if b && i > s.len() { return 0; } i + 1 }", overflow },
         .{ "#[blaze::nopanic] fn f(mut n: usize) { while n != 0 { n -= 1; } }", null },
         .{ "#[blaze::nopanic] fn f(mut n: usize) { while n != 0 { n -= 2; } }", overflow },
         .{ "#[blaze::nopanic] fn f(mut n: u8) -> u8 { if n == 0 || { n = 0; false } { return 0; } n - 1 }", "arithmetic_always_overflows" },

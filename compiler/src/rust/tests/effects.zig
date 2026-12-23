@@ -197,6 +197,9 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
             "fn f(s:&u8)->i32{ unsafe(ptr) { compare_bytes(s, s, 1) } } " ++ entry ++ "/ {} { f(&1) }", null },
         .{ "fn f(s:&u8)->i32{ let p = s as *const u8 as *mut u8; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
         .{ "struct Cell(u8); fn f(s:&u8)->i32{ let p = s as *const u8 as *const Cell; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
+        .{ "struct Cell(u8); #[lang=\"manually_drop\"] #[repr(transparent)] struct M<T>(T); fn f(s:&M<Cell>)->i32{ let p = s as *const M<Cell> as *const Cell; 3 } " ++ entry ++ "/ {} { f(&M(Cell(1))) }", null },
+        .{ "struct Cell(u8); #[lang=\"manually_drop\"] #[repr(transparent)] struct M<T>(T); fn f(s:&M<Cell>)->i32{ let p = s as *const M<Cell> as *const u8; 3 } " ++ entry ++ "/ {} { f(&M(Cell(1))) }", state },
+        .{ "struct Cell(u8); struct M<T>(T); fn f(s:&M<Cell>)->i32{ let p = s as *const M<Cell> as *const Cell; 3 } " ++ entry ++ "/ {} { f(&M(Cell(1))) }", state },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();

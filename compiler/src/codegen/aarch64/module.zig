@@ -553,7 +553,10 @@ test "rust.mono native parallel callers track register kills, tier and unwind fr
         var leaf = try ssa.SsaBuilder.init(a, "dep", &.{ .u64, .u64 }, .u64);
         defer leaf.deinit();
         leaf.switchToBlock(try leaf.createBlock());
-        try leaf.ret(if (case.sum) try leaf.add(try leaf.param(0), try leaf.param(1)) else try leaf.constU64(42));
+        const x = try leaf.param(0);
+        const y = try leaf.param(1);
+        // The sum needs a register of its own, because both parameters are read again. The constant needs only x0.
+        try leaf.ret(if (case.sum) try leaf.sub(try leaf.add(x, y), try leaf.mul(x, y)) else try leaf.constU64(42));
         _ = try m.addFunction(a, try leaf.finish());
         var cache = try saved.Store.open(a, t.io, try dir.dir.realPathFileAlloc(t.io, ".", a), .{ .name = "parallel", .goal = case.tier }, .aarch64_macos, .{}, &m);
         const expected = try compileModule(a, &m, .native, .{});
