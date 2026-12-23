@@ -122,17 +122,9 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
         cost.flow_ns += now() - flowed;
         cost.flow_instructions += flow_meter.spent();
     }
-    if (depth == .graph) {
-        const before = q.faults.items.len;
-        switch ((try flows.stored.graph(q, d, false)).*) {
-            .family => try valued(q, d, null),
-            .fault => |f| return .{ .flow = f },
-            .refused => |r| {
-                try r.recall(q, before);
-                return r.err;
-            },
-        }
-        return .ok;
+    if (depth == .graph or try evaluated(q, d)) {
+        if (depth.opens()) kept.leave(q.db, .judge);
+        return if (try graphed(q, d)) |f| .{ .flow = f } else .ok;
     }
     std.debug.assert(depth.opens());
     const checked = try kept.take(a, q.db, .judge);
@@ -147,22 +139,32 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
     };
     switch (try flows.runWithItems(a, ts, q, cache, &checked.h, t, try types.fold.erase(ts, output), edition, true)) {
         .fault => |f| return .{ .flow = f },
-        .body => |*b| try valued(q, d, b),
+        .body => {},
     }
     cost.nodes = t.expr_ty.len + t.pat_ty.len;
     return .ok;
 }
 
-/// A constant or static without parameters has a value, whether something uses it or not. With its body at hand
-/// most need no evaluation.
-pub fn valued(q: *Database.Worker, d: Def, b: ?*const @import("flow/graph.zig").Body) !void {
-    switch (q.kind(d)) {
-        .const_, .static => {
-            if (b) |x| if (@import("flow/sure.zig").sure(q, x)) return;
-            if (q.db.above) |above| try above.judge(q, d);
+/// Whether `d` is a constant or static without parameters. It has a value, whether something uses it or not.
+pub fn evaluated(q: *Database.Worker, d: Def) !bool {
+    return switch (q.kind(d)) {
+        .const_, .static => (try q.generics(d)).count() == 0,
+        else => false,
+    };
+}
+
+/// Moves and borrows of `d`, and its value if it has one, both from the one graph that is kept.
+pub fn graphed(q: *Database.Worker, d: Def) !?flows.Fault {
+    const prior = q.faults.items.len;
+    switch ((try flows.stored.graph(q, d, false)).*) {
+        .family => |*f| if (!f.sure and try evaluated(q, d)) if (q.db.above) |above| try above.judge(q, d),
+        .fault => |f| return f,
+        .refused => |r| {
+            try r.recall(q, prior);
+            return r.err;
         },
-        else => {},
     }
+    return null;
 }
 
 /// The numbers of the variants of an enum, and the constants inside the types of an item.
