@@ -144,7 +144,15 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         },
         else => {},
     };
-    if (proj or !(try s.q.trait(tr)).flags.auto) return null;
+    if (proj) return null;
+    const flags = (try s.q.trait(tr)).flags;
+    if (!flags.auto) return null;
+    // An impl for `F<u32>` says that the fields of an `F<_>` do not decide, whatever stands there.
+    const key: query.SelfKey = .of(s.ts, t);
+    var impls = s.q.implsOf(tr, key);
+    if (key != .any) while (impls.next()) |id| if (s.sees(id)) return check(false, goal);
+    // What a field without a promise of its own is for is not known here.
+    if (flags.unsafe_ and k == .adt and (try s.q.adt(k.adt.def)).flags.unsafe_fields) return check(false, goal);
     if (lang == .freeze) switch (k) {
         .adt => |a| if ((try s.q.adt(a.def)).flags.unsafe_cell) return check(false, goal),
         .ptr, .ref => return yes,
@@ -319,7 +327,8 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         },
         inline .ptr, .ref, .pattern => |p| return try req.prove(s, p.ty),
         inline .array, .slice => |a| return try req.prove(s, a.elem),
-        .prim, .arbitrary_int, .fn_ptr, .fn_def, .err => return yes,
+        .prim => |p| return if (p == .str) try req.prove(s, try s.ts.make(.{ .slice = .{ .elem = .prim(.u8) } })) else yes,
+        .arbitrary_int, .fn_ptr, .fn_def, .err => return yes,
         .infer => return maybe,
         // Whether the type behind an `impl Trait` is `Send` is no secret.
         .alias => |a| {

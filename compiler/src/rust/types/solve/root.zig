@@ -1295,7 +1295,7 @@ pub fn Solver(comptime Q: type) type {
         }
         /// The session also holds crates that the checked one does not use. They cannot decide a goal
         /// without variables, by the orphan rules, so answers to those are still shared.
-        fn sees(s: *Self, id: Def) bool {
+        pub fn sees(s: *Self, id: Def) bool {
             const home = s.table.home orelse return true;
             return if (comptime @hasDecl(@TypeOf(s.q.*), "sees")) s.q.sees(home, id) else true;
         }
