@@ -41,6 +41,48 @@ Change a contract in its own commit, with every user ported.
 
 Test bottom-up: a construct alone, then std `core`, then leaf crates by downloads, then the rest.
 
+## Typed facts
+
+Ask for one definition by its world id, or leave it out for the package.
+
+```
+blaze world DIR --facts=type --definition crate::total
+blaze world DIR --facts=check
+blaze world DIR --facts
+```
+
+Each line is one [row](world/fact.zig) or an `unread` reason. The single key
+of `value` is the kind. For example, `{"range":{"min":0,"max":7}}` has two
+integer bounds. `place.node` is the difference from the definition's syntax
+index and `place.token` counts from its first token. Both survive shifting
+a definition in its file. Edits within that tree can renumber its nodes.
+Use `Row.key()` to follow a `because` edge. An open effect is possible.
+Derived rows report the compiler's conclusion without claiming independent proof.
+
+| Kind | What the producer observed |
+|---|---|
+| `type`, `given`, `failure` | Expression and pattern types, implicit input expressions and the error type of a checked result |
+| `argument`, `end`, `copy`, `allocation` | Lowered parameter order from zero, normal-path drops, copy operands and direct allocator calls |
+| `target`, `effect` | The direct function or selected trait provider and the effects reachable through each call |
+| `range`, `check` | Integer assignments observed by the range proof and checks removed or retained at flow |
+| `inlined`, `vector_width` | Inliner records and lane counts of optimized SSA operations under the speed goal |
+
+Only the last two kinds need optimization. With no kind, the request includes
+them. A program starts at its entry. A library starts at the selected concrete
+functions. Generic bodies have machine rows only for reached instances.
+Machine observations use the definition root because SSA lacks an exact source
+node per operation. The checked-body store keeps the front end's read dependencies.
+Machine decisions use the exact crate and dependency digest, compiler, target,
+goal and root selection. Run the filtered `rust.world typed facts` tests for
+the move, invalidation and cold versus warm comparisons.
+
+The table cannot yet say which source check survived final instruction
+selection, how many bytes a dynamic allocation requested, whether a flow
+copy became a memory transfer, or which runtime target an indirect call took.
+Ranges outside signed 128-bit endpoints are omitted. A missing row gives no
+evidence that an operation was absent. [Package kinds](/packages/code-facts/README.md)
+work over quoted code.
+
 ## Checked bodies
 
 `blaze world DIR --graphs --reached` starts with every body in the requested crate. It follows references into
