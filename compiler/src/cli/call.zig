@@ -147,6 +147,27 @@ const Param = struct {
     }
 };
 
+pub const Problem = union(enum) {
+    unknown_function: struct { name: S, near: []const S },
+    no_text: struct { name: S, parameter: ?usize = null },
+
+    fn report(problem: Problem, a: A, err: *W) !u8 {
+        switch (problem) {
+            .unknown_function => |f| {
+                try err.print("UnknownFunction: {s}", .{f.name});
+                if (f.near.len != 0) try err.print(". Try {s}", .{try std.mem.join(a, ", ", f.near)});
+                try err.writeByte('\n');
+            },
+            .no_text => |f| {
+                if (f.parameter) |i| {
+                    try err.print("NoText: parameter {d} has no name. Call {s} from code.\n", .{ i, f.name });
+                } else try err.print("NoText: {s} needs a concrete safe signature. Call it from code.\n", .{f.name});
+            },
+        }
+        return 2;
+    }
+};
+
 const Request = struct {
     io: Io,
     function: S,
@@ -176,10 +197,7 @@ const Request = struct {
                 if (near.items.len < 5) try near.append(a, word);
             }
         }
-        try err.print("UnknownFunction: {s}", .{r.function});
-        if (near.items.len != 0) try err.print(". Try {s}", .{try std.mem.join(a, ", ", near.items)});
-        try err.writeByte('\n');
-        return 2;
+        return Problem.report(.{ .unknown_function = .{ .name = r.function, .near = near.items } }, a, err);
     }
 
     fn start(r: Request, a: A, q: *Worker, c: *const Crate, d: Def, err: *W) !u8 {
@@ -190,8 +208,7 @@ const Request = struct {
         const nodes = try q.active(d, q.node(d).item_fn.params);
         const parts = q.types.items(shape.tys);
         if (sig.is_async or shape.flags.is_unsafe or parts.len != nodes.len + 1 or (try q.generics(d)).count() != 0) {
-            try err.print("NoText: {s} needs a concrete safe signature. Call it from code.\n", .{r.function});
-            return 2;
+            return Problem.report(.{ .no_text = .{ .name = r.function } }, a, err);
         }
         const runtime = try Runtime.discover(a, r.io, q, c);
         const params = try a.alloc(Param, nodes.len);
@@ -200,8 +217,7 @@ const Request = struct {
         for (nodes, params, 0..) |node, *p, i| {
             const arg = tr.as(.param, node);
             if (arg.pat == .none or tr.tag(arg.pat) != .pat_bind) {
-                try err.print("NoText: parameter {d} has no name. Call {s} from code.\n", .{ i + 1, r.function });
-                return 2;
+                return Problem.report(.{ .no_text = .{ .name = r.function, .parameter = i + 1 } }, a, err);
             }
             const name = v.word(@backingInt(tr.as(.pat_bind, arg.pat).name));
             const t = parts[i].term();
