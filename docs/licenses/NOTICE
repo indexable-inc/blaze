@@ -1,6 +1,6 @@
 blaze
 Copyright (c) 2026 Indexable, Inc. and the blaze contributors
-Licensed under MIT OR Apache-2.0 (LICENSE).
+Licensed under MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
 
 crates derived from rust-analyzer (MIT OR Apache-2.0): syntax, parser and
 syntax-tree in packages/, copyright the
