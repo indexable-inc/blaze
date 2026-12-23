@@ -456,22 +456,31 @@ const One = struct {
         try o.scan(&try glue.expand(o.a, ts, &o.solver, &body, if (given.len == 2) .shell else .whole), T.no_args);
     }
 
+    const Calls = struct {
+        one: *One,
+        args: T,
+
+        pub fn call(c: Calls, op: g.Operand) !void {
+            const o = c.one;
+            const callee = direct(o.e.ts, op) orelse return o.unknown();
+            try o.e.edges.append(o.e.a, @backingInt(try o.e.node(try o.instance(callee, c.args), o.env)));
+        }
+
+        pub fn drop(c: Calls, body: *const g.Body, x: @FieldType(g.Terminator, "drop")) !void {
+            const o = c.one;
+            const t = try o.instance(try g.placeType(o.e.ts, body.locals, body.projections, x.place), c.args);
+            try o.ended(t, if (x.shell) .shell else .whole);
+        }
+    };
+
     /// Lists what `body` calls and ends for `args`.
     fn scan(o: *One, body: *const g.Body, args: T) !void {
+        const calls: Calls = .{ .one = o, .args = args };
         const ts = o.e.ts;
         const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };
         for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
-            inline .call, .tail_call => |x| {
-                const callee = direct(ts, x.callee) orelse {
-                    o.unknown();
-                    continue;
-                };
-                try o.e.edges.append(o.e.a, @backingInt(try o.e.node(try o.instance(callee, args), o.env)));
-            },
-            .drop => |x| {
-                const t = try o.instance(try g.placeType(ts, body.locals, body.projections, x.place), args);
-                try o.ended(t, if (x.shell) .shell else .whole);
-            },
+            inline .call, .tail_call => |x| try calls.call(x.callee),
+            .drop => |x| try calls.drop(body, x),
             .assert => |x| switch (x.message) {
                 .bounds, .div_by_zero, .rem_by_zero, .resumed => if (!try certain.holds(n, x)) {
                     o.rows.yes |= bit(.panics);
