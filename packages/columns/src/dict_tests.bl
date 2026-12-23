@@ -1,0 +1,64 @@
+use crate::Dict;
+use std::{format, vec::Vec as StdVec};
+use blaze_sim::{Broke, Config, Tape};
+
+use blaze_collection_check::plant::Plant;
+use blaze_collection_check::{Failing, Why, counted, ensure, no_leaks, planted, small, step, under_every_failure};
+use blaze_typed_table::{Id, TypedId};
+struct CodeTag;
+type Code = TypedId<CodeTag>;
+
+fn dict_case(tape: &Tape) -> Result<(), Broke> {
+    let alloc = counted();
+    {
+        let mut dict: Dict<Code, u32, _> = Dict::new_in(&alloc);
+        let mut seen: StdVec<u32> = StdVec::new();
+        let distinct = 1 + small(tape, 200, "distinct");
+        for _ in 0..tape.below(300, "rows") {
+            let v = small(tape, distinct, "value");
+            let code = dict.push(v);
+            let want = match seen.iter().position(|&s| s == v) {
+                Some(at) => at,
+                None => {
+                    seen.push(v);
+                    seen.len() - 1
+                }
+            };
+            ensure(code.index() == want, || format!("the code of {v} is {code:?}, its first sight {want}"))?;
+            ensure(dict.value(code) == Some(&v), || format!("the value of code {code:?} is not {v}"))?;
+        }
+        ensure(dict.values() == seen.as_slice(), || format!("the values differ from the first sights"))?;
+        for (at, &v) in seen.iter().enumerate() {
+            ensure(dict.code_of(&v).map(Code::index) == Some(at), || format!("code_of {v} said wrong"))?;
+        }
+        ensure(dict.code_of(&distinct).is_none(), || format!("code_of a value never pushed is a code"))?;
+    }
+    no_leaks(&alloc)
+}
+
+#[test]
+fn dict_codes_values_by_first_sight() {
+    blaze_sim::check(Config::cases(300), dict_case);
+}
+
+#[test]
+fn the_oracle_catches_a_reused_code() {
+    blaze_sim::control(Config::cases(300), Plant::Clean, Plant::DictReusesCode, "first sight", |tape, p| {
+        planted(p, tape, dict_case)
+    });
+}
+
+#[test]
+fn dict_refusal_preserves_rows() -> Result<(), Broke> {
+    under_every_failure("Dict", |alloc| {
+        let mut dict: Dict<Code, u64, _> = Dict::new_in(alloc);
+        let look = |d: &Dict<Code, u64, &Failing>| (d.codes().iter().map(|c| c.to_u32()).collect::<StdVec<_>>(), StdVec::from(d.values()));
+        for n in [1u64, 2, 1, 3, 4, 5, 6, 7, 8, 9, 2, 10, 11, 12] {
+            step(&mut dict, look, |d| {
+                d.try_push(n).map_err(|r| if r.value == n { Why::from(r) } else { Why::Changed(format!("{} came back", r.value)) })
+            })?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}

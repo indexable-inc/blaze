@@ -674,6 +674,11 @@ const One = struct {
             else => return o.lose(),
         }
         if (q.langOf(f.def) == .drop_glue) return o.end(f.args);
+        // Even a driver that switches stacks without a syscall can wait.
+        if (q.langOf(f.def) == .wait_future) {
+            o.own.bits |= row.bit(.block);
+            o.own.rows.yes |= bit(.blocks);
+        }
         if (try intrinsics.find(q, f.def)) |rule| return o.intrinsic(rule, f.def, f.args);
         const said = try mono.declaration(q, f.def, false);
         if (o.e.question == .contract) {

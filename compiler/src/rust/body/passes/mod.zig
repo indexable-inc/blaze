@@ -212,6 +212,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
     var stack: std.ArrayList(Visit) = .empty;
     defer stack.deinit(a);
     try stack.append(a, .{ .e = b.value, .grant = grant });
+    for (b.contracts) |clause| if (clause.native) try stack.append(a, .{ .e = clause.condition, .grant = .{} });
     // Assembly label blocks start a safe context even inside unsafe blocks.
     for (b.exprs) |n| if (n == .asm_) {
         for (n.asm_.operands) |operand| if (operand == .label) {
@@ -663,7 +664,15 @@ fn privacy(c: anytype, t: *const typed.Typed) !?Fault {
                 for (adt.variants[0].fields) |field| {
                     // A union is made from one field. The others need no value, so nothing names them.
                     if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) if (adt.kind == .union_ and q.name(field) != b.list(x.fields)[0].name) continue;
-                    if (!try @import("../visibility.zig").visible(q, field, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_member };
+                    if (!try @import("../visibility.zig").visible(q, field, b.owner)) {
+                        var fault: typed.Fault = .{ .origin = b.expr_origins[i], .code = .private_member };
+                        if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) {
+                            fault.name = q.name(field);
+                            fault.member = true;
+                            fault.record_owner = q.name(r.item.def);
+                        }
+                        return fault;
+                    }
                 }
                 continue;
             },
