@@ -37,7 +37,7 @@
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
-This installs `0.20261202.0`, for macOS on Apple silicon and Linux on ARM64. There is no build for Linux x86-64 or Windows yet. The canary channel names the same release today. [More about installing](docs/install.md).
+This installs `0.20261222.0`, for macOS on Apple silicon and for Linux on ARM64 and x86-64. There is no build for Windows yet. [More about installing](docs/install.md).
 
 ## <img src="docs/brand/fire/edit.svg" width="24" height="24" alt=""> The edit loop
 
@@ -53,7 +53,7 @@ Blaze caches work for each Rust item, such as a function or a type. After an edi
 
 `blaze build -o app` writes a runnable JIT executable.
 
-**What to expect from `0.20261202.0`.** It checks, runs and tests small programs on macOS, and checks and runs them on Linux ARM64, where `blaze test` fails. On macOS it builds and runs ripgrep 14.1.1. But `blaze check` and `blaze test` fail on ripgrep there, because this release refuses the `unsafe` code in `serde_derive`. Expect the same in other projects that depend on `serde_derive`. On Linux ARM64 it cannot check, build or run ripgrep, or any project that has a build script it must run as a native program: it asks for the macOS SDK.
+**What to expect from `0.20261222.0`.** It checks, runs, builds and tests small programs on macOS and on Linux. On macOS it also checks and runs ripgrep 14.1.1. On Linux it cannot yet check or run ripgrep, or any project with a build script that it must run as a native program. [What works today](docs/install.md#what-works-today) has the table.
 
 ## <img src="docs/brand/fire/speed.svg" width="24" height="24" alt=""> Rebuild times
 

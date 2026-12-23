@@ -879,6 +879,8 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
     const body = try s.block();
     var own: []const g.Local = &.{};
     var map: @TypeOf(s.map) = .empty;
+    // The locals of the guard. Each way uses the same, so that the arm finds what a `let` in the guard binds.
+    var held: ?struct { from: u32, to: u32 } = null;
     while (true) {
         const more = ways.next();
         const miss = if (more) try s.block() else no;
@@ -904,11 +906,17 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
         const success = try s.block();
         const failure = try s.block();
         const before = s.active.items.len;
+        const outer = s.again;
+        if (held) |h| s.again = .{ .at = h.from, .end = h.to };
+        const from: u32 = if (s.again) |r| r.at else @intCast(s.locals.items.len);
         try condition(s, guard, success, failure, null, 0);
+        const to: u32 = if (s.again) |r| r.at else @intCast(s.locals.items.len);
+        if (held) |h| {
+            if (to != h.to) return error.LoweringDiffers;
+            s.again = outer;
+        } else held = .{ .from = from, .to = to };
         // What a `let` in the guard binds and borrows lives on in the arm.
         const kept = try s.a.dupe(g.Local, s.active.items[before..]);
-        // Each way would leave its own.
-        if (several and kept.len != 0) return error.GapOrPatternGuard;
         s.active.shrinkRetainingCapacity(before);
         s.start(failure);
         try s.deaths(mark, go);

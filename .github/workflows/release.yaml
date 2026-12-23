@@ -96,7 +96,7 @@ jobs:
           for file in out/*.tar.gz; do put "$file" "v$VERSION/${file#out/}"; done
           # Last: a version exists when its checksums do.
           put out/SHA256SUMS "v$VERSION/SHA256SUMS"
-          gh release create "v$VERSION" --title "blaze $VERSION" --target "$GITHUB_SHA" --generate-notes --prerelease out/*
+          gh release create "v$VERSION" --title "blaze $VERSION" --target "$GITHUB_SHA" --notes "All changes: https://github.com/$GH_REPO/compare/$(gh release list --limit 1 --json tagName -q '.[0].tagName')...v$VERSION" --prerelease out/*
 
   install:
     needs: publish

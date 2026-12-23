@@ -413,7 +413,32 @@ fn listed(s: anytype, g: Term, tr: Def, t: Term) anyerror!Result {
             if (r.status != .yes and r.status != .ambiguous) return r;
         }
     }
-    return root.yes;
+    return try agrees(s, tr, s.ts.field(g, .is_trait, .args), t, 0) orelse root.yes;
+}
+
+/// `trait T: X<Y = <Self as X>::Z>` has no object `dyn T<Y = u8, Z = u16>`, though each is listed. Null: no fault.
+fn agrees(s: anytype, tr: Def, args: Term, t: Term, depth: u32) anyerror!?Result {
+    if (depth == 128) return error.BoundOverflow;
+    const object_ = s.ts.get(t).dynamic;
+    for (s.ts.items(object_.preds)) |p| {
+        if (s.ts.tag(p.term()) == .exists_projection) break;
+    } else return null;
+    for (try s.q.superPredicates(tr)) |pred| switch (s.ts.get(pred)) {
+        .is_trait => |x| if (x.regions == 0 and x.polarity == .positive and x.trait != tr) {
+            if (try agrees(s, x.trait, try fold.subst(s.ts, x.args, args), t, depth + 1)) |r| return r;
+        },
+        .is_projection => |x| if (x.regions == 0) for (s.ts.items(object_.preds)) |p| {
+            if (s.ts.tag(p.term()) != .exists_projection or s.ts.field(p.term(), .exists_projection, .def) != x.def) continue;
+            const own = s.ts.get(try root.instantiate(s, try existential(s, t, p.term(), object_.regions), true)).is_projection;
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            if (!try relate.eq(s.table, own.args, try s.asCompared(try fold.subst(s.ts, x.args, args)))) continue;
+            var term = try s.asCompared(try fold.subst(s.ts, x.term.term(), args));
+            if ((try s.normalize(&term)).status == .yes and !try relate.eq(s.table, own.term.term(), term)) return root.no(try fold.subst(s.ts, pred, args));
+        },
+        else => {},
+    };
+    return null;
 }
 
 fn above(s: anytype, tr: Def, super: Def) anyerror!bool {

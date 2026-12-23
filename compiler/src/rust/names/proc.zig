@@ -341,7 +341,8 @@ const Writer = struct {
     fn comment(w: *Writer, i: usize) error{ OutOfMemory, UndecidedMacroInput }!Symbol {
         const text = w.c.texts.getPtr(w.buffer) orelse return error.UndecidedMacroInput;
         const bytes = text.bytes orelse return error.UndecidedMacroInput;
-        return w.v.symbols.intern(@import("../syntax/source.zig").comment(bytes, w.v.tokens.starts.?.at(i)));
+        const source = @import("../syntax/source.zig");
+        return source.intern(w.c.work, w.v.symbols, source.comment(bytes, w.v.tokens.starts.?.at(i)));
     }
 
     fn upto(w: *Writer, end: u32) !void {

@@ -513,7 +513,11 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
         },
         .no => {
             const failed = if (result.failed != null and result.failed.? != g.pred) result.failed.? else T.err;
-            if (c.ts.tag(g.pred) != .is_projection) return c.fault(g.at, .unsatisfied_bound, g.pred, failed);
+            if (c.ts.tag(g.pred) != .is_projection) {
+                // An impl asks for another value than the one there is.
+                if (failed != T.err and c.ts.tag(failed) == .is_projection) return c.fault(g.at, .projection_mismatch, failed, .err);
+                return c.fault(g.at, .unsatisfied_bound, g.pred, failed);
+            }
             const p = c.ts.get(g.pred).is_projection;
             const tr = c.q.parent(p.def) orelse return error.MissingProjectionParent;
             // Without the trait there is no value to disagree with.

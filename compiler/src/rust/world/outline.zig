@@ -62,6 +62,8 @@ pub const Outline = struct {
     definitions: []Definition = &.{},
     by_def: Map(Def, u32) = .empty,
     unread: std.ArrayList(Unread) = .empty,
+    /// What `cfg` turned off, in `Outline.files`. Its words mean nothing.
+    off: std.ArrayList(struct { file: u32, extent: Extent }) = .empty,
 
     /// Files are shown from `dir`. `a` keeps all of it.
     pub fn of(a: A, c: *const Crate, dir: S, read: Read) !Outline {
@@ -74,7 +76,6 @@ pub const Outline = struct {
         for (rows.items(.place), 0..) |place, i| {
             const d = try Def.init(c.options.id, @intCast(i));
             const kind = id.kindOf(c, d) orelse continue;
-            if (place.node == .none) return error.ItemWithoutPlace;
             const x = try extent.of(scratch.allocator(), c.ast(place.buffer), c.view(place.buffer), place.node);
             _ = scratch.reset(.retain_capacity);
             try found.append(a, .{ .id = try o.names.get(d), .kind = kind, .name = nameOf(c, d), .def = d, .place = place, .extent = x });
@@ -123,6 +124,8 @@ pub const Outline = struct {
         for (o.homes, c.sources(), 0..) |*home, *source, i| {
             home.* = .{};
             const b: ids.Buffer = @fromBackingInt(@as(u32, @intCast(i)));
+            // Its own `#![cfg]` turned the file off.
+            if (source.from == .file and c.owners.get(.{ .buffer = b, .node = rootOf(c.ast(b)) }) == null) continue;
             if (c.texts.getPtr(b)) |text| if (source.from == .file or paths.below(dir, text.file) != null) {
                 home.file = 0;
                 try files.append(o.a, .{ .path = try paths.slashed(o.a, try paths.shown(o.a, dir, text.file)), .bytes = try text.read(o.a, read), .buffer = b });
@@ -200,6 +203,7 @@ pub const Outline = struct {
                     const maker = for (attributes) |token| {
                         if (x.extent.holds(token)) break token;
                     } else {
+                        if (c.inactive.contains(x.place)) try o.off.append(o.a, .{ .file = @intCast(file), .extent = x.extent });
                         try o.unread.append(o.a, .{ .id = name, .why = if (c.inactive.contains(x.place)) "cfg off" else "not reached", .file = @intCast(file), .span = o.span(f.buffer, x.extent) });
                         continue;
                     };
@@ -273,7 +277,7 @@ pub const Outline = struct {
         for (o.homes, c.sources(), inside, 0..) |*home, *source, *list, i| {
             const b: ids.Buffer = @fromBackingInt(@as(u32, @intCast(i)));
             switch (source.from) {
-                .file => home.base = o.index(c.owners.get(.{ .buffer = b, .node = rootOf(c.ast(b)) }) orelse return error.FileWithoutModule),
+                .file => home.base = o.index(c.owners.get(.{ .buffer = b, .node = rootOf(c.ast(b)) }) orelse c.table.root),
                 .call => |at| {
                     const token = @backingInt(c.ast(at.buffer).token(at.node));
                     home.base = o.owner(at.buffer, token);

@@ -25,6 +25,8 @@ const Mark = struct {
     const several = unknown - 2;
     /// Only the types of a body can say.
     const typed = unknown - 3;
+    /// `cfg` turned it off.
+    const off = unknown - 4;
 };
 
 pub const Uses = struct {
@@ -47,6 +49,7 @@ pub const Uses = struct {
             try u.word(x.place.buffer, @backingInt(name), x.def);
         };
         for (0..o.homes.len) |i| try u.buffer(@fromBackingInt(@as(u32, @intCast(i))));
+        for (o.off.items) |x| @memset(marks[x.file][x.extent.first..x.extent.end], Mark.off);
         return u;
     }
 
@@ -165,6 +168,7 @@ pub const Uses = struct {
         const at = u.identifier(b, token) orelse return;
         const mark = if (d) |x| if (named(u.o.c, x)) |item| try u.number(item) else Mark.nothing else Mark.nothing;
         const slot = &u.marks[u.o.homes[@backingInt(at.buffer)].file][at.token];
+        if (slot.* == Mark.off) return;
         slot.* = if (slot.* == Mark.unknown or slot.* == Mark.typed or slot.* == mark) mark else Mark.several;
     }
 
@@ -202,12 +206,13 @@ pub const Uses = struct {
     }
 
     /// What the word at a token of a file means. `unknown` where nothing said.
-    pub fn meaning(u: *const Uses, file: u32, token: u32) union(enum) { unknown, several, typed, nothing, item: Def } {
+    pub fn meaning(u: *const Uses, file: u32, token: u32) union(enum) { unknown, several, typed, nothing, off, item: Def } {
         return switch (u.marks[file][token]) {
             Mark.unknown => .unknown,
             Mark.several => .several,
             Mark.typed => .typed,
             Mark.nothing => .nothing,
+            Mark.off => .off,
             else => |n| .{ .item = u.targets.items[n] },
         };
     }

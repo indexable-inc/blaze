@@ -538,10 +538,10 @@ const Writer = struct {
         while (i < seen.count()) : (i += 1) {
             const id = seen.keys()[i];
             const image = queue.pool.image(id);
-            if (image.function) |key| {
+            if (image.function()) |key| {
                 _ = try w.function(key);
                 try w.address(key);
-            } else if (image.vtable) |view| {
+            } else if (queue.pool.view(image)) |view| {
                 try w.table(.{ .source = view.table.key.source, .interface = view.table.key.interface });
             } else if (queue.pool.owners.get(id)) |d| {
                 if (!w.named.contains(id)) try w.static(d);
@@ -620,8 +620,8 @@ const Writer = struct {
 
     fn target(w: *Writer, id: constants.ImageId) !Datum.Target {
         const image = w.queue.pool.image(id);
-        if (image.function) |key| return .{ .function = key };
-        if (image.vtable) |view| return .{ .table = .{ .need = w.tables.get(view.table.offset - view.table.before) orelse return error.InvalidRecord, .before = view.before } };
+        if (image.function()) |key| return .{ .function = key };
+        if (w.queue.pool.view(image)) |view| return .{ .table = .{ .need = w.tables.get(view.table.offset - view.table.before) orelse return error.InvalidRecord, .before = view.before } };
         if (w.named.get(id)) |at| return .{ .need = at };
         return .{ .datum = try w.datum(id) };
     }

@@ -111,7 +111,8 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
     for (params[0..count], 0..) |param, i| {
         const input = switch (tr.get(param)) {
             .param_self => |p| blk: {
-                if (i != 0) return q.fail(d, "misplaced receiver");
+                // Only an impl and a trait have a `Self` that it can lead to.
+                if (i != 0 or q.kind(d) != .assoc_fn) return q.fail(d, "misplaced receiver");
                 has_self = true;
                 const base = try lower.lower(q, d, c, p.ty);
                 if (p.by_ref == .yes) {

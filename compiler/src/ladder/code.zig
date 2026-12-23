@@ -272,8 +272,12 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         counts.offered = coverage.offered;
         counts.compile_time = coverage.compile_time;
         counts.panicking = coverage.panicking;
-        const spent = try a.alloc(Spent, coverage.spent.items.len);
-        for (spent, coverage.spent.items) |*to, from| to.* = .{ .def = from.def, .rung = .code, .instructions = from.instructions };
+        const spent = try a.alloc(Spent, coverage.spent.count());
+        var functions = coverage.spent.iterator();
+        for (spent) |*to| {
+            const f = functions.next().?;
+            to.* = .{ .def = f.key_ptr.*, .rung = .code, .instructions = f.value_ptr.instructions, .n = f.value_ptr.instances };
+        }
         try keys.dearest(keep, a, &r.costs, spent);
         // Instances of one function that fail alike are one row.
         var rows: std.AutoArrayHashMapUnmanaged(struct { def: Def, reason: [*]const u8, len: usize, step: mono.Step }, ledger.Row) = .empty;

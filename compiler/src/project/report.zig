@@ -14,24 +14,36 @@ const Line = struct {
     file: S,
     spot: ?names.Spot,
 
-    fn before(_: void, x: Line, y: Line) bool {
-        switch (std.mem.order(u8, x.file, y.file)) {
-            .lt => return true,
-            .gt => return false,
-            .eq => {},
-        }
-        const a = if (x.spot) |s| s.offset else 0;
-        const b = if (y.spot) |s| s.offset else 0;
-        if (a != b) return a < b;
-        const left = @backingInt(std.meta.activeTag(x.fault.cause));
-        const right = @backingInt(std.meta.activeTag(y.fault.cause));
-        if (left != right) return left < right;
-        return std.mem.lessThan(u8, x.fault.reason, y.fault.reason);
+    /// Which cause it is, and where.
+    fn order(x: Line, y: Line) std.math.Order {
+        const file = std.mem.order(u8, x.file, y.file);
+        if (file != .eq) return file;
+        const place = std.math.order(if (x.spot) |s| s.offset else 0, if (y.spot) |s| s.offset else 0);
+        if (place != .eq) return place;
+        const cause = std.math.order(@backingInt(std.meta.activeTag(x.fault.cause)), @backingInt(std.meta.activeTag(y.fault.cause)));
+        return if (cause != .eq) cause else std.mem.order(u8, x.fault.reason, y.fault.reason);
     }
 
-    /// The same source can be built twice, as a dependency and for a build script.
+    /// Of several that are the same the first is shown, so nothing that is shown may depend on which was found first.
+    fn before(_: void, x: Line, y: Line) bool {
+        const first = x.order(y);
+        if (first != .eq) return first == .lt;
+        for ([_][2]S{ .{ x.fault.left, y.fault.left }, .{ x.fault.right, y.fault.right } }) |two| {
+            // The shortest type says it best.
+            if (two[0].len != two[1].len) return two[0].len < two[1].len;
+            const text = std.mem.order(u8, two[0], two[1]);
+            if (text != .eq) return text == .lt;
+        }
+        const codes = std.mem.order(u16, x.fault.codes, y.fault.codes);
+        if (codes != .eq) return codes == .lt;
+        const a = x.spot orelse return false;
+        const b = y.spot orelse return false;
+        return if (a.len != b.len) a.len < b.len else !a.expanded and b.expanded;
+    }
+
+    /// The same source can be built twice, as a dependency and for a build script, and a macro can make one fault often.
     fn same(x: Line, y: Line) bool {
-        return !before({}, x, y) and !before({}, y, x);
+        return x.order(y) == .eq;
     }
 };
 
@@ -208,6 +220,8 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .no_module => return w.print("`{s}` is no module, and only a module can see an item", .{f.reason}),
             .dependent_parameter => return w.print("the type of a constant parameter cannot name `{s}`, another parameter", .{f.reason}),
             .module_arguments => return w.print("`{s}` is a module here, which takes no generic arguments", .{f.reason}),
+            .parameter_pattern => return w.writeAll("a function without a body only names its parameters: write `name` or `_` here"),
+            .dotted_range => return w.writeAll("since edition 2021 a range pattern is written with `..=`"),
             .needless_visibility => return w.writeAll("nothing decides who sees this but the item that it belongs to: remove the `pub`"),
             .lifetime_name => return w.print("a lifetime parameter cannot be called `{s}`", .{f.reason}),
             .unrelated_module => return w.print("`{s}` is not around this item, so the item cannot be visible only there", .{f.reason}),
@@ -219,6 +233,14 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .duplicate => return w.print("`{s}` is defined more than once", .{f.reason}),
             .missing_file => return w.print("there is no file for this module ({s})", .{f.reason}),
             .recursion_limit => return w.print("this expands without an end in sight ({s})", .{f.reason}),
+            .malformed_attribute => return w.print("`{s}` takes other arguments than these", .{f.reason}),
+            .attribute_arguments => return w.print("`{s}` does not take this argument", .{f.reason}),
+            .attribute_count => return w.print("`{s}` takes exactly one argument", .{f.reason}),
+            .attribute_twice => return w.print("`{s}` gives an argument twice", .{f.reason}),
+            .attribute_alignment => return w.print("`{s}` asks for an alignment that is no power of two up to 2^29", .{f.reason}),
+            .attribute_reason => return w.print("`{s}` has something after its reason, which comes last", .{f.reason}),
+            .attribute_since => return w.print("`{s}` does not say since when", .{f.reason}),
+            .attribute_feature => return w.print("`{s}` does not name its feature", .{f.reason}),
             .invalid_attribute => return w.print("this attribute is not valid here ({s})", .{f.reason}),
             .feature_gate => return w.print("this is not stable: add `#![feature({s})]` to the crate", .{f.reason}),
             .missing_library => return w.print("its build script makes this only with {s}, which is not on this machine", .{f.reason}),
@@ -286,6 +308,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .naked_body => return w.writeAll("the body of a naked function is one `naked_asm!` and nothing else"),
                 .naked_attribute => return w.writeAll("this function has an attribute that a naked function cannot have"),
                 .object_return => return w.writeAll("a function cannot return a trait object by value: its size is not known"),
+                .unsized_move => return w.print("a value of type `{s}` cannot be moved: its size is not known", .{l}),
                 .missing_else => return w.writeAll("this `if` needs an `else`: a value is expected here"),
                 .missing_return_value => return w.writeAll("this `return` needs a value"),
                 .return_outside_function => return w.writeAll("this needs a function or a closure to leave, and a constant, a static, a length and a discriminant are neither"),
@@ -464,5 +487,18 @@ test "project. a bound that does not hold is told with the one that it comes dow
         var w: Io.Writer = .fixed(&buffer);
         try sentence(&w, .{ .cause = .{ .typed = .unsatisfied_bound }, .state = .wrong, .reason = "", .at = null, .left = row[0], .right = row[1] });
         try std.testing.expectEqualStrings(row[2], w.buffered());
+    }
+}
+
+test "project. of one fault that a macro makes several times the same one is shown in every order" {
+    const types = [_]S{ "&Map<(T1, T2)>", "&Map<(T1,)>", "&Map<(T1, T2, T3)>", "&Map<(T0,)>" };
+    var faults: [types.len]check.Fault = undefined;
+    for (&faults, types) |*f, left| f.* = .{ .cause = .{ .typed = .no_method }, .state = .wrong, .reason = "no_method", .at = null, .left = left };
+    for (0..types.len) |turn| {
+        var lines: [types.len]Line = undefined;
+        for (&lines, 0..) |*line, i| line.* = .{ .fault = &faults[(i + turn) % types.len], .file = "a.rs", .spot = null };
+        const shown = try sorted(&lines);
+        try std.testing.expectEqual(1, shown.len);
+        try std.testing.expectEqualStrings("&Map<(T0,)>", shown[0].fault.left);
     }
 }

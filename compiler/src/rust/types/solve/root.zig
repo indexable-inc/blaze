@@ -287,10 +287,10 @@ const Cycle = enum { fails, passes, holds };
 const Frame = struct { key: Term, cycle: Cycle, above: ?*const Frame };
 /// A goal that holds if the goal at `low` of the stack does, which is not proved to the end yet.
 const Rewriting = struct { alias: Term, depth: usize, up: ?*const Rewriting };
-const Held = struct { low: usize, regional: bool, reads: Set };
-const Trial = struct { value: Term, turns: u128, regional: bool };
+const Held = struct { origin: Ref, low: usize, regional: bool, reads: Set };
+const Trial = struct { origin: Ref, value: Term, turns: u128, regional: bool };
 /// A goal that had no answer while the goals at `turns` were open, for one version of the variables.
-const Stuck = struct { turns: u128, version: u64, reads: Set };
+const Stuck = struct { origin: Ref, turns: u128, version: u64, reads: Set };
 const settled = std.math.maxInt(usize);
 const Canonical = struct {
     ts: ty.Types,
@@ -509,8 +509,6 @@ pub fn Solver(comptime Q: type) type {
                 }
                 if (hit == rejected) return no(g);
             }
-            const making: ?Making = if (s.depth == 0) .start(s.q, s.cache) else null;
-            defer if (making) |m| m.end();
             if (s.depth == 0) {
                 s.remaining = s.goal_limit;
                 try s.table.newSearch();
@@ -521,12 +519,14 @@ pub fn Solver(comptime Q: type) type {
             // work doubles or worse with every adapter.
             const again: ?Term = if (s.trace != null) null else if (global) g else try s.answerKey(g);
             if (again) |k2| if (s.table.proof(k2)) |found| if (try s.same(k2, found.goal, g)) {
+                recording.met(s.q, found.origin);
                 try s.table.oweAgain(found);
                 s.regional = s.regional or found.regional;
                 return yes;
             };
             if (again) |k2| if (s.table.answer(k2)) |found| {
                 if (found.status != .yes or try s.same(k2, found.goal, g)) {
+                    recording.met(s.q, found.origin);
                     try s.askedAbout(found.reads);
                     s.regional = s.regional or found.regional;
                     return switch (found.status) {
@@ -555,12 +555,16 @@ pub fn Solver(comptime Q: type) type {
             const own = open and s.table.loops.items.items.len == 0 and (!global or s.table.closures.count() + s.table.coroutines.count() != 0);
             const view: infer.View = .{ .env = if (s.env.isLocal()) null else s.env, .cache = s.cache };
             const own_key = if (own) try s.ownForm(g, g) else g;
-            if (shared) if (s.table.form(key, view)) |status| return switch (status) {
-                .yes => yes,
-                .no => no(g),
-                .ambiguous => ambiguous,
+            if (shared) if (s.table.form(key, view)) |found| {
+                recording.met(s.q, found.origin);
+                return switch (found.status) {
+                    .yes => yes,
+                    .no => no(g),
+                    .ambiguous => ambiguous,
+                };
             };
             if (own) if (s.table.localForm(own_key, view)) |found| if (found.goal == own_key or try s.replay(g, found.goal)) {
+                recording.met(s.q, found.origin);
                 try s.askedAbout(found.reads);
                 if (found.regional) {
                     s.regional = true;
@@ -576,9 +580,13 @@ pub fn Solver(comptime Q: type) type {
             if (own and s.stuck.count() != 0) if (s.stuck.get(own_key)) |found| if (found.version == version and s.unknownAbove()) {
                 s.cycles +%= 1;
                 s.turns |= found.turns;
+                recording.met(s.q, found.origin);
                 try s.askedAbout(found.reads);
                 return ambiguous;
             };
+            // Of its own: the answer is kept for others, who read no more than it did.
+            const making: Making = .start(s.q, s.cache);
+            defer making.end();
             const cycle: Cycle = switch (s.ts.get(g)) {
                 .is_trait => |p| blk: {
                     const f = (try s.q.trait(p.trait)).flags;
@@ -613,6 +621,7 @@ pub fn Solver(comptime Q: type) type {
             if (global and cycle == .holds) if (s.held.get(g)) |known| if (known.low >= proves) {
                 s.cycles +%= 1;
                 s.low = @min(s.low, known.low);
+                recording.met(s.q, known.origin);
                 try s.askedAbout(known.reads);
                 s.regional = s.regional or known.regional;
                 return yes;
@@ -713,14 +722,14 @@ pub fn Solver(comptime Q: type) type {
                 if (global and cycle == .holds and !indebted) {
                     // One that is there could not be used here, but still can where it was found.
                     const kept = try s.held.getOrPut(s.table.a, g);
-                    if (!kept.found_existing) kept.value_ptr.* = .{ .low = s.low, .regional = regional, .reads = s.asked };
+                    if (!kept.found_existing) kept.value_ptr.* = .{ .origin = recording.origin(s.q), .low = s.low, .regional = regional, .reads = s.asked };
                 }
             }
             s.turns &= ~own_bit;
             // Without a cycle the table keeps the answer, and what asked can be kept too.
             if (own and result.status == .ambiguous and s.low == settled and before != s.cycles) {
                 waits = s.turns;
-                try s.stuck.put(s.table.a, own_key, .{ .turns = s.turns, .version = version, .reads = s.asked });
+                try s.stuck.put(s.table.a, own_key, .{ .origin = recording.origin(s.q), .turns = s.turns, .version = version, .reads = s.asked });
             }
             // Without an answer nothing is kept: a coinductive goal above may still give one.
             if (closed) switch (result.status) {
@@ -751,11 +760,11 @@ pub fn Solver(comptime Q: type) type {
                 };
                 const goal = if (status == .yes) try s.table.resolve(g) else g;
                 if (shared and independent and !indebted and !regional and goal == g) {
-                    try s.table.rememberForm(key, status, view);
+                    try s.table.rememberForm(key, status, view, recording.origin(s.q));
                 } else {
                     if (own and !indebted and version == s.table.version.id)
-                        try s.table.rememberLocalForm(own_key, .{ .goal = try s.ownForm(g, goal), .status = status, .reads = s.asked, .regional = regional, .inner = inner, .view = view });
-                    if (!(indebted and independent and status == .yes and !s.env.isLocal() and try s.table.rememberProof(k2, goal, regional, snap.owed))) try s.table.remember(.{ .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = s.asked });
+                        try s.table.rememberLocalForm(own_key, .{ .origin = recording.origin(s.q), .goal = try s.ownForm(g, goal), .status = status, .reads = s.asked, .regional = regional, .inner = inner, .view = view });
+                    if (!(indebted and independent and status == .yes and !s.env.isLocal() and try s.table.rememberProof(k2, goal, regional, snap.owed, recording.origin(s.q)))) try s.table.remember(.{ .origin = recording.origin(s.q), .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = s.asked });
                 }
             };
             return result;
@@ -1185,12 +1194,13 @@ pub fn Solver(comptime Q: type) type {
             if (closed) if (s.trials.get(original)) |known| {
                 s.cycles +%= 1;
                 s.turns |= known.turns;
+                recording.met(s.q, known.origin);
                 s.regional = s.regional or (known.regional and known.value != original);
                 t.* = known.value;
                 return yes;
             };
-            const making: ?Making = if (s.depth == 0) .start(s.q, s.cache) else null;
-            defer if (making) |m| m.end();
+            const making: Making = .start(s.q, s.cache);
+            defer making.end();
             const outside = s.regional;
             s.regional = false;
             defer s.regional = s.regional or outside;
@@ -1271,7 +1281,7 @@ pub fn Solver(comptime Q: type) type {
                         slot.put(if (s.regional) k | regional_bit else k, value);
                         s.cache.made(s.q, .forms, s.cache.formAt(k));
                     } else if (s.turns != 0 and s.low == settled) {
-                        try s.trials.put(s.table.a, original, .{ .value = value, .turns = s.turns, .regional = s.regional });
+                        try s.trials.put(s.table.a, original, .{ .origin = recording.origin(s.q), .value = value, .turns = s.turns, .regional = s.regional });
                     };
                     if (value == t.*) s.regional = false;
                     t.* = value;

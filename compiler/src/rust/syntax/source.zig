@@ -22,13 +22,13 @@ const Columns = struct {
         c.n += 1;
     }
 
-    fn comments(c: *Columns, syms: *symbols.Symbols, bytes: []const u8, offset: usize, docs: Docs) A.Error!void {
+    fn comments(c: *Columns, scratch: A, syms: *symbols.Symbols, bytes: []const u8, offset: usize, docs: Docs) A.Error!void {
         var it: Comments = .{ .bytes = bytes };
         while (it.next()) |x| switch (x.kind) {
             .plain => {},
             .open => c.put(offset + x.start, .invalid, try syms.intern(bytes[x.start..])),
             .outer, .inner => {
-                const text: ids.Symbol = if (docs == .spelled) try syms.intern(comment(bytes, x.start)) else .empty;
+                const text: ids.Symbol = if (docs == .spelled) try intern(scratch, syms, comment(bytes, x.start)) else .empty;
                 c.put(offset + x.start, if (x.kind == .inner) .doc_inner else .doc_outer, text);
             },
         };
@@ -73,6 +73,14 @@ pub fn comment(bytes: []const u8, start: usize) []const u8 {
     return tail[0 .. end - @intFromBool(tail[end - 1] == '\r')];
 }
 
+/// The symbol of a token's text. Rust reads `\r\n` in a file as `\n`; places keep counting the bytes of the file.
+pub fn intern(scratch: A, syms: *symbols.Symbols, text: []const u8) A.Error!ids.Symbol {
+    if (std.mem.find(u8, text, "\r\n") == null) return syms.intern(text);
+    const own = try std.mem.replaceOwned(u8, scratch, text, "\r\n", "\n");
+    defer scratch.free(own);
+    return syms.intern(own);
+}
+
 // Repeated identifiers within one buffer need no shard lock. Store offsets
 // into this buffer only, and verify every candidate against the full spelling.
 const Recent = struct {
@@ -80,13 +88,13 @@ const Recent = struct {
     entries: [512]Entry = undefined,
     occupied: std.StaticBitSet(512) = .empty,
 
-    fn intern(self: *Recent, syms: *symbols.Symbols, bytes: []const u8, start: u32, len: u32) A.Error!ids.Symbol {
+    fn intern(self: *Recent, scratch: A, syms: *symbols.Symbols, bytes: []const u8, start: u32, len: u32) A.Error!ids.Symbol {
         const spelling = bytes[start..][0..len];
-        if (len == 0 or len > 64) return syms.intern(spelling);
+        if (len == 0 or len > 64) return @import("source.zig").intern(scratch, syms, spelling);
         const slot = (len * 31 + @as(u32, spelling[0]) * 17 + spelling[len - 1]) & 511;
         const entry = &self.entries[slot];
         if (self.occupied.isSet(slot) and entry.len == len and std.mem.eql(u8, spelling, bytes[entry.start..][0..len])) return entry.symbol;
-        const symbol = try syms.intern(spelling);
+        const symbol = try @import("source.zig").intern(scratch, syms, spelling);
         entry.* = .{ .start = start, .len = len, .symbol = symbol };
         self.occupied.set(slot);
         return symbol;
@@ -120,7 +128,7 @@ pub fn lexInto(keep: A, scratch: A, syms: *symbols.Symbols, bytes: []const u8, e
 
     var recent: Recent = .{};
     for (tags, starts, lens) |tag, start, len| {
-        if (start > end + 1) try c.comments(syms, bytes[end..start], end, docs);
+        if (start > end + 1) try c.comments(scratch, syms, bytes[end..start], end, docs);
         end = start + len;
         const raw = bytes[start..end];
         // A tuple field followed by a spaced method call lexes as ". 0.".
@@ -134,7 +142,7 @@ pub fn lexInto(keep: A, scratch: A, syms: *symbols.Symbols, bytes: []const u8, e
         else if (tag == .raw_ident)
             try syms.intern(raw[2..])
         else if (tag != .eof and @backingInt(tag) < @backingInt(lexer.TokenTag.kw_as))
-            try recent.intern(syms, bytes, start, len)
+            try recent.intern(scratch, syms, bytes, start, len)
         else
             .empty;
         c.put(start, @fromBackingInt(@backingInt(tag)), text);
@@ -216,4 +224,10 @@ test "rust.syntax source recovers docs and preserves spelling" {
     try t.expectEqual(ts.text.at(2), ts.text.at(4));
     try t.expectEqualStrings("'a", s.get(ts.text.at(3)));
     try t.expectEqual(src.len, ts.starts.?.at(ts.tags.len - 1));
+
+    const long = &@as([70]u8, @splat('x'));
+    const windows = "/** a\r\n b */\"a\r\nb\\r\" r#\"" ++ long ++ "\r\n\"# b";
+    const read = try lex(a, s, windows, .rust2021);
+    for ([_][]const u8{ "/** a\n b */", "\"a\nb\\r\"", "r#\"" ++ long ++ "\n\"#", "b" }, 0..) |want, i| try t.expectEqualStrings(want, s.get(read.text.at(i)));
+    try t.expectEqual(windows.len - 1, read.starts.?.at(3));
 }
