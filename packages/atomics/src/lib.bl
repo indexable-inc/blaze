@@ -8,6 +8,7 @@
 //! | [`Flag`] | "it happened", and what was written before it | release set, acquire read |
 //! | [`PublishOnce`] | a value set once and read many times, never waiting | acquire/release on its state |
 //! | [`Slot`] | move one value at a time between threads | release and acquire in each direction |
+//! | [`Snapshot`] | read a whole byte array or detect a concurrent replacement | sequence lock |
 //! | [`Seq`] | a sequence number that publishes what came before each step | acquire/release |
 //!
 //! None of them waits: a reader that wants to wait for a flag or a value waits on a `blaze_runtime::sync::Chan`
@@ -22,6 +23,8 @@
 
 mod publication;
 mod slot;
+mod snapshot;
+pub use snapshot::{Snapshot, WriteRefused};
 pub use slot::Slot;
 #[cfg(test)]
 mod tests;

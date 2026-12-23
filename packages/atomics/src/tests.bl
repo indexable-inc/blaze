@@ -119,6 +119,18 @@ mod sharing {
     }
 
     #[test]
+    fn a_torn_pair_never_escapes() {
+        all(|| {
+            let cell = Arc::new(crate::Snapshot::new([0, 255]));
+            let writer = Arc::clone(&cell);
+            let child = thread::spawn(move || writer.replace(&[255, 0]));
+            assert!(matches!(cell.read(), None | Some([0, 255]) | Some([255, 0])));
+            assert_eq!(child.join().unwrap(), Ok(()));
+            assert_eq!(cell.read(), Some([255, 0]));
+        });
+    }
+
+    #[test]
     fn publication_is_complete_and_permanent() {
         all(|| {
             let cell = Arc::new(PublishOnce::new());
