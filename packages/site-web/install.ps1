@@ -129,7 +129,10 @@ function Install-Blaze {
         if ($LASTEXITCODE -ne 0 -or @($says).Count -ne 1 -or $says -cne "blaze $version") { throw "Expected blaze $version in $folder.tar.gz." }
 
         # Serialize writers. Windows allows renaming a running program. Replace it last.
-        $lock = [IO.FileStream]::new((Join-Path $root '.install.lock'), 'OpenOrCreate', 'Write', 'None', 1, [IO.FileOptions]::DeleteOnClose)
+        # Windows PowerShell 5.1 also sees a six-argument FileSystemRights overload.
+        $lock = [IO.FileStream]::new(
+            (Join-Path $root '.install.lock'), [IO.FileMode]::OpenOrCreate,
+            [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
         try {
             $saved = @{}
             $added = @()
