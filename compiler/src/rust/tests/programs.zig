@@ -783,3 +783,17 @@ test "rust.ext_named record update inherits fields from a single base" {
         \\fn f() -> i32 { let row = updated(); if row.show { row.x } else { 0 } }
     , 7);
 }
+
+test "rust.ext_named a place supplies nested struct types and defaults" {
+    try expectSourceIn(.blaze2027,
+        \\struct Point { x: i32, y: i32 = 2 }
+        \\struct Line { start: Point, end: Point }
+        \\fn origin() -> Point { { x: 0 } }
+        \\fn sum(line: Line) -> i32 { line.start.y + line.end.x }
+        \\fn f() -> i32 {
+        \\    let points: [Point; 2] = [{ x: 3 }, { x: 4, ..origin() }];
+        \\    let p: Point = { x: points[0].x };
+        \\    sum({ start: { x: p.x }, end: { x: points[1].x } })
+        \\}
+    , 6);
+}

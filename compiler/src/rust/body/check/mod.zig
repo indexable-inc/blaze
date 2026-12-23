@@ -947,6 +947,16 @@ pub fn Context(comptime Q: type) type {
             while (it.next()) |goal| if (c.textBound(root, goal)) return true;
             return false;
         }
+        // Only a known struct changes the meaning of braces. An open variable
+        // can itself be inferred as a structural record. Never search by labels.
+        fn constructor(c: *C, e: E, expected: ?T) !void {
+            const choices = c.choices orelse return;
+            const origin = c.b.expr_origins[@backingInt(e)];
+            if (c.b.editionAt(origin) != .blaze2027) return;
+            const target = c.ts.get(try calls.known(c, expected orelse return));
+            if (target != .adt or c.q.kind(target.adt.def) != .struct_) return;
+            if (!(try choices.constructors.getOrPut(c.a, origin.place)).found_existing) return error.RelowerBody;
+        }
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
             if (c.choices) |choices| if (expected) |want| if (choices.pending.get(e)) |site| {
                 if (c.expectsText(want)) {
@@ -965,6 +975,10 @@ pub fn Context(comptime Q: type) type {
                     const v = c.local_ty[@backingInt(l)];
                     if (v == ty.Term.err and c.failures.items.len == 0) return error.LocalBeforeBinding;
                     return v;
+                },
+                .tuple => |x| {
+                    if (x.labels != .empty) try c.constructor(e, expected);
+                    return ops.infer(c, e, expected);
                 },
                 .struct_ => |x| return record(c, e, x, expected),
                 .path => |p| {
@@ -996,6 +1010,7 @@ pub fn Context(comptime Q: type) type {
                 .block => |x| {
                     const sized = try c.demand(expected);
                     if (x.record_update and x.stmts.len == 0) {
+                        try c.constructor(e, sized);
                         const want = sized orelse return c.fault(e, .type_annotations_needed, .err, .err);
                         const shape = c.ts.get(try calls.known(c, want));
                         if (shape != .tuple or shape.tuple.names == .empty) return c.fault(e, .type_annotations_needed, want, .err);

@@ -62,6 +62,7 @@ pub const Choices = struct {
     pending: IdMap(E, Site) = .empty,
     borrowed: IdMap(Place, Place) = .empty,
     widen: IdMap(Place, void) = .empty,
+    constructors: IdMap(Place, void) = .empty,
     update_fields: IdMap(Place, ids.Symbol) = .empty,
     rest_fields: IdMap(Place, ids.Symbol) = .empty,
     methods: IdMap(Place, ids.Def) = .empty,
@@ -1105,7 +1106,8 @@ fn Builder(comptime Names: type) type {
                 .expr_array => |x| .{ .array = try b.sequence(E, x.elems, null) },
                 .expr_repeat => |x| .{ .repeat = .{ .value = try b.expr(x.value), .len = try b.child(x.len) } },
                 .expr_struct => |x| blk: {
-                    if (x.path == .none) {
+                    const constructor = if (b.choices) |choices| choices.constructors.contains(b.placeOf(i)) else false;
+                    if (x.path == .none and !constructor) {
                         if (x.base != .none) break :blk try b.recordUpdate(i, x);
                         break :blk .{ .tuple = try b.namedTuple(E, try b.active(x.fields), {}, .none) };
                     }
@@ -1116,7 +1118,12 @@ fn Builder(comptime Names: type) type {
                         const v = try b.expr(f.value);
                         b.fields.items[j] = .{ .name = b.text(f.name), .value = v };
                     }
-                    break :blk .{ .struct_ = .{ .path = try b.named(x.path), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
+                    const target_path = if (x.path == .none) try b.pathStore(.{ .base = .expected, .args = &.{}, .rest = &.{} }) else try b.named(x.path);
+                    break :blk .{ .struct_ = .{
+                        .path = target_path,
+                        .fields = .{ .start = start, .len = @intCast(enabled.len) },
+                        .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.path == .none or x.rest == .yes) .rest else .none,
+                    } };
                 },
                 .expr_yeet => return error.YeetExpression,
                 .expr_with => |x| return b.with(i, x),
