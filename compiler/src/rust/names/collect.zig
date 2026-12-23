@@ -61,7 +61,7 @@ fn settle(w: *Walk) anyerror!void {
     while (true) {
         try solve(w);
         if (w.calls.items.len == 0 and try w.release()) {
-            if (w.boundary == .none and c.options.edition == .blaze2027) c.invalidateFound();
+            if (w.boundary == Def.none and c.options.edition == .blaze2027) c.invalidateFound();
             continue;
         }
         if (w.calls.items.len == 0) {
@@ -80,7 +80,7 @@ fn settle(w: *Walk) anyerror!void {
             try @import("builtin/harness.zig").main(c, w);
             continue;
         }
-        if (w.boundary == .none and c.options.edition == .blaze2027) c.invalidateFound();
+        if (w.boundary == Def.none and c.options.edition == .blaze2027) c.invalidateFound();
         try w.batch();
     }
     // Expansion can expose another definition of the very name that made it run.
@@ -140,7 +140,7 @@ fn discover(w: *Walk, discovered: *List(Pending)) !bool {
         };
         return again;
     }
-    if (w.boundary == .none) c.invalidateFound();
+    if (w.boundary == Def.none) c.invalidateFound();
     return true;
 }
 
@@ -766,7 +766,7 @@ const Walk = struct {
                 return true;
             };
         };
-        if (call.eager_discovery and w.boundary == .none) c.invalidateFound();
+        if (call.eager_discovery and w.boundary == Def.none) c.invalidateFound();
         try w.output(call.ctx, p, tokens);
         return true;
     }
