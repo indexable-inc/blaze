@@ -163,7 +163,7 @@ pub const Cell = struct {
                 // Only the marker sets the wrapper's completion flag. A ? or
                 // explicit return takes the normal exit and loses the trial.
                 end.terminator.call.dest = .of(.ret);
-                end.terminator.call.target = @fromBackingInt(std.math.cast(u32, blocks.len) orelse return error.GapBodySize);
+                end.terminator.call.target = @as(g.Block, @fromBackingInt(std.math.cast(u32, blocks.len) orelse return error.GapBodySize));
                 storage[blocks.len] = .{ .statements = .{}, .origin = end.origin, .terminator = .return_ };
             } else {
                 const at = stmts.items.len;

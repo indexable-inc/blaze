@@ -101,8 +101,12 @@ pub const Active = struct {
             },
             .faults => |faults| {
                 for (faults) |fault| {
-                    try w.print("cell {d}", .{fault.cell});
-                    if (fault.offset) |offset| try w.print(" byte {d}", .{offset});
+                    try w.print("error in cell {d}", .{fault.cell});
+                    if (fault.cell == self.compiler.count() + 1) {
+                        const prefix = expr[0..@min(expr.len, fault.offset orelse 0)];
+                        const line_start = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |at| at + 1 else 0;
+                        try w.print(" --> cell:{d}:{d}", .{ 1 + std.mem.countScalar(u8, prefix, '\n'), prefix.len - line_start + 1 });
+                    } else if (fault.offset) |offset| try w.print(" byte {d}", .{offset});
                     if (fault.related) |other| try w.print(" (see cell {d})", .{other});
                     try w.print(": {s}\n", .{fault.message});
                 }

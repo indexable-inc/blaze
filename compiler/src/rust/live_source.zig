@@ -109,7 +109,7 @@ const Cell = struct {
         }
         var cell: Cell = .{};
         var parsed = try parse(a, &tokens, .stmts, 0);
-        if (parsed.node == .none) {
+        if (parsed.node == .none or parsed.tree.faults().len != 0) {
             // Accept a final let without a semicolon. The newline ends any line comment.
             tokens = try lex(a, symbols, try std.mem.concat(a, u8, &.{ text, "\n;" }), if (cli) .blaze2027 else .rust2024);
             parsed = try parse(a, &tokens, .stmts, 0);
@@ -136,6 +136,17 @@ const Cell = struct {
     }
 };
 
+pub fn syntaxMessage(a: A, input: S, cli: bool) !S {
+    const symbols = try a.create(Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const tokens = try lex(a, symbols, input, if (cli) .blaze2027 else .rust2024);
+    const parsed = try parse(a, &tokens, .stmts, 0);
+    const faults = parsed.tree.faults();
+    if (faults.len != 0) return faults[0].message;
+    return "Write complete statements and optionally a final expression.";
+}
+
 /// The caller owns the arena. A transient result is borrowed for Debug inside
 /// the match, before the scrutinee's temporaries go away.
 pub fn generateWithTransient(a: A, cells: []const S, prelude: S, transient: []const bool) !Source {
@@ -158,7 +169,7 @@ fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bool) 
     var indices: std.AutoHashMapUnmanaged(Key, usize) = .empty;
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, prelude);
-    try out.appendSlice(a, if (cli) "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport, __blaze_complete: &mut bool) -> Result<(), blaze_rows::Error> {\n" else "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n");
+    try out.appendSlice(a, if (cli) "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport, mut __blaze_complete: bool) -> Result<(), blaze_rows::Error> {\n" else "\nfn __blaze_body(__blaze_slots: *const *mut u8, __blaze_report: *mut __BlazeReport) -> u32 {\n");
     var depth: usize = 1;
     var result: ?S = null;
     for (cells, 0..) |text, i| {
@@ -213,7 +224,7 @@ fn body(a: A, cells: []const S, prelude: S, transient: []const bool, cli: bool) 
         }
         try out.appendSlice(a, if (cell.semi) "\n;\n" else "\n");
     }
-    try out.appendSlice(a, if (cli) "__blaze_end(__blaze_complete)\n" else "__blaze_end();\n0\n");
+    try out.appendSlice(a, if (cli) "__blaze_end(mut __blaze_complete)\n" else "__blaze_end();\n0\n");
     if (out.items.len > limit or depth > limit - out.items.len) return error.SessionTooLarge;
     try out.appendNTimes(a, '}', depth);
     return .{ .text = out.items, .result = result, .starts = starts, .ranges = ranges };

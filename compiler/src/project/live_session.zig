@@ -159,7 +159,7 @@ pub const Session = struct {
                 if (err == error.OutOfMemory) return err;
                 const faults = try a.alloc(Fault, 1);
                 const why: S = if (err == error.InvalidCellSyntax)
-                    "Write complete statements and optionally a final expression."
+                    try source.syntaxMessage(a, input, s.cli)
                 else if (err == error.ReservedCellName)
                     "Choose a name outside the reserved __blaze_ prefix and __BlazeReport."
                 else if (err == error.UnsupportedCellHeader)
@@ -225,7 +225,7 @@ const common =
     \\#[repr(C)]
     \\pub struct __BlazeReport { ptr: *mut u8, capacity: usize, len: usize }
     \\impl std::fmt::Write for __BlazeReport {
-    \\    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+    \\    fn write_str(self: &mut Self, s: &str) -> std::fmt::Result {
     \\        let mut n = s.len().min(self.capacity - self.len);
     \\        while !s.is_char_boundary(n) { n -= 1; }
     \\        if n != 0 {
@@ -255,15 +255,15 @@ const prelude = common ++ "\n" ++
 // a prefix whose remaining locals have already been dropped.
 const cli_prelude = common ++ "\n" ++
     \\use blaze_rows::prelude::*;
-    \\fn __blaze_end(complete: &mut bool) -> Result<(), blaze_rows::Error> {
-    \\    *complete = true;
+    \\fn __blaze_end(mut complete: bool) -> Result<(), blaze_rows::Error> {
+    \\    complete = true;
     \\    Ok(())
     \\}
     \\pub unsafe extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
     \\    let mut complete = false;
     \\    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __blaze_body(slots, report, &mut complete))) {
     \\        Ok(Ok(())) => if complete { 0 } else { 1 },
-    \\        Ok(Err(e)) => { eprintln!("{}", e); 1 },
+    \\        Ok(Err(e)) => { eprintln!("{:?}", e); 1 },
     \\        Err(_) => 1,
     \\    }
     \\}
