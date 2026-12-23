@@ -48,7 +48,7 @@ fn optimizeStandalone(comptime level: OptLevel, allocator: Allocator, func: *Fun
 }
 
 fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *Function, slab: anytype, module: ?*const Module, layout: bool, trace: ?*Trace) !OptStats {
-    if (level == .dev) return optimizePass(.dev, allocator, func, slab.allocator(), module, layout);
+    if (level == .dev) return optimizePass(.dev, allocator, func, slab.allocator(), module, layout, trace);
     var total: OptStats = .{};
     if (func.insts.len == 0 or func.blocks.items.len == 0) return total;
     total.strength_reduced += try @import("loop_egraph.zig").run(slab.allocator(), func, module);
@@ -57,15 +57,13 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     _ = @import("autovec.zig").run(func);
     if (trace) |t| try t.record(func, "autovec");
     if (func.insts.len > 32768) {
-        total = try optimizePass(.dev, allocator, func, slab.allocator(), module, false);
-        if (trace) |t| try t.record(func, "scalar");
+        total = try optimizePass(.dev, allocator, func, slab.allocator(), module, false, trace);
         slab.reset();
     }
 
     // Reuse the worker slab between phases. Only repeat GVN and DCE when
     // rewrites exposed new copies, arithmetic or dead stores.
-    mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
-    if (trace) |t| try t.record(func, "scalar");
+    mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout, trace));
     slab.reset();
     @import("fast_math.zig").selectDiamonds(func);
     if (trace) |t| try t.record(func, "fast_math");
@@ -79,8 +77,7 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     if (trace) |t| try t.record(func, "sroa");
     slab.reset();
     if (cfg_changed or promoted) {
-        mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
-        if (trace) |t| try t.record(func, "scalar");
+        mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout, trace));
         slab.reset();
         // Forwarded loads and pruned phis can make a second branch constant.
         // Remove its dead edge before computing natural loops.
@@ -106,8 +103,7 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     if (trace) |t| try t.record(func, "licm");
     if (moved or changed or reduced != 0) {
         slab.reset();
-        mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
-        if (trace) |t| try t.record(func, "scalar");
+        mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout, trace));
     }
     return total;
 }
@@ -252,14 +248,12 @@ pub fn finish(allocator: Allocator, module: *Module, i: usize, core: *chase.Core
 fn compactCopy(output: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !void {
     const clone = @import("../verify_packet.zig").cloneFunction;
     var copy = try clone(scratch, f);
-    _ = try optimizePass(.release, scratch, &copy, scratch, null, false);
-    if (trace) |t| try t.record(&copy, "scalar");
+    _ = try optimizePass(.release, scratch, &copy, scratch, null, false, trace);
     const changed = try cfg.simplifyCfgWithScratch(scratch, &copy, scratch);
     if (trace) |t| try t.record(&copy, "cfg");
     if (copy.blocks.items.len > 1) try cfg.joinAdjacent(scratch, &copy);
     if (trace) |t| try t.record(&copy, "cfg");
-    if (changed) _ = try optimizePass(.dev, scratch, &copy, scratch, null, false);
-    if (trace) |t| try t.record(&copy, "scalar");
+    if (changed) _ = try optimizePass(.dev, scratch, &copy, scratch, null, false, trace);
     f.* = try clone(output, &copy);
 }
 

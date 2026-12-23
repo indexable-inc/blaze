@@ -24,10 +24,12 @@ pub const DevConst = struct { val: u64 = 0, ty: IrType = .void, id: ValueId = NO
 /// Shared scalar facts for one pass. Only release mode owns a value table.
 /// The pass itself sees `canonical` as read-only: every replacement of a value
 /// is made here, and an algebraic one comes from `rules.zig`.
-pub fn Scalar(comptime release: bool) type {
+const explain = @import("../explain.zig");
+pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
     return struct {
         const Self = @This();
         func: *Function,
+        log: if (tracing) *explain.Scalar else void,
         scratch: Allocator,
         canonical: []ValueId,
         is_const: l1.DenseBitset,
@@ -117,7 +119,9 @@ pub fn Scalar(comptime release: bool) type {
             insts.items(.rhs)[i] = b;
             insts.items(.aux)[i] = c;
             const known = self.facts();
-            if (rules.rewrite(&known, .{ .op = op }, .{ a, b, c })) |found| {
+            var proof: explain.Rule = undefined;
+            if (rules.rewriteWith(&known, .{ .op = op }, .{ a, b, c }, if (tracing) &proof else {})) |found| {
+                if (tracing) try self.log.rule(i, insts.get(i), proof, found.value);
                 self.alias(i, found.value);
                 self.stats.folded += 1;
                 return;
@@ -272,16 +276,22 @@ pub fn Scalar(comptime release: bool) type {
             if (!release) return;
 
             const known = self.facts();
-            while (rules.apply(&known, cur_op, a, b)) |found| switch (found) {
+            var proof: explain.Rule = undefined;
+            while (rules.applyWith(&known, cur_op, a, b, if (tracing) &proof else {})) |found| switch (found) {
                 .value => |id| {
+                    if (tracing) try self.log.rule(i, func.insts.get(i), proof, id);
                     canonical[i] = id;
                     stats.folded += 1;
                     return;
                 },
-                .constant => |v| return self.constant(i, ty, v),
+                .constant => |v| {
+                    if (tracing) try self.log.rule(i, func.insts.get(i), proof, null);
+                    return self.constant(i, ty, v);
+                },
                 .op => |to| {
                     const l = try self.materialize(to.l) orelse break;
                     const r = try self.materialize(to.r) orelse break;
+                    if (tracing) try self.log.rule(i, func.insts.get(i), proof, null);
                     cur_op = to.op;
                     a = l;
                     b = r;

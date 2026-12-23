@@ -18,6 +18,8 @@ const Snapshot = struct {
     f: F,
     base: Id,
     pass: S,
+    scalar: ?Scalar = null,
+    extra: usize = 0,
 
     fn id(s: Snapshot, i: usize) Id {
         const n: Id = @intCast(i);
@@ -32,6 +34,106 @@ fn identical(x: *const F, y: *const F) bool {
     return true;
 }
 
+pub const Rule = struct {
+    text: S,
+    x: u32,
+    y: u32,
+    flag: bool,
+    a: ?u64,
+    b: ?u64,
+    c: ?u64,
+    fn emit(r: Rule, w: *W, s: Snapshot) !void {
+        try json(w, .{ "rule", r.text, .{
+            .x = if (r.x != ssa.NONE and !r.flag) s.id(r.x) else null,
+            .f = if (r.flag) s.id(r.x) else null,
+            .y = if (r.y != ssa.NONE) s.id(r.y) else null,
+            .A = r.a,
+            .B = r.b,
+            .C = r.c,
+        } });
+    }
+};
+
+pub const Scalar = struct {
+    a: A,
+    order: std.ArrayList(u32) = .empty,
+    events: std.ArrayList(Event) = .empty,
+    canonical: []const u32 = &.{},
+    const Event = struct { i: u32, from: ssa.Inst, proof: Rule, alias: ?u32 };
+
+    pub fn rule(log: *Scalar, i: u32, from: ssa.Inst, proof: Rule, alias: ?u32) !void {
+        try log.events.append(log.a, .{ .i = i, .from = from, .proof = proof, .alias = alias });
+    }
+
+    pub fn finish(log: *Scalar, t: *Trace, f: *const F, hoisted: []const ssa.Inst, canonical: []const u32) !void {
+        const n = f.insts.len;
+        const prev = t.states.items.len;
+        try t.record(f, "scalar");
+        if (prev == t.states.items.len) {
+            for (canonical[0..n], 0..) |v, i| {
+                if (v != i) break;
+            } else if (hoisted.len == 0 and log.events.items.len == 0) return;
+            try t.append(f, "scalar");
+        }
+        const s = &t.states.items[t.states.items.len - 1];
+        log.canonical = try log.a.dupe(u32, canonical[0..n]);
+        s.scalar = log.*;
+        s.extra = n;
+        for (hoisted) |h| try s.f.insts.append(log.a, h);
+        for (log.events.items) |ev| try s.f.insts.append(log.a, ev.from);
+        t.next += @intCast(hoisted.len + log.events.items.len);
+    }
+
+    fn emit(log: Scalar, w: *W, x: Snapshot, y: Snapshot, first: *bool) !void {
+        var k: usize = 0;
+        const base = y.f.insts.len - log.events.items.len;
+        for (log.order.items) |i| {
+            const from = x.f.insts.get(i);
+            const to = y.f.insts.get(i);
+            var left = x.id(i);
+            const start = k;
+            while (k < log.events.items.len and log.events.items[k].i == i) k += 1;
+            const memory = from.op.accessWidth() != 0 or from.op == .nop;
+            if (memory and (!std.meta.eql(from, to) or log.canonical[i] != i)) {
+                try comma(w, first);
+                try json(w, .{ left, y.id(i), .{ "unknown", "memory" } });
+                if (log.canonical[i] != i) {
+                    try comma(w, first);
+                    try json(w, .{ y.id(i), y.id(log.canonical[i]), .{ "unknown", "memory" } });
+                }
+                continue;
+            }
+            var alias = false;
+            if (start != k) {
+                try comma(w, first);
+                try json(w, .{ left, y.id(base + start), .{"same"} });
+                for (start..k) |j| {
+                    const ev = log.events.items[j];
+                    left = y.id(base + j);
+                    const right = if (ev.alias) |v| y.id(v) else if (j + 1 < k) y.id(base + j + 1) else y.id(i);
+                    try comma(w, first);
+                    try w.print("[{d},{d},", .{ left, right });
+                    try ev.proof.emit(w, y);
+                    try w.writeByte(']');
+                    if (ev.alias != null) {
+                        try comma(w, first);
+                        try json(w, .{ left, y.id(i), .{"same"} });
+                        alias = true;
+                    }
+                }
+            } else {
+                try comma(w, first);
+                if (from.op == to.op) try json(w, .{ left, y.id(i), .{"same"} }) else if (to.op == .const_u64 and from.op.isPureValue()) try json(w, .{ left, y.id(i), .{"fold"} }) else try json(w, .{ left, y.id(i), .{ "unknown", "scalar" } });
+            }
+            if (log.canonical[i] != i and !alias) {
+                const v = log.canonical[i];
+                try comma(w, first);
+                if (from.op == .phi) try json(w, .{ y.id(i), y.id(v), .{"phi"} }) else if (from.op == .copy or to.op == y.f.insts.items(.op)[v]) try json(w, .{ y.id(i), y.id(v), .{"same"} }) else try json(w, .{ y.id(i), y.id(v), .{ "unknown", "scalar" } });
+            }
+        }
+    }
+};
+
 pub const Trace = struct {
     arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.smp_allocator),
     states: std.ArrayList(Snapshot) = .empty,
@@ -45,6 +147,9 @@ pub const Trace = struct {
 
     pub fn record(t: *Trace, f: *const F, pass: S) A.Error!void {
         if (t.states.getLastOrNull()) |s| if (identical(&s.f, f)) return;
+        try t.append(f, pass);
+    }
+    fn append(t: *Trace, f: *const F, pass: S) !void {
         const a = t.arena.allocator();
         try t.states.append(a, .{ .f = try @import("verify_packet.zig").cloneFunction(a, f), .base = t.next, .pass = pass });
         t.next += @intCast(f.insts.len);
@@ -151,6 +256,7 @@ fn roots(w: *W, s: Snapshot) !void {
 }
 
 fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool) !void {
+    if (y.scalar) |log| return log.emit(w, x, y, first);
     const unchanged = identical(&x.f, &y.f);
     for (0..@max(x.f.insts.len, y.f.insts.len)) |i| {
         const l = i < x.f.insts.len and x.f.insts.items(.op)[i] != .block;
@@ -168,7 +274,7 @@ pub fn write(a: A, ex: *Explanation, m: *const ssa.Module, goal: S, target: S) !
         const t = Trace.get(m, i) orelse continue;
         const states = t.states.items;
         const before = states[0];
-        const after = Snapshot{ .base = -1, .f = f.*, .pass = states[states.len - 1].pass };
+        const after = Snapshot{ .base = -1, .f = f.*, .pass = "codegen" };
         try w.print("{{\"version\":1,\"id\":{d},\"function\":", .{i});
         try json(w, ex.symbols[i]);
         try w.print(",\"goal\":\"{s}\",\"target\":\"{s}\",\"params\":", .{ goal, target });
@@ -192,17 +298,25 @@ pub fn write(a: A, ex: *Explanation, m: *const ssa.Module, goal: S, target: S) !
         try w.writeAll(",\"after\":");
         try graph(w, after);
         try w.writeAll(",\"terms\":[");
-        if (states.len > 2) for (states[1 .. states.len - 1], 0..) |s, j| {
+        first = true;
+        for (states) |s| if (s.scalar != null) {
+            for (s.extra..s.f.insts.len) |j| {
+                try comma(w, &first);
+                try inst(w, s, j);
+            }
+        };
+        try w.writeAll("],\"stages\":[");
+        for (states[1..], 0..) |s, j| {
             if (j != 0) try w.writeByte(',');
             try graph(w, s);
-        };
+        }
         try w.writeAll("],\"equal\":[");
         first = true;
         var prev = before;
-        if (states.len > 2) for (states[1 .. states.len - 1]) |s| {
+        for (states[1..]) |s| {
             try transition(w, prev, s, &first);
             prev = s;
-        };
+        }
         try transition(w, prev, after, &first);
         try w.writeAll("],\"roots\":{\"before\":");
         try roots(w, before);

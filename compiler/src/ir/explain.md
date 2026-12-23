@@ -39,3 +39,20 @@ reachable functions, addresses and code independently.
   Each event is [instruction ID,operands] for every side effect and
   terminator in order. Recompute both lists and check corresponding events
   and their operands, even if no equality mentions them.
+
+## Scalar steps
+
+`stages` holds the intervening graphs described above. `terms` is a flat
+instruction array for extra constants and the inputs of chained rules.
+Each stage reserves the local indices immediately following its instructions
+for these extra terms. Use the explicit IDs, including for operand lookup.
+
+* ["rule",text,bindings] names a complete trimmed tuple line of
+  [the table](opt/rules.zig), including punctuation. Match the left and
+  right trees and check the guard with W=64. x,y,f are IDs, A,B,C unsigned
+  constants (including gep scale). Unused bindings are null. Require a
+  proof that f is boolean. Allow reversal at commutative operations.
+* ["fold"] requires constant operands and the computed bit pattern at the
+  operation's width. ["phi"] requires equal incoming values on every edge,
+  ignoring a self edge only with a non-self input. ["same"] also permits
+  a copy of an equal operand and commutative operand exchange.

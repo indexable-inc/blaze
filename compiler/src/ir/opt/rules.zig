@@ -351,18 +351,35 @@ const Match = struct {
 
 /// The first rule whose left side matches `op a b`.
 pub fn apply(facts: *const Facts, op: Op, a: Id, b: Id) ?Replacement {
+    return applyWith(facts, op, a, b, {});
+}
+
+pub fn applyWith(facts: *const Facts, op: Op, a: Id, b: Id, proof: anytype) ?Replacement {
     switch (op) {
-        inline else => |root| return rewrite(facts, .{ .op = root }, .{ a, b, NONE }),
+        inline else => |root| return rewriteWith(facts, .{ .op = root }, .{ a, b, NONE }, proof),
     }
 }
 
 /// The first rule whose left side matches this head over these arguments.
 pub fn rewrite(facts: *const Facts, comptime head: Head, args: [3]u32) ?Replacement {
+    return rewriteWith(facts, head, args, {});
+}
+
+pub fn rewriteWith(facts: *const Facts, comptime head: Head, args: [3]u32, proof: anytype) ?Replacement {
     @setEvalBranchQuota(20_000);
-    inline for (rules) |rule| {
+    inline for (rules, table) |rule, line| {
         if (comptime !std.meta.eql(rule.lhs.node.head, head)) continue;
         var m = Match{ .facts = facts };
         if (m.arguments(rule.lhs.node, args) and allowed(u64, rule.when, Match.known(m.a), Match.known(m.b), Match.known(m.c))) {
+            if (@TypeOf(proof) != void) proof.* = .{
+                .text = comptime ".{ \"" ++ line[0] ++ "\", \"" ++ line[1] ++ "\"" ++ (if (line.len == 3) ", \"" ++ line[2] ++ "\"" else "") ++ " },",
+                .x = m.x,
+                .y = m.y,
+                .flag = comptime uses(rule.lhs, .f),
+                .a = if (m.a) |k| k.value else null,
+                .b = if (m.b) |k| k.value else null,
+                .c = if (m.c) |k| k.value else null,
+            };
             switch (rule.rhs) {
                 .leaf => |leaf| return switch (leaf) {
                     .x, .f => .{ .value = m.x },
