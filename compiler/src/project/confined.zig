@@ -399,9 +399,10 @@ fn landlock(a: A, io: Io, may: May, real: S, args: []const S, env: *const std.pr
         .{ .path = "/dev/random", .rights = .{ .read_file = true } },
         .{ .path = "/dev/urandom", .rights = .{ .read_file = true } },
     });
-    if (may.net) for ([_][*:0]const u8{ "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/gai.conf", "/etc/services", "/etc/ssl", "/etc/pki", "/etc/ca-certificates" }) |p| {
-        try grants.append(a, .{ .path = p, .rights = .read });
-    };
+    if (may.net) {
+        for ([_][*:0]const u8{ "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/gai.conf", "/etc/services" }) |p| try grants.append(a, .{ .path = p, .rights = .{ .read_file = true } });
+        for ([_][*:0]const u8{ "/etc/ssl", "/etc/pki", "/etc/ca-certificates" }) |p| try grants.append(a, .{ .path = p, .rights = .read });
+    }
     inline for (.{ .{ may.read, Rights.read }, .{ may.write, own } }) |kind| for (kind[0]) |p| {
         var rights: Rights = kind[1];
         // The kernel refuses the rights of a folder on a file.
@@ -411,12 +412,14 @@ fn landlock(a: A, io: Io, may: May, real: S, args: []const S, env: *const std.pr
     // The child knows its number, and then writes it over this one.
     const unknown = std.math.maxInt(u32);
     const program = try a.dupe(Filter, try filter(a, unknown, may.net));
+    // The child allocates nothing.
+    const environ = try env.createPosixBlock(a, .{});
 
     var report: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&report, .{ .CLOEXEC = true })) != .SUCCESS) return error.ConfinedPipe;
     defer _ = linux.close(report[0]);
     const forked = linux.fork();
-    if (forked == 0) become(report[1], grants.items, program, unknown, argv, (try env.createPosixBlock(a, .{})).slice.ptr);
+    if (forked == 0) become(report[1], grants.items, program, unknown, argv, environ.slice.ptr);
     _ = linux.close(report[1]);
     if (linux.errno(forked) != .SUCCESS) return error.ConfinedFork;
     const pid: linux.pid_t = @intCast(forked);
@@ -438,7 +441,7 @@ fn landlock(a: A, io: Io, may: May, real: S, args: []const S, env: *const std.pr
     };
     if (told != 0) {
         var buffer: [128]u8 = undefined;
-        const text = try std.fmt.bufPrint(&buffer, "cannot confine the program: {t}: error {d}\n", .{ failure.step, failure.number });
+        const text = try std.fmt.bufPrint(&buffer, "cannot confine the program: {t}: {t}\n", .{ failure.step, @as(linux.E, @fromBackingInt(@intCast(failure.number))) });
         try Io.File.stderr().writeStreamingAll(io, text);
         return error.ConfinementFailed;
     }
