@@ -312,3 +312,30 @@ pub fn follow<'a>(cx: &runtime::Cx, dir: &Dir, before: &git_view::State<'a>, aft
     }
     Ok(())
 }
+
+/// Run one history sample through publication and reopen, with a separate
+/// destination object database. Use a disposable branch at the first parent.
+/// The caller records errors per commit and can continue on another branch.
+pub fn round_trip<'a>(branch: &mut Branch<'_, '_>, name: &str,
+    source: &impl git::storage::ObjectStore<'a>, destination: &mut impl git::storage::ObjectStore<'a>,
+    id: git_view::Oid, first_parent: Option<&git_view::State<'a>>,
+    reopened: &mut [code_store::Row]) -> Result<Receipt, Error> using alloc: own::Alloc<'a>
+{
+    let folder = git_view::Folder { branch: name, read: branch.snapshot.head };
+    let receipt = folder.receive(branch, source, id, first_parent).map_err(Error::View)??;
+    let head = match receipt.landing {
+        code_store::Landing::Published(root) => Some(root),
+        code_store::Landing::Retry(_) => return Ok(receipt),
+    };
+    let code_store::disk::Open::Ready(snapshot) =
+        code_store::disk::open(branch.cx, branch.store, head, head, reopened).map_err(Error::Disk)?
+    else {
+        return Err(Error::Identity);
+    };
+    let mut state = restore(branch.cx, branch.store, &snapshot, branch.rows)?;
+    let result = git_view::export_commit(destination, &mut state, None).map_err(Error::View)?;
+    if result != id {
+        return Err(Error::View(git_view::Error::Object(result)));
+    }
+    Ok(receipt)
+}
