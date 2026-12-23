@@ -2785,6 +2785,8 @@ test "rust.names found methods require an applicable trait and yield to ordinary
     table.row(call ++ "use a::Measure;" ++ one ++ other, null);
     table.row(call ++ one ++ other ++ "impl X{fn size(self)->u8{0}}", null);
     table.row("fn f<T:Measure>(x:T)->u8{x.size()}" ++ one, null);
+    table.in.dep = "pub mod measures { pub trait Width { fn width(self)->u8; } impl Width for u8 { fn width(self)->u8{self} } }";
+    table.row("fn f()->u8{1u8.width()}", null);
     try table.end();
 }
 
@@ -2818,12 +2820,13 @@ test "rust.names found names consider std and direct dependencies together" {
     const left = try rust.names.build(a, .{ .symbols = symbols, .file = "a.rs", .name = "left", .id = @fromBackingInt(1), .read = Input.read, .edition = .rust2024 });
     const right = try rust.names.build(a, .{ .symbols = symbols, .file = "b.rs", .name = "right", .id = @fromBackingInt(2), .read = Input.read, .edition = .rust2024 });
     for ([_]*const rust.names.Crate{ &lib, &left, &right }) |c| try std.testing.expectEqual(0, c.faults().len);
-    for ([_]struct { source: S, missing: bool = false, paths: []const S = &.{} }{
+    for ([_]struct { source: S, missing: bool = false, paths: []const S = &.{}, searched: bool = true }{
         .{ .source = "fn f(_:Only,_:HashMap,_:Ready){} mod m{pub struct Ready;}" },
         .{ .source = "fn f(_:Shared){}", .paths = &.{ "left::Shared", "right::Shared" } },
         .{ .source = "fn f(_:HashMap){} mod m{pub struct HashMap;}", .paths = &.{ "crate::m::HashMap", "std::collections::HashMap" } },
         .{ .source = "mod m{pub struct HashMap;} fn f(_:HashMap){}", .paths = &.{ "crate::m::HashMap", "std::collections::HashMap" } },
-        .{ .source = "fn f(_:HashMap){} struct HashMap;" },
+        .{ .source = "fn f(_:HashMap){} struct HashMap;", .searched = false },
+        .{ .source = "fn f(_:Ready){} mod m{pub struct Ready;}", .searched = false },
         .{ .source = "fn f(_:Secret){}", .missing = true },
         .{ .source = "fn f(_:Restricted){}", .missing = true },
         .{ .source = "fn f(_:Hidden){}", .missing = true },
@@ -2845,6 +2848,7 @@ test "rust.names found names consider std and direct dependencies together" {
             .deps = &.{ .{ .name = "right", .crate = &right }, .{ .name = "left", .crate = &left } },
         });
         try std.testing.expectEqual(@as(usize, @intFromBool(case.missing or case.paths.len != 0)), root.faults().len);
+        try std.testing.expectEqual(case.searched, root.discovery.?.index != null);
         for (case.paths) |path| try std.testing.expect(std.mem.indexOf(u8, root.faults()[0].text, path) != null);
     }
 }
