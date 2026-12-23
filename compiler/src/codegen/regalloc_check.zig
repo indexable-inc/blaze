@@ -345,6 +345,8 @@ pub fn For(comptime Isa: type) type {
         n_stores: usize = 0,
         /// The operand that a shared access goes through, if the operation has two addresses.
         shared: u28 = 0,
+        /// The low and the high word of a pair, and where a target without vector registers puts them.
+        words: ?struct { data: [2]u28, to: u32 } = null,
         stored: usize = 0,
         halves: u4 = 0,
         own_consts: bool = false,
@@ -697,7 +699,10 @@ pub fn For(comptime Isa: type) type {
                     c.must |= c.group_deps[i];
                     if (ssa.VectorOp.decode(c.aux[i])) |v| if (v.ordered()) {
                         const args = c.in.f.callArgsOf(i);
-                        if (v == .cas128) c.shared = try c.operand(args[1]) else try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
+                        const l = try c.operand(args[0]);
+                        const r = try c.operand(args[1]);
+                        if (v == .vwords) c.words = .{ .data = .{ l, r }, .to = args[2] };
+                        if (v == .cas128) c.shared = r else try c.pair(.arith, l, r);
                     };
                     return;
                 },
@@ -949,6 +954,11 @@ pub fn For(comptime Isa: type) type {
                 try c.addressed(s, where);
                 const data = try c.read(r);
                 all |= where | data;
+                if (c.words) |w| if (s.width == 8) {
+                    if (k != 0 or s.disp != 0 and s.disp != 8) return c.fail(.unsupported, r, NONE, .junk);
+                    try c.expect(s.base, id(w.to), .wrong_value);
+                    if (data != w.data[@intCast(@divExact(s.disp, 8))]) return c.fail(.operands_swapped, r, NONE, c.s.regs[r]);
+                };
                 for (c.stores[0..c.n_stores], 0..) |m, j| {
                     if (s.b != NO and j != k) continue;
                     if (where & ~(m.l | c.extra) == 0 and data & ~m.r == 0) break;
@@ -1393,6 +1403,7 @@ pub fn For(comptime Isa: type) type {
             c.n_pairs = 0;
             c.n_stores = 0;
             c.shared = 0;
+            c.words = null;
             c.stored = 0;
             c.halves = 0;
             c.returned = false;
