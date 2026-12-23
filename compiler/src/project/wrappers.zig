@@ -56,8 +56,12 @@ fn edit(a: A, wrapper: Wrapper, tree: *const syntax.Tree, node: syntax.Index, vi
         .some => try std.fmt.allocPrint(a, "Some({s})", .{value}),
         .propagate => if (simple) try std.fmt.allocPrint(a, "{s}?", .{value}) else try std.fmt.allocPrint(a, "({s})?", .{value}),
     };
+    return single(a, wrapper, .{ .file = file, .start = start, .end = end, .text = replacement });
+}
+
+fn single(a: A, wrapper: Wrapper, change: check.Edit) ![]const check.Fix {
     const edits = try a.alloc(check.Edit, 1);
-    edits[0] = .{ .file = file, .start = start, .end = end, .text = replacement };
+    edits[0] = change;
     const fixes = try a.alloc(check.Fix, 1);
     fixes[0] = .{
         .name = switch (wrapper) {
