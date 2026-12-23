@@ -28,6 +28,14 @@
 //!                                              `agents/` still to be made
 //!     switches: [old/path -> new/path]         a plan's alone: active rows in `tools/switches.txt`
 //!
+//! An article blaze's philosophy answers to (a record in docs/philosophy/) also has, all five:
+//!
+//!     url: https://...          where it was read
+//!     author: who wrote it
+//!     year: YYYY                when it was written, or read if the page gives no date
+//!     principles: [1, 5]        the numbered sections of docs/philosophy.md it bears on
+//!     stance: agree | partly | disagree     with what blaze does
+//!
 //! `current` says how blaze is now and is kept true: its links and anchors resolve, the repository
 //! paths it names in backticks exist, and the BLAZE_* settings it names are in the code. The
 //! other way round, a BLAZE_* setting blaze's own code reads (`reads`: a `"BLAZE_X"` literal in a
@@ -84,8 +92,26 @@ mod lock;
 const SAYS: &str = "docs";
 const STATUSES: [&str; 4] = ["current", "plan", "record", "superseded"];
 const PHASES: [&str; 3] = ["unstarted", "partial", "unwired"];
-const FRONT_FIELDS: [&str; 8] =
-    ["status", "summary", "date", "superseded_by", "unbuilt", "phase", "built", "switches"];
+const FRONT_FIELDS: [&str; 13] = [
+    "status",
+    "summary",
+    "date",
+    "superseded_by",
+    "unbuilt",
+    "phase",
+    "built",
+    "switches",
+    "url",
+    "author",
+    "year",
+    "principles",
+    "stance",
+];
+/// The fields an article under `ARTICLES` has beside a record's, all of them or none.
+const ARTICLE_FIELDS: [&str; 5] = ["url", "author", "year", "principles", "stance"];
+/// Where the articles are: one file each, and the README that lists them.
+const ARTICLES: &str = "docs/philosophy/";
+const STANCES: [&str; 3] = ["agree", "partly", "disagree"];
 /// Top-level directories whose paths a doc names in backticks; anything else in backticks is a
 /// command, a type or a relative path, not checked.
 const TREE: [&str; 11] =
@@ -405,7 +431,7 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
                 continue;
             }
         };
-        let value = if matches!(key, "unbuilt" | "built" | "switches") {
+        let value = if matches!(key, "unbuilt" | "built" | "switches" | "principles") {
             value.to_owned()
         } else {
             match yaml_scalar(value) {
@@ -445,6 +471,7 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
         errors.push(format!("{path}: front matter needs `status` and `summary`"));
         return (None, body, first_line);
     };
+    errors.extend(article_problems(path, &status, &field));
     let phase = field("phase");
     let built_raw = field("built");
     let unbuilt_raw = field("unbuilt");
@@ -519,6 +546,47 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
         }
     }
     (Some(front), body, first_line)
+}
+
+/// What is wrong with the article fields of the doc at `path`: a record in `ARTICLES` has all of
+/// `ARTICLE_FIELDS`, and no other doc has any.
+fn article_problems(path: &str, status: &str, field: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut errors = Vec::new();
+    let is_article = path.starts_with(ARTICLES) && status == "record";
+    for name in ARTICLE_FIELDS {
+        match (is_article, field(name)) {
+            (true, None) => errors.push(format!("{path}: an article needs `{name}`")),
+            (false, Some(_)) => errors.push(format!("{path}: `{name}` goes with a record in {ARTICLES}, and only there")),
+            (true, Some(_)) | (false, None) => {}
+        }
+    }
+    if !is_article {
+        return errors;
+    }
+    if let Some(url) = field("url").filter(|it| !it.starts_with("https://") && !it.starts_with("http://")) {
+        errors.push(format!("{path}: url `{url}` is not an http or https address"));
+    }
+    if let Some(year) = field("year").filter(|it| it.len() != 4 || !it.bytes().all(|b| b.is_ascii_digit())) {
+        errors.push(format!("{path}: year `{year}` is not YYYY"));
+    }
+    if let Some(stance) = field("stance").filter(|it| !STANCES.contains(&it.as_str())) {
+        errors.push(format!("{path}: stance `{stance}` is not one of {}", STANCES.join(", ")));
+    }
+    if let Some(list) = field("principles") {
+        let named: Vec<&str> = match list.strip_prefix('[').and_then(|it| it.strip_suffix(']')) {
+            Some(inner) => inner.split(',').map(str::trim).collect(),
+            None => Vec::new(),
+        };
+        let numbers = named.iter().all(|it| matches!(it.as_bytes(), [b'1'..=b'9']));
+        let distinct = named.iter().collect::<BTreeSet<_>>().len() == named.len();
+        if named.is_empty() || !numbers || !distinct {
+            errors.push(format!(
+                "{path}: `principles` is a list of sections of docs/philosophy.md, each once, `[1, 5]`, not {}",
+                py_repr(&list)
+            ));
+        }
+    }
+    errors
 }
 
 /// A bracketed list of repo paths (`built: [...]` or `unbuilt: [...]`): each entry a valid repo
@@ -1394,6 +1462,8 @@ fn index(docs: &[Doc]) -> String {
     fn group(docs: &[Doc], status: &str, title: &str, intro: &str) -> Vec<String> {
         let mut chosen: Vec<(&Doc, &Front)> = docs
             .iter()
+            // docs/philosophy/README.md lists the articles.
+            .filter(|doc| status == "current" || !doc.path.starts_with(ARTICLES))
             .filter_map(|doc| doc.front.as_ref().filter(|front| front.status == status).map(|front| (doc, front)))
             .collect();
         if status != "current" {
@@ -1567,6 +1637,25 @@ fn selftest(p: &Patterns) {
                     switches: Vec::new(),
                 }),
         "front matter is read, and the body's first line counted",
+    );
+    // An article's five fields go together, on a record in docs/philosophy/ alone.
+    let mut errors = Vec::new();
+    let article = "---\nstatus: record\nsummary: s\ndate: 2026-12-23\nurl: https://a.b/c\nauthor: A B\nyear: 2020\n";
+    parse_front(p, "docs/philosophy/a.md", &format!("{article}principles: [1, 5]\nstance: partly\n---\n"), &mut errors);
+    parse_front(p, "docs/philosophy/README.md", "---\nstatus: current\nsummary: s\n---\n", &mut errors);
+    expect(errors.is_empty(), "an article's fields and the list of articles hold");
+    parse_front(p, "docs/philosophy/a.md", &format!("{article}stance: maybe\n---\n"), &mut errors);
+    parse_front(p, "docs/philosophy/a.md", &format!("{article}principles: [5, 5]\nstance: agree\n---\n"), &mut errors);
+    parse_front(p, "d.md", "---\nstatus: current\nsummary: s\nyear: 2020\n---\n", &mut errors);
+    expect(
+        errors
+            == [
+                "docs/philosophy/a.md: an article needs `principles`",
+                "docs/philosophy/a.md: stance `maybe` is not one of agree, partly, disagree",
+                "docs/philosophy/a.md: `principles` is a list of sections of docs/philosophy.md, each once, `[1, 5]`, not '[5, 5]'",
+                "d.md: `year` goes with a record in docs/philosophy/, and only there",
+            ],
+        "a missing, wrong or misplaced article field is refused",
     );
     // A crate path that is gone, in a current or a plan doc (agents/feature-requests.md,
     // 2026-11-27: docs went on calling deleted crates built). The tree here has crates/a alone.
