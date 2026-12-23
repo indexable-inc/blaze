@@ -1,0 +1,81 @@
+//! Value semantics independent of the available registers. Lane zero
+//! corresponds to the least significant mask bit. Inputs are snapshots.
+#![forbid(unsafe_code)]
+
+/// Look up each byte independently. Out-of-range indices give zero.
+pub fn shuffle<const N: usize>(table: [u8; N], indices: [u8; N]) -> [u8; N] {
+    core::array::from_fn(|i| {
+        let k = usize::from(indices[i]);
+        if k < N { table[k] } else { 0 }
+    })
+}
+
+/// Collect the sign bits of sixteen bytes.
+pub fn mask_bits(bytes: [u8; 16]) -> u16 {
+    let mut bits = 0u16;
+    for i in 0..16 {
+        bits |= u16::from(bytes[i] >> 7) << i;
+    }
+    bits
+}
+
+/// Pack selected lanes in order and zero the unused tail.
+pub fn compress(bytes: [u8; 16], mask: u16) -> [u8; 16] {
+    let mut out = [0; 16];
+    let mut next = 0;
+    for i in 0..16 {
+        if mask & (1 << i) != 0 {
+            out[next] = bytes[i];
+            next += 1;
+        }
+    }
+    out
+}
+
+/// Fill selected lanes from consecutive bytes and zero the other lanes.
+pub fn expand(bytes: [u8; 16], mask: u16) -> [u8; 16] {
+    let mut out = [0; 16];
+    let mut next = 0;
+    for i in 0..16 {
+        if mask & (1 << i) != 0 {
+            out[i] = bytes[next];
+            next += 1;
+        }
+    }
+    out
+}
+
+pub fn widen<const N: usize>(bytes: [u8; N]) -> [u16; N] {
+    core::array::from_fn(|i| u16::from(bytes[i]))
+}
+
+pub fn saturating_add<const N: usize>(a: [u8; N], b: [u8; N]) -> [u8; N] {
+    core::array::from_fn(|i| a[i].saturating_add(b[i]))
+}
+
+/// Each group of eight bytes contributes at most 2040.
+pub fn sum_abs_diff(a: [u8; 16], b: [u8; 16]) -> [u64; 2] {
+    let mut out = [0u64; 2];
+    for i in 0..16 {
+        out[i / 8] += u64::from(a[i].abs_diff(b[i]));
+    }
+    out
+}
+
+/// The low word and the bit carried into the next word.
+pub fn add_carry(x: u64, y: u64, carry: bool) -> (u64, bool) {
+    let partial = x.wrapping_add(y);
+    let first = partial < x;
+    let sum = partial.wrapping_add(u64::from(carry));
+    (sum, first | (sum < partial))
+}
+
+/// Unreduced polynomial product. Bit i is the coefficient of degree i.
+pub fn carryless_mul(x: u64, y: u64) -> u128 {
+    let mut product = 0u128;
+    for i in 0..64 {
+        let mask = 0u128.wrapping_sub(u128::from((y >> i) & 1));
+        product ^= (u128::from(x) << i) & mask;
+    }
+    product
+}

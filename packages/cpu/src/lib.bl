@@ -26,6 +26,8 @@
 #![feature(allocator_ext, custom_inner_attributes, register_tool)]
 #![register_tool(blaze)]
 
+pub mod portable;
+
 use core::{fmt, mem::{align_of, size_of}};
 
 /// Zero-cost 16-byte aligned wrapper for statically aligned NEON vector loads and stores.
