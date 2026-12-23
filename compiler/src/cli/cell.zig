@@ -130,6 +130,20 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     var record = try behavior.Record.load(a, cell.snapshot orelse "");
     const text = std.mem.trim(u8, cell.text, " \r\n\t");
     if (text.len > limit) return error.CellTooLarge;
+    if (std.mem.cutPrefix(u8, text, "call ")) |line| {
+        const result = try @import("call.zig").session(a, io, cell, line);
+        if (cell.batch) |batch| {
+            try batch.output(.Out, result.output);
+            if (result.status == 2) {
+                try batch.problem(result.diagnostics_text);
+                batch.ending = .Refused;
+            } else {
+                try batch.output(.Err, result.diagnostics_text);
+                if (result.status != 0) batch.ending = .{ .Failed = .{ .ty = "Call", .message = result.output } };
+            }
+        }
+        return result;
+    }
     const accepted = record.take(text);
     for (cell.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
     const input = accepted orelse behavior.Choice{ .text = text, .did = &.{} };
@@ -339,11 +353,15 @@ pub fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, project_s
     const captured = if (!cell.stream_stdout and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
     run.output = captured orelse options.output;
     defer if (captured) |file| file.close(io);
+    const errors = if (captured != null) try capture(a, io, run.build.dir) else null;
+    defer if (errors) |file| file.close(io);
+    run.errors = errors orelse options.errors;
     const status = commands.run(io, run, args, &rendered.writer) catch |err| blk: {
         if (err != error.GapConfinedRunner and err != error.GapLandlock) return err;
         try rendered.writer.print("blaze eval cannot confine this program ({t})\n", .{err});
         break :blk @as(u8, 2);
     };
+    if (errors) |file| try rendered.writer.writeAll(try readOutput(a, io, file));
     return .{
         .status = if (status != 0) status else project_status,
         .diagnostics_text = rendered.written(),

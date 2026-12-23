@@ -79,7 +79,7 @@ const pkgs_usage = "blaze pkgs [NAME]";
 const opt_usage = " [--opt build|speed|size]";
 const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--profile-map FILE | --profile FILE] [--target TRIPLE] [-o PATH]";
 const test_usage = "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]";
-const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
+const run_usage = "blaze run PACKAGE.FUNCTION [--grant SCOPE ...] [arguments]\nblaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
 
 fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
     if (args.len > 1) return diagnose("usage: " ++ pkgs_usage, .{});
@@ -187,6 +187,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     if (eq(cmd, "repl")) return repl_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "pkgs")) return pkgs(args, stdout);
     if (eq(cmd, "run")) {
+        if (try @import("cli/call.zig").shell(a, io, args, stderr)) |status| return status;
         const end = beforeArguments(args);
         var o = try commands.RunOptions.parse(a, args[0..end]) orelse return diagnose("usage: " ++ run_usage, .{});
         const name = o.build.dir;

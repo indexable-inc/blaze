@@ -81,9 +81,9 @@ pub struct Arguments {
 }
 
 impl Arguments {
-    pub fn parse(params: &[Parameter]) -> Result<Self, Error> {
+    pub fn parse(params: &[Parameter], skip: usize) -> Result<Self, Error> {
         let mut args = Self::default();
-        let mut words = std::env::args_os().skip(1).map(|word| word.into_string().map_err(|_| Error::Encoding)).peekable();
+        let mut words = std::env::args_os().skip(skip + 1).map(|word| word.into_string().map_err(|_| Error::Encoding)).peekable();
         let mut positional = false;
         while let Some(word) = words.next() {
             let word = word?;
