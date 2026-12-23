@@ -485,7 +485,7 @@ fn inner(a: A, old: tt.View, new: tt.View, src: Str, x: Body, from: u32, all: []
         i = f.close;
         j = close;
     }
-    return if (j == new.mate(from)) out.items else null;
+    return if (j == new.mate(from) and out.items.len != 0) out.items else null;
 }
 
 /// `edits`, and the bodies around each `line!()` that says something else in the new file, with the tokens they had.

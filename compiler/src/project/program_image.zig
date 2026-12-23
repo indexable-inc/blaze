@@ -36,8 +36,13 @@ pub const Root = struct {
     written: splice.Written,
 };
 pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 4);
-/// So many bodies that differ from the image cost more than a new one.
-const most = 32;
+/// So many bodies that differ from an image of `bodies` cost more than a new one: each edit asks for all of them again,
+/// and a new one asks for all bodies once. A small image is soon made, but not for each of a few edits.
+fn most(bodies: usize) usize {
+    return @max(32, bodies / 4);
+}
+/// How many new methods the index has room for before it copies all.
+const methods_ahead = 32;
 
 pub const Program = struct {
     /// The key of the record of this check.
@@ -136,7 +141,7 @@ pub const Program = struct {
                 const out = try splice.into(a, &scratch, crate, own, root.written, all.items);
                 found += all.items.len;
                 try edited.appendSlice(a, out.functions);
-                if (edited.items.len > most) return error.NotSpliced;
+                if (edited.items.len > most(root.base.bodies)) return error.NotSpliced;
                 for (out.gone) |d| db.definitions[db.offsets[d.crate] + d.index] = .none;
                 for (out.added) |d| {
                     if (d.index >= db.room(d.crate)) return error.NotSpliced;
@@ -198,7 +203,7 @@ pub const Program = struct {
         fresh.indexed = true;
         // So that a new method does not copy all.
         fresh.index.ranges = try db.index.ranges.clone(a);
-        try fresh.index.ranges.ensureUnusedCapacity(a, 2 * most);
+        try fresh.index.ranges.ensureUnusedCapacity(a, 2 * methods_ahead);
         // An edited closure stands elsewhere, and growing copies all.
         try fresh.places.ensureUnusedCapacity(a, 1024);
         const list = try a.alloc(File, p.witness.files.count());
@@ -551,10 +556,15 @@ test "rust.reuse a body with items of its own is edited in the image of a progra
         .{ .lib = head ++ "pub fn before()->i32 {use part::nothing; 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
         .{ .lib = head ++ "pub fn before()->i32 {5.more()}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {use part::deep::More; 1}", .part = part, .edited = 2, .faults = true },
         .{ .lib = head ++ "pub fn before()->i32 {const N:i32=1; const N:i32=1; N}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
-        // A new function has them too. Types and impls are read as in a new crate.
+        // A new function has them too. Types and impls are read as in a new crate, but not the edit of a method in one.
         .{ .lib = same ++ "\nfn extra()->i32 {static X:i32=1; before()}", .part = part, .edited = 1, .faults = false },
         .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {3}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = null, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {4}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = null, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {4}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {const N:i32=5; before(); true}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
+        // An item that is left out only has to parse.
+        .{ .lib = same ++ "\n#[cfg(any())] mod off { use super::*; fn one()->i32 {1} }", .part = part, .edited = null, .faults = false },
+        .{ .lib = same ++ "\n#[cfg(any())] mod off { fn one()->i32 {true} fn two() {} }", .part = part, .edited = 0, .faults = false },
+        .{ .lib = same ++ "\n#[cfg(any())] mod off { fn one()->i32 {1 +; } }", .part = part, .edited = null, .faults = true },
     });
 }
 
@@ -638,6 +648,29 @@ test "rust.reuse permanent: 18 jobs wait for each other's answers in the image o
         errdefer std.debug.print("check {d}: {?t}\n{s}\n", .{ i, said.refused, said.text });
         try t.expect(!said.faults);
         try t.expectEqual(if (i < 2) null else @as(?usize, 24), said.edited);
+    }
+}
+
+test "rust.reuse an image serves until a quarter of its bodies are edited" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
+    // The library's image, the program's, and then so many edited functions of 200. The new image has the last ones.
+    for ([_]usize{ 1, 0, 48, 60, 61, 20 }, [_]?usize{ null, null, 48, null, 1, 40 }) |edited, expected| {
+        var lib: std.ArrayList(u8) = .empty;
+        for (0..200) |i| try lib.print(a, "pub fn f{d}()->i32 {{{d}}}\n", .{ i, @intFromBool(i < edited) });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.items });
+        const said = try rig.check(a, true);
+        errdefer std.debug.print("{d} edited: {?t}\n{s}\n", .{ edited, said.refused, said.text });
+        try t.expect(!said.faults);
+        try t.expectEqual(expected, said.edited);
     }
 }
 
