@@ -166,24 +166,13 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (args.len > 1 and std.mem.eql(u8, args[0], "--steady")) return @import("steady.zig").main(a, io, args[1..], w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--edits")) return @import("edits.zig").command(a, io, args[1..], w);
     var opts: Options = .{};
+    var flags: struct { unite: bool = false, fetch: bool = false, score: bool = false, all: bool = false, build_scripts: bool = false, ready: bool = false, without_outputs: bool = false, same: bool = false, sample: bool = false, plan: bool = false, slow: bool = false, blockers: bool = false, rows: bool = false, commands: bool = false } = .{};
     var roots: std.ArrayList([]const u8) = .empty;
-    var unite = false;
-    var fetch = false;
-    var score = false;
-    var all = false;
     var explicit_rung = false;
-    var build_scripts = false;
     var systems: ?[]const u8 = null;
-    var ready = false;
-    var without_outputs = false;
     var programs: @import("scripts.zig").Programs = .all;
     var compare = false;
     var compare_part = false;
-    var same = false;
-    var sample = false;
-    var plan = false;
-    var slow = false;
-    var blockers = false;
     var top: ?usize = null;
     var since: ?[]const u8 = null;
     var limit: ?u32 = null;
@@ -191,8 +180,6 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var crates: ?[]const u8 = null;
     var part: ?[]const u8 = null;
     var part_stage: @import("names.zig").Stage = .code;
-    var rows = false;
-    var commands = false;
     var output: ?[]const u8 = null;
     for (args) |arg| {
         if (!std.mem.startsWith(u8, arg, "-")) {
@@ -241,28 +228,17 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         } else {
             const Flag = enum { @"--score", @"--compare-part", @"--same", @"--compare", @"--plan", @"--blockers", @"--slow", @"--sample", @"--rows", @"--commands", @"--all", @"--fetch", @"--scripts", @"--ready", @"--without-outputs", @"--no-macros", @"--only-macros", @"--twice", @"--unite", @"--oracle", @"--unlocked", @"--failures", @"--all-files" };
             switch (std.meta.stringToEnum(Flag, arg) orelse return error.UnknownFlag) {
-                .@"--score" => score = true,
+                inline .@"--unite", .@"--fetch", .@"--score", .@"--all", .@"--ready", .@"--same", .@"--sample", .@"--plan", .@"--slow", .@"--blockers", .@"--rows", .@"--commands" => |flag| @field(flags, @tagName(flag)[2..]) = true,
+                .@"--scripts" => flags.build_scripts = true,
+                .@"--without-outputs" => flags.without_outputs = true,
                 .@"--compare-part" => {
                     compare = true;
                     compare_part = true;
                 },
-                .@"--same" => same = true,
                 .@"--compare" => compare = true,
-                .@"--plan" => plan = true,
-                .@"--blockers" => blockers = true,
-                .@"--slow" => slow = true,
-                .@"--sample" => sample = true,
-                .@"--rows" => rows = true,
-                .@"--commands" => commands = true,
-                .@"--all" => all = true,
-                .@"--fetch" => fetch = true,
-                .@"--scripts" => build_scripts = true,
-                .@"--ready" => ready = true,
-                .@"--without-outputs" => without_outputs = true,
                 .@"--no-macros" => programs = .scripts,
                 .@"--only-macros" => programs = .macros,
                 .@"--twice" => opts.twice = true,
-                .@"--unite" => unite = true,
                 .@"--oracle" => opts.oracle = true,
                 .@"--unlocked" => opts.unlocked = true,
                 .@"--failures" => opts.failures = true,
@@ -271,58 +247,58 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         }
     }
     opts.top = top orelse opts.top;
-    if (opts.stored != null and (score or opts.rung != .code)) return error.StoredNeedsRungCode;
-    if (opts.bodies != null and (opts.stored != null or !(score or part != null or @backingInt(opts.rung) >= @backingInt(Rung.bodies)))) return error.BodiesNeedRungBodies;
-    if (opts.twice and (score or (opts.rung != .code and opts.rung != .run))) return error.TwiceNeedsRungCodeOrRun;
-    if (opts.corpus != null and (part != null or blockers or slow or commands or score or compare or plan or rows or ready or build_scripts or fetch)) return error.CorpusIsForPackages;
+    if (opts.stored != null and (flags.score or opts.rung != .code)) return error.StoredNeedsRungCode;
+    if (opts.bodies != null and (opts.stored != null or !(flags.score or part != null or @backingInt(opts.rung) >= @backingInt(Rung.bodies)))) return error.BodiesNeedRungBodies;
+    if (opts.twice and (flags.score or (opts.rung != .code and opts.rung != .run))) return error.TwiceNeedsRungCodeOrRun;
+    if (opts.corpus != null and (part != null or flags.blockers or flags.slow or flags.commands or flags.score or compare or flags.plan or flags.rows or flags.ready or flags.build_scripts or flags.fetch)) return error.CorpusIsForPackages;
     // Only score.zig passes this, to a process of its own.
     if (part) |dir| return @import("names.zig").work(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, dir, opts.jobs, part_stage, opts);
-    if (unite) return @import("together.zig").run(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, opts.together orelse return error.UniteNeedsTogether, opts.target, if (opts.jobs == 0) 4 else opts.jobs, w);
-    if (blockers) {
-        if (score or !explicit_rung or roots.items.len != 1) return error.ExpectedOneLedgerAndRung;
+    if (flags.unite) return @import("together.zig").run(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, opts.together orelse return error.UniteNeedsTogether, opts.target, if (opts.jobs == 0) 4 else opts.jobs, w);
+    if (flags.blockers) {
+        if (flags.score or !explicit_rung or roots.items.len != 1) return error.ExpectedOneLedgerAndRung;
         return @import("blockers.zig").run(a, io, roots.items[0], opts.rung, top orelse 3, w);
     }
-    if (slow) {
-        if (score or compare or plan or roots.items.len != 1) return error.ExpectedOneLedger;
+    if (flags.slow) {
+        if (flags.score or compare or flags.plan or roots.items.len != 1) return error.ExpectedOneLedger;
         return @import("slow.zig").run(a, io, roots.items[0], top orelse 20, w);
     }
-    if (commands) {
-        if (score or roots.items.len != 3) return error.ExpectedBlazeLedgerAndOutput;
+    if (flags.commands) {
+        if (flags.score or roots.items.len != 3) return error.ExpectedBlazeLedgerAndOutput;
         return @import("commands.zig").run(a, io, roots.items[0], roots.items[1], roots.items[2], try @import("../project/files.zig").corpus(a), ranks orelse .{ .last = 30 }, w);
     }
-    if (ranks != null and ((!score and !same and !ready and !build_scripts and opts.rung != .tests) or all)) return error.RanksRequireScore;
+    if (ranks != null and ((!flags.score and !flags.same and !flags.ready and !flags.build_scripts and opts.rung != .tests) or flags.all)) return error.RanksRequireScore;
     // A ledger that is named after ranks says that it has all of them.
-    if (crates != null and (!score or output == null)) return error.CratesRequireScoreAndLedger;
-    if (opts.from != null and (!score or since != null or opts.rung != .code)) return error.FromRequiresCodeScore;
+    if (crates != null and (!flags.score or output == null)) return error.CratesRequireScoreAndLedger;
+    if (opts.from != null and (!flags.score or since != null or opts.rung != .code)) return error.FromRequiresCodeScore;
     // What is taken over is not made, and a part of the crates has a part of the forms.
-    if (opts.forms != null and part == null and !sample and (!score or since != null or opts.from != null or opts.rung != .code)) return error.FormsRequireFullCodeScore;
-    if ((limit != null or (since != null and opts.rung != .tests)) and !score) return error.PartialRequiresScore;
-    if (sample) return @import("sample.zig").run(a, io, opts.forms orelse return error.SampleNeedsForms, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneLedger, w);
-    if (same) {
+    if (opts.forms != null and part == null and !flags.sample and (!flags.score or since != null or opts.from != null or opts.rung != .code)) return error.FormsRequireFullCodeScore;
+    if ((limit != null or (since != null and opts.rung != .tests)) and !flags.score) return error.PartialRequiresScore;
+    if (flags.sample) return @import("sample.zig").run(a, io, opts.forms orelse return error.SampleNeedsForms, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneLedger, w);
+    if (flags.same) {
         if (ranks) |range| {
-            if (score or compare or roots.items.len < 3) return error.ExpectedLedgerAndShards;
+            if (flags.score or compare or roots.items.len < 3) return error.ExpectedLedgerAndShards;
             const corpus = opts.corpus orelse try @import("../project/files.zig").corpus(a);
             return @import("compare.zig").shards(a, io, corpus, range, roots.items[0], roots.items[1..], w);
         }
-        if (score or compare or roots.items.len != 2) return error.ExpectedTwoLedgers;
+        if (flags.score or compare or roots.items.len != 2) return error.ExpectedTwoLedgers;
         return @import("compare.zig").identical(a, io, roots.items[0], roots.items[1], w);
     }
     if (compare) {
-        if (score or roots.items.len != 2) return error.ExpectedTwoLedgers;
+        if (flags.score or roots.items.len != 2) return error.ExpectedTwoLedgers;
         return @import("compare.zig").run(a, io, roots.items[0], roots.items[1], compare_part, w);
     }
-    if (plan) {
-        if (score or compare or roots.items.len != 1) return error.ExpectedOneLedger;
+    if (flags.plan) {
+        if (flags.score or compare or roots.items.len != 1) return error.ExpectedOneLedger;
         return @import("plan.zig").run(a, io, roots.items[0], opts.top, w);
     }
-    if (rows) {
-        if (score or roots.items.len != 2) return error.ExpectedLedgerAndText;
+    if (flags.rows) {
+        if (flags.score or roots.items.len != 2) return error.ExpectedLedgerAndText;
         return @import("rows.zig").run(a, io, roots.items[0], roots.items[1], w);
     }
-    if (without_outputs and !score) return error.WithoutOutputsRequiresScore;
-    if (output != null and !score and opts.rung != .reject and opts.rung != .tests) return error.LedgerRequiresScore;
-    if (score) {
-        if (fetch or opts.oracle or opts.names_root != null or opts.all_files) return error.ScoreUsesPinnedInputs;
+    if (flags.without_outputs and !flags.score) return error.WithoutOutputsRequiresScore;
+    if (output != null and !flags.score and opts.rung != .reject and opts.rung != .tests) return error.LedgerRequiresScore;
+    if (flags.score) {
+        if (flags.fetch or opts.oracle or opts.names_root != null or opts.all_files) return error.ScoreUsesPinnedInputs;
         if (roots.items.len > 1) return error.ExpectedOneCorpus;
         const corpus = if (roots.items.len == 1) roots.items[0] else try @import("../project/files.zig").corpus(a);
         const stage: @import("names.zig").Stage = if (!explicit_rung) .code else switch (opts.rung) {
@@ -333,20 +309,20 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             .code => .code,
             .lex, .syntax, .graph, .run, .reject, .tests => return error.RungHasNoScore,
         };
-        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .from = opts.from, .forms = opts.forms, .limit = limit orelse 300, .without_outputs = without_outputs, .bodies = opts.bodies, .together = opts.together }, w);
+        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (flags.all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .from = opts.from, .forms = opts.forms, .limit = limit orelse 300, .without_outputs = flags.without_outputs, .bodies = opts.bodies, .together = opts.together }, w);
     }
-    if (systems != null and !build_scripts and !ready) return error.SystemsRequireScripts;
-    if (ready) {
+    if (systems != null and !flags.build_scripts and !flags.ready) return error.SystemsRequireScripts;
+    if (flags.ready) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").finished(a, io, roots.items[0], ranks orelse .{ .last = if (all) 5000 else 300 }, opts.target, opts.together, systems, if (opts.jobs == 0) 4 else opts.jobs, w);
+        return @import("scripts.zig").finished(a, io, roots.items[0], ranks orelse .{ .last = if (flags.all) 5000 else 300 }, opts.target, opts.together, systems, if (opts.jobs == 0) 4 else opts.jobs, w);
     }
-    if (build_scripts) {
+    if (flags.build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").run(a, io, roots.items[0], ranks orelse .{ .last = if (all) 5000 else 300 }, programs, opts.top, opts.target, opts.together, systems, if (opts.jobs == 0) @import("scripts.zig").usual_lanes else opts.jobs, w);
+        return @import("scripts.zig").run(a, io, roots.items[0], ranks orelse .{ .last = if (flags.all) 5000 else 300 }, programs, opts.top, opts.target, opts.together, systems, if (opts.jobs == 0) @import("scripts.zig").usual_lanes else opts.jobs, w);
     }
     if (programs != .all) return error.NoMacrosRequiresScripts;
-    if (all) return error.AllRequiresScore;
-    if (fetch) {
+    if (flags.all) return error.AllRequiresScore;
+    if (flags.fetch) {
         if (roots.items.len > 1) return error.ExpectedOneCorpus;
         const graph = @import("graph.zig");
         if (roots.items.len == 0) try roots.append(a, try @import("../project/files.zig").corpus(a));
