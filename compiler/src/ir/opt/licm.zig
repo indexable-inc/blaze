@@ -20,7 +20,7 @@ fn earlier(nums: []const u32, a: u32, b: u32) bool {
 const Moves = struct { first: u32 = NONE, last: u32 = NONE };
 
 /// Scratch is reset by the caller between passes.
-pub fn runLicmWithScratch(allocator: Allocator, func: *ssa.Function, scratch: Allocator) !bool {
+pub fn runLicmWithScratch(_: Allocator, func: *ssa.Function, scratch: Allocator) !bool {
     const blocks = func.blocks.items;
     if (blocks.len < 2) return false;
     // Cold-block layout creates backward edges even in acyclic functions.
@@ -42,7 +42,6 @@ pub fn runLicmWithScratch(allocator: Allocator, func: *ssa.Function, scratch: Al
     @memset(moves, .{});
     const owner = try scratch.alloc(u32, func.insts.len);
     const next = try scratch.alloc(u32, func.insts.len);
-    @memset(next, NONE);
     for (blocks, 0..) |blk, b| @memset(owner[blk.inst_start..blk.inst_end], @intCast(b));
 
     const ops = func.insts.items(.op);
@@ -123,6 +122,7 @@ pub fn runLicmWithScratch(allocator: Allocator, func: *ssa.Function, scratch: Al
                 const id: u32 = @intCast(i);
                 if (list.last == NONE) list.first = id else next[list.last] = id;
                 list.last = id;
+                next[id] = NONE;
                 owner[i] = pre;
                 changed = true;
             }
@@ -134,29 +134,48 @@ pub fn runLicmWithScratch(allocator: Allocator, func: *ssa.Function, scratch: Al
     }
     if (!changed) return false;
 
-    const map = try scratch.alloc(u32, func.insts.len);
-    var out: std.MultiArrayList(ssa.Inst) = .{};
-    try out.setCapacity(allocator, func.insts.len);
+    // Each old ID occurs once, either in its block or on a move list.
+    // Reuse each link for its destination as soon as we consume it.
+    const map = next;
+    var dest: u32 = 0;
     for (blocks, 0..) |*blk, b| {
         const start = blk.inst_start;
         const term = blk.inst_end - 1;
-        blk.inst_start = @intCast(out.len);
+        blk.inst_start = dest;
         for (start..term) |i| {
             if (owner[i] != b) continue;
-            map[i] = @intCast(out.len);
-            out.appendAssumeCapacity(func.insts.get(i));
+            map[i] = dest;
+            dest += 1;
         }
         var id = moves[b].first;
-        while (id != NONE) : (id = next[id]) {
-            map[id] = @intCast(out.len);
-            out.appendAssumeCapacity(func.insts.get(id));
+        while (id != NONE) {
+            const following = next[id];
+            map[id] = dest;
+            dest += 1;
+            id = following;
         }
-        map[term] = @intCast(out.len);
-        out.appendAssumeCapacity(func.insts.get(term));
-        blk.inst_end = @intCast(out.len);
+        map[term] = dest;
+        dest += 1;
+        blk.inst_end = dest;
     }
-    func.insts.deinit(allocator);
-    func.insts = out;
+    std.debug.assert(dest == func.insts.len);
     @import("remap.zig").values(func, map);
+    // References now name final slots. Rotate only nontrivial cycles,
+    // retiring each destination mapping as its instruction moves.
+    for (map, 0..) |target, i| {
+        if (target == i) continue;
+        var carry = func.insts.get(i);
+        var src: u32 = @intCast(i);
+        while (true) {
+            const dst = map[src];
+            map[src] = src;
+            if (dst == i) break;
+            const displaced = func.insts.get(dst);
+            func.insts.set(dst, carry);
+            carry = displaced;
+            src = dst;
+        }
+        func.insts.set(i, carry);
+    }
     return true;
 }

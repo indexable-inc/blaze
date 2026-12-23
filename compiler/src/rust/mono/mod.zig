@@ -64,9 +64,17 @@ pub const iterator_fixture = @embedFile("iterator.rs");
 pub const intrinsic_fixture = @embedFile("intrinsics.rs");
 
 /// Explicit roots occupy the first function ids, in request order.
-pub const Root = struct { name: S, scalar: tys.Prim, arity: ?usize = null };
+pub const Root = struct {
+    name: S,
+    signature: union(enum) {
+        uniform: struct { scalar: tys.Prim, arity: ?usize = null },
+        /// Inputs followed by the result, before physical ABI lowering.
+        fixed: *[]const tys.Prim,
+    },
+};
 
 pub const Product = struct {
+    cell: ?*@import("cell.zig").Cell = null,
     roots: []const Root = &.{},
     /// Makes every instance that the library shares once more, and refuses the program at a difference.
     compare: bool = false,
@@ -76,6 +84,7 @@ pub const Product = struct {
     target: ?ssa.convention.Target = ssa.convention.host,
     /// What the target declares, for a file compiled on its own.
     cfg: []const @import("../names/cfg.zig").Value = &.{},
+    cfg_flags: []const S = &.{},
     /// What build scripts made for the program to link.
     archives: []const Archive = &.{},
     entry: ssa.FnId = 0,
@@ -203,7 +212,7 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .closures = &bodies.closures, .opaques = &bodies.opaques, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .left = &leftOf, .literal = &@import("literal.zig").evaluate, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
+pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .errors = &bodies.errors, .closures = &bodies.closures, .opaques = &bodies.opaques, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .left = &leftOf, .literal = &@import("literal.zig").evaluate, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args, null);
@@ -847,7 +856,7 @@ pub const Queue = struct {
         var table = types.infer.Table.codegen(self.scratch, self.ts);
         defer table.deinit();
         var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
-        const goal = try self.ts.make(.{ .is_trait = .{ .regions = 0, .polarity = .positive, .constness = .not, .trait = lang, .args = try self.ts.list(&.{.of(.ty, t)}) } });
+        const goal = try self.ts.traitGoal(lang, try self.ts.list(&.{.of(.ty, t)}));
         return switch ((try solver.prove(goal)).status) {
             .yes => true,
             .no => false,
@@ -1456,6 +1465,17 @@ pub const Queue = struct {
         if (made.machine) |m| return assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else self.ids.get(job.key).?.signature);
         if (made.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location());
         var opts = self.options(i);
+        if (self.out.cell) |cell| if (mine.body) |body| {
+            if (body.owner == cell.entry) {
+                const slots = try a.alloc(?u32, body.locals.len);
+                defer a.free(slots);
+                @memset(slots, null);
+                const n = @min(slots.len, cell.slots.len);
+                @memcpy(slots[0..n], cell.slots[0..n]);
+                opts.slots = slots;
+                return code.lowerWith(a, self.ts, body, opts);
+            }
+        };
         if (made.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, if (to) |target| self.ids.get(target).? else null, opts);
         if (made.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
         if (made.external) |symbol| return adapters.thunk(a, self.ts, made.external_signature.?, symbol, opts);
@@ -1526,6 +1546,14 @@ pub const Queue = struct {
             self.opened = stored;
             break :g try instancing.make(self, stored, f.args, job.depth);
         };
+        if (self.out.roots.len != 0 and self.out.roots[0].signature == .fixed) {
+            // Pointer-sized intermediates would silently use the native 64-bit layout.
+            for (g.locals) |local| {
+                if (local.ty == T.unit) continue;
+                const prim = tys.primOf(local.ty) orelse return error.InvalidRootType;
+                if (prim == .usize or prim == .isize) return error.InvalidRootType;
+            }
+        }
         if (self.edges != .none) try self.landings(g, job.depth);
         const assertions = try adapters.assertions(self, g, job.depth);
         self.workOf(i).assertions = assertions;
@@ -2120,6 +2148,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         queue.open = !root.options.program;
         return queue.measure(m.backing, m.coverage, workers, root);
     };
+    if (out.cell) |cell| return cell.make(&queue, workers);
     if (out.roots.len != 0) {
         for (out.roots, 0..) |request, i| {
             const path = [_]ids.Symbol{try root.intern(request.name)};
@@ -2129,9 +2158,20 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
             if ((try q.generics(d)).count() != 0) return error.GenericRoot;
             const sig = queue.ts.get((try q.signature(d)).sig).sig;
             const params = queue.ts.items(sig.tys);
-            if (sig.flags.variadic or sig.flags.is_unsafe or sig.abi != .empty) return error.InvalidRootAbi;
-            if (request.arity) |n| if (params.len - 1 != n) return error.InvalidRootArity;
-            for (params) |t| if (t.term() != T.prim(request.scalar)) return error.InvalidRootType;
+            if (sig.flags.variadic or sig.flags.is_unsafe) return error.InvalidRootAbi;
+            switch (request.signature) {
+                .uniform => |expected| {
+                    if (sig.abi != .empty) return error.InvalidRootAbi;
+                    if (expected.arity) |n| if (params.len - 1 != n) return error.InvalidRootArity;
+                    for (params) |t| if (t.term() != T.prim(expected.scalar)) return error.InvalidRootType;
+                },
+                .fixed => |types_out| {
+                    if (sig.abi != .empty and !std.mem.eql(u8, q.text(sig.abi), "C")) return error.InvalidRootAbi;
+                    const fixed = try a.alloc(tys.Prim, params.len);
+                    for (params, fixed) |t, *to| to.* = tys.primOf(t.term()) orelse return error.InvalidRootType;
+                    types_out.* = fixed;
+                },
+            }
             try queue.seed(d);
             if (queue.jobs.items.len != i + 1) return error.DuplicateRoot;
         }

@@ -58,6 +58,18 @@ const Normal = struct {
 };
 /// Which impl a goal without variables selects.
 const Pick = struct {
+    // Source checks and codegen share these slots. The same erased goal may
+    // name a downstream impl that an upstream crate cannot see.
+    const Key = packed struct(u128) {
+        args: u30,
+        env: u30,
+        trait: Def,
+        home: u32,
+        scoped: bool,
+        erased: bool,
+        intercrate: bool,
+        reserved: u1 = 0,
+    };
     /// `ignores`: finding it ignored a lifetime. `owes`: it left a debt, which has no room here.
     const Answer = struct { inst: ?Instance, ignores: bool, owes: bool };
     busy: std.atomic.Value(bool) = .init(false),
@@ -430,7 +442,7 @@ pub fn Solver(comptime Q: type) type {
             return s.prove(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
         }
         pub fn traitGoal(s: *Self, tr: Def, args: Term) !Term {
-            return s.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+            return s.ts.traitGoal(tr, args);
         }
         pub fn object(s: *Self, t: Term, target: Term) anyerror!Result {
             return bounds.object(s, t, target);
@@ -1438,7 +1450,15 @@ pub fn Solver(comptime Q: type) type {
         /// `ignored`: the caller asks for what the impl owes in its own way.
         pub fn selection(s: *Self, tr: Def, args: Term, debts: enum { kept, ignored }) anyerror!?Instance {
             const shared = !args.isLocal() and !s.env.isLocal() and s.trace == null;
-            const key = @as(u128, @intFromBool(s.table.erased)) << 96 | @as(u128, @as(u32, @bitCast(tr))) << 64 | @as(u64, @backingInt(s.env)) << 32 | @backingInt(args);
+            const key: u128 = if (shared) @bitCast(Pick.Key{
+                .args = @intCast(@backingInt(args)),
+                .env = @intCast(@backingInt(s.env)),
+                .trait = tr,
+                .home = if (s.table.home) |home| @backingInt(home) else 0,
+                .scoped = s.table.home != null,
+                .erased = s.table.erased,
+                .intercrate = s.table.intercrate,
+            }) else 0;
             const at = Cache.pickAt(key);
             if (shared) if (s.cache.picks[at].get(key)) |hit| if (!hit.owes or debts == .ignored) {
                 s.cache.met(s.q, .picks, at);
@@ -1679,7 +1699,7 @@ pub fn Solver(comptime Q: type) type {
             const terms = s.ts.items(s.ts.get(try fold.open(s.ts, try s.asCompared(try fold.substErase(s.ts, signature.sig, args)), try s.ts.list(any))).sig.tys);
             if (terms.len == 0) return error.InvalidSignature;
             const callable = s.q.parent(p.def) orelse return error.MissingProjectionParent;
-            try goals.append(s.table.a, try s.ts.make(.{ .is_trait = .{ .trait = callable, .args = p.args, .regions = 0, .constness = .not, .polarity = .positive } }));
+            try goals.append(s.table.a, try s.ts.traitGoal(callable, p.args));
             try goals.append(s.table.a, try s.ts.make(.{ .is_projection = .{
                 .regions = 0,
                 .def = s.q.lang(.future_output) orelse return error.MissingFutureOutput,

@@ -21,6 +21,8 @@ Give common work one short call that a model would guess and that is also the fa
 
 ## Ownership and input
 
+- Use a [Pool](../../../docs/plan/design/pools-and-links.md) where you would write an index into a Vec. Store links as `Id<T>`.
+
 - [cap::Vec](../../../crates/blaze-own/src/cap.rs) stores no allocator. Keep its growth allocator alive until its elements are destroyed, also when `?` returns. Across helpers use `BrandedAlloc::scope` with `BrandedVec`. Check bounds separately.
 - [RelPath::parse](../../../crates/blaze-std/src/safety.rs) checks spelling only. Block symlink traversal during extraction. Send a URL as `as_str()`, since its display redacts fields. Escape markup separately.
 - Before growth pass the minimum encoded element size to [WireSlice::checked_reserve_count](../../../crates/blaze-std/src/safety/wire.rs). Bound recursion with `Depth<MAX>`.

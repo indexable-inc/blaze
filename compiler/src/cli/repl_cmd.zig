@@ -11,6 +11,7 @@ pub const usage = "blaze repl [--session NAME]";
 const help =
     \\Enter one expression, item, or literal binding per cell. Open delimiters continue a cell.
     \\project.check().where(.code == "E0507")
+    \\project.check().fix()  project.fix("job.rs:12", "a")
     \\project.build()  project.test()  project.sig("path")
     \\:help  :sig PATH  :quit
     \\
@@ -72,7 +73,7 @@ pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 
             continue;
         }
         const result = engine.evaluate(temp, io, .{ .text = line, .options = .{ .build = .{} }, .snapshot = session.snapshot, .interactive = true }) catch |failure| {
-            try err.print("blaze repl: {t}\n", .{failure});
+            try engine.refuse(err, failure);
             status = 2;
             continue;
         };

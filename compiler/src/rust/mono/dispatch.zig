@@ -575,7 +575,7 @@ pub fn implementing(queue: anytype, solver: anytype, method: ids.Def, args: T) !
 pub fn unwritten(queue: anytype, method: ids.Def, args: T, comptime err: anytype) anyerror {
     const ts = queue.ts;
     const tr = queue.q.parent(method) orelse return err;
-    const goal = ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = @import("../types/query.zig").front(queue.q, ts, tr, args) catch |e| return e, .constness = .not, .polarity = .positive } }) catch |e| return e;
+    const goal = ts.traitGoal(tr, @import("../types/query.zig").front(queue.q, ts, tr, args) catch |e| return e) catch |e| return e;
     return missing(queue, goal, ts.make(.{ .fn_def = .{ .def = method, .args = args } }) catch |e| return e, err);
 }
 

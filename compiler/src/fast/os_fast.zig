@@ -622,3 +622,9 @@ pub fn linuxGuestSymbol(name: Bytes) ?usize {
     if (std.mem.eql(u8, name, "os_unfair_lock_unlock")) return @intFromPtr(&GuestLock.release);
     return null;
 }
+
+pub const CellTimer = extern struct { interval: std.c.timeval, value: std.c.timeval };
+pub extern "c" fn setitimer(which: c_int, timer: *const CellTimer, previous: ?*CellTimer) c_int;
+pub extern "c" fn fflush(stream: ?*std.c.FILE) c_int;
+pub extern "c" fn sandbox_check(pid: c_int, operation: [*:0]const u8, flags: c_int, ...) c_int;
+pub extern "c" const SANDBOX_CHECK_NO_REPORT: c_int;

@@ -1,6 +1,5 @@
 [package]
 name = "blaze-pg"
-workspace = "../../apps"
 description = "blaze's Postgres client core: the frontend/backend protocol 3.0 as a sans-IO state machine (bytes and time in; bytes to send, events and the next deadline out), with SCRAM-SHA-256, the extended query protocol in binary format, and the server's parameter and row descriptions compared with the caller's"
 publish = false
 

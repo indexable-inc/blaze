@@ -2,12 +2,10 @@
 //! decides nothing, and the same input gives the same bytes on every machine.
 //!   release library PATCH OUT               the standard library's source that blaze fetches: Rust's, with PATCH
 //!   release zig OUT                         the Zig that blaze fetches, as its makers published it
-//!   release archive VERSION TRIPLE BIN OUT  blaze-vVERSION-TRIPLE.tar.gz, of the programs in BIN and the older compiler
+//!   release archive VERSION TRIPLE BIN OUT  blaze-vVERSION-TRIPLE.tar.gz, of the programs in BIN
 //!   release installed BLAZE VERSION DIR     uses an installed blaze as a new user does; DIR is for the packages
-//!   release rows BLAZE DIR                  fails when a row of src/cli/older.zig can go
 const std = @import("std");
 const builtin = @import("builtin");
-const older = @import("older");
 const pins = @import("pins");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -18,14 +16,6 @@ const print = std.debug.print;
 
 const File = struct { bytes: S, executable: bool = false };
 const Files = std.array_hash_map.String(File);
-
-/// The last release that the older compiler built and that runs on both systems. Its archives by SHA-256.
-const Old = struct { version: S, triple: S, sha256: S };
-const olds = [_]Old{
-    .{ .version = "0.20261202.0", .triple = "aarch64-apple-darwin", .sha256 = "5d84005f0a12e7c0a13a11f51d68df201057f2c694beebf4dfef176d06ccf31c" },
-    .{ .version = "0.20261202.0", .triple = "aarch64-unknown-linux-gnu", .sha256 = "28d0a11c6b8ed172b60a8a570e2168a76922c3cb3252364bbd77b1d920721b5f" },
-};
-const releases = "https://blaze-releases.ix.dev/";
 
 fn sha256(bytes: S) [64]u8 {
     var digest: [32]u8 = undefined;
@@ -50,8 +40,8 @@ fn get(a: A, io: Io, url: S, want: S) !S {
     return bytes;
 }
 
-/// The files below `prefix`, by their path in it. A link is left out, and named by `links`.
-fn unpack(a: A, reader: *Io.Reader, prefix: S, links: *std.array_hash_map.String(S)) !Files {
+/// The files below `prefix`, by their path in it.
+fn unpack(a: A, reader: *Io.Reader, prefix: S) !Files {
     var files: Files = .empty;
     var name: [4096]u8 = undefined;
     var link: [4096]u8 = undefined;
@@ -60,7 +50,7 @@ fn unpack(a: A, reader: *Io.Reader, prefix: S, links: *std.array_hash_map.String
         const path = std.mem.cutPrefix(u8, entry.name, prefix) orelse continue;
         switch (entry.kind) {
             .directory => {},
-            .sym_link => try links.put(a, try a.dupe(u8, path), try a.dupe(u8, entry.link_name)),
+            .sym_link => return error.LinkInLibrary,
             .file => {
                 var body: Io.Writer.Allocating = .init(a);
                 try it.streamRemaining(entry, &body.writer);
@@ -159,9 +149,7 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
     const bytes = try get(a, io, url, words.next() orelse return error.PatchNamesNoSource);
     var in: Io.Reader = .fixed(bytes);
     var xz = try std.compress.xz.Decompress.init(&in, a, &.{});
-    var links: std.array_hash_map.String(S) = .empty;
-    var files = try unpack(a, &xz.reader, "rust-src-nightly/rust-src/lib/rustlib/src/rust/library/", &links);
-    if (links.count() != 0) return error.LinkInLibrary;
+    var files = try unpack(a, &xz.reader, "rust-src-nightly/rust-src/lib/rustlib/src/rust/library/");
     try patch(a, &files, text);
     const digest = std.mem.trimEnd(u8, (files.get("DIGEST") orelse return error.LibraryHasNoDigest).bytes, "\n");
     if (!std.mem.eql(u8, digest, &right) or !std.mem.eql(u8, digest, pins.library_digest)) {
@@ -212,23 +200,6 @@ fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
         try files.put(a, name, .{ .bytes = try dir.readFileAlloc(io, entry.name, a, .unlimited), .executable = true });
     }
     if (!files.contains(if (std.mem.find(u8, triple, "-windows-") != null) "blaze.exe" else "blaze")) return error.NoBlaze;
-    for (olds) |old| if (std.mem.eql(u8, old.triple, triple)) {
-        const folder = try std.fmt.allocPrint(a, "blaze-v{s}-{s}", .{ old.version, triple });
-        const bytes = try get(a, io, try std.fmt.allocPrint(a, releases ++ "v{s}/{s}.tar.gz", .{ old.version, folder }), old.sha256);
-        var in: Io.Reader = .fixed(bytes);
-        var gzip: flate.Decompress = .init(&in, .gzip, try a.alloc(u8, flate.max_window_len));
-        var links: std.array_hash_map.String(S) = .empty;
-        var theirs = try unpack(a, &gzip.reader, try std.fmt.allocPrint(a, "{s}/", .{folder}), &links);
-        const program = links.get("blaze") orelse return error.OlderHasNoBlaze;
-        for (theirs.keys(), theirs.values()) |path, file| {
-            const name = if (std.mem.eql(u8, path, program)) older.file else path;
-            const slot = try files.getOrPut(a, name);
-            if (slot.found_existing) {
-                if (file.executable) return error.TwoProgramsOfOneName;
-            } else slot.value_ptr.* = file;
-        }
-        if (!files.contains(older.file)) return error.OlderHasNoBlaze;
-    };
     const folder = try std.fmt.allocPrint(a, "blaze-v{s}-{s}", .{ version, triple });
     try write(a, io, out, try std.fmt.allocPrint(a, "{s}.tar.gz", .{folder}), try pack(a, &files, folder));
 }
@@ -423,29 +394,6 @@ fn tail(text: S) S {
     return text[text.len -| 3000..];
 }
 
-/// Proofs that pass: with this compiler the row is not needed, and with the older one the proof is a good one.
-fn rows(a: A, io: Io, blaze: S, given: S) !u8 {
-    try cwd().createDirPath(io, given);
-    const dir = try cwd().realPathFileAlloc(io, given, a);
-    const program = try cwd().realPathFileAlloc(io, blaze, a);
-    var bad: u8 = 0;
-    for (older.rows) |r| {
-        if (older.row(r.command) == null) continue;
-        for ([_]S{ "--new", "--old" }) |which| {
-            const at = try make(a, io, dir);
-            const ran = try execute(a, io, try std.mem.concat(a, S, &.{ &.{ program, which }, r.proof }), at);
-            const passed = passes(ran);
-            const new = std.mem.eql(u8, which, "--new");
-            print("{s} {s}: {s}\n", .{ which, r.command, if (passed != new) (if (new) "fails, so the row is needed" else "passes, so the row helps") else if (passed) "passes" else "fails" });
-            if (passed != new) continue;
-            bad = 1;
-            print("{s}{s}\n", .{ ran.stdout, ran.stderr });
-            print("release: {s}\n", .{if (new) "this compiler passes the proof of that row: delete the row in src/cli/older.zig" else "the older compiler fails it, so the row gains nothing"});
-        }
-    }
-    return bad;
-}
-
 pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const io = init.io;
@@ -462,10 +410,8 @@ pub fn main(init: std.process.Init) !u8 {
         try archive(a, io, rest[0], rest[1], rest[2], rest[3]);
     } else if (std.mem.eql(u8, command, "installed") and rest.len == 3) {
         return installed(a, io, rest[0], rest[1], rest[2]);
-    } else if (std.mem.eql(u8, command, "rows") and rest.len == 2) {
-        return rows(a, io, rest[0], rest[1]);
     } else {
-        print("usage: release library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
+        print("usage: release library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR\n", .{});
         return 2;
     }
     return 0;
@@ -525,15 +471,14 @@ test "release: what is packed unpacks to the same, and twice to the same bytes" 
     defer arena.deinit();
     const a = arena.allocator();
     var files: Files = .empty;
-    try files.put(a, "toolchain/one", .{ .bytes = "1" });
+    try files.put(a, "src/one", .{ .bytes = "1" });
     try files.put(a, "blaze", .{ .bytes = "program", .executable = true });
     const bytes = try pack(a, &files, "top");
     try t.expectEqualStrings(bytes, try pack(a, &files, "top"));
     var in: Io.Reader = .fixed(bytes);
     var gzip: flate.Decompress = .init(&in, .gzip, try a.alloc(u8, flate.max_window_len));
-    var links: std.array_hash_map.String(S) = .empty;
-    const got = try unpack(a, &gzip.reader, "top/", &links);
+    const got = try unpack(a, &gzip.reader, "top/");
     try t.expectEqual(2, got.count());
-    try t.expect(got.get("blaze").?.executable and !got.get("toolchain/one").?.executable);
-    try t.expectEqualStrings("1", got.get("toolchain/one").?.bytes);
+    try t.expect(got.get("blaze").?.executable and !got.get("src/one").?.executable);
+    try t.expectEqualStrings("1", got.get("src/one").?.bytes);
 }

@@ -77,9 +77,9 @@ fn explicit(comptime Q: type) bool {
 fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error!void {
     if (comptime explicit(@TypeOf(q))) {
         if (depth == ty.nesting_limit) return q.refuse(error.SignatureTooDeep);
-        if (ts.tag(t) == .param) {
-            const x = ts.get(t).param;
-            if (q.synthetic(x.index)) return w.print("__Arg{d}", .{x.index});
+        if (ts.tag(t) == .param or ts.tag(t) == .ct_param) {
+            const index = if (ts.tag(t) == .param) ts.get(t).param.index else ts.get(t).ct_param.index;
+            if (q.synthetic(index)) return w.print("__Arg{d}", .{index});
         }
         if (ts.tag(t) == .alias and ts.get(t).alias.kind == .opaque_) return q.opaqueBounds(w, ts.get(t).alias) catch |err| q.refuse(err);
         if (ts.tag(t) == .re_bound or ts.tag(t) == .re_param) return q.lifetime(w, t);

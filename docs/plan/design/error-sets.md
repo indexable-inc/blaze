@@ -38,7 +38,7 @@ error type, and the type keeps the name error union in the code.
 | widening | `U: UnionFrom<S>` holds when `S` is a member of `U` or a set of some of its members; only the solver answers it, with the path each value takes; core's `Inject` impls over those paths are the conversion, a blanket `From<S> for U` over both makes `?` widen, and a coercion (`Err(e)`, a return, an argument, a typed `let`) calls `widen` | `56ac569400^:vendor/rustc_next_trait_solver/src/solve/error_union.rs` (original solver), `crates/blaze-typeck/src/machine.rs` | E3 part 2 (eb4c66b4c3) |
 | `Result<T, A \| B>` parses | a set whose first member starts with a name was a syntax error as a generic argument | `crates/parser/src/grammar/generic_args.rs` | built |
 | matching | a constructor pattern of a member matches the set by member | `UnionPat`, `crates/blaze-typeck/src/columns.rs` | built |
-| inferred sets | `Result<T, _>` collects the body's failures into one set; `-> _` holes | `crates/blaze-typeck`, `Store::inferred_error_set` (blaze-ladder `front2/inspect.rs`) | built |
+| inferred sets | `Result<T, _>` collects the body's failures into one set (the native compiler: `compiler/src/rust/items/error_set.zig`); `-> _` holes only in the older one | `crates/blaze-typeck`, `Store::inferred_error_set` (blaze-ladder `front2/inspect.rs`) | built |
 | the check's words | a `?` whose failure the set lacks is said as that, with the fix | | not on the new layer |
 
 **Library over language** (rule `library-over-language`). The conversions, the delegated traits
@@ -71,17 +71,25 @@ A signature's set is a positive list, as an effect list is: what it leaves out c
 - **Too much is advice**, not built: a member of a private function's set that no `?`, `Err` or
   return of its body can produce (`blaze::unneeded_member`, `warn`, with the fix that takes it
   off), as `unneeded_effect` does for a word. A `pub` function may reserve a member.
-- **Inferred return types and error sets (`Result<T, _>`, `-> _`, `-> Option<_>`):** any function
-  with a body (both private and `pub`) may write `_` placeholders in its return type — including
-  `Result<T, _>` (where every `Err(...)` and `?` error in the body is collected into a single
-  canonical error union, a single type, or `!` when infallible) as well as general return-type
-  holes like `-> _`, `-> Option<_>`, and `-> (_, u32)`. Call chains between `_`-returning
-  functions are resolved on demand via an iterative worklist in `front2` (`Store::inferred_outputs`),
-  while bodyless declarations (`extern fn`, required trait methods) and recursive `_`-inference
-  cycles are rejected cleanly with `E0391` asking for an explicit return/error type. Explicit
-  `Result<T, E1 | E2>` remains supported for stable public contracts and pure
-  `Heads`-only incremental caching, and `Store::inferred_return_type` / `Store::inferred_error_set`
-  expose the finalized types for `blaze inspect` inlay hints.
+- **Inferred error sets (`Result<T, _>`)** are built in the native compiler for a function with a body, private or
+  `pub`, async or not (`compiler/src/rust/items/error_set.zig`). The set has the error of each `?`, of each
+  `Err(..)` that is returned and of each `Result` that is returned as it is: one type if there is one, `!` if nothing can
+  fail. What cannot run counts too. A closure's errors are its own.
+  - The body is checked twice: once with the place of the errors open, which gives the set, and once against the
+    signature with the set in it, as if a person had written it. So the second check decides whether the set is right.
+  - The set is an answer of its own. An edit of the body that keeps the set checks that body and no caller; an edit
+    that changes the set checks the callers, and theirs if their sets change.
+  - A chain is resolved on demand. A function whose errors depend on themselves is refused (`E0391`, at the `_`, with the
+    functions on the way) and has to write its set. The set found so far is not shown.
+  - Refused with `E0121`: a function without a body, a trait's method (in the trait and in an impl), an error whose type
+    has no name (a closure), and every other `_` in a signature (`-> _`, `Option<_>`, `Result<_, E>`, an alias of `Result`).
+  - A lifetime in an inferred error is `'static`: an error that borrows from an argument needs a written type.
+  - Not built: a set of several types where one has a type parameter or a lifetime (`E | Timeout`), which is not built when it is
+    written either; and widening a returned `Result<T, A>` into `Result<T, A | B>`, for which one writes `Ok(f()?)`.
+  - `blaze sig PATH` shows the set in place of `_`.
+  - Missing for real programs: the native compiler's standard library (`compiler/library.patch`) has no
+    `core::error_union`, so a set of two or more types ends with `missing lang error_union`, inferred or written. Sets
+    of one type and `!` work. The tests of larger sets bring those items themselves.
 
 ## Matching
 
@@ -117,7 +125,7 @@ exhaustive exactly when every member is covered, and a member covered twice is u
   out of `FsError | ParseError | Timeout | Stopped` narrows the fallback arm `Err(other)` to
   `Timeout | Stopped`, detecting redundant arms and allowing direct `?` / `return Err(other)`
   widening.
-- **General `_` return-type & error-set inference (`Checked::inferred_output`, `Store::inferred_outputs`):**
+- **General `_` return-type & error-set inference, in the older compiler (`Checked::inferred_output`, `Store::inferred_outputs`):**
   supports `Result<T, _>` (accumulating `Err(..)` / `?` / nested unions into the canonical union)
   as well as `-> _`, `-> Option<_>`, and `-> (_, u32)` on any function with a body, resolved in
   demand order across call chains with cycle detection (`E0391`) and queryable for `blaze inspect`

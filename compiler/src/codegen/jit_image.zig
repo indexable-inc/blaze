@@ -6,7 +6,7 @@ const types = @import("aarch64/types.zig");
 const DataPointer = @import("common.zig").DataPointer;
 const ssa = @import("../ir/ssa/mod.zig");
 const Allocator = std.mem.Allocator;
-const magic = "BZJIT03";
+const magic = "BZJIT04";
 pub const FnSummary = @import("fn_summary.zig").FnSummary;
 const native_tag = target_tag;
 
@@ -119,7 +119,7 @@ fn writeRecord(a: Allocator, value: anytype) ![]const u8 {
     return buf.toOwnedSlice();
 }
 
-/// Stream the identical BZJIT03 record directly into a surrounding pack.
+/// Stream the identical BZJIT04 record directly into a surrounding pack.
 pub fn writeFn(w: *std.Io.Writer, entry: FnEntry) !void {
     try writeBody(w, entry);
 }
@@ -227,7 +227,7 @@ fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: 
     if (!std.mem.eql(u8, try r.take(magic.len), magic) or try r.takeByte() != @intFromBool(single)) return error.Corrupt;
     var out: T = undefined;
     out.opt_tier = try r.takeByte();
-    if (out.opt_tier > 1) return error.Corrupt;
+    if (out.opt_tier > 2) return error.Corrupt;
     out.target_tag = if (mapped) try r.take(try get(r)) else try readSlice(u8, a, r);
     const unlimited = std.math.maxInt(usize);
     if (single) {
@@ -293,7 +293,7 @@ fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: 
 }
 // DISK
 const host = @import("builtin");
-pub const target_tag = "aarch64-" ++ @tagName(host.os.tag) ++ "-" ++ @tagName(host.abi) ++ "/BZJIT03/" ++ @import("sources").version;
+pub const target_tag = "aarch64-" ++ @tagName(host.os.tag) ++ "-" ++ @tagName(host.abi) ++ "/" ++ magic ++ "/" ++ @import("sources").version;
 
 pub fn openDir(io: std.Io, home: []const u8) !std.Io.Dir {
     const parent = try std.Io.Dir.openDirAbsolute(io, home, .{});
@@ -363,7 +363,7 @@ pub const Store = struct {
     }
 };
 
-test "store.store_tests. BZJIT03 function publication, collision, replacement and corruption" {
+test "store.store_tests. BZJIT04 function publication, collision, replacement and corruption" {
     const t = std.testing;
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
@@ -380,6 +380,13 @@ test "store.store_tests. BZJIT03 function publication, collision, replacement an
     try t.expect(try store.loadFn(a, other) == null);
     const hit = (try store.loadFn(a, key)) orelse return error.MissingImage;
     try t.expectEqualDeep(entry, hit);
+    var small = entry;
+    small.opt_tier = 2;
+    try t.expectEqualDeep(small, try decodeFn(a, try encodeFn(a, small)));
+    try store.saveFn(a, small);
+    try t.expect(try store.loadFn(a, key) == null);
+    small.opt_tier = 3;
+    try t.expectError(error.Corrupt, decodeFn(a, try encodeFn(a, small)));
     entry.frame_size = 32;
     try store.saveFn(a, entry);
     try t.expectEqual(@as(u32, 32), (try store.loadFn(a, key)).?.frame_size);
@@ -392,7 +399,7 @@ test "store.store_tests. BZJIT03 function publication, collision, replacement an
     try t.expectError(error.Corrupt, decodeFn(a, try encodeFn(a, entry)));
 }
 
-test "store.store_tests. BZJIT03 module summary table and checked boundaries" {
+test "store.store_tests. BZJIT04 module summary table and checked boundaries" {
     const t = std.testing;
     var scratch = std.heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();
@@ -401,9 +408,12 @@ test "store.store_tests. BZJIT03 module summary table and checked boundaries" {
     try m.words.append(a, 0xd65f03c0);
     try m.fn_byte_offsets.append(a, 0);
     try m.fn_frame_sizes.append(a, 16);
-    const image: Image = .{ .main = 0, .kind = .scalar, .size = 8, .compiled = m, .opt_tier = 1, .summaries = &.{.{ .fn_valid = @splat(7), .clobber_mask = 3, .flags = .{ .has_const_ret = true }, .const_ret = 42 }} };
+    const image: Image = .{ .main = 0, .kind = .scalar, .size = 8, .compiled = m, .opt_tier = 1, .summaries = &.{.{ .fn_valid = @splat(7), .clobber_mask = 3, .flags = .{ .has_const_ret = true, .readonly = true, .nounwind = true, .cold = true }, .param_noalias_mask = 1 << 31, .inline_cost = 65538, .const_ret = 42 }} };
     const bytes = try encode(a, image);
-    try t.expectEqualStrings("BZJIT03", bytes[0..7]);
+    try t.expectEqualStrings("BZJIT04", bytes[0..7]);
+    const old = try a.dupe(u8, bytes);
+    @memcpy(old[0..7], "BZJIT03");
+    try t.expectError(error.Corrupt, decode(a, old));
     const hit = try decode(a, bytes);
     try t.expectEqualDeep(image.summaries, hit.summaries);
     try t.expectEqualSlices(u32, m.words.items, hit.compiled.words.items);

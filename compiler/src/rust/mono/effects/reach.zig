@@ -666,6 +666,9 @@ const One = struct {
             o.own.bits |= said.seeds;
             o.own.trusted = said.trusted;
             if (said.seeds != 0) return;
+        } else if (said.trusted | row.cycle == row.all) {
+            // Only a promise about everything is taken here: these readers have no mask per effect.
+            return;
         } else if (said.seeds != 0) {
             // What a panic does on its way and how an allocator works are not the caller's business.
             if (said.seeds & row.bit(.panic) != 0) o.own.rows.yes |= bit(.panics);
