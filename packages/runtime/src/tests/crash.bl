@@ -6,16 +6,13 @@
 //!
 //! Plant: [`Plant::SyncSkipped`], a flush that says it flushed without asking the disk.
 
-use std::time::Duration;
+use blaze_sim::{Broke, Config, Context, Tape};
 
-use blaze_core::sim::Faults;
-use blaze_sim::{Config, Tape};
-
-use super::{check, control, path, root};
+use super::{control_case, path, root};
 use crate::{
     Cx, fs::Plant,
     fs::{Content, Dir, File, FsKind, ReadWrite, Unsynced},
-    io::{Io, Limits, SimWorld},
+    io::Io,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -52,36 +49,31 @@ fn plan(tape: &Tape) -> Plan {
     Plan { seed, latency_us, fail_syncs, acts }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
-    let mut world = SimWorld::new(plan.seed, Limits::USUAL);
-    world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
-    let io = Io::planted(world, plant);
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
+    let (io, fs) = crate::simtest::planted_disk(plan.seed, Some(plan.latency_us), plant);
     let cx = root(&io);
-    let dir = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
+    let dir = fs.open_dir(&cx, &path("data"))?;
     // The file is linear: the acts run in a function of their own, then it is closed whatever
     // they found, and a close whose sync the swarm fails is no finding.
-    let file = match dir.create(&cx, &path("log")) {
-        Ok(file) => file,
-        Err(error) => return Err(format!("harness: {error}")),
-    };
+    let file = dir.create(&cx, &path("log"))?;
     // The file's name is made durable before the acts: a flush is of a file's bytes, and a
     // file whose name a crash undid would read as empty whatever was flushed.
     let named = dir.sync_names(&cx);
     let acted = match named {
         Ok(()) => acts(plan, &io, &cx, &dir, &file),
-        Err(error) => Err(format!("harness: {error}")),
+        Err(error) => Err(error.into()),
     };
     let closed = file.close_synced(&cx).map(|_| ());
     match (acted, closed) {
         (Err(why), _) => Err(why),
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(error)) if plan.fail_syncs && matches!(error.kind, FsKind::Driver(_)) => Ok(()),
-        (Ok(()), Err(error)) => Err(format!("harness: close: {error}")),
+        (Ok(()), Err(error)) => Err(error.into()),
     }
 }
 
 /// The plan's acts on `file`, each checked.
-fn acts(plan: &Plan, io: &Io, cx: &Cx, dir: &Dir<ReadWrite>, file: &File<ReadWrite>) -> Result<(), String> {
+fn acts(plan: &Plan, io: &Io, cx: &Cx, dir: &Dir<ReadWrite>, file: &File<ReadWrite>) -> Result<(), Broke> {
     let fail_syncs = |io: &Io| {
         if plan.fail_syncs {
             // clone: the directory's name, a refcount.
@@ -101,22 +93,22 @@ fn acts(plan: &Plan, io: &Io, cx: &Cx, dir: &Dir<ReadWrite>, file: &File<ReadWri
             })
             .collect()
     };
-    let read = |at: usize| -> Result<Vec<u8>, String> {
+    let read = |at: usize| -> Result<Vec<u8>, Broke> {
         let mut into = cx.bytes();
-        file.read_all(cx, &mut into).map_err(|e| format!("harness: act {at}: {e}"))?;
+        file.read_all(cx, &mut into).context(format_args!("act {at}"))?;
         Ok(into.as_slice().to_vec())
     };
     for (at, &act) in plan.acts.iter().enumerate() {
         match act {
             Act::Append(len) => {
                 let bytes = next(len);
-                file.append_unsynced(cx, &bytes, Unsynced::No).map_err(|e| format!("harness: act {at}: {e}"))?;
+                file.append_unsynced(cx, &bytes, Unsynced::No).context(format_args!("act {at}"))?;
                 pending.extend_from_slice(&bytes);
             }
             Act::Sync => match file.flush(cx) {
                 Ok(()) => durable.append(&mut pending),
                 Err(error) if plan.fail_syncs && matches!(error.kind, FsKind::Driver(_)) => {}
-                Err(error) => return Err(format!("harness: act {at}: {error}")),
+                Err(error) => return Err(Broke::Harness(format!("act {at}: {error}"))),
             },
             Act::Replace(len) => {
                 let bytes = next(len);
@@ -128,33 +120,33 @@ fn acts(plan: &Plan, io: &Io, cx: &Cx, dir: &Dir<ReadWrite>, file: &File<ReadWri
                     // A synced publish flushes its new file before it renames it over the
                     // old: a flush the disk fails leaves the old file as it was.
                     Err(error) if plan.fail_syncs && matches!(error.kind, FsKind::Driver(_)) => {}
-                    Err(error) => return Err(format!("harness: act {at}: {error}")),
+                    Err(error) => return Err(Broke::Harness(format!("act {at}: {error}"))),
                 }
             }
             Act::Read => {
                 let got = read(at)?;
                 if got[..] != [&durable[..], &pending[..]].concat()[..] {
-                    return Err(format!(
+                    return Err(Broke::Oracle(format!(
                         "act {at}: read {} bytes, not the {} written",
                         got.len(),
                         durable.len() + pending.len()
-                    ));
+                    )));
                 }
             }
             Act::Crash => {
                 if !io.crash() {
-                    return Err("harness: the world is not simulated".to_owned());
+                    return Err(Broke::Harness("the world is not simulated".to_owned()));
                 }
                 let got = read(at)?;
                 // Each unsynced sector on its own: landed, or a hole (the crash a real disk
                 // may make), never a byte not written in that place.
                 if !blaze_core::sim::appended_and_torn(&durable, &pending, &got) {
-                    return Err(format!(
+                    return Err(Broke::Oracle(format!(
                         "act {at}: after a crash the file holds {} bytes: not the {} made durable then the {} after torn by sectors",
                         got.len(),
                         durable.len(),
                         pending.len()
-                    ));
+                    )));
                 }
                 // What survived is on the disk: durable from here.
                 durable = got;
@@ -165,7 +157,7 @@ fn acts(plan: &Plan, io: &Io, cx: &Cx, dir: &Dir<ReadWrite>, file: &File<ReadWri
     }
     let got = read(plan.acts.len())?;
     if got[..] != [&durable[..], &pending[..]].concat()[..] {
-        return Err(format!("at the end the file holds {} bytes, not the {} written", got.len(), durable.len() + pending.len()));
+        return Err(Broke::Oracle(format!("at the end the file holds {} bytes, not the {} written", got.len(), durable.len() + pending.len())));
     }
     Ok(())
 }
@@ -175,10 +167,10 @@ fn acts(plan: &Plan, io: &Io, cx: &Cx, dir: &Dir<ReadWrite>, file: &File<ReadWri
 /// durable, followed by a prefix of what came after it, never less and never anything else.
 #[test]
 fn write_then_read_round_trips_through_crashes() {
-    blaze_sim::check(Config::cases(150), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_sync_that_skips_the_disk() {
-    control(Plant::SyncSkipped, plan, run);
+    control_case(Plant::SyncSkipped, plan, run);
 }

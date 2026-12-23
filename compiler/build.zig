@@ -262,6 +262,7 @@ fn devTool(b: *std.Build, target: std.Build.ResolvedTarget, users: []const *std.
     const root = b.path("tools/dev/main.zig");
     const host = b.createModule(.{ .root_source_file = root, .target = b.graph.host, .optimize = .safe, .link_libc = true });
     host.addImport("rust_lexer", b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = b.graph.host }));
+    host.addImport("sample_report", b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = b.graph.host }));
     const exe = b.addExecutable(.{ .name = "dev", .root_module = host });
     const put = b.addUpdateSourceFiles();
     const windows = b.graph.host.result.os.tag == .windows;
@@ -273,6 +274,7 @@ fn devTool(b: *std.Build, target: std.Build.ResolvedTarget, users: []const *std.
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
     const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
     there.addImport("rust_lexer", b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = target }));
+    there.addImport("sample_report", b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = target }));
     tests.step.dependOn(&b.addExecutable(.{ .name = "dev", .root_module = there }).step);
     const rules = b.addRunArtifact(exe);
     rules.addPrefixedDirectoryArg("--root=", b.path(".."));

@@ -154,6 +154,7 @@ pub mod guest;
     reason = "the C table's entries, its pointer back to its host and views of the exchange, each with its SAFETY"
 )]
 pub mod hosting;
+pub mod replay;
 // The `dry` and `ask` layers and the `fake` providers, at the host's seam.
 pub mod layers;
 /// The native backend's reads of its host's facts.
@@ -232,7 +233,7 @@ pub mod test {
         seeds::{Broke, Counts, Ended, Failed, Fault, Given, Passed, Plan, Replay, Run, Seeds},
     };
 
-    pub use crate::simtest::{BUDGET, Outcome, seeded};
+    pub use crate::simtest::{BUDGET, Outcome, disk, seeded};
     /// Asserts that print both sides by reflection, and a `Result`'s side taken without `Debug`
     /// on the other (packages/assert/src/test_asserts.bl).
     pub use blaze_assert::test_asserts::{assert_err, expect_err, expect_ok};
