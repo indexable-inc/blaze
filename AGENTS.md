@@ -27,7 +27,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 - In `compiler/`, `zig build check` (battery OK) installs `dev` in `tools/bin` (`zig build dev` alone). `dev` lists commands, `dev COMMAND --help` details. Read final FAIL and exit code in pipes.
 - `export PATH=<checkout>/tools/bin:$PATH` queues builds machine-wide (4 tests via `HEAVY=n`, 3 ladders, 1 optimized). Mac one heavy process per worker, scores ≤`--jobs=4`. Heavy tools wait for AC and 24 GB spare. Run `dev mains` before a built ladder. Battery → CI.
 - Mac `dev zig-fast` once, then `dev fast test FILTER...`. Elsewhere or aarch64 codegen use `zig build test -Dfilter=topic`. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
-- Codegen/kernels add `zig build test-bench`. OS/install/release add ReleaseFast. Every PR tests macOS/Linux/Windows. Draft PR for missing platform. Compare failures with main via `dev ci [--wait] [branch|run|job] [regex]`.
+- Codegen/kernels add `zig build test-bench`. OS/install/release add ReleaseFast. Ordinary PRs test Linux x64. Platform changes, main and manual runs test all four systems. Compare failures with main via `dev ci [--wait] [branch|run|job] [regex]`.
 
 ## Work
 
@@ -45,7 +45,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 ## Code
 
 - Match rustc on frozen Rust editions. Breaking changes only in [Blaze edition](docs/plan/design/edition.md). Move all internal callers together.
-- New Rust uses bstd, no std/global allocator. Pass allocator, files, clock and network explicitly. Pure state machine, thin I/O.
+- New Rust uses bstd, no std/global allocator. Pass allocator, files, clock and network explicitly. New API → first read how bstd shapes that thing (files = relative `Path` under a handed-in `Dir`, no current directory), also for examples, prototypes and library ideas in a reply. Pure state machine, thin I/O.
 - Prefer compile-time rejection. Typed errors naming failure. No production panic, swallowed error, fallback, stub or finite enum wildcard.
 - Check external sizes and arithmetic before allocation/indexing. Unsafe only in designated crates with written proof. Simulate crashes and all orders for data loss.
 - Key caches on every input. Never cache “no” from incomplete search. Hash once, pass identity.
@@ -57,6 +57,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 
 ## Evolve
 
+- Change is hard → fix the code first, then make the now easy change. Separate commit, same behavior, only what this change needs. Hard = one list edited in many places, a function with several jobs, a rule without one home. Put this in worker briefs.
 - Target ≥90% writing code. Measure queue/build/run/retries. Narrow stage, crate and module, reuse unchanged results, check before testing, debug before optimizing. Batch edits, work during builds. Never skip checks.
 - Fix causes via types → lint/simulation → test → rule. Repeated lookup, workaround, command or costly retry → improve tooling now, test, list here, delete old path. New tools/checks in Zig under `tools/dev/` or build steps. `dev rules` rejects Python/shell files.
 - Fix misleading guidance or record a checked fact. Split mixed concerns. Remove dead, duplicate and special-case paths in touched areas. Require real command use. `dev reach` finds unimported Zig. Low disk → `dev trim DIR 60` (du double-counts shared blocks).

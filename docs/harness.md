@@ -80,12 +80,21 @@ For a CI failure, the last line of the harness step lists which scripts failed.
 
 | Workflow | When | What runs |
 |---|---|---|
-| `ci.yml` | every pull request and push to main | the native compiler's full test suite on macOS arm64, Linux arm64, Linux x86-64 and Windows x86-64, and `zig fmt --check` |
+| `ci.yml` | pull requests, pushes to main and manual runs | the native compiler's full test suite on the selected systems and `zig fmt --check` on Linux x86-64 |
 | `ecosystem.yml` | daily, on release tags, and when `ci/` changes | `dev ecosystem`: open-source projects from `ci/ecosystem.json`, built and run by the released Rust compiler |
 | `release.yaml`, `site.yaml`, `lean.yaml` | switched off in the repository settings | the older Rust compiler's release, the site, the Lean proofs |
 
-`ci` is the one check the `main` ruleset requires: it passes when every system passed. Admins can
-merge without it. Both workflows run the same commands you run locally:
+Ordinary pull requests run on Linux x86-64. Platform changes, including code generation,
+host support, OS and architecture paths, Zig build files and CI workflows, also run on
+Linux arm64, macOS arm64 and Windows x86-64. Pushes to `main` and manual runs always run all four.
+
+The [workflow](../.github/workflows/ci.yml) checks both paths of a rename. It selects all four
+systems if the list is missing, incomplete, ambiguous or contains at least 300 paths. A complete
+PR list of only Markdown, images or PDFs at the root or under `docs/` or `.agents/` skips tests.
+
+The `main` ruleset requires `ci`. It checks that selection succeeded and each selected system
+passed, or that the text exemption applied and tests were skipped. Admins can merge without it.
+Both workflows run the same commands you run locally:
 
 ```sh
 (cd compiler && zig build test --summary all && zig fmt --check .)
