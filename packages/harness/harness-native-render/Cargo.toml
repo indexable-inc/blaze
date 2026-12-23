@@ -41,7 +41,6 @@ harness-native-ui-draw-api.workspace = true
 harness-native-ui-draw.workspace = true
 bytemuck.workspace = true
 png.workspace = true
-libc.workspace = true
 # den's typesetter: HarfRust shapes, read-fonts reads, ICU4X breaks, unicode-bidi orders. Pinned exactly as den pins them.
 harfrust.workspace = true
 read-fonts.workspace = true

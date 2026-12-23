@@ -58,15 +58,8 @@ harness-proto.workspace = true
 # Learn, the home: courses, spaced memory and the lesson walk (src/app/learn.rs).
 harness-learn.workspace = true
 harness-ghostty-config.workspace = true
-bytemuck.workspace = true
 png.workspace = true
 libc.workspace = true
-# den's typesetter: HarfRust shapes, read-fonts reads, ICU4X breaks, unicode-bidi orders. Pinned exactly as den pins them.
-harfrust.workspace = true
-read-fonts.workspace = true
-icu_segmenter.workspace = true
-icu_properties.workspace = true
-unicode-bidi.workspace = true
 
 # The Mac's shell (src/window.rs): AppKit's window, events, menus and pasteboard.
 [target.'cfg(target_os = "macos")'.dependencies]
