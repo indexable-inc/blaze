@@ -106,3 +106,101 @@ test "fact questions pick the smallest posting and check the other fields" {
     try std.testing.expect(miss.next() == null);
     try std.testing.expectError(error.DuplicateFactKey, Table.init(arena.allocator(), &.{ call, call }));
 }
+
+/// A changed key leaves and enters the answer. A changed value at the same
+/// key stays paired, so a review can distinguish a restored check from a new one.
+pub const Change = struct {
+    before: ?*const Row,
+    after: ?*const Row,
+
+    pub fn restored(c: Change) bool {
+        const old = c.before orelse return false;
+        const new = c.after orelse return false;
+        return old.kind() == .check and new.kind() == .check and
+            old.value.check.state == .gone and new.value.check.state == .stays and
+            std.mem.eql(u8, old.value.check.operation, new.value.check.operation);
+    }
+};
+
+/// Compare strings by content even when the two snapshots have unrelated arenas.
+fn equal(x: anytype, y: @TypeOf(x)) bool {
+    const T = @TypeOf(x);
+    if (T == S) return std.mem.eql(u8, x, y);
+    if (@typeInfo(T) == .@"struct") {
+        inline for (std.meta.fieldNames(T)) |field| {
+            if (!equal(@field(x, field), @field(y, field))) return false;
+        }
+        return true;
+    }
+    if (@typeInfo(T) == .@"union") {
+        const tag: std.meta.Tag(T) = x;
+        if (tag != std.meta.activeTag(y)) return false;
+        inline for (std.meta.fieldNames(T)) |field| {
+            if (tag == @field(std.meta.Tag(T), field)) return equal(@field(x, field), @field(y, field));
+        }
+        unreachable; // Tag names exhaust both tagged unions.
+    }
+    return std.meta.eql(x, y);
+}
+
+fn same(x: *const Row, y: *const Row) bool {
+    if (!equal(x.value, y.value) or !equal(x.known, y.known) or x.because.len != y.because.len) return false;
+    for (x.because, y.because) |l, r| if (!Keys.eql(.{}, l, r)) return false;
+    return true;
+}
+
+pub const Watch = struct {
+    filter: Filter,
+    current: *const Table,
+
+    /// Changed and removed rows in old order, then additions in new order.
+    /// On allocation failure the caller can replay the same revision.
+    pub fn advance(w: *Watch, a: A, next: *const Table) ![]const Change {
+        var changes: std.ArrayList(Change) = .empty;
+        var old = w.current.where(w.filter);
+        while (old.next()) |r| {
+            const after = matching(next, w.filter, r);
+            if (after) |s| if (same(r, s)) continue;
+            try changes.append(a, .{ .before = r, .after = after });
+        }
+        var new = next.where(w.filter);
+        while (new.next()) |r| {
+            if (matching(w.current, w.filter, r) == null)
+                try changes.append(a, .{ .before = null, .after = r });
+        }
+        w.current = next;
+        return changes.items;
+    }
+
+    fn matching(t: *const Table, f: Filter, r: *const Row) ?*const Row {
+        const found = t.keys.get(r.key()) orelse return null;
+        return if (f.matches(found)) found else null;
+    }
+};
+
+test "fact questions track evidence, restored checks and changes of target" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const call: Row = .{ .definition = "open", .place = .{}, .value = .{ .target = .{ .definition = "local" } } };
+    var changed = call;
+    changed.value.target.definition = "remote";
+    const check: Row = .{ .definition = "open", .place = .{}, .value = .{ .check = .{ .operation = "bounds", .state = .gone, .reason = "range" } } };
+    var restored = check;
+    restored.value.check.state = .stays;
+    var copied = call;
+    copied.value.target.definition = try a.dupe(u8, "local");
+    const base = try Table.init(a, &.{ call, check });
+    const branch = try Table.init(a, &.{ restored, copied });
+    var watch: Watch = .{ .current = &base, .filter = .{} };
+    const diff = try watch.advance(a, &branch);
+    try std.testing.expectEqual(1, diff.len);
+    try std.testing.expect(diff[0].restored());
+    try std.testing.expectEqual(0, (try watch.advance(a, &branch)).len);
+    restored.known = .open;
+    const tip = try Table.init(a, &.{ changed, restored });
+    try std.testing.expectEqual(2, (try watch.advance(a, &tip)).len);
+    var local: Watch = .{ .current = &base, .filter = .{ .target = "local" } };
+    try std.testing.expect((try local.advance(a, &tip))[0].after == null);
+    try std.testing.expect((try local.advance(a, &base))[0].before == null);
+}
