@@ -93,6 +93,7 @@ fn readPatches(comptime T: type, a: Allocator, r: *std.Io.Reader, words: usize, 
     for (items) |*p| {
         // The writer refuses any other.
         if (@hasField(T, "part")) p.part = .site;
+        if (@hasField(T, "site")) p.site = ssa.NONE;
         p.word_idx = try get(r);
         if (p.word_idx > words or words - p.word_idx < width) return error.Corrupt;
         if (comptime T == types.GlobalPatch) p.target = try readTarget(@TypeOf(p.target), r) else {
@@ -100,7 +101,6 @@ fn readPatches(comptime T: type, a: Allocator, r: *std.Io.Reader, words: usize, 
             if (@field(p, field) >= limit) return error.Corrupt;
         }
         if (@hasField(T, "rd")) p.rd = std.math.cast(u5, try get(r)) orelse return error.Corrupt;
-        if (@hasField(T, "part")) p.part = .site; // No other is written.
     }
     return items;
 }
