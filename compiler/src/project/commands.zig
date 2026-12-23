@@ -671,8 +671,10 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, rows: ?*Rows) !u8 {
 pub const RunOptions = struct {
     input: ?S = null,
     output: ?Io.File = null,
-    /// Use the same read-only defaults as a fetched package for generated code.
+    /// Generated cells retain their read-only workspace.
     restricted: bool = false,
+    stdin: bool = false,
+    saved: bool = false,
     build: BuildOptions,
     member: ?S = null,
     net: bool = false,
@@ -685,6 +687,8 @@ pub const RunOptions = struct {
         var read: std.ArrayList(S) = .empty;
         var write: std.ArrayList(S) = .empty;
         var net = false;
+        var inherit_stdin = false;
+        var saved = false;
         var member: ?S = null;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
@@ -695,16 +699,42 @@ pub const RunOptions = struct {
                 member = args[i];
                 continue;
             }
+            if (std.mem.eql(u8, args[i], "--use-grants")) {
+                if (saved) return null;
+                saved = true;
+                continue;
+            }
             if (!std.mem.eql(u8, args[i], "--grant")) {
                 try rest.append(a, args[i]);
                 continue;
             }
             i += 1;
             if (i == args.len) return null;
-            const what = args[i];
-            if (std.mem.eql(u8, what, "net")) net = true else if (std.mem.cutPrefix(u8, what, "fs=ro:")) |p| try read.append(a, p) else if (std.mem.cutPrefix(u8, what, "fs=rw:")) |p| try write.append(a, p) else return null;
+            switch (@import("grants.zig").parse(args[i]) orelse return null) {
+                .net => net = true,
+                .stdin => inherit_stdin = true,
+                .read => |granted| try read.append(a, granted),
+                .write => |granted| try write.append(a, granted),
+            }
         }
-        return .{ .build = BuildOptions.parseArgs(rest.items, member == null) orelse return null, .member = member, .net = net, .read = read.items, .write = write.items };
+        if (saved and (net or inherit_stdin or read.items.len != 0 or write.items.len != 0 or member != null)) return null;
+        return .{ .build = BuildOptions.parseArgs(rest.items, member == null) orelse return null, .member = member, .net = net, .read = read.items, .write = write.items, .stdin = inherit_stdin, .saved = saved };
+    }
+
+    pub fn loadGrants(o: *RunOptions, a: A, io: Io, name: S) !void {
+        const home = try userHome();
+        if (!std.fs.path.isAbsolute(home)) return error.ExpectedAbsoluteHome;
+        const file_name = try std.fs.path.join(a, &.{ home, ".blaze", "grants.bl" });
+        const bytes = try Io.Dir.cwd().readFileAlloc(io, file_name, a, .limited(64 * 1024));
+        const selected = try @import("grants.zig").select(a, bytes, name, o.build.dir, o.build.bin orelse return error.MissingPinnedBinary);
+        var flags: std.ArrayList(S) = .empty;
+        for (selected) |item| try flags.appendSlice(a, &.{ "--grant", item });
+        const options = try parse(a, flags.items) orelse return error.InvalidGrant;
+        o.read = options.read;
+        o.write = options.write;
+        o.net = options.net;
+        o.stdin = options.stdin;
+        o.saved = false;
     }
 };
 
@@ -739,7 +769,7 @@ fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
 }
 
 /// Builds one program and runs it. After that the status is the program's own.
-/// One's own has the network. One of GitHub reads the folder it is started in, and has no network unless asked.
+/// Fetched programs receive only explicit user grants and the runtime baseline.
 pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
     var arena: Arena = .init(general);
     defer arena.deinit();
@@ -754,7 +784,9 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
         }) orelse return 1;
         o.single_package = true;
     }
-    const others = (try fetched(a, io, &o, w)) or given.restricted;
+    if (given.saved) return error.UnresolvedGrants;
+    const isolated = try fetched(a, io, &o, w);
+    const others = isolated or given.restricted;
     const lease = try pool.acquirePool(io, try threads());
     // `keep` uses it too.
     defer lease.release();
@@ -767,11 +799,13 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
         return 1;
     }
     try w.flush();
-    const started: []const S = if (others) &.{"."} else &.{};
+    const started: []const S = if (given.restricted and !isolated) &.{"."} else &.{};
     return confined.run(a, io, .{
-        .package = if (made.alone) null else made.dir,
+        .package = if (isolated or made.alone) null else made.dir,
+        .isolated = isolated,
+        .protected = if (isolated) try std.fs.path.join(a, &.{ try userHome(), ".blaze" }) else null,
         .keep = others,
-        .input = given.input,
+        .input = if (isolated and !given.stdin) "" else given.input,
         .output = given.output,
         .read = try std.mem.concat(a, S, &.{ started, given.read }),
         .write = given.write,

@@ -140,6 +140,7 @@ comptime {
     _ = @import("project/dependencies.zig");
     _ = @import("project/faces.zig");
     _ = @import("project/files.zig");
+    _ = @import("project/grants.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/image_room.zig");
     _ = @import("project/inputs.zig");

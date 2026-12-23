@@ -20,6 +20,36 @@ blaze run ripgrep -- --version
 
 A bare name always selects a catalog entry. To run a local directory named `abc`, use `blaze run ./abc` from its parent or `blaze run .` inside it. Use `blaze run -p abc` to select a workspace member by its Cargo package name, even when the directory has a different name.
 
+## Grant access
+
+Catalog and direct GitHub runs start with closed input, no inherited environment, no network and no access to your working files or the fetched source tree by default. The program gets its arguments, stdout, stderr, its executable, system runtime resources and a private temporary directory in `TMPDIR`. OS metadata may remain visible. Fetching and building happen separately before this runtime policy applies.
+
+Give the smallest grant before `--`. Repeat it for additional permissions.
+
+```sh
+blaze run ripgrep --grant fs=ro:src -- needle src
+printf 'needle\n' | blaze run ripgrep --grant stdin -- needle -
+```
+
+`fs=ro:PATH` reads an existing file or directory. `fs=rw:PATH` also allows writes. Blaze rejects writable roots overlapping `~/.blaze`. `net` enables network access. Program arguments after `--` never grant access.
+
+For repeated use, create `~/.blaze/grants.bl` yourself. Copy the source and binary from `blaze pkgs ripgrep`. Use one literal per grant, with absolute paths and no escapes.
+
+```blaze
+[
+    Grant {
+        package: "ripgrep",
+        source: "github:BurntSushi/ripgrep@4649aa9700619f94cf9c66876e9549d83420e16c",
+        bin: "rg",
+        allow: "fs=ro:/absolute/path/to/src",
+    },
+]
+```
+
+Only `blaze run ripgrep --use-grants -- needle /absolute/path/to/src` opts into the matching records. A missing file, invalid rule or changed pin without a matching grant stops the run. Saved grants cannot be combined with inline grants. Blaze never loads project grants. Keep this file outside writable project trees.
+
+For an agent, have the host choose the package and grant flags, then put agent arguments after `--`. An agent with unrestricted shell access can grant itself permissions or run other commands. Local projects retain their own defaults.
+
 ## Add or update a package
 
 Create `pkgs/NAME/package.bl` with a single named Blaze literal. The catalog reads it as data and executes no code. Here is [ripgrep](../pkgs/ripgrep/package.bl).
