@@ -156,7 +156,9 @@ pub fn index(a: A, symbols: *Symbols, tokens: Tokens, buffer: ids.Buffer) !View 
         next += 1;
     }
     if (top != empty) return error.UnclosedDelimiter;
-    return .{ .tokens = tokens, .symbols = symbols, .buffer = buffer, .mates = try .of(a, &mates, at) };
+    var indexed = tokens;
+    indexed.symbols = symbols;
+    return .{ .tokens = indexed, .symbols = symbols, .buffer = buffer, .mates = try .of(a, &mates, at) };
 }
 
 /// What rustc says of a file without a tree, at the bracket that has no partner. Null when nothing here is wrong.

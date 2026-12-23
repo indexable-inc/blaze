@@ -22,6 +22,8 @@ pub fn isIdentLike(tag: Tag) bool {
 /// Parallel columns, ended by one `eof`.
 pub const Tokens = struct {
     tags: []const Tag,
+    /// Set by source lexing and token-tree indexing for spelling-dependent syntax.
+    symbols: ?*const @import("../symbols.zig").Symbols = null,
     /// Identifiers, lifetimes and literals: their exact text. Others: `.empty`.
     /// A raw identifier drops `r#` and keeps the tag `raw_ident`.
     text: Words,

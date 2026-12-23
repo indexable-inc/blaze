@@ -28,6 +28,7 @@ exclude = [
     "crates/blaze-html",
     "crates/blaze-pbr",
     "crates/blaze-pg",
+    "crates/blaze-rows",
     "crates/blaze-preview",
     "crates/blaze-sh",
     "crates/blaze-shell",

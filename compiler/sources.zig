@@ -1,6 +1,6 @@
 //! Which sources decide what a store entry holds. Each entry is named after a digest of these files and not of the
 //! program, so an edit elsewhere keeps it, and two programs with the same sources share it.
-//! Usage: sources SRC OUT.zig VERSION  writes the digests, and the release's version, which the compiler imports as "sources"
+//! Usage: sources SRC OUT.zig VERSION  writes the digests, release version and eval library imported as "sources"
 //!        sources SRC --list NAME      the files behind one digest
 //! The files are all that the entry's writer can name: its imports, theirs, and so on. A digest is over tokens, so
 //! comments, layout and tests do not count. What a file outside hands in at run time is an input of the entry's key.
@@ -206,6 +206,17 @@ pub fn main(init: std.process.Init) !u8 {
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(a, "//! Written by sources.zig.\n");
     try text.print(a, "pub const version = \"{s}\";\n", .{args[3]});
+    // Both build.zig and dev fast run this generator with compiler/src as SRC.
+    try text.appendSlice(a, "pub const rows = [_]struct { name: []const u8, text: []const u8 }{\n");
+    for ([_]S{ "lib.rs", "code.rs", "query.rs", "files.rs" }) |name| {
+        const path = try std.fs.path.resolve(a, &.{ args[1], "../../crates/blaze-rows/src", name });
+        const source = std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .limited(64 << 20)) catch |err| {
+            std.debug.print("sources: {s}: {t}\n", .{ path, err });
+            return err;
+        };
+        try text.print(a, "    .{{ .name = \"{s}\", .text = \"{f}\" }},\n", .{ name, std.zig.fmtString(source) });
+    }
+    try text.appendSlice(a, "};\n");
     var bad = false;
     for (entries) |e| {
         const d = try digest(&tree, e) orelse {
