@@ -1438,7 +1438,7 @@ test "rust.check tests run again only when something they can reach changed, and
     defer @import("../rust/flow/drops/audit.zig").allow(.states);
     const text = @embedFile("passed.rs");
     // What changes in the text, the tests that run besides those that always do, and whether one of them fails.
-    const always = "x_clock x_file x_thread";
+    const always = "x_file x_thread";
     // The runner of these tests talks through this process's output, which the programs would write to.
     const c = std.c;
     const kept = c.dup(1);
@@ -1448,7 +1448,7 @@ test "rust.check tests run again only when something they can reach changed, and
     if (kept < 0 or nowhere < 0 or c.dup2(nowhere, 1) < 0) return error.NoOutput;
     defer if (c.dup2(kept, 1) < 0) @panic("the output of the tests is lost");
     const Step = struct { S, S, S, bool };
-    const first = "g_one g_two t_add t_caller t_const t_count t_dyn t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word";
+    const first = "g_one g_two t_add t_caller t_clock t_const t_count t_dyn t_env_set t_env_view t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word";
     for ([_]Step{
         .{ "", "", first, false },
         .{ "", "", "", false },
@@ -1498,6 +1498,21 @@ test "rust.check tests run again only when something they can reach changed, and
         // All of them say the same.
         try t.expectEqual(@as(u8, if (step[3]) 101 else 0), try runMade(a, t.io, made, .{ .rerun = true }, &.{}, &out.writer));
         if (number != 1) continue;
+        // The clock and the order of the map survive reruns, even when one thread runs several tests.
+        var observed: ?S = null;
+        const serial: []const S = &.{ "--nocapture", "--test-threads=1", "t_map", "t_env" };
+        for ([_][]const S{ &.{ "--nocapture", "t_map" }, serial, serial }) |args| {
+            const capture = try tmp.dir.createFile(t.io, "stdout", .{});
+            defer capture.close(t.io);
+            if (c.dup2(capture.handle, 1) < 0) return error.NoOutput;
+            defer if (c.dup2(nowhere, 1) < 0) @panic("the output of the tests is lost");
+            try t.expectEqual(0, try runMade(a, t.io, made, .{ .rerun = true }, args, &out.writer));
+            const output = try tmp.dir.readFileAlloc(t.io, "stdout", a, .limited(65536));
+            const line = (std.mem.cut(u8, output, "world=") orelse return error.NoOutput)[1];
+            const value = std.mem.sliceTo(line, '\n');
+            if (observed) |previous| try t.expectEqualStrings(previous, value);
+            observed = value;
+        }
         // One that fails at times: nothing changed, it passed, and now it does not. Those that the log lacks did not end.
         const file = made.programs[0];
         try tmp.dir.createDirPath(t.io, "told");
@@ -1514,7 +1529,7 @@ test "rust.check tests run again only when something they can reach changed, and
     // What one test or the program does to another without a value that both name: these run every time.
     for ([_][2]S{
         .{ "#[test] fn a() { std::panic::set_hook(Box::new(|_| {})); }\n#[test] fn b() { assert_eq!(1 + 1, 2); }\n", "a b" },
-        .{ "#[test] fn a() { unsafe { std::env::set_var(\"RUST_BACKTRACE\", \"0\") } }\n#[test] fn b() { let _ = std::backtrace::Backtrace::capture(); }\n#[test] fn c() {}\n", "a b" },
+        .{ "#[test] fn a() { let _ = std::fs::read(\"Cargo.toml\"); unsafe { std::env::set_var(\"RUST_BACKTRACE\", \"0\") } }\n#[test] fn b() { let _ = std::backtrace::Backtrace::capture(); }\n#[test] fn c() {}\n", "a b" },
         .{ "use std::sync::atomic::*;\nstatic X: AtomicU32 = AtomicU32::new(0);\nextern \"C\" fn init() { X.store(5, Ordering::SeqCst); }\n#[used] #[cfg_attr(target_os = \"macos\", unsafe(link_section = \"__DATA,__mod_init_func\"))] #[cfg_attr(target_os = \"linux\", unsafe(link_section = \".init_array\"))] static INIT: extern \"C\" fn() = init;\n#[test] fn a() { assert_eq!(X.load(Ordering::SeqCst), 5); }\n", "a" },
         .{ "use std::alloc::*; use std::sync::atomic::*;\nstruct G;\nstatic N: AtomicUsize = AtomicUsize::new(0);\nunsafe impl GlobalAlloc for G { unsafe fn alloc(&self, l: Layout) -> *mut u8 { N.fetch_add(1, Ordering::SeqCst); unsafe { System.alloc(l) } } unsafe fn dealloc(&self, p: *mut u8, l: Layout) { unsafe { System.dealloc(p, l) } } }\n#[global_allocator] static A: G = G;\n#[test] fn a() { assert!(N.load(Ordering::SeqCst) < 100_000); }\n#[test] fn b() {}\n", "a" },
         .{ "unsafe extern \"C\" { fn sysconf(x: i32) -> i64; }\n#[test] fn a() { assert!(unsafe { sysconf(4) } != 0); }\n#[test] fn b() {}\n", "a" },
