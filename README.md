@@ -37,7 +37,7 @@
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
-This installs the latest release, for macOS on Apple silicon and for Linux on ARM64 and x86-64. There is no build for Windows yet. [More about installing](docs/install.md).
+This installs the latest release, for macOS on Apple silicon and for Linux on ARM64 and x86-64. There is no build for Windows yet. [Install with Homebrew](docs/install.md#homebrew) or read [more about installing](docs/install.md).
 
 ## <img src="docs/brand/fire/edit.svg" width="24" height="24" alt=""> The edit loop
 
