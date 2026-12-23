@@ -1,10 +1,10 @@
 //! Assertions that no run can fail, since constants decide them: `x / 7`, `x << 3`, `a[2]` of four. A graph has them all
 //! the same, for the optimizer to drop.
 const std = @import("std");
-const ty = @import("../types/ty.zig");
-const g = @import("../flow/graph.zig");
-const mono = @import("../mono/mod.zig");
-const Database = @import("../session.zig").Database;
+const ty = @import("../../types/ty.zig");
+const g = @import("../../flow/graph.zig");
+const mono = @import("../mod.zig");
+const Database = @import("../../items/mod.zig").CrateDatabase;
 const T = ty.Term;
 
 pub const Certain = struct {
@@ -128,7 +128,7 @@ pub const Certain = struct {
         };
         if (c.ts.tag(t) != .ct_int) return null;
         // The words of one below zero are filled up or not.
-        return @import("graphs.zig").signed(c.ts.get(t).ct_int) catch null;
+        return signed(c.ts.get(t).ct_int) catch null;
     }
 
     fn width(c: Certain, x: g.Operand) ?u32 {
@@ -149,3 +149,22 @@ pub const Certain = struct {
         };
     }
 };
+
+/// A constant as a number with its sign.
+pub fn signed(n: anytype) !i128 {
+    const value = bitsOf(n);
+    const bits: u7 = switch (n.ty) {
+        ty.Ty.prim(.i8) => 8,
+        ty.Ty.prim(.i16) => 16,
+        ty.Ty.prim(.i32) => 32,
+        ty.Ty.prim(.i64), ty.Ty.prim(.isize) => 64,
+        ty.Ty.prim(.i128) => return @bitCast(value),
+        else => return std.math.cast(i128, value) orelse error.GapWideConstant,
+    };
+    const shift: u7 = @intCast(@as(u8, 128) - bits);
+    return @as(i128, @bitCast(value << shift)) >> shift;
+}
+
+pub fn bitsOf(n: anytype) u128 {
+    return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
+}

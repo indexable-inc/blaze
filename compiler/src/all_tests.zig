@@ -90,6 +90,7 @@ comptime {
     _ = @import("fast/team.zig");
     _ = @import("fast/work_pool.zig");
     _ = @import("ir/opt.zig");
+    _ = @import("ir/opt/autovec.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/fast_math.zig");
     _ = @import("ir/opt/rules.zig");
@@ -377,6 +378,7 @@ comptime {
     _ = @import("rust/tests/safe.zig");
     _ = @import("rust/tests/soft.zig");
     _ = @import("rust/tests/solve.zig");
+    _ = @import("rust/tests/splice.zig");
     _ = @import("rust/tests/syntax/printer.zig");
     _ = @import("rust/tests/types/lifetimes.zig");
     _ = @import("rust/tests/types/outlives.zig");

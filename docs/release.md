@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "Releases: the two workflows, what an archive holds, the R2 layout and the smoke corpus."
+summary: "Releases: the two workflows, what an archive holds, the R2 layout and the smoke corpus, which nothing runs today."
 ---
 # Releases
 
@@ -64,7 +64,9 @@ by SHA-256.
 The archive does not hold two things that the native compiler needs: the source of the standard library
 (9 MB) and, on macOS, Zig, whose C compiler build scripts use (54 MB). `compiler/src/store/pins.zig` pins
 both by SHA-256, and the first command that needs one fetches it into `~/.blaze`. The library is Rust's
-own with `compiler/library.patch`. After a change to the patch, run this and pin the checksum it prints:
+own with `compiler/library.patch`. After a change to the patch, run this twice. It prints the
+digest for `DIGEST` in the patch and for `library_digest`, then the checksum to pin. `zig build quick` fails while
+the digest is that of another patch:
 
     cd compiler && zig build release -- library library.patch /tmp/native
 
@@ -85,8 +87,10 @@ pinned checksum or the release's `SHA256SUMS`.
 
 ## The smoke corpus
 
-`tools/harness/smoke/` holds small programs that must build and run correctly with `blaze run` and
-`blaze test`, each with the output it must print, and the projects (`smoke.json`). They run by hand with `scripts/src/bin/smoke.rs` (`tools/harness/versus/`).
+`tools/harness/smoke/` holds small programs, each with the output it must print, and `smoke.json` names them with real
+projects at pinned commits. No tool in the tree runs the corpus today: `scripts/src/bin/smoke.rs` covers only the two
+fixtures of `harness/versus/`. A release is tested by `release installed`
+([what it must pass](install.md#what-works-today)) and by `ecosystem.yml`.
 
 - **std** (no dependencies):
   `HashMap` insert and iterate, `thread::spawn` + `join`, `thread_local!`, `Mutex`/`OnceLock`/
@@ -97,31 +101,14 @@ pinned checksum or the release's `SHA256SUMS`.
   runtime, a TCP echo on localhost), a serde_json round trip, proc-macro derives (thiserror,
   clap's derive), and three constants of real crates: SHA-256 of 1 MiB (`ce_sha256`, sha2), a
   Cargo manifest parsed with basic-toml (`ce_toml`) and 4 MiB inflated with miniz_oxide
-  (`ce_inflate`).
-  `const_heap` and the three `ce_` cases call ordinary functions in a `const`, which the pinned
-  nightly refuses (E0015) and blaze does not yet (issue #1440). Each asserts that the constant
-  equals what the program computes at run time, and prints the values. `expected.txt` has the
-  same values computed independently (Python's `hashlib` and `tomllib`, and the same
-  arithmetic).
-- **projects** (real repositories at pinned commits): ripgrep and blaze itself (its `blaze` binary's
-  `--version`, from `-p blaze-cli`).
-- **apps** (large applications at pinned commits, with the system libraries each builds with
-  in its entry): cargo 0.92.0 (which says `cargo 1.91.0`), zed v1.24.4 (a window it does not open: `--help`; its tests are
-  those of the crates below gpui, since the whole suite with both builds is longer than a
-  hosted runner's six hours), servo v0.7.0 (`--version`; the tests of crates without a window
-  or a GPU), bun's Rust port (bun-v1.4.3, after building its C and C++ with
-  the tools bun's own build lists on PATH), NVIDIA Dynamo v1.6.1 (the workspace, on macOS `dynamo-llm`
-  without its Linux-only default feature; its Python bindings built and imported; the CPU-only
-  vLLM mocker server's `--help`; its tests that need no GPU), Dmitriy Kovalenko's fff v0.11.0
-  (the file finder formerly fff.nvim: its MCP server's `--version` and health check; the tests
-  of fff-search and the crates below it), fframes v1.3.0 (a video rendering framework, with
-  the prebuilt static FFmpeg and Skia its build scripts download: its hello-world example's
-  timeline and one frame rendered to PNG on the CPU; the tests of the crates that need no GPU),
-  flox v1.19.2 (in the environment of flox's own package build: the CLI's `--version`; the tests of flox-core and
-  flox-config) and OpenAI's Codex CLI rust-v0.165.0 (its workspace `codex-rs`, the entry's
-  `dir`; `codex --version`; the tests of codex-apply-patch, codex-protocol, codex-execpolicy
-  and codex-features, which need no model, network or credentials). What a runner without a
-  GPU cannot build or test is listed with why in the entry's `excluded`.
+  (`ce_inflate`). Each asserts that the constant equals what the program computes at run time. `expected.txt` has the
+  same values computed independently.
+- **projects**: ripgrep, blaze itself, cargo, zed, servo, bun, NVIDIA Dynamo, fff, fframes, flox and OpenAI's Codex CLI.
+  Each entry has its commit, command and tests, the larger ones also system libraries. Some list under `excluded` what a runner without a
+  GPU cannot build or test, with why.
+
+`const_heap` and the three `ce_` cases call ordinary functions in a `const`. The pinned nightly and the native compiler
+refuse that (E0015), so these four are for the older compiler.
 
 ## Before a release
 

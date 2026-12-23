@@ -4,12 +4,15 @@ summary: "The remote cache, an option that is off unless chosen: what crates/bla
 ---
 # The remote cache: an option, off unless chosen
 
+All of this belongs to the older Rust compiler. The native one has no `--origin`, so it hands `blaze check --origin ...`
+to the older one, and `store publish` needs `blaze --old store publish`.
+
 A new checkout is served by the machine's own content-deduplicated store: every checkout on the
 machine reads and writes the one store under the home ([gc.md](gc.md)). Publishing records to an
 origin and fetching them from one is built in `crates/blaze-remote` and is off unless chosen. With
 no `--origin` named, a command reads nothing but the local store; with no `remote.json`, or
 `"enabled": false`, nothing in the crate contacts anything (a test counts zero requests at the fake
-bucket). Nothing is designed around the remote or traded against the ranked goals (AGENTS.md).
+bucket).
 
 A fetched record is byte for byte what a local build makes, so a miss, an unreachable origin and a
 refused byte all end in the same local build, which is the record's definition. What is never done
@@ -21,7 +24,7 @@ object and the key.
 ### Reading from a named origin
 
 `--origin <folder | http(s)://base> --origin-key <64 hex>` after the checkout, both or neither
-(blaze-cli `store.rs`, `NamedOrigin`). A key the local store misses is asked of the origin by byte
+(`NamedOrigin` in `crates/blaze-cli/src/store.rs`). A key the local store misses is asked of the origin by byte
 range; every byte is checked against a digest chain that starts at a head signed by the named key
 before it is put. What is not fetched is a typed miss with one stderr line, and the record is
 computed locally. An `https://` origin goes through blaze-cli's `fetch` feature. The objects, the
@@ -33,7 +36,7 @@ The toolchain's records (std, core, alloc) for one toolchain and target, laid ou
 `published::lay_out` under `public/<toolchain>/<target>/` and read in at most three waves
 ([published.md](plan/design/published.md)).
 
-- **Publish.** `blaze store publish <folder> --signer <key file>` (`store/publish_command.rs`), only
+- **Publish.** `blaze --old store publish <folder> --signer <key file>` (`store/publish_command.rs`), only
   in a blaze built with blaze-cli's `publish` feature, which is off by default. A developer's blaze
   refuses it by name and writes every record `LOCAL`; an `http://` or `https://` origin is refused
   for everyone.
