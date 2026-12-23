@@ -126,13 +126,16 @@ pub const Members = struct {
         if (ts.tag(domain) != .adt) return null;
         const d = ts.get(domain).adt;
         const container = ts.items(d.args)[0].term();
+        return ofContainer(ts, q, container, q.lang(.blaze_variants) == d.def);
+    }
+    pub fn ofContainer(ts: ty.Types, q: anytype, container: T, variants: bool) !?Members {
         const view = try variant(ts, q, container, .blaze_variant_of);
         const owner = if (view) |v| v.base else container;
         switch (ts.get(owner)) {
             .tuple => |t| return .{ .container = container, .kind = .{ .tuple = t.elems } },
             .adt => |x| {
                 const adt = try q.adt(x.def);
-                if (q.lang(.blaze_variants) == d.def)
+                if (variants)
                     return if (adt.kind == .enum_) .{ .container = container, .kind = .{ .variants = adt.variants } } else null;
                 if (adt.kind != @as(@TypeOf(adt.kind), if (view == null) .struct_ else .enum_)) return null;
                 const index = if (view) |v| v.index else 0;
@@ -173,11 +176,14 @@ pub const Members = struct {
         }
         return .{
             .key = try fieldKey(ts, q, f.container, 0, i),
-            .value = switch (f.kind) {
-                .tuple => |elems| ts.items(elems)[i].term(),
-                .fields => |s| try fold.substErase(ts, try q.typeOf(s.defs[i]), s.args),
-                .variants => unreachable,
-            },
+            .value = try f.fieldType(ts, q, i),
+        };
+    }
+    pub fn fieldType(f: Members, ts: ty.Types, q: anytype, i: u32) !T {
+        return switch (f.kind) {
+            .tuple => |elems| ts.items(elems)[i].term(),
+            .fields => |s| try fold.substErase(ts, try q.typeOf(s.defs[i]), s.args),
+            .variants => unreachable,
         };
     }
 };
