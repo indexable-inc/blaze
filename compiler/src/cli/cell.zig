@@ -468,7 +468,9 @@ test "eval tries two imports together, never runs trials and keeps the original 
         fn check(self: *@This(), alloc: A, _: Io, _: *commands.RunOptions, expr: S, _: bool, w: *Io.Writer, rows: *Rows) !u8 {
             self.checks += 1;
             var front: @import("../rust/session.zig").Session = try .init(alloc, &.{});
-            const padding: [prefix.len]u8 = @splat(' ');
+            // Keep the wrapper's byte offsets and line numbers without importing its prelude.
+            var padding: [prefix.len]u8 = undefined;
+            for (&padding, prefix) |*out, byte| out.* = if (byte == '\n') byte else ' ';
             const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.bl", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = generated_source.edition });
             var db = try front.queries(1);
             const report = try @import("../rust/check.zig").program(alloc, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
