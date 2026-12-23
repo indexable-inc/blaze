@@ -180,7 +180,7 @@ const Combine = enum {
     fn idempotent(kind: Combine) bool {
         return switch (kind) {
             .min, .max, .bit_or, .bit_and => true,
-            .sum, .bit_xor, .ordered => false,
+            .sum, .product, .bit_xor, .ordered => false,
         };
     }
 
@@ -1023,6 +1023,7 @@ fn matchEmbeddedUnroll(f: *const F, loop: loops.Counted) ?EmbeddedUnroll {
         .pre = loop.pre,
         .iv = loop.iv,
         .bound = loop.bound,
+        .trips = loop.bound_const,
         .body = body,
         .result = none,
         .acc = acc,
