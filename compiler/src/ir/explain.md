@@ -130,3 +130,13 @@ only when every remaining input is the copied value. A join removes an
 unconditional jump to the next block when that block has just that
 predecessor and no phi. Verify predecessor lists, target renumbering,
 the surviving instructions and the resulting effect and return order.
+
+## Coverage
+
+From compiler/ run `dev explanation FILE...` on complete JSON Lines
+files. Each line counts once, including runtime functions. A function is
+complete when it has no unknown obligation or unknown lowering. Count
+non-void instructions and phis in after once each. Mark right endpoints
+of unknown steps and propagate marks forward over equality rows and
+after operand uses. Report unmarked values and the number of unknown
+steps per pass. These are coverage measures. They do not check proofs.
