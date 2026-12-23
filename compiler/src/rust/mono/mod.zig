@@ -88,6 +88,8 @@ pub const Product = struct {
     /// Code of the program itself or of C runs before or after `main`.
     begins: bool = false,
     chain: u32 = 0,
+    audit_caps: bool = false,
+    capabilities: []const u16 = &.{},
     effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
     /// The member of an `inline for` that causes the fault.

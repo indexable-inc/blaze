@@ -85,6 +85,7 @@ fn runRoute(a: std.mem.Allocator, words: []const Bytes) !enum { catalog, legacy,
     const args = words[0..beforeArguments(words)];
     if (try commands.RunOptions.parse(a, args)) |o| return if (catalogName(o.build.dir)) .catalog else .normal;
     if (args.len != 0 and !std.mem.startsWith(u8, args[0], "-") and catalogName(args[0])) return .catalog;
+    for (args) |arg| if (std.mem.startsWith(u8, arg, "--caps") or std.mem.startsWith(u8, arg, "--grant") or std.mem.startsWith(u8, arg, "--use-grants") or @import("rust/package/gh_fetch.zig").isRemoteSpec(arg)) return .catalog;
     return .legacy;
 }
 
@@ -105,7 +106,7 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 }
 
 const pkgs_usage = "blaze pkgs [NAME]";
-const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] [-- ARGS]";
+const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--caps PACKAGE=none|files,network,...] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH ... | --use-grants] [-- ARGS]";
 
 fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
     if (args.len > 1) return diagnose("usage: " ++ pkgs_usage, .{});
@@ -171,10 +172,14 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     if (eq(cmd, "run")) {
         const end = beforeArguments(args);
         var o = try commands.RunOptions.parse(a, args[0..end]) orelse return diagnose("usage: " ++ run_usage, .{});
+        const name = o.build.dir;
+        if (o.saved and !catalogName(name)) return diagnose("--use-grants requires a catalog name. See blaze pkgs.", .{});
+        if (o.build.output != null and (catalogName(name) or @import("rust/package/gh_fetch.zig").isRemoteSpec(name))) return diagnose("Omit -o for fetched programs.", .{});
         resolvePackage(&o.build) catch |err| switch (err) {
             error.UnknownPackage => return diagnose("unknown package '{s}'. Run 'blaze pkgs' to list packages or 'blaze run ./{s}' for a local directory.", .{ o.build.dir, o.build.dir }),
             error.ConflictingBinary => return diagnose("package '{s}' pins its binary. Omit '--bin {s}' or inspect 'blaze pkgs {s}'.", .{ o.build.dir, o.build.bin.?, o.build.dir }),
         };
+        if (o.saved) o.loadGrants(a, io, name) catch |err| return diagnose("~/.blaze/grants.bl: {t} for {s}. Check blaze pkgs {s} or use explicit --grant flags.", .{ err, name, name });
         return commands.run(io, o, args[@min(end + 1, args.len)..], stderr);
     }
     if (eq(cmd, "test")) {
@@ -267,4 +272,17 @@ test "pkgs: list and show use the pins used by run" {
         try t.expectEqualStrings(want, details.written());
     }
     try t.expect(lines.next() == null);
+}
+
+test "pkgs: grants remain native and saved permissions require a separate invocation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const Bytes{ &.{ "--grant", "all", "ripgrep" }, &.{ "--grant", "fs=ro:", "ripgrep" }, &.{ "--use-grants", "--grant", "net", "ripgrep" }, &.{ "--use-grants", "-p", "ripgrep" } }) |args| {
+        try std.testing.expect(try runRoute(a, args) == .catalog);
+        try std.testing.expect(try commands.RunOptions.parse(a, args) == null);
+    }
+    const o = (try commands.RunOptions.parse(a, &.{ "ripgrep", "--grant", "stdin", "--grant", "fs=ro:." })).?;
+    try std.testing.expect(o.stdin and !o.saved and !o.net);
+    try std.testing.expectEqualStrings(".", o.read[0]);
 }

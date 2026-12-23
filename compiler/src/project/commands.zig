@@ -3,6 +3,7 @@ const std = @import("std");
 const Arena = @import("../fast/arena.zig");
 const general = @import("../fast/general.zig").general;
 const builtin = @import("builtin");
+const caps = @import("caps.zig");
 const project = @import("package.zig");
 const rust_world = @import("../rust/world/mod.zig");
 const reuse = @import("../rust/reuse.zig");
@@ -597,6 +598,7 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
 }
 
 pub const BuildOptions = struct {
+    limits: []const caps.Limit = &.{},
     rows: ?*Rows = null,
     /// This process builds more after this, as a session does. The next library needs the address of this one.
     stays: bool = false,
@@ -671,8 +673,10 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, rows: ?*Rows) !u8 {
 pub const RunOptions = struct {
     input: ?S = null,
     output: ?Io.File = null,
-    /// Use the same read-only defaults as a fetched package for generated code.
+    /// Generated cells retain their read-only workspace.
     restricted: bool = false,
+    stdin: bool = false,
+    saved: bool = false,
     build: BuildOptions,
     member: ?S = null,
     net: bool = false,
@@ -685,6 +689,9 @@ pub const RunOptions = struct {
         var read: std.ArrayList(S) = .empty;
         var write: std.ArrayList(S) = .empty;
         var net = false;
+        var limits: std.ArrayList(caps.Limit) = .empty;
+        var inherit_stdin = false;
+        var saved = false;
         var member: ?S = null;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
@@ -695,16 +702,52 @@ pub const RunOptions = struct {
                 member = args[i];
                 continue;
             }
+            if (std.mem.eql(u8, args[i], "--caps")) {
+                i += 1;
+                if (i == args.len) return null;
+                const limit = caps.parse(args[i]) orelse return null;
+                for (limits.items) |old| if (std.mem.eql(u8, old.package, limit.package)) return null;
+                try limits.append(a, limit);
+                continue;
+            }
+            if (std.mem.eql(u8, args[i], "--use-grants")) {
+                if (saved) return null;
+                saved = true;
+                continue;
+            }
             if (!std.mem.eql(u8, args[i], "--grant")) {
                 try rest.append(a, args[i]);
                 continue;
             }
             i += 1;
             if (i == args.len) return null;
-            const what = args[i];
-            if (std.mem.eql(u8, what, "net")) net = true else if (std.mem.cutPrefix(u8, what, "fs=ro:")) |p| try read.append(a, p) else if (std.mem.cutPrefix(u8, what, "fs=rw:")) |p| try write.append(a, p) else return null;
+            switch (@import("grants.zig").parse(args[i]) orelse return null) {
+                .net => net = true,
+                .stdin => inherit_stdin = true,
+                .read => |granted| try read.append(a, granted),
+                .write => |granted| try write.append(a, granted),
+            }
         }
-        return .{ .build = BuildOptions.parseArgs(rest.items, member == null) orelse return null, .member = member, .net = net, .read = read.items, .write = write.items };
+        if (saved and (net or inherit_stdin or read.items.len != 0 or write.items.len != 0 or member != null)) return null;
+        var opts = BuildOptions.parseArgs(rest.items, member == null) orelse return null;
+        opts.limits = limits.items;
+        return .{ .build = opts, .member = member, .net = net, .read = read.items, .write = write.items, .stdin = inherit_stdin, .saved = saved };
+    }
+
+    pub fn loadGrants(o: *RunOptions, a: A, io: Io, name: S) !void {
+        const home = try userHome();
+        if (!std.fs.path.isAbsolute(home)) return error.ExpectedAbsoluteHome;
+        const file_name = try std.fs.path.join(a, &.{ home, ".blaze", "grants.bl" });
+        const bytes = try Io.Dir.cwd().readFileAlloc(io, file_name, a, .limited(64 * 1024));
+        const selected = try @import("grants.zig").select(a, bytes, name, o.build.dir, o.build.bin orelse return error.MissingPinnedBinary);
+        var flags: std.ArrayList(S) = .empty;
+        for (selected) |item| try flags.appendSlice(a, &.{ "--grant", item });
+        const options = try parse(a, flags.items) orelse return error.InvalidGrant;
+        o.read = options.read;
+        o.write = options.write;
+        o.net = options.net;
+        o.stdin = options.stdin;
+        o.saved = false;
     }
 };
 
@@ -739,7 +782,7 @@ fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
 }
 
 /// Builds one program and runs it. After that the status is the program's own.
-/// One's own has the network. One of GitHub reads the folder it is started in, and has no network unless asked.
+/// Fetched programs receive only explicit user grants and the runtime baseline.
 pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
     var arena: Arena = .init(general);
     defer arena.deinit();
@@ -754,7 +797,9 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
         }) orelse return 1;
         o.single_package = true;
     }
-    const others = (try fetched(a, io, &o, w)) or given.restricted;
+    if (given.saved) return error.UnresolvedGrants;
+    const isolated = try fetched(a, io, &o, w);
+    const others = isolated or given.restricted;
     const lease = try pool.acquirePool(io, try threads());
     // `keep` uses it too.
     defer lease.release();
@@ -767,11 +812,13 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
         return 1;
     }
     try w.flush();
-    const started: []const S = if (others) &.{"."} else &.{};
+    const started: []const S = if (given.restricted and !isolated) &.{"."} else &.{};
     return confined.run(a, io, .{
-        .package = if (made.alone) null else made.dir,
+        .package = if (isolated or made.alone) null else made.dir,
+        .isolated = isolated,
+        .protected = if (isolated) try std.fs.path.join(a, &.{ try userHome(), ".blaze" }) else null,
         .keep = others,
-        .input = given.input,
+        .input = if (isolated and !given.stdin) "" else given.input,
         .output = given.output,
         .read = try std.mem.concat(a, S, &.{ started, given.read }),
         .write = given.write,
@@ -909,7 +956,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     var built: Built = .{ .what = try std.fmt.allocPrint(a, "{s}{t} {} {} {} {s} {s}", .{ if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "" }) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
-    const from: From = if (lib == null and o.output == null) .{ .built = &built } else .verdicts;
+    const from: From = if (lib == null and o.output == null and o.limits.len == 0) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started };
         if (o.rows) |result| try result.add(.{ .file = o.dir, .code = "incomplete", .message = @errorName(err) });
@@ -954,7 +1001,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         if (o.each and !clean[i]) continue;
         const own = l.package.plan.units[i].target;
         const name = if (l.package.plan.units[i].harness) try testsOf(a, own) else own.name;
-        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf) orelse {
+        const policy: ?caps.Policy = if (o.limits.len == 0) null else .{ .limits = o.limits, .plan = &l.package.plan };
+        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy) orelse {
             status = 2;
             continue;
         };
@@ -1025,6 +1073,10 @@ pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: e
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
 pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf) !?Program {
+    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null);
+}
+
+fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
         try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
@@ -1033,7 +1085,7 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     const start = now();
     var absent: ?archives.Missing = null;
     const linked = try archives.find(a, io, root, target.convention(), &absent);
-    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives };
+    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .audit_caps = policy != null };
     if (absent) |x| {
         if (x.static) {
             try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
@@ -1051,6 +1103,13 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     if (refused) |err| {
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
+    }
+    if (policy) |limits| {
+        if (linked.archives.len != 0 or linked.libraries.count() != 0) {
+            try w.writeAll("--caps cannot check linked native libraries. No program was run.\n");
+            return null;
+        }
+        if (!try limits.check(a, &product, w)) return null;
     }
     if (try mono.unlinked(&product.module)) |import| {
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
@@ -1999,4 +2058,30 @@ test "rust.world reached bodies through library and path calls" {
         errdefer std.debug.print("missing graph for {s}\n", .{name});
         try t.expect(seen.get(name) orelse false);
     }
+}
+
+test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build" {
+    confined.supported() catch return error.SkipZigTest;
+    if (Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.createDirPath(t.io, "app/dep/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nalias={package='old-dep',path='dep'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/Cargo.toml", .data = "[package]\nname='old-dep'\nversion='1.0.0'\nedition='2015'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/src/lib.rs", .data = "extern \"C\" { fn getpid() -> i32; } extern \"C\" fn pid() -> i32 { unsafe { getpid() } } pub extern \"C\" fn value() -> i32 { pid() }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "#![no_main]\n#[unsafe(no_mangle)] extern \"C\" fn main() -> i32 { let _ = alias::value(); 0 }" });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(0, try run(t.io, .{ .build = .{ .dir = dir } }, &.{}, &out.writer));
+    const denied = (try RunOptions.parse(a, &.{ dir, "--caps", "old-dep=none" })).?;
+    try t.expectEqual(2, try run(t.io, denied, &.{}, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "old-dep@1.0.0 exceeds its capability limit: process") != null);
+    const allowed = (try RunOptions.parse(a, &.{ dir, "--caps", "old-dep=process" })).?;
+    try t.expectEqual(0, try run(t.io, allowed, &.{}, &out.writer));
 }

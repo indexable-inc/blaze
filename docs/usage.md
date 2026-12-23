@@ -26,9 +26,9 @@ blaze's home (docs/plan/design/bottom.md, "The commands"). No `cargo build` and 
 
 - `blaze run` and `blaze test` take `-p` and `--bin` as cargo does: `run` passes what follows
   `--` to your program, and `test` runs and reports the tests. `run` also takes a package
-  of GitHub: `blaze run github:BurntSushi/ripgrep -- "text"` searches the folder you are in with the newest ripgrep.
-  Your own program may use the network and write to its package and a temporary folder. One of GitHub only reads your
-  folder and has no network, unless you add `--grant net`, `--grant fs=ro:PATH` or `--grant fs=rw:PATH` before `--`.
+  from GitHub. For example, `blaze run github:BurntSushi/ripgrep --grant fs=ro:. -- text .` searches the current folder.
+  Local programs can use the network and write inside their package and temporary directory. Fetched programs need
+  [explicit runtime grants](blazepkgs.md#grant-access) for working files, stdin and the network.
 - `blaze check` reports the errors and makes no code.
 - `blaze build` writes a JIT-on-call executable; `--release` a standalone PGO-optimized one.
 
