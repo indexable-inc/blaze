@@ -3,10 +3,7 @@
 #![feature(allocator_api)]
 
 #[derive(Debug)]
-pub enum Error {
-    Scan(blaze_rows::Error),
-    Query(blaze_delta::Error),
-}
+pub type Error { Scan(blaze_rows::Error) | Query(blaze_delta::Error) }
 
 /// Apply the ordinary source planner first, including ordering and limits.
 /// A failed scan or allocation never publishes a partial answer.
@@ -45,7 +42,7 @@ pub fn callers<T: Copy + Eq, A: core::alloc::Allocator + Copy>(
 
 #[test]
 fn question_callers_retract_and_stop() {
-    struct Call { from: u32, to: u32, active: bool }
+    type Call(from: u32, to: u32, active: bool)
     let edges = [
         Call { from: 2, to: 1, active: true },
         Call { from: 1, to: 2, active: true },
