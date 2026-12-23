@@ -158,10 +158,10 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
             try log.writer.print("Cannot import source ({t}).\n", .{failure});
             return commandResult(cell, .{ .status = 2, .diagnostics_text = log.written() });
         };
-        if (deps) |manifest| {
+        if (deps) |entries| {
             var isolated = cell;
             isolated.options = .{ .build = .{}, .restricted = true, .input = "" };
-            var answer = try respond(Native{ .deps = manifest }, a, io, isolated, &record, input);
+            var answer = try respond(Native{ .deps = entries }, a, io, isolated, &record, input);
             answer.snapshot = try record.save(a);
             return commandResult(cell, answer);
         }
