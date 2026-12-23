@@ -24,9 +24,9 @@
 //! per-world nonce: caught by 1) and [`Plant::ReplaceOnPublish`] (a commit that renames over
 //! the name: an unsynced replace of a durable file, caught by 4).
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control, path, root};
+use super::{control_case, path, root};
 use blaze_int::Int;
 use crate::{
     Cx, Plant,
@@ -114,26 +114,26 @@ struct Writer {
     wrote: usize,
 }
 
-fn read(cx: &Cx, dir: &Dir<ReadWrite>, name: &str) -> Result<Option<Vec<u8>>, String> {
+fn read(cx: &Cx, dir: &Dir<ReadWrite>, name: &str) -> Result<Option<Vec<u8>>, Broke> {
     let mut into = cx.bytes();
     match dir.read_all(cx, &path(name), &mut into) {
         Ok(_) => Ok(Some(into.as_slice().to_vec())),
         Err(error) if error.kind == FsKind::NotFound => Ok(None),
-        Err(error) => Err(format!("harness: a read of {name}: {error}")),
+        Err(error) => Err(error.into()),
     }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = Io::planted(crate::test::disk(plan.seed, plan.latency_us), plant);
     let cx = root(&io);
-    let fs = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
-    let dir = fs.open_dir(&cx, &path("store")).map_err(|e| format!("harness: {e}"))?;
+    let fs = crate::fs::Fs::need(&io)?;
+    let dir = fs.open_dir(&cx, &path("store"))?;
     let mut writers: Vec<Writer> = Vec::with_capacity(plan.ops.len());
     for w in 0..plan.ops.len() {
-        let peer_io = io.peer_world_for_test(Some(100 + w.widen_to::<u64>())).ok_or("harness: the world is not simulated")?;
+        let peer_io = io.peer_world_for_test(Some(100 + w.widen_to::<u64>())).ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))?;
         let peer_cx = root(&peer_io);
-        let peer_fs = crate::fs::Fs::need(&peer_io).map_err(|e| format!("harness: {e}"))?;
-        let peer_dir = peer_fs.open_dir(&peer_cx, &path("store")).map_err(|e| format!("harness: {e}"))?;
+        let peer_fs = crate::fs::Fs::need(&peer_io)?;
+        let peer_dir = peer_fs.open_dir(&peer_cx, &path("store"))?;
         writers.push(Writer { cx: peer_cx, dir: peer_dir, op: 0, staged: None, wrote: 0 });
     }
     // Each name a `Durable::Yes` commit of which returned: whole through a power cut.
@@ -166,17 +166,17 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                     }
                 };
                 // Invariant 1.
-                let done = done.map_err(|error| format!("step {at}: writer {w}'s {op:?} failed: {error}"))?;
+                let done = done.map_err(|error| Broke::Oracle(format!("step {at}: writer {w}'s {op:?} failed: {error}")))?;
                 if let Some((name, told, put)) = done {
                     // Invariant 2.
                     let got = read(&cx, &dir, NAMED[name])?;
                     if got.as_deref() != Some(content(name).as_slice()) {
-                        return Err(format!(
+                        return Err(Broke::Oracle(format!(
                             "step {at}: writer {w}'s commit of {} said {put:?}, and it reads back as {:?} bytes, not its {}",
                             NAMED[name],
                             got.as_ref().map(Vec::len),
                             content(name).len()
-                        ));
+                        )));
                     }
                     if told == Durable::Yes {
                         durable[name] = true;
@@ -188,26 +188,26 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                 for (name, path_of) in NAMED.iter().enumerate() {
                     if let Some(got) = read(&cx, &dir, path_of)? {
                         if got != content(name) {
-                            return Err(format!(
+                            return Err(Broke::Oracle(format!(
                                 "step {at}: a reader found {path_of} holding {} bytes, not its {}",
                                 got.len(),
                                 content(name).len()
-                            ));
+                            )));
                         }
                     }
                 }
                 if let Some(got) = read(&cx, &dir, BOOT)? {
                     if !mutables.contains(&got) {
-                        return Err(format!(
+                        return Err(Broke::Oracle(format!(
                             "step {at}: a reader found {BOOT} holding {} bytes that no writer published whole",
                             got.len()
-                        ));
+                        )));
                     }
                 }
             }
             Step::Cut => {
                 if !io.crash() {
-                    return Err("harness: the world is not simulated".to_owned());
+                    return Err(Broke::Harness("the world is not simulated".to_owned()));
                 }
                 for writer in writers.iter_mut() {
                     writer.staged = None;
@@ -217,20 +217,20 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                     let whole = got.as_deref() == Some(content(name).as_slice());
                     // Invariant 4.
                     if durable[name] && !whole {
-                        return Err(format!(
+                        return Err(Broke::Oracle(format!(
                             "step {at}: a durable publish of {path_of} returned, and after a power cut it holds {:?} bytes, not its {}",
                             got.as_ref().map(Vec::len),
                             content(name).len()
-                        ));
+                        )));
                     }
                     if got.is_some() && !whole {
                         // Torn: removed, as the store's open removes a torn pack.
-                        dir.remove(&cx, &path(path_of), Durable::Yes).map_err(|e| format!("harness: {e}"))?;
+                        dir.remove(&cx, &path(path_of), Durable::Yes)?;
                     }
                 }
                 // The boot record of another boot is read as nothing: a torn one is not this
                 // oracle's to judge, and what the next boot publishes is.
-                dir.remove(&cx, &path(BOOT), Durable::Yes).map_err(|e| format!("harness: {e}"))?;
+                dir.remove(&cx, &path(BOOT), Durable::Yes)?;
                 mutables.clear();
             }
         }
@@ -244,17 +244,17 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 /// that returned survives a power cut whole.
 #[test]
 fn writers_in_several_processes_never_break_one_another() {
-    blaze_sim::check(Config::cases(300), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(300), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_temporary_shared_across_processes() {
-    control(Plant::SharedTemporary, plan, run);
+    control_case(Plant::SharedTemporary, plan, run);
 }
 
 #[test]
 fn the_oracle_catches_a_publish_that_replaces() {
-    control(Plant::ReplaceOnPublish, plan, run);
+    control_case(Plant::ReplaceOnPublish, plan, run);
 }
 
 #[test]
