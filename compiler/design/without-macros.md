@@ -33,49 +33,45 @@ need a way to preserve the argument's evaluation order and control flow.
 To recount declarations in package source, run from the repository root:
 
 ```text
-rg -n '^\s*(macro_rules!|#\[proc_macro(_attribute|_derive)?\b)' packages -g '*.bl' -g '!**/{bstd,bstd-convert,parser,syntax,vendor,fixtures,rungs,test_data}/**'
+rg -n '^\s*(macro_rules!|#\[proc_macro(_attribute|_derive)?\b)' packages -g '*.bl' -g '!**/{bstd,std-convert,parser,syntax,vendor,fixtures,rungs,test_data}/**'
 ```
 
 Review new hits for embedded source strings. A plain search also counts example
-input, documentation and parser data. On the 2026-12-23 checkout the latter
-search, excluding vendor, went from 169 lines in 76 files to 124 in 54.
-In scope, declarations went from 90 to 45 and procedural definitions stayed at
-nine. Each row below counts a definition once, by its primary replacement.
+input, documentation and parser data. The following 33 definitions were removed
+from the packages after the type migration. Each appears once.
 
 | Purpose | Package and definition | Form | Removed |
 |---|---|---|---:|
 | Compare folded Unicode strings | commonmark `eq` | Test function | 1 |
 | Pair a native key and a per-model initializer | check `thread_local` | Existing constant constructor | 1 |
 | Build failures, append text and construct JSON | sim `broke`, own `format_into`, script `json` | Functions taking writers, formatting arguments or values | 3 |
-| Decode fixed-width fields and name tuples, pack little-endian words, sample and parse numbers | channel `integers`, `tuple`, own `pack_int`, session `scalar`, `unsigned` | Generic helpers and concrete trait implementations | 5 |
-| Mix seeds, size a name table and validate a path | foldhash `mix`, phf `name_phf_table`, runtime `path` | Constant functions, including a seed loop | 3 |
-| Name fieldless variants, write wire values, frame schemas and project checked fields | text `debug_variants`, session `wire_impl`, format-core `record`, `field` | Reflection, including `where each T: Wire` and `inline for` | 4 |
+| Pack little-endian words | own `pack_int` | Generic helper and concrete trait implementations | 1 |
+| Mix seeds and size a name table | foldhash `mix`, phf `name_phf_table` | Constant functions, including a seed loop | 2 |
+| Name fieldless variants and project checked fields | text `debug_variants`, format-core `field` | Reflection and a checked field offset | 2 |
 | Pair function identities with shader descriptors | gpu `entries` | Static tables | 1 |
 | Dispatch inflate actions | miniz `generate_state` | One loop over the current state | 1 |
-| Give each interner a separate store, select render and exit status at the caller, preserve C calling conventions | intern `_impl_internable`, `_impl_slice_internable`, view `show_call`, objc `messages` | Direct implementations and calls | 4 |
-| Declare shared messages, construct typed payloads and specify field lists | session `wire_types` in both roots, `arm_parse`, format-core `__record_fields` | Plain declarations, constructors and types | 4 |
+| Give each interner a separate store and preserve C calling conventions | intern `_impl_internable`, `_impl_slice_internable`, objc `messages` | Direct implementations and calls | 3 |
 | Borrow and consume vectors, copy tree handles, iterate entries, projections and ranges | own `impl_vec_ref_iter`, `impl_vec_iter`, `copy_tree_handle`, `btree_entries`, `btree_projection`, `btree_range` | Direct trait implementations | 6 |
 | Select byte order, borrow UTF-8 buffers and forward value traits | own `endian_writers`, `utf8_buffer_methods`, `impl_shared_value_traits` | Direct methods and implementations | 3 |
 | Select event or span severity | trace `error`, `warn`, `info`, `error_span`, `warn_span`, `debug_span`, `trace_span` | Removed aliases, passing levels to the remaining site macros where used | 7 |
-| Read and write record fields, locate an inline snapshot | data `fields`, test-utils `expect` | Unused exports retired in favor of field readers and `expect_text` | 2 |
+| Read and write record fields, locate an inline snapshot | data `fields`, snapshot `expect` | Unused exports retired in favor of field readers and `expect_text` | 2 |
 
 ### Callers that have to move together
 
-- **Literals and collections.** runtime `var` validates environment names for
-  bstd-convert output. Use `const { EnvVar::new("HOME") }.to_var_name()`.
+- **Literals and collections.** entry `var` validates environment names for
+  std-convert output. Use `const { EnvVar::new("HOME") }.to_var_name()`.
   own `vec_in` constructs or repeats elements and `format_in` allocates formatted
   text. Use the vector constructors and `text::format`. data `value` builds
   nested values in one allocator, including harness fixtures. Use
   `Value::object_from`, `Value::array_from` and `ToValue`. phf `phf_table`
   sizes the syntax attribute index. Use `Phf::new` with `slots` and `buckets`.
-- **Names and conversions.** kit `id` gives an index a distinct type and debug
+- **Names and conversions.** typed-table `id` gives an index a distinct type and debug
   name. Use `TypedId<Tag>` with a named tag. own `enum_from` gives each payload
-  a conversion into its enum. Write the short `From` implementations. bstd
-  still uses both macros.
+  a conversion into its enum. Write the short `From` implementations.
 - **Assertions and snapshots.** assert `__bstd_test_assert_eq` and
   `__bstd_test_assert_ne` borrow each operand once and delay the message until
-  failure. bstd re-exports them. For the expression form see the code argument
-  requirement above. test-utils `expect_file` resolves a snapshot relative to
+  failure. For the expression form see the code argument
+  requirement above. snapshot `expect_file` resolves a snapshot relative to
   the caller and `assert_eq_text` shows a diff with optional lazy context.
   Parser and syntax can use `expect_file_at` and the text assertion functions
   once those callers can change.
@@ -101,13 +97,15 @@ do not create named methods or trait implementations.
   through its slice without ordering its allocator. own `impl_vec_slice_traits`,
   `impl_owner_traits` and `impl_str_traits` implement the slice, pointee and
   string contracts. `btree_views` and `btree_lookup` share traversal and
-  borrowed-key lookup between two map owners. kit `newtype` declares wrappers,
+  borrowed-key lookup between two map owners. newtype `newtype` declares wrappers,
   views, quantities and affine point/delta pairs. The latter also need
   constant generic arithmetic with checked mixed-width conversions.
 - **Map fields to types and construct the result.** For example, transform
   `(X, Y)` into `(&'a [X], &'a [Y])` and borrow each column exactly once.
   own `tuple_columns` maps rows to columns, `branded_tuple_columns` carries a
   shared length witness, and `soa` adds named row and column accessors.
+  format-core `record` and `__record_fields` need the ordered field types
+  without a second constant traversal of the schema.
   Keep borrows and brands in reflected types. The same construction operation
   could replace the explicit session payload constructors.
 - **Enumerate named declarations with constant metadata.** intern
@@ -116,14 +114,14 @@ do not create named methods or trait implementations.
   field identity and a constant value. sim `points` needs every variant's
   fully qualified path as an ID, and `plants` associates each fault with
   an error predicate and its diagnostic. A constant table keyed by reflected
-  variants must check completeness. bstd still calls both.
+  variants must check completeness.
 - **Associate static storage with the caller.** trace `__fields` pairs names
   with lazy values, `__span` and `__event` cache metadata and dispatch only
   when enabled. `span` and `event` select target, parent and level.
   `info_span`, `debug` and `trace` serve parser, syntax and formatter callers.
   A function needs a distinct static per source call, for example
   `site_at_caller(level, fields)`, plus a closure for disabled-site laziness.
-- **Register typed functions and data.** runtime `main` and `test` turn grant
+- **Register typed functions and data.** entry `main` and `test` turn grant
   parameters into launch and simulation setup. sim `kind_test` exposes the
   test category through its path. These need runner registration with
   parameter and test metadata, as above. registry `register` links a static
