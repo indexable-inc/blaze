@@ -493,7 +493,7 @@ test "rust.host a script runs a configure script that starts what it compiled, a
         std.debug.print("{s}\n", .{f.runner.diagnostic});
         return err;
     };
-    try testing.expectEqualStrings("unknown 1\ncompiler works\nsize 8\nmade f\nsh=0\nran a b\nspawn 0\nran c\n", result.stdout);
+    try testing.expectEqualStrings("unknown 1\ncompiler works\nsize 8\n8\ne.o: e.c\nno input\nmade f\nsh=0\nran a b\nspawn 0\nran c\n", result.stdout);
     const a = f.arena.allocator();
     try testing.expectError(error.FileNotFound, Dir.cwd().access(testing.io, try join(a, &.{ dir, "..", try std.mem.concat(a, u8, &.{ std.fs.path.basename(dir), ".log" }) }), .{}));
     try testing.expectEqualStrings("#define SIZE 8\n", try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, "config.h" }), a, .limited(64)));

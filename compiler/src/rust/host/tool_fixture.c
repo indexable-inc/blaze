@@ -144,6 +144,7 @@ int main(int argc, char **argv) {
         "size=`cat conftest.out`; echo \"size $size\"\n"
         "echo '#undef SIZE' | sed \"s/^#undef \\(SIZE\\)/#define \\1 $size/\" >config.h\n"
         "rm -f conftest*\n"
+        "echo 'SIZE' | cat config.h - >e.c; cc -E e.c | tail -1; cc -MM -MT e.o -o e.d e.c; cat e.d; cc --version </dev/null >/dev/null; read x || echo 'no input'\n"
         "printf 'all: f.o ; @echo made $(basename $<)\\nf.o: f.c ; @$(CC) -c $< -o $@\\nf.c: ; @echo \"int f;\" > $@\\n' >Makefile\n"
         "make CC=cc\n", getenv("PATH"), NULL}) || direct();
     if (!strcmp(what, "sdk")) return cc((char *[]){"cc", "-c", "sdk.c", "-o", a, NULL});

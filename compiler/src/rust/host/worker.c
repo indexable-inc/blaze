@@ -179,6 +179,7 @@ static int guest(int argc, char **argv, const struct bounds *b) {
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/event.h>
@@ -333,6 +334,8 @@ int main(int argc, char **argv) {
         posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP)) return 71;
     posix_spawn_file_actions_t files;
     if (posix_spawn_file_actions_init(&files) ||
+        // Zig cannot become clang with this descriptor closed, and the first file that a guest opens would take it.
+        posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0) ||
         posix_spawn_file_actions_addinherit_np(&files, STDOUT_FILENO) ||
         posix_spawn_file_actions_addinherit_np(&files, STDERR_FILENO)) return 71;
     all[0] = "@worker";
