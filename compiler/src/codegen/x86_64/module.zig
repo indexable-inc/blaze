@@ -86,6 +86,13 @@ pub const FunctionCode = struct {
         landings: []common.Landing,
         frame: u32,
         unwinding: ?saved.Frame,
+
+        pub fn rebind(x: Saved, f: *const ssa.Function) bool {
+            for (x.refs) |*ref| {
+                if (ref.* == .call and !ref.call.rebind(f)) return false;
+            }
+            return true;
+        }
     };
 
     pub fn save(r: *const FunctionCode, size: u32) Saved {

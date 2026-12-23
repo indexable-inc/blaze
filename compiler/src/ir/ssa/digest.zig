@@ -50,7 +50,7 @@ pub fn add(h: anytype, x: anytype) void {
             if (s.layout == .@"packed") return add(h, @as(s.backing_integer.?, @bitCast(x)));
             // Room to grow says nothing.
             if (@hasField(V, "items") and @hasField(V, "capacity")) return add(h, x.items);
-            if (V == Instructions) return instructions(h, x);
+            if (V == Instructions) return instructions(h, x, false);
             inline for (comptime std.meta.fieldNames(V)) |name| add(h, @field(x, name));
         },
         else => @compileError("no digest of " ++ @typeName(V)),
@@ -59,10 +59,32 @@ pub fn add(h: anytype, x: anytype) void {
 
 const Instructions = @FieldType(ssa.Function, "insts");
 
-fn instructions(h: anytype, x: Instructions) void {
+/// Only the native store rebinds direct calls by instruction on read.
+pub fn nativeBody(h: anytype, f: ssa.Function) void {
+    inline for (comptime std.meta.fieldNames(ssa.Function)) |name| {
+        if (comptime std.mem.eql(u8, name, "name")) continue;
+        if (comptime std.mem.eql(u8, name, "insts")) {
+            instructions(h, f.insts, true);
+        } else add(h, @field(f, name));
+    }
+}
+
+fn instructions(h: anytype, x: Instructions, comptime relocate: bool) void {
     const columns = x.slice();
     add(h, x.len);
     inline for (comptime std.enums.values(std.meta.FieldEnum(ssa.Inst))) |field| {
+        if (comptime relocate and field == .aux) {
+            // The op column fixes the boundaries. Hash contiguous runs without copying.
+            const aux = columns.items(.aux);
+            var start: usize = 0;
+            for (columns.items(.op), 0..) |op, i| {
+                if (op != .call) continue;
+                h.update(std.mem.sliceAsBytes(aux[start..i]));
+                start = i + 1;
+            }
+            h.update(std.mem.sliceAsBytes(aux[start..]));
+            continue;
+        }
         const T = @FieldType(ssa.Inst, @tagName(field));
         add(h, @as([]const T, columns.items(field)));
     }
