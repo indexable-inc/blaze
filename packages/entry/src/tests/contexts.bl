@@ -34,7 +34,7 @@ struct Plan {
 
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
-    let budget_ms = u64::try_from(super::BUDGET.as_millis()).expect("test budget in milliseconds");
+    let budget_ms = u64::try_from(blaze_runtime::rt::BUDGET.as_millis()).expect("test budget in milliseconds");
     let makes = (0..tape.int_in(1..=32u64, "makes"))
         .enumerate()
         .map(|(made, _)| {
