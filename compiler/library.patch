@@ -1,16 +1,16 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..69fa7c45f2cab05843cbb19adcce26789762480a
+index 0000000000000000000000000000000000000000..ef24d6cd786e22396d10e9d02977c52163aa1dc5
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+a37c9b930d938350a1137acbe6baa375d2a81ce1a1da8288f50018212b5fa099
++73ed38fd0738936ff2690b1ae9a45e3a1e064c36d8589f29b1b92fda4927b4b7
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
-index 0000000000000000000000000000000000000000..48880a38211485ecce31f4c4bb513591d999e730
+index 0000000000000000000000000000000000000000..dee674ef5cc942823bdbf8ca4eb3699eb4de9729
 --- /dev/null
 +++ b/UPSTREAM
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,48 @@
 +# blaze's standard library (library/) is the Rust project's at this commit, as the
 +# nightly's rust-src has it: library/ of rust-lang/rust with the backtrace submodule,
 +# std's third-party crates in vendor/ and .cargo/config.toml. Written by
@@ -54,6 +54,9 @@ index 0000000000000000000000000000000000000000..48880a38211485ecce31f4c4bb513591
 +# - std/src/sys/world.rs supplies the clock, random stream and environment of tests
 +#   named in fixed by the compiler. test/src/unchanged.rs snapshots their inputs
 +#   and test/src/lib.rs brackets the test body. Thread spawn inherits the world.
++#   Such a test has its own TMPDIR, HOME and XDG folders, made when it asks for one.
++# - std/src/sys/world.rs `refused`, called by the functions of std/src/sys/fs that write: when the
++#   system refuses a write, test/src/unchanged.rs names the path, the test and what allows it.
 +# - std/src/sys/world/schedule.rs orders threads and advances timed waits in fixed tests.
 +# - core/src/error_union.rs supplies the storage and conversions for Blaze error sets.
 diff --git a/alloc/src/rcs/arc.rs b/alloc/src/rcs/arc.rs
@@ -2765,7 +2768,7 @@ index f72a55366bfdd8b08b7dddc599f7647158a70413..83886b68fc6606ccc8a6e5516d107f47
      print_to(args, stderr, "stderr");
  }
 diff --git a/std/src/lib.rs b/std/src/lib.rs
-index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..144303fb476de103abb3b66b12dd279a36236199 100644
+index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..f379ad664039cdc31682c2c8c3e5dd96fa2a8b48 100644
 --- a/std/src/lib.rs
 +++ b/std/src/lib.rs
 @@ -528,9 +528,28 @@ pub use core::convert;
@@ -2777,7 +2780,7 @@ index 8ed3a46bf31895e6866dbdb054e617aed589a6b9..144303fb476de103abb3b66b12dd279a
 +pub use core::reflect;
 +#[doc(hidden)]
 +#[unstable(feature = "blaze_test_world", issue = "none")]
-+pub use sys::world::blaze_test_world;
++pub use sys::world::{blaze_test_world, blaze_test_refused};
  #[stable(feature = "futures_api", since = "1.36.0")]
  pub use core::future;
  #[stable(feature = "core_hint", since = "1.27.0")]
@@ -3794,10 +3797,10 @@ index f9ecec0c7304f362606e1accbc73b4c1278bcedf..e7f8849629e351ef47d1e413c66d5fb6
          let _guard = ENV_LOCK.write();
          cvt(unsafe { libc::unsetenv(nbuf.as_ptr()) }).map(drop)
 diff --git a/std/src/sys/fs/mod.rs b/std/src/sys/fs/mod.rs
-index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb7bfa833d 100644
+index e15841b363d18c04f47852151142797d6ce9f3d7..8597c1ca4ec8a452ff66c35befe531f4e5f94b42 100644
 --- a/std/src/sys/fs/mod.rs
 +++ b/std/src/sys/fs/mod.rs
-@@ -65,28 +65,73 @@ pub use imp::{
+@@ -65,84 +65,206 @@ pub use imp::{
      FileTimes, FileType, OpenOptions, ReadDir,
  };
  
@@ -3809,6 +3812,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn remove_file(path: &Path) -> io::Result<()> {
+-    with_native_path(path, &imp::unlink)
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    if crate::sys::world::private(path) {
 +        with_native_path(path, &imp::unlink)?;
@@ -3816,11 +3820,12 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +        return Ok(());
 +    }
 +    crate::sys::world::write(path);
-     with_native_path(path, &imp::unlink)
++    crate::sys::world::refused(path, with_native_path(path, &imp::unlink))
  }
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
+-    with_native_path(old, &|old| with_native_path(new, &|new| imp::rename(old, new)))
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    if crate::sys::world::private(old) && crate::sys::world::private(new) {
 +        with_native_path(old, &|old| with_native_path(new, &|new| imp::rename(old, new)))?;
@@ -3830,11 +3835,12 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +    }
 +    crate::sys::world::write(old);
 +    crate::sys::world::write(new);
-     with_native_path(old, &|old| with_native_path(new, &|new| imp::rename(old, new)))
++    crate::sys::world::refused(new, crate::sys::world::refused(old, with_native_path(old, &|old| with_native_path(new, &|new| imp::rename(old, new)))))
  }
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn rename_noreplace(old: &Path, new: &Path) -> io::Result<()> {
+-    with_native_path(old, &|old| with_native_path(new, &|new| imp::rename_noreplace(old, new)))
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    if crate::sys::world::private(old) && crate::sys::world::private(new) {
 +        with_native_path(old, &|old| with_native_path(new, &|new| imp::rename_noreplace(old, new)))?;
@@ -3844,11 +3850,12 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +    }
 +    crate::sys::world::write(old);
 +    crate::sys::world::write(new);
-     with_native_path(old, &|old| with_native_path(new, &|new| imp::rename_noreplace(old, new)))
++    crate::sys::world::refused(new, crate::sys::world::refused(old, with_native_path(old, &|old| with_native_path(new, &|new| imp::rename_noreplace(old, new)))))
  }
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn remove_dir(path: &Path) -> io::Result<()> {
+-    with_native_path(path, &imp::rmdir)
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    if crate::sys::world::private(path) {
 +        with_native_path(path, &imp::rmdir)?;
@@ -3856,7 +3863,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +        return Ok(());
 +    }
 +    crate::sys::world::write(path);
-     with_native_path(path, &imp::rmdir)
++    crate::sys::world::refused(path, with_native_path(path, &imp::rmdir))
  }
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
@@ -3870,8 +3877,9 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +    crate::sys::world::write(path);
      // FIXME: use with_native_path on all platforms
      #[cfg(not(windows))]
-     return imp::remove_dir_all(path);
-@@ -94,11 +139,27 @@ pub fn remove_dir_all(path: &Path) -> io::Result<()> {
+-    return imp::remove_dir_all(path);
++    return crate::sys::world::refused(path, imp::remove_dir_all(path));
+     #[cfg(windows)]
      with_native_path(path, &imp::remove_dir_all)
  }
  
@@ -3899,12 +3907,17 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
      // FIXME: use with_native_path on all platforms
      #[cfg(windows)]
      return imp::symlink(original, link);
-@@ -108,33 +169,81 @@ pub fn symlink(original: &Path, link: &Path) -> io::Result<()> {
-     })
+     #[cfg(not(windows))]
+-    with_native_path(original, &|original| {
++    crate::sys::world::refused(link, with_native_path(original, &|original| {
+         with_native_path(link, &|link| imp::symlink(original, link))
+-    })
++    }))
  }
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn hard_link(original: &Path, link: &Path) -> io::Result<()> {
+-    with_native_path(original, &|original| {
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    if crate::sys::world::private(link) && crate::sys::world::private(original) {
 +        with_native_path(original, &|a| with_native_path(link, &|b| imp::link(a, b)))?;
@@ -3912,9 +3925,10 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +        return Ok(());
 +    }
 +    crate::sys::world::unsupported();
-     with_native_path(original, &|original| {
++    crate::sys::world::refused(link, with_native_path(original, &|original| {
          with_native_path(link, &|link| imp::link(original, link))
-     })
+-    })
++    }))
  }
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
@@ -3945,8 +3959,9 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
  
 +#[blaze::footprint(world_files, trusted = "the test world records path observations and flags untracked changes")]
  pub fn set_permissions(path: &Path, perm: FilePermissions) -> io::Result<()> {
+-    with_native_path(path, &|path| imp::set_perm(path, perm.clone()))
 +    crate::sys::world::write(path);
-     with_native_path(path, &|path| imp::set_perm(path, perm.clone()))
++    crate::sys::world::refused(path, with_native_path(path, &|path| imp::set_perm(path, perm.clone())))
  }
  
  pub fn set_permissions_nofollow(path: &Path, perm: FilePermissions) -> io::Result<()> {
@@ -3980,8 +3995,9 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
 +    }
      // FIXME: use with_native_path on all platforms
      #[cfg(not(windows))]
-     return imp::copy(from, to);
-@@ -142,7 +251,20 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
+-    return imp::copy(from, to);
++    return crate::sys::world::refused(to, imp::copy(from, to));
+     #[cfg(windows)]
      with_native_path(from, &|from| with_native_path(to, &|to| imp::copy(from, to)))
  }
  
@@ -4015,7 +4031,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
      with_native_path(path, &|path| imp::set_times_nofollow(path, times.clone()))
  }
 diff --git a/std/src/sys/fs/unix.rs b/std/src/sys/fs/unix.rs
-index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb13047c182 100644
+index 76560a8e2eeaef6750d0992cecdfc2929950e979..00c5f9dec863c8cc5917cc0111225389e8f61a3e 100644
 --- a/std/src/sys/fs/unix.rs
 +++ b/std/src/sys/fs/unix.rs
 @@ -54,6 +54,7 @@ use crate::os::unix::prelude::*;
@@ -4297,7 +4313,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      pub fn custom_flags(&mut self, flags: i32) {
          self.custom_flags = flags;
      }
-@@ -1228,7 +1284,61 @@ impl fmt::Debug for OpenOptions {
+@@ -1228,8 +1284,63 @@ impl fmt::Debug for OpenOptions {
  }
  
  impl File {
@@ -4328,6 +4344,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
 +
 +    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
      pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
+-        run_path_with_cstr(path, &|path| File::open_c(path, opts))
 +        if world::current().is_some() {
 +            if opts.custom_flags != 0 {
 +                world::unsupported();
@@ -4356,10 +4373,12 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
 +            } else { world::unsupported(); }
 +            return Ok(file);
 +        }
-         run_path_with_cstr(path, &|path| File::open_c(path, opts))
++        let file = run_path_with_cstr(path, &|path| File::open_c(path, opts));
++        if opts.write || opts.append { world::refused(path, file) } else { file }
      }
  
-@@ -1245,7 +1355,15 @@ impl File {
+     pub fn open_c(path: &CStr, opts: &OpenOptions) -> io::Result<File> {
+@@ -1245,7 +1356,15 @@ impl File {
          Ok(File(unsafe { FileDesc::from_raw_fd(fd) }))
      }
  
@@ -4375,7 +4394,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
          let fd = self.as_raw_fd();
  
          cfg_has_statx! {
-@@ -1465,16 +1583,25 @@ impl File {
+@@ -1465,16 +1584,25 @@ impl File {
          }
      }
  
@@ -4401,7 +4420,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
          self.0.read_vectored(bufs)
      }
-@@ -1484,27 +1611,45 @@ impl File {
+@@ -1484,27 +1612,45 @@ impl File {
          self.0.is_read_vectored()
      }
  
@@ -4447,7 +4466,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
          self.0.write_vectored(bufs)
      }
  
-@@ -1513,19 +1658,35 @@ impl File {
+@@ -1513,19 +1659,35 @@ impl File {
          self.0.is_write_vectored()
      }
  
@@ -4483,7 +4502,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      pub fn seek(&self, pos: SeekFrom) -> io::Result<u64> {
          let (whence, pos) = match pos {
              // Casting to `i64` is fine, too large values will end up as
-@@ -1538,6 +1699,7 @@ impl File {
+@@ -1538,6 +1700,7 @@ impl File {
          Ok(n as u64)
      }
  
@@ -4491,7 +4510,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      pub fn size(&self) -> Option<io::Result<u64>> {
          match self.file_attr().map(|attr| attr.size()) {
              // Fall back to default implementation if the returned size is 0,
-@@ -1547,10 +1709,12 @@ impl File {
+@@ -1547,10 +1710,12 @@ impl File {
          }
      }
  
@@ -4504,7 +4523,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      pub fn duplicate(&self) -> io::Result<File> {
          self.0.duplicate().map(File)
      }
-@@ -1560,7 +1724,14 @@ impl File {
+@@ -1560,7 +1725,14 @@ impl File {
          Ok(())
      }
  
@@ -4519,12 +4538,13 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
          cfg_select! {
              any(
                  target_os = "redox",
-@@ -1728,7 +1899,16 @@ impl DirBuilder {
+@@ -1728,8 +1900,17 @@ impl DirBuilder {
          DirBuilder { mode: 0o777 }
      }
  
 +    #[blaze::footprint(world_files, trusted = "the test world tracks the path before the handle escapes")]
      pub fn mkdir(&self, p: &Path) -> io::Result<()> {
+-        run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()))
 +        world::write(p);
 +        #[cfg(any(target_os = "macos", target_os = "linux"))]
 +        if world::private(p) {
@@ -4533,10 +4553,11 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
 +            entry_changed(p);
 +            return Ok(());
 +        }
-         run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ()))
++        world::refused(p, run_path_with_cstr(p, &|p| cvt(unsafe { libc::mkdir(p.as_ptr(), self.mode) }).map(|_| ())))
      }
  
-@@ -1780,6 +1960,7 @@ impl AsFd for File {
+     #[cfg(not(target_os = "wasi"))]
+@@ -1780,6 +1961,7 @@ impl AsFd for File {
  
  impl AsRawFd for File {
      #[inline]
@@ -4544,7 +4565,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      fn as_raw_fd(&self) -> RawFd {
          self.0.as_raw_fd()
      }
-@@ -1873,6 +2054,34 @@ impl fmt::Debug for Mode {
+@@ -1873,6 +2055,34 @@ impl fmt::Debug for Mode {
  }
  
  pub fn readdir(path: &Path) -> io::Result<ReadDir> {
@@ -4579,7 +4600,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
      let ptr = run_path_with_cstr(path, &|p| unsafe { Ok(libc::opendir(p.as_ptr())) })?;
      if ptr.is_null() {
          Err(Error::last_os_error())
-@@ -2098,6 +2307,15 @@ pub fn link(original: &CStr, link: &CStr) -> io::Result<()> {
+@@ -2098,6 +2308,15 @@ pub fn link(original: &CStr, link: &CStr) -> io::Result<()> {
      Ok(())
  }
  
@@ -4595,7 +4616,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb1
  pub fn stat(p: &CStr) -> io::Result<FileAttr> {
      cfg_has_statx! {
          if let Some(ret) = unsafe { try_statx(
-@@ -2666,3 +2884,76 @@ mod remove_dir_impl {
+@@ -2666,3 +2885,76 @@ mod remove_dir_impl {
          run_path_with_cstr(p, &remove_dir_all_modern)
      }
  }
@@ -5911,10 +5932,10 @@ index d84256df0cd53a723d85512b25b7aff64b01e811..a0fd0ce3a7ae0b8ae4dfd8bd28f55d4b
      }
 diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fbc33c1cd8cd9e5b21a49f6a533c5d1afac5d160
+index 0000000000000000000000000000000000000000..804c72c84895a90647ee482f3fc1870aac375cb8
 --- /dev/null
 +++ b/std/src/sys/world.rs
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,287 @@
 +//! Inputs of one test. Only the harness installs a world, after the compiler has
 +//! ruled out effects that could observe the difference between its clock and the OS.
 +use crate::cell::RefCell;
@@ -5961,23 +5982,28 @@ index 0000000000000000000000000000000000000000..fbc33c1cd8cd9e5b21a49f6a533c5d1a
 +    enter(test.map(|(name, env, folder)| {
 +        let mut hash = DefaultHasher::new();
 +        name.hash(&mut hash);
++        let own = folder.join(format!("own-{:016x}", hash.finish()));
++        let mut env = env.to_vec();
++        for &(variable, dir) in FOLDERS {
++            env.retain(|(k, _)| k != variable);
++            env.push((variable.into(), own.join(dir).into()));
++        }
 +        Arc::new(World {
-+            children: child::Starts::test(name, env, folder.clone(), hash.finish()),
-+            files: Mutex::new(Files { #[cfg(any(target_os = "macos", target_os = "linux"))] identities: Vec::new(), temp: folder.join(format!("tmp-{:016x}", hash.finish())), made: false, log: Some(Vec::new()) }),
++            children: child::Starts::test(name, &env, folder.clone(), hash.finish()),
++            files: Mutex::new(Files { #[cfg(any(target_os = "macos", target_os = "linux"))] identities: Vec::new(), own: own.clone(), made: Vec::new(), log: Some(Vec::new()) }),
 +            seed: Mutex::new(hash.finish()),
 +            schedule: schedule::Schedule::new(name, hash.finish(), folder),
-+            env: Mutex::new(env.to_vec()),
++            env: Mutex::new(env),
 +        })
 +    }));
 +    schedule::root(test_is_fixed);
 +    let world = previous?;
 +    if !world.schedule.finish() { return None; }
 +    let mut files = world.files.lock().ok()?;
-+    if files.made {
-+        match crate::fs::remove_dir_all(&files.temp) {
-+            Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
-+            _ => {}
-+        }
++    // A program that the test started can have made them too.
++    match crate::fs::remove_dir_all(&files.own) {
++        Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
++        _ => {}
 +    }
 +    world.children.collect(files.log.take()?)
 +}
@@ -6017,13 +6043,16 @@ index 0000000000000000000000000000000000000000..fbc33c1cd8cd9e5b21a49f6a533c5d1a
 +}
 +
 +pub(crate) fn env() -> Option<Environment> {
-+    Some(current()?.env.lock().unwrap().clone())
++    let vars = current()?.env.lock().unwrap().clone();
++    for (key, value) in &vars { own_folder(key, value); }
++    Some(vars)
 +}
 +
 +pub(crate) fn getenv(key: &OsStr) -> Option<Option<OsString>> {
 +    let world = current()?;
-+    let vars = world.env.lock().unwrap();
-+    Some(vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
++    let value = world.env.lock().unwrap().iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
++    if let Some(value) = &value { own_folder(key, value); }
++    Some(value)
 +}
 +
 +pub(crate) fn change(key: &OsStr, value: Option<&OsStr>) -> Option<io::Result<()>> {
@@ -6047,27 +6076,72 @@ index 0000000000000000000000000000000000000000..fbc33c1cd8cd9e5b21a49f6a533c5d1a
 +struct Files {
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    identities: Vec<((u64, u64), PathBuf)>,
-+    temp: PathBuf,
-+    made: bool,
++    /// The parent of the test's own folders, in which it leaves nothing to be compared.
++    own: PathBuf,
++    /// Those that somebody asked for.
++    made: Vec<&'static str>,
 +    log: Option<Vec<u8>>,
 +}
 +
-+pub(crate) fn temp_dir() -> Option<PathBuf> {
++/// The variables that name a folder, and the folder that each test has for it (compiler/src/project/confined.zig).
++const FOLDERS: &[(&str, &str)] = &[
++    ("TMPDIR", "tmp"),
++    ("HOME", "home"),
++    #[cfg(target_os = "macos")]
++    ("CFFIXED_USER_HOME", "home"),
++    ("XDG_CACHE_HOME", "cache"),
++    ("XDG_CONFIG_HOME", "config"),
++    ("XDG_DATA_HOME", "data"),
++    ("XDG_STATE_HOME", "state"),
++];
++
++pub(crate) fn temp_dir() -> Option<PathBuf> { folder("tmp") }
++
++/// Makes the folder when it is asked for: most tests need none.
++fn folder(name: &'static str) -> Option<PathBuf> {
 +    let world = current()?;
 +    // No other slot may try to create the same directory while the
 +    // reentrant filesystem hook needs the files lock released.
 +    let _native = schedule::native();
 +    let mut files = world.files.lock().unwrap();
-+    if !files.made {
-+        let dir = files.temp.clone();
++    let dir = files.own.join(name);
++    if !files.made.contains(&name) {
++        files.made.push(name);
 +        drop(files);
 +        // Do not hold the hook lock across a call back into sys::fs.
-+        let ok = crate::fs::create_dir(&dir).is_ok();
-+        files = world.files.lock().unwrap();
-+        files.made = ok;
-+        if !ok { files.log = None; }
++        // A program that the test started finds what the test left there.
++        if crate::fs::create_dir_all(&dir).is_err() { unsupported(); }
 +    }
-+    Some(files.temp.clone())
++    Some(dir)
++}
++
++/// A test can have changed the variable.
++fn own_folder(key: &OsStr, value: &OsStr) {
++    let Some(world) = current() else { return };
++    for &(variable, dir) in FOLDERS {
++        if key == variable && *value == *world.files.lock().unwrap().own.join(dir).as_os_str() { folder(dir); }
++    }
++}
++
++/// What the harness says of a refused write. Programs that are no tests have nothing to say, and no code for it.
++static REFUSED: crate::sync::OnceLock<fn(&Path)> = crate::sync::OnceLock::new();
++
++#[doc(hidden)]
++#[unstable(feature = "blaze_test_world", issue = "none")]
++pub fn blaze_test_refused(say: fn(&Path)) {
++    let _ = REFUSED.set(say);
++}
++
++/// The error does not have the path, so whoever runs the tests is told it here.
++#[blaze::footprint(world_files, trusted = "a refused write outside the test's folders discards the test log")]
++pub(crate) fn refused<T>(path: &Path, result: io::Result<T>) -> io::Result<T> {
++    let Err(error) = &result else { return result };
++    if !matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES | libc::EROFS)) { return result; }
++    if let Some(say) = REFUSED.get() {
++        let _native = schedule::native();
++        say(path);
++    }
++    result
 +}
 +
 +// Linking and renaming from outside invalidate the whole observation.
@@ -6077,7 +6151,7 @@ index 0000000000000000000000000000000000000000..fbc33c1cd8cd9e5b21a49f6a533c5d1a
 +    }
 +    let Some(world) = current() else { return false };
 +    let files = world.files.lock().unwrap();
-+    path.starts_with(&files.temp) && !path.components().any(|c| c == Component::ParentDir)
++    path.starts_with(&files.own) && !path.components().any(|c| c == Component::ParentDir)
 +}
 +
 +pub(crate) fn unsupported() {
@@ -6139,7 +6213,7 @@ index 0000000000000000000000000000000000000000..fbc33c1cd8cd9e5b21a49f6a533c5d1a
 +    let mut files = world.files.lock().unwrap();
 +    if let Some(i) = files.identities.iter().position(|x| x.0 == key) {
 +        if let Some(p) = path {
-+            if p != files.identities[i].1 && !p.starts_with(&files.temp) {
++            if p != files.identities[i].1 && !p.starts_with(&files.own) {
 +                files.log = None;
 +            }
 +        }
@@ -6151,7 +6225,7 @@ index 0000000000000000000000000000000000000000..fbc33c1cd8cd9e5b21a49f6a533c5d1a
 +}
 diff --git a/std/src/sys/world/child.rs b/std/src/sys/world/child.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..87b0087405caaaeb2d33524a7544c36930809bf1
+index 0000000000000000000000000000000000000000..e82431ae32ccc8ea4d4dbed56363c79ed534bff0
 --- /dev/null
 +++ b/std/src/sys/world/child.rs
 @@ -0,0 +1,134 @@
@@ -6190,7 +6264,7 @@ index 0000000000000000000000000000000000000000..87b0087405caaaeb2d33524a7544c369
 +    let world = current()?;
 +    let starts = &world.children;
 +    let time = now()?;
-+    let temp = temp_dir()?;
++    let own = world.files.lock().unwrap().own.clone();
 +    let _native = schedule::native();
 +    enter(None);
 +    let path = Path::new(program);
@@ -6209,7 +6283,7 @@ index 0000000000000000000000000000000000000000..87b0087405caaaeb2d33524a7544c369
 +    state.1.push(request.with_extension("done"));
 +    drop(state);
 +    let mut data = format!("{seed} {} {}", time.as_secs(), time.subsec_nanos()).into_bytes();
-+    for value in [OsStr::new(&starts.name), temp.as_os_str()].into_iter()
++    for value in [OsStr::new(&starts.name), own.as_os_str()].into_iter()
 +        .chain(starts.programs.iter().map(|p| p.as_os_str()))
 +    {
 +        data.push(0);
@@ -6237,7 +6311,7 @@ index 0000000000000000000000000000000000000000..87b0087405caaaeb2d33524a7544c369
 +        let Some(secs) = numbers.next().and_then(|v| v.parse::<u64>().ok()) else { return };
 +        let Some(ns) = numbers.next().and_then(|v| v.parse::<u32>().ok()) else { return };
 +        let Some(name) = fields.next().and_then(|v| crate::str::from_utf8(v).ok()) else { return };
-+        let Some(temp) = fields.next() else { return };
++        let Some(own) = fields.next() else { return };
 +        let programs: Vec<_> = fields.map(|p| PathBuf::from(OsStr::from_bytes(p))).collect();
 +        if !env::current_exe().and_then(fs::canonicalize).is_ok_and(|p| programs.contains(&p)) { return; }
 +        // SAFETY: runtime startup, before user threads.
@@ -6248,7 +6322,7 @@ index 0000000000000000000000000000000000000000..87b0087405caaaeb2d33524a7544c369
 +        enter(Some(Arc::new(World {
 +            children: Starts { name: name.into(), folder, programs, report: Some(request.with_extension("done")),
 +                sequence: Mutex::new((seed, Vec::new())) },
-+            files: Mutex::new(Files { #[cfg(any(target_os = "macos", target_os = "linux"))] identities: Vec::new(), temp: PathBuf::from(OsStr::from_bytes(temp)), made: true, log: Some(Vec::new()) }),
++            files: Mutex::new(Files { #[cfg(any(target_os = "macos", target_os = "linux"))] identities: Vec::new(), own: PathBuf::from(OsStr::from_bytes(own)), made: Vec::new(), log: Some(Vec::new()) }),
 +            seed: Mutex::new(seed), schedule, env: Mutex::new(env::vars_os().collect()),
 +        })));
 +        schedule::root(true);
@@ -7306,10 +7380,10 @@ index eea136c450121d8a95f595ba52496129a796e6ba..a90ff51428fd41ab0320b5d38a2691fd
          TestExecTime(duration)
 diff --git a/test/src/unchanged.rs b/test/src/unchanged.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7a995c46987e2a6cef696badcfd445e3410d1419
+index 0000000000000000000000000000000000000000..e16da18fa7bd8dcc6c84ea8f1b83655e57f7fe70
 --- /dev/null
 +++ b/test/src/unchanged.rs
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,140 @@
 +//! `blaze test` runs only the tests that can do something else than when they last passed. It names a folder in
 +//! `BLAZE_TESTS`: `leave` has a line for each test that needs no run, and `log` gets a line for each that ran.
 +
@@ -7346,6 +7420,8 @@ index 0000000000000000000000000000000000000000..7a995c46987e2a6cef696badcfd445e3
 +        shared.push((name.to_owned(), group.parse::<u32>().unwrap()));
 +    }
 +    GROUPS.set(shared).expect("called once");
++    #[cfg(unix)]
++    refusals::start(&folder);
 +    let mut vars: Vec<_> = env::vars_os()
 +        .filter(|(k, _)| k.as_encoded_bytes().starts_with(b"CARGO_"))
 +        .collect();
@@ -7369,6 +7445,8 @@ index 0000000000000000000000000000000000000000..7a995c46987e2a6cef696badcfd445e3
 +static INPUTS: OnceLock<(Vec<String>, Vec<(OsString, OsString)>)> = OnceLock::new();
 +
 +pub(crate) fn enter(name: &str) -> bool {
++    #[cfg(unix)]
++    refusals::NAME.with(|x| name.clone_into(&mut x.borrow_mut()));
 +    if let Some((fixed, vars)) = INPUTS.get() {
 +        if fixed.binary_search_by(|s| s.as_str().cmp(name)).is_ok() {
 +            let _ = std::blaze_test_world(Some((name, vars, FOLDER.get().unwrap().clone())));
@@ -7384,5 +7462,65 @@ index 0000000000000000000000000000000000000000..7a995c46987e2a6cef696badcfd445e3
 +        let index = fixed.binary_search_by(|s| s.as_str().cmp(name)).unwrap();
 +        log.push(0); // Detect short writes.
 +        let _ = fs::write(FOLDER.get().unwrap().join(format!("inputs-{index}")), log);
++    }
++}
++
++/// Says which write was refused, whose, and what would allow it. The system's error says none of this.
++#[cfg(unix)]
++mod refusals {
++    use std::cell::RefCell;
++    use std::ffi::OsString;
++    use std::os::unix::ffi::OsStringExt;
++    use std::path::{Path, PathBuf};
++    use std::sync::OnceLock;
++    use std::{env, fs};
++
++    thread_local! {
++        /// Of the test in this thread. A thread that a test starts has none, and its words stand below the test's name.
++        pub(super) static NAME: RefCell<String> = const { RefCell::new(String::new()) };
++    }
++
++    /// The workspace, three texts, and then where the program may write: compiler/src/project/confined.zig.
++    static TOLD: OnceLock<Vec<PathBuf>> = OnceLock::new();
++
++    pub(super) fn start(folder: &Path) {
++        let Ok(told) = fs::read(folder.join("writes")) else { return };
++        let told = told.split(|&b| b == 0).map(|x| OsString::from_vec(x.to_vec()).into()).collect();
++        if TOLD.set(told).is_ok() {
++            std::blaze_test_refused(say);
++        }
++    }
++
++    fn say(path: &Path) {
++        let Some([root, may, before, after, dirs @ ..]) = TOLD.get().map(Vec::as_slice) else { return };
++        let Ok(cwd) = env::current_dir() else { return };
++        let Some(place) = place(&cwd.join(path)) else { return };
++        // There the file itself refuses it, such as one without the right to write.
++        if dirs.iter().any(|dir| place.starts_with(dir)) {
++            return;
++        }
++        let test = NAME.with(|x| x.borrow().clone());
++        let test = if test.is_empty() { "a thread of the test".to_owned() } else { format!("the test `{test}`") };
++        eprintln!("error: {test} may not write {}", place.display());
++        eprintln!("note: it may write {}", may.display());
++        let inside = if root.as_os_str().is_empty() { None } else { place.strip_prefix(root).ok() };
++        let Some(name) = inside else {
++            return eprintln!("note: this lies outside the workspace, and nothing in a manifest can allow it");
++        };
++        if name.iter().any(|part| part.as_encoded_bytes().starts_with(b".")) {
++            return eprintln!("note: it is hidden, and nothing in a manifest can allow it");
++        }
++        // The folder, because the file may not be there yet.
++        let named = name.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(name);
++        eprintln!("note: if the tests of this package have to write there, say {}{}{}", before.display(), named.display(), after.display());
++    }
++
++    /// Where `path` lies in truth. Its last names can be missing.
++    fn place(path: &Path) -> Option<PathBuf> {
++        path.ancestors().find_map(|at| {
++            let real = fs::canonicalize(at).ok()?;
++            let rest = path.strip_prefix(at).ok()?;
++            Some(if rest.as_os_str().is_empty() { real } else { real.join(rest) })
++        })
 +    }
 +}

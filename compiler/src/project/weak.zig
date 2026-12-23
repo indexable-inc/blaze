@@ -187,12 +187,23 @@ fn mirror(a: A, io: Io, root: S, scratch: S) !S {
     const workspace = try graph.workspaceDir(a, &cache, root);
     var folders: std.ArrayList(S) = .empty;
     try folders.append(a, root);
+    // Where the tests write must be there, with what it holds. A `target`, where this copy lies too, starts empty.
+    var writes: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (try graph.plan(a, &cache, root, .{ .host = graph.machine, .target = graph.machine, .testing = true })) |u| {
+        if (u.package.checksum == null) try folders.append(a, u.package.dir);
+        for (u.package.test_writes.paths) |given| try writes.put(a, given, {});
+    }
     // A project resolves names among all of its packages, so it is whole or none.
     if (try @import("../rust/package/project.zig").packagesIn(a, &cache, workspace)) |members| {
         for (members) |m| try folders.append(a, m.dir);
-    } else for (try graph.plan(a, &cache, root, .{ .host = graph.machine, .target = graph.machine, .testing = true })) |u| {
-        if (u.package.checksum == null) try folders.append(a, u.package.dir);
     }
+    for (writes.keys()) |given| if ((try cwd().statFile(io, given, .{})).kind == .directory) {
+        try cwd().createDirPath(io, try std.fs.path.join(a, &.{ scratch, given }));
+        var parts = std.mem.splitScalar(u8, given, '/');
+        while (parts.next()) |part| {
+            if (std.mem.eql(u8, part, "target")) break;
+        } else try folders.append(a, given);
+    };
     std.mem.sort(S, folders.items, {}, struct {
         fn less(_: void, x: S, y: S) bool {
             return x.len < y.len;
@@ -203,6 +214,9 @@ fn mirror(a: A, io: Io, root: S, scratch: S) !S {
         for (folders.items[0..i]) |outer| if (std.mem.eql(u8, outer, dir) or below(outer, dir) != null) continue :next;
         try copy(a, io, dir, try std.fs.path.join(a, &.{ scratch, dir }));
     }
+    for (writes.keys()) |given| if ((try cwd().statFile(io, given, .{})).kind == .file) {
+        try Io.Dir.copyFileAbsolute(given, try std.fs.path.join(a, &.{ scratch, given }), io, .{ .make_path = true });
+    };
     const dest = try std.fs.path.join(a, &.{ scratch, workspace });
     try cwd().createDirPath(io, dest);
     for ([_]S{ "Cargo.toml", "Cargo.lock", "project.bl", "blaze.lock" }) |name| {

@@ -3685,7 +3685,7 @@ test "rust.check a test program has empty folders of its own, and a refused writ
     try trial.open(a);
     defer trial.close();
     const dir = trial.tmp.dir;
-    for ([_]S{ "app/tests", "shared/made", "shared/not", ".git" }) |path| try dir.createDirPath(t.io, path);
+    for ([_]S{ "app/tests", "shared/made", "shared/not", ".git" }) |folder| try dir.createDirPath(t.io, folder);
     try dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['app']\nresolver='2'\n" });
     try dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data =
         \\[package]
@@ -3740,9 +3740,9 @@ test "rust.check a test program has empty folders of its own, and a refused writ
         .{ "refused_hidden", "error: the test `refused_hidden` may not write {s}/.git/config\n", "note: it is hidden, and nothing in a manifest can allow it" },
         .{ "refused_outside", "error: the test `refused_outside` may not write ", "note: this lies outside the workspace, and nothing in a manifest can allow it" },
         .{ "refused_thread", "error: a thread of the test may not write {s}/shared/not\n", "`test-writes = [\"shared\"]`" },
-    }) |case| for ([_]S{ "--test-threads=1", "--test-threads=2" }) |threads| {
+    }) |case| for ([_]S{ "--test-threads=1", "--test-threads=2" }) |lanes| {
         out.clearRetainingCapacity();
-        try t.expectEqual(101, try runMade(a, t.io, made, .{ .capture = &out.writer }, &.{ case[0], threads }, &out.writer));
+        try t.expectEqual(101, try runMade(a, t.io, made, .{ .capture = &out.writer }, &.{ case[0], lanes }, &out.writer));
         const first = if (comptime std.mem.find(u8, case[1], "{s}") != null) try std.fmt.allocPrint(a, case[1], .{root}) else case[1];
         for ([_]S{ first, case[2], "note: it may write in its own temporary, home, cache, data, config and state folders, which its variables name, and in its package\n" }) |words| try t.expect(std.mem.find(u8, out.written(), words) != null);
     };
@@ -3758,7 +3758,7 @@ test "rust.check tests only read the source of a blaze-2027 package, and write w
     try trial.open(a);
     defer trial.close();
     const dir = trial.tmp.dir;
-    for ([_]S{ "p/packages/app/src", "p/packages/app/tests", "p/out" }) |path| try dir.createDirPath(t.io, path);
+    for ([_]S{ "p/packages/app/src", "p/packages/app/tests", "p/out" }) |folder| try dir.createDirPath(t.io, folder);
     for ([_][2]S{
         .{ "p/project.bl", "license: \"MIT\"" },
         .{ "p/packages/app/package.bl", "test_writes: [\"out\"]" },
