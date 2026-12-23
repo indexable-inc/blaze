@@ -112,3 +112,92 @@ impl git_view::Transactions for Branch<'_, '_> {
         Ok(Receipt { landing, allocated, guesses })
     }
 }
+
+fn key(row: &code_store::Row) -> (code_store::Root, u64, code_store::Id) {
+    match row.value {
+        Some(code_store::Value::File { path, .. }) => (Some(path), 0, row.id),
+        Some(code_store::Value::Definition { owner, place, .. }) => (Some(owner), place, row.id),
+        None => (None, 0, row.id),
+    }
+}
+
+fn load<'a>(cx: &runtime::Cx, db: &store::Store<'_>, id: store::Digest)
+    -> Result<git_view::Buffer<'a>, Error> using alloc: own::Alloc<'a>
+{
+    let mut scratch = cx.bytes();
+    let store::Value::File(bytes) = db.get(&id, &mut scratch).map_err(Error::Disk)? else {
+        return Err(Error::Metadata);
+    };
+    let mut out = git_view::Buffer::new_in(alloc);
+    out.try_extend_from_slice(bytes).map_err(|_| Error::Scratch)?;
+    Ok(out)
+}
+
+/// Reconstruct in one sort over live rows. The printer receives the current
+/// label and exact spelling including separators. For an untouched import
+/// it copies the spelling; for an edited definition it prints the new tree.
+pub fn project<'a>(cx: &runtime::Cx, db: &store::Store<'_>, snapshot: &code_store::Snapshot<'_>,
+    scratch: &mut [code_store::Row],
+    mut print: impl FnMut(code_store::Id, &[u8], &[u8], &mut git_view::Buffer<'a>) -> Result<(), store::Error>)
+    -> Result<git_view::State<'a>, Error> using alloc: own::Alloc<'a>
+{
+    let mut files = git_view::Files::new_in(alloc);
+    let original = match snapshot.head {
+        Some(head) => load(cx, db, code_store::disk::record(cx, db, head).map_err(Error::Disk)?.message)?,
+        None => git_view::Buffer::new_in(alloc),
+    };
+    let mut n = 0;
+    for row in snapshot.rows {
+        if row.value.is_some() {
+            *scratch.get_mut(n).ok_or(Error::Scratch)? = *row;
+            n += 1;
+        }
+    }
+    let mut rows = &mut scratch[..n];
+    rows.sort_unstable_by_key(key);
+    while let Some(first) = rows.first() {
+        let owner = key(first).0.ok_or(Error::Metadata)?;
+        let count = rows.partition_point(|r| key(r).0 == Some(owner));
+        let path = load(cx, db, owner)?;
+        let (group, next) = rows.split_at_mut(count);
+        rows = next;
+        let (mode, content) = match group.first().and_then(|r| r.value) {
+            Some(code_store::Value::Definition { mode, .. }) => {
+                for row in group.iter() {
+                    if !matches!(row.value, Some(code_store::Value::Definition { mode: m, .. }) if m == mode) {
+                        return Err(Error::Mode);
+                    }
+                }
+                let mut data = git_view::Buffer::new_in(alloc);
+                code_store::disk::render(cx, db, group, |id, name, text| print(id, name, text, &mut data),
+                    |_| Err(store::Error::Corrupt)).map_err(Error::Disk)?;
+                (mode, git_view::Content::Bytes(data))
+            }
+            Some(code_store::Value::File { mode, bytes, .. }) if count == 1 => {
+                let data = load(cx, db, bytes)?;
+                let content = match mode {
+                    0o040000 if data.is_empty() => git_view::Content::EmptyTree,
+                    0o160000 => git_view::Content::Gitlink(git_fetch::Oid(
+                        data.as_slice().try_into().map_err(|_| Error::Mode)?)),
+                    0o100644 | 0o100755 | 0o120000 => git_view::Content::Bytes(data),
+                    _ => return Err(Error::Mode),
+                };
+                (mode, content)
+            }
+            None | Some(code_store::Value::File { .. }) => return Err(Error::Mode),
+        };
+        files.try_push(git_view::File { path, mode, content }).map_err(|_| Error::Scratch)?;
+    }
+    files.sort_unstable_by(|a, b| a.path.as_slice().cmp(b.path.as_slice()));
+    Ok(git_view::State { files, original })
+}
+
+/// Exact inverse of submit for imports and folder saves with no intervening
+/// store edits. Use project with the language printer after a semantic edit.
+pub fn restore<'a>(cx: &runtime::Cx, db: &store::Store<'_>, snapshot: &code_store::Snapshot<'_>,
+    scratch: &mut [code_store::Row]) -> Result<git_view::State<'a>, Error> using alloc: own::Alloc<'a>
+{
+    project(cx, db, snapshot, scratch, |_, _, text, out| {
+        with alloc = alloc { out.try_extend_from_slice(text) }.map_err(|_| store::Error::Scratch)
+    })
+}
