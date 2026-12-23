@@ -12,6 +12,7 @@ const S = []const u8;
 
 pub const usage =
     \\dev fast test FILTER...       the edit loop on a Mac, 4 s: run the tests whose name contains a filter (`gate`: all)
+    \\dev fast blaze [OUT]          build a fast-iteration blaze binary in ~4 s (default: compiler/.zig-cache/fast/blaze)
     \\dev fast ladder ROOT --rung=bodies    run the ladder (any arguments of `zig build ladder --`)
     \\dev fast steady [PROGRAM.rs]          build it twice from nothing, compare every byte (ladder/steady.zig)
     \\dev fast random EDITS [SEED]        edit a program at random and compare each check with one from nothing
@@ -27,11 +28,12 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         return .usage;
     }
     if (args.len == 0) return error.Usage;
-    const What = enum { @"test", ladder, steady, random };
+    const What = enum { @"test", blaze, ladder, steady, random };
     const what = std.meta.stringToEnum(What, args[0]) orelse return error.Usage;
     const rest = args[1..];
     const fuel = if (what != .random) 0 else if (rest.len == 0) return error.Usage else std.fmt.parseUnsigned(u64, rest[0], 10) catch return error.Usage;
-    if (what == .random and fuel == 0 or what == .@"test" and rest.len == 0) return error.Usage;
+    if (what == .random and fuel == 0 or what == .@"test" and rest.len == 0 or what == .blaze and rest.len > 1) return error.Usage;
+    const out_override: ?S = if (what == .blaze and rest.len == 1) try d.real(rest[0]) else null;
     try mains.wait(d);
     // The scoring build goes first; see slot.zig. `random` runs for hours beside other work.
     slot.niceTo(if (what == .random) 20 else 10);
@@ -49,18 +51,18 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     }
     const sources = try digests(d);
     // One output per tool and process, so that two runs do not replace each other's program.
-    const program = try d.fmt("{s}/{t}.{d}", .{ dir, what, std.c.getpid() });
-    defer d.discard(program);
-    defer d.discard(d.fmt("{s}.dSYM", .{program}) catch @panic("OOM"));
+    const program = if (what == .blaze) (out_override orelse dir ++ "/blaze") else try d.fmt("{s}/{t}.{d}", .{ dir, what, std.c.getpid() });
+    defer if (what != .blaze) d.discard(program);
+    defer if (what != .blaze) d.discard(d.fmt("{s}.dSYM", .{program}) catch @panic("OOM"));
     var build: std.ArrayList(S) = .empty;
     const optimise: S = switch (what) {
         .@"test", .random => "-Odebug",
-        .ladder => "-Osafe",
+        .blaze, .ladder => "-Osafe",
         // Without safety checks, which fill all new memory with one byte and so hide what reads it unwritten.
         .steady => "-Ofast",
     };
     const tests = what == .@"test" or what == .random;
-    const root: S = if (tests) "-Mroot=src/all_tests.zig" else "-Mroot=src/ladder_main.zig";
+    const root: S = if (tests) "-Mroot=src/all_tests.zig" else if (what == .blaze) "-Mroot=src/main.zig" else "-Mroot=src/ladder_main.zig";
     // f16c: without it a conversion to f16 calls a routine that returns in ax, and this generator reads xmm0.
     try build.appendSlice(d.a, &.{ zig, if (tests) "test" else "build-exe", "-fno-llvm", "-target", "x86_64-macos", "-mcpu=baseline+f16c", "-lc", "--stack", "268435456", "--cache-dir", ".zig-cache", optimise, "--dep", "sources", root, sources });
     const any = "rust.reuse after any";
@@ -69,10 +71,16 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     if (tests) try build.appendSlice(d.a, &.{ "--test-runner", "test_runner.zig", "--test-no-exec" });
     try build.append(d.a, try d.fmt("-femit-bin={s}", .{program}));
     try d.run(.{ .argv = build.items, .input = true });
+    if (what == .blaze) {
+        const full = if (out_override) |p| p else try d.path(&.{ d.compiler, program });
+        try d.say("{s}\n", .{full});
+        return .ok;
+    }
 
     var command: std.ArrayList(S) = .empty;
     try command.append(d.a, program);
     switch (what) {
+        .blaze => unreachable,
         .@"test" => for (filters) |filter| try command.append(d.a, try d.fmt("--filter={s}", .{filter})),
         .steady => {
             try command.append(d.a, "--steady");

@@ -49,7 +49,14 @@ pub const Predicates = struct {
 pub const Step = struct { def: Def, topic: Topic };
 /// Stays with answers that outlive whoever met it: see `Kept` in `state.zig`.
 /// `node` is where in the source of `def`, if not at its name.
-pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: Symbol, path: []const Step = &.{}, node: @import("../syntax/tree.zig").Index = .none };
+pub const Fault = struct {
+    def: Def,
+    state: @import("../state.zig").State,
+    reason: Symbol,
+    path: []const Step = &.{},
+    node: @import("../syntax/tree.zig").Index = .none,
+    other_impl: Def = Def.none,
+};
 
 const State = std.atomic.Value(u32);
 const vacant = 0;
