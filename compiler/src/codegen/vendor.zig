@@ -2,7 +2,7 @@
 const std = @import("std");
 const arm = @import("aarch64/vendor.zig");
 const x86 = @import("x86_64/vendor.zig");
-const Target = @import("../ir/ssa/convention.zig").Target;
+const Target = @import("../ir/ssa/mod.zig").convention.Target;
 
 /// What the call passes or returns. `size`: bytes of one element; `count`: how many a vector has.
 pub const Shape = union(enum) {

@@ -13,7 +13,7 @@ block: u32,
 before: u32,
 width: u8,
 
-pub fn findAll(f: *const ssa.Function, tracked: @import("../../l1_frontier.zig").DenseBitset, scratch: std.mem.Allocator, out: *[max_escapes]Escape) !usize {
+pub fn findAll(f: *const ssa.Function, tracked: @import("../../fast/bitset.zig").Bitset, scratch: std.mem.Allocator, out: *[max_escapes]Escape) !usize {
     const blocks = f.blocks.items;
     if (blocks.len < 2) return 0;
     const ops = f.insts.items(.op);
@@ -61,7 +61,7 @@ fn prove(f: *const ssa.Function, addr: u32, width: u8, visited: []bool, queue: [
 
     for (blocks, 0..) |block, b| {
         var escaped_here = false;
-        for (cfg.edges(f.insts.get(block.inst_end - 1))) |to| {
+        for (f.insts.get(block.inst_end - 1).edges()) |to| {
             if (to != ssa.NONE and to <= b) backedge = true;
         }
         for (block.inst_start + 1..block.inst_end) |i| {
@@ -118,7 +118,7 @@ fn prove(f: *const ssa.Function, addr: u32, width: u8, visited: []bool, queue: [
     @memset(visited, false);
     var head: usize = 0;
     var tail: usize = 0;
-    for (cfg.edges(f.terminator(found.block))) |to| {
+    for (f.terminator(found.block).edges()) |to| {
         if (to == ssa.NONE or to >= blocks.len or visited[to]) continue;
         visited[to] = true;
         queue[tail] = to;
@@ -133,7 +133,7 @@ fn prove(f: *const ssa.Function, addr: u32, width: u8, visited: []bool, queue: [
             if (op.accessWidth() != 0 and lhs[i] == addr) return null;
             // Another escape cannot exist (checked above), so direct accesses are all that matter.
         }
-        for (cfg.edges(f.terminator(b))) |to| {
+        for (f.terminator(b).edges()) |to| {
             if (to == ssa.NONE or to >= blocks.len or visited[to]) continue;
             visited[to] = true;
             queue[tail] = to;

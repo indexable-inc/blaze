@@ -19,7 +19,7 @@ pub fn vectorHomes(a: Allocator, source: *const Function) !?Function {
     for (source.insts.items(.ty)) |t| count += @intFromBool(t.isVector());
     if (count == 0) return null;
     if (source.insts.len + count >= NONE or source.call_args.items.len + 3 * count >= NONE) return error.UnsupportedOp;
-    @import("../ir/opt/validate.zig").validateFunc(a, source, null) catch |err| return switch (err) {
+    ssa.validateFunc(a, source, null) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.UnsupportedOp,
     };
@@ -55,7 +55,7 @@ pub fn vectorHomes(a: Allocator, source: *const Function) !?Function {
         }
         to.inst_end = @intCast(out.insts.len);
     }
-    @import("../ir/opt/remap.zig").values(&out, map);
+    ssa.remap.values(&out, map);
     return out;
 }
 

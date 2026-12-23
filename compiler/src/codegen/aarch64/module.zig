@@ -105,7 +105,7 @@ const FnCompiled = struct {
     }
 };
 
-const opt = @import("../../ir/opt/driver.zig");
+const opt = @import("../../ir/opt.zig");
 const CompileBatch = struct {
     module: *const Module,
     mode: CodegenMode,
@@ -116,14 +116,14 @@ const CompileBatch = struct {
     arenas: []std.heap.ArenaAllocator,
     results: []FnCompiled,
     pending: ?[]bool,
-    output: opt.OutputAllocator,
+    output: ssa.jobs.Output,
     failures: []?anyerror,
 
     fn leaf(f: *const ssa.Function) bool {
         for (f.insts.items(.op)) |op| if (op == .call or op == .call_indirect) return false;
         return true;
     }
-    fn compile(batch: *CompileBatch, idx: usize, id: usize, core: *opt.chase.CoreScratch) void {
+    fn compile(batch: *CompileBatch, idx: usize, id: usize, core: *ssa.jobs.Scratch) void {
         if (batch.failures[id] != null) return;
         const f = &batch.module.functions.items[idx];
         const trace = @import("../../ir/explain.zig").Trace.get(batch.module, idx);
@@ -225,19 +225,7 @@ const CompileBatch = struct {
     }
 
     fn dispatch(batch: *CompileBatch, team: ?*work_pool.WorkPool, order: []usize) CodegenError!void {
-        if (order.len == 0) return;
-        if (team) |pool| {
-            opt.dispatch(pool, batch.module, order, batch, compile) catch return error.OutOfMemory;
-        } else {
-            var core: opt.chase.CoreScratch = undefined;
-            core.init(batch.output.child);
-            defer core.deinit();
-            for (order, 0..) |i, k| {
-                if (k + 1 < order.len) opt.prefetch(&batch.module.functions.items[order[k + 1]]);
-                batch.compile(i, 0, &core);
-                core.reset();
-            }
-        }
+        if (order.len != 0) try ssa.jobs.each(team, batch.module, order, batch, compile);
     }
 };
 

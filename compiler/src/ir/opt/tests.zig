@@ -59,7 +59,7 @@ test "the functions of a vtable whose address is only in data survive pruning" {
     try std.testing.expectEqualSlices(ssa.FnId, &.{ 0, NONE, 1, 2 }, map);
     try std.testing.expectEqual(2, m.vtable_entries.items.len);
     for (m.vtable_entries.items, 1..) |slot, id| try std.testing.expectEqual(id, slot.callee);
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
 }
 
 test "a function whose address is only in data survives pruning and folding" {
@@ -83,9 +83,9 @@ test "a function whose address is only in data survives pruning and folding" {
     defer a.free(map);
     try std.testing.expectEqualSlices(ssa.FnId, &.{ 0, NONE, 1, 2 }, map);
     for (m.data_pointers.items, 1..) |p, id| try std.testing.expectEqual(id, p.target.function);
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     m.data_pointers.items[1].target.function = 3;
-    try std.testing.expectError(error.InvalidCallTarget, opt.validateModule(a, &m));
+    try std.testing.expectError(error.InvalidCallTarget, ssa.validateModule(a, &m));
 }
 
 test "dev batch folds arithmetic without inlining" {
@@ -103,29 +103,11 @@ test "dev batch folds arithmetic without inlining" {
         _ = try m.addFunction(a, finished);
     }
     _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev, .jobs = 2 });
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     const callee = m.functions.items[0].insts;
     try std.testing.expectEqualSlices(Op, &.{ .block, .const_u64, .ret }, callee.items(.op));
     try std.testing.expectEqual(42, callee.get(1).constVal());
     try std.testing.expectEqualSlices(Op, &.{ .block, .call, .ret }, m.functions.items[1].insts.items(.op));
-}
-
-test "module optimization reports scratch slab hits" {
-    const a = std.testing.allocator;
-    var m: Module = .{};
-    defer m.deinit(a);
-    var b = try ssa.SsaBuilder.init(a, "main", &.{.u64}, .u64);
-    defer b.deinit();
-    b.switchToBlock(try b.createBlock());
-    try b.ret(try b.add(try b.param(0), try b.constU64(1)));
-    {
-        var f = try b.finish();
-        errdefer f.deinit(a);
-        _ = try m.addFunction(a, f);
-    }
-    const stats = try opt.optimizeModule(a, &m);
-    try std.testing.expect(stats.l1_slab_hits > 0);
-    try opt.validateModule(a, &m);
 }
 
 test "inlining two returns creates a continuation phi before the caller's add" {
@@ -151,7 +133,7 @@ test "inlining two returns creates a continuation phi before the caller's add" {
     try caller.ret(try caller.add(try caller.call(id, .u64, &.{x}), x));
     _ = try m.addFunction(a, try caller.finish());
     try std.testing.expectEqual(1, try @import("inliner.zig").inlineSmallFunctions(a, &m, 260));
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     const f = &m.functions.items[1];
     const ops = f.insts.items(.op);
     try std.testing.expect(std.mem.findScalar(Op, ops, .call) == null);
@@ -192,9 +174,9 @@ test "inlining relocates a loop phi and its backedge after a caller jump" {
     caller.switchToBlock(site);
     try caller.ret(try caller.call(id, .u64, &.{x}));
     _ = try m.addFunction(a, try caller.finish());
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     try std.testing.expectEqual(1, try @import("inliner.zig").inlineSmallFunctions(a, &m, 260));
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     const f = &m.functions.items[1];
     const ops = f.insts.items(.op);
     try std.testing.expect(std.mem.findScalar(Op, ops, .call) == null);
@@ -242,7 +224,7 @@ test "specialization folds bool and tag branches, reuses clones and bounds growt
     _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev });
     try std.testing.expectEqual(20, m.functions.items.len);
     _ = try opt.optimizeModuleWithOptions(a, &m, .{ .jobs = 18 });
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     try std.testing.expectEqual(36, m.functions.items.len);
     for (0..10) |i| {
         const generic = &m.functions.items[2 * i];
@@ -294,7 +276,7 @@ test "specialization binds multiple discriminants and preserves dynamic payload"
     try c.ret(try c.call(id, .u64, &.{ try c.constTyped(.i1, 1), try c.constU64(0x100000001), try c.param(0) }));
     _ = try m.addFunction(a, try c.finish());
     _ = try opt.optimizeModule(a, &m);
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     try std.testing.expectEqual(3, m.functions.items.len);
     const f = &m.functions.items[2];
     const ops = f.insts.items(.op);
@@ -331,10 +313,10 @@ test "devirt resolves equal targets, guards a mixed select and leaves opaque par
         };
         try b.ret(try b.callIndirect(callee, .u64, &.{arg}));
         const caller = try m.addFunction(a, try b.finish());
-        try opt.validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         const changed = try @import("devirt.zig").run(a, &m, caller);
         try std.testing.expectEqual(source != .unknown, changed != 0);
-        try opt.validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         const f = &m.functions.items[caller];
         const ops = f.insts.items(.op);
         const direct = std.mem.findScalar(Op, ops, .call);
@@ -345,7 +327,7 @@ test "devirt resolves equal targets, guards a mixed select and leaves opaque par
 }
 
 test "function edges preserve order across SIMD boundaries and scalar tails" {
-    const Edges = @import("remap.zig").Edges;
+    const Edges = ssa.remap.Edges;
     var ops: [67]Op = @splat(.nop);
     ops[16] = .fn_ptr;
     ops[31] = .call;
@@ -399,7 +381,7 @@ test "specialization decides masked tags only when both arguments are known" {
     _ = try m.addFunction(a, try c.finish());
 
     _ = try opt.optimizeModule(a, &m);
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     try std.testing.expectEqual(4, m.functions.items.len);
     var targets: std.ArrayList(u32) = .empty;
     defer targets.deinit(a);

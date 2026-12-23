@@ -629,6 +629,7 @@ fn checkedOverflow(b: *Builder, t: Integer, op: graph.BinaryOp, x: V, y: V, v: V
 
 test "rust.code backedge argument phis and shared unreachable paths" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -655,7 +656,7 @@ test "rust.code backedge argument phis and shared unreachable paths" {
         statement[0].assign.value = .{ .runtime_check = kind };
         try std.testing.expectError(error.GapRuntimeCheck, lower(a, ts, &check));
         const id = try module.addFunction(a, try lowerWith(a, ts, &check, .{ .checks = opts }));
-        var code = try native.publish(a, &module);
+        var code = try calling.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn () callconv(.c) u64, id);
         const expected = try evaluator.program(a, ts, &check, &.{}, &.{}, 10, .{ .checks = opts });

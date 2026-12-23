@@ -4,6 +4,7 @@ const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const native = @import("native_test.zig");
+const calling = @import("../../codegen/tests/calling.zig");
 const lower = @import("lower.zig");
 const intrin = @import("intrinsics.zig");
 const Target = @import("abi.zig").Target;
@@ -109,9 +110,9 @@ fn checkOrder(comptime target: Target, comptime kinds: []const u8, oracle: ?CCal
     const wrap = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .instances = &instances, .target = target, .c_abi = .only(abi, "C") }));
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
-    var code = try native.publishAbi(a, &module, target);
+    var code = try calling.publishAbi(a, &module, target);
     defer code.deinit();
-    const convention = comptime native.callerConvention(target);
+    const convention = comptime calling.callerConvention(target);
     // On Darwin Zig cannot issue an AAPCS variadic call. For this row all
     // integers fit in x0..7 and the only stack arguments are two doubles,
     // so a fixed prototype gives exactly the AAPCS argument locations.
@@ -208,8 +209,8 @@ test "rust.code u128 rotate intrinsics preserve both limbs across the word bound
             const body = try rotateGraph(a, ts, item, high);
             var module: ssa.Module = .{};
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table }));
-            try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[id], &module);
-            var code = try native.publish(a, &module);
+            try ssa.validateFunc(a, &module.functions.items[id], &module);
+            var code = try calling.publish(a, &module);
             defer code.deinit();
             const run = try code.getFn(*const fn (u64, u64, u32) callconv(.c) u64, id);
             var random = std.Random.DefaultPrng.init(3757);
@@ -313,8 +314,8 @@ test "rust.code byte lane widening pair sums and 32 byte sign masks" {
         const body = try laneGraph(a, ts, item, row);
         var module: ssa.Module = .{};
         const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table }));
-        try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[id], &module);
-        var code = try native.publish(a, &module);
+        try ssa.validateFunc(a, &module.functions.items[id], &module);
+        var code = try calling.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn (u64, u64, u64, u64, usize) callconv(.c) u64, id);
         var random = std.Random.DefaultPrng.init(4499);

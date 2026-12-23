@@ -1,0 +1,135 @@
+//! Moves a computation to the only side of a branch that uses it.
+const std = @import("std");
+const ssa = @import("../ssa/mod.zig");
+const cost = @import("cost.zig");
+const Plan = @import("rewrite.zig");
+const A = std.mem.Allocator;
+const F = ssa.Function;
+const Id = ssa.ValueId;
+const Block = ssa.BlockId;
+const NONE = ssa.NONE;
+
+const Move = struct { to: Block, from: u32, id: Id };
+
+/// Blocks keep their numbers and edges, so `tree` stays right.
+pub fn run(a: A, f: *F, tree: *const ssa.DomInfo, scratch: A) !bool {
+    // The nearest block that dominates every use of a value.
+    const uses = try scratch.alloc(Block, f.insts.len);
+    defer scratch.free(uses);
+    @memset(uses, NONE);
+    for (tree.rpo_order) |b| {
+        var phi = f.blocks.items[b].inst_start + 1;
+        while (f.insts.items(.op)[phi] == .phi) : (phi += 1) {
+            for (f.phiArgsOf(phi)) |arg| {
+                if (tree.rpo_num[arg.block] != NONE) use(tree, uses, arg.value, arg.block);
+            }
+        }
+    }
+    var moves: std.ArrayList(Move) = .empty;
+    defer moves.deinit(scratch);
+    // Users come before what they use: every other use is below its definition.
+    var n = tree.rpo_order.len;
+    while (n > 0) {
+        n -= 1;
+        const b = tree.rpo_order[n];
+        const info = f.blocks.items[b];
+        var id = info.inst_end;
+        while (id > info.inst_start + 1) {
+            id -= 1;
+            const x = f.insts.get(id);
+            if (x.op == .phi) continue;
+            const to = side(f, tree, uses, b, id, x);
+            if (to != b) try moves.append(scratch, .{ .to = to, .from = @intCast(n), .id = id });
+            var inputs = f.operands(id);
+            while (inputs.next()) |input| use(tree, uses, input.value, to);
+        }
+    }
+    if (moves.items.len == 0) return false;
+    try move(a, f, scratch, moves.items);
+    return true;
+}
+
+fn use(tree: *const ssa.DomInfo, uses: []Block, id: Id, at: Block) void {
+    if (id >= uses.len) return;
+    var both = uses[id];
+    if (both == NONE) {
+        uses[id] = at;
+        return;
+    }
+    while (!tree.dominates(both, at)) both = tree.idom[both];
+    uses[id] = both;
+}
+
+/// Where the value of `id` is best made. Each step goes from a branch to a side that nothing else reaches, so it
+/// never goes into a loop.
+fn side(f: *const F, tree: *const ssa.DomInfo, uses: []const Block, b: Block, id: Id, x: ssa.Inst) Block {
+    if (!x.op.isPureValue() or x.op == .const_u64 or uses[id] == NONE or uses[id] == b) return b;
+    if (x.ty != .u64 and x.ty != .i1 and x.ty != .ptr) return b;
+    var at = b;
+    for (0..cost.sink_steps) |_| {
+        const end = f.terminator(at);
+        if (end.op != .branch) break;
+        for (end.edges()) |to| {
+            if (f.predsOf(to).len == 1 and tree.dominates(to, uses[id])) break;
+        } else break;
+        if (at == b and !cost.sinks(f, x, end.lhs)) break;
+        at = for (end.edges()) |to| {
+            if (f.predsOf(to).len == 1 and tree.dominates(to, uses[id])) break to;
+        } else unreachable;
+    }
+    return at;
+}
+
+fn earlier(_: void, x: Move, y: Move) bool {
+    if (x.to != y.to) return x.to < y.to;
+    return if (x.from != y.from) x.from < y.from else x.id < y.id;
+}
+
+fn move(a: A, f: *F, scratch: A, moves: []Move) !void {
+    std.mem.sortUnstable(Move, moves, {}, earlier);
+    var plan: Plan = .{ .a = scratch, .base = f.insts.len };
+    defer plan.deinit();
+    const base: Id = @intCast(f.insts.len);
+    var first: usize = 0;
+    for (moves, 0..) |m, i| {
+        _ = try plan.emit(f.insts.get(m.id));
+        if (i + 1 != moves.len and moves[i + 1].to == m.to) continue;
+        var at = f.blocks.items[m.to].inst_start + 1;
+        while (f.insts.items(.op)[at] == .phi) at += 1;
+        try plan.stage(at, .insert);
+        for (moves[first .. i + 1], first..) |done, k| try plan.replace(done.id, base + @as(Id, @intCast(k)));
+        first = i + 1;
+    }
+    _ = try plan.commit(a, f);
+}
+
+test "a value that one side of a branch uses is made there, with what it is made of" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "sink", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const yes = try b.createBlock();
+    const no = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const c = try b.cmp(.cmp_ult, x, y);
+    const next = try b.add(x, c);
+    const twice = try b.mul(next, next);
+    const both = try b.add(x, try b.constU64(3));
+    try b.branch(c, yes, no);
+    b.switchToBlock(yes);
+    try b.ret(try b.add(twice, both));
+    b.switchToBlock(no);
+    try b.ret(both);
+    var f = try b.finish();
+    defer f.deinit(a);
+    var tree = try ssa.computeDominators(a, &f);
+    defer tree.deinit(a);
+    try t.expect(try run(a, &f, &tree, a));
+    try ssa.validateFunc(a, &f, null);
+    const info = f.blocks.items[1];
+    try t.expectEqualSlices(ssa.Op, &.{ .block, .add, .mul, .add, .ret }, f.insts.items(.op)[info.inst_start..info.inst_end]);
+    try t.expect(!try run(a, &f, &tree, a));
+}

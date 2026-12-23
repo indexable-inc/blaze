@@ -408,6 +408,12 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .fsqrt, .ty = try self.floatType(lhs), .lhs = self.resolve(lhs) });
     }
 
+    /// The same word, with what its type says of it.
+    pub fn know(self: *SsaBuilder, value: ValueId, known: ssa.Known) !ValueId {
+        const v = self.resolve(value);
+        return self.emitBody(.{ .op = .copy, .ty = self.insts.items(.ty)[v], .lhs = v, .rhs = @bitCast(known) });
+    }
+
     pub fn reinterpret(self: *SsaBuilder, value: ValueId, to: IrType) !ValueId {
         return self.emitBody(.{ .op = .reinterpret, .ty = to, .lhs = self.resolve(value) });
     }

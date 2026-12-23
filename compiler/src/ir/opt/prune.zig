@@ -1,7 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../ssa/mod.zig");
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Module = ssa.Module;
 const NONE = ssa.NONE;
 
@@ -172,7 +172,7 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
     const entries = module.vtable_entries.items;
     const slots = try allocator.alloc(Slot, entries.len);
     defer allocator.free(slots);
-    var referenced = try l1.DenseBitset.init(allocator, entries.len);
+    var referenced = try Bitset.init(allocator, entries.len);
     defer referenced.deinit(allocator);
     for (entries, slots, 0..) |entry, *slot, i| slot.* = .{ .off = entry.rodata_offset, .index = i };
     std.mem.sortUnstable(Slot, slots, {}, Slot.less);
@@ -208,7 +208,7 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
         slots: []const Slot,
         next_unvisited: []usize,
         entries: @TypeOf(entries),
-        referenced: *l1.DenseBitset,
+        referenced: *Bitset,
         pinned: []bool,
         queue: *Queue,
 

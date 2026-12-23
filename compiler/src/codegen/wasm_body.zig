@@ -11,11 +11,11 @@ pub fn write(a: std.mem.Allocator, w: *Writer, module: *const ssa.Module, f: *co
     if (f.machine != null or f.convention != .system) return error.UnsupportedWasmFunction;
     const params = @as(u32, f.param_count) + @intFromBool(layout.stack());
     if (f.insts.len > std.math.maxInt(u32) - params) return error.WasmBodyTooLarge;
-    try @import("../ir/opt/validate.zig").validateFunc(a, f, module);
+    try ssa.validateFunc(a, f, module);
     if (f.insts.items(.op)[1] == .phi) return error.InvalidWasmBlock;
     const blocks = f.blocks.items;
     const loop = for (blocks, 0..) |_, i| {
-        for (@import("../ir/opt/cfg.zig").edges(f.terminator(@intCast(i)))) |dst| {
+        for (f.terminator(@intCast(i)).edges()) |dst| {
             if (dst <= i) break;
         } else continue;
         break true;

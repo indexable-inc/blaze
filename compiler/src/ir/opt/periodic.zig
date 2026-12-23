@@ -11,11 +11,10 @@
 //! read-only expressions.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const dom = @import("dom.zig");
 const cfg = @import("cfg.zig");
 const scev = @import("scev.zig");
 const Plan = @import("rewrite.zig");
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const F = ssa.Function;
 const A = std.mem.Allocator;
 const Inst = ssa.Inst;
@@ -104,7 +103,7 @@ fn loopPeriod(f: *const F, members: []const u32, val: Id, control: ?Control, shi
 
 /// Returns true iff `cond_id` is used ONLY as the condition of branches inside `members`
 /// whose true edge enters a no-return panic subgraph.
-fn isPanicOnlyGuard(f: *const F, inside: l1.DenseBitset, callees: ssa.CalleeFacts, cond_id: Id) bool {
+fn isPanicOnlyGuard(f: *const F, inside: Bitset, callees: ssa.CalleeFacts, cond_id: Id) bool {
     const blocks = f.blocks.items;
     const ops = f.insts.items(.op);
     var saw_branch = false;
@@ -130,7 +129,7 @@ fn isPanicOnlyGuard(f: *const F, inside: l1.DenseBitset, callees: ssa.CalleeFact
 /// (never read by branches, comparisons, memory, calls, or nonlinear ops, and never reset).
 /// Monotonic unsigned overflow guards (`cmp_ult(acc + delta, acc)` / `adds_c(acc, delta)`)
 /// branching solely to cold no-return panic blocks are permitted and flagged in `has_ovf`.
-fn isLinearAdditive(f: *const F, members: []const u32, inside: l1.DenseBitset, callees: ssa.CalleeFacts, acc: Id, acc_next: Id, taint: l1.DenseBitset, has_ovf: *bool) bool {
+fn isLinearAdditive(f: *const F, members: []const u32, inside: Bitset, callees: ssa.CalleeFacts, acc: Id, acc_next: Id, taint: Bitset, has_ovf: *bool) bool {
     taint.clearAll();
     taint.set(acc);
     const blocks = f.blocks.items;
@@ -264,7 +263,7 @@ fn hasBytes(bits: [4]u64, off: u64, width: u64) bool {
 
 /// Returns true iff every execution path starting at `start` stays outside `inside`
 /// and terminates only in `.trap` or a `.noreturn_` call (bounded DAG check).
-fn isNoReturnExit(f: *const F, start: u32, callees: ssa.CalleeFacts, inside: l1.DenseBitset) bool {
+fn isNoReturnExit(f: *const F, start: u32, callees: ssa.CalleeFacts, inside: Bitset) bool {
     const blocks = f.blocks.items;
     if (start >= blocks.len or inside.get(start)) return false;
     var queue: [16]u32 = undefined;
@@ -278,7 +277,7 @@ fn isNoReturnExit(f: *const F, start: u32, callees: ssa.CalleeFacts, inside: l1.
         const term = f.terminator(b);
         if (term.op == .trap) continue;
         if (term.op != .jump and term.op != .branch) return false;
-        for (cfg.edges(term)) |to| {
+        for (term.edges()) |to| {
             if (to == NONE) continue;
             if (to >= blocks.len or inside.get(to)) return false;
             var seen = false;
@@ -342,15 +341,15 @@ fn isFullSlotFillLoop(f: *const F, b: u32, slot: Id, slot_size: u64, origin: []c
 /// state across iterations of `header` and are never observed after `exit`.
 fn findLoopLocalSlots(
     f: *const F,
-    tree: *const dom.DomInfo,
+    tree: *const ssa.DomInfo,
     members: []const u32,
-    inside: l1.DenseBitset,
+    inside: Bitset,
     header: u32,
     entry_body: u32,
     callees: ssa.CalleeFacts,
     scratch: A,
     origin_out: []Id,
-    loop_local: l1.DenseBitset,
+    loop_local: Bitset,
 ) !void {
     const n = f.insts.len;
     const ops = f.insts.items(.op);
@@ -367,7 +366,7 @@ fn findLoopLocalSlots(
     defer scratch.free(def_blk);
     @memset(def_blk, NONE);
 
-    var candidate = try l1.DenseBitset.init(scratch, n);
+    var candidate = try Bitset.init(scratch, n);
     defer candidate.deinit(scratch);
     for (blocks, 0..) |blk, bi| {
         for (blk.inst_start + 1..blk.inst_end) |i| {
@@ -430,9 +429,9 @@ fn findLoopLocalSlots(
 
     // Reject any slot that escapes or is observed outside the loop (except strictly before header
     // or in cold no-return panic exits).
-    var written_in_loop = try l1.DenseBitset.init(scratch, n);
+    var written_in_loop = try Bitset.init(scratch, n);
     defer written_in_loop.deinit(scratch);
-    var arg0_call_written = try l1.DenseBitset.init(scratch, n);
+    var arg0_call_written = try Bitset.init(scratch, n);
     defer arg0_call_written.deinit(scratch);
     for (blocks, 0..) |blk, bi| {
         const b: u32 = @intCast(bi);
@@ -600,7 +599,7 @@ fn findLoopLocalSlots(
 /// Checks if a loop body `members` is observationally read-only (no external
 /// memory mutations, syscalls, atomics, or non-local stores) and has no exits
 /// outside `members` except `header -> exit` (and cold no-return panic subgraphs).
-fn bodyIsReadOnly(f: *const F, tree: *const dom.DomInfo, members: []const u32, inside: l1.DenseBitset, header: u32, entry_body: u32, exit: u32, callees: ssa.CalleeFacts, scratch: A) !bool {
+fn bodyIsReadOnly(f: *const F, tree: *const ssa.DomInfo, members: []const u32, inside: Bitset, header: u32, entry_body: u32, exit: u32, callees: ssa.CalleeFacts, scratch: A) !bool {
     const blocks = f.blocks.items;
     const ops = f.insts.items(.op);
     const lhss = f.insts.items(.lhs);
@@ -621,7 +620,7 @@ fn bodyIsReadOnly(f: *const F, tree: *const dom.DomInfo, members: []const u32, i
 
     var origin: []Id = &.{};
     defer if (origin.len != 0) scratch.free(origin);
-    var loop_local = if (needs_slots) try l1.DenseBitset.init(scratch, f.insts.len) else l1.DenseBitset{ .words = &.{}, .bit_len = 0 };
+    var loop_local = if (needs_slots) try Bitset.init(scratch, f.insts.len) else Bitset{ .words = &.{}, .bit_len = 0 };
     defer if (needs_slots) loop_local.deinit(scratch);
     if (needs_slots) {
         origin = try scratch.alloc(Id, f.insts.len);
@@ -631,7 +630,7 @@ fn bodyIsReadOnly(f: *const F, tree: *const dom.DomInfo, members: []const u32, i
     for (members) |b| {
         const blk = blocks[b];
         const term = f.terminator(b);
-        for (cfg.edges(term)) |to| {
+        for (term.edges()) |to| {
             if (to == NONE or inside.get(to)) continue;
             if (b == header and to == exit) continue;
             if (!isNoReturnExit(f, to, callees, inside)) return false;
@@ -677,7 +676,7 @@ fn bodyIsReadOnly(f: *const F, tree: *const dom.DomInfo, members: []const u32, i
     return true;
 }
 
-fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeFacts, scratch: A) !?Match {
+fn matchLoop(f: *const F, h: u32, tree: *const ssa.DomInfo, callees: ssa.CalleeFacts, scratch: A) !?Match {
     const blocks = f.blocks.items;
     const ops = f.insts.items(.op);
     if (blocks[h].preds_len < 2 or blocks[h].preds_len > max_latches + 1) return null;
@@ -728,7 +727,7 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
     if (ops[blocks[exit].inst_start + 1] == .phi) return null;
 
     // Collect natural loop blocks (all blocks dominated by h that can reach any latch).
-    var inside = try l1.DenseBitset.init(scratch, blocks.len);
+    var inside = try Bitset.init(scratch, blocks.len);
     defer inside.deinit(scratch);
     const members_buf = try scratch.alloc(u32, blocks.len);
     defer scratch.free(members_buf);
@@ -772,7 +771,7 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
     }
 
     // Check all other phis in h are linear-additive u64 accumulators across every backedge.
-    var taint = try l1.DenseBitset.init(scratch, f.insts.len);
+    var taint = try Bitset.init(scratch, f.insts.len);
     defer taint.deinit(scratch);
     var accs: [4]AccInfo = undefined;
     var acc_count: usize = 0;
@@ -850,8 +849,25 @@ fn matchLoop(f: *const F, h: u32, tree: *const dom.DomInfo, callees: ssa.CalleeF
     };
 }
 
-fn rewriteOutsideUses(f: *F, tree: *const dom.DomInfo, exit: u32, old_v: Id, new_v: Id, skip_until: u32) void {
-    _ = @import("range.zig").dominatedUses(f, tree, exit, old_v, new_v, skip_until);
+/// Puts `new` for `old` in what `exit` dominates, from the instruction `first` on: the code before it makes `new` from
+/// `old`. A phi uses its input at the end of the predecessor.
+fn rewriteOutsideUses(f: *F, tree: *const ssa.DomInfo, exit: u32, old: Id, new: Id, first: u32) void {
+    if (old == new) return;
+    for (tree.rpo_order) |b| {
+        const info = f.blocks.items[b];
+        const start = if (b == exit) @max(info.inst_start + 1, first) else info.inst_start + 1;
+        const inside = tree.dominates(exit, b);
+        for (start..info.inst_end) |i| {
+            if (!inside and f.insts.items(.op)[i] != .phi) break;
+            if (i == new) continue;
+            var inputs = f.operands(i);
+            while (inputs.next()) |use| {
+                if (use.value != old) continue;
+                if (use.block) |from| if (tree.rpo_num[from] == NONE or !tree.dominates(exit, from)) continue;
+                use.set(f, i, new);
+            }
+        }
+    }
 }
 
 pub fn run(a: A, f: *F, scratch: A) !bool {
@@ -871,7 +887,7 @@ fn isStrictlyPureOp(op: ssa.Op) bool {
 
 /// Checks if a single-exit natural loop with header `h`, preheader `pre`, and
 /// single latch `lat` is provably terminating via a unit-stride induction variable.
-fn loopTerminates(f: *const F, h: u32, pre: u32, exit_blk: u32, exit_edge_is_true: bool, inside: l1.DenseBitset) bool {
+fn loopTerminates(f: *const F, h: u32, pre: u32, exit_blk: u32, exit_edge_is_true: bool, inside: Bitset) bool {
     const blocks = f.blocks.items;
     const ops = f.insts.items(.op);
     const term = f.terminator(exit_blk);
@@ -948,15 +964,15 @@ fn loopTerminates(f: *const F, h: u32, pre: u32, exit_blk: u32, exit_edge_is_tru
 fn elimDeadPureLoops(a: A, f: *F, scratch: A) !bool {
     const blocks = f.blocks.items;
     if (blocks.len < 2 or f.insts.len > 4096) return false;
-    var tree = try dom.computeDominators(scratch, f);
+    var tree = try ssa.computeDominators(scratch, f);
     defer tree.deinit(scratch);
     const ops = f.insts.items(.op);
 
-    var inside = try l1.DenseBitset.init(scratch, blocks.len);
+    var inside = try Bitset.init(scratch, blocks.len);
     defer inside.deinit(scratch);
     const members_buf = try scratch.alloc(u32, blocks.len);
     defer scratch.free(members_buf);
-    var defs = try l1.DenseBitset.init(scratch, f.insts.len);
+    var defs = try Bitset.init(scratch, f.insts.len);
     defer defs.deinit(scratch);
 
     for (tree.rpo_order[1..]) |h| {
@@ -1100,7 +1116,7 @@ fn elimDeadPureLoops(a: A, f: *F, scratch: A) !bool {
             }
         }
         try cfg.rebuildPreds(a, f);
-        _ = try cfg.simplifyCfgWithScratch(a, f, scratch);
+        _ = try cfg.simplify(a, f, scratch, null);
         return true;
     }
     return false;
@@ -1111,7 +1127,7 @@ pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
     while (try elimDeadPureLoops(a, f, scratch)) eliminated = true;
     const blocks = f.blocks.items;
     if (blocks.len < 4 or f.insts.len > 4096) return eliminated;
-    var tree = try dom.computeDominators(scratch, f);
+    var tree = try ssa.computeDominators(scratch, f);
     defer tree.deinit(scratch);
 
     for (tree.rpo_order[1..]) |h| {
@@ -1262,7 +1278,7 @@ pub fn runWithFacts(a: A, f: *F, scratch: A, callees: ssa.CalleeFacts) !bool {
             try e.finishBlock(resume_start);
 
             try cfg.rebuildPreds(a, f);
-            var new_tree = try dom.computeDominators(scratch, f);
+            var new_tree = try ssa.computeDominators(scratch, f);
             defer new_tree.deinit(scratch);
             for (0..m.acc_count) |idx| {
                 rewriteOutsideUses(f, &new_tree, m.exit, acc_ids[idx], exit_vals[idx], 0);
@@ -1372,9 +1388,9 @@ test "periodic collapses multi-block conditional sum with constant divisible bou
     try b.ret(sum);
     var f = try b.finish();
     defer f.deinit(a);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try t.expect(try run(a, &f, a));
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     // The exit returns the scaled total, not the sum of a single period.
     try t.expect(f.terminator(exit).lhs > f.blocks.items[exit].inst_start);
     try t.expectEqual(ssa.Op.add, f.insts.get(f.terminator(exit).lhs).op);
@@ -1412,9 +1428,9 @@ test "periodic collapses dynamic bound with remainder snapshot" {
     try b.ret(sum);
     var f = try b.finish();
     defer f.deinit(a);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try t.expect(try run(a, &f, a));
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try t.expect(f.terminator(exit).lhs > f.blocks.items[exit].inst_start);
     const total = f.insts.get(f.terminator(exit).lhs);
     try t.expectEqual(ssa.Op.add, total.op);
@@ -1502,12 +1518,12 @@ test "periodic eliminates a dead pure counted loop and preserves one with an esc
         var f = try b.finish();
         defer f.deinit(a);
         const changed = try run(a, &f, a);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         try t.expectEqual(dead, changed);
         if (dead) {
-            // The dead pure loop is bypassed and compacted away.
-            try t.expectEqual(@as(usize, 2), f.blocks.items.len);
-            try t.expectEqual(ssa.Op.ret, f.terminator(f.terminator(0).aux).op);
+            // The dead pure loop is bypassed, and what is left is one block.
+            try t.expectEqual(@as(usize, 1), f.blocks.items.len);
+            try t.expectEqual(ssa.Op.ret, f.terminator(0).op);
         }
     }
 }

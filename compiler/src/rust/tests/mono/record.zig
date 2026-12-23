@@ -135,7 +135,7 @@ const Library = struct {
         var product: mono.Product = .{ .compare = true };
         errdefer std.debug.print("source {s} fault {?s}\n", .{ source, product.fault });
         try l.program(a, source, &product);
-        var code = try @import("../../code/native_test.zig").publish(a, &product.module);
+        var code = try @import("../../../codegen/tests/calling.zig").publish(a, &product.module);
         defer code.deinit();
         const run = try code.getFn(*const fn () callconv(.c) i32, 0);
         try t.expectEqual(expected, run());

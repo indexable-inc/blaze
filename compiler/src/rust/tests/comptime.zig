@@ -232,7 +232,7 @@ test "rust.ext_comptime each field implements Debug" {
         var out: mono.Product = .{};
         errdefer std.debug.print("{s}\n  {?s}\n", .{ case[2], out.fault });
         try rust.compile.singleEdition(a, try source(a, case[1], case[2]), null, &out, .blaze);
-        var code = try @import("../code/native_test.zig").publish(a, &out.module);
+        var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
         defer code.deinit();
         try std.testing.expectEqual(case[0], (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
     }
@@ -300,7 +300,7 @@ test "rust.ext_comptime loops over fields run natively" {
             if (failed == 1) if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
             continue;
         };
-        const code = try @import("../code/native_test.zig").publish(a, &out.module);
+        const code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
         const got = (try code.getFn(*const fn () callconv(.c) i32, out.entry))();
         if (got == case[0]) continue;
         failed += 1;
@@ -415,7 +415,7 @@ test "rust.ext_comptime generic variants expand per enum and return static names
     var out: mono.Product = .{};
     errdefer std.debug.print("fault {?s}\n", .{out.fault});
     try rust.compile.singleEdition(a, try source(a, items, main), null, &out, .blaze);
-    const code = try @import("../code/native_test.zig").publish(a, &out.module);
+    const code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
     try std.testing.expectEqual(2, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
 }
 
@@ -455,7 +455,7 @@ test "rust.ext_comptime reflected constructors, tags and generic field layout" {
     var out: mono.Product = .{};
     errdefer std.debug.print("fault {?s}\n", .{out.fault});
     try rust.compile.singleEdition(a, try source(a, items, main), null, &out, .blaze);
-    const code = try @import("../code/native_test.zig").publish(a, &out.module);
+    const code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
     try std.testing.expectEqual(14, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
 }
 
@@ -533,7 +533,7 @@ test "rust.contracts disabled checks still type check the conditions in paramete
         if (rust.compile.singleEdition(a, src, null, &out, .blaze)) |_| {
             try std.testing.expectEqual(0, i);
             if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64) {
-                const code = try @import("../code/native_test.zig").publish(a, &out.module);
+                const code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
                 try std.testing.expectEqual(7, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
             }
         } else |err| {

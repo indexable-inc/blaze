@@ -9,7 +9,7 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const ids = @import("../ids.zig");
 const abi = @import("../code/abi.zig");
 const lower = @import("../code/lower.zig");
-const native = @import("../code/native_test.zig");
+const native = @import("../../codegen/tests/calling.zig");
 const Table = lower.calls.records_api.Table;
 const Target = abi.Target;
 const A = std.mem.Allocator;
@@ -227,12 +227,12 @@ fn build(types: *Types, comptime s: Signature, def: u32) !Built {
             return p;
         }
     };
-    const origin = (try native.parse(a, "0 u64; ret")).locals[0].origin;
+    const origin = (try @import("../code/native_test.zig").parse(a, "0 u64; ret")).locals[0].origin;
     const origins = try a.alloc(@TypeOf(origin), arity + 2);
     @memset(origins, origin);
 
     // Locals: result, target, p, then a copy of every argument and the received value.
-    var caller = try native.parse(a, "2 u64 u64 u64; goto 1; ret");
+    var caller = try @import("../code/native_test.zig").parse(a, "2 u64 u64 u64; goto 1; ret");
     const cl = try a.alloc(g.LocalInfo, 3 + arity + 1);
     @memset(cl, .{ .ty = word, .mutable = true, .origin = origin });
     cl[0].ty = .unit;
@@ -264,7 +264,7 @@ fn build(types: *Types, comptime s: Signature, def: u32) !Built {
     });
 
     // Locals: result, p, the arguments, then `p.seen`.
-    var callee = try native.parse(a, "1 u64 u64; ret");
+    var callee = try @import("../code/native_test.zig").parse(a, "1 u64 u64; ret");
     const el = try a.alloc(g.LocalInfo, 2 + arity + 1);
     @memset(el, .{ .ty = word, .mutable = true, .origin = origin });
     el[0].ty = result;
@@ -548,7 +548,7 @@ fn agree(comptime target: Target, comptime system: Target, comptime s: Signature
         hi.* = @truncate(zig_callee >> 32);
     };
     const thunk = try module.addFunction(a, forward);
-    for (module.functions.items) |*f| try @import("../../ir/opt/validate.zig").validateFunc(a, f, &module);
+    for (module.functions.items) |*f| try ssa.validateFunc(a, f, &module);
     var code = try native.publishAbi(a, &module, system);
     defer code.deinit();
     const run = try code.getFn(C.Caller, caller);
