@@ -418,6 +418,7 @@ pub const LangItem = enum {
     panic,
     panic_fmt,
     panic_display,
+    begin_panic,
     panic_nounwind,
     panic_bounds_check,
     panic_misaligned_pointer_dereference,

@@ -392,12 +392,14 @@ test "rust.body only a default type leaves its projection open, and the attribut
     table.row("#[rustc_do_not_const_check] const fn f()->u8{g()} fn g()->u8{1}", null);
     table.row("const fn f()->u8{g()} fn g()->u8{1}", typed.Code.not_const);
     // A constant panics with a string or with nothing.
-    const shows = " #[lang=\"panic_display\"] #[rustc_do_not_const_check] const fn show<T>(x:&T)->!{loop{}}" ++ decl;
+    const shows = " #[lang=\"panic_display\"] #[rustc_do_not_const_check] const fn show<T>(x:&T)->!{loop{}} #[lang=\"begin_panic\"] #[rustc_do_not_const_check] const fn begin<M>(m:M)->!{loop{}}" ++ decl;
     var more: Table = .{ .after = shows };
     more.row("const fn f(m:&str)->u8{show(&m)}", null);
     more.row("fn f(m:u8)->u8{show(&m)}", null);
     more.row("const fn f(m:u8)->u8{show(&m)}", typed.Code.not_const);
     more.row("const fn f(m:&&str)->u8{show(&m)}", typed.Code.not_const);
+    more.row("const fn f(m:&str)->u8{begin(m)}", null);
+    more.row("const fn f(m:u8)->u8{begin(m)}", typed.Code.not_const);
     table.rows.failed += more.rows.failed;
     try table.end();
 }
