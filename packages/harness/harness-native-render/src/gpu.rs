@@ -13,7 +13,6 @@ use crate::media::Media;
 use crate::numeric::{to_f32, to_f64, to_u8, to_usize};
 use crate::pack::{GlyphInst, ImageInst, LineInst, PanelInst, PathInst, SpriteInst, SurfaceInst};
 use block2::RcBlock;
-use bytemuck::Pod;
 use dispatch2::{DispatchRetained, DispatchSemaphore, DispatchTime};
 use harness_native_shaders::harness as shaders;
 use objc2::rc::Retained;
@@ -354,7 +353,7 @@ impl Renderer {
                 return dev.newBufferWithLength_options(256, MTLResourceOptions::StorageModeShared)
                     .ok_or(RendererError::NoOutlineBuffer(which));
             }
-            // SAFETY: Metal synchronously copies exactly this nonempty Pod byte slice.
+            // SAFETY: Metal synchronously copies exactly this nonempty initialized byte slice.
             let b = unsafe {
                 dev.newBufferWithBytes_length_options(
                     NonNull::from(bytes).cast(), bytes.len(), MTLResourceOptions::StorageModeShared,
@@ -362,8 +361,8 @@ impl Renderer {
             };
             b.filter(|buf| buf.length() >= bytes.len()).ok_or(RendererError::NoOutlineBuffer(which))
         };
-        let curves = fixed("curves", bytemuck::cast_slice(marks.curves.as_slice()))?;
-        let bands = fixed("bands", bytemuck::cast_slice(marks.bands.as_slice()))?;
+        let curves = fixed("curves", blaze_own::pod::bytes_of_slice(marks.curves.as_slice()))?;
+        let bands = fixed("bands", blaze_own::pod::bytes_of_slice(marks.bands.as_slice()))?;
         let media = Rc::new(RefCell::new(Media::new(&dev)?));
         Ok(Self {
             panel: pipeline(&dev, &lib, "panel_vs", "panel_fs")?,
@@ -506,7 +505,7 @@ impl Renderer {
         self.dev.newTextureWithDescriptor(&d).unwrap_or_else(|| self.failed_target.clone())
     }
 
-    fn ring<T: Pod>(&mut self, which: usize, slot: usize, items: &[T]) -> Result<Buf, RendererError> {
+    fn ring<T: blaze_own::pod::NoUninit>(&mut self, which: usize, slot: usize, items: &[T]) -> Result<Buf, RendererError> {
         if self.rings.len() <= which {
             let len = which.checked_add(1).ok_or(RendererError::InvalidDraw("ring count"))?;
             self.rings.try_reserve(len - self.rings.len()).map_err(RendererError::RingAllocation)?;
@@ -530,7 +529,7 @@ impl Renderer {
             *ring = Some(Ring { bufs, cap });
         }
         let buf = ring.as_ref().and_then(|r| r.bufs.get(slot)).ok_or(RendererError::Resource("ring slot"))?.clone();
-        let bytes = bytemuck::cast_slice::<T, u8>(items);
+        let bytes = blaze_own::pod::bytes_of_slice(items);
         if buf.length() < need || buf.storageMode() != MTLStorageMode::Shared {
             return Err(RendererError::Resource("shared ring capacity"));
         }
@@ -687,7 +686,7 @@ impl Renderer {
                 alpha: a,
             });
             if let Some(enc) = cmd.renderCommandEncoderWithDescriptor(&rp) {
-                let fb = bytemuck::bytes_of(&draw.frame);
+                let fb = blaze_own::pod::bytes_of(&draw.frame);
                 let result = draw.segs.iter().try_for_each(|sg| {
                     if sg.count == 0 {
                         return Ok(());
