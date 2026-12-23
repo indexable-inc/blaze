@@ -1,10 +1,29 @@
 ---
 status: current
-summary: "Ask one Blaze process about packages over stdin and stdout."
+summary: "Run cells, follow events or ask about packages over stdin and stdout."
 ---
-# Ask Blaze about packages
+# Blaze sessions
 
-Start `blaze session` in the directory where you would run the commands.
+## Run cells
+
+On Apple silicon Macs, `blaze session` reads one JSON request per line on stdin
+and writes one event per line on stdout. A newline completes a message. Discard
+a partial last line after a crash. Close stdin to drain outstanding requests.
+
+```json
+{"Cell":{"by":"alice","source":"1 + 1"}}
+```
+
+See the [requests](../packages/session/samples/requests.jsonl) and
+[events](../packages/session/samples/events.jsonl). To share the stream, start
+`blaze session --session demo`. While it runs, `blaze session --session demo --attach`
+reads the same events from the beginning and follows new ones. The reader cannot
+send cells. The writer stores events under `~/.blaze/session` until normal exit.
+
+## Ask Blaze about packages
+
+The length-prefixed protocol moved to `--project`.
+Start `blaze session --project` in the directory where you would run the commands.
 Send requests on stdin. Blaze answers in order on stdout. Close stdin after
 the last request and wait for exit status 0.
 

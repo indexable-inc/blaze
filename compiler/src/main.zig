@@ -105,7 +105,8 @@ fn mergeDriver(a: std.mem.Allocator, io: std.Io, args: []const Bytes) !u8 {
 
 /// One line a command, so that two branches can each add one.
 const protocol = @import("cli/session.zig");
-const help = protocol.help ++
+const cells = @import("cli/session_cmd.zig");
+const help = cells.help ++ protocol.help ++
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
     "blaze lock [DIR]\n" ++
     merge_usage ++ "\n" ++
@@ -152,9 +153,12 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     const ci = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "CI") != null;
     var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "session")) {
-        if (args.len == 0) return protocol.run(io, ci, stdout, question);
-        try stdout.writeAll(protocol.help);
-        return if (args.len == 1 and eq(args[0], "--help")) 0 else 1;
+        if (args.len == 1 and eq(args[0], "--project")) return protocol.run(io, ci, stdout, question);
+        if (args.len == 1 and eq(args[0], "--help")) {
+            try stdout.writeAll(cells.help ++ protocol.help);
+            return 0;
+        }
+        return cells.run(a, io, args);
     }
     if (eq(cmd, "check") or eq(cmd, "test") or eq(cmd, "world")) return question(a, io, ci, cmd, args, stdout, stderr, null);
 

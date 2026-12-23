@@ -5,7 +5,7 @@ const commands = @import("../project/commands.zig");
 const Request = struct { id: u64, question: S, args: []const S = &.{} };
 
 pub const help =
-    \\blaze session   stdin and stdout, one request at a time until EOF
+    \\blaze session --project   stdin and stdout, one request at a time until EOF
     \\  Prefix each JSON request and reply header with its u32 little-endian byte length.
     \\  Send {"id":1,"question":"world","args":[".","--both"]} (max 1 MiB).
     \\  Use world, check or test with native command arguments. Test stdin gets EOF.
