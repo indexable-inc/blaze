@@ -30,7 +30,7 @@ Exempt crates are listed under `std-allow-rust`, which only shrinks.
 ## Our std is Rust's source with compiler/library.patch
 about: library, std, compiler/library.patch, compiler/src/store/pins.zig
 holds: compiler/src/store/pins.zig has `library_digest`
-The full tree is in `~/.blaze/library/<library_digest>/library`, not in the checkout. See [how to rebuild the patch](src/store/pins.zig).
+Copy `~/.blaze/library/<library_digest>/library` to edit. In compiler run `zig build release -- write-library DIR` or during a merge `zig build release -- merge-library`. Resolve named files with git add in the printed directory and repeat.
 `zig build release -- library library.patch OUT` reports stale digests and checksums, and `zig build quick`
 fails on a stale digest. See [the pin](/packages/site-web/guides/toolchain.md#moving-the-pin).
 
