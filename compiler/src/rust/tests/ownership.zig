@@ -948,6 +948,8 @@ test "rust.ownership a returned value widens through Try on either exit" {
         \\fn f()->i32 { score(get(true)) + score(get(false)) }
     ++ entry;
     try programs.expectAcross(library, source, .{ .rust2024, .blaze2027 }, 37);
+}
+
 pub const ending = base ++
     \\impl<T:PointeeSized> Duplicable for *mut T {}
     \\#[lang="end"] pub trait End: Sized {
@@ -1182,6 +1184,8 @@ test "rust.ownership End after a wait can fail the async body" {
         \\    match move run(work(&raw mut n)) { Ok(())=>0, Err(e)=>{record(&raw mut n,e);n} }
         \\}
     ++ entry, .{ .rust2024, .blaze2027 }, 311);
+}
+
 test "rust.ownership given operations use written field methods on the active variant" {
     const library = base ++
         \\#[blaze::given(duplicate)] pub trait Duplicate { fn duplicate(&self) -> Self; }
