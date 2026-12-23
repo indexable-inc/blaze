@@ -26,6 +26,7 @@ comptime {
     _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");
     _ = @import("ir/opt/settled.zig");
+    _ = @import("ir/opt/shared_ends.zig");
     _ = @import("ir/opt/sink.zig");
     _ = @import("ir/opt/specialize.zig");
     _ = @import("ir/opt/sroa.zig");

@@ -24,6 +24,8 @@ pub const Pass = enum {
     scalar_evolution,
     divisions,
     hoisting,
+    /// One call of a panic's function for all checks that end with it.
+    shared_ends,
     // A module.
     reach,
     settled,

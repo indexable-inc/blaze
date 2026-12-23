@@ -79,7 +79,10 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     const moved = runs(.hoisting) and try licm.runLicmWithFacts(allocator, func, scratch.allocator(), callees);
     try passes.done("licm");
     const told = to.last and forget(func);
-    if (moved or loops or cheaper or told) try passes.scalar();
+    // Last, as a check that is still decided or moved needs an end of its own. A trace shows each end where it is.
+    const shared = to.last and trace == null and runs(.shared_ends) and try @import("shared_ends.zig").run(allocator, func, scratch.allocator());
+    if (moved or loops or cheaper or told or shared) try passes.scalar();
+    if (shared) _ = try passes.blocks();
     return passes.stats;
 }
 
