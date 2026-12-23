@@ -126,7 +126,7 @@ fn spelled(a: A, c: *const Crate, d: Def, kind: Kind) extent.Error!S {
             var end = @backingInt(t.token(x.self));
             // The type ends before its members or `where`, but both can stand in its own arguments.
             var depth: u32 = 0;
-            while (true) : (end = v.mate(end) + 1) switch (v.tokens.tags[end]) {
+            while (true) : (end = extent.after(v, end)) switch (v.tokens.tags[end]) {
                 .lt => depth += 1,
                 .shl => depth += 2,
                 .gt => depth -|= 1,
@@ -139,7 +139,7 @@ fn spelled(a: A, c: *const Crate, d: Def, kind: Kind) extent.Error!S {
         .use => blk: {
             const from = first(v, at);
             var end = from;
-            while (v.tokens.tags[end] != .semi) end = v.mate(end) + 1;
+            while (v.tokens.tags[end] != .semi and v.tokens.tags[end] != .eof) end = extent.after(v, end);
             break :blk text(a, v, from, end);
         },
         .@"extern" => blk: {

@@ -654,7 +654,7 @@ test "rust.host the C compiler of scripts is the pinned one of the person's home
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const parts = try Parts.beside(arena.allocator(), t.io, "/home");
-    try t.expectEqualStrings("/home/.blaze/zig/" ++ @import("../../store/pins.zig").zig_version, parts.zig);
+    try t.expectEqualStrings(try join(arena.allocator(), &.{ "/home", ".blaze", "zig", @import("../../store/pins.zig").zig_version }), parts.zig);
 }
 
 test "rust.host a new macro library keeps the tools and the output directories of scripts" {

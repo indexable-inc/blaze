@@ -444,7 +444,9 @@ fn isLiteral(t: Tag) bool {
 fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) bool {
     if (t == .eof) return kind == .vis;
     if (t == .open_none) return switch (kind) {
-        .tt, .expr, .expr_2021, .ty, .pat, .pat_param, .stmt, .item, .block, .path, .meta, .literal, .vis => true,
+        // A captured literal or `-x` is no type, so the next arm gets it.
+        .ty => at + 1 < input.tokens.tags.len and canStart(kind, input.tokens.tags[at + 1], input, at + 1, edition),
+        .tt, .expr, .expr_2021, .pat, .pat_param, .stmt, .item, .block, .path, .meta, .literal, .vis => true,
         else => false,
     };
     if (t == .close_none or t == .r_paren or t == .r_brace or t == .r_bracket) return false;

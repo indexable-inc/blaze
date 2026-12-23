@@ -256,6 +256,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 },
                 .endless_goal => return if (one) w.print("whether `{s}` holds depends on ever more bounds: break the circle, or raise `#![recursion_limit]`", .{l}) else w.writeAll("this depends on ever more bounds: break the circle, or raise `#![recursion_limit]`"),
                 .endless_deref => return if (one) w.print("dereferencing `{s}` does not end within `#![recursion_limit]`", .{l}) else w.writeAll("dereferencing this does not end within `#![recursion_limit]`"),
+                .unsized_move => return w.writeAll("this call gives a value whose size is not known, and only a reference can point to one"),
                 .type_annotations_needed => return if (one) w.print("the type `{s}` is not known here: write it", .{l}) else w.writeAll("the type is not known here: write it"),
                 .undecided_bound, .undecided_projection => return if (one) w.print("several types could satisfy `{s}` here: write the one that is meant", .{l}) else w.writeAll("several types could satisfy a bound here: write the one that is meant"),
                 .undecided_self => return if (one) w.print("nothing says for which type `{s}` is meant: write `<Type as Trait>::name`", .{l}) else w.writeAll("nothing says for which type this trait is meant: write `<Type as Trait>::name`"),

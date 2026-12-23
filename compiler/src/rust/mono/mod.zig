@@ -489,14 +489,15 @@ pub const Queue = struct {
             const target = try self.dispatch.resolve(self, key);
             const f = self.ts.get(target).fn_def;
             if (self.q.kind(f.def) != .fn_ and self.q.kind(f.def) != .assoc_fn) return error.GapConstantShim;
-            // Every panic goes through here. What the message says would take formatting, so the fault has the constant.
-            if (self.q.langOf(f.def) == .panic_fmt) {
+            // Every panic goes through one of these. What the message says would take formatting, so the fault has the constant.
+            const lang = self.q.langOf(f.def);
+            if (lang == .panic_fmt or lang == .begin_panic) {
                 const of = try self.ts.make(.{ .fn_def = .{ .def = p.owner, .args = p.args } });
                 self.out.fault = try std.fmt.allocPrint(self.a, "ConstantPanics {s}", .{try intrinsics.typeName(self, of)});
                 return error.ConstantPanics;
             }
             // What a drop calls is asked about one by one, with its own arguments.
-            if (self.q.langOf(f.def) != .drop_glue and !try self.constCallable(target)) {
+            if (lang != .drop_glue and !try self.constCallable(target)) {
                 self.out.fault = try std.fmt.allocPrint(self.a, "NonConstCall {s}", .{try intrinsics.typeName(self, target)});
                 return error.NonConstCall;
             }

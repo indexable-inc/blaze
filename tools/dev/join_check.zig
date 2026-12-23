@@ -112,6 +112,7 @@ fn shown(d: *Dev, text: S) !void {
     var count: usize = 0;
     while (lines.next()) |line| {
         if (r.starts(line, "LOST") or r.starts(line, "UNLOADED")) after = 4;
+        if (r.starts(line, "NO CODE") or r.starts(line, "GONE")) after = @max(after, 1);
         if (after == 0) continue;
         after -= 1;
         count += 1;

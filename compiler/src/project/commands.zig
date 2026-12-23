@@ -301,8 +301,8 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
 }
 
 /// One crate of a package as records for a database, see `rust/world/`. All of it is written even where something is wrong
-/// or was not checked; then the answer is that of `check`.
-pub fn world(io: Io, dir: S, bin: ?S, out: *Io.Writer, w: *Io.Writer) !u8 {
+/// or was not checked; then the answer is that of `check`. `graphs`: its checked bodies in their place.
+pub fn world(io: Io, dir: S, bin: ?S, graphs: bool, out: *Io.Writer, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
@@ -334,6 +334,11 @@ pub fn world(io: Io, dir: S, bin: ?S, out: *Io.Writer, w: *Io.Writer) !u8 {
         try w.print("the crate {s} was not read\n", .{unit.crate_name});
         return 2;
     };
+    if (graphs) {
+        try @import("../rust/world/graphs.zig").Graphs.write(a, crate, l.db, out);
+        try report.flat(a, w, l.dir, l.report);
+        return l.report.status();
+    }
     const records = try @import("../rust/world/mod.zig").World.of(a, general, l.db, crate, l.dir, files.again);
     if (try records.outline.broken()) |what| {
         try w.print("blaze world is wrong here: {s}\n", .{what});

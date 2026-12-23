@@ -40,6 +40,7 @@ test "rust.mono every constant and static has a value, used or not" {
         .{ &.{}, "const A: u8 = 254 + 1; static B: u8 = A; const C: &u8 = &A; const D: (u8, bool) = (A, true); const E: fn() -> u8 = f; fn f() -> u8 { 1 }" },
         .{ &.{80}, "const A: u8 = 255 + 1;" },
         .{ &.{80}, "static A: u8 = 1 / 0;" },
+        .{ &.{80}, "#[lang=\"begin_panic\"] #[rustc_do_not_const_check] const fn begin<M>(m: M) -> ! { report() } fn report() -> ! { loop {} } const A: u8 = begin(\"a\");" },
         .{ &.{80}, "const A: &u8 = &(255 + 1);" },
         .{ &.{80}, "const A: usize = [1usize, 2][3];" },
         .{ &.{80}, "const A: () = stop();" },

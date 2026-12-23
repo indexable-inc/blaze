@@ -1282,6 +1282,36 @@ test "rust.names a printed path replaces only the directory it stands for" {
     try t.expectEqualStrings("src/main.rs", own);
 }
 
+test "rust.names file!() is the printed path wherever it stands, and an include starts at the real one" {
+    const t = std.testing;
+    const fixture = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "/a/app/src/text")) return "included";
+            if (!std.mem.eql(u8, file, "/a/app/src/lib.rs")) return error.FileNotFound;
+            return
+            \\#[rustc_builtin_macro] pub macro file(){}
+            \\#[rustc_builtin_macro] pub macro concat($($t:tt)*){}
+            \\#[rustc_builtin_macro] pub macro include_str($t:tt){}
+            \\const A:&str=file!(); const B:&str=concat!("<",file!()); const C:&str=concat!("<",include_str!("text"));
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "/a/app/src/lib.rs", .printed = .{ .dir = "/a/app", .as = "" }, .read = fixture.read, .edition = .rust2021 });
+    try t.expectEqual(0, c.faults().len);
+    for ([_]Str{ "\"src/lib.rs\"", "\"<src/lib.rs\"", "\"<included\"" }) |want| {
+        for (0..c.sources().len) |i| {
+            const v = c.view(@fromBackingInt(@as(u32, @intCast(i))));
+            if (v.tokens.tags.len == 2 and std.mem.eql(u8, v.word(0), want)) break;
+        } else return error.TestExpectedEqual;
+    }
+}
+
 test "rust.names an unresolved path names the segment that is not there, and an unstable module of another crate" {
     const t = std.testing;
     const fixture = struct {

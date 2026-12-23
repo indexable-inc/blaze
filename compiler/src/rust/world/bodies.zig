@@ -94,6 +94,7 @@ pub const Bodies = struct {
             // Each body that needs what is missing says so.
             else => {},
         };
+        try @import("associated.zig").all(&q, uses);
         for (c.rows.items(.kind), 0..) |kind, i| {
             const d = try Def.init(c.options.id, @intCast(i));
             switch (kind) {
@@ -276,7 +277,7 @@ pub const Bodies = struct {
 
     /// What one graph moves, ends and calls, in the order of a run without panics.
     fn graph(b: *Bodies, scratch: A, owner: u32, env: ?ty.Term, body: *const g.Body) !void {
-        for (try effects.walk(scratch, body)) |n| {
+        for (try effects.walk(scratch, body, null)) |n| {
             const block = body.blocks[n];
             const r = block.statements;
             for (body.statements[r.start..][0..r.len], body.statement_origins[r.start..][0..r.len]) |*s, at| switch (s.*) {
@@ -293,7 +294,7 @@ pub const Bodies = struct {
                         const callee = effects.direct(b.ts, x.callee);
                         try b.calls.append(b.a, .{
                             .owner = owner,
-                            .at = b.position(owner, block.origin.place.buffer, @backingInt(block.origin.token)),
+                            .at = b.position(owner, block.origin.place.buffer, @backingInt(b.operation(block.origin))),
                             .node = if (callee) |t| try b.effects.node(t, known) else null,
                             .why = if (callee) |t| try b.itemText(b.ts.get(t).fn_def.def) else if (x.callee == .constant) "assembly" else "a function pointer",
                         });
@@ -313,11 +314,16 @@ pub const Bodies = struct {
                     const end = if (v.tokens.tags[token] == .l_brace) v.mate(token) else token;
                     const at: hir.Origin = .{ .place = block.origin.place, .token = @fromBackingInt(end) };
                     try b.say(owner, .drop, at, what);
-                    if (env) |known| if (try b.effects.ending(scratch, t, known, if (x.shell) glue.End.shell else .whole)) |node| {
+                    if (env) |known| {
+                        const node: ?u32 = switch (try b.effects.ending(scratch, t, known, if (x.shell) glue.End.shell else .whole)) {
+                            .nothing => continue,
+                            .unknown => null,
+                            .node => |i| i,
+                        };
                         try b.calls.append(b.a, .{ .owner = owner, .at = b.position(owner, at.place.buffer, end), .node = node, .why = try std.fmt.allocPrint(b.a, "the end of {s}", .{try b.typeText(t)}) });
-                    };
+                    }
                 },
-                .assert => |x| if (env != null) try b.say(owner, .panics, block.origin, switch (x.message) {
+                .assert => |x| if (env != null) try b.say(owner, .panics, .{ .place = block.origin.place, .token = b.operation(block.origin) }, switch (x.message) {
                     .bounds => "index out of bounds",
                     .overflow => |op| try std.fmt.allocPrint(b.a, "overflow of {t}, where checked", .{op}),
                     .overflow_neg => "overflow of neg, where checked",
@@ -414,6 +420,15 @@ pub const Bodies = struct {
         h.final(&hash);
         if ((try b.said.getOrPut(b.a, std.mem.readInt(u128, hash[0..16], .little))).found_existing) return;
         try b.facts.append(b.a, .{ .owner = owner, .name = name, .at = place, .value = text, .turn = @intCast(b.facts.items.len) });
+    }
+
+    /// The word that does something: the name of a method or an operator. Else where the expression begins.
+    fn operation(b: *const Bodies, at: hir.Origin) @import("../syntax/tree.zig").Token {
+        return switch (b.o.c.ast(at.place.buffer).get(at.place.node)) {
+            .expr_method => |x| x.name,
+            inline .expr_binary, .expr_assign_op => |x| x.op_token,
+            else => at.token,
+        };
     }
 
     /// The bytes of a token in the text of `owner`. What a macro added stands at the call.
