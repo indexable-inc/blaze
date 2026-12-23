@@ -9,6 +9,7 @@ const T = ty.Term;
 const E = h.Expr;
 
 pub fn collect(c: anytype) !void {
+    if (comptime @typeInfo(@TypeOf(c.q)) != .pointer) return;
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return;
     if (c.b.edition != .blaze2027 or c.q.lang(.end) == null or !c.q.db.indexed) return;
     const owner = c.b.owner;
@@ -26,7 +27,14 @@ pub fn collect(c: anytype) !void {
         }
         walk.local = @fromBackingInt(index);
         walk.owed = false;
-        const live = try walk.expr(c, c.b.value, info.kind == .param or info.kind == .self, 0);
+        var input = info.kind == .self;
+        if (info.kind == .param) for (c.b.params) |p| {
+            if (try walk.binds(c, p, 0)) {
+                input = true;
+                break;
+            }
+        };
+        const live = try walk.expr(c, c.b.value, input, 0);
         if (!live and !walk.owed) continue;
         try include(c, &solver, err, info.origin, info.name);
     }
@@ -59,7 +67,10 @@ fn include(c: anytype, solver: anytype, err: T, origin: h.Origin, name: @import(
     } else if (c.q.lang(.from_residual)) |method| {
         if (result) |r| if (c.q.parent(method)) |tr| {
             const residual = try ts.make(.{ .adt = .{ .def = r, .args = try ts.list(&.{ .of(.ty, .never), .of(.ty, err) }) } });
-            if (try solver.selectImpl(tr, try ts.list(&.{ .of(.ty, output), .of(.ty, residual) })) != null) return;
+            if (c.q.lang(.Try)) |branch| {
+                if (try solver.selectImpl(branch, try ts.list(&.{.of(.ty, output)})) != null and
+                    try solver.selectImpl(tr, try ts.list(&.{ .of(.ty, output), .of(.ty, residual) })) != null) return;
+            }
         };
     }
     return c.add(.{ .origin = origin, .code = .end_error, .name = name, .a = err, .b = output });
@@ -68,11 +79,17 @@ fn include(c: anytype, solver: anytype, err: T, origin: h.Origin, name: @import(
 const Walk = struct {
     local: h.Local = undefined,
     owed: bool = false,
+    escapes: bool = false,
+    loop_input: bool = false,
     stack: std.ArrayList(Visit) = .empty,
 
-    fn binds(w: *Walk, c: anytype, pat: h.Pat) bool {
+    fn binds(w: *Walk, c: anytype, pat: h.Pat, depth: usize) error{BodyDepth}!bool {
+        if (depth >= @import("../../nesting.zig").limit) return error.BodyDepth;
         const p = c.b.pats[@backingInt(pat)];
-        return p == .bind and p.bind.local == w.local;
+        if (p == .bind and p.bind.local == w.local) return true;
+        var i: usize = 0;
+        while (c.b.part(pat, i)) |child| : (i += 1) if (try w.binds(c, child, depth + 1)) return true;
+        return false;
     }
 
     fn expr(w: *Walk, c: anytype, e: E, before: bool, depth: usize) anyerror!bool {
@@ -84,6 +101,28 @@ const Walk = struct {
         if (c.resolution[i] == .local and c.resolution[i].local == w.local)
             return before and c.adjust_at[i + 1] != 0;
         if (n == .borrow or n == .field or n == .index) return before;
+        if (n == .loop) {
+            const saved = w.escapes;
+            const input = w.loop_input;
+            defer {
+                w.escapes = saved;
+                w.loop_input = input;
+            }
+            w.escapes = false;
+            w.loop_input = before;
+            const next = try w.expr(c, n.loop.body, before, d);
+            if (next and !before) w.owed = true;
+            return w.escapes;
+        }
+        if (n == .continue_) {
+            if (before and !w.loop_input) w.owed = true;
+            return false;
+        }
+        if (n == .break_) {
+            const live = if (n.break_.value.unwrap()) |value| try w.expr(c, value, before, d) else before;
+            w.escapes = w.escapes or live;
+            return false;
+        }
         if (n == .assign) {
             const live = try w.expr(c, n.assign.rhs, before, d);
             const lhs = c.resolution[@backingInt(n.assign.lhs)];
@@ -97,8 +136,9 @@ const Walk = struct {
                 .item => {},
                 .expr => |x| live = try w.expr(c, x.value, live, d),
                 .let => |x| if (x.init.unwrap()) |init| {
-                    live = try w.expr(c, init, live, d);
-                    if (w.binds(c, x.pat)) live = true;
+                    if (c.b.pats[@backingInt(x.pat)] != .wild or c.resolution[@backingInt(init)] != .local)
+                        live = try w.expr(c, init, live, d);
+                    if (try w.binds(c, x.pat, d)) live = true;
                 },
             };
             if (n.block.tail.unwrap()) |tail| live = try w.expr(c, tail, live, d);
@@ -114,7 +154,7 @@ const Walk = struct {
             const live = try w.expr(c, n.match.value, before, d);
             var after = false;
             for (c.b.list(n.match.arms)) |arm| {
-                const remains = try w.expr(c, arm.body, live or w.binds(c, arm.pat), d);
+                const remains = try w.expr(c, arm.body, live or try w.binds(c, arm.pat, d), d);
                 after = after or remains;
             }
             return after;
