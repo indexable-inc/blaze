@@ -100,6 +100,23 @@ fn take(c: *C, base: V, offset: u32, size: u32) !V {
     return c.b.v128(.vsplat64, try repeated(c, try home.load(c.b), size), ssa.NONE);
 }
 
+/// Up to a register's bytes with their lanes in order from the first, whatever their number. It reads no byte past them.
+/// `take` repeats what it reads, so two pieces side by side would not be one run of lanes.
+fn gather(c: *C, base: V, offset: u32, size: u32) !V {
+    const first = piece(size);
+    if (first == size) return take(c, base, offset, size);
+    if (first == 8) return c.b.v128(.vlow_u64x2, try take(c, base, offset, 8), try gather(c, base, offset + 8, size - 8));
+    var word = try c.b.constU64(0);
+    var done: u32 = 0;
+    while (done < size) {
+        const n = piece(size - done);
+        const home: places.Home = .{ .base = base, .offset = offset + done, .size = @intCast(n) };
+        word = try c.b.bitOr(word, try c.b.shl(try home.load(c.b), try c.b.constU64(8 * done)));
+        done += n;
+    }
+    return c.b.v128(.vsplat64, word, ssa.NONE);
+}
+
 fn give(c: *C, base: V, offset: u32, size: u32, v: V) !void {
     if (size == registers.bytes) return c.b.store128(base, v, offset);
     const home: places.Home = .{ .base = base, .offset = offset, .size = @intCast(size) };
@@ -130,8 +147,8 @@ fn widen(c: *C, op: Op, k: @FieldType(Op.Kind, "widen"), base: V, from: V) !void
     const length = op.size / op.lane * width;
     var i: u32 = 0;
     while (i < length) {
-        const n = piece(length - i);
-        try all.append(c.b.allocator, try m.of(try take(c, from, i, n), k.from));
+        const n = @min(registers.bytes, length - i);
+        try all.append(c.b.allocator, try m.of(try gather(c, from, i, n), k.from));
         i += n;
     }
     while (width < op.lane) : (width *= 2) {

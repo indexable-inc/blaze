@@ -266,6 +266,7 @@ test "rust.ext_comptime field bounds reject the first failing field at the call"
 // The source of the values and the record are in a package that the loop's own package does not know, so only the
 // instance can find their impls. `S::Error` of a source with a lifetime makes the loans of the copies ask for them.
 const reader =
+    \\#[lang="panic_const_add_overflow"] fn over() -> ! { loop {} }
     \\pub enum Stop<E> { No, At(E) }
     \\pub trait Source { type Error; fn word(&mut self, out: &mut i32) -> Stop<Self::Error>; }
     \\pub trait Take { fn fill<S: Source>(&mut self, from: &mut S) -> Stop<S::Error>; }
