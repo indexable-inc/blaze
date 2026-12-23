@@ -54,7 +54,6 @@ use std::collections::VecDeque;
 use std::io::prelude::Write;
 use std::mem::ManuallyDrop;
 use std::panic::{self, AssertUnwindSafe, PanicHookInfo, catch_unwind};
-use std::path::PathBuf;
 use std::process::{self, Command, Termination};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -73,7 +72,6 @@ mod term;
 mod test_result;
 mod time;
 mod types;
-mod unchanged;
 
 #[cfg(test)]
 mod tests;
@@ -97,15 +95,10 @@ const SECONDARY_TEST_BENCH_BENCHMARKS_VAR: &str = "__RUST_TEST_BENCH_BENCHMARKS"
 // arguments and a vector of test_descs.
 pub fn test_main(args: &[String], tests: &[&TestDescAndFn]) -> ExitCode {
     let tests = TestList::new(tests, TestListOrder::Unsorted);
-    test_main_inner(args, tests, None, None)
+    test_main_inner(args, tests, None)
 }
 
-fn test_main_inner(
-    args: &[String],
-    tests: TestList<'_>,
-    options: Option<Options>,
-    log: Option<PathBuf>,
-) -> ExitCode {
+fn test_main_inner(args: &[String], tests: TestList<'_>, options: Option<Options>) -> ExitCode {
     let mut opts = match cli::parse_opts(args) {
         Some(Ok(o)) => o,
         Some(Err(msg)) => {
@@ -116,9 +109,6 @@ fn test_main_inner(
     };
     if let Some(options) = options {
         opts.options = options;
-    }
-    if log.is_some() {
-        opts.logfile = log;
     }
     if opts.list {
         if let Err(e) = console::list_tests_console(&opts, tests) {
@@ -185,19 +175,8 @@ pub fn test_main_env_args(tests: &[&TestDescAndFn]) -> ExitCode {
     // the entire test list (as that list could be big)!
     let args = env::args().collect::<Vec<_>>();
     // Tests are sorted by name at compile time by mk_tests_slice.
-    let Some(folder) = unchanged::folder() else {
-        return test_main_inner(&args, TestList::new(tests, TestListOrder::Sorted), None, None);
-    };
-    match unchanged::rest(&folder, tests) {
-        Ok(rest) => {
-            let tests = TestList::new(&rest, TestListOrder::Sorted);
-            test_main_inner(&args, tests, None, Some(folder.join("log")))
-        }
-        Err(e) => {
-            eprintln!("error: cannot read which tests are unchanged: {e}");
-            ERROR_EXIT_CODE.into()
-        }
-    }
+    let tests = TestList::new(tests, TestListOrder::Sorted);
+    test_main_inner(&args, tests, None)
 }
 
 /// A variant that takes the arguments from the command line.
@@ -256,7 +235,7 @@ pub fn test_main_env_args_abort(tests: &[&TestDescAndFn]) -> ExitCode {
     let args = env::args().collect::<Vec<_>>();
     // Tests are sorted by name at compile time by mk_tests_slice.
     let tests = TestList::new(tests, TestListOrder::Sorted);
-    test_main_inner(&args, tests, Some(Options::new().panic_abort(true)), None)
+    test_main_inner(&args, tests, Some(Options::new().panic_abort(true)))
 }
 
 /// Public API used by rustdoc to display the `total` and `compilation` times in the expected

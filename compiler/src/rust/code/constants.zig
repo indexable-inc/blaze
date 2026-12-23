@@ -16,7 +16,6 @@ const memory = @import("memory.zig");
 const dispatch = @import("dispatch.zig");
 const virtual = @import("virtual.zig");
 const A = std.mem.Allocator;
-const Span = @import("../mono/footprint.zig").Span;
 const Literal = @FieldType(@FieldType(g.Constant, "value"), "bytes");
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
 const Contents = memory.Memory.Contents;
@@ -133,6 +132,42 @@ const ThreadLocal = struct {
     initial: ImageId,
     /// Its position in `Pool.thread_images`, which is its number in the module.
     number: u32,
+};
+
+/// A piece of the module's data that belongs together. Whoever has an address in it can read all of it.
+pub const Span = struct {
+    at: u32,
+    len: u32,
+    global: bool,
+    kind: Kind,
+    /// The static that it is.
+    def: ids.Def = ids.Def.none,
+
+    pub const Kind = enum {
+        data,
+        /// The program can write to it, so tests can see each other through it.
+        shared,
+        /// Each thread has its own, and so each test.
+        thread,
+        /// What `Location::caller` gives. Every line above moves it.
+        location,
+    };
+
+    pub fn less(_: void, x: Span, y: Span) bool {
+        if (x.global != y.global) return y.global;
+        if (x.at != y.at) return x.at < y.at;
+        // The one that says the most is the last, which `Graph.span` finds.
+        if (x.len != y.len) return x.len < y.len;
+        return @backingInt(order(x.kind)) < @backingInt(order(y.kind));
+    }
+    fn order(k: Kind) enum(u2) { location, data, thread, shared } {
+        return switch (k) {
+            .location => .location,
+            .data => .data,
+            .thread => .thread,
+            .shared => .shared,
+        };
+    }
 };
 
 pub const Pool = struct {

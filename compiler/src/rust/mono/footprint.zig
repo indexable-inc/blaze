@@ -22,48 +22,14 @@ pub const Key = [16]u8;
 /// `outside`: why it has to run every time.
 pub const Test = struct { path: S, key: Key, outside: ?S };
 
-/// A piece of the module's data that belongs together. Whoever has an address in it can read all of it.
-pub const Span = struct {
-    at: u32,
-    len: u32,
-    global: bool,
-    kind: Kind,
-    /// The static that it is.
-    def: Def = Def.none,
-
-    pub const Kind = enum {
-        data,
-        /// The program can write to it, so tests can see each other through it.
-        shared,
-        /// Each thread has its own, and so each test.
-        thread,
-        /// What `Location::caller` gives. Every line above moves it.
-        location,
-    };
-
-    pub fn less(_: void, x: Span, y: Span) bool {
-        if (x.global != y.global) return y.global;
-        if (x.at != y.at) return x.at < y.at;
-        // The one that says the most is the last, which `Graph.span` finds.
-        if (x.len != y.len) return x.len < y.len;
-        return @backingInt(order(x.kind)) < @backingInt(order(y.kind));
-    }
-    fn order(k: Kind) enum(u2) { location, data, thread, shared } {
-        return switch (k) {
-            .location => .location,
-            .data => .data,
-            .thread => .thread,
-            .shared => .shared,
-        };
-    }
-};
+pub const Span = @import("../code/constants.zig").Span;
 
 /// Functions of the library that take no code of the program but by an argument, and do nothing that a passing test can see.
 const closed = [_]S{
-    "std::panicking::panic_with_hook", "std::panicking::resume_unwind", "std::panicking::rust_panic", "std::panicking::panicking",
-    "std::panicking::panic_count::increase", "std::panicking::panic_count::decrease", "std::panicking::panic_count::get_count", "std::panicking::panic_count::count_is_zero",
-    "std::panicking::panic_count::is_zero_slow_path", "std::panicking::panic_count::finished_panic_hook", "std::panicking::catch_unwind::cleanup", "std::io::stdio::_print",
-    "std::io::stdio::_eprint", "std::alloc::rust_oom", "std::alloc::default_alloc_error_hook", "std::process::abort",
+    "std::panicking::panic_with_hook",                "std::panicking::resume_unwind",                    "std::panicking::rust_panic",             "std::panicking::panicking",
+    "std::panicking::panic_count::increase",          "std::panicking::panic_count::decrease",            "std::panicking::panic_count::get_count", "std::panicking::panic_count::count_is_zero",
+    "std::panicking::panic_count::is_zero_slow_path", "std::panicking::panic_count::finished_panic_hook", "std::panicking::catch_unwind::cleanup",  "std::io::stdio::_print",
+    "std::io::stdio::_eprint",                        "std::alloc::rust_oom",                             "std::alloc::default_alloc_error_hook",   "std::process::abort",
 };
 
 /// C functions whose answer depends on their arguments and the memory behind them alone, on one version of the system.
