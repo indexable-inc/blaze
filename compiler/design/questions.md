@@ -77,20 +77,24 @@ caller allocator. Resolve yesterday and branch names once at query start.
 `project.test().take(1).explain()` plans the row operations without invoking
 the project test runner. The compiler-side `Table.where(.{ .target = id })`
 selects a posting list. Call `explain()` on that query to see its choice.
-A plain borrowed slice has no index and reports a scan.
+A plain borrowed slice has no index and reports a scan. For a saved
+`world --facts` answer from facttable, use `Table.fromWorld(a, bytes)` only
+after the producer has finished successfully. An unread record fails the
+load. The input does not certify which crates were included. Keep scope
+and configuration with the pinned revision.
 
 `Calls.recheck` uses the store's proposal walk. Each growing round adds
 a previously absent identity. A round with no addition ends the walk.
-Insufficient scratch returns an error. For general recursive rules on
-`codex/delta`, use positive reachability and a finite round limit including
-the final stable round. For example, over (caller, callee) pairs:
+Insufficient scratch returns an error. For general recursive rules use
+the positive reachability engine from `codex/delta` and a finite round
+limit including the final stable round. For example, over call edges:
 
 ```rust
-records(edges).fix(a, rounds, |calls, reached| {
-    let direct = calls.filter(|e| e.1 == id)?.map(|e| e.0)?;
-    direct.union(&calls.join(reached, |e, f| (e.1 == *f).then_some(e.0))?)
-})
+let rows = row_delta::collect(records(edges), a, |e| (e.caller, e.dependency))?;
+let mut watch = row_delta::callers(id, rounds).keep(a);
+let initial = watch.apply(rows.rows())?;
 ```
 
-The delta example needs that branch's rows API. Budget exhaustion is
-incomplete. Never publish the partial frontier as an answer.
+See [retaining an answer](/packages/row-delta/README.md) for deletions.
+Budget exhaustion is incomplete. Never publish the partial frontier as
+an answer.
