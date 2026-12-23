@@ -948,4 +948,238 @@ test "rust.ownership a returned value widens through Try on either exit" {
         \\fn f()->i32 { score(get(true)) + score(get(false)) }
     ++ entry;
     try programs.expectAcross(library, source, .{ .rust2024, .blaze2027 }, 37);
+pub const ending = base ++
+    \\impl<T:PointeeSized> Duplicable for *mut T {}
+    \\#[lang="end"] pub trait End: Sized {
+    \\    #[lang="end_error"] type Error = !;
+    \\    #[lang="end_fn"] fn end(self)->Result<(),Self::Error>;
+    \\    #[lang="abandon"] fn abandon(self);
+    \\}
+    \\pub enum Route<B,C> { #[lang="Break"] Stop(B), #[lang="Continue"] Go(C) }
+    \\#[lang="Try"] pub trait Try {
+    \\    type Output;
+    \\    type Residual;
+    \\    #[lang="branch"] fn branch(self)->Route<Self::Residual,Self::Output>;
+    \\    #[lang="from_output"] fn from_output(x:Self::Output)->Self;
+    \\}
+    \\pub trait Recover<R> { #[lang="from_residual"] fn recover(r:R)->Self; }
+    \\impl<T,E> Try for Result<T,E> {
+    \\    type Output=T;
+    \\    type Residual=Result<!,E>;
+    \\    fn branch(self)->Route<Result<!,E>,T> {
+    \\        match self { Ok(x)=>Route::Go(x), Err(e)=>Route::Stop(Err(e)) }
+    \\    }
+    \\    fn from_output(x:T)->Self { Ok(x) }
+    \\}
+    \\impl<T,E> Recover<Result<!,E>> for Result<T,E> {
+    \\    fn recover(r:Result<!,E>)->Self { match r { Err(e)=>Err(e), Ok(x)=>x } }
+    \\}
+    \\pub fn record(p:*mut i32,d:i32) { unsafe { *p=*p*10+d; } }
+    \\
+;
+
+// Each digit identifies a call. Abandon adds five to distinguish it from end.
+pub const guard = imports ++
+    \\struct Guard(*mut i32,i32,bool);
+    \\impl End for Guard {
+    \\    type Error=i32;
+    \\    fn end(move self)->Result<(),i32> {
+    \\        record(self.0,self.1);
+    \\        if self.2 { Err(self.1) } else { Ok(()) }
+    \\    }
+    \\    fn abandon(move self) { record(self.0,sum(self.1,5)); }
+    \\}
+    \\
+;
+
+test "rust.ownership End runs once on each exit and the first error wins" {
+    const start = guard ++ "fn work(move p:*mut i32,move take:bool)->Result<(),i32>{";
+    const finish = "} fn f()->i32{let mut n=0; let p=&raw mut n; ";
+    const read = "match move work(p,true){Ok(())=>n,Err(e)=>{record(p,e);n}}}" ++ entry;
+    var rows: programs.Rows = .{};
+    inline for (.{
+        .{ "let a=Guard(p,1,false); let b=Guard(p,2,false); Ok(())", 21 },
+        .{ "let a=Guard(p,1,false); {let b=Guard(p,2,false);} record(p,3); return Ok(());", 231 },
+        .{ "let a=Guard(p,1,true); let b=Guard(p,2,true); return Ok(());", 262 },
+        .{ "let a=Guard(p,1,true); let b=Guard(p,2,true); Err(4)", 764 },
+        .{ "let a=Guard(p,1,true); let b=Guard(p,2,true); b.end()?; record(p,3); Ok(())", 262 },
+        .{ "let a=Guard(p,1,false); a.end()?; record(p,2); Ok(())", 12 },
+        .{ "let a=Guard(p,1,false); loop {let b=Guard(p,2,false); break;} record(p,3); Ok(())", 231 },
+        .{ "let mut go=true; loop {let a=Guard(p,1,false); if go {go=false;continue;} record(p,2);break;} Ok(())", 121 },
+        .{ "let mut a=Guard(p,1,false); a=Guard(p,2,false); record(p,3); Ok(())", 132 },
+        .{ "let mut a=Guard(p,1,true); a=Guard(p,2,false); record(p,3); Ok(())", 171 },
+    }) |case| rows.check(programs.expectAcross(ending, start ++ case[0] ++ finish ++ read, .{ .rust2024, .blaze2027 }, case[1]));
+    rows.check(programs.expectAcross(ending, start ++
+        "let a=Guard(p,1,false); if take {let b=a; b.end()?;} record(p,2); Ok(())" ++ finish ++
+        "let _x=work(p,false);" ++ read, .{ .rust2024, .blaze2027 }, 2112));
+    try rows.end();
+}
+
+test "rust.ownership a failed End abandons the value already made for return" {
+    try programs.expectAcross(ending, guard ++
+        \\fn make(move p:*mut i32)->Guard { record(p,3); Guard(p,2,false) }
+        \\fn work(move p:*mut i32)->Result<Guard,i32> {
+        \\    let a=Guard(p,1,true);
+        \\    return Ok(make(p));
+        \\}
+        \\fn f()->i32 {
+        \\    let mut n=0;
+        \\    match move work(&raw mut n) { Ok(g)=>{g.abandon();0}, Err(e)=>{record(&raw mut n,e);n} }
+        \\}
+    ++ entry, .{ .rust2024, .blaze2027 }, 3171);
+}
+
+test "rust.ownership End uses Try on a user return type" {
+    const library = ending ++
+        \\pub enum Exit { Done, Lost(i32) }
+        \\impl Try for Exit {
+        \\    type Output=();
+        \\    type Residual=Result<!,i32>;
+        \\    fn branch(self)->Route<Result<!,i32>,()> {
+        \\        match self { Exit::Done=>Route::Go(()), Exit::Lost(e)=>Route::Stop(Err(e)) }
+        \\    }
+        \\    fn from_output(_:())->Self { Exit::Done }
+        \\}
+        \\impl Recover<Result<!,i32>> for Exit {
+        \\    fn recover(r:Result<!,i32>)->Self { match r { Err(e)=>Exit::Lost(e), Ok(x)=>x } }
+        \\}
+    ;
+    try programs.expectAcross(library, guard ++
+        \\fn work(move p:*mut i32)->Exit { let a=Guard(p,1,true); Exit::Lost(4) }
+        \\fn f()->i32 {
+        \\    let mut n=0;
+        \\    match move work(&raw mut n) { Exit::Done=>0, Exit::Lost(e)=>{record(&raw mut n,e);n} }
+        \\}
+    ++ entry, .{ .rust2024, .blaze2027 }, 64);
+}
+
+test "rust.ownership End errors join the inferred set and must fit a written set" {
+    const check = @import("solve.zig").checkIn;
+    const defs =
+        \\#[lang="sized"] trait Sized {}
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="drop"] trait Drop {}
+        \\#[lang="error_union"] struct U<M>(M);
+        \\enum Result<T,E> { #[lang="Ok"] Ok(T), #[lang="Err"] Err(E) }
+        \\#[lang="end"] trait End {
+        \\    #[lang="end_error"] type Error=!;
+        \\    #[lang="end_fn"] fn end(move self)->Result<(),Self::Error>;
+        \\    #[lang="abandon"] fn abandon(move self);
+        \\}
+        \\struct Read; struct Write; struct Close; struct Handle;
+        \\impl End for Handle {
+        \\    type Error=Close;
+        \\    fn end(move self)->Result<(),Close>{ Result::Err(Close) }
+        \\    fn abandon(move self){}
+        \\}
+        \\fn yes()->bool{true}
+        \\
+    ;
+    inline for (.{
+        "fn f(){ let h=Handle; }",
+        "fn f()->Result<(),Read|Write>{ let h=Handle; Result::Ok(()) }",
+    }) |body| try std.testing.expectEqual(.end_error, try check(.blaze2027, body ++ defs));
+    inline for (.{
+        "fn f()->Result<(),Read|Close>{ let h=Handle; Result::Ok(()) }",
+        "fn f(){ let h=Handle; match move h.end(){ Result::Err(_)=>{},Result::Ok(())=>{} } }",
+        "fn f()->Handle{ let h=Handle; h }",
+        "fn caller(){ let _:Result<(),Read|Close>=f(); } fn f()->Result<(),_>{ let h=Handle; if yes(){return Result::Err(Read);} Result::Ok(()) }",
+    }) |body| try std.testing.expectEqual(null, try check(.blaze2027, body ++ defs));
+}
+
+test "rust.ownership infallible End has the Drop graph including unwind edges" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try rust.session.Session.init(a, &.{});
+    var product: rust.mono.Product = .{};
+    const dep = try rust.compile.add(&session, ending, &product, .rust2024, &.{});
+    const src =
+        \\fn dropping() { let a=D; let b=D; }
+        \\fn ending_both() { let a=E; let b=E; }
+        \\struct D;
+        \\impl dep::Drop for D { fn drop(mut self) {} }
+        \\struct E;
+        \\impl dep::End for E {
+        \\    type Error=!;
+        \\    fn end(move self)->dep::Result<(),!>{ dep::Ok(()) }
+        \\    fn abandon(move self){}
+        \\}
+    ;
+    const c = try rust.compile.add(&session, src, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
+    var db = try session.queries(1);
+    var q = db.worker(a, 0);
+    q.current = c.options.id;
+    try q.buildIndex();
+    const local = try a.create(rust.ty.Types.Local);
+    try local.init(a);
+    const ts: rust.ty.Types = .{ .global = db.types.global, .local = local };
+    var cache: rust.flow.Cache = .{};
+    var graphs: [2]rust.graph.Body = undefined;
+    for (&graphs, c.children(c.table.root)[0..2]) |*graph, d| {
+        const h = try rust.body.lower(a, c, d, c.symbols);
+        const typed = try rust.body.check(a, ts, &q, &h);
+        const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &typed, typed.expr_ty[@backingInt(h.value)], .blaze2027, true);
+        try std.testing.expect(result == .body);
+        graph.* = result.body;
+    }
+    try std.testing.expectEqual(graphs[0].blocks.len, graphs[1].blocks.len);
+    var calls: usize = 0;
+    for (graphs[0].blocks, graphs[1].blocks) |left, right| {
+        try std.testing.expectEqual(left.cleanup, right.cleanup);
+        const other = right.terminator;
+        if (left.terminator == .drop) {
+            calls += 1;
+            const drop = left.terminator.drop;
+            try std.testing.expect(other == .call);
+            const callee = ts.get(other.call.callee.constant.ty).fn_def.def;
+            try std.testing.expect(callee == (if (left.cleanup) q.lang(.abandon) else q.lang(.end_fn)));
+            try std.testing.expectEqual(drop.target, other.call.target orelse return error.MissingSuccessor);
+            try std.testing.expectEqualDeep(drop.unwind, other.call.unwind);
+        } else try std.testing.expectEqualDeep(left.terminator, other);
+    }
+    try std.testing.expect(calls >= 2);
+}
+
+test "rust.ownership End after a wait can fail the async body" {
+    const library = ending ++
+        \\#[lang="pin"] pub struct Pin<P>(P);
+        \\#[lang="Context"] pub struct Cx<'a>(&'a i32);
+        \\pub enum Poll<T>{#[lang="Ready"] Ready(T),#[lang="Pending"] Pending}
+        \\#[lang="future_trait"] pub trait Future {
+        \\    #[lang="future_output"] type Output;
+        \\    #[lang="poll"] fn poll(self:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<Self::Output>;
+        \\}
+        \\pub trait Into {
+        \\    type Output;
+        \\    type IntoFuture:Future<Output=Self::Output>;
+        \\    #[lang="into_future"] fn into_future(self)->Self::IntoFuture;
+        \\}
+        \\impl<F:Future> Into for F { type Output=F::Output; type IntoFuture=F; fn into_future(self)->F{self} }
+        \\#[lang="panic_const_async_fn_resumed"] fn again()->!{loop{}}
+        \\#[lang="panic_const_async_fn_resumed_panic"] fn after()->!{loop{}}
+        \\pub struct Wait(pub bool);
+        \\impl Future for Wait {
+        \\    type Output=();
+        \\    fn poll(self:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<()> {
+        \\        if self.0.0 { self.0.0=false; Poll::Pending } else { Poll::Ready(()) }
+        \\    }
+        \\}
+        \\pub fn run<F:Future>(mut f:F)->F::Output {
+        \\    let n=0;
+        \\    loop { match F::poll(Pin(&mut f),&mut Cx(&n)) { Poll::Ready(x)=>break x, Poll::Pending=>{} } }
+        \\}
+    ;
+    try programs.expectAcross(library, guard ++
+        \\async fn work(move p:*mut i32)->Result<(),i32> {
+        \\    let a=Guard(p,1,true);
+        \\    Wait(true).await;
+        \\    record(p,3);
+        \\    Ok(())
+        \\}
+        \\fn f()->i32 {
+        \\    let mut n=0;
+        \\    match move run(work(&raw mut n)) { Ok(())=>0, Err(e)=>{record(&raw mut n,e);n} }
+        \\}
+    ++ entry, .{ .rust2024, .blaze2027 }, 311);
 }

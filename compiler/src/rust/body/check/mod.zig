@@ -346,7 +346,10 @@ pub fn Context(comptime Q: type) type {
             // What stays open may only be so because of what is wrong.
             if (c.failures.items.len != 0) return;
             try c.closeAll();
-            if (c.leaving != null) return calls.solve(c, false);
+            if (c.leaving != null) {
+                try calls.solve(c, false);
+                return @import("ending.zig").collect(c);
+            }
             for (c.b.contracts) |clause| if (clause.ensures) {
                 const e = clause.condition;
                 const def = c.b.exprs[@backingInt(e)].closure.def;
@@ -363,6 +366,7 @@ pub fn Context(comptime Q: type) type {
                 }
             };
             try c.writeback();
+            try @import("ending.zig").collect(c);
         }
 
         fn closeAll(c: *C) anyerror!void {

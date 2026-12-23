@@ -73,7 +73,7 @@ fn onceSafe(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed,
     };
 }
 
-const Visit = struct {
+pub const Visit = struct {
     e: hir.Expr,
     grant: hazard.Set,
     use: enum { read, raw_address, write } = .read,
@@ -87,7 +87,7 @@ const Visit = struct {
     }
 
     /// `skip` passes over a block that grants everything.
-    fn children(v: Visit, a: A, b: *const hir.Body, stack: *std.ArrayList(Visit), skip: bool) !void {
+    pub fn children(v: Visit, a: A, b: *const hir.Body, stack: *std.ArrayList(Visit), skip: bool) !void {
         switch (b.exprs[@backingInt(v.e)]) {
             .lit, .path, .local, .continue_, .const_block, .offset_of, .zero_sized => {},
             .block => |x| {

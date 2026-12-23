@@ -23,11 +23,29 @@ pub fn effects(a: A, q: *Worker, d: Def) !S {
     try local.init(backing);
     defer local.deinit();
     var cache: types.solve.Cache = .{};
-    const found = try world.signatureOf(backing, q, .{ .global = q.types.global, .local = &local }, &cache, try q.typeOf(d), d, null);
-    return row(a, found);
+    const ts: ty.Types = .{ .global = q.types.global, .local = &local };
+    const found = try world.signatureOf(backing, q, ts, &cache, try q.typeOf(d), d, null);
+    var exits: std.Io.Writer.Allocating = .init(a);
+    const show = @import("../rust/types/show.zig");
+    for (found.exits, 0..) |x, i| {
+        const w = &exits.writer;
+        if (i != 0) try w.writeAll(", ");
+        try w.writeAll(if (x.failure == null) "abandon " else "end ");
+        if (x.name != .empty) try w.print("{s}: ", .{q.text(x.name)});
+        try show.write(w, ts, q, x.value);
+        if (x.failure) |failure| {
+            try w.writeAll(" -> ");
+            try show.write(w, ts, q, failure);
+        }
+    }
+    return withExits(a, found, exits.written());
 }
 
 fn row(a: A, sig: world.Signature) !S {
+    return withExits(a, sig, "");
+}
+
+fn withExits(a: A, sig: world.Signature, exits: S) !S {
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
     try w.writeByte('{');
@@ -36,6 +54,10 @@ fn row(a: A, sig: world.Signature) !S {
         if (sig.bits & effect.bit(e) == 0) continue;
         try w.writeAll(sep);
         try w.writeAll(effect.word(e));
+        sep = ", ";
+    }
+    if (exits.len != 0) {
+        try w.print("{s}{s}", .{ sep, exits });
         sep = ", ";
     }
     if (sig.unknown) try w.print("{s}?", .{sep});
@@ -68,4 +90,5 @@ test "rust.sig prints unique effects and distinguishes an unknown call from an e
     try t.expectEqualStrings("{}", try row(a, .from(.{}, 0)));
     try t.expectEqualStrings("{?}", try row(a, .from(.{ .perhaps = world.all }, 0)));
     try t.expectEqualStrings("{alloc, io}", try row(a, .from(.{ .yes = world.bit(.network) | world.bit(.allocates) | world.bit(.files) }, 0)));
+    try t.expectEqualStrings("{io, end f: File -> Lost, abandon f: File, ?}", try withExits(a, .from(.{ .yes = world.bit(.files), .perhaps = world.bit(.clock) }, 0), "end f: File -> Lost, abandon f: File"));
 }

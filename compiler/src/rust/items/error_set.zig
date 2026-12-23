@@ -12,8 +12,8 @@ const query = @import("../types/query.zig");
 const Def = ids.Def;
 const Error = query.Error;
 
-/// The `_`, where the function `d` leaves its errors to its body.
-pub fn hole(q: anytype, d: Def) Error!?tree.Index {
+/// The error argument of the return type, including a written set.
+pub fn argument(q: anytype, d: Def) ?struct { path: tree.Index, arg: tree.Index } {
     const n = q.node(d);
     if (n != .item_fn) return null;
     const src = q.source(d);
@@ -29,16 +29,28 @@ pub fn hole(q: anytype, d: Def) Error!?tree.Index {
     const given = tr.as(.segment, segments[segments.len - 1]).args;
     if (given == .none or tr.tag(given) != .angle_args) return null;
     const args = tr.list(tr.as(.angle_args, given).args);
-    if (args.len != 2 or tr.tag(args[1]) != .ty_infer) return null;
-    if (!src.tokens.editionAt(@backingInt(tr.token(args[1]))).isBlaze()) return null;
+    if (args.len != 2) return null;
+    return .{ .path = path, .arg = args[1] };
+}
+
+/// The `_`, where the function `d` leaves its errors to its body.
+pub fn hole(q: anytype, d: Def) Error!?tree.Index {
+    const info = argument(q, d) orelse return null;
+    const arg = info.arg;
+    const path = info.path;
+    const src = q.source(d);
+    const tr = &src.tree;
+    if (tr.tag(arg) != .ty_infer) return null;
+    const f = q.node(d).item_fn;
+    if (!src.tokens.editionAt(@backingInt(tr.token(arg))).isBlaze()) return null;
     const named = q.path(d, path) orelse return null;
     if (named.unresolved != 0 or named.res != .def or named.res.def != result(q) orelse return null) return null;
     const owner = q.parent(d);
     if (f.body == .none or owner != null and q.kind(owner.?) == .foreign_mod)
-        return q.failAt(d, args[1], "E0121 this function has no body here that says its errors: write them in place of `_`");
+        return q.failAt(d, arg, "E0121 this function has no body here that says its errors: write them in place of `_`");
     if (@import("lower.zig").ofTrait(q, d))
-        return q.failAt(d, args[1], "E0121 who calls a trait's method does not know which body runs: write its errors in place of `_`");
-    return args[1];
+        return q.failAt(d, arg, "E0121 who calls a trait's method does not know which body runs: write its errors in place of `_`");
+    return arg;
 }
 
 /// The enum whose variants are `Ok` and `Err`.
