@@ -19,6 +19,7 @@ const Scripts = @import("scripts.zig").Command;
 pub const ScriptInputs = @import("../rust/host/script_inputs.zig").Report;
 const checker = @import("../rust/check.zig");
 const session = @import("../rust/session.zig");
+const test_folders = @import("test_folders.zig");
 const names = @import("../rust/names/crate.zig");
 const verdicts = @import("verdicts.zig");
 const instances = @import("instances.zig");
@@ -1435,8 +1436,20 @@ pub fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, 
             const folder = try passed.room(a, io, file);
             defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
             try passed.tell(a, io, file, p, folder, &retries);
+            const unit = try testedUnit(a, made, file);
+            // Compiled into the program, so it has one place, and `guard` keeps another run of it away.
+            var target: ?test_folders.Target = null;
+            defer if (target) |*t| t.close(io);
+            var writes: std.ArrayList(S) = .empty;
+            if (unit) |u| {
+                try writes.appendSlice(a, u.package.test_writes.paths);
+                if (u.target.kind == .@"test") if (test_folders.Target.open(a, io, u.package.dir, u.target.name)) |made_now| {
+                    target = made_now;
+                    try writes.append(a, made_now.path);
+                } else |err| try w.print("CARGO_TARGET_TMPDIR of {s} is not made, because `target/blaze/tmp` in the package is reached through a link or cannot be written: {t}\n", .{ u.target.name, err });
+            }
             const launch = now();
-            var may: confined.May = .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .deadline = asked.trial, .input = if (asked.trial != null) "" else if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
+            var may: confined.May = .{ .package = if (made.alone) null else made.dir, .write = writes.items, .refusal = if (unit) |u| refusalOf(u) else null, .keep = if (unit) |u| u.edition == .blaze2027 else false, .test_of = made.started, .told = folder, .quiet = asked.quiet, .deadline = asked.trial, .input = if (asked.trial != null) "" else if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
             var captured: S = "";
             if (asked.trial == null and !made.alone and asked.build.goal != .size and Target.host == .aarch64_macos) may.sample_report = &captured;
             if (inventory != null and asked.capture == null and !asked.quiet) may.output = Io.File.stderr();
@@ -1475,6 +1488,24 @@ pub fn runSuites(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, 
     }
     if (sampled.items.len != 0) saveSamples(io, made.dir, "test-samples", sampled.items) catch {};
     return status;
+}
+
+/// The unit that a test program is of. Null for a file alone.
+fn testedUnit(a: A, made: Made, file: S) !?*const project.Unit {
+    const plan = made.plan orelse return null;
+    if (made.alone) return null;
+    const base = std.fs.path.basename(file);
+    const name = std.mem.cutSuffix(u8, base, ".exe") orelse base;
+    for (plan.units) |*u| if (u.harness and std.mem.eql(u8, name, try testsOf(a, u.target))) return u;
+    return null;
+}
+
+fn refusalOf(u: *const project.Unit) confined.Refusal {
+    const root = u.package.test_writes.root;
+    return if (u.package.test_writes.project)
+        .{ .root = root, .before = "`test_writes: [\"", .after = "\"]` in its package.bl" }
+    else
+        .{ .root = root, .before = "`test-writes = [\"", .after = "\"]` below `[package.metadata.blaze]` in its Cargo.toml" };
 }
 
 /// Runs a test program with its output in files of `folder`, and hands it on when the program has ended.
@@ -1656,7 +1687,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     const audit_caps = o.result != null or o.limits.len != 0 or o.caps_default != null;
     const from: From = if (o.source_root) |root| .{ .shared_source = root } else if (lib == null and o.output == null and optimization.map == null and optimization.inventory == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
-        if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
+        if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules, .plan = built.test_plan };
         return .{ .status = try loadFailure(a, w, o.rows, "built", o.dir, err) };
     };
     errdefer if (l.library) |x| done(x, w, false);
@@ -3635,6 +3666,112 @@ test "rust.check tests run again after a bare atomic spin loses the fixed world"
         try t.expectEqual(0, try runMade(a, t.io, made, .{ .quiet = true }, &.{}, &out.writer));
     }
     try trial.runs(made, &.{"spin"});
+}
+
+test "rust.check a test program has empty folders of its own, and a refused write is explained" {
+    var arena: Arena = .init(general);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = std.testing;
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    const dir = trial.tmp.dir;
+    for ([_]S{ "app/tests", "shared/made", "shared/not", ".git" }) |path| try dir.createDirPath(t.io, path);
+    try dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['app']\nresolver='2'\n" });
+    try dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data =
+        \\[package]
+        \\name='app'
+        \\version='1.0.0'
+        \\edition='2024'
+        \\[package.metadata.blaze]
+        \\test-writes=['shared/made']
+    });
+    try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}\n" });
+    // The first is in a world of its own. A program that the second one starts sees the folders too.
+    try dir.writeFile(t.io, .{ .sub_path = "app/tests/folders.rs", .data =
+        \\use std::{env, fs, path::Path, process::Command};
+        \\const NAMES: [&str; 6] = ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"];
+        \\fn used(dir: &Path) {
+        \\    assert_eq!(fs::read_dir(dir).unwrap().count(), 0, "{}", dir.display());
+        \\    fs::create_dir_all(dir.join("a/b")).unwrap();
+        \\    fs::write(dir.join("a/b/left"), "x").unwrap();
+        \\}
+        \\fn all() {
+        \\    for name in NAMES { used(Path::new(&env::var_os(name).expect(name))); }
+        \\}
+        \\#[test] fn folders_fixed() { all(); }
+        \\#[test] fn folders_free() {
+        \\    all();
+        \\    assert!(Command::new("/bin/sh").arg("-c").arg("cat ~/a/b/left && cat \"$XDG_CACHE_HOME/a/b/left\"").status().unwrap().success());
+        \\}
+        \\#[test] fn folders_target() { used(Path::new(env!("CARGO_TARGET_TMPDIR"))); }
+        \\#[test] fn folders_declared() { fs::write("../shared/made/x", "x").unwrap(); fs::write("made", "x").unwrap(); }
+        \\#[test] fn refused_shared() { fs::write("../shared/not/x", "x").unwrap(); }
+        \\#[test] fn refused_dir() { fs::create_dir("../shared/not/dir").unwrap(); }
+        \\#[test] fn refused_hidden() { fs::write("../.git/config", "x").unwrap(); }
+        \\#[test] fn refused_outside() { fs::write("../../outside", "x").unwrap(); }
+        \\#[test] fn refused_thread() { std::thread::spawn(|| fs::remove_dir("../shared/not").unwrap()).join().unwrap(); }
+    });
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    const made = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, made.status);
+    try t.expectEqual(1, made.programs.len);
+    // The second run finds nothing of the first one.
+    for (0..2) |_| {
+        try t.expectEqual(0, try runMade(a, t.io, made, .{ .capture = &out.writer, .rerun = true }, &.{"folders_"}, &out.writer));
+        try t.expectError(error.FileNotFound, dir.access(t.io, "app/target/blaze/tmp/folders", .{}));
+        for ([_]S{ "shared/made/x", "app/made" }) |file| try dir.deleteFile(t.io, file);
+    }
+    const root = std.fs.path.dirname(trial.dir).?;
+    const allow = "note: if the tests of this package have to write there, say `test-writes = [\"shared/not\"]` below `[package.metadata.blaze]` in its Cargo.toml";
+    inline for (.{
+        .{ "refused_shared", "error: the test `refused_shared` may not write {s}/shared/not/x\n", allow },
+        .{ "refused_dir", "error: the test `refused_dir` may not write {s}/shared/not/dir\n", allow },
+        .{ "refused_hidden", "error: the test `refused_hidden` may not write {s}/.git/config\n", "note: it is hidden, and nothing in a manifest can allow it" },
+        .{ "refused_outside", "error: the test `refused_outside` may not write ", "note: this lies outside the workspace, and nothing in a manifest can allow it" },
+        .{ "refused_thread", "error: a thread of the test may not write {s}/shared/not\n", "`test-writes = [\"shared\"]`" },
+    }) |case| for ([_]S{ "--test-threads=1", "--test-threads=2" }) |threads| {
+        out.clearRetainingCapacity();
+        try t.expectEqual(101, try runMade(a, t.io, made, .{ .capture = &out.writer }, &.{ case[0], threads }, &out.writer));
+        const first = if (comptime std.mem.find(u8, case[1], "{s}") != null) try std.fmt.allocPrint(a, case[1], .{root}) else case[1];
+        for ([_]S{ first, case[2], "note: it may write in its own temporary, home, cache, data, config and state folders, which its variables name, and in its package\n" }) |words| try t.expect(std.mem.find(u8, out.written(), words) != null);
+    };
+    for ([_]S{ "shared/not/x", ".git/config", "../outside" }) |file| try t.expectError(error.FileNotFound, dir.access(t.io, file, .{}));
+}
+
+test "rust.check tests only read the source of a blaze-2027 package, and write where package.bl says" {
+    var arena: Arena = .init(general);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = std.testing;
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    const dir = trial.tmp.dir;
+    for ([_]S{ "p/packages/app/src", "p/packages/app/tests", "p/out" }) |path| try dir.createDirPath(t.io, path);
+    for ([_][2]S{
+        .{ "p/project.bl", "license: \"MIT\"" },
+        .{ "p/packages/app/package.bl", "test_writes: [\"out\"]" },
+        .{ "p/packages/app/src/lib.bl", "pub fn one() -> i32 { 1 }\n" },
+        .{
+            "p/packages/app/tests/writes.bl",
+            \\#[test] fn declared() { std::fs::write("../../out/x", "x").unwrap(); }
+            \\#[test] fn target() { std::fs::write(concat!(env!("CARGO_TARGET_TMPDIR"), "/x"), "x").unwrap(); }
+            \\#[test] fn source() { std::fs::write("src/lib.bl", "").unwrap(); }
+            ,
+        },
+    }) |file| try dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    const app = try dir.realPathFileAlloc(t.io, "p/packages/app", a);
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    const made = try make(a, t.io, app, &trial.lib, .{ .dir = app, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, made.status);
+    for ([_]S{ "declared", "target" }) |name| try t.expectEqual(0, try runMade(a, t.io, made, .{ .capture = &out.writer }, &.{name}, &out.writer));
+    try t.expectEqual(101, try runMade(a, t.io, made, .{ .capture = &out.writer }, &.{"source"}, &out.writer));
+    try t.expect(std.mem.find(u8, out.written(), "say `test_writes: [\"packages/app/src\"]` in its package.bl") != null);
+    try t.expectEqualStrings("pub fn one() -> i32 { 1 }\n", try dir.readFileAlloc(t.io, "p/packages/app/src/lib.bl", a, .limited(99)));
 }
 
 test "rust.check tests run again always where something else than their code can change them" {

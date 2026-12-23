@@ -44,7 +44,13 @@ pub const Package = struct {
     wanted_reads: []const S = &.{},
     /// Absolute paths of what its build script reads. Only `build_reads.zig` writes them.
     build_reads: []const S = &.{},
+    /// Where its tests want to write in the workspace, as the package wrote it. They give nothing.
+    wanted_test_writes: []const S = &.{},
+    /// Only `test_writes.zig` writes them.
+    test_writes: TestWrites = .{},
 };
+/// Absolute paths of the workspace, whose manifest is project.bl or a Cargo.toml, and of where a package's tests write in it beside their own folders.
+pub const TestWrites = struct { root: S = "", paths: []const S = &.{}, project: bool = false };
 /// By `name-version`: features that each graph turns on where it has that package. So many graphs can share one build.
 pub const Together = std.StringHashMapUnmanaged([]const S);
 pub const Env = struct { name: S, value: S };

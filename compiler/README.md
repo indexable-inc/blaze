@@ -119,6 +119,11 @@ What the main commands do (`blaze --help` lists all):
 Confinement needs macOS, or Linux 6.2 with Landlock. Other systems are refused by name. Tests have no
 network.
 
+A test program gets an empty TMPDIR, HOME and XDG folder of each kind, and a test in a file of its own the folder of
+CARGO_TARGET_TMPDIR (`project/test_folders.zig`). They are gone when it has ended. A write elsewhere is refused, with the path,
+the test and the line for the manifest that would allow it: `test-writes` ([design](design/outside.md#what-a-test-may-write)).
+A write by C code, or by a program that the test starts, is refused with the system's error alone.
+
 A write grant is the right to change all that lies below its directory: what a file holds, its mode, owner, times and
 `user.*` attributes. The same rule holds for `blaze run`, `blaze test`, build scripts and macros. On Linux Landlock covers
 only the bytes and names, so Blaze itself makes the other changes (`rust/host/linux_answers.zig`): it opens the file,

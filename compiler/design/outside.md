@@ -56,9 +56,23 @@ In the end `packages/audio` speaks to the kernel and to PipeWire itself, and nee
 
 ## What a test may write
 
-A test gets folders of its own for everything that is not source: `TMPDIR`, `HOME`, the cache folders and Cargo's
-`CARGO_TARGET_TMPDIR`. They are empty at the start and gone after it, so a cache works in a test and no test sees what
-another one left. The source is read only during a test, or the second run would be about other code than the first.
+A test gets folders of its own for everything that is not source: `TMPDIR`, `HOME` and the four XDG folders for a cache,
+data, settings and state. They are empty at the start and gone after it, so a cache works in a test, no test sees what
+another run left, and none can touch the real ones. On macOS `NSHomeDirectory` and `~` lead to the same home. What macOS
+answers for `NSTemporaryDirectory` goes by no variable: it stays the machine's, and a test may not write there.
 
-A refused write names the path, the test and the grant that would allow it. A package whose tests must write elsewhere says so once in its
-manifest, not on each command line.
+`CARGO_TARGET_TMPDIR` is one more, for a test in a file of its own. Cargo gives it to `env!`, which is answered as the test
+is compiled. So this folder cannot have a new place in each run: it is `target/blaze/tmp/NAME` in the package. It is
+emptied before the run and removed after it.
+
+The tests of a Rust package may write in their package, as with Cargo. The tests of a `blaze-2027` package only read it:
+otherwise the second run is about other code than the first.
+
+A refused write names the path, the test and what would allow it. A package whose tests must write elsewhere in the workspace says
+so once in its manifest, not on each command line:
+
+    [package.metadata.blaze]
+    test-writes = ["target/fixtures"]
+
+In `package.bl` it is `test_writes: ["target/fixtures"]`. The names are checked like those of `build-reads`, and what they
+name is there already. Such a test can change source and built programs there, so name the smallest folder.
