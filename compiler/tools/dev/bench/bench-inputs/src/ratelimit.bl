@@ -1,0 +1,18 @@
+//! An access log: nanoseconds and a client's address. A few clients send most of the requests, 60,000 send the rest.
+fn make(scale: u64) -> Vec<u8> {
+    let mut rng = rng::SplitMix64::new(6);
+    let mut out = String::new();
+    let mut now = 1_770_000_000_000_000_000u64;
+    for _ in 0..scale * 2_000_000 {
+        now += rng.below(1_000_000);
+        let client = match rng.below(10) {
+            0..=4 => rng.below(200),
+            5..=7 => rng.below(4_000),
+            _ => rng.below(60_000),
+        };
+        let client = rng::mix(client);
+        out.push_str(&format!("{now} {}.{}.{}.{}\n", client >> 8 & 255, client >> 16 & 255, client >> 24 & 255, client & 255));
+    }
+    if scale == 0 { out.push_str("1770000000000000000 10.0.0.1\n"); }
+    out.into_bytes()
+}

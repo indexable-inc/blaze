@@ -1,0 +1,447 @@
+//! A filter with its inputs and its results: what the program `jq` does between its options and
+//! its exit code.
+
+use std::{alloc::Global, cell::Cell, cell::RefCell, io::Write};
+
+use blaze_json_pick::{Picked, Picker};
+
+use crate::eval::{Code, Compiler, Cx, Env, Host, NoRecord, Program, Record, Run, Stop, top};
+use crate::input::{Input, Mode};
+use crate::ops::fail;
+use crate::output::{Emit, Output, emit};
+use crate::plan::{Plan, Slots, is_quiet, plan};
+use crate::read::{Fault, UNFINISHED, after_blanks, separator, value};
+use crate::syntax::{Ast, SyntaxError, parse, parse_defs};
+use crate::value::{Map, Value};
+
+/// What comes to a filter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+type Feed {
+    /// Each input in turn.
+    Each |
+    /// `null` once.
+    Null |
+    /// All inputs in one list.
+    Slurped
+}
+
+/// A filter that is ready to run.
+type Filter(
+    whole: Code,
+    /// How the filter runs over a record's text, if it reads only some places of it.
+    record: Option<(Plan, Emit)>,
+    /// The filter after `.[] |`, if the whole one starts so.
+    items: Option<Items>,
+    program: Program,
+)
+
+type Items(code: Code, record: Option<(Plan, Emit)>)
+
+/// The most that is kept before it is written.
+const FULL: usize = 64 * 1024;
+
+impl Filter {
+    /// Compiles `text`, with `globals` as variables.
+    fn new(text: &str, move globals: Map) -> Result<Filter, SyntaxError> {
+        let ast = parse(text)?;
+        let library = parse_defs(crate::natives::LIBRARY)?;
+        let mut compiler = Compiler { program: Program::default(), globals, library };
+        let whole = compiler.code(&ast, &top())?;
+        let quiet = is_quiet(&ast);
+        let record = if quiet { planned(mut compiler, &ast)? } else { None };
+        let rest = items_of(&ast);
+        let items = match rest {
+            Some(rest) if quiet => Some(Items { code: compiler.code(&rest, &top())?, record: planned(mut compiler, &rest)? }),
+            Some(_) | None => None,
+        };
+        Ok(Filter { whole, record, items, program: compiler.program })
+    }
+}
+
+fn planned(mut compiler: Compiler, ast: Ast) -> Result<Option<(Plan, Emit)>, SyntaxError> {
+    let Some(plan) = plan(ast) else { return Ok(None) };
+    let emit = emit(mut compiler, &plan.ast, &top())?;
+    Ok(Some((plan, emit)))
+}
+
+/// `f` of `.[] | f`.
+fn items_of(ast: Ast) -> Option<Ast> {
+    if is_items(ast) {
+        return Some(Ast::Dot);
+    }
+    let Ast::Pipe(first, second) = ast else { return None };
+    if is_items(first) {
+        return Some((*second).clone());
+    }
+    items_of(first).map(|rest| Ast::Pipe(Box::new(move rest), second.clone()))
+}
+
+fn is_items(ast: Ast) -> bool {
+    if let Ast::Each(of) = ast { matches!(&*of, Ast::Dot) } else { false }
+}
+
+/// How a run ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+type Ended {
+    /// All inputs were used. The last one `failed`, or a file was `unread`.
+    Done(failed: bool, unread: bool) |
+    Halted(i32) |
+    /// Nobody reads the results any more.
+    Unread
+}
+
+type Job<'f>(filter: &'f Filter, input: RefCell<Input>, labels: Cell<usize>, depth: Cell<usize>, patterns: crate::matches::Patterns, unbuffered: bool)
+
+/// The inputs that a filter asks for itself, and what it says besides its results.
+impl Host for Job<'_> {
+    fn input(self) -> Result<Option<Value>, Stop> {
+        self.input.borrow_mut().next().map_err(|what| fail(what))
+    }
+
+    fn note(self, text: &str) {
+        let _ = std::io::stderr().write_all(text.as_bytes());
+    }
+
+    fn file_name(self) -> Value {
+        self.input.borrow().name.as_ref().map_or(Value::Null, |name| Value::text(name))
+    }
+
+    fn line_number(self) -> usize {
+        let input = self.input.borrow();
+        input.line_number(&input.text, input.at)
+    }
+}
+
+/// Runs the filter over all inputs and writes its results.
+fn run(filter: Filter, move input: Input, feed: Feed, mut out: Output, unbuffered: bool) -> Ended {
+    let job = Job {
+        filter: &filter,
+        input: RefCell::new(move input),
+        labels: Cell::new(0),
+        depth: Cell::new(0),
+        patterns: crate::matches::Patterns::default(),
+        unbuffered: unbuffered.clone(),
+    };
+    let mut failed = false;
+    let ended = match feed {
+        Feed::Null => job.whole(&Value::Null, mut failed, mut out),
+        Feed::Slurped => job.slurped(mut failed, mut out),
+        Feed::Each => job.each(mut failed, mut out),
+    };
+    let input = job.input.borrow();
+    for failure in input.failures.iter() {
+        job.note(&format!("{failure}\n"));
+    }
+    if ended != Some(Ended::Unread) && !write_out(mut out) {
+        return Ended::Unread;
+    }
+    ended.unwrap_or(Ended::Done { failed, unread: !input.failures.is_empty() })
+}
+
+fn write_out(mut out: Output) -> bool {
+    let mut stdout = std::io::stdout().lock();
+    let done = stdout.write_all(out.text.as_bytes()).and_then(|()| stdout.flush());
+    out.text.clear();
+    done.is_ok()
+}
+
+/// Runs a step of the program. What is returned ends the run.
+impl Job<'_> {
+    fn with(self, record: &dyn Record, body: &mut dyn FnMut(Cx<'_>) -> Result<(), Stop>) -> Result<(), Stop> {
+        let run = Run { program: &self.filter.program, record, host: &self, labels: &self.labels, depth: &self.depth, patterns: &self.patterns };
+        let env = Env::None;
+        body(Cx { env: &env, run: &run })
+    }
+
+    /// Tells of an error, which is about what was read of `text` up to `at`. A stop for another
+    /// reason ends the run.
+    fn after(self, move done: Result<(), Stop>, text: &str, at: usize, mut failed: bool, mut out: Output) -> Option<Ended> {
+        failed = done.is_err();
+        match move done {
+            Ok(()) => {}
+            Err(Stop::Error(error)) => {
+                let place = self.input.borrow().place(text, at);
+                match error.as_str() {
+                    Some(text) => self.note(&format!("jq: error (at {place}): {text}\n")),
+                    None => self.note(&format!("jq: error (at {place}) (not a string): {}\n", crate::write::compact(&error))),
+                }
+            }
+            Err(Stop::Break(_)) => self.note("jq: error (at <unknown>): break\n"),
+            Err(Stop::Halt(code)) => return Some(Ended::Halted(code)),
+        }
+        if (out.text.len() >= FULL || self.unbuffered) && !write_out(mut out) {
+            return Some(Ended::Unread);
+        }
+        None
+    }
+
+    fn whole(self, value: Value, mut failed: bool, mut out: Output) -> Option<Ended> {
+        let done = self.with(&NoRecord {}, &mut |cx| self.filter.whole.run(cx, value.clone(), &mut |value| out.put(&value)));
+        let (text, at) = {
+            let input = self.input.borrow();
+            // The text is only read to say where an error was.
+            (if done.is_err() { input.text.clone() } else { String::new() }, if done.is_err() { input.at } else { 0 })
+        };
+        self.after(move done, &text, at, mut failed, mut out)
+    }
+
+    fn slurped(self, mut failed: bool, mut out: Output) -> Option<Ended> {
+        let mode = self.input.borrow().mode;
+        if mode == Mode::Lines {
+            let text = {
+                let mut input = self.input.borrow_mut();
+                while !input.ended {
+                    input.more();
+                }
+                input.at = input.text.len();
+                Value::text(&input.text)
+            };
+            return self.whole(&text, mut failed, mut out);
+        }
+        let mut items = Vec::new();
+        loop {
+            let next = self.input.borrow_mut().next();
+            match move next {
+                Ok(Some(value)) => items.push(move value),
+                Ok(None) => break,
+                Err(what) => return self.trouble(&what, mut failed),
+            }
+        }
+        self.whole(&Value::list(move items), mut failed, mut out)
+    }
+
+    fn trouble(self, what: &str, mut failed: bool) -> Option<Ended> {
+        failed = true;
+        self.note(&format!("jq: parse error: {what}\n"));
+        None
+    }
+
+    fn each(self, mut failed: bool, mut out: Output) -> Option<Ended> {
+        let mode = self.input.borrow().mode;
+        if mode == Mode::Json && (self.filter.record.is_some() || self.filter.items.is_some()) {
+            return self.texts(mut failed, mut out);
+        }
+        loop {
+            let next = self.input.borrow_mut().next();
+            match move next {
+                Ok(Some(value)) => {
+                    let ended = self.whole(&value, mut failed, mut out);
+                    // As jq has it, a file that is not there ends the run after one more input.
+                    if ended.is_some() || !self.input.borrow().failures.is_empty() {
+                        return ended;
+                    }
+                }
+                Ok(None) => return None,
+                Err(what) => return self.trouble(&what, mut failed),
+            }
+        }
+    }
+
+    /// Runs over the text of the inputs, piece by piece.
+    fn texts(self, mut failed: bool, mut out: Output) -> Option<Ended> {
+        let mut list: Option<List> = None;
+        loop {
+            let (text, at, ended, last) = {
+                let mut input = self.input.borrow_mut();
+                input.more();
+                (std::mem::take(&mut input.text), input.at, input.ended, !input.failures.is_empty())
+            };
+            let mut reader = Reader { job: &self, text: &text, at, ended, last };
+            let done = reader.run(mut list, mut failed, mut out);
+            let at = reader.at;
+            let mut input = self.input.borrow_mut();
+            let fault = match move done {
+                Ok(ended) => return ended,
+                Err(Fault::Short(_)) if !ended => {
+                    input.text = text;
+                    input.at = at;
+                    continue;
+                }
+                Err(fault) => fault,
+            };
+            // Nothing is said of the items of a list that is not whole.
+            if let Some(list) = &list {
+                out.text.truncate(list.start);
+            }
+            let what = input.why(&fault, &text);
+            drop(move input);
+            return self.trouble(&what, mut failed);
+        }
+    }
+}
+
+/// A list whose items are inputs of a filter in turn. Its results, from `start` of the output on,
+/// are held back until it is known to be whole, as if it were read first. After an error it is only
+/// checked.
+type List(start: usize, error: Option<Stop>)
+
+type Reader<'r, 'f>(
+    job: &'r Job<'f>,
+    text: &'r str,
+    at: usize,
+    ended: bool,
+    /// Whether the run ends after one input.
+    last: bool,
+)
+
+impl<'r> Reader<'r, '_> {
+    /// Runs over the values that are whole in the text. It ends with a fault, or with the run.
+    fn run(mut self, mut list: Option<List>, mut failed: bool, mut out: Output) -> Result<Option<Ended>, Fault> {
+        let filter = self.job.filter;
+        let planned = if let Some(items) = &filter.items { &items.record } else { &filter.record };
+        let mut slots = vec![Picked::Missing; planned.as_ref().map_or(0, |(plan, _)| plan.paths.len())];
+        let mut picker = planned.as_ref().map(|(plan, _)| Picker::new_in(&plan.paths, 10_000, Global));
+        loop {
+            let done = if let Some(open) = &mut list {
+                self.items(mut open, &mut picker, mut slots, planned, mut out)?;
+                let error = open.error.take();
+                list = None;
+                error.map_or(Ok(()), |error| Err(error))
+            } else {
+                let start = self.job.input.borrow().start(self.text, self.at);
+                self.at = start;
+                if start == self.text.len() {
+                    return if self.ended { Ok(None) } else { Err(Fault::Short("")) };
+                }
+                if filter.items.is_some() && self.text.as_bytes().get(start) == Some(&b'[') {
+                    let first = after_blanks(self.text, start + 1);
+                    match self.text.as_bytes().get(first) {
+                        None => return Err(Fault::Short(UNFINISHED)),
+                        Some(b']') => self.at = first + 1,
+                        Some(_) => {
+                            self.at = first;
+                            list = Some(List { start: out.text.len(), error: None });
+                            continue;
+                        }
+                    }
+                    Ok(())
+                } else if filter.items.is_none() {
+                    self.input(&mut picker, mut slots, planned, &filter.whole, mut out)?
+                } else {
+                    self.input(&mut None, mut slots, &None, &filter.whole, mut out)?
+                }
+            };
+            if done.is_ok() && out.text.len() < FULL && !self.job.unbuffered && !self.last {
+                failed = false;
+                continue;
+            }
+            let ended = self.job.after(move done, self.text, self.at, mut failed, mut out);
+            if ended.is_some() || self.last {
+                return Ok(ended);
+            }
+        }
+    }
+
+    /// Runs over the items of a list from one of them on, up to the end of the list.
+    fn items(
+        mut self,
+        mut list: List,
+        picker: &mut Option<Picker<'_, Global, Global>>,
+        mut slots: [Picked<'r>],
+        planned: &Option<(Plan, Emit)>,
+        mut out: Output,
+    ) -> Result<(), Fault> {
+        let Some(items) = &self.job.filter.items else { return Ok(()) };
+        loop {
+            let start = self.at;
+            let before = out.text.len();
+            if list.error.is_none() {
+                list.error = self.input(mut picker, mut slots, planned, &items.code, mut out)?.err();
+            } else {
+                self.at = value(self.text, start)?.1;
+            }
+            match separator(self.text, self.at, false) {
+                Ok((true, next)) => self.at = next,
+                Ok((false, end)) => {
+                    self.at = end;
+                    return Ok(());
+                }
+                // The item is run again with what follows it.
+                Err(fault) => {
+                    self.at = start;
+                    list.error = None;
+                    out.text.truncate(before);
+                    return Err(fault);
+                }
+            }
+        }
+    }
+
+    /// Runs over the input that starts where the reader stands.
+    fn input(
+        mut self,
+        picker: &mut Option<Picker<'_, Global, Global>>,
+        mut slots: [Picked<'r>],
+        planned: &Option<(Plan, Emit)>,
+        code: &Code,
+        mut out: Output,
+    ) -> Result<Result<(), Stop>, Fault> {
+        if let (Some(picker), Some((plan, emit))) = (picker, planned) {
+            if let Some(end) = picker.pick(self.text, self.at, mut slots).filter(|end| is_apart(self.text, *end)) {
+                self.ends(end)?;
+                let record = Slots { picked: &slots, keys: &plan.keys };
+                return Ok(self.job.with(&record, &mut |cx| emit(cx, mut out)));
+            }
+        }
+        let (value, end) = value(self.text, self.at)?;
+        self.ends(end)?;
+        Ok(self.job.with(&NoRecord {}, &mut |cx| code.run(cx, value.clone(), &mut |value| out.put(&value))))
+    }
+
+    /// Goes on to `end`, where a value ends. A number at the end of the text may go on.
+    fn ends(mut self, end: usize) -> Result<(), Fault> {
+        if end == self.text.len() && !self.ended && !self.text.ends_with(['"', '}', ']']) {
+            return Err(Fault::Short(UNFINISHED));
+        }
+        self.at = end;
+        Ok(())
+    }
+}
+
+/// Whether a value that ends at `end` is not the start of a longer word, as `null` is of `nulls`.
+fn is_apart(text: &str, end: usize) -> bool {
+    match text.as_bytes().get(end) {
+        Some(b' ' | b'\n' | b'\t' | b'\r' | b',' | b']' | b'}') | None => true,
+        Some(_) => text[..end].ends_with(['"', ']', '}']),
+    }
+}
+
+/// A filter that is run by itself has no further inputs, and nobody hears its messages.
+type Alone()
+
+impl Host for Alone {
+    fn input(self) -> Result<Option<Value>, Stop> {
+        Ok(None)
+    }
+
+    fn note(self, _text: &str) {}
+
+    fn file_name(self) -> Value {
+        Value::Null
+    }
+
+    fn line_number(self) -> usize {
+        0
+    }
+}
+
+impl Filter {
+    /// All results for one input, up to the first error. The error is a value too, mostly a text.
+    fn results(self, input: Value) -> (Vec<Value>, Option<Value>) {
+        let (labels, depth, patterns) = (Cell::new(0), Cell::new(0), crate::matches::Patterns::default());
+        let run = Run { program: &self.program, record: &NoRecord {}, host: &Alone {}, labels: &labels, depth: &depth, patterns: &patterns };
+        let env = Env::None;
+        let mut results = Vec::new();
+        let done = self.whole.run(Cx { env: &env, run: &run }, input.clone(), &mut |value| {
+            results.push(move value);
+            Ok(())
+        });
+        let error = match move done {
+            Ok(()) => None,
+            Err(Stop::Error(error)) => Some(error),
+            Err(Stop::Break(_)) => Some(Value::text("break")),
+            Err(Stop::Halt(_)) => None,
+        };
+        (results, error)
+    }
+}

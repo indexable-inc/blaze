@@ -244,6 +244,7 @@ pub const Job = struct {
     pub const Work = struct {
         body: ?*const Body = null,
         frozen_inputs: u32 = 0,
+        returns: []const @import("../code/abi.zig").Returns = &.{},
         assertions: ?*const adapters.Assertions = null,
         failure: ?anyerror = null,
         linked: ?*const Linked = null,
@@ -1550,6 +1551,7 @@ pub const Queue = struct {
         return .{
             .assertions = self.workOf(i).assertions,
             .frozen_inputs = self.workOf(i).frozen_inputs,
+            .returns = self.workOf(i).returns,
             .instances = &self.ids,
             .vtables = &self.dispatch.vtables,
             .intrinsics = &self.dispatch.intrinsics,
@@ -1709,7 +1711,25 @@ pub const Queue = struct {
             };
             if (stable) self.workOf(i).frozen_inputs |= @as(u32, 1) << @intCast(index);
         }
+        self.workOf(i).returns = try self.promised(&g);
         try self.locations.body(self, &g, self.options(i));
+    }
+
+    /// What the functions that `g` calls prove of their results. The instance rests on their bodies too, so this
+    /// is asked while its reads are recorded.
+    fn promised(self: *Queue, g: *const Body) ![]const @import("../code/abi.zig").Returns {
+        var list: std.ArrayList(@import("../code/abi.zig").Returns) = .empty;
+        for (g.blocks) |block| {
+            if (block.terminator != .call or block.terminator.call.callee != .constant) continue;
+            const t = block.terminator.call.callee.constant.ty;
+            if (self.ts.tag(t) != .fn_def) continue;
+            const bounds = try @import("../flow/contracts.zig").promised(self.q, self.ts.get(t).fn_def.def);
+            if (bounds.len == 0) continue;
+            for (list.items) |x| {
+                if (x.callee == t) break;
+            } else try list.append(self.scratch, .{ .callee = t, .bounds = bounds });
+        }
+        return list.items;
     }
 
     /// Links the record of job `i`. False: this program makes the instance.
@@ -2196,7 +2216,12 @@ pub const Queue = struct {
             const key = self.jobs.items[index].key;
             if (self.dispatch.default_alloc == key) f.heap = .allocate;
             if (self.dispatch.default_free == key) f.heap = .release;
-            if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
+            if (d.isMade()) continue;
+            const data = @import("../items/data.zig");
+            if (f.attrs.inlining == .auto) f.attrs.inlining = switch (data.inlining(self.q, d)) {
+                inline else => |asked| @field(@TypeOf(f.attrs.inlining), @tagName(asked)),
+            };
+            if (data.hasAttribute(self.q, d, .cold)) f.attrs.cold = true;
         }
         timer.report("mono slices");
         self.out.at = Def.none;

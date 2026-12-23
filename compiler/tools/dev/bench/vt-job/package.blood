@@ -1,0 +1,1 @@
+Package { name: "vt_job", src: ".", caps: [.Fs, .Env, .Stdio], deps: [Dep { name: "vt", caps: [.Env] }] }

@@ -831,6 +831,14 @@ pub const SsaBuilder = struct {
         _ = try self.emitBody(.{ .op = .trap, .ty = .void });
     }
 
+    /// Ends a block that the front end proved is never entered.
+    pub fn never(self: *SsaBuilder) !void {
+        self.flushPendingStores();
+        std.debug.assert(!self.blocks.items[self.current_block].terminated);
+        self.blocks.items[self.current_block].terminated = true;
+        _ = try self.emitBody(.{ .op = .trap, .ty = .void, .aux = ssa.proved_away });
+    }
+
     pub fn ret(self: *SsaBuilder, val: ?ValueId) !void {
         self.flushPendingStores();
         std.debug.assert(!self.blocks.items[self.current_block].terminated);

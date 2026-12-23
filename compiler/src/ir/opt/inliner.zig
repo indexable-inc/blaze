@@ -169,9 +169,9 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
         any = true;
     }
     if (!any) return;
-    const graphs = try a.alloc(?Graph, funcs.len);
+    const graphs = try a.alloc(Graph, funcs.len);
     defer a.free(graphs);
-    @memset(graphs, null);
+    @memset(graphs, .{ .refused = .size });
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     callers: for (funcs, 0..) |*caller, id| {
@@ -179,7 +179,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
         var added: usize = 0;
         var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
         while (edges.next(false)) |site| {
-            if (!canInline(id, funcs, site, leaves, graphs)) continue;
+            if (refusal(id, funcs, site, leaves, graphs) != null) continue;
             if (caller.attrs.cold) continue :callers;
             const f = &funcs[caller.insts.items(.aux)[site]];
             const args = caller.callArgsOf(site);
@@ -369,17 +369,17 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
 
     const last_use = try scratch.alloc(usize, if (specialize and team != null) n_fns else 0);
     @memset(last_use, 0);
-    const graphs = if (work) |w| w.graphs[0..n_fns] else try scratch.alloc(?Graph, n_fns);
+    const graphs = if (work) |w| w.graphs[0..n_fns] else try scratch.alloc(Graph, n_fns);
     var silent: ?l1.DenseBitset = null;
     for (0..n_fns) |i| {
         const f = &module.functions.items[i];
         if (work) |w| if (!w.active[i]) continue;
-        graphs[i] = null;
+        graphs[i] = .{ .refused = .never };
         if (eligible.get(i)) continue;
         // Straight-line leaves have already proved they contain no calls.
         // Promote before classifying the remaining graphs, since a guard
         // changes both the block count and the caller instruction IDs.
-        const promoted = try @import("devirt.zig").promote(allocator, module, i, specialize);
+        const promoted = try @import("devirt.zig").promote(allocator, module, i, specialize) + try @import("transfers.zig").run(allocator, module, i);
         if (Trace.get(module, i)) |t| try t.record(f, "devirt");
         if (modified) |mask| {
             mask[i] = promoted != 0;
@@ -418,14 +418,25 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (insts.len > 8192) continue;
         var stable = true;
         var added: usize = 0;
-        var available: usize = @min(budget, call_graph.growth_limit);
+        var available: usize = call_graph.growth_limit;
         if (work) |w| available = @min(available, w.remaining[id]);
         const initial = available;
         var selected: std.ArrayList(u16) = .empty;
         var edges = @import("remap.zig").Edges{ .ops = insts.items(.op) };
         while (edges.next(false)) |i| {
             const target = insts.items(.aux)[i];
-            if (!canInline(id, module.functions.items, i, eligible, graphs)) {
+            if (refusal(id, module.functions.items, i, eligible, graphs)) |why| {
+                if (Trace.get(module, id)) |t| if (target < n_fns) {
+                    const f = &module.functions.items[target];
+                    try t.refuse(target, @tagName(why), f.insts.len, bodyLimit(f.attrs.inlining));
+                };
+                if (why == .never) if (Trace.get(module, target)) |t| {
+                    const f = &module.functions.items[target];
+                    var plain: Graph = .{};
+                    const other = scan(f, target, module.functions.items, &plain, .auto);
+                    const c: Call = .{ .caller = &module.functions.items[id], .callee = f, .site = i, .uses = order.uses[target], .limit = max_graph_insts, .available = available, .program = budget, .raw = f.insts.len, .room = 8192 - insts.len -| added };
+                    countOrder(t, c, other, false);
+                };
                 if (specialize and id != target and target < n_fns) {
                     try variants.redirect(allocator, module, id, i, target);
                     if (modified) |mask| {
@@ -436,46 +447,53 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
             }
             // A returned pair is copied by words at each return.
             var copies: usize = 0;
-            if (graphs[target]) |g| {
+            if (!eligible.get(target)) {
+                const g = graphs[target];
                 if (g.call_count != 0) stable = false;
                 copies = @as(usize, g.returns) * @as(usize, g.pair_words) * 2;
             }
             const raw = copies + module.functions.items[target].insts.len - @as(usize, if (eligible.get(target)) 2 else 0);
-            const decision = why_inlined(.{
+            const call: Call = .{
                 .caller = &module.functions.items[id],
                 .callee = &module.functions.items[target],
                 .site = i,
                 .uses = order.uses[target],
                 .limit = if (eligible.get(target)) max_insts else max_graph_insts,
                 .available = available,
+                .program = budget,
                 .raw = raw,
                 .room = 8192 - insts.len - added,
-            });
-            if (decision.reason != .accept) continue;
+            };
+            const decision = why_inlined(call);
+            if (call.callee.attrs.inlining == .always) if (Trace.get(module, target)) |t| countOrder(t, call, null, decision.refused == null);
+            if (decision.refused) |why| {
+                if (Trace.get(module, id)) |t| try t.refuse(target, @tagName(why), decision.cost, decision.limit);
+                continue;
+            }
             available -= @max(1, decision.cost);
+            budget -= decision.growth;
             added += raw;
             try selected.append(scratch, @intCast(i));
         }
         // Appending variants may relocate Function records, but never their SSA columns.
         const caller = &module.functions.items[id];
         if (selected.items.len == 0) continue;
-        const spent = initial - available;
-        budget -= spent;
         if (work) |w| {
-            w.remaining[id] -= @intCast(spent);
+            w.remaining[id] -= @intCast(initial - available);
             w.program_remaining = budget;
         }
         // Only defer callers that cannot themselves be read by a later
         // inline or specialization. Graphs with calls may change before
         // dispatch, so consume those immediately in the same order.
-        if (team != null and stable and graphs[id] == null and (!specialize or last_use[id] <= rank or caller.blocks.items.len > 16)) {
+        if (team != null and stable and graphs[id].refused != null and (!specialize or last_use[id] <= rank or caller.blocks.items.len > 16)) {
             jobs[n] = id;
             growth[id] = added;
             selections[id] = selected.items;
             n += 1;
         } else {
             try rewrite(allocator, scratch, module, id, added, eligible, graphs, selected.items, .owned);
-            graphs[id] = null;
+            // Another caller must not read what is known of the body before.
+            graphs[id].refused = .budget;
         }
         total += @intCast(selected.items.len);
         if (modified) |mask| mask[id] = true;
@@ -498,7 +516,7 @@ const Batch = struct {
     growth: []const usize,
     selections: []const []const u16,
     eligible: l1.DenseBitset,
-    graphs: []const ?Graph,
+    graphs: []const Graph,
     errors: []?anyerror,
 
     fn run(self: *Batch, id: usize, lane: usize, core: *driver.chase.CoreScratch) void {
@@ -632,7 +650,7 @@ fn borrows(f: *const ssa.Function) bool {
     return false;
 }
 
-fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph, selected: ?[]const u16, ownership: enum { owned, borrowed }) !void {
+fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const Graph, selected: ?[]const u16, ownership: enum { owned, borrowed }) !void {
     const caller = &module.functions.items[id];
     var plan = Plan{ .a = scratch, .base = caller.insts.len };
     try plan.code.ensureTotalCapacity(scratch, added);
@@ -658,7 +676,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
                 .none, .lhs, .pair, .triple => continue,
             }
             const args = caller.callArgsOf(i);
-            const take = if (selected) |sites| cursor < sites.len and sites[cursor] == i else op == .call and canInline(id, module.functions.items, i, eligible, graphs);
+            const take = if (selected) |sites| cursor < sites.len and sites[cursor] == i else op == .call and refusal(id, module.functions.items, i, eligible, graphs) == null;
             if (!take) {
                 try kept.append(scratch, .{ .site = @intCast(i), .start = @intCast(tables.call_args.items.len) });
                 try tables.call_args.appendSlice(scratch, args);
@@ -676,7 +694,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
                 if (splits == 0) try tables.phi_incomings.appendSlice(scratch, caller.phi_incomings.items);
                 const base = block + splits;
                 splits += @intCast(f.blocks.items.len);
-                break :graph try stageGraph(&plan, &tables, f, args, local.items, base, caller.insts.items(.ty)[i], graphs[target].?.pair_words, scope);
+                break :graph try stageGraph(&plan, &tables, f, args, local.items, base, caller.insts.items(.ty)[i], graphs[target].pair_words, scope);
             };
             try plan.replace(@intCast(i), value);
         }
@@ -738,6 +756,7 @@ const operands = @import("remap.zig").operands;
 const Graph = call_graph.Graph;
 
 const max_graph_insts = 768;
+const Inlining = @FieldType(ssa.Attributes, "inlining");
 
 pub const Call = struct {
     caller: *const ssa.Function,
@@ -745,14 +764,25 @@ pub const Call = struct {
     callee: *const ssa.Function,
     uses: u32,
     limit: usize,
+    /// What this caller may still take in.
     available: usize,
+    /// What the whole program may still grow by.
+    program: usize,
     room: usize,
     raw: usize,
+
+    /// What the program grows by when `cost` instructions take the place of this call. The arguments, the branch and the
+    /// return go away, and the only call to a body takes the body with it.
+    fn growth(c: Call, cost: usize) usize {
+        if (c.uses == 1) return 0;
+        return cost -| (c.caller.callArgsOf(c.site).len + 2);
+    }
 };
 
 pub const Decision = struct {
-    reason: enum { accept, cold, rare, cost, budget, capacity, indirect, forbidden } = .accept,
+    refused: ?call_graph.Refusal = null,
     cost: usize,
+    growth: usize = 0,
     raw: usize,
     room: usize,
     limit: usize,
@@ -821,6 +851,11 @@ fn estimate(c: Call, d: *Decision) void {
 
 /// The speed pass calls this after proving the body can be relocated.
 pub fn why_inlined(c: Call) Decision {
+    return decide(c, c.callee.attrs.inlining);
+}
+
+/// The decision if the source asked for `asked`.
+fn decide(c: Call, asked: Inlining) Decision {
     const f = c.callee;
     var d = Decision{
         .cost = c.raw,
@@ -833,56 +868,58 @@ pub fn why_inlined(c: Call) Decision {
         .callee_samples = f.profile_count,
     };
     estimate(c, &d);
+    d.growth = c.growth(d.cost);
     if (d.callee_samples > 0 and d.callee_samples >= d.caller_samples) d.limit +|= c.limit / 2;
     if (c.uses == 1) d.limit +|= c.limit / 2;
     if (d.direct != 0 or d.checks != 0 or d.folded != 0) d.limit +|= c.limit / 2;
-    if (f.attrs.inlining == .hint) d.limit *|= 2;
-    if (f.attrs.inlining == .always) d.limit = std.math.maxInt(usize);
-    if (f.attrs.inlining == .never) {
-        d.reason = .forbidden;
+    if (asked == .hint) d.limit *|= 2;
+    if (asked == .always) d.limit = std.math.maxInt(usize);
+    if (asked == .never) {
+        d.refused = .never;
     } else if (d.indirect > d.direct) {
-        d.reason = .indirect;
-    } else if (c.raw > c.room) {
-        d.reason = .capacity;
-    } else if (@max(1, d.cost) > c.available) {
-        d.reason = .budget;
+        d.refused = .indirect;
+    } else if (c.raw > c.room or @max(1, d.cost) > c.available or d.growth > c.program) {
+        d.refused = .budget;
     } else if (d.cost > d.limit) {
-        d.reason = .cost;
-    } else if (f.attrs.inlining != .always and (c.caller.attrs.cold or f.attrs.cold)) {
-        d.reason = .cold;
-    } else if (f.attrs.inlining == .auto and d.callee_samples != 0 and d.callee_samples < d.caller_samples and @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, max_graph_insts) * d.callee_samples) {
-        d.reason = .rare;
+        d.refused = .cost;
+    } else if (asked != .always and (c.caller.attrs.cold or f.attrs.cold)) {
+        d.refused = .cold;
+    } else if (asked == .auto and d.callee_samples != 0 and d.callee_samples < d.caller_samples and @as(u128, d.cost -| 1) * d.caller_samples > @as(u128, max_graph_insts) * d.callee_samples) {
+        d.refused = .rare;
     }
     return d;
 }
 
-fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.DenseBitset, graphs: []const ?Graph) bool {
+/// Counts a decision about a body that says `always` or `never`, and whether it would be another one without that.
+/// `plain` is what a scan without the attribute says of the body.
+fn countOrder(trace: *Trace, c: Call, plain: ?call_graph.Refusal, copied: bool) void {
+    const without = plain == null and c.callee.insts.len <= max_graph_insts and decide(c, .auto).refused == null;
+    trace.asked.decisions += 1;
+    if (without != copied) trace.asked.changed += 1;
+}
+
+/// Why this call cannot be replaced by the body, whatever it would cost.
+fn refusal(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.DenseBitset, graphs: []const Graph) ?call_graph.Refusal {
     const caller = &funcs[id];
     const target = caller.insts.items(.aux)[site];
-    if (target == id or target >= graphs.len) return false;
+    if (target == id) return .recursion;
+    if (target >= graphs.len or funcs[target].blocks.items.len == 0) return .external;
     // `dropPads` took the pad from every callee that cannot unwind. The calls of any other body
     // would each need an edge to this pad, which has one predecessor.
-    if (caller.unwinds(site)) return false;
-    if (leaves.get(target)) {
-        const f = &funcs[target];
-        const ty = caller.insts.items(.ty)[site];
-        if (!f.ret_type.isPair()) return !ty.isPair();
-        const args = caller.callArgsOf(site);
-        if (ty != f.ret_type or args.len != @as(usize, f.param_count) + 1 or !caller.pairSlot(args[0], ty)) return false;
-        for (args[1..], 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) return false;
-        return true;
-    }
-    const graph = graphs[target] orelse return false;
-    if (graph.hasCall(@intCast(id))) return false;
+    if (caller.unwinds(site)) return .unwinds;
     const f = &funcs[target];
-    const ty = caller.insts.items(.ty)[site];
-    const args = caller.callArgsOf(site);
-    if (f.ret_type.isPair()) {
-        if (graph.pair_words == 0 or ty != f.ret_type or args.len != @as(usize, f.param_count) + 1 or !caller.pairSlot(args[0], ty)) return false;
-        for (args[1..], 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) return false;
-        return true;
+    if (!leaves.get(target)) {
+        const graph = graphs[target];
+        if (graph.refused) |why| return why;
+        if (graph.hasCall(@intCast(id))) return .recursion;
+        if (f.ret_type.isPair() and graph.pair_words == 0) return .signature;
     }
-    return !ty.isPair();
+    const ty = caller.insts.items(.ty)[site];
+    if (!f.ret_type.isPair()) return if (ty.isPair()) .signature else null;
+    const args = caller.callArgsOf(site);
+    if (ty != f.ret_type or args.len != @as(usize, f.param_count) + 1 or !caller.pairSlot(args[0], ty)) return .signature;
+    for (args[1..], 0..) |arg, i| if (caller.insts.items(.ty)[arg] != f.param_types[i]) return .signature;
+    return null;
 }
 
 /// Removes the landing pad of each direct call whose callee has a body without calls: only a call
@@ -948,46 +985,61 @@ fn returnsStackSlot(f: *const ssa.Function) bool {
     return false;
 }
 
-fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) ?Graph {
-    const blocks = f.blocks.items;
-    const limit: usize = switch (f.attrs.inlining) {
+/// The longest body that a call may bring in, whatever the call saves.
+fn bodyLimit(asked: Inlining) usize {
+    return switch (asked) {
         .always => 1024,
         .hint => 896,
         .auto, .never => max_graph_insts,
     };
-    if (blocks.len == 0 or blocks.len > 64 or f.insts.len > limit or blocks[0].inst_start != 0) return null;
-    var graph = Graph{};
+}
+
+/// What copying a body takes, or why it stays where it is. The number of its blocks says nothing: a block that calls
+/// is copied like any other.
+fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) Graph {
+    var graph: Graph = .{};
+    graph.refused = scan(f, id, funcs, &graph, f.attrs.inlining);
+    return graph;
+}
+
+fn scan(f: *ssa.Function, id: usize, funcs: []const ssa.Function, graph: *Graph, asked: Inlining) ?call_graph.Refusal {
+    const blocks = f.blocks.items;
+    if (blocks.len == 0) return .external;
+    if (blocks.len > 64 or f.insts.len > bodyLimit(asked)) return .size;
+    std.debug.assert(blocks[0].inst_start == 0);
     var indirect = false;
     if (f.ret_type.isPair()) {
         const bw = f.ret_type.byteWidth();
-        if (bw < 16 or bw > 32 or (bw & 7) != 0) return null;
+        if (bw < 16 or bw > 32 or (bw & 7) != 0) return .signature;
         graph.pair_words = bw / 8;
     }
     var stack = false;
     for (blocks) |blk| {
         const is_trap_blk = blk.inst_end > blk.inst_start and f.insts.items(.op)[blk.inst_end - 1] == .trap;
         for (blk.inst_start..blk.inst_end) |i| switch (f.insts.items(.op)[i]) {
-            .argument_area, .syscall => return null,
+            .argument_area, .syscall => return .system,
             .call_indirect => {
-                if (indirect or graph.call_count != 0) return null;
+                if (indirect or graph.call_count != 0) return .indirect;
                 indirect = true;
             },
-            .phi => if (i < blocks[0].inst_end) return null,
+            .phi => if (i < blocks[0].inst_end) return .recursion,
             .stack_alloc => {
-                if (f.insts.items(.aux)[i] != ssa.NONE) return null;
+                if (f.insts.items(.aux)[i] != ssa.NONE) return .stack;
                 stack = true;
             },
             .call => {
                 const target = f.insts.items(.aux)[i];
-                if (target == NONE or target == id) return null;
+                if (target == NONE) return .external;
+                if (target == id) return .recursion;
                 // Cold noreturn panic targets and calls in trap-terminated blocks never return normally.
                 if (is_trap_blk or (target < funcs.len and funcs[target].attrs.noreturn_)) continue;
-                if (indirect or !graph.addCall(target)) return null;
+                if (indirect) return .indirect;
+                if (!graph.addCall(target)) return .calls;
             },
             else => {},
         };
     }
-    if (stack and graph.pair_words == 0 and returnsStackSlot(f)) return null;
+    if (stack and graph.pair_words == 0 and returnsStackSlot(f)) return .stack;
     // The fused entry cannot be a backedge target. Other cycles are safe
     // because relocation preassigns every value and block ID.
     var seen: u64 = 1;
@@ -996,34 +1048,34 @@ fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) ?Graph {
     while (pending != 0) {
         const b = blocks[@ctz(pending)];
         pending &= pending - 1;
-        if (b.inst_end <= b.inst_start + 1) return null;
+        std.debug.assert(b.inst_end > b.inst_start + 1);
         var term = f.insts.get(b.inst_end - 1);
-        switch (term.op.terminator() orelse return null) {
+        switch (term.op.terminator().?) {
             .ret => {
                 if (graph.pair_words != 0) {
-                    if (term.lhs == NONE or !f.pairSlot(term.lhs, f.ret_type)) return null;
+                    if (term.lhs == NONE or !f.pairSlot(term.lhs, f.ret_type)) return .signature;
                 }
                 returns += 1;
-                if (returns > 32) return null;
+                if (returns > 32) return .size;
                 continue;
             },
             .jump, .branch => {},
             // A trap is copied in place and never reaches the continuation.
             .trap => continue,
-            .unwind => return null,
+            .unwind => return .unwinds,
         }
         var targets: u64 = 0;
         for (term.targets()) |target| if (target) |t| {
-            if (t.* == 0 or t.* >= blocks.len) return null;
+            if (t.* == 0) return .recursion;
             targets |= @as(u64, 1) << @intCast(t.*);
         };
         pending |= targets & ~seen;
         seen |= targets;
     }
     // Without a return edge the caller's continuation has no replacement value.
-    if (returns == 0 or @popCount(seen) != blocks.len) return null;
+    if (returns == 0 or @popCount(seen) != blocks.len) return .diverges;
     graph.returns = @intCast(returns);
-    return graph;
+    return null;
 }
 
 test "inliner leaves a divergent callee without a return edge out of the caller" {
@@ -1038,10 +1090,10 @@ test "inliner leaves a divergent callee without a return edge out of the caller"
     b.switchToBlock(repeat);
     try b.jump(repeat);
     var spin = try b.finish();
-    try std.testing.expect(classify(&spin, 0, &.{}) == null);
+    try std.testing.expectEqual(.diverges, classify(&spin, 0, &.{}).refused);
     spin.insts.set(spin.blocks.items[repeat].inst_end - 1, .{ .op = .trap, .ty = .void });
     try @import("cfg.zig").rebuildPreds(arena.allocator(), &spin);
-    try std.testing.expect(classify(&spin, 0, &.{}) == null);
+    try std.testing.expectEqual(.diverges, classify(&spin, 0, &.{}).refused);
 }
 
 test "inliner keeps an unwinding call with a trapping cleanup out of the caller" {
@@ -1060,7 +1112,7 @@ test "inliner keeps an unwinding call with a trapping cleanup out of the caller"
     _ = try b.caught(.cleanup);
     try b.trap();
     var f = try b.finish();
-    try std.testing.expect(classify(&f, 0, &.{}) == null);
+    try std.testing.expectEqual(.unwinds, classify(&f, 0, &.{}).refused);
 }
 
 test "inliner inlines branching pair64 callee preserving aliasing and dissolves cleanly" {
@@ -1377,12 +1429,12 @@ test "inliner stops a recursive component without discarding its acyclic callers
             return g;
         }
     }.of;
-    var graphs = [_]?Graph{ single(1), single(2), single(3), single(1), single(0), .{} };
+    var graphs = [_]Graph{ single(1), single(2), single(3), single(1), single(0), .{} };
     try call_graph.stopCycles(std.testing.allocator, &graphs);
-    try std.testing.expect(graphs[0].?.hasCall(1));
-    for (graphs[1..4]) |g| try std.testing.expect(g == null);
-    try std.testing.expect(graphs[4].?.hasCall(0));
-    try std.testing.expectEqual(@as(u8, 0), graphs[5].?.call_count);
+    try std.testing.expect(graphs[0].refused == null and graphs[0].hasCall(1));
+    for (graphs[1..4]) |g| try std.testing.expectEqual(.recursion, g.refused);
+    try std.testing.expect(graphs[4].refused == null and graphs[4].hasCall(0));
+    try std.testing.expectEqual(@as(u8, 0), graphs[5].call_count);
 }
 
 test "inliner leaves an exhausted caller intact and still processes another caller" {
@@ -1489,7 +1541,8 @@ test "inliner charges only the reachable arm of a known length check" {
     try c.ret(try c.add(x, y));
     _ = try m.addFunction(a, try c.finish());
     var work = try call_graph.Work.init(a, 2);
-    work.program_remaining = 1;
+    // No room to grow, but a call that shrinks the program goes in all the same.
+    work.program_remaining = 0;
     try std.testing.expectEqual(1, try inlineActive(a, &m, 155, null, false, null, &work));
     try std.testing.expectEqual(0, work.program_remaining.?);
     try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call));
@@ -1519,12 +1572,87 @@ test "inliner resolves a known callback but keeps an unknown callback behind the
     try b.ret(try b.add(x, y));
     const id = try m.addFunction(a, try b.finish());
     const site = std.mem.findScalarLast(ssa.Op, m.functions.items[id].insts.items(.op), .call).?;
-    const why = why_inlined(.{ .caller = &m.functions.items[id], .site = site, .callee = &m.functions.items[apply], .uses = 2, .limit = 32, .available = 64, .room = 64, .raw = 4 });
+    const why = why_inlined(.{ .caller = &m.functions.items[id], .site = site, .callee = &m.functions.items[apply], .uses = 2, .limit = 32, .available = 64, .program = 64, .room = 64, .raw = 4 });
     try std.testing.expectEqual(1, why.direct);
-    try std.testing.expect(why.reason == .accept);
+    try std.testing.expect(why.refused == null);
     try std.testing.expectEqual(1, try inlineSmallFunctions(a, &m, 32));
     try std.testing.expectEqual(1, try @import("devirt.zig").promote(a, &m, id, false));
     const caller = &m.functions.items[id];
     try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, caller.insts.items(.op), .call));
     try @import("validate.zig").validateModule(a, &m);
+}
+
+test "a body of one block that calls is copied, and each call that stays has its reason" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+    const Body = enum { leaf, wrapper, again, kept, root };
+    for (std.enums.values(Body)) |body| {
+        var b = try ssa.SsaBuilder.init(a, @tagName(body), &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        try b.ret(switch (body) {
+            .leaf => try b.mul(x, x),
+            .wrapper => try b.add(try b.call(0, .u64, &.{x}), try b.call(0, .u64, &.{try b.add(x, x)})),
+            .again => try b.add(x, try b.call(2, .u64, &.{x})),
+            .kept => try b.add(try b.call(0, .u64, &.{x}), x),
+            .root => try b.add(try b.call(1, .u64, &.{x}), try b.add(try b.call(2, .u64, &.{x}), try b.call(3, .u64, &.{x}))),
+        });
+        const id = try m.addFunction(a, try b.finish());
+        if (body == .kept) m.functions.items[id].attrs.inlining = .never;
+    }
+    const root = &m.functions.items[4];
+    // The leaf is not in the wrapper yet, so the wrapper goes in with its calls.
+    const leaves = try l1.DenseBitset.init(a, 5);
+    var graphs: [5]Graph = undefined;
+    for (&graphs, m.functions.items, 0..) |*g, *f, i| g.* = if (f.attrs.inlining == .never) .{ .refused = .never } else classify(f, i, m.functions.items);
+    try call_graph.stopCycles(a, &graphs);
+    var why: [3]?call_graph.Refusal = undefined;
+    var n: usize = 0;
+    for (root.insts.items(.op), 0..) |op, site| if (op == .call) {
+        why[n] = refusal(4, m.functions.items, site, leaves, &graphs);
+        n += 1;
+    };
+    try std.testing.expectEqualSlices(?call_graph.Refusal, &.{ null, .recursion, .never }, why[0..n]);
+    _ = try inlineSmallFunctions(a, &m, 32);
+    _ = try inlineSmallFunctions(a, &m, 32);
+    try @import("validate.zig").validateModule(a, &m);
+    for (root.insts.items(.op), root.insts.items(.aux)) |op, target| if (op == .call) try std.testing.expect(target >= 2);
+}
+
+test "explain inliner says which orders of the source changed a decision" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+    const Body = enum { small, kept, endless, root };
+    for (std.enums.values(Body)) |body| {
+        var b = try ssa.SsaBuilder.init(a, @tagName(body), &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        try b.ret(switch (body) {
+            .small, .kept => try b.mul(x, x),
+            .endless => try b.add(x, try b.call(2, .u64, &.{x})),
+            .root => try b.add(try b.call(0, .u64, &.{x}), try b.add(try b.call(1, .u64, &.{x}), try b.call(2, .u64, &.{x}))),
+        });
+        const id = try m.addFunction(a, try b.finish());
+        m.functions.items[id].attrs.inlining = switch (body) {
+            .small => .always,
+            .kept, .endless => .never,
+            .root => .auto,
+        };
+    }
+    var traces: [4]Trace = @splat(.{});
+    defer for (&traces) |*t| t.arena.deinit();
+    for (&traces, m.functions.items) |*t, *f| try t.record(f, "input");
+    m.traces = &traces;
+    _ = try inlineSmallFunctions(a, &m, 32);
+    const t = std.testing;
+    // A small body goes in without being told to, and a body that calls itself never does.
+    try t.expect(traces[0].asked.decisions == 1 and traces[0].asked.changed == 0);
+    try t.expect(traces[1].asked.decisions == 1 and traces[1].asked.changed == 1);
+    try t.expect(traces[2].asked.decisions == 1 and traces[2].asked.changed == 0);
 }

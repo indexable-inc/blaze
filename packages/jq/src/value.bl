@@ -1,0 +1,304 @@
+//! [`Value`]: what a jq filter works on. A copy shares its text, list or map, and the last holder
+//! changes it in place.
+
+use std::{borrow::Cow, cmp::Ordering, collections::HashMap, rc::Rc};
+
+#[derive(Clone, Debug, Default)]
+type Value {
+    #[default]
+    Null |
+    Bool(bool) |
+    Num(f64) |
+    /// A number that is not spelled the way its `f64` is: kept as spelled until it is computed with.
+    Lit(Rc<Literal>) |
+    Str(Rc<str>) |
+    Arr(Rc<Vec<Value>>) |
+    Obj(Rc<Map>)
+}
+
+#[derive(Debug)]
+type Literal(number: f64, text: Box<str>)
+
+/// The kinds of value, in jq's order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+type Kind { Null | False | True | Number | String | Array | Object }
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Null => "null",
+            Kind::False | Kind::True => "boolean",
+            Kind::Number => "number",
+            Kind::String => "string",
+            Kind::Array => "array",
+            Kind::Object => "object",
+        }
+    }
+}
+
+impl Value {
+    fn text(text: &str) -> Value {
+        Value::Str(Rc::from(text))
+    }
+
+    fn list(move items: Vec<Value>) -> Value {
+        Value::Arr(Rc::new(move items))
+    }
+
+    fn map(move map: Map) -> Value {
+        Value::Obj(Rc::new(move map))
+    }
+
+    fn count(count: usize) -> Value {
+        Value::Num(count as f64)
+    }
+
+    fn kind(self) -> Kind {
+        match self {
+            Value::Null => Kind::Null,
+            Value::Bool(false) => Kind::False,
+            Value::Bool(true) => Kind::True,
+            Value::Num(_) | Value::Lit(_) => Kind::Number,
+            Value::Str(_) => Kind::String,
+            Value::Arr(_) => Kind::Array,
+            Value::Obj(_) => Kind::Object,
+        }
+    }
+
+    /// Everything but `null` and `false`.
+    fn truthy(self) -> bool {
+        self.kind() > Kind::False
+    }
+
+    fn number(self) -> Option<f64> {
+        match self {
+            Value::Num(number) => Some(number),
+            Value::Lit(literal) => Some(literal.number),
+            Value::Null | Value::Bool(_) | Value::Str(_) | Value::Arr(_) | Value::Obj(_) => None,
+        }
+    }
+
+    fn as_str(self) -> Option<&str> {
+        if let Value::Str(text) = self { Some(&*text) } else { None }
+    }
+
+    fn as_list(self) -> Option<&[Value]> {
+        if let Value::Arr(items) = self { Some(items.as_slice()) } else { None }
+    }
+
+    fn as_map(self) -> Option<&Map> {
+        if let Value::Obj(map) = self { Some(&*map) } else { None }
+    }
+
+    /// `number (1)`, cut short for a message.
+    fn said(self) -> String {
+        const MOST: usize = 29;
+        let mut text = crate::write::compact(self);
+        if text.len() > MOST {
+            let close = match self.kind() {
+                Kind::Array => "]",
+                Kind::Object => "}",
+                Kind::String => "\"",
+                Kind::Null | Kind::False | Kind::True | Kind::Number => "",
+            };
+            let mut cut = MOST - 3 - close.len();
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+            text.push_str("...");
+            text.push_str(close);
+        }
+        format!("{} ({text})", self.kind().name())
+    }
+}
+
+/// An integer of at most 15 digits, by far the most common number: it is exact, and its own
+/// spelling.
+fn short_integer(text: &str) -> Option<f64> {
+    let (sign, digits) = match text.as_bytes() {
+        [b'-', digits @ ..] => (-1.0, digits),
+        digits => (1.0, digits),
+    };
+    let ([b'0'] | [b'1'..=b'9', ..]) = digits else { return None };
+    if digits.len() > 15 || sign < 0.0 && digits == b"0" {
+        return None;
+    }
+    let mut number = 0u64;
+    for digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        number = number * 10 + u64::from(digit - b'0');
+    }
+    Some(sign * number as f64)
+}
+
+/// A number from its text, which is JSON's grammar for one or has leading zeros.
+fn parse_number(text: &str) -> Value {
+    if let Some(number) = short_integer(text) {
+        return Value::Num(number);
+    }
+    let number: f64 = text.parse().unwrap_or(f64::NAN);
+    let spelled = canonical(text);
+    let mut plain = String::new();
+    crate::write::number(number, mut plain);
+    if plain == *spelled { Value::Num(number) } else { Value::Lit(Rc::new(Literal { number, text: Box::from(&*spelled) })) }
+}
+
+/// A decimal in the one form that jq prints: no needless zeros in front, a point where it is near,
+/// and otherwise `1.5E+300`.
+fn canonical(text: &str) -> Cow<'_, str> {
+    let (sign, rest) = match text.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", text),
+    };
+    let (mantissa, exponent) = match rest.find(['e', 'E']) {
+        Some(at) => (&rest[..at], rest[at + 1..].trim_start_matches('+').parse::<i64>().unwrap_or(if rest.contains('-') { -999_999_999 } else { 999_999_999 })),
+        None => (rest, 0),
+    };
+    let (whole, part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{part}");
+    let digits = digits.trim_start_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let scale = exponent - part.len() as i64;
+    let adjusted = scale + digits.len() as i64 - 1;
+    if scale == 0 {
+        return Cow::Owned(format!("{sign}{digits}"));
+    }
+    if scale < 0 && adjusted >= -6 {
+        let point = digits.len() as i64 + scale;
+        if point > 0 {
+            let (whole, part) = digits.split_at(point as usize);
+            return Cow::Owned(format!("{sign}{whole}.{part}"));
+        }
+        return Cow::Owned(format!("{sign}0.{}{digits}", "0".repeat((-point) as usize)));
+    }
+    let (first, rest) = digits.split_at(1);
+    let dot = if rest.is_empty() { "" } else { "." };
+    Cow::Owned(format!("{sign}{first}{dot}{rest}E{adjusted:+}"))
+}
+
+/// jq's order over all values. `nan` is below every number, itself too.
+fn order(a: Value, b: Value) -> Ordering {
+    let kinds = a.kind().cmp(&b.kind());
+    if kinds != Ordering::Equal {
+        return kinds;
+    }
+    match (&a, &b) {
+        (Value::Str(a), Value::Str(b)) => a.as_bytes().cmp(b.as_bytes()),
+        (Value::Arr(a), Value::Arr(b)) => {
+            for (a, b) in a.iter().zip(b.iter()) {
+                let order = order(a, b);
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+            a.len().cmp(&b.len())
+        }
+        (Value::Obj(a), Value::Obj(b)) => {
+            let (a, b) = (a.sorted(), b.sorted());
+            let keys = a.iter().map(|(key, _)| key).cmp(b.iter().map(|(key, _)| key));
+            if keys != Ordering::Equal {
+                return keys;
+            }
+            for ((_, a), (_, b)) in a.iter().zip(b.iter()) {
+                let order = order(a, b);
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+            Ordering::Equal
+        }
+        _ => match (a.number(), b.number()) {
+            (Some(a), Some(b)) if a < b || a.is_nan() => Ordering::Less,
+            (Some(number), Some(same)) if number == same => order_as_written(a, b),
+            (Some(_), Some(_)) => Ordering::Greater,
+            _ => Ordering::Equal,
+        },
+    }
+}
+
+/// The order of two equal floats, one of which may be a longer whole number than a float can tell.
+fn order_as_written(a: Value, b: Value) -> Ordering {
+    let (Value::Lit(a), Value::Lit(b)) = (&a, &b) else { return Ordering::Equal };
+    let whole = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+    if whole(&a.text) && whole(&b.text) && a.text.len() == b.text.len() { a.text.cmp(&b.text) } else { Ordering::Equal }
+}
+
+fn equal(a: Value, b: Value) -> bool {
+    order(a, b) == Ordering::Equal
+}
+
+/// A map in the order its keys came. Past a few keys it has an index.
+#[derive(Clone, Debug, Default)]
+type Map(entries: Vec<(Rc<str>, Value)>, index: HashMap<Rc<str>, usize>)
+
+/// The most keys that a lookup walks over.
+const MOST_WALKED: usize = 12;
+
+impl Map {
+    fn len(self) -> usize {
+        self.entries.len()
+    }
+
+    fn iter(self) -> std::slice::Iter<'_, (Rc<str>, Value)> {
+        self.entries.iter()
+    }
+
+    fn place(self, key: &str) -> Option<usize> {
+        if self.entries.len() > MOST_WALKED {
+            return self.index.get(key).copied();
+        }
+        self.entries.iter().position(|(known, _)| **known == *key)
+    }
+
+    fn get(self, key: &str) -> Option<&Value> {
+        self.entries.get(self.place(key)?).map(|(_, value)| value)
+    }
+
+    fn insert(mut self, move key: Rc<str>, move value: Value) {
+        if let Some(at) = self.place(&key) {
+            self.entries[at].1 = value;
+            return;
+        }
+        if self.entries.len() == MOST_WALKED {
+            self.index = self.entries.iter().enumerate().map(|(at, (key, _))| (key.clone(), at)).collect();
+        }
+        if self.entries.len() >= MOST_WALKED {
+            self.index.insert(key.clone(), self.entries.len());
+        }
+        self.entries.push((key, value));
+    }
+
+    /// The value at `key` taken out, with `null` left in its place, so that its holder is the only one.
+    fn take(mut self, key: &str) -> Option<Value> {
+        let at = self.place(key)?;
+        Some(std::mem::take(&mut self.entries[at].1))
+    }
+
+    fn retain(mut self, keep: impl Fn(&str) -> bool) {
+        self.entries.retain(|(key, _)| keep(key));
+        self.index.clear();
+        if self.entries.len() > MOST_WALKED {
+            self.index = self.entries.iter().enumerate().map(|(at, (key, _))| (key.clone(), at)).collect();
+        }
+    }
+
+    /// The entries by key, in code point order.
+    fn sorted(self) -> Vec<&(Rc<str>, Value)> {
+        let mut entries: Vec<&(Rc<str>, Value)> = self.entries.iter().collect();
+        entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        entries
+    }
+}
+
+impl FromIterator<(Rc<str>, Value)> for Map {
+    fn from_iter<I: IntoIterator<Item = (Rc<str>, Value)>>(move entries: I) -> Map {
+        let mut map = Map::default();
+        for (key, value) in move entries {
+            map.insert(move key, move value);
+        }
+        map
+    }
+}

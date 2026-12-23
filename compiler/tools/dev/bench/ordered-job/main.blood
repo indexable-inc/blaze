@@ -1,0 +1,74 @@
+/// An ordered map from i64 to u64. `insert` builds maps from runs of N keys, `get` looks keys up in one, `remove` builds
+/// maps and takes the keys of a second run out again, `walk` goes over one in order. The file: N and the number of runs
+/// after the first, then the keys, all 8 bytes long.
+namespace ordered_job;
+
+/// The keys `from..to` of the file in a map. A key's value is its place in the run, and one that comes twice keeps the later place.
+fn filled(input: [u8], from: u64, to: u64, mut sum: u64) -> std.BTreeMap<i64, u64> {
+    let map: std.BTreeMap<i64, u64> = std.BTreeMap.new<i64, u64>()
+    for at in 0u64..to - from {
+        match map.replace(key(input, from + at), at) {
+            .Some(before) => { sum = sum.rotate_left(1u64) ^ before },
+            .None => {},
+        }
+    }
+    map
+}
+
+@inline
+fn key(input: [u8], at: u64) -> i64 { std.bytes.load_u64_le(input, 16u64 + at * 8u64).to_i64() }
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            let job: str = std.sys.Env.arg(0u64) ?? ""
+            let file: Vec<u8> = std.sys.Fs.read(std.sys.Env.arg(1u64) ?? "")?
+            let input: [u8] = file.view_of()
+            if input.len() < 16u64 { return 1u8 }
+            let size: u64 = std.bytes.load_u64_le(input, 0u64)
+            let runs: u64 = std.bytes.load_u64_le(input, 8u64)
+            let end: u64 = input.len() / 8u64 - 2u64
+            if size == 0u64 || size > end { return 1u8 }
+            let sum: u64 = 0u64
+            let map: std.BTreeMap<i64, u64> = filled(input, 0u64, size, mut sum)
+            let at: u64 = size
+            if job == "insert" {
+                while at < end {
+                    let next: u64 = if at + size < end { at + size } else { end }
+                    let made: std.BTreeMap<i64, u64> = filled(input, at, next, mut sum)
+                    sum = sum.wrapping_add(made.len())
+                    at = next
+                }
+            } else if job == "get" {
+                while at < end {
+                    sum = sum.rotate_left(1u64) ^ (map.get_cloned(key(input, at)) ?? 7u64)
+                    at += 1u64
+                }
+            } else if job == "remove" {
+                while at < end {
+                    let made: std.BTreeMap<i64, u64> = filled(input, at, at + size, mut sum)
+                    at += size
+                    let gone: u64 = if at + size / 2u64 < end { at + size / 2u64 } else { end }
+                    while at < gone {
+                        sum = sum.rotate_left(1u64) ^ (made.remove(key(input, at)) ?? 7u64)
+                        at += 1u64
+                    }
+                    sum = sum.wrapping_add(made.len())
+                }
+            } else if job == "walk" {
+                for _ in 0u64..runs {
+                    map.for_each(|k: i64, v: u64| { sum = sum.rotate_left(1u64) ^ k.to_u64() ^ v })
+                }
+            } else {
+                return 1u8
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_u64(sum)
+            out.push_byte('\n')
+            std.sys.Stdio.write_out(out.view_of())?
+            0u8
+        } catch {
+            e => { let _ = e; 1u8 },
+        }
+    }
+}

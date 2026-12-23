@@ -55,6 +55,13 @@ pub fn emit(p: *Plan, inst: ssa.Inst) !Id {
     return @intCast(id);
 }
 
+/// Takes back what was emitted since the last edit. An attempt that is given up calls this: the next edit would take its
+/// instructions along, to where their operands need not exist, and after the last edit they have no place at all.
+pub fn giveUp(p: *Plan) void {
+    const end: usize = if (p.edits.items.len != 0) p.edits.getLast().end else p.base;
+    p.code.shrinkRetainingCapacity(end - p.base);
+}
+
 pub fn binary(p: *Plan, op: ssa.Op, lhs: Id, rhs: Id) !Id {
     return p.emit(.{ .op = op, .ty = .u64, .lhs = lhs, .rhs = rhs });
 }

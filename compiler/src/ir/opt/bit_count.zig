@@ -43,6 +43,53 @@ pub fn source(p: Pattern, i: u32, comptime Word: type) ?u32 {
     if (p.with(half_bits, .lsr, 1) != x) return null;
     return x;
 }
+// After the highest one is smeared through the word, the complement
+// has exactly the leading zeros set. Every stage must use its own input twice.
+fn leading(p: Pattern, comptime Word: type, inverse: u32) ?u32 {
+    const ones = std.math.maxInt(Word);
+    var v = p.with(inverse, .bit_xor, ones) orelse return null;
+    var shift: u64 = @bitSizeOf(Word) / 2;
+    while (shift != 0) : (shift >>= 1) {
+        if (p.ops[v] != .bit_or) return null;
+        const a = p.l[v];
+        const b = p.r[v];
+        const x: u32, const base: u32 = if (p.with(b, .lsr, shift)) |s|
+            .{ a, s }
+        else if (p.with(a, .lsr, shift)) |s|
+            .{ b, s }
+        else
+            return null;
+        if (base != x) {
+            // `(base | c) >> shift == base >> shift` when `c >> shift == 0`.
+            if (p.ops[x] != .bit_or) return null;
+            const other = if (p.l[x] == base) p.r[x] else if (p.r[x] == base) p.l[x] else return null;
+            if (p.ops[other] != .const_u64 or (p.f.constValueAt(other) >> @intCast(shift)) != 0) return null;
+        }
+        v = x;
+    }
+    // Without the input mask, upper bits can enter the low word during smearing.
+    return if (Word == u32) p.with(v, .bit_and, ones) else v;
+}
+/// The number of bits of `src` that are one, or before the first or after the last one. Without `wide`, of its low word.
+pub const Count = struct { kind: enum { ones, leading, trailing }, wide: bool, src: u32 };
+
+/// The count that `i` is, as `rust/mono/bits.zig` and most programs write it.
+pub fn count(p: Pattern, i: u32) ?Count {
+    return p.countOf(i, u64) orelse p.countOf(i, u32);
+}
+fn countOf(p: Pattern, i: u32, comptime Word: type) ?Count {
+    const ones = std.math.maxInt(Word);
+    const x = p.source(i, Word) orelse return null;
+    if (leading(p, Word, x)) |src| return .{ .kind = .leading, .wide = Word == u64, .src = src };
+    if (p.ops[x] == .bit_and) {
+        for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, diff| {
+            const v = p.with(inv, .bit_xor, ones) orelse continue;
+            const dec = p.narrow(Word, diff) orelse continue;
+            if (p.with(dec, .sub, 1) == v or p.with(dec, .add, ones) == v) return .{ .kind = .trailing, .wide = Word == u64, .src = p.with(v, .bit_and, ones) orelse v };
+        }
+    }
+    return .{ .kind = .ones, .wide = Word == u64, .src = p.with(x, .bit_and, ones) orelse x };
+}
 pub fn init(f: *const Function) Pattern {
     return .{ .f = f, .ops = f.insts.items(.op), .l = f.insts.items(.lhs), .r = f.insts.items(.rhs) };
 }
@@ -107,5 +154,25 @@ pub fn reverseBits(p: Pattern, i: u32, comptime Word: type) ?u32 {
         v = unswapStage(p, Word, v, s) orelse return null;
         if (s == 1) return v;
         s >>= 1;
+    }
+}
+
+/// Marks what only a replaced value needed as `.dead`. `uses` counts the uses that are left.
+/// Keep shared intermediates and leave last-use fusion proofs intact.
+pub fn prune(scratch: std.mem.Allocator, f: *const Function, kinds: anytype, uses: []const u32) !void {
+    if (kinds.len == 0) return;
+    const counts = try scratch.dupe(u32, uses);
+    var i = counts.len;
+    while (i > 0) {
+        i -= 1;
+        if (counts[i] != 0) continue;
+        switch (f.insts.items(.op)[i]) {
+            .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .shl, .cmp_lt, .cmp_le => {
+                counts[f.insts.items(.lhs)[i]] -= 1;
+                counts[f.insts.items(.rhs)[i]] -= 1;
+                kinds[i] = .dead;
+            },
+            else => {},
+        }
     }
 }

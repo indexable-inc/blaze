@@ -196,7 +196,7 @@ fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, 
     }
 
     try c.wants("project.check()", false, &.{"[]"});
-    try c.wants("project.sig(\"twice\")", false, &.{"pub fn twice(x: u32) -> Option<u32>", "effects {" });
+    try c.wants("project.sig(\"twice\")", false, &.{ "pub fn twice(x: u32) -> Option<u32>", "effects {" });
     try c.wants("project.test(\"doubles\")", false, &.{"1 passed"});
     if (builtin.os.tag == .macos) try c.wants("project.test(\"hides\")", false, &.{"1 passed"});
     // It prints a message of the protocol, which must stay text.
