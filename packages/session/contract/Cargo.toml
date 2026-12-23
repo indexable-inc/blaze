@@ -8,3 +8,4 @@ publish = false
 
 [dependencies]
 blaze-session = { path = ".." }
+blaze-own = { path = "../../own", features = ["testing"] }
