@@ -502,6 +502,7 @@ blaze-paths = { path = "crates/blaze-paths" }
 blaze-pbr = { path = "crates/blaze-pbr" }
 blaze-phf = { path = "crates/blaze-phf", version = "0.0.0" }
 blaze-pins = { path = "crates/blaze-pins" }
+blaze-pool = { path = "crates/blaze-pool" }
 blaze-portable-pgo = { path = "crates/blaze-portable-pgo" }
 blaze-pqc = { path = "crates/blaze-pqc" }
 blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false }
