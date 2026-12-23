@@ -2,6 +2,9 @@
 //! Use naturally aligned C records, pointers and scalars only. A nil receiver
 //! may leave indirect results uninitialized. Keep exceptions out of Rust.
 #![no_std]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::trust(unsafe, reason = "Apple runtime dispatch and manual object ownership")]
 #![cfg(target_vendor = "apple")]
 
 use core::ffi::{CStr, c_char, c_void};
