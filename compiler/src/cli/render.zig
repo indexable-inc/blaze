@@ -15,6 +15,11 @@ pub const Edits = struct {
     }
 };
 
+pub fn resultSample(result: engine.Result) ?e.Sample {
+    for (result.events) |event| if (event.what == .Value) return event.what.Value.sample;
+    return null;
+}
+
 pub fn emit(result: engine.Result, json: bool, out: *Writer, err: *Writer) !u8 {
     if (!json) {
         try render(result, out, err, .terminal);
@@ -27,6 +32,7 @@ pub fn emit(result: engine.Result, json: bool, out: *Writer, err: *Writer) !u8 {
     try render(result, &output.writer, &diagnostics.writer, .json);
     try std.json.Stringify.value(.{
         .status = result.status,
+        .sample = resultSample(result),
         .did = Edits{ .items = result.did },
         .output = try valid(&output),
         .diagnostics = try valid(&diagnostics),
@@ -151,11 +157,11 @@ fn render(result: engine.Result, out: *Writer, err: *Writer, mode: Mode) !void {
                 } else if (mode == .model) {
                     var data = Writer.Allocating.init(std.heap.page_allocator);
                     defer data.deinit();
-                    try sample(&data.writer, v.sample, false);
+                    try value(&data.writer, v);
                     try lines.write(out, data.written());
                     try lines.finish(out);
                 } else {
-                    try sample(out, v.sample, false);
+                    try value(out, v);
                     try out.writeByte('\n');
                 }
             },
@@ -178,6 +184,14 @@ fn place(w: *Writer, p: e.Place) !void {
     }
 }
 
+fn value(w: *Writer, v: e.Value) Writer.Error!void {
+    try sample(w, v.sample, false);
+    if (v.sample != .List) return;
+    const list = v.sample.List;
+    const total = list.len orelse return;
+    if (total > list.items.len) try w.print("\nand {d} more: page(&{s}, {d})", .{ total - list.items.len, v.name, list.items.len });
+}
+
 fn sample(w: *Writer, s: e.Sample, nested: bool) Writer.Error!void {
     switch (s) {
         .Unit => try w.writeAll("()"),
@@ -197,11 +211,11 @@ fn sample(w: *Writer, s: e.Sample, nested: bool) Writer.Error!void {
         .List => |l| {
             try w.writeByte('[');
             for (l.items, 0..) |item, i| {
-                if (i != 0) try w.writeAll(", ");
+                if (i != 0) try w.writeAll(if (!nested and item == .Record) ",\n " else ", ");
                 try sample(w, item, true);
             }
             if (l.len) |n| {
-                if (l.items.len < n) try w.print(" … ({d} total)", .{n});
+                if (nested and l.items.len < n) try w.print(" … ({d} total)", .{n});
             } else try w.writeAll(" …");
             try w.writeByte(']');
         },
