@@ -364,6 +364,7 @@ test "rust.ext_effects the maker selects the end provider across moves and joins
         .{ null, make, "let mut h = Heap(1); let mut a = h; let v = Buf(2); 0" },
         .{ null, make ++ "struct Boxed(Buf);", "let mut a = Heap(1); let mut b = Heap(2); let x = relay(&mut a); let y = Boxed(x); tick(); 0" },
         .{ null, make, "let mut a = Heap(1); let mut b = Heap(2); loop { let x = make(&mut a); tick(); if b.0 == 2 { break; } } 0" },
+        .{ "wrong_provider", make ++ "struct PairOfHeaps(Heap, Heap);", "let mut p = PairOfHeaps(Heap(1), Heap(2)); let a = &mut p.0; let b = &mut p.1; let x = make(a); x.end(b); 0" },
         .{ "wrong_provider", make, "let mut a = Heap(1); let mut b = Heap(2); let x = make(&mut a); x.end(&mut b); 0" },
         .{ "provider_gone", make, "let mut b = Heap(2); let x = { let mut a = Heap(1); make(&mut a) }; 0" },
         .{ "linear_context", make ++ "fn f(a: &mut Heap, b: &mut Heap, c: bool) { let x = if c { make(a) } else { make(b) }; }", "0" },
