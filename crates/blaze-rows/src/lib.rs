@@ -105,16 +105,30 @@ impl<T: Render> Render for Vec<T> {
     }
 }
 
-impl<S: Source<Row = File>, P: query::Checks<S>> Render for Query<S, P> {
+trait ListingRow {
+    fn measure(&self) -> String;
+    fn label(&self, out: &mut dyn Write) -> Result<(), Error>;
+}
+
+impl ListingRow for File {
+    fn measure(&self) -> String {
+        self.size.to_string()
+    }
+    fn label(&self, out: &mut dyn Write) -> Result<(), Error> {
+        out.write_all(self.path.as_bytes())
+    }
+}
+
+impl<S: Source, P: query::Checks<S>> Render for Query<S, P> where S::Row: ListingRow {
     fn render(self, out: &mut dyn Write) -> Result<(), Error> {
         let rows = self.run()?;
-        let width = rows.iter().map(|row| row.size.to_string().len()).max().unwrap_or(0);
+        let width = rows.iter().map(|row| row.measure().len()).max().unwrap_or(0);
         for row in &rows {
-            let size = row.size.to_string();
+            let size = row.measure();
             out.write_all(" ".repeat(width - size.len()).as_bytes())?;
             out.write_all(size.as_bytes())?;
             out.write_all(b"  ")?;
-            out.write_all(row.path.as_bytes())?;
+            row.label(out)?;
             out.write_all(b"\n")?;
         }
         rows.len().render(out)?;
