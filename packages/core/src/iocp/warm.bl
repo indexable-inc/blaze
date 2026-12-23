@@ -180,6 +180,7 @@ impl Frame {
 }
 
 impl Drop for Frame {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.0, cap::Vec::new()).drop_with(Alloc::global());
     }

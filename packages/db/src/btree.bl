@@ -85,6 +85,7 @@ struct LeafNode<'a> {
 }
 
 impl Drop for LeafNode<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.entries, Vec::new()).drop_with_alloc_elems(self.alloc);
     }
@@ -98,6 +99,7 @@ struct InternalNode<'a> {
 }
 
 impl Drop for InternalNode<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.keys, Vec::new()).drop_with_alloc_elems(self.alloc);
         replace_linear(&mut self.children, Vec::new()).drop_with(self.alloc);
