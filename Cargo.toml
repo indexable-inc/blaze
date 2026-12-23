@@ -26,6 +26,7 @@ exclude = [
     "crates/blaze-fmt",
     "crates/blaze-git-meta",
     "crates/blaze-html",
+    "crates/blaze-live",
     "crates/blaze-pbr",
     "crates/blaze-pg",
     "crates/blaze-rows",
