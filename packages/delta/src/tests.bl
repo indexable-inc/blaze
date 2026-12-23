@@ -28,7 +28,7 @@ fn law<T: Clone + Eq, A: core::alloc::Allocator + Copy,
 
 #[test]
 fn changes_equal_a_fresh_run() -> Result<(), Error> {
-    let heap = blaze_own::testing::heap();
+    let heap = blaze_own::testing::TestHeap;
     let a = heap;
     let even = |x: &i64| x % 2 == 0;
     let key = |x: &i64| x % 3;
@@ -54,7 +54,7 @@ fn changes_equal_a_fresh_run() -> Result<(), Error> {
 #[test]
 fn deleting_the_only_exit_retracts_a_cycle() -> Result<(), Error> {
     type Call = (u8, u8);
-    let a = blaze_own::testing::heap();
+    let a = blaze_own::testing::TestHeap;
     let mut q = input::<Call, _>().fix(6, |calls, reach: &Reach<u8, _>| {
         let direct = calls.filter(|e| e.1 == 0)?.map(|e| e.0)?;
         direct.union(&calls.join(reach, |e, f| (e.1 == *f).then_some(e.0))?)
@@ -74,7 +74,7 @@ fn deleting_the_only_exit_retracts_a_cycle() -> Result<(), Error> {
 
 #[test]
 fn failed_step_leaves_group_state_unchanged() -> Result<(), Error> {
-    let mut q = input::<i64, _>().group(|_| (), |x| *x).keep(blaze_own::testing::heap());
+    let mut q = input::<i64, _>().group(|_| (), |x| *x).keep(blaze_own::testing::TestHeap);
     let change = Change { row: 5, count: 1 };
     let first = q.apply(&[change])?;
     assert!(matches!(q.apply(&[Change { row: 5, count: -2 }]), Err(Error::NegativeGroup)));
@@ -85,7 +85,7 @@ fn failed_step_leaves_group_state_unchanged() -> Result<(), Error> {
 
 #[test]
 fn subtraction_widens_before_negation() -> Result<(), Error> {
-    let mut b = Bag::new(blaze_own::testing::heap());
+    let mut b = Bag::new(blaze_own::testing::TestHeap);
     b.add(1, i64::MIN)?;
     assert!(b.minus(&b)?.rows().is_empty());
     Ok(())
