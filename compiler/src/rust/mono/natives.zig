@@ -344,10 +344,10 @@ pub const Natives = struct {
         // An address in the section has no more than what divides its distance from the start.
         const alignment: u32 = if (begin == 0) s.alignment else @intCast(@min(s.alignment, @as(u64, 1) << @intCast(@ctz(begin))));
         const number: u32 = @intCast(pool.thread_images.items.len + pool.native_threads.items.len);
-        const linked = for (s.relocations) |r| {
+        const loaded = for (s.relocations) |r| {
             if (r.at >= begin and r.at < begin + size) break true;
         } else false;
-        try pool.native_threads.append(pool.allocator, .{ .bytes = bytes, .alignment = alignment, .linked = linked });
+        try pool.native_threads.append(pool.allocator, .{ .bytes = bytes, .alignment = alignment, .linked = loaded });
         return number;
     }
 
