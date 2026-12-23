@@ -36,14 +36,13 @@ const closed = [_]S{
     "std::sys::random::hashmap_random_keys",
 };
 
-/// Modules whose functions wait for another thread and change nothing else, or look at the stack, which `passed.zig` allows
-/// only where the environment turns it off. None takes code of the program but as a `dyn`.
-const quiet = [_]S{ "std::backtrace", "std::sys::sync::once::", "std::sys::sync::mutex::", "std::sys::sync::rwlock::" };
+/// Modules whose functions wait for another thread and change nothing else. None takes code of the program but as a `dyn`.
+const quiet = [_]S{ "std::sys::sync::once::", "std::sys::sync::mutex::", "std::sys::sync::rwlock::" };
 
 /// C functions whose answer depends on their arguments and the memory behind them alone, on one version of the system.
 const plain = std.StaticStringMap(void).initComptime(blk: {
     const words = "malloc calloc realloc reallocf free posix_memalign aligned_alloc memcpy memmove memset memcmp bcmp memchr memrchr strlen abort " ++
-        "pthread_mutex_init pthread_mutex_destroy pthread_mutex_lock pthread_mutex_unlock pthread_mutex_trylock pthread_mutexattr_init pthread_mutexattr_settype pthread_mutexattr_destroy sysconf strerror_r __xpg_strerror_r __error __errno_location " ++
+        "pthread_mutex_init pthread_mutex_destroy pthread_mutex_lock pthread_mutex_unlock pthread_mutex_trylock pthread_mutexattr_init pthread_mutexattr_settype pthread_mutexattr_destroy strerror_r __xpg_strerror_r __error __errno_location " ++
         "_tlv_atexit __cxa_thread_atexit_impl _Unwind_RaiseException _Unwind_Resume _Unwind_DeleteException " ++
         "acos asin atan atan2 cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax fmin fmod hypot ldexp log log10 log1p log2 pow rint round sin sinh sqrt tan tanh tgamma trunc " ++
         "acosf asinf atanf atan2f cbrtf ceilf copysignf cosf coshf erff erfcf expf exp2f expm1f fabsf fdimf floorf fmaf fmaxf fminf fmodf hypotf ldexpf logf log10f log1pf log2f powf rintf roundf sinf sinhf sqrtf tanf tanhf tgammaf truncf";
@@ -69,7 +68,21 @@ const asked = [_]Asked{
 
 const Edge = struct { to: u32, distance: u32 };
 /// `own` has all that it says but for what the edges lead to.
-const Node = struct { own: Key, edges: []const Edge, outside: ?S = null, looks: bool = false };
+const Node = struct { own: Key, edges: []const Edge, outside: ?S = null, looks: bool = false, does: Does = .{} };
+/// What one test does to others without memory that they share by name.
+const Does = packed struct(u8) {
+    /// It says what a panic does.
+    hooks: bool = false,
+    /// It changes the environment.
+    sets: bool = false,
+    /// It asks for a backtrace, which `passed.zig` allows only where the environment turns it off.
+    traces: bool = false,
+    _: u5 = 0,
+
+    fn add(x: *Does, y: Does) void {
+        x.* = @bitCast(@as(u8, @bitCast(x.*)) | @as(u8, @bitCast(y)));
+    }
+};
 
 const Graph = struct {
     a: A,
@@ -87,7 +100,7 @@ const Graph = struct {
     std_: ?u32,
     core: ?u32,
 
-    const Role = enum { ordinary, closed, looks, instruction };
+    const Role = enum { ordinary, closed, looks, instruction, hooks, traces };
 
     fn functions(g: *const Graph) u32 {
         return @intCast(g.m.functions.items.len);
@@ -103,12 +116,12 @@ const Graph = struct {
             show.path(&out.writer, g.q, d) catch return error.OutOfMemory;
             const text = out.written();
             for (closed) |c| if (std.mem.eql(u8, c, text)) break :role .closed;
+            for ([_]S{ "set_hook", "take_hook", "update_hook" }) |c| if (std.mem.startsWith(u8, text, "std::panicking::") and std.mem.eql(u8, text["std::panicking::".len..], c)) break :role .hooks;
             // Also through an impl, whose own name is in the way.
             var at = d;
             while (g.q.parent(at)) |up| : (at = up) if (g.q.kind(up) == .module) {
                 out.clearRetainingCapacity();
                 show.path(&out.writer, g.q, up) catch return error.OutOfMemory;
-                // That one looks in any case.
                 const own = g.q.text(g.q.name(d));
                 // What a test writes there is not what it finds out. The same module reads.
                 if (std.mem.startsWith(u8, out.written(), "std::sys::stdio::") and (std.mem.startsWith(u8, own, "write") or std.mem.eql(u8, own, "flush"))) break :role .closed;
@@ -116,7 +129,8 @@ const Graph = struct {
                 if (std.mem.startsWith(u8, out.written(), "core::core_arch::")) break :role for ([_]S{ "_rd", "__rd", "__rnd", "__cpuid", "_xgetbv" }) |x| {
                     if (std.mem.startsWith(u8, own, x)) break .ordinary;
                 } else .instruction;
-                if (!std.mem.eql(u8, own, "force_capture")) for (quiet) |w| if (std.mem.startsWith(u8, out.written(), w)) break :role .closed;
+                if (std.mem.startsWith(u8, out.written(), "std::backtrace") and !std.mem.eql(u8, own, "force_capture")) break :role .traces;
+                for (quiet) |w| if (std.mem.startsWith(u8, out.written(), w)) break :role .closed;
                 if (!std.mem.eql(u8, out.written(), "core::panic::location")) break;
                 break :role if (std.mem.eql(u8, own, "caller") or std.mem.eql(u8, own, "internal_constructor")) .ordinary else .looks;
             };
@@ -158,9 +172,10 @@ const Graph = struct {
     fn imported(g: *Graph, sym: u32) !Node {
         const text = g.m.extern_syms.items[sym];
         var out: Node = .{ .own = keyOf(text), .edges = &.{} };
-        const name = (ssa.Import.parse(text) catch return error.InvalidSymbol).name;
-        const bare = name[0 .. std.mem.findScalar(u8, name, '$') orelse name.len];
-        if (plain.has(bare)) return out;
+        const bare = bareName(ssa.Import.parse(text) catch return error.InvalidSymbol);
+        out.does.sets = std.mem.eql(u8, bare, "setenv") or std.mem.eql(u8, bare, "unsetenv") or std.mem.eql(u8, bare, "putenv") or std.mem.eql(u8, bare, "clearenv");
+        // `function` says when it is not.
+        if (plain.has(bare) or std.mem.eql(u8, bare, "sysconf")) return out;
         for (asked) |row| for (row[1]) |x| if (std.mem.eql(u8, x, bare)) {
             out.outside = row[0];
             return out;
@@ -219,8 +234,8 @@ const Graph = struct {
         const f = &g.m.functions.items[i];
         const owner = if (i < g.owners.len) g.owners[i] else Def.none;
         const is = if (owner == Def.none) .ordinary else try g.role(owner);
-        if (is == .closed) return .{ .own = keyOf(g.q.text(g.q.name(owner))), .edges = &.{} };
-        var out: Node = .{ .own = undefined, .edges = &.{}, .looks = is == .looks };
+        if (is == .closed or is == .traces) return .{ .own = keyOf(g.q.text(g.q.name(owner))), .edges = &.{}, .does = .{ .traces = is == .traces } };
+        var out: Node = .{ .own = undefined, .edges = &.{}, .looks = is == .looks, .does = .{ .hooks = is == .hooks } };
         if (f.machine != null) {
             out.own = @splat(0);
             out.outside = "it runs assembly or C";
@@ -251,7 +266,12 @@ const Graph = struct {
                     break :to switch (op) {
                         .str_ptr => g.span(false, lhs.*),
                         .global_addr => g.span(true, lhs.*),
-                        .extern_addr => g.import(lhs.*),
+                        .extern_addr => ext: {
+                            // `std` asks for the size of a page and the number of processors, which are in the salt of every key.
+                            const own = owner != Def.none and !owner.isMade() and owner.crate == g.std_;
+                            if (!own and std.mem.eql(u8, bareName(try ssa.Import.parse(g.m.extern_syms.items[lhs.*])), "sysconf")) out.outside = "it asks for the limits of the system";
+                            break :ext g.import(lhs.*);
+                        },
                         else => if (lhs.* < g.threads.len) .{ .to = @intCast(g.functions() + g.spans.len + lhs.*), .distance = 0 } else null,
                     };
                 },
@@ -353,6 +373,9 @@ const Graph = struct {
     }
 };
 
+fn bareName(i: ssa.Import) S {
+    return i.name[0 .. std.mem.findScalar(u8, i.name, '$') orelse i.name.len];
+}
 fn end(h: *Blake3) Key {
     var out: Key = undefined;
     h.final(&out);
@@ -411,8 +434,8 @@ fn together(a: A, work: A, tests: []Test, groups: []u32, through: []const S) !vo
     }
 }
 
-/// By test of `root`, which is built with a harness. `spans` and `threads` are those of `Pool.spans`.
-pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owners: []const Def, spans: []const Span, threads: []const Span) ![]const Test {
+/// By test of `root`, which is built with a harness. `begins`: some code runs before `main`, and what it does is in no test. `spans` and `threads` are those of `Pool.spans`.
+pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owners: []const Def, spans: []const Span, threads: []const Span, begins: bool) ![]const Test {
     std.debug.assert(root.tests.len == root.cases.len);
     var arena = std.heap.ArenaAllocator.init(@import("../../fast/general.zig").general);
     defer arena.deinit();
@@ -451,6 +474,8 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     @memset(through, "");
     // By span, a test that has it.
     var shared: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    const does = try work.alloc(Does, out.len);
+    @memset(does, .{});
     for (out, root.tests, root.cases, 1..) |*to, d, case, round| {
         const f = by.get(d).?;
         to.* = .{ .path = try a.dupe(u8, case.path), .key = @splat(0), .outside = null };
@@ -467,6 +492,7 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
         if (why) |w| to.outside = try a.dupe(u8, w);
         // One that asks something outside has to be followed to its end, for what it shares with others.
         if (why != null) try g.rest(seen, @intCast(round), &order);
+        for (order.items) |at| if (g.nodes[at]) |n| does[round - 1].add(n.does);
         for (order.items) |at| if (g.kindOf(at) == .shared and !g.settled(at)) {
             const first = try shared.getOrPut(work, at);
             if (first.found_existing) {
@@ -478,6 +504,34 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
             } else first.value_ptr.* = @intCast(round - 1);
         };
     }
+    // What the harness does by itself is in no test, as the calls of the program's own allocator are.
+    const last: u32 = @intCast(out.len + 1);
+    order.clearRetainingCapacity();
+    for (root.tests) |d| if (by.get(d).? != std.math.maxInt(u32)) {
+        seen[by.get(d).?] = last;
+    };
+    for (owners, 0..) |d, i| if (d == root.harness) {
+        seen[i] = last;
+        try order.append(work, @intCast(i));
+    };
+    if (order.items.len == 0) return error.MissingMain;
+    try g.rest(seen, last, &order);
+    for (order.items) |at| if (g.kindOf(at) == .shared) if (shared.get(at)) |i| {
+        const def = g.spans[at - g.functions()].def;
+        if (def == Def.none) continue;
+        for (root.options.libraries) |l| {
+            if (@backingInt(l.options.id) == def.crate) break;
+        } else for (out, 0..) |*t, x| if (find(groups, @intCast(x)) == find(groups, i) and t.outside == null) {
+            t.outside = try std.fmt.allocPrint(a, "it uses `{s}`, which the harness changes too", .{g.q.text(g.q.name(def))});
+        };
+    };
+    if (begins) for (out) |*t| if (t.outside == null) {
+        t.outside = "some code of the program runs before `main`";
+    };
+    for (does, 0..) |x, i| for (out, does) |*t, y| if (t.outside == null) {
+        if (x.hooks) t.outside = try std.fmt.allocPrint(a, "{s} says what a panic does", .{out[i].path});
+        if (x.sets and y.traces) t.outside = try std.fmt.allocPrint(a, "it asks for a backtrace, and {s} changes the environment", .{out[i].path});
+    };
     try together(a, work, out, groups, through);
     return out;
 }

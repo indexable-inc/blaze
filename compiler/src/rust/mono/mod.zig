@@ -84,6 +84,8 @@ pub const Product = struct {
     /// Of a program that is a harness, for `footprint.zig`.
     spans: []const footprint.Span = &.{},
     threads: []const footprint.Span = &.{},
+    /// Code of the program itself or of C runs before or after `main`.
+    begins: bool = false,
     chain: u32 = 0,
     effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
@@ -1812,6 +1814,11 @@ pub const Queue = struct {
         try self.pool.finish(&self.ids);
         if (self.root) |root| if (root.harness != Def.none) {
             self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
+            self.out.begins = self.sections.natives.items.len != 0 or for (self.sections.starts) |s| {
+                for (root.options.libraries) |l| {
+                    if (@backingInt(l.options.id) == s.def.crate) break;
+                } else break true;
+            } else false;
         };
         try self.out.module.mergeDataPointers(self.a, held);
         const n = self.jobs.items.len;
