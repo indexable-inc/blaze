@@ -74,9 +74,9 @@ impl OverFile {
     pub fn create(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, size: Blocks) -> Result<OverFile, BlockError> {
         let file = dir.create(cx, path).map_err(|error| BlockError::of_fs(BlockOp::Open, error))?;
         let made = facts(size).and_then(|facts| {
-            file.preallocate(cx, facts.bytes()).map_err(BlockKind::Fs)?;
-            file.flush(cx).map_err(BlockKind::Fs)?;
-            dir.sync_names(cx).map_err(BlockKind::Fs)?;
+            file.preallocate(cx, facts.bytes())?;
+            file.flush(cx)?;
+            dir.sync_names(cx)?;
             Ok(facts)
         });
         OverFile::made(file, made)

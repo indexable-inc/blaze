@@ -143,10 +143,14 @@ fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, has_s
         },
         .param => |p| blk: {
             if (p.ty == .none) return q.fail(d, "inferred closure parameter");
-            if (native and modes.through(p.mode, tr, p.ty, modes.at(q.fact(d, .shell), q.bufferOf(d)))) {
-                break :blk try lower.reference(q, d, c, p.ty, .none, if (p.mode == .change) .mut else .not);
-            }
-            break :blk try lower.lower(q, d, c, p.ty);
+            const borrowed_input = native and modes.through(p.mode, tr, p.ty, modes.at(q.fact(d, .shell), q.bufferOf(d)));
+            const input = if (borrowed_input)
+                try lower.reference(q, d, c, p.ty, .none, if (p.mode == .change) .mut else .not)
+            else
+                try lower.lower(q, d, c, p.ty);
+            // The caller borrows the default just as it borrows a supplied value.
+            if (p.default != .none) try q.expectConst(d, p.default, if (borrowed_input) q.types.field(input, .ref, .ty) else input);
+            break :blk input;
         },
         else => return q.fail(d, "parameter syntax"),
     };
@@ -190,6 +194,11 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
     } else c.output = if (receiver) |r| r.output(said) else said.output();
     const result_ty = if (ret != .none) try lower.lower(q, d, c, ret) else ty.Term.unit;
     args[count] = .of(.ty, if (flags.is_async) try asyncOutput(q, d, c) else result_ty);
+    if (abi != .empty) for (args) |arg| {
+        const part = q.types.get(arg.term());
+        if (part == .tuple and part.tuple.names != .empty)
+            return q.fail(d, "a structural record has no foreign ABI");
+    };
     return .{
         .sig = try q.types.make(.{ .sig = .{ .tys = try q.types.list(args), .flags = .{ .is_unsafe = flags.is_unsafe, .variadic = flags.variadic, .pure = flags.pure }, .abi = abi } }),
         .regions = c.regions,

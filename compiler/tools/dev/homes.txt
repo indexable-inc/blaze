@@ -28,7 +28,7 @@ closure code as text	packages/rows	compiler/src/rust/mono/quote.zig
 code that is loaded and replaced	packages/live	blaze_live::Code
 codemod (syntax-aware rust rewrites)	packages/codemod	blaze_codemod
 collection failure and leak checks	packages/collection-check	blaze_collection_check
-column dictionaries and delta coding	packages/column-codec	blaze_column_codec
+column buffers, dictionaries and random access encodings	packages/columns	blaze_columns
 compile-time reflection	packages/reflect	blaze_reflect
 cpu LIR optimization and verified rewrites	packages/lir	blaze_lir::simplify
 cpu instruction set capabilities	packages/cpu	blaze_cpu

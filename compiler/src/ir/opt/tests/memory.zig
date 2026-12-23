@@ -714,6 +714,38 @@ test "mem2reg merges exclusive argument writes at a join and leaves the writes v
     }
 }
 
+test "ir.effects share equal calls but distinguish the last argument and memory reads" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |reads| {
+        var m: Module = .{};
+        defer m.deinit(a);
+        var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{ .u64, .u64, .u64 }, .u64);
+        defer leaf.deinit();
+        leaf.attrs.inlining = .never;
+        leaf.switchToBlock(try leaf.createBlock());
+        const p = try leaf.param(0);
+        const q = try leaf.param(1);
+        const r = try leaf.param(2);
+        try leaf.ret(try leaf.add(try leaf.add(if (reads) try leaf.load64(p, 0) else p, q), r));
+        const id = try m.addFunction(a, try leaf.finish());
+        var b = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const first = try b.call(id, .u64, &.{ x, y, x });
+        const other = try b.call(id, .u64, &.{ x, y, y });
+        const again = try b.call(id, .u64, &.{ x, y, x });
+        try b.ret(try b.add(try b.add(first, other), again));
+        _ = try m.addFunction(a, try b.finish());
+        _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .release });
+        try opt.validateModule(a, &m);
+        var count: usize = 0;
+        for (m.functions.items[1].insts.items(.op)) |op| count += @intFromBool(op == .call);
+        try std.testing.expectEqual(@as(usize, 2) + @intFromBool(reads), count);
+    }
+}
+
 test "ir.effects dead calls through wrappers keep traps, reads, writes, cycles and indirect calls" {
     const t = std.testing;
     const a = t.allocator;
@@ -771,5 +803,86 @@ test "ir.effects dead calls through wrappers keep traps, reads, writes, cycles a
         try t.expectEqual(case != .pure, std.mem.findScalar(Op, ops, .call) != null);
         try t.expect(std.mem.findScalar(Op, ops, .udiv) != null);
         try t.expect(std.mem.findScalar(Op, m.functions.items[1].insts.items(.op), .call) != null);
+    }
+}
+
+test "private record groups loop reads and preserves an observed address" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |escape| {
+        var b = try ssa.SsaBuilder.init(a, "row", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        const input = try b.param(0);
+        const slot = try b.stackAlloc(192, 8);
+        try b.store64(slot, input, 184);
+        try b.store64(slot, input, 0);
+        try b.jump(body);
+        b.switchToBlock(body);
+        const sum = try b.add(try b.load64(slot, 0), try b.load64(slot, 184));
+        try b.branch(input, body, exit);
+        b.switchToBlock(exit);
+        try b.ret(if (escape) slot else sum);
+        var f = try b.finish();
+        defer f.deinit(a);
+        try std.testing.expectEqual(!escape, try opt.layoutPrivate(a, &f, a));
+        for (f.insts.items(.op), 0..) |op, i| {
+            const x = f.insts.get(i);
+            if (op != .load64 and op != .store64) continue;
+            const off = if (op == .load64) x.rhs else x.aux;
+            if (off != 0) try std.testing.expectEqual(@as(u32, if (escape) 184 else 8), off);
+        }
+    }
+}
+
+test "sparse private rows become columns unless the row escapes or reads are dense" {
+    const a = std.testing.allocator;
+    const Case = enum { sparse, escape, dense, overlap };
+    for ([_]Case{ .sparse, .escape, .dense, .overlap }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "table", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        const input = try b.param(0);
+        const slot = try b.stackAlloc(512, 8);
+        try b.store64(slot, input, 88);
+        try b.writeVar(0, 0, try b.constU64(0));
+        try b.jump(body);
+        b.switchToBlock(body);
+        const index = try b.readVar(0, body);
+        const row = try b.add(slot, try b.mul(index, try b.constU64(32)));
+        try b.store64(row, input, 24);
+        if (case == .overlap) try b.store64(row, input, 20);
+        var sum = try b.load64(row, 24);
+        if (case == .dense) {
+            sum = try b.add(sum, try b.load64(row, 0));
+            sum = try b.add(sum, try b.load64(row, 8));
+        }
+        const next = try b.add(index, try b.constU64(1));
+        try b.writeVar(0, body, next);
+        try b.branch(try b.cmp(.cmp_ult, next, try b.constU64(16)), body, exit);
+        try b.sealBlock(body);
+        b.switchToBlock(exit);
+        try b.ret(if (case == .escape) row else sum);
+        var f = try b.finish();
+        defer f.deinit(a);
+        f.attrs.cold = true;
+        try std.testing.expect(!try opt.layoutPrivate(a, &f, a));
+        f.attrs.cold = false;
+        try std.testing.expectEqual(case == .sparse, try opt.layoutPrivate(a, &f, a));
+        if (case != .sparse) continue;
+        const ops = f.insts.items(.op);
+        const load = f.insts.get(std.mem.findScalar(Op, ops, .load64).?);
+        const base = f.insts.get(load.lhs);
+        const shift = f.insts.get(base.rhs);
+        try std.testing.expectEqual(Op.lsr, shift.op);
+        try std.testing.expectEqual(2, f.insts.get(shift.rhs).constVal());
+        try std.testing.expectEqual(0, load.rhs);
+        const first = std.mem.findScalar(Op, ops, .store64).?;
+        try std.testing.expectEqual(16, f.insts.get(first).aux);
+        const second = std.mem.findScalarPos(Op, ops, first + 1, .store64).?;
+        try std.testing.expectEqual(0, f.insts.get(second).aux);
     }
 }

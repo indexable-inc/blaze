@@ -127,6 +127,11 @@ impl<'a, R: io::Read> Project<'a, R> {
         self.receive("sig", path)
     }
 
+    pub fn commands(move self) -> Result<Query<Commands<'a>>, Error> {
+        let answer = self.receive("commands", "")?;
+        Ok(Query::new(Commands(move answer.source)))
+    }
+
     fn receive(move self, operation: &str, target: &str) -> Rows<'a> {
         let Self { mut input, storage } = move self;
         let mut size = [0; 4];
@@ -169,6 +174,56 @@ impl<'a> Source for Answer<'a> {
                 break;
             }
         }
+        Ok(())
+    }
+}
+
+/// A callable path and the two kinds of inputs to its signature.
+pub struct Command<'a> {
+    pub name: &'a str,
+    pub help: &'a str,
+    pub parameters: &'a str,
+    pub capabilities: &'a str,
+}
+
+pub struct Commands<'a>(Answer<'a>);
+
+impl<'a> Source for Commands<'a> {
+    type Row = Command<'a>;
+    type Entry = ();
+    type Size = ();
+    fn size(_: &Self::Row) {}
+
+    fn explain(self) -> String {
+        "commands".into()
+    }
+
+    fn scan(
+        move self,
+        tests: &impl Checks<Self>,
+        _: &Cell<Option<()>>,
+        move mut emit: impl FnMut(Self::Row) -> bool,
+    ) -> Result<(), Error> {
+        let Commands(Answer(mut bytes, sources)) = move self;
+        while !bytes.is_empty() {
+            let row = decode(&mut bytes, &sources)?;
+            let command = Command {
+                name: row.crate_name,
+                help: row.message,
+                parameters: row.file,
+                capabilities: row.code,
+            };
+            if tests.row(&command) && !emit(move command) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Render for Command<'_> {
+    fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
+        write!(out, "{}({})  {}  {}", self.name, self.parameters, self.capabilities, self.help)?;
         Ok(())
     }
 }
@@ -410,6 +465,18 @@ mod tests {
         next.fixes[0].outcome = "then";
         next.fixes[0].first = "mismatch";
         assert!(plan(vec![next], pick).unwrap().write().err().unwrap().to_string().contains("mismatch"));
+    }
+
+    #[test]
+    fn command_fields_survive_filtering() {
+        let input = b"\x33\0\0\0\x08\0\0\0commands\0\0\0\0\0\0\0\0\x01\0\0\0f\x01\0\0\0x\0\0\0\0\x03\0\0\0Dir\x02\0\0\0go\0\0\0\0";
+        let mut buf = [0; 51];
+        let rows = Project::new(&input[..], &mut buf)
+            .commands().unwrap().r#where(|row| row.name == "f").run().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].help, "go");
+        assert_eq!(rows[0].parameters, "x");
+        assert_eq!(rows[0].capabilities, "Dir");
     }
 
     #[test]
