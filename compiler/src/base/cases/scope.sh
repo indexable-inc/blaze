@@ -16,3 +16,7 @@ x=1 x=2 sh -c 'echo $x'; echo "${x-none}"
 i=0; while test $i -lt 50; do x=`echo a$i`$x; x=${x%???????????}; i=`expr $i + 1`; IFS=$IFS; done; echo "$x$i"
 trap 'echo bye $x' 0; trap "echo later $i" 0
 y=$x; x=$y$y; x=${x:-$y}; : ${z:=$x}; x=; echo "$z" | cut -c1-20
+sh -c 'sh -c "exit 3"'; echo $?; (exit 4); echo $?; (sh -c 'exit 5' && echo no || sh -c 'exit 6'); echo $?
+(trap 'echo left' 0; sh -c 'echo in'); sh -c 'trap "echo left $?" 0; sh -c "exit 2"'; echo $?; (set -e; false; echo no); echo $?
+echo "`! sh -c 'exit 1'; echo $?`" "$(if true; then sh -c 'echo a'; fi; echo b)" "$( { sh -c 'echo c'; } | cat )"; sh -c 'nothere' 2>/dev/null; echo $?
+sh -c 'x=1 sh -c "echo \$x"' > made; cat made; sh -c 'echo to >made'; cat made; echo end

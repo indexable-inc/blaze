@@ -50,6 +50,9 @@ pub const Shell = struct {
     loops: usize = 0,
     leave: usize = 0,
     calls: usize = 0,
+    /// Set right before what this process ends with. A program then takes its place, as in the system's shell: each
+    /// level of `make` would hold one more process otherwise.
+    last: bool = false,
     /// What `local`, or an assignment before a call of a function, hides.
     locals: std.ArrayList(Kept) = .empty,
     /// Where those of the function that runs start.
@@ -184,6 +187,10 @@ pub const Shell = struct {
     // -- scripts
 
     pub fn source(sh: *Shell, script: S) Stop!void {
+        return sh.lines(script, false);
+    }
+
+    fn lines(sh: *Shell, script: S, last: bool) Stop!void {
         const own = try keep.dupe(u8, script);
         var stays = false;
         defer if (!stays) keep.free(own);
@@ -204,13 +211,15 @@ pub const Shell = struct {
                 },
                 error.OutOfMemory => return error.OutOfMemory,
             } orelse return;
-            if (!sh.options.no_run) try sh.list(all);
+            if (sh.options.no_run) continue;
+            sh.last = last and std.mem.trim(u8, own[p.i..], " \t\n").len == 0;
+            try sh.list(all);
         }
     }
 
     /// Runs `script` and what it left for its end. The status is the program's.
     pub fn whole(sh: *Shell, script: S) u8 {
-        sh.finish(sh.source(script));
+        sh.finish(sh.lines(script, true));
         if (sh.traps.fetchSwapRemove("EXIT")) |t| {
             const code = sh.status;
             sh.finish(sh.source(t.value));
@@ -232,7 +241,10 @@ pub const Shell = struct {
     }
 
     fn list(sh: *Shell, all: ast.List) Stop!void {
-        for (all) |one| {
+        const ends = sh.last;
+        sh.last = false;
+        for (all, 1..) |one, nth| {
+            const last = ends and nth == all.len;
             const a = sh.a;
             const dead = sh.dead.items.len;
             var arena = std.heap.ArenaAllocator.init(keep);
@@ -248,6 +260,7 @@ pub const Shell = struct {
                 if (pid == 0) {
                     var copy = one;
                     copy.background = false;
+                    sh.last = true;
                     sh.leaveChild(sh.list(&.{copy}));
                 }
                 sh.last_background = pid;
@@ -255,13 +268,14 @@ pub const Shell = struct {
                 sh.status = 0;
                 continue;
             }
-            if (one.rest.len != 0) sh.asked += 1;
+            if (one.rest.len != 0) sh.asked += 1 else sh.last = last;
             sh.pipeline(one.first) catch |err| {
                 if (one.rest.len != 0) sh.asked -= 1;
                 return err;
             };
             for (one.rest, 1..) |next, n| {
                 if (n == one.rest.len) sh.asked -= 1;
+                sh.last = last and n == one.rest.len;
                 if (next.both == (sh.status == 0)) sh.pipeline(next.pipeline) catch |err| {
                     if (n != one.rest.len) sh.asked -= 1;
                     return err;
@@ -271,6 +285,7 @@ pub const Shell = struct {
     }
 
     fn pipeline(sh: *Shell, p: ast.Pipeline) Stop!void {
+        if (p.not or p.commands.len != 1) sh.last = false;
         if (p.not) sh.asked += 1;
         defer if (p.not) {
             sh.asked -= 1;
@@ -289,6 +304,7 @@ pub const Shell = struct {
                         _ = c.close(e[0]);
                         move(e[1], 1);
                     }
+                    sh.last = true;
                     sh.leaveChild(sh.command(one));
                 }
                 if (in) |fd| _ = c.close(fd);
@@ -321,6 +337,7 @@ pub const Shell = struct {
         const pid = c.fork();
         if (pid < 0) sh.refuse("so many processes at once");
         if (pid == 0) {
+            sh.last = false;
             sh.traps = .empty;
             sh.background = .empty;
         }
@@ -337,7 +354,9 @@ pub const Shell = struct {
 
     fn command(sh: *Shell, one: *const ast.Command) Stop!void {
         sh.line = one.line;
-        if (one.kind == .simple) return sh.simple(one);
+        const last = sh.last;
+        sh.last = false;
+        if (one.kind == .simple) return sh.simple(one, last);
         if (one.kind == .function) {
             const f = one.kind.function;
             try sh.functions.put(keep, f.name, f);
@@ -357,18 +376,27 @@ pub const Shell = struct {
                 sh.status = @intFromBool(!try sh.judge(x));
                 try sh.failed();
             },
-            .group => |all| try sh.list(all),
+            .group => |all| {
+                sh.last = last;
+                try sh.list(all);
+            },
             .subshell => |all| {
                 const pid = try sh.fork();
-                if (pid == 0) sh.leaveChild(sh.list(all));
+                if (pid == 0) {
+                    sh.last = true;
+                    sh.leaveChild(sh.list(all));
+                }
                 sh.status = wait(pid);
                 try sh.failed();
             },
             .cond => |x| {
                 for (x.branches) |b| {
-                    if (try sh.question(b.cond)) return sh.list(b.body);
+                    if (!try sh.question(b.cond)) continue;
+                    sh.last = last;
+                    return sh.list(b.body);
                 }
                 sh.status = 0;
+                sh.last = last;
                 try sh.list(x.last);
             },
             .loop => |x| {
@@ -556,7 +584,7 @@ pub const Shell = struct {
         }
     }
 
-    fn simple(sh: *Shell, one: *const ast.Command) Stop!void {
+    fn simple(sh: *Shell, one: *const ast.Command, last: bool) Stop!void {
         const x = one.kind.simple;
         sh.substituted = false;
         const words = blk: {
@@ -620,6 +648,11 @@ pub const Shell = struct {
                 if (sh.locals.items[i].by == by) sh.shown(sh.locals.orderedRemove(i), !special or sh.bash);
             }
         };
+        if (last and sh.traps.count() == 0 and !sh.functions.contains(name)) {
+            for (builtins) |b| {
+                if (eql(b[0], name)) break;
+            } else sh.start(words);
+        }
         try sh.call(words, false);
         // What the last command in a group or function said already went through here.
         return sh.failed();
@@ -1102,6 +1135,7 @@ pub const Shell = struct {
         if (pid == 0) {
             _ = c.close(ends[0]);
             move(ends[1], 1);
+            sh.last = true;
             sh.leaveChild(sh.list(all));
         }
         _ = c.close(ends[1]);
