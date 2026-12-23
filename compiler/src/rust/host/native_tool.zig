@@ -74,7 +74,12 @@ pub fn argv(a: A, call: Call, r: Request, why: *S) Refused![]const S {
 
 /// What a configure script asks to see a compiler or linker refuse it, in the words of the one that does. Zig builds a
 /// program for some.
-pub fn unknown(call: Call, args: []const S) ?struct { S, S } {
+pub fn unknown(call: Call, program: S, args: []const S) ?struct { S, S } {
+    // The `ar` of macOS takes it for the name of a file. Libtool asks, and then does without.
+    if (std.mem.eql(u8, program, "ar") and std.mem.find(u8, call.host, "-apple-") != null) {
+        for (args) |arg| if (std.mem.startsWith(u8, arg, "@")) return .{ "ar: No such file or directory", arg };
+        return null;
+    }
     var links = std.mem.find(u8, call.host, "-apple-") != null;
     var foreign: ?S = null;
     for (args, 0..) |arg, i| {
@@ -277,9 +282,11 @@ test "rust.host native tool lets a link fail for flags of another system's linke
         .{ mac, &.{ "-shared", "-Wl,-soname,x", "a.c" }, "ld: unknown options" },
         .{ linux, &.{ "-Wl,-z,relro", "a.c" }, null },
     }) |row| {
-        const got = unknown(row[0], row[1]);
+        const got = unknown(row[0], "cc", row[1]);
         try t.expectEqualStrings(row[2] orelse "", if (got) |g| g[0] else "");
     }
+    try t.expectEqualStrings("@list", unknown(mac, "ar", &.{ "cr", "liba.a", "@list" }).?[1]);
+    try t.expectEqual(null, unknown(linux, "ar", &.{ "cr", "liba.a", "@list" }));
 }
 
 test "rust.host native tool passes known flags in Zig's words and refuses the rest" {

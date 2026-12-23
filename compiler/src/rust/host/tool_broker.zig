@@ -193,7 +193,7 @@ pub const Broker = struct {
         if (std.mem.eql(u8, request.program, "rustc")) return b.probed(a, name, request, why);
         if (std.mem.eql(u8, request.program, "pkg-config")) return b.library(a, name, request.args);
         const call: native_tool.Call = .{ .host = b.host, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) };
-        if (native_tool.unknown(call, request.args)) |no| {
+        if (native_tool.unknown(call, request.program, request.args)) |no| {
             try b.write(a, name, ".err", try std.fmt.allocPrint(a, "{s}: \"{s}\"\n", no));
             return "1";
         }
