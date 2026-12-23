@@ -1177,6 +1177,36 @@ test "rust.ownership infallible End has the Drop graph including unwind edges" {
     try std.testing.expect(calls >= 2);
 }
 
+test "rust.ownership infallible End and Drop emit identical optimized arm64 instructions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const main = imports ++
+        \\struct Write(*mut i32,i32);
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(x:i32,_:*const u8)->i32 {
+        \\    let mut n=0;
+        \\    { let w=Write(&raw mut n,x); }
+        \\    n
+        \\}
+    ;
+    var words: [2][]const u32 = undefined;
+    for ([_]S{
+        "impl Drop for Write { fn drop(mut self){record(self.0,self.1);} }",
+        "impl End for Write { type Error=!; fn end(move self)->Result<(),!>{record(self.0,self.1); Ok(())} fn abandon(move self){record(self.0,self.1);} }",
+    }, &words) |implementation, *instructions| {
+        var session = try rust.session.Session.init(a, &.{});
+        var out: rust.mono.Product = .{};
+        const dep = try rust.compile.add(&session, ending, &out, .rust2024, &.{});
+        try rust.compile.onTop(a, &session, try std.mem.concat(a, u8, &.{ main, implementation }), null, &out, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
+        const image = (try @import("../../codegen/native.zig").emit(a, .aarch64_macos, &out.module, .speed)).aarch64_macos;
+        const offsets = image.fn_byte_offsets.items;
+        const stop = if (out.entry + 1 < offsets.len) offsets[out.entry + 1] / 4 else image.code_words;
+        instructions.* = image.words.items[offsets[out.entry] / 4 .. stop];
+        try std.testing.expect(instructions.len != 0);
+    }
+    try std.testing.expectEqualSlices(u32, words[0], words[1]);
+}
+
 test "rust.ownership End after a wait can fail the async body" {
     const library = ending ++
         \\#[lang="pin"] pub struct Pin<P>(P);
