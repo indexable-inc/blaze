@@ -4927,6 +4927,15 @@ mod tests {
     use blaze_block::{Blocks, SimBlockIo};
     use crate::{BlockIoDriver, CowKv, SimBlockVol};
 
+    blaze_sim::trace_failures!();
+
+    // Only an explicit model comparison can classify a failure as a finding.
+    impl From<TimeTravelError> for Broken<TimeTravelBroken> {
+        fn from(error: TimeTravelError) -> Self {
+            Self::Harness(std::format!("{error:?}"))
+        }
+    }
+
     impl fmt::Debug for SnapId {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_tuple("SnapId").field(&self.0).finish()
@@ -5310,16 +5319,13 @@ mod tests {
         let steps = tape.int_in(4usize..=12usize, "steps");
 
         let sim = SimBlockVol::<112, 32>::new();
-        let mut vol = TimeTravelVolume::format_with_plant(sim, logical_u64, plant)
-            .map_err(|e| Broken::Harness(std::format!("format: {e:?}")))?;
+        let mut vol = TimeTravelVolume::format_with_plant(sim, logical_u64, plant)?;
         let mut model = VolumeModel::new(logical_blocks);
         let mut clock_ns = NANOS_PER_WEEK;
         let mut tag_seq = 1u64;
 
         // Host sets a 1-hour WORM retention floor so checkpoints are protected against rogue prunes.
-        vol.host_admin(HostAdminGrant::grant_for_host())
-            .set_retention_floor_ns(NANOS_PER_HOUR)
-            .map_err(|e| Broken::Harness(std::format!("set floor: {e:?}")))?;
+        vol.host_admin(HostAdminGrant::grant_for_host()).set_retention_floor_ns(NANOS_PER_HOUR)?;
 
         for _ in 0..steps {
             let op = tape.below(6, "op");
@@ -5537,11 +5543,8 @@ mod tests {
         assert!(summary.bytes_written == sink.0.len());
 
         let replica_sim = SimBlockVol::<112, 32>::new();
-        let mut replica = TimeTravelVolume::format(replica_sim, logical_u64)
-            .map_err(|e| Broken::Harness(std::format!("format replica: {e:?}")))?;
-        let _ = replica
-            .apply_delta(&sink.0)
-            .map_err(|e| Broken::Harness(std::format!("apply_delta: {e:?}")))?;
+        let mut replica = TimeTravelVolume::format(replica_sim, logical_u64)?;
+        let _ = replica.apply_delta(&sink.0)?;
 
         let mut src_blk = Block4K::ZERO;
         let mut rep_blk = Block4K::ZERO;
