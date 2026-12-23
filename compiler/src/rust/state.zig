@@ -374,7 +374,6 @@ pub const Gap = error{
     GapTailSize,
     GapTaskContextParameters,
     GapTaskContextType,
-    GapTeardownContext,
     GapTeardownCopy,
     GapTeardownPart,
     GapTeardownTrait,

@@ -315,34 +315,27 @@ test "rust.ext_effects drop_with leaves ordinary fields to the consumer" {
         \\impl With<&mut H> for Value { fn end(self,h:&mut H) { log(h.0,1); } }
         \\fn run(p:*mut i32){let mut h=H(p); let v=Value(D(p,2));
     ;
-    for ([_][]const u8{ fixture ++ "}", fixture ++ "v.end(&mut h);}" }, 0..) |case, i| {
+    for ([_][]const u8{ fixture ++ "}", fixture ++ "v.end(&mut h);}" }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         try unwind.run(arena.allocator(), case, 12, false);
-        if (!unwind.no_runtime) try audit.expect(.{ .drop_with = if (i == 0) 1 else 0 });
+        if (!unwind.no_runtime) try audit.expect(.{ .drop_with = 1 });
     }
 }
 
-test "rust.ext_effects a discharged mark still drops untouched fields" {
-    const unwind = @import("unwinding.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    try unwind.run(arena.allocator(),
-        \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx:C); }
-        \\struct H(*mut i32);
-        \\struct Field(*mut i32);
-        \\impl Dispose for Field { fn drop(&mut self) { log(self.0,2); } }
-        \\#[blaze::linear] struct Value(i32,Field);
-        \\impl With<&mut H> for Value { fn end(self,h:&mut H) { log(h.0,9); } }
-        \\fn run(p:*mut i32){let mut h=H(p); let v=Value(1,Field(p)); let Value(n,_)=v; log(p,n);}
-    , 12, false);
+test "rust.ext_effects a linear value taken apart may not leave a field that needs drop" {
+    const taken = contexts ++ "struct Field(i32); impl Drop for Field { fn drop(&mut self) {} } #[blaze::linear] struct Value(i32, Field); " ++
+        "impl With<&mut Heap> for Value { fn end(self, h: &mut Heap) { let Value(n, f) = self; h.0 = n; } } ";
+    try run(&.{
+        .{ "GapTeardownPart", taken, "let mut h=Heap(0); let v=Value(1,Field(2)); let Value(n,_)=v; n" },
+    }, false);
 }
 
 test "rust.ext_effects glue cannot settle an ambiguous context" {
     const value = contexts ++ "impl With<&mut Heap> for Guard { fn end(self,h:&mut Heap) {} } ";
     try run(&.{
         .{ "linear_context", value, "let mut g=Heap(0); let mut h=Heap(0); let v=Guard(1); 0" },
-        .{ "GapTeardownContext", value ++ "fn call() {}", "let mut g=Heap(0); let mut h=Heap(0); let v=Guard(1); call(); v.end(&mut h); 0" },
+        .{ "linear_context", value ++ "fn call() {}", "let mut g=Heap(0); let mut h=Heap(0); let v=Guard(1); call(); v.end(&mut h); 0" },
     }, false);
 }
 
@@ -354,7 +347,7 @@ test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind con
     ;
     try run(&.{
         .{ null, setup, "let rollback = &Heap(0); let alloc = *rollback; let t = open(); call(); t.end(alloc); 0" },
-        .{ "GapTeardownContext", setup, "let rollback = Heap(0); let alloc = rollback; let t = open(); call(); t.end(alloc); 0" },
+        .{ "linear_context", setup, "let rollback = Heap(0); let alloc = rollback; let t = open(); call(); t.end(alloc); 0" },
     }, false);
     try audit.expect(.{ .drop_with = 1 });
 }

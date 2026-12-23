@@ -114,4 +114,5 @@ test "rust.ext_effects allocator alias scoped to construction leaves one teardow
         .{ null, context ++ "fn rank(output: &Heap) { let ranks = { let alloc = output; Token(alloc.0) }; }", "0" },
         .{ "linear_context", context ++ "fn rank(output: &Heap) { let alloc = output; let ranks = Token(alloc.0); }", "0" },
     }, false);
+    try @import("../flow/drops/audit.zig").expect(.{ .drop_with = 1 });
 }
