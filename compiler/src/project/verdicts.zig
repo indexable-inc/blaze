@@ -406,7 +406,7 @@ test "rust.reuse a script that prints something else still finds what the last c
     const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
     var last: ?struct { keys: []const session.Key, place: Own.Place } = null;
     // How many bodies are checked after the script printed this. None the second time: each crate has its verdict.
-    for ([_]struct { []const u8, usize }{ .{ "one", 4 }, .{ "one", 0 }, .{ "two", 1 }, .{ "one", 1 } }, 0..) |case, n| {
+    for ([_]struct { []const u8, usize }{ .{ "one", 4 }, .{ "one", 0 }, .{ "two", 1 }, .{ "three", 1 }, .{ "one", 0 } }, 0..) |case, n| {
         errdefer std.debug.print("step {d}\n", .{n});
         var plan = try session.Plan.init(a, &units, &.{2});
         var digest: Key = undefined;

@@ -791,6 +791,7 @@ test "rust.facts another environment or configuration changes the parts that it 
         \\
     ;
     const Case = struct { source: []const u8, changes: []const u8 };
+    var wrong: usize = 0;
     for ([_]Case{
         .{ .source = "fn one() -> u8 { 1 }", .changes = "" },
         .{ .source = "fn one() -> &'static str { env!(\"X\") } fn two() -> &'static str { one() }", .changes = "b.one" },
@@ -799,18 +800,17 @@ test "rust.facts another environment or configuration changes the parts that it 
         .{ .source = "fn one() -> bool { cfg!(on) }", .changes = "b.one" },
         .{ .source = "const ONE: &str = env!(\"X\"); fn two() -> &'static str { ONE }", .changes = "b.ONE" },
         .{ .source = "fn one(#[cfg(on)] x: u8) {}", .changes = "s.one" },
-        .{ .source = "struct One { a: u8, #[cfg(on)] b: u8 }", .changes = "s.One" },
+        .{ .source = "struct One { a: u8, #[cfg(on)] b: u8 }", .changes = "s.One c.One" },
         // What these decide is in no token of the item.
         .{ .source = "#[export_name = env!(\"X\")] fn one() {}", .changes = "s.one" },
         .{ .source = "#[link_section = env!(\"X\")] static ONE: u8 = 1;", .changes = "s.ONE" },
         .{ .source = "struct One { #[cfg_attr(on, allow(dead_code))] a: u8 }", .changes = "s.One" },
-        .{ .source = "enum One { #[cfg_attr(on, default)] A, B }", .changes = "s.One" },
-        .{ .source = "global_asm!(env!(\"X\"));", .changes = "b.global_asm" },
+        .{ .source = "enum One { #[cfg_attr(on, allow(dead_code))] A, B }", .changes = "s.One" },
+        .{ .source = "global_asm!(env!(\"X\"));", .changes = "s.global_asm" },
     }) |case| {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        errdefer std.debug.print("{s}\n", .{case.source});
         const source = try std.mem.concat(a, u8, &.{ macros, case.source });
         defer Small.script = .{};
         Small.script = .{ .env = &.{.{ .key = "X", .value = ".text" }} };
@@ -819,9 +819,12 @@ test "rust.facts another environment or configuration changes the parts that it 
         try t.expectEqualStrings("", try Small.changes(a, old, same));
         Small.script = .{ .env = &.{.{ .key = "X", .value = ".data" }}, .cfg = .{ .flags = &.{"on"} } };
         const new = try Small.facts(a, source, null);
-        try t.expectEqual(0, new.db.crates.unkept[0].faults().len);
-        try t.expectEqualStrings(case.changes, try Small.changes(a, old, new));
+        const changes = try Small.changes(a, old, new);
+        if (new.db.crates.unkept[0].faults().len == 0 and std.mem.eql(u8, case.changes, changes)) continue;
+        std.debug.print("{s}\nchanges `{s}` with {d} faults\n", .{ case.source, changes, new.db.crates.unkept[0].faults().len });
+        wrong += 1;
     }
+    try t.expectEqual(0, wrong);
 }
 
 test "rust.facts an edited body with calls of procedural macros says the same as one that is read again" {

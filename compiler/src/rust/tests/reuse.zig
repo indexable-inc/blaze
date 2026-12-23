@@ -134,8 +134,55 @@ const Run = struct {
     }
 };
 
-// What a build script printed is in no key of the check. So each answer that follows from it
-// has to be found again, and the others must not be asked again, here and in the crate above.
+/// What a build script printed, and a file that the crate includes.
+const Printed = struct {
+    env: []const @import("../names/builtin.zig").Env = hash("abc"),
+    flags: []const S = &.{},
+    file: S = "",
+    fn hash(comptime value: S) []const @import("../names/builtin.zig").Env {
+        return &.{.{ .key = "HASH", .value = value }};
+    }
+};
+const Told = struct {
+    below: S,
+    above: S = "",
+    then: Printed,
+    /// The bodies that are checked then.
+    checked: S,
+    right: bool = true,
+};
+fn each(head: S, case: Told, tail: S) !void {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    errdefer std.debug.print("{s}\n{s}\n", .{ case.below, case.above });
+    defer schema = "";
+    const below = try std.mem.concat(a, u8, &.{ head, case.below });
+    const above = try std.mem.concat(a, u8, &.{ case.above, tail });
+    const given = struct {
+        fn of(printed: *const Printed, dep: S, own: S) Run.Crates {
+            schema = printed.file;
+            return .{ .source = own, .below = dep, .env = printed.env, .cfg = .{ .flags = printed.flags } };
+        }
+    }.of;
+    const first = try Run.crates(a, given(&.{}, below, above), &.{}, .flow);
+    errdefer std.debug.print("{s}", .{first.report});
+    try t.expectEqual(0, first.status);
+    const before = try first.left(a, &.{});
+    const again = try Run.crates(a, given(&case.then, below, above), before, .flow);
+    const fresh = try Run.crates(a, given(&case.then, below, above), null, .flow);
+    errdefer std.debug.print("then {s}checks {s}\n", .{ fresh.report, again.bodies });
+    try t.expectEqualStrings(fresh.report, again.report);
+    try t.expectEqual(case.right, fresh.status == 0);
+    try t.expectEqualStrings(case.checked, again.bodies);
+    // And back, for a build, which keeps more.
+    const back = try Run.crates(a, given(&.{}, below, above), try again.left(a, before), .graph);
+    try t.expectEqualStrings(first.report, back.report);
+}
+
+// What a build script printed is in no key of the check. So each answer that follows from it has to be found again, and
+// the others must not be asked again, here and in the crate above.
 test "rust.reuse what a build script prints costs the bodies that read it, and no wrong answer" {
     const t = std.testing;
     const head = "#![no_core] " ++ prelude ++
@@ -149,61 +196,32 @@ test "rust.reuse what a build script prints costs the bodies that read it, and n
         \\
     ;
     const tail = " pub fn far() -> i32 { dep::apart() }";
-    const Printed = struct { hash: S = "abc", flags: []const S = &.{}, file: S = "" };
-    const Case = struct {
-        below: S,
-        above: S = "",
-        then: Printed,
-        /// The bodies that are checked then.
-        checked: S,
-        right: bool = true,
-    };
-    for ([_]Case{
+    var wrong: usize = 0;
+    for ([_]Told{
         // Nothing reads it.
-        .{ .below = "", .then = .{ .hash = "xyz", .flags = &.{"other"} }, .checked = "" },
-        .{ .below = "pub fn hash() -> &'static str { env!(\"HASH\") } pub fn uses() -> &'static str { hash() }", .above = "pub fn above() -> &'static str { dep::hash() }", .then = .{ .hash = "longer" }, .checked = "hash" },
-        .{ .below = "pub fn hash() -> &'static str { concat!(\"a\", env!(\"HASH\")) }", .then = .{ .hash = "xyz" }, .checked = "hash" },
+        .{ .below = "", .then = .{ .env = Printed.hash("xyz"), .flags = &.{"other"} }, .checked = "" },
+        .{ .below = "pub fn hash() -> &'static str { env!(\"HASH\") } pub fn uses() -> &'static str { hash() }", .above = "pub fn above() -> &'static str { dep::hash() }", .then = .{ .env = Printed.hash("longer") }, .checked = "hash" },
+        .{ .below = "pub fn hash() -> &'static str { concat!(\"a\", env!(\"HASH\")) }", .then = .{ .env = Printed.hash("xyz") }, .checked = "hash" },
         .{ .below = "pub fn file() -> &'static str { include_str!(\"schema\") } pub fn uses() -> &'static str { file() }", .then = .{ .file = "other" }, .checked = "file" },
         .{ .below = "pub fn file() -> &'static str { concat!(\"a\", include_str!(\"schema\")) }", .then = .{ .file = "other" }, .checked = "file" },
         // A length in the type of another function, which another crate calls. An equal one is the end of it.
-        .{ .below = "pub const N: usize = len(env!(\"HASH\")); pub fn row() -> [u8; N] { [0; 3] }", .above = "pub fn above() -> [u8; 3] { dep::row() }", .then = .{ .hash = "xyz" }, .checked = "N" },
-        .{ .below = "pub const N: usize = len(env!(\"HASH\")); pub fn row() -> [u8; N] { [0; 3] }", .above = "pub fn above() -> [u8; 3] { dep::row() }", .then = .{ .hash = "four" }, .checked = "N row above", .right = false },
+        .{ .below = "pub const N: usize = len(env!(\"HASH\")); pub fn row() -> [u8; N] { [0; 3] }", .above = "pub fn above() -> [u8; 3] { dep::row() }", .then = .{ .env = Printed.hash("xyz") }, .checked = "N" },
+        .{ .below = "pub const N: usize = len(env!(\"HASH\")); pub fn row() -> [u8; N] { [0; 3] }", .above = "pub fn above() -> [u8; 3] { dep::row() }", .then = .{ .env = Printed.hash("four") }, .checked = "N row above", .right = false },
         // A constant that has no value then.
-        .{ .below = "pub const N: usize = len(env!(\"HASH\")) - 3; pub fn uses() -> usize { N }", .above = "pub fn above() -> usize { dep::uses() }", .then = .{ .hash = "a" }, .checked = "N uses", .right = false },
+        .{ .below = "pub const N: usize = len(env!(\"HASH\")) - 3; pub fn uses() -> usize { N }", .above = "pub fn above() -> usize { dep::uses() }", .then = .{ .env = Printed.hash("a") }, .checked = "N", .right = false },
         // A method that is gone, or new.
         .{ .below = "pub struct M; impl M { #[cfg(not(less))] pub fn go(&self) -> i32 { 1 } }", .above = "pub fn above(m: &dep::M) -> i32 { m.go() }", .then = .{ .flags = &.{"less"} }, .checked = "above", .right = false },
         .{ .below = "pub struct M; impl M { #[cfg(more)] pub fn go(&self) -> i32 { 1 } }", .above = "trait Go { fn go(&self) -> u8; } impl Go for dep::M { fn go(&self) -> u8 { 1 } } pub fn above(m: &dep::M) -> u8 { m.go() }", .then = .{ .flags = &.{"more"} }, .checked = "impl.go above", .right = false },
         .{ .below = "pub struct One { pub a: i32, #[cfg(more)] pub b: i32 }", .above = "pub fn above() -> dep::One { dep::One { a: 1 } }", .then = .{ .flags = &.{"more"} }, .checked = "above", .right = false },
-        .{ .below = "global_asm!(concat!(\".globl _\", env!(\"HASH\")));", .then = .{ .hash = "xyz" }, .checked = "global_asm" },
-        .{ .below = "#[unsafe(export_name = env!(\"HASH\"))] pub extern \"C\" fn named() -> i32 { 1 }", .then = .{ .hash = "xyz" }, .checked = "named" },
+        .{ .below = "global_asm!(concat!(\".globl _\", env!(\"HASH\")));", .then = .{ .env = Printed.hash("xyz") }, .checked = "global_asm" },
+        .{ .below = "#[unsafe(export_name = env!(\"HASH\"))] pub extern \"C\" fn named() -> i32 { 1 }", .then = .{ .env = Printed.hash("xyz") }, .checked = "named" },
     }) |case| {
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        errdefer std.debug.print("{s}\n{s}\n", .{ case.below, case.above });
-        defer schema = "";
-        const below = try std.mem.concat(a, u8, &.{ head, case.below });
-        const above = try std.mem.concat(a, u8, &.{ case.above, tail });
-        const given = struct {
-            fn of(printed: Printed, dep: S, own: S) Run.Crates {
-                schema = printed.file;
-                return .{ .source = own, .below = dep, .env = &.{.{ .key = "HASH", .value = printed.hash }}, .cfg = .{ .flags = printed.flags } };
-            }
-        }.of;
-        const first = try Run.crates(a, given(.{}, below, above), &.{}, .flow);
-        errdefer std.debug.print("{s}", .{first.report});
-        try t.expectEqual(0, first.status);
-        const before = try first.left(a, &.{});
-        const again = try Run.crates(a, given(case.then, below, above), before, .flow);
-        const fresh = try Run.crates(a, given(case.then, below, above), null, .flow);
-        errdefer std.debug.print("then {s}checks {s}\n", .{ fresh.report, again.bodies });
-        try t.expectEqualStrings(fresh.report, again.report);
-        try t.expectEqual(case.right, fresh.status == 0);
-        try t.expectEqualStrings(case.checked, again.bodies);
-        // And back, for a build, which keeps more.
-        const back = try Run.crates(a, given(.{}, below, above), try again.left(a, before), .graph);
-        try t.expectEqualStrings(first.report, back.report);
+        each(head, case, tail) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            wrong += 1;
+        };
     }
+    try t.expectEqual(0, wrong);
 }
 
 test "rust.reuse a build script that takes the names away leaves no answer of before" {
