@@ -8,11 +8,11 @@ type Name<'a> = crate::Name<'a,Table,32>;
 
 fn empty() -> Table { Table::new([None; 8]) }
 
-pure fn set(tx: &mut Work, (k, _, v): Input) -> Result<(), Error> {
+pure fn set(tx: &mut Work, move (k, _, v): Input) -> Result<(), Error> {
     tx.put(k, Some(v))
 }
 
-pure fn reserve(tx: &mut Work, (k, _, v): Input) -> Result<(), Error> {
+pure fn reserve(tx: &mut Work, move (k, _, v): Input) -> Result<(), Error> {
     if tx.query(Question::Equal(v))?.iter().any(Option::is_some) {
         return Err(Error::Rejected(Problem::Taken));
     }
@@ -47,7 +47,7 @@ fn no_caller_is_an_answer() {
     assert_eq!(main.read().rows()[5], Some(7));
 }
 
-pure fn sort(tx: &mut Work, _: Input) -> Result<(), Error> {
+pure fn sort(tx: &mut Work, move _: Input) -> Result<(), Error> {
     let mut rows = tx.range(Question::Interval(0, 4))?;
     rows[..4].sort_unstable();
     for (i, v) in rows[..4].iter().enumerate() { tx.put(i, *v)?; }
@@ -65,7 +65,7 @@ fn a_list_sorted_while_the_other_adds() {
     assert_eq!(main.read().rows()[..4], [None, None, Some(2), Some(3)]);
 }
 
-pure fn move_folder(tx: &mut Work, (child, parent, _): Input) -> Result<(), Error> {
+pure fn move_folder(tx: &mut Work, move (child, parent, _): Input) -> Result<(), Error> {
     let mut at = parent;
     for _ in 0..=8 {
         if at == child { return Err(Error::Rejected(Problem::Cycle)); }
@@ -103,16 +103,17 @@ fn moving_a_folder_into_itself_from_two_sides() {
     assert_eq!(branch.read().rows()[6], None);
 }
 
-pure fn attempt(tx: &mut Work, input: Input) -> Result<(), Error> {
+pure fn attempt(tx: &mut Work, move input: Input) -> Result<(), Error> {
     tx.send((0, 1))?;
-    set(tx, input)?;
-    crate::examples::take(tx, (1, 0, 5))
+    set(mut tx, input)?;
+    crate::examples::take(mut tx, (1, 0, 5))
 }
 
-pure fn fallback(tx: &mut Work, input: Input) -> Result<(), Error> {
+pure fn fallback(tx: &mut Work, move input: Input) -> Result<(), Error> {
     match tx.part(attempt, input) {
         Err(Error::Rejected(Problem::Taken)) => tx.put(2, Some(9)),
-        result => result,
+        Ok(()) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -183,10 +184,10 @@ struct Disk {
 }
 
 impl Disk {
-    fn write(mut self, main: &Name<'_>, mut remaining: usize) -> Result<(), ()> {
-        let mut staged = [None; 2];
+    fn write(mut self, main: &Name<'_>, limit: usize) -> Result<(), ()> {
+        let mut remaining = limit; let mut staged = [None; 2];
         let mut synced = false;
-        main.checkpoint(|write| {
+        main.checkpoint(&mut |write| {
             if remaining == 0 { return Err(()); }
             remaining -= 1;
             match write {
@@ -260,7 +261,7 @@ impl crate::State for Register {
     fn query(self, move _: ()) {}
 }
 
-pure fn publish(tx: &mut crate::Tx<Register,1>, value: u8) -> Result<(), crate::Error<Register>> {
+pure fn publish(tx: &mut crate::Tx<Register,1>, move value: u8) -> Result<(), crate::Error<Register>> {
     let stamp = converge::Stamp { tick: u64::from(value), replica: 1 };
     tx.merge((), converge::Latest { stamp, value })
 }
@@ -310,7 +311,7 @@ type Snapshot<'a> = crate::rows::Rows<'a, Item, u64, u16, (u64,u16), bool, 2>;
 
 pure fn item(row: &Item) -> (u64, Option<u16>) { (row.id, row.package) }
 
-pure fn rename(tx: &mut crate::Tx<Snapshot<'static>,4>, (id, owner): (u64,u16))
+pure fn rename(tx: &mut crate::Tx<Snapshot<'static>,4>, move (id, owner): (u64,u16))
     -> Result<(), crate::Error<Snapshot<'static>>>
 {
     tx.put(id, None)?;
