@@ -18,9 +18,9 @@ pointers, a separate array for each value of a flag, one array for each field, r
 and an encoding chosen from what the data really looks like.
 
 Blaze's records are [columns read in place](/packages/columns/columns.md), and its tables use [dense
-32-bit ids](/packages/ids/src/lib.rs).
+32-bit ids](/packages/ids/src/lib.bl).
 
 The talk warns that plain integers lose the type check that pointers had. Blaze does not accept that
 loss, so each index names the kind of thing it points at. It also has a [vector of
-columns](/packages/own/src/soa.rs) whose rows read like a struct, so the layout can change
+columns](/packages/own/src/soa.bl) whose rows read like a struct, so the layout can change
 without rewriting each use.

@@ -1,7 +1,7 @@
 # Rewrite a closure in a library
 
 Read the typed closure, choose which operations to move, then return a program that the compiler checks.
-See the [row planner](/packages/rows/src/plan.rs) for a filter split across stages.
+See the [row planner](/packages/rows/src/plan.bl) for a filter split across stages.
 
 ## `blaze_code_of`
 

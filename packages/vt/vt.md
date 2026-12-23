@@ -2,7 +2,7 @@
 
 ## Today
 
-The terminal in `packages/vt/src/lib.rs` has tests in [`packages/vt/src/inventory_tests.rs`](src/inventory_tests.rs). They cover individual
+The terminal in `packages/vt/src/lib.bl` has tests in [`packages/vt/src/inventory_tests.bl`](src/inventory_tests.bl). They cover individual
 sequences. We still need a way to detect missing cases.
 
 Compare the dispatch tables at Ghostty revision `73534c468` with named test cases.

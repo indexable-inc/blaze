@@ -2,7 +2,7 @@ import Blaze.Auto
 import BlazeModel.blaze_core.world.disk.Disk.allows
 
 /-!
-`blaze_core::world::disk` (packages/core/src/world/disk.rs): what the disk world's
+`blaze_core::world::disk` (packages/core/src/world/disk.bl): what the disk world's
 `Disk::allows` means, proved over its generated model as a small library of loop
 specifications.
 

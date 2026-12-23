@@ -53,7 +53,7 @@ fn checkOptions(args: []const Bytes) ?struct { of: Bytes, fresh: bool } {
 }
 
 fn catalogName(word: Bytes) bool {
-    if (eq(word, ".") or eq(word, "..") or std.mem.endsWith(u8, word, ".rs")) return false;
+    if (eq(word, ".") or eq(word, "..") or @import("rust/paths.zig").isSource(word)) return false;
     if (std.mem.findAny(u8, word, "/\\") != null) return false;
     if (word.len >= 2 and std.ascii.isAlphabetic(word[0]) and word[1] == ':') return false;
     return !std.mem.startsWith(u8, word, "github:") and !std.mem.startsWith(u8, word, "gh:");

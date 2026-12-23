@@ -2,7 +2,7 @@
 
 ## Today
 
-The [event](src/event.rs) and [sample](src/sample.rs)
+The [event](src/event.bl) and [sample](src/sample.bl)
 types define the data. Send it all the way to each reader so the reader can choose
 what fits and ask for more. A missing grant should arrive as a refusal with the
 call and the grant it needs.
