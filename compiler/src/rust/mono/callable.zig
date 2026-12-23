@@ -172,6 +172,25 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
                 return true;
             }
             const owner = q.parent(f.def) orelse return error.MissingMethodOwner;
+            if (q.kind(owner) == .trait and f.args != T.no_args and q.node(f.def).item_fn.body == .none) {
+                const target = ts.get(ts.items(f.args)[0].term());
+                if (target == .adt) if (q.recipe(owner, target.adt.def)) |op| {
+                    var table = typing.infer.Table.codegen(queue.scratch, ts);
+                    defer table.deinit();
+                    var solver = typing.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
+                    const instance = try typing.select.resolveInstance(&solver, f.def, f.args);
+                    if (instance.def != f.def) return false;
+                    var b = try start(queue, key);
+                    switch (op) {
+                        .marker => return error.NoImplementingItem,
+                        .duplicate => try @import("given_clone.zig").emit(&b, queue, key),
+                        .compare => try @import("given_equal.zig").emit(&b, queue, key),
+                        .hash_fields => try @import("given_hash.zig").emit(&b, queue, key),
+                        .format => try @import("given_debug.zig").emit(&b, queue, key),
+                    }
+                    return true;
+                };
+            }
             const lang = q.langOf(owner) orelse return false;
             if (lang == .clone) return clone(queue, key);
             if (lang == .fn_ptr_trait) return address(queue, key);
