@@ -127,9 +127,9 @@ fn pack(a: A, files: *Files, folder: S) !S {
     var made: std.array_hash_map.String(void) = .empty;
     for (files.keys(), files.values()) |path, file| {
         for (path, 0..) |c, i| if (c == '/' and !(try made.getOrPut(a, path[0..i])).found_existing) {
-            try tar.writeDir(try std.fs.path.join(a, &.{ folder, path[0..i] }), .{ .mode = 0o755 });
+            try tar.writeDir(try std.mem.concat(a, u8, &.{ folder, "/", path[0..i] }), .{ .mode = 0o755 });
         };
-        try tar.writeFileBytes(try std.fs.path.join(a, &.{ folder, path }), file.bytes, .{ .mode = if (file.executable) 0o755 else 0o644 });
+        try tar.writeFileBytes(try std.mem.concat(a, u8, &.{ folder, "/", path }), file.bytes, .{ .mode = if (file.executable) 0o755 else 0o644 });
     }
     try tar.finishPedantically();
     try gzip.finish();

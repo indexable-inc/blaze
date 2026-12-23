@@ -1152,7 +1152,7 @@ test "rust.session directory and explicit workspace select the same dependency c
     try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.lock", .data = "version = 4\n[[package]]\nname = \"extra\"\nversion = \"1.0.0\"\n[[package]]\nname = \"leaf\"\nversion = \"1.0.0\"\n[[package]]\nname = \"sysroot\"\nversion = \"1.0.0\"\ndependencies = [\"leaf\"]\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "UPSTREAM", .data = "commit c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0\n" });
     inline for (.{ "sysroot", "leaf", "extra" }, 0..) |dir, i| {
-        const extra = if (i == 0) "[features]\nbacktrace=[]\n[dependencies]\nleaf={path='../leaf'}\n" else "";
+        const extra = if (i == 0) "[features]\nbacktrace=[]\nwindows_raw_dylib=[]\n[dependencies]\nleaf={path='../leaf'}\n" else "";
         try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/Cargo.toml", .data = "[package]\nname='" ++ dir ++ "'\nversion='1.0.0'\nedition='2021'\n" ++ extra });
         try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/src/lib.rs", .data = switch (i) {
             0 => "pub fn identity(x:leaf::T)->leaf::T{x}",

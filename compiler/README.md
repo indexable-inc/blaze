@@ -91,12 +91,13 @@ Prefer making the general path handle a case over adding a special case for one 
 
 ## What a Windows target needs
 
-`blaze build` has none: `Target` in `src/codegen/executable.zig` is macOS and Linux, and another triple is a usage error.
-The Windows CI runner runs the test suite, so only programs that a test links by hand run there. In order:
+`x86_64-pc-windows-msvc` builds from every system, without a linker or a library of Microsoft: `codegen/pe_coff.zig`
+writes the program and names each DLL that std's declarations name (`raw-dylib`). CI runs such programs. What is missing:
 
-1. A row in `Target`, with `codegen/pe_coff.zig` as its writer. `emitLinkedPe` imports from `kernel32.dll` and
-   `ucrtbase.dll` only; std needs more libraries.
-2. Start code that calls `main`, and the library's `sys/pal/windows` through the ladder.
+1. Build scripts and macros. `host/windows_box.zig` could hold them. They also need the shims for `rustc` and a C
+   compiler, their limits, and a library that the program of a macro opens.
+2. Crates that link an import library, as `windows-sys` does before `raw-dylib`. `linked.zig` refuses the name; the DLL's
+   name would have to come from the library's file.
 3. Unwinding. `personality` in `src/rust/mono/mod.zig` refuses win64 by name until all of this exists, and
    `package/cfg.zig` says that Windows aborts. Remove both together with `no_runtime` in `src/rust/tests/unwinding.zig`.
    - Tables: `.pdata` and `.xdata` for each function that calls, and data directory 3 of the PE header, which

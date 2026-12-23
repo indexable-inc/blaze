@@ -1,11 +1,15 @@
 //! Runs one program of a package on Windows so that it reaches only what it is given. It is in an AppContainer with a new
 //! random name, which no file and no other process knows: Windows then opens for it only what names that container, or all
 //! of them, as the system's own files do. The names are put on the granted folders before it starts and taken off after it
-//! ended. A job counts its processes and ends them all. Nothing is installed: Windows never hears the name otherwise.
+//! ended. A job counts its processes and ends them all.
+//! Windows starts nothing in a container without a profile: a key of the registry and a folder below AppData\Local\Packages,
+//! where it also points TEMP. Both are gone afterwards. When this process is killed, they stay, and so do the names.
 //! `windows_acts.zig` tries each forbidden act for real.
 const std = @import("std");
 const builtin = @import("builtin");
 const W = std.os.windows;
+const os_fast = @import("../../fast/os_fast.zig");
+const Win = os_fast.Win;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
@@ -35,7 +39,9 @@ pub fn run(a: A, io: Io, box: Box) !u32 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const sid = Sid.container(io);
+    const container: Container = try .init(scratch, io);
+    defer container.deinit();
+    const sid = container.sid;
     var given: Grants = .{ .a = scratch, .io = io, .sid = &sid };
     // The program may have ended the run with an error, but its names go in any case.
     errdefer given.back() catch {};
@@ -61,12 +67,6 @@ const Sid = struct {
         for (parts, 0..) |p, i| std.mem.writeInt(u32, s.bytes[8 + 4 * i ..][0..4], p, .little);
         return s;
     }
-    fn container(io: Io) Sid {
-        var parts: [8]u32 = undefined;
-        io.random(std.mem.sliceAsBytes(&parts));
-        parts[0] = 2;
-        return .of(&parts);
-    }
     /// As `DeriveCapabilitySidsFromName` has it.
     fn capability(comptime name: S) Sid {
         var wide: [2 * name.len]u8 = undefined;
@@ -80,6 +80,31 @@ const Sid = struct {
     }
     fn slice(s: *const Sid) []const u8 {
         return s.bytes[0..s.len];
+    }
+};
+
+const Container = struct {
+    name: [:0]const u16,
+    sid: Sid,
+
+    fn init(a: A, io: Io) !Container {
+        var random: [16]u8 = undefined;
+        io.random(&random);
+        const name = try wideZ(a, try std.mem.concat(a, u8, &.{ "blaze.", &std.fmt.bytesToHex(random, .lower) }));
+        var made: [*]const u8 = undefined;
+        const result = Win.CreateAppContainerProfile(name, name, name, null, 0, &made);
+        if (result < 0) {
+            std.debug.print("blaze: make a container: Windows says 0x{x}\n", .{@as(u32, @bitCast(result))});
+            return error.ConfinementFailed;
+        }
+        defer _ = Win.FreeSid(made);
+        var c: Container = .{ .name = name, .sid = .{ .len = 8 + 4 * @as(usize, made[1]) } };
+        @memcpy(c.sid.bytes[0..c.sid.len], made);
+        return c;
+    }
+    fn deinit(c: Container) void {
+        const result = Win.DeleteAppContainerProfile(c.name);
+        if (result < 0) std.debug.print("blaze: the container {f} stays: Windows says 0x{x}\n", .{ std.unicode.fmtUtf16Le(c.name), @as(u32, @bitCast(result)) });
     }
 };
 
@@ -174,7 +199,7 @@ const Grants = struct {
     /// Null takes back.
     fn visit(g: *Grants, path: S, right: ?Right) !void {
         const wide = try wideZ(g.a, try std.mem.concat(g.a, u8, &.{ if (std.mem.startsWith(u8, path, "\\\\")) "" else "\\\\?\\", path }));
-        const root = CreateFileW(wide, access, share, null, 3, 0x02000000 | 0x00200000, null) // OPEN_EXISTING, BACKUP_SEMANTICS, OPEN_REPARSE_POINT
+        const root = Win.CreateFileW(wide, access, share, null, 3, 0x02000000 | 0x00200000, null) // OPEN_EXISTING, BACKUP_SEMANTICS, OPEN_REPARSE_POINT
             orelse return failed("open a granted folder", path);
         if (root == W.INVALID_HANDLE_VALUE) {
             // It removed what it was given.
@@ -188,13 +213,13 @@ const Grants = struct {
 
     /// Two commands that change one list at a time would each lose what the other wrote.
     fn lock(_: *Grants) ?W.HANDLE {
-        const m = CreateMutexW(null, .FALSE, std.unicode.utf8ToUtf16LeStringLiteral("Local\\blaze-grants")) orelse return null;
-        _ = WaitForSingleObject(m, infinite);
+        const m = Win.CreateMutexW(null, .FALSE, std.unicode.utf8ToUtf16LeStringLiteral("Local\\blaze-grants")) orelse return null;
+        _ = Win.WaitForSingleObject(m, infinite);
         return m;
     }
     fn unlock(held: ?W.HANDLE) void {
         const m = held orelse return;
-        _ = ReleaseMutex(m);
+        _ = Win.ReleaseMutex(m);
         W.CloseHandle(m);
     }
 
@@ -203,7 +228,7 @@ const Grants = struct {
     fn below(g: *Grants, handle: W.HANDLE, path: S, right: ?Right, root: bool) !void {
         defer W.CloseHandle(handle);
         var info: FileInformation = undefined;
-        if (GetFileInformationByHandle(handle, &info) == .FALSE) return failed("look at", path);
+        if (Win.GetFileInformationByHandle(handle, &info) == .FALSE) return failed("look at", path);
         const reparse = 0x400;
         const directory = 0x10;
         if (info.attributes & reparse != 0) return;
@@ -223,7 +248,7 @@ const Grants = struct {
             var status: W.IO_STATUS_BLOCK = undefined;
             var child: W.HANDLE = undefined;
             // SYNCHRONOUS_IO_NONALERT, OPEN_FOR_BACKUP_INTENT, OPEN_REPARSE_POINT
-            const opened = NtOpenFile(&child, access, &attributes, &status, share, 0x20 | 0x4000 | 0x200000);
+            const opened = Win.NtOpenFile(&child, access, &attributes, &status, share, 0x20 | 0x4000 | 0x200000);
             switch (opened) {
                 .SUCCESS => {},
                 // Another program removed it since, or is about to.
@@ -243,10 +268,10 @@ const Grants = struct {
         var old: []align(8) u8 = &small;
         defer if (old.ptr != &small) g.a.free(old);
         var needed: u32 = 0;
-        var status = NtQuerySecurityObject(handle, list, old.ptr, @intCast(old.len), &needed);
+        var status = Win.NtQuerySecurityObject(handle, list, old.ptr, @intCast(old.len), &needed);
         if (status == .BUFFER_TOO_SMALL) {
             old = try g.a.alignedAlloc(u8, .@"8", needed);
-            status = NtQuerySecurityObject(handle, list, old.ptr, needed, &needed);
+            status = Win.NtQuerySecurityObject(handle, list, old.ptr, needed, &needed);
         }
         if (status != .SUCCESS) return refusedBy("read the rights of", path, status);
         const mask: u32 = if (right == .write) write_mask else read_mask;
@@ -259,7 +284,7 @@ const Grants = struct {
             return error.ConfinementFailed;
         } orelse return;
         defer g.a.free(new);
-        status = NtSetSecurityObject(handle, list, new.ptr);
+        status = Win.NtSetSecurityObject(handle, list, new.ptr);
         if (status != .SUCCESS) return refusedBy("change the rights of", path, status);
     }
     const access = 0x00020000 | 0x00040000 | 0x00100000 | 0x80 | 0x1; // READ_CONTROL, WRITE_DAC, SYNCHRONIZE, READ_ATTRIBUTES, LIST_DIRECTORY
@@ -281,16 +306,16 @@ fn wideZ(a: A, text: S) ![:0]u16 {
 }
 
 fn supervise(a: A, box: Box, sid: *const Sid) !u32 {
-    const job = CreateJobObjectW(null, null) orelse return failed("make a job for", box.program);
+    const job = Win.CreateJobObjectW(null, null) orelse return failed("make a job for", box.program);
     defer W.CloseHandle(job);
     var limits: ExtendedLimits = .{};
     limits.basic.flags = 0x8 | 0x2000 | 0x400; // ACTIVE_PROCESS, KILL_ON_JOB_CLOSE, DIE_ON_UNHANDLED_EXCEPTION
     // One that starts others without end fills no machine.
     limits.basic.processes = if (box.starts == null) 1 else 256;
-    if (SetInformationJobObject(job, 9, &limits, @sizeOf(ExtendedLimits)) == .FALSE) return failed("limit", box.program);
+    if (Win.SetInformationJobObject(job, 9, &limits, @sizeOf(ExtendedLimits)) == .FALSE) return failed("limit", box.program);
     // Windows of others, the clipboard, global atoms, settings, the desktop and the end of the session.
     const surface: u32 = 0xFF;
-    if (SetInformationJobObject(job, 4, &surface, 4) == .FALSE) return failed("limit", box.program);
+    if (Win.SetInformationJobObject(job, 4, &surface, 4) == .FALSE) return failed("limit", box.program);
 
     var streams: [3]Stream = @splat(.{});
     defer for (&streams) |*s| s.close();
@@ -308,16 +333,16 @@ fn supervise(a: A, box: Box, sid: *const Sid) !u32 {
     // Else it would have all that Windows gives to every container.
     const policy: u32 = 1;
     var size: usize = 0;
-    _ = InitializeProcThreadAttributeList(null, 4, 0, &size);
+    _ = Win.InitializeProcThreadAttributeList(null, 4, 0, &size);
     const list = try a.alignedAlloc(u8, .@"16", size);
-    if (InitializeProcThreadAttributeList(list.ptr, 4, 0, &size) == .FALSE) return failed("prepare", box.program);
-    defer DeleteProcThreadAttributeList(list.ptr);
+    if (Win.InitializeProcThreadAttributeList(list.ptr, 4, 0, &size) == .FALSE) return failed("prepare", box.program);
+    defer Win.DeleteProcThreadAttributeList(list.ptr);
     for ([_]struct { usize, *const anyopaque, usize }{
         .{ 0x20009, &security, @sizeOf(Capabilities) },
         .{ 0x2000D, @ptrCast(&job), @sizeOf(W.HANDLE) },
         .{ 0x2000F, &policy, 4 },
         .{ 0x20002, @ptrCast(&handles), @sizeOf(@TypeOf(handles)) },
-    }) |x| if (UpdateProcThreadAttribute(list.ptr, 0, x[0], x[1], x[2], null, null) == .FALSE) return failed("prepare", box.program);
+    }) |x| if (Win.UpdateProcThreadAttribute(list.ptr, 0, x[0], x[1], x[2], null, null) == .FALSE) return failed("prepare", box.program);
 
     var start: StartupInfo = .{ .attributes = list.ptr };
     start.base.dwFlags = W.STARTF_USESTDHANDLES;
@@ -328,7 +353,7 @@ fn supervise(a: A, box: Box, sid: *const Sid) !u32 {
     var process: W.PROCESS.INFORMATION = undefined;
     // SUSPENDED, UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO. What it starts shares a console that nobody sees; alone it has none.
     const console: u32 = if (box.starts == null) 0x8 else 0x08000000;
-    if (CreateProcessW(try wideZ(a, box.program), try commandLine(a, box.program, box.args), null, null, .TRUE, 0x4 | 0x400 | 0x80000 | console, block.slice.ptr, if (box.cwd) |p| try wideZ(a, p) else null, &start, &process) == .FALSE) return failed("start", box.program);
+    if (Win.CreateProcessW(try wideZ(a, box.program), try commandLine(a, box.program, box.args), null, null, .TRUE, 0x4 | 0x400 | 0x80000 | console, block.slice.ptr, if (box.cwd) |p| try wideZ(a, p) else null, &start, &process) == .FALSE) return failed("start", box.program);
     defer W.CloseHandle(process.hProcess);
     defer W.CloseHandle(process.hThread);
     // The program has not begun, and ends with the job when this fails.
@@ -337,22 +362,22 @@ fn supervise(a: A, box: Box, sid: *const Sid) !u32 {
     var watch: Watch = .{ .a = a, .job = job, .box = &box };
     if (box.starts != null) try watch.begin();
     interrupted.store(job, .seq_cst);
-    _ = SetConsoleCtrlHandler(interrupt, .TRUE);
+    _ = Win.SetConsoleCtrlHandler(interrupt, .TRUE);
     defer {
-        _ = SetConsoleCtrlHandler(interrupt, .FALSE);
+        _ = Win.SetConsoleCtrlHandler(interrupt, .FALSE);
         interrupted.store(null, .seq_cst);
     }
-    if (ResumeThread(process.hThread) == std.math.maxInt(u32)) return failed("start", box.program);
-    if (WaitForSingleObject(process.hProcess, infinite) != 0) return failed("wait for", box.program);
+    if (Win.ResumeThread(process.hThread) == std.math.maxInt(u32)) return failed("start", box.program);
+    if (Win.WaitForSingleObject(process.hProcess, infinite) != 0) return failed("wait for", box.program);
     var code: u32 = 0;
-    if (GetExitCodeProcess(process.hProcess, &code) == .FALSE) return failed("ask how it ended:", box.program);
+    if (Win.GetExitCodeProcess(process.hProcess, &code) == .FALSE) return failed("ask how it ended:", box.program);
     // What it started ends with it, and holds none of its files when their names are taken off.
-    _ = TerminateJobObject(job, 1);
+    _ = Win.TerminateJobObject(job, 1);
     while (true) {
         var now: Accounting = undefined;
-        if (QueryInformationJobObject(job, 1, &now, @sizeOf(Accounting), null) == .FALSE) return failed("end what was started by", box.program);
+        if (Win.QueryInformationJobObject(job, 1, &now, @sizeOf(Accounting), null) == .FALSE) return failed("end what was started by", box.program);
         if (now.active == 0) break;
-        Sleep(1);
+        Win.Sleep(1);
     }
     watch.end();
     for (&streams) |*s| s.drain();
@@ -374,15 +399,15 @@ const Watch = struct {
     stranger: ?S = null,
 
     fn begin(w: *Watch) !void {
-        w.port = CreateIoCompletionPort(W.INVALID_HANDLE_VALUE, null, 0, 1) orelse return failed("watch", w.box.program);
+        w.port = Win.CreateIoCompletionPort(W.INVALID_HANDLE_VALUE, null, 0, 1) orelse return failed("watch", w.box.program);
         const associated: extern struct { key: usize, port: W.HANDLE } = .{ .key = 1, .port = w.port.? };
-        if (SetInformationJobObject(w.job, 7, &associated, @sizeOf(@TypeOf(associated))) == .FALSE) return failed("watch", w.box.program);
+        if (Win.SetInformationJobObject(w.job, 7, &associated, @sizeOf(@TypeOf(associated))) == .FALSE) return failed("watch", w.box.program);
         w.thread = std.Thread.spawn(.{}, loop, .{w}) catch return failed("watch", w.box.program);
     }
     fn end(w: *Watch) void {
         const port = w.port orelse return;
         if (w.thread) |t| {
-            _ = PostQueuedCompletionStatus(port, 0, 0, null);
+            _ = Win.PostQueuedCompletionStatus(port, 0, 0, null);
             t.join();
         }
         W.CloseHandle(port);
@@ -393,23 +418,23 @@ const Watch = struct {
             var message: u32 = 0;
             var key: usize = 0;
             var about: usize = 0;
-            if (GetQueuedCompletionStatus(w.port.?, &message, &key, &about, infinite) == .FALSE or key == 0) return;
+            if (Win.GetQueuedCompletionStatus(w.port.?, &message, &key, &about, infinite) == .FALSE or key == 0) return;
             if (message == made) w.judge(@truncate(about));
         }
     }
     fn judge(w: *Watch, pid: u32) void {
         // TERMINATE and QUERY_LIMITED_INFORMATION. One that ended already is gone.
-        const process = OpenProcess(0x1 | 0x1000, .FALSE, pid) orelse return;
+        const process = Win.OpenProcess(0x1 | 0x1000, .FALSE, pid) orelse return;
         defer W.CloseHandle(process);
         var wide: [W.PATH_MAX_WIDE]u16 = undefined;
         var len: u32 = wide.len;
         var text: [3 * W.PATH_MAX_WIDE]u8 = undefined;
-        const name = if (QueryFullProcessImageNameW(process, 0, &wide, &len) == .FALSE) "a program without a name" else text[0..std.unicode.wtf16LeToWtf8(&text, wide[0..len])];
+        const name = if (Win.QueryFullProcessImageNameW(process, 0, &wide, &len) == .FALSE) "a program without a name" else text[0..std.unicode.wtf16LeToWtf8(&text, wide[0..len])];
         if (std.ascii.eqlIgnoreCase(name, w.box.program)) return;
         for (w.box.starts.?) |p| if (std.ascii.eqlIgnoreCase(name, p)) return;
         // The system starts it for a program without a console.
         if (std.ascii.endsWithIgnoreCase(name, "\\System32\\conhost.exe")) return;
-        _ = TerminateProcess(process, 1);
+        _ = Win.TerminateProcess(process, 1);
         if (w.stranger == null) w.stranger = w.a.dupe(u8, name) catch "another program";
     }
 };
@@ -418,7 +443,7 @@ var interrupted: std.atomic.Value(?W.HANDLE) = .init(null);
 /// Ctrl-C ends the program and not this one, which has names to take off.
 fn interrupt(_: u32) callconv(.winapi) W.BOOL {
     const job = interrupted.load(.seq_cst) orelse return .FALSE;
-    _ = TerminateJobObject(job, 0xC000013A);
+    _ = Win.TerminateJobObject(job, 0xC000013A);
     return .TRUE;
 }
 
@@ -434,23 +459,23 @@ const Stream = struct {
 
     fn open(s: *Stream, i: usize, given: ?W.HANDLE) !void {
         s.input = i == 0;
-        const own = given orelse GetStdHandle(@as(u32, 0) -% 10 -% @as(u32, @intCast(i)));
+        const own = given orelse Win.GetStdHandle(@as(u32, 0) -% 10 -% @as(u32, @intCast(i)));
         var mode: u32 = undefined;
         if (own == null or own.? == W.INVALID_HANDLE_VALUE) {
             const inherit: W.SECURITY_ATTRIBUTES = .{ .nLength = @sizeOf(W.SECURITY_ATTRIBUTES), .lpSecurityDescriptor = null, .bInheritHandle = .TRUE };
-            const nothing = CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral("NUL"), 0xC0000000, 3, &inherit, 3, 0, null);
+            const nothing = Win.CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral("NUL"), 0xC0000000, 3, &inherit, 3, 0, null);
             if (nothing == null or nothing.? == W.INVALID_HANDLE_VALUE) return failed("open", "NUL");
             s.theirs = nothing;
-        } else if (GetConsoleMode(own.?, &mode) != .FALSE) {
+        } else if (Win.GetConsoleMode(own.?, &mode) != .FALSE) {
             var pipe: [2]W.HANDLE = undefined;
-            if (CreatePipe(&pipe[0], &pipe[1], null, 0) == .FALSE) return failed("make", "a pipe");
+            if (Win.CreatePipe(&pipe[0], &pipe[1], null, 0) == .FALSE) return failed("make", "a pipe");
             s.theirs = pipe[@intFromBool(!s.input)];
             s.ours = pipe[@intFromBool(s.input)];
-            if (SetHandleInformation(s.theirs.?, 1, 1) == .FALSE) return failed("pass on", "a pipe");
+            if (Win.SetHandleInformation(s.theirs.?, 1, 1) == .FALSE) return failed("pass on", "a pipe");
             s.console = own;
         } else {
             const same = 2;
-            if (DuplicateHandle(GetCurrentProcess(), own.?, GetCurrentProcess(), &s.theirs, 0, .TRUE, same) == .FALSE) return failed("pass on", "a stream");
+            if (Win.DuplicateHandle(Win.GetCurrentProcess(), own.?, Win.GetCurrentProcess(), &s.theirs, 0, .TRUE, same) == .FALSE) return failed("pass on", "a stream");
         }
     }
     /// The program has its end now. A pipe that this process holds too would never end.
@@ -463,13 +488,13 @@ const Stream = struct {
     }
     fn show(console: W.HANDLE, from: W.HANDLE) void {
         // The bytes are UTF-8, which a console takes only when told so.
-        const before = GetConsoleOutputCP();
-        _ = SetConsoleOutputCP(65001);
-        defer _ = SetConsoleOutputCP(before);
+        const before = Win.GetConsoleOutputCP();
+        _ = Win.SetConsoleOutputCP(65001);
+        defer _ = Win.SetConsoleOutputCP(before);
         var bytes: [4096]u8 = undefined;
         while (true) {
             var n: u32 = 0;
-            if (ReadFile(from, &bytes, bytes.len, &n, null) == .FALSE or n == 0) return;
+            if (Win.ReadFile(from, &bytes, bytes.len, &n, null) == .FALSE or n == 0) return;
             if (!put(console, bytes[0..n])) return;
         }
     }
@@ -480,7 +505,7 @@ const Stream = struct {
         while (true) {
             var n: u32 = 0;
             const end = 0x1A; // Ctrl-Z
-            if (ReadConsoleW(console, &wide, wide.len, &n, null) == .FALSE or n == 0 or wide[0] == end) return;
+            if (Win.ReadConsoleW(console, &wide, wide.len, &n, null) == .FALSE or n == 0 or wide[0] == end) return;
             if (!put(to, bytes[0..std.unicode.wtf16LeToWtf8(&bytes, wide[0..n])])) return;
         }
     }
@@ -488,7 +513,7 @@ const Stream = struct {
         var done: u32 = 0;
         while (done < bytes.len) {
             var wrote: u32 = 0;
-            if (WriteFile(to, bytes[done..].ptr, @intCast(bytes.len - done), &wrote, null) == .FALSE) return false;
+            if (Win.WriteFile(to, bytes[done..].ptr, @intCast(bytes.len - done), &wrote, null) == .FALSE) return false;
             done += wrote;
         }
         return true;
@@ -498,8 +523,8 @@ const Stream = struct {
         const t = s.thread orelse return;
         s.carried = true;
         // It may wait for a line that nobody types.
-        if (s.input) while (WaitForSingleObject(t.getHandle(), 10) != 0) {
-            _ = CancelSynchronousIo(t.getHandle());
+        if (s.input) while (Win.WaitForSingleObject(t.getHandle(), 10) != 0) {
+            _ = Win.CancelSynchronousIo(t.getHandle());
         };
         t.join();
         s.thread = null;
@@ -548,45 +573,6 @@ const StartupInfo = extern struct { base: W.STARTUPINFOW = blk: {
     s.cb = @sizeOf(StartupInfo);
     break :blk s;
 }, attributes: *anyopaque };
-
-extern "ntdll" fn NtOpenFile(handle: *W.HANDLE, access: u32, attributes: *const W.OBJECT.ATTRIBUTES, status: *W.IO_STATUS_BLOCK, share: u32, options: u32) callconv(.winapi) W.NTSTATUS;
-extern "ntdll" fn NtQuerySecurityObject(handle: W.HANDLE, what: u32, out: ?*anyopaque, len: u32, needed: *u32) callconv(.winapi) W.NTSTATUS;
-extern "ntdll" fn NtSetSecurityObject(handle: W.HANDLE, what: u32, from: *const anyopaque) callconv(.winapi) W.NTSTATUS;
-extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: u32, share: u32, security: ?*const W.SECURITY_ATTRIBUTES, how: u32, flags: u32, template: ?W.HANDLE) callconv(.winapi) ?W.HANDLE;
-extern "kernel32" fn GetFileInformationByHandle(file: W.HANDLE, out: *FileInformation) callconv(.winapi) W.BOOL;
-extern "kernel32" fn CreateMutexW(security: ?*const W.SECURITY_ATTRIBUTES, own: W.BOOL, name: [*:0]const u16) callconv(.winapi) ?W.HANDLE;
-extern "kernel32" fn ReleaseMutex(mutex: W.HANDLE) callconv(.winapi) W.BOOL;
-extern "kernel32" fn WaitForSingleObject(handle: W.HANDLE, ms: u32) callconv(.winapi) u32;
-extern "kernel32" fn CreateJobObjectW(security: ?*const W.SECURITY_ATTRIBUTES, name: ?[*:0]const u16) callconv(.winapi) ?W.HANDLE;
-extern "kernel32" fn SetInformationJobObject(job: W.HANDLE, what: u32, info: *const anyopaque, len: u32) callconv(.winapi) W.BOOL;
-extern "kernel32" fn QueryInformationJobObject(job: W.HANDLE, what: u32, info: *anyopaque, len: u32, needed: ?*u32) callconv(.winapi) W.BOOL;
-extern "kernel32" fn TerminateJobObject(job: W.HANDLE, code: u32) callconv(.winapi) W.BOOL;
-extern "kernel32" fn InitializeProcThreadAttributeList(list: ?*anyopaque, count: u32, flags: u32, size: *usize) callconv(.winapi) W.BOOL;
-extern "kernel32" fn UpdateProcThreadAttribute(list: *anyopaque, flags: u32, attribute: usize, value: *const anyopaque, size: usize, old: ?*anyopaque, old_size: ?*usize) callconv(.winapi) W.BOOL;
-extern "kernel32" fn DeleteProcThreadAttributeList(list: *anyopaque) callconv(.winapi) void;
-extern "kernel32" fn CreateProcessW(program: ?[*:0]const u16, line: [*:0]u16, process: ?*const W.SECURITY_ATTRIBUTES, thread: ?*const W.SECURITY_ATTRIBUTES, inherit: W.BOOL, flags: u32, env: ?*const anyopaque, cwd: ?[*:0]const u16, start: *const StartupInfo, out: *W.PROCESS.INFORMATION) callconv(.winapi) W.BOOL;
-extern "kernel32" fn ResumeThread(thread: W.HANDLE) callconv(.winapi) u32;
-extern "kernel32" fn GetExitCodeProcess(process: W.HANDLE, code: *u32) callconv(.winapi) W.BOOL;
-extern "kernel32" fn OpenProcess(access: u32, inherit: W.BOOL, pid: u32) callconv(.winapi) ?W.HANDLE;
-extern "kernel32" fn TerminateProcess(process: W.HANDLE, code: u32) callconv(.winapi) W.BOOL;
-extern "kernel32" fn QueryFullProcessImageNameW(process: W.HANDLE, flags: u32, out: [*]u16, len: *u32) callconv(.winapi) W.BOOL;
-extern "kernel32" fn CreateIoCompletionPort(file: W.HANDLE, port: ?W.HANDLE, key: usize, threads: u32) callconv(.winapi) ?W.HANDLE;
-extern "kernel32" fn GetQueuedCompletionStatus(port: W.HANDLE, bytes: *u32, key: *usize, overlapped: *usize, ms: u32) callconv(.winapi) W.BOOL;
-extern "kernel32" fn PostQueuedCompletionStatus(port: W.HANDLE, bytes: u32, key: usize, overlapped: ?*anyopaque) callconv(.winapi) W.BOOL;
-extern "kernel32" fn SetConsoleCtrlHandler(handler: *const fn (u32) callconv(.winapi) W.BOOL, add: W.BOOL) callconv(.winapi) W.BOOL;
-extern "kernel32" fn GetStdHandle(which: u32) callconv(.winapi) ?W.HANDLE;
-extern "kernel32" fn GetConsoleMode(handle: W.HANDLE, mode: *u32) callconv(.winapi) W.BOOL;
-extern "kernel32" fn CreatePipe(read: *W.HANDLE, write: *W.HANDLE, security: ?*const W.SECURITY_ATTRIBUTES, size: u32) callconv(.winapi) W.BOOL;
-extern "kernel32" fn SetHandleInformation(handle: W.HANDLE, mask: u32, flags: u32) callconv(.winapi) W.BOOL;
-extern "kernel32" fn DuplicateHandle(from: W.HANDLE, handle: W.HANDLE, to: W.HANDLE, out: *?W.HANDLE, access: u32, inherit: W.BOOL, options: u32) callconv(.winapi) W.BOOL;
-extern "kernel32" fn GetCurrentProcess() callconv(.winapi) W.HANDLE;
-extern "kernel32" fn ReadFile(file: W.HANDLE, out: [*]u8, len: u32, read: *u32, overlapped: ?*anyopaque) callconv(.winapi) W.BOOL;
-extern "kernel32" fn WriteFile(file: W.HANDLE, from: [*]const u8, len: u32, wrote: *u32, overlapped: ?*anyopaque) callconv(.winapi) W.BOOL;
-extern "kernel32" fn ReadConsoleW(console: W.HANDLE, out: [*]u16, len: u32, read: *u32, control: ?*anyopaque) callconv(.winapi) W.BOOL;
-extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) u32;
-extern "kernel32" fn SetConsoleOutputCP(page: u32) callconv(.winapi) W.BOOL;
-extern "kernel32" fn CancelSynchronousIo(thread: W.HANDLE) callconv(.winapi) W.BOOL;
-extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
 
 test "rust.host a container is named first in a list of rights, and leaves it as it was" {
     const t = std.testing;

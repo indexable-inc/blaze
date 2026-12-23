@@ -389,18 +389,20 @@ test "rust.package a package for the host and the program is one crate where bot
     const lib: m.Target = .{ .kind = .lib, .name = "both", .path = "src/lib.rs" };
     const both: m.Package = .{ .name = "both", .version = "1.0.0", .dir = "both", .targets = &.{ lib, .{ .kind = .build, .name = "build-script-build", .path = "build.rs" } } };
     const app: m.Package = .{ .name = "app", .version = "1.0.0", .dir = "app", .deps = &.{ .{ .name = "both", .package = "both" }, .{ .name = "both", .package = "both", .kind = .build } }, .targets = &.{ .{ .kind = .lib, .name = "app", .path = "src/lib.rs" }, .{ .kind = .build, .name = "build-script-build", .path = "build.rs" } } };
-    for ([_][]const S{ &.{}, &.{"more"} }, [_]usize{ 4, 6 }) |features, count| {
+    for ([_][]const S{ &.{}, &.{"more"} }, [_]bool{ true, false }) |features, same| {
+        // Scripts unwind, and a program for this machine may not.
+        const one = same and try cfg.panic(m.machine, .target) == .unwind;
         const nodes = [_]m.Node{
             .{ .pkg = app, .root = true, .host = false, .features = &.{}, .edges = &.{ .{ .dep = 0, .node = 1 }, .{ .dep = 1, .node = 2 } } },
             .{ .pkg = both, .root = false, .host = false, .features = &.{}, .edges = &.{} },
             .{ .pkg = both, .root = false, .host = true, .features = features, .edges = &.{} },
         };
         const units = try emit(a, &nodes, .own);
-        try std.testing.expectEqual(count, units.len);
+        try std.testing.expectEqual(@as(usize, if (one) 4 else 6), units.len);
         const app_lib = units[units.len - 1];
         const own = app_lib.dependencies[0].unit;
         // The name of a compiled script or macro stays the same when the program uses its crates too.
-        try std.testing.expectEqual(features.len == 0, units[own].host);
-        try std.testing.expectEqual(features.len == 0, units[app_lib.build_script.?].dependencies[0].unit == own);
+        try std.testing.expectEqual(one, units[own].host);
+        try std.testing.expectEqual(one, units[app_lib.build_script.?].dependencies[0].unit == own);
     }
 }

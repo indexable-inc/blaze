@@ -195,7 +195,6 @@ comptime {
     _ = @import("rust/host/known.zig");
     _ = @import("rust/host/libraries.zig");
     _ = @import("rust/host/linux_acts.zig");
-    _ = @import("rust/host/windows_acts.zig");
     _ = @import("rust/host/linux_tree.zig");
     _ = @import("rust/host/macros.zig");
     _ = @import("rust/host/mod.zig");
@@ -210,6 +209,8 @@ comptime {
     _ = @import("rust/host/text.zig");
     _ = @import("rust/host/tool_broker.zig");
     _ = @import("rust/host/undecided.zig");
+    _ = @import("rust/host/windows_acts.zig");
+    _ = @import("rust/host/windows_box.zig");
     _ = @import("rust/ids.zig");
     _ = @import("rust/intern.zig");
     _ = @import("rust/items/generics.zig");

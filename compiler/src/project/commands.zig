@@ -1259,9 +1259,9 @@ test "rust.check a program that uses std runs" {
     // Elsewhere the ladder's run rung builds programs like this one, and this takes long without optimisation.
     const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
     if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
-    const source = named orelse try session.pinned(a);
-    Io.Dir.cwd().access(t.io, source, .{}) catch |err| {
-        std.debug.print("no source of the standard library in {s}: name one in BLAZE_STD, as .github/workflows/ci.yml does\n", .{source});
+    const place = named orelse try session.pinned(a);
+    const source = Io.Dir.cwd().realPathFileAlloc(t.io, place, a) catch |err| {
+        std.debug.print("no source of the standard library in {s}: name one in BLAZE_STD, as .github/workflows/ci.yml does\n", .{place});
         return err;
     };
     var tmp = t.tmpDir(.{});
