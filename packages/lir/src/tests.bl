@@ -6,7 +6,7 @@
 //! The generator draws a plan of plain numbers first and builds it after, so one plan builds
 //! the same function into either sink.
 
-use blaze_format::{Aligned, SpanRef};
+use blaze_format_core::{Aligned, SpanRef};
 use blaze_own::testing::TestHeap;
 use blaze_ids::ContentId;
 use blaze_sim::{Config, Tape};

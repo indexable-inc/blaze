@@ -1,7 +1,7 @@
 //! Capability-based I/O, tasks and [deterministic simulation](/packages/runtime/std.md).
 //!
 //! [`Io`] drives both native and simulated effects. Check what the host offers with
-//! [`Io::fs`] or require a capability with [`Io::need_fs`], which names the missing
+//! [`crate::fs::Fs::of`] or require a capability with [`crate::fs::Fs::need`], which names the missing
 //! capability in its error. Derive narrower rights from the supplied handles.
 //! [`fs::Dir::quota`] bounds writes and [`net::Net::limit`] bounds network traffic.
 //!
@@ -248,8 +248,8 @@ pub mod test {
     #[cfg(any(test, feature = "testing"))]
     pub use crate::rt::caught::{At, Caught, catch, expect_panic};
     #[cfg(any(test, feature = "testing"))]
-    pub use blaze_test_kit::{Disp, List, Text, collect};
-    /// The test arena the containers live in: never freed, the test process's (packages/test_kit/src/lib.bl).
+    pub use blaze_test_collections::{Disp, List, Text, collect};
+    /// The test arena the containers live in: never freed, the test process's (packages/test-collections/src/lib.bl).
     #[cfg(any(test, feature = "testing"))]
     pub use blaze_own::testing::arena;
     /// A test's own arena, reset between cases and freed when it ends: `with_arena(|arena| ..)`
@@ -334,12 +334,12 @@ impl core_fmt::Display for Stopped {
 
 impl core::error::Error for Stopped {}
 
-/// A test disables a safeguard to check that its oracle catches the bug.
+/// Internal simulation control. A test disables a safeguard to check its oracle.
 /// Outside tests the driver always uses [`Plant::None`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(not(test), expect(dead_code, reason = "the planted bugs are made by the tests only"))]
 #[cfg_attr(not(test), expect(blaze::unwired, reason = "wired: a planted-bug control only its tests make"))]
-pub(crate) enum Plant {
+pub enum Plant {
     None,
     /// `Dir::subdir` keeps its parent's base: a narrowed directory reaches its parent.
     SubdirKeepsParent,

@@ -21,12 +21,83 @@ use super::std::{self, io::Read as _};
 use crate::{
     entry::Status,
     grant::{Given, LaunchAlloc, Manifest, Prepared, Refused, main_of, prepare},
-    out::Stream,
+    io::Stream,
     spec::{RunSpec, SPEC_HEADER, SPEC_LIMITS},
 };
 
 use super::{Exit, error_line, open_native_heap, process_start, run_io, start_dir, write_out};
-use crate::{args::ArgList, env::Vars, grant::Started};
+use crate::{grant::Started, io::{ArgList, Vars}};
+
+use super::{AtExit, TelemetryOpts, block, open_native_with_telemetry, run_io_with};
+use crate::{cx::Cx, entry::Outcome, io::Io, mem::Heap};
+
+/// [`super::run_with_heap`] with the run's telemetry level chosen by the program from its arguments
+/// (D178; [`crate::telemetry`], "Wiring", decision 3): `level` is called once, after the
+/// command line is read and before the world's workers or the pool exist, so every worker's
+/// cell is made at that level and nothing is raised after the start. It is a plain `fn`: it
+/// sees the arguments and nothing else (no environment, no clock; nothing ambient). From
+/// [`Level::Spans`](crate::telemetry::Level::Spans) the report is written to standard error as
+/// text when the run ends: `main` returned, failed, or panicked; at `Totals` it is kept and
+/// written nowhere.
+pub fn run_with_heap_at<R: Outcome>(
+    os: &'static blaze_core::Os,
+    level: fn(&crate::args::Args) -> crate::telemetry::Level,
+    main: impl FnOnce(&Cx, Io, Heap) -> R,
+) -> Exit {
+    run_from_start(os, process_start, level, main)
+}
+
+fn run_from_start<R: Outcome>(
+    os: &'static blaze_core::Os,
+    start: impl FnOnce() -> Result<&'static block::Block, String>,
+    level: fn(&crate::args::Args) -> crate::telemetry::Level,
+    main: impl FnOnce(&Cx, Io, Heap) -> R,
+) -> Exit {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _fault_report = blaze_core::interrupt::FaultReport::install();
+    let heap = crate::entry::process_heap();
+    let world = start().and_then(|block| {
+        let args = ArgList::process(block);
+        // clone: the arguments' list (a borrow of the start block), read once by `level`.
+        let chosen = level(&crate::args::Args::from_list(args.clone()));
+        let alloc = heap.shared();
+        let io = open_native_with_telemetry(
+            os,
+            args,
+            Vars::process(block),
+            start_dir(),
+            u8::MAX,
+            Some(TelemetryOpts { level: chosen, alloc }),
+            heap,
+        )?;
+        Ok((io, AtExit { level: chosen, alloc }))
+    });
+    let (world, at_exit) = match world {
+        Ok((io, at_exit)) => (Ok(io), Some(at_exit)),
+        Err(why) => (Err(why), None),
+    };
+    run_io_with(world, at_exit, move |cx, io| main(cx, io, heap))
+}
+
+/// Like [`crate::entry::run_with_heap_at`], using the C entry's arguments even when
+/// libSystem belongs to a different program hosting this one.
+///
+/// # Safety
+/// `argc` must be nonnegative and `argv` must contain that many pointers to immutable
+/// NUL-terminated strings that remain valid for the lifetime of this program.
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "the C entry lends its arguments for the life of the process")]
+pub unsafe fn run_with_argv<R: crate::entry::Outcome>(
+    os: &'static blaze_core::Os,
+    argc: core::ffi::c_int,
+    argv: *const *const core::ffi::c_char,
+    level: fn(&crate::args::Args) -> crate::telemetry::Level,
+    main: impl FnOnce(&crate::cx::Cx, crate::io::Io, crate::mem::Heap) -> R,
+) -> Exit {
+    // SAFETY: the caller promises program-lifetime strings and a readable vector.
+    let start = || unsafe { block::read_argv(argc, argv) };
+    run_from_start(os, start, level, main)
+}
 
 /// How long the launcher waits for the parent to finish writing the spec and close its end.
 pub(crate) const SPEC_WAIT: Duration = Duration::from_secs(5);

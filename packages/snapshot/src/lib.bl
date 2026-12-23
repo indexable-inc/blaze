@@ -1,0 +1,108 @@
+//! Compare text or update snapshots. Use fixture-range for marked input.
+
+#![forbid(unsafe_code)]
+
+mod diff;
+#[expect(clippy::print_stderr, reason = "snapshot diagnostics belong on stderr")]
+pub mod expect;
+
+pub use crate::diff::{Chunk, diff as __diff};
+
+pub use crate::expect::{Expect, ExpectFile, expect_file_at, expect_text};
+
+/// Compares text exactly, including whitespace, and reports differences at the caller.
+#[track_caller]
+pub fn assert_eq_text_fn(expected: &str, actual: &str) {
+    if expected != actual {
+        assert_eq_text_impl(expected, actual, None);
+    }
+}
+
+/// Shared failure path for the function and exported macro.
+#[doc(hidden)]
+#[cold]
+#[track_caller]
+#[expect(clippy::print_stderr, reason = "text diffs belong on stderr")]
+pub fn assert_eq_text_impl(left: &str, right: &str, context: Option<core::fmt::Arguments<'_>>) -> ! {
+    eprintln!("Text differs at {}", core::panic::Location::caller());
+    if left.trim() == right.trim() {
+        eprintln!("Left:\n{left:?}\n\nRight:\n{right:?}\n\nWhitespace difference\n");
+    } else {
+        eprintln!(
+            "Left:\n{}\n\nRight:\n{}\n\nDiff:\n{}\n",
+            format_diff(vec![Chunk::Equal(left)]),
+            format_diff(vec![Chunk::Equal(right)]),
+            format_diff(__diff(left, right)),
+        );
+    }
+    if let Some(context) = context {
+        eprintln!("{context}");
+    }
+    panic!("text differs");
+}
+
+/// Like [`assert_eq_text_fn`], with optional formatting arguments evaluated only on failure.
+#[macro_export]
+macro_rules! assert_eq_text {
+    ($left:expr, $right:expr $(,)?) => {
+        $crate::assert_eq_text_fn(&$left, &$right)
+    };
+    ($left:expr, $right:expr, $($tt:tt)+) => {{
+        let left = $left;
+        let right = $right;
+        if left != right {
+            $crate::assert_eq_text_impl(
+                &left,
+                &right,
+                ::core::option::Option::Some(::core::format_args!($($tt)+)),
+            );
+        }
+    }};
+}
+
+pub fn format_diff(chunks: Vec<Chunk<'_>>) -> String {
+    let mut buf = String::new();
+    for chunk in chunks {
+        let (color, text) = match chunk {
+            Chunk::Equal(text) => ("", text),
+            Chunk::Delete(text) => ("\x1b[41m", text),
+            Chunk::Insert(text) => ("\x1b[42m", text),
+        };
+        buf.push_str(color);
+        for ch in text.chars() {
+            if ch.is_control() && !matches!(ch, '\n' | '\t') {
+                buf.extend(ch.escape_default());
+            } else {
+                buf.push(ch);
+            }
+        }
+        if !color.is_empty() {
+            buf.push_str("\x1b[0m\x1b[K");
+        }
+    }
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_assertions_accept_borrowed_strings() {
+        let expected = String::from("  λ  ");
+        assert_eq_text_fn(&expected, "  λ  ");
+        expect_text(&expected, "  λ  ");
+    }
+
+    #[test]
+    #[should_panic(expected = "text differs")]
+    fn exact_comparison_reports_whitespace_changes() {
+        assert_eq_text_fn("λ", "λ\n");
+    }
+
+    #[test]
+    fn diff_escapes_untrusted_controls() {
+        let rendered = format_diff(vec![Chunk::Equal("λ\x1b]0;title\x07\u{9b}\n")]);
+        assert_eq!(rendered, "λ\\u{1b}]0;title\\u{7}\\u{9b}\n");
+    }
+}

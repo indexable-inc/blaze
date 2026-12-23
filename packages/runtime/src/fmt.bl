@@ -687,7 +687,7 @@ mod tests {
         let erased = Erased::new(frame);
         with alloc = erased.handle() { check_owned(|| frame.used()) }
 
-        let Some(mem) = io.mem() else { panic!("simulation requires memory") };
+        let Some(mem) = crate::mem::Mem::of(&io) else { panic!("simulation requires memory") };
         let arena = success(mem.arena("fmt", 256));
         let erased = Erased::new(arena.alloc());
         with alloc = erased.handle() { check_owned(|| arena.used()) }
@@ -741,7 +741,7 @@ mod tests {
     fn explicit_and_scoped_output_validate_before_writing_even_a_prefix() {
         let io = Io::sim(11);
         let cx = success(io.cx(Duration::from_secs(1), TASK_FRAME));
-        let Some(stream) = io.out() else { panic!("simulation requires output") };
+        let Some(stream) = crate::out::Out::of(&io) else { panic!("simulation requires output") };
         success(stream.print(&cx, SPEC_0, ()));
         success(stream.println(&cx, &SPEC_2, (3, "a")));
         let out = Out::with_sink_in(Stream::Out, Tty::NotTerminal, Forward(stream), heap().shared());
@@ -775,7 +775,7 @@ mod tests {
     fn output_errors_retain_stream_and_stop_or_sink_reason() {
         let io = Io::sim(13);
         let stopped = success(io.cx(Duration::ZERO, TASK_FRAME));
-        let Some(stream) = io.out() else { panic!("simulation requires output") };
+        let Some(stream) = crate::out::Out::of(&io) else { panic!("simulation requires output") };
         assert!(matches!(
             stream.println(&stopped, "{}", (1,)),
             Err(PrintError::Out(OutError { stream: Stream::Out, why: OutWhy::Stopped(_) }))

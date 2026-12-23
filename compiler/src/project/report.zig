@@ -202,14 +202,14 @@ pub fn tryFixes(a: A, dir: S, wrong: []Line, budget: *Rows, db: ?*const Database
     var previous: ?Line = null;
     for (wrong) |*line| {
         const spot = line.spot orelse continue;
-        if (spot.expanded) continue;
+        if (spot.expanded or atSource(line.file, spot.line(), spot.offset, budget.replay).generated) continue;
         if (previous) |p| {
             if (!std.mem.eql(u8, p.file, line.file) or p.spot.?.line() != spot.line()) label = 0;
         }
         previous = line.*;
         const f = line.fault.*;
         if (budget.cell) |cell| {
-            if (budget.tried >= cell.limit or !std.mem.eql(u8, line.file, "src/main.rs") or spot.offset < cell.start or spot.offset >= cell.end) continue;
+            if (budget.tried >= cell.limit or !std.mem.eql(u8, line.file, "src/main.bl") or spot.offset < cell.start or spot.offset >= cell.end) continue;
         }
         const written = if (f.wrapper != .none or budget.cell != null) try spot.text.read(a, files.again) else null;
         const proposals = try proposalsFor(a, f, written orelse "", budget.cell != null);
@@ -243,23 +243,39 @@ pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*R
     const open = lines.open;
     const cut = lines.cut;
     try tryFixes(a, dir, wrong, budget, db);
+    // A failed obligation can be attached to the wrapper that requested
+    // it, with the argument as its related site. Never try an edit there.
+    if (budget.replay) |replay| {
+        for ([_][]Line{ wrong, open }) |group| for (group) |*line| {
+            const other = line.fault.related orelse continue;
+            const primary = line.spot orelse continue;
+            if (!atSource(line.file, primary.line(), primary.offset, replay).generated) continue;
+            const spot = try other.crate.find(other.place, other.token) orelse continue;
+            const file = try paths.shown(a, dir, spot.file);
+            if (atSource(file, spot.line(), spot.offset, replay).generated) continue;
+            line.spot = spot;
+            line.file = file;
+        };
+    }
     if (rows) |result| {
         for ([_][]Line{ wrong, open }) |group| for (group) |line| {
             const f = line.fault.*;
             var buf: [5]u8 = undefined;
             const code = if (diagnosticCode(f)) |n| try std.fmt.bufPrint(&buf, "E{d:0>4}", .{n}) else if (f.certain) "error" else "incomplete";
+            const mapped = if (line.spot) |spot| atSource(line.file, spot.line(), spot.offset, budget.replay) else position(line.file, 1, budget.replay);
             var message = Io.Writer.Allocating.init(a);
             if (!result.count_only) {
+                if (mapped.generated) try message.writer.writeAll("Compiler fault in generated source: ");
                 try describe(&message.writer, f);
                 try requiredAt(a, &message.writer, dir, f);
             }
             try result.add(.{
                 .crate = if (f.at) |at| at.crate.options.name else name,
-                .file = line.file,
-                .line = if (line.spot) |spot| spot.line() else 1,
-                .code = code,
+                .file = mapped.file,
+                .line = mapped.line,
+                .code = if (mapped.generated) "CompilerFault" else code,
                 .message = message.written(),
-                .fixes = f.fixes,
+                .fixes = if (mapped.generated) &.{} else f.fixes,
             });
         };
     }
@@ -377,44 +393,66 @@ fn sorted(lines: []Line) ![]Line {
     return lines[0..n];
 }
 
-const Position = struct { file: S, line: usize, wrapper_column: ?usize = null };
+const Position = struct { file: S, line: usize, generated: bool = false, source: ?S = null, column: usize = 0 };
+
+fn atSource(file: S, number: usize, offset: usize, replay: ?Rows.Replay) Position {
+    const mapped = position(file, number, replay);
+    if (mapped.generated or !std.mem.eql(u8, mapped.file, "cell")) return mapped;
+    const input = (replay orelse return mapped).input orelse return mapped;
+    const byte = input.offset(offset) orelse return .{ .file = file, .line = number, .generated = true };
+    const before = input.text[0..byte];
+    const start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |i| i + 1 else 0;
+    return .{ .file = mapped.file, .line = 1 + std.mem.countScalar(u8, before, '\n'), .source = input.text[start..], .column = byte - start };
+}
+
+test "a query diagnostic points into the original chain and excludes generated setup" {
+    const replay: Rows.Replay = .{ .expr = "setup\nquery.take(2)", .earlier = 0, .input = .{ .text = "p().take(2)", .start = 30, .skip = 3 } };
+    const call = atSource("src/main.bl", 3, 31, replay);
+    try std.testing.expectEqual(4, call.column);
+    try std.testing.expectEqual(1, call.line);
+    try std.testing.expect(atSource("src/main.bl", 2, 12, replay).generated);
+}
 
 // Generated main has one line before the declarations and one after the cell.
 fn position(file: S, number: usize, replay: ?Rows.Replay) Position {
     const raw: Position = .{ .file = file, .line = number };
     const source = replay orelse return raw;
-    if (!std.mem.eql(u8, file, "src/main.rs")) return raw;
-    if (number <= 1) return .{ .file = "cell", .line = 1, .wrapper_column = 1 };
+    const generated: Position = .{ .file = file, .line = number, .generated = true };
+    for (source.generated) |path| if (std.mem.eql(u8, file, path)) return generated;
+    if (!std.mem.eql(u8, file, "src/main.bl")) return raw;
+    if (number <= 1) return generated;
     const n = number - 1;
     if (n <= source.earlier) return .{ .file = "session", .line = n };
-    const last = 1 + std.mem.countScalar(u8, source.expr, '\n');
-    if (n <= last) return .{ .file = "cell", .line = n - source.earlier };
-    const start = if (std.mem.lastIndexOfScalar(u8, source.expr, '\n')) |i| i + 1 else 0;
-    return .{ .file = "cell", .line = last - source.earlier, .wrapper_column = width(source.expr[start..]) + 1 };
+    if (n > 1 + std.mem.countScalar(u8, source.expr, '\n')) return generated;
+    return .{ .file = "cell", .line = n - source.earlier };
 }
 
-test "replay positions ignore the wrappers and preserve dependency locations" {
+test "replay positions identify wrappers and preserve dependency locations" {
     const t = std.testing;
     const src: Rows.Replay = .{ .expr = "fn f() {}\n1 +\n é", .earlier = 1 };
-    const file = "src/main.rs";
-    try t.expectEqualDeep(Position{ .file = "cell", .line = 1, .wrapper_column = 1 }, position(file, 1, src));
+    const file = "src/main.bl";
+    try t.expect(position("helper.bl", 7, .{ .expr = "", .earlier = 0, .generated = &.{"helper.bl"} }).generated);
+    try t.expectEqualDeep(Position{ .file = file, .line = 1, .generated = true }, position(file, 1, src));
     try t.expectEqualDeep(Position{ .file = "session", .line = 1 }, position(file, 2, src));
     try t.expectEqualDeep(Position{ .file = "cell", .line = 1 }, position(file, 3, src));
-    try t.expectEqualDeep(Position{ .file = "cell", .line = 2, .wrapper_column = 3 }, position(file, 5, src));
+    try t.expectEqualDeep(Position{ .file = file, .line = 5, .generated = true }, position(file, 5, src));
     try t.expectEqualDeep(Position{ .file = "dep/lib.rs", .line = 7 }, position("dep/lib.rs", 7, src));
 }
 
 fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault, replay: ?Rows.Replay) !void {
-    const spot = line.spot orelse return w.print(" --> {s}\n\n", .{line.file});
+    const spot = line.spot orelse {
+        if (position(line.file, 1, replay).generated) try w.writeAll("Compiler fault in generated source\n");
+        return w.print(" --> {s}\n\n", .{line.file});
+    };
     const original = spot.line();
-    const mapped = position(line.file, original, replay);
+    const mapped = atSource(line.file, original, spot.offset, replay);
     const number = mapped.line;
     const file = mapped.file;
-    if (mapped.wrapper_column) |column| return w.print(" --> {s}:{d}:{d}\n\n", .{ file, number, column });
+    if (mapped.generated) try w.writeAll("Compiler fault in generated source\n");
     const start = spot.text.lines[original - 1];
-    const rest = (try spot.text.read(a, files.again))[start..];
+    const rest = mapped.source orelse (try spot.text.read(a, files.again))[start..];
     const text = std.mem.trimEnd(u8, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], " \t\r");
-    const at = spot.offset - start;
+    const at = if (mapped.source != null) mapped.column else spot.offset - start;
     const margin = std.fmt.count("{d}", .{number});
     try w.splatByteAll(' ', margin);
     try w.print("--> {s}:{d}:{d}\n", .{ file, number, 1 + width(text[0..@min(at, text.len)]) });

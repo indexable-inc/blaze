@@ -115,7 +115,11 @@ std-allow-rust = [
     "blaze-trace",
     "blaze-url",
     "parser",
-    "test-utils",
+    "blaze-benchmark",
+    "blaze-collection-check",
+    "blaze-fixture-range",
+    "blaze-snapshot",
+    "blaze-workspace-root",
     "astlog",
     "astlog-core",
     "astlog-engine",
@@ -232,7 +236,13 @@ blaze-math.opt-level = 2
 blaze-sim.opt-level = 2
 blaze-columns.opt-level = 2
 blaze-swiss.opt-level = 2
-blaze-kit.opt-level = 2
+blaze-typed-table.opt-level = 2
+blaze-id-set.opt-level = 2
+blaze-inline-vec.opt-level = 2
+blaze-union-find.opt-level = 2
+blaze-static-search.opt-level = 2
+blaze-timer-wheel.opt-level = 2
+blaze-column-codec.opt-level = 2
 blaze-sort.opt-level = 2
 blaze-cond.opt-level = 2
 blaze-format-core.opt-level = 2
@@ -327,6 +337,7 @@ incremental = false
 cef-dll-sys = { path = "packages/harness/vendor/cef-dll-sys" }
 
 [workspace.dependencies]
+blaze-benchmark = { path = "packages/benchmark" }
 blaze-codemod = { path = "packages/codemod" }
 # Workspace 1 local crates + W1-only third-party crates (byte-sorted).
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon", "wasm32_simd"] }
@@ -365,6 +376,8 @@ blaze-cidr = { path = "packages/cidr" }
 blaze-cli = { path = "packages/cli" }
 blaze-cli-output = { path = "packages/cli-output" }
 blaze-cli-spec = { path = "packages/cli-spec" }
+blaze-collection-check = { path = "packages/collection-check" }
+blaze-column-codec = { path = "packages/column-codec" }
 blaze-columns = { path = "packages/columns" }
 blaze-comptime = { path = "packages/comptime", features = ["protocol"] }
 blaze-cond = { path = "packages/cond" }
@@ -388,6 +401,7 @@ blaze-enum_int = { path = "packages/enum_int" }
 blaze-error = { path = "packages/error" }
 blaze-eval = { path = "packages/eval" }
 blaze-fixed = { path = "packages/fixed" }
+blaze-fixture-range = { path = "packages/fixture-range" }
 blaze-flat = { path = "packages/flat" }
 blaze-format = { path = "packages/format" }
 blaze-format-core = { path = "packages/format-core" }
@@ -409,15 +423,16 @@ blaze-hex = { path = "packages/hex" }
 blaze-http = { path = "packages/http", default-features = false }
 blaze-hw = { path = "packages/hw" }
 blaze-hw-probe = { path = "packages/hw-probe" }
+blaze-id-set = { path = "packages/id-set" }
 blaze-ids = { path = "packages/ids", features = ["data", "roots", "radix", "rng", "meter"] }
 blaze-image = { path = "packages/image" }
+blaze-inline-vec = { path = "packages/inline-vec" }
 blaze-int = { path = "packages/int" }
 blaze-iter = { path = "packages/iter" }
 blaze-js = { path = "packages/js" }
 blaze-json = { path = "packages/json" }
 blaze-jwt = { path = "packages/jwt" }
 blaze-keyof = { path = "packages/keyof" }
-blaze-kit = { path = "packages/kit" }
 blaze-kv = { path = "packages/kv" }
 blaze-leb128 = { path = "packages/leb128" }
 blaze-lex = { path = "packages/lex" }
@@ -480,12 +495,14 @@ blaze-sim = { path = "packages/sim" }
 blaze-site-gen = { path = "packages/site-gen" }
 blaze-site-wasm = { path = "packages/site-wasm" }
 blaze-snappy = { path = "packages/snappy" }
+blaze-snapshot = { path = "packages/snapshot" }
 blaze-soa_reflect = { path = "packages/soa_reflect" }
 blaze-solve = { path = "packages/solve" }
 blaze-sort = { path = "packages/sort" }
 blaze-spin = { path = "packages/spin" }
 blaze-sql = { path = "packages/sql" }
 blaze-sse = { path = "packages/sse" }
+blaze-static-search = { path = "packages/static-search" }
 blaze-std-convert = { path = "packages/std-convert" }
 blaze-storage = { path = "packages/storage" }
 blaze-strx = { path = "packages/strx" }
@@ -495,15 +512,18 @@ blaze-tab = { path = "packages/tab" }
 blaze-tar = { path = "packages/tar" }
 blaze-template = { path = "packages/template" }
 blaze-terminal = { path = "packages/terminal" }
-blaze-test_kit = { path = "packages/test_kit" }
+blaze-test-collections = { path = "packages/test-collections" }
 blaze-text = { path = "packages/text" }
 blaze-text-size = { path = "packages/text-size" }
 blaze-time = { path = "packages/time" }
+blaze-timer-wheel = { path = "packages/timer-wheel" }
 blaze-tls = { path = "packages/tls" }
 blaze-toml = { path = "packages/toml", features = ["data"] }
 blaze-trace = { path = "packages/trace" }
 blaze-tts = { path = "packages/tts" }
+blaze-typed-table = { path = "packages/typed-table" }
 blaze-unicode = { path = "packages/unicode" }
+blaze-union-find = { path = "packages/union-find" }
 blaze-units = { path = "packages/units" }
 blaze-url = { path = "packages/url" }
 blaze-uuid = { path = "packages/uuid" }
@@ -513,6 +533,7 @@ blaze-video-encoder = { path = "packages/video-encoder" }
 blaze-video-toolbox = { path = "packages/video-toolbox" }
 blaze-watch = { path = "packages/watch" }
 blaze-wire = { path = "packages/wire" }
+blaze-workspace-root = { path = "packages/workspace-root" }
 blaze-ws = { path = "packages/ws" }
 blaze-yaml = { path = "packages/yaml" }
 blaze-zip = { path = "packages/zip" }
@@ -525,7 +546,6 @@ objc2-core-video = { version = "0.3.2", default-features = false, features = ["s
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "VTBase", "VTErrors", "VTSession", "VTCompressionSession", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
 parser = { path = "packages/parser", version = "0.0.0", features = ["trace", "mem"] }
 rustc_lexer = { path = "packages/rustc_lexer" }
-test-utils = { path = "packages/test-utils", version = "0.0.0" }
 ast-merge-langs = { path = "packages/astlog/langs" }
 astlog = { path = "packages/astlog/cli" }
 astlog-core = { path = "packages/astlog/core" }
