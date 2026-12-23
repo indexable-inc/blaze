@@ -413,6 +413,16 @@ const One = struct {
         }
     }
 
+    /// An explicit row bounds a call across a boundary with no visible implementation.
+    fn written(o: *One, d: Def, foreign: bool) !bool {
+        const bits = o.e.signature orelse return false;
+        const q = o.e.q;
+        const range = q.node(d).item_fn.effects;
+        if (range.start == range.end) return false;
+        bits.* |= (try mono.declaration(q, d, foreign)).allowed;
+        return true;
+    }
+
     fn function(o: *One, f: Item) anyerror!void {
         const q = o.e.q;
         if (f.def.isMade()) return o.unknown();
@@ -436,17 +446,17 @@ const One = struct {
         const parent = q.parent(f.def) orelse return o.unknown();
         switch (q.kind(parent)) {
             .foreign_mod => {
-                if (o.e.signature) |bits| {
-                    const range = q.node(f.def).item_fn.effects;
-                    if (range.start != range.end) {
-                        bits.* |= (try mono.declaration(q, f.def, true)).allowed;
-                        return;
-                    }
-                }
+                if (try o.written(f.def, true)) return;
                 return o.known(try dispatch.linkName(q, f.def));
             },
             .trait => {
-                const from = try o.solver.provider(f.def, f.args) orelse return o.language(parent, f);
+                const from = try o.solver.provider(f.def, f.args) orelse {
+                    if (o.e.ts.tag(o.e.ts.items(f.args)[0].term()) == .dynamic) {
+                        if (try o.written(f.def, false)) return;
+                        return o.unknown();
+                    }
+                    return o.language(parent, f);
+                };
                 if (from.def != f.def) return o.edge(from.def, from.args);
             },
             else => {},
