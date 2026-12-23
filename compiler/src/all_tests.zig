@@ -374,7 +374,6 @@ comptime {
     _ = @import("rust/tests/mono/callable.zig");
     _ = @import("rust/tests/mono/coerce.zig");
     _ = @import("rust/tests/mono/coroutine.zig");
-    _ = @import("rust/tests/mono/walk.zig");
     _ = @import("rust/tests/mono/dispatch.zig");
     _ = @import("rust/tests/mono/intel.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
@@ -382,6 +381,7 @@ comptime {
     _ = @import("rust/tests/mono/slice_iteration.zig");
     _ = @import("rust/tests/mono/values.zig");
     _ = @import("rust/tests/mono/vectors.zig");
+    _ = @import("rust/tests/mono/walk.zig");
     _ = @import("rust/tests/native_edits.zig");
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/ownership.zig");
