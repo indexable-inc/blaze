@@ -10,6 +10,7 @@ comptime {
     _ = @import("backend_tests/jit_runtime.zig");
     _ = @import("backend_tests/linux.zig");
     _ = @import("backend_tests/loops.zig");
+    _ = @import("backend_tests/native_parity.zig");
     _ = @import("backend_tests/optimizer.zig");
     _ = @import("backend_tests/parallel.zig");
     _ = @import("backend_tests/pool.zig");
@@ -70,6 +71,7 @@ comptime {
     _ = @import("codegen/jit_image.zig");
     _ = @import("codegen/macho.zig");
     _ = @import("codegen/macho_layout.zig");
+    _ = @import("codegen/native.zig");
     _ = @import("codegen/pe_coff_tests.zig");
     _ = @import("codegen/regalloc.zig");
     _ = @import("codegen/regalloc_check_test.zig");
@@ -287,7 +289,6 @@ comptime {
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/mod.zig");
-    _ = @import("rust/mono/native.zig");
     _ = @import("rust/mono/sections.zig");
     _ = @import("rust/mono/symbols.zig");
     _ = @import("rust/names/attrs.zig");
