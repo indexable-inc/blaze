@@ -23,9 +23,7 @@
 //! rename) and [`Plant::DurableSkipsNameSync`] (a `_synced` call that skips its directory's
 //! name sync).
 
-use std::time::Duration;
-
-use blaze_core::{DirName, Effect, FileName, sim::Faults};
+use blaze_core::{DirName, Effect, FileName};
 use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root};
@@ -215,9 +213,7 @@ fn temp_of(asked: &[Effect]) -> Option<FileName> {
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
-    let mut world = SimWorld::new(plan.seed, Limits::USUAL);
-    world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
-    let io = Io::planted(world, plant);
+    let io = Io::planted(crate::test::disk(plan.seed, plan.latency_us), plant);
     let cx = root(&io);
     let fs = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
     let dir = fs.open_dir(&cx, &path(DIR)).map_err(|e| format!("harness: {e}"))?;
@@ -315,9 +311,7 @@ fn entries_list_one_level_sorted_by_bytes() {
 #[test]
 fn the_root_lists_and_syncs_as_any_directory() {
     for seed in 0..64 {
-        let mut world = SimWorld::new(seed, Limits::USUAL);
-        world.faults = Faults { max_latency: Duration::from_micros(seed * 7), ..Faults::default() };
-        let io = Io::simulated(world);
+        let io = Io::simulated(crate::test::disk(seed, seed * 7));
         let cx = root(&io);
         let fs = crate::fs::Fs::need(&io).expect("Io::sim offers files");
         let top = fs.root();

@@ -6,16 +6,13 @@
 //!
 //! Plant: [`Plant::SyncSkipped`], a flush that says it flushed without asking the disk.
 
-use std::time::Duration;
-
-use blaze_core::sim::Faults;
 use blaze_sim::{Broke, Config, Context, Tape};
 
 use super::{control_case, path, root};
 use crate::{
     Cx, Plant,
     fs::{Content, Dir, File, FsKind, ReadWrite, Unsynced},
-    io::{Io, Limits, SimWorld},
+    io::Io,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -53,9 +50,7 @@ fn plan(tape: &Tape) -> Plan {
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
-    let mut world = SimWorld::new(plan.seed, Limits::USUAL);
-    world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
-    let io = Io::planted(world, plant);
+    let io = Io::planted(crate::test::disk(plan.seed, plan.latency_us), plant);
     let cx = root(&io);
     let dir = crate::fs::Fs::need(&io)?.open_dir(&cx, &path("data"))?;
     // The file is linear: the acts run in a function of their own, then it is closed whatever

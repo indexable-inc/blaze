@@ -24,9 +24,6 @@
 //! per-world nonce: caught by 1) and [`Plant::ReplaceOnPublish`] (a commit that renames over
 //! the name: an unsynced replace of a durable file, caught by 4).
 
-use std::time::Duration;
-
-use blaze_core::sim::Faults;
 use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root};
@@ -127,9 +124,7 @@ fn read(cx: &Cx, dir: &Dir<ReadWrite>, name: &str) -> Result<Option<Vec<u8>>, St
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
-    let mut world = SimWorld::new(plan.seed, Limits::USUAL);
-    world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
-    let io = Io::planted(world, plant);
+    let io = Io::planted(crate::test::disk(plan.seed, plan.latency_us), plant);
     let cx = root(&io);
     let fs = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
     let dir = fs.open_dir(&cx, &path("store")).map_err(|e| format!("harness: {e}"))?;

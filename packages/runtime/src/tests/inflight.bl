@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use blaze_core::{sim::Faults, wait::Deadline};
+use blaze_core::wait::Deadline;
 use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root};
@@ -17,7 +17,7 @@ use blaze_int::Int;
 use crate::{
     Cx, Plant,
     fs::{File, ReadWrite},
-    io::{Io, Limits, SimWorld},
+    io::{Io, Limits},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -50,9 +50,7 @@ fn plan(tape: &Tape) -> Plan {
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
-    let mut world = SimWorld::new(plan.seed, Limits::USUAL);
-    world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
-    let io = Io::planted(world, plant);
+    let io = Io::planted(crate::test::disk(plan.seed, plan.latency_us), plant);
     let cx = root(&io);
     let dir = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
     let file = match dir.create(&cx, &path("f")) {

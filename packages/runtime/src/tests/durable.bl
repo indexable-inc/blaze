@@ -23,9 +23,8 @@
 //! [`Plant::DurableSkipsNameSync`] (a `Durable::Yes` that skipped the directory sync) and
 //! [`Plant::FlushedBeforeFlush`] (a `Flushed` handed out before the flush completed).
 
-use std::{num::NonZero, time::Duration};
+use std::num::NonZero;
 
-use blaze_core::sim::Faults;
 use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root};
@@ -33,7 +32,7 @@ use crate::{
     Cx, Plant,
     disk::DiskCounts,
     fs::{Content, Dir, Durable, Flushed, FsError, FsKind, How, Patch, Placed, ReadWrite},
-    io::{Io, Limits, SimWorld},
+    io::Io,
 };
 
 const PATHS: [&str; 3] = ["a", "b", "deep/c"];
@@ -189,9 +188,7 @@ fn took(act: Act, how: How, wanted: How) -> Result<(), String> {
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
-    let mut world = SimWorld::new(plan.seed, Limits::USUAL);
-    world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
-    let io = Io::planted(world, plant);
+    let io = Io::planted(crate::test::disk(plan.seed, plan.latency_us), plant);
     let cx = root(&io);
     let fs = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
     let dir = fs.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
@@ -355,9 +352,7 @@ fn barrier_publish_never_tears_through_crashes() {
     let mut kept_old = 0usize;
     let mut kept_new = 0usize;
     for seed in 0..128u64 {
-        let mut world = SimWorld::new(seed, Limits::USUAL);
-        world.faults = Faults { max_latency: Duration::from_micros(seed * 7), ..Faults::default() };
-        let io = Io::simulated(world);
+        let io = Io::simulated(crate::test::disk(seed, seed * 7));
         let cx = root(&io);
         let dir = crate::fs::Fs::need(&io).expect("fs").open_dir(&cx, &path("data")).expect("dir");
         dir.publish_synced(&cx, &path("state"), Content::bytes(&initial)).expect("initial synced publish");

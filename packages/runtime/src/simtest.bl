@@ -57,6 +57,16 @@ pub(crate) mod drawn;
 /// wait a test means to finish, so the deadlines a test sets are the ones that end its waits.
 pub const BUDGET: Duration = Duration::from_secs(3600);
 
+/// A model that controls the crash points itself still gets an isolated
+/// disk. The tape supplies the seed and the upper bound on completion delay.
+pub fn disk(seed: u64, latency_us: u64) -> crate::io::SimWorld {
+    use crate::io::{Limits, Offers, SimWorld};
+    let mut world = SimWorld::new(seed, Limits::USUAL);
+    world.offers = Offers { fs: true, ..Offers::NONE };
+    world.faults.max_latency = Duration::from_micros(latency_us);
+    world
+}
+
 /// How a test's program ended, by what it returned.
 pub trait Outcome {
     /// `None` when all is well, else the error it gave up with, as it says itself.

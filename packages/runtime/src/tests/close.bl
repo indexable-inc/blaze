@@ -5,9 +5,6 @@
 //!
 //! Plant: [`Plant::CloseSkipsSync`], a close that says it closed without syncing.
 
-use std::time::Duration;
-
-use blaze_core::sim::Faults;
 use blaze_sim::{Broke, Config, Context, Tape};
 
 use super::{control_case, path, root};
@@ -15,7 +12,7 @@ use blaze_int::Int;
 use crate::{
     Cx, Plant,
     fs::{File, FsKind, FsOp, ReadWrite, Unsynced},
-    io::{Io, Limits, SimWorld},
+    io::Io,
 };
 
 #[derive(Debug)]
@@ -46,9 +43,7 @@ fn appends(plan: &Plan, cx: &Cx, file: &File<ReadWrite>) -> Result<Vec<u8>, Brok
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
-    let mut world = SimWorld::new(plan.seed, Limits::USUAL);
-    world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
-    let io = Io::planted(world, plant);
+    let io = Io::planted(crate::test::disk(plan.seed, plan.latency_us), plant);
     let cx = root(&io);
     let dir = crate::fs::Fs::need(&io)?.open_dir(&cx, &path("data"))?;
     let file = dir.create(&cx, &path("log"))?;
