@@ -53,6 +53,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 ## Code
 
 - Do throwaway work (bulk edits, counting, checking) with `blaze eval 'ls("src").where(.size > 10k)'` or `blaze repl` before Python or shell. Writes need `--grant fs=rw:PATH`. If the installed `blaze` refuses `eval`, run `zig build` in `compiler/` and use `zig-out/bin/blaze`. Where Blaze is the worse choice, the missing call is a bug in bstd: fix it.
+- A session answers with data, never with text for a reader. [Text is made by a view, one for each reader](docs/plan/design/session-layers.md).
 - **The REPL is the product. The command line is not first class.** A feature is a typed call in the REPL that returns values to filter, join and act on: `project.check()`, `project.diff("main")`, `project.merge("main")`. It is done when it works there, through `blaze repl`, `blaze eval` and `blaze mcp` alike.
   A command exists only where a program that is not a model has to start something: git, CI, an editor, a shell script. It is a thin wrapper that calls the same function and prints its rows. It has no logic, option or output of its own. Never design, document or test the command first.
 - Treat the project as a [database](docs/plan/design/code-is-data.md), not as text. Ask the REPL for items, uses and errors before you search files. Change code through it where a call exists, and add the call where you keep editing by hand.
