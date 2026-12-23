@@ -12,6 +12,11 @@ only for machine behaviour no file can verify.
     holds: <file> has `<exact text>`
     <why, and what to do>
 
+## A shared Zig cache lock can stall a Mac build
+about: compiler
+seen: 2026-12-23
+If a sample of the idle Zig process shows `flock` on a shared cache file, retry in compiler with `export ZIG_GLOBAL_CACHE_DIR=$PWD/.zig-cache/local-global`. Leave the other builds and their locks alone.
+
 ## Zig 0.17.1 on this Mac must use the default backend
 about: compiler
 holds: compiler/build.zig
