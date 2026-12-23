@@ -1225,6 +1225,7 @@ test "reduce.modes print full and lazy bodies with the same operators and parame
         "trait R { fn get(self); fn set(mut self); fn take(move self); fn edit(move mut self); fn typed(self: T); }",
         "fn choose<T>(#[a] mut a: T, b: T, move c: T, move mut d: T) -> &T from a, b.c where T: Tr using mut cap: &mut Log / {io} {}",
         "extern \"C\" fn read(&mut self, mut x: T); extern { fn take(self, mut x: T); }",
+        "fn live(a: List<T>) yields &T from a where T: X { yield a; }",
         "fn call() { f(move a + b, mut c[i], move || x); data.where(mut a, .size > 10k, move b); }",
         "fn head() { let x = move a; match mut x { _ => y, }; for i in move b {} while let Some(n) = mut v {} if let Some(z) = move c {} }",
         "fn op() { if x is Some(n) && n > 3 {} (a ?? b) ?? c || d ?? e; (x is (A | B)) == y; x? ?; (y?)?; f\"{n}\" }",

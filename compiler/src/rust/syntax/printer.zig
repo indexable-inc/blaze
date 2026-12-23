@@ -191,5 +191,6 @@ test "rust.syntax print retains contextual words in 2027 expressions and signatu
         \\type Never {}
         \\fn f(x: T) -> &str from x.field { g(move x, f"{x}", x is Some(_) ?? false) }
         \\fn slot(x: 0..64) -> Slot<1..=64> { make(x) }
+        \\fn each(x: List<T>) yields &T { yield x }
     , .blaze2027);
 }
