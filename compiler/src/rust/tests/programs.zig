@@ -750,7 +750,17 @@ test "rust.ext_named a default and separate arguments emit the same AArch64 inst
     }
     for (std.enums.values(native.Goal)) |goal| {
         errdefer std.debug.print("goal {t}: {any} and {any}\n", .{ goal, words[0].get(goal), words[1].get(goal) });
-        try std.testing.expectEqualSlices(u32, words[0].get(goal), words[1].get(goal));
+        const separate, const default = .{ words[0].get(goal), words[1].get(goal) };
+        if (goal != .build) {
+            try std.testing.expectEqualSlices(u32, separate, default);
+            continue;
+        }
+        // Without optimization `pick` stays a function, and it masks a scalar parameter on entry but not the fields of
+        // a record. So the callers are the same and the function with the default is the shorter one.
+        const ret = 0xd65f03c0;
+        const caller = 1 + std.mem.findScalar(u32, separate, ret).?;
+        try std.testing.expectEqualSlices(u32, separate[0..caller], default[0..caller]);
+        try std.testing.expect(caller < default.len and default.len <= separate.len);
     }
 }
 
