@@ -85,8 +85,7 @@ const Server = struct {
             try s.send();
             if (s.machine.stopping) s.stop();
             if (s.machine.waiting.items.len == 0) continue;
-            // The parser of declarations uses the stack for nested source, as on the first thread.
-            if (!started) (try std.Thread.spawn(.{ .stack_size = 256 << 20 }, work, .{s})).detach();
+            if (!started) (try std.Thread.spawn(.{}, work, .{s})).detach();
             started = true;
             s.called.signal(s.io);
         }
@@ -238,9 +237,10 @@ const Change = struct {
     did: []const behavior.Did = &.{},
 
     // The snapshot already contains a copy of the edits in its audit.
-    const limit = 2 * (64 << 20) + 1 + @sizeOf(Token);
+    const limit = 2 * (64 << 20) + 1 + 2 * @sizeOf(Token);
 
     fn write(change: Change, w: *Io.Writer, token: Token) !void {
+        try w.writeAll(&token);
         try std.json.Stringify.value(change.did, .{}, w);
         try w.writeByte('\n');
         try w.writeAll(change.snapshot orelse return error.InvalidCell);
@@ -249,8 +249,8 @@ const Change = struct {
     }
 
     fn read(a: A, bytes: S, token: Token) !Change {
-        if (!std.mem.endsWith(u8, bytes, &token)) return error.InvalidCell;
-        const data = bytes[0 .. bytes.len - token.len];
+        if (bytes.len < 2 * token.len or !std.mem.startsWith(u8, bytes, &token) or !std.mem.endsWith(u8, bytes, &token)) return error.InvalidCell;
+        const data = bytes[token.len .. bytes.len - token.len];
         const end = std.mem.indexOfScalar(u8, data, '\n') orelse return error.InvalidCell;
         const snapshot = data[end + 1 ..];
         if (snapshot.len > 64 << 20) return error.SessionTooLarge;
@@ -306,6 +306,8 @@ test "mcp keeps edits and the next choice separate from program text" {
     var out = Io.Writer.Allocating.init(a);
     try change.write(&out.writer, token);
     try t.expectError(error.InvalidCell, Change.read(a, out.written(), @splat(8)));
+    try t.expectError(error.InvalidCell, Change.read(a, try std.mem.concat(a, u8, &.{ "[]\n", out.written() }), token));
+    try t.expectError(error.InvalidCell, Change.read(a, out.written()[0 .. out.written().len - 1], token));
     const got = try Change.read(a, out.written(), token);
     try t.expectEqualStrings(did[0].edit, got.did[0].edit);
     var next = try behavior.Record.load(a, got.snapshot.?);
