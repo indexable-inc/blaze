@@ -735,7 +735,7 @@ test "rust.world hidden holder and shared result lifetime facts" {
     defer arena.deinit();
     const a = arena.allocator();
     const r = try Records.inEdition(a,
-        \\struct Parser { text: &str }
+        \\type Parser(text: &str)
         \\fn both(a: str, b: str) -> &str { &a }
         \\fn word(p: Parser) -> &str from p.text { p.text }
     , .blaze2027);
@@ -1354,7 +1354,7 @@ test "rust.world a broken default law belongs to the implementation" {
         \\    #[blaze::law]
         \\    fn accepts(x: Self) -> bool { Self::valid(x) }
         \\}
-        \\impl Check for u8 { fn valid(x: u8) -> bool { x != 7 } }
+        \\impl Check for u8 { fn valid(x: Self) -> bool { x != 7 } }
     , .blaze2027);
     for (r.lines) |line| {
         const kind = line.object.get("kind") orelse continue;
