@@ -306,10 +306,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         };
         return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all or crates != null) 5000 else 300 }, .crates = crates, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .limit = limit orelse 300, .without_outputs = without_outputs }, w);
     }
-    if (systems != null and !build_scripts) return error.SystemsRequireScripts;
+    if (systems != null and !build_scripts and !ready) return error.SystemsRequireScripts;
     if (ready) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").finished(a, io, roots.items[0], ranks orelse .{ .last = if (all) 5000 else 300 }, opts.target, if (opts.jobs == 0) 4 else opts.jobs, w);
+        return @import("scripts.zig").finished(a, io, roots.items[0], ranks orelse .{ .last = if (all) 5000 else 300 }, opts.target, systems, if (opts.jobs == 0) 4 else opts.jobs, w);
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;

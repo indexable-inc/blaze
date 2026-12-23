@@ -3,7 +3,7 @@
 //! library that it already holds. Most scripts ask the same few dozen
 //! questions, so an answer is stored for all of them.
 //!   DIR/<question>.json              the question
-//!   DIR/<question>-<compiler>        the answer of one build of this compiler
+//!   DIR/<question>-<by>              the answer of the sources and the library that `Records.by` names
 //! A script's output is used again only while every question it asked has the
 //! same answer. So the compiler is no input of the script, but its answers are.
 const std = @import("std");
@@ -70,7 +70,7 @@ pub const Records = struct {
     io: Io,
     dir: Io.Dir,
     compiler: Compiler,
-    /// Names the program that `compiler` runs in, and its library.
+    /// Names all that decides an answer: the sources of `compiler`, and its library.
     by: Digest,
 
     pub fn answer(r: Records, a: A, q: Question, asked: *Asked) !Answer {
@@ -92,15 +92,20 @@ pub const Records = struct {
 
     /// Whether the questions would be answered now as they were.
     pub fn same(r: Records, a: A, list: []const Asked) !bool {
-        for (list) |old| {
-            const text = try r.dir.readFileAlloc(r.io, try std.mem.concat(a, u8, &.{ &std.fmt.bytesToHex(old.question, .lower), ".json" }), a, .limited(32 << 20));
-            const q = std.json.parseFromSliceLeaky(Question, a, text, .{}) catch return error.CorruptProbeRecord;
-            var now: Asked = undefined;
-            _ = try r.answer(a, q, &now);
-            if (!std.mem.eql(u8, &now.question, &old.question)) return error.CorruptProbeRecord;
-            if (!std.mem.eql(u8, &now.answer, &old.answer)) return false;
-        }
+        for (list) |old| if (!std.mem.eql(u8, &try r.current(a, old.question), &old.answer)) return false;
         return true;
+    }
+
+    /// What a stored question is answered now.
+    fn current(r: Records, a: A, question: Digest) !Digest {
+        const name = std.fmt.bytesToHex(question, .lower);
+        if (r.stored(a, &name)) |given| return given.digest() else |err| if (err != error.FileNotFound) return err;
+        const text = try r.dir.readFileAlloc(r.io, try std.mem.concat(a, u8, &.{ &name, ".json" }), a, .limited(32 << 20));
+        const q = std.json.parseFromSliceLeaky(Question, a, text, .{}) catch return error.CorruptProbeRecord;
+        var now: Asked = undefined;
+        _ = try r.answer(a, q, &now);
+        if (!std.mem.eql(u8, &now.question, &question)) return error.CorruptProbeRecord;
+        return now.answer;
     }
 
     fn file(r: Records, a: A, name: S) !S {

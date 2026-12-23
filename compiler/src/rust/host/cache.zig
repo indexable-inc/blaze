@@ -334,6 +334,8 @@ pub const Cache = struct {
 
     /// Only read stored transcripts. Never start a guest.
     replay: bool = false,
+    /// Outputs say what their scripts asked `rustc`, for a reader that compares the answers.
+    tells: bool = false,
     /// Granted files and trees cannot change while this cache lives, so each
     /// is hashed once. Output directories are checked on every use.
     immutable: bool = false,
@@ -462,12 +464,15 @@ pub const Cache = struct {
         const generated = if (saved) |entry| entry.generated else try self.made(a, image, out);
         if (saved == null) if (self.store) |dir| {
             // Before the transcript, which counts only with them.
-            const asked = try beside(a, id, ".asked");
-            if (self.runner.asked.len == 0) try gone(dir, io, asked) else try dir.writeFile(io, .{ .sub_path = asked, .data = dense.bytes(self.runner.asked) });
+            const list = try beside(a, id, ".asked");
+            if (self.runner.asked.len == 0) try gone(dir, io, list) else try dir.writeFile(io, .{ .sub_path = list, .data = dense.bytes(self.runner.asked) });
             const transcript = Transcript{ .generated = generated, .stdout = result.stdout, .stderr = result.stderr };
             try transcript.publish(dir, io, id);
         };
         result.digest = said(result.stdout, out, &generated);
+        if (self.tells) if (self.store) |dir| {
+            result.asked = try self.asked(dir, id);
+        };
         try self.records.put(self.arena, id, .{ .result = result, .generated = generated });
         return result;
     }
@@ -639,17 +644,24 @@ pub const Cache = struct {
         const found = try Transcript.load(self.arena, dir, io, id) orelse return null;
         // A reader takes what the last run left.
         if (self.replay) return found;
-        const text = dir.readFileAlloc(io, try beside(a, id, ".asked"), a, .limited(1 << 20)) catch |err| switch (err) {
-            error.FileNotFound => return found,
-            else => return err,
-        };
-        if (text.len % @sizeOf(host.probes.Asked) != 0) return error.CorruptProbeRecord;
-        if (self.runner.probes) |probes| if (try probes.same(a, @ptrCast(text))) return found;
+        const list = try self.asked(dir, id);
+        if (list.len == 0) return found;
+        if (self.runner.probes) |probes| if (try probes.same(a, list)) return found;
         // First: a run that then fails leaves no record without its files.
         try gone(dir, io, &std.fmt.bytesToHex(id, .lower));
         try Dir.cwd().deleteTree(io, out);
         try Dir.cwd().createDirPath(io, out);
         return null;
+    }
+
+    /// What the stored run asked `rustc`.
+    fn asked(self: *Cache, dir: Dir, id: Digest) ![]const host.probes.Asked {
+        const text = dir.readFileAlloc(self.runner.io, try beside(self.arena, id, ".asked"), self.arena, .limited(1 << 20)) catch |err| switch (err) {
+            error.FileNotFound => return &.{},
+            else => return err,
+        };
+        if (text.len % @sizeOf(host.probes.Asked) != 0) return error.CorruptProbeRecord;
+        return @ptrCast(text);
     }
 
     /// By unit. A macro crate has an identity once the scripts it needs ran.

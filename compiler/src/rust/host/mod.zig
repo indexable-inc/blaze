@@ -21,6 +21,8 @@ pub const Output = struct {
     /// The system libraries that are not here, of this script and of those whose metadata it read. When there are
     /// any, the output is for checking only: nothing that needs it can be linked.
     without: []const S = &.{},
+    /// What its script asked `rustc`. Only from a cache that `tells` it.
+    asked: []const probes.Asked = &.{},
 
     pub fn metadata(self: Output, a: A) ![]const Env {
         var result: std.ArrayList(Env) = .empty;
