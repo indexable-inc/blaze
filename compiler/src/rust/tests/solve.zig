@@ -3072,3 +3072,11 @@ test "rust.flow Blaze calls a Rust async function or method for its output" {
         try std.testing.expect(result.accepted);
     }
 }
+
+test "rust.calls labels must name the corresponding parameter" {
+    var cases: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "fn take(value: u8, r#for: u8) {} #[lang=\"sized\"] trait Sized {}" };
+    cases.row("fn f(){take(1, for: 2)}", null);
+    cases.row("fn f(){take(1, value: 2)}", .call_inputs);
+    cases.row("fn f(){take(1, unknown: 2)}", .call_inputs);
+    try cases.end();
+}
