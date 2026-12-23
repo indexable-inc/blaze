@@ -20,7 +20,7 @@ const edits = [_]Edit{
     .{ .before = "fn probe()->u32{checksum(", .good = "1", .bad = "true", .after = ")}", .code = 308 },
 };
 
-pub fn check(a: A, valid: S, seed: u64) !void {
+pub fn check(a: A, valid: S, seed: u64, edition: @import("ids.zig").Edition) !void {
     const edit = edits[seed % edits.len];
     for ([_]bool{ false, true }) |broken| {
         const replacement = if (broken) edit.bad else edit.good;
@@ -28,7 +28,7 @@ pub fn check(a: A, valid: S, seed: u64) !void {
         errdefer std.debug.print("seed {d}, mutant E{d}, broken={}\n{s}\n", .{ seed, edit.code, broken, source });
         var session = try @import("session.zig").Session.init(a, &.{});
         var product: @import("mono/mod.zig").Product = .{};
-        const crate = try @import("compile.zig").add(&session, source, &product, .rust2024, &.{});
+        const crate = try @import("compile.zig").add(&session, source, &product, edition, &.{});
         var db = try session.queries(1);
         const report = try checker.program(a, std.testing.allocator, &db, &.{.{ .crate = crate }}, .{}, null, .flow, null);
         errdefer for (report.faults) |fault| std.debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
@@ -39,7 +39,7 @@ pub fn check(a: A, valid: S, seed: u64) !void {
         }
         if (report.status() == 0) return error.AcceptedMutant;
         for (report.faults) |fault| {
-            if (fault.codes.len != 0 and fault.codes[0] == edit.code) break;
+            if (fault.certain and fault.codes.len != 0 and fault.codes[0] == edit.code) break;
         } else return error.WrongDiagnostic;
     }
 }

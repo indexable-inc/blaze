@@ -128,7 +128,9 @@ const Program = struct {
     }
 };
 
-const Stage = enum { source, plain, dev, release, diagnostics };
+const native = @import("codegen/native.zig");
+const Module = @import("ir/ssa/mod.zig").Module;
+const Stage = enum { source, plain, build, size, speed, dev, release, diagnostics };
 const Finding = struct {
     stage: Stage = .source,
     cause: anyerror = error.Unexpected,
@@ -141,9 +143,9 @@ const Finding = struct {
     }
 };
 
-fn execute(a: A, product: *mono.Product, row: oracle.Case, finding: *Finding) !void {
-    try opt.validateModule(a, &product.module);
-    var image = try @import("rust/code/native_test.zig").publish(a, &product.module);
+fn execute(a: A, module: *const Module, row: oracle.Case, finding: *Finding) !void {
+    try opt.validateModule(a, module);
+    var image = try @import("rust/code/native_test.zig").publish(a, module);
     defer image.deinit();
     const run = try image.getFn(*const fn (u32) callconv(.c) u32, 0);
     finding.actual = run(row.input);
@@ -154,35 +156,47 @@ fn compare(p: *const Program, finding: *Finding) !void {
     var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer memory.deinit();
     const row = try p.render(memory.allocator(), false);
-    const blaze = p.has(.capability);
-    // Each optimizer starts with pristine SSA. Publish the first copy before
-    // touching it, so the same lowering also tests the bare back end.
-    for (std.enums.values(opt.OptLevel)) |level| {
+    const a = memory.allocator();
+    const edition: @import("rust/ids.zig").Edition = if (p.has(.capability)) .blaze else .rust2024;
+    var product: mono.Product = .{ .roots = &.{.{ .name = "checksum", .signature = .{ .uniform = .{ .scalar = .u32, .arity = 1 } } }} };
+    @import("rust/compile.zig").singleEdition(a, row.source, null, &product, edition) catch |err| {
+        if (product.fault) |fault| {
+            const len = @min(fault.len, finding.fault.len);
+            @memcpy(finding.fault[0..len], fault[0..len]);
+        }
+        return err;
+    };
+    finding.stage = .plain;
+    try execute(a, &product.module, row, finding);
+    // Native goals already preserve the input columns. The raw optimizer
+    // mutates them, so give each level its own copy of each function.
+    for (std.enums.values(native.Goal)) |goal| {
+        finding.stage = switch (goal) {
+            .build => .build,
+            .size => .size,
+            .speed => .speed,
+        };
         var phase = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer phase.deinit();
-        const a = phase.allocator();
-        var product: mono.Product = .{ .roots = &.{.{ .name = "checksum", .signature = .{ .uniform = .{ .scalar = .u32, .arity = 1 } } }} };
-        finding.stage = .source;
-        @import("rust/compile.zig").singleEdition(a, row.source, null, &product, if (blaze) .blaze else .rust2024) catch |err| {
-            if (product.fault) |fault| {
-                const len = @min(fault.len, finding.fault.len);
-                @memcpy(finding.fault[0..len], fault[0..len]);
-            }
-            return err;
-        };
-        if (level == .dev) {
-            finding.stage = .plain;
-            try execute(a, &product, row, finding);
-        }
+        const view = try native.optimized(phase.allocator(), std.heap.page_allocator, &product.module, goal);
+        try execute(phase.allocator(), &view, row, finding);
+    }
+    for (std.enums.values(opt.OptLevel)) |level| {
         finding.stage = switch (level) {
             .dev => .dev,
             .release => .release,
         };
-        _ = try opt.comparePasses(a, &product.module, level, row.input, row.expected, &finding.mismatch);
-        try execute(a, &product, row, finding);
+        var phase = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer phase.deinit();
+        const scratch = phase.allocator();
+        var view = product.module;
+        view.functions = try product.module.functions.clone(scratch);
+        for (view.functions.items) |*f| f.* = try @import("ir/verify_packet.zig").cloneFunction(scratch, f);
+        _ = try opt.comparePasses(scratch, &view, level, row.input, row.expected, &finding.mismatch);
+        try execute(scratch, &view, row, finding);
     }
     finding.stage = .diagnostics;
-    if (!blaze) try @import("rust/generated_errors.zig").check(memory.allocator(), row.source, p.seed);
+    try @import("rust/generated_errors.zig").check(a, row.source, p.seed, edition);
 }
 
 fn inspect(p: *const Program) ?Finding {
