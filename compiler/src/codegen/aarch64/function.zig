@@ -442,42 +442,23 @@ pub fn compileFunction(
                         continue;
                     }
                     const cond_reg = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR2);
-                    if (mode.isSfi() and t_moves.items.len == 0 and f_moves.items.len == 0) {
-                        if (mode.isSfi() and (t_blk <= b_idx or dom.?.dominates(t_blk, b_idx))) {
-                            try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
+                    // Only move-free edges can branch directly on the condition.
+                    const direct = t_moves.items.len == 0 and f_moves.items.len == 0;
+                    const skip = code.items.len;
+                    if (!direct) try code.append(allocator, enc.NOP);
+                    inline for (.{ t_blk, f_blk }, .{ t_moves.items, f_moves.items }, 0..) |target, moves, edge| {
+                        if (!direct) {
+                            if (edge == 1) code.items[skip] = enc.cbz(cond_reg, @intCast(code.items.len - skip));
+                            try emitParallelMoves(allocator, code, func, mode, moves);
                         }
-                        const p1: u32 = @intCast(code.items.len);
-                        try code.append(allocator, enc.NOP);
-                        try branch_patches.append(scratch, .{ .word_idx = p1, .target_block = t_blk, .kind = .cbnz, .rt = cond_reg });
-                        if (mode.isSfi() and (f_blk <= b_idx or dom.?.dominates(f_blk, b_idx))) {
+                        if (target <= b_idx or dom.?.dominates(target, b_idx))
                             try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
-                        }
-                        const p2: u32 = @intCast(code.items.len);
+                        const at: u32 = @intCast(code.items.len);
                         try code.append(allocator, enc.NOP);
-                        try branch_patches.append(scratch, .{ .word_idx = p2, .target_block = f_blk, .kind = .b });
-                    } else {
-                        // cbz cond_reg, .false_edge
-                        const skip_true_idx: u32 = @intCast(code.items.len);
-                        try code.append(allocator, enc.NOP);
-                        try emitParallelMoves(allocator, code, func, mode, t_moves.items);
-                        if (mode.isSfi() and (t_blk <= b_idx or dom.?.dominates(t_blk, b_idx))) {
-                            try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
-                        }
-                        const pt: u32 = @intCast(code.items.len);
-                        try code.append(allocator, enc.NOP);
-                        try branch_patches.append(scratch, .{ .word_idx = pt, .target_block = t_blk, .kind = .b });
-
-                        // .false_edge:
-                        const false_edge_idx: u32 = @intCast(code.items.len);
-                        const skip_delta: i64 = @as(i64, false_edge_idx) - @as(i64, skip_true_idx);
-                        code.items[skip_true_idx] = enc.cbz(cond_reg, @intCast(skip_delta));
-                        try emitParallelMoves(allocator, code, func, mode, f_moves.items);
-                        if (mode.isSfi() and (f_blk <= b_idx or dom.?.dominates(f_blk, b_idx))) {
-                            try emitFuelCheck(allocator, code, scratch, &fuel_trap_patches, 1);
-                        }
-                        const pf: u32 = @intCast(code.items.len);
-                        try code.append(allocator, enc.NOP);
-                        try branch_patches.append(scratch, .{ .word_idx = pf, .target_block = f_blk, .kind = .b });
+                        try branch_patches.append(scratch, if (edge == 0 and direct)
+                            .{ .word_idx = at, .target_block = target, .kind = .cbnz, .rt = cond_reg }
+                        else
+                            .{ .word_idx = at, .target_block = target, .kind = .b });
                     }
                 },
                 .trap => try code.append(allocator, enc.brk(3)),
