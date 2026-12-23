@@ -15,23 +15,28 @@ const Line = struct {
     spot: ?names.Spot,
 
     fn before(_: void, x: Line, y: Line) bool {
-        switch (std.mem.order(u8, x.file, y.file)) {
-            .lt => return true,
-            .gt => return false,
-            .eq => {},
-        }
-        const a = if (x.spot) |s| s.offset else 0;
-        const b = if (y.spot) |s| s.offset else 0;
-        if (a != b) return a < b;
-        const left = @backingInt(std.meta.activeTag(x.fault.cause));
-        const right = @backingInt(std.meta.activeTag(y.fault.cause));
-        if (left != right) return left < right;
-        return std.mem.lessThan(u8, x.fault.reason, y.fault.reason);
+        return switch (x.order(y)) {
+            .lt => true,
+            .gt => false,
+            // Which body of a macro's many was checked first is chance, so what they are about decides which one is shown.
+            .eq => switch (std.mem.order(u8, x.fault.left, y.fault.left)) {
+                .lt => true,
+                .gt => false,
+                .eq => std.mem.lessThan(u8, x.fault.right, y.fault.right),
+            },
+        };
     }
 
-    /// The same source can be built twice, as a dependency and for a build script.
-    fn same(x: Line, y: Line) bool {
-        return !before({}, x, y) and !before({}, y, x);
+    /// Of those that are equal here one is shown. The same source can be built twice, as a dependency and for a build
+    /// script, and a macro can make the same mistake for many types.
+    fn order(x: Line, y: Line) std.math.Order {
+        const file = std.mem.order(u8, x.file, y.file);
+        if (file != .eq) return file;
+        const spot = std.math.order(if (x.spot) |s| s.offset else 0, if (y.spot) |s| s.offset else 0);
+        if (spot != .eq) return spot;
+        const cause = std.math.order(@backingInt(std.meta.activeTag(x.fault.cause)), @backingInt(std.meta.activeTag(y.fault.cause)));
+        if (cause != .eq) return cause;
+        return std.mem.order(u8, x.fault.reason, y.fault.reason);
     }
 };
 
@@ -104,7 +109,7 @@ fn sorted(lines: []Line) ![]Line {
     std.mem.sortUnstable(Line, lines, {}, Line.before);
     var n: usize = 0;
     for (lines) |line| {
-        if (n != 0 and lines[n - 1].same(line)) continue;
+        if (n != 0 and lines[n - 1].order(line) == .eq) continue;
         lines[n] = line;
         n += 1;
     }
@@ -427,5 +432,18 @@ test "project. a bound that does not hold is told with the one that it comes dow
         var w: Io.Writer = .fixed(&buffer);
         try sentence(&w, .{ .cause = .{ .typed = .unsatisfied_bound }, .state = .wrong, .reason = "", .at = null, .left = row[0], .right = row[1] });
         try std.testing.expectEqualStrings(row[2], w.buffered());
+    }
+}
+
+test "project. the same mistake for many types is shown once, whichever was found first" {
+    var faults: [3]check.Fault = undefined;
+    for (&faults, [_]S{ "(A, B)", "(A,)", "(A, B, C)" }) |*f, left|
+        f.* = .{ .cause = .{ .typed = .no_method }, .state = .wrong, .reason = "no_method", .at = null, .left = left };
+    for ([_][3]usize{ .{ 0, 1, 2 }, .{ 2, 1, 0 }, .{ 1, 2, 0 }, .{ 2, 0, 1 } }) |order| {
+        var lines: [3]Line = undefined;
+        for (&lines, order) |*line, i| line.* = .{ .fault = &faults[i], .file = "a.rs", .spot = null };
+        const shown = try sorted(&lines);
+        try std.testing.expectEqual(1, shown.len);
+        try std.testing.expectEqualStrings("(A, B)", shown[0].fault.left);
     }
 }
