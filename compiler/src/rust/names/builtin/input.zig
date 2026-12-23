@@ -40,7 +40,7 @@ const Builder = struct {
         const span = b.mark();
         try b.tags.append(b.c.work, tag);
         try b.text.append(b.c.work, sym);
-        var o = b.v.origin(at);
+        var o = builtin.generatedOrigin(b.v, at);
         o.joint = false;
         // Nobody wrote it, so its place is the call and not the argument.
         o.span = span;
@@ -90,7 +90,7 @@ const Builder = struct {
     }
     fn finish(b: *Builder, at: u32) !Tokens {
         try b.one(.eof, .empty, at);
-        return .{ .tags = b.tags.items, .text = .{ .all = b.text.items }, .origin = .{ .loose = b.origins.items }, .edition = b.v.tokens.editionAt(at) };
+        return .{ .tags = b.tags.items, .text = .{ .all = b.text.items }, .origin = .{ .loose = b.origins.items }, .edition = b.origins.items[b.origins.items.len - 1].edition };
     }
 };
 

@@ -168,7 +168,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
             } else try c.fault(at, .invalid_attribute, "derive on foreign type");
             continue;
         }
-        const result = derive(c, x.home, d, name, v.origin(tok), is_const, copy.*) catch |err| {
+        const result = derive(c, x.home, d, name, @import("../builtin.zig").generatedOrigin(v, tok), is_const, copy.*) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, @errorName(err) }));
             continue;

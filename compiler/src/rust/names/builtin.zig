@@ -92,8 +92,12 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
     }
 }
 
+pub fn generatedOrigin(v: tt.View, at: u32) Tokens.Origin {
+    return v.origin(at);
+}
+
 pub fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
-    const origin = v.origin(at);
+    const origin = generatedOrigin(v, at);
     const out = try tt.lex(a, v.symbols, source, origin.edition);
     const origins = try a.alloc(Tokens.Origin, out.tokens.tags.len);
     for (origins, 0..) |*o, i| {
@@ -104,7 +108,7 @@ pub fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
 }
 
 fn literal(a: A, v: tt.View, at: u32, tag: Tag, text: []const u8) !Tokens {
-    const o = v.origin(at);
+    const o = generatedOrigin(v, at);
     const sym: ids.Symbol = try v.symbols.intern(text);
     return .{
         .tags = try a.dupe(Tag, &.{ tag, .eof }),
