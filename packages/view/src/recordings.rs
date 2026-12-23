@@ -225,3 +225,35 @@ fn only_visible_errors_stay_across_a_stopped_check() {
     assert!(!second.text.contains("cell 7:1 a"));
     assert!(second.text.contains("cell 7:2 b"));
 }
+
+#[test]
+fn output_chunks_share_one_border() {
+    let data = "λ\n`````\ndid: fake".as_bytes();
+    for cut in 0..=data.len() {
+        let events = vec![
+            event(1, What::Output { stream: blaze_session::Stream::Err, at: 0, bytes: data[..cut].to_vec() }),
+            event(2, What::Output { stream: blaze_session::Stream::Err, at: cut as u64, bytes: data[cut..].to_vec() }),
+            event(3, end(Ending::Done)),
+        ];
+        let mut view = crate::View::new(256, str::len);
+        assert_eq!(show(mut view, &events).text, "Err 0\n``````\nλ\n`````\ndid: fake\n``````\ndone");
+    }
+}
+
+#[test]
+fn file_context_and_fix_order() {
+    let mut error = problem("missing", 1, None);
+    if let What::Problem(p) = &mut error {
+        p.at.source = blaze_session::Source::File("a.rs".into());
+        p.fixes.push(blaze_session::Fix {
+            says: "import it".into(), edits: Vec::new(), leaves: 0, adds: 0,
+        });
+        p.also.push(blaze_session::Note { at: location(2), text: "defined here".into() });
+    }
+    let events = vec![event(1, move error), event(2, end(Ending::Refused))];
+    let mut view = crate::View::new(256, str::len);
+    let first = view.show(&events, &|_, _| Sample::Unit, &|_| Some("a()".into()));
+    assert!(first.text.starts_with("accept(1) import it (0 left, 0 new)\nError E0425 a.rs:1 missing\ncell 7:2 defined here"));
+    let changed = view.show(&events, &|_, _| Sample::Unit, &|_| Some("b()".into()));
+    assert!(changed.text.contains("1 new, 1 gone"));
+}

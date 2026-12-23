@@ -53,17 +53,9 @@ fn ending(how: &blaze_session::Ending) -> String {
 
 // Preserve each malformed byte. U+FFFD could itself be program output.
 fn escape(input: &[u8]) -> String {
-    let mut bytes = input;
     let mut out = String::new();
-    while !bytes.is_empty() {
-        let (valid, bad) = match core::str::from_utf8(bytes) {
-            Ok(s) => (s, 0),
-            Err(e) => {
-                let n = e.valid_up_to();
-                (core::str::from_utf8(&bytes[..n]).unwrap_or_default(), e.error_len().unwrap_or(bytes.len().saturating_sub(n)))
-            }
-        };
-        for ch in valid.chars() {
+    for chunk in input.utf8_chunks() {
+        for ch in chunk.valid().chars() {
             if ch == '\\' {
                 out.push_str("\\\\");
             } else if ch != '\n' && (ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
@@ -72,11 +64,9 @@ fn escape(input: &[u8]) -> String {
                 out.push(ch);
             }
         }
-        bytes = &bytes[valid.len()..];
-        for b in &bytes[..bad] {
+        for b in chunk.invalid() {
             out.push_str(&format!("\\x{:02x}", b));
         }
-        bytes = &bytes[bad..];
     }
     out
 }
@@ -122,7 +112,8 @@ impl Parts {
             cell: events.first().map_or(0, |e| e.cell),
             required: Vec::new(), actions: Vec::new(), output: Vec::new(), values: Vec::new(),
         };
-        for event in events {
+        let mut events = events.iter().peekable();
+        while let Some(event) = events.next() {
             match &event.what {
                 blaze_session::What::Started { .. } | blaze_session::What::Problem(_) => {}
                 blaze_session::What::Edited { behavior, edit } => {
@@ -139,7 +130,18 @@ impl Parts {
                 blaze_session::What::Ended { how, .. } => parts.required.push(ending(how)),
                 blaze_session::What::Output { stream, at, bytes } => {
                     let label = format!("{:?} {}", stream, at);
-                    parts.output.push(bordered(&label, &escape(bytes)));
+                    // A session can split a character or a fence across events.
+                    let mut data = bytes.clone();
+                    while let Some(next) = events.peek() {
+                        let blaze_session::What::Output { stream: s, at: offset, bytes: more } = &next.what
+                            else { break };
+                        if s != stream || at.checked_add(data.len() as u64) != Some(*offset) {
+                            break;
+                        }
+                        data.extend_from_slice(more);
+                        events.next();
+                    }
+                    parts.output.push(bordered(&label, &escape(&data)));
                 }
                 blaze_session::What::Value { name, sample: start, .. } => {
                     let ask = blaze_session::Ask {
