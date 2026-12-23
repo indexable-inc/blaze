@@ -948,6 +948,8 @@ test "rust.ownership a returned value widens through Try on either exit" {
         \\fn f()->i32 { score(get(true)) + score(get(false)) }
     ++ entry;
     try programs.expectAcross(library, source, .{ .rust2024, .blaze2027 }, 37);
+}
+
 pub const ending = base ++
     \\impl<T:PointeeSized> Duplicable for *mut T {}
     \\#[lang="end"] pub trait End: Sized {
