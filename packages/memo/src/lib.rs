@@ -1,4 +1,27 @@
-//! Memoization for pure functions and incremental dependency graphs.
+//! Caching is a library. The effect row excludes outside state and I/O, so the
+//! handle sees every input and child answer used by a question.
+//!
+//! ```
+//! use blaze_memo::{AskError, Handle, Question, Store};
+//! use blaze_reflect::{CodeDigest, FnInfo, ReflectFn};
+//! #[derive(Clone, Copy, Debug, Eq, PartialEq)] struct Read;
+//! impl ReflectFn for Read {
+//!     const INFO: FnInfo = FnInfo { name: "read", params: &[], return_ty: "Answer",
+//!         is_pure: true, code_digest: CodeDigest::from_bytes([1; 32]) };
+//! }
+//! impl Question<u32, u32> for Read {
+//!     fn compute(self, h: &mut Handle<'_, u32, u32, Self>, k: u32) -> Result<u32, AskError<u32, Self>>
+//!     { Ok(h.input(k)?.unwrap_or(0)) }
+//! }
+//! let space = blaze_own::Inline::<1024>::new();
+//! let erased = blaze_own::Erased::new(&space);
+//! let mut s = Store::new(erased.handle(), 3).unwrap();
+//! s.set_input(1, 7).unwrap(); assert_eq!(s.ask(Read, 1), Ok(7)); s.free();
+//! ```
+//!
+//! The sample digest stands for the code identity supplied by ReflectFn.
+//! Use MemoGraph when dependencies are runtime definitions, traversal must be
+//! iterative, or answers must be borrowed.
 //!
 //! Fingerprints frame the writes made by core's Hash implementations. They are
 //! local to this program, since Hash does not promise a stable wire format.
@@ -9,6 +32,9 @@
 #![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
 #![feature(allocator_ext, custom_inner_attributes, register_tool)]
 #![register_tool(blaze)]
+
+mod tracked;
+pub use tracked::{AskError, Handle, Question, Store};
 
 use core::fmt;
 use core::hash::{Hash, Hasher};
