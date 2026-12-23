@@ -197,6 +197,8 @@ test "rust.ext_types only a returned subset widens in blaze-2027" {
         "fn f()->Result<u8,A|B>{let r=a(); return r}",
         "fn f()->Result<u8,_>{if true{return a()} b()}",
         "fn f()->Result<u8,_>{b()?; a()}",
+        "fn f()->Result<u8,_>{loop{if true{break a()} break b()}}",
+        "fn f()->Result<u8,A|B>{'outer: loop{loop{break 'outer a()}}}",
         "fn f()->Result<u8,A|B|C>{g()} fn g()->Result<u8,B|A>{loop{}}",
     }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
@@ -206,6 +208,7 @@ test "rust.ext_types only a returned subset widens in blaze-2027" {
         "fn f()->Result<u8,B|C>{a()}",
         "fn f()->Result<u16,A|B>{return a()}",
         "fn f()->Result<u8,A|B>{let r:Result<u8,A|B> = a(); r}",
+        "fn f()->Result<u8,A|B>{let r:Result<u8,A|B> = loop{break a()}; r}",
     }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
         try std.testing.expectEqual(.mismatched_types, try solve.withStd(library, src ++ defs));

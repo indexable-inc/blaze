@@ -844,6 +844,17 @@ pub fn Context(comptime Q: type) type {
                 const parent = c.stack[depth];
                 const node = c.b.exprs[@backingInt(parent)];
                 if (node == .return_) return node.return_.unwrap() == child;
+                if (node == .break_) {
+                    // A break feeds its target, even across nested loops. Only
+                    // widen if that target itself supplies the return value.
+                    if (node.break_.value.unwrap() != child) return false;
+                    child = node.break_.label;
+                    while (depth > 0) {
+                        depth -= 1;
+                        if (c.stack[depth] == child) break;
+                    } else return false;
+                    continue;
+                }
                 if (node == .block) {
                     if (node.block.tail.unwrap() != child) return false;
                 } else if (node == .if_) {
