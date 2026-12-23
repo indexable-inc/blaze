@@ -206,24 +206,37 @@ fn matchLoop(f: *const F) ?Kernel {
     if (start.op != .jump or start.aux == 0) return null;
     const h = start.aux;
     const loop = scev.analyze(f, h) orelse return null;
-    if (h <= pre or loop.pre != pre or loop.body != loop.latch or loop.stride != 1 or loop.predicate != .cmp_ult or
-        loop.init >= entry or !constant(f, loop.init, 0) or loop.bound >= entry) return null;
+    if (h <= pre or loop.pre != pre or loop.init >= entry or loop.bound >= entry) return null;
     if (loop.body == h or loop.exit == h or loop.body <= pre or loop.exit <= pre or loop.exit == loop.body) return null;
-    const body = blocks[loop.body];
-    const back = f.insts.get(body.inst_end - 1);
-    if (back.op != .jump or back.aux != h or body.inst_end - body.inst_start > 26) return null;
     const exit = blocks[loop.exit];
     const ret = f.insts.get(exit.inst_end - 1);
     if (ret.op != .ret or exit.inst_end - exit.inst_start != 2) return null;
     for (blocks[0 .. pre + 1]) |block| {
         for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1]) |op| if (op != .param and op != .const_u64 and op != .bit_and) return null;
     }
+    var k = matchKernel(f, h, loop) orelse return null;
+    if (k.acc != none and k.init >= entry) return null;
+    if (ret.lhs != none and ret.lhs >= entry and ret.lhs != k.acc and ret.lhs != k.iv) return null;
+    k.result = ret.lhs;
+    return k;
+}
+
+const max_kernel = 26;
+
+fn matchKernel(f: *const F, h: u32, loop: scev.Loop) ?Kernel {
+    const blocks = f.blocks.items;
+    const body = blocks[loop.body];
+    const pre = loop.pre;
+    if (loop.body != loop.latch or loop.stride != 1 or loop.predicate != .cmp_ult or
+        !constant(f, loop.init, 0) or body.inst_end - body.inst_start > max_kernel or
+        body.preds_len != 1 or f.terminator(pre).op != .jump) return null;
     if (f.insts.items(.ty)[loop.bound] != .u64) return null;
     if (f.insts.items(.op)[loop.bound] == .const_u64 and f.constValueAt(loop.bound) < 4) return null;
     const header = blocks[h];
+    if (loop.bound >= header.inst_start and loop.bound < header.inst_end) return null;
     const br = f.insts.get(header.inst_end - 1);
     if (br.lhs != header.inst_end - 2 or br.rhs != loop.body) return null;
-    var k = Kernel{ .pre = pre, .iv = loop.iv, .bound = loop.bound, .body = body, .result = ret.lhs };
+    var k = Kernel{ .pre = pre, .iv = loop.iv, .bound = loop.bound, .body = body, .result = none };
     for (header.inst_start + 1..br.lhs) |id| {
         if (id == k.iv) continue;
         const phi = f.insts.get(id);
@@ -233,9 +246,8 @@ fn matchLoop(f: *const F) ?Kernel {
             if (arg.block == pre) k.init = arg.value;
             if (arg.block == loop.body) k.update = arg.value;
         }
-        if (k.init >= entry or k.update <= body.inst_start or k.update >= body.inst_end - 1) return null;
+        if (k.init == none or k.update <= body.inst_start or k.update >= body.inst_end - 1) return null;
     }
-    if (ret.lhs != none and ret.lhs >= entry and ret.lhs != k.acc and ret.lhs != k.iv) return null;
     var refs: usize = 0;
     var store = false;
     for (body.inst_start + 1..body.inst_end - 1) |id| {
