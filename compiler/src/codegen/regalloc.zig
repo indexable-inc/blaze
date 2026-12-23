@@ -88,6 +88,12 @@ pub fn For(comptime Config: type) type {
             return null;
         }
 
+        /// The phis of a block get their values at once, on the edge into it, but each interval starts at its own phi. That of
+        /// one that nothing reads ends there too, so the next phi could get its register and lose its value to it. It gets none.
+        fn unread(op: ssa.Op, count: u32) bool {
+            return op == .phi and count == 0;
+        }
+
         pub const Allocation = struct {
             locs: []Loc,
             use_count: []u32,
@@ -232,6 +238,8 @@ pub fn For(comptime Config: type) type {
                 if (op == .stack_alloc) continue;
                 if (Config.REMAT_CONSTANTS and op == .const_u64) {
                     locs[i] = .{ .tag = .remat, .val = @intCast(i) };
+                } else if (unread(op, uses.counts[i])) {
+                    locs[i] = .{};
                 } else if (op.producesValue()) {
                     var allowed: u32 = std.math.maxInt(u32);
                     for (calls[cursor..count]) |call| {
@@ -339,7 +347,7 @@ pub fn For(comptime Config: type) type {
                 const order = if (params) null else alloc_order;
                 for (0..(if (order) |ord| ord.len else n_insts)) |ord_idx| {
                     const i: u32 = if (order) |ord| ord[ord_idx] else @intCast(ord_idx);
-                    if ((ops[i] == .param) != params or iv_start[i] == NONE) continue;
+                    if ((ops[i] == .param) != params or iv_start[i] == NONE or unread(ops[i], use_count[i])) continue;
                     if (Config.REMAT_CONSTANTS and mode == .native and ops[i] == .const_u64) {
                         locs[i] = .{ .tag = .remat, .val = i };
                         continue;

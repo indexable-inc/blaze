@@ -100,6 +100,7 @@ pub const Product = struct {
     capabilities: []const u16 = &.{},
     effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
+    flow_site: ?code.constants.Site = null,
     /// The member of an `inline for` that causes the fault.
     member: S = "",
     /// The step that refused `fault`; null means code generation itself.
@@ -444,6 +445,7 @@ pub const Queue = struct {
         // What is not kept leaves the origin of what is, for one who asked without bounds.
         defer if (kept) self.origins.answers.close(r, key) else if (r) |x| x.touch(x.close());
         const fault = self.out.fault;
+        const site = self.out.flow_site;
         const step = self.out.step;
         const at = self.out.constant;
         const mark = self.q.mark();
@@ -459,6 +461,7 @@ pub const Queue = struct {
         };
         self.q.forget(mark);
         self.out.fault = fault;
+        self.out.flow_site = site;
         self.out.step = step;
         self.out.constant = at;
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
@@ -474,8 +477,9 @@ pub const Queue = struct {
     /// Why a constant or static has no value: `at` is the one that failed first.
     pub const Failure = struct { err: anyerror, at: Def, words: ?[]const u8, query: ?items.Fault };
     pub fn trial(self: *Queue, d: Def) A.Error!?Failure {
-        const out = .{ self.out.fault, self.out.step, self.out.constant };
+        const out = .{ self.out.fault, self.out.flow_site, self.out.step, self.out.constant };
         self.out.fault = null;
+        self.out.flow_site = null;
         self.out.constant = .none;
         const mark = self.q.mark();
         const failed: ?Failure = if (if (self.q.kind(d) == .static) self.bind(d, 0) else self.evaluate(.{ .def = d, .args = T.no_args })) null else |err| .{
@@ -486,7 +490,7 @@ pub const Queue = struct {
             .query = self.q.behind(err),
         };
         self.q.forget(mark);
-        self.out.fault, self.out.step, self.out.constant = out;
+        self.out.fault, self.out.flow_site, self.out.step, self.out.constant = out;
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
             _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         };
@@ -1188,8 +1192,9 @@ pub const Queue = struct {
         return &(try self.graph(try .closed(self, f.def, f.args))).body;
     }
 
-    fn flowFault(self: *Queue, fault: @import("../flow/fault.zig").Fault) anyerror {
+    fn flowFault(self: *Queue, d: Def, fault: @import("../flow/fault.zig").Fault) anyerror {
         self.out.fault = @tagName(fault.code);
+        self.out.flow_site = .{ .crate = d.crate, .origin = fault.origin };
         return self.refused(.flow, error.FlowFault);
     }
 
@@ -1231,7 +1236,7 @@ pub const Queue = struct {
             const found = graphs.graph(q, d, in_const) catch |err| return self.refused(.flow, if (err == error.Cycle) error.BodyNeedsItself else err);
             break :whole switch (found.*) {
                 .family => |*f| f,
-                .fault => |fault| return self.flowFault(fault),
+                .fault => |fault| return self.flowFault(key.def, fault),
                 .refused => |r| {
                     try r.recall(q, prior);
                     return self.refused(.flow, r.err);
@@ -1255,7 +1260,7 @@ pub const Queue = struct {
             typed.args = key.args;
             break :made switch (try self.flow(key, &body.h, &typed, .instance)) {
                 .family => |f| f,
-                .fault => |fault| return self.flowFault(fault),
+                .fault => |fault| return self.flowFault(key.def, fault),
                 .refused => unreachable,
             };
         };
@@ -1313,7 +1318,7 @@ pub const Queue = struct {
             if (same) high = most else low = most + 1;
         }
         self.out.member = self.q.db.crates[key.def.crate].symbols.get((try self.unrolled(&checked.h, &typed, base, low)).last);
-        return self.flowFault(fault);
+        return self.flowFault(key.def, fault);
     }
 
     /// Whether the types of the body change on the way to an instance.
@@ -1562,6 +1567,7 @@ pub const Queue = struct {
             .private => unreachable,
             .failed => |f| {
                 self.out.fault = f.text;
+                self.out.flow_site = f.flow_site;
                 self.out.step = f.step;
                 self.out.member = f.member;
                 self.out.constant = f.constant;
@@ -1999,8 +2005,22 @@ pub const Shape = struct { size: u64, alignment: u32 };
 pub const Digests = struct { a: A, of: *const fn (A, *const ssa.Function) A.Error!u64, code: std.ArrayList(u64) = .empty, data: u64 = 0 };
 
 pub const Coverage = struct {
+    pub const Location = struct {
+        def: Def,
+        site: ?code.constants.Site,
+
+        pub fn find(l: Location, crates: []const *const names.Crate) !?names.Spot {
+            if (l.site) |s| {
+                if (try crates[s.crate].find(s.origin.place, @backingInt(s.origin.token))) |at| return at;
+            }
+            if (l.def.isMade()) return null;
+            const home = crates[l.def.crate];
+            return home.find(home.row(l.def).place, null);
+        }
+    };
+
     /// `why`: the fault of the item that is the cause.
-    pub const Failure = struct { def: Def, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null };
+    pub const Failure = struct { def: Def, flow_site: ?code.constants.Site = null, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null };
     const Fault = @import("../types/cache.zig").Fault;
     root: ids.Crate,
     /// Functions of `root` itself that wrap a vendor intrinsic or take scalable vectors. A library offers thousands of them, so
@@ -2047,6 +2067,7 @@ pub const Coverage = struct {
 
     pub fn failed(c: *Coverage, q: *Queue, d: Def, err: anyerror) !void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        defer q.out.flow_site = null;
         if (err == error.GapVendorIntrinsic or err == error.GapScalableVector) {
             // One cause, whatever the intrinsic or the vector.
             q.out.fault = null;
@@ -2066,7 +2087,7 @@ pub const Coverage = struct {
         const why = q.q.behind(err);
         const reason = q.out.fault orelse if (why) |f| q.q.text(f.reason) else @errorName(err);
         const step = q.out.step orelse if (err == error.Reported or err == error.Cycle) Step.items else .code;
-        try c.failures.append(q.a, .{ .def = d, .step = step, .state = if (q.out.fault != null) .of(err) else if (why) |f| f.state else .of(err), .reason = reason, .why = why });
+        try c.failures.append(q.a, .{ .def = d, .flow_site = if (err == error.FlowFault) q.out.flow_site else null, .step = step, .state = if (q.out.fault != null) .of(err) else if (why) |f| f.state else .of(err), .reason = reason, .why = why });
         q.out.fault = null;
         q.out.step = null;
         q.out.constant = Def.none;
