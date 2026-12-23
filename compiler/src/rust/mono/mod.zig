@@ -853,7 +853,7 @@ pub const Queue = struct {
         var table = types.infer.Table.codegen(self.scratch, self.ts);
         defer table.deinit();
         var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
-        const goal = try self.ts.make(.{ .is_trait = .{ .regions = 0, .polarity = .positive, .constness = .not, .trait = lang, .args = try self.ts.list(&.{.of(.ty, t)}) } });
+        const goal = try self.ts.traitGoal(lang, try self.ts.list(&.{.of(.ty, t)}));
         return switch ((try solver.prove(goal)).status) {
             .yes => true,
             .no => false,
