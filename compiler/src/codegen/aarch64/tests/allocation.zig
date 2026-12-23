@@ -469,3 +469,52 @@ test "native regalloc evicts hoisted loop constants back to remat under pressure
     var image = try compileModule(a, &module, .native, .native());
     defer image.deinit(a);
 }
+
+test "tail cycle changes arity, swaps possibly overlapping pointers and emits no calls" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    const types = [_]ssa.IrType{ .u64, .ptr, .ptr, .u64 };
+    for (0..2) |id| {
+        var b = try ssa.SsaBuilder.init(a, "state", types[0 .. 3 + id], .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const step = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        const p = try b.param(1);
+        const q = try b.param(2);
+        const delta = if (id == 0) try b.constU64(1) else try b.param(3);
+        try b.branch(n, step, done);
+        b.switchToBlock(step);
+        const sum = try b.add(try b.load64(p, 0), delta);
+        try b.store64(q, sum, 0);
+        const args = [_]ssa.ValueId{ try b.sub(n, try b.constU64(1)), q, p, sum };
+        try b.ret(try b.call(@intCast(1 - id), .u64, args[0 .. 4 - id]));
+        b.switchToBlock(done);
+        try b.ret(try b.load64(p, 0));
+        _ = try m.addFunction(a, try b.finish());
+    }
+    var old = try compileModule(a, &m, .native, .native());
+    defer old.deinit(a);
+    const opt = @import("../../../ir/opt.zig");
+    _ = try opt.optimizeModule(a, &m);
+    try opt.validateModule(a, &m);
+    var new = try compileModule(a, &m, .native, .native());
+    defer new.deinit(a);
+    for (new.words.items) |word| try std.testing.expect(word & 0xfc00_0000 != 0x9400_0000);
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return;
+    var seed: u64 = 1;
+    for (0..40) |i| {
+        seed = seed *% 6364136223846793005 +% 1;
+        const n: u64 = if (i < 4) @intCast(i) else seed >> 56;
+        for (0..2) |offset| {
+            var x = [_]u64{ seed, ~seed };
+            var y = x;
+            const expected = try jit.runJitRaw(old.words.items, n, @intFromPtr(&x[0]), @intFromPtr(&x[offset]));
+            try std.testing.expectEqual(expected, try jit.runJitRaw(new.words.items, n, @intFromPtr(&y[0]), @intFromPtr(&y[offset])));
+            try std.testing.expectEqualSlices(u64, &x, &y);
+        }
+    }
+}
