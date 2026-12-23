@@ -148,12 +148,12 @@ test "CFG folds nonzero branch and threads a chain of empty jumps" {
     try b.ret(try b.constU64(20));
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(try @import("../cfg.zig").simplifyCfg(a, &f));
+    try std.testing.expect(try @import("../cfg.zig").simplify(a, &f, a, null));
     try ssa.validateFunc(a, &f, null);
     try std.testing.expectEqual(2, f.blocks.items.len);
     try std.testing.expectEqualSlices(BlockId, &.{0}, f.predsOf(1));
     try std.testing.expectEqual(20, f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]).constVal());
-    try std.testing.expect(!try @import("../cfg.zig").simplifyCfg(a, &f));
+    try std.testing.expect(!try @import("../cfg.zig").simplify(a, &f, a, null));
 }
 
 test "LICM moves a header load and dependent arithmetic only in a read-only loop" {
@@ -208,7 +208,7 @@ test "CFG drops a dead incoming value when a branch becomes a jump" {
     try b.ret(try b.readVar(0, join));
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(try @import("../cfg.zig").simplifyCfg(a, &f));
+    try std.testing.expect(try @import("../cfg.zig").simplify(a, &f, a, null));
     try ssa.validateFunc(a, &f, null);
     try std.testing.expectEqual(0, f.phi_incomings.items.len);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .phi) == null);

@@ -263,7 +263,7 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
         }
     }
     if (scale) |plan| try materialize(a, f, scratch, plan);
-    if (folded) _ = try @import("cfg.zig").simplifyCfgWithScratch(a, f, scratch);
+    if (folded) _ = try @import("cfg.zig").simplify(a, f, scratch, null);
     return folded or scale != null;
 }
 
@@ -366,10 +366,10 @@ test "SCEV checked increment can wrap for an inclusive bound or a larger step" {
             defer f.deinit(a);
             const safe = guard == .cmp_ult and stride == 1;
             const validate = ssa.validateFunc;
-            try cfg.joinAdjacent(a, &f);
+            _ = try cfg.simplify(a, &f, a, null);
             try validate(a, &f, null);
             try std.testing.expectEqual(safe, try run(a, &f, a));
-            try cfg.joinAdjacent(a, &f);
+            _ = try cfg.simplify(a, &f, a, null);
             try validate(a, &f, null);
             var data: [64]u64 = @splat(0);
             try std.testing.expectEqual(@as(u64, if (safe) std.math.maxInt(u64) else 0), try @import("autovec.zig").executeLoop(&f, 0, 0, &data));

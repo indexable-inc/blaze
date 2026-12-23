@@ -43,7 +43,7 @@ fn alone(comptime level: OptLevel, allocator: Allocator, func: *Function) !OptSt
 /// Scalar code only, in the order it was written, for a target without the vectors and the layout of a CPU.
 pub fn optimizeScalar(allocator: Allocator, func: *Function, scratch: Allocator) !void {
     _ = try optimizePass(.release, allocator, func, scratch, &.{}, false, null);
-    const simplified = try cfg.simplifyTracked(allocator, func, scratch, null);
+    const simplified = try cfg.simplify(allocator, func, scratch, null);
     const promoted = try sroa.runTracked(allocator, func, scratch, null);
     if (simplified or promoted) _ = try optimizePass(.release, allocator, func, scratch, &.{}, false, null);
 }
@@ -52,8 +52,7 @@ pub fn optimizeScalar(allocator: Allocator, func: *Function, scratch: Allocator)
 pub fn compact(output: Allocator, func: *Function, scratch: Allocator, trace: ?*Trace) !void {
     var copy = try func.clone(scratch);
     _ = try optimizePass(.release, scratch, &copy, scratch, &.{}, false, trace);
-    const changed = try cfg.simplifyTracked(scratch, &copy, scratch, trace);
-    if (copy.blocks.items.len > 1) try cfg.joinTracked(scratch, &copy, trace);
+    const changed = try cfg.simplify(scratch, &copy, scratch, trace);
     if (changed) _ = try optimizePass(.dev, scratch, &copy, scratch, &.{}, false, trace);
     func.* = try copy.clone(output);
 }
@@ -78,8 +77,7 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     scratch.reset();
     _ = try @import("fast_math.zig").selectDiamonds(allocator, func);
     if (trace) |t| try t.record(func, "fast_math");
-    const cfg_changed = try cfg.simplifyTracked(allocator, func, scratch.allocator(), trace);
-    if (func.blocks.items.len > 1) try cfg.joinTracked(allocator, func, trace);
+    const cfg_changed = try cfg.simplify(allocator, func, scratch.allocator(), trace);
     scratch.reset();
     // Seven shift/OR pairs plus a block and terminator need at least
     // 16 ops. Smaller bodies can only benefit from stack forwarding.
@@ -92,8 +90,7 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
         scratch.reset();
         // Forwarded loads and pruned phis can make a second branch constant.
         // Remove its dead edge before computing natural loops.
-        _ = try cfg.simplifyTracked(allocator, func, scratch.allocator(), trace);
-        if (func.blocks.items.len > 1) try cfg.joinTracked(allocator, func, trace);
+        _ = try cfg.simplify(allocator, func, scratch.allocator(), trace);
         scratch.reset();
     }
     const range = @import("range.zig");
@@ -105,8 +102,7 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
         if (!narrowed) break;
         total.merge(try optimizePass(.release, allocator, func, scratch.allocator(), callees, layout, trace));
         scratch.reset();
-        if (try cfg.simplifyTracked(allocator, func, scratch.allocator(), trace)) {
-            if (func.blocks.items.len > 1) try cfg.joinTracked(allocator, func, trace);
+        if (try cfg.simplify(allocator, func, scratch.allocator(), trace)) {
             scratch.reset();
             total.merge(try optimizePass(.release, allocator, func, scratch.allocator(), callees, layout, trace));
             scratch.reset();
@@ -114,8 +110,7 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     }
     if (try @import("fast_math.zig").selectDiamonds(allocator, func)) {
         if (trace) |t| try t.record(func, "fast_math");
-        _ = try cfg.simplifyTracked(allocator, func, scratch.allocator(), trace);
-        if (func.blocks.items.len > 1) try cfg.joinTracked(allocator, func, trace);
+        _ = try cfg.simplify(allocator, func, scratch.allocator(), trace);
         scratch.reset();
         total.merge(try optimizePass(.release, allocator, func, scratch.allocator(), callees, layout, trace));
         scratch.reset();

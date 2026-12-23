@@ -944,11 +944,10 @@ fn innerMap(a: Allocator, f: *F, scratch: Allocator) !bool {
 // address and alias proof succeeds.
 pub fn elementMap(a: Allocator, f: *F) !bool {
     const cfg = @import("cfg.zig");
-    try cfg.joinAdjacent(a, f);
+    _ = try cfg.simplify(a, f, a, null);
     if (try scev.run(a, f, a)) {
         _ = try @import("pipeline.zig").optimizeFuncDev(a, f);
-        _ = try cfg.simplifyCfg(a, f);
-        try cfg.joinAdjacent(a, f);
+        _ = try cfg.simplify(a, f, a, null);
     }
     _ = try @import("fusion.zig").run(a, f);
     const k = matchLoop(f) orelse return innerMap(a, f, a);
@@ -1181,7 +1180,7 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
     try e.finishBlock(tail_done_start);
 
     loops.redirect(&out, .{ .pre = k.pre, .header = k.header, .body = k.body, .exit = k.exit, .acc = k.acc, .index = k.iv }, setup, tail_done, acc_t.id, iv_t.id);
-    const removed = try @import("cfg.zig").simplifyCfgWithScratch(a, &out, scratch);
+    const removed = try @import("cfg.zig").simplify(a, &out, scratch, null);
     std.debug.assert(removed);
     f.deinit(a);
     f.* = out;
@@ -1421,7 +1420,7 @@ test "autovec random inlined maps agree with scalar memory and return values" {
         const wrapper = try m.addFunction(a, try c.finish());
         try std.testing.expectEqual(1, try @import("inliner.zig").inlineSmallFunctions(a, &m, 64));
         const vector = &m.functions.items[wrapper];
-        try @import("cfg.zig").joinAdjacent(a, vector);
+        _ = try @import("cfg.zig").simplify(a, vector, a, null);
         try std.testing.expect(try unroll(a, vector, a));
         try ssa.validateModule(a, &m);
         try std.testing.expect(std.mem.findScalar(ssa.Op, vector.insts.items(.op), .vector) != null);

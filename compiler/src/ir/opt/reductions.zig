@@ -402,7 +402,7 @@ fn spliceEmbedded(a: Allocator, out: *ssa.Function, k: EmbeddedKernel) Allocator
     try e.finishBlock(cur_start);
 
     loops.redirect(out, .{ .pre = k.pre, .header = k.header, .body = k.body, .exit = k.exit, .acc = k.acc, .index = k.index }, setup, cur_block, acc, index);
-    const removed = try cfg.simplifyCfg(a, out);
+    const removed = try cfg.simplify(a, out, a, null);
     std.debug.assert(removed);
 }
 

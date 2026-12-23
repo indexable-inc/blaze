@@ -436,7 +436,7 @@ test "fast_math lowers typed f64/f32 power-of-two fdiv and empty float select di
     defer f.deinit(a);
     try std.testing.expectEqual(@as(u32, 1), try run(a, &f, arena.allocator()));
     _ = try selectDiamonds(a, &f);
-    _ = try @import("cfg.zig").simplifyCfg(a, &f);
+    _ = try @import("cfg.zig").simplify(a, &f, a, null);
     try ssa.validateFunc(a, &f, null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fdiv) == null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fmul) != null);

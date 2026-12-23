@@ -912,7 +912,7 @@ fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent
     if (changed) {
         const trace = Trace.get(module, id);
         if (trace) |t| try t.record(f, "unwind");
-        _ = try cfg.simplifyTracked(a, f, scratch, trace);
+        _ = try cfg.simplify(a, f, scratch, trace);
     }
     return changed;
 }
