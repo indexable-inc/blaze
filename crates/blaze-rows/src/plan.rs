@@ -302,7 +302,8 @@ impl<F> Key<F> {
         let c = &Self::CODE;
         let n = c.node(c.root);
         if let Kind::Call(path) = n.kind {
-            if eq(path, "core::clone::Clone::clone") && n.effects & !ALLOC == 0 {
+            // `column` takes only our own fields, so this is the clone of a type that we know.
+            if eq(path, "core::clone::Clone::clone") {
                 column(c, n.first)
             } else {
                 None

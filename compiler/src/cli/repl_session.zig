@@ -9,6 +9,7 @@ fn oneOf(tag: Tag, list: []const Tag) bool {
     return std.mem.indexOfScalar(Tag, list, tag) != null;
 }
 
+/// Null for an expression. `BrokenReplItem` is one that the parser refuses, so a check of it says where and why.
 pub fn declaration(a: A, text: S) !?S {
     // Shebangs disappear only at file scope.
     if (std.mem.startsWith(u8, text, "#!") or std.mem.startsWith(u8, text, "\xef\xbb\xbf")) return error.UnsupportedCellHeader;
@@ -37,11 +38,17 @@ pub fn declaration(a: A, text: S) !?S {
         }
         return if (semi) text else try std.mem.concat(a, u8, &.{ text, "\n;" });
     }
-    if (!oneOf(tags[0], &.{ .kw_fn, .kw_struct, .kw_enum, .kw_impl, .kw_trait, .kw_type, .kw_const, .kw_pub, .kw_async, .kw_unsafe })) return null;
+    // Statements may start like these two, and then the cell is an expression.
+    const maybe = tags[0] == .kw_use or tags[0] == .pound;
+    if (!maybe and !oneOf(tags[0], &.{ .kw_fn, .kw_struct, .kw_enum, .kw_impl, .kw_trait, .kw_type, .kw_const, .kw_pub, .kw_async, .kw_unsafe })) return null;
     const item = try @import("../rust/syntax/parse.zig").parse(temp, &tokens, .item, 0);
     if (item.node != .none and item.tree.faults().len == 0 and item.end < tags.len and item.remainder == null) return null;
-    if (item.node == .none or item.tree.faults().len != 0 or item.end != tags.len or item.remainder != null) return error.ExpectedOneReplItem;
+    const whole = item.node != .none and item.tree.faults().len == 0 and item.end == tags.len and item.remainder == null;
+    if (maybe and !whole) return null;
+    if (item.node == .none or item.tree.faults().len != 0) return error.BrokenReplItem;
+    if (!whole) return error.ExpectedOneReplItem;
     const kind = item.tree.tag(item.node);
+    if (kind == .item_use) return text;
     if (kind != .item_fn and kind != .item_struct and kind != .item_enum and kind != .item_impl and kind != .item_trait and kind != .item_type and kind != .item_const) return error.UnsupportedReplItem;
     return text;
 }
@@ -70,6 +77,25 @@ pub fn restore(a: A, snapshot: S) !S {
     return out.items;
 }
 
+/// What a person or a model can do about a refusal that no diagnostic of the compiler explains.
+pub fn advice(err: anyerror) ?S {
+    return switch (err) {
+        error.CannotReplayLet => "`let` keeps only literals and arithmetic on them, because each cell compiles the session again. Put it in a block with what uses it: { let v = f(); v.len() }",
+        error.UnsupportedReplBinding => "write `let name = value`, without `mut`, a type or a pattern. Any other binding goes in a block: { let mut n = 1; ...; n }",
+        error.ExpectedOneReplItem => "a cell holds one declaration. Give each its own cell",
+        error.BrokenReplItem => "this is not one whole declaration",
+        error.UnsupportedReplItem => "the session keeps fn, struct, enum, trait, impl, type, const and use",
+        error.UnsupportedCellHeader => "a cell has no #! line and no byte order mark",
+        error.InvalidProjectCall, error.UnsupportedProjectCall => "the calls are project.check(), project.build(\"BINARY\"), project.test(\"FILTER\") and project.sig(\"PATH\"), alone in their cell",
+        error.InvalidProjectArgument => "a call of project takes at most one string literal, which does not start with -",
+        error.ExpectedSignaturePath => "write project.sig(\"PATH\")",
+        error.ExpectedProjectQuery, error.UnsupportedProjectQuery => "only .where(...), .sort(...) and .take(...) can follow a call of project",
+        error.SessionTooLarge, error.CellTooLarge => "the session and the cell may have 64 MiB together",
+        error.CellOutputTooLarge => "the cell printed more than 64 MiB",
+        else => null,
+    };
+}
+
 test "repl snapshots exclude effects and mixed cells" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -86,6 +112,10 @@ test "repl snapshots exclude effects and mixed cells" {
     try t.expect(try declaration(a, "fn f() {} f();") == null);
     try t.expectError(error.InvalidSession, restore(a, try append(a, "", "let x = 1; run();")));
     try t.expectError(error.CannotReplayLet, declaration(a, "let r = { run(); 1 };"));
+    for ([_]S{ "use std::fmt;", "#[derive(Clone)]\nstruct P { x: i32 }", "impl P { fn x(self) -> i32 { self.x } }" }) |kept| try t.expectEqualStrings(kept, (try declaration(a, kept)).?);
+    for ([_]S{ "use std::fmt; f()", "#[allow(unused)] { 1 }", "#[derive(Clone)] struct P; f()" }) |ran| try t.expectEqual(null, try declaration(a, ran));
+    try t.expectError(error.BrokenReplItem, declaration(a, "impl P { fn x(&self) -> i32 { self.x } }"));
+    try t.expectError(error.BrokenReplItem, declaration(a, "fn f( {}"));
     try t.expectError(error.InvalidSession, restore(a, "4\nf();"));
     try t.expectError(error.InvalidSession, restore(a, "500\nx"));
 }

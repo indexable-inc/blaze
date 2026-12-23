@@ -68,7 +68,8 @@ fn prepare(a: A, io: Io, expr: S, query: bool) !S {
 }
 
 // report.write shows files relative to the package. Leave dependency frames alone.
-fn diagnostics(w: *Io.Writer, text: S, expr: S) !void {
+// The first `earlier` lines of `expr` are declarations of the session, so a cell's own lines count from 1.
+fn diagnostics(w: *Io.Writer, text: S, expr: S, earlier: usize) !void {
     if (text.len == 0) return;
     const last = 1 + std.mem.count(u8, expr, "\n");
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -83,8 +84,9 @@ fn diagnostics(w: *Io.Writer, text: S, expr: S) !void {
         if (std.mem.cutPrefix(u8, std.mem.trimStart(u8, line, " "), "--> src/main.rs:")) |where| {
             const colon = std.mem.indexOfScalar(u8, where, ':') orelse return error.InvalidCellPosition;
             const n = try std.fmt.parseInt(usize, where[0..colon], 10);
-            const mapped = std.math.clamp(n -| 1, 1, last);
-            try w.print(" --> cell:{d}:", .{mapped});
+            const line_of_all = if (n <= 1) earlier + 1 else @min(n - 1, last);
+            const mapped = if (line_of_all > earlier) line_of_all - earlier else line_of_all;
+            try w.print(" --> {s}:{d}:", .{ if (line_of_all > earlier) "cell" else "session", mapped });
             wrapper = n <= 1 or n - 1 > last;
             gutter = if (wrapper) null else mapped;
             if (n <= 1) {
@@ -113,6 +115,11 @@ fn diagnostics(w: *Io.Writer, text: S, expr: S) !void {
 
 pub const limit = (64 << 20) - prefix.len - suffix.len;
 pub const Result = struct { did: []const behavior.Did = &.{}, status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
+/// Says why a cell was refused before the compiler read it.
+pub fn refuse(w: *Io.Writer, err: anyerror) !void {
+    if (session.advice(err)) |text| try w.print("blaze: {t}: {s}\n", .{ err, text }) else try w.print("blaze: {t}\n", .{err});
+}
+
 pub const Cell = struct {
     behaviors: []const S = &.{},
     eval_flags: []const S = &.{},
@@ -171,8 +178,8 @@ const Native = struct {
         options.build.dir = try prepare(a, io, expr, query);
         return commands.checkRows(io, options.build.dir, .kept, w, rows, true);
     }
-    fn run(_: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8) !Result {
-        return execute(a, io, cell, options, expr, project_status);
+    fn run(_: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, earlier: usize) !Result {
+        return execute(a, io, cell, options, expr, project_status, earlier);
     }
 };
 
@@ -183,13 +190,17 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
     run.restricted = true;
     run.build.stays = true;
     if (cell.interactive) run.input = "";
-    const decl = if (cell.snapshot != null) try session.declaration(a, text) else null;
+    const decl = if (cell.snapshot != null) session.declaration(a, text) catch |err| blk: {
+        if (err != error.BrokenReplItem) return err;
+        break :blk text;
+    } else null;
     const request = if (decl == null) try project.parse(a, text) else null;
     if (request) |req| {
         if (req.result == .write and run.write.len == 0) return .{ .status = 2, .diagnostics_text = "project: .write() needs blaze eval --grant fs=rw:PATH for the directory containing the files\n" };
         try @import("../project/confined.zig").supported();
     }
     const before = try session.restore(a, record.declarations);
+    const earlier = std.mem.countScalar(u8, before, 10);
     const body = decl orelse text;
     var plan = behavior.Plan.init(a, body, prefix.len + before.len);
     try plan.did.appendSlice(a, input.did);
@@ -220,7 +231,7 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
         if (rounds == 0) {
             const bytes = log.written();
             const end = std.mem.indexOf(u8, bytes, "\nerror") orelse bytes.len;
-            try diagnostics(&rendered.writer, bytes[0..end], expr);
+            try diagnostics(&rendered.writer, bytes[0..end], expr, earlier);
             if (!std.mem.endsWith(u8, rendered.written(), "\n")) try rendered.writer.writeByte('\n');
         }
         remaining -= rows.tried;
@@ -263,21 +274,21 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
         project_status = result.status;
         run.input = result.input;
     }
-    var result = try driver.run(a, io, cell, run, expr, project_status);
+    var result = try driver.run(a, io, cell, run, expr, project_status, earlier);
     if (answer.written().len != 0) result.output = try std.mem.concat(a, u8, &.{ answer.written(), result.output });
     result.snapshot = snapshot;
     result.did = plan.did.items;
     return result;
 }
 
-fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8) !Result {
+fn execute(a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, earlier: usize) !Result {
     var out = Io.Writer.Allocating.init(a);
     var rendered = Io.Writer.Allocating.init(a);
     var run = options;
     run.output = if (!cell.stream_stdout and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
     defer if (run.output) |file| file.close(io);
     const result = commands.run(io, run, &.{}, &out.writer);
-    try diagnostics(&rendered.writer, out.written(), expr);
+    try diagnostics(&rendered.writer, out.written(), expr, earlier);
     const status = result catch |err| blk: {
         if (err != error.GapConfinedRunner and err != error.GapLandlock) return err;
         try rendered.writer.print("blaze eval cannot confine this program ({t})\n", .{err});
@@ -333,8 +344,12 @@ test "eval keys every generated file and the compiler version" {
 test "eval positions start at the expression and preserve dependency diagnostics" {
     var out = Io.Writer.Allocating.init(t.allocator);
     defer out.deinit();
-    try diagnostics(&out.writer, " --> src/main.rs:2:4\n  |\n2 | 1 + x\n  |     ^\n --> src/main.rs:3:2\n --> src/main.rs:4:1\n  |\n4 | }) }\n  | ^\n --> blaze-rows/src/lib.rs:7:3\n", "1 + x\n y");
+    try diagnostics(&out.writer, " --> src/main.rs:2:4\n  |\n2 | 1 + x\n  |     ^\n --> src/main.rs:3:2\n --> src/main.rs:4:1\n  |\n4 | }) }\n  | ^\n --> blaze-rows/src/lib.rs:7:3\n", "1 + x\n y", 0);
     try t.expectEqualStrings(" --> cell:1:4\n  |\n1 | 1 + x\n  |     ^\n --> cell:2:2\n --> cell:2:3\n --> blaze-rows/src/lib.rs:7:3\n", out.written());
+    out.clearRetainingCapacity();
+    // Two lines of the session, then the cell. The wrapper's own first line counts as the cell's.
+    try diagnostics(&out.writer, " --> src/main.rs:4:1\n  |\n4 | f(1)\n  | ^\n --> src/main.rs:3:4\n  |\n3 | fn f() {}\n --> src/main.rs:1:9\n --> src/main.rs:5:1\n", "let a = 1;\nfn f() {}\nf(1)", 2);
+    try t.expectEqualStrings(" --> cell:1:1\n  |\n1 | f(1)\n  | ^\n --> session:2:4\n  |\n2 | fn f() {}\n --> cell:1:1\n --> cell:1:5\n", out.written());
 }
 
 test "eval tries two imports together, never runs trials and keeps the original error" {
@@ -360,7 +375,7 @@ test "eval tries two imports together, never runs trials and keeps the original 
             self.searches += rows.tried;
             return report.status();
         }
-        fn run(self: *@This(), _: A, _: Io, _: Cell, _: commands.RunOptions, expr: S, _: u8) !Result {
+        fn run(self: *@This(), _: A, _: Io, _: Cell, _: commands.RunOptions, expr: S, _: u8, _: usize) !Result {
             self.executions += 1;
             try t.expect(std.mem.indexOf(u8, expr, "unwrap") == null);
             return .{ .status = 0, .diagnostics_text = "", .output = "42\n" };
@@ -418,7 +433,7 @@ test "cell checks stop at four rounds or sixteen trials even if more edits appea
             }
             return 1;
         }
-        fn run(_: *@This(), _: A, _: Io, _: Cell, _: commands.RunOptions, _: S, _: u8) !Result {
+        fn run(_: *@This(), _: A, _: Io, _: Cell, _: commands.RunOptions, _: S, _: u8, _: usize) !Result {
             return error.TestUnexpectedResult;
         }
     };

@@ -39,7 +39,7 @@ pub fn Auto(comptime Q: type) type {
         /// The same for any trait and its arguments. One that is not auto needs an impl or a bound.
         fn anyway(s: S, tr: Def, list: T, depth: usize) anyerror!bool {
             if (depth == 64) return false;
-            const goal = try s.traitGoal(tr, list);
+            const goal = try s.ts.traitGoal(tr, list);
             const slot = try s.known[@intFromBool(s.formed)].getOrPut(s.a, goal);
             // A cycle holds when the rest does.
             if (slot.found_existing) return slot.value_ptr.*;
@@ -49,10 +49,6 @@ pub fn Auto(comptime Q: type) type {
             const answer = try s.regardless(tr, goal, list, depth + 1);
             try s.known[@intFromBool(s.formed)].put(s.a, goal, answer);
             return answer;
-        }
-
-        pub fn traitGoal(s: S, tr: Def, list: T) !T {
-            return s.ts.make(.{ .is_trait = .{ .trait = tr, .args = list, .regions = 0, .constness = .not, .polarity = .positive } });
         }
 
         fn regardless(s: S, tr: Def, written: T, given: T, depth: usize) !bool {
@@ -259,7 +255,7 @@ pub fn Auto(comptime Q: type) type {
         /// some lifetimes, unless the type has none.
         fn alias(s: S, tr: Def, t: T, v: @FieldType(ty.Kind, "alias"), depth: usize) !bool {
             if (!outlives.mentions(s.ts, t)) return true;
-            const goal = try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)}));
+            const goal = try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)}));
             if (try s.declares(v, goal)) return true;
             for (s.ts.items(s.env)) |p| if (p.term() == goal) return false;
             if (v.kind == .projection) return s.holds(tr, try s.value(v, depth) orelse return false, depth);
@@ -284,11 +280,11 @@ pub fn Auto(comptime Q: type) type {
         /// Such a bound hides every impl, so the item stands for itself.
         fn rigid(s: S, v: @FieldType(ty.Kind, "alias")) !bool {
             const parent = s.q.parent(v.def) orelse return error.MissingProjectionParent;
-            const goal = try s.traitGoal(parent, try fold.erase(s.ts, try query.front(s.q, s.ts, parent, v.args)));
+            const goal = try s.ts.traitGoal(parent, try fold.erase(s.ts, try query.front(s.q, s.ts, parent, v.args)));
             var found = false;
             for (s.ts.items(s.env)) |p| switch (s.ts.get(p.term())) {
                 .is_trait => |x| if (!found and x.regions != 0 and x.polarity == .positive) {
-                    found = try s.says(try s.traitGoal(x.trait, try fold.erase(s.ts, try s.unbound(x.args, x.regions))), goal, 0);
+                    found = try s.says(try s.ts.traitGoal(x.trait, try fold.erase(s.ts, try s.unbound(x.args, x.regions))), goal, 0);
                 },
                 .is_projection => |x| if (x.def == v.def) return false,
                 else => {},

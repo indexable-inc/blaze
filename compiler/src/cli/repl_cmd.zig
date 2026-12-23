@@ -52,7 +52,7 @@ pub const Session = struct {
     }
 };
 
-fn command(a: A, io: Io, line: S, out: *Io.Writer, err: *Io.Writer) !u8 {
+pub fn command(a: A, io: Io, line: S, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (common.eq(line, ":help")) {
         try out.writeAll(help);
         return 0;
@@ -153,7 +153,9 @@ pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 
             .behaviors = behaviors,
         }) catch |failure| {
             try session.forget(temp);
-            status = try emit(.{ .status = 2, .diagnostics_text = try std.fmt.allocPrint(temp, "blaze repl: {t}\n", .{failure}) }, flags.json, out, err);
+            var message = Io.Writer.Allocating.init(temp);
+            try engine.refuse(&message.writer, failure);
+            status = try emit(.{ .status = 2, .diagnostics_text = message.written() }, flags.json, out, err);
             continue;
         };
         behaviors = &.{};

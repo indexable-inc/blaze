@@ -126,7 +126,7 @@ fn prove(c: anytype, t: *Trace, pred: T) !solver.Status {
 }
 
 fn traitGoal(c: anytype, tr: Def, args: T) !T {
-    return c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try query.front(c.q, c.ts, tr, args), .regions = 0, .constness = .not, .polarity = .positive } });
+    return c.ts.traitGoal(tr, try query.front(c.q, c.ts, tr, args));
 }
 
 /// Whether a trait goal can hold in this scope. Null: no witness is in scope.

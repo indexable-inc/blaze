@@ -16,7 +16,11 @@ fn parse(a: A, args: []const S) !?Options {
     if (args.len == 0) return null;
     const expr = args[args.len - 1];
     if (std.mem.startsWith(u8, expr, "--")) return null;
-    const flags = try repl.Flags.parse(a, args[0 .. args.len - 1], true) orelse return null;
+    return parseFlags(a, args[0 .. args.len - 1], expr);
+}
+
+pub fn parseFlags(a: A, args: []const S, expr: S) !?Options {
+    const flags = try repl.Flags.parse(a, args, true) orelse return null;
     var options = try commands.RunOptions.parse(a, flags.grants) orelse return null;
     options.restricted = true;
     return .{ .flags = flags, .expr = expr, .options = options };
@@ -44,8 +48,9 @@ pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer
         .json = flags.json,
     }) catch |failure| {
         if (flags.session != null) try session.forget(a);
-        if (!flags.json) return failure;
-        return repl.emit(.{ .status = 2, .diagnostics_text = try std.fmt.allocPrint(a, "blaze eval: {t}\n", .{failure}) }, true, stdout, stderr);
+        var message = Io.Writer.Allocating.init(a);
+        try engine.refuse(&message.writer, failure);
+        return repl.emit(.{ .status = 2, .diagnostics_text = message.written() }, flags.json, stdout, stderr);
     };
     try session.accept(result);
     return repl.emit(result, flags.json, stdout, stderr);
