@@ -50,6 +50,7 @@ pub const Program = error{
 /// We broke a rule of our own, or ran into a limit that rustc does not have. It says nothing about the program.
 pub const Ours = error{
     AllocationTooLarge,
+    AmbiguousImpl,
     ArgumentAreaTooLarge,
     ArrayOffsetTooLarge,
     BadOracleResult,
@@ -185,6 +186,7 @@ pub const Ours = error{
     RodataTooLarge,
     ShuffleOutOfBounds,
     SkipZigTest,
+    SolverOverflow,
     TooManyAllocations,
     TooManyArguments,
     TooManyConstantImages,

@@ -77,7 +77,7 @@ pub const Report = struct {
 
 /// `nodes` are counted when the graph is not kept.
 pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns: u64 = 0, flow_instructions: u64 = 0, nodes: usize = 0, typed: bool = false };
-pub const Outcome = union(enum) { ok, typed: bodies.stored.Checked.Fault, flow: flows.Fault };
+pub const Outcome = union(enum) { ok, typed: []const bodies.stored.Checked.Fault, flow: flows.Fault };
 
 /// `graph` keeps the proof of `flow` for the code that follows, which would do all of it again.
 pub const Depth = enum {
@@ -110,7 +110,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
     };
     const kept = switch (found.*) {
         .body => |*b| b,
-        .fault => |f| return .{ .typed = f },
+        .faults => |fs| return .{ .typed = fs },
         .refused => |r| {
             try r.recall(q, prior);
             return r.err;
@@ -234,8 +234,12 @@ const Lane = struct {
     local: ty.Types.Local = undefined,
     ts: ty.Types = undefined,
     cache: flows.Cache = .{},
+    /// The large ones of `cache`.
+    tables: std.heap.ArenaAllocator,
     depth: Depth,
     faults: std.ArrayList(Fault) = .empty,
+    /// Bodies whose own faults are in `faults`. Who asks for such a body leaves its first reason at the item too.
+    refused: std.ArrayList(struct { crate: u32, place: @FieldType(Site, "place"), reason: S }) = .empty,
     checked: usize = 0,
     typed_ns: u64 = 0,
     flow_ns: u64 = 0,
@@ -281,15 +285,18 @@ const Lane = struct {
         }
         switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, l.depth, &cost)) {
             .ok => l.checked += 1,
-            .typed => |f| try l.faults.append(l.keep, .{
-                .cause = .{ .typed = f.code },
-                .state = f.code.state(),
-                .codes = try typedCodes(l.keep, f.code),
-                .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
-                .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
-                .left = f.left,
-                .right = f.right,
-            }),
+            .typed => |fs| {
+                try l.refused.append(l.keep, .{ .crate = @backingInt(c.options.id), .place = c.column(d, .place), .reason = @tagName(fs[0].code) });
+                for (fs) |f| try l.faults.append(l.keep, .{
+                    .cause = .{ .typed = f.code },
+                    .state = f.code.state(),
+                    .codes = try typedCodes(l.keep, f.code),
+                    .reason = if (f.code == .literal_panic) l.q.text(f.name) else @tagName(f.code),
+                    .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
+                    .left = f.left,
+                    .right = f.right,
+                });
+            },
             .flow => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .flow = f.code },
                 .state = f.code.state(),
@@ -484,12 +491,13 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         bodies.stored.release(&l.q);
         l.local.deinit();
         l.scratch.deinit();
+        l.tables.deinit();
     };
     for (lanes, 0..) |*l, i| {
         // Lanes allocate at the same time, so each has an arena of its own in the session's.
-        const keep = try a.create(std.heap.ArenaAllocator);
+        const keep = try a.create(@import("../fast/arena.zig"));
         keep.* = .init(a);
-        l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing), .depth = depth };
+        l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing), .tables = .init(backing), .depth = depth };
         l.q.query_scratch = backing;
         if (keeping) {
             l.reads = .{ .a = l.keep, .offsets = db.offsets, .below = if (db.base) |b| b.definitions.len else 0, .width = reuse.width };
@@ -551,8 +559,8 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         // Only bodies ask a lane's solver. Filling its large tables costs more than an edit's few bodies.
         if (ask == .body) for (lanes) |*l| {
             const wide = shared.defs.len > 64 * lanes.len;
-            if (wide) l.cache.wide = try .create(a);
-            if (keeping) l.cache.sources = try .create(a, if (wide) .wide else .small);
+            if (wide) l.cache.wide = try .create(l.tables.allocator());
+            if (keeping) l.cache.sources = try .create(l.tables.allocator(), if (wide) .wide else .small);
         };
         const whole = shared.defs;
         defer shared.defs = whole;
@@ -597,6 +605,9 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     }
     // A body that two lanes read gives its reason to both.
     var told: std.StringHashMapUnmanaged(void) = .empty;
+    for (lanes) |*l| for (l.refused.items) |r| {
+        try told.put(a, try std.fmt.allocPrint(a, "{d} {d} {d} {s}", .{ r.crate, r.place.buffer, r.place.node, r.reason }), {});
+    };
     const Spot = struct { crate: u32, buffer: u32, node: u32 };
     var spots: std.AutoHashMapUnmanaged(Spot, void) = .empty;
     var cuts: std.ArrayList(Fault) = .empty;

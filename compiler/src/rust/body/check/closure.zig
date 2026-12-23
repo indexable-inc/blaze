@@ -467,7 +467,9 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var out: t.Closure = .{ .def = x.def, .kind = asked orelse .fn_, .signature = .{ .regions = if (regions != 0) regions else any, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
     // Whether a place moves needs its type, which `v[i] as u32` leaves to a goal.
     try @import("calls.zig").solve(c, false);
-    capture(c, e, scope, &scope.changes, x, &out, if (scope.outer) |outer| &outer.uses else null) catch |err| {
+    // What a closure uses is read from its patterns and places, which a refused body can lack.
+    const refused = c.failures.items.len != 0;
+    if (!refused) capture(c, e, scope, &scope.changes, x, &out, if (scope.outer) |outer| &outer.uses else null) catch |err| {
         if (err != error.UnresolvedCapture) return err;
         out.kind = asked orelse .fn_;
         out.known = if (asked == null) .signature else .kind;
@@ -475,9 +477,9 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         try c.lambda.waiting.put(c.a, x.def, c.lambda.open.items.len);
         try c.lambda.open.append(c.a, .{ .scope = scope, .at = e, .x = x, .index = c.lambda.closures.items.len, .asked = asked });
     };
-    if (out.known == .all) try permitted(c, scope, asked, &out);
+    if (out.known == .all and !refused) try permitted(c, scope, asked, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
-    if (out.known == .all) try suspend_(c, e, scope, &scope.changes, x, &out);
+    if (out.known == .all and !refused) try suspend_(c, e, scope, &scope.changes, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, out);
     try out.record(&c.table);

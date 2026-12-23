@@ -29,8 +29,7 @@ pub fn convert(c: anytype, e: hir.Expr, text: ids.Symbol, expected: ?T) anyerror
     if (result.isLocal() or ft.isLocal() or c.ts.flags(ft).has_param) return error.GapOpenLiteralConstructor;
     const above = c.q.db.above orelse return error.GapLiteralEvaluator;
     if (try above.literal(c.q, c.b.owner, ft, result, text)) |message| {
-        c.failure = .{ .origin = origin, .code = .literal_panic, .name = message };
-        return error.Reported;
+        return c.add(.{ .origin = origin, .code = .literal_panic, .name = message });
     }
     return result;
 }

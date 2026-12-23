@@ -238,6 +238,7 @@ pub const Source = struct {
             try lane.init(s.variant, queue.q.db, queue.q.query_scratch orelse queue.q.db.scratch, queue.a, s.reads);
             break :lane lane;
         };
+        lane.queue.forms = queue.forms;
         s.lane = lane;
         return lane;
     }
@@ -569,6 +570,7 @@ pub const Lane = struct {
             queue.prepare(id) catch |err| break :blk err;
             if (queue.outside) break :blk null;
             made = .{ .id = id, .function = queue.lower(id, l.scratch.allocator()) catch |err| break :blk err };
+            if (queue.forms) |all| all.note(l.scratch.allocator(), queue.ts, &queue.records, queue.workOf(id).body, &made.?.function) catch |err| break :blk err;
             break :blk null;
         };
         if (failure) |err| if (err == error.OutOfMemory) return error.OutOfMemory;

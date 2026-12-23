@@ -11,6 +11,8 @@ description: Docs, scripts, agent instructions, diagnostics, progress displays o
 
 ## Agent instructions
 
+- Repeated long URLs → descriptive Markdown reference links with definitions in the same file. Keep one-off links inline.
+
 - Follow [Audience](../../../AGENTS.md#audience). Put missing facts in tool results. Name skill triggers in descriptions. Check incoming anchors before renaming headings.
 - Worker briefs specify shared signatures, invariants, helper homes, [switch](../../../tools/switches.txt) opened or closed and verification command. Request changed paths, evidence and unresolved questions.
 

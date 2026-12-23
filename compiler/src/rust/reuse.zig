@@ -168,9 +168,32 @@ pub const Base = struct {
 
     /// Marks the questions that the graph has, by position times four plus `reads.Ask`.
     pub fn asked(b: *const Base, out: *std.DynamicBitSetUnmanaged) void {
-        for (b.graph.units) |u| out.set(b.places[u.what / 4] * 4 + u.what % 4);
+        for (b.graph.units) |u| {
+            const at = b.places[u.what / 4];
+            // A graph that says all that a new one would can have questions about a definition that an edit took away.
+            if (at != Reuse.gone) out.set(at * 4 + u.what % 4);
+        }
     }
 };
+
+test "rust.reuse a kept question about a definition that is gone counts for none" {
+    const t = std.testing;
+    const nothing: Vertex = .nothing;
+    const base: Base = .{
+        .names = &.{},
+        .digests = &.{},
+        .graph = .{ .units = &.{ .{ .what = 0 * 4 + 2, .from = nothing }, .{ .what = 1 * 4 + 1, .from = nothing }, .{ .what = 2 * 4, .from = nothing } } },
+        .places = &.{ 1, Reuse.gone, 0 },
+        .offsets = &.{},
+        .readers = &.{},
+        .fact_at = &.{},
+    };
+    var out: std.DynamicBitSetUnmanaged = try .initEmpty(t.allocator, 8);
+    defer out.deinit(t.allocator);
+    base.asked(&out);
+    try t.expectEqual(2, out.count());
+    try t.expect(out.isSet(1 * 4 + 2) and out.isSet(0));
+}
 
 /// A program that differs from `base` in these functions, some of them new in what is `around` them, and in nothing else. They have definitions that the old ones had
 /// not, and those that are `gone` are in the database no more.
