@@ -1,0 +1,537 @@
+//! What each test of a program can reach: the content of every function, constant and static, whatever its number or its
+//! address, and whether any of it asks something that is not in the program. Two equal keys mean that a test does the
+//! same again, as long as `outside` is null.
+//!
+//! It goes by what code could do, never by what a run did, so what nobody here knows counts as outside. Three things
+//! are left out, because no test that passes can tell: the runtime's own part of a panic and of `print!` (`closed`, whose
+//! arguments still count), what the unwinder does, and where a panic says that it is (`Kind.location`), as long as the
+//! test does not read that itself. An address as a number is not seen: a test that depends on one is not repeatable.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const digest = @import("digest.zig");
+const names = @import("../names/crate.zig");
+const show = @import("../types/show.zig");
+const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
+const Blake3 = std.crypto.hash.Blake3;
+const Def = ids.Def;
+const A = std.mem.Allocator;
+const S = []const u8;
+
+pub const Key = [16]u8;
+/// `outside`: why it has to run every time. Tests of one `group` share memory that one of them can write to, so each may
+/// depend on what the others did: all of them pass together, or nobody knows. The key has those of the others.
+pub const Test = struct { path: S, key: Key, outside: ?S, group: ?u32 = null };
+
+pub const Span = @import("../code/constants.zig").Span;
+
+/// Functions of the library that take no code of the program but by an argument, and do nothing that a passing test can see.
+const closed = [_]S{
+    "std::panicking::panic_with_hook",                "std::panicking::resume_unwind",                    "std::panicking::rust_panic",             "std::panicking::panicking",
+    "std::panicking::panic_count::increase",          "std::panicking::panic_count::decrease",            "std::panicking::panic_count::get_count", "std::panicking::panic_count::count_is_zero",
+    "std::panicking::panic_count::is_zero_slow_path", "std::panicking::panic_count::finished_panic_hook", "std::panicking::catch_unwind::cleanup",  "std::io::stdio::_print",
+    "std::io::stdio::_eprint",                        "std::alloc::rust_oom",                             "std::alloc::default_alloc_error_hook",   "std::process::abort",
+    // The order of a HashMap differs from run to run, and no change of the program is why. A test that fails for some orders
+    // alone is found by `--rerun`, not by a change of something else.
+    "std::sys::random::hashmap_random_keys",          "std::sys::random::linux::hashmap_random_keys",
+};
+
+/// Modules whose functions wait for another thread and change nothing else. None takes code of the program but as a `dyn`.
+const quiet = [_]S{ "std::sys::sync::once::", "std::sys::sync::mutex::", "std::sys::sync::rwlock::" };
+
+/// C functions whose answer depends on their arguments and the memory behind them alone, on one version of the system.
+const plain = std.StaticStringMap(void).initComptime(blk: {
+    const words = "malloc calloc realloc reallocf free posix_memalign aligned_alloc memcpy memmove memset memcmp bcmp memchr memrchr strlen abort " ++
+        "pthread_mutex_init pthread_mutex_destroy pthread_mutex_lock pthread_mutex_unlock pthread_mutex_trylock pthread_mutexattr_init pthread_mutexattr_settype pthread_mutexattr_destroy strerror_r __xpg_strerror_r __error __errno_location " ++
+        "_tlv_atexit __cxa_thread_atexit_impl _Unwind_RaiseException _Unwind_Resume _Unwind_DeleteException " ++
+        "acos asin atan atan2 cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax fmin fmod hypot ldexp log log10 log1p log2 pow rint round sin sinh sqrt tan tanh tgamma trunc " ++
+        "acosf asinf atanf atan2f cbrtf ceilf copysignf cosf coshf erff erfcf expf exp2f expm1f fabsf fdimf floorf fmaf fmaxf fminf fmodf hypotf ldexpf logf log10f log1pf log2f powf rintf roundf sinf sinhf sqrtf tanf tanhf tgammaf truncf";
+    var out: []const struct { S } = &.{};
+    var it = std.mem.tokenizeScalar(u8, words, ' ');
+    @setEvalBranchQuota(20_000);
+    while (it.next()) |w| out = out ++ .{.{w}};
+    break :blk out;
+});
+
+const Asked = struct { S, []const S };
+const asked = [_]Asked{
+    .{ "it reads the clock", &.{ "clock_gettime", "clock_gettime_nsec_np", "gettimeofday", "mach_absolute_time", "time" } },
+    .{ "it uses random numbers", &.{ "CCRandomGenerateBytes", "getrandom", "getentropy", "arc4random_buf" } },
+    .{ "it uses threads", &.{ "pthread_create", "pthread_join", "dispatch_semaphore_create", "dispatch_semaphore_wait", "dispatch_semaphore_signal", "__ulock_wait", "__ulock_wake_any", "__ulock_wake_all", "os_sync_wait_on_address", "os_sync_wake_by_address_any", "pthread_self" } },
+    .{ "it reads environment variables", &.{ "getenv", "setenv", "unsetenv", "environ", "_NSGetEnviron" } },
+    .{ "it uses files", &.{ "open", "open64", "openat", "stat", "stat64", "fstat", "fstat64", "lstat", "statx", "mkdir", "unlink", "unlinkat", "rename", "opendir", "readdir_r", "readdir64", "realpath", "getcwd", "read", "write", "writev", "close" } },
+    .{ "it uses the network", &.{ "socket", "connect", "bind", "getaddrinfo" } },
+    .{ "it starts programs", &.{ "fork", "posix_spawnp", "posix_spawn", "execvp" } },
+    .{ "it asks who runs it", &.{ "getuid", "geteuid", "getpwuid_r", "gethostname" } },
+    .{ "it asks where the program is", &.{"_NSGetExecutablePath"} },
+};
+
+const Edge = struct { to: u32, distance: u32 };
+/// `own` has all that it says but for what the edges lead to.
+const Node = struct { own: Key, edges: []const Edge, outside: ?S = null, looks: bool = false, does: Does = .{} };
+/// What one test does to others without memory that they share by name.
+const Does = packed struct(u8) {
+    /// It says what a panic does.
+    hooks: bool = false,
+    /// It changes the environment.
+    sets: bool = false,
+    /// It asks for a backtrace, which `passed.zig` allows only where the environment turns it off.
+    traces: bool = false,
+    _: u5 = 0,
+
+    fn add(x: *Does, y: Does) void {
+        x.* = @bitCast(@as(u8, @bitCast(x.*)) | @as(u8, @bitCast(y)));
+    }
+};
+
+const Graph = struct {
+    a: A,
+    q: *Worker,
+    m: *const ssa.Module,
+    owners: []const Def,
+    /// By place. Those of threads are not here but in `threads`.
+    spans: []const Span,
+    threads: []const Span,
+    tables: []const ssa.VtableEntry,
+    /// Functions, spans, threads, imports.
+    nodes: []?Node,
+    /// By definition of the library.
+    known: std.AutoHashMapUnmanaged(Def, Role) = .empty,
+    std_: ?u32,
+    core: ?u32,
+
+    const Role = enum { ordinary, closed, looks, instruction, hooks, traces };
+
+    fn functions(g: *const Graph) u32 {
+        return @intCast(g.m.functions.items.len);
+    }
+    fn role(g: *Graph, d: Def) !Role {
+        if (d.isMade() or (d.crate != g.std_ and d.crate != g.core)) return .ordinary;
+        const slot = try g.known.getOrPut(g.a, d);
+        if (slot.found_existing) return slot.value_ptr.*;
+        slot.value_ptr.* = role: {
+            if (g.q.langOf(d) == .panic_impl) break :role .closed;
+            var out: std.Io.Writer.Allocating = .init(g.a);
+            defer out.deinit();
+            show.path(&out.writer, g.q, d) catch return error.OutOfMemory;
+            const text = out.written();
+            for (closed) |c| if (std.mem.eql(u8, c, text)) break :role .closed;
+            for ([_]S{ "set_hook", "take_hook", "update_hook" }) |c| if (std.mem.startsWith(u8, text, "std::panicking::") and std.mem.eql(u8, text["std::panicking::".len..], c)) break :role .hooks;
+            // Also through an impl, whose own name is in the way.
+            var at = d;
+            while (g.q.parent(at)) |up| : (at = up) if (g.q.kind(up) == .module) {
+                out.clearRetainingCapacity();
+                show.path(&out.writer, g.q, up) catch return error.OutOfMemory;
+                const own = g.q.text(g.q.name(d));
+                // What a test writes there is not what it finds out. The same module reads.
+                if (std.mem.startsWith(u8, out.written(), "std::sys::stdio::") and (std.mem.startsWith(u8, own, "write") or std.mem.eql(u8, own, "flush"))) break :role .closed;
+                // One instruction of the processor, but for those that give the time, random numbers or what the processor is.
+                if (std.mem.startsWith(u8, out.written(), "core::core_arch::")) break :role for ([_]S{ "_rd", "__rd", "__rnd", "__cpuid", "_xgetbv" }) |x| {
+                    if (std.mem.startsWith(u8, own, x)) break .ordinary;
+                } else .instruction;
+                if (std.mem.startsWith(u8, out.written(), "std::backtrace") and !std.mem.eql(u8, own, "force_capture")) break :role .traces;
+                for (quiet) |w| if (std.mem.startsWith(u8, out.written(), w)) break :role .closed;
+                if (!std.mem.eql(u8, out.written(), "core::panic::location")) break;
+                break :role if (std.mem.eql(u8, own, "caller") or std.mem.eql(u8, own, "internal_constructor")) .ordinary else .looks;
+            };
+            break :role .ordinary;
+        };
+        return slot.value_ptr.*;
+    }
+
+    fn span(g: *const Graph, global: bool, at: u32) ?Edge {
+        const n = std.sort.partitionPoint(Span, g.spans, Span{ .at = at, .len = std.math.maxInt(u32), .global = global, .kind = .shared }, struct {
+            fn before(x: Span, s: Span) bool {
+                return !Span.less({}, x, s);
+            }
+        }.before);
+        if (n == 0) return null;
+        const s = g.spans[n - 1];
+        // One past the end is still an address of it.
+        if (s.global != global or at - s.at > s.len) return null;
+        return .{ .to = g.functions() + @as(u32, @intCast(n - 1)), .distance = at - s.at };
+    }
+    fn import(g: *const Graph, sym: u32) Edge {
+        return .{ .to = @intCast(g.functions() + g.spans.len + g.threads.len + sym), .distance = 0 };
+    }
+
+    fn node(g: *Graph, i: u32) !*const Node {
+        const slot = &g.nodes[i];
+        if (slot.* == null) slot.* = made: {
+            const n = g.functions();
+            if (i < n) break :made try g.function(i);
+            const s = i - n;
+            if (s < g.spans.len) break :made try g.data(g.spans[s]);
+            const t = s - g.spans.len;
+            if (t < g.threads.len) break :made try g.data(g.threads[t]);
+            break :made try g.imported(@intCast(t - g.threads.len));
+        };
+        return &slot.*.?;
+    }
+
+    fn imported(g: *Graph, sym: u32) !Node {
+        const text = g.m.extern_syms.items[sym];
+        var out: Node = .{ .own = keyOf(text), .edges = &.{} };
+        const bare = bareName(ssa.Import.parse(text) catch return error.InvalidSymbol);
+        out.does.sets = std.mem.eql(u8, bare, "setenv") or std.mem.eql(u8, bare, "unsetenv") or std.mem.eql(u8, bare, "putenv") or std.mem.eql(u8, bare, "clearenv");
+        // `function` says when it is not.
+        if (plain.has(bare) or std.mem.eql(u8, bare, "sysconf")) return out;
+        for (asked) |row| for (row[1]) |x| if (std.mem.eql(u8, x, bare)) {
+            out.outside = row[0];
+            return out;
+        };
+        out.outside = try std.fmt.allocPrint(g.a, "it calls `{s}` of the system", .{bare});
+        return out;
+    }
+
+    fn data(g: *Graph, s: Span) !Node {
+        const all = if (s.global) g.m.globals.items else g.m.rodata.items;
+        // The module leaves out the zeros at the end of a thread's block. `len` counts them.
+        const bytes = if (s.kind == .thread) all[@min(s.at, all.len)..@min(s.at + s.len, all.len)] else all[s.at..][0..s.len];
+        var edges: std.ArrayList(Edge) = .empty;
+        var h: Blake3 = .init(.{});
+        h.update(@tagName(s.kind));
+        digest.add(&h, @as(u64, s.len));
+        h.update(bytes);
+        var outside: ?S = null;
+        if (s.global) {
+            const list = g.m.data_pointers.items;
+            var i = std.sort.partitionPoint(ssa.DataPointer, list, s.at, struct {
+                fn before(at: u32, p: ssa.DataPointer) bool {
+                    return p.at < at;
+                }
+            }.before);
+            while (i < list.len and list[i].at < s.at + s.len) : (i += 1) {
+                digest.add(&h, list[i].at - s.at);
+                const to: ?Edge = switch (list[i].target) {
+                    .rodata => |at| g.span(false, at),
+                    .global => |at| g.span(true, at),
+                    .function => |f| .{ .to = f, .distance = 0 },
+                    .external => |x| to: {
+                        digest.add(&h, x.distance);
+                        break :to g.import(x.sym);
+                    },
+                };
+                if (to) |e| try edges.append(g.a, e) else outside = lost;
+            }
+        } else {
+            var i = std.sort.partitionPoint(ssa.VtableEntry, g.tables, s.at, struct {
+                fn before(at: u32, e: ssa.VtableEntry) bool {
+                    return e.rodata_offset < at;
+                }
+            }.before);
+            while (i < g.tables.len and g.tables[i].rodata_offset < s.at + s.len) : (i += 1) {
+                digest.add(&h, g.tables[i].rodata_offset - s.at);
+                try edges.append(g.a, .{ .to = g.tables[i].callee, .distance = 0 });
+            }
+        }
+        return .{ .own = end(&h), .edges = edges.items, .outside = outside };
+    }
+
+    const lost = "it uses data that the compiler cannot place";
+
+    fn function(g: *Graph, i: u32) !Node {
+        const f = &g.m.functions.items[i];
+        const owner = if (i < g.owners.len) g.owners[i] else Def.none;
+        const is = if (owner == Def.none) .ordinary else try g.role(owner);
+        if (is == .closed or is == .traces) return .{ .own = keyOf(g.q.text(g.q.name(owner))), .edges = &.{}, .does = .{ .traces = is == .traces } };
+        var out: Node = .{ .own = undefined, .edges = &.{}, .looks = is == .looks, .does = .{ .hooks = is == .hooks } };
+        if (f.machine != null) {
+            out.own = @splat(0);
+            out.outside = "it runs assembly or C";
+            return out;
+        }
+        var edges: std.ArrayList(Edge) = .empty;
+        var h: Blake3 = .init(.{});
+        // The same function with every number of the module gone.
+        var bare = f.*;
+        bare.name = "";
+        bare.insts = try f.insts.clone(g.a);
+        defer bare.insts.deinit(g.a);
+        const at = bare.insts.slice();
+        for (at.items(.op), at.items(.lhs), at.items(.aux)) |op, *lhs, *aux| {
+            const place = lhs.*;
+            const to: ?Edge = switch (op) {
+                .call, .fn_ptr => to: {
+                    defer aux.* = 0;
+                    // The library calls its instructions by functions that the compiler makes.
+                    if (is == .instruction and op == .call) if (g.m.functions.items[aux.*].machine) |machine| if (machine.refs.len == 0) {
+                        digest.add(&h, machine.code);
+                        continue;
+                    };
+                    break :to .{ .to = aux.*, .distance = 0 };
+                },
+                .str_ptr, .global_addr, .extern_addr, .thread_addr => to: {
+                    defer lhs.* = 0;
+                    break :to switch (op) {
+                        .str_ptr => g.span(false, lhs.*),
+                        .global_addr => g.span(true, lhs.*),
+                        .extern_addr => ext: {
+                            // `std` asks for the size of a page and the number of processors, which are in the salt of every key.
+                            const own = owner != Def.none and !owner.isMade() and owner.crate == g.std_;
+                            if (!own and std.mem.eql(u8, bareName(try ssa.Import.parse(g.m.extern_syms.items[lhs.*])), "sysconf")) out.outside = "it asks for the limits of the system";
+                            break :ext g.import(lhs.*);
+                        },
+                        else => if (lhs.* < g.threads.len) .{ .to = @intCast(g.functions() + g.spans.len + lhs.*), .distance = 0 } else null,
+                    };
+                },
+                .syscall => {
+                    // The same instruction stands for vectors.
+                    if (aux.* == ssa.SMULH or ssa.VectorOp.decode(aux.*) != null) continue;
+                    out.outside = "it calls the system";
+                    continue;
+                },
+                else => continue,
+            };
+            if (to) |e| try edges.append(g.a, e) else out.outside = try std.fmt.allocPrint(g.a, "`{s}` uses data that the compiler cannot place ({t} at {d})", .{ if (owner == Def.none or owner.isMade()) "made code" else g.q.text(g.q.name(owner)), op, place });
+        }
+        digest.add(&h, bare);
+        out.own = end(&h);
+        out.edges = edges.items;
+        return out;
+    }
+
+    /// Numbers what `root` reaches in the order in which it is found, which no edit elsewhere changes.
+    /// `order` has them, up to the first that asks something outside.
+    fn walk(g: *Graph, root: u32, how: S, seen: []u32, round: u32, number: []u32, order: *std.ArrayList(u32)) !struct { Key, ?S } {
+        order.clearRetainingCapacity();
+        var h: Blake3 = .init(.{});
+        digest.add(&h, how);
+        try order.append(g.a, root);
+        seen[root] = round;
+        number[root] = 0;
+        // By number, who led to it.
+        var from: std.ArrayList(u32) = .empty;
+        defer from.deinit(g.a);
+        try from.append(g.a, root);
+        var looks = false;
+        var i: usize = 0;
+        while (i < order.items.len) : (i += 1) {
+            const at = order.items[i];
+            if (g.kindOf(at) == .location) {
+                h.update("location");
+                continue;
+            }
+            const n = try g.node(at);
+            if (n.outside) |why| return .{ @splat(0), try g.through(why, at, from.items, number) };
+            looks = looks or n.looks;
+            h.update(&n.own);
+            for (n.edges) |e| {
+                if (seen[e.to] != round) {
+                    seen[e.to] = round;
+                    number[e.to] = @intCast(order.items.len);
+                    try order.append(g.a, e.to);
+                    try from.append(g.a, at);
+                }
+                digest.add(&h, .{ number[e.to], e.distance });
+            }
+        }
+        if (looks) for (order.items) |at| if (g.kindOf(at) == .location) {
+            const n = try g.node(at);
+            h.update(&n.own);
+            // The name of the file.
+            for (n.edges) |e| h.update(&(try g.node(e.to)).own);
+        };
+        return .{ end(&h), null };
+    }
+    /// `why`, with the functions that lead from the test to it, the last of them first.
+    fn through(g: *Graph, why: S, last: u32, from: []const u32, number: []const u32) !S {
+        var out: std.Io.Writer.Allocating = .init(g.a);
+        const w = &out.writer;
+        w.writeAll(why) catch return error.OutOfMemory;
+        var at = last;
+        var n: usize = 0;
+        while (number[at] != 0) : (at = from[number[at]]) {
+            if (at >= g.owners.len or g.owners[at] == Def.none or g.owners[at].isMade() or g.q.text(g.q.name(g.owners[at])).len == 0) continue;
+            if (n == 12) {
+                w.writeAll(" < ..") catch return error.OutOfMemory;
+                break;
+            }
+            w.writeAll(if (n == 0) ": " else " < ") catch return error.OutOfMemory;
+            show.path(w, g.q, g.owners[at]) catch return error.OutOfMemory;
+            n += 1;
+        }
+        return out.written();
+    }
+
+    /// Goes on where `walk` stopped, and only finds.
+    fn rest(g: *Graph, seen: []u32, round: u32, order: *std.ArrayList(u32)) !void {
+        var i: usize = 0;
+        while (i < order.items.len) : (i += 1) for ((try g.node(order.items[i])).edges) |e| if (seen[e.to] != round) {
+            seen[e.to] = round;
+            try order.append(g.a, e.to);
+        };
+    }
+    /// `core` has one word that `std` sets, always to the same functions, to say what an error of the system is.
+    fn settled(g: *const Graph, at: u32) bool {
+        const d = g.spans[at - g.functions()].def;
+        return d != Def.none and d.crate == g.core and std.mem.eql(u8, g.q.text(g.q.name(d)), "OS_FUNCTIONS");
+    }
+    fn kindOf(g: *const Graph, at: u32) Span.Kind {
+        const n = g.functions();
+        return if (at < n or at - n >= g.spans.len) .data else g.spans[at - n].kind;
+    }
+};
+
+fn bareName(i: ssa.Import) S {
+    return i.name[0 .. std.mem.findScalar(u8, i.name, '$') orelse i.name.len];
+}
+fn end(h: *Blake3) Key {
+    var out: Key = undefined;
+    h.final(&out);
+    return out;
+}
+fn keyOf(text: S) Key {
+    var h: Blake3 = .init(.{});
+    h.update(text);
+    return end(&h);
+}
+
+fn find(groups: []u32, i: u32) u32 {
+    var at = i;
+    while (groups[at] != at) {
+        groups[at] = groups[groups[at]];
+        at = groups[at];
+    }
+    return at;
+}
+fn join(groups: []u32, x: u32, y: u32) void {
+    groups[find(groups, x)] = find(groups, y);
+}
+
+/// Gives the tests of a group what each has to know of the others.
+fn together(a: A, work: A, tests: []Test, groups: []u32, through: []const S) !void {
+    var all: std.array_hash_map.Auto(u32, std.ArrayList(u32)) = .empty;
+    for (0..tests.len) |i| {
+        const slot = try all.getOrPut(work, find(groups, @intCast(i)));
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(work, @intCast(i));
+    }
+    for (all.values(), 0..) |list, number| {
+        if (list.items.len == 1) continue;
+        const outside: ?u32 = for (list.items) |i| {
+            if (tests[i].outside != null) break i;
+        } else null;
+        // The tests are in the order of their names.
+        var h: Blake3 = .init(.{});
+        for (list.items) |i| {
+            digest.add(&h, tests[i].path);
+            h.update(&tests[i].key);
+        }
+        const sum = end(&h);
+        for (list.items) |i| {
+            const t = &tests[i];
+            t.group = @intCast(number);
+            if (outside) |o| {
+                if (t.outside == null) t.outside = try std.fmt.allocPrint(a, "it shares `{s}` with other tests, and one of them, {s}, runs every time", .{ through[i], tests[o].path });
+                continue;
+            }
+            var own: Blake3 = .init(.{});
+            own.update(&t.key);
+            own.update(&sum);
+            t.key = end(&own);
+        }
+    }
+}
+
+/// By test of `root`, which is built with a harness. `begins`: some code runs before `main`, and what it does is in no test. `spans` and `threads` are those of `Pool.spans`.
+pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owners: []const Def, spans: []const Span, threads: []const Span, begins: bool) ![]const Test {
+    std.debug.assert(root.tests.len == root.cases.len);
+    var arena = std.heap.ArenaAllocator.init(@import("../../fast/general.zig").general);
+    defer arena.deinit();
+    const work = arena.allocator();
+    const placed = try work.dupe(Span, spans);
+    std.mem.sortUnstable(Span, placed, {}, Span.less);
+    const tables = try work.dupe(ssa.VtableEntry, m.vtable_entries.items);
+    std.mem.sortUnstable(ssa.VtableEntry, tables, {}, struct {
+        fn less(_: void, x: ssa.VtableEntry, y: ssa.VtableEntry) bool {
+            return x.rodata_offset < y.rodata_offset;
+        }
+    }.less);
+    const total = m.functions.items.len + placed.len + threads.len + m.extern_syms.items.len;
+    const nodes = try work.alloc(?Node, total);
+    @memset(nodes, null);
+    var g: Graph = .{ .a = work, .q = q, .m = m, .owners = owners, .spans = placed, .threads = threads, .tables = tables, .nodes = nodes, .std_ = null, .core = null };
+    for (root.options.libraries) |l| {
+        if (std.mem.eql(u8, l.options.name, "std")) g.std_ = @backingInt(l.options.id);
+        if (std.mem.eql(u8, l.options.name, "core")) g.core = @backingInt(l.options.id);
+    }
+    var by: std.AutoHashMapUnmanaged(Def, u32) = .empty;
+    for (root.tests) |d| try by.put(work, d, std.math.maxInt(u32));
+    for (owners, 0..) |d, i| if (by.getPtr(d)) |to| {
+        to.* = @intCast(i);
+    };
+    const seen = try work.alloc(u32, total);
+    @memset(seen, 0);
+    const number = try work.alloc(u32, total);
+    var order: std.ArrayList(u32) = .empty;
+    const out = try a.alloc(Test, root.tests.len);
+    // By test, another of its group, or itself.
+    const groups = try work.alloc(u32, out.len);
+    for (groups, 0..) |*to, i| to.* = @intCast(i);
+    // By test, the name of something that it shares.
+    const through = try work.alloc(S, out.len);
+    @memset(through, "");
+    // By span, a test that has it.
+    var shared: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    const does = try work.alloc(Does, out.len);
+    @memset(does, .{});
+    for (out, root.tests, root.cases, 1..) |*to, d, case, round| {
+        const f = by.get(d).?;
+        to.* = .{ .path = try a.dupe(u8, case.path), .key = @splat(0), .outside = null };
+        if (case.ignored) {
+            to.outside = "it is ignored";
+            continue;
+        }
+        if (f == std.math.maxInt(u32)) {
+            to.outside = "the compiler has no code of it";
+            continue;
+        }
+        const key, const why = try g.walk(f, case.how, seen, @intCast(round), number, &order);
+        to.key = key;
+        if (why) |w| to.outside = try a.dupe(u8, w);
+        // One that asks something outside has to be followed to its end, for what it shares with others.
+        if (why != null) try g.rest(seen, @intCast(round), &order);
+        for (order.items) |at| if (g.nodes[at]) |n| does[round - 1].add(n.does);
+        for (order.items) |at| if (g.kindOf(at) == .shared and !g.settled(at)) {
+            const first = try shared.getOrPut(work, at);
+            if (first.found_existing) {
+                join(groups, first.value_ptr.*, @intCast(round - 1));
+                for ([_]u32{ first.value_ptr.*, @intCast(round - 1) }) |i| if (through[i].len == 0) {
+                    const def = g.spans[at - g.functions()].def;
+                    through[i] = if (def == Def.none) "memory" else g.q.text(g.q.name(def));
+                };
+            } else first.value_ptr.* = @intCast(round - 1);
+        };
+    }
+    // What the harness does by itself is in no test, as the calls of the program's own allocator are.
+    const last: u32 = @intCast(out.len + 1);
+    order.clearRetainingCapacity();
+    for (root.tests) |d| if (by.get(d).? != std.math.maxInt(u32)) {
+        seen[by.get(d).?] = last;
+    };
+    for (owners, 0..) |d, i| if (d == root.harness) {
+        seen[i] = last;
+        try order.append(work, @intCast(i));
+    };
+    if (order.items.len == 0) return error.MissingMain;
+    try g.rest(seen, last, &order);
+    for (order.items) |at| if (g.kindOf(at) == .shared) if (shared.get(at)) |i| {
+        const def = g.spans[at - g.functions()].def;
+        if (def == Def.none) continue;
+        for (root.options.libraries) |l| {
+            if (@backingInt(l.options.id) == def.crate) break;
+        } else for (out, 0..) |*t, x| if (find(groups, @intCast(x)) == find(groups, i) and t.outside == null) {
+            t.outside = try std.fmt.allocPrint(a, "it uses `{s}`, which the harness changes too", .{g.q.text(g.q.name(def))});
+        };
+    };
+    if (begins) for (out) |*t| if (t.outside == null) {
+        t.outside = "some code of the program runs before `main`";
+    };
+    for (does, 0..) |x, i| for (out, does) |*t, y| if (t.outside == null) {
+        if (x.hooks) t.outside = try std.fmt.allocPrint(a, "{s} says what a panic does", .{out[i].path});
+        if (x.sets and y.traces) t.outside = try std.fmt.allocPrint(a, "it asks for a backtrace, and {s} changes the environment", .{out[i].path});
+    };
+    try together(a, work, out, groups, through);
+    return out;
+}

@@ -149,7 +149,7 @@ pub fn lexInto(keep: A, scratch: A, syms: *symbols.Symbols, bytes: []const u8, e
     }
     const near = try keep.create(@import("../../store/near.zig").Near);
     near.* = try .of(keep, c.starts[0..c.n]);
-    return .{ .tags = c.tags[0..c.n], .text = .{ .all = c.text[0..c.n] }, .starts = near, .edition = edition };
+    return .{ .symbols = syms, .tags = c.tags[0..c.n], .text = .{ .all = c.text[0..c.n] }, .starts = near, .edition = edition };
 }
 
 /// Two files with one digest give the same tokens, which touch each other in the same places. Only where the tokens

@@ -45,6 +45,7 @@ const calls = code.calls;
 const unrolling = @import("expand.zig");
 pub const record = @import("record.zig");
 const digest = @import("digest.zig");
+pub const footprint = @import("footprint.zig");
 const recursion = @import("../recursion.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
@@ -81,6 +82,11 @@ pub const Product = struct {
     module: ssa.Module = .{},
     /// What each function of `module` was made from.
     owners: []const Def = &.{},
+    /// Of a program that is a harness, for `footprint.zig`.
+    spans: []const footprint.Span = &.{},
+    threads: []const footprint.Span = &.{},
+    /// Code of the program itself or of C runs before or after `main`.
+    begins: bool = false,
     chain: u32 = 0,
     effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
@@ -1823,6 +1829,14 @@ pub const Queue = struct {
         }
         try @import("effects/mod.zig").check(self);
         try self.pool.finish(&self.ids);
+        if (self.root) |root| if (root.harness != Def.none) {
+            self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
+            self.out.begins = self.sections.natives.items.len != 0 or for (self.sections.starts) |s| {
+                for (root.options.libraries) |l| {
+                    if (@backingInt(l.options.id) == s.def.crate) break;
+                } else break true;
+            } else false;
+        };
         try self.out.module.mergeDataPointers(self.a, held);
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);

@@ -16,11 +16,12 @@ pub fn of(queue: anytype, t: T) anyerror![]const u8 {
     return text.written();
 }
 
-fn Printer(comptime Queue: type) type {
+pub fn Printer(comptime Queue: type) type {
     return struct {
         queue: Queue,
         ts: ty.Types,
         w: *Writer,
+        omit_arguments: bool = false,
 
         const Self = @This();
 
@@ -50,10 +51,11 @@ fn Printer(comptime Queue: type) type {
         }
 
         /// `args` are those of `d`, or none for an item around the one that has them.
-        fn path(p: *Self, d: Def, args: Args) anyerror!void {
+        pub fn path(p: *Self, d: Def, args: Args) anyerror!void {
             const q = p.queue.q;
             if (q.kind(d) == .impl) return p.impl(d, args);
             const up = p.parent(d) orelse return p.w.writeAll(q.text(q.name(d)));
+            if (p.omit_arguments) return p.simple(d, up, &.{});
             const g = try q.generics(d);
             if (try p.own(g, args)) |shown| {
                 try p.simple(d, up, args[0..g.start]);

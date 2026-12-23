@@ -196,7 +196,10 @@ fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set, needs: *cfg.Need
     return .{ .tags = out, .text = .{ .all = text }, .origin = .{ .loose = origins }, .edition = v.tokens.edition };
 }
 
+const scale = @import("../syntax/scale.zig");
+
 fn integer(text: []const u8) !u128 {
+    if (try scale.parse(text)) |value| return value;
     var n = text.len;
     for ([_][]const u8{ "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize" }) |suffix| {
         if (std.mem.endsWith(u8, text, suffix)) {
@@ -211,14 +214,14 @@ fn byte(v: tt.View, i: u32) !u8 {
     const raw = v.word(i);
     return switch (v.tokens.tags[i]) {
         .byte_lit => std.math.cast(u8, lexer.charValue(raw) orelse return error.InvalidByte) orelse error.InvalidByte,
-        .int_lit => std.math.cast(u8, try integer(raw)) orelse error.InvalidByte,
+        .int_lit, .float_lit => std.math.cast(u8, try integer(raw)) orelse error.InvalidByte,
         else => error.InvalidByte,
     };
 }
 
 fn byteArray(a: A, v: tt.View, out: *Bytes, start: u32, end: u32) !void {
     var i = start;
-    if (end - start == 3 and v.tokens.tags[i + 1] == .semi and v.tokens.tags[i + 2] == .int_lit) {
+    if (end - start == 3 and v.tokens.tags[i + 1] == .semi and (v.tokens.tags[i + 2] == .int_lit or v.tokens.tags[i + 2] == .float_lit)) {
         const n = try integer(v.word(i + 2));
         if (n +| out.items.len > 16 * 1024 * 1024) return error.ByteRepeatLimit;
         try out.appendNTimes(a, try byte(v, i), @intCast(n));
@@ -264,7 +267,9 @@ pub fn concat(a: A, v: tt.View, start: u32, end: u32, bytes: bool) ![]const u8 {
             },
             .kw_true, .kw_false => try out.appendSlice(a, word),
             .int_lit => try out.print(a, "{d}", .{try integer(word)}),
-            .float_lit => {
+            .float_lit => if (try scale.parse(word)) |value| {
+                try out.print(a, "{d}", .{value});
+            } else {
                 var len = word.len;
                 for ([_][]const u8{ "f16", "f32", "f64", "f128" }) |suffix| {
                     if (std.mem.endsWith(u8, word, suffix)) {
@@ -350,6 +355,8 @@ test "rust.builtin values, selected token origins and expansion context" {
     };
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
         .{ "concat", "\"abcd\", 0x10u8, true, 'β', -42,", "\"abcd16trueβ-42\"" },
+        .{ "concat", "10k, -1.5k, 2MiB", "\"10000-15002097152\"" },
+        .{ "concat_bytes", "[0.065k; 0.002k]", "b\"AA\"" },
         .{ "concat_bytes", "b\"ab\", b'c', [0x44, 255], [33; 2]", "b\"abcD\\xff!!\"" },
         .{ "stringify", "a::b(r#type, x)", "\"a::b(r#type, x)\"" },
         .{ "cfg_select", "any() => { disabled } _ => { enabled }", "enabled" },

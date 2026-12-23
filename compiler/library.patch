@@ -4,13 +4,13 @@ index 0000000000000000000000000000000000000000..276aec259781475554a1caabf2a92290
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+5767e5cf3bb939536b8df172852ff7f804eb02e929fe997db22cfc24338172e6
++a0939901df469ea02cf73070774e6160a3fad64f06c446fbbe54fca89af64d97
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..4a001ec66708eb7e21e2d7047ccd22f0e402250c
 --- /dev/null
 +++ b/UPSTREAM
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,40 @@
 +# blaze's standard library (library/) is the Rust project's at this commit, as the
 +# nightly's rust-src has it: library/ of rust-lang/rust with the backtrace submodule,
 +# std's third-party crates in vendor/ and .cargo/config.toml. Written by
@@ -48,6 +48,9 @@ index 0000000000000000000000000000000000000000..4a001ec66708eb7e21e2d7047ccd22f0
 +#   the attribute path `blaze::contract_test` names in every crate. Unstable under
 +#   `blaze_verify`; nothing else in library/ refers to it
 +#   (docs/v2/plan/lanes/contracts.md, part 2).
++# - test/src/unchanged.rs (new), called from test/src/lib.rs: `blaze test`
++#   names the tests that need no run and hears which ones passed (compiler/src/project/passed.zig).
++#   Without `BLAZE_TESTS` in the environment nothing is different.
 diff --git a/core/src/blaze.rs b/core/src/blaze.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..ea4c6b613f806f08f3bc11c3988104132583b033
@@ -2039,3 +2042,71 @@ index ab02c05ea49a957d0282087558d2b17c59c41b4b..ae5c7a7bdf0a68541cf76fa9f277980d
  
          if self.saw_nul() {
              return io::const_error!(ErrorKind::InvalidInput, "nul byte found in provided data");
+diff --git a/test/src/lib.rs b/test/src/lib.rs
+index eea136c450121d8a95f595ba52496129a796e6ba..5642400e02ac53513cf2c7c3224e0cbf1468c481 100644
+--- a/test/src/lib.rs
++++ b/test/src/lib.rs
+@@ -72,6 +72,7 @@ mod term;
+ mod test_result;
+ mod time;
+ mod types;
++mod unchanged;
+ 
+ #[cfg(test)]
+ mod tests;
+@@ -110,6 +111,9 @@ fn test_main_inner(args: &[String], tests: TestList<'_>, options: Option<Options
+     if let Some(options) = options {
+         opts.options = options;
+     }
++    if let Some(log) = unchanged::log() {
++        opts.logfile = Some(log);
++    }
+     if opts.list {
+         if let Err(e) = console::list_tests_console(&opts, tests) {
+             eprintln!("error: io error when listing tests: {e:?}");
+@@ -175,6 +179,8 @@ pub fn test_main_env_args(tests: &[&TestDescAndFn]) -> ExitCode {
+     // the entire test list (as that list could be big)!
+     let args = env::args().collect::<Vec<_>>();
+     // Tests are sorted by name at compile time by mk_tests_slice.
++    let rest = unchanged::rest(tests);
++    let tests = rest.as_deref().unwrap_or(tests);
+     let tests = TestList::new(tests, TestListOrder::Sorted);
+     test_main_inner(&args, tests, None)
+ }
+diff --git a/test/src/unchanged.rs b/test/src/unchanged.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..07feec62adc3b05e8ec2ba507d03d911613814c2
+--- /dev/null
++++ b/test/src/unchanged.rs
+@@ -0,0 +1,31 @@
++//! `blaze test` runs only the tests that can do something else than when they last passed. It names a folder in
++//! `BLAZE_TESTS`: `leave` has a line for each test that needs no run, and `log` gets a line for each that ran.
++
++use std::path::PathBuf;
++use std::sync::OnceLock;
++use std::{env, fs, process};
++
++use super::types::TestDescAndFn;
++
++const VARIABLE: &str = "BLAZE_TESTS";
++static FOLDER: OnceLock<PathBuf> = OnceLock::new();
++
++/// Those of `tests`, sorted by name, that have to run, or none where nobody asked. No test sees the variable.
++pub(crate) fn rest<'a>(tests: &[&'a TestDescAndFn]) -> Option<Vec<&'a TestDescAndFn>> {
++    let folder = PathBuf::from(env::var_os(VARIABLE)?);
++    // SAFETY: `main` calls this once, before it starts a thread.
++    unsafe { env::remove_var(VARIABLE) };
++    let text = fs::read_to_string(folder.join("leave")).unwrap_or_else(|e| {
++        eprintln!("error: cannot read which tests are unchanged: {e}");
++        process::exit(super::ERROR_EXIT_CODE.into())
++    });
++    FOLDER.set(folder).expect("it is called once");
++    let mut names: Vec<&str> = text.lines().collect();
++    names.sort_unstable();
++    Some(tests.iter().copied().filter(|t| names.binary_search(&t.desc.name.as_slice()).is_err()).collect())
++}
++
++/// Where the results go too.
++pub(crate) fn log() -> Option<PathBuf> {
++    Some(FOLDER.get()?.join("log"))
++}

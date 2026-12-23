@@ -134,6 +134,42 @@ const ThreadLocal = struct {
     number: u32,
 };
 
+/// A piece of the module's data that belongs together. Whoever has an address in it can read all of it.
+pub const Span = struct {
+    at: u32,
+    len: u32,
+    global: bool,
+    kind: Kind,
+    /// The static that it is.
+    def: ids.Def = ids.Def.none,
+
+    pub const Kind = enum {
+        data,
+        /// The program can write to it, so tests can see each other through it: see `footprint.Test`.
+        shared,
+        /// Each thread has its own, and so each test.
+        thread,
+        /// What `Location::caller` gives. Every line above moves it.
+        location,
+    };
+
+    pub fn less(_: void, x: Span, y: Span) bool {
+        if (x.global != y.global) return y.global;
+        if (x.at != y.at) return x.at < y.at;
+        // The one that says the most is the last, which `Graph.span` finds.
+        if (x.len != y.len) return x.len < y.len;
+        return @backingInt(order(x.kind)) < @backingInt(order(y.kind));
+    }
+    fn order(k: Kind) enum(u2) { location, data, thread, shared } {
+        return switch (k) {
+            .location => .location,
+            .data => .data,
+            .thread => .thread,
+            .shared => .shared,
+        };
+    }
+};
+
 pub const Pool = struct {
     threads: IdMap(ids.Def, ThreadLocal) = .empty,
     /// Their homes come last, in `finish`: code needs only the number.
@@ -369,6 +405,42 @@ pub const Pool = struct {
             }
         }
         pool.linked.clearRetainingCapacity();
+    }
+    /// Where everything lies, after `finish`: the data, then the thread-locals by number.
+    pub fn spans(pool: *const Pool, a: A, tables: *const virtual.Registry) !struct { []const Span, []const Span } {
+        var defs: IdMap(ImageId, ids.Def) = .empty;
+        defer defs.deinit(a);
+        var it = pool.statics.iterator();
+        while (it.next()) |e| try defs.put(a, e.value_ptr.*, e.key_ptr.*);
+        var sites: IdMap(ImageId, void) = .empty;
+        defer sites.deinit(a);
+        var known = pool.locations.valueIterator();
+        while (known.next()) |id| try sites.put(a, id.*, {});
+        const threads = try a.alloc(Span, pool.thread_images.items.len);
+        var own: IdMap(ImageId, void) = .empty;
+        defer own.deinit(a);
+        for (threads, pool.thread_images.items) |*to, id| {
+            const x = pool.image(id);
+            to.* = .{ .at = x.state.placed.offset, .len = @intCast(x.bytes.len), .global = true, .kind = .thread };
+            try own.put(a, id, {});
+        }
+        var out: std.ArrayList(Span) = .empty;
+        for (pool.images.items, 0..) |x, i| {
+            const id: ImageId = @fromBackingInt(@as(u32, @intCast(i)));
+            if (x.state != .placed or own.contains(id)) continue;
+            const home = x.state.placed;
+            switch (x.is) {
+                // The tables follow, also those that only code reads.
+                .function, .external, .vtable => {},
+                .data => try out.append(a, .{ .at = home.offset, .len = @intCast(x.bytes.len), .global = home.global, .kind = if (x.writable) .shared else if (sites.contains(id)) .location else .data, .def = defs.get(id) orelse ids.Def.none }),
+            }
+        }
+        var each = tables.tables.valueIterator();
+        while (each.next()) |t| {
+            const all = t.span();
+            try out.append(a, .{ .at = all.offset, .len = all.len, .global = false, .kind = .data });
+        }
+        return .{ out.items, threads };
     }
     fn placeThreads(pool: *Pool) !void {
         const all = pool.thread_images.items;

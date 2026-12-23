@@ -1,6 +1,5 @@
-# The compiler's full test suite on every system it supports.
-# `ci` is the check the main branch requires. The same gate locally:
-#   cd compiler && zig build gate
+# The required ci job checks the selected test matrix, including its text-only exemption.
+# Local gate: cd compiler && zig build gate
 name: ci
 
 on:
@@ -17,16 +16,70 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  what:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      scope: ${{ steps.files.outputs.scope }}
+      matrix: ${{ steps.files.outputs.matrix }}
+    steps:
+      - id: files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PULL: ${{ github.event.pull_request.number }}
+          COUNT: ${{ github.event.pull_request.changed_files }}
+          SYSTEMS: >-
+            [{"system":"macos-arm64","runner":"macos-15"},
+             {"system":"linux-arm64","runner":"ubuntu-24.04-arm"},
+             {"system":"linux-x86_64","runner":"ubuntu-24.04"},
+             {"system":"windows-x86_64","runner":"windows-2025"}]
+        run: |
+          # Narrow the matrix only for a complete PR list. Count both paths of a rename.
+          scope=all
+          if [[ $EVENT == pull_request && $COUNT =~ ^[1-9][0-9]{0,2}$ && $COUNT -lt 300 ]]; then
+            scope=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files?per_page=100" |
+              jq -ser --argjson count "$COUNT" '
+                def text: test("^((docs|\\.agents)/.*|[^/]+)\\.(md|svg|png|webp|avif|jpg|gif|pdf)$");
+                def platform:
+                  test("^(\\.github/|action\\.yml$|compiler/(tools/|[^/]+\\.zig$))") or
+                  test("^compiler/src/(accel|backend_tests|cli/worker|codegen|deploy|fast|rust/(code|host|layout))/") or
+                  test("(^|/)build\\.zig(\\.zon)?$") or
+                  test("(^|[/_.-])(" +
+                    "abi|arch|asm|assembly|backend|codegen|convention|cpu|host|natives?|os|platform|targets?|" +
+                    "posix|sys|syscalls?|unix|windows?|win|win32|linux|darwin|macos|apple|freebsd|" +
+                    "aarch64|arm|arm64|x86|amd64|intel|riscv64|coff|elf|macho|unwind|unwinding" +
+                    ")([/_.-]|$)"; "i");
+                def incomplete:
+                  length != $count or (map(.filename) | unique | length) != $count or
+                  any(.[]; .status == "renamed" and (.previous_filename | not));
+                def classify:
+                  if length >= 300 or any(.[]; type != "string" or length == 0 or test("[[:cntrl:]]")) then "all"
+                  elif all(.[]; text) then "text"
+                  elif any(.[]; (text | not) and platform) then "all"
+                  else "linux" end;
+                if any(.[]; type != "array") then "all"
+                else add |
+                  if incomplete then "all"
+                  else [.[] | .filename, (.previous_filename // empty)] | classify end
+                end') || scope=all
+          fi
+          matrix=$(jq -ce --arg scope "$scope" '
+            {include: map(select($scope != "linux" or .system == "linux-x86_64"))}
+            | select(.include | length > 0)' <<< "$SYSTEMS")
+          printf "scope=%s\nmatrix=%s\n" "$scope" "$matrix" | tee -a "$GITHUB_OUTPUT"
+
   test:
+    needs: what
+    if: needs.what.outputs.scope != 'text'
     name: test (${{ matrix.system }})
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { system: macos-arm64, runner: macos-15 }
-          - { system: linux-arm64, runner: ubuntu-24.04-arm }
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-          - { system: windows-x86_64, runner: windows-2025 }
+      matrix: ${{ fromJSON(needs.what.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     defaults:
@@ -38,8 +91,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/zig
-      # The test that builds and runs a program with std needs it; elsewhere that test is skipped.
-      - uses: ./.github/actions/rust-src
+      # The tests that build and run a program with std need it; elsewhere they are skipped.
+      - uses: ./.github/actions/library
         if: startsWith(matrix.system, 'linux')
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64'
@@ -47,8 +100,16 @@ jobs:
 
   ci:
     if: always()
-    needs: test
+    needs: [what, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - run: test "${{ needs.test.result }}" = success
+      - env:
+          WHAT: ${{ needs.what.result }}
+          SCOPE: ${{ needs.what.outputs.scope }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          case "$WHAT:$SCOPE:$TEST" in
+            success:text:skipped|success:linux:success|success:all:success) exit 0 ;;
+            *) echo "Unexpected CI results: $WHAT:$SCOPE:$TEST"; exit 1 ;;
+          esac
