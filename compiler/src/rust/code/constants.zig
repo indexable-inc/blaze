@@ -37,7 +37,7 @@ pub const Image = struct {
     static: bool = false,
     /// It is a `static mut`, so what it alone points at can be written to as well.
     mutable: bool = false,
-    /// It is the text of a literal. Nothing may write to that, also where a static that can be written to points at it.
+    /// It is the text of a literal, or memory made global. Nothing may write to that, also where a static that can be written to points at it.
     literal: bool = false,
 
     /// What it stands for. Only `data` has bytes here.
@@ -80,13 +80,37 @@ pub const Image = struct {
     pub fn function(it: Image) ?ty.Ty {
         return if (it.is == .function) it.is.function else null;
     }
-    fn word(image: Image, at: usize) !u64 {
+    pub fn word(image: Image, at: usize) !u64 {
         if (at + 8 > image.bytes.len) return error.InvalidConstantImage;
         return std.mem.readInt(u64, image.bytes[at..][0..8], .little);
     }
-    fn link(image: Image, at: usize) ?ImageId {
-        for (image.pointers) |p| if (p.offset == at) return p.target;
-        return null;
+    /// The pointers and gaps that start before `at`.
+    fn before(list: anytype, comptime field: []const u8, at: u64) usize {
+        return std.sort.partitionPoint(@typeInfo(@TypeOf(list)).pointer.child, list, at, struct {
+            fn less(limit: u64, x: @typeInfo(@TypeOf(list)).pointer.child) bool {
+                return @field(x, field) < limit;
+            }
+        }.less);
+    }
+    pub fn link(image: Image, at: u64) ?ImageId {
+        const i = before(image.pointers, "offset", at);
+        return if (i < image.pointers.len and image.pointers[i].offset == at) image.pointers[i].target else null;
+    }
+    /// Whether any of these bytes has no value.
+    pub fn missing(image: Image, at: u64, len: u64) bool {
+        if (len == 0) return false;
+        const i = before(image.undef, "start", at +| len);
+        return i != 0 and image.undef[i - 1].start + @as(u64, image.undef[i - 1].len) > at;
+    }
+    /// Whether any of these bytes belongs to a pointer.
+    pub fn pointed(image: Image, at: u64, len: u64) bool {
+        if (len == 0) return false;
+        const i = before(image.pointers, "offset", at +| len);
+        return i != 0 and image.pointers[i - 1].offset + @as(u64, 8) > at;
+    }
+    /// Whether all of these bytes are there, and are numbers.
+    pub fn whole(image: Image, at: u64, len: u64) bool {
+        return at +| len <= image.bytes.len and !image.missing(at, len) and !image.pointed(at, len);
     }
     pub fn scalar(image: Image) !u128 {
         if (image.pointers.len != 0) return error.PointerAsInteger;
@@ -584,6 +608,7 @@ pub fn threadAddress(c: *lower.Context, t: ty.Ty, def: ids.Def) !ssa.ValueId {
 
 pub const Loaded = struct {
     pool: ?*const Pool,
+    stage: eval.Stage = .running,
     images: IdMap(ImageId, memory.Pointer) = .empty,
     sources: IdMap(u32, ImageId) = .empty,
 
@@ -615,8 +640,9 @@ pub const Loaded = struct {
         }
         try frame.charge(it.bytes.len);
         const foreign = state.pool.?.abroad(it);
-        if (it.state == .missing or foreign != null) {
-            const p = if (foreign) |f| try frame.mem.closed(frame.a, f.extent, it.alignment, error.ForeignStaticInConstant) else try frame.mem.closed(frame.a, it.bytes.len, it.alignment, error.ConstantCycle);
+        const why: ?memory.Error = if (it.state == .missing) error.ConstantCycle else if (foreign != null) error.ForeignStaticInConstant else if (it.static and it.writable and state.stage == .constant) error.MutableStaticInConstant else null;
+        if (why) |err| {
+            const p = try frame.mem.closed(frame.a, if (foreign) |f| f.extent else it.bytes.len, it.alignment, err);
             try state.images.put(frame.a, id, p);
             try state.sources.put(frame.a, p.id, id);
             return p;
@@ -630,7 +656,7 @@ pub const Loaded = struct {
             const to = try state.load(frame, link.target);
             try frame.mem.writePointer(try frame.mem.offset(p, link.offset), 1, .{ .id = to.id, .offset = try it.word(link.offset) });
         }
-        if (!it.writable) try frame.mem.freeze(p);
+        if (!it.writable or state.stage != .running) try frame.mem.freeze(p);
         return p;
     }
 
@@ -647,6 +673,8 @@ pub const Loaded = struct {
             try state.sources.put(frame.a, id, image);
             return image;
         }
+        const origin = try frame.mem.origin(id);
+        if (origin == .own) return error.NotMadeGlobal;
         const found = try frame.mem.contents(pool.allocator, id);
         errdefer pool.allocator.free(found.undef);
         defer pool.allocator.free(found.pointers);
@@ -657,6 +685,7 @@ pub const Loaded = struct {
         for (found.pointers, links) |from, *to| to.* = .{ .offset = from.offset, .target = try state.capture(frame, pool, from.target) };
         const it = &pool.images.items[@backingInt(image)];
         it.undef = found.undef;
+        it.literal = origin == .global;
         it.pointers = links;
         return image;
     }

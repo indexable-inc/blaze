@@ -1,0 +1,178 @@
+//! `blaze world` on small programs, from their text to the records.
+const std = @import("std");
+const rust = @import("../mod.zig");
+const World = @import("../world/mod.zig").World;
+const header = rust.mono.fixture[0..std.mem.indexOf(u8, rust.mono.fixture, "fn leaf").?];
+const S = []const u8;
+
+threadlocal var text: S = "";
+
+fn read(_: std.mem.Allocator, _: S) !S {
+    return text;
+}
+
+const Records = struct {
+    lines: []const std.json.Value,
+    src: S,
+
+    fn of(a: std.mem.Allocator, own: S) !Records {
+        const src = try std.mem.concat(a, u8, &.{ header, own });
+        text = src;
+        var s = try @import("../session.zig").Session.init(a, &.{});
+        var out: rust.mono.Product = .{};
+        const c = try rust.compile.add(&s, src, &out, .rust2024, &.{});
+        var db = try s.queries(1);
+        const w = try World.of(a, std.testing.allocator, &db, c, "", read);
+        try std.testing.expectEqual(null, try w.outline.broken());
+        var to: std.Io.Writer.Allocating = .init(a);
+        try w.write(a, .{ .name = "entry", .version = "1.0.0", .edition = "2024", .target = "none" }, &to.writer);
+        var lines: std.ArrayList(std.json.Value) = .empty;
+        var it = std.mem.tokenizeScalar(u8, to.written(), '\n');
+        while (it.next()) |line| try lines.append(a, try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}));
+        return .{ .lines = lines.items, .src = src };
+    }
+
+    fn item(r: *const Records, id: S) !std.json.ObjectMap {
+        for (r.lines) |x| if (x.object.get("kind") != null and std.mem.eql(u8, x.object.get("id").?.string, id)) return x.object;
+        return error.NoSuchItem;
+    }
+
+    /// `fact value why` of each fact, with the text at its place.
+    fn facts(r: *const Records, a: std.mem.Allocator, id: S) !S {
+        var out: std.ArrayList(u8) = .empty;
+        for ((try r.item(id)).get("facts").?.array.items) |x| {
+            const f = x.object;
+            const at: S = if (f.get("at").? == .array) r.cut(f.get("at").?) else "-";
+            try out.print(a, "{s}{s} @{s}: {s}{s}{s}\n", .{ if (std.mem.eql(u8, f.get("state").?.string, "derived")) "" else "? ", f.get("fact").?.string, at, f.get("value").?.string, if (f.get("why").?.string.len == 0) "" else ", ", f.get("why").?.string });
+        }
+        return out.items;
+    }
+
+    fn cut(r: *const Records, span: std.json.Value) S {
+        const x = span.array.items;
+        return r.src[@intCast(x[0].integer)..@intCast(x[1].integer)];
+    }
+};
+
+test "rust.world spans, parents, uses and refs of a small crate" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "mod m { /// Two.\n pub struct P(pub i32); impl P { pub fn get(&self) -> i32 { self.0 } } } use m::P; fn f(p: &P) -> i32 { p.get() } fn run() -> i32 { f(&P(1)) }");
+    try std.testing.expectEqualStrings("/// Two.\n pub struct P(pub i32);", r.cut((try r.item("crate::m::P")).get("span").?));
+    try std.testing.expectEqualStrings("crate::m", (try r.item("crate::m::P")).get("parent").?.string);
+    const f = try r.item("crate::f");
+    try std.testing.expectEqualStrings("fn f(p: &P) -> i32 { p.get() }", r.cut(f.get("span").?));
+    try std.testing.expectEqualStrings("crate::m::P", f.get("uses").?.object.get("head").?.array.items[0].string);
+    // The method is known from the type of `p`.
+    var method = false;
+    for (f.get("refs").?.array.items) |ref| {
+        const x = ref.array.items;
+        if (std.mem.eql(u8, r.src[@intCast(x[0].integer)..@intCast(x[1].integer)], "get")) method = std.mem.endsWith(u8, x[2].string, "::get");
+    }
+    try std.testing.expect(method);
+    const end = r.lines[r.lines.len - 1].object;
+    try std.testing.expectEqual(@as(i64, @intCast(r.lines.len - 2)), end.get("definitions").?.integer);
+}
+
+test "rust.world facts: what nobody wrote, and what a call can do through others" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\unsafe extern "C" { fn getenv() -> i32; fn mystery() -> i32; }
+        \\fn deep() -> i32 { unsafe { getenv() } }
+        \\fn env() -> i32 { deep() }
+        \\fn quiet() -> i32 { let x = 3; x }
+        \\fn odd() -> i32 { unsafe { mystery() } }
+        \\fn pointer(f: fn() -> i32) -> i32 { f() }
+        \\fn run() -> i32 { quiet() }
+    );
+    try std.testing.expectEqualStrings("type @x: i32\n", try r.facts(a, "crate::quiet"));
+    try std.testing.expectEqualStrings("reaches @deep: environment, crate::deep\n", try r.facts(a, "crate::env"));
+    try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::deep"), "foreign @getenv: crate::getenv") != null);
+    for ([_]S{ "crate::odd", "crate::pointer" }) |id| for ([_]S{ "? panics", "? allocates", "? blocks", "? reaches" }) |x|
+        try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, id), x) != null);
+}
+
+test "rust.world lifetimes that a head leaves out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\struct W<'a>(&'a i32);
+        \\impl W<'_> { fn both(&self, other: &i32) -> &i32 { self.0 } }
+        \\fn one<'x>(n: i32, p: &'x i32) -> &i32 { p }
+        \\fn from(n: i32, p: &i32) -> &i32 { p }
+        \\static K: &i32 = &1;
+        \\fn run() -> i32 { *from(1, &2) }
+    );
+    try std.testing.expectEqualStrings("lifetime @&: its own\nlifetime @&: of p\n", try r.facts(a, "crate::from"));
+    try std.testing.expectEqualStrings("lifetime @&: 'x\n", try r.facts(a, "crate::one"));
+    try std.testing.expectEqualStrings("lifetime @&: 'static\n", try r.facts(a, "crate::K"));
+    var method: ?S = null;
+    for (r.lines) |x| if (x.object.get("name")) |n| if (n == .string and std.mem.eql(u8, n.string, "both")) {
+        method = try r.facts(a, x.object.get("id").?.string);
+    };
+    try std.testing.expectEqualStrings("lifetime @&: its own\nlifetime @&: its own\nlifetime @&: of self\n", method.?);
+}
+
+test "rust.world what is unsafe in a head, with a body or without one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\unsafe extern "C" { fn raw() -> i32; safe fn calm() -> i32; }
+        \\unsafe trait Vow { unsafe fn asks(&self); fn free(&self) {} }
+        \\struct P;
+        \\unsafe impl Vow for P { unsafe fn asks(&self) {} }
+        \\fn run() -> i32 { calm() }
+    );
+    var seen: std.ArrayList(u8) = .empty;
+    for (r.lines) |x| if (x.object.get("facts")) |list| for (list.array.items) |f| {
+        if (!std.mem.eql(u8, f.object.get("fact").?.string, "unsafe")) continue;
+        try seen.print(a, "{s}: {s}\n", .{ x.object.get("id").?.string, f.object.get("value").?.string });
+    };
+    for ([_]S{ "crate::raw: unsafe fn\n", "crate::Vow: unsafe trait\n", "crate::Vow::asks: unsafe fn\n", ": unsafe impl\n", ": unsafe extern\n" }) |x|
+        try std.testing.expect(std.mem.indexOf(u8, seen.items, x) != null);
+    // The method of the impl too, and nothing for `calm`, `free`, `P` and `run`.
+    try std.testing.expectEqual(6, std.mem.count(u8, seen.items, "\n"));
+}
+
+test "rust.world an impl whose type a macro gives has a name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "trait T { fn n() -> i32; } macro_rules! all { ($($t:ty)*) => { $(impl T for $t { fn n() -> i32 { 1 } })* } } all! { i32 [u8; 2] } fn run() -> i32 { <i32 as T>::n() }");
+    try std.testing.expectEqualStrings("fn", (try r.item("crate::<impl T for i32>::n")).get("kind").?.string);
+    const made = try r.item("crate::<impl T for [u8; 2]>");
+    try std.testing.expectEqualStrings("crate::all!", made.get("made_by").?.string);
+    try std.testing.expect(made.get("span").? == .null);
+}
+
+test "rust.world code that cfg turned off has no refs and is named as unread" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "#[cfg(nothing)] mod off { fn g(x: u8) { x.count(); all!(x); } } fn run() -> i32 { 1 }");
+    try std.testing.expectEqual(0, (try r.item("crate")).get("refs").?.array.items.len);
+    var named = false;
+    for (r.lines[r.lines.len - 1].object.get("unread").?.array.items) |x|
+        named = named or std.mem.eql(u8, x.object.get("why").?.string, "cfg off") and std.mem.startsWith(u8, r.cut(x.object.get("span").?), "#[cfg(nothing)] mod off");
+    try std.testing.expect(named);
+}
+
+test "rust.world what only a build with checks does is not counted in callees" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\fn add(a: i32, b: i32) -> i32 { a + b }
+        \\fn run() -> i32 { add(1, 2) }
+        \\fn split(a: i32, b: i32) -> i32 { a / b }
+        \\fn over() -> i32 { split(1, 2) }
+    );
+    try std.testing.expectEqualStrings("panics @+: overflow of add, where checked\n", try r.facts(a, "crate::add"));
+    try std.testing.expectEqualStrings("", try r.facts(a, "crate::run"));
+    try std.testing.expectEqualStrings("panics @split: call, crate::split\n", try r.facts(a, "crate::over"));
+}

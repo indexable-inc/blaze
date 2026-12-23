@@ -15,7 +15,7 @@ on:
       - "docs/paper/blaze.pdf"
       - "docs/brand/**"
       - ".github/workflows/site.yaml"
-      - ".github/scripts/verify-site-wasm.sh"
+      - "site/verify-wasm.mjs"
   workflow_dispatch:
 
 permissions: {}
@@ -54,7 +54,7 @@ jobs:
         run: |
           set -euo pipefail
           blaze build --target wasm32-unknown-unknown -p blaze-site-wasm -o site/static/blaze_site.wasm
-          .github/scripts/verify-site-wasm.sh site/static/blaze_site.wasm
+          node site/verify-wasm.mjs site/static/blaze_site.wasm
       - name: Generate site with Blaze (`blaze-site-gen`)
         run: |
           set -euo pipefail

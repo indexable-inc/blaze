@@ -17,7 +17,7 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 - [macos.md](macos.md): Which macOS interfaces blaze uses where a private, undocumented or Apple-only call beats the portable one (rule macos-private-apis), what each buys, its risk, and what is still to measure.
 - [no-rustc.md](no-rustc.md): The no-rustc rule, what counts as running rustc, the end state, and the live list of the places that still name rustc or cargo.
 - [philosophy.md](philosophy.md): What blaze believes and why: how to choose between designs, what the language and libraries should feel like, how Rust compatibility works, and what fast and correct mean here.
-- [release.md](release.md): Releases: what release.yaml builds and publishes, the R2 layout, the smoke corpus and installing a channel.
+- [release.md](release.md): Releases: the three workflows, what an archive holds, the R2 layout, the smoke corpus and installing a channel.
 - [remote-cache.md](remote-cache.md): The remote cache, an option that is off unless chosen: what crates/blaze-remote does today (the read path from a named origin, the published set and its publish, a bucket push and pull no command calls) and its settings.
 - [repl.md](repl.md): Blaze's primary typed REPL and stateful `blaze eval --session` interface: relational crate pipelines, Datalog-complete `fixpoint`/`reachable_from`/`sccs`, canonical `BuildSpec`/`EmitMode`, `.blzrepl` orthogonal persistence, and minimal CLI wrappers.
 - [terminal.md](terminal.md): What blaze shows while it works: the run line blaze-cli draws while `run` works (built), and the design of the region, the stable `blaze:` lines and the footer, whose core was deleted unused (not built).

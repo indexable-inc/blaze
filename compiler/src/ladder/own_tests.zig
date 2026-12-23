@@ -1,6 +1,7 @@
 //! The crates' own tests, as proof that compiled code is right. Our compiler and rustc build the same units of one plan
 //! with the library's `test` crate as harness, both programs run confined, and every test that rustc's program passes
-//! has to pass in ours. Only tests in `src` count: a package's `tests/` is no target of the plan yet.
+//! has to pass in ours. A file of `tests/` is a program of its own, so an error of ours in one costs that one only.
+//! What runs is what cargo runs without options, so a target with `test = false` is left out, and so are doc tests.
 //! A crate whose dev-dependencies are not in the corpus is named and not judged. Nothing is fetched.
 const std = @import("std");
 const commands = @import("../project/commands.zig");
@@ -11,7 +12,7 @@ const library = @import("../project/library.zig");
 const names = @import("names.zig");
 const packages = @import("packages.zig");
 const project = @import("../project/package.zig");
-const rustc = @import("oracle.zig");
+const rustc = @import("../rust/rustc.zig");
 const score = @import("score.zig");
 const snapshot = @import("../rust/host/cache.zig").snapshot;
 const work = @import("../fast/work_pool.zig");
@@ -54,6 +55,7 @@ pub fn run(a: A, io: Io, o: Options, w: *Io.Writer) !u8 {
         .io = io,
         .lib = &lib,
         .pool = lease.pool,
+        .jobs = o.jobs,
         .oracles = try .open(io, try join(a, &.{ o.corpus, "oracle" })),
         .w = w,
     };
@@ -85,14 +87,14 @@ pub fn run(a: A, io: Io, o: Options, w: *Io.Writer) !u8 {
         }
         try w.flush();
         try roots.put(a, name, root);
-        try ledger.save(a, io, part, &table);
+        try ledger.save(a, io, part, &table, ledger.own_builds);
     }
     if (since) |*s| try score.carry(&table, s, all.items, w);
     try summary(a, &table, w);
     try w.print("{d:.1}s\n", .{packages.seconds(now() - start)});
     const previous: ?ledger.Table = since orelse if (try files.hasFile(io, file)) try ledger.load(a, io, file) else null;
     if (try files.hasFile(io, file)) try Io.Dir.cwd().rename(file, Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}.before", .{file}), io);
-    try ledger.save(a, io, file, &table);
+    try ledger.save(a, io, file, &table, ledger.own_builds);
     Io.Dir.cwd().deleteFile(io, part) catch |err| if (err != error.FileNotFound) return err;
     if (previous) |*p| _ = try @import("compare.zig").print(a, w, p, &table, o.only != null);
     try w.print("saved {s}\n", .{file});
@@ -162,6 +164,7 @@ const Judge = struct {
     io: Io,
     lib: *library.Library,
     pool: *work.WorkPool,
+    jobs: u32,
     oracles: rustc.Oracles,
     w: *Io.Writer,
 
@@ -176,7 +179,10 @@ const Judge = struct {
         const app = try join(a, &.{ top, "app" });
         try fresh(a, io, root.dir, app);
         var cache = try project.registry(a, io);
-        const missing = try graph.missingSources(a, &cache, app, .{ .host = commands.checked.triple(), .target = commands.checked.triple(), .testing = true });
+        const missing = graph.missingSources(a, &cache, app, .{ .host = commands.checked.triple(), .target = commands.checked.triple(), .testing = true }) catch |err| {
+            if (err != error.MissingIndex) return err;
+            return fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no index of {s}", .{cache.last_missing orelse return err}) });
+        };
         for (missing) |source| try fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no source of {s}", .{source}) });
         if (missing.len != 0) return;
 
@@ -186,8 +192,12 @@ const Judge = struct {
             commands.keep(j.lib, &out.writer);
             j.lib.leave();
         }
-        const made = try commands.make(a, io, try commands.userHome(), j.lib, .{ .dir = app, .tests = true }, j.pool, &out.writer);
-        const reasons = root.rows.bad.items.len;
+        const made = try commands.make(a, io, try commands.userHome(), j.lib, .{ .dir = app, .tests = true, .stored_macros = true, .each = true }, j.pool, &out.writer);
+        // rustc builds all units, so it reads the outputs of all.
+        if (made.plan) |plan| for (plan.units, 0..) |u, i| if (plan.missingOutput(i)) {
+            try fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no output of the build script of {s}", .{u.package.name}) });
+        };
+        if (root.rows.bad.items.len != 0) return;
         if (made.status != 0) try whyNot(a, keep, try std.mem.replaceOwned(u8, a, out.written(), app, name), root);
         const plan = made.plan orelse return;
         const units = plan.units;
@@ -198,11 +208,10 @@ const Judge = struct {
         const theirs = try packages.link(a, plan, top, app, try @import("../rust/names/cfg.zig").appleSilicon.panic());
         const files = try a.alloc(S, units.len);
         for (units, files) |u, *digest| digest.* = try a.dupe(u8, &try snapshot(a, io, if (std.mem.eql(u8, u.package.dir, app)) root.dir else u.package.dir, .package, null));
-        const compiled = try a.alloc(bool, units.len);
-        @memset(compiled, false);
-        var inputs = std.hash.Wyhash.init(0);
-        var unbuilt: u64 = 0;
-        var aside: u64 = 0;
+        const ids = try a.alloc(rustc.Digest, units.len);
+        const answers = try a.alloc(?rustc.Result, units.len);
+        @memset(answers, null);
+        var unknown: std.ArrayList(usize) = .empty;
         for (units, 0..) |u, i| if (u.harness) {
             const needed = try packages.reach(a, units, &.{i});
             var said: std.ArrayList(S) = .empty;
@@ -212,20 +221,30 @@ const Judge = struct {
                 try said.append(a, digest);
                 if (argv.len != 0) try argvs.append(a, argv);
             };
-            const id = try rustc.digest(a, top, argvs.items, said.items);
-            inputs.update(&id);
+            ids[i] = try rustc.digest(a, top, argvs.items, said.items);
+            answers[i] = try j.oracles.load(a, io, ids[i]);
+            if (answers[i] == null) try unknown.append(a, i);
+        };
+        const refused: []const ?S = if (unknown.items.len == 0) &.{} else try j.ask(a, plan, theirs.commands, try packages.reach(a, units, unknown.items), top);
+        var inputs = std.hash.Wyhash.init(0);
+        var unbuilt: u64 = 0;
+        var aside: u64 = 0;
+        var refusals: std.ArrayList(S) = .empty;
+        for (units, 0..) |u, i| if (u.harness) {
+            inputs.update(&ids[i]);
             var env: std.process.Environ.Map = .init(a);
             for (u.env) |v| try env.put(v.name, v.value);
-            const kept = try j.oracles.load(a, io, id) orelse blk: {
-                const answer = try j.ask(a, plan, theirs.commands, needed, compiled, top) orelse answer: {
+            const kept = answers[i] orelse blk: {
+                const answer: rustc.Result = if (refused[i]) |text| .{ .term = .{ .exited = 1 }, .stdout = "", .stderr = try a.dupe(u8, text) } else answer: {
                     try fresh(a, io, root.dir, app);
                     break :answer try written(a, try outcomes(a, io, app, theirs.programs[i], &env));
                 };
-                try j.oracles.keep(a, io, id, answer);
+                try j.oracles.keep(a, io, ids[i], answer);
                 break :blk answer;
             };
             if (!kept.term.success()) {
                 const end = std.mem.indexOf(u8, kept.stderr, "error") orelse 0;
+                try refusals.append(a, u.target.path);
                 try fault(keep, root, .blocked, .{ .reason = "rustc does not build these tests", .detail = try oneLine(a, kept.stderr[end..]) });
                 continue;
             }
@@ -235,32 +254,121 @@ const Judge = struct {
                 try fresh(a, io, root.dir, app);
                 break :ours try outcomes(a, io, app, program, &env);
             } else |err| if (err == error.FileNotFound) null else return err;
-            try compare(keep, root, try std.fmt.allocPrint(a, "{s}{s}", .{ if (u.target.kind == .bin) "bin " else "", u.crate_name }), &expected, if (ours) |*x| x else null, &unbuilt, &aside);
+            try compare(keep, root, try std.fmt.allocPrint(a, "{s}{s}", .{ switch (u.target.kind) {
+                .bin => "bin ",
+                .@"test" => "test ",
+                .lib, .proc_macro, .build => "",
+            }, u.crate_name }), &expected, if (ours) |*x| x else null, &unbuilt, &aside);
         };
+        for (try commands.ownHarnesses(a, units, app)) |target| try j.w.print("{s}: {s} has its own test harness, and is not run\n", .{ name, target });
         if (aside != 0) try j.w.print("{s}: {d} tests end rustc's program by a crash or a limit, and are not compared\n", .{ name, aside });
         root.inputs = inputs.final() | 1;
+        for (refusals.items) |path| without(root, path, unbuilt == 0);
         if (unbuilt == 0) return;
         const text = try std.fmt.allocPrint(keep, "{d} tests are not built", .{unbuilt});
-        if (reasons == root.rows.bad.items.len) return error.NotBuiltWithoutCause;
-        for (root.rows.bad.items[reasons..]) |*row| if (row.path.len == 0 and row.mark != .blocked) {
+        var caused = false;
+        for (root.rows.bad.items) |*row| if (row.path.len == 0 and row.mark != .blocked) {
             row.detail = text;
+            caused = true;
         };
+        if (!caused) try fault(keep, root, .gap, .{ .reason = "not built, and no cause is named", .detail = text });
     }
 
-    /// Builds what is `needed` with rustc, or gives what it says against that.
-    fn ask(j: *const Judge, a: A, plan: @import("../rust/session.zig").Plan, argvs: []const []const S, needed: []const bool, compiled: []bool, top: S) !?std.process.RunResult {
+    /// Builds what is `needed` with rustc. By unit: what rustc says against it or what it is built from.
+    fn ask(j: *const Judge, a: A, plan: @import("../rust/session.zig").Plan, argvs: []const []const S, needed: []const bool, top: S) ![]const ?S {
         const io = j.io;
         try Io.Dir.cwd().createDirPath(io, try join(a, &.{ top, "rustc" }));
-        var reads: std.ArrayList(S) = .empty;
-        for (plan.units) |u| try reads.append(a, try Io.Dir.cwd().realPathFileAlloc(io, u.package.dir, a));
-        for (plan.scripts) |script| if (script) |done| try reads.append(a, try Io.Dir.cwd().realPathFileAlloc(io, done.out_dir, a));
-        const oracle: rustc.Confined = try .init(a, io, top, reads.items);
-        for (argvs, needed, compiled) |argv, yes, *done| {
-            if (!yes or done.* or argv.len == 0) continue;
-            if (try oracle.refusal(a, io, argv)) |text| return .{ .term = .{ .exited = 1 }, .stdout = "", .stderr = try a.dupe(u8, text) };
-            done.* = true;
+        var build: Build = .{
+            .io = io,
+            .oracle = try .of(a, io, top, plan),
+            .units = plan.units,
+            .argvs = argvs,
+            .state = try a.alloc(Build.Step, argvs.len),
+            .said = try a.alloc(?S, argvs.len),
+            .a = a,
+        };
+        @memset(build.said, null);
+        for (build.state, needed, argvs) |*to, yes, argv| to.* = if (yes and argv.len != 0) .waits else .done;
+        const threads = try a.alloc(std.Thread, @max(j.jobs, 1) - 1);
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        for (threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Build.work, .{&build});
+            started += 1;
         }
-        return null;
+        build.work();
+        for (threads[0..started]) |t| t.join();
+        started = 0;
+        if (build.err) |err| return err;
+        return build.said;
+    }
+};
+
+/// rustc on the units of a plan, each after what it is built from.
+const Build = struct {
+    const Step = enum { waits, runs, done };
+    io: Io,
+    oracle: rustc.Confined,
+    units: []const @import("../rust/package/units.zig").Unit,
+    argvs: []const []const S,
+    /// `lock` guards all below.
+    lock: Io.Mutex = .init,
+    changed: Io.Condition = .init,
+    state: []Step,
+    said: []?S,
+    a: A,
+    err: ?anyerror = null,
+
+    fn work(b: *Build) void {
+        b.lock.lockUncancelable(b.io);
+        defer b.lock.unlock(b.io);
+        while (b.err == null) {
+            const i = switch (b.next()) {
+                .unit => |i| i,
+                .none => return,
+                .later => {
+                    b.changed.waitUncancelable(b.io, &b.lock);
+                    continue;
+                },
+            };
+            b.state[i] = .runs;
+            b.lock.unlock(b.io);
+            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer arena.deinit();
+            const said = b.oracle.refusal(arena.allocator(), b.io, b.argvs[i]);
+            b.lock.lockUncancelable(b.io);
+            b.state[i] = .done;
+            b.changed.broadcast(b.io);
+            const text = said catch |err| {
+                b.err = err;
+                return;
+            } orelse continue;
+            b.said[i] = b.a.dupe(u8, text) catch |err| {
+                b.err = err;
+                return;
+            };
+        }
+    }
+
+    fn next(b: *Build) union(enum) { unit: usize, later, none } {
+        var open = false;
+        // A unit is after what it is built from, so one pass passes a refusal on.
+        for (b.state, b.units, 0..) |*state, u, i| if (state.* == .waits) {
+            const ready = for (u.dependencies) |dep| {
+                if (b.state[dep.unit] != .done) break false;
+            } else true;
+            open = true;
+            if (!ready) continue;
+            const refused = for (u.dependencies) |dep| {
+                if (b.said[dep.unit]) |text| break text;
+            } else null;
+            if (refused == null) return .{ .unit = i };
+            b.said[i] = refused;
+            state.* = .done;
+        };
+        return if (open and for (b.state) |state| {
+            if (state != .done) break true;
+        } else false) .later else .none;
     }
 };
 
@@ -308,6 +416,20 @@ fn whyNot(a: A, keep: A, text: S, root: *ledger.Root) !void {
         try fault(keep, root, mark, c);
     }
     if (root.rows.bad.items.len == before) try fault(keep, root, .gap, .{ .reason = "not built, and no cause is named", .detail = try oneLine(a, text) });
+}
+
+/// Forgets what we say against the file of a target that rustc refuses too: one that names a crate which only the
+/// author's checkout has, say. `whole`: rustc builds nothing that we do not, so what we say against a module beside
+/// the file is about the refused target as well.
+fn without(root: *ledger.Root, path: S, whole: bool) void {
+    const dir = if (std.mem.startsWith(u8, path, "tests/")) path else path[0..if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| i + 1 else path.len];
+    var kept: usize = 0;
+    for (root.rows.bad.items) |row| {
+        if (row.path.len == 0 and row.mark != .blocked and (std.mem.eql(u8, row.file, path) or (whole and std.mem.startsWith(u8, row.file, dir)))) continue;
+        root.rows.bad.items[kept] = row;
+        kept += 1;
+    }
+    root.rows.bad.shrinkRetainingCapacity(kept);
 }
 
 fn compare(keep: A, root: *ledger.Root, crate: S, expected: *const Outcomes, ours: ?*const Outcomes, unbuilt: *u64, aside: *u64) !void {
@@ -436,9 +558,15 @@ fn events(a: A, text: S, out: *Outcomes) !?S {
         if (open) |name| if (std.mem.eql(u8, name, e.name)) {
             open = null;
         };
-        try out.put(a, e.name, .{ .state = state, .detail = if (state == .failed) try oneLine(a, if (e.message.len != 0) e.message else e.stdout) else "" });
+        try out.put(a, e.name, .{ .state = state, .detail = if (state == .failed) try oneLine(a, if (e.message.len != 0) e.message else fromPanic(e.stdout)) else "" });
     }
     return open;
+}
+
+/// What a test wrote before it panicked says less than the panic.
+fn fromPanic(text: S) S {
+    const at = std.mem.lastIndexOf(u8, text, " panicked at ") orelse return text;
+    return text[if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |n| n + 1 else 0..];
 }
 
 fn oneLine(a: A, text: S) !S {
@@ -535,5 +663,11 @@ test "ladder.tests every named cause of a failed build is a row" {
         try t.expectEqual(x[2], row.line);
         try t.expectEqual(x[3], row.mark);
     }
+    without(&root, "src/a.rs", false);
+    try t.expectEqual(want.len - 1, root.rows.bad.items.len);
+    try t.expectEqualStrings("GapAsm", root.rows.bad.items[1].reason);
+    try fault(a, &root, .wrong, .{ .reason = "x", .file = "src/b.rs" });
+    without(&root, "src/lib.rs", true);
+    try t.expectEqual(want.len - 2, root.rows.bad.items.len);
     try t.expect(named("a,strsim", "strsim-0.11.1") and !named("str", "strsim-0.11.1") and !named("windows", "windows-sys-0.1.0"));
 }

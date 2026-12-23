@@ -79,9 +79,9 @@ pub const Own = struct {
 
 /// Checks what no earlier run found right on the same library. `roots` are all built crates of `plan`, in its order.
 /// Without `at` nothing is stored.
-pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, own: ?*Own, team: Team, depth: check.Depth) !check.Report {
+pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, own: ?*Own, team: Team, depth: check.Depth, pause: ?check.Pause) !check.Report {
     if (own) |o| if (o.edit) |edit| return check.edited(a, backing, db, roots, team, edit, depth);
-    const place = at orelse return check.program(a, backing, db, roots, team, null, depth);
+    const place = at orelse return check.program(a, backing, db, roots, team, null, depth, pause);
     const stored = try Verdicts.open(io, place.home);
     defer stored.close();
     const all = try keys(a, plan, plan_keys, place, team);
@@ -89,14 +89,14 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
     const mine = try a.alloc(Key, roots.len);
     var n: usize = 0;
     for (plan.built, all) |crate, key| if (crate != null) {
-        mine[n] = key;
-        asked[n].known = try stored.has(key);
+        mine[n] = checkedKey(key);
+        asked[n].known = try stored.has(mine[n]);
         n += 1;
     };
     var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, for (asked) |root| {
         if (!root.known) break true;
     } else false);
-    const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth);
+    const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth, pause);
     for (mine, asked, found.clean) |key, root, clean| if (clean and !root.known) try stored.put(key);
     try bodies.keep(io);
     if (own) |o| o.past = bodies.past;
@@ -146,8 +146,19 @@ const Bodies = struct {
     }
 };
 
-/// By unit: everything that decides whether its crate is right. `plan_keys` are `plan.keys`, `at.base` names
-/// the library. The checker is named here: it is more than what the library is made with.
+/// `keys` name what is checked, and this who checked it: that is more than what the library is made with.
+pub fn checkedKey(key: Key) Key {
+    var h = Blake3.init(.{});
+    h.update("checked crate 3");
+    h.update(&sources.verdicts);
+    h.update(&key);
+    var out: Key = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// By unit: its crate and all below it. No compiler is named, so each store adds the digest of its own writer.
+/// `plan_keys` are `plan.keys`, `at.base` names the library.
 pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, at: At, team: Team) ![]const Key {
     const out = try a.alloc(Key, plan.units.len);
     const Hashing = struct {
@@ -161,8 +172,7 @@ pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, at:
     team.each(out.len, Hashing{ .built = plan.built, .contents = at.contents, .out = out }, Hashing.one);
     for (plan.units, plan.built, out, 0..) |unit, built, *key, i| {
         var h = Blake3.init(.{});
-        h.update("checked crate 2");
-        h.update(&sources.verdicts);
+        h.update("crate 3");
         h.update(&at.base);
         if (built != null) {
             h.update(&plan_keys[i]);

@@ -14,7 +14,7 @@ const Symbol = @import("../ids.zig").Symbol;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, inferredOutlives, resultOutlives, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, inferredOutlives, resultOutlives, unsizedTail, keeps, objectSafe, valueless, checked, graph, graphInConst };
 /// What the table holds for each topic.
 pub fn Answer(comptime topic: Topic) type {
     return switch (topic) {
@@ -32,8 +32,10 @@ pub fn Answer(comptime topic: Topic) type {
         .trait => query.Trait,
         .impl => query.Impl,
         .closures => []const query.Closure,
+        .valueless => []const ty.Term,
         .scalar => query.Answer,
-        .unsizedTail, .inert, .objectSafe => bool,
+        .unsizedTail, .objectSafe => bool,
+        .keeps => query.Keeps,
         .checked, .graph, .graphInConst => query.Stored,
     };
 }
@@ -69,6 +71,8 @@ pub const Table = struct {
     waiting: std.ArrayList(?Edge) = .empty,
     /// Checked bodies and graphs that were computed here, not mapped with an image.
     bodies: std.atomic.Value(u32) = .init(0),
+    /// Those that a file had.
+    read: std.atomic.Value(u32) = .init(0),
 
     pub const width = std.meta.fieldNames(Topic).len;
     const Slot = struct { state: *State, view: **const anyopaque };
@@ -119,6 +123,7 @@ pub const Table = struct {
         w.view(Table, at).lock = .{};
         w.view(Table, at).waiting = .empty;
         w.view(Table, at).bodies = .init(0);
+        w.view(Table, at).read = .init(0);
         w.point(at + @offsetOf(Table, "pages"), pages);
     }
 
@@ -303,7 +308,7 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 };
                 view.* = value;
                 slot.view.* = @ptrCast(view);
-                if (T == query.Stored and value.final and !value.mapped) _ = table.bodies.fetchAdd(1, .monotonic);
+                if (T == query.Stored and value.final) _ = (if (value.mapped) &table.read else &table.bodies).fetchAdd(1, .monotonic);
                 whole = list.len == 0 and (T != query.Stored or value.final);
                 publish(state, if (T == query.Stored and !value.final) vacant else if (list.len == 0) ready else noisy);
                 return view;

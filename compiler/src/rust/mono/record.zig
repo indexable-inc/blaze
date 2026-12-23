@@ -223,6 +223,10 @@ pub const Source = struct {
             break :lane lane;
         };
         s.lane = lane;
+        // A lane of the library's own database opens a graph of that database, which no job here frees.
+        defer if (s.variant.db == null) {
+            queue.opened = lane.queue.opened;
+        };
         return lane.make(key);
     }
 
@@ -427,6 +431,7 @@ pub const Lane = struct {
         l.out.member = "";
         l.out.constant = ids.Def.none;
         queue.outside = false;
+        queue.opened = null;
         var made: ?struct { id: u32, function: ssa.Function } = null;
         const failure: ?anyerror = blk: {
             queue.demand(key, 1) catch |err| break :blk err;

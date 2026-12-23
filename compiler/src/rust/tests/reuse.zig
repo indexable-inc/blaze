@@ -38,7 +38,7 @@ const Run = struct {
         const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
         var db = try s.queries(1);
         var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{} };
-        const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past, depth);
+        const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past, depth, null);
         var out: std.ArrayList(u8) = .empty;
         try out.print(a, "{d} of {d} right\n", .{ found.checked, found.bodies });
         for (found.faults) |f| {
@@ -130,6 +130,112 @@ test "rust.reuse an edit checks the bodies that read what it changed" {
     }
 }
 
+// One lane evaluates them all and remembers what any of them needed: bodies, layouts, the constants inside.
+// `flow/sure.zig` says that `F` and `L` have a value without one of `E`.
+test "rust.reuse an edit evaluates the constants that read what it changed" {
+    const t = std.testing;
+    const constants = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="sync"] unsafe auto trait Sync {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\const fn less(n: u8) -> u8 { n - 1 }
+        \\const fn half(n: u8) -> u8 { less(n) }
+        \\const fn more(n: u8) -> u8 { n + 1 }
+        \\struct Two { a: u8, b: u8 }
+        \\struct Link { to: &'static Link, n: u8 }
+        \\trait Has { const N: u8; }
+        \\impl Has for Two { const N: u8 = 2; }
+        \\const fn has<T: Has>() -> u8 { more(T::N) }
+        \\const A: u8 = less(1);
+        \\const B: u8 = less(3);
+        \\const C: u8 = half(3);
+        \\const D: u8 = half(5);
+        \\const E: u8 = less(B);
+        \\static F: &u8 = &E;
+        \\const L: &u8 = &E;
+        \\const M: u8 = less(*L);
+        \\const G: u8 = more(250);
+        \\const H: Two = Two { a: more(2), b: 1 };
+        \\const I: u8 = H.a + 250;
+        \\const J: u8 = has::<Two>();
+        \\const K: u8 = has::<Two>() + 1;
+        \\static X: Link = Link { to: &Y, n: more(4) };
+        \\static Y: Link = Link { to: &X, n: less(4) };
+        \\
+    ;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first: Run = try .of(a, constants, &.{});
+    errdefer std.debug.print("{s}", .{first.report});
+    try t.expectEqual(0, first.status);
+    const before = try first.left(a, &.{});
+    for ([_][3]S{
+        .{ "fn less", "/// Said.\nfn less", "" },
+        .{ "{ n - 1 }", "{ n - 2 }", "less A B C D E M X Y" },
+        .{ "{ less(n) }", "{ n }", "half C D" },
+        .{ "B: u8 = less(3)", "B: u8 = less(1)", "B E M" },
+        .{ "{ n + 1 }", "{ n + 6 }", "more G H I J K X Y" },
+        .{ "a: more(2)", "a: more(5)", "H I" },
+        .{ "a: u8, b: u8", "b: u8, a: u8", "H I J K" },
+        .{ "N: u8 = 2", "N: u8 = 254", "impl.N J K" },
+        .{ "n: less(4)", "n: less(0)", "X Y" },
+    }) |case| {
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        try t.expectEqual(1, std.mem.count(u8, constants, case[0]));
+        const source = try std.mem.replaceOwned(u8, a, constants, case[0], case[1]);
+        const whole: Run = try .of(a, source, null);
+        const again: Run = try .of(a, source, before);
+        try t.expectEqualStrings(whole.report, again.report);
+        try t.expectEqualStrings(case[2], again.bodies);
+        const back: Run = try .of(a, constants, try again.left(a, before));
+        try t.expectEqualStrings(first.report, back.report);
+    }
+}
+
+// One lane keeps the answer of every goal that a search opens. `big` proves `u8: Sized` on the way to `Two: Sized`, and
+// `Square: Shape<Out = _>` on the way to `Left<Square>: Draw`, before the others ask for them.
+test "rust.reuse a goal reads what its own proof read, not what the search around it did" {
+    const t = std.testing;
+    const goals = prelude ++
+        \\#[lang="copy"] trait Copy {} impl Copy for u8 {} impl Copy for u16 {}
+        \\struct Two { a: u8, b: u8 }
+        \\struct One { n: u8 }
+        \\trait Shape { type Out; }
+        \\struct Square { side: u8 }
+        \\impl Shape for Square { type Out = u8; }
+        \\trait Draw {}
+        \\struct Left<T> { of: T } struct Right<T> { of: T } struct Both<T> { of: T }
+        \\impl<T: Shape<Out = U>, U: Copy> Draw for Left<T> {}
+        \\impl<T: Shape<Out = U>, U: Copy> Draw for Right<T> {}
+        \\impl<T> Draw for Both<T> where Left<T>: Draw, Right<T>: Draw {}
+        \\fn sized<T>() {}
+        \\fn drawn<T: Draw>() {}
+        \\fn big() { sized::<Two>(); drawn::<Both<Square>>(); }
+        \\fn one() { sized::<One>(); }
+        \\fn right() { drawn::<Right<Square>>(); }
+        \\
+    ;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first: Run = try .of(a, goals, &.{});
+    errdefer std.debug.print("{s}", .{first.report});
+    try t.expectEqual(0, first.status);
+    const before = try first.left(a, &.{});
+    for ([_][3]S{
+        .{ "a: u8, b: u8", "b: u8, a: u8", "big" },
+        .{ "Out = u8", "Out = u16", "big right" },
+        .{ "Out = u8", "Out = Two", "big right" },
+    }) |case| {
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        try t.expectEqual(1, std.mem.count(u8, goals, case[0]));
+        const source = try std.mem.replaceOwned(u8, a, goals, case[0], case[1]);
+        const whole: Run = try .of(a, source, null);
+        const again: Run = try .of(a, source, before);
+        try t.expectEqualStrings(whole.report, again.report);
+        try t.expectEqualStrings(case[2], again.bodies);
+    }
+}
+
 // `recursion_limit` decides about every question of the crate, and no question says that it reads it.
 test "rust.reuse a crate with another recursion limit is checked from nothing" {
     const t = std.testing;
@@ -209,6 +315,13 @@ const pieces = [_][]const S{
     &.{ "make!(made);", "// here\nmake!(made);", "fn made(a: i32) -> i32 { a }", "fn made(a: bool) -> i32 { 1 }" },
     &.{ "const SIZE: usize = 3;", "const SIZE: usize = 4;", "const SIZE: usize = size();", "const SIZE: i32 = 3;", "static SIZE: usize = 3;" },
     &.{ "const fn size() -> usize { SIZE }", "const fn size() -> usize { 3 }", "const fn size() -> usize { 4 }", "fn size() -> usize { 3 }", "const fn size() -> usize { let a = SIZE; a }" },
+    &.{ "const fn less(n: usize) -> usize { n - 1 }", "const fn less(n: usize) -> usize { n - 4 }", "const fn less(n: usize) -> usize { lower(n) }", "fn less(n: usize) -> usize { n }", "" },
+    &.{ "const fn lower(n: usize) -> usize { less(n) }", "const fn lower(n: usize) -> usize { n - SIZE }", "const fn lower(n: usize) -> usize { n }", "" },
+    &.{ "const LOW: usize = less(4);", "const LOW: usize = lower(SIZE);", "const LOW: usize = LOWER;", "static LOW: usize = less(3);", "const LOW: usize = Held { of: 1, n: less(9) }.n;" },
+    &.{ "const LOWER: usize = lower(4);", "const LOWER: usize = less(LOW);", "const LOWER: usize = [1, 2, 3][less(3)];", "const LOWER: usize = Held { of: LOW, n: 2 }.of;" },
+    &.{ "struct Held { of: usize, n: usize }", "struct Held { n: usize, of: usize }", "struct Held { of: usize, n: u8 }" },
+    &.{ "impl Square { const SIDE: usize = less(LOW); }", "impl<T: Shape> Wide<T> { const SIDE: i32 = T::SIDES - 4; } const WIDE: i32 = Wide::<Square>::SIDE;", "impl<T> Wide<T> { const SIDE: usize = less(SIZE); } static WIDE: &usize = &Wide::<bool>::SIDE;", "" },
+    &.{ "static AT: &usize = &LOWER;", "static AT: &usize = &TO; static TO: usize = less(LOWER);", "enum Count { A = less(LOW) as isize, B = 2 }", "fn at() -> [u8; less(LOWER)] { [0; LOW] }" },
     &.{ "fn row() -> [i32; size()] { [1; 3] }", "fn row() -> [i32; SIZE] { [1; 3] }", "fn row() -> [i32; 3] { [1; size()] }" },
     &.{ "fn small(s: &Square) -> i32 { s.side }", "fn small(s: &Square) -> i32 { s.area() }", "unsafe fn small(s: &Square) -> i32 { s.side }", "fn small<T: Shape>(s: &T) -> i32 { s.area() + T::SIDES }", "fn small(s: Square) -> i32 { s.side }" },
     &.{ "fn total(s: &Square) -> i32 { small(s) + s.twice() }", "fn total(s: &Square) -> i32 { let t: i32 = s.area(); t + made(1) }", "fn total(s: &Square) -> i32 { Square::new().side }", "" },
@@ -275,7 +388,7 @@ const State = struct {
 // `BLAZE_SECONDS` and `BLAZE_SEED` make it longer or another one.
 test "rust.reuse after any edits the report is that of a check from nothing" {
     const t = std.testing;
-    // A time and not a count, so that a busy machine makes fewer edits and not a failure. `tools/fast.sh random` gives more.
+    // A time and not a count, so that a busy machine makes fewer edits and not a failure. `dev fast random` gives more.
     var env = try t.environ.createMap(t.allocator);
     defer env.deinit();
     const given = env.get("BLAZE_SECONDS");
@@ -340,7 +453,7 @@ test "rust.check an impl without a header says nothing in a crate that cannot se
     const below = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "below", .file = "below.rs", .read = readTwo, .edition = .rust2021 });
     const above = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "above", .file = "above.rs", .read = readTwo, .edition = .rust2021, .deps = &.{.{ .name = "below", .crate = below }} });
     var db = try s.queries(1);
-    const found = try check.program(a, t.allocator, &db, &.{ .{ .crate = below }, .{ .crate = above } }, .{}, null, .flow);
+    const found = try check.program(a, t.allocator, &db, &.{ .{ .crate = below }, .{ .crate = above } }, .{}, null, .flow, null);
     try t.expect(found.faults.len != 0);
     for (found.faults) |f| {
         errdefer std.debug.print("{t} {s}\n", .{ f.cause, f.reason });

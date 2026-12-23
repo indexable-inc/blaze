@@ -37,7 +37,7 @@ test "rust.body operator dispatch records method, output projection and implicit
     for (db.definitions) |d| {
         if (q.kind(d) != .fn_) continue;
         const b = try @import("../../body/lower/mod.zig").lower(a, &names, d, symbols);
-        const result = try @import("../../body/check/mod.zig").check(a, ts, &q, &b, .rust2024);
+        const result = try @import("../../body/check/mod.zig").check(a, ts, &q, &b);
         for (result.faults) |fault| std.debug.print("{t}\n", .{fault.code});
         try t.expectEqual(0, result.faults.len);
         var methods: usize = 0;

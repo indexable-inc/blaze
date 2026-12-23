@@ -1,6 +1,6 @@
 //! The crates of the program itself, as the last whole check without a fault read them, in one file that the next check
-//! maps. An edit of a body goes into them (`names/splice.zig`), and nothing else of theirs is read again. After any
-//! other edit they are read from their sources as if this file was not there.
+//! maps. Edited bodies and new functions go into them (`names/splice.zig`), and nothing else of theirs is read again.
+//! After any other edit they are read from their sources as if this file was not there.
 //! It lies on the images of the library and of the dependencies and holds no terms, so only their files are in its key.
 const std = @import("std");
 const dense = @import("../store/dense.zig");
@@ -33,8 +33,9 @@ pub const Root = struct {
     db: *session.Database,
     files: []const File,
     base: reuse.Base,
+    written: splice.Written,
 };
-pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 3);
+pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 4);
 /// So many bodies that differ from the image cost more than a new one.
 const most = 32;
 
@@ -65,7 +66,7 @@ pub const Program = struct {
         h.update(&sources.library);
         h.update(&p.key);
         h.update(dense.one(&lower.identity()));
-        const above: u64 = if (l.dependencies) |d| (d.image orelse return null).identity() else 0;
+        const above: [2]u64 = if (l.dependencies) |d| .{ (d.names orelse return null).identity(), (d.image orelse return null).identity() } else @splat(0);
         h.update(dense.one(&above));
         h.update(dense.one(&@as(u64, lanes)));
         h.final(&place.key);
@@ -124,15 +125,16 @@ pub const Program = struct {
         var edited: std.ArrayList(session.Def) = .empty;
         var added: std.ArrayList(session.Def) = .empty;
         var gone: std.ArrayList(session.Def) = .empty;
+        var around: std.ArrayList(session.Def) = .empty;
         var found: usize = 0;
         if (texts.count() != 0) for (own) |c| {
             const crate = @constCast(c);
-            var all: std.ArrayList(@import("../rust/ids.zig").Buffer) = .empty;
+            var all: std.ArrayList(splice.File) = .empty;
             var it = crate.texts.iterator();
-            while (it.next()) |e| if (texts.contains(e.value_ptr.file)) try all.append(a, e.key_ptr.*);
-            for (all.items) |b| {
-                const out = try splice.into(a, &scratch, crate, b, texts.get(crate.texts.get(b).?.file).?);
-                found += 1;
+            while (it.next()) |e| if (texts.get(e.value_ptr.file)) |src| try all.append(a, .{ .buffer = e.key_ptr.*, .src = src });
+            if (all.items.len != 0) {
+                const out = try splice.into(a, &scratch, crate, own, root.written, all.items);
+                found += all.items.len;
                 try edited.appendSlice(a, out.functions);
                 if (edited.items.len > most) return error.NotSpliced;
                 for (out.gone) |d| db.definitions[db.offsets[d.crate] + d.index] = .none;
@@ -142,10 +144,17 @@ pub const Program = struct {
                 }
                 try added.appendSlice(a, out.added);
                 try gone.appendSlice(a, out.gone);
+                try around.appendSlice(a, out.around);
                 for (out.nested) |d| _ = try db.places.getOrPutValue(a, .{ .crate = d.crate, .place = c.row(d).place }, d);
             }
         };
         if (texts.count() != 0 and found == 0) return error.NotSpliced;
+        var methods: std.ArrayList(@import("../rust/items/index.zig").New) = .empty;
+        for (added.items) |d| {
+            const row = db.crates[d.crate].row(d);
+            if (row.kind == .assoc_fn) try methods.append(a, .{ .impl = row.parent, .item = d, .name = row.name });
+        }
+        const sought = try db.index.extend(a, methods.items) orelse return error.NotSpliced;
         // Nothing fails from here on but for memory.
         for (root.files) |file| if (!texts.contains(file.path)) {
             const row = compared.files.get(file.path).?;
@@ -161,7 +170,7 @@ pub const Program = struct {
         if (at != own.len) return error.InvalidCrateOrder;
         try front.crates.appendSlice(front.a, own);
         front.global = root.global;
-        p.own.edit = .{ .base = &root.base, .edited = edited.items, .added = added.items, .gone = gone.items };
+        p.own.edit = .{ .base = &root.base, .edited = edited.items, .added = added.items, .gone = gone.items, .around = around.items, .sought = sought };
     }
 
     /// Whether the next check gets more from a new image. Not while those below it are about to change.
@@ -187,20 +196,45 @@ pub const Program = struct {
         // They come from terms.
         for (fresh.index.shapes) |*shape| shape.store(0, .monotonic);
         fresh.indexed = true;
+        // So that a new method does not copy all.
+        fresh.index.ranges = try db.index.ranges.clone(a);
+        try fresh.index.ranges.ensureUnusedCapacity(a, 2 * most);
         // An edited closure stands elsewhere, and growing copies all.
         try fresh.places.ensureUnusedCapacity(a, 1024);
         const list = try a.alloc(File, p.witness.files.count());
         for (list, p.witness.files.keys(), p.witness.files.values()) |*to, file, is| to.* = .{ .path = file, .is = is };
-        const dir = try place.open();
-        defer dir.close(place.io);
-        var buf: Place.Name = .{};
-        const root: Root = .{ .symbols = .{ .it = front.symbols }, .global = front.global.?, .db = fresh, .files = list, .base = base };
+        const root: Root = .{ .symbols = .{ .it = front.symbols }, .global = front.global.?, .db = fresh, .files = list, .base = base, .written = try .of(a, own) };
         var strange: ?anyerror = null;
-        const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.image.?.memory else &.{} };
-        _ = try Image.save(library_image.Above{ .bodies = true }, &strange, &below, backing, place.io, dir, place.name(&buf), place.key, &root, 0);
-        try @import("image_room.zig").trim(backing, place.io, dir, place.name(&buf), place.owner);
+        const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.names.?.memory else &.{}, if (l.dependencies) |d| d.image.?.memory else &.{} };
+        _ = try place.save(Image, library_image.Above{ .bodies = true }, &strange, &below, backing, &root, 0);
     }
 };
+
+/// What stands in the three files of a program, and how many functions are edited, or null for one that is read again.
+const Step = struct { lib: S, part: S, main: S = "fn main() {}", edited: ?usize };
+/// Each step says the same as a check from nothing.
+fn compareSteps(steps: []const Step) !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    for (steps, 0..) |step, n| {
+        for ([_][2]S{ .{ "app/src/lib.rs", step.lib }, .{ "app/src/part.rs", step.part }, .{ "app/src/main.rs", step.main } }) |f|
+            try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
+        const whole = try rig.check(a, false);
+        const kept_ = try rig.check(a, true);
+        errdefer std.debug.print("step {d}: {?t}, {?d}\n{s}\n", .{ n, kept_.refused, kept_.edited, kept_.text });
+        try t.expect(kept_.refused == null);
+        try t.expectEqual(step.edited, kept_.edited);
+        // The rest is not asked again.
+        if (step.edited) |k| try t.expect(kept_.bodies <= k + 4);
+        try t.expectEqualStrings(whole.text, kept_.text);
+    }
+}
 
 /// A program over a small library, checked by all that a command does.
 const Rig = struct {
@@ -263,7 +297,7 @@ const Rig = struct {
         var options: project.Options = .{ .dir = app, .goal = .targets, .backing = t.allocator, .pool = rig.pool, .kept = .{ .library = &l, .published = cache.src_dir } };
         const ready: project.Ready = try .of(mem, &cache, null, options);
         var witness: files.Witness = .{ .a = mem, .io = t.io };
-        var record: Settled = .of(t.io, rig.root, @splat(0), @splat(0), &ready, app, null);
+        var record: Settled = .of(t.io, rig.root, @splat(0), @splat(0), &ready, app, null, "");
         const compared: ?Settled.Compared = if (keeping) switch (try record.holds(mem, rig.root, ready.sources, .{ .pool = rig.pool })) {
             .no, .yes => null,
             .edited => |x| x,
@@ -281,14 +315,14 @@ const Rig = struct {
         // Each can wait for an answer of another.
         try t.expectEqual(rig.lanes, db.memo.waiting.items.len);
         const at: ?verdicts.At = if (keeping) .{ .home = rig.root, .base = place.key } else null;
-        const report = try verdicts.judge(mem, t.allocator, t.io, db, try p.crates(mem), &p.plan, p.keys, at, if (keeping) &program.own else null, .{ .pool = rig.pool }, .flow);
+        const report = try verdicts.judge(mem, t.allocator, t.io, db, try p.crates(mem), &p.plan, p.keys, at, if (keeping) &program.own else null, .{ .pool = rig.pool }, .flow, null);
         var out: std.Io.Writer.Allocating = .init(a);
         try @import("report.zig").write(mem, &out.writer, rig.root, "app", report);
         const bodies = db.memo.bodies.load(.monotonic);
         if (keeping) {
             if (report.status() == 0) {
                 var front = p.front;
-                try record.keep(mem, l.uses, &witness, try p.made(mem));
+                try record.keep(mem, l.uses, &witness, try p.made(mem), null);
                 try program.keep(mem, t.allocator, &l, &front, db, &report, rig.lanes);
             }
             _ = try l.keep(t.allocator);
@@ -299,19 +333,13 @@ const Rig = struct {
 
 test "rust.reuse a check of edited bodies in the image of a program says the same as one from nothing" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const t = std.testing;
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
     const head = "mod part; pub trait Of { fn of(&self)->i32; } pub struct One(pub i32); impl Of for One { fn of(&self)->i32 {self.0} }\npub fn with<F:Fn(i32)->i32>(f:F)->i32 {f(1)} pub fn some()->impl Of {";
     const tail = "}\npub fn uses()->i32 {some().of()} pub fn takes(x:&'static i32)->&'static i32 {x}\npub fn last()->i32 {";
     const part = "pub fn inner()->i32 {crate::uses()}";
     const same = head ++ "One(1)" ++ tail ++ "3}";
     const main = "use app::Of; fn main() { let _x=app::some().of(); }";
-    const Step = struct { lib: S = same, part: S = part, main: S = main, edited: ?usize };
-    const steps = [_]Step{
+    const Row = struct { lib: S = same, part: S = part, main: S = main, edited: ?usize };
+    const rows = [_]Row{
         // The image of the library is written, and then that of the program: a check that knows all crates leaves none.
         .{ .edited = null },
         .{ .edited = null },
@@ -346,26 +374,111 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
         .{ .lib = head ++ "One(1)" ++ tail ++ "3", .edited = null },
         .{ .edited = null },
     };
+    var steps: [rows.len]Step = undefined;
+    for (&steps, rows) |*to, x| to.* = .{ .lib = x.lib, .part = x.part, .main = x.main, .edited = x.edited };
+    try compareSteps(&steps);
+}
+
+test "rust.reuse a check says the same when the names of the dependencies cannot be written" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     const rig: Rig = try .init(a, tmp.dir, 2);
     defer rig.pool.deinit();
-    for (steps, 0..) |step, n| {
-        for ([_][2]S{ .{ "app/src/lib.rs", step.lib }, .{ "app/src/part.rs", step.part }, .{ "app/src/main.rs", step.main } }) |f|
-            try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
+    // So that the next check looks for what was edited since.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = "pub fn f()->i32 {dep::one()}" });
+    for (0..3) |_| try t.expect(!(try rig.check(a, true)).faults);
+    var home = try tmp.dir.openDir(t.io, "home", .{ .iterate = true });
+    defer home.close(t.io);
+    var file: ?S = null;
+    var walker = try home.walk(a);
+    while (try walker.next(t.io)) |entry| if (std.mem.endsWith(u8, entry.path, ".below")) {
+        file = try a.dupe(u8, entry.path);
+    };
+    // No file can go where a directory is.
+    try home.deleteFile(t.io, file orelse return error.NoNames);
+    try home.createDirPath(t.io, file.?);
+    for ([_]S{ "pub fn f()->i32 {dep::two()}", "pub fn f()->i32 {true}", "pub fn f()->i32 {dep::one()} pub fn g() {}" }) |text| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = text });
         const whole = try rig.check(a, false);
         const kept_ = try rig.check(a, true);
-        errdefer std.debug.print("step {d}: {?t}\n{s}\n", .{ n, kept_.refused, kept_.text });
-        try t.expect(kept_.refused == null);
-        try t.expectEqual(step.edited, kept_.edited);
-        // The rest is not asked again.
-        if (step.edited) |k| try t.expect(kept_.bodies <= k + 4);
         try t.expectEqualStrings(whole.text, kept_.text);
+        try t.expectEqual(null, kept_.edited);
     }
+}
+
+test "rust.reuse a check of new functions in the image of a program says the same as one from nothing" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head = "mod part; pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub struct One(pub i32);\nmacro_rules! late { ()=>{2} }\npub mod inside { pub fn deep()->i32 {4} }\npub fn first(x:i32)->i32 {";
+    const tail = "}\npub fn last()->i32 {3}";
+    const lib = head ++ "x" ++ tail;
+    const part = "use super::*; pub fn inner()->i32 {last()}";
+    const steps = [_]Step{
+        .{ .lib = head ++ "1" ++ tail, .part = part, .edited = null },
+        .{ .lib = lib, .part = part, .edited = null },
+        // At the end, at the start and between, with what a function can have.
+        .{ .lib = lib ++ " pub fn more(y:i32)->i32 {y}", .part = part, .edited = 1 },
+        .{ .lib = lib ++ "\n/// Said.\npub(crate) const fn more<'q,T:Of,const N:i32>(_y:&'q T)->i32 {N}", .part = part, .edited = 1 },
+        .{ .lib = "fn more(y:impl Of)->impl Of {let k=|z:i32| z; k(y.of())}" ++ lib, .part = part, .edited = 1 },
+        .{ .lib = head ++ "more(x)}\nfn more(y:i32)->i32 {late!()}\nfn fewer()->i32 {more(1)" ++ tail, .part = part, .edited = 3 },
+        // Seen through `use super::*`, by a new function of another file.
+        .{ .lib = lib ++ "\nfn more()->i32 {part::again()}", .part = part ++ " pub fn again()->i32 {more()}", .edited = 2 },
+        .{ .lib = lib, .part = "use super::*; fn more()->i32 {last()} pub fn inner()->i32 {more()}", .edited = 2 },
+        .{ .lib = "mod part; pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub struct One(pub i32);\nmacro_rules! late { ()=>{2} }\npub mod inside { pub fn deep()->i32 {4} fn more()->i32 {late!()} }\npub fn first(x:i32)->i32 {inside::more()" ++ tail, .part = part, .edited = 2 },
+        // Faults: a type, a name, a trait that is not there, one that nobody can see, and a macro that comes later.
+        .{ .lib = head ++ "true}\nfn more()->i32 {false" ++ tail, .part = "use super::*; pub fn inner()->i32 {One(1)}", .edited = 3 },
+        .{ .lib = head ++ "more()}\nfn more()->Nowhere {nothing()" ++ tail, .part = part, .edited = 2 },
+        .{ .lib = head ++ "more(One(1))}\nfn more<T:Of>(y:T)->i32 {y.of()" ++ tail, .part = part, .edited = 2 },
+        .{ .lib = head ++ "part::more()" ++ tail, .part = part ++ " fn more()->i32 {1}", .edited = 2 },
+        .{ .lib = "fn more()->i32 {late!()} " ++ lib, .part = part, .edited = 1 },
+        .{ .lib = lib ++ " fn more()->i32 {1} fn more()->i32 {2}", .part = part, .edited = null },
+        // What is no function, or has more than one says of itself.
+        .{ .lib = lib ++ " #[inline] fn more()->i32 {1}", .part = part, .edited = null },
+        .{ .lib = lib ++ " struct More;", .part = part, .edited = null },
+        .{ .lib = lib, .part = part, .edited = null },
+        // A name that stands somewhere: here it is a parameter's.
+        .{ .lib = lib ++ " fn x()->i32 {1}", .part = part, .edited = null },
+        // A crate above takes all names.
+        .{ .lib = lib, .part = part, .main = "use app::*; fn main() {}", .edited = null },
+        .{ .lib = lib ++ " fn more()->i32 {1}", .part = part, .main = "use app::*; fn main() {}", .edited = 1 },
+        .{ .lib = lib ++ " pub fn more()->i32 {1}", .part = part, .main = "use app::*; fn main() {let _y=more();}", .edited = null },
+    };
+    try compareSteps(&steps);
+    // In an impl, with what is around it, called through a pointer and before an impl of a trait.
+    const own = "mod part; pub struct One<T>(pub T); impl<T> One<T> { pub const N:i32=1; pub fn get(&self)->i32 {1}";
+    const rest = " } pub trait Of { fn of(&self)->i32; fn or(&self)->i32 {1} } impl<T> Of for One<T> { fn of(&self)->i32 {1} } macro_rules! late { ()=>{2} } pub struct Two; impl Two { fn two(self)->i32 {";
+    try compareSteps(&.{
+        .{ .lib = own ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
+        .{ .lib = own ++ rest ++ "One(1).get()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
+        .{ .lib = own ++ " fn more(self)->T {self.0}" ++ rest ++ "One(1).more()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 2 },
+        .{ .lib = own ++ " pub fn more<'q>(&'q self)->&'q T where T:Of {let k=|| &self.0; k()}" ++ rest ++ "Self::later()+*One(1).more()} fn later()->i32 {late!()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {One(One(3)).more().get()}", .edited = 4 },
+        .{ .lib = own ++ " fn more(&self)->Self {Self(self.0)}" ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.more().get()}", .edited = 3 },
+        .{ .lib = own ++ rest ++ "One(1).more()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 1 },
+        .{ .lib = own ++ " fn more(&self)->i32 {2} fn more(&self)->i32 {2}" ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 3 },
+        // A method of a trait has the name, and the new one hides it.
+        .{ .lib = own ++ " pub fn or(&self)->i32 {2}" ++ rest ++ "One(1).or()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
+    });
+    // Before and after items that are not there for this system, and before and after a macro and a call.
+    const off = "#[cfg(no)] mod off {} use super::*; pub fn inner()->i32 {last()} macro_rules! own { ()=>{5} } macro_rules! none { ()=>{} } none!{} ";
+    try compareSteps(&.{
+        .{ .lib = lib, .part = "", .edited = null },
+        .{ .lib = lib, .part = off ++ "#[cfg(no)] mod tests {}", .edited = null },
+        .{ .lib = lib, .part = "fn more()->i32 {late!()} " ++ off ++ "#[cfg(no)] mod tests {}\nfn again()->i32 {more()+own!()}", .edited = 2 },
+        .{ .lib = lib, .part = off ++ "fn more()->i32 {own!()} #[cfg(no)] mod tests {}", .edited = 1 },
+        .{ .lib = lib, .part = "fn more()->i32 {own!()} " ++ off ++ "#[cfg(no)] mod tests {}", .edited = 1 },
+        .{ .lib = lib, .part = "#[cfg(no)] mod off {} use super::*; pub fn inner()->i32 {last()} fn more()->i32 {own!()} macro_rules! own { ()=>{5} } macro_rules! none { ()=>{} } fn again()->i32 {own!()} none!{} #[cfg(no)] mod tests {}", .edited = 2 },
+    });
 }
 
 test "rust.reuse permanent: a fault is told while a file that is not plain source changed too" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
-    const lib = "#[rustc_builtin_macro(include_str)] macro_rules! text {()=>{}} mod part; pub fn said()->&'static str {text!(\"said.txt\")} pub fn last()->i32 {";
+    const lib = "#![feature(rustc_attrs)] #[rustc_builtin_macro(include_str)] macro_rules! text {()=>{}} mod part; pub fn said()->&'static str {text!(\"said.txt\")} pub fn last()->i32 {";
     // One that the check looked for and did not find, one that a macro read, and one that is gone.
     for ([_]struct { S, ?S }{ .{ "app/src/part/mod.rs", "" }, .{ "app/src/said.txt", "other" }, .{ "app/src/said.txt", null } }) |change| {
         var tmp = t.tmpDir(.{});
@@ -432,7 +545,8 @@ test "rust.reuse an edit costs the same in a program ten times as large" {
     const t = std.testing;
     // Functions and files. The last has ten times the files, each of which is a name to compare.
     const sizes = [_][2]usize{ .{ 2_000, 20 }, .{ 20_000, 20 }, .{ 2_000, 200 } };
-    var spent: [sizes.len]u64 = @splat(std.math.maxInt(u64));
+    // Of an edited body, and of a new function.
+    var spent: [sizes.len][2]u64 = @splat(@splat(std.math.maxInt(u64)));
     for (sizes, &spent) |size, *least| {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
@@ -450,22 +564,25 @@ test "rust.reuse an edit costs the same in a program ten times as large" {
             try lib.print(a, "pub mod m{d};\n", .{m});
         }
         try lib.appendSlice(a, "pub fn edited()->i32 {");
-        // The library's image, the program's, and then the least of two edits.
-        for (0..4) |i| {
-            const text = if (i == 0) "" else try std.fmt.allocPrint(a, "{s}{d}}}", .{ lib.items, i });
+        // The library's image, the program's, and then the least of two edits of each kind.
+        for (0..6) |i| {
+            const text = if (i == 0) "" else try std.fmt.allocPrint(a, "{s}{d}}}{s}", .{ lib.items, if (i < 4) i else 1, if (i < 4) "" else ([_]S{ " fn new()->i32 {1}", " fn newer()->i32 {1}" })[i - 4] });
             try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = text });
             const said = try rig.check(a, true);
             errdefer std.debug.print("{any}, check {d}: {?t}\n{s}\n", .{ size, i, said.refused, said.text });
             try t.expect(!said.faults);
             try t.expectEqual(if (i < 2) null else @as(?usize, 1), said.edited);
-            if (i >= 2) least.* = @min(least.*, said.instructions);
+            if (i >= 2) least[i / 2 - 1] = @min(least[i / 2 - 1], said.instructions);
         }
         // A virtual Mac counts none.
-        if (least.* == 0) return error.SkipZigTest;
+        if (least[0] == 0) return error.SkipZigTest;
     }
     errdefer std.debug.print("instructions of an edit: {any}\n", .{spent});
-    try t.expect(spent[1] * 10 <= spent[0] * 12);
-    // For each of 180 more files: its name in one directory, a row to compare and a name in the image. This build takes ten
-    // times the instructions of a release, where it is 40,000.
-    try t.expect(spent[2] -| spent[0] <= 180 * 700_000);
+    try t.expect(spent[1][0] * 10 <= spent[0][0] * 12);
+    // A new function needs a longer copy of the tables that have a row for each. This build also writes over the old
+    // ones, which makes it eight times the instructions of a release: there it is 51 M against 55 M.
+    try t.expect(spent[1][1] -| spent[0][1] <= 18_000 * 2_500);
+    // For each of 180 more files: its name in one directory, a row to compare and a name in the image. This build takes ten to
+    // twenty times the instructions of a release, where it is 40,000, and the most beside other work.
+    try t.expect(spent[2][0] -| spent[0][0] <= 180 * 1_000_000);
 }

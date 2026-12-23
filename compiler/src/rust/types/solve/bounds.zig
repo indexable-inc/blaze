@@ -509,6 +509,9 @@ fn written(s: anytype, t: Term) anyerror!Written {
         error.UnevaluatedConstant => return .{ .value = t },
         else => return err,
     };
+    // Not another bound for each that has no end: the goal that asked gives up. The last goal that the limit allows
+    // needs no value of a bound.
+    if (r.status == .overflow and s.depth - s.rewritten < s.limit) return error.InferenceOverflow;
     return if (r.status == .yes) .{ .value = value } else .{ .value = t, .open = r.status == .ambiguous and t.isLocal() };
 }
 

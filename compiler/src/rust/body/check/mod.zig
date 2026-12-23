@@ -23,14 +23,14 @@ fn fill(a: A, comptime V: type, n: usize, value: V) ![]V {
     return col;
 }
 
-pub fn check(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition) !t.Typed {
+pub fn check(a: A, ts: ty.Types, q: anytype, b: *const h.Body) !t.Typed {
     var cache: types.solve.Cache = .{};
-    return checkCached(a, ts, q, b, edition, &cache);
+    return checkCached(a, ts, q, b, &cache);
 }
 
 /// Share only while the database and global type interner remain unchanged.
-pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition, cache: *types.solve.Cache) !t.Typed {
-    var c = try initContext(a, ts, q, b, edition, cache);
+pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache) !t.Typed {
+    var c = try initContext(a, ts, q, b, cache);
     c.run() catch |err| {
         if (err != error.Reported or c.failure == null) return err;
         comptime_check.blame(&c);
@@ -39,7 +39,7 @@ pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: id
     return columns(&c);
 }
 
-fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition, cache: *types.solve.Cache) !Context(@TypeOf(q)) {
+fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache) !Context(@TypeOf(q)) {
     const n = b.exprs.len;
     const m = b.pats.len;
     var table: types.infer.Table = .init(a, ts, b.owner.owner());
@@ -49,7 +49,6 @@ fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Ed
         .ts = ts,
         .q = q,
         .b = b,
-        .edition = edition,
         .table = table,
         .cache = cache,
         .expr_ty = try fill(a, T, n, .err),
@@ -127,7 +126,6 @@ pub fn Context(comptime Q: type) type {
         ts: ty.Types,
         q: Q,
         b: *const h.Body,
-        edition: ids.Edition,
         table: types.infer.Table,
         cache: *types.solve.Cache,
         env: ?T = null,
@@ -182,6 +180,8 @@ pub fn Context(comptime Q: type) type {
         ref_mut: bool = false,
         /// The pattern is that of a `let` without `else`, so it must match every value.
         irrefutable: bool = false,
+        /// The pattern is the left side of an assignment.
+        assigned: bool = false,
 
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
         pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) anyerror {
@@ -193,6 +193,10 @@ pub fn Context(comptime Q: type) type {
             const a = try c.table.resolve(left);
             c.failure = .{ .origin = origin, .code = code, .a = a, .b = try c.table.resolve(right) };
             return error.Reported;
+        }
+        /// Reported at the expression that is being checked.
+        pub fn endless(c: *C, code: t.Code, what: T) Refused {
+            return c.report(c.b.expr_origins[@backingInt(if (c.depth != 0) c.stack[c.depth - 1] else c.b.value)], code, what, .err);
         }
         pub fn clauses(c: *C, of: @import("../../ids.zig").Def) !T {
             return calls.clauses(c, of);
@@ -242,7 +246,7 @@ pub fn Context(comptime Q: type) type {
             }
             for (c.diverging.items) |v| {
                 const x = c.table.shallow(v);
-                if (c.ts.get(x) == .infer) try c.table.bind(x, if (c.edition == .rust2024 or c.edition == .blaze) .never else .unit);
+                if (c.ts.get(x) == .infer) try c.table.bind(x, .never);
             }
             try c.lateCasts();
             try c.closeAll();
@@ -323,7 +327,9 @@ pub fn Context(comptime Q: type) type {
         fn castInto(c: *C, value: E, from: T, to: T) anyerror!T {
             return ops.coerce(c, value, from, to) catch |err| {
                 if (c.failure) |*f| if (f.code == .mismatched_types) {
-                    f.code = .non_primitive_cast;
+                    // rustc gives an intrinsic the code of a cast that no type can have.
+                    const k = c.ts.get(from);
+                    f.code = if (k == .fn_def and !calls.addressed(c.q, k.fn_def.def)) .invalid_cast else .non_primitive_cast;
                 };
                 return err;
             };
@@ -350,7 +356,7 @@ pub fn Context(comptime Q: type) type {
             const b = try c.a.create(h.Body);
             b.* = try @import("../lower/mod.zig").lower(c.a, c.q.db.crates[d.crate], d, c.q.db.symbols);
             const child = try c.a.create(C);
-            child.* = try initContext(c.a, c.ts, c.q, b, c.edition, c.cache);
+            child.* = try initContext(c.a, c.ts, c.q, b, c.cache);
             child.nesting = c.nesting + 1;
             child.const_context = .const_;
             child.scopes = .{ .now = c.scopes.now, .chosen = c.scopes.chosen };
@@ -421,6 +427,7 @@ pub fn Context(comptime Q: type) type {
                 .const_param => |*v| v.* = try c.finish(v.*),
                 else => {},
             };
+            try c.compared();
             for (c.offsets.items) |*x| x.ty = try c.finish(x.ty);
             for (c.annotations.items) |*ann| {
                 ann.ty = try c.table.resolve(ann.ty);
@@ -449,8 +456,33 @@ pub fn Context(comptime Q: type) type {
                 cl.signature.bound = if (try types.fold.erase(c.ts, named) == plain) named else .no_args;
                 try c.captured(cl.captures);
             }
+            try @import("closure.zig").finite(c);
             try ops.validate(c);
             try comptime_check.contained(c);
+        }
+        /// A pattern needs its constant's value while the parameters are open, so it names the item that an impl gives:
+        /// `<Vec<T> as Tr>::C` can have one value for every `T`.
+        fn compared(c: *C) !void {
+            if (comptime !@hasField(@TypeOf(c.q.*), "db")) return;
+            // The path itself owes what the choice of its impl owes.
+            const mark = c.table.owed.items.len;
+            defer c.table.owed.shrinkRetainingCapacity(mark);
+            for (c.b.pats, c.pat_resolution) |pat, *whole| {
+                const named: [2]h.Opt(h.Expr) = switch (pat) {
+                    .path => |x| .{ x.value, .none },
+                    .range => |x| .{ x.start, x.end },
+                    else => continue,
+                };
+                for (named) |end| {
+                    const r = &c.resolution[@backingInt(end.unwrap() orelse continue)];
+                    if (r.* != .item or c.q.kind(r.item.def) != .assoc_const or !c.ts.flags(r.item.args).has_param) continue;
+                    if (c.q.kind(c.q.parent(r.item.def) orelse return error.MissingAssociatedOwner) != .trait) continue;
+                    var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
+                    const from = try s.provider(r.item.def, r.item.args) orelse continue;
+                    r.* = .{ .item = .{ .def = from.def, .args = try c.finish(from.args) } };
+                    if (pat == .path) whole.* = r.*;
+                }
+            }
         }
         fn captured(c: *C, captures: []const t.Capture) !void {
             for (@constCast(captures)) |*cap| {
@@ -477,7 +509,8 @@ pub fn Context(comptime Q: type) type {
             for (c.ty_nodes, c.b.ty_nodes) |v, origin|
                 if (try @import("../../items/object.zig").refused(c.q, c.a, c.ts, v, &seen) != null) return c.report(origin, .no_object, v, .err);
         }
-        /// A binding holds its value, so its type has a known size.
+        /// A binding holds its value, so its type has a known size. So does what a closure takes, gives and keeps, and what
+        /// an expression makes or overwrites.
         fn sizes(c: *C) !void {
             if (c.q.lang(.sized) == null) return;
             var proven: std.AutoHashMapUnmanaged(T, void) = .empty;
@@ -485,15 +518,29 @@ pub fn Context(comptime Q: type) type {
             defer calls.place(c, mark, c.b.value);
             var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
             for (c.b.locals, c.local_ty) |local, v| {
-                // `items/wf.zig` checks a function's, by `unsized_fn_params`. Nothing checks a closure's yet.
+                // `items/wf.zig` checks a function's, by `unsized_fn_params`.
                 if (local.kind == .param or local.kind == .self) continue;
-                switch (c.ts.get(v)) {
-                    .prim => |p| if (p != .str) continue,
-                    .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .arbitrary_int => continue,
-                    else => {},
-                }
                 try c.holds(&s, &proven, local.origin, v);
             }
+            for (c.b.exprs, c.expr_ty, c.b.expr_origins) |node, made, at| switch (node) {
+                .struct_ => try c.holds(&s, &proven, at, made),
+                .path => if (c.ts.tag(made) == .fn_def) {
+                    const f = c.ts.get(made).fn_def;
+                    if (c.q.kind(f.def) != .constructor) continue;
+                    const owner = try @import("associated.zig").constructorOwner(c.q, f.def);
+                    try c.holds(&s, &proven, at, try c.ts.make(.{ .adt = .{ .def = owner, .args = f.args } }));
+                },
+                .assign => |x| try c.holds(&s, &proven, c.b.expr_origins[@backingInt(x.lhs)], c.expr_ty[@backingInt(x.lhs)]),
+                .repeat => |x| try c.holds(&s, &proven, at, c.expr_ty[@backingInt(x.value)]),
+                .closure => |x| {
+                    const own = try c.lambda.get(x.def);
+                    const tys = c.ts.items(c.ts.field(own.signature.sig, .sig, .tys));
+                    for (x.params, tys[0..x.params.len]) |p, input| try c.holds(&s, &proven, c.b.pat_origins[@backingInt(p.pat)], input.term());
+                    try c.holds(&s, &proven, at, tys[tys.len - 1].term());
+                    for (own.captures) |cap| if (cap.mode == .by_value) try c.holds(&s, &proven, at, cap.ty);
+                },
+                else => {},
+            };
             // Nothing written and no value says that this type exists.
             for (c.bare_lets.items) |l| {
                 var w: Held = .{ .c = c, .s = &s, .proven = &proven, .at = c.b.pat_origins[@backingInt(l.pat)] };
@@ -501,6 +548,11 @@ pub fn Context(comptime Q: type) type {
             }
         }
         fn holds(c: *C, s: anytype, proven: *std.AutoHashMapUnmanaged(T, void), at: h.Origin, v: T) !void {
+            switch (c.ts.get(v)) {
+                .prim => |p| if (p != .str) return,
+                .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .arbitrary_int => return,
+                else => {},
+            }
             if ((try proven.getOrPut(c.a, v)).found_existing) return;
             const goal = try s.traitGoal(c.q.lang(.sized).?, try c.ts.list(&.{.of(.ty, v)}));
             const result = try s.prove(goal);
@@ -508,7 +560,7 @@ pub fn Context(comptime Q: type) type {
                 .yes => {},
                 .no => return c.report(at, .unsatisfied_bound, goal, result.failed orelse .err),
                 .ambiguous => return error.GapBindingSize,
-                .overflow => return error.ObligationOverflow,
+                .overflow => return c.report(at, .endless_goal, goal, .err),
             }
         }
         /// Each part that lies before or beside another has a known size.
@@ -664,6 +716,8 @@ pub fn Context(comptime Q: type) type {
                             if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
                             c.irrefutable = l.else_ == .none;
                             defer c.irrefutable = false;
+                            c.assigned = l.assigned;
+                            defer c.assigned = false;
                             if (l.init.unwrap()) |init| try scrutinee(c, l.pat, init, value) else try pattern(c, l.pat, value, .move);
                             if (l.init == .none and hint == null) try c.bare_lets.append(c.a, .{ .pat = l.pat, .ty = value });
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
@@ -763,13 +817,19 @@ pub fn Context(comptime Q: type) type {
                 .inline_for => |x| return comptime_check.loop(c, e, x),
                 .continue_ => return .never,
                 .return_ => |x| {
-                    if (c.nesting != 0 and c.lambda.scope == null) return error.ReturnFromConst;
+                    if (!c.inFunction()) return c.fault(e, .return_outside_function, .err, .err);
                     if (x == .none and !try types.relate.eq(&c.table, c.output, .unit)) return c.fault(e, .missing_return_value, .unit, c.output);
                     try c.exitValue(e, x, c.output);
                     return .never;
                 },
                 else => return ops.infer(c, e, expected),
             }
+        }
+        /// Whether the innermost body around an expression is a function's or a closure's.
+        pub fn inFunction(c: *const C) bool {
+            if (c.lambda.scope != null) return true;
+            const k = c.q.kind(c.b.owner);
+            return c.nesting == 0 and (k == .fn_ or k == .assoc_fn);
         }
         /// Whether nothing runs after `e`. An `if` whose both sides return has the type that was asked of it.
         fn ends(c: *C, e: E) bool {

@@ -221,16 +221,18 @@ const Unpack = struct {
     fn file(u: Unpack, path: S, it: *std.tar.Iterator, entry: std.tar.Iterator.File, output: []u8) !void {
         const dir = u.dir;
         const io = u.io;
-        const made = dir.createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
+        // As cargo does: a build script starts the package's own `configure`.
+        const permissions: Io.File.Permissions = if (entry.mode & 0o111 != 0) .executable_file else .default_file;
+        const made = dir.createFile(io, path, .{ .exclusive = true, .permissions = permissions }) catch |err| switch (err) {
             // On case-folding volumes tar extraction leaves the last spelling’s bytes.
             // The private staging tree contains only files and directories we created.
             error.PathAlreadyExists => blk: {
                 std.debug.print("archive path collision {s}/{s}, replacing earlier entry\n", .{ u.key, path });
-                break :blk try dir.createFile(io, path, .{});
+                break :blk try dir.createFile(io, path, .{ .permissions = permissions });
             },
             error.FileNotFound => blk: {
                 try dir.createDirPath(io, std.fs.path.dirname(path) orelse return err);
-                break :blk try dir.createFile(io, path, .{ .exclusive = true });
+                break :blk try dir.createFile(io, path, .{ .exclusive = true, .permissions = permissions });
             },
             else => return err,
         };
@@ -338,6 +340,7 @@ test "rust.package archive verifies before decoding and publishes atomically" {
         var gzip = try flate.Compress.init(&out, &window, .gzip, .default);
         var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
         try tar.writeFileBytes(key ++ "/Cargo.toml", "manifest", .{});
+        try tar.writeFileBytes(key ++ "/configure", "script", .{ .mode = 0o755 });
         if (fault != null and fault.? == error.CrateLink) try tar.writeLink(path, "../../escape", .{}) else try tar.writeFileBytes(path, "data", .{});
         try tar.finishPedantically();
         try gzip.finish();
@@ -354,6 +357,10 @@ test "rust.package archive verifies before decoding and publishes atomically" {
             const data = try tmp.dir.readFileAlloc(t.io, key ++ "/src/lib.rs", t.allocator, .limited(16));
             defer t.allocator.free(data);
             try t.expectEqualStrings("data", data);
+            if (Io.File.Permissions.has_executable_bit) {
+                try tmp.dir.access(t.io, key ++ "/configure", .{ .execute = true });
+                try t.expectError(error.AccessDenied, tmp.dir.access(t.io, key ++ "/src/lib.rs", .{ .execute = true }));
+            }
         }
     }
 }

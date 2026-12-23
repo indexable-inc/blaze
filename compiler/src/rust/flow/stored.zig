@@ -39,6 +39,8 @@ pub const Family = struct {
     /// The promoted constants of a body are one list, which each of them holds too.
     const Whole = struct { body: Part, promoted: []const Part };
     const Front = struct { body: Whole, children: []const Whole };
+    /// What the bytes in a file or an image hold.
+    pub const squeezed = [_]type{ Front, Stored.Columns };
 
     pub fn write(f: *const Family, w: *portable.Writer, scratch: A, item: u32, in_const: bool) !void {
         var rest = w.bytes(scratch);
@@ -90,7 +92,19 @@ pub const Family = struct {
         const front = try r.one(a, Front, found.front);
         const children = try a.alloc(Stored, front.children.len);
         for (front.children, children) |*child, *to| to.* = try placedWhole(r, a, child, found.rest);
-        return .{ .body = try placedWhole(r, a, &front.body, found.rest), .children = children };
+        const out: Family = .{ .body = try placedWhole(r, a, &front.body, found.rest), .children = children };
+        if (squeeze.marked) try out.prove(r.ts.allocator());
+        return out;
+    }
+
+    /// Opens everything once, so that later nobody finds that it cannot be read.
+    fn prove(f: *const Family, backing: A) portable.Record.Error!void {
+        var arena = std.heap.ArenaAllocator.init(backing);
+        defer arena.deinit();
+        for ([2][]const Stored{ (&f.body)[0..1], f.children }) |list| for (list) |*s| {
+            try s.opens(arena.allocator());
+            for (s.promoted) |x| try x.opens(arena.allocator());
+        };
     }
 
     /// Reads the graph from its file from now on, or keeps it in the memory of `a`. `file` is what `read` gave for it.
@@ -140,7 +154,8 @@ pub const Stored = struct {
     lens: [columns.len]u32,
     /// What the columns ask of the arguments. Null for a body that only one instance has, which asks the columns.
     questions: ?*const questions.Questions = null,
-    /// `bytes` are in the memory of `Database.passing`, and the instance frees them. They are empty from then on.
+    /// `bytes` are in the memory of `Database.passing`. The job of the instance frees them, see `Queue.prepare`, and
+    /// they are empty from then on. A record lane that makes the instance before does not: the program can still want its own.
     passed: bool = false,
     /// The file that has `bytes`, with numbers of its own. No image has one.
     from: ?*portable.Record = null,
@@ -182,21 +197,22 @@ pub const Stored = struct {
     pub fn open(s: *const Stored, a: A) !Columns {
         if (s.passed and s.bytes.len == 0) return error.GapPassedBody;
         if (s.from) |record| {
-            var r = record.reader(s.bytes);
-            const out = try unpack(a, &r, s.lens);
-            try record.sound();
+            var reading: portable.Record.Reading = .{ .of = record };
+            var r = reading.reader(s.bytes);
+            const out = unpack(a, &r, s.lens);
+            try reading.sound();
             return out;
         }
         var r: squeeze.Reader = .{ .by = {}, .bytes = s.bytes };
         return unpack(a, &r, s.lens);
     }
 
-    fn unpack(a: A, r: anytype, lens: [columns.len]u32) A.Error!Columns {
+    fn unpack(a: A, r: anytype, lens: [columns.len]u32) squeeze.Reader.Error!Columns {
         var out: Columns = undefined;
         inline for (columns, lens) |name, len| {
             const V = std.meta.Child(@FieldType(Columns, name));
             const column = try a.alloc(V, len);
-            r.all(V, column);
+            try r.all(V, column);
             @field(out, name) = column;
         }
         return out;
@@ -212,11 +228,17 @@ pub const Stored = struct {
         return out;
     }
 
-    /// `body` for the one instance that has it.
-    pub fn take(s: *const Stored, a: A, passing: anytype) !g.Body {
-        const out = try s.body(a);
-        if (s.passed and passing.?.last()) s.free(passing.?.a);
-        return out;
+    /// `s` was read from a file, so no instance frees it.
+    fn opens(s: *const Stored, a: A) portable.Record.Error!void {
+        _ = s.open(a) catch |err| switch (err) {
+            error.GapPassedBody => unreachable,
+            else => |e| return e,
+        };
+    }
+
+    /// The job of the one instance is done, whoever made that instance and however often.
+    pub fn leave(s: *const Stored, passing: anytype) void {
+        if (s.passed and passing.?.last()) s.free(passing.?.until.readers.a);
     }
 
     fn free(s: *const Stored, a: A) void {
@@ -245,9 +267,17 @@ pub fn declared(ts: ty.Types, q: *Worker, d: Def) !ty.Ty {
     };
 }
 
+/// What the value of the constant `d` holds, for all of its arguments.
+pub fn keeps(q: *Worker, d: Def) query.Error!query.Keeps {
+    return switch ((try graph(q, d, false)).*) {
+        .family => |f| f.body.head.keeps,
+        .fault, .refused => q.failed(d, error.GapFaultedBody),
+    };
+}
+
 /// Computes the answer of the topics `graph` and `graphInConst`.
 pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
-    if (q.reads == null) if (q.db.recordOf(d)) |record| if (Family.read(record, q.a, d.index, in_const) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(d, err)) |found| {
+    if (q.reads == null) if (q.db.recordOf(d, .graph)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
         const out = try q.a.create(Graph);
         out.* = .{ .family = found };
         return .{ .kind = .graph, .body = out, .final = true, .mapped = true };
@@ -298,8 +328,8 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates[d.crate].options.edition, checks, &children, .whole)) {
         .fault => |f| .{ .fault = f },
         .body => |b| .{ .family = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
-            .file => .{ .settles = p.a },
-            .readers => if (!in_const and try once(q, d)) .{ .once = p.a } else .stays,
+            .file => .{ .settles = p.of(d) },
+            .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d) } else .stays,
         } else .stays, a, .{ .global = ts.global }, q, b, children.items) },
     };
 }

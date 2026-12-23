@@ -12,7 +12,8 @@
 //! only what came after it. What still changes in the lower one says `changes`, and the higher one has a copy of it.
 //! An allocator becomes the one that `open` is given.
 //!
-//! The layout is the compiler's own, so the key must hold what decides it: `layout_rules` and the sources of the types.
+//! The layout is the compiler's own, so the key must hold what decides it: `layout_rules`, `fast/shape.zig` of what the
+//! root reaches, and the sources of the types.
 //! Two programs with the same key can still number their errors differently. The image has the numbers that its writer
 //! used, and another program puts its own in place.
 const std = @import("std");
@@ -26,7 +27,7 @@ const A = std.mem.Allocator;
 pub const Key = [32]u8;
 /// What decides the layout of types beside their own sources. Checked builds give some types of the standard library
 /// more fields.
-pub const layout_rules = std.fmt.comptimePrint("{s} {t} {t} {} {}", .{ builtin.zig_version_string, builtin.cpu.arch, builtin.os.tag, std.debug.runtime_safety, builtin.is_test });
+pub const layout_rules = std.fmt.comptimePrint("{s} {t} {t} {t} {} {}", .{ builtin.zig_version_string, builtin.cpu.arch, builtin.cpu.arch.endian(), builtin.os.tag, std.debug.runtime_safety, builtin.is_test });
 /// Far from where a system puts programs, stacks and heaps.
 fn baseOf(layer: comptime_int) usize {
     return 0x2000_0000_0000 + layer * 0x100_0000_0000;
@@ -264,27 +265,30 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
             const head = (@as([*]const Head, @ptrCast(@alignCast(from))) - 1)[0];
             const n = head.capacity;
             std.debug.assert(n == old.capacity());
-            const start = try w.room(@sizeOf(Head) + n, @alignOf(Head));
+            // The one block that `std.hash_map` would allocate: a map that grows frees all of it, which a
+            // checked build fills with a pattern.
+            const alignment = comptime @max(@alignOf(Head), @alignOf(K), @alignOf(V));
+            const to_keys = std.mem.alignForward(usize, @sizeOf(Head) + n, @alignOf(K));
+            const to_values = std.mem.alignForward(usize, to_keys + n * @sizeOf(K), @alignOf(V));
+            const start = try w.room(std.mem.alignForward(usize, to_values + n * @sizeOf(V), alignment), alignment);
             const metadata = start + @sizeOf(Head);
             @memcpy(w.file.bytes()[metadata..][0..n], @as([*]const u8, @ptrCast(from))[0..n]);
-            const keys = try w.column(K, head.keys[0..n], from);
-            const values = try w.column(V, head.values[0..n], from);
+            try w.column(K, start + to_keys, head.keys[0..n], from);
+            try w.column(V, start + to_values, head.values[0..n], from);
             w.view(Head, start).capacity = n;
-            w.point(start + @offsetOf(Head, "keys"), keys);
-            w.point(start + @offsetOf(Head, "values"), values);
+            w.point(start + @offsetOf(Head, "keys"), start + to_keys);
+            w.point(start + @offsetOf(Head, "values"), start + to_values);
             w.point(at + @offsetOf(T, "metadata"), metadata);
         }
 
         /// The used ones among `items`. The others are undefined and become zeros.
-        fn column(w: *W, comptime T: type, items: []const T, used: anytype) Error!usize {
-            const at = try w.room(items.len * @sizeOf(T), @alignOf(T));
-            if (@sizeOf(T) == 0) return at;
+        fn column(w: *W, comptime T: type, at: usize, items: []const T, used: anytype) Error!void {
+            if (@sizeOf(T) == 0) return;
             for (items, used, 0..) |*x, meta, i| if (meta.isUsed()) {
                 const here = at + i * @sizeOf(T);
                 w.view(T, here).* = x.*;
                 try w.later(T, here, 1);
             };
-            return at;
         }
 
         fn columns(w: *W, comptime T: type, at: usize) Error!void {
@@ -563,6 +567,8 @@ test "store.heap_image a mapped copy equals the original and can grow" {
         same: []const Value,
         open: std.ArrayList(u64) = .empty,
         nothing: []const Node = &.{},
+        tight: std.AutoHashMapUnmanaged(u8, u8) = .empty,
+        after: []const u8 = "after",
         fn call() void {}
     };
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -577,6 +583,10 @@ test "store.heap_image a mapped copy equals the original and can grow" {
     for (values, 0..) |v, i| try root.rows.append(a, .{ .id = @intCast(i), .value = v });
     try root.open.append(a, 5);
     root.inner = &root.open;
+    // A copy has no more room than it needs, so its block ends in padding.
+    var one: std.AutoHashMapUnmanaged(u8, u8) = .empty;
+    try one.put(a, 1, 1);
+    root.tight = try one.clone(a);
 
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -600,6 +610,9 @@ test "store.heap_image a mapped copy equals the original and can grow" {
         try r.open.append(r.a, 6);
         try r.rows.append(r.a, .{ .id = 9, .value = .none });
         try r.same[1].node.by.put(r.a, 100, "100");
+        // It frees the old block, which is filled with a pattern.
+        for (2..40) |i| try r.tight.put(r.a, @intCast(i), 0);
+        try t.expectEqualStrings("after", r.after);
         try t.expectEqual(5, r.open.items[0]);
         try t.expectEqual(&r.open, r.inner.?);
         // One at a time: every image has the same address.

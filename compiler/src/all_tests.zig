@@ -16,9 +16,17 @@ comptime {
     _ = @import("backend_tests/sandbox.zig");
     _ = @import("backend_tests/specialization.zig");
     _ = @import("backend_tests/targets.zig");
+    _ = @import("base/awk.zig");
+    _ = @import("base/files.zig");
+    _ = @import("base/glob.zig");
+    _ = @import("base/programs.zig");
+    _ = @import("base/regex.zig");
+    _ = @import("base/sed.zig");
+    _ = @import("base/text.zig");
     _ = @import("cas.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
+    _ = @import("cli/older.zig");
     _ = @import("cli/store_cmd.zig");
     _ = @import("cli/worker/client.zig");
     _ = @import("cli/worker/image.zig");
@@ -63,6 +71,7 @@ comptime {
     _ = @import("fast/general.zig");
     _ = @import("fast/meter.zig");
     _ = @import("fast/passing.zig");
+    _ = @import("fast/shape.zig");
     _ = @import("fast/squeeze.zig");
     _ = @import("fast/sync.zig");
     _ = @import("fast/system_exports.zig");
@@ -91,12 +100,13 @@ comptime {
     _ = @import("ladder/ledger.zig");
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
-    _ = @import("ladder/oracle.zig");
     _ = @import("ladder/outputs.zig");
     _ = @import("ladder/own_tests.zig");
     _ = @import("ladder/packages.zig");
     _ = @import("ladder/parts.zig");
     _ = @import("ladder/plan.zig");
+    _ = @import("ladder/probes.zig");
+    _ = @import("ladder/refusals.zig");
     _ = @import("ladder/reject.zig");
     _ = @import("ladder/render.zig");
     _ = @import("ladder/rows.zig");
@@ -106,14 +116,17 @@ comptime {
     _ = @import("ladder/slow.zig");
     _ = @import("ladder/steady.zig");
     _ = @import("ladder/system.zig");
+    _ = @import("ladder/together.zig");
     _ = @import("project/archives.zig");
     _ = @import("project/bodies.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/dependencies.zig");
+    _ = @import("project/faces.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/image_room.zig");
+    _ = @import("project/inputs.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/program_image.zig");
@@ -130,6 +143,7 @@ comptime {
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/passes/mod.zig");
     _ = @import("rust/body/passes/product.zig");
+    _ = @import("rust/check.zig");
     _ = @import("rust/code/arrays.zig");
     _ = @import("rust/code/atomic_test.zig");
     _ = @import("rust/code/bench.zig");
@@ -148,6 +162,7 @@ comptime {
     _ = @import("rust/code/records.zig");
     _ = @import("rust/code/scalar_eval.zig");
     _ = @import("rust/code/slices.zig");
+    _ = @import("rust/code/traces.zig");
     _ = @import("rust/code/virtual.zig");
     _ = @import("rust/code/wide.zig");
     _ = @import("rust/code/width_test.zig");
@@ -160,9 +175,11 @@ comptime {
     _ = @import("rust/flow/states.zig");
     _ = @import("rust/flow/teardown.zig");
     _ = @import("rust/flow/validate.zig");
+    _ = @import("rust/host/apple_sdk.zig");
     _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
     _ = @import("rust/host/cache.zig");
+    _ = @import("rust/host/causes.zig");
     _ = @import("rust/host/diagnostics.zig");
     _ = @import("rust/host/directives.zig");
     _ = @import("rust/host/environment.zig");
@@ -190,6 +207,7 @@ comptime {
     _ = @import("rust/items/generics.zig");
     _ = @import("rust/items/index.zig");
     _ = @import("rust/items/lower.zig");
+    _ = @import("rust/items/processor.zig");
     _ = @import("rust/items/tests.zig");
     _ = @import("rust/layout/mod.zig");
     _ = @import("rust/layout/query.zig");
@@ -199,6 +217,7 @@ comptime {
     _ = @import("rust/map.zig");
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
+    _ = @import("rust/mono/mod.zig");
     _ = @import("rust/mono/native.zig");
     _ = @import("rust/mono/sections.zig");
     _ = @import("rust/mono/symbols.zig");
@@ -248,6 +267,7 @@ comptime {
     _ = @import("rust/package/workspace.zig");
     _ = @import("rust/paths.zig");
     _ = @import("rust/probe.zig");
+    _ = @import("rust/rustc.zig");
     _ = @import("rust/scratch.zig");
     _ = @import("rust/session.zig");
     _ = @import("rust/symbols.zig");
@@ -263,6 +283,7 @@ comptime {
     _ = @import("rust/syntax/tokens.zig");
     _ = @import("rust/syntax/tree.zig");
     _ = @import("rust/syntax/types.zig");
+    _ = @import("rust/tests/asked.zig");
     _ = @import("rust/tests/body/associated.zig");
     _ = @import("rust/tests/body/builtin.zig");
     _ = @import("rust/tests/body/calls.zig");
@@ -281,6 +302,7 @@ comptime {
     _ = @import("rust/tests/effects.zig");
     _ = @import("rust/tests/flow.zig");
     _ = @import("rust/tests/flow/adjust.zig");
+    _ = @import("rust/tests/flow/constant.zig");
     _ = @import("rust/tests/flow/drops.zig");
     _ = @import("rust/tests/flow/facts.zig");
     _ = @import("rust/tests/flow/format.zig");
@@ -301,8 +323,10 @@ comptime {
     _ = @import("rust/tests/mono/coerce.zig");
     _ = @import("rust/tests/mono/coroutine.zig");
     _ = @import("rust/tests/mono/dispatch.zig");
+    _ = @import("rust/tests/mono/intel.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/record.zig");
+    _ = @import("rust/tests/mono/values.zig");
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/portable.zig");
@@ -321,7 +345,9 @@ comptime {
     _ = @import("rust/tests/unions.zig");
     _ = @import("rust/tests/unwinding.zig");
     _ = @import("rust/tests/witness.zig");
+    _ = @import("rust/tests/world.zig");
     _ = @import("rust/types/cache.zig");
+    _ = @import("rust/types/digest.zig");
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
     _ = @import("rust/types/learned.zig");
@@ -333,6 +359,7 @@ comptime {
     _ = @import("rust/types/solve/integer.zig");
     _ = @import("rust/types/solve/world.zig");
     _ = @import("rust/types/ty.zig");
+    _ = @import("rust/world/symbols.zig");
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");
     _ = @import("store/dense.zig");

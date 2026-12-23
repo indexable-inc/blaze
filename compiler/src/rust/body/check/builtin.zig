@@ -81,6 +81,9 @@ fn operand(c: anytype, reg: anytype, e: h.Expr, use: enum { input, place }) !reg
     const own = c.expr_ty[@backingInt(e)];
     const v = try registers.value(c, if (use == .input) try passed(c, own) else own);
     try registers.takes(c.q.text(reg.name), reg.explicit, v);
+    if (registers.feature(c.q.text(reg.name), reg.explicit, v)) |x| {
+        if (!@import("../../items/processor.zig").has(c.q, c.b.owner, x)) return error.AssemblyTargetFeature;
+    }
     return v;
 }
 

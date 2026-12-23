@@ -18,7 +18,7 @@ const records = @import("records.zig");
 const abi = @import("abi.zig");
 const Shape = @import("../types/select.zig").Shape;
 const A = std.mem.Allocator;
-const Key = struct { source: ty.Ty, interface: ty.Ty };
+pub const Key = struct { source: ty.Ty, interface: ty.Ty };
 pub const Method = struct {
     interface: ty.Ty,
     index: u32,
@@ -314,8 +314,8 @@ pub const Loaded = struct {
         return found;
     }
     pub fn of(self: *const Loaded, meta: mem.Pointer) !View {
-        if (meta.offset != 0) return error.InvalidVtable;
-        return self.tables.get(meta.id) orelse error.InvalidVtable;
+        if (meta.offset != 0) return error.NotAVtable;
+        return self.tables.get(meta.id) orelse error.NotAVtable;
     }
     fn select(self: *Loaded, ts: ty.Types, m: Method, ptr: mem.Pointer, meta: mem.Pointer) !Entry {
         const v = try self.of(meta);

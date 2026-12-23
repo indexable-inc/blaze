@@ -37,7 +37,7 @@ pub const Enum = struct {
         for (adt.variants, variants) |variant, *types| {
             if (variant.discriminant == .explicit) explicit = true;
             const elems = try cache.arena.alloc(ty.Ty, variant.fields.len);
-            for (variant.fields, elems) |id, *out| out.* = try @import("../types/fold.zig").eraseAll(ts, try cache.fieldType(id, a.args));
+            for (variant.fields, elems) |id, *out| out.* = try @import("../types/fold.zig").forCode(ts, try cache.fieldType(id, a.args));
             types.* = elems;
         }
         var result: Enum = .{ .count = @intCast(variants.len), .variants = variants, .info = try cache.get(t) };
@@ -71,80 +71,80 @@ pub const Enum = struct {
         if (result.memory) result.payload = null;
         return result;
     }
-    pub fn words(e: Enum) u2 {
+    pub fn words(e: *const Enum) u2 {
         return if (e.info.tag == .direct and e.payload != null) 2 else 1;
     }
     /// All its bytes are one integer or pointer: the tag of an enum without fields, or a payload with a niche.
-    pub fn scalar(e: Enum) bool {
+    pub fn scalar(e: *const Enum) bool {
         return !e.memory and e.info.size != 0 and switch (e.info.tag) {
             .direct => e.payload == null,
             .niche => e.payload != null,
             .none, .single => false,
         };
     }
-    pub fn elem(e: Enum) ty.Ty {
+    pub fn elem(e: *const Enum) ty.Ty {
         return e.variants[e.payload.?][0];
     }
     /// Register word of a field, for an enum in registers.
-    pub fn field(e: Enum, variant: ?u32, f: @FieldType(g.Projection, "field")) !u32 {
+    pub fn field(e: *const Enum, variant: ?u32, f: @FieldType(g.Projection, "field")) !u32 {
         _ = try e.fieldOffset(variant, f);
         if (variant.? != e.payload) return error.InvalidField;
         return e.words() - 1;
     }
-    pub fn fieldOffset(e: Enum, variant: ?u32, f: @FieldType(g.Projection, "field")) !u64 {
+    pub fn fieldOffset(e: *const Enum, variant: ?u32, f: @FieldType(g.Projection, "field")) !u64 {
         const index = variant orelse return error.MissingDowncast;
         if (index >= e.count or f.index >= e.variants[index].len or e.variants[index][f.index] != f.ty) return error.InvalidField;
         return e.offset(index, f.index);
     }
-    fn offset(e: Enum, variant: u32, index: u32) u64 {
+    fn offset(e: *const Enum, variant: u32, index: u32) u64 {
         return e.info.variants[variant].offsets[index];
     }
     /// The declared value of a variant, as a sign-extended bit pattern.
-    pub fn value(e: Enum, index: u128) !u128 {
+    pub fn value(e: *const Enum, index: u128) !u128 {
         if (index >= e.count) return error.InvalidVariant;
         return if (e.values.len == 0) index else @bitCast(e.values[@intCast(index)]);
     }
     /// The variant that `value` gives these bits.
-    pub fn variantOf(e: Enum, bits: u128) !u32 {
+    pub fn variantOf(e: *const Enum, bits: u128) !u32 {
         if (e.values.len == 0) return if (bits < e.count) @intCast(bits) else error.InvalidDiscriminant;
         for (e.values, 0..) |v, i| if (@as(u128, @bitCast(v)) == bits) return @intCast(i);
         return error.InvalidDiscriminant;
     }
     /// Whether the tag's bytes sign-extend to the declared values.
-    pub fn signed(e: Enum) bool {
+    pub fn signed(e: *const Enum) bool {
         for (e.values) |v| if (v < 0) return true;
         return false;
     }
     /// The tag's bytes. An enum with one possible variant has none.
-    pub fn tagBytes(e: Enum) ?struct { offset: u32, size: u8 } {
+    pub fn tagBytes(e: *const Enum) ?struct { offset: u32, size: u8 } {
         return switch (e.info.tag) {
             .direct => |w| .{ .offset = 0, .size = w },
             .niche => |n| .{ .offset = @intCast(n.offset), .size = n.width },
             .none, .single => null,
         };
     }
-    fn tagHome(e: Enum, base: V) places.Home {
+    fn tagHome(e: *const Enum, base: V) places.Home {
         const at = e.tagBytes();
         return .{ .base = base, .offset = if (at) |x| x.offset else 0, .size = if (at) |x| x.size else 0 };
     }
     /// The halves of a tag of sixteen bytes. Such an enum is always in memory: its payload is no register word.
-    fn wideTag(e: Enum, base: V) [2]places.Home {
+    fn wideTag(e: *const Enum, base: V) [2]places.Home {
         const at = e.tagHome(base);
         return .{ .{ .base = base, .offset = at.offset, .size = 8 }, .{ .base = base, .offset = at.offset + 8, .size = 8 } };
     }
-    fn tagWidth(e: Enum) u8 {
+    fn tagWidth(e: *const Enum) u8 {
         return if (e.tagBytes()) |at| at.size else 0;
     }
     /// Where a register word lives in memory: the tag first, then the payload.
     /// An untagged enum has only its payload.
-    pub fn wordHome(e: Enum, base: V, word: u1) places.Home {
+    pub fn wordHome(e: *const Enum, base: V, word: u1) places.Home {
         const tag = e.tagWidth();
         if (word == 0 and tag != 0) return .{ .base = base, .size = tag };
         return .{ .base = base, .offset = if (e.payload) |p| @intCast(e.offset(p, 0)) else 0, .size = e.elem_width };
     }
     /// The tag's bits, or null when the variant has none: it holds the niche, or no value of it can exist
     /// and the layout left it out. Code that builds the latter is never reached.
-    fn encoded(e: Enum, index: u32) !?u128 {
+    fn encoded(e: *const Enum, index: u32) !?u128 {
         if (index >= e.count) return error.InvalidVariant;
         return switch (e.info.tag) {
             .direct => |w| try e.value(index) & layout.mask(w),
@@ -152,7 +152,7 @@ pub const Enum = struct {
             .niche => |n| if (index == n.payload or index < n.first or index > n.last) null else (n.value +% (index - n.first)) & layout.mask(n.width),
         };
     }
-    fn fields(e: Enum, ts: ty.Types, t: ty.Ty, body: *const g.Body, ag: @FieldType(g.Rvalue, "aggregate")) ![]const g.Operand {
+    fn fields(e: *const Enum, ts: ty.Types, t: ty.Ty, body: *const g.Body, ag: @FieldType(g.Rvalue, "aggregate")) ![]const g.Operand {
         if (ag.kind != .adt) return error.InvalidEnum;
         const a = ag.kind.adt;
         const def = ts.get(t).adt;
@@ -164,7 +164,7 @@ pub const Enum = struct {
 };
 
 pub fn get(table: ?*const records.Table, t: ty.Ty) !*const Enum {
-    return if ((try records.lookup(table, t)).enumeration) |*e| e else error.ExpectedEnum;
+    return if ((try records.lookup(table, t)).enumeration) |e| e else error.ExpectedEnum;
 }
 /// The place whose discriminant a switch over variants compares.
 pub fn subject(body: *const g.Body, block: g.BlockInfo, tag: g.Operand) !g.Place {
@@ -181,11 +181,11 @@ pub fn subject(body: *const g.Body, block: g.BlockInfo, tag: g.Operand) !g.Place
     }
     return error.InvalidVariantSwitch;
 }
-pub fn load(c: *C, e: Enum, base: V) !values.Pair {
+pub fn load(c: *C, e: *const Enum, base: V) !values.Pair {
     if (e.info.size == 0) return .{ .lo = try c.b.constU64(0), .hi = ssa.NONE };
     return .{ .lo = try e.wordHome(base, 0).load(c.b), .hi = if (e.words() == 2) try e.wordHome(base, 1).load(c.b) else ssa.NONE };
 }
-pub fn store(c: *C, e: Enum, base: V, parts: values.Pair) !void {
+pub fn store(c: *C, e: *const Enum, base: V, parts: values.Pair) !void {
     if (e.info.size == 0) return;
     try e.wordHome(base, 0).store(c.b, parts.lo);
     if (e.words() == 2) try e.wordHome(base, 1).store(c.b, parts.hi);
@@ -202,7 +202,7 @@ pub fn set(c: *C, dest: places.Slot, index: u32) !void {
     if (e.memory or dest.projected()) return e.tagHome(try dest.address(c)).store(c.b, v);
     try c.write(dest.id, v);
 }
-pub fn assign(c: *C, dest: places.Slot, e: Enum, r: g.Rvalue) !void {
+pub fn assign(c: *C, dest: places.Slot, e: *const Enum, r: g.Rvalue) !void {
     switch (r) {
         .aggregate => |ag| {
             const ops = try e.fields(c.ts, dest.t, c.body, ag);
@@ -276,7 +276,7 @@ pub fn evalSet(frame: *eval.Frame, dest: eval.Slot, index: u32) !void {
     const home = e.tagHome(ssa.NONE);
     try frame.mem.write(try frame.mem.offset(dest.address, home.offset), home.size, dest.by(home.size), bits);
 }
-pub fn evalAggregate(frame: *eval.Frame, dest: eval.Slot, e: Enum, ag: @FieldType(g.Rvalue, "aggregate")) !void {
+pub fn evalAggregate(frame: *eval.Frame, dest: eval.Slot, e: *const Enum, ag: @FieldType(g.Rvalue, "aggregate")) !void {
     _ = try e.fields(frame.ts, dest.t, frame.body, ag);
     const variant = ag.kind.adt.variant;
     if (e.info.size != 0) try records.evalFields(frame, dest, ag.fields, e.variants[variant], e.info.variants[variant].offsets);

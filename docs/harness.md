@@ -81,7 +81,7 @@ For a CI failure, the last line of the harness step lists which scripts failed.
 | Workflow | When | What runs |
 |---|---|---|
 | `ci.yml` | every pull request and push to main | the native compiler's full test suite on macOS arm64, Linux arm64, Linux x86-64 and Windows x86-64, and `zig fmt --check` |
-| `ecosystem.yml` | daily, on release tags, and when `ci/` changes | `ci/ecosystem.sh`: open-source projects from `ci/ecosystem.json`, built and run by the released Rust compiler |
+| `ecosystem.yml` | daily, on release tags, and when `ci/` changes | `dev ecosystem`: open-source projects from `ci/ecosystem.json`, built and run by the released Rust compiler |
 | `release.yaml`, `site.yaml`, `lean.yaml` | switched off in the repository settings | the older Rust compiler's release, the site, the Lean proofs |
 
 `ci` is the one check the `main` ruleset requires: it passes when every system passed. Admins can
@@ -89,7 +89,7 @@ merge without it. Both workflows run the same commands you run locally:
 
 ```sh
 (cd compiler && zig build test --summary all && zig fmt --check .)
-ci/ecosystem.sh ripgrep     # one project, with the released `blaze` on PATH
+dev ecosystem ripgrep       # one project, with the released `blaze` on PATH
 ```
 
 `.github/actions/zig` installs Zig, checked against its SHA-256. It is the only place that names

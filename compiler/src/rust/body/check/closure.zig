@@ -127,6 +127,14 @@ pub const Scope = struct {
     }
 };
 
+/// How many references `whole` starts with.
+fn references(c: anytype, whole: T) usize {
+    var at = c.table.shallow(whole);
+    var n: usize = 0;
+    while (c.ts.tag(at) == .ref) : (n += 1) at = c.table.shallow(c.ts.field(at, .ref, .ty));
+    return n;
+}
+
 fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, out: *t.Closure, around: ?*std.ArrayList(Use)) anyerror!void {
     if (s.uses.items.len != 0) try c.lambda.mentioned.put(c.a, x.def, {});
     const edition = c.b.editionAt(c.b.expr_origins[@backingInt(e)]);
@@ -152,6 +160,8 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         var raw = false;
         // An impl of `Deref` or `Index` borrows what it is called on, and gives no place inside it.
         var called = false;
+        // Before 2021 a closure captures each variable that it names, also where nothing reads it.
+        if (!precise and use.nested == null) try places.record(c, id, out, .shared, x.by_move);
         if (use.nested) |inner| {
             // Constructing the inner closure consumes its final captures,
             // regardless of how often its body uses the same place.
@@ -227,11 +237,18 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         const last = s.chain.items[use.start];
         var borrow = changes.borrows.get(last);
         var follows: usize = if (changes.derefs.get(last)) |d| d.n else 0;
-        // A cast from a reference to a pointer lends what the reference points at.
+        if (changes.derefs.get(last)) |d| if (!d.open) {
+            called = true;
+        };
+        // A cast from a reference lends what the reference points at. `lateCasts` writes the steps, and has not run yet.
         if (follows == 0 and borrow == null and c.ts.tag(base) == .ref) if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
             .cast => |as| switch (c.ts.get(c.table.shallow(c.expr_ty[@backingInt(parent)]))) {
                 .ptr => |to| if (as.value == last) {
                     follows = 1;
+                    borrow = to.mutability;
+                },
+                .ref => |to| if (as.value == last) {
+                    follows = 1 + (references(c, base) -| references(c, c.expr_ty[@backingInt(parent)]));
                     borrow = to.mutability;
                 },
                 else => {},
@@ -467,6 +484,57 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     return result;
 }
 
+/// The type of a closure stands for its signature and captures without showing them, so inference finds no circle through
+/// it: `g(|_| {})` with `F: FnOnce(Option<F>)`. Whoever reads the body's types goes round without end.
+pub fn finite(c: anytype) !void {
+    if (c.lambda.closures.items.len == 0) return;
+    var w: Circles(@TypeOf(c)) = .{ .c = c };
+    defer w.met.deinit(c.a);
+    for (c.lambda.closures.items) |*cl| try w.inside(cl);
+}
+
+fn Circles(comptime C: type) type {
+    return struct {
+        const W = @This();
+        c: C,
+        /// Whether what a type holds is still being walked.
+        met: IdMap(T, bool) = .empty,
+        /// The closure that the walk is in.
+        now: ?struct { cl: *const t.Closure, code: t.Code } = null,
+
+        fn inside(w: *W, cl: *const t.Closure) anyerror!void {
+            const around = w.now;
+            defer w.now = around;
+            w.now = .{ .cl = cl, .code = .closure_in_itself };
+            for ([_]T{ cl.signature.sig, cl.resume_ty, cl.yield_ty, cl.return_ty }) |x| _ = try w.visit(x);
+            w.now.?.code = .mismatched_types;
+            for (cl.captures) |cap| _ = try w.visit(cap.ty);
+        }
+        pub fn visit(w: *W, x: T) anyerror!T {
+            const seen = try w.met.getOrPut(w.c.a, x);
+            if (seen.found_existing) {
+                if (!seen.value_ptr.*) return x;
+                const now = w.now.?;
+                for (w.c.b.exprs, 0..) |node, e| if (node == .closure and node.closure.def == now.cl.def) return w.c.fault(@fromBackingInt(@as(u32, @intCast(e))), now.code, x, .err);
+                return error.UnknownClosure;
+            }
+            seen.value_ptr.* = true;
+            switch (w.c.ts.get(x)) {
+                inline .closure, .coroutine_closure => |of| if (w.c.lambda.index.get(of.def)) |i| try w.inside(&w.c.lambda.closures.items[i]),
+                // The future of an async closure has the closure's name.
+                .coroutine => |of| if (w.c.lambda.index.get(of.def)) |i| {
+                    const cl = &w.c.lambda.closures.items[i];
+                    try w.inside(if (cl.task.len != 0) &cl.task[0] else cl);
+                },
+                else => {},
+            }
+            _ = try fold.mapChildren(w.c.ts, x, w);
+            w.met.getPtr(x).?.* = false;
+            return x;
+        }
+    };
+}
+
 /// What the closure's place asked for decides its kind, so the use that needs more is wrong, not the closure.
 fn permitted(c: anytype, s: *const Scope, asked: ?ty.ClosureKind, out: *const t.Closure) !void {
     if (@backingInt(out.kind) <= @backingInt(asked orelse return)) return;
@@ -602,16 +670,22 @@ fn attempt(c: anytype, s: anytype, pred: T, quantified: bool) anyerror!?Result {
     const cl = try c.lambda.get(c.ts.field(b.self, .closure, .def));
     if (@backingInt(cl.kind) > @backingInt(b.kind)) return solve.no(pred);
     const sig = c.ts.items(c.ts.field(cl.signature.sig, .sig, .tys));
-    const input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
+    var input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
     // Regions are erased here, so generality is a fact of the closure.
     if (quantified and cl.signature.regions == 0 and try erasedRegions(c.ts, input) != 0) return solve.no(pred);
     const args = try s.normalize(&b.input);
     if (args.status != .yes) return args;
+    // A variable of the closure's signature can stand for a type that names a projection, as the goal can.
+    const own = try s.normalize(&input);
+    if (own.status != .yes) return own;
     if (!try eq(&c.table, b.input, input)) return solve.no(pred);
     if (b.output) |*v| {
         const out = try s.normalize(v);
         if (out.status != .yes) return out;
-        if (!try eq(&c.table, v.*, sig[sig.len - 1].term())) return solve.no(pred);
+        var result = sig[sig.len - 1].term();
+        const made = try s.normalize(&result);
+        if (made.status != .yes) return made;
+        if (!try eq(&c.table, v.*, result)) return solve.no(pred);
     }
     return if (cl.known == .signature and b.kind != .fn_once) solve.ambiguous else solve.yes;
 }
@@ -815,7 +889,7 @@ pub fn copied(c: anytype, raw: T) anyerror!bool {
         .yes => true,
         .no => false,
         .ambiguous => if (c.lambda.ended and (try c.table.resolve(value)).isLocal()) false else error.UnresolvedCapture,
-        .overflow => error.ObligationOverflow,
+        .overflow => c.endless(.endless_goal, goal),
     };
 }
 

@@ -443,6 +443,17 @@ fn panicsWithOther(c: anytype, t: *const typed.Typed, n: hir.Node) !bool {
     return shown != .ref or shown.ref.ty != ty.Term.prim(.str);
 }
 
+/// Whether a constant may call `callee`, if that is a closure of this body.
+fn constClosure(ts: ty.Types, t: *const typed.Typed, callee: ty.Ty) !bool {
+    const def = switch (ts.get(callee)) {
+        .ref => |r| return constClosure(ts, t, r.ty),
+        inline .closure, .coroutine_closure => |x| x.def,
+        else => return true,
+    };
+    for (t.closures) |closure| if (closure.def == def) return closure.signature.constness == .const_;
+    return error.GapConstClosure;
+}
+
 fn constCall(c: anytype, resolution: typed.Resolution) !bool {
     if (comptime !@hasField(@TypeOf(c.*), "table")) return false;
     if (resolution != .item) return false;
@@ -493,7 +504,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
             .not => if (!try constCall(c, t.resolution[i])) return fault,
             .maybe => return error.ConditionalConst,
             .const_ => if (try panicsWithOther(c, t, n)) return fault,
-        };
+        } else if (n == .call and !try constClosure(ts, t, adjusted(t, n.call.callee))) return fault;
         switch (n) {
             .closure => {},
             .path => if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {
@@ -533,6 +544,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
     return null;
 }
 
+/// Whether the body may name each item that it names.
 fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
     for (b.exprs, 0..) |n, i| {
         const r = t.resolution[i];
@@ -557,7 +569,14 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 continue;
             },
             .method => if (r == .item) r.item.def else return error.MethodVisibility,
-            .path => |p| if (p.rest.len != 0 and r == .item) r.item.def else continue,
+            .path => |p| if (p.rest.len != 0 and r == .item) blk: {
+                // What a trait's impl gives a pattern (`compared` in `check/mod.zig`) is as visible as the trait, which found it.
+                if (comptime @hasDecl(@TypeOf(q.*), "impl")) if (q.kind(r.item.def) == .assoc_const) {
+                    const owner = q.parent(r.item.def) orelse return error.MissingAssociatedOwner;
+                    if (q.kind(owner) == .impl and (try q.impl(owner)).trait != null) continue;
+                };
+                break :blk r.item.def;
+            } else continue,
             else => continue,
         };
         if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_item };
@@ -585,8 +604,8 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
         if (around.empty()) return fault;
         if (try safety(a, ts, q, b, t, around)) |inside| return inside;
     }
-    if (comptime @hasField(std.meta.Child(@TypeOf(c)), "edition")) {
-        if (c.edition == .blaze) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
+    if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {
+        if (b.edition == .blaze) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
     }
     const const_body = if (sig != null) try @import("../../types/solve/builtin.zig").constBody(q, b.owner) else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     // The attribute marks a body the const evaluator replaces.

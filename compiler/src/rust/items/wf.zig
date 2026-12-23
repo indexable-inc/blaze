@@ -9,7 +9,8 @@ const fold = @import("../types/fold.zig");
 const infer = @import("../types/infer.zig");
 const solve = @import("../types/solve/root.zig");
 const outlives = @import("../types/outlives.zig");
-const Def = @import("../ids.zig").Def;
+const ids = @import("../ids.zig");
+const Def = ids.Def;
 const propagate = @import("coherence.zig").propagate;
 const hasAttribute = @import("data.zig").hasAttribute;
 const Term = ty.Term;
@@ -88,6 +89,45 @@ pub fn unexpanded(q: anytype, ts: ty.Types, goal: Term) !bool {
     return walk.found;
 }
 
+/// Whether a value of `t` holds a reference, a string or a slice by its own shape. The library lets those be constant
+/// parameters only under `unsized_const_params`. An impl promises it for a named type.
+pub fn unsizes(ts: ty.Types, t: Term) bool {
+    return switch (ts.get(t)) {
+        .ref, .slice => true,
+        .prim => |x| x == .str,
+        .array => |x| unsizes(ts, x.elem),
+        .tuple => |x| for (ts.items(x.elems)) |e| {
+            if (unsizes(ts, e.term())) break true;
+        } else false,
+        else => false,
+    };
+}
+
+/// Whether `t`, which has no lifetimes, implements the trait `tr` without parameters under the clauses `env`, as `crate` sees
+/// the impls.
+pub fn implemented(q: anytype, a: std.mem.Allocator, ts: ty.Types, crate: ids.Crate, env: Term, tr: Def, t: Term) !bool {
+    var table: infer.Table = .init(a, ts, crate);
+    table.erased = true;
+    var solver = solve.Solver(@TypeOf(q)).init(q, &table, try q.memory(), env);
+    return switch ((try solver.prove(try ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = .not } }))).status) {
+        .yes => true,
+        .no => if (try unexpanded(q, ts, t)) error.GapUnexpandedMacro else false,
+        .ambiguous, .overflow => error.GapUndecidedTrait,
+    };
+}
+
+/// What the projection `t` stands for under the clauses of item `d`, without lifetimes.
+pub fn standsFor(q: anytype, a: std.mem.Allocator, ts: ty.Types, d: Def, t: Term) !Term {
+    var c: Checker(@TypeOf(q), void) = .{ .q = q, .a = a, .owner = d, .at = d, .body = {}, .ts = ts };
+    try c.enter(d);
+    var table: infer.Table = .init(c.a, c.ts, d.owner());
+    table.erased = true;
+    var solver = solve.Solver(@TypeOf(q)).init(q, &table, try q.memory(), c.env);
+    var out = try fold.eraseFree(c.ts, t);
+    if ((try solver.normalize(&out)).status != .yes) return error.GapUnnormalizedAlias;
+    return out;
+}
+
 /// `Body` is void for an item, or the check of a body, whose table knows its closures.
 fn Checker(comptime Q: type, comptime Body: type) type {
     return struct {
@@ -105,6 +145,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         ts: ty.Types = undefined,
         env: Term = .no_args,
         refused: bool = false,
+        /// What a trait goal that fails is called.
+        code: []const u8 = "E0277",
         /// The impl that holds the item. It exists, whatever a more special one would say.
         header: Term = .err,
         within: Def = .none,
@@ -119,6 +161,9 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const d = c.owner;
             switch (q.kind(d)) {
                 .struct_, .union_, .enum_, .impl, .trait, .fn_, .assoc_fn, .const_, .assoc_const, .static, .opaque_type => {},
+                .type_alias, .assoc_type => if (for ((try q.generics(d)).own) |p| {
+                    if (p.sort == .const_) break false;
+                } else true) return,
                 else => return,
             }
             var local: ty.Types.Local = undefined;
@@ -129,6 +174,9 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 if (tr.polarity == .negative) return;
             };
             try c.enter(d);
+            for ((try q.generics(d)).own) |p| if (p.sort == .const_) try c.parameter(p.def);
+            // What an alias names is judged where it is used.
+            if (q.kind(d) == .type_alias or q.kind(d) == .assoc_type) return;
             for (try q.predicates(d)) |p| try c.predicate(p);
             switch (q.kind(d)) {
                 .struct_, .union_, .enum_ => try c.fields(),
@@ -148,6 +196,37 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 },
                 else => unreachable,
             }
+        }
+
+        /// The type of a constant parameter: which types can have one depends on the features of the crate.
+        fn parameter(c: *Self, p: Def) !void {
+            const q = c.q;
+            const at = c.at;
+            defer c.at = at;
+            c.at = p;
+            const t = try fold.eraseFree(c.ts, try q.typeOf(p));
+            const flags = c.ts.flags(t);
+            // `Self` is the one name in it that can hide a parameter.
+            if (flags.has_param and !try q.enables(c.owner, "generic_const_parameter_types")) return c.refuse("E0770");
+            const some = (try q.enables(c.owner, "adt_const_params")) or try q.enables(c.owner, "min_adt_const_params");
+            if (!some) return switch (c.ts.get(t)) {
+                .prim => |x| switch (x) {
+                    .str, .never, .f16, .f32, .f64, .f128 => c.refuse("a constant parameter of this type"),
+                    .bool, .char, .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => {},
+                },
+                .arbitrary_int, .err => {},
+                else => c.refuse("a constant parameter of this type"),
+            };
+            const tr = q.lang(.const_param_ty) orelse return;
+            if (!try q.enables(c.owner, "unsized_const_params") and unsizes(c.ts, t)) return c.refuse("E0658");
+            c.code = "E0741";
+            defer c.code = "E0277";
+            try c.prove(try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try c.ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = .not } }));
+        }
+        fn refuse(c: *Self, text: []const u8) !void {
+            c.refused = true;
+            const err = c.q.report(c.at, .wrong, text);
+            if (err != error.Reported) return err;
         }
 
         /// What `d` may assume: its clauses, its parents' and, in a trait, `Self: Trait`.
@@ -216,6 +295,11 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const sig = c.ts.get(try fold.eraseFree(c.ts, try fold.open(c.ts, s.sig, try c.ts.list(regions)))).sig;
             const tys = c.ts.items(sig.tys);
             for (tys) |t| try c.type_(t.term());
+            if (s.has_self) if (try @import("receiver.zig").refused(c.q, c.a, c.ts, c.env, c.owner, .{ .crate = c.owner.crate, .index = 0 })) |code| {
+                c.refused = true;
+                const err = c.q.report(c.at, .wrong, code);
+                if (err != error.Reported) return err;
+            };
             const foreign = if (c.q.parent(c.owner)) |p| c.q.kind(p) == .foreign_mod else false;
             const body = c.q.node(c.owner).item_fn.body != .none;
             // Without a body nothing passes the values yet.
@@ -248,7 +332,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 c.at = own;
                 const identity = c.ts.items(try fold.eraseFree(c.ts, try q.identity(own)));
                 const all = try solve.concat(c.ts, c.ts.items(args), identity[identity.len - count ..]);
-                try c.associated(decl, all, try fold.eraseFree(c.ts, try q.typeOf(own)));
+                const value = try fold.eraseFree(c.ts, try q.typeOf(own));
+                if (try c.ends(value)) try c.associated(decl, all, value);
             }
         }
 
@@ -263,6 +348,23 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 if (c.q.node(decl).item_type.ty == .none) continue;
                 try c.associated(decl, try fold.erase(c.ts, try c.q.identity(decl)), try fold.eraseFree(c.ts, try c.q.typeOf(decl)));
             }
+        }
+
+        /// Whether the value of an associated type is a type: one that leads back to itself is none.
+        fn ends(c: *Self, value: Term) !bool {
+            if (!c.ts.flags(value).has_alias or c.ts.flags(value).has_err) return true;
+            var table: infer.Table = .init(c.a, c.ts, c.owner.owner());
+            table.erased = true;
+            var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env);
+            var t = value;
+            switch ((try solver.normalize(&t)).status) {
+                // For a `no` the value names something that breaks a bound, and `associated` says which.
+                .yes, .no => return true,
+                .overflow => {},
+                .ambiguous => if (solver.cycles == 0) return error.GapWellFormedAmbiguous,
+            }
+            try c.refuse("E0275");
+            return false;
         }
 
         /// `value` stands for `decl<args>`, so it needs what the trait promises about it.
@@ -451,14 +553,12 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 .yes => return,
                 .no => switch (c.ts.tag(goal)) {
                     .is_projection => "E0271",
-                    else => "E0277",
+                    else => c.code,
                 },
                 .ambiguous => return error.GapWellFormedAmbiguous,
                 .overflow => "E0275",
             };
-            c.refused = true;
-            const err = c.q.report(c.at, .wrong, text);
-            if (err != error.Reported) return err;
+            try c.refuse(text);
         }
     };
 }

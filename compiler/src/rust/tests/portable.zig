@@ -45,6 +45,7 @@ const middle =
     \\pub fn calls<F: Fn(i32) -> i32>(f: F) -> i32 { let g = move |x: i32| f(x); g(3) }
     \\pub fn sides<S: Shape>(_: &S) -> usize { S::SIDES }
     \\pub fn nested(n: i32) -> usize { let _k = calls::<fn(i32) -> i32>; let _s = Square { side: n, held: Option::Some(n) }; sides(&_s) }
+    \\const LEN: usize = 3; pub fn row(n: i32) -> [i32; LEN] { [n, n, n] }
     \\pub fn text() -> &'static str { const { NAMES[0].1 } }
 ;
 

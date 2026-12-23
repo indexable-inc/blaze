@@ -10,7 +10,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 
 /// What a lane answers. `scripts.zig` writes it.
-const Refusal = struct { id: S, script: S, err: S, detail: S };
+const Refusal = host.images.Refusal;
 const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent = .{} };
 
 /// Nanoseconds in the lanes, and of processor time: for scripts that of every process that was waited for.
@@ -69,6 +69,8 @@ pub const Queue = struct {
     store: host.images.Store,
     /// How many roots the run is for.
     roots: usize,
+    /// The run is for another system than this one, whose outputs the mark counts.
+    abroad: bool = false,
     unplanned: usize = 0,
     /// By what a script is before any script ran: its sources and those of all that it needs. Two of these can still
     /// be one program, which the lanes find out.
@@ -289,9 +291,9 @@ pub const Queue = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        if (try host.images.Store.open(a, q.io, store.home)) |b| if (b.count > store.count) {
+        if (try host.images.Store.open(a, q.io, store.home)) |b| if (q.abroad or b.count > store.count) {
             // A finished run over as many roots knows better than a mark that counts what readers no longer take.
-            if (over and store.roots >= b.roots and std.mem.eql(u8, try b.makers(a), try store.makers(a))) return store.commit(a);
+            if (!q.abroad and over and store.roots >= b.roots and std.mem.eql(u8, try b.makers(a), try store.makers(a))) return store.commit(a);
             if (std.mem.eql(u8, try b.makers(a), try store.makers(a))) return;
             if (over) try q.w.print("readers keep the {d} outputs of tools {s}: this run has {d}. Run it with the roots of the larger run (--all).\n", .{ b.count, b.tools[0..8], store.count });
             return;
@@ -392,5 +394,27 @@ test "rust.session a script runs once for each thing that it is told, and for ea
     units[1].run_env = &.{.{ .name = "TARGET", .value = "there" }};
     try q.add(a, &cache, "other system", .{}, &units, &.{ false, true }, false);
     try t.expectEqual(5, q.items.count());
+    try t.expectEqualStrings("", said.written());
+}
+
+test "rust.session a run for another system leaves the mark that readers of this one follow" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = host.images.Store{ .io = t.io, .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .tools = &@as([64]u8, @splat('2')) };
+    var said = Io.Writer.Allocating.init(a);
+    var q = Queue{ .a = a, .io = t.io, .w = &said.writer, .store = store, .roots = 300 };
+    try q.ran.put(a, "here", false);
+    try q.commit(true);
+    const mark = (try host.images.Store.open(a, t.io, store.home)).?;
+    try t.expectEqual(300, mark.roots);
+    try q.ran.put(a, "there", false);
+    q.abroad = true;
+    q.roots = 5000;
+    try q.commit(true);
+    try t.expectEqualDeep(mark, (try host.images.Store.open(a, t.io, store.home)).?);
     try t.expectEqualStrings("", said.written());
 }

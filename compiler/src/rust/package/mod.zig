@@ -40,6 +40,7 @@ pub const Cache = struct {
     headers: std.StringHashMapUnmanaged([]const index.Record) = .empty,
     missing: std.StringHashMapUnmanaged(void) = .empty,
     last_missing: ?S = null,
+    together: ?*const m.Together = null,
     /// What `error.VersionConflict` is about.
     clash: S = "",
     sources: std.StringHashMapUnmanaged(m.Package) = .empty,
@@ -138,6 +139,7 @@ fn readLock(a: A, io: std.Io, dir: S) !Lock {
     return Lock.parse(a, src);
 }
 pub const Options = m.Options;
+pub const Together = m.Together;
 pub const resolve = solver.resolve;
 /// Borrows immutable sources and options. Unit emission can move across
 /// workers without retaining solver scratch.
@@ -158,7 +160,7 @@ pub fn workspaceDir(a: A, c: *Cache, dir: S) !S {
 fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
     const w = try readWorkspace(a, c, dir);
-    const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
+    const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .together = c.together, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
     c.clash = "";
     if (w.profile.len != 0) for (nodes) |*n| {
         n.checks = try @import("profile.zig").of(w.profile, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));
@@ -184,7 +186,16 @@ pub fn snapshot(a: A, c: *Cache, dir: S, opts: Options) !Graph {
 }
 
 pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
-    return @import("units.zig").emit(a, try selected(a, c, dir, opts), opts);
+    const nodes = try selected(a, c, dir, opts);
+    if (opts.testing) {
+        const own = try a.dupe(m.Node, nodes);
+        for (own) |*n| if (n.root) {
+            const src = try std.Io.Dir.cwd().readFileAlloc(c.io, try std.fs.path.join(a, &.{ n.pkg.dir, "Cargo.toml" }), a, .limited(32 << 20));
+            n.pkg.targets = try std.mem.concat(a, m.Target, &.{ n.pkg.targets, try @import("targets.zig").integration(a, c.io, try @import("toml.zig").parse(a, src), n.pkg) });
+        };
+        return @import("units.zig").emit(a, own, opts);
+    }
+    return @import("units.zig").emit(a, nodes, opts);
 }
 
 /// `name-version` of every registry source that `plan` would read and that is not on

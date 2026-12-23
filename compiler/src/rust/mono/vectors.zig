@@ -2,6 +2,7 @@
 //! lane, so the constant evaluator and native code cannot disagree about one.
 //! `native` replaces a whole call where both targets have the instruction.
 const std = @import("std");
+const ids = @import("../ids.zig");
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
@@ -30,7 +31,7 @@ pub const Shape = struct {
         const def = try queue.q.adt(adt.def);
         if (def.repr.scalable) return error.GapScalableVector;
         if (!def.repr.simd or def.kind != .struct_ or def.variants[0].fields.len != 1) return error.InvalidVector;
-        const array = try fold.eraseAll(ts, try queue.layout.fieldType(def.variants[0].fields[0], adt.args));
+        const array = try fold.forCode(ts, try queue.layout.fieldType(def.variants[0].fields[0], adt.args));
         if (ts.tag(array) != .array) return error.InvalidVector;
         const info = ts.get(array).array;
         const len = std.math.cast(u32, try @import("../code/arrays.zig").length(ts, info.len)) orelse return error.InvalidVector;
@@ -39,7 +40,6 @@ pub const Shape = struct {
 };
 
 const Kind = enum { signed, unsigned, float, other };
-const Target = @import("../../ir/ssa/convention.zig").Target;
 fn kindOf(ts: ty.Types, t: T) Kind {
     if (ts.tag(t) != .prim) return .other;
     return switch (ts.get(t).prim) {
@@ -50,10 +50,11 @@ fn kindOf(ts: ty.Types, t: T) Kind {
     };
 }
 
-/// The one operation native code runs for this call, or null to use the lanes.
-pub fn native(queue: anytype, op: Op, key: T) !?Native {
+/// The one operation native code runs for a call in the body of `caller`, or null to use the lanes. Without a
+/// caller, what it runs for one that has every instruction.
+pub fn native(queue: anytype, op: Op, key: T, caller: ?ids.Def) !?Native {
     // The evaluator reads the lanes. Memory is read and written lane by lane everywhere.
-    if (queue.program != null or op == .memory) return null;
+    if (queue.program != null or op == .memory or op == .select_bits) return null;
     const ts = queue.ts;
     const generics = ts.items(ts.get(key).fn_def.args);
     if (generics.len == 0) return error.InvalidIntrinsic;
@@ -65,16 +66,17 @@ pub fn native(queue: anytype, op: Op, key: T) !?Native {
         return .{ .size = out.len * s.width, .lane = s.width, .kind = .{ .shuffle = s.len } };
     }
     if (s.len * s.width != s.size) return null;
-    return select(queue.out.target, op, s.size, s.width, kindOf(ts, s.elem));
+    if (op == .fused and op.fused == .exact) if (caller) |d| if (!fuses(queue, d)) return null;
+    return select(op, s.size, s.width, kindOf(ts, s.elem));
 }
 
-fn select(target: ?Target, op: Op, size: u32, width: u32, elem: Kind) ?Native {
+fn select(op: Op, size: u32, width: u32, elem: Kind) ?Native {
     if (elem == .other) return null;
     const bitwise = op == .binary and elem != .float and (op.binary == .bit_and or op.binary == .bit_or or op.binary == .bit_xor);
     if (bitwise and size == 8) return .{ .size = size, .lane = width, .kind = .{ .word = op.binary } };
     // A lane has the instruction even where a whole vector is short.
-    if (op == .sqrt and elem == .float and (width == 4 or width == 8 or width == 2 and halves(target))) return .{ .size = size, .lane = width, .kind = .sqrt };
-    if (op == .fused and op.fused == .exact and elem == .float and width == 8 and fused(target)) return .{ .size = size, .lane = width, .kind = .fused };
+    if (op == .sqrt and elem == .float and (width == 4 or width == 8 or width == 2)) return .{ .size = size, .lane = width, .kind = .sqrt };
+    if (op == .fused and op.fused == .exact and elem == .float and width == 8) return .{ .size = size, .lane = width, .kind = .fused };
     if (size % 16 != 0) return null;
     const kind: Native.Kind = switch (op) {
         .splat => if (width > 8) return null else .splat,
@@ -109,22 +111,17 @@ fn select(target: ?Target, op: Op, size: u32, width: u32, elem: Kind) ?Native {
             } };
         },
         .bitmask => if (size == 16 and width == 1 and elem != .float) .{ .direct = .vmask_u8x16 } else return null,
-        .fused, .funnel, .neg, .abs, .round, .number, .sqrt, .cast, .shuffle, .extract, .insert, .select, .memory, .fold => return null,
+        .fused, .funnel, .neg, .abs, .round, .number, .sqrt, .cast, .shuffle, .extract, .insert, .select, .select_bits, .memory, .fold => return null,
     };
     return .{ .size = size, .lane = width, .kind = kind };
 }
 
 /// The baseline of x86-64 has no fused instruction.
-fn fused(target: ?Target) bool {
-    return switch (target orelse return false) {
+fn fuses(queue: anytype, caller: ids.Def) bool {
+    return switch (queue.out.target orelse return false) {
         .apple_arm64, .aapcs64 => true,
-        .sysv, .win64 => false,
+        .sysv, .win64 => @import("../items/processor.zig").has(queue.q, caller, "fma"),
     };
-}
-
-/// Whether an instruction converts between a half and a single.
-fn halves(target: ?Target) bool {
-    return @import("../../ir/ssa/convention.zig").of(target orelse return false).half == .instruction;
 }
 
 fn Lanes(comptime R: type) type {
@@ -302,7 +299,7 @@ fn Lanes(comptime R: type) type {
                 },
                 .sqrt => return error.GapVectorSqrt,
                 .cast => return l.cast(s.elem, out.elem, x),
-                .shuffle, .splat, .extract, .insert, .select, .bitmask, .memory, .fold, .fused, .funnel => unreachable,
+                .shuffle, .splat, .extract, .insert, .select, .select_bits, .bitmask, .memory, .fold, .fused, .funnel => unreachable,
             }
         }
 
@@ -426,6 +423,20 @@ pub fn lower(r: anytype, queue: anytype, block: *g.BlockInfo, op: Op, args: []co
     if (op == .splat) {
         const v = try l.val(out.elem, .{ .use = args[0] });
         @memset(lanes, v);
+        return l.build(out, place, lanes);
+    }
+    if (op == .select_bits) {
+        const t = try r.typeOf(args[0]);
+        // An array of bytes holds more lanes than a number has bits.
+        if (kindOf(r.ts, t) != .unsigned) return error.GapVectorMask;
+        if (out.len > 8 * (try queue.layout.get(t)).size) return error.InvalidVector;
+        const all = try l.val(t, .{ .use = args[0] });
+        const yes = try r.home(block, args[1]);
+        const no = try r.home(block, args[2]);
+        for (lanes, 0..) |*v, i| {
+            const bit = try l.bin(t, .bit_and, try l.bin(t, .shr, all, try l.lit(t, i)), try l.lit(t, 1));
+            v.* = try l.choose(out.elem, out.width, try l.bin(T.bool, .ne, bit, try l.lit(t, 0)), try l.lane(out, yes, i), try l.lane(out, no, i));
+        }
         return l.build(out, place, lanes);
     }
     const s = try Shape.of(queue, try r.typeOf(args[0]));

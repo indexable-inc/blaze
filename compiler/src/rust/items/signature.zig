@@ -5,6 +5,7 @@ const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const query = @import("../types/query.zig");
+const Asked = @import("../types/asked.zig").Asked;
 const Context = @import("context.zig").Context;
 const Said = @import("context.zig").Said;
 const lower = @import("lower.zig");
@@ -72,14 +73,26 @@ pub fn pointer(q: anytype, d: Def, c: *Context, n: tree.Index) Error!ty.Ty {
     return q.types.make(.{ .fn_ptr = .{ .regions = result.regions, .sig = result.sig } });
 }
 
-fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!ids.Symbol {
+/// Every convention that Rust has a name for, and whether some system that blaze writes code for has it.
+const conventions = std.StaticStringMap(bool).initComptime(.{
+    .{ "C", true },                  .{ "C-unwind", true },           .{ "system", true },               .{ "system-unwind", true },         .{ "cdecl", true },             .{ "cdecl-unwind", true },   .{ "efiapi", true },
+    .{ "sysv64", true },             .{ "sysv64-unwind", true },      .{ "win64", true },                .{ "win64-unwind", true },          .{ "x86-interrupt", true },     .{ "stdcall", true },        .{ "stdcall-unwind", true },
+    .{ "fastcall", true },           .{ "fastcall-unwind", true },    .{ "vectorcall", true },           .{ "vectorcall-unwind", true },     .{ "Rust", true },              .{ "rust-call", true },      .{ "rust-cold", true },
+    .{ "rust-preserve-none", true }, .{ "tail", true },               .{ "custom", true },               .{ "llvm-intrinsic", true },        .{ "rust-invalid", false },     .{ "thiscall", false },      .{ "thiscall-unwind", false },
+    .{ "aapcs", false },             .{ "aapcs-unwind", false },      .{ "ptx-kernel", false },          .{ "gpu-kernel", false },           .{ "msp430-interrupt", false }, .{ "avr-interrupt", false }, .{ "avr-non-blocking-interrupt", false },
+    .{ "riscv-interrupt-m", false }, .{ "riscv-interrupt-s", false }, .{ "cmse-nonsecure-call", false }, .{ "cmse-nonsecure-entry", false },
+});
+
+/// The convention that a function, a pointer or an `extern` block names: empty for Rust's own.
+pub fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!ids.Symbol {
     const tok = abi.unwrap() orelse return if (external) try q.symbol("C") else .empty;
     const literal = q.text(q.source(d).tokens.text.at(@backingInt(tok)));
     const start = std.mem.findScalar(u8, literal, '"') orelse return q.fail(d, "ABI literal");
     const end = std.mem.findScalarLast(u8, literal, '"') orelse return q.fail(d, "ABI literal");
-    if (end <= start + 1) return q.fail(d, "E0703");
+    if (end == start) return q.fail(d, "ABI literal");
     const name = literal[start + 1 .. end];
     if (std.mem.findScalar(u8, name, '\\') != null) return q.gap(d, "escaped ABI");
+    if (!(conventions.get(name) orelse return q.fail(d, "E0703"))) return q.fail(d, "E0570");
     return if (std.mem.eql(u8, name, "Rust")) .empty else try q.symbol(name);
 }
 
@@ -199,6 +212,10 @@ pub fn suspended(q: anytype, owner: Def) Error![]const query.Held {
 
 pub fn held(q: anytype, d: Def) Error!ty.List {
     const found = try record(q, d, try q.suspended(try maker(q, d)));
+    try Asked.note(q.db, switch (found.types) {
+        .known => |list| .{ .what = .held, .def = d, .outcome = .value, .value = list },
+        .refused => .{ .what = .held, .def = d, .outcome = .fault },
+    });
     return switch (found.types) {
         .known => |list| list,
         .refused => |r| q.repeat(d, r),
