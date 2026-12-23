@@ -389,7 +389,10 @@ fn installedPackages(a: A, io: Io, program: S, dir: S) !u8 {
     const repo = std.fs.path.dirname(compiler) orelse return error.MissingCheckout;
     const at = try fixtureDir(a, io, dir, "package-smoke");
     try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "packages", "smoke", "src" }));
-    try put(a, io, at, "project.bl", "name: \"blaze\",\n");
+    try put(a, io, at, "project.bl",
+        \\name: "blaze",
+        \\older: ("2021": ["miniz"], "2024": ["int", "memchr"]),
+    );
     for ([_]S{ "int", "memchr", "miniz" }) |name| {
         const source = try std.fs.path.join(a, &.{ repo, "packages", name });
         const dest = try std.fs.path.join(a, &.{ at, "packages", name });
