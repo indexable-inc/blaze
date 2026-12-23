@@ -133,7 +133,7 @@ pub fn item(p: *P, outer: L) E!I {
                 if (p.tag() == .str_lit or p.tag() == .raw_str_lit) abi = p.opt(p.bump());
                 if (p.tag() == .l_brace) {
                     const list = try members(p, &attrs, .foreign);
-                    return p.add(at, .{ .item_foreign_mod = .{ .attrs = attrs, .flags = f, .abi = abi, .items = list } });
+                    return p.add(at, .{ .item_foreign_mod = .{ .attrs = attrs, .vis = vis, .flags = f, .abi = abi, .items = list } });
                 }
                 continue;
             },

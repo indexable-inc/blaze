@@ -196,7 +196,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
 }
 
 /// Recorded from the pinned compiler. The list depends only on the
-/// architecture, and verify.sh compares both files with that compiler.
+/// architecture, and `dev host` compares both files with that compiler.
 fn targetFeatures(triple: S) !S {
     const arch = triple[0 .. std.mem.findScalar(u8, triple, '-') orelse return error.UnsupportedProbeTarget];
     if (eql(arch, "aarch64")) return @embedFile("host/target_features/aarch64.txt");
@@ -416,7 +416,9 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
             if (stability.allowed(root, at, token, feature)) return error.GapProbeDefinition;
             return unstable(verdict, root, d, at, token, feature);
         },
-        .global_asm, .anon_const, .closure => return error.GapProbeDefinition,
+        .global_asm, .anon_const => return error.GapProbeDefinition,
+        // The body around it holds its body: `checked`, `features` and `flow` below see both at once.
+        .closure => return,
         // Its items are judged one by one.
         .foreign_mod, .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => return,
     };
@@ -449,7 +451,7 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
     if (assembled) |triple| try assembly(mem, q, root, &checked.h, triple, verdict);
     const erased = try @import("types/mod.zig").fold.erase(types, output);
     switch (try flow.runWithItems(mem, types, q, cache, &checked.h, &checked.t, erased, edition, true)) {
-        .body => {},
+        .body => |*b| try @import("check.zig").valued(q, d, b),
         .fault => |fault| try verdict.note(@backingInt(fault.code) < 9000, @tagName(fault.code), d, fault.origin.place, @backingInt(fault.origin.token)),
     }
 }
@@ -487,7 +489,7 @@ fn refusal(mem: A, root: *const names.Crate, x: *const body.hir.Asm, triple: S) 
     return null;
 }
 
-/// Whether rustc refused the name of this instruction of another processor. host/foreign_instructions.py recorded it.
+/// Whether rustc refused the name of this instruction of another processor. `dev foreign` recorded it.
 fn foreign(triple: S, name: S) !bool {
     const list = if (std.mem.startsWith(u8, triple, "x86_64-"))
         @embedFile("host/foreign_instructions/x86_64.txt")
@@ -731,6 +733,8 @@ test "rust.host a compiler probe needs the feature of what it uses" {
         .{ "pub fn f() -> u8 { core::open!(1u8) }", null },
         .{ "pub fn f() { core::open!(core::hidden::inner()) }", "m" },
         .{ "pub fn f() { core::shut!() }", "m" },
+        .{ "pub const F: fn(u8) -> u8 = |x| x;", null },
+        .{ "pub const F: fn(&core::A) -> u8 = |a| a.get();", "f" },
     }) |case| for ([_]bool{ false, true }) |enabled| {
         Files.text = if (enabled) try std.mem.concat(a, u8, &.{ "#![feature(m, f, k)] ", case[0] }) else case[0];
         errdefer std.debug.print("{s}\n", .{Files.text});

@@ -360,6 +360,8 @@ const One = struct {
             .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .type_name, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .barrier, .vendor, .distance, .raw_equal, .three_way, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {},
             .valid => o.rows.yes |= bit(.panics),
             .abort => o.rows.yes |= bit(.process),
+            // Only a constant asks the evaluator for memory; a program that runs never does.
+            .heap => {},
             // It calls a pointer.
             .catch_panic => o.unknown(),
             // Its arguments, a function for the compiler, and the one that a program calls.

@@ -191,7 +191,7 @@ fn bodies(a: std.mem.Allocator, session: *rust.session.Session, c: *const rust.n
         const d = try rust.ids.Def.init(c.options.id, @intCast(i));
         if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none or (try q.generics(d)).count() != 0) continue;
         const h = try rust.body.lower(a, c, d, c.symbols);
-        const t = try rust.body.check(a, ts, &q, &h, .rust2024);
+        const t = try rust.body.check(a, ts, &q, &h);
         if (t.faults.len != 0) return @tagName(t.faults[0].code);
         const list = ts.items(ts.get((try q.signature(d)).sig).sig.tys);
         const result = rust.flow.runWithItems(a, ts, &q, cache, &h, &t, list[list.len - 1].term(), .rust2024, false) catch |err| return @errorName(err);

@@ -1027,6 +1027,10 @@ const Builder = struct {
                 try s.labels.append(s.a, .{ .of = e, .head = head, .exit = exit, .dest = d, .mark = mark });
                 s.finish(.{ .goto = head }, o);
                 s.start(head);
+                // A loop without an end still ends the lifetimes around it, as if a round could panic.
+                const round = try s.block();
+                s.finish(.{ .false_unwind = .{ .real = round, .unwind = s.unwind(s.active.items.len) } }, o);
+                s.start(round);
                 try s.discard(v.body);
                 s.finish(.{ .goto = head }, o);
                 s.start(exit);

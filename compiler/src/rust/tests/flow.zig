@@ -1,5 +1,6 @@
 //! zig build test -Doptimize=ReleaseFast -Dfilter=rust.flow.speed
 const std = @import("std");
+const rustc = @import("asked.zig");
 const t = std.testing;
 const g = @import("../flow/graph.zig");
 const hir = @import("../body/hir.zig");
@@ -389,6 +390,7 @@ test "rust.flow a guard runs for each alternative, and a parameter takes any pat
     inline for (.{
         .{ "fn g(x:(i32,i32),k:i32)->i32{match x{(a,_)|(_,a) if {let q=a; q==k}=>a*2,(a,b)=>a+b}} fn f()->i32{g((1,2),1)*100+g((1,2),2)*10+g((1,2),3)}", 243 },
         .{ "fn h(x:(O,O),k:i32)->i32{match x{(O::A(a)|O::B(a),O::B(b))|(O::B(b),O::A(a)) if a==k=>a*10+b,_=>7}} fn f()->i32{h((O::B(1),O::B(2)),1)*1000+h((O::B(1),O::A(2)),2)*10+h((O::A(1),O::A(2)),2)}", 12217 },
+        .{ "fn g(x:(i32,i32))->i32{let mut n=0; match x{(1,_)|(_,2) if {n=n+1; false}=>0,(1|1,3|_) if {n=n+10; false}=>0,(1|2,2|3) if {n=n+100; false}=>0,_=>n}} fn f()->i32{g((1,2))}", 122 },
         .{ "fn p(ref mut x:i32,y@(a,_):(i32,i32),ref z:i32)->i32{*x=*x+1; *x*1000+y.1*100+a*10+*z} fn f()->i32{p(1,(3,4),5)}", 2435 },
     }) |row| rows.check(programs.expectSource(row[0] ++ items, row[1]));
     try rows.end();
@@ -615,6 +617,8 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f() {let _={let a=0; &a};}", 597 },
         .{ .refused, "fn f() {let _:_={let a=0; &a};}", 597 },
         .{ .refused, "fn f() {let _:&i32={let a=0; &a};}", 597 },
+        .{ .refused, "fn f() {let a=3; let r:&'static i32=&a; loop {}}", 597 },
+        .{ .refused, "fn f<'a>(a:&'a i32) {let b=3; let r:&'static i32=&b; while true {} loop {}}", 597 },
         .{ .refused, "fn f() {match {let a=0; &a} {_=>{}}}", 597 },
         .{ .refused, "fn f(x:&i32) {let _=if *x==1 {x} else {let a=0; &a};}", 597 },
         .{ .refused, "fn f(x:&i32) {let y; {let a=0; y=&a;} let _=y;}", 597 },
@@ -1044,6 +1048,53 @@ test "rust.flow a closure that indexes a captured slice reads its length from th
 }
 
 // Every row was run through rustc, with `Copy` for `C` and impls of `Clone`.
+test "rust.flow a reference to a field of a packed type needs an alignment that the packing keeps" {
+    const st = " #[repr(packed)] struct P<T:C,const N:usize>{a:u8,b:u32,c:[u8;4],d:T,e:[u8;N],g:(),h:[u32;0],i:&'static u32} #[repr(packed(2))] struct Q{a:u16,b:u32,c:(u8,u16)} struct In{p:Q} #[repr(packed)] struct Sl{s:[u8]} #[repr(packed)] struct Wi{s:[u16]}";
+    // Every verdict is rustc's.
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T:C,const N:usize>(p:&P<T,N>){&p.a; &p.c; &p.g; &*p.i; &p;}" ++ st, 0 },
+        .{ "fn f<T:C,const N:usize>(p:&P<T,N>){&p.b;}" ++ st, 793 },
+        .{ "fn f<T:C,const N:usize>(p:&P<T,N>){&p.d;}" ++ st, 793 },
+        .{ "fn f<T:C,const N:usize>(p:&P<T,N>){&p.e;}" ++ st, 793 },
+        .{ "fn f<T:C,const N:usize>(p:&P<T,N>){&p.h;}" ++ st, 793 },
+        .{ "fn f(q:&Q){&q.a; &q.c;}" ++ st, 0 },
+        .{ "fn f(q:&mut Q){&mut q.b;}" ++ st, 793 },
+        .{ "fn f(q:&In){&q.p.b;}" ++ st, 793 },
+        .{ "fn f(q:&In){&q.p; &q.p.a;}" ++ st, 0 },
+        .{ "fn f(q:&Sl){&q.s;}" ++ st, 0 },
+        .{ "fn f(q:&Wi){&q.s;}" ++ st, 793 },
+        .{ "fn f(q:&Q)->*const u32{&raw const q.b}" ++ st, 0 },
+        .{ "fn f(q:&Q){let Q{b,..}=q;}" ++ st, 793 },
+        .{ "fn f(q:&mut Q){let Q{b,..}=*q; q.b=b; match q.b{1=>{},_=>{}}}" ++ st, 0 },
+        .{ "fn f(q:Q){let c=||{let x=q.b;};}" ++ st, 0 },
+        .{ "fn f(q:Q){let c=||{let x=&q.b;};}" ++ st, 793 },
+    });
+}
+
+test "rust.flow a transmute has two types of one size whatever the parameters are" {
+    const st = " #[rustc_intrinsic] unsafe fn transmute<A,B>(a:A)->B; struct W<T>(T); struct Dy<T:?S>(u8,T); enum O<T>{N,S(T)} trait Tr{type A;}";
+    // Every verdict is rustc's.
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(x:T)->T{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<T>(x:T)->W<T>{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f<T>(x:*const T)->usize{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<T:?S>(x:*const T)->usize{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f<T:?S>(x:*const T)->*const W<u8>{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f<T:?S>(x:&T)->*const T{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<'a,T:?S>(x:&'a T)->&'a Dy<T>{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<T>(x:O<&T>)->usize{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<'a,T:?S>(x:O<&'a T>)->&'a T{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<T:Tr>(x:T::A)->T::A{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<T:Tr>(x:&T::A)->usize{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<const N:usize>(x:[u8;N])->[i8;N]{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f(x:u32)->[u8;4]{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f(x:u32)->u64{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f<T>(x:T)->u8{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f<T>(x:(T,T))->[T;2]{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f(x:fn())->usize{unsafe{transmute(x)}}" ++ st, 0 },
+    });
+}
+
 test "rust.flow a copy needs the lifetimes that its impl of Copy asks for" {
     const st = " struct Y<'a>(&'a i32); impl C for Y<'static>{}";
     const nr = " struct N<'a,K>(&'a K); impl<'a,K:'a> C for N<'a,K>{}";
@@ -1768,6 +1819,11 @@ test "rust.flow a guard runs for each alternative that matches" {
         .{ "fn f(p:(Own,Own))->Own {match p{(x,_)|(_,x) if x.0>3=>{t(p.0); x},(a,_)=>a}} struct Own(i32); fn t(x:Own){}", 382 },
         .{ "fn f(p:(Own,Own)) {match p{(x,_)|(_,x) if k(x)=>{},_=>{}}} struct Own(i32); fn k(x:Own)->bool{true}", 507 },
         .{ "fn f(p:(i32,i32),o:Own) {match p{(x,_)|(_,x) if k(o)=>{},_=>{}}} struct Own(i32); fn k(x:Own)->bool{true}", 382 },
+        .{ "fn f(p:(i32,i32),o:Own) {match p{(1,_)|(_,2) if k(o)=>{},_=>{}}} struct Own(i32); fn k(x:Own)->bool{true}", 382 },
+        .{ "fn f(p:i32,o:Own) {match p{1|2 if k(o)=>{},_=>{}}} struct Own(i32); fn k(x:Own)->bool{true}", 382 },
+        .{ "fn f(p:i32,o:Own) {match p{1 if k(o)=>{},_=>{}}} struct Own(i32); fn k(x:Own)->bool{true}", 0 },
+        .{ "fn f(p:i32)->i32 {let y; match p{1..=3|7 if {y=p; y>2}=>1,_=>0}}", 384 },
+        .{ "fn f(p:O<Own>)->i32 {match p{O::A(_)|O::B(_) if {let q=&p; true}=>1,_=>0}} struct Own(i32); enum O<T>{A(T),B(T),E}", 0 },
         .{ "fn f(p:(O<i32>,O<i32>))->i32 {match p{(O::A(x)|O::B(x),O::A(y)|O::B(y)) if x>y=>x,_=>0}} enum O<T>{A(T),B(T),E}", 0 },
         .{ "fn f(p:(O<&str>,i32))->&str {match p{(O::A(x)|O::B(x),1|2) if l(x)=>x,_=>\"\"}} enum O<T>{A(T),B(T),E} fn l(x:&str)->bool{true}", 0 },
     });
@@ -2397,6 +2453,9 @@ test "rust.flow a borrowed constant lives forever" {
         .{ "fn f()->&'static [(i32,[i32;2])] {const N:i32=-3; &[(N,[1,-2])]}", 0 },
         .{ "fn f()->&'static [E] {&[E::A,E::B(3),E::C{x:-1}]} enum E{A,B(i32),C{x:i32}}", 0 },
         .{ "fn f()->&'static [W;1] {&[W]} struct W;", 0 },
+        .{ "fn f()->&'static P {&P(N[0])} const N:[W;1]=[W]; struct W; struct P(W);", 508 },
+        .{ "fn f()->&'static P {&P(N[0].0)} const N:[(W,i32);1]=[(W,1)]; struct W; struct P(W);", 508 },
+        .{ "fn f()->&'static P {&P(N[0].1)} const N:[(W,i32);1]=[(W,1)]; struct W; struct P(i32);", 0 },
         .{ "fn f()->&'static [(i32,&'static [i32;2]);2] {&[(1,&[2,3]),(4,&[5,6])]}", 0 },
         .{ "fn f()->&'static R {&R{a:1,b:(2,-3)}} struct R{a:i32,b:(i32,i32)}", 0 },
         .{ "fn f()->&'static R {&N} struct R{a:i32} const N:R=R{a:1};", 0 },
@@ -2742,7 +2801,7 @@ fn loweredAs(name: []const u8, edition: @import("../ids.zig").Edition, part: flo
         if (q.kind(child) == .assoc_fn) break child;
     } else return error.MissingMethod else item;
     const h = try rust.body.lower(a, names, owner, symbols);
-    const checked = try rust.body.check(a, ts, &q, &h, edition);
+    const checked = try rust.body.check(a, ts, &q, &h);
     if (checked.faults.len != 0) {
         std.debug.print("the body check refused it: {t}\n", .{checked.faults[0].code});
         return error.BodyFault;
@@ -2815,6 +2874,18 @@ test "rust.flow an opaque result captures and the temporaries of a tail live on 
     const guard = " struct M; struct G<'a>(&'a M); impl<'a> D for G<'a>{fn release(&mut self){}} impl M{fn g(&self)->G<'_>{G(self)}} impl D for M{fn release(&mut self){}} fn mk()->u8{1} fn two(g:G<'_>,n:u8)->u8{n}";
     const Row = struct { []const u8, bool, bool };
     var failed = false;
+    // What a closure names it captures in 2018, though nothing reads it.
+    for ([_]Row{
+        .{ "fn f(x:&()) {on(|| {let _=x;})} fn on<F:FnOnce()+'static>(_:F){}", false, true },
+        .{ "fn f(x:&()) {on(move|| {let _=x;})} fn on<F:FnOnce()+'static>(_:F){}", false, true },
+        .{ "fn f(x:(M,M)) {let g=|| {let _=x.0;}; let y=x; g()} struct M;", false, true },
+        .{ "fn f(x:M) {let g=|| {let _=&x;}; g(); let y=x;} struct M;", true, true },
+    }) |row| for ([_]@import("../ids.zig").Edition{ .rust2018, .rust2021 }, [_]bool{ row[1], row[2] }) |edition, accepted| {
+        const r = try loweredIn(edition, .whole, a, ts, symbols, try std.mem.concat(a, u8, &.{ row[0], markers }));
+        const right = if (r.out) |out| (out == .body) == accepted else |_| false;
+        if (!right) std.debug.print("row failed: {t} accepted {}, got {any}: {s}\n", .{ edition, accepted, if (r.out) |out| std.meta.activeTag(out) else |e| e, row[0] });
+        failed = failed or !right;
+    };
     // Whether rustc accepts it in 2021 and in 2024.
     for ([_]Row{
         .{ "fn f<'a>(m:&'a u8)->impl N+'a {let q=Q; q.e(m)} struct Q; impl Q{fn e<'a>(&self,m:&'a u8)->impl N+'a{m}} trait N{} impl<'a> N for &'a u8{}", true, false },
@@ -2939,6 +3010,13 @@ pub fn sources(comptime execute: bool, cases: anytype) !void {
         std.debug.print("row failed: expected {s} {d}, got {any}: {s}\n", .{ wanted, expected, got, text });
     }
     if (failed != 0) return error.RowsFailed;
+    var asked = try rustc.Rustc.open(a) orelse return;
+    for (cases) |row| {
+        const refused = @TypeOf(row[0]) != []const u8;
+        const text, const expected = if (refused) .{ row[1], row[2] } else row;
+        if (execute) try asked.value(text, expected) else try asked.check(try rustc.real(a, text), expected);
+    }
+    try asked.close();
 }
 const Outcome = union(enum) { accepted, fault: u16, value: @typeInfo(@typeInfo(@TypeOf(eval)).@"fn".return_type.?).error_union.payload };
 fn outcome(comptime execute: bool, a: A, ts: ty.Types, symbols: anytype, text: []const u8) !Outcome {

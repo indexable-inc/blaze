@@ -262,6 +262,7 @@ pub const Walk = struct {
             .param_type, .param_const => return w.dependent(w.c.symbol(w.at, t.token(segments[0]))),
             else => {},
         };
+        if (r.unresolved < segments.len) try w.plainModules(segments[0 .. segments.len - r.unresolved], r.res);
         try w.c.record(w.at, r);
         const old = w.phase;
         defer w.phase = old;
@@ -269,6 +270,26 @@ pub const Walk = struct {
         try w.visit(p.qself);
         try w.many(p.segments);
         if (r.res == .def and r.unresolved < segments.len) d.constArguments(w.c, w.at, segments[segments.len - 1 - r.unresolved], r.res.def);
+    }
+    /// Only what is not a module takes generic arguments: the last segment, and the enum or trait before its item.
+    fn plainModules(w: *Walk, segments: []const Index, res: Res) !void {
+        const t = w.ast();
+        for (segments[0 .. segments.len - 1], 1..) |seg, len| {
+            if (t.as(.segment, seg).args == .none) continue;
+            if (len + 1 == segments.len and res == .def) {
+                const parent = w.c.home(res.def).row(res.def).parent;
+                // A module can hold a variant that it imports.
+                if (w.c.home(parent).row(parent).kind != .module and !try w.isModule(segments[0..len])) continue;
+            }
+            return w.c.fault(w.at, .module_arguments, w.c.text(w.c.symbol(w.at, t.token(seg))));
+        }
+    }
+    fn isModule(w: *Walk, segments: []const Index) !bool {
+        var buf: [16]ids.Symbol = undefined;
+        const names = if (segments.len <= buf.len) buf[0..segments.len] else try w.a.alloc(ids.Symbol, segments.len);
+        for (names, segments) |*name, seg| name.* = w.c.symbol(w.at, w.ast().token(seg));
+        const r = w.c.table.resolve(w.c.scope(w.owner), .types, names, w.c.start(w.at)) orelse return false;
+        return r.unresolved == 0 and r.res == .def and w.c.home(r.res.def).row(r.res.def).kind == .module;
     }
     fn bind(w: *Walk, p: @FieldType(tree.Node, "pat_bind")) anyerror!void {
         const k = w.key(p.name, .local);
@@ -925,6 +946,8 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "enum E { A(u8), B } use E::*; fn f() { let A = 1; }", .shadowed },
         .{ "fn f<const N: usize>() { let mut N = 1; }", .shadowed },
         .{ "fn f<T, T>() {}", .duplicate },
+        .{ "mod a { pub mod b {} } use a::b::{self, self};", .duplicate },
+        .{ "mod a { pub mod b {} } use a::b::{self}; use a::b;", .duplicate },
         .{ "fn f<'a, 'a>() {}", .duplicate },
         .{ "struct S<T, const T: usize>;", .duplicate },
         .{ "trait R<T> { fn f<T>(); }", .duplicate },
@@ -949,6 +972,19 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "fn f<'a, const N: &'a u8>(x: &'a u8) {}", .dependent_parameter },
         .{ "struct S<const A: usize, const N: [u8; A]>;", .dependent_parameter },
         .{ "struct S<T>(T); impl<T> S<T> { fn m<const N: T>() {} }", .dependent_parameter },
+        .{ "mod m { pub use E::V; pub enum E<T> { V, W(T) } } fn f() { m::<u8>::V; }", .module_arguments },
+        .{ "mod m { pub trait T { fn g() {} } impl T for u8 {} } fn f() { <u8 as m<u8>::T>::g() }", .module_arguments },
+        .{ "mod m { pub struct S; } fn f(x: self::<u8>::m::S) {}", .module_arguments },
+        .{ "mod m { pub trait T {} } fn f<X: m<u8>::T>() {}", .module_arguments },
+        .{ "mod m { pub const C: u8 = 1; } fn f(x: u8) { match x { m::<u8>::C => {}, _ => {} } }", .module_arguments },
+        .{ "trait T {} pub impl T for u8 {}", .needless_visibility },
+        .{ "struct S; pub impl S { pub fn f() {} }", .needless_visibility },
+        .{ "pub extern \"C\" { pub fn f(); }", .needless_visibility },
+        .{ "trait T { pub fn f(); }", .needless_visibility },
+        .{ "trait T { fn f(); } impl T for u8 { pub(crate) fn f() {} }", .needless_visibility },
+        .{ "enum E { pub V }", .needless_visibility },
+        .{ "enum E { V { pub a: u8 } }", .needless_visibility },
+        .{ "macro_rules! m { ($v:vis) => { enum E { $v V } } } m!(pub);", .needless_visibility },
         .{ "enum E {} pub(in crate::E) struct S;", .no_module },
         .{ "mod m {} pub(in crate::m) struct S;", .unrelated_module },
         .{ "pub(in crate::none) struct S;", .unresolved_path },

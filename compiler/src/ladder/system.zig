@@ -24,8 +24,14 @@ pub fn docs(a: A, manifest: S) !?toml.Table {
     return null;
 }
 
-/// The other systems to ask for a crate that has `root` on this one, the best first. None when it is fine here.
-pub fn others(a: A, manifest: S, root: *const ledger.Root) ![]const S {
+/// The other systems to ask for a crate that has `root` on `target`, the best first. None when it is fine there.
+pub fn others(a: A, manifest: S, root: *const ledger.Root, target: S) ![]const S {
+    // A macro crate runs in the compiler, whatever that compiles for. Asked about another system, a crate that is
+    // for others only is not whole.
+    if (!std.mem.eql(u8, target, here)) {
+        for (root.rows.bad.items) |row| if (row.rung == .graph and std.mem.eql(u8, row.reason, @errorName(error.UnitOfAnotherSystem))) return &.{here};
+        return &.{};
+    }
     var found = try authors(a, manifest);
     switch (against(root)) {
         .other => return &.{},
@@ -77,7 +83,7 @@ fn against(root: *const ledger.Root) enum { other, script, system } {
         switch (code) {
             .compile_error, .unresolved_import, .unresolved_path, .unresolved_macro, .missing_file => return .system,
             .gap => script = script or std.mem.eql(u8, own, @import("names.zig").no_outputs),
-            .syntax, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .recursion_limit, .invalid_attribute, .feature_gate, .missing_library => {},
+            .syntax, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .module_arguments, .needless_visibility, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .recursion_limit, .invalid_attribute, .feature_gate, .missing_library => {},
         }
     };
     return if (script) .script else .other;
@@ -89,12 +95,14 @@ fn empty(root: *const ledger.Root) bool {
     return root.cells.getPtrConst(.names).total == 0;
 }
 
-/// Whether `new`, on another system, says more about the crate than `old`: all its names are found there.
-pub fn better(old: *const ledger.Root, new: *const ledger.Root) bool {
-    if (!new.loads() or empty(new)) return false;
-    if (empty(old)) return true;
-    for (new.rows.bad.items) |row| if (row.rung == .graph or row.rung == .names) return false;
-    return true;
+/// Why the score `new`, on another system, says no more about the crate than `old`. Null when all its names are
+/// found there, so that it counts.
+pub fn dropped(old: *const ledger.Root, new: *const ledger.Root) ?S {
+    if (!new.loads()) return if (new.rows.bad.items.len == 0) "it was not loaded" else new.rows.bad.items[0].reason;
+    if (empty(new)) return "it is empty";
+    if (empty(old)) return null;
+    for (new.rows.bad.items) |row| if (row.rung == .graph or row.rung == .names) return row.reason;
+    return null;
 }
 
 test "rust.session a crate that is not for this system is asked about the author's and then the usual ones" {
@@ -120,12 +128,19 @@ test "rust.session a crate that is not for this system is asked about the author
     }) |case| {
         errdefer std.debug.print("{s} of {d}\n", .{ case.reason, case.total });
         const root = try sample(a, case.reason, case.total);
-        const got = try others(a, case.manifest, &root);
+        const got = try others(a, case.manifest, &root, here);
         var want: std.ArrayList(S) = .empty;
         for (case.want) |name| if (!std.mem.eql(u8, name, here)) try want.append(a, name);
         try t.expectEqual(want.items.len, got.len);
         for (want.items, got) |x, y| try t.expectEqualStrings(x, y);
     }
+    var root = try sample(a, "compile_error: x", 3);
+    try t.expectEqual(0, (try others(a, some, &root, "x86_64-pc-windows-gnu")).len);
+    root = .{ .dir = "/x" };
+    try root.rows.bad.append(a, .{ .key = 0, .rung = .graph, .mark = .wrong, .path = "", .reason = "UnitOfAnotherSystem", .file = "", .line = 0, .detail = "" });
+    const got = try others(a, some, &root, "x86_64-pc-windows-gnu");
+    try t.expectEqual(1, got.len);
+    try t.expectEqualStrings(here, got[0]);
 }
 
 test "rust.session a crate only for unknown systems is told from one that fails here for another reason" {
@@ -155,8 +170,8 @@ test "rust.session the score of another system counts only when every name is fo
     const bad = try sample(a, "compile_error: x", 3);
     const none = try sample(a, "", 0);
     const good = try sample(a, "", 3);
-    try t.expect(better(&bad, &good) and better(&none, &good) and better(&none, &bad));
-    try t.expect(!better(&bad, &bad) and !better(&bad, &none) and !better(&none, &none));
+    const Case = struct { *const ledger.Root, *const ledger.Root, ?S };
+    for ([_]Case{ .{ &bad, &good, null }, .{ &none, &good, null }, .{ &none, &bad, null }, .{ &bad, &bad, "compile_error: x" }, .{ &bad, &none, "it is empty" }, .{ &none, &none, "it is empty" } }) |case| try t.expectEqualDeep(case[2], dropped(case[0], case[1]));
 }
 
 fn sample(a: A, reason: S, total: u64) !ledger.Root {

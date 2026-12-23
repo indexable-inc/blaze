@@ -41,7 +41,7 @@ const Sink = struct {
     }
     pub fn call(self: *Sink, op: g.Operand) !void {
         if (op != .constant) return self.unknown();
-        if (self.intrinsics.get(op.constant.ty)) |intrinsic| return switch (intrinsic) {
+        if (self.intrinsics.native(op.constant.ty)) |intrinsic| return switch (intrinsic) {
             .simple => |simple| switch (simple) {
                 .rotate_left, .rotate_right, .caller_location, .pointer_distance, .raw_equal, .value_size, .value_alignment, .vtable_size, .vtable_alignment => {},
                 .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => self.seed(.state),
@@ -50,6 +50,7 @@ const Sink = struct {
             },
             .vector => {},
             .atomic, .transfer, .barrier => self.seed(.state),
+            .heap => unreachable,
         };
         const target = self.ids.get(op.constant.ty) orelse return self.unknown();
         try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);

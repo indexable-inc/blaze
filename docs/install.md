@@ -62,7 +62,8 @@ The installer gives `0.20261202.0`, from both channels. On 22 December 2026 we r
 | `blaze test` | passes | fails, for the same reason |
 
 On Linux on ARM64, `blaze check` and `blaze run` pass on a new program, and `blaze test` fails.
-ripgrep was not tried there.
+`blaze check` and `blaze run` fail on ripgrep: this release asks for the macOS SDK before it runs a native build script,
+even on Linux. Expect that of each project with a dependency that has such a script, `serde` for example.
 
 ## The installer
 

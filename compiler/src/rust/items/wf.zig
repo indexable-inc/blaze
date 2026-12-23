@@ -9,7 +9,8 @@ const fold = @import("../types/fold.zig");
 const infer = @import("../types/infer.zig");
 const solve = @import("../types/solve/root.zig");
 const outlives = @import("../types/outlives.zig");
-const Def = @import("../ids.zig").Def;
+const ids = @import("../ids.zig");
+const Def = ids.Def;
 const propagate = @import("coherence.zig").propagate;
 const hasAttribute = @import("data.zig").hasAttribute;
 const Term = ty.Term;
@@ -100,6 +101,31 @@ pub fn unsizes(ts: ty.Types, t: Term) bool {
         } else false,
         else => false,
     };
+}
+
+/// Whether `t`, which has no lifetimes, implements the trait `tr` without parameters under the clauses `env`, as `crate` sees
+/// the impls.
+pub fn implemented(q: anytype, a: std.mem.Allocator, ts: ty.Types, crate: ids.Crate, env: Term, tr: Def, t: Term) !bool {
+    var table: infer.Table = .init(a, ts, crate);
+    table.erased = true;
+    var solver = solve.Solver(@TypeOf(q)).init(q, &table, try q.memory(), env);
+    return switch ((try solver.prove(try ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try ts.list(&.{.of(.ty, t)}), .polarity = .positive, .constness = .not } }))).status) {
+        .yes => true,
+        .no => if (try unexpanded(q, ts, t)) error.GapUnexpandedMacro else false,
+        .ambiguous, .overflow => error.GapUndecidedTrait,
+    };
+}
+
+/// What the projection `t` stands for under the clauses of item `d`, without lifetimes.
+pub fn standsFor(q: anytype, a: std.mem.Allocator, ts: ty.Types, d: Def, t: Term) !Term {
+    var c: Checker(@TypeOf(q), void) = .{ .q = q, .a = a, .owner = d, .at = d, .body = {}, .ts = ts };
+    try c.enter(d);
+    var table: infer.Table = .init(c.a, c.ts, d.owner());
+    table.erased = true;
+    var solver = solve.Solver(@TypeOf(q)).init(q, &table, try q.memory(), c.env);
+    var out = try fold.eraseFree(c.ts, t);
+    if ((try solver.normalize(&out)).status != .yes) return error.GapUnnormalizedAlias;
+    return out;
 }
 
 /// `Body` is void for an item, or the check of a body, whose table knows its closures.
@@ -269,6 +295,11 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const sig = c.ts.get(try fold.eraseFree(c.ts, try fold.open(c.ts, s.sig, try c.ts.list(regions)))).sig;
             const tys = c.ts.items(sig.tys);
             for (tys) |t| try c.type_(t.term());
+            if (s.has_self) if (try @import("receiver.zig").refused(c.q, c.a, c.ts, c.env, c.owner, .{ .crate = c.owner.crate, .index = 0 })) |code| {
+                c.refused = true;
+                const err = c.q.report(c.at, .wrong, code);
+                if (err != error.Reported) return err;
+            };
             const foreign = if (c.q.parent(c.owner)) |p| c.q.kind(p) == .foreign_mod else false;
             const body = c.q.node(c.owner).item_fn.body != .none;
             // Without a body nothing passes the values yet.
@@ -301,7 +332,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 c.at = own;
                 const identity = c.ts.items(try fold.eraseFree(c.ts, try q.identity(own)));
                 const all = try solve.concat(c.ts, c.ts.items(args), identity[identity.len - count ..]);
-                try c.associated(decl, all, try fold.eraseFree(c.ts, try q.typeOf(own)));
+                const value = try fold.eraseFree(c.ts, try q.typeOf(own));
+                if (try c.ends(value)) try c.associated(decl, all, value);
             }
         }
 
@@ -316,6 +348,23 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 if (c.q.node(decl).item_type.ty == .none) continue;
                 try c.associated(decl, try fold.erase(c.ts, try c.q.identity(decl)), try fold.eraseFree(c.ts, try c.q.typeOf(decl)));
             }
+        }
+
+        /// Whether the value of an associated type is a type: one that leads back to itself is none.
+        fn ends(c: *Self, value: Term) !bool {
+            if (!c.ts.flags(value).has_alias or c.ts.flags(value).has_err) return true;
+            var table: infer.Table = .init(c.a, c.ts, c.owner.owner());
+            table.erased = true;
+            var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env);
+            var t = value;
+            switch ((try solver.normalize(&t)).status) {
+                // For a `no` the value names something that breaks a bound, and `associated` says which.
+                .yes, .no => return true,
+                .overflow => {},
+                .ambiguous => if (solver.cycles == 0) return error.GapWellFormedAmbiguous,
+            }
+            try c.refuse("E0275");
+            return false;
         }
 
         /// `value` stands for `decl<args>`, so it needs what the trait promises about it.

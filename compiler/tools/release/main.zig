@@ -1,0 +1,368 @@
+//! Makes and tests what a release holds. Everything is read and written here, so that a runner's own tar, gzip or xz
+//! decides nothing, and the same input gives the same bytes on every machine.
+//!   release library PATCH OUT               the standard library's source that blaze fetches: Rust's, with PATCH
+//!   release zig OUT                         the Zig that blaze fetches, as its makers published it
+//!   release archive VERSION TRIPLE BIN OUT  blaze-vVERSION-TRIPLE.tar.gz, of the programs in BIN and the older compiler
+//!   release installed BLAZE VERSION DIR     uses an installed blaze as a new user does; DIR is for the packages
+//!   release rows BLAZE DIR                  fails when a row of src/cli/older.zig can go
+const std = @import("std");
+const builtin = @import("builtin");
+const older = @import("older");
+const pins = @import("pins");
+const Io = std.Io;
+const A = std.mem.Allocator;
+const S = []const u8;
+const cwd = Io.Dir.cwd;
+const flate = std.compress.flate;
+const print = std.debug.print;
+
+const File = struct { bytes: S, executable: bool = false };
+const Files = std.array_hash_map.String(File);
+
+/// The last release that the older compiler built and that runs on both systems. Its archives by SHA-256.
+const Old = struct { version: S, triple: S, sha256: S };
+const olds = [_]Old{
+    .{ .version = "0.20261202.0", .triple = "aarch64-apple-darwin", .sha256 = "5d84005f0a12e7c0a13a11f51d68df201057f2c694beebf4dfef176d06ccf31c" },
+    .{ .version = "0.20261202.0", .triple = "aarch64-unknown-linux-gnu", .sha256 = "28d0a11c6b8ed172b60a8a570e2168a76922c3cb3252364bbd77b1d920721b5f" },
+};
+const releases = "https://blaze-releases.ix.dev/";
+
+fn sha256(bytes: S) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn get(a: A, io: Io, url: S, want: S) !S {
+    var client: std.http.Client = .{ .allocator = a, .io = io };
+    defer client.deinit();
+    var body: Io.Writer.Allocating = .init(a);
+    const got = try client.fetch(.{ .location = .{ .url = url }, .response_writer = &body.writer, .headers = .{ .accept_encoding = .{ .override = "identity" } } });
+    if (got.status != .ok) {
+        print("release: {s}: {d}\n", .{ url, @backingInt(got.status) });
+        return error.NotFetched;
+    }
+    const bytes = body.written();
+    if (!std.mem.eql(u8, &sha256(bytes), want)) {
+        print("release: {s} has SHA-256 {s}, not {s}\n", .{ url, sha256(bytes), want });
+        return error.ChecksumMismatch;
+    }
+    return bytes;
+}
+
+/// The files below `prefix`, by their path in it. A link is left out, and named by `links`.
+fn unpack(a: A, reader: *Io.Reader, prefix: S, links: *std.array_hash_map.String(S)) !Files {
+    var files: Files = .empty;
+    var name: [4096]u8 = undefined;
+    var link: [4096]u8 = undefined;
+    var it: std.tar.Iterator = .init(reader, .{ .file_name_buffer = &name, .link_name_buffer = &link });
+    while (try it.next()) |entry| {
+        const path = std.mem.cutPrefix(u8, entry.name, prefix) orelse continue;
+        switch (entry.kind) {
+            .directory => {},
+            .sym_link => try links.put(a, try a.dupe(u8, path), try a.dupe(u8, entry.link_name)),
+            .file => {
+                var body: Io.Writer.Allocating = .init(a);
+                try it.streamRemaining(entry, &body.writer);
+                try files.put(a, try a.dupe(u8, path), .{ .bytes = body.written(), .executable = entry.mode & 0o100 != 0 });
+            },
+        }
+    }
+    return files;
+}
+
+/// Applies a patch of git that only adds lines and files. Any other patch is refused.
+fn patch(a: A, files: *Files, text: S) !void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var path: S = "";
+    var old = std.mem.splitScalar(u8, "", '\n');
+    var at: usize = 1;
+    var out: std.ArrayList(u8) = .empty;
+    while (true) {
+        const line = lines.next();
+        if (line == null or std.mem.startsWith(u8, line.?, "diff --git ")) {
+            if (path.len != 0) {
+                if (old.index) |_| try out.appendSlice(a, old.rest());
+                try files.put(a, path, .{ .bytes = try out.toOwnedSlice(a) });
+            }
+            path = "";
+            if (line == null) return;
+        } else if (std.mem.cutPrefix(u8, line.?, "+++ b/")) |to| {
+            path = to;
+            old = std.mem.splitScalar(u8, if (files.get(to)) |f| f.bytes else "", '\n');
+            at = 1;
+        } else if (std.mem.cutPrefix(u8, line.?, "@@ -")) |hunk| {
+            const start = try std.fmt.parseInt(usize, hunk[0 .. std.mem.findAny(u8, hunk, ", ") orelse return error.BadPatch], 10);
+            while (at < start) : (at += 1) try out.print(a, "{s}\n", .{old.next() orelse return error.PatchDoesNotFit});
+        } else if (path.len == 0 or line.?.len == 0) {
+            // What git says about the file, or the end of the patch.
+        } else switch (line.?[0]) {
+            '+' => try out.print(a, "{s}\n", .{line.?[1..]}),
+            ' ' => {
+                const same = old.next() orelse return error.PatchDoesNotFit;
+                if (!std.mem.eql(u8, same, line.?[1..])) return error.PatchDoesNotFit;
+                try out.print(a, "{s}\n", .{same});
+                at += 1;
+            },
+            else => return error.PatchTakesAway,
+        }
+    }
+}
+
+const ByPath = struct {
+    keys: []const S,
+    pub fn lessThan(s: ByPath, x: usize, y: usize) bool {
+        return std.mem.lessThan(u8, s.keys[x], s.keys[y]);
+    }
+};
+
+/// The files in one folder, in the order of their paths, and without a time or an owner.
+fn pack(a: A, files: *Files, folder: S) !S {
+    files.sort(ByPath{ .keys = files.keys() });
+    var out: Io.Writer.Allocating = try .initCapacity(a, 1 << 20);
+    const window = try a.alloc(u8, flate.max_window_len);
+    var gzip: flate.Compress = try .init(&out.writer, window, .gzip, .best);
+    var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
+    try tar.writeDir(folder, .{ .mode = 0o755 });
+    var made: std.array_hash_map.String(void) = .empty;
+    for (files.keys(), files.values()) |path, file| {
+        for (path, 0..) |c, i| if (c == '/' and !(try made.getOrPut(a, path[0..i])).found_existing) {
+            try tar.writeDir(try std.fs.path.join(a, &.{ folder, path[0..i] }), .{ .mode = 0o755 });
+        };
+        try tar.writeFileBytes(try std.fs.path.join(a, &.{ folder, path }), file.bytes, .{ .mode = if (file.executable) 0o755 else 0o644 });
+    }
+    try tar.finishPedantically();
+    try gzip.finish();
+    return out.written();
+}
+
+fn write(a: A, io: Io, out: S, name: S, bytes: S) !void {
+    try cwd().createDirPath(io, out);
+    try cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ out, name }), .data = bytes });
+    print("{s}  {s}\n", .{ sha256(bytes), name });
+}
+
+fn library(a: A, io: Io, patch_file: S, out: S) !void {
+    const text = try cwd().readFileAlloc(io, patch_file, a, .unlimited);
+    // The patch adds UPSTREAM, which names the source.
+    const start = (std.mem.find(u8, text, "\n+rust-src ") orelse return error.PatchNamesNoSource) + "\n+rust-src ".len;
+    var words = std.mem.tokenizeAny(u8, text[start..], " \n");
+    const url = words.next().?;
+    const bytes = try get(a, io, url, words.next() orelse return error.PatchNamesNoSource);
+    var in: Io.Reader = .fixed(bytes);
+    var xz = try std.compress.xz.Decompress.init(&in, a, &.{});
+    var links: std.array_hash_map.String(S) = .empty;
+    var files = try unpack(a, &xz.reader, "rust-src-nightly/rust-src/lib/rustlib/src/rust/library/", &links);
+    if (links.count() != 0) return error.LinkInLibrary;
+    try patch(a, &files, text);
+    const digest = (files.get("DIGEST") orelse return error.LibraryHasNoDigest).bytes;
+    if (!std.mem.startsWith(u8, digest, pins.library_digest)) return error.WrongLibrary;
+    const packed_ = try pack(a, &files, "library");
+    if (!std.mem.eql(u8, &sha256(packed_), pins.library.sha256)) {
+        print("release: the library has SHA-256 {s}; put it in src/store/pins.zig\n", .{sha256(packed_)});
+        return error.ChecksumMismatch;
+    }
+    try write(a, io, out, comptime pins.library.file(), packed_);
+}
+
+fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
+    var files: Files = .empty;
+    for ([_]S{ "LICENSE-APACHE", "LICENSE-MIT", "README.md" }) |name| {
+        try files.put(a, name, .{ .bytes = try cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ "..", name }), a, .unlimited) });
+    }
+    const dir = try cwd().openDir(io, bin, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) return error.UnexpectedInPrograms;
+        const name = if (std.mem.eql(u8, entry.name, "blaze-user")) "blaze" else try a.dupe(u8, entry.name);
+        try files.put(a, name, .{ .bytes = try dir.readFileAlloc(io, entry.name, a, .unlimited), .executable = true });
+    }
+    if (!files.contains("blaze")) return error.NoBlaze;
+    for (olds) |old| if (std.mem.eql(u8, old.triple, triple)) {
+        const folder = try std.fmt.allocPrint(a, "blaze-v{s}-{s}", .{ old.version, triple });
+        const bytes = try get(a, io, try std.fmt.allocPrint(a, releases ++ "v{s}/{s}.tar.gz", .{ old.version, folder }), old.sha256);
+        var in: Io.Reader = .fixed(bytes);
+        var gzip: flate.Decompress = .init(&in, .gzip, try a.alloc(u8, flate.max_window_len));
+        var links: std.array_hash_map.String(S) = .empty;
+        var theirs = try unpack(a, &gzip.reader, try std.fmt.allocPrint(a, "{s}/", .{folder}), &links);
+        const program = links.get("blaze") orelse return error.OlderHasNoBlaze;
+        for (theirs.keys(), theirs.values()) |path, file| {
+            const name = if (std.mem.eql(u8, path, program)) older.file else path;
+            const slot = try files.getOrPut(a, name);
+            if (slot.found_existing) {
+                if (file.executable) return error.TwoProgramsOfOneName;
+            } else slot.value_ptr.* = file;
+        }
+        if (!files.contains(older.file)) return error.OlderHasNoBlaze;
+    };
+    const folder = try std.fmt.allocPrint(a, "blaze-v{s}-{s}", .{ version, triple });
+    try write(a, io, out, try std.fmt.allocPrint(a, "{s}.tar.gz", .{folder}), try pack(a, &files, folder));
+}
+
+fn make(a: A, io: Io, dir: S, package: older.Package) !S {
+    const at = try std.fs.path.join(a, &.{ dir, @tagName(package) });
+    try cwd().deleteTree(io, at);
+    try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src" }));
+    const put = struct {
+        fn f(alloc: A, i: Io, to: S, name: S, text: S) !void {
+            try cwd().writeFile(i, .{ .sub_path = try std.fs.path.join(alloc, &.{ to, name }), .data = text });
+        }
+    }.f;
+    try put(a, io, at, "Cargo.toml", "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    try put(a, io, at, "src/main.rs", switch (package) {
+        .plain => "fn main() { println!(\"hello from blaze\"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n",
+        .writes => "fn main() { let to = std::env::temp_dir().join(\"blaze-row-proof\"); std::fs::write(&to, \"x\").unwrap(); std::fs::remove_file(to).unwrap(); }\n#[test]\nfn writes() { main() }\n",
+    });
+    return at;
+}
+
+/// A program that people have, with dependencies, build scripts and procedural macros.
+const ripgrep = .{ .url = "https://static.crates.io/crates/ripgrep/ripgrep-14.1.1.crate", .sha256 = "f77b8032dc584527975f34aa5a897d0ef5a785573fda778771a614ff9da501d9", .folder = "ripgrep-14.1.1" };
+
+const Use = struct {
+    of: enum { hello, ripgrep },
+    words: []const S,
+    /// A line that it must print.
+    prints: S = "",
+    /// Where it is known to fail. It fails the run when it passes there, so that this list and docs/install.md stay true.
+    fails: []const struct { version: S = "", os: std.Target.Os.Tag } = &.{},
+};
+const uses = [_]Use{
+    .{ .of = .hello, .words = &.{"check"} },
+    .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze" },
+    .{ .of = .hello, .words = &.{ "build", "-o", "app" } },
+    .{ .of = .hello, .words = &.{"test"}, .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
+    .{ .of = .ripgrep, .words = &.{"check"}, .fails = &.{ .{ .os = .linux }, .{ .os = .macos, .version = "0.20261202.0" } } },
+    .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1", .fails = &.{.{ .os = .linux }} },
+};
+
+fn execute(a: A, io: Io, argv: []const S, at: S) !std.process.RunResult {
+    return std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = at }, .timeout = .{ .duration = .{ .raw = .fromSeconds(900), .clock = .awake } } });
+}
+
+fn passes(ran: std.process.RunResult) bool {
+    return ran.term == .exited and ran.term.exited == 0;
+}
+
+fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
+    try cwd().createDirPath(io, given);
+    const dir = try cwd().realPathFileAlloc(io, given, a);
+    const program = try cwd().realPathFileAlloc(io, blaze, a);
+    const says = try execute(a, io, &.{ program, "--version" }, dir);
+    var words = std.mem.tokenizeAny(u8, says.stdout, " \n");
+    _ = words.next();
+    if (!std.mem.eql(u8, words.next() orelse "", version)) {
+        print("release: blaze --version prints {s}\n", .{says.stdout});
+        return 1;
+    }
+    var bytes: Io.Reader = .fixed(try get(a, io, ripgrep.url, ripgrep.sha256));
+    var gzip: flate.Decompress = .init(&bytes, .gzip, try a.alloc(u8, flate.max_window_len));
+    const root = try cwd().openDir(io, dir, .{});
+    defer root.close(io);
+    try root.deleteTree(io, ripgrep.folder);
+    try std.tar.extract(io, root, &gzip.reader, .{});
+    const hello = try make(a, io, dir, .plain);
+    var bad: u8 = 0;
+    for (uses) |use| {
+        const at = switch (use.of) {
+            .hello => hello,
+            .ripgrep => try std.fs.path.join(a, &.{ dir, ripgrep.folder }),
+        };
+        const start: Io.Timestamp = .now(io, .awake);
+        const ran = try execute(a, io, try std.mem.concat(a, S, &.{ &.{program}, use.words }), at);
+        const seconds = @as(f64, @floatFromInt(start.untilNow(io, .awake).toMilliseconds())) / 1000;
+        const good = passes(ran) and std.mem.find(u8, ran.stdout, use.prints) != null;
+        const known = for (use.fails) |f| {
+            if (f.os == builtin.os.tag and (f.version.len == 0 or std.mem.eql(u8, f.version, version))) break true;
+        } else false;
+        print("{t}: blaze {s}: {s}{s} after {d:.1} s\n", .{ use.of, try std.mem.join(a, " ", use.words), if (good) "passes" else "fails", if (known) ", and is known to fail" else "", seconds });
+        if (!good) print("{s}{s}\n", .{ tail(ran.stdout), tail(ran.stderr) });
+        if (good == known) bad = 1;
+    }
+    return bad;
+}
+
+fn tail(text: S) S {
+    return text[text.len -| 3000..];
+}
+
+/// Proofs that pass: with this compiler the row is not needed, and with the older one the proof is a good one.
+fn rows(a: A, io: Io, blaze: S, given: S) !u8 {
+    try cwd().createDirPath(io, given);
+    const dir = try cwd().realPathFileAlloc(io, given, a);
+    const program = try cwd().realPathFileAlloc(io, blaze, a);
+    var bad: u8 = 0;
+    for (older.rows) |r| {
+        if (older.row(r.command) == null) continue;
+        for ([_]S{ "--new", "--old" }) |which| {
+            const at = try make(a, io, dir, r.package);
+            const ran = try execute(a, io, try std.mem.concat(a, S, &.{ &.{ program, which }, r.proof }), at);
+            const passed = passes(ran);
+            const new = std.mem.eql(u8, which, "--new");
+            print("{s} {s}: {s}\n", .{ which, r.command, if (passed != new) (if (new) "fails, so the row is needed" else "passes, so the row helps") else if (passed) "passes" else "fails" });
+            if (passed != new) continue;
+            bad = 1;
+            print("{s}{s}\n", .{ ran.stdout, ran.stderr });
+            print("release: {s}\n", .{if (new) "this compiler passes the proof of that row: delete the row in src/cli/older.zig" else "the older compiler fails it, so the row gains nothing"});
+        }
+    }
+    return bad;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(a);
+    const command = if (args.len > 1) args[1] else "";
+    const rest = args[@min(2, args.len)..];
+    if (std.mem.eql(u8, command, "library") and rest.len == 2) {
+        try library(a, io, rest[0], rest[1]);
+    } else if (std.mem.eql(u8, command, "zig") and rest.len == 1) {
+        try write(a, io, rest[0], comptime pins.zig_macos.file(), try get(a, io, pins.zig_macos_source, pins.zig_macos.sha256));
+    } else if (std.mem.eql(u8, command, "archive") and rest.len == 4) {
+        try archive(a, io, rest[0], rest[1], rest[2], rest[3]);
+    } else if (std.mem.eql(u8, command, "installed") and rest.len == 3) {
+        return installed(a, io, rest[0], rest[1], rest[2]);
+    } else if (std.mem.eql(u8, command, "rows") and rest.len == 2) {
+        return rows(a, io, rest[0], rest[1]);
+    } else {
+        print("usage: release library PATCH OUT | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
+        return 2;
+    }
+    return 0;
+}
+
+test "release: a patch that adds lines fits only where its other lines are" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -2,2 +2,3 @@ f\n two\n+new\n three\ndiff --git a/y b/y\n--- /dev/null\n+++ b/y\n@@ -0,0 +1 @@\n+all\n";
+    var files: Files = .empty;
+    try files.put(a, "x", .{ .bytes = "one\ntwo\nthree\nfour\n" });
+    try patch(a, &files, text);
+    try t.expectEqualStrings("one\ntwo\nnew\nthree\nfour\n", files.get("x").?.bytes);
+    try t.expectEqualStrings("all\n", files.get("y").?.bytes);
+    try t.expectError(error.PatchDoesNotFit, patch(a, &files, text));
+    try t.expectError(error.PatchTakesAway, patch(a, &files, "diff --git a/x b/x\n+++ b/x\n@@ -1 +0,0 @@\n-one\n"));
+}
+
+test "release: what is packed unpacks to the same, and twice to the same bytes" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files: Files = .empty;
+    try files.put(a, "toolchain/one", .{ .bytes = "1" });
+    try files.put(a, "blaze", .{ .bytes = "program", .executable = true });
+    const bytes = try pack(a, &files, "top");
+    try t.expectEqualStrings(bytes, try pack(a, &files, "top"));
+    var in: Io.Reader = .fixed(bytes);
+    var gzip: flate.Decompress = .init(&in, .gzip, try a.alloc(u8, flate.max_window_len));
+    var links: std.array_hash_map.String(S) = .empty;
+    const got = try unpack(a, &gzip.reader, "top/", &links);
+    try t.expectEqual(2, got.count());
+    try t.expect(got.get("blaze").?.executable and !got.get("toolchain/one").?.executable);
+    try t.expectEqualStrings("1", got.get("toolchain/one").?.bytes);
+}

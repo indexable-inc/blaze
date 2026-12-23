@@ -7,20 +7,22 @@ const S = []const u8;
 /// any part before it. A test that needs two parts lives in the higher one, or in `backend_tests`.
 const order = [_]S{
     // The system, threads and hashes.
-    "fast",        "accel",        "store",
+    "fast",          "accel",       "store",
+    // The programs of build scripts.
+    "base",
     // From SSA to machine code.
-    "ir",          "codegen",
+             "ir",          "codegen",
     // From source to SSA.
-         "rust/base",
-    "rust/syntax", "rust/package", "rust/names",
-    "rust/types",  "rust/layout",  "rust/items",
-    "rust/body",   "rust/flow",    "rust/code",
-    "rust/mono",   "rust/host",    "rust/session",
-    "rust/world",  "rust/root",    "rust/tests",
+    "rust/base",     "rust/syntax", "rust/package",
+    "rust/names",    "rust/types",  "rust/layout",
+    "rust/items",    "rust/body",   "rust/flow",
+    "rust/code",     "rust/mono",   "rust/host",
+    "rust/session",  "rust/world",  "rust/root",
+    "rust/tests",
     // Whole projects and the commands over them.
-    "deploy",      "project",      "ladder",
-    "know",        "cli",          "backend_tests",
-    "main",
+       "deploy",      "project",
+    "ladder",        "know",        "cli",
+    "backend_tests", "main",
 };
 /// Files beside the folders.
 const single = std.StaticStringMap(S).initComptime(.{
@@ -48,6 +50,7 @@ const single = std.StaticStringMap(S).initComptime(.{
     .{ "rust/probe.zig", "rust/session" },
     .{ "rust/recursion.zig", "rust/base" },
     .{ "rust/reuse.zig", "rust/session" },
+    .{ "rust/rustc.zig", "rust/session" },
     .{ "rust/scratch.zig", "rust/base" },
     .{ "rust/session.zig", "rust/session" },
     .{ "rust/state.zig", "rust/base" },

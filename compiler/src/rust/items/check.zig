@@ -203,7 +203,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     if (tr.polarity == .negative) {
         if (unsafe_) return q.fail(d, "E0198");
         if (i.items.len != 0) return q.fail(d, "E0749");
-        return;
+        return if (trait.flags.auto) @import("whole.zig").check(q, d, i);
     }
     if (!trait.flags.unsafe_) {
         const dangling = for (q.children(d)) |child| {
@@ -232,7 +232,12 @@ fn checkImpl(q: anytype, d: Def) Error!void {
             continue;
         };
         if (q.kind(member) != q.kind(decl)) return q.fail(member, if (q.kind(member) == .assoc_fn) "E0324" else "E0323");
-        if (q.kind(member) == .assoc_fn) try methods.check(q, member, decl, args, &projections);
+        switch (q.kind(member)) {
+            .assoc_fn => try methods.check(q, member, decl, args, &projections),
+            .assoc_type => try methods.checkType(q, member, decl, args, &projections),
+            .assoc_const => try methods.checkConst(q, member, decl, args, &projections),
+            else => {},
+        }
     }
     for (trait.items) |decl| _ = members.remove(Member.key(q, decl));
     var rest = members.valueIterator();
@@ -243,12 +248,14 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     });
     if (q.langOf(tr.def)) |item| switch (item) {
         .plain_data, .zeroable => try @import("bytes.zig").check(q, d, i, item == .plain_data),
-        .copy => try @import("fieldwise.zig").check(q, d, i, .copy),
-        .const_param_ty => try @import("fieldwise.zig").check(q, d, i, .const_param_ty),
         .drop, .async_drop => {
-            try @import("destructor.zig").check(q, d, i);
+            try @import("whole.zig").check(q, d, i);
             if (item == .drop) try @import("fieldwise.zig").check(q, d, i, .drop);
         },
+        inline .copy, .const_param_ty => |x| try @import("fieldwise.zig").check(q, d, i, switch (x) {
+            .copy => .copy,
+            else => .const_param_ty,
+        }),
         else => {},
     };
 }
@@ -288,10 +295,13 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
             const sized = @import("sizes.zig").check(q, d);
             try unused.data(q, d);
             try sized;
+            if (q.kind(d) == .enum_) try @import("discriminants.zig").check(q, d, try q.adt(d));
         },
         .type_alias => try unused.alias(q, d),
+        // A block without functions names a convention as well.
+        .foreign_mod => _ = try @import("signature.zig").convention(q, d, true, q.node(d).item_foreign_mod.abi),
         else => {},
     }
     try @import("wf.zig").check(q, d);
-    if (@import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err)) |r| return q.report(d, r.state, r.text);
+    @import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err);
 }
