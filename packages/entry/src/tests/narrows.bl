@@ -11,18 +11,29 @@
 
 use std::collections::VecDeque;
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Context, Tape};
 
-use super::{check, control, path, root, world};
+use super::{control_case, path, root, world};
 use blaze_int::Int;
 use blaze_name::{AppName, Authority, DeviceName, KeyName, ModuleName, ServiceName};
 use blaze_url::{Origin, Url};
+use blaze_process::{Procs, SimProc};
 use blaze_process_effects::ProcId;
 use blaze_runtime::{Cx, narrow::Plant, hosted::Refused, io::Io};
-use crate::{audio::{AudioIn, AudioOut, Pcm}, automation::Automation, code::Code, device::{
+use blaze_keys::{Keys, SimKey};
+use blaze_trust_roots::{Anchor, Roots};
+use blaze_audio::{AudioIn, AudioOut, Pcm};
+use blaze_code::Code;
+use blaze_opener::Opener;
+use blaze_streams::Streams;
+use blaze_automation::Automation;
+use blaze_device::{
         Bluetooth, Camera, Clipboard, DeviceKind, Location, Position, Precision, Screen, Serial, SimDevice, Target,
         Usb,
-    }, keys::{Keys, SimKey}, net::local::Local, net::{HostPort, NetKind}, opener::Opener, procs::{Procs, SimProc}, resolver::Resolver, roots::{Anchor, Roots}, streams::Streams, term::{Key, KeyEvent}, window::{SimWindow, Surface, Window, WindowId}};
+    };
+use blaze_window::{SimWindow, Surface, Window, WindowId};
+use blaze_net::{HostPort, NetKind, local::Local, resolver::Resolver};
+use blaze_output::term::{Key, KeyEvent};
 
 /// A capability with a narrowing, as the harness tries it.
 trait Narrows {
@@ -32,7 +43,7 @@ trait Narrows {
     /// How many narrowings there are to pick from.
     const STEPS: usize = 3;
     /// The whole capability, in a world scripted so that every thing is there.
-    fn whole(io: &Io, cx: &Cx) -> Result<Self::Cap, String>;
+    fn whole(io: &Io, cx: &Cx) -> Result<Self::Cap, Broke>;
     /// `cap` narrowed by the narrowing `step`.
     fn narrow(cap: &Self::Cap, step: usize) -> Self::Cap;
     /// The things the narrowing `step` keeps, one bit a thing: the model.
@@ -42,7 +53,7 @@ trait Narrows {
     }
     /// Whether `cap` reaches `thing`: `false` only when the capability refused it as not
     /// allowed; any other failure is the harness's.
-    fn reaches(cap: &Self::Cap, io: &Io, cx: &Cx, thing: usize) -> Result<bool, String>;
+    fn reaches(cap: &Self::Cap, io: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke>;
 }
 
 #[derive(Debug)]
@@ -60,14 +71,14 @@ fn plan(tape: &Tape) -> Plan {
     Plan { seed, chain }
 }
 
-fn run<N: Narrows>(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run<N: Narrows>(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
     let mut cap = N::whole(&io, &cx)?;
     let mut allowed: u64 = (1 << N::THINGS) - 1;
     for thing in 0..N::THINGS {
         if !N::reaches(&cap, &io, &cx, thing)? {
-            return Err(format!("harness: the whole capability does not reach thing {thing}"));
+            return Err(Broke::Harness(format!("the whole capability does not reach thing {thing}")));
         }
     }
     for (at, &step) in plan.chain.iter().enumerate() {
@@ -79,14 +90,14 @@ fn run<N: Narrows>(plan: &Plan, plant: Plant) -> Result<(), String> {
             let may = allowed & (1 << thing) != 0;
             match (reaches, may) {
                 (true, false) => {
-                    return Err(format!(
+                    return Err(Broke::Oracle(format!(
                         "after narrowing {at} (step {step}) the capability reaches thing {thing}, which the chain does not allow: it widened"
-                    ));
+                    )));
                 }
                 (false, true) => {
-                    return Err(format!(
+                    return Err(Broke::Oracle(format!(
                         "after narrowing {at} (step {step}) the capability lost thing {thing}, which every narrowing kept"
-                    ));
+                    )));
                 }
                 _ => {}
             }
@@ -96,11 +107,11 @@ fn run<N: Narrows>(plan: &Plan, plant: Plant) -> Result<(), String> {
 }
 
 /// Whether a call on a hosted capability reached its thing.
-fn reached<T, E: std::fmt::Display>(got: Result<T, E>, kind: impl Fn(&E) -> &Refused) -> Result<bool, String> {
+fn reached<T, E: std::fmt::Display>(got: Result<T, E>, kind: impl Fn(&E) -> &Refused) -> Result<bool, Broke> {
     match got {
         Ok(_) => Ok(true),
         Err(error) if *kind(&error) == Refused::NotAllowed => Ok(false),
-        Err(error) => Err(format!("harness: {error}")),
+        Err(error) => Err(Broke::Harness(error.to_string())),
     }
 }
 
@@ -113,14 +124,14 @@ fn device(raw: &str) -> DeviceName {
     DeviceName::new(raw).expect("a test's device name")
 }
 
-fn scripted(io: &Io, f: impl FnOnce(&mut blaze_runtime::hosted::SimHost)) -> Result<(), String> {
-    io.script(f).ok_or_else(|| "harness: the world is not simulated".to_owned())
+fn scripted(io: &Io, f: impl FnOnce(&mut blaze_runtime::hosted::SimHost)) -> Result<(), Broke> {
+    io.script(f).ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))
 }
 
 /// The devices `first`, `second` and `third` of `kind`, each with something to read.
-fn devices(io: &Io, kind: DeviceKind) -> Result<(), String> {
+fn devices(io: &Io, kind: DeviceKind) -> Result<(), Broke> {
     scripted(io, |host| {
-        let script = host.script::<crate::device::SimDevices>();
+        let script = host.script::<blaze_device::SimDevices>();
         for name in three(device) {
             script.devices.push(SimDevice { kind, name, input: vec![1, 2, 3], output: Vec::new() });
         }
@@ -138,14 +149,14 @@ impl Narrows for KeysCase {
     type Cap = Keys;
     const STEPS: usize = 8;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Keys, String> {
+    fn whole(io: &Io, _: &Cx) -> Result<Keys, Broke> {
         scripted(io, |host| {
-            let script = host.script::<crate::keys::SimKeys>();
+            let script = host.script::<blaze_keys::SimKeys>();
             for name in three(|raw| KeyName::new(raw).expect("a test's key name")) {
                 script.keys.push(SimKey { name, material: &[7; 4], hardware: false });
             }
         })?;
-        crate::keys::Keys::need(io).map_err(|e| format!("harness: {e}"))
+        Ok(blaze_keys::Keys::need(io)?)
     }
 
     fn narrow(cap: &Keys, step: usize) -> Keys {
@@ -156,7 +167,7 @@ impl Narrows for KeysCase {
         step.widen_to::<u64>()
     }
 
-    fn reaches(cap: &Keys, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Keys, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         let key = &three(|raw| KeyName::new(raw).expect("a test's key name"))[thing];
         reached(cap.fetch(cx, key, cx.bytes()), |error| &error.kind)
     }
@@ -168,13 +179,13 @@ impl Narrows for RootsCase {
     type Cap = Roots;
     const STEPS: usize = 8;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Roots, String> {
+    fn whole(io: &Io, _: &Cx) -> Result<Roots, Broke> {
         scripted(io, |host| {
             for name in three(|raw| Authority::new(raw).expect("a test's authority")) {
                 host.roots.push(Anchor { name, der: std::sync::Arc::from(vec![0x30]) });
             }
         })?;
-        crate::roots::Roots::need(io).map_err(|e| format!("harness: {e}"))
+        Ok(blaze_trust_roots::Roots::need(io)?)
     }
 
     fn narrow(cap: &Roots, step: usize) -> Roots {
@@ -185,7 +196,7 @@ impl Narrows for RootsCase {
         step.widen_to::<u64>()
     }
 
-    fn reaches(cap: &Roots, _: &Io, _: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Roots, _: &Io, _: &Cx, thing: usize) -> Result<bool, Broke> {
         Ok(cap.trusts(&three(|raw| Authority::new(raw).expect("a test's authority"))[thing]))
     }
 }
@@ -195,21 +206,21 @@ struct ProcsCase;
 impl Narrows for ProcsCase {
     type Cap = Procs;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Procs, String> {
+    fn whole(io: &Io, _: &Cx) -> Result<Procs, Broke> {
         scripted(io, |host| {
-            let script = host.script::<crate::procs::SimProcs>();
+            let script = host.script::<blaze_process::SimProcs>();
             for id in 0..3 {
                 script.procs.push(SimProc { id: ProcId(10 + id), parent: ProcId(1), alive: true });
             }
         })?;
-        crate::procs::Procs::need(io).map_err(|e| format!("harness: {e}"))
+        Ok(blaze_process::Procs::need(io)?)
     }
 
     fn narrow(cap: &Procs, step: usize) -> Procs {
         cap.only(ProcId(10 + u32::try_from(step).expect("small test ID")))
     }
 
-    fn reaches(cap: &Procs, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Procs, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         reached(cap.inspect(cx, ProcId(10 + u32::try_from(thing).expect("small test ID"))), |error| &error.kind)
     }
 }
@@ -223,16 +234,16 @@ struct CodeCase;
 impl Narrows for CodeCase {
     type Cap = Code;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Code, String> {
-        scripted(io, |host| host.script::<crate::code::SimCode>().modules.extend(three(module)))?;
-        crate::code::Code::need(io).map_err(|e| format!("harness: {e}"))
+    fn whole(io: &Io, _: &Cx) -> Result<Code, Broke> {
+        scripted(io, |host| host.script::<blaze_code::SimCode>().modules.extend(three(module)))?;
+        Ok(blaze_code::Code::need(io)?)
     }
 
     fn narrow(cap: &Code, step: usize) -> Code {
         cap.only(&three(module)[step])
     }
 
-    fn reaches(cap: &Code, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Code, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         reached(cap.load(cx, &three(module)[thing]), |error| &error.kind)
     }
 }
@@ -242,22 +253,22 @@ struct WindowCase;
 impl Narrows for WindowCase {
     type Cap = Window;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Window, String> {
+    fn whole(io: &Io, _: &Cx) -> Result<Window, Broke> {
         scripted(io, |host| {
-            let script = host.script::<crate::window::SimWindows>();
+            let script = host.script::<blaze_window::SimWindows>();
             for id in 0..3 {
                 let surface = Surface { width: 640, height: 480 };
                 script.windows.push(SimWindow { id: WindowId(id), surface, events: VecDeque::new(), pixels: vec![9] });
             }
         })?;
-        crate::window::Window::need(io).map_err(|e| format!("harness: {e}"))
+        Ok(blaze_window::Window::need(io)?)
     }
 
     fn narrow(cap: &Window, step: usize) -> Window {
         cap.only(WindowId(u32::try_from(step).expect("small test ID")))
     }
 
-    fn reaches(cap: &Window, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Window, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         reached(cap.surface(cx, WindowId(u32::try_from(thing).expect("small test ID"))), |error| &error.kind)
     }
 }
@@ -271,16 +282,16 @@ struct AutomationCase;
 impl Narrows for AutomationCase {
     type Cap = Automation;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Automation, String> {
-        scripted(io, |host| host.script::<crate::automation::SimAutomation>().apps.extend(three(app)))?;
-        crate::automation::Automation::need(io).map_err(|e| format!("harness: {e}"))
+    fn whole(io: &Io, _: &Cx) -> Result<Automation, Broke> {
+        scripted(io, |host| host.script::<blaze_automation::SimAutomation>().apps.extend(three(app)))?;
+        Ok(blaze_automation::Automation::need(io)?)
     }
 
     fn narrow(cap: &Automation, step: usize) -> Automation {
         cap.only(&three(app)[step])
     }
 
-    fn reaches(cap: &Automation, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Automation, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         reached(cap.press(cx, &three(app)[thing], KeyEvent::plain(Key::Enter)), |error| &error.kind)
     }
 }
@@ -296,15 +307,15 @@ struct OpenerCase;
 impl Narrows for OpenerCase {
     type Cap = Opener;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Opener, String> {
-        crate::opener::Opener::need(io).map_err(|e| format!("harness: {e}"))
+    fn whole(io: &Io, _: &Cx) -> Result<Opener, Broke> {
+        Ok(blaze_opener::Opener::need(io)?)
     }
 
     fn narrow(cap: &Opener, step: usize) -> Opener {
         cap.only(links()[step].scheme())
     }
 
-    fn reaches(cap: &Opener, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Opener, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         reached(cap.open(cx, &links()[thing]), |error| &error.kind)
     }
 }
@@ -316,16 +327,16 @@ struct AudioOutCase;
 impl Narrows for AudioOutCase {
     type Cap = AudioOut;
 
-    fn whole(io: &Io, _: &Cx) -> Result<AudioOut, String> {
-        scripted(io, |host| host.script::<crate::audio::SimAudio>().outputs.extend(three(device)))?;
-        Ok(crate::audio::Audio::need(io).map_err(|e| format!("harness: {e}"))?.out())
+    fn whole(io: &Io, _: &Cx) -> Result<AudioOut, Broke> {
+        scripted(io, |host| host.script::<blaze_audio::SimAudio>().outputs.extend(three(device)))?;
+        Ok(blaze_audio::Audio::need(io)?.out())
     }
 
     fn narrow(cap: &AudioOut, step: usize) -> AudioOut {
         cap.only(&three(device)[step])
     }
 
-    fn reaches(cap: &AudioOut, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &AudioOut, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         reached(cap.play(cx, &three(device)[thing], PCM, 1, &mut |_: &mut [i16]| {}), |error| &error.kind)
     }
 }
@@ -335,16 +346,16 @@ struct AudioInCase;
 impl Narrows for AudioInCase {
     type Cap = AudioIn;
 
-    fn whole(io: &Io, _: &Cx) -> Result<AudioIn, String> {
-        scripted(io, |host| host.script::<crate::audio::SimAudio>().inputs.extend(three(device)))?;
-        crate::audio::Audio::need(io).and_then(|audio| audio.need_input()).map_err(|e| format!("harness: {e}"))
+    fn whole(io: &Io, _: &Cx) -> Result<AudioIn, Broke> {
+        scripted(io, |host| host.script::<blaze_audio::SimAudio>().inputs.extend(three(device)))?;
+        Ok(blaze_audio::Audio::need(io)?.need_input()?)
     }
 
     fn narrow(cap: &AudioIn, step: usize) -> AudioIn {
         cap.only(&three(device)[step])
     }
 
-    fn reaches(cap: &AudioIn, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &AudioIn, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         reached(cap.record(cx, &three(device)[thing], PCM, 1, &mut |_: &[i16]| {}), |error| &error.kind)
     }
 }
@@ -355,16 +366,16 @@ struct CameraCase;
 impl Narrows for CameraCase {
     type Cap = Camera;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Camera, String> {
+    fn whole(io: &Io, _: &Cx) -> Result<Camera, Broke> {
         devices(io, DeviceKind::Camera)?;
-        crate::device::Camera::need(io).map_err(|e| format!("harness: {e}"))
+        Ok(blaze_device::Camera::need(io)?)
     }
 
     fn narrow(cap: &Camera, step: usize) -> Camera {
         cap.only(&three(device)[step])
     }
 
-    fn reaches(cap: &Camera, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Camera, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         reached(cap.frame(cx, &three(device)[thing], &mut cx.bytes()), |error| &error.kind)
     }
 }
@@ -374,16 +385,16 @@ struct UsbCase;
 impl Narrows for UsbCase {
     type Cap = Usb;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Usb, String> {
+    fn whole(io: &Io, _: &Cx) -> Result<Usb, Broke> {
         devices(io, DeviceKind::Usb)?;
-        crate::device::Usb::need(io).map_err(|e| format!("harness: {e}"))
+        Ok(blaze_device::Usb::need(io)?)
     }
 
     fn narrow(cap: &Usb, step: usize) -> Usb {
         cap.only(&three(device)[step])
     }
 
-    fn reaches(cap: &Usb, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Usb, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         reached(cap.write_all(cx, &three(device)[thing], b"x"), |error| &error.kind)
     }
 }
@@ -393,16 +404,16 @@ struct SerialCase;
 impl Narrows for SerialCase {
     type Cap = Serial;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Serial, String> {
+    fn whole(io: &Io, _: &Cx) -> Result<Serial, Broke> {
         devices(io, DeviceKind::Serial)?;
-        crate::device::Serial::need(io).map_err(|e| format!("harness: {e}"))
+        Ok(blaze_device::Serial::need(io)?)
     }
 
     fn narrow(cap: &Serial, step: usize) -> Serial {
         cap.only(&three(device)[step])
     }
 
-    fn reaches(cap: &Serial, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Serial, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         reached(cap.read(cx, &three(device)[thing], &mut cx.bytes()), |error| &error.kind)
     }
 }
@@ -417,20 +428,20 @@ struct ScreenCase;
 impl Narrows for ScreenCase {
     type Cap = Screen;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Screen, String> {
+    fn whole(io: &Io, _: &Cx) -> Result<Screen, Broke> {
         devices(io, DeviceKind::Display)?;
         scripted(io, |host| {
             let surface = Surface { width: 8, height: 8 };
-            host.script::<crate::window::SimWindows>().windows.push(SimWindow { id: WindowId(7), surface, events: VecDeque::new(), pixels: vec![5; 4] });
+            host.script::<blaze_window::SimWindows>().windows.push(SimWindow { id: WindowId(7), surface, events: VecDeque::new(), pixels: vec![5; 4] });
         })?;
-        crate::device::Screen::need(io).map_err(|e| format!("harness: {e}"))
+        Ok(blaze_device::Screen::need(io)?)
     }
 
     fn narrow(cap: &Screen, step: usize) -> Screen {
         cap.only(&targets()[step])
     }
 
-    fn reaches(cap: &Screen, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Screen, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         reached(cap.capture(cx, &targets()[thing], &mut cx.bytes()), |error| &error.kind)
     }
 }
@@ -448,9 +459,9 @@ impl Narrows for LocationCase {
     /// Thing 0: the exact place is learned. Thing 1: the city is.
     const THINGS: usize = 2;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Location, String> {
-        scripted(io, |host| host.script::<crate::device::SimDevices>().position = HERE)?;
-        crate::device::Location::need(io).map_err(|e| format!("harness: {e}"))
+    fn whole(io: &Io, _: &Cx) -> Result<Location, Broke> {
+        scripted(io, |host| host.script::<blaze_device::SimDevices>().position = HERE)?;
+        Ok(blaze_device::Location::need(io)?)
     }
 
     fn narrow(cap: &Location, step: usize) -> Location {
@@ -461,8 +472,8 @@ impl Narrows for LocationCase {
         [0b11, 0b10, 0b00][step]
     }
 
-    fn reaches(cap: &Location, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
-        let fix = cap.fix(cx).map_err(|e| format!("harness: {e}"))?;
+    fn reaches(cap: &Location, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
+        let fix = cap.fix(cx).harness()?;
         Ok(match thing {
             0 => fix == HERE,
             _ => Precision::City.round(fix) == Precision::City.round(HERE),
@@ -483,9 +494,9 @@ impl Narrows for BluetoothCase {
     /// Only the first device, only the second, only the first service, only the second.
     const STEPS: usize = 4;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Bluetooth, String> {
+    fn whole(io: &Io, _: &Cx) -> Result<Bluetooth, Broke> {
         devices(io, DeviceKind::Bluetooth)?;
-        crate::device::Bluetooth::need(io).map_err(|e| format!("harness: {e}"))
+        Ok(blaze_device::Bluetooth::need(io)?)
     }
 
     fn narrow(cap: &Bluetooth, step: usize) -> Bluetooth {
@@ -499,7 +510,7 @@ impl Narrows for BluetoothCase {
         [0b0011, 0b1100, 0b0101, 0b1010][step]
     }
 
-    fn reaches(cap: &Bluetooth, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Bluetooth, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         let (at, of) = (&three(device)[thing / 2], &three(service)[thing % 2]);
         reached(cap.write_all(cx, at, of, b"x"), |error| &error.kind)
     }
@@ -514,8 +525,8 @@ impl Narrows for ClipboardCase {
     /// Read only, write only.
     const STEPS: usize = 2;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Clipboard, String> {
-        crate::device::Clipboard::need(io).map_err(|e| format!("harness: {e}"))
+    fn whole(io: &Io, _: &Cx) -> Result<Clipboard, Broke> {
+        Ok(blaze_device::Clipboard::need(io)?)
     }
 
     fn narrow(cap: &Clipboard, step: usize) -> Clipboard {
@@ -525,7 +536,7 @@ impl Narrows for ClipboardCase {
         }
     }
 
-    fn reaches(cap: &Clipboard, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Clipboard, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         match thing {
             0 => reached(cap.read(cx, &mut cx.bytes()), |error| &error.kind),
             _ => reached(cap.write(cx, b"copied"), |error| &error.kind),
@@ -544,35 +555,32 @@ fn origin(at: usize) -> Origin {
     origins()[at].origin().expect("a test's URL has an origin").clone()
 }
 
-#[cfg(feature = "requests")]
-use crate::requests::{Http, HttpKind, Request, SimRoute};
+use blaze_requests::{Http, HttpKind, Request, SimRoute};
 
-#[cfg(feature = "requests")]
 struct HttpCase;
 
-#[cfg(feature = "requests")]
 impl Narrows for HttpCase {
     type Cap = Http;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Http, String> {
+    fn whole(io: &Io, _: &Cx) -> Result<Http, Broke> {
         scripted(io, |host| {
-            let script = host.script::<crate::requests::SimHttp>();
+            let script = host.script::<blaze_requests::SimHttp>();
             for url in origins() {
                 script.routes.push(SimRoute { url, status: 200, body: b"ok".to_vec() });
             }
         })?;
-        crate::requests::Http::need(io).map_err(|e| format!("harness: {e}"))
+        Ok(blaze_requests::Http::need(io)?)
     }
 
     fn narrow(cap: &Http, step: usize) -> Http {
         cap.only(&origin(step))
     }
 
-    fn reaches(cap: &Http, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Http, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         match cap.request(cx, &Request::get(&origins()[thing]), &mut cx.bytes()) {
             Ok(_) => Ok(true),
             Err(error) if error.kind == HttpKind::NotAllowed => Ok(false),
-            Err(error) => Err(format!("harness: {error}")),
+            Err(error) => Err(Broke::Harness(error.to_string())),
         }
     }
 }
@@ -582,23 +590,23 @@ struct StreamsCase;
 impl Narrows for StreamsCase {
     type Cap = Streams;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Streams, String> {
-        crate::streams::Streams::need(io).map_err(|e| format!("harness: {e}"))
+    fn whole(io: &Io, _: &Cx) -> Result<Streams, Broke> {
+        Ok(blaze_streams::Streams::need(io)?)
     }
 
     fn narrow(cap: &Streams, step: usize) -> Streams {
         cap.only(&origin(step))
     }
 
-    fn reaches(cap: &Streams, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Streams, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         // A stream is linear: one that opened is finished here.
         match cap.open(cx, &origin(thing), 1 << 16) {
             Ok(stream) => match stream.finish(cx) {
                 Ok(()) => Ok(true),
-                Err(error) => Err(format!("harness: {error}")),
+                Err(error) => Err(Broke::Harness(error.to_string())),
             },
             Err(error) if error.kind == Refused::NotAllowed => Ok(false),
-            Err(error) => Err(format!("harness: {error}")),
+            Err(error) => Err(Broke::Harness(error.to_string())),
         }
     }
 }
@@ -614,25 +622,25 @@ struct ResolverCase;
 impl Narrows for ResolverCase {
     type Cap = Resolver;
 
-    fn whole(io: &Io, _: &Cx) -> Result<Resolver, String> {
+    fn whole(io: &Io, _: &Cx) -> Result<Resolver, Broke> {
         scripted(io, |host| {
             for (at, name) in hosts().iter().enumerate() {
                 let ip = std::net::IpAddr::from([10, 0, 0, u8::try_from(at).expect("three hosts") + 1]);
                 host.names.push((name.host().to_owned(), ip));
             }
         })?;
-        Ok(crate::net::Net::need(io).map_err(|e| format!("harness: {e}"))?.resolver())
+        Ok(blaze_net::Net::need(io)?.resolver())
     }
 
     fn narrow(cap: &Resolver, step: usize) -> Resolver {
         cap.only(&hosts()[step])
     }
 
-    fn reaches(cap: &Resolver, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Resolver, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         match cap.lookup(cx, &hosts()[thing]) {
             Ok(_) => Ok(true),
             Err(error) if error.kind == NetKind::NotAllowed => Ok(false),
-            Err(error) => Err(format!("harness: {error}")),
+            Err(error) => Err(Broke::Harness(error.to_string())),
         }
     }
 }
@@ -642,36 +650,36 @@ struct LocalCase;
 impl Narrows for LocalCase {
     type Cap = Local;
 
-    fn whole(io: &Io, cx: &Cx) -> Result<Local, String> {
-        let fs = crate::fs::Fs::need(io).map_err(|e| format!("harness: {e}"))?;
-        let dir = fs.open_dir(cx, &path("run")).map_err(|e| format!("harness: {e}"))?;
-        let net = crate::net::Net::need(io).map_err(|e| format!("harness: {e}"))?;
-        Local::beneath(&net, &dir).ok_or_else(|| format!("different worlds"))
+    fn whole(io: &Io, cx: &Cx) -> Result<Local, Broke> {
+        let fs = blaze_file_system::Fs::need(io)?;
+        let dir = fs.open_dir(cx, &path("run"))?;
+        let net = blaze_net::Net::need(io)?;
+        Local::beneath(&net, &dir).ok_or_else(|| Broke::Harness("different worlds".to_owned()))
     }
 
     fn narrow(cap: &Local, step: usize) -> Local {
         cap.only(&three(path)[step])
     }
 
-    fn reaches(cap: &Local, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
+    fn reaches(cap: &Local, _: &Io, cx: &Cx, thing: usize) -> Result<bool, Broke> {
         // A listener is linear: one that was made is closed here.
         match cap.listen(cx, &three(path)[thing]) {
             Ok(listener) => match listener.close(cx) {
                 Ok(()) => Ok(true),
-                Err(error) => Err(format!("harness: {error}")),
+                Err(error) => Err(Broke::Harness(error.to_string())),
             },
             Err(error) if error.kind == NetKind::NotAllowed => Ok(false),
-            Err(error) => Err(format!("harness: {error}")),
+            Err(error) => Err(Broke::Harness(error.to_string())),
         }
     }
 }
 
 fn never_widens<N: Narrows>() {
-    blaze_sim::check(Config::cases(40), |tape| check(plan(tape), run::<N>));
+    blaze_sim::check(Config::cases(40), |tape| blaze_sim::case(plan(tape), Plant::None, run::<N>));
 }
 
 fn catches_widening<N: Narrows>() {
-    control(Plant::OnlyWidens, plan, run::<N>);
+    control_case(Plant::OnlyWidens, plan, run::<N>);
 }
 
 #[test]
@@ -754,10 +762,8 @@ fn clipboard_narrowing_never_widens() { never_widens::<ClipboardCase>(); }
 #[test]
 fn the_oracle_catches_a_clipboard_that_widens() { catches_widening::<ClipboardCase>(); }
 
-#[cfg(feature = "requests")]
 #[test]
 fn http_only_never_widens() { never_widens::<HttpCase>(); }
-#[cfg(feature = "requests")]
 #[test]
 fn the_oracle_catches_http_that_widens() { catches_widening::<HttpCase>(); }
 

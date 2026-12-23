@@ -12,11 +12,12 @@ use std::time::Duration;
 
 use blaze_core::lock::Lock;
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control, path, root, world};
+use super::{control_case, path, root, world};
 use blaze_runtime::{Cx, Plant, io::{Io, Limits}, mem::TASK_FRAME, task::{TaskError, TaskWhy}};
-use crate::{clock::Clock, fs::{File, ReadWrite}};
+use blaze_clock::Clock;
+use blaze_file_system::{File, ReadWrite};
 
 const NAMES: [&str; 6] = ["t0", "t1", "t2", "t3", "t4", "t5"];
 
@@ -106,27 +107,27 @@ fn act(cx: &Cx, kind: Kind, clock: &Clock, file: &File<ReadWrite>) -> Result<(),
     }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
-    let dir = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
+    let clock = blaze_clock::Clock::need(&io)?;
+    let dir = blaze_file_system::Fs::need(&io)?.open_dir(&cx, &path("data"))?;
     let file = match dir.create(&cx, &path("f")) {
         Ok(file) => file,
-        Err(error) => return Err(format!("harness: {error}")),
+        Err(error) => return Err(Broke::Harness(error.to_string())),
     };
     let checked = scoped(plan, &io, &cx, &clock, &file);
     let closed = file.close_synced(&cx).map(|_| ());
     match (checked, closed) {
         (Err(why), _) => Err(why),
         (Ok(()), Ok(())) => Ok(()),
-        (Ok(()), Err(error)) => Err(format!("harness: close: {error}")),
+        (Ok(()), Err(error)) => Err(Broke::Harness(format!("close: {error}"))),
     }
 }
 
 /// The plan's scope over `file`, and the oracle on it. A scope is linear, so nothing here
 /// returns while it is live: what is wrong is kept in `wrong` and returned after its join.
-fn scoped(plan: &Plan, io: &Io, cx: &Cx, clock: &Clock, file: &File<ReadWrite>) -> Result<(), String> {
+fn scoped(plan: &Plan, io: &Io, cx: &Cx, clock: &Clock, file: &File<ReadWrite>) -> Result<(), Broke> {
     let log = Log {
         started: Lock::new("test.started", Vec::new()),
         ended: Lock::new("test.ended", Vec::new()),
@@ -180,7 +181,7 @@ fn scoped(plan: &Plan, io: &Io, cx: &Cx, clock: &Clock, file: &File<ReadWrite>) 
     match wrong.first() {
         None => Ok(()),
         // clone: the finding, for the test's report.
-        Some(why) => Err(why.clone()),
+        Some(why) => Err(Broke::Oracle(why.clone())),
     }
 }
 
@@ -189,10 +190,10 @@ fn scoped(plan: &Plan, io: &Io, cx: &Cx, clock: &Clock, file: &File<ReadWrite>) 
 /// the scope's own join gives the first failure, naming the task.
 #[test]
 fn a_scopes_tasks_have_all_ended_when_it_joins() {
-    blaze_sim::check(Config::cases(150), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_join_that_drops_a_failure() {
-    control(Plant::JoinDropsFailure, plan, run);
+    control_case(Plant::JoinDropsFailure, plan, run);
 }

@@ -1,0 +1,134 @@
+//! Give run a fresh folder and the tracked input paths. This measures the
+//! opaque file baseline separately from language parsing and formatting.
+//! Durations include acquiring and releasing the store lock each time.
+
+type Dir = blaze_file_system::Dir<blaze_file_system::ReadWrite>;
+type Path = blaze_path::Path;
+type Error = blaze_store::Error;
+type Duration = core::time::Duration;
+
+pub type Report(
+    pub files: usize,
+    pub source_bytes: u64,
+    pub copies_693: u64,
+    pub stored_bytes: u64,
+    pub open: Duration,
+    pub branch: Duration,
+    pub transactions: u32,
+    pub elapsed: Duration,
+)
+
+fn size(cx: &blaze_runtime::Cx, dir: &Dir) -> Result<u64, Error> {
+    let mut bytes = 0u64;
+    for name in ["objects", "roots"] {
+        let path = Path::new(name).map_err(|_| Error::Name)?;
+        let entries = dir.entries(cx, &path).map_err(Error::Fs)?.ok_or(Error::Corrupt)?;
+        for i in 0..entries.len() {
+            bytes = bytes.checked_add(entries.len_of(i)).ok_or(Error::Scratch)?;
+        }
+    }
+    Ok(bytes)
+}
+
+const EMPTY: super::Row = super::Row { id: 0, value: None };
+
+pub fn run(
+    cx: &blaze_runtime::Cx, clock: &blaze_clock::Clock,
+    source: &Dir, paths: &[Path], parent: &Dir, folder: &Path, transactions: u32,
+) -> Result<Report, Error> {
+    if parent.stat(cx, folder).map_err(Error::Fs)?.is_some() {
+        return Err(Error::Name);
+    }
+    let mut scratch = blaze_own::Vec::new_in(cx.frame());
+    let mut source_bytes = 0u64;
+    let initial = blaze_store::with_store(cx, parent, folder, |store| {
+        let mut changes = blaze_own::Vec::new_in(cx.frame());
+        let mut data = cx.bytes();
+        for (i, path) in paths.iter().enumerate() {
+            data.clear();
+            let n = source.read_all(cx, path, &mut data).map_err(Error::Fs)?;
+            source_bytes = source_bytes.checked_add(u64::try_from(n).map_err(|_| Error::Scratch)?)
+                .ok_or(Error::Scratch)?;
+            let file = super::disk::intern(store, path.as_str().as_bytes(), None, 0, data.as_slice(), 0o100644)?;
+            let id = u128::try_from(i).map_err(|_| Error::Scratch)?;
+            changes.try_push(super::Change { id, edit: super::Edit::Put(file) }).map_err(|_| Error::Scratch)?;
+            scratch.try_push(EMPTY).map_err(|_| Error::Scratch)?;
+        }
+        let text = store.put(b"import")?;
+        let tx = super::Transaction { read: None, changes: changes.as_slice(), author: text, message: text };
+        let state = super::Snapshot { head: None, read: None, rows: &[], concurrent: 0 };
+        let mut ids = [];
+        let p = state.propose(&tx, &[], mut scratch.as_mut_slice(), &mut ids, &mut []).map_err(|_| Error::Scratch)?;
+        let request = p.verdict(super::Verdict::Passed).ok_or(Error::Corrupt)?;
+        match super::disk::land(cx, store, "base", &request)? {
+            super::Landing::Published(id) => Ok(id),
+            super::Landing::Retry(_) => Err(Error::Name),
+        }
+    })?;
+    let stored_bytes = size(cx, &parent.subdir(folder))?;
+    let start = clock.now();
+    blaze_store::with_store(cx, parent, folder, |store| {
+        let head = store.root("base")?;
+        let opened = super::disk::open(cx, store, head, head, mut scratch.as_mut_slice())?;
+        let super::disk::Open::Ready(state) = opened else {
+            return Err(Error::Corrupt);
+        };
+        if state.rows.len() != paths.len() || head != Some(initial) {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    })?;
+    let open = clock.elapsed(start).ok_or(Error::Corrupt)?;
+    let start = clock.now();
+    blaze_store::with_store(cx, parent, folder, |store| {
+        match super::disk::branch(store, "bench", initial)? {
+            super::Landing::Published(_) => Ok(()),
+            super::Landing::Retry(_) => Err(Error::Name),
+        }
+    })?;
+    let branch = clock.elapsed(start).ok_or(Error::Corrupt)?;
+    let start = clock.now();
+    for i in 0..transactions {
+        blaze_store::with_store(cx, parent, folder, |store| {
+            let head = store.root("bench")?;
+            let file = super::disk::intern(store, b"counter", None, 0, &i.to_le_bytes(), 0o100644)?;
+            let edits = [super::Change { id: u128::MAX, edit: super::Edit::Put(file) }];
+            let text = store.put(b"increment")?;
+            let tx = super::Transaction { read: head, changes: &edits, author: text, message: text };
+            // An unconditional put has an empty read set.
+            let state = super::Snapshot { head, read: head, rows: &[], concurrent: 0 };
+            let mut row = [EMPTY];
+            let mut ids = [];
+            let p = state.propose(&tx, &[], &mut row, &mut ids, &mut []).map_err(|_| Error::Scratch)?;
+            let request = p.verdict(super::Verdict::Passed).ok_or(Error::Corrupt)?;
+            match super::disk::land(cx, store, "bench", &request)? {
+                super::Landing::Published(_) => Ok(()),
+                super::Landing::Retry(_) => Err(Error::Name),
+            }
+        })?;
+    }
+    let elapsed = clock.elapsed(start).ok_or(Error::Corrupt)?;
+    Ok(Report {
+        files: paths.len(), source_bytes, copies_693: source_bytes.checked_mul(693).ok_or(Error::Scratch)?,
+        stored_bytes, open, branch, transactions, elapsed,
+    })
+}
+
+/// Model sequential identities, wrapping at capacity. For the lookup of
+/// identity zero, just the left spine matters. A new high bit creates
+/// exactly one new split above it. Rewrites reuse the same split points.
+/// Counts exclude decoding the row and its numeric fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Reads(
+    pub changes: u64,
+    pub index_pages: u32,
+)
+
+pub fn simulate(changes: u64, capacity: core::num::NonZeroU64) -> Reads {
+    let mut pages = 0u32;
+    for step in 0..changes {
+        if step >= capacity.get() { break; }
+        if step == 0 || step.is_power_of_two() { pages += 1; }
+    }
+    Reads { changes, index_pages: pages }
+}

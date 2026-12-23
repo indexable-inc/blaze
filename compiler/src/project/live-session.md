@@ -9,6 +9,13 @@ forking separately in `:time`. Aim for less than 50 ms for an independent cell.
 
 ## Values that survive edits
 
+The session event stream checks the proposed cell with
+`Session.prepareRecording`. A `ReplayCoverage` warning precedes program
+output when the body can reach a host effect or an opaque call. This
+includes old Rust that reaches the system directly. The warning is
+conservative because the call graph also sees a wrapped provider's real
+implementation. A touch event alone cannot reproduce an answer.
+
 When a local type changes, carry its values over by
 [field name](/packages/live/live-code.md#state-that-outlives-its-type). Refuse the edit at
 the first incompatible field. Keep old code alive for stored closures and

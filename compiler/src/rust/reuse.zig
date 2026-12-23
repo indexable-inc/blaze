@@ -127,7 +127,7 @@ pub const Past = struct {
 };
 
 /// Someone with questions of their own, once the check has asked its own.
-pub const Also = struct { of: *anyopaque, run: *const fn (*anyopaque, *Database, ?Keeping) A.Error!void };
+pub const Also = struct { exact: ?*[]const Key = null, of: *anyopaque, run: *const fn (*anyopaque, *Database, ?Keeping) A.Error!void };
 /// For `Also`: bytes that it makes are kept with what was read for them. `reads` is of a worker that nobody else has.
 pub const Keeping = struct { reuse: *Reuse, reads: *Reads };
 
@@ -654,6 +654,7 @@ fn ask(q: *Database.Worker, d: Def, comptime topic: cache.Topic) !void {
         .scalar => try constant.written(q, d),
         // Another question may have given it a type meanwhile, which `typeOf` takes without one of its own.
         .typeOf => (try cache.ask(q, d, .typeOf, @import("items/lower.zig").typeOf)).*,
+        .contracts => try @import("flow/contracts.zig").ask(q, d),
         else => try @field(Database.Worker, @tagName(topic))(q, d),
     };
 }

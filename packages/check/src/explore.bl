@@ -295,7 +295,7 @@ fn report(rt: &Runtime, found: &str, execution: u64, mode: &str, seed: u64) -> S
     // alloc: a finding's or an error's text, made once, when the model stops
     out.push_str(&format!(
         "\n  seed {seed}, schedule {schedule}\n  replay it with CHECK_REPLAY={schedule} \
-         (a digit per thread switch, a letter per read or waiter choice, +/- per spurious wake choice, ! at a branch limit)"
+         (a digit per thread switch, a letter per read or waiter choice, +/- per spurious wake choice, then : and the questions, ! at a branch limit)"
     ));
     out
 }

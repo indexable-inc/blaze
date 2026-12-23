@@ -8,15 +8,6 @@ const Error = mod.Error;
 const reserve = mod.reserve;
 
 pub fn body(b: anytype, arg: I, target: ids.Def) Error!h.Expr {
-    const tree = b.tree();
-    var i = arg;
-    while (tree.tag(i) == .expr_paren) i = tree.as(.expr_paren, i).value;
-    if (tree.tag(i) != .expr_binary) return b.expr(arg);
-    const x = tree.as(.expr_binary, i);
-    switch (x.op) {
-        .eq, .ne, .lt, .le, .gt, .ge => {},
-        .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr, .and_, .or_ => return b.expr(arg),
-    }
     const home = b.names.home(target);
     var check = false;
     var failed = ids.Def.none;
@@ -26,6 +17,29 @@ pub fn body(b: anytype, arg: I, target: ids.Def) Error!h.Expr {
         if (std.mem.eql(u8, name, "blaze_assert_failed")) failed = item.def;
     }
     if (!check) return b.expr(arg);
+    return clause(b, arg, failed);
+}
+
+// Each conjunct must hold. An alternative, in contrast, may fail without
+// failing the assertion. Leave its comparisons and short circuit intact.
+fn clause(b: anytype, arg: I, failed: ids.Def) Error!h.Expr {
+    const tree = b.tree();
+    var i = arg;
+    while (tree.tag(i) == .expr_paren) i = tree.as(.expr_paren, i).value;
+    if (tree.tag(i) != .expr_binary) return b.expr(arg);
+    const x = tree.as(.expr_binary, i);
+    switch (x.op) {
+        .and_ => {
+            if (b.depth >= @import("../../nesting.zig").limit) return error.BodyDepth;
+            b.depth += 1;
+            defer b.depth -= 1;
+            const lhs = try clause(b, x.lhs, failed);
+            const rhs = try clause(b, x.rhs, failed);
+            return b.push(i, .{ .binary = .{ .op = .and_, .lhs = lhs, .rhs = rhs } });
+        },
+        .eq, .ne, .lt, .le, .gt, .ge => {},
+        .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr, .or_ => return b.expr(arg),
+    }
     if (failed == ids.Def.none) return error.MissingDefinition;
     const source = @import("../../names/extent.zig").expressionText(b.a, tree, b.names.view(b.buffer), arg) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;

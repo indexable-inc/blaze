@@ -184,6 +184,8 @@ pub fn constrainProjections(q: anytype, d: Def, own: ?struct { def: Def, args: t
 fn checkImpl(q: anytype, d: Def) Error!void {
     const i = try q.impl(d);
     const a = q.types.allocator();
+    if (i.trait == null and q.types.tag(i.self) == .tuple and q.types.get(i.self).tuple.names != .empty)
+        return q.fail(d, "a structural record cannot have an inherent impl");
     if (q.types.tag(i.self) == .via) return q.fail(d, "impl for a witness type");
     try constrained(q, d, i);
     var members: Members = .empty;

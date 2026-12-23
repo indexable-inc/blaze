@@ -24,7 +24,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
 use blaze_text::{Put, PutDisplay, Show, Writes};
 use blaze_runtime::cx::Cx;
-use blaze_entry::clock::{Clock, SleepError};
+use blaze_clock::{Clock, SleepError};
 
 use block2::RcBlock;
 use harness_native_render::gpu::{Dev, Tex};

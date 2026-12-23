@@ -23,14 +23,16 @@ use std::{alloc::System, fmt, time::Duration};
 
 use blaze_core::sim::block::{BlockModelPlant, History, Seen, Shape, SimBlock};
 use blaze_core::FileName;
-use blaze_sim::{Broken, Config, Tape, check, controls};
+use blaze_sim::{Broken, Config, Context, Tape, check, controls};
 
 use super::{
     Aligned, AlignedMut, Block, BlockKind, BlockPlant, BlockSize, Blocks, Device, Durable, Lba, OverFile, OverSim,
 };
 use blaze_path::Path;
 use blaze_runtime::{cx::Cx, io::Io};
-use blaze_entry::fs::{Dir, ReadWrite};
+use blaze_file_system::{Dir, Fs, ReadWrite};
+
+blaze_sim::trace_failures!();
 
 /// What the suite's oracle saw broken.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -151,7 +153,7 @@ fn image<#[blaze::linear] R: Rig>(rig: &mut R, cx: &Cx, unit_blocks: u64, bad: O
     let mut unread = None;
     for u in 0..units {
         let mut room = Room::new(unit, facts.logical);
-        let into = AlignedMut::new(room.bytes(), facts.logical).map_err(|e| harness("a unit's room", e))?;
+        let into = AlignedMut::new(room.bytes(), facts.logical).harness()?;
         let covers = bad.filter(|&lba| lba / unit_blocks == u);
         match (rig.block().read(cx, Lba(u * unit_blocks), into), covers) {
             (Ok(()), None) => image.extend_from_slice(room.bytes()),
@@ -244,20 +246,20 @@ fn step_non_crash<#[blaze::linear] R: Rig>(
                 *stamp = stamp.wrapping_add(1) | 1;
                 *byte = *stamp;
             }
-            let from = Aligned::new(room.bytes(), logical).map_err(|e| harness("a write's room", e))?;
+            let from = Aligned::new(room.bytes(), logical).harness()?;
             let at = Lba(first * unit_blocks);
             let wrote = match atomic {
                 true => rig.block().write_atomic(cx, at, from, durable),
                 false => rig.block().write(cx, at, from, durable),
             };
-            wrote.map_err(|e| harness("a write", e))?;
+            wrote.harness()?;
             history
                 .write(first * unit, room.bytes(), durable == Durable::Yes)
                 .map_err(|e| harness("the oracle's write", format!("{e:?}")))?;
             clears(bad, first, count);
         }
         Op::Flush => {
-            rig.block().flush(cx).map_err(|e| harness("a flush", e))?;
+            rig.block().flush(cx).harness()?;
             history.flush();
         }
         Op::Read => {
@@ -316,7 +318,7 @@ struct SimRig {
 
 impl SimRig {
     fn new(plan: &Plan, model: BlockModelPlant, plant: BlockPlant) -> Result<SimRig, Broken<Conform>> {
-        let device = SimBlock::new(plan.shape, plan.seed, System, model).map_err(|e| harness("the device", e))?;
+        let device = SimBlock::new(plan.shape, plan.seed, System, model).harness()?;
         let name = FileName::new("sim-block").ok_or_else(|| Broken::Harness("a plain name".to_owned()))?;
         let device = OverSim::new(device, name).map_err(|e| harness("the device's facts", format!("{e:?}")))?;
         Ok(SimRig { block: Block::new(device, plant), bad: plan.shape.bad })
@@ -363,12 +365,11 @@ const DEVICE: &str = "device";
 const FILE_BLOCKS: Blocks = Blocks(64);
 
 impl FileRig {
-    fn new(io: Io, cx: &Cx, plant: BlockPlant, simulated: bool) -> Result<FileRig, Broken<Conform>> {
-        let fs = blaze_entry::fs::Fs::need(&io).map_err(|e| harness("the world's files", e))?;
-        let at = Path::new("blocks").map_err(|e| harness("a plain path", e))?;
-        let dir = fs.open_dir(cx, &at).map_err(|e| harness("the folder", e))?;
-        let name = Path::new(DEVICE).map_err(|e| harness("a plain path", e))?;
-        let device = OverFile::create(cx, &dir, &name, FILE_BLOCKS).map_err(|e| harness("the device's making", e))?;
+    fn new(io: Io, cx: &Cx, plant: BlockPlant, simulated: bool) -> Result<FileRig, Broken<Conform>> using fs: &Fs {
+        let at = Path::new("blocks").harness()?;
+        let dir = fs.open_dir(cx, &at).harness()?;
+        let name = Path::new(DEVICE).harness()?;
+        let device = OverFile::create(cx, &dir, &name, FILE_BLOCKS).harness()?;
         Ok(FileRig { io, dir, block: Block::new(device, plant), plant, simulated })
     }
 }
@@ -387,8 +388,8 @@ impl Rig for FileRig {
         if simulated && !io.crash() {
             return Err(Broken::Harness("the world is not simulated".to_owned()));
         }
-        let name = Path::new(DEVICE).map_err(|e| harness("a plain path", e))?;
-        let device = OverFile::open(cx, &dir, &name).map_err(|e| harness("the device's reopening", e))?;
+        let name = Path::new(DEVICE).harness()?;
+        let device = OverFile::open(cx, &dir, &name).harness()?;
         Ok(FileRig { io, dir, block: Block::new(device, plant), plant, simulated })
     }
 
@@ -427,20 +428,20 @@ const BUDGET: Duration = Duration::from_secs(120);
 const FRAME: usize = 1 << 24;
 
 fn root(io: &Io) -> Result<Cx, Broken<Conform>> {
-    io.cx(BUDGET, FRAME).map_err(|e| harness("the root frame", e))
+    Ok(io.cx(BUDGET, FRAME).harness()?)
 }
 
 fn on_sim(plan: &Plan, model: BlockModelPlant, plant: BlockPlant) -> Result<(), Broken<Conform>> {
-    let io = Io::sim(plan.seed);
+    let io = Io::sim_with(plan.seed, blaze_runtime::io::Offers::NONE);
     let cx = root(&io)?;
     run(plan, SimRig::new(plan, model, plant)?, &cx, plant)
 }
 
 fn on_sim_file(plan: &Plan, plant: BlockPlant) -> Result<(), Broken<Conform>> {
-    let io = Io::sim(plan.seed);
+    let (io, fs) = blaze_file_system::test::disk(plan.seed, None);
     let cx = root(&io)?;
     // clone: the world, a refcount.
-    let rig = FileRig::new(io.clone(), &cx, plant, true)?;
+    let rig = with fs = &fs { FileRig::new(io.clone(), &cx, plant, true)? };
     run(plan, rig, &cx, plant)
 }
 
@@ -525,8 +526,8 @@ blaze_sim::kind_test! {
         let io = Io::native_in(blaze_core::testing::os(), blaze_runtime::io::NativeWorld {
             root: &dir,
             threads: 2,
-            env: blaze_entry::env::Vars::given(Vec::new()),
-            args: blaze_entry::args::ArgList::given(Vec::new()),
+            env: blaze_env::Vars::given(Vec::new()),
+            args: blaze_args::ArgList::given(Vec::new()),
             host_name: alloc::sync::Arc::from(""),
             seed: Some(7),
             above: 0,
@@ -537,7 +538,7 @@ blaze_sim::kind_test! {
             let plan = plan(tape);
             let cx = root(&io)?;
             // clone: the world, a refcount.
-            let rig = FileRig::new(io.clone(), &cx, BlockPlant::None, false)?;
+            let rig = with fs = Fs::need(&io).harness()? { FileRig::new(io.clone(), &cx, BlockPlant::None, false)? };
             run(&plan, rig, &cx, BlockPlant::None)
         });
     }

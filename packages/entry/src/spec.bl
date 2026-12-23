@@ -6,7 +6,7 @@
 //! |---|---|
 //! | `version` | [`VERSION`]; another is refused |
 //! | `args` | the command line, the program's name first |
-//! | `env` | every environment variable by name and value: nothing else is in the program's [`crate::env::Env`] |
+//! | `env` | every environment variable by name and value: nothing else is in the program's [`blaze_env::Env`] |
 //! | `dir` | the directory it is started in, absolute: the root its file names are beneath, and the one every folder grant is relative to |
 //! | `grants` | by name, each a [`Scope`] (a folder with rights, a network endpoint, named variables, or one whole capability: never everything, D104), its [`Provider`] and its [`Layers`] when they differ from the run's |
 //! | `provider`, `layers` | the run-wide defaults of both |
@@ -38,7 +38,8 @@ use blaze_own::{String, Vec};
 use blaze_text::{Put, Show, Shown, Writes as _};
 
 use blaze_path::Path;
-use crate::{env::VarName, net::HostPort};
+use blaze_env::VarName;
+use blaze_net::HostPort;
 
 /// The spec's format version: the `version` field of every spec.
 pub const VERSION: u64 = 1;

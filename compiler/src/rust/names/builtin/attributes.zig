@@ -36,8 +36,7 @@ pub const State = struct {
     renamed: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
     /// Those that `#[macro_use]` on an `extern crate` can bring to every module.
     everywhere: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty,
-    /// By resolved contract attribute, true for a postcondition.
-    contracts: IdMap(Place, bool) = .empty,
+    contracts: IdMap(Place, struct { ensures: bool, native: bool, law: bool = false }) = .empty,
     /// By the attribute: its variant.
     defaults: IdMap(Place, Place) = .empty,
     opaque_items: std.ArrayList(Pending) = .empty,
@@ -221,7 +220,7 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
                 try c.fault(at, .gap, "runtime contract checks");
                 return .keep;
             };
-            try c.builtins.attributes.contracts.put(c.a, at, kind == .contracts_ensures);
+            try c.builtins.attributes.contracts.put(c.a, at, .{ .ensures = kind == .contracts_ensures, .native = false });
             return .keep;
         },
         .autodiff_forward, .autodiff_reverse => return unsupported(c, at, name, "differentiation backend"),

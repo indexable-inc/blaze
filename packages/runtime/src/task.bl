@@ -476,23 +476,23 @@ impl Live {
     }
 
     #[track_caller]
-    fn may_overlap<T: Send, E: fmt::Display>(
-        &self,
+    fn may_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.spawn_optional(None, name, scratch, task)
     }
 
     #[track_caller]
-    fn spawn_optional<T: Send, E: fmt::Display>(
-        &self,
+    fn spawn_optional<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         group: Option<u32>,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         let (index, frame) = match self.prepare(name, scratch) {
             Ok(prepared) => prepared,
             Err(failed) => return failed,
@@ -527,12 +527,12 @@ impl Live {
     }
 
     #[track_caller]
-    fn must_overlap<T: Send, E: fmt::Display>(
-        &self,
+    fn must_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Result<Task<'_, T>, NoParallelism> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Result<Task<'loan, T>, NoParallelism> {
         // The task and its spawner.
         let needed = 2;
         let have = self.workers();
@@ -657,6 +657,9 @@ pub struct SupervisorScope<'p> {
     unfinished: Unfinished,
 }
 
+/// The handle borrows the scope and bounds the lifetime of captured loans.
+/// Joining consumes the handle. Only scheduling state needs shared ownership.
+///
 /// One task of a scope, from [`Scope::may_overlap`] or [`Scope::must_overlap`]: finished by [`Task::join`], before its scope
 /// is. Linear for the scope's reason; dropping one in a panic drops its outcome, which its
 /// scope has seen already.
@@ -766,12 +769,12 @@ impl<'p> Scope<'p> {
     /// group: a spawn never waits for room and never grows a queue). The closure and its result
     /// are `Send` in every layout, so code proven under `Inline` runs unchanged on the pool.
     #[track_caller]
-    pub fn may_overlap<T: Send, E: fmt::Display>(
-        &self,
+    pub fn may_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.live.may_overlap(name, scratch, task)
     }
 
@@ -786,13 +789,13 @@ impl<'p> Scope<'p> {
     /// [`Scope::groups`]) so the task and any sub-tasks it spawns stay warm inside one L3/CCX
     /// cluster on multi-cluster CPUs (EPYC, Graviton, Apple Silicon).
     #[track_caller]
-    pub fn may_overlap_in_group<T: Send, E: fmt::Display>(
-        &self,
+    pub fn may_overlap_in_group<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         group: u32,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.live.spawn_optional(Some(group), name, scratch, task)
     }
 
@@ -810,12 +813,12 @@ impl<'p> Scope<'p> {
     /// `workers - 1` tasks out (its budget, the spawner being one): a spawn never waits for a
     /// worker.
     #[track_caller]
-    pub fn must_overlap<T: Send, E: fmt::Display>(
-        &self,
+    pub fn must_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Result<Task<'_, T>, NoParallelism> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Result<Task<'loan, T>, NoParallelism> {
         self.live.must_overlap(name, scratch, task)
     }
 
@@ -904,12 +907,12 @@ impl<'p> SupervisorScope<'p> {
     /// Spawns `task` inside this supervisor scope. An error or panic in `task` is captured on its
     /// [`Task::join`] result WITHOUT cancelling healthy sibling tasks.
     #[track_caller]
-    pub fn may_overlap<T: Send, E: fmt::Display>(
-        &self,
+    pub fn may_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.live.may_overlap(name, scratch, task)
     }
 
@@ -920,25 +923,25 @@ impl<'p> SupervisorScope<'p> {
 
     /// Like [`SupervisorScope::may_overlap`], steering the task onto L3-cache `group`.
     #[track_caller]
-    pub fn may_overlap_in_group<T: Send, E: fmt::Display>(
-        &self,
+    pub fn may_overlap_in_group<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         group: u32,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Task<'_, T> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Task<'loan, T> {
         self.live.spawn_optional(Some(group), name, scratch, task)
     }
 
     /// Runs `task` concurrently beside its spawner inside this supervisor scope, isolating its
     /// failure from siblings.
     #[track_caller]
-    pub fn must_overlap<T: Send, E: fmt::Display>(
-        &self,
+    pub fn must_overlap<'loan, T: Send, E: fmt::Display>(
+        &'loan self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
-    ) -> Result<Task<'_, T>, NoParallelism> {
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 'loan,
+    ) -> Result<Task<'loan, T>, NoParallelism> {
         self.live.must_overlap(name, scratch, task)
     }
 

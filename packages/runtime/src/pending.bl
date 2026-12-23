@@ -1,6 +1,6 @@
 //! An op in flight (packages/runtime/std.md, "Tasks and waiting"): [`Pending`], what
-//! [`blaze_entry::fs::File::read_into`], [`blaze_entry::fs::File::write_from`],
-//! [`blaze_entry::net::Conn::read_into`] and [`blaze_entry::net::Conn::write_from`] return. The op is
+//! [`blaze_file_system::File::read_into`], [`blaze_file_system::File::write_from`],
+//! [`blaze_net::Conn::read_into`] and [`blaze_net::Conn::write_from`] return. The op is
 //! handed to the driver when the call returns; [`Pending::wait`] waits for its outcome and
 //! [`Pending::cancel`] gives it up, waiting for its end until a deadline its caller names. Both consume it, and both end only once the driver is done
 //! with the op, so nothing it does (a write landing, bytes read) happens after they return.

@@ -1,14 +1,25 @@
 //! Value renumbering for SSA rewrites. Block IDs and side-table offsets are
 //! deliberately separate namespaces, even when they occupy operand fields.
-const ssa = @import("../ssa/mod.zig");
+pub const ssa = @import("../ssa/mod.zig");
 
 inline fn value(map: []const ssa.ValueId, id: ssa.ValueId) ssa.ValueId {
     return if (id == ssa.NONE) ssa.NONE else map[id];
 }
 
+/// Call arguments and phi inputs live in separate tables.
+pub inline fn inputs(inst: *ssa.Inst) [3]?*ssa.ValueId {
+    return switch (inst.op.operands()) {
+        .none, .arguments => .{ null, null, null },
+        .indirect => .{ null, null, &inst.aux },
+        .pair => .{ &inst.lhs, &inst.rhs, null },
+        .triple => .{ &inst.lhs, &inst.rhs, &inst.aux },
+        .lhs => .{ &inst.lhs, null, null },
+    };
+}
+
 pub fn operands(inst: *ssa.Inst, map: []const ssa.ValueId) void {
-    var inputs = inst.directOperands();
-    while (inputs.next()) |input| input.setDirect(inst, value(map, input.value));
+    var uses = inst.directOperands();
+    while (uses.next()) |use| use.setDirect(inst, value(map, use.value));
 }
 
 pub fn values(func: *ssa.Function, map: []const ssa.ValueId) void {

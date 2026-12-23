@@ -7,7 +7,7 @@ use std::{io, os::fd::RawFd, time::Duration};
 use super::{Clock, Deadline, Once, WaitError, Waited, until};
 
 /// The size of the kernel's own sigset, `_NSIG / 8`: 64 signals on every architecture blaze
-/// runs on (x86_64, aarch64, riscv64). `libc::sigset_t` is glibc's 128 bytes, which the kernel
+/// runs on (x86_64, aarch64, riscv64). glibc's `sigset_t` has 128 bytes, which the kernel
 /// refuses (EINVAL).
 pub(super) const KERNEL_SIGSET: u32 = 8;
 const _: [(); 8] = [(); size_of::<linux::SigSet>()];

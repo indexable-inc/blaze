@@ -81,13 +81,16 @@ jobs:
           $wrong = try { Get-Content -Raw ..\packages\site-web\install.ps1 | Invoke-Expression; 'installed' } catch { "$_" }
           if ($wrong -notmatch 'checksum' -or (Test-Path "$HOME\.blaze\bin\blaze.exe")) { throw "a wrong checksum: $wrong" }
           Set-Content "$www\v$env:VERSION\SHA256SUMS" "$sum  $file"
-          # Twice: the second replaces the first.
-          foreach ($time in 1, 2) { Get-Content -Raw ..\packages\site-web\install.ps1 | Invoke-Expression }
+          # Windows PowerShell installs. PowerShell 7 must replace it without duplicating PATH.
+          Get-Content -Raw ..\packages\site-web\install.ps1 | Invoke-Expression
+          pwsh -NoProfile -NonInteractive -File ..\packages\site-web\install.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'PowerShell 7 could not reinstall Blaze' }
           $path = (Get-Item HKCU:\Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
           if (@($path -split ';' | Where-Object { $_ -eq "$HOME\.blaze\bin" }).Count -ne 1) { throw "PATH: $path" }
           if (Get-ChildItem -Force "$HOME\.blaze" -Filter '.install.*') { throw 'temporary files stay' }
           Stop-Process $server
       - name: Install it
+        id: unix_install
         if: runner.os != 'Windows'
         run: |
           mkdir "$HOME/.blaze/bin"
@@ -106,8 +109,14 @@ jobs:
           # The installed CLI uses its versioned store. BLAZE_STD is for compiler tests.
           pin=$(basename "$(dirname "$BLAZE_STD")")
           [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
+          # Source checks also need the pinned C compiler. Resolve the host symlink before the bind.
+          zig_version=$(zig version)
+          zig_root=$(realpath "$HOME/.blaze/zig/$zig_version")
+          test -x "$zig_root/zig"
+          test -d "$zig_root/lib"
           docker run "${opts[@]}" --security-opt "seccomp=$guide/seccomp-blaze.json" \
             --mount "type=bind,src=$BLAZE_STD,dst=/root/.blaze/library/$pin/library,readonly" \
+            --mount "type=bind,src=$zig_root,dst=/root/.blaze/zig/$zig_version,readonly" \
             -w /tmp "$image" sh -ec '
               /opt/blaze/blaze warm-toolchain
               echo "fn main() { println!(\"hello\"); }" > main.rs
@@ -123,6 +132,8 @@ jobs:
           "$blaze" gc --dry-run
           "$blaze" clean --dry-run
       - name: Use it as a new user does
+        # A Docker failure must still fail the job, but not hide independent host failures.
+        if: success() || (!cancelled() && steps.unix_install.outcome == 'success')
         run: zig build release -- installed "$HOME/.blaze/bin/blaze${{ runner.os == 'Windows' && '.exe' || '' }}" "$VERSION" "$RUNNER_TEMP/use"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

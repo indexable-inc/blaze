@@ -7,12 +7,12 @@ use blaze_data::Value;
 pub(crate) type Json<'a> = Value<Alloc<'a>>;
 
 #[derive(Debug)]
-pub enum WireError {
-    Syntax(blaze_json::Error),
-    Write(String),
-    Expected(&'static str),
-    Missing(&'static str),
-    UnknownVariant(String),
+pub type WireError {
+    Syntax(blaze_json::Error) |
+    Write(String) |
+    Expected(&'static str) |
+    Missing(&'static str) |
+    UnknownVariant(String)
 }
 
 pub trait Wire: Sized {
@@ -278,12 +278,47 @@ impl Wire for crate::Event {
     }
 }
 
+impl Wire for crate::FunctionRef {
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+
+    fn parse(value: &Json<'_>) -> Result<Self, WireError> {
+        Ok(Self { digest: field(value, "digest")?, path: field(value, "path")? })
+    }
+}
+
+impl Wire for crate::FunctionCode {
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+
+    fn parse(value: &Json<'_>) -> Result<Self, WireError> {
+        Ok(Self {
+            digest: field(value, "digest")?,
+            name: field(value, "name")?,
+            size_bytes: field(value, "size_bytes")?,
+        })
+    }
+}
+
+impl Wire for crate::Program {
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+
+    fn parse(value: &Json<'_>) -> Result<Self, WireError> {
+        Ok(Self {
+            digest: field(value, "digest")?,
+            functions: field(value, "functions")?,
+            size_bytes: field(value, "size_bytes")?,
+            target: field(value, "target")?,
+            touches: field(value, "touches")?,
+        })
+    }
+}
+
 impl Wire for crate::What {
     fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { enumeration(&self, alloc) }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
         match name {
+            "Compiled" => Ok(Self::Compiled(single(body)?)),
             "Started" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
                 Ok(Self::Started {
@@ -541,6 +576,18 @@ impl Wire for crate::Request {
                     by: field(value, "by")?,
                     source: field(value, "source")?,
                 })
+            }
+            "Compile" => {
+                let value = body.ok_or(WireError::Expected("record"))?;
+                Ok(Self::Compile { function: field(value, "function")?, target: field(value, "target")? })
+            }
+            "Run" => {
+                let value = body.ok_or(WireError::Expected("record"))?;
+                Ok(Self::Run { digest: field(value, "digest")? })
+            }
+            "Export" => {
+                let value = body.ok_or(WireError::Expected("record"))?;
+                Ok(Self::Export { digest: field(value, "digest")? })
             }
             "Sample" => {
                 let value = body.ok_or(WireError::Expected("record"))?;

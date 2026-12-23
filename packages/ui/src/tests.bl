@@ -176,7 +176,7 @@ fn two_pass_layout_flex_clip_and_input_interaction_work_end_to_end() -> Result<(
             .spawn_slider(body, "ScaleSlider", "Scale", SliderState::new(0.5, 0.0, 1.0, 0.1, 1), 89)?;
         let inp = ui.spawn_text_input(body, "QueryInput", "", "Search...", 90)?;
 
-        ui.render_frame(800.0, 600.0, 2.0, 0.0, None)?;
+        ui.render_frame((width: 800.0, height: 600.0, dpr: 2.0, time: 0.0), None)?;
 
         let bar_r = ui.world.get::<ComputedRect>(bar)?.ok_or(UiError::InvalidEntity(bar))?;
         let body_r = ui.world.get::<ComputedRect>(body)?.ok_or(UiError::InvalidEntity(body))?;
@@ -241,7 +241,7 @@ fn pointer_hits_require_visible_area_inside_a_registered_rounded_clip() -> Resul
         let mut owner = guard_in(UiContext::new_in(alloc)?, alloc);
         let ui = &mut owner.0;
         let button = ui.spawn_button(ui.root, "Button", "Go", 10, false)?;
-        ui.render_frame(100.0, 100.0, 1.0, 0.0, None)?;
+        ui.render_frame((width: 100.0, height: 100.0, dpr: 1.0, time: 0.0), None)?;
         let bounds = Rect::new(0.0, 0.0, 40.0, 40.0);
         let rounded = ui.draw.add_clip(0, bounds, 50.0)?;
         let empty = ui.draw.add_clip(0, Rect::ZERO, 0.0)?;
@@ -282,10 +282,10 @@ fn flex_row_subtext_resizes_its_auto_parent() -> Result<(), UiError> {
             bar, "Group", WidgetKind::Container, LayoutStyle::column(), None,
         )?;
         let row = ui.spawn_property_row(group, "Row", "Key", "1")?;
-        ui.render_frame(500.0, 100.0, 1.0, 0.0, None)?;
+        ui.render_frame((width: 500.0, height: 100.0, dpr: 1.0, time: 0.0), None)?;
         let before = ui.world.get::<ComputedRect>(group)?.ok_or(UiError::InvalidEntity(group))?.rect.w;
         assert!(ui.set_sub_text(row, "a longer value")?);
-        ui.render_frame(500.0, 100.0, 1.0, 0.0, None)?;
+        ui.render_frame((width: 500.0, height: 100.0, dpr: 1.0, time: 0.0), None)?;
         let after = ui.world.get::<ComputedRect>(group)?.ok_or(UiError::InvalidEntity(group))?.rect.w;
         assert!(after > before);
     }
@@ -346,19 +346,19 @@ fn ecs_dock_workspace_splits_drags_maximizes_and_prunes_empty_leaves() -> Result
         ui.dock.root = Some(split);
 
         let bounds = Rect::new(0.0, 0.0, 1000.0, 600.0);
-        ui.render_frame(bounds.w, bounds.h, 1.0, 0.0, Some(bounds))?;
+        ui.render_frame((width: bounds.w, height: bounds.h, dpr: 1.0, time: 0.0), Some(bounds))?;
         assert_eq!(ui.dock.leaves.len(), 2);
         assert_eq!(ui.dock.splitters.len(), 1);
 
         let Some(leaf) = ui.dock.leaves.first() else { panic!("missing dock leaf") };
         let header = leaf.header.center();
         ui.handle_input(InputEvent::DoubleClick { x: header.x, y: header.y })?;
-        ui.render_frame(bounds.w, bounds.h, 1.0, 0.0, Some(bounds))?;
+        ui.render_frame((width: bounds.w, height: bounds.h, dpr: 1.0, time: 0.0), Some(bounds))?;
         assert_eq!(ui.dock.leaves.len(), 1);
         ui.handle_input(InputEvent::KeyDown {
             key: Key::Escape, shift: false, ctrl_or_meta: false,
         })?;
-        ui.render_frame(bounds.w, bounds.h, 1.0, 0.0, Some(bounds))?;
+        ui.render_frame((width: bounds.w, height: bounds.h, dpr: 1.0, time: 0.0), Some(bounds))?;
         assert_eq!(ui.dock.leaves.len(), 2);
 
         // Drag Tab1 onto Leaf2's Center -> Leaf1 becomes empty and auto-prunes so Leaf2 is new root!
@@ -390,8 +390,8 @@ fn self_hosting_workbench_renders_full_gpu_buffers_and_inspects_own_ecs() -> Res
     with alloc = alloc {
         let mut owner = guard_in(WorkbenchApp::new_in(alloc)?, alloc);
         let app = &mut owner.0;
-        app.render_frame(1440.0, 900.0, 2.0, 0.5)?;
-        app.render_frame(1440.0, 900.0, 2.0, 1.0)?;
+        app.render_frame((width: 1440.0, height: 900.0, dpr: 2.0, time: 0.5))?;
+        app.render_frame((width: 1440.0, height: 900.0, dpr: 2.0, time: 1.0))?;
 
         assert!(app.ui.draw.clips.len() >= 4, "nested rounded GPU clips registered");
         assert!(app.ui.draw.rects.len() >= 40, "rich SDF UI geometry emitted");
@@ -407,7 +407,7 @@ fn self_hosting_workbench_renders_full_gpu_buffers_and_inspects_own_ecs() -> Res
 
         // Switch theme live via `IsA` prefab cascade and re-render cleanly.
         app.ui.set_theme(ThemeKind::Paper)?;
-        app.render_frame(1440.0, 900.0, 2.0, 1.5)?;
+        app.render_frame((width: 1440.0, height: 900.0, dpr: 2.0, time: 1.5))?;
         assert_eq!(app.ui.theme.kind, ThemeKind::Paper);
     }
     Ok(())
@@ -479,7 +479,7 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() -> Resul
         })?;
 
         // Frame 1: initial full layout + retained GPU slab extraction.
-        ui.render_frame(1200.0, 800.0, 2.0, 0.0, None)?;
+        ui.render_frame((width: 1200.0, height: 800.0, dpr: 2.0, time: 0.0), None)?;
         assert!(ui.draw.full_upload);
         assert!(ui.last_stats.layout_nodes_visited >= 3000);
         assert!(ui.last_stats.paint_nodes_visited >= 3000);
@@ -490,7 +490,7 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() -> Resul
         );
 
         // Frame 2: Idle frame -> TRUE 0 µs / 0 layout / 0 paint / 0 GPU bytes!
-        ui.render_frame(1200.0, 800.0, 2.0, 0.016, None)?;
+        ui.render_frame((width: 1200.0, height: 800.0, dpr: 2.0, time: 0.016), None)?;
         assert!(!ui.draw.full_upload);
         assert_eq!(ui.last_stats.layout_nodes_visited, 0);
         assert_eq!(ui.last_stats.paint_nodes_visited, 0);
@@ -499,7 +499,7 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() -> Resul
         // Frame 3: Equal write (no-op) on row 1500 -> equality-guarded, 0 work!
         let row_1500 = rows[1500];
         assert!(!ui.set_label_text(row_1500, "Thread #1500")?);
-        ui.render_frame(1200.0, 800.0, 2.0, 0.032, None)?;
+        ui.render_frame((width: 1200.0, height: 800.0, dpr: 2.0, time: 0.032), None)?;
         assert!(!ui.draw.full_upload);
         assert_eq!(ui.last_stats.layout_nodes_visited, 0);
         assert_eq!(ui.last_stats.paint_nodes_visited, 0);
@@ -507,7 +507,7 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() -> Resul
 
         // Frame 4: Sparse 1-label edit at 3,000 rows -> 0 layout nodes, 1 painted entity, partial GPU patch!
         assert!(ui.set_label_text(row_1500, "Thread #1500 patched!")?);
-        ui.render_frame(1200.0, 800.0, 2.0, 0.048, None)?;
+        ui.render_frame((width: 1200.0, height: 800.0, dpr: 2.0, time: 0.048), None)?;
         assert!(!ui.draw.full_upload);
         assert_eq!(ui.last_stats.layout_nodes_visited, 0);
         assert_eq!(ui.last_stats.paint_nodes_visited, 1);
@@ -523,7 +523,7 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() -> Resul
             tables_before,
             "DontFragment Hovered tag must cause ZERO archetype table migrations"
         );
-        ui.render_frame(1200.0, 800.0, 2.0, 0.064, None)?;
+        ui.render_frame((width: 1200.0, height: 800.0, dpr: 2.0, time: 0.064), None)?;
         assert!(!ui.draw.full_upload);
         assert_eq!(ui.last_stats.layout_nodes_visited, 0);
         assert!(ui.last_stats.paint_nodes_visited >= 1 && ui.last_stats.paint_nodes_visited <= 2);
@@ -531,7 +531,7 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() -> Resul
 
         // Frame 6: Toggle 1 unread flag out of 3,000 -> O(1) IncrementalCount delta + 1 reactive hole eval + 0 layout!
         assert!(unread.upsert(&mut ui.reactive, 1500, false)?);
-        ui.render_frame(1200.0, 800.0, 2.0, 0.080, None)?;
+        ui.render_frame((width: 1200.0, height: 800.0, dpr: 2.0, time: 0.080), None)?;
         assert!(!ui.draw.full_upload);
         assert_eq!(ui.last_stats.layout_nodes_visited, 0);
         assert_eq!(ui.last_stats.paint_nodes_visited, 1);
@@ -544,7 +544,7 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() -> Resul
 
         // Frame 7: Mutating an Auto-sized label inside a fixed-size sibling card stops at the layout boundary!
         assert!(ui.set_label_text(auto_lbl, "Localized Layout Boundary!")?);
-        ui.render_frame(1200.0, 800.0, 2.0, 0.096, None)?;
+        ui.render_frame((width: 1200.0, height: 800.0, dpr: 2.0, time: 0.096), None)?;
         assert!(!ui.draw.full_upload);
         assert!(
             ui.last_stats.layout_nodes_visited > 0 && ui.last_stats.layout_nodes_visited <= 4,
@@ -582,7 +582,7 @@ fn virtual_list_100k_rows_fixed_and_variable_heights() -> Result<(), UiError> {
             let Ok(()) = write!(sub, "row {idx}") else { panic!("writing virtual subtext") };
         };
         let _ = vlist.sync_visible(ui, 600.0, bind)?;
-        ui.render_frame(800.0, 600.0, 2.0, 0.0, None)?;
+        ui.render_frame((width: 800.0, height: 600.0, dpr: 2.0, time: 0.0), None)?;
         assert_eq!(ui.world.live_count(), entities_after_mount);
 
         // Jump straight to row 50,000 -> zero new ECS entities, zero layout nodes!
@@ -597,7 +597,7 @@ fn virtual_list_100k_rows_fixed_and_variable_heights() -> Result<(), UiError> {
                 .ok_or(UiError::InvalidEntity(vlist.pool[0]))?.0.as_str(),
             "Item #050000"
         );
-        ui.render_frame(800.0, 600.0, 2.0, 0.016, None)?;
+        ui.render_frame((width: 800.0, height: 600.0, dpr: 2.0, time: 0.016), None)?;
         assert_eq!(ui.last_stats.layout_nodes_visited, 0);
         assert!(!ui.draw.full_upload);
 
@@ -635,7 +635,7 @@ fn workbench_100k_lab_actions_patch_incrementally() -> Result<(), UiError> {
     with alloc = alloc {
         let mut owner = guard_in(WorkbenchApp::new_in(alloc)?, alloc);
         let app = &mut owner.0;
-        app.render_frame(1440.0, 900.0, 2.0, 0.0)?;
+        app.render_frame((width: 1440.0, height: 900.0, dpr: 2.0, time: 0.0))?;
 
         // Select the "100K Lab" tab (index 2 in Leaf::Viewport: GPU Canvas, Shader IR, 100K Lab).
         let Some(leaf_mid) = app.ui.world.entity_by_name("Leaf::Viewport") else {
@@ -643,10 +643,10 @@ fn workbench_100k_lab_actions_patch_incrementally() -> Result<(), UiError> {
         };
         app.ui.dock.select_tab(&mut app.ui.world, leaf_mid, 2)?;
         app.ui.mark_full_dirty();
-        app.render_frame(1440.0, 900.0, 2.0, 0.1)?;
+        app.render_frame((width: 1440.0, height: 900.0, dpr: 2.0, time: 0.1))?;
         // Flush telemetry badge sync once, then verify true 0-work idle frame!
-        app.render_frame(1440.0, 900.0, 2.0, 0.2)?;
-        app.render_frame(1440.0, 900.0, 2.0, 0.3)?;
+        app.render_frame((width: 1440.0, height: 900.0, dpr: 2.0, time: 0.2))?;
+        app.render_frame((width: 1440.0, height: 900.0, dpr: 2.0, time: 0.3))?;
         assert_eq!(app.ui.last_stats.layout_nodes_visited, 0);
         assert_eq!(app.ui.last_stats.paint_nodes_visited, 0);
         assert_eq!(app.ui.last_stats.gpu_bytes_patched, 0);
@@ -658,7 +658,7 @@ fn workbench_100k_lab_actions_patch_incrementally() -> Result<(), UiError> {
         let ec = app.ui.world.get::<ComputedRect>(edit_btn)?.ok_or(UiError::InvalidEntity(edit_btn))?.rect.center();
         app.handle_input(InputEvent::PointerDown { x: ec.x, y: ec.y, button: 0, shift: false })?;
         app.handle_input(InputEvent::PointerUp { x: ec.x, y: ec.y, button: 0 })?;
-        app.render_frame(1440.0, 900.0, 2.0, 0.4)?;
+        app.render_frame((width: 1440.0, height: 900.0, dpr: 2.0, time: 0.4))?;
         assert!(!app.ui.draw.full_upload, "Edit 1 Label must use partial GPU buffer patching");
         assert_eq!(app.ui.last_stats.layout_nodes_visited, 0);
         assert!(app.ui.last_stats.gpu_bytes_patched > 0 && app.ui.last_stats.gpu_bytes_patched < 8192);
@@ -670,7 +670,7 @@ fn workbench_100k_lab_actions_patch_incrementally() -> Result<(), UiError> {
         let tc = app.ui.world.get::<ComputedRect>(tog_btn)?.ok_or(UiError::InvalidEntity(tog_btn))?.rect.center();
         app.handle_input(InputEvent::PointerDown { x: tc.x, y: tc.y, button: 0, shift: false })?;
         app.handle_input(InputEvent::PointerUp { x: tc.x, y: tc.y, button: 0 })?;
-        app.render_frame(1440.0, 900.0, 2.0, 0.5)?;
+        app.render_frame((width: 1440.0, height: 900.0, dpr: 2.0, time: 0.5))?;
         assert!(!app.ui.draw.full_upload);
         assert_eq!(app.ui.last_stats.layout_nodes_visited, 0);
         assert!(app.ui.last_stats.reactive_evals >= 1);
@@ -682,7 +682,7 @@ fn workbench_100k_lab_actions_patch_incrementally() -> Result<(), UiError> {
         let sc = app.ui.world.get::<ComputedRect>(scroll_btn)?.ok_or(UiError::InvalidEntity(scroll_btn))?.rect.center();
         app.handle_input(InputEvent::PointerDown { x: sc.x, y: sc.y, button: 0, shift: false })?;
         app.handle_input(InputEvent::PointerUp { x: sc.x, y: sc.y, button: 0 })?;
-        app.render_frame(1440.0, 900.0, 2.0, 0.6)?;
+        app.render_frame((width: 1440.0, height: 900.0, dpr: 2.0, time: 0.6))?;
         assert!(!app.ui.draw.full_upload);
         assert_eq!(app.ui.last_stats.layout_nodes_visited, 0);
     }

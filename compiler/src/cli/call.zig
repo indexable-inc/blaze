@@ -35,8 +35,10 @@ fn about(a: A, io: Io, dir: S) !graph.About {
     return graph.about(a, &cache, dir);
 }
 
-fn dependency(a: A, w: *W, alias: S, name: S, path: S) !void {
-    try w.print("{s} = {{ package = {s}, path = {s} }}\n", .{ alias, try std.json.Stringify.valueAlloc(a, name, .{}), try std.json.Stringify.valueAlloc(a, path, .{}) });
+/// A line of `uses` for the package in `dir`, which the code then calls `alias`.
+pub fn dependency(a: A, w: *W, alias: S, dir: S) !void {
+    const text = try std.mem.concat(a, u8, &.{ "path:", dir });
+    try w.print("    {s}: {s},\n", .{ alias, try std.json.Stringify.valueAlloc(a, text, .{}) });
 }
 
 const Runtime = struct {
@@ -176,7 +178,7 @@ pub const Problem = union(enum) {
 const Request = struct {
     io: Io,
     function: S,
-    cargo: *W,
+    uses: *W,
     source: *W,
     grant_count: usize,
     report: bool,
@@ -218,7 +220,7 @@ const Request = struct {
         }
         const runtime = try Runtime.discover(a, r.io, q, c);
         const params = try a.alloc(Param, nodes.len);
-        const v = q.db.crates.unkept[d.crate].view(q.bufferOf(d));
+        const v = q.fact(d, .shell).view(q.bufferOf(d));
         var grants = false;
         for (nodes, params, 0..) |node, *p, i| {
             const arg = tr.as(.param, node);
@@ -249,7 +251,7 @@ const Request = struct {
         }
         if (grants) {
             const rt = runtime.?;
-            try dependency(a, r.cargo, "runtime", rt.name, rt.dir);
+            try dependency(a, r.uses, "runtime", rt.dir);
             try r.source.print("extern crate runtime as {s};\n", .{rt.crate.options.name});
         }
         try generate(r.source, r.function, params, grants, r.grant_count, r.report);
@@ -324,21 +326,35 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, r
     if (grants) try w.writeAll("Ok(runtime::entry::Status(code)) }); Ok(exit.0.0) }\n") else try w.writeAll("Ok(code) }\n");
 }
 
-fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows, err: *W) !?S {
+fn directory(a: A, io: Io, target: Target) !S {
     const here = Io.Dir.cwd();
-    const dir = here.realPathFileAlloc(io, target.package, a) catch |e| blk: {
+    return here.realPathFileAlloc(io, target.package, a) catch |e| blk: {
         if (e != error.FileNotFound or std.mem.findScalar(u8, target.package, '/') != null) return e;
         break :blk try here.realPathFileAlloc(io, try std.fs.path.join(a, &.{ "packages", target.package }), a);
     };
-    const m = try about(a, io, dir);
-    var cargo: W.Allocating = .init(a);
+}
+
+/// Resolve a qualified function in this project. Only the project chooses directories.
+pub fn entry(a: A, io: Io, base: S, function: commands.FunctionRef) !S {
+    const end = std.mem.find(u8, function.path, "::") orelse return error.InvalidTarget;
+    if (end == 0 or function.digest.len != 64) return error.InvalidTarget;
+    var cache = try @import("../project/package.zig").registry(a, io, null);
+    const location = try graph.locateProject(a, &cache, base) orelse return error.InvalidTarget;
+    const project = try graph.Project.open(a, &cache, location.root);
+    const member = try @import("command_index.zig").find(a, project.members, function.path[0..end]) orelse return error.InvalidTarget;
+    if (member.lib == null) return error.InvalidTarget;
+    return member.dir;
+}
+
+fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows, err: *W) !?S {
+    const dir = try directory(a, io, target);
+    var uses: W.Allocating = .init(a);
     var source: W.Allocating = .init(a);
-    try cargo.writer.writeAll(call_manifest);
-    try dependency(a, &cargo.writer, "target", m.name, dir);
+    try dependency(a, &uses.writer, "target", dir);
     try source.writer.writeAll(features);
-    const request: Request = .{ .io = io, .function = target.function, .cargo = &cargo.writer, .source = &source.writer, .grant_count = count, .report = report };
+    const request: Request = .{ .io = io, .function = target.function, .uses = &uses.writer, .source = &source.writer, .grant_count = count, .report = report };
     if (try commands.inspect(a, io, dir, null, err, request) != 0) return null;
-    const files = try package(a, cargo.written(), source.written());
+    const files = try package(a, try std.mem.concat(a, u8, &.{ generated.project, "uses: (\n", uses.written(), "),\n" }), source.written());
     rows.replay = .{ .expr = "", .earlier = 0, .generated = try cell.generatedFiles(a, &files) };
     var parts: [files.len * 2]S = undefined;
     for (files, 0..) |file, i| {
@@ -349,16 +365,14 @@ fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows
 }
 
 const features = "#![feature(default_field_values, specialization)]\n#![allow(unused, incomplete_features)]\n";
-const call_manifest = generated.manifest("blaze-call") ++ "[dependencies]\nblaze-session = { path = \"blaze-session\" }\n";
 
-fn package(a: A, cargo: S, source: S) ![5 + sources.session.len]cell.File {
-    var files: [5 + sources.session.len]cell.File = undefined;
-    files[0] = .{ .path = "Cargo.toml", .text = cargo };
+fn package(a: A, text: S, source: S) ![4 + sources.session.len]cell.File {
+    var files: [4 + sources.session.len]cell.File = undefined;
+    files[0] = .{ .path = "project.bl", .text = text };
     files[1] = .{ .path = generated.main_file, .text = source };
     files[2] = .{ .path = "src/arguments.bl", .text = @embedFile("arguments.bl") };
     files[3] = .{ .path = "src/view.bl", .text = sources.view[0].text };
-    files[4] = .{ .path = "blaze-session/Cargo.toml", .text = comptime generated.manifest("blaze-session") };
-    for (sources.session, files[5..]) |file, *dest| {
+    for (sources.session, files[4..]) |file, *dest| {
         const name = if (std.mem.eql(u8, file.name, "live.bl")) "lib.bl" else file.name;
         dest.* = .{ .path = try std.mem.concat(a, u8, &.{ "blaze-session/src/", name }), .text = file.text };
     }
@@ -369,7 +383,7 @@ fn refused(message: S) cell.Result {
     return .{ .diagnostics_text = message, .status = 2 };
 }
 
-fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S, data: []const S) !cell.Result {
+pub fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S, data: []const S) !cell.Result {
     var options = request.options;
     options.restricted = true;
     if (request.interactive) options.input = "";
@@ -461,12 +475,11 @@ test "cell edition checks a call with embedded arguments, session and view" {
         } },
         .{ .name = "scale", .text = "u32", .mode = .change },
     }, false, 0, false);
-    const files = try package(a, call_manifest ++ "target = { path = \"numbers\" }\n", source.written());
+    const files = try package(a, generated.project ++ "uses: (target: \"path:HERE/numbers\"),\n", source.written());
     const target = [_]cell.File{
-        .{ .path = "numbers/Cargo.toml", .text = comptime generated.manifest("target") },
         .{ .path = "numbers/src/lib.bl", .text =
         \\#![feature(default_field_values)]
-        \\pub struct Pair { pub x: u32, pub y: u32 = 4 }
+        \\pub type Pair(pub x: u32, pub y: u32 = 4)
         \\pub fn total(pair: Pair, mut scale: u32) -> u32 { (pair.x + pair.y) * scale }
         },
     };
@@ -484,4 +497,110 @@ test "cell edition parses the grant and session reply branches of a call" {
         .{ .name = "source", .text = "Input", .kind = .grant },
     }, true, 1, true);
     try generated.expectTemplate(a, generated.main_file, source.written());
+}
+
+/// Read signatures through the same worker and Grant proof as invocation.
+/// Each package's query arena dies before the next one opens.
+pub fn collect(a: A, io: Io, err: *W, rows: *Rows, filter: S) !u8 {
+    var status: u8 = 0;
+    for (try @import("command_index.zig").members(a, io)) |m| {
+        const prefix = try @import("../rust/package/units.zig").normalized(a, m.short);
+        if (!std.mem.startsWith(u8, prefix, filter) and !(std.mem.startsWith(u8, filter, prefix) and std.mem.startsWith(u8, filter[prefix.len..], "::"))) continue;
+        if (m.main != null) try rows.add(.{ .crate = prefix, .message = "Run the package program", .code = "?" });
+        if (m.lib == null) continue;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const list: Listing = .{ .io = io, .prefix = prefix, .rows = rows };
+        const code = try commands.inspect(arena.allocator(), io, m.dir, null, err, list);
+        status = @max(status, code);
+    }
+    return status;
+}
+
+const Listing = struct {
+    io: Io,
+    prefix: S,
+    rows: *Rows,
+
+    pub fn write(self: Listing, a: A, _: S, roots: []const *const Crate, q: *Worker, _: *W) !u8 {
+        for (roots) |c| {
+            if (c.options.program) continue;
+            q.current = c.options.id;
+            const root = c.rootModule() orelse continue;
+            const rt = try Runtime.discover(a, self.io, q, c);
+            for (c.rows.items(.kind), 0..) |kind, i| {
+                if (kind != .fn_) continue;
+                const d = try Def.init(c.options.id, @intCast(i));
+                if (!visible(q, d, root)) continue;
+                var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer scratch.deinit();
+                try self.add(scratch.allocator(), q, c, d, rt);
+            }
+        }
+        return 0;
+    }
+
+    fn visible(q: *Worker, d: Def, root: Def) bool {
+        var at = d;
+        while (at != root) {
+            if (q.column(at, .vis) != .public) return false;
+            at = q.parent(at) orelse return false;
+            if (at != root and (q.kind(at) != .module or q.text(q.name(at)).len == 0)) return false;
+        }
+        return true;
+    }
+
+    fn add(self: Listing, a: A, q: *Worker, c: *const Crate, d: Def, rt: ?Runtime) !void {
+        var path: W.Allocating = .init(a);
+        try types.show.path(&path.writer, q, d);
+        const full = path.written();
+        const suffix = std.mem.find(u8, full, "::") orelse return error.MissingSourceLocation;
+        const name = try std.mem.concat(a, u8, &.{ self.prefix, full[suffix..] });
+        const sig = try q.signature(d);
+        const parts = q.types.items(q.types.get(sig.sig).sig.tys);
+        const nodes = try q.active(d, q.node(d).item_fn.params);
+        const tr = &q.source(d).tree;
+        const view = c.view(q.bufferOf(d));
+        var params: W.Allocating = .init(a);
+        var caps: W.Allocating = .init(a);
+        for (parts[0 .. parts.len - 1], 0..) |part, i| {
+            const t = part.term();
+            var word: S = "_";
+            if (i < nodes.len) {
+                const pat = tr.as(.param, nodes[i]).pat;
+                if (pat != .none and tr.tag(pat) == .pat_bind) word = view.word(@backingInt(tr.as(.pat_bind, pat).name));
+            }
+            const grant = if (rt) |runtime| runtime.accepts(a, q, d, t) catch |e| {
+                if (e != error.UnresolvedCallGrant) return e;
+                try caps.writer.writeAll("? ");
+                continue;
+            } else false;
+            const out = if (grant) &caps else &params;
+            if (out.written().len != 0) try out.writer.writeAll(", ");
+            try out.writer.print("{s}: ", .{word});
+            try types.show.write(&out.writer, q.types, q, t);
+        }
+        const spot = try c.find(q.column(d, .place), null);
+        const help = if (spot) |s| doc(try s.text.read(a, c.options.read), s.offset) else "";
+        try self.rows.add(.{ .crate = name, .file = params.written(), .code = caps.written(), .message = help });
+    }
+};
+
+fn doc(source: S, offset: usize) S {
+    var lines = std.mem.splitBackwardsScalar(u8, source[0..offset], '\n');
+    _ = lines.next();
+    var first: S = "";
+    while (lines.next()) |line| {
+        const text = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, text, "#[")) continue;
+        const content = std.mem.cutPrefix(u8, text, "///") orelse break;
+        const trimmed = std.mem.trim(u8, content, " \t");
+        if (trimmed.len != 0) first = trimmed;
+    }
+    return first;
+}
+
+test "command help takes the first line above attributes" {
+    const src = "/// Read a page.\n/// Details\n#[inline]\npub fn page() {}";
+    try std.testing.expectEqualStrings("Read a page.", doc(src, std.mem.find(u8, src, "fn page").?));
 }

@@ -164,9 +164,37 @@ let p: Project = (name: "blaze", uses: (cef: "156.3.0"))
 serve(port: 443)
 ```
 
+Resolve the expected type before choosing a constructor. An unresolved inference
+variable accepts a structural record. For example, `id((x: 1))` can infer the
+record type, while `id::<Point>((x: 1))` checks the fields of `Point`.
+A type parameter in a generic body is fixed by its caller. In
+`fn make<T>() -> T { (x: 1) }` report the mismatch between the record and
+`T`. Guessing a declaration from `x` would make the error depend on imports.
+
 A file can be such a value. `project.bl` holds the fields of one `Project`, written as in a call and without the outer brackets, and any package can read
 its own settings in the same way with a type of its own. A file read like this holds literals only, so reading it runs
 nothing. Private fields and fields with a stated check cannot be set in this way outside their package.
+
+### Reading a file (planned)
+
+Use one pure `literal::read::<Settings>(bytes)` for included bytes in a constant
+and bytes obtained from a supplied directory at runtime. Parse literal tokens
+only, with bounded nesting, and report the byte span and field path on failure.
+Reject duplicate and unknown keys before applying declaration defaults.
+
+The missing primitive is fallible construction by field. For example,
+`try_build::<Settings>(|field| input.read(field))` would require a value of
+each field's own type, enforce construction visibility and drop initialized
+fields on failure. The same operation can decode a database row or migrate
+a saved value. Today `fields_of` lets code project fields of an existing
+value. It cannot initialize an arbitrary type with required fields.
+
+[`Project.open`](/compiler/src/rust/package/project.zig) needs the manifest
+before it discovers any packages. Build the reader and its Blaze `Project`
+declaration into the compiler from a fixed, project-independent input set.
+Expose the decoded fields through a generated interface so Zig has no second
+schema. Bootstrap must be able to build that input set without opening the
+project being read. Until then the Zig reader owns the schema.
 
 ## Identity
 

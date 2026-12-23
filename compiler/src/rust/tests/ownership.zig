@@ -677,6 +677,10 @@ test "rust.ownership a callback row checks the closure even without a row on the
         var session = try rust.session.Session.init(a, &.{});
         var product: rust.mono.Product = .{};
         const dep = try rust.compile.add(&session, base, &product, .rust2024, &.{});
+        // What a pointer does can change from one call to the next, so nobody may keep its answer.
+        const held = source ++ "type Held(g:extern \"C\" fn()->i32) extern \"C\" fn seven()->i32 { 37 } fn f()->i32 { let h = Held(g: seven); run(||(h.g)()) }" ++ entry;
+        try std.testing.expectError(error.EffectViolation, rust.compile.onTop(a, &session, held, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }}));
+        try std.testing.expectEqualStrings("Forbidden effect given in callback to run", product.fault.?);
         const bad = source ++ "fn spin()->i32 { loop {} } fn f()->i32 { let x = true; run(||if x { spin() } else { 37 }) }" ++ entry;
         try std.testing.expectError(error.EffectViolation, rust.compile.onTop(a, &session, bad, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }}));
     }

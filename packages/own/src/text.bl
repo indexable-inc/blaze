@@ -6,7 +6,7 @@
 //! type); blaze-mem keeps `OsString` and `PathBuf`, which need std's `OsStr`.
 //!
 //! Like every owner here it has no default allocator. It compares, orders and hashes as `str`
-//! does, and borrows as it, so it is a map key looked up by `&str`. With the `std` feature it is
+//! does, and borrows as it, so it is a map key looked up by `&str`. It is
 //! also `AsRef<OsStr>` and `AsRef<Path>` (impls only this crate may write, by the orphan rule),
 //! so it is passed where std takes a path or an argument.
 
@@ -269,12 +269,10 @@ impl<A: Allocator> PartialEq<String<A>> for &str {
     }
 }
 
-// A bridge for callers still on std (the `std` feature; shipped crates turning it on:
-// blaze-mem, blaze-std-convert, blaze-ctx, blaze-zir, blaze-ladder, blaze-launcher,
-// blaze-proc-macro, blaze-shell): a `String` handed to `std::fs`/`std::process` as a path. Only
+// A bridge for callers still on std (shipped: blaze-mem, blaze-std-convert, blaze-ctx, blaze-zir,
+// blaze-ladder, blaze-launcher, blaze-proc-macro, blaze-shell): a `String` handed to `std::fs`/`std::process` as a path. Only
 // this crate may write them (the orphan rule); they go when blaze-mem's `PathBuf<A>`/`OsStr`
 // views carry those calls.
-#[cfg(feature = "std")]
 mod std_paths {
     use core::alloc::Allocator;
 

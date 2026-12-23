@@ -1,0 +1,98 @@
+//! Single writer. Save the pending target before the first effect. An interrupted
+//! attempt repeats from the start, including service stops. No cursor to journal.
+//! Publish history and clear pending together after the last effect.
+use crate::{Error, Item, Machine, Row, plan};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Action<'a> {
+    Stop(Item<'a>) |
+    Remove(Item<'a>) |
+    Put(Item<'a>) |
+    Start(Item<'a>)
+}
+
+/// Ensure the requested state, including when the previous call succeeded
+/// but its acknowledgement was lost. Remove only resources owned by this writer.
+pub trait Apply<'a> {
+    type Error;
+    fn ensure(mut self, action: Action<'a>) -> Result<(), Self::Error>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub type Failure<'a, E> {
+    Invalid(Error<'a>) |
+    Pending |
+    NoPrevious |
+    Effect(E)
+}
+
+pub type Generations<'m, 'a: 'm, const N: usize, const KEEP: usize>(
+    current: &'m Machine<'a, N>,
+    pending: Option<&'m Machine<'a, N>>,
+    previous: [Option<&'m Machine<'a, N>>; KEEP],
+)
+
+impl<'m, 'a: 'm, const N: usize, const KEEP: usize> Generations<'m, 'a, N, KEEP> {
+    pub fn new(current: &'m Machine<'a, N>) -> Result<Self, Error<'a>> {
+        current.validate()?;
+        Ok(Self { current, pending: None, previous: [None; KEEP] })
+    }
+
+    pub fn current(self) -> &'m Machine<'a, N> {
+        self.current
+    }
+
+    pub fn previous(self, index: usize) -> Option<&'m Machine<'a, N>> {
+        self.previous.get(index).copied().flatten()
+    }
+
+    pub fn back<A: Apply<'a>>(mut self, host: &mut A) -> Result<(), Failure<'a, A::Error>> {
+        let target = self.previous(0).ok_or(Failure::NoPrevious)?;
+        self.switch(target, mut host)
+    }
+
+    pub fn switch<A: Apply<'a>>(mut self, wanted: &'m Machine<'a, N>, host: &mut A)
+        -> Result<(), Failure<'a, A::Error>>
+    {
+        if let Some(pending) = self.pending {
+            if plan(pending, wanted).next().is_some() { return Err(Failure::Pending); }
+        } else {
+            wanted.validate().map_err(Failure::Invalid)?;
+            if plan(self.current, wanted).next().is_none() { return Ok(()); }
+            self.pending = Some(wanted);
+        }
+        self.resume(mut host)
+    }
+
+    pub fn resume<A: Apply<'a>>(mut self, host: &mut A) -> Result<(), Failure<'a, A::Error>> {
+        let Some(target) = self.pending else { return Ok(()); };
+        // A service may depend on any file or setting. Stop both sets since
+        // a previous attempt may already have started some new services.
+        for machine in [self.current, target] {
+            for d in machine.entries() {
+                if matches!(d.item, Item::Service { .. }) {
+                    host.ensure(Action::Stop(d.item)).map_err(Failure::Effect)?;
+                }
+            }
+        }
+        for row in plan(self.current, target) {
+            let action = match row {
+                Row::Remove(old) => Action::Remove(old),
+                Row::Make(new) | Row::Change(_, new) => Action::Put(new),
+            };
+            host.ensure(action).map_err(Failure::Effect)?;
+        }
+        for d in target.entries() {
+            if matches!(d.item, Item::Service { .. }) {
+                host.ensure(Action::Start(d.item)).map_err(Failure::Effect)?;
+            }
+        }
+        let mut older = Some(self.current);
+        for slot in &mut self.previous {
+            core::mem::swap(mut slot, &mut older);
+        }
+        self.current = target;
+        self.pending = None;
+        Ok(())
+    }
+}

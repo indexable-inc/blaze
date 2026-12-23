@@ -156,23 +156,7 @@ impl Stats {
 }
 
 fn rss_bytes() -> Option<u64> {
-    // SAFETY: Darwin's mach/mach_init.h declares this libSystem global as mach_port_t.
-    unsafe extern "C" {
-        #[link_name = "mach_task_self_"]
-        static mut MACH_TASK_SELF: libc::mach_port_t;
-    }
-    let mut info = core::mem::MaybeUninit::<libc::mach_task_basic_info>::zeroed();
-    let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
-    // SAFETY: libSystem initializes this process's task port before main. The flavor's
-    // word count fits the aligned output exactly. Read the packed integer by value
-    // only after Mach reports a complete reply. All fields are integers, zeroed first.
-    unsafe {
-        let kr = libc::task_info(MACH_TASK_SELF, libc::MACH_TASK_BASIC_INFO, info.as_mut_ptr().cast(), &mut count);
-        if kr != 0 || count != libc::MACH_TASK_BASIC_INFO_COUNT {
-            return None;
-        }
-        Some(info.assume_init().resident_size)
-    }
+    Some(blaze_sys::posix::thread::task_basic_info_self().ok()?.resident_size)
 }
 
 fn mb(b: f64) -> String {

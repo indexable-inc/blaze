@@ -9,9 +9,9 @@
 //!
 //! Plant: [`Plant::OffersIgnored`], accessors that hand out what the host does not offer.
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control};
+use super::control_case;
 use blaze_runtime::{
     Plant,
     io::{Io, Limits, Missing, Offers, SimWorld},
@@ -44,65 +44,64 @@ fn asked(io: &Io, name: &str) -> Option<(bool, Result<(), Missing>)> {
         got.map(|_| ())
     }
     Some(match name {
-        "fs" => (crate::fs::Fs::of(io).is_some(), need(crate::fs::Fs::need(io))),
-        "net" => (crate::net::Net::of(io).is_some(), need(crate::net::Net::need(io))),
-        "env" => (crate::env::Env::of(io).is_some(), need(crate::env::Env::need(io))),
-        "args" => (crate::args::Args::of(io).is_some(), need(crate::args::Args::need(io))),
-        "clock" => (crate::clock::Clock::of(io).is_some(), need(crate::clock::Clock::need(io))),
-        "rng" => (crate::rng::Rng::of(io).is_some(), need(crate::rng::Rng::need(io))),
+        "fs" => (blaze_file_system::Fs::of(io).is_some(), need(blaze_file_system::Fs::need(io))),
+        "net" => (blaze_net::Net::of(io).is_some(), need(blaze_net::Net::need(io))),
+        "env" => (blaze_env::Env::of(io).is_some(), need(blaze_env::Env::need(io))),
+        "args" => (blaze_args::Args::of(io).is_some(), need(blaze_args::Args::need(io))),
+        "clock" => (blaze_clock::Clock::of(io).is_some(), need(blaze_clock::Clock::need(io))),
+        "rng" => (blaze_random::Rng::of(io).is_some(), need(blaze_random::Rng::need(io))),
         "mem" => (blaze_runtime::mem::Mem::of(io).is_some(), need(blaze_runtime::mem::Mem::need(io))),
-        "host" => (crate::host::Host::of(io).is_some(), need(crate::host::Host::need(io))),
-        "term" => (crate::term::Term::of(io).is_some(), need(crate::term::Term::need(io))),
-        "keys" => (crate::keys::Keys::of(io).is_some(), need(crate::keys::Keys::need(io))),
-        "roots" => (crate::roots::Roots::of(io).is_some(), need(crate::roots::Roots::need(io))),
+        "host" => (blaze_process::host::Host::of(io).is_some(), need(blaze_process::host::Host::need(io))),
+        "term" => (blaze_output::term::Term::of(io).is_some(), need(blaze_output::term::Term::need(io))),
+        "keys" => (blaze_keys::Keys::of(io).is_some(), need(blaze_keys::Keys::need(io))),
+        "roots" => (blaze_trust_roots::Roots::of(io).is_some(), need(blaze_trust_roots::Roots::need(io))),
         "locale" => (io.locale().is_some(), need(io.need_locale())),
-        "user" => (crate::user::User::of(io).is_some(), need(crate::user::User::need(io))),
+        "user" => (blaze_user::User::of(io).is_some(), need(blaze_user::User::need(io))),
         "procs" => (
-            crate::procs::Procs::of(io).is_some(),
-            need(crate::procs::Procs::need(io)),
+            blaze_process::Procs::of(io).is_some(),
+            need(blaze_process::Procs::need(io)),
         ),
-        "code" => (crate::code::Code::of(io).is_some(), need(crate::code::Code::need(io))),
-        "windows" => (crate::window::Window::of(io).is_some(), need(crate::window::Window::need(io))),
-        "automation" => (crate::automation::Automation::of(io).is_some(), need(crate::automation::Automation::need(io))),
-        "opener" => (crate::opener::Opener::of(io).is_some(), need(crate::opener::Opener::need(io))),
-        "power" => (crate::power::Power::of(io).is_some(), need(crate::power::Power::need(io))),
-        "audio" => (crate::audio::Audio::of(io).is_some(), need(crate::audio::Audio::need(io))),
+        "code" => (blaze_code::Code::of(io).is_some(), need(blaze_code::Code::need(io))),
+        "windows" => (blaze_window::Window::of(io).is_some(), need(blaze_window::Window::need(io))),
+        "automation" => (blaze_automation::Automation::of(io).is_some(), need(blaze_automation::Automation::need(io))),
+        "opener" => (blaze_opener::Opener::of(io).is_some(), need(blaze_opener::Opener::need(io))),
+        "power" => (blaze_power::Power::of(io).is_some(), need(blaze_power::Power::need(io))),
+        "audio" => (blaze_audio::Audio::of(io).is_some(), need(blaze_audio::Audio::need(io))),
         "audio_in" => (
-            crate::audio::Audio::of(io).and_then(|audio| audio.input()).is_some(),
-            need(crate::audio::Audio::need(io).and_then(|audio| audio.need_input())),
+            blaze_audio::Audio::of(io).and_then(|audio| audio.input()).is_some(),
+            need(blaze_audio::Audio::need(io).and_then(|audio| audio.need_input())),
         ),
-        "camera" => (crate::device::Camera::of(io).is_some(), need(crate::device::Camera::need(io))),
-        "screen" => (crate::device::Screen::of(io).is_some(), need(crate::device::Screen::need(io))),
-        "location" => (crate::device::Location::of(io).is_some(), need(crate::device::Location::need(io))),
-        "bluetooth" => (crate::device::Bluetooth::of(io).is_some(), need(crate::device::Bluetooth::need(io))),
-        "usb" => (crate::device::Usb::of(io).is_some(), need(crate::device::Usb::need(io))),
-        "serial" => (crate::device::Serial::of(io).is_some(), need(crate::device::Serial::need(io))),
-        "clipboard" => (crate::device::Clipboard::of(io).is_some(), need(crate::device::Clipboard::need(io))),
-        "notify" => (crate::device::Notify::of(io).is_some(), need(crate::device::Notify::need(io))),
-        #[cfg(feature = "requests")]
-        "http" => (crate::requests::Http::of(io).is_some(), need(crate::requests::Http::need(io))),
-        "streams" => (crate::streams::Streams::of(io).is_some(), need(crate::streams::Streams::need(io))),
-        "out" => (crate::out::Out::of(io).is_some(), need(crate::out::Out::need(io))),
-        "err" => (crate::out::Out::err(io).is_some(), need(crate::out::Out::need_err(io))),
+        "camera" => (blaze_device::Camera::of(io).is_some(), need(blaze_device::Camera::need(io))),
+        "screen" => (blaze_device::Screen::of(io).is_some(), need(blaze_device::Screen::need(io))),
+        "location" => (blaze_device::Location::of(io).is_some(), need(blaze_device::Location::need(io))),
+        "bluetooth" => (blaze_device::Bluetooth::of(io).is_some(), need(blaze_device::Bluetooth::need(io))),
+        "usb" => (blaze_device::Usb::of(io).is_some(), need(blaze_device::Usb::need(io))),
+        "serial" => (blaze_device::Serial::of(io).is_some(), need(blaze_device::Serial::need(io))),
+        "clipboard" => (blaze_device::Clipboard::of(io).is_some(), need(blaze_device::Clipboard::need(io))),
+        "notify" => (blaze_device::Notify::of(io).is_some(), need(blaze_device::Notify::need(io))),
+        "http" => (blaze_requests::Http::of(io).is_some(), need(blaze_requests::Http::need(io))),
+        "streams" => (blaze_streams::Streams::of(io).is_some(), need(blaze_streams::Streams::need(io))),
+        "out" => (blaze_output::out::Out::of(io).is_some(), need(blaze_output::out::Out::need(io))),
+        "err" => (blaze_output::out::Out::err(io).is_some(), need(blaze_output::out::Out::need_err(io))),
         _ => return None,
     })
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let offers = Offers::from_bits(plan.offered);
     if offers.bits() != plan.offered {
-        return Err(format!("Offers::from_bits({:#x}) reads back as {:#x}", plan.offered, offers.bits()));
+        return Err(Broke::Oracle(format!("Offers::from_bits({:#x}) reads back as {:#x}", plan.offered, offers.bits())));
     }
     let mut world = SimWorld::new(plan.seed, Limits::USUAL);
     world.offers = offers;
     let io = Io::planted(blaze_core::testing::os(), world, plant);
     if io.offers() != offers {
-        return Err(format!("the world offers {:?}, not the {offers:?} it was made with", io.offers()));
+        return Err(Broke::Oracle(format!("the world offers {:?}, not the {offers:?} it was made with", io.offers())));
     }
     for &name in Offers::NAMES {
-        let own = offers.offers(name).ok_or_else(|| format!("harness: Offers has no flag {name}"))?;
+        let own = offers.offers(name).ok_or_else(|| Broke::Harness(format!("Offers has no flag {name}")))?;
         let outer = match through(name) {
-            Some(outer) => offers.offers(outer).ok_or_else(|| format!("harness: Offers has no flag {outer}"))?,
+            Some(outer) => offers.offers(outer).ok_or_else(|| Broke::Harness(format!("Offers has no flag {outer}")))?,
             None => true,
         };
         let offered = own && outer;
@@ -111,24 +110,20 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             (Some(outer), false) => outer,
             _ => name,
         };
-        // `Http` is behind the `requests` feature: without it the flag has no accessor.
-        if cfg!(not(feature = "requests")) && name == "http" {
-            continue;
-        }
         let Some((handed, needed)) = asked(&io, name) else {
-            return Err(format!("Offers has the flag {name}, and this test knows no accessor for it"));
+            return Err(Broke::Harness(format!("Offers has the flag {name}, and this test knows no accessor for it")));
         };
         if handed != offered {
-            return Err(format!(
+            return Err(Broke::Oracle(format!(
                 "the {name} handle is {} though the host {} it",
                 if handed { "Some" } else { "None" },
                 if offered { "offers" } else { "withholds" }
-            ));
+            )));
         }
         match (offered, needed) {
             (true, Ok(())) => {}
             (false, Err(Missing { capability })) if capability == missing => {}
-            (_, needed) => return Err(format!("requiring {name} gave {needed:?} with it offered {offered}")),
+            (_, needed) => return Err(Broke::Oracle(format!("requiring {name} gave {needed:?} with it offered {offered}"))),
         }
     }
     Ok(())
@@ -139,21 +134,21 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 /// otherwise a `Missing` naming it, for every flag of `Offers`.
 #[test]
 fn a_withheld_capability_is_missing_and_named() {
-    blaze_sim::check(Config::cases(100), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(100), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_accessors_that_ignore_the_offers() {
-    control(Plant::OffersIgnored, plan, run);
+    control_case(Plant::OffersIgnored, plan, run);
 }
 
 #[test]
 fn sim_offers_everything_and_sim_with_withholds() {
     assert_eq!(Io::sim(1).offers(), Offers::ALL);
     let io = Io::sim_with(1, Offers { net: false, ..Offers::ALL });
-    assert!(crate::net::Net::of(&io).is_none());
-    assert!(crate::fs::Fs::of(&io).is_some());
-    let missing = crate::net::Net::need(&io).expect_err("net is withheld");
+    assert!(blaze_net::Net::of(&io).is_none());
+    assert!(blaze_file_system::Fs::of(&io).is_some());
+    let missing = blaze_net::Net::need(&io).expect_err("net is withheld");
     assert_eq!(missing, Missing { capability: "net" });
     assert!(missing.to_string().contains("`net`"), "{missing}");
 }
@@ -161,7 +156,7 @@ fn sim_offers_everything_and_sim_with_withholds() {
 #[test]
 fn stream_operations_respect_independent_offers() {
     use blaze_runtime::io::Stream;
-    use crate::out::Out;
+    use blaze_output::out::Out;
     let io = Io::sim_with(1, Offers { err: true, ..Offers::NONE });
     assert!(Out::of(&io).is_none());
     assert!(Out::err(&io).is_some());
@@ -172,7 +167,7 @@ fn stream_operations_respect_independent_offers() {
 
 #[test]
 fn a_native_world_offers_only_what_blaze_core_has_effects_for() {
-    let native = crate::host::OFFERS;
+    let native = blaze_process::host::OFFERS;
     // `net` is offered but on wasi, where blaze-core has no sockets.
     let provided = ["fs", "net", "env", "args", "clock", "rng", "mem", "host", "out", "err"];
     for name in ["fs", "env", "args", "clock", "rng", "mem", "host", "out", "err"] {

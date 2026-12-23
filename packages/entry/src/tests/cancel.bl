@@ -7,12 +7,12 @@
 
 use std::time::Duration;
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, control, path, root, world, write_synced};
+use super::{control_case, path, root, world, write_synced};
 use blaze_stop::Stopped;
 use blaze_runtime::{Plant, mem::TASK_FRAME, task::{TaskError, TaskWhy}};
-use crate::clock::SleepError;
+use blaze_clock::SleepError;
 
 const NAMES: [&str; 6] = ["t0", "t1", "t2", "t3", "t4", "t5"];
 
@@ -54,12 +54,12 @@ enum Ended {
     Other,
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
-    let dir = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
-    write_synced(&cx, &dir, &path("f"), b"bytes").map_err(|e| format!("harness: {e}"))?;
+    let clock = blaze_clock::Clock::need(&io)?;
+    let dir = blaze_file_system::Fs::need(&io)?.open_dir(&cx, &path("data"))?;
+    write_synced(&cx, &dir, &path("f"), b"bytes")?;
     let mut ended: Vec<(usize, Ended, Ended)> = Vec::new();
     let result = cx.scope_with(|s| {
         for (at, &kind) in plan.tasks.iter().enumerate() {
@@ -106,9 +106,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             _ => Ended::Done,
         };
         if slept != want || read != want {
-            return Err(format!(
+            return Err(Broke::Oracle(format!(
                 "task {at} slept {slept:?} and read {read:?}, but the scope's cancellation says {want:?} (cancelled from task {cancelled_from:?})"
-            ));
+            )));
         }
     }
     match (first_failure, result) {
@@ -119,9 +119,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                 Kind::Panics => matches!(why, TaskWhy::Panicked(_)),
                 Kind::Waits => false,
             };
-            if fits { Ok(()) } else { Err(format!("task {at} failed the scope with {why:?}")) }
+            if fits { Ok(()) } else { Err(Broke::Oracle(format!("task {at} failed the scope with {why:?}"))) }
         }
-        (want, got) => Err(format!("the scope's first failure should be task {want:?}; it returned {got:?}")),
+        (want, got) => Err(Broke::Oracle(format!("the scope's first failure should be task {want:?}; it returned {got:?}"))),
     }
 }
 
@@ -131,10 +131,10 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 /// first failure, naming the task.
 #[test]
 fn cancelling_a_scope_ends_its_waits_with_cancelled() {
-    blaze_sim::check(Config::cases(150), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_wait_that_ignores_cancellation() {
-    control(Plant::WaitIgnoresCancel, plan, run);
+    control_case(Plant::WaitIgnoresCancel, plan, run);
 }
