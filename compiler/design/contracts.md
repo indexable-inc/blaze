@@ -73,3 +73,35 @@ to inspect them. Generating a valid pair with `x <= y` also needs a way
 to ask the type which constructions it admits. The same operation serves
 decoders, migrations and test generators. Existing theorem and test markers
 remain compatible. The resource obligation of `holds` is independent.
+
+## Laws
+
+A law asks the condition search to falsify the Boolean returned by a function.
+Ordinary calls still return the Boolean, so a regression test can assert it.
+
+```rust
+#[blaze::law]
+fn merge_any_order(a: u64, b: u64, c: u64) -> bool {
+    merge(a, merge(b, c)) == merge(merge(c, a), b)
+}
+fn merge(x: u64, y: u64) -> u64 { x | y }
+```
+
+`project/bodies.zig` exposes `law(worker, definition)`. It returns proven,
+tested with an input count, or broken with a reduced call. No evidence means
+the search could not evaluate a case or the definition has no law. A proof
+can come from complete enumeration, range reasoning, or equal multisets of
+arguments combined by the same primitive operation. The last proof accepts
+bit operations and direct integer selectors implemented with comparisons.
+It rejects overloaded operators and mixed operations.
+
+The vectorizer independently identifies the operation on SSA words after
+inlining. It uses the same unordered operation facts, requires an unobserved
+accumulator and keeps floating addition ordered. A proof about a Boolean
+function alone cannot authorize reordering an unrelated call.
+
+To inventory hand-written round-trip properties with the standard name, run
+`rg -U --no-heading -g '*.bl' -g '*.rs' '#\[test\]\s*fn property_\w*round_?trip\w*\(' packages | rg 'fn ' | cut -d/ -f2 | sort | uniq -c`.
+This counts top-level package directories and misses properties with other names.
+Keep a test when its generator, coverage or independent oracle exceeds what
+the condition interpreter can check.
