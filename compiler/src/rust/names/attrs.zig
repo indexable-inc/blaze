@@ -356,6 +356,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
+        if (word == known("blaze") and segments.len == 2 and eq(v.word(@backingInt(t.token(segments[1]))), "specialization")) return c.fault(at, .invalid_attribute, "use Rust’s `#![feature(min_specialization)]`");
         if (word == known("blaze") and segments.len == 2 and eq(v.word(@backingInt(t.token(segments[1]))), "handles")) return c.fault(at, .invalid_attribute, "write `.clone()` to copy a counted handle");
         if (word == known("blaze") and segments.len == 2 and eq(v.word(@backingInt(t.token(segments[1]))), "converts")) return c.fault(at, .invalid_attribute, "use a wrapper type and convert explicitly");
         if (word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "given")) {
