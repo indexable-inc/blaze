@@ -197,6 +197,7 @@ impl<A: Allocator> BlockScratch<A> {
 }
 
 impl<A: Allocator> Drop for BlockScratch<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let owner = Erased::new(&self.alloc);
         with alloc = owner.handle() {

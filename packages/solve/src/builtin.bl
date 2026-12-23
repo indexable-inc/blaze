@@ -1030,6 +1030,7 @@ impl<'a, K: Eq + core::hash::Hash, T> ProbeBuckets<'a, K, T> {
 }
 
 impl<K, T> Drop for ProbeBuckets<'_, K, T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = *self.table.allocator();
         for (_, bucket) in self.table.drain() {

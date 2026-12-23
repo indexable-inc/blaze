@@ -169,6 +169,7 @@ impl<T> GuardedVec<'_, T> {
 }
 
 impl<T> Drop for GuardedVec<'_, T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.1 { self.0.clear_and_free() }
     }

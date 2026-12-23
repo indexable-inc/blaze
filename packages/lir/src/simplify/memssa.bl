@@ -514,6 +514,7 @@ fn mark_param_escaped(val_base: &[BaseObj], param_non_escaping: &mut [bool], v: 
 }
 
 impl<A: Allocator> Drop for AliasAnalysis<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.allocator.handle() {
             self.slot_escape.clear_and_free();
@@ -1453,6 +1454,7 @@ pub struct MemSsaGraph<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for MemSsaGraph<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.allocator.handle() {
             self.nodes.clear_and_free();

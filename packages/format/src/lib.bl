@@ -91,6 +91,7 @@ pub struct Spans<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Spans<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // Keep the vector paired with the allocator that grew it through teardown.
         let erased = Erased::new(&self.alloc);
