@@ -25,6 +25,7 @@ comptime {
     _ = @import("base/text.zig");
     _ = @import("base/tool.zig");
     _ = @import("cas.zig");
+    _ = @import("cli/cell.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/eval_cmd.zig");
