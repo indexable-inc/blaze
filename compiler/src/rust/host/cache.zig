@@ -54,7 +54,11 @@ pub const Tree = union(enum) { package, made: []const S };
 
 /// Names what a script or a macro can read below `path`.
 pub fn snapshot(a: A, io: std.Io, path: S, of: Tree, known: ?*Known) !Digest {
-    var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+    return snapshotAt(a, io, Dir.cwd(), path, of, known);
+}
+
+pub fn snapshotAt(a: A, io: std.Io, parent: Dir, path: S, of: Tree, known: ?*Known) !Digest {
+    var dir = try parent.openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     var walk = try dir.walk(a);
     defer walk.deinit();

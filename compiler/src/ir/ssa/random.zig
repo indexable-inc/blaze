@@ -177,7 +177,7 @@ const Generator = struct {
     }
 
     fn statement(g: *Generator) !void {
-        switch (g.below(20)) {
+        switch (g.below(26)) {
             0...6 => try g.compute(),
             7, 8 => if (g.depth < g.open.len) try g.branch(),
             9 => if (g.depth < g.open.len and g.loops < 2) try g.loop(),
@@ -191,8 +191,95 @@ const Generator = struct {
                 try g.write(try g.b.call(@intCast(g.below(g.callees)), .u64, &args));
             },
             19 => try g.access(try g.b.bitAnd(try g.read(g.operand()), try g.b.constU64(7))),
+            20, 21 => try g.signed(),
+            22 => try g.rounded(),
+            23, 24 => try g.packed_(),
+            25 => try g.scaled(),
             else => unreachable,
         }
+    }
+
+    /// A word near zero, on both sides of it, or any word.
+    fn near(g: *Generator) !Id {
+        const b = g.b;
+        const x = try g.read(g.operand());
+        if (g.below(4) == 0) return x;
+        const low = try b.bitAnd(x, try b.constU64(([_]u64{ 7, 0xff, 1023, 0xffff_ffff })[g.below(4)]));
+        return b.sub(low, try b.constU64(([_]u64{ 0, 3, 100, 512, 1 << 31 })[g.below(5)]));
+    }
+
+    /// Arithmetic with a sign, with the test for an overflow that the front end writes.
+    fn signed(g: *Generator) !void {
+        const b = g.b;
+        const l = try g.near();
+        const r = if (g.below(3) == 0) try b.constU64(([_]u64{ 1, 3, 60, 0 -% @as(u64, 1), 0 -% @as(u64, 60), 1 << 62 })[g.below(6)]) else try g.near();
+        const sign = try b.constU64(1 << 63);
+        const kind = g.below(3);
+        const v = switch (kind) {
+            0 => try b.add(l, r),
+            1 => try b.sub(l, r),
+            else => try b.mul(l, r),
+        };
+        const bad = if (kind == 2)
+            try b.cmp(.cmp_ne, try b.binop(.smulh, .u64, l, r), try b.binop(.asr, .u64, v, try b.constU64(63)))
+        else
+            try b.cmp(.cmp_ule, sign, try b.bitAnd(try b.bitXor(l, v), try b.bitXor(if (kind == 0) r else l, if (kind == 0) v else r)));
+        if (g.below(2) == 0) {
+            const over = try b.createBlock();
+            const fits = try b.createBlock();
+            try b.branch(bad, over, fits);
+            g.enter(over);
+            try b.trap();
+            g.enter(fits);
+        } else try g.write(bad);
+        try g.write(if (g.below(4) == 0) try b.binop(.asr, .u64, try b.shl(v, try b.constU64(32)), try b.constU64(32)) else v);
+    }
+
+    /// A division with a sign, as it is or rounded down.
+    fn rounded(g: *Generator) !void {
+        const b = g.b;
+        const x = try g.near();
+        const by = ([_]u64{ 1, 2, 3, 7, 10, 60, 1461 })[g.below(7)];
+        const d = try b.constU64(by);
+        const q = try b.sdiv(x, d);
+        const rest = try b.sub(x, try b.mul(q, d));
+        const down = try b.cmp(.cmp_lt, rest, try b.constU64(0));
+        try g.write(switch (g.below(4)) {
+            0 => q,
+            1 => rest,
+            2 => try b.select(.u64, down, try b.sub(q, try b.constU64(1)), q),
+            else => try b.select(.u64, down, try b.add(rest, d), rest),
+        });
+    }
+
+    /// Two values in one word, and one of them out again.
+    fn packed_(g: *Generator) !void {
+        const b = g.b;
+        const by = ([_]u64{ 1, 8, 32 })[g.below(3)];
+        const width = try b.constU64(by);
+        const mask = try b.constU64((@as(u64, 1) << @intCast(by)) - 1);
+        const tag = try b.bitAnd(try g.read(g.operand()), mask);
+        const load = try b.shl(try g.read(g.operand()), width);
+        const both = switch (g.below(3)) {
+            0 => try b.add(load, tag),
+            1 => try b.bitOr(tag, load),
+            else => try b.bitXor(load, tag),
+        };
+        if (g.below(3) == 0) try g.write(both);
+        try g.write(switch (g.below(3)) {
+            0 => try b.bitAnd(both, mask),
+            1 => try b.lsr(both, width),
+            else => try b.bitAnd(try b.lsr(both, width), try b.constU64(0xff)),
+        });
+    }
+
+    /// A product of something small, divided again.
+    fn scaled(g: *Generator) !void {
+        const b = g.b;
+        const small = try b.bitAnd(try g.read(g.operand()), try b.constU64(([_]u64{ 63, 1023, 0xffff, std.math.maxInt(u64) })[g.below(4)]));
+        const by = [_]u64{ 1, 2, 3, 10, 60, 120, 1000 };
+        const product = try b.mul(small, try b.constU64(by[g.below(by.len)]));
+        try g.write(try b.udiv(product, try b.constU64(by[g.below(by.len)])));
     }
 
     fn compute(g: *Generator) !void {
@@ -248,11 +335,12 @@ const Generator = struct {
         const exit = try b.createBlock();
         const counter: u32 = counters + g.depth;
         const step = 1 + g.below(2);
-        try b.writeVar(counter, g.block, try b.constU64(g.below(3)));
+        const signed_ = g.below(4) == 0;
+        try b.writeVar(counter, g.block, try b.constU64(if (signed_) 0 -% g.below(6) else g.below(3)));
         const limit = if (g.below(2) == 0) try b.constU64(g.below(12)) else try b.bitAnd(try g.read(g.operand()), try b.constU64(7));
         try b.jump(header);
         g.enter(header);
-        try b.branch(try b.cmp(if (g.below(3) == 0) .cmp_ule else .cmp_ult, try b.readVar(counter, header), limit), body, exit);
+        try b.branch(try b.cmp(if (g.below(3) == 0) if (signed_) .cmp_le else .cmp_ule else if (signed_) .cmp_lt else .cmp_ult, try b.readVar(counter, header), limit), body, exit);
         g.open[g.depth] = .{ .kind = .loop, .next = header, .exit = exit, .counter = counter, .step = step };
         g.depth += 1;
         g.loops += 1;

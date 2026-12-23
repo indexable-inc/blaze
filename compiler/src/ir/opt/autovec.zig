@@ -222,6 +222,16 @@ fn uses(x: ssa.Inst, id: u32) usize {
     return count;
 }
 
+fn dependsOnAcc(f: *const F, body: ssa.BlockInfo, acc: u32, id: u32, depth: u8) bool {
+    if (id == acc) return true;
+    if (depth == 0 or id <= body.inst_start or id >= body.inst_end - 1) return false;
+    var inputs = f.insts.get(id).directOperands();
+    while (inputs.next()) |u| {
+        if (dependsOnAcc(f, body, acc, u.value, depth - 1)) return true;
+    }
+    return false;
+}
+
 // Only split a dependency when the complete use chain is a monoid over
 // wrapping words. In particular, fadd always keeps its scalar order.
 fn combine(f: *const F, k: Kernel, refs: usize) Combine {
@@ -237,6 +247,28 @@ fn combine(f: *const F, k: Kernel, refs: usize) Combine {
         if (op.op == .bit_and) return .bit_and;
         if (op.op == .bit_or) return .bit_or;
         if (op.op == .bit_xor) return .bit_xor;
+    }
+    // Chained single-use additive updates `((acc + t1) + t2) + ...` are also associative sums.
+    if (refs == 1 and op.op == .add and op.ty == .u64) {
+        var cur: u32 = k.update;
+        var depth: u8 = 0;
+        while (depth < 8) : (depth += 1) {
+            const x = f.insts.get(cur);
+            if (x.op != .add or x.ty != .u64) break;
+            if (x.lhs == k.acc or x.rhs == k.acc) {
+                if (x.lhs != x.rhs) return .sum;
+                break;
+            }
+            const lhs_dep = dependsOnAcc(f, k.body, k.acc, x.lhs, 8);
+            const rhs_dep = dependsOnAcc(f, k.body, k.acc, x.rhs, 8);
+            if (lhs_dep == rhs_dep) break;
+            const prev = if (lhs_dep) x.lhs else x.rhs;
+            // Ensure the intermediate sum is used ONLY by `cur` (not observed elsewhere).
+            var ucount: usize = 0;
+            for (k.body.inst_start + 1..k.body.inst_end - 1) |id| ucount += uses(f.insts.get(id), prev);
+            if (ucount != 1) break;
+            cur = prev;
+        }
     }
     if (op.op != .select or refs != 2 or (op.rhs != k.acc and op.aux != k.acc)) return .ordered;
     const cmp = f.insts.get(op.lhs);
@@ -960,7 +992,7 @@ pub fn elementMap(a: Allocator, f: *F) !bool {
     return true;
 }
 
-const max_embedded_body = 36;
+const max_embedded_body = 112;
 const max_embedded_unrolls = 8;
 
 const EmbeddedUnroll = struct {
@@ -975,6 +1007,10 @@ const EmbeddedUnroll = struct {
     acc_ty: ssa.IrType,
     init_acc: u32,
     update: u32,
+    aux_iv: u32 = none,
+    aux_init: u32 = none,
+    aux_step: u64 = 0,
+    aux_next: u32 = none,
     kind: Combine,
 
     fn lanes(k: EmbeddedUnroll) usize {
@@ -1000,7 +1036,11 @@ fn matchEmbeddedUnroll(f: *const F, loop: loops.Counted) ?EmbeddedUnroll {
             .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .thread_addr => {},
             .gep, .select, .copy, .load8, .load16, .load32, .load64 => {},
             .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {},
-            .sdiv => return null,
+            .sdiv => {
+                if (x.rhs >= f.insts.len or f.insts.items(.op)[x.rhs] != .const_u64) return null;
+                const d = f.constValueAt(x.rhs);
+                if (d == 0 or d == std.math.maxInt(u64)) return null;
+            },
             .udiv, .urem => {
                 if (x.rhs >= f.insts.len or f.insts.items(.op)[x.rhs] != .const_u64 or f.constValueAt(x.rhs) == 0) return null;
             },
@@ -1010,7 +1050,7 @@ fn matchEmbeddedUnroll(f: *const F, loop: loops.Counted) ?EmbeddedUnroll {
         while (inputs.next()) |use| {
             const value = use.value;
             if (value == acc) refs += 1;
-            if (value == acc or value == loop.iv or (value > body.inst_start and value < id)) continue;
+            if (value == acc or value == loop.iv or (loop.aux_iv != none and value == loop.aux_iv) or (value > body.inst_start and value < id)) continue;
             if (loop.invariant(value)) continue;
             if (value >= f.insts.len or loop.defs[value] != h or f.insts.items(.op)[value] != .const_u64) return null;
         }
@@ -1042,6 +1082,10 @@ fn matchEmbeddedUnroll(f: *const F, loop: loops.Counted) ?EmbeddedUnroll {
         .acc_ty = acc_ty,
         .init_acc = init_acc,
         .update = update,
+        .aux_iv = loop.aux_iv,
+        .aux_init = loop.aux_init,
+        .aux_step = loop.aux_step,
+        .aux_next = loop.aux_next,
         .kind = kind,
     };
 }
@@ -1065,8 +1109,9 @@ fn mergeMonoid(e: *loops.Emitter, kind: Combine, lhs: u32, rhs: u32) Allocator.E
     };
 }
 
-fn mapOperand(e: *loops.Emitter, id: u32, body_start: u32, body_end: u32, header_start: u32, header_end: u32, iv: u32, cur_iv: u32, acc: u32, cur_acc: u32, local: []const u32) Allocator.Error!u32 {
+fn mapOperand(e: *loops.Emitter, id: u32, body_start: u32, body_end: u32, header_start: u32, header_end: u32, iv: u32, cur_iv: u32, aux_iv: u32, cur_aux: u32, acc: u32, cur_acc: u32, local: []const u32) Allocator.Error!u32 {
     if (id == iv) return cur_iv;
+    if (aux_iv != none and id == aux_iv) return cur_aux;
     if (id == acc) return cur_acc;
     if (id > body_start and id < body_end) return local[id - body_start];
     if (id > header_start and id < header_end) {
@@ -1077,14 +1122,18 @@ fn mapOperand(e: *loops.Emitter, id: u32, body_start: u32, body_end: u32, header
     return id;
 }
 
-fn cloneBody(e: *loops.Emitter, k: EmbeddedUnroll, cur_iv: u32, cur_acc: u32) Allocator.Error!u32 {
+fn cloneBody(e: *loops.Emitter, k: EmbeddedUnroll, cur_iv: u32, cur_aux: u32, cur_acc: u32, peel_term: u32, peel_inner: u32) Allocator.Error!u32 {
     const body = e.f.blocks.items[k.body];
     const header = e.f.blocks.items[k.header];
     var local: [max_embedded_body + 2]u32 = @splat(none);
     for (body.inst_start + 1..body.inst_end - 1) |id| {
+        if (k.aux_next != none and id == k.aux_next) continue;
         var x = e.f.insts.get(id);
         var inputs = x.directOperands();
-        while (inputs.next()) |use| use.setDirect(&x, try mapOperand(e, use.value, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.acc, cur_acc, &local));
+        while (inputs.next()) |use| {
+            const raw = if (id == k.update and peel_term != none and use.value == peel_term) peel_inner else use.value;
+            use.setDirect(&x, try mapOperand(e, raw, body.inst_start, body.inst_end, header.inst_start, header.inst_end, k.iv, cur_iv, k.aux_iv, cur_aux, k.acc, cur_acc, &local));
+        }
         local[id - body.inst_start] = try e.append(x);
     }
     const updated = local[k.update - body.inst_start];
@@ -1103,14 +1152,47 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
     const tail_done = setup + 6;
     var e: loops.Emitter = .{ .a = a, .f = &out };
 
+    // For wrapping u64 sum reductions `acc += inner + C` (constant C), peel `+ C`
+    // out of the loop body and add `bound * C` once in `setup`.
+    var peel_term: u32 = none;
+    var peel_inner: u32 = none;
+    var peel_const: u64 = 0;
+    if (k.kind == .sum) {
+        const binfo = out.blocks.items[k.body];
+        const upd = out.insts.get(k.update);
+        if (upd.op == .add and upd.ty == .u64) {
+            const term = if (upd.lhs == k.acc) upd.rhs else if (upd.rhs == k.acc) upd.lhs else none;
+            if (term != none and term > binfo.inst_start and term < binfo.inst_end) {
+                const ti = out.insts.get(term);
+                if (ti.op == .add and ti.ty == .u64) {
+                    if (ti.rhs < out.insts.len and out.insts.items(.op)[ti.rhs] == .const_u64) {
+                        peel_term = term;
+                        peel_inner = ti.lhs;
+                        peel_const = out.insts.get(ti.rhs).constVal();
+                    } else if (ti.lhs < out.insts.len and out.insts.items(.op)[ti.lhs] == .const_u64) {
+                        peel_term = term;
+                        peel_inner = ti.rhs;
+                        peel_const = out.insts.get(ti.lhs).constVal();
+                    }
+                }
+            }
+        }
+    }
+
     // Setup block: compute aligned 4x bound and constants.
     const setup_start = try e.beginBlock(setup);
     const bound_val = if (k.bound_const) |c| try e.constU64(c) else k.bound;
+    const init_acc0 = if (peel_term != none and peel_const != 0) blk: {
+        const bias = if (peel_const == 1) bound_val else try e.binop(.mul, .u64, bound_val, try e.constU64(peel_const));
+        break :blk try e.binop(.add, .u64, k.init_acc, bias);
+    } else k.init_acc;
     const zero = try e.constU64(0);
     const one = try e.constU64(1);
     const two = try e.constU64(2);
     const three = try e.constU64(3);
     const four = try e.constU64(4);
+    const aux_step_c = if (k.aux_iv != none) try e.constU64(k.aux_step) else none;
+    const aux_step4_c = if (k.aux_iv != none) try e.constU64(k.aux_step *% 4) else none;
     const steps = [4]u32{ zero, one, two, three };
     const limit = try e.binop(.bit_and, .u64, bound_val, try e.constU64(~@as(u64, 3)));
     _ = try e.append(.{ .op = .jump, .ty = .void, .aux = wide_head });
@@ -1119,11 +1201,12 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
     // Wide 4x loop header.
     const wide_head_start = try e.beginBlock(wide_head);
     const iv_w = try e.phi2(wide_head, .u64, setup, zero);
+    const aux_w = if (k.aux_iv != none) try e.phi2(wide_head, .u64, setup, k.aux_init) else null;
     const lanes = k.lanes();
     var acc_w: [4]u32 = @splat(none);
     var acc_w_slots: [4]u32 = @splat(none);
     for (0..lanes) |j| {
-        const init_lane = if (j == 0 or k.kind.idempotent()) k.init_acc else if (k.kind == .product) one else zero;
+        const init_lane = if (j == 0) init_acc0 else if (k.kind.idempotent()) k.init_acc else if (k.kind == .product) one else zero;
         const p = try e.phi2(wide_head, k.acc_ty, setup, init_lane);
         acc_w[j] = p.id;
         acc_w_slots[j] = p.back_slot;
@@ -1135,13 +1218,19 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
     // Wide 4x loop body.
     const wide_body_start = try e.beginBlock(wide_body);
     var cur_acc = acc_w;
+    var cur_aux: u32 = if (aux_w) |aw| aw.id else none;
     for (0..4) |j| {
         const cur_iv = if (j == 0) iv_w.id else try e.binop(.add, .u64, iv_w.id, steps[j]);
+        if (j > 0 and cur_aux != none) cur_aux = try e.binop(.add, .u64, cur_aux, aux_step_c);
         const lane = if (lanes == 4) j else 0;
-        cur_acc[lane] = try cloneBody(&e, k, cur_iv, cur_acc[lane]);
+        cur_acc[lane] = try cloneBody(&e, k, cur_iv, cur_aux, cur_acc[lane], peel_term, peel_inner);
     }
     const iv_w_next = try e.binop(.add, .u64, iv_w.id, four);
     out.phi_incomings.items[iv_w.back_slot] = .{ .block = wide_body, .value = iv_w_next };
+    if (aux_w) |aw| {
+        const aux_w_next = try e.binop(.add, .u64, aw.id, aux_step4_c);
+        out.phi_incomings.items[aw.back_slot] = .{ .block = wide_body, .value = aux_w_next };
+    }
     for (0..lanes) |j| {
         out.phi_incomings.items[acc_w_slots[j]] = .{ .block = wide_body, .value = cur_acc[j] };
     }
@@ -1160,6 +1249,7 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
     // Scalar tail loop header.
     const tail_head_start = try e.beginBlock(tail_head);
     const iv_t = try e.phi2(tail_head, .u64, wide_done, iv_w.id);
+    const aux_t = if (aux_w) |aw| try e.phi2(tail_head, .u64, wide_done, aw.id) else null;
     const acc_t = try e.phi2(tail_head, k.acc_ty, wide_done, merged);
     const cond_t = try e.binop(.cmp_ult, .i1, iv_t.id, bound_val);
     _ = try e.append(.{ .op = .branch, .ty = .void, .lhs = cond_t, .rhs = tail_body, .aux = tail_done });
@@ -1167,9 +1257,13 @@ fn spliceEmbeddedUnroll(a: Allocator, f: *F, scratch: Allocator, k: EmbeddedUnro
 
     // Scalar tail loop body.
     const tail_body_start = try e.beginBlock(tail_body);
-    const acc_t_next = try cloneBody(&e, k, iv_t.id, acc_t.id);
+    const acc_t_next = try cloneBody(&e, k, iv_t.id, if (aux_t) |at| at.id else none, acc_t.id, peel_term, peel_inner);
     const iv_t_next = try e.binop(.add, .u64, iv_t.id, one);
     out.phi_incomings.items[iv_t.back_slot] = .{ .block = tail_body, .value = iv_t_next };
+    if (aux_t) |at| {
+        const aux_t_next = try e.binop(.add, .u64, at.id, aux_step_c);
+        out.phi_incomings.items[at.back_slot] = .{ .block = tail_body, .value = aux_t_next };
+    }
     out.phi_incomings.items[acc_t.back_slot] = .{ .block = tail_body, .value = acc_t_next };
     _ = try e.append(.{ .op = .jump, .ty = .void, .aux = tail_head });
     try e.finishBlock(tail_body_start);

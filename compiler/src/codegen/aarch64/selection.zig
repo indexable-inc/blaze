@@ -46,11 +46,20 @@ fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool 
         },
         else => return false,
     }
-    // Expired registers and spill slots survive gaps that emit no code.
+    // Expired registers and spill slots survive gaps that do not clobber their home.
     for ([_]u32{ lhs[i], rhs[i] }) |v| {
-        const tag = a.locs[v].tag;
-        if (tag == .remat or tag == .stack_obj or a.iv_end[v] >= u) continue;
-        for (a.locs[i + 1 .. u]) |gap| if (gap.tag != .remat) return false;
+        const loc = a.locs[v];
+        if (loc.tag == .remat or loc.tag == .stack_obj or a.iv_end[v] >= u) continue;
+        if (loc.tag != .reg and loc.tag != .spill) return false;
+        if (loc.tag == .reg and loc.val >= 31) return false;
+        for (i + 1..u) |g| {
+            const gap = a.locs[g];
+            if (gap.tag == loc.tag and gap.val == loc.val) return false;
+            if (loc.tag == .reg) switch (ops[g]) {
+                .call, .call_indirect, .syscall, .memchr, .thread_addr, .vector, .v128, .caught, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas => return false,
+                else => {},
+            };
+        }
     }
     return true;
 }
@@ -211,14 +220,59 @@ fn schedule(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, i: u32, e
     return true;
 }
 
-fn vector(f: *const Function, i: u32, op: ssa.VectorOp, slots: []const u5) mir.Vector {
+fn vectorAddrFold(f: *const Function, a: regalloc.Allocation, first: u32, u: u32, v: ValueId) ?struct { base: ValueId, imm12: u12 } {
+    if (v < first or v >= u or a.use_count[v] != 1 or a.single_user[v] != u) return null;
+    const inst = f.insts.get(v);
+    var base: ValueId = undefined;
+    var off_bytes: u64 = 0;
+    if (inst.op == .gep) {
+        if (f.insts.items(.op)[inst.rhs] != .const_u64) return null;
+        off_bytes = @import("std").math.mul(u64, f.constValueAt(inst.rhs), inst.aux) catch return null;
+        base = inst.lhs;
+    } else if (inst.op == .add) {
+        if (f.insts.items(.op)[inst.rhs] == .const_u64) {
+            base = inst.lhs;
+            off_bytes = f.constValueAt(inst.rhs);
+        } else if (f.insts.items(.op)[inst.lhs] == .const_u64) {
+            base = inst.rhs;
+            off_bytes = f.constValueAt(inst.lhs);
+        } else return null;
+    } else return null;
+    if ((off_bytes & 15) != 0 or (off_bytes >> 4) > 4095) return null;
+    const tag = a.locs[base].tag;
+    if (tag != .remat and tag != .stack_obj and a.iv_end[base] < u) {
+        for (a.locs[v + 1 .. u]) |gap| if (gap.tag != .remat) return null;
+    }
+    return .{ .base = base, .imm12 = @intCast(off_bytes >> 4) };
+}
+
+fn vector(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, first: u32, i: u32, op: ssa.VectorOp, slots: []const u5) mir.Vector {
     var v = mir.Vector{ .op = op };
-    if (slots.len == 0 or op == .cas128) return v;
+    if (op == .cas128) return v;
     const args = f.callArgsOf(i);
     if (args.len != op.arity()) return v; // The emitter rejects the malformed call.
-    v.lhs = slots[args[0]];
-    if (op.binary()) v.rhs = slots[args[1]];
-    if (op.vectorResult()) v.dst = slots[args[args.len - 1]];
+    if (slots.len != 0) {
+        v.lhs = slots[args[0]];
+        if (op.binary()) v.rhs = slots[args[1]];
+        if (op.vectorResult()) v.dst = slots[args[args.len - 1]];
+    }
+    const scalar = op == .splat or op == .vsplat64 or op == .vsplat32 or op == .viota64;
+    if (!scalar) {
+        if (v.lhs == 0) {
+            if (vectorAddrFold(f, a, first, i, args[0])) |fold| {
+                m.set(args[0], .{ .op = .folded });
+                m.rows.items(.lhs)[i] = reg(fold.base);
+                v.lhs_off = fold.imm12;
+            }
+        }
+        if (op.binary() and v.rhs == 0) {
+            if (vectorAddrFold(f, a, first, i, args[1])) |fold| {
+                m.set(args[1], .{ .op = .folded });
+                m.rows.items(.rhs)[i] = reg(fold.base);
+                v.rhs_off = fold.imm12;
+            }
+        }
+    }
     return v;
 }
 
@@ -312,7 +366,7 @@ pub fn block(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, scalars:
             },
             .neon => {
                 const v = &m.rows.items(.vector)[i];
-                v.* = vector(f, i, v.op, vectors);
+                v.* = vector(m, f, a, first, i, v.op, vectors);
                 continue;
             },
             .add, .sub, .and_, .orr, .eor => if (m.rows.items(.shift)[i].amount != 0) continue,

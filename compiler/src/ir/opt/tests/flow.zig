@@ -28,7 +28,7 @@ test "flow needs the guarded edge to reach a masked induction increment" {
         try b.ret(i);
         var f = try b.finish();
         defer f.deinit(a);
-        _ = try flow.run(a, &f, a);
+        _ = try flow.run(a, &f, a, false);
         try ssa.validateFunc(a, &f, null);
         try std.testing.expectEqual(guarded, std.mem.findScalar(ssa.Op, f.insts.items(.op), .bit_and) == null);
     }
@@ -155,7 +155,7 @@ test "random slot programs keep their answers, and most lose the last check" {
         defer arena.deinit();
         // Two reads of a length are one value first.
         _ = try @import("../pass.zig").optimizePass(.release, a, f, arena.allocator(), &.{}, false, null);
-        _ = try flow.run(a, f, arena.allocator());
+        _ = try flow.run(a, f, arena.allocator(), false);
         try ssa.validateFunc(a, f, null);
         for (0..f.blocks.items.len) |at| {
             const end = f.terminator(@intCast(at));
@@ -165,4 +165,50 @@ test "random slot programs keep their answers, and most lose the last check" {
         for (cases) |case| try std.testing.expectEqual(case.result, try guard(&m, case.args));
     }
     try std.testing.expect(decided > 8);
+}
+
+test "flow lowers a division that rounds down, cancels it against a product, and reads an arm where its condition holds" {
+    const t = std.testing;
+    const a = t.allocator;
+    // 1. Bounded signed Euclidean division + exact mul/div cancellation.
+    {
+        var b = try ssa.SsaBuilder.init(a, "euclid", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const raw = try b.param(0);
+        // x in [0, 1000] -> y = x * 120 - 6000 in [-6000, 114000]
+        const x = try b.bitAnd(raw, try b.constU64(1023));
+        const y = try b.sub(try b.mul(x, try b.constU64(120)), try b.constU64(6000));
+        const d = try b.constU64(60);
+        const q = try b.sdiv(y, d);
+        const rem = try b.sub(y, try b.mul(q, d));
+        const neg = try b.cmp(.cmp_lt, rem, try b.constU64(0));
+        const q_euc = try b.select(.u64, neg, try b.sub(q, try b.constU64(1)), q);
+        try b.ret(q_euc);
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        // Both sdiv and select must be eliminated (y + 6000 = x * 120, / 60 = x * 2, - 100).
+        try t.expect(std.mem.findScalar(ssa.Op, ops, .sdiv) == null);
+        try t.expect(std.mem.findScalar(ssa.Op, ops, .udiv) == null);
+        try t.expect(std.mem.findScalar(ssa.Op, ops, .select) == null);
+    }
+    // 2. Range-conditioned select arm refinement eliminates redundant low-byte mask.
+    {
+        var b = try ssa.SsaBuilder.init(a, "sel_bound", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const mp = try b.bitAnd(try b.param(0), try b.constU64(15));
+        const lt = try b.cmp(.cmp_ult, mp, try b.constU64(10));
+        const month = try b.select(.u64, lt, try b.add(mp, try b.constU64(3)), try b.sub(mp, try b.constU64(9)));
+        try b.ret(try b.bitAnd(month, try b.constU64(255)));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        // Only the input mask `& 15` should remain; `& 255` is proven redundant.
+        try t.expectEqual(@as(usize, 1), std.mem.countScalar(ssa.Op, f.insts.items(.op), .bit_and));
+    }
 }

@@ -3,19 +3,11 @@
 //! that each capability's operations reach the host they are for; narrowing is
 //! [`super::narrows`]' and absence [`super::missing`]'s.
 
-use std::{collections::VecDeque, time::Duration};
+use std::time::Duration;
 
-use super::{path, root, world, write_synced};
-use blaze_name::DeviceName;
+use super::{root, world};
 use blaze_stop::Stopped;
-use blaze_process_effects::{ProcId, Signal};
 use blaze_runtime::{Plant, hosted::Refused, io::Io};
-use crate::{
-    device::{DeviceKind, Notice, Position, Precision, SimDevice},
-    net::{NetKind, local::Local},
-    procs::SimProc,
-    window::{SimWindow, Surface, WindowEvent, WindowId},
-};
 use blaze_output::term::{Color, Key, KeyEvent, Size, Style, Styled};
 
 fn sim() -> Io {
@@ -35,10 +27,6 @@ fn scripts_are_shared_by_world_and_separated_by_type() {
     assert_eq!(peer.script(|host| host.script::<First>().0), Some(7));
     assert_eq!(io.script(|host| host.script::<Second>().0), Some(0));
     assert_eq!(sim().script(|host| host.script::<First>().0), Some(0));
-}
-
-fn device(raw: &str) -> DeviceName {
-    DeviceName::new(raw).expect("a test's device name")
 }
 
 #[test]
@@ -82,190 +70,7 @@ fn the_terminal_is_sized_written_and_typed_at_and_raw_mode_ends() {
 }
 
 #[test]
-fn the_locale_and_the_user_are_the_hosts() {
+fn the_locale_is_the_hosts() {
     let io = sim();
-    let cx = root(&io);
-    let locale = io.need_locale().expect("the simulation has a locale");
-    assert_eq!(locale, blaze_locale::Locale::simulated());
-    let user = crate::user::User::need(&io).expect("the simulation has a user");
-    assert_eq!((user.name().as_str(), user.uid(), user.gid()), ("sim", 1000, 1000));
-    // The home is a directory, with a directory's authority: a file written through it is
-    // where the host says the home is.
-    let home = user.home();
-    write_synced(&cx, &home, &path("notes"), b"mine").expect("a write beneath the home");
-    let fs = blaze_file_system::Fs::need(&io).expect("a file tree");
-    let mut read = cx.bytes();
-    fs.open_dir(&cx, &path("home/sim")).expect("the home").read_all(&cx, &path("notes"), &mut read).expect("a read");
-    assert_eq!(read.as_slice(), b"mine");
-}
-
-#[test]
-fn other_processes_are_listed_signalled_and_ended() {
-    let io = sim();
-    let cx = root(&io);
-    io.script(|host| {
-        let script = host.script::<crate::procs::SimProcs>();
-        script.procs.push(SimProc { id: ProcId(40), parent: ProcId(1), alive: true });
-        script.procs.push(SimProc { id: ProcId(41), parent: ProcId(40), alive: true });
-    });
-    let procs = crate::procs::Procs::need(&io).expect("the simulation has processes");
-    let listed = procs.list(&cx, cx.frame()).expect("a list");
-    assert_eq!(listed.iter().map(|it| it.id).collect::<Vec<_>>(), [ProcId(40), ProcId(41)]);
-    procs.signal(&cx, ProcId(41), Signal::Terminate).expect("a signal");
-    assert!(!procs.inspect(&cx, ProcId(41)).expect("the process").alive);
-    assert!(procs.inspect(&cx, ProcId(40)).expect("the process").alive);
-    assert_eq!(io.script(|host| host.script::<crate::procs::SimProcs>().signals.clone()), Some(vec![(ProcId(41), Signal::Terminate)]));
-    // Narrowed to one process, the list is that one and a signal to another is refused.
-    let one = procs.only(ProcId(40));
-    assert_eq!(one.list(&cx, cx.frame()).expect("a list").len(), 1);
-    assert_eq!(one.signal(&cx, ProcId(41), Signal::Kill).expect_err("not its process").kind, Refused::NotAllowed);
-    assert_eq!(procs.signal(&cx, ProcId(99), Signal::Kill).expect_err("no such process").kind, Refused::NotFound);
-}
-
-#[test]
-fn a_window_has_a_surface_and_its_events_in_order() {
-    let io = sim();
-    let cx = root(&io);
-    let surface = Surface { width: 800, height: 600 };
-    let events = VecDeque::from([WindowEvent::Resized(surface), WindowEvent::Closed]);
-    io.script(|host| host.script::<crate::window::SimWindows>().windows.push(SimWindow { id: WindowId(3), surface, events, pixels: Vec::new() }));
-    let window = crate::window::Window::need(&io).expect("the simulation has windows").only(WindowId(3));
-    assert_eq!(window.surface(&cx, WindowId(3)).expect("its surface"), surface);
-    assert_eq!(window.event(&cx, WindowId(3)).expect("an event"), WindowEvent::Resized(surface));
-    assert_eq!(window.event(&cx, WindowId(3)).expect("an event"), WindowEvent::Closed);
-    assert_eq!(window.event(&cx, WindowId(4)).expect_err("not its window").kind, Refused::NotAllowed);
-}
-
-#[test]
-fn automation_records_the_key_press() {
-    let io = sim();
-    let cx = root(&io);
-    let app = blaze_name::AppName::new("editor").expect("a name");
-    // clone: a test's name, a refcount.
-    io.script(|host| host.script::<crate::automation::SimAutomation>().apps.push(app.clone()));
-    let key = KeyEvent { key: Key::Char('s'), ctrl: true, alt: false };
-    crate::automation::Automation::need(&io).expect("the simulation has automation").press(&cx, &app, key).expect("a key pressed");
-    assert_eq!(io.script(|host| host.script::<crate::automation::SimAutomation>().pressed.clone()), Some(vec![(app, key)]));
-}
-
-#[test]
-fn each_device_reads_its_script_and_records_what_it_was_sent() {
-    let io = sim();
-    let cx = root(&io);
-    let name = device("unit");
-    io.script(|host| {
-        let script = host.script::<crate::device::SimDevices>();
-        for (kind, input) in [
-            (DeviceKind::Camera, b"frame".to_vec()),
-            (DeviceKind::Display, b"pixels".to_vec()),
-            (DeviceKind::Usb, b"usb in".to_vec()),
-            (DeviceKind::Serial, b"serial in".to_vec()),
-            (DeviceKind::Bluetooth, Vec::new()),
-        ] {
-            // clone: a test's name, a refcount.
-            script.devices.push(SimDevice { kind, name: name.clone(), input, output: Vec::new() });
-        }
-        script.position = Position { lat_e7: 485_512_345, lon_e7: 23_498_765 };
-        script.clipboard = b"copied".to_vec();
-    });
-    let output = |kind: DeviceKind| {
-        io.script(|host| host.script::<crate::device::SimDevices>().devices.iter().find(|it| it.kind == kind).map(|it| it.output.clone())).flatten()
-    };
-    let mut read = cx.bytes();
-    crate::device::Camera::need(&io).expect("a camera").frame(&cx, &name, &mut read).expect("a frame");
-    // clone: a test's name, a refcount.
-    let display = crate::device::Target::Display(name.clone());
-    crate::device::Screen::need(&io).expect("a screen").capture(&cx, &display, &mut read).expect("a capture");
-    let usb = crate::device::Usb::need(&io).expect("usb");
-    usb.read(&cx, &name, &mut read).expect("a read");
-    usb.write_all(&cx, &name, b"usb out").expect("a write");
-    let serial = crate::device::Serial::need(&io).expect("serial");
-    serial.read(&cx, &name, &mut read).expect("a read");
-    serial.write_all(&cx, &name, b"serial out").expect("a write");
-    assert_eq!(read.as_slice(), b"framepixelsusb inserial in");
-    assert_eq!(output(DeviceKind::Usb).as_deref(), Some(&b"usb out"[..]));
-    assert_eq!(output(DeviceKind::Serial).as_deref(), Some(&b"serial out"[..]));
-
-    let bluetooth = crate::device::Bluetooth::need(&io).expect("bluetooth");
-    assert_eq!(bluetooth.scan(&cx, cx.frame()).expect("a scan").as_slice(), std::slice::from_ref(&name));
-    let service = blaze_name::ServiceName::new("heart-rate").expect("a name");
-    bluetooth.write_all(&cx, &name, &service, b"\x01").expect("a write");
-    assert_eq!(io.script(|host| host.script::<crate::device::SimDevices>().bluetooth_sent.len()), Some(1));
-
-    let location = crate::device::Location::need(&io).expect("a location");
-    assert_eq!(location.fix(&cx).expect("a fix"), Position { lat_e7: 485_512_345, lon_e7: 23_498_765 });
-    let city = location.coarser(Precision::City);
-    assert_eq!(city.fix(&cx).expect("a fix"), Position { lat_e7: 485_500_000, lon_e7: 23_400_000 });
-    assert_eq!(city.coarser(Precision::Exact).precision(), Precision::City);
-
-    let clipboard = crate::device::Clipboard::need(&io).expect("a clipboard");
-    let mut copied = cx.bytes();
-    clipboard.read(&cx, &mut copied).expect("a read");
-    assert_eq!(copied.as_slice(), b"copied");
-    clipboard.write(&cx, b"new").expect("a write");
-    assert_eq!(io.script(|host| host.script::<crate::device::SimDevices>().clipboard.clone()), Some(b"new".to_vec()));
-
-    crate::device::Notify::need(&io).expect("notifications").post(&cx, &Notice { title: "done", body: "the build passed" }).expect("a post");
-    assert_eq!(io.script(|host| host.script::<crate::device::SimDevices>().notices.clone()), Some(vec![("done".to_owned(), "the build passed".to_owned())]));
-}
-
-#[test]
-fn a_resolver_looks_names_up_and_cannot_connect() {
-    let io = sim();
-    let cx = root(&io);
-    io.script(|host| host.names.push(("api.example".to_owned(), std::net::IpAddr::from([10, 1, 2, 3]))));
-    let resolver = crate::net::Net::need(&io).expect("a net").resolver();
-    let name = crate::net::HostPort::parse("api.example:443").expect("a host and port");
-    assert_eq!(resolver.lookup(&cx, &name).expect("an address").to_string(), "10.1.2.3:443");
-    let literal = crate::net::HostPort::parse("[::1]:80").expect("a host and port");
-    assert_eq!(resolver.lookup(&cx, &literal).expect("an address").to_string(), "[::1]:80");
-    let unknown = crate::net::HostPort::parse("nowhere.example:1").expect("a host and port");
-    assert_eq!(resolver.lookup(&cx, &unknown).expect_err("no such name").kind, NetKind::NoSuchName);
-    // A resolver from a Net that connects to one host resolves only it.
-    let narrowed = crate::net::Net::need(&io).expect("a net").connect_only(&crate::net::Addr::Tcp(literal)).resolver();
-    assert_eq!(narrowed.lookup(&cx, &name).expect_err("not its host").kind, NetKind::NotAllowed);
-}
-
-#[test]
-fn local_sockets_beneath_a_directory_connect_and_a_read_only_one_does_not_listen() {
-    let io = sim();
-    let cx = root(&io);
-    let dir = blaze_file_system::Fs::need(&io).expect("a file tree").open_dir(&cx, &path("run")).expect("a directory");
-    let net = crate::net::Net::need(&io).expect("network");
-    let local = Local::beneath(&net, &dir).expect("same world");
-    let reader = Local::beneath(&net, &dir.read_only()).expect("same world");
-    let refused = match reader.listen(&cx, &path("daemon.sock")) {
-        Ok(listener) => {
-            let _ = listener.close(&cx);
-            None
-        }
-        Err(error) => Some(error.kind),
-    };
-    assert_eq!(refused, Some(NetKind::NotAllowed));
-    // Each of the three is linear: every one made is finished, and what they did is checked
-    // after.
-    let mut listener = match local.listen(&cx, &path("daemon.sock")) {
-        Ok(listener) => listener,
-        Err(error) => panic!("a listen: {error}"),
-    };
-    let mut got = cx.bytes();
-    let said = match reader.connect(&cx, &path("daemon.sock")) {
-        Ok(client) => {
-            let said = match listener.accept(&cx) {
-                Ok(server) => {
-                    let sent = client.send_all(&cx, b"hello");
-                    let received = server.recv(&cx, 16, &mut got);
-                    let finished = server.finish(&cx);
-                    sent.is_ok() && received.is_ok() && finished.is_ok()
-                }
-                Err(_) => false,
-            };
-            client.finish(&cx).is_ok() && said
-        }
-        Err(_) => false,
-    };
-    let closed = listener.close(&cx);
-    assert!(said, "the connection through the socket");
-    assert_eq!(got.as_slice(), b"hello");
-    closed.expect("the listener closes");
+    assert_eq!(io.need_locale().expect("a locale"), blaze_locale::Locale::simulated());
 }

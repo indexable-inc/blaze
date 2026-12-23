@@ -40,6 +40,8 @@ const Round = struct {
     round: usize = 0,
     layout: bool = false,
     borrowed: bool = false,
+    /// Nothing looks at a division after this round.
+    last: bool = true,
 };
 
 const Goal = enum { dev, release, compact };
@@ -67,7 +69,7 @@ fn each(comptime goal: Goal, allocator: Allocator, module: *Module, modified: ?[
             if (goal == .compact) return pipeline.compact(output, f, scratch.allocator(), trace);
             if (self.round.borrowed) f.* = try f.clone(output);
             const level = if (goal == .dev) .dev else .release;
-            self.stats[lane].merge(try pipeline.optimize(level, output, f, scratch, self.callees, self.round.layout, trace));
+            self.stats[lane].merge(try pipeline.optimize(level, output, f, scratch, self.callees, .{ .layout = self.round.layout, .last = self.round.last, .module = self.module }, trace));
         }
     };
     const order = try allocator.alloc(usize, module.functions.items.len);
@@ -108,7 +110,7 @@ fn each(comptime goal: Goal, allocator: Allocator, module: *Module, modified: ?[
 
 /// The last cleanup of a function that `rounds` left pending.
 pub fn finish(allocator: Allocator, func: *Function, scratch: *ssa.jobs.Scratch, trace: ?*Trace) !void {
-    _ = try pipeline.optimize(.release, allocator, func, scratch, &.{}, true, trace);
+    _ = try pipeline.optimize(.release, allocator, func, scratch, &.{}, .{}, trace);
     scratch.reset();
 }
 
@@ -157,7 +159,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
                 if (std.mem.findScalar(ssa.Op, ops, .call) != null or std.mem.findScalar(ssa.Op, ops, .call_indirect) != null) break;
             } else break;
         }
-        total.merge(try each(.release, allocator, module, modified, team, .{ .kept = opts.kept, .round = round, .layout = opts.hot_cold_layout, .borrowed = round == 0 and opts.borrowed }));
+        total.merge(try each(.release, allocator, module, modified, team, .{ .kept = opts.kept, .round = round, .layout = opts.hot_cold_layout, .borrowed = round == 0 and opts.borrowed, .last = false }));
         const peval_mod = try scratch.alloc(bool, funcs.len);
         @memcpy(peval_mod, modified);
         const peval_hits = try @import("peval.zig").runModule(allocator, module, peval_mod);
@@ -186,12 +188,23 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         if (try cfg.distributeDispatch(allocator, f)) changes[i] = true;
     }
     try Trace.capture(module, "dispatch");
-    // Charge stack space to the final caller, after all inlining.
+    // Charge stack space to the final caller, after all inlining. What stands for a division comes last, when no
+    // pass wants to read the division any more.
+    var divides = false;
     for (module.functions.items, 0..) |*f, i| {
         sroa.promoteLocal(f, module.functions.items);
         var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer local.deinit();
         if (try @import("private_layout.zig").heap(allocator, f, local.allocator(), module.functions.items)) changes[i] = true;
+        for (f.insts.items(.op)) |op| switch (op) {
+            .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul => {
+                changes[i] = true;
+                divides = true;
+                break;
+            },
+            else => {},
+        };
     }
+    if (pending == null and divides) total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{ .layout = opts.hot_cold_layout }));
     return total;
 }

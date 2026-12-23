@@ -7,6 +7,7 @@ const cost = @import("cost.zig");
 const facts = @import("facts.zig");
 const induction = @import("induction.zig");
 const Plan = @import("rewrite.zig");
+const divide = @import("divide.zig");
 const sink = @import("sink.zig");
 const thread = @import("thread.zig");
 const A = std.mem.Allocator;
@@ -16,8 +17,8 @@ const Block = ssa.BlockId;
 const NONE = ssa.NONE;
 const full = std.math.maxInt(u64);
 
-/// Whether anything changed. The function has no dead edge afterwards.
-pub fn run(a: A, f: *F, scratch: A) !bool {
+/// Whether anything changed. The function has no dead edge afterwards. The `last` round also takes divisions apart.
+pub fn run(a: A, f: *F, scratch: A, last: bool) !bool {
     if (f.blocks.items.len == 0 or f.insts.len > cost.flow_insts or keepsBounds()) return false;
     var tree = try ssa.computeDominators(scratch, f);
     defer tree.deinit(scratch);
@@ -26,6 +27,7 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
         .f = f,
         .s = try facts.init(scratch, f, &tree),
         .plan = .{ .a = scratch, .base = f.insts.len },
+        .last = last,
     };
     defer w.deinit(scratch);
     const order = try scratch.alloc(Block, tree.rpo_order.len);
@@ -42,7 +44,9 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
     // Copies are only made in a graph without dead edges.
     const threaded = !w.edges and w.ways.items.len != 0 and try thread.run(a, f, &tree, w.ways.items, scratch);
     if (w.edges or threaded) _ = try cfg.simplify(a, f, scratch, null);
-    return sunk or w.changed or w.edges or threaded;
+    if (sunk or w.changed or w.edges or threaded) return true;
+    // Nothing moved, so what the walk settled is about the function as it is.
+    return @import("wanted.zig").run(a, f, &w.s, order, scratch);
 }
 
 /// A build that shows which checks cost what leaves them all in.
@@ -55,6 +59,7 @@ const Walk = struct {
     f: *F,
     s: facts.Store,
     plan: Plan,
+    last: bool,
     /// Constants that this pass puts at the start of the function.
     constants: std.AutoHashMapUnmanaged(u64, Id) = .empty,
     /// Uses that get a constant. The walk goes on with the values, whose definitions say more.
@@ -207,26 +212,64 @@ const Walk = struct {
         const x = f.insts.get(id);
         if (x.op == .const_u64 or x.op == .phi or !x.op.isPureValue() or x.ty != .u64 and x.ty != .i1) return;
         const new: ssa.Inst = if (w.s.of(id).single()) |c| .makeConst(x.ty, c) else switch (x.op) {
-            .select => .{ .op = .copy, .ty = x.ty, .lhs = w.arm(id) },
+            .select => if (w.arm(id) != id) .{ .op = .copy, .ty = x.ty, .lhs = w.arm(id) } else return w.divided(id),
+            .udiv => return w.divided(id),
             .bit_and => for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
                 if (pair[0] >= f.insts.len or f.insts.items(.ty)[pair[0]] != x.ty) continue;
                 // Every bit that the mask can clear is clear.
                 if (w.s.of(pair[0]).zeros | w.s.of(pair[1]).ones == full) break .{ .op = .copy, .ty = x.ty, .lhs = pair[0] };
             } else return,
-            .udiv => return w.quotient(id, x),
+            .cmp_eq, .cmp_ne => return w.asked(id, x),
+            // Without a negative operand the sign says nothing.
+            .sdiv, .cmp_lt, .cmp_le => if (w.s.of(x.lhs).smin < 0 or w.s.of(x.rhs).smin < 0) return else signless: {
+                var plain = x;
+                plain.op = switch (x.op) {
+                    .sdiv => .udiv,
+                    .cmp_lt => .cmp_ult,
+                    else => .cmp_ule,
+                };
+                break :signless plain;
+            },
+            .asr => .{ .op = .copy, .ty = x.ty, .lhs = w.extended(x) orelse return },
             else => return,
         };
-        if (new.op == .copy and new.lhs == id) return;
         w.set(id, new);
     }
 
-    fn quotient(w: *Walk, id: Id, x: ssa.Inst) !void {
-        const by = w.s.of(x.rhs).single() orelse return;
-        const magic = narrowMagicDiv(w.s.of(x.lhs).umax, by) orelse return;
-        const product = try w.plan.immediate(.mul, x.lhs, magic.mul);
-        _ = try w.plan.immediate(.lsr, product, magic.shift);
-        try w.plan.stage(id, .replace);
-        w.changed = true;
+    /// A test for which arm a `select` took is its condition: `(c ? p : 0) == 0` for a `p` that is not zero.
+    fn asked(w: *Walk, id: Id, x: ssa.Inst) !void {
+        const f = w.f;
+        for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
+            const c = w.s.of(pair[1]).single() orelse continue;
+            if (pair[0] >= f.insts.len or f.insts.items(.op)[pair[0]] != .select) continue;
+            const v = f.insts.get(pair[0]);
+            if (w.s.of(v.lhs).umax > 1 or f.insts.items(.ty)[v.lhs] != x.ty) continue;
+            const taken = w.s.arm(v, .exact(c)) orelse continue;
+            if (w.s.of(if (taken) v.rhs else v.aux).single() != c) continue;
+            if (taken == (x.op == .cmp_eq)) return w.set(id, .{ .op = .copy, .ty = x.ty, .lhs = v.lhs });
+            const zero = try w.plan.emit(ssa.Inst.makeConst(.u64, 0));
+            _ = try w.plan.emit(.{ .op = .cmp_eq, .ty = x.ty, .lhs = v.lhs, .rhs = zero });
+            try w.plan.stage(id, .replace);
+            w.changed = true;
+            return;
+        }
+    }
+
+    fn divided(w: *Walk, id: Id) !void {
+        if (try divide.rewrite(&w.plan, w.f, &w.s, id, w.last)) w.changed = true;
+    }
+
+    /// What `x` copies the sign bit of a narrower word into, if all bits there are that sign already.
+    fn extended(w: *const Walk, x: ssa.Inst) ?Id {
+        const f = w.f;
+        const by = w.s.of(x.rhs).single() orelse return null;
+        if (by > 63 or x.lhs >= f.insts.len) return null;
+        const up = f.insts.get(x.lhs);
+        if (up.op != .shl or up.ty != .u64 or w.s.of(up.rhs).single() != by) return null;
+        if (up.lhs >= f.insts.len or f.insts.items(.ty)[up.lhs] != x.ty) return null;
+        const r = w.s.of(up.lhs);
+        const most = @as(i64, std.math.maxInt(i64)) >> @intCast(by);
+        return if (r.smin >= -most - 1 and r.smax <= most) up.lhs else null;
     }
 
     /// Decides the branch at the end of `b`, or asks its condition directly.
@@ -249,29 +292,3 @@ const Walk = struct {
         w.edges = true;
     }
 };
-
-/// Find small `(m, s)` such that `(x * m) >> s == x / d` for every `0 <= x <= max_x`.
-fn narrowMagicDiv(max_x: u64, d: u64) ?struct { mul: u64, shift: u6 } {
-    if (d <= 1 or std.math.isPowerOfTwo(d) or max_x == 0 or max_x > 65535) return null;
-    var s: u6 = 1;
-    while (s <= 24) : (s += 1) {
-        const two_s: u128 = @as(u128, 1) << s;
-        const m: u128 = (two_s + d - 1) / d;
-        if (m > 65535) return null;
-        const err: u128 = m * d - two_s;
-        if (err * max_x < two_s and m * max_x <= std.math.maxInt(u64)) {
-            return .{ .mul = @intCast(m), .shift = s };
-        }
-    }
-    return null;
-}
-
-test "flow narrow magic division is exact for every small dividend" {
-    const t = std.testing;
-    for ([_]u64{ 3, 5, 7, 9, 10, 11, 13, 100 }) |d| {
-        const m = narrowMagicDiv(63, d).?;
-        for (0..64) |x| {
-            try t.expectEqual(x / d, (x * m.mul) >> m.shift);
-        }
-    }
-}

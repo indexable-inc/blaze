@@ -187,6 +187,7 @@ const Records = struct {
     /// By unit. None after the reason was written.
     units: []const usize = &.{},
     asked: []rust_world.Asked = &.{},
+    exact: []const reuse.Key = &.{},
 
     fn choose(x: *Records, a: A, p: *const project.Package, w: *Io.Writer) !?reuse.Also {
         const units = p.plan.units;
@@ -225,21 +226,73 @@ const Records = struct {
         x.units = chosen.items;
         if (x.o.graphs) return null;
         x.asked = try a.alloc(rust_world.Asked, x.units.len);
-        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = scratchBacking(), .c = p.plan.built[i].?, .dir = units[i].package.dir, .read = files.again };
-        return .{ .of = x, .run = each };
+        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = scratchBacking(), .c = p.plan.built[i].?, .dir = units[i].package.dir, .read = files.again, .request = x.o.facts };
+        const machine = if (x.o.facts) |r| r.machine() else false;
+        return .{ .of = x, .run = each, .exact = if (machine) &x.exact else null };
     }
 
     fn each(of: *anyopaque, db: *session.Database, keeping: ?reuse.Keeping) A.Error!void {
         const x: *Records = @ptrCast(@alignCast(of));
-        for (x.asked) |*one| {
+        for (x.asked, x.units) |*one, unit| {
             const start = now();
             try one.run(db, keeping);
+            if (one.request) |r| if (r.machine()) {
+                if (one.made) |*result| {
+                    const input = if (x.exact.len == 0) null else x.exact[unit];
+                    machineFacts(one.a, db, result, r, keeping, input) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        try result.outline.unread.append(one.a, .{ .id = r.definition orelse "crate", .why = try std.fmt.allocPrint(one.a, "optimizer: {t}", .{err}) });
+                    };
+                } else |_| {}
+            };
             if (timing()) if (one.made) |result| {
                 std.debug.print("world us {d} made {any}\n", .{ (now() - start) / 1000, result.made });
             } else |_| {};
         }
     }
 };
+
+/// Machine rows share the checked-body store. A changed dependency, compiler,
+/// target or optimization goal invalidates the whole optimizer observation.
+fn machineFacts(a: A, db: *session.Database, answer: *rust_world.World, request: rust_world.fact.Request, keeping: ?reuse.Keeping, input: ?reuse.Key) !void {
+    if (answer.outline.unread.items.len != 0) return;
+    const cpu = checked.triple();
+    const goal = "speed";
+    const sources = @import("sources");
+    var hash = std.crypto.hash.Blake3.init(.{});
+    for ([_]S{ "machine facts 1", &sources.code, &sources.native, cpu, goal, request.definition orelse "" }) |part| hash.update(part);
+    if (input) |key| hash.update(&key);
+    var bytes: [16]u8 = undefined;
+    hash.final(&bytes);
+    const name = std.mem.readInt(u128, &bytes, .little);
+    const cache = if (input != null) keeping else null;
+    if (cache) |k| if (try rust_world.Decision.read(a, k, name)) |rows| {
+        answer.table = try rust_world.machine.join(a, answer.table, rows, request, cpu, goal);
+        return;
+    };
+    const o = answer.outline;
+    var args: []const ?u128 = &.{};
+    var product: mono.Product = .{ .target = checked.convention(), .arguments = &args };
+    if (!o.c.options.program and o.c.harness == Def.none) {
+        var roots: std.ArrayList(Def) = .empty;
+        for (o.definitions) |d| {
+            if (d.kind != .@"fn" or !rust_world.hasBody(o.c, d.def, o.c.column(d.def, .kind))) continue;
+            if (request.definition) |wanted| if (!std.mem.eql(u8, d.id, wanted)) continue;
+            try roots.append(a, d.def);
+        }
+        if (roots.items.len == 0) return;
+        product.inspect_roots = roots.items;
+    }
+    try mono.fromDatabase(a, db, o.c, null, &product, null);
+    if (product.owners.len == 0) return;
+    var sink: rust_world.machine.Sink = .{ .a = a, .o = o, .owners = product.owners, .arguments = args };
+    const selected = try sink.select(request.definition);
+    try native.inspect(a, general, &product.module, selected, &sink);
+    const decisions = sink.decisions.items;
+    answer.table = try rust_world.machine.join(a, answer.table, decisions, request, cpu, goal);
+    if (cache) |k| try rust_world.Decision.write(a, k, name, decisions);
+}
+
 const Opened = struct {
     dir: S,
     name: S,
@@ -688,6 +741,7 @@ pub const WorldOptions = struct {
     dir: S,
     bin: ?S = null,
     graphs: bool = false,
+    facts: ?rust_world.fact.Request = null,
     duplicates: bool = false,
     /// Follow references to bodies outside the selected crate.
     reached: bool = false,
@@ -703,14 +757,24 @@ pub const WorldOptions = struct {
         var o: WorldOptions = .{ .dir = "" };
         var features: std.ArrayList(S) = .empty;
         var words: Words = .{ .args = args };
-        const Flag = enum { @"--graphs", @"--duplicates", @"--reached", @"--tests", @"--both", @"--all-features", @"--bin", @"--features" };
+        const Flag = enum { @"--definition", @"--graphs", @"--duplicates", @"--reached", @"--tests", @"--both", @"--all-features", @"--bin", @"--features" };
         while (words.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--facts") or std.mem.startsWith(u8, arg, "--facts=")) {
+                if (o.facts != null) return null;
+                o.facts = .{ .kind = if (arg.len == "--facts".len) null else std.meta.stringToEnum(rust_world.fact.Kind, arg["--facts=".len..]) orelse return null };
+                continue;
+            }
             const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (o.dir.len != 0 or arg.len == 0 or arg[0] == '-') return null;
                 o.dir = arg;
                 continue;
             };
             switch (flag) {
+                .@"--definition" => {
+                    const request = if (o.facts) |*r| r else return null;
+                    if (request.definition != null) return null;
+                    request.definition = words.nonempty() orelse return null;
+                },
                 .@"--graphs" => o.graphs = true,
                 .@"--duplicates" => o.duplicates = true,
                 .@"--reached" => o.reached = true,
@@ -724,6 +788,7 @@ pub const WorldOptions = struct {
                 },
             }
         }
+        if (o.facts != null and (o.graphs or o.duplicates)) return null;
         o.features = features.items;
         if (o.duplicates and (o.graphs or o.both)) return null;
         return if (o.dir.len == 0 or (o.reached and !o.graphs) or (o.both and (o.graphs or o.tests))) null else o;
@@ -795,6 +860,10 @@ fn worldPlan(a: A, io: Io, o: WorldOptions, workers: *pool.WorkPool, library: *?
         if (try records.outline.broken()) |what| {
             try w.print("blaze world is wrong here: {s}\n", .{what});
             return 2;
+        }
+        if (o.facts != null) {
+            try records.writeFacts(out);
+            continue;
         }
         if (o.duplicates) {
             try copies.collect(a, unit.package.name, &records);
@@ -1755,7 +1824,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const start = now();
     var absent: ?archives.Missing = null;
     const linked = try archives.find(a, io, root, target.convention(), &absent);
-    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .function = optimization.function, .test_child = child, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
+    var product: mono.Product = .{ .target = target.convention(), .archives = linked.archives, .function = optimization.function, .test_child = child, .explain = optimization.explanation, .audit_caps = policy != null, .loads = if (entry) |d| .{ .entry = d } else null };
     if (absent) |x| {
         if (x.static) {
             try w.print("not built: `{s}`: the build script of `{s}` asks for lib{s}.a, which is in none of the directories that it names\n", .{ root.options.name, x.crate, x.library });
@@ -1828,7 +1897,29 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         try w.print("Cannot use profile ({t}). Rebuild with --opt speed --profile-map NEW_FILE and fill in fresh sample counts.\n", .{err});
         return null;
     } else product.module;
-    if (optimization.explanation) |ex| ex.symbols = try @import("../rust/mono/symbols.zig").expanded(a, if (goal == .size) try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len) else symbols, product.module.functions.items.len + native.extra_symbols);
+    if (optimization.explanation) |ex| {
+        ex.symbols = try @import("../rust/mono/symbols.zig").expanded(a, if (goal == .size) try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len) else symbols, product.module.functions.items.len + native.extra_symbols);
+        ex.entry = product.entry;
+        ex.libraries = linked.libraries.keys();
+        const spans = try a.alloc(native.Explanation.Span, ex.spans.len + product.spans.len + product.threads.len);
+        @memcpy(spans[0..ex.spans.len], ex.spans);
+        var index = ex.spans.len;
+        for ([_][]const mono.footprint.Span{ product.spans, product.threads }) |list| {
+            for (list) |s| {
+                spans[index] = .{
+                    .at = s.at,
+                    .len = s.len,
+                    .global = s.global,
+                    .alignment = s.alignment,
+                    .kind = @fromBackingInt(@backingInt(s.kind)),
+                    .thread_writable = s.thread_writable,
+                    .def = if (s.def.isMade()) "" else q.text(q.name(s.def)),
+                };
+                index += 1;
+            }
+        }
+        ex.spans = spans;
+    }
     var image = if (optimization.explanation) |ex|
         try native.buildExplained(a, io, null, target, &input, &hits, .{ .goal = goal, .name = if (dest) |d| d.file else root.options.name }, ex)
     else
@@ -3394,4 +3485,54 @@ test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build"
     try t.expect(std.mem.indexOf(u8, out.written(), "old-dep@1.0.0 exceeds its capability limit: process") != null);
     const allowed = (try RunOptions.parse(a, &.{ dir, "--caps-default", "none", "--caps", "old-dep=process" })).?;
     try t.expectEqual(0, try run(t.io, allowed, &.{}, &out.writer));
+}
+
+test "rust.world typed facts one forty-line function and a package cold and warm" {
+    const t = std.testing;
+    const Fixture = struct {
+        const line = "    let x = step(x);\n";
+        const steps: [37 * line.len]u8 = @bitCast(@as([37][line.len]u8, @splat(line.*)));
+        const body = "pub fn mix(x: u32) -> u32 {\n" ++ steps ++ "    x\n}\n";
+        const source = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?] ++
+            "fn step(x: u32) -> u32 { x % 8 + 1 }\n" ++ body ++
+            "pub fn first() -> u32 { mix(11) }\npub fn second() -> u32 { mix(17) }\n";
+        fn read(_: A, _: S) !S {
+            return source;
+        }
+    };
+    try t.expectEqual(40, std.mem.count(u8, Fixture.body, "\n"));
+    for ([_]?S{ "crate::mix", null }) |wanted| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var previous: S = "";
+        var past: reuse.Past = .{ .key = @splat(1) };
+        for (0..2) |turn| {
+            var s = try session.Session.init(a, &.{});
+            const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "mix", .file = "lib.bl", .read = Fixture.read, .edition = .blaze2027 });
+            var db = try s.queries(1);
+            const opts: WorldOptions = .{ .dir = "", .facts = .{ .definition = wanted } };
+            var asked = [_]rust_world.Asked{.{ .a = a, .backing = t.allocator, .c = c, .dir = "", .read = Fixture.read, .request = opts.facts }};
+            var records: Records = .{ .o = &opts, .asked = &asked, .units = &.{0}, .exact = &.{@splat(2)} };
+            past.also = .{ .of = &records, .run = Records.each };
+            const start = now();
+            _ = try checker.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, &past, .flow, null);
+            const result = try asked[0].made;
+            const elapsed = now() - start;
+            var written: Io.Writer.Allocating = .init(a);
+            try result.writeFacts(&written.writer);
+            const text = written.written();
+            for (result.outline.unread.items) |x| std.debug.print("{s} {s}\n", .{ x.id, x.why });
+            try t.expectEqual(0, result.outline.unread.items.len);
+            try t.expect(std.mem.indexOf(u8, text, "\"target\"") != null);
+            try t.expect(std.mem.indexOf(u8, text, "\"argument\"") != null);
+            if (turn == 1) {
+                try t.expectEqualStrings(previous, text);
+                try t.expectEqual(0, result.made.?[1]);
+            }
+            std.debug.print("facts {s} turn {d} one worker {d} rows {d} us\n", .{ wanted orelse "package", turn, result.table.len, elapsed / 1000 });
+            previous = text;
+            past = .{ .key = past.key, .bytes = past.left orelse past.bytes };
+        }
+    }
 }

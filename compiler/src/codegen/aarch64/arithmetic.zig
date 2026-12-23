@@ -360,8 +360,20 @@ fn leading(p: Pattern, comptime Word: type, inverse: u32) ?u32 {
     var shift: u64 = @bitSizeOf(Word) / 2;
     while (shift != 0) : (shift >>= 1) {
         if (p.ops[v] != .bit_or) return null;
-        const x = @min(p.l[v], p.r[v]);
-        if (p.with(@max(p.l[v], p.r[v]), .lsr, shift) != x) return null;
+        const a = p.l[v];
+        const b = p.r[v];
+        const x: u32, const base: u32 = if (p.with(b, .lsr, shift)) |s|
+            .{ a, s }
+        else if (p.with(a, .lsr, shift)) |s|
+            .{ b, s }
+        else
+            return null;
+        if (base != x) {
+            // `(base | c) >> shift == base >> shift` when `c >> shift == 0`.
+            if (p.ops[x] != .bit_or) return null;
+            const other = if (p.l[x] == base) p.r[x] else if (p.r[x] == base) p.l[x] else return null;
+            if (p.ops[other] != .const_u64 or (p.f.constValueAt(other) >> @intCast(shift)) != 0) return null;
+        }
         v = x;
     }
     // Without the input mask, upper bits can enter the low word during smearing.

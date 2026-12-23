@@ -183,3 +183,76 @@ inline fn intersect(idom: []const u32, rpo_num: []const u32, b1_in: u32, b2_in: 
     }
     return f1;
 }
+
+// Forward edges prove block order is topological. For shuffled layouts
+// peel sinks using predecessor lists. Only a cyclic residue needs CHK.
+fn acyclic(func: *const Function, work: []BlockId, remaining: []u32) bool {
+    for (0..work.len) |b| {
+        for (func.predsOf(@intCast(b))) |p| {
+            if (p == b) return false;
+            if (p > b) break;
+        } else continue;
+        break;
+    } else return true;
+
+    @memset(remaining, 0);
+    for (0..work.len) |b| {
+        for (func.predsOf(@intCast(b))) |p| remaining[p] += 1;
+    }
+    var len: usize = 0;
+    for (remaining, 0..) |count, b| {
+        if (count != 0) continue;
+        work[len] = @intCast(b);
+        len += 1;
+    }
+    var cursor: usize = 0;
+    while (cursor < len) : (cursor += 1) {
+        for (func.predsOf(work[cursor])) |p| {
+            remaining[p] -= 1;
+            if (remaining[p] == 0) {
+                work[len] = p;
+                len += 1;
+            }
+        }
+    }
+    return len == work.len;
+}
+
+// Count natural loops, not backedges. Latches that share a header seed a
+// single reverse walk. Dominance excludes backward edges in shuffled DAGs.
+pub fn loopDepths(scratch: Allocator, func: *const Function, work: []BlockId, depth: []u32) !void {
+    const dag = acyclic(func, work, depth);
+    @memset(depth, 0);
+    if (dag) return;
+    var dom = try computeDominators(scratch, func);
+    defer dom.deinit(scratch);
+    var seen = try Bitset.init(scratch, depth.len);
+    defer seen.deinit(scratch);
+    for (dom.rpo_order) |header| {
+        var len: usize = 0;
+        for (func.predsOf(header)) |tail| {
+            if (!dom.dominates(header, tail)) continue;
+            if (len == 0) {
+                work[0] = header;
+                seen.set(header);
+                len = 1;
+            }
+            if (seen.testAndSet(tail)) continue;
+            work[len] = tail;
+            len += 1;
+        }
+        // Skip the header so we never walk into the preheader.
+        var cursor: usize = 1;
+        while (cursor < len) : (cursor += 1) {
+            for (func.predsOf(work[cursor])) |pred| {
+                if (dom.rpo_num[pred] == NONE or seen.testAndSet(pred)) continue;
+                work[len] = pred;
+                len += 1;
+            }
+        }
+        for (work[0..len]) |b| {
+            depth[b] += 1;
+            seen.clear(b);
+        }
+    }
+}

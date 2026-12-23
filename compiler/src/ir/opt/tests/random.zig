@@ -31,7 +31,7 @@ test "joined blocks and skipped jumps keep what random programs do" {
 test "what is decided from facts keeps what random programs do" {
     try check(std.testing.allocator, 400, each(struct {
         fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
-            for (0..4) |_| if (!try @import("../flow.zig").run(a, f, scratch)) break;
+            for (0..4) |_| if (!try @import("../flow.zig").run(a, f, scratch, true)) break;
         }
     }.pass));
 }

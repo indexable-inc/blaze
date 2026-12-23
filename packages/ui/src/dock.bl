@@ -111,6 +111,7 @@ pub struct DockWorkspace<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for DockWorkspace<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {

@@ -20,6 +20,7 @@ const dom = @import("dom.zig");
 pub const DomInfo = dom.DomInfo;
 pub const computeDominators = dom.computeDominators;
 pub const computeRpo = dom.computeRpo;
+pub const loopDepths = dom.loopDepths;
 
 const validate = @import("validate.zig");
 pub const ValidateError = validate.ValidateError;
@@ -201,7 +202,7 @@ pub const BlockInfo = struct {
     preds_len: u32 = 0,
 };
 
-pub const Attributes = packed struct(u8) {
+pub const Attributes = packed struct(u16) {
     cold: bool = false,
     noreturn_: bool = false,
     inlining: enum(u2) { auto, hint, always, never } = .auto,
@@ -209,6 +210,8 @@ pub const Attributes = packed struct(u8) {
     readonly: bool = false,
     nounwind: bool = false,
     removable: bool = false,
+    writes_only_arg0: bool = false,
+    _: u7 = 0,
 
     pub const CallOrder = enum { barrier, repeat_only, free };
 
@@ -843,6 +846,22 @@ pub const Module = struct {
     }
 
     /// The bytes of `header`, then the entries. Returns where they start: on eight bytes with a header.
+    /// The start of the `len` bytes at `offset` of the read-only data, as far as it is short and says now what it
+    /// will say when the program runs. The linker still fills in the entries of a vtable.
+    pub fn constant(self: *const Module, offset: u32, len: u32) []const u8 {
+        const all = self.rodata.items;
+        if (offset > all.len) return "";
+        const bytes = all[offset..][0..@min(len, 16, all.len - offset)];
+        const entries = self.vtable_entries.items;
+        const next = std.sort.partitionPoint(VtableEntry, entries, offset, struct {
+            fn before(at: u32, e: VtableEntry) bool {
+                return e.rodata_offset + 4 <= at;
+            }
+        }.before);
+        if (next == entries.len) return bytes;
+        return bytes[0..@min(bytes.len, entries[next].rodata_offset -| offset)];
+    }
+
     pub fn addVtable(self: *Module, allocator: Allocator, header: []const u8, callees: []const FnId) !u32 {
         const alignment: u32 = if (header.len == 0) 4 else 8;
         const at = std.mem.alignForward(usize, self.rodata.items.len, alignment);
@@ -873,3 +892,43 @@ pub const Module = struct {
 
 /// GPU archive profiles depend on the entire SSA implementation.
 pub const source_bytes = @embedFile("mod.zig") ++ @embedFile("ops.zig") ++ @embedFile("builder.zig") ++ @embedFile("graph.zig");
+/// A piece of the module's data that belongs together. Whoever has an address in it can read all of it.
+pub fn DataSpan(comptime Label: type, comptime empty: Label) type {
+    return struct {
+        const Span = @This();
+        at: u32,
+        len: u32,
+        global: bool,
+        kind: Kind,
+        /// The static that it is.
+        def: Label = empty,
+        alignment: u32 = 1,
+        thread_writable: bool = false,
+
+        pub const Kind = enum {
+            data,
+            /// The program can write to it, so tests can see each other through it: see `footprint.Test`.
+            shared,
+            /// Each thread has its own, and so each test.
+            thread,
+            /// What `Location::caller` gives. Every line above moves it.
+            location,
+        };
+
+        pub fn less(_: void, x: Span, y: Span) bool {
+            if (x.global != y.global) return y.global;
+            if (x.at != y.at) return x.at < y.at;
+            // The one that says the most is the last, which `Graph.span` finds.
+            if (x.len != y.len) return x.len < y.len;
+            return @backingInt(rank(x.kind)) < @backingInt(rank(y.kind));
+        }
+        fn rank(k: Kind) enum(u2) { location, data, thread, shared } {
+            return switch (k) {
+                .location => .location,
+                .data => .data,
+                .thread => .thread,
+                .shared => .shared,
+            };
+        }
+    };
+}

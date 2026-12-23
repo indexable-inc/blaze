@@ -35,6 +35,10 @@ pub const Counted = struct {
     init_acc: Id,
     update: Id,
     acc_ty: ssa.IrType,
+    aux_iv: Id = none,
+    aux_init: Id = none,
+    aux_step: u64 = 0,
+    aux_next: Id = none,
     doms: *const ssa.DomInfo,
     defs: []const Id,
 
@@ -104,32 +108,83 @@ pub fn counted(f: *const ssa.Function, header: u32, d: *const ssa.DomInfo, def_b
     if (len >= ops.len or f.insts.items(.ty)[len] != .u64) return null;
     const len_const: ?u64 = if (ops[len] == .const_u64) f.constValueAt(len) else null;
 
-    // Header may contain only index phi, one accumulator phi, the guard, and literals.
-    var acc: Id = none;
+    const iv = @import("scev.zig").recurrence(f, index, header, body) orelse return null;
+    if (iv.stride != 1 or iv.pre != pre or ops[iv.init] != .const_u64 or f.constValueAt(iv.init) != 0) return null;
+    if (def_block[iv.next] != body and def_block[iv.next] != header) return null;
+
+    // Header may contain index phi, one accumulator phi, optional one affine aux IV phi,
+    // the guard, optional header-placed iv.next, and literals.
+    var extra_phis: [2]Id = .{ none, none };
+    var extra_count: usize = 0;
     var found_index = false;
     for (h_blk.inst_start + 1..h_blk.inst_end - 1) |id| {
         if (id == index) {
             found_index = true;
         } else if (ops[id] == .phi) {
-            if (acc != none) return null;
-            acc = @intCast(id);
-        } else if (id != branch.lhs and ops[id] != .const_u64) {
+            if (extra_count == 2) return null;
+            extra_phis[extra_count] = @intCast(id);
+            extra_count += 1;
+        } else if (id != branch.lhs and id != iv.next and ops[id] != .const_u64) {
             return null;
         }
     }
-    if (!found_index or acc == none) return null;
+    if (!found_index or extra_count == 0) return null;
 
-    const iv = @import("scev.zig").recurrence(f, index, header, body) orelse return null;
-    if (iv.stride != 1 or iv.pre != pre or ops[iv.init] != .const_u64 or f.constValueAt(iv.init) != 0 or def_block[iv.next] != body) return null;
+    var acc: Id = none;
+    var aux_iv: Id = none;
+    var aux_init: Id = none;
+    var aux_step: u64 = 0;
+    var aux_next: Id = none;
+    if (extra_count == 1) {
+        acc = extra_phis[0];
+    } else {
+        // Distinguish the affine auxiliary IV (e.g. SCEV-reduced `i * K`) from the accumulator.
+        const r0 = @import("scev.zig").recurrence(f, extra_phis[0], header, body);
+        const r1 = @import("scev.zig").recurrence(f, extra_phis[1], header, body);
+        if (r0 != null and r1 == null) {
+            aux_iv = extra_phis[0];
+            aux_init = r0.?.init;
+            aux_step = @bitCast(@as(i64, @intCast(r0.?.stride)));
+            aux_next = r0.?.next;
+            acc = extra_phis[1];
+        } else if (r1 != null and r0 == null) {
+            aux_iv = extra_phis[1];
+            aux_init = r1.?.init;
+            aux_step = @bitCast(@as(i64, @intCast(r1.?.stride)));
+            aux_next = r1.?.next;
+            acc = extra_phis[0];
+        } else return null;
+        if (def_block[aux_next] != body) return null;
+    }
+
     const p = f.insts.get(acc);
     if (p.rhs != 2 or (p.ty != .u64 and p.ty != .f64)) return null;
     const args = f.phiArgsOf(acc);
     const initial: usize = @intFromBool(args[0].block != pre);
     const update = args[1 - initial];
     if (args[initial].block != pre or update.block != body or update.value <= b_blk.inst_start or update.value >= b_blk.inst_end - 1) return null;
-    const loop = Counted{ .pre = pre, .header = header, .body = body, .exit = exit, .iv = index, .bound = len, .bound_const = len_const, .acc = acc, .acc_ty = p.ty, .init_acc = args[initial].value, .update = update.value, .doms = d, .defs = def_block };
+    const loop = Counted{
+        .pre = pre,
+        .header = header,
+        .body = body,
+        .exit = exit,
+        .iv = index,
+        .bound = len,
+        .bound_const = len_const,
+        .acc = acc,
+        .acc_ty = p.ty,
+        .init_acc = args[initial].value,
+        .update = update.value,
+        .aux_iv = aux_iv,
+        .aux_init = aux_init,
+        .aux_step = aux_step,
+        .aux_next = aux_next,
+        .doms = d,
+        .defs = def_block,
+    };
     if (len_const == null and !loop.invariant(len)) return null;
     if (!loop.invariant(loop.init_acc)) return null;
+    if (aux_iv != none and !loop.invariant(aux_init)) return null;
     return loop;
 }
 

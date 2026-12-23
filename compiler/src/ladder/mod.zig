@@ -61,6 +61,8 @@ const Symbols = @import("../rust/symbols.zig").Symbols;
 const Edition = @import("../rust/ids.zig").Edition;
 const manifest = @import("../rust/package/manifest.zig");
 const pool = @import("../fast/work_pool.zig");
+const packages = @import("../rust/package/mod.zig");
+const paths = @import("../rust/paths.zig");
 const now = @import("../accel/platform.zig").now;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -469,10 +471,14 @@ pub fn rate(units: u64, ns: u64) f64 {
 /// A root is one package or a directory of packages. Only `src` counts: it is
 /// what a dependent compiles.
 fn collect(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]const u8), files: *std.ArrayList(File)) !void {
+    if (try written(a, io, root)) |found| {
+        for (found) |x| try package(a, io, x.dir, x, crates, files);
+        return;
+    }
     var dir = try Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer dir.close(io);
     if (dir.access(io, "Cargo.toml", .{})) |_| {
-        if (dir.access(io, "src", .{})) |_| return package(a, io, root, crates, files) else |_| {}
+        if (dir.access(io, "src", .{})) |_| return package(a, io, root, null, crates, files) else |_| {}
     } else |_| {}
     var names: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
@@ -486,16 +492,38 @@ fn collect(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]cons
         const path = try std.fs.path.join(a, &.{ root, name });
         const src = try std.fs.path.join(a, &.{ path, "src" });
         Io.Dir.cwd().access(io, src, .{}) catch continue;
-        try package(a, io, path, crates, files);
+        try package(a, io, path, null, crates, files);
     }
 }
 
-fn package(a: Allocator, io: Io, path: []const u8, crates: *std.ArrayList([]const u8), files: *std.ArrayList(File)) !void {
+fn written(a: Allocator, io: Io, root: []const u8) !?[]const packages.Written {
+    var cache: packages.Cache = .{ .a = a, .io = io, .src_dir = "", .index_dir = "", .until = null };
+    return packages.packagesIn(a, &cache, root);
+}
+
+fn package(a: Allocator, io: Io, path: []const u8, of: ?packages.Written, crates: *std.ArrayList([]const u8), files: *std.ArrayList(File)) !void {
     const id: u32 = @intCast(crates.items.len);
+    const edition = if (of == null) try readEdition(io, path) orelse .rust2015 else null;
+    const src = try std.fs.path.join(a, &.{ path, "src" });
+    // A small package can have its one file beside package.bl.
+    const found = @import("../rust/paths.zig").collectSources(a, io, src) catch |err| if (err == error.FileNotFound and of != null) try beside(a, io, path) else return err;
     try crates.append(a, path);
-    const edition = try readEdition(io, path) orelse .rust2015;
-    const found = try pool.collectRsFiles(a, io, try std.fs.path.join(a, &.{ path, "src" }));
-    for (found) |file| try files.append(a, .{ .crate = id, .edition = edition, .path = file });
+    for (found) |file| try files.append(a, .{ .crate = id, .edition = edition orelse of.?.edition(file), .path = file });
+}
+
+fn isManifest(name: []const u8) bool {
+    return std.mem.eql(u8, name, "project.bl") or std.mem.eql(u8, name, "package.bl");
+}
+
+fn beside(a: Allocator, io: Io, path: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| if (entry.kind == .file and !isManifest(entry.name) and paths.isSource(entry.name)) {
+        try out.append(a, try std.fs.path.join(a, &.{ path, entry.name }));
+    };
+    return out.items;
 }
 
 test "rust.syntax ladder scores each crate and names the construct that blocks it" {
@@ -527,6 +555,33 @@ test "rust.syntax ladder scores each crate and names the construct that blocks i
     try t.expect(std.mem.indexOf(u8, detailed.written(), "lib.rs:2:15:") != null);
 }
 
+test "rust.syntax ladder reads the packages of a project, each file in its own language" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2][]const u8{
+        .{ "project.bl", "name: \"p\",\nolder: (\"2015\": [\"old\"]),\n" },
+        .{ "libs/old/src/lib.rs", "pub fn async() {}" },
+        .{ "libs/new/src/lib.rs", "pub fn async() {}" },
+        .{ "libs/one/package.bl", "features: (wide: [])" },
+        .{ "libs/one/lib.bl", "pub fn f() {}" },
+        .{ "loose/a.rs", "fn f() { let = 1; }" },
+    }) |file| {
+        if (std.fs.path.dirname(file[0])) |dir| try tmp.dir.createDirPath(t.io, dir);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    }
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var out = Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try run(a, t.io, &.{root}, .{}, &out.writer));
+    try t.expect(std.mem.startsWith(u8, out.written(), "syntax: 2/3 crates, 2/3 files"));
+    var all = Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try run(a, t.io, &.{root}, .{ .all_files = true }, &all.writer));
+    try t.expect(std.mem.startsWith(u8, all.written(), "syntax: 2/4 crates, 2/4 files"));
+}
+
 fn readEdition(io: Io, path: []const u8) !?Edition {
     var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer scratch.deinit();
@@ -549,23 +604,29 @@ fn readEdition(io: Io, path: []const u8) !?Edition {
 /// Group by nearest manifest before counting distinct crates in each cluster.
 fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]const u8), files: *std.ArrayList(File)) !void {
     const start = files.items.len;
-    const Owner = struct { id: u32, edition: Edition };
+    // Without an edition the ending of the file says it.
+    const Owner = struct { id: u32, edition: ?Edition };
     var owners: std.StringHashMapUnmanaged(Owner) = .empty;
-    for (try pool.collectRsFiles(a, io, root)) |path| {
-        if (!std.mem.endsWith(u8, path, ".rs")) continue;
-        var dir = std.fs.path.dirname(path) orelse root;
+    const base = try Io.Dir.cwd().realPathFileAlloc(io, root, a);
+    if (try written(a, io, base)) |found| for (found) |x| {
+        try owners.put(a, x.dir, .{ .id = @intCast(crates.items.len), .edition = x.older });
+        try crates.append(a, x.dir);
+    };
+    for (try @import("../rust/paths.zig").collectSources(a, io, base)) |path| {
+        if (isManifest(std.fs.path.basename(path))) continue;
+        var dir = std.fs.path.dirname(path) orelse base;
         const owner = while (true) {
             if (owners.get(dir)) |o| break o;
             const ed = try readEdition(io, dir);
-            if (ed != null or dir.len <= root.len) {
-                const o: Owner = .{ .id = @intCast(crates.items.len), .edition = ed orelse .rust2015 };
+            if (ed != null or dir.len <= base.len) {
+                const o: Owner = .{ .id = @intCast(crates.items.len), .edition = ed orelse if (std.mem.endsWith(u8, path, ".bl")) null else .rust2015 };
                 try crates.append(a, dir);
                 try owners.put(a, dir, o);
                 break o;
             }
-            dir = std.fs.path.dirname(dir) orelse root;
+            dir = std.fs.path.dirname(dir) orelse base;
         };
-        try files.append(a, .{ .crate = owner.id, .path = path, .edition = owner.edition });
+        try files.append(a, .{ .crate = owner.id, .path = path, .edition = owner.edition orelse if (std.mem.endsWith(u8, path, ".rs")) .rust2024 else .blaze2027 });
     }
     std.mem.sort(File, files.items[start..], {}, struct {
         fn before(_: void, x: File, y: File) bool {

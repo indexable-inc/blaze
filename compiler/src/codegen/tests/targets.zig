@@ -64,6 +64,74 @@ test "backend IXTV1 emission from SSA passes strict verifyPacket" {
 
 const x86_64 = @import("../x86_64.zig");
 
+fn buildChoice(a: std.mem.Allocator) !ssa.Function {
+    var b = try ssa.SsaBuilder.init(a, "choice", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const join = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const zero = try b.constU64(0);
+    try b.branch(try b.cmp(.cmp_ne, x, zero), left, right);
+    b.switchToBlock(left);
+    try b.writeVar(0, left, try b.add(x, zero));
+    try b.jump(join);
+    b.switchToBlock(right);
+    try b.writeVar(0, right, try b.constU64(7));
+    try b.jump(join);
+    // Leave the join open so finish has to place the phi and remap both edges.
+    b.switchToBlock(join);
+    try b.ret(try b.readVar(0, join));
+    return b.finish();
+}
+
+fn optimizeChoice(a: std.mem.Allocator) !void {
+    var f = try buildChoice(a);
+    defer f.deinit(a);
+    try ssa.validateFunc(a, &f, null);
+    try testing.expectEqual(2, f.phi_incomings.items.len);
+    const before = f.instCount();
+    _ = try opt.optimizeFunc(a, &f);
+    try ssa.validateFunc(a, &f, null);
+    try testing.expect(f.instCount() < before);
+}
+
+test "SSA construction, validation and optimization propagate every allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, optimizeChoice, .{});
+}
+
+fn emitArm(a: std.mem.Allocator, module: *const ssa.Module) !void {
+    var image = try aarch64.compileModule(a, module, .native, .{});
+    defer image.deinit(a);
+    try testing.expect(image.code_words > 0);
+    try testing.expectEqual(module.functions.items.len, image.unwind.entries.len);
+}
+
+fn emitX86(a: std.mem.Allocator, module: *const ssa.Module) !void {
+    var image = try x86_64.compileModule(a, module, .native);
+    defer image.deinit(a);
+    try testing.expect(image.code_len > 0);
+    try testing.expectEqual(module.functions.items.len, image.unwind.entries.len);
+}
+
+test "native code and unwind tables propagate every allocation failure" {
+    const a = testing.allocator;
+    var module: ssa.Module = .{};
+    defer module.deinit(a);
+    {
+        var f = try buildChoice(a);
+        errdefer f.deinit(a);
+        module.personality = try module.addFunction(a, f);
+    }
+    _ = try module.addGlobal(a, "data", 4);
+    _ = try module.internExternSym(a, "external");
+    try ssa.validateModule(a, &module);
+    try testing.checkAllAllocationFailures(a, emitArm, .{&module});
+    try testing.checkAllAllocationFailures(a, emitX86, .{&module});
+}
+
 test "backend x86_64-sfi compiles a loop to SfiX86_64_v1_Strict and IXTV1 isa=2" {
     const gpa = testing.allocator;
     var mod: ssa.Module = .{};

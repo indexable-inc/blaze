@@ -60,9 +60,9 @@ test "parallel optimization eliminates forwarded slots but respects overlap and 
             try std.testing.expectEqual(Op.param, ops[result]);
             try std.testing.expect(std.mem.findScalar(Op, ops, .stack_alloc) == null);
         } else if (i % 3 == 1) {
-            try std.testing.expectEqual(Op.load64, ops[result]);
-            try std.testing.expect(std.mem.findScalar(Op, ops, .store64) != null);
-            try std.testing.expect(std.mem.findScalar(Op, ops, .store8) != null);
+            try std.testing.expectEqual(Op.bit_or, ops[result]);
+            try std.testing.expect(std.mem.findScalar(Op, ops, .stack_alloc) == null);
+            try std.testing.expect(std.mem.findScalar(Op, ops, .load64) == null);
         } else {
             try std.testing.expect(ops[result] != .param);
         }
@@ -87,8 +87,9 @@ test "packed local stores forward little-endian values until an overlapping writ
         const ops = f.insts.items(.op);
         const result = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
         if (overlap) {
-            try std.testing.expectEqual(Op.load64, result.op);
-            try std.testing.expect(std.mem.findScalar(Op, ops, .store64) != null);
+            try std.testing.expectEqual(Op.bit_or, result.op);
+            try std.testing.expect(std.mem.findScalar(Op, ops, .stack_alloc) == null);
+            try std.testing.expect(std.mem.findScalar(Op, ops, .load64) == null);
         } else {
             try std.testing.expectEqual(Op.const_u64, result.op);
             try std.testing.expectEqual(@as(u64, 0x0807060504030201), result.constVal());
@@ -483,7 +484,8 @@ test "rust.code halfword forwarding truncates and keeps overlapping accesses" {
         try std.testing.expect(f.attrs.cold and f.attrs.inlining == .never);
         const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
         if (overlap) {
-            try std.testing.expectEqual(Op.load16, result.op);
+            try std.testing.expectEqual(Op.bit_or, result.op);
+            try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .stack_alloc) == null);
         } else {
             try std.testing.expectEqual(Op.const_u64, result.op);
             try std.testing.expectEqual(@as(u64, 0x1234), result.constVal());

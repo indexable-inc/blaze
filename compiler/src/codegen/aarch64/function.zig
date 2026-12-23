@@ -145,7 +145,7 @@ const Emitter = struct {
             .folded => return .{ .done = i },
             .cmp_branch, .cmp_select => return .{ .expand = inst.lhs.id() },
             .neon => {
-                try e.calls.vector(i, inst.vector);
+                try e.calls.vector(i, inst);
                 return .{ .done = i };
             },
             .fp => {

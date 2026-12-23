@@ -1,0 +1,32 @@
+use blaze_rows::prelude::*;
+
+#[test]
+fn search() -> Result<(), blaze_rows::Error> {
+    walk("tests/fixtures").where(.name.ends_with(".txt")).lines().where(.text.contains("TODO")).take(5).show()?;
+    walk("tests/fixtures").lines().sort(.number).take(1).show()?;
+    walk("tests/fixtures").lines().count().show()?;
+    read("tests/fixtures/notes.txt").show()?;
+    Ok(())
+}
+
+#[test]
+fn preview() -> Result<(), blaze_rows::Error> {
+    edit("tests/fixtures/notes.txt").replace("draft", "revision").show()?;
+    walk("tests/fixtures").where(.name.ends_with(".txt")).edit().replace_all("TODO", "DONE").show()?;
+    Ok(())
+}
+
+#[test]
+fn owned_literals_and_empty_exits() {
+    fn done(early: bool) -> Result<(), i32> {
+        if early {
+            return;
+        };
+    }
+
+    let names: Vec<String> = ["a", "bb"];
+    assert_eq!(names.len(), 2);
+    assert_eq!(names[1].len(), 2);
+    assert!(done(true).is_ok());
+    assert!(done(false).is_ok());
+}

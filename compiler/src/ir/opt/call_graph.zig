@@ -5,7 +5,7 @@ const ssa = @import("../ssa/mod.zig");
 const Bitset = @import("../../fast/bitset.zig").Bitset;
 const A = std.mem.Allocator;
 
-pub const max_calls = 8;
+pub const max_calls = 16;
 pub const Graph = struct {
     calls: [max_calls]u32 = @splat(ssa.NONE),
     call_count: u8 = 0,

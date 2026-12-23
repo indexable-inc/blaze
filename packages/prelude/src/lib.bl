@@ -117,23 +117,23 @@ pub mod blaze_2026_11 {
     pub use blaze_code::Code;
     pub use blaze_input::In;
     pub use blaze_opener::Opener;
+    pub use blaze_process::host::Host;
     pub use blaze_power::Power;
     pub use blaze_streams::Streams;
-    pub use blaze_entry::{
-        automation::Automation,
-        device::{Bluetooth, Camera, Clipboard, Location, Notify, Screen, Serial, Usb},
+    pub use blaze_automation::Automation;
+    pub use blaze_device::{Bluetooth, Camera, Clipboard, Location, Notify, Screen, Serial, Usb};
+    pub use blaze_user::User;
+    pub use blaze_window::Window;
+    pub use blaze_net::Net;
+    pub use blaze_grant::{
         grant::Spec,
-        host::Host,
-        net::Net,
-        user::User,
-        window::Window,
     };
     pub use blaze_file_system::{Dir, Fs, ReadOnly, ReadWrite};
     pub use blaze_output::out::Out;
     pub use blaze_output::fmt::{print, println};
     pub use blaze_output::term::Term;
     pub use blaze_runtime::mem::Mem;
-    pub use blaze_entry::requests::Http;
+    pub use blaze_requests::Http;
 }
 
 /// Explicit capabilities and collections that store zero bytes of allocator state.
@@ -160,7 +160,7 @@ pub mod v2026_11 {
     pub use blaze_file_system::Fs;
     pub use blaze_runtime::mem::Alloc;
     pub use blaze_memo::Memo;
-    pub use blaze_entry::net::Net;
+    pub use blaze_net::Net;
     pub use blaze_output::out::Out;
     pub use blaze_output::fmt::{print, println};
     pub use blaze_random::Rng;

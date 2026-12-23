@@ -95,7 +95,7 @@ const Sink = struct {
                 if (self.types.tag(ends_.to) == .dynamic and self.types.tag(ends_.from) != .dynamic) try self.object(.{ .source = ends_.from, .interface = ends_.to });
             },
             // Bits that were no function before: nobody made this one.
-            .transmute => if (!flow.hides(self.types, from) and flow.hides(self.types, c.ty)) self.unknown(),
+            .transmute => if (flow.conjures(self.types, from, c.ty)) self.unknown(),
             else => unreachable,
         }
     }
@@ -214,6 +214,11 @@ const Sink = struct {
     }
 };
 
+pub fn allocator(q: anytype, d: Def) bool {
+    const attrs = q.asked(d);
+    return attrs.contains(.rustc_allocator) or attrs.contains(.rustc_reallocator) or attrs.contains(.rustc_allocator_zeroed);
+}
+
 /// What the declaration of a function says, the same for each of its instances.
 const Declaration = struct { allowed: row.Row, trusted: row.Row, seeds: row.Row = 0 };
 pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
@@ -228,7 +233,7 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
         else => false,
     } else false;
     // To run out of memory ends the program, and the row said that it allocates.
-    const allocates = has(q, d, .rustc_allocator) or has(q, d, .rustc_reallocator) or has(q, d, .rustc_allocator_zeroed) or
+    const allocates = allocator(q, d) or
         (has(q, d, .rustc_std_internal_symbol) and std.mem.eql(u8, q.text(q.name(d)), "__rust_alloc_error_handler"));
     if (panics) out.seeds |= row.bit(.panic);
     if (allocates) out.seeds |= row.bit(.alloc);

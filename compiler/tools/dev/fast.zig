@@ -57,6 +57,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     const fuel = if (what != .random) 0 else if (rest.len == 0) return error.Usage else std.fmt.parseUnsigned(u64, rest[0], 10) catch return error.Usage;
     if (what == .random and fuel == 0 or what == .@"test" and rest.len == 0 or what == .blaze and rest.len > 1) return error.Usage;
     const out_override: ?S = if (what == .blaze and rest.len == 1) try d.real(rest[0]) else null;
+    try @import("git.zig").enter(d);
     try mains.wait(d);
     // The scoring build goes first; see slot.zig. `random` runs for hours beside other work.
     slot.niceTo(if (what == .random) 20 else 10);
@@ -80,9 +81,9 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     var build: std.ArrayList(S) = .empty;
     const optimise: S = switch (what) {
         .@"test", .random => "-Odebug",
-        .blaze, .ladder => "-Osafe",
+        .ladder => "-Osafe",
         // Without safety checks, which fill all new memory with one byte and so hide what reads it unwritten.
-        .steady => "-Ofast",
+        .blaze, .steady => "-Ofast",
     };
     const tests = what == .@"test" or what == .random;
     const root: S = if (what == .@"test") suite(rest) else if (tests) "-Mroot=src/all_tests.zig" else if (what == .blaze) "-Mroot=src/main.zig" else "-Mroot=src/ladder_main.zig";

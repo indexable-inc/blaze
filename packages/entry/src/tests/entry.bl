@@ -48,7 +48,7 @@ fn a_main_that_fails_ends_failed_and_says_its_error() {
 fn out_is_had_only_where_the_host_offers_it() {
     assert!(Io::sim_with(3, Offers::NONE).out().is_none());
     assert!(Io::sim_with(3, Offers { out: true, ..Offers::NONE }).out().is_some());
-    assert!(crate::host::OFFERS.out && crate::host::OFFERS.err, "a native world offers both streams");
+    assert!(blaze_process::host::OFFERS.out && blaze_process::host::OFFERS.err, "a native world offers both streams");
     let missing = blaze_output::out::Out::need(&Io::sim_with(3, Offers::NONE)).expect_err("no out");
     assert_eq!(missing.capability, "out");
     assert!(missing.to_string().contains("`out`"), "{missing}");
@@ -100,7 +100,7 @@ fn exit_preserves_every_status_byte_without_writing() {
 
 #[test]
 fn grantless_main_passes_exit_through_launcher_and_hosted_finish() {
-    static MANIFEST: crate::grant::Manifest = crate::grant::Manifest::new(&[]);
+    static MANIFEST: blaze_grant::grant::Manifest = blaze_grant::grant::Manifest::new(&[]);
     fn rooted(_cx: &Cx) -> Exit {
         Exit(Status(u8::MAX))
     }

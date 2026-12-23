@@ -220,7 +220,7 @@ test "a tag that two arms make and a third block tests costs no branch" {
     try b.ret(twice);
     var f = try b.finish();
     defer f.deinit(a);
-    try t.expect(try @import("flow.zig").run(a, &f, a));
+    try t.expect(try @import("flow.zig").run(a, &f, a, false));
     try ssa.validateFunc(a, &f, null);
     try t.expectEqual(3, f.blocks.items.len);
     try t.expectEqual(null, std.mem.findScalar(ssa.Op, f.insts.items(.op), .phi));

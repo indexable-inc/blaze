@@ -90,9 +90,18 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         pub fn copy(self: *const Self, i: ValueId) void {
             const insts = &self.func.insts;
             const source = self.canonical[insts.items(.lhs)[i]];
-            if (insts.items(.rhs)[i] == NONE or self.localObject(source)) return self.alias(i, source);
+            const knows = ssa.Known.decode(insts.get(i)) != null;
+            if (insts.items(.rhs)[i] == NONE or knows and !release or self.localObject(source)) return self.alias(i, source);
             // It says something of the value from here on.
             insts.items(.lhs)[i] = source;
+        }
+
+        /// The word itself. Whoever goes to an address has no use for what a copy says of it.
+        fn plain(self: *const Self, id: ValueId) ValueId {
+            const insts = &self.func.insts;
+            var v = self.canonical[id];
+            while (v < insts.len and insts.items(.op)[v] == .copy and ssa.Known.decode(insts.get(v)) != null) v = self.canonical[insts.items(.lhs)[v]];
+            return v;
         }
 
         /// Passes that ask whether an object escapes must see each use of its address.
@@ -124,10 +133,62 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             self.stats.folded += 1;
         }
 
+        fn unwrapLocalAddr(self: *const Self, start: ValueId, extra: u32) ?struct { base: ValueId, disp: u32 } {
+            const known = self.facts();
+            var v = start;
+            var disp: u64 = extra;
+            for (0..12) |_| {
+                if (v >= known.ops.len) return null;
+                switch (known.ops[v]) {
+                    .stack_alloc, .str_ptr => {
+                        if (v == start or disp > std.math.maxInt(u32)) return null;
+                        return .{ .base = v, .disp = @intCast(disp) };
+                    },
+                    .copy => v = self.canonical[known.lhs[v]],
+                    .reinterpret => {
+                        if ((known.tys[v] == .u64 or known.tys[v] == .ptr) and known.lhs[v] < known.tys.len and (known.tys[known.lhs[v]] == .ptr or known.tys[known.lhs[v]] == .u64)) {
+                            v = self.canonical[known.lhs[v]];
+                        } else return null;
+                    },
+                    .add => {
+                        const l = self.canonical[known.lhs[v]];
+                        const r = self.canonical[known.rhs[v]];
+                        if (self.is_const.get(r)) {
+                            disp = std.math.add(u64, disp, self.const_val[r]) catch return null;
+                            v = l;
+                        } else if (self.is_const.get(l)) {
+                            disp = std.math.add(u64, disp, self.const_val[l]) catch return null;
+                            v = r;
+                        } else return null;
+                    },
+                    .gep => {
+                        const r = self.canonical[known.rhs[v]];
+                        if (!self.is_const.get(r)) return null;
+                        const delta = std.math.mul(u64, self.const_val[r], known.aux[v]) catch return null;
+                        disp = std.math.add(u64, disp, delta) catch return null;
+                        v = self.canonical[known.lhs[v]];
+                    },
+                    else => return null,
+                }
+            }
+            return null;
+        }
+
+        fn unwrapLocalBase(self: *const Self, start: ValueId) ?ValueId {
+            const addr = self.unwrapLocalAddr(start, 0) orelse return null;
+            return if (addr.disp == 0) addr.base else null;
+        }
+
         /// Select and gep: three operands, of which gep's last is its scale.
         pub fn ternary(self: *const Self, i: ValueId, comptime op: Op, ty: IrType) !void {
             const insts = &self.func.insts;
-            const a = self.canonical[insts.items(.lhs)[i]];
+            var a = if (op == .gep) self.plain(insts.items(.lhs)[i]) else self.canonical[insts.items(.lhs)[i]];
+            if (op == .gep) {
+                if (self.unwrapLocalBase(a)) |root| {
+                    a = root;
+                    self.stats.folded += 1;
+                }
+            }
             const b = self.canonical[insts.items(.rhs)[i]];
             const c = if (op == .gep) insts.items(.aux)[i] else self.canonical[insts.items(.aux)[i]];
             insts.items(.lhs)[i] = a;
@@ -136,18 +197,28 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             const known = self.facts();
             var proof: explain.Rule = undefined;
             if (rules.rewriteWith(&known, .{ .op = op }, .{ a, b, c }, if (tracing) &proof else {})) |found| {
-                if (found == .value) {
-                    if (tracing) try self.log.rule(i, insts.get(i), proof, found.value);
-                    self.stats.folded += 1;
-                    return self.alias(i, found.value);
-                }
-                const to = found.op;
-                std.debug.assert(to.op.isCompare());
-                if (try self.materialize(to.r)) |r| {
-                    if (tracing) try self.log.rule(i, insts.get(i), proof, null);
-                    self.stats.folded += 1;
-                    insts.set(i, .{ .op = to.op, .ty = .i1, .lhs = to.l.value, .rhs = r });
-                    return self.binary(i, to.op, .i1);
+                switch (found) {
+                    .value => |v| {
+                        if (tracing) try self.log.rule(i, insts.get(i), proof, v);
+                        self.stats.folded += 1;
+                        return self.alias(i, v);
+                    },
+                    .constant => |v| {
+                        try self.constant(i, ty, v);
+                        if (tracing) try self.log.rule(i, insts.get(i), proof, i);
+                        return;
+                    },
+                    // One instruction takes the place of one, so an address stays as it is.
+                    .address => unreachable,
+                    .op => |to| {
+                        std.debug.assert(to.op.isCompare());
+                        if (try self.materialize(to.r)) |r| {
+                            if (tracing) try self.log.rule(i, insts.get(i), proof, null);
+                            self.stats.folded += 1;
+                            insts.set(i, .{ .op = to.op, .ty = .i1, .lhs = to.l.value, .rhs = r });
+                            return self.binary(i, to.op, .i1);
+                        }
+                    },
                 }
             }
             if (!release) return;
@@ -158,20 +229,25 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         /// Moves constant steps of the address into the access's displacement.
         pub fn address(self: *const Self, i: ValueId, disp: *u32) void {
             const base = &self.func.insts.items(.lhs)[i];
-            base.* = self.canonical[base.*];
+            base.* = self.plain(base.*);
             const known = self.facts();
-            for (0..4) |_| {
-                // Inlined calls pass stack homes through word registers.
-                // Both types are valid memory bases, even when other uses
-                // still require the integer representation.
+            for (0..8) |_| {
+                // Inlined calls pass stack homes through word registers and scoped borrow copies.
+                // A local stack slot or rodata literal already carries stronger provenance.
                 const v = base.*;
+                if (self.unwrapLocalAddr(v, disp.*)) |addr| {
+                    base.* = addr.base;
+                    disp.* = addr.disp;
+                    self.stats.folded += 1;
+                    continue;
+                }
                 if (v < known.ops.len and known.ops[v] == .reinterpret and known.tys[v] == .u64 and known.lhs[v] < known.tys.len and known.tys[known.lhs[v]] == .ptr) {
-                    base.* = self.canonical[known.lhs[v]];
+                    base.* = self.plain(known.lhs[v]);
                     self.stats.folded += 1;
                     continue;
                 }
                 const found = rules.rewrite(&known, .address, .{ base.*, disp.*, NONE }) orelse return;
-                base.* = self.canonical[found.address.base];
+                base.* = self.plain(found.address.base);
                 disp.* = found.address.disp;
                 self.stats.folded += 1;
             }
@@ -441,6 +517,30 @@ test "inliner recovers field addresses and exact float bits after word argument 
         const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
         try std.testing.expectEqual(mask == 0xffffffff, result.op == .param);
     }
+}
+
+test "borrow copy over stack slot unwraps for memory access and promotes" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "borrowed_slot", &.{.u64}, .u64);
+    defer b.deinit();
+    const bb0 = try b.createBlock();
+    b.switchToBlock(bb0);
+    const slot = try b.stackAlloc(8, 8);
+    try b.store64(slot, try b.param(0), 0);
+    const word = try b.reinterpret(slot, .u64);
+    const one = try b.constU64(1);
+    const scoped = try b.bitXor(word, one);
+    const loaded = try b.load64(scoped, 0);
+    try b.ret(loaded);
+    var f = try b.finish();
+    defer f.deinit(a);
+    const xor_id = std.mem.findScalar(Op, f.insts.items(.op), .bit_xor).?;
+    const word_id = f.insts.items(.lhs)[xor_id];
+    f.insts.set(xor_id, .{ .op = .copy, .ty = .u64, .lhs = word_id, .rhs = @bitCast(ssa.Borrow{ .input = 0, .exclusive = true, .alignment = 8, .bytes = 8 }), .aux = 1 });
+    _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+    try ssa.validateFunc(a, &f, null);
+    try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .stack_alloc) == null);
+    try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .load64) == null);
 }
 
 test "only a reference folds a null test and the low bits implied by alignment" {

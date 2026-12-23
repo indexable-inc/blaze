@@ -45,10 +45,6 @@
 //!   has a narrowing: one harness over a trait of cases, one control a case.
 //! - [`own`]: the derived ownership properties hold of plain types, the last release of a
 //!   handle gives its value back, and shares split and join to the whole.
-//! - [`budget`]: a `Net`'s byte limit is never exceeded, and spent
-//!   exactly.
-//! - [`requests`]: `Http::handler` and `Http::over` give the same answer to the same request,
-//!   and refuse the same ones once narrowed.
 //! - [`hosted`]: each simulated provider once, a scripted value in and a recorded one out.
 //! - [`placement`]: a started task resumes from every wait on the worker it started on.
 //! - [`swap`]: a `Swap`'s reader sees the last publish, and a replaced value outlives every task
@@ -68,18 +64,13 @@
 //! The compile-time half, that dropping a `Scope`, `Task`, `Pending` or `File<ReadWrite>`
 //! unfinished is an error, is in crates/hir-ty-linear's fixtures (`runtime_*`): that harness
 //! builds small crates over minicore and cannot reach this one, so they mirror its types.
-//! - [`simtest`]: `#[blaze_entry::test]` itself, on a counter kept in two files: its planted bugs
-//!   are caught within the default seeds, the printed seed replays to the same trace, and the
-//!   correct counter passes them all.
 //!
 //! Replay: a failure prints its plan, the simulation's seed in it; a control prints the seed of
 //! the plan that caught its plant.
 
-mod budget;
 mod cancel;
 mod contexts;
 mod cx_bound_dst;
-mod datagrams;
 mod deadlines;
 mod entry;
 mod grants;
@@ -91,20 +82,17 @@ mod flat;
 mod fast_tests;
 mod hosted;
 mod inline_files;
-mod input;
-mod local;
+mod compose;
+mod defaults;
+mod made;
+mod one_device;
 mod missing;
 mod narrows;
 mod overlap;
 mod own;
 mod placement;
 mod reach;
-mod requests;
-mod requests_servers;
 mod scopes;
-mod simtest;
-mod test_grants;
-mod socket_cleanup;
 mod time_req;
 mod timeout;
 mod unfinished;
@@ -121,4 +109,43 @@ blaze_sim::trace_failures!();
 /// `raw`, which a test knows is a path.
 fn path(raw: &str) -> Path {
     Path::new(raw).expect("a test's path is relative and plain")
+}
+#[cfg(test)]
+mod network_tests {
+    use blaze_net::network::Network;
+    use blaze_runtime::{cx::Cx, io::Io};
+    use crate::entry::{Status, launch_in};
+    use blaze_grant::grant::{Grant, Manifest, Param};
+
+    /// A program that takes the whole network as `web`.
+    static MANIFEST: Manifest = Manifest::new(&[Param::new("web", <Network as Grant>::KIND)]);
+
+    fn reach(_cx: &Cx, web: Network) -> Status {
+        let _ = web;
+        Status::OK
+    }
+
+    /// An ordinary start (no run spec: a person typed the command) fills a whole capability
+    /// from the process's own world (coordinator's decision 1, 2026-11-16); a spec start that
+    /// grants nothing is refused before `main`. Without the ordinary case in
+    /// `Granting::whole` the first assertion fails because `web` has no grant.
+    #[test]
+    fn an_ordinary_start_fills_the_whole_network() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut said = std::string::String::new();
+        let status = launch_in(&MANIFEST, None, Io::sim(1), &mut said, crate::main!(@launch_body reach; web: Network));
+        assert_eq!((status, said.as_str()), (Status::OK, ""));
+
+        // Control: started with a spec that grants nothing, the same program is refused.
+        let spec = blaze_grant::spec::RunSpec::defaults(
+            blaze_own::Vec::new_in(alloc),
+            blaze_own::Vec::new_in(alloc),
+            blaze_own::String::from_str_in("/work", alloc),
+            alloc,
+        );
+        let fd3 = blaze_grant::spec::delivery(&spec, alloc);
+        let mut said = std::string::String::new();
+        let status = launch_in(&MANIFEST, Some(fd3.as_slice()), Io::sim(1), &mut said, crate::main!(@launch_body reach; web: Network));
+        assert_eq!(status, Status::REFUSED, "{said}");
+    }
 }

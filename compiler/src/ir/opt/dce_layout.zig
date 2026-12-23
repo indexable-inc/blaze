@@ -100,18 +100,85 @@ fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFact
     return cold;
 }
 
+fn computeLoopRpo(scratch: Allocator, func: *const Function, cold: Bitset, loop_depth: []const u32, rpo_order: []u32, rpo_num: []u32) !usize {
+    const n_blocks = func.blocks.items.len;
+    @memset(rpo_num, NONE);
+    if (n_blocks == 0) return 0;
+    var visited = try Bitset.init(scratch, n_blocks);
+    const Frame = struct { block: u32, edge: u2 = 0, swap: bool = false };
+    const stack = try scratch.alloc(Frame, n_blocks);
+    stack[0] = .{ .block = 0 };
+    visited.set(0);
+    var depth: usize = 1;
+    var count: usize = 0;
+    while (depth != 0) {
+        const frame = &stack[depth - 1];
+        const info = func.blocks.items[frame.block];
+        if (info.inst_end > info.inst_start) {
+            const e = func.insts.get(info.inst_end - 1).edges();
+            if (frame.edge == 0 and e[0] != NONE and e[1] != NONE and e[0] < n_blocks and e[1] < n_blocks) {
+                // Visit the loop-exiting / colder edge first so reverse postorder
+                // places loop bodies contiguously right after their header and
+                // moves post-loop exit blocks (and their calls) after the loop.
+                const c0 = cold.get(e[0]);
+                const c1 = cold.get(e[1]);
+                frame.swap = (c0 and !c1) or (c0 == c1 and loop_depth[e[1]] > loop_depth[e[0]]);
+            }
+            const target = if (frame.edge == 2)
+                NONE
+            else if (e[1] == NONE)
+                (if (frame.edge == 0) e[0] else NONE)
+            else if (frame.swap)
+                e[frame.edge]
+            else
+                e[1 - frame.edge];
+            if (target != NONE) {
+                frame.edge += 1;
+                if (target < n_blocks and !visited.get(target)) {
+                    visited.set(target);
+                    stack[depth] = .{ .block = target };
+                    depth += 1;
+                }
+                continue;
+            }
+        }
+        depth -= 1;
+        rpo_order[count] = frame.block;
+        count += 1;
+    }
+    std.mem.reverse(u32, rpo_order[0..count]);
+    for (rpo_order[0..count], 0..) |block, i| rpo_num[block] = @intCast(i);
+    return count;
+}
+
 fn computeHotColdBlockOrder(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, dom_opt: ?DomInfo, sink_returns: bool) !BlockOrder {
     const n = func.blocks.items.len;
     if (n < 2) return .{};
     const order = try scratch.alloc(BlockId, n);
     const inverse = try scratch.alloc(BlockId, n);
-    const nums = if (dom_opt) |dom| dom.rpo_num else inverse;
-    const rpo = if (dom_opt) |dom| dom.rpo_order else blk: {
+    var nums = if (dom_opt) |dom| dom.rpo_num else inverse;
+    var rpo = if (dom_opt) |dom| dom.rpo_order else blk: {
         const ids = try scratch.alloc(BlockId, n);
         const len = try computeRpo(scratch, func, ids, nums);
         break :blk ids[0..len];
     };
     const cold = try coldBlocks(scratch, func, callees, rpo, order, sink_returns);
+    const loop_depth = try scratch.alloc(u32, n);
+    try ssa.loopDepths(scratch, func, order, loop_depth);
+    var has_loop = false;
+    for (loop_depth) |d| {
+        if (d > 0) {
+            has_loop = true;
+            break;
+        }
+    }
+    if (has_loop) {
+        const loop_rpo = try scratch.alloc(BlockId, n);
+        const loop_nums = try scratch.alloc(u32, n);
+        const len = try computeLoopRpo(scratch, func, cold, loop_depth, loop_rpo, loop_nums);
+        rpo = loop_rpo[0..len];
+        nums = loop_nums;
+    }
     var cursor: usize = 0;
     for ([_]bool{ false, true }) |tail| {
         for (rpo) |b| {
@@ -216,7 +283,10 @@ pub fn compactAndDce(
             .load8, .load16, .load32, .load64 => blk: {
                 const ptr = canonical[lhss[i]];
                 const width: u32 = op.accessWidth();
-                break :blk ptr >= orig_n or ops[ptr] != .stack_alloc or @as(u64, rhss[i]) + width > lhss[ptr];
+                if (ptr >= orig_n) break :blk true;
+                if (ops[ptr] == .stack_alloc) break :blk @as(u64, rhss[i]) + width > lhss[ptr];
+                if (ops[ptr] == .str_ptr) break :blk @as(u64, rhss[i]) + width > rhss[ptr];
+                break :blk true;
             },
             .udiv, .urem, .sdiv => blk: {
                 const rhs = canonical[rhss[i]];
