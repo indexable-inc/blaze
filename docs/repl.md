@@ -28,7 +28,7 @@ Some(42)
 Enter `behavior` to list settings or `behavior.question` to read one.
 Enter `behavior.question = ask` to change it for the session. You can also
 start with `blaze repl --behavior question=ask` or use the same flag with
-`blaze eval`. Repeat the flag to set several behaviors.
+`blaze eval` or `blaze mcp`. Repeat the flag to set several behaviors.
 
 With `auto`, Blaze applies compatible edits together. With `ask`, it shows
 what each edit leads to. Enter its letter next, or `yes` for a single choice.
@@ -41,7 +41,7 @@ it tried. At the top level a propagated error or missing value ends the
 cell and gives `blaze eval` a nonzero exit status. A call like `r.is_err()`
 still sees the result itself.
 
-Use `--json` with either command for one object per cell. Its `did` array
+Use `--json` with `blaze eval` or `blaze repl` for one object per cell. Its `did` array
 lists each behavior by `name` with its `edit`, even with `say` off.
 
 ## Keep declarations
@@ -192,6 +192,12 @@ directory to the project if the client does not:
 Each server has a session of its own in memory, which ends with the server.
 Name one with `blaze mcp --session dev` to keep it. No other process can open
 that session while the server runs.
+
+Start with `blaze mcp --behavior question=ask` to review each proposed
+`?`. Send `yes` as the next cell to accept a single offer, or send a
+letter to pick one. The answer shows applied edits on a `did:` line.
+`structuredContent.did` lists each edit by `name` and `edit` even when
+`behavior.say = off` hides that line.
 
 The answer is what `blaze eval` prints. Program output and diagnostics are in
 one text. A failed cell is a result with `isError`, never a protocol error.
