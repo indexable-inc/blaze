@@ -48,7 +48,7 @@ pub const Fault = struct {
     codes: []const u16 = &.{},
     reason: S,
     at: ?Site,
-    /// The types that `typed` is about, or why a script has no output.
+    /// The types that `typed` is about, the temporary to name, or why a script has no output.
     left: S = "",
     right: S = "",
     through: S = "",
@@ -284,6 +284,7 @@ const Lane = struct {
                 .cause = .{ .flow = f.code },
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
+                .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
                 .reason = @tagName(f.code),
@@ -293,6 +294,38 @@ const Lane = struct {
     }
 };
 const check = @This();
+
+/// A call and every projection on it start at the same token. Stop at the
+/// call's own closing delimiter, before the part that the arm needs.
+fn headText(a: A, c: *const Crate, o: defs.Origin) !S {
+    const tree = c.ast(o.place.buffer);
+    const n = o.place.node;
+    if (n == .none) return "";
+    const v = c.view(o.place.buffer);
+    const first = @backingInt(tree.token(n));
+    const tag = tree.tag(n);
+    var i = first;
+    if (tag == .expr_method) {
+        i = @backingInt(tree.as(.expr_method, n).name) + 1;
+    } else if (tag == .expr_call) {
+        if (tree.tag(tree.as(.expr_call, n).callee) != .expr_path) return "";
+    } else if (tag != .expr_struct and tag != .block and tag != .expr_tuple and tag != .expr_array) return "";
+    const brace = tag == .expr_struct or tag == .block;
+    var angles: usize = 0;
+    while (i < v.tokens.tags.len) : (i += 1) {
+        const t = v.tokens.tags[i];
+        if (t == .lt) angles += 1;
+        if (t == .gt) angles -|= 1;
+        if (t == .shr) angles -|= 2;
+        if (t != .l_paren and t != .l_brace and t != .l_bracket) continue;
+        const end = v.mate(i);
+        if (end <= i) return "";
+        if (angles == 0 and (if (brace) t == .l_brace else if (tag == .expr_array) t == .l_bracket else t == .l_paren))
+            return @import("names/builtin.zig").stringify(a, v, first, end + 1);
+        i = end;
+    }
+    return "";
+}
 
 /// Called now and then while bodies are checked, with those checked since the last time, which are all that their crates
 /// have. No question runs then.
