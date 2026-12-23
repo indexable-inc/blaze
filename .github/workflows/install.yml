@@ -4,7 +4,7 @@ name: install
 on:
   # These reach users as soon as they are on main, so they are tested before the merge. archive.yml tests the tools.
   pull_request:
-    paths: ['packages/site-web/install.sh', 'compiler/tools/ci/install-test.sh', '.github/workflows/install.yml']
+    paths: ['packages/site-web/install.sh', 'packages/site-web/install.ps1', 'compiler/tools/ci/install-test.sh', '.github/workflows/install.yml']
   workflow_call:
     inputs:
       version:
@@ -44,19 +44,36 @@ jobs:
         working-directory: compiler
         run: zig build release -- installed "$HOME/.blaze/bin/blaze" "$VERSION" "$RUNNER_TEMP/use"
 
-  # Not in a pull request: it installs the last release there, and that one may have no build for Windows.
+  # A PR may predate the first published Windows archive. Check both shells without downloading.
   windows:
-    if: inputs.version
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
     runs-on: windows-2025
     env:
       BLAZE_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Reject a malformed version before contacting the release service
+        if: github.event_name == 'pull_request'
+        shell: ${{ matrix.shell }}
+        run: |
+          $env:BLAZE_VERSION = 'invalid'
+          try {
+            Get-Content -Raw $env:WINDOWS_INSTALLER | Invoke-Expression
+            throw 'Invalid version was accepted'
+          } catch {
+            if ($_.Exception.Message -ne 'not a blaze version: invalid') { throw }
+          }
       - name: Install
-        shell: powershell
+        if: inputs.version
+        shell: ${{ matrix.shell }}
         run: Get-Content -Raw $env:WINDOWS_INSTALLER | Invoke-Expression
       - uses: ./.github/actions/zig
-      - name: Use it as a new user does, on a small program and on ripgrep
+        if: inputs.version
+      - name: Build and test a program, and check the Windows diagnostic for ripgrep
+        if: inputs.version
         shell: bash
         working-directory: compiler
         run: zig build release -- installed "$HOME/.blaze/bin/blaze.exe" "$BLAZE_VERSION" "$RUNNER_TEMP/use"

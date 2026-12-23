@@ -133,6 +133,9 @@ jobs:
           }
           put install.sh install.sh
           put packages/site-web/install.ps1 install.ps1
+          # Check the public script before promoting either channel.
+          curl -fsS --retry 3 "https://blaze-releases.ix.dev/install.ps1?$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -o served.ps1
+          cmp packages/site-web/install.ps1 served.ps1
           # Every installer ever published asks for channels/stable, or for channels/canary when it was told to.
           put latest channels/stable
           put latest channels/canary

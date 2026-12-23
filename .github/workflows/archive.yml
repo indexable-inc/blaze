@@ -81,8 +81,10 @@ jobs:
           $wrong = try { Get-Content -Raw ..\packages\site-web\install.ps1 | Invoke-Expression; 'installed' } catch { "$_" }
           if ($wrong -notmatch 'checksum' -or (Test-Path "$HOME\.blaze\bin\blaze.exe")) { throw "a wrong checksum: $wrong" }
           Set-Content "$www\v$env:VERSION\SHA256SUMS" "$sum  $file"
-          # Twice: the second replaces the first.
-          foreach ($time in 1, 2) { Get-Content -Raw ..\packages\site-web\install.ps1 | Invoke-Expression }
+          # Windows PowerShell installs. PowerShell 7 must replace it without duplicating PATH.
+          Get-Content -Raw ..\packages\site-web\install.ps1 | Invoke-Expression
+          pwsh -NoProfile -NonInteractive -File ..\packages\site-web\install.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'PowerShell 7 could not reinstall Blaze' }
           $path = (Get-Item HKCU:\Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
           if (@($path -split ';' | Where-Object { $_ -eq "$HOME\.blaze\bin" }).Count -ne 1) { throw "PATH: $path" }
           if (Get-ChildItem -Force "$HOME\.blaze" -Filter '.install.*') { throw 'temporary files stay' }
