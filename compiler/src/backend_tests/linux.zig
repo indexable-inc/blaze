@@ -290,6 +290,43 @@ test "Linux images start thread locals from their image in each thread" {
     _ = try link(p.arena.allocator(), .x86_64, &p.m, main);
 }
 
+test "Linux images say which version of a function they mean" {
+    const a = testing.allocator;
+    for (std.enums.values(elf64.Machine)) |machine| {
+        const code: [16]u8 = @splat(0);
+        const bytes = try elf64.emitLinkedElf(a, machine, .{ .code = &code, .extern_syms = &.{ "pow", "exit", "realpath", "memcpy" } });
+        defer a.free(bytes);
+        const r = try Reader.init(bytes);
+        try r.check(machine);
+        const strings = (try r.section(".dynstr")).?.addr;
+        const of = (try r.section(".gnu.version")).?;
+        const need = (try r.section(".gnu.version_r")).?;
+        try testing.expectEqual(2 * 6, of.size);
+        const numbers = std.mem.bytesAsSlice(u16, (try r.data(of.addr))[0..12]);
+        // arm64 has had one realpath and one memcpy.
+        const wanted = [_]?[]const u8{ "GLIBC_2.29", null, if (machine == .x86_64) "GLIBC_2.3" else null, if (machine == .x86_64) "GLIBC_2.14" else null, null };
+        try testing.expectEqual(@as(u32, if (machine == .x86_64) 3 else 1), need.info);
+        for (wanted, numbers[1..]) |name, number| {
+            const expected = name orelse {
+                try testing.expectEqual(1, number);
+                continue;
+            };
+            var at = need.addr;
+            while (true) {
+                const file = try r.data(at);
+                const version = file[std.mem.readInt(u32, file[8..12], .little)..];
+                const next = std.mem.readInt(u32, file[12..16], .little);
+                if (std.mem.readInt(u16, version[6..8], .little) == number) {
+                    try testing.expectEqualStrings(expected, std.mem.sliceTo(try r.data(strings + std.mem.readInt(u32, version[8..12], .little)), 0));
+                    break;
+                }
+                if (next == 0) return error.NoSuchVersion;
+                at += next;
+            }
+        }
+    }
+}
+
 test "Linux images name the libraries and symbols that the loader binds" {
     const a = testing.allocator;
     for (std.enums.values(elf64.Machine), [_]u32{ 6, 1025 }) |machine, kind| {
