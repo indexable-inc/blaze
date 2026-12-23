@@ -39,7 +39,6 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
 
     try mainState(d);
     // Git shell-quotes %P. The other three paths are Git's temporary files.
-    try git.run(d, &.{ "config", "--local", "merge.blaze.driver", "blaze merge-driver %O %A %B %P" });
     var merged = false;
     var url: S = "";
     for (0..3) |_| {
