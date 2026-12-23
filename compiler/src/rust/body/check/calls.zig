@@ -1183,6 +1183,20 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
 const Step = enum { value, shared, mutable, const_ptr };
 const Pick = struct { depth: usize, step: Step, target: T, candidate: assoc.Candidate };
 
+fn receiverTarget(c: anytype, chain: *const Chain, depth: usize, step: Step) !?T {
+    const base = chain.items.items[depth];
+    switch (step) {
+        .value => return if (depth == 0 or c.ts.tag(chain.items.items[depth - 1]) != .array) base else null,
+        .shared => return try reference(c.ts, base, .not),
+        .mutable => return try reference(c.ts, base, .mut),
+        .const_ptr => {
+            const kind = c.ts.get(base);
+            if (kind != .ptr or kind.ptr.mutability != .mut) return null;
+            return try c.ts.make(.{ .ptr = .{ .ty = kind.ptr.ty, .mutability = .not } });
+        },
+    }
+}
+
 fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: *assoc.Miss) !?Pick {
     // The type itself, and as many below it as the limit allows.
     for (0..recursion.of(c.q) + 1) |depth| {
@@ -1190,15 +1204,7 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
         const kind = c.ts.get(base);
         if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;
         for ([_]Step{ .value, .shared, .mutable, .const_ptr }) |step| {
-            const target = switch (step) {
-                .value => if (depth == 0 or c.ts.tag(chain.items.items[depth - 1]) != .array) base else continue,
-                .shared => try reference(c.ts, base, .not),
-                .mutable => try reference(c.ts, base, .mut),
-                .const_ptr => if (kind == .ptr and kind.ptr.mutability == .mut)
-                    try c.ts.make(.{ .ptr = .{ .ty = kind.ptr.ty, .mutability = .not } })
-                else
-                    continue,
-            };
+            const target = try receiverTarget(c, chain, depth, step) orelse continue;
             const on = if (step == .const_ptr) target else base;
             // Only when no type owns such a method do the traits in scope compete.
             const found = try assoc.probe(c, s, e, name, on, target, .own, miss) orelse
