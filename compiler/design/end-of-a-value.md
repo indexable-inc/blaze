@@ -97,7 +97,7 @@ code that wants the error calls `end`.
 ## Reviewing the package migration
 
 Run `dev end-impl FILE...` on the source files of one package. It parses the
-impls and reports which bodies consist entirely of calls on fields with the
+impls in both Blaze editions and reports which bodies consist entirely of calls on fields with the
 same context. It skips comments and unexpanded macro bodies. Use
 `dev end-impl --omit FILE` to preview the file without those candidates.
 Before applying, compare field order, check the trait bounds and look for

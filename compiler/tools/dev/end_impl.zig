@@ -52,10 +52,12 @@ const File = struct {
         return true;
     }
 
-    fn rows(a: std.mem.Allocator, source: S) ![]const Row {
+    fn rows(a: std.mem.Allocator, source: S) ![]const Row {}
+
+    fn readEdition(a: std.mem.Allocator, source: S, comptime edition: anytype) ![]const Row {
         var symbols: syntax.Symbols = undefined;
         try symbols.init(a);
-        const tokens = try syntax.lex(a, &symbols, source, .blaze);
+        const tokens = try syntax.lex(a, &symbols, source, edition);
         const tree = (try syntax.parse(a, &tokens, .file, 0)).tree;
         if (tree.faults().len != 0) return error.Syntax;
         const f: File = .{ .tree = tree, .tokens = tokens };
@@ -134,4 +136,10 @@ test "end-impl only omits direct field calls forwarding the same binding" {
     try std.testing.expectEqual(3, rows.len);
     try std.testing.expect(rows[0].fields and !rows[1].fields and !rows[2].fields);
     try std.testing.expectEqualStrings("}\nimpl", source[rows[0].end - 1 ..][0..6]);
+    const current = try File.rows(arena.allocator(),
+        \\type Wrapper(x: X)
+        \\impl DropWith<A> for Wrapper { fn drop_with(move self, move a:A){self.x.drop_with(a);} }
+    );
+    try std.testing.expectEqual(1, current.len);
+    try std.testing.expect(current[0].fields);
 }
