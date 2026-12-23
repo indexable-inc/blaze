@@ -527,27 +527,28 @@ test "rust.names macro_rules parameters use the writer's edition across crates" 
     const fixture = struct {
         fn read(_: A, file: []const u8) ![]const u8 {
             if (std.mem.eql(u8, file, "m")) return
+            \\pub mod pre { pub mod rust_2024 {} }
+            \\#[prelude_import] use crate::pre::rust_2024::*;
             \\#[macro_export] macro_rules! both {
             \\    ($($input:tt)*) => { pub fn template(mut x:u8) {} $($input)* }
             \\}
             ;
-            return "m::both!{ pub fn argument(mut y:u8) {} }";
+            return "std::both!{ pub fn argument(mut y:u8) {} }";
         }
     };
     const t = std.testing;
-    for ([_]ids.Edition{ .rust2024, .blaze }) |old| for ([_]bool{ true, false }) |forward| {
+    for ([_]ids.Edition{ .rust2024, .blaze }) |provider| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const syms = try a.create(tt.Symbols);
         try syms.init(a);
         defer syms.deinit();
-        const provider = if (forward) old else ids.Edition.blaze2027;
-        const caller = if (forward) ids.Edition.blaze2027 else old;
+        const caller = ids.Edition.blaze2027;
         const m = try a.create(front.Crate);
-        m.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "m", .file = "m", .read = fixture.read, .edition = provider });
+        m.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "std", .file = "m", .read = fixture.read, .edition = provider });
         try t.expectEqual(0, m.faults().len);
-        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "c", .file = "c", .read = fixture.read, .edition = caller, .deps = &.{.{ .name = "m", .crate = m }} });
+        const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "c", .file = "c", .read = fixture.read, .edition = caller, .libraries = &.{m} });
         try t.expectEqual(0, c.faults().len);
         for ([_][]const u8{ "template", "argument" }, [_]ids.Edition{ provider, caller }) |name, edition| {
             const d = (c.lookup(c.table.root, .values, try c.intern(name)) orelse return error.MissingFunction).def;
@@ -557,5 +558,5 @@ test "rust.names macro_rules parameters use the writer's edition across crates" 
             try t.expectEqual(edition, c.view(p.buffer).tokens.editionAt(@backingInt(tr.token(param))));
             try t.expectEqual(if (edition == .blaze2027) tree.Mode.change else tree.Mode.rust, tr.as(.param, param).mode);
         }
-    };
+    }
 }

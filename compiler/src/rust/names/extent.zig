@@ -1,7 +1,7 @@
 //! Which tokens an item takes in its buffer. A tree node knows only its first one.
 const std = @import("std");
 const tree = @import("../syntax/tree.zig");
-const tt = @import("../names/tt.zig");
+const tt = @import("tt.zig");
 const parse = @import("../syntax/parse.zig");
 const A = std.mem.Allocator;
 
@@ -112,6 +112,14 @@ pub fn part(scratch: A, t: *const tree.Tree, v: tt.View, n: tree.Index) A.Error!
     };
     out.body = out.end;
     return out;
+}
+
+/// A code argument excludes the separator that belongs to the enclosing call.
+pub fn expressionText(a: A, t: *const tree.Tree, view: tt.View, body: tree.Index) ![]const u8 {
+    const extent = try part(a, t, view, body);
+    const last = view.tokens.tags[extent.end - 1];
+    const end = if (last == .comma or last == .semi) extent.end - 1 else extent.end;
+    return @import("../names/builtin.zig").stringify(a, view, extent.first, end);
 }
 
 /// Past a token, or past all that its bracket opens. A closing one is left: what a macro gave can begin inside a group.

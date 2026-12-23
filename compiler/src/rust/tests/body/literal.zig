@@ -28,11 +28,14 @@ test "rust.body literal only converts tokens with a known expectation" {
         "fn f(){let s=read(\"src\");let t:&&str=s;} fn read<P>(p:P)->&P{&p}",
         "fn f(){let x:Tag<u8> =\"src\";} enum Tag<T>{Text(&'static str),Other(T)} impl<T> Tag<T>{#[blaze::literal] const fn tag(s:&'static str)->Self{Tag::Text(s)}}",
         "fn f(){let p:&'static Name=\"src\";} struct Name; impl Name {#[blaze::literal] const fn name(_: &'static str)->&'static Self{&Name}}",
-        "#[rustc_builtin_macro] macro_rules! concat {()=>{}} #[rustc_builtin_macro] macro_rules! stringify {()=>{}} fn f(){ls(concat!(\"s\",\"rc\"));ls(stringify!(lib));}",
     }) |source| {
         errdefer std.debug.print("{s}\n", .{source});
         try t.expectEqual(null, try solve.checkIn(.blaze2027, source ++ defs));
     }
+    try t.expectEqual(null, try solve.withStd(
+        \\#[macro_export] #[rustc_builtin_macro] macro_rules! concat {()=>{}}
+        \\#[macro_export] #[rustc_builtin_macro] macro_rules! stringify {()=>{}}
+    , "fn f(){ls(concat!(\"s\",\"rc\"));ls(stringify!(lib));}" ++ defs));
     inline for (.{
         "fn f(){let s=\"src\";ls(s)}",
         "fn f(){let s=\"src\";take(s)} fn take(move p:Path){}",
@@ -65,13 +68,16 @@ test "rust.body literal constructs a value and promotes a borrowed return" {
     , 37);
 }
 
-test "rust.items literal requires a unique inherent const constructor" {
-    const method = "requires an inherent const fn";
-    const signature = "requires (&'static str) -> Self or &'static Self";
+test "rust.items literal requires a unique inherent constructor per kind" {
+    const method = "requires an inherent fn";
+    const signature = "requires one &'static str, [T; N] with const N: usize, or integer and returns Self or &'static Self";
     inline for (.{
         .{ "impl P{#[blaze::literal] const fn a(_: &'static str)->Self{P}} impl P{#[blaze::literal] const fn b(_: &'static str)->Self{P}}", "duplicate #[blaze::literal] for type" },
         .{ "#[blaze::literal] const fn a(_: &'static str)->P{P}", "#[blaze::literal] " ++ method },
-        .{ "impl P{#[blaze::literal] fn a(_: &'static str)->Self{P}}", "#[blaze::literal] " ++ method },
+        .{ "impl P{#[blaze::literal] unsafe fn a(_: &'static str)->Self{P}}", "#[blaze::literal] " ++ method },
+        .{ "impl P{#[blaze::literal] fn a(_: f32)->Self{P}}", "#[blaze::literal] " ++ signature },
+        .{ "impl P{#[blaze::literal] fn a(move x:[u8;2])->Self{P}}", "#[blaze::literal] " ++ signature },
+        .{ "impl P{#[blaze::literal] fn a(_:u8)->Self{P} #[blaze::literal] fn b(_:i32)->Self{P}}", "duplicate #[blaze::literal] for type" },
         .{ "impl P{#[blaze::literal] const fn a(_: &str)->Self{P}}", "#[blaze::literal] " ++ signature },
         .{ "impl P{#[blaze::literal] const fn a(_: &'static str)->u8{0}}", "#[blaze::literal] " ++ signature },
         .{ "impl P{#[blaze::literal] const fn a()->Self{P}}", "#[blaze::literal] " ++ signature },
@@ -169,4 +175,101 @@ test "rust.items literal belongs to the defining crate even for an allowed forei
         \\ }
     );
     try t.expectEqualStrings("#[blaze::literal] requires a local type", reason orelse return error.Accepted);
+}
+
+const forms =
+    \\ struct Label;
+    \\ impl Label {
+    \\     #[blaze::literal] fn text(_: &'static str) -> Self { Label }
+    \\     #[blaze::literal] fn number(_: i8) -> Self { Label }
+    \\     #[blaze::literal] fn many<const N:usize>(move values:[Label;N]) -> Self { Label }
+    \\ }
+    \\ struct Small<T>(T);
+    \\ impl<T> Small<T> {
+    \\     #[blaze::literal] fn list<const N:usize>(move values:[T;N]) -> Self { loop {} }
+    \\ }
+;
+
+test "rust.body literal selects by kind and passes the element expectation" {
+    inline for (.{
+        "fn f()->Label{[\"a\",-128,127]}",
+        "fn f()->Small<Label>{[\"a\",\"b\"]}",
+        "fn f()->Small<Small<Label>>{[[1],[],[\"a\"]]}",
+        "fn f<T>(move x:T)->Small<T>{[x]}",
+        "fn f()->Small<u8>{[]}",
+        "fn f(){read(\"text\")} fn read(x:Label){}",
+    }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        try t.expectEqual(null, try solve.checkIn(.blaze2027, src ++ defs ++ forms));
+    }
+    inline for (.{ "128", "-129" }) |number|
+        try t.expectEqual(.integer_out_of_range, try solve.checkIn(.blaze2027, "fn f()->Label{" ++ number ++ "}" ++ defs ++ forms));
+    try t.expectEqual(.not_const, try solve.checkIn(.blaze2027, "const fn f()->Label{1}" ++ defs ++ forms));
+    try t.expectEqual(.mismatched_types, try solve.checkIn(.blaze2027, "fn f()->Label{let a=[1];a}" ++ defs ++ forms));
+}
+
+test "rust.body literal integer limits include the sign and the full u128 range" {
+    const bytes = "struct Byte; impl Byte { #[blaze::literal] fn byte(_:u8)->Self {Byte} }";
+    inline for (.{ "-1", "256" }) |number|
+        try t.expectEqual(.integer_out_of_range, try solve.checkIn(.blaze2027, "fn f()->Byte{" ++ number ++ "}" ++ defs ++ bytes));
+    try t.expectEqual(null, try solve.checkIn(.blaze2027, "fn f()->Byte{255}" ++ defs ++ bytes));
+    try t.expectEqual(null, try solve.checkIn(.blaze2027, "fn f()->Wide{340282366920938463463374607431768211455} struct Wide; impl Wide { #[blaze::literal] fn wide(_:u128)->Self {Wide} }" ++ defs));
+}
+
+test "rust.body literal evaluates elements before the list in source order" {
+    try programs.expectAcross(programs.items ++
+        \\ #[lang="copy"] pub trait Copy {} impl Copy for i32 {}
+        \\ #[lang="drop"] pub trait Drop {}
+        \\ #[lang="drop_glue"] pub fn glue<T>(_: &mut T) {}
+        \\ static mut LOG:i32=0;
+        \\ pub struct Step;
+        \\ impl Step { #[blaze::literal] fn record(n:i32)->Self { unsafe {LOG=LOG*10+n;} Step } }
+        \\ pub struct Trace(pub i32);
+        \\ impl Trace { #[blaze::literal] fn finish<const N:usize>(_: [Step;N])->Self { Trace(unsafe{LOG}) } }
+    ,
+        \\ #![no_main] use dep::*;
+        \\ #[unsafe(no_mangle)] pub extern "C" fn main()->i32 { let log:Trace=[3,7]; log.0 }
+    , .{ .rust2024, .blaze2027 }, 37);
+}
+
+test "rust.body literal promotes numbers and lists with their inferred length" {
+    try programs.expectSourceIn(.blaze2027,
+        \\ #[lang="copy"] trait Copy {} impl Copy for i32 {} impl Copy for u8 {}
+        \\ #[lang="drop"] trait Drop {}
+        \\ struct Score(i32);
+        \\ impl Score {
+        \\     #[blaze::literal] const fn number(n:i32)->Self { Score(n) }
+        \\     #[blaze::literal] const fn size<const N:usize>(move xs:[u8;N])->Self { Score(N as i32) }
+        \\ }
+        \\ fn f()->i32 { let n:Score=32; let a:Score=[1,2]; let b:Score=[4;3]; n.0 + a.0 + b.0 }
+    , 37);
+    const known = "struct Size; impl Size { #[blaze::literal] const fn count<const N:usize>(move xs:[u8;N])->Self {Size} }";
+    try t.expectEqual(.not_const, try solve.checkIn(.blaze2027, "fn f(n:u8)->Size{[n]}" ++ defs ++ known));
+}
+
+test "rust.body literal charges the caller for the constructor's effects" {
+    const prefix = programs.items ++
+        \\ #[lang="copy"] trait Copy {} impl Copy for i32 {} #[lang="drop"] trait Drop {}
+        \\ struct Code(i32);
+        \\ #[unsafe(no_mangle)] pub extern "C" fn main()->i32 / {} { let n:Code=37; n.0 }
+    ;
+    inline for (.{ "Code(n)", "loop{}" }, 0..) |body, i| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var product: rust.mono.Product = .{};
+        const source = prefix ++ "impl Code {#[blaze::literal] fn make(n:i32)->Self{" ++ body ++ "}}";
+        const result = rust.compile.singleEdition(arena.allocator(), source, null, &product, .blaze2027);
+        if (i == 0) try result else try t.expectError(error.EffectViolation, result);
+    }
+}
+
+test "rust.body literal checks constant list panics before code generation" {
+    try t.expectEqual(.literal_panic, try solve.checkIn(.blaze2027,
+        \\ fn unused()->Size { [1,2] }
+        \\ #[lang="panic_display"] #[rustc_do_not_const_check] const fn fail<T>(_: &T)->! {loop{}}
+        \\ struct Size;
+        \\ impl Size {
+        \\     #[blaze::literal] const fn size<const N:usize>(move data:[u8;N])->Self { fail(&"bad list") }
+        \\ }
+    ++ defs ++ "impl Copy for u8{}"));
 }
