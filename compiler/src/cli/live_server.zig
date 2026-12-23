@@ -26,7 +26,8 @@ const Grants = struct {
         hash.add(&h, exe);
         const stat = try cwd.statFile(io, exe, .{});
         hash.add(&h, std.mem.asBytes(&stat.inode));
-        hash.add(&h, std.mem.asBytes(&stat.ctime.nanoseconds));
+        const changed: i128 = stat.ctime.nanoseconds;
+        hash.add(&h, std.mem.asBytes(&changed));
         hash.add(&h, try std.json.Stringify.valueAlloc(a, g, .{}));
         for ([_][]const S{ g.read, g.write }) |paths| {
             for (paths) |path| hash.add(&h, try cwd.realPathFileAlloc(io, path, a));
@@ -52,9 +53,10 @@ const Request = struct {
     interactive: bool,
 
     fn run(req: Request, a: A, io: Io, runtime: *engine.Runtime, scope: *?hash.Digest) !engine.Result {
-        const key = scope.* orelse try req.grants.identity(a, io, try std.process.executablePathAlloc(io, a));
-        if (!std.mem.eql(u8, &key, &req.scope)) return .{
+        const key = try req.grants.identity(a, io, try std.process.executablePathAlloc(io, a));
+        if (!std.mem.eql(u8, &key, &req.scope) or (scope.* != null and !std.mem.eql(u8, &key, &scope.*.?))) return .{
             .status = 2,
+            .snapshot = try engine.forget(a, req.snapshot),
             .diagnostics_text = "This session needs the original compiler, directory, grants and granted environment. Use another session name to change them.\n",
         };
         scope.* = key;

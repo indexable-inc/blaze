@@ -67,6 +67,7 @@ pub const Active = struct {
         self.host = client.Client.start(a, io, .{
             .package = null,
             .protected = root,
+            .quiet = true,
             .read = read,
             .write = options.write,
             .net = options.net,
@@ -75,7 +76,7 @@ pub const Active = struct {
             if (err == error.ProtectedGrant or err == error.OutOfMemory) return err;
             return error.LiveUnavailable;
         };
-        errdefer finish(&self.host);
+        errdefer _ = self.host.close() catch |err| std.debug.print("host cleanup failed ({t})\n", .{err});
         const state = self.host.state() catch return error.LiveUnavailable;
         if (state.status != .ok) return error.LiveUnavailable;
         return self;
