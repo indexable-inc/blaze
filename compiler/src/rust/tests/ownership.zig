@@ -1255,6 +1255,10 @@ test "rust.ownership infallible End and Drop emit identical optimized arm64 inst
         \\fn f()->i32 { let w=Write(); 0 }
     ++ entry;
     const identical = try cleanupWords(a, release, "unsafe(ffi){release();}");
+    // Where the callee ends up in the image is no difference between the two.
+    for (identical) |words| for (words) |*word| {
+        if (word.* & 0xfc00_0000 == 0x9400_0000) word.* = 0x9400_0000; // BL
+    };
     try std.testing.expectEqualSlices(u32, identical[0], identical[1]);
 }
 
@@ -1278,8 +1282,8 @@ test "rust.ownership a moved End payload costs no extra arm64 instructions or ca
     }
 }
 
-fn cleanupWords(a: std.mem.Allocator, main: S, comptime action: S) ![2][]const u32 {
-    var words: [2][]const u32 = undefined;
+fn cleanupWords(a: std.mem.Allocator, main: S, comptime action: S) ![2][]u32 {
+    var words: [2][]u32 = undefined;
     for ([_]S{
         "impl Drop for Write { fn drop(mut self){" ++ action ++ "} }",
         "impl End for Write { type Error=!; fn end(move self)->Result<(),!>{" ++ action ++ " Ok(())} fn abandon(move self){" ++ action ++ "} }",
@@ -1291,7 +1295,7 @@ fn cleanupWords(a: std.mem.Allocator, main: S, comptime action: S) ![2][]const u
         const image = (try @import("../../codegen/native.zig").emit(a, .aarch64_macos, &out.module, .speed)).aarch64_macos;
         const offsets = image.fn_byte_offsets.items;
         const stop = if (out.entry + 1 < offsets.len) offsets[out.entry + 1] / 4 else image.code_words;
-        instructions.* = image.words.items[offsets[out.entry] / 4 .. stop];
+        instructions.* = try a.dupe(u32, image.words.items[offsets[out.entry] / 4 .. stop]);
         try std.testing.expect(instructions.len != 0);
     }
     return words;

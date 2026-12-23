@@ -332,19 +332,20 @@ test "rust.ext_effects drop_with leaves ordinary fields to the consumer" {
         \\impl With<&mut H> for Value { fn end(self,h:&mut H) { log(h.0,1); } }
         \\fn run(p:*mut i32){let mut h=H(p); let v=Value(D(p,2));
     ;
-    for ([_][]const u8{ fixture ++ "}", fixture ++ "v.end(&mut h);}" }) |case| {
+    // A pattern that takes no part leaves the whole value, so its scope still ends it.
+    for ([_]struct { []const u8, u64 }{ .{ "}", 12 }, .{ "v.end(&mut h);}", 12 }, .{ "let Value(_)=v; log(p,3);}", 312 } }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        try unwind.run(arena.allocator(), case, 12, false);
-        if (!unwind.no_runtime) try audit.expect(.{ .drop_with = 1 });
+        try unwind.run(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ fixture, case[0] }), case[1], false);
+        if (!unwind.no_runtime) try audit.expect(.{});
     }
 }
 
-test "rust.ext_effects a linear value taken apart may not leave a field that needs drop" {
+test "rust.ext_effects a pattern that takes no linear part leaves the value to its scope" {
     const taken = contexts ++ "struct Field(i32); impl D for Field { fn drop(&mut self) {} } #[blaze::linear] struct Value(i32, Field); " ++
         "impl With<&mut Heap> for Value { fn end(self, h: &mut Heap) { let Value(n, f) = self; h.0 = n; } } ";
     try run(&.{
-        .{ "GapTeardownPart", taken, "let mut h=Heap(0); let v=Value(1,Field(2)); let Value(n,_)=v; n" },
+        .{ null, taken, "let mut h=Heap(0); let v=Value(1,Field(2)); let Value(n,_)=v; n" },
     }, false);
 }
 

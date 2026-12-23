@@ -160,12 +160,20 @@ fn candidate(s: anytype, value: Ty, c: g.Local, start: usize) !bool {
     const place: g.Place = .of(c);
     const call: g.EndCall = .{ .callee = way.callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context };
     for (s.end_calls.items[start..]) |*outer| {
-        if (s.locals.items[@backingInt(outer.context.local)].name != info.name) continue;
+        const other = outer.context.local;
+        if (s.locals.items[@backingInt(other)].name != info.name and original(s, other) != original(s, c)) continue;
         outer.* = call;
         return false;
     }
     try s.end_calls.append(s.a, call);
     return false;
+}
+
+/// The first binding of the value in `l`, where no binding on the way can change.
+fn original(s: anytype, l: g.Local) g.Local {
+    var at = l;
+    while (s.renamed.get(at)) |from| at = from;
+    return at;
 }
 
 const Fault = @import("fault.zig").Fault;

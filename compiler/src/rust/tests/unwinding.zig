@@ -270,7 +270,10 @@ fn checkEnd(library: []const u8, src: []const u8, want: u64) !void {
     const dep = try compile.add(&session, library, &product, .rust2024, &.{});
     const compiled = compile.onTop(a, &session, src, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
     if (no_runtime) return std.testing.expectError(error.GapUnwindRuntime, compiled);
-    try compiled;
+    compiled catch |err| {
+        std.debug.print("{?s}\n", .{product.fault});
+        return err;
+    };
     try opt.validateModule(a, &product.module);
     var machine: Machine = .{ .a = a, .m = &product.module };
     try std.testing.expectEqual(want, try machine.call(product.entry, &.{}));

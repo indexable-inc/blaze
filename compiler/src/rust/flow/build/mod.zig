@@ -1472,5 +1472,8 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
             s.locals.items[@backingInt(l)].given = true;
         }
     };
+    // Neither binding can change, so both are the same provider.
+    var same = s.renamed.keyIterator();
+    while (same.next()) |l| s.locals.items[@backingInt(l.*)].given = true;
     return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + @intFromBool(s.context != null)), .session = s.session.items, .locals = s.locals.items, .blocks = s.blocks.items, .end_calls = s.end_calls.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = s.asms.items, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
 }
