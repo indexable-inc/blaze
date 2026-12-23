@@ -259,6 +259,7 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             try f.consume(args[0], x);
             const info = try f.shape(elem);
             const alignment = if (op == .volatile_load or op == .volatile_store) info.alignment else 1;
+            try info.readable();
             try f.charge(info.size);
             if (loads(op)) return f.mem.copy(dest.address, at, info.size, dest.by(alignment), false);
             const value: eval.Slot = .{ .address = try f.mem.alloc(f.a, info.size, info.alignment), .t = elem };

@@ -45,7 +45,17 @@ pub const Slot = struct {
 };
 pub const Value = struct { bits: u128, t: ty.Ty };
 
-const Shape = struct { size: u64, alignment: u32, offsets: [2]i64 = .{ 0, 0 } };
+const Shape = struct {
+    size: u64,
+    alignment: u32,
+    offsets: [2]i64 = .{ 0, 0 },
+    /// The type has no value, so nothing reads one. Its place, and a reference to it, are fine.
+    uninhabited: bool = false,
+
+    pub fn readable(s: Shape) !void {
+        if (s.uninhabited) return error.UninhabitedValue;
+    }
+};
 
 /// Calls and jumps back that one evaluation may make. A block costs nothing by itself, since a run
 /// without either ends. rustc counts blocks that call or jump back (`rustc_mir_transform/src/ctfe_limit.rs`), and its lint
@@ -241,8 +251,8 @@ pub const Frame = struct {
     }
     fn elementsOf(self: *Frame, t: ty.Ty, len: u64) anyerror!Array {
         const elem = try self.shape(t);
-        const info = try layout.array(.{ .size = elem.size, .alignment = elem.alignment }, len);
-        return .{ .elem = t, .len = len, .stride = elem.size, .shape = .{ .size = info.size, .alignment = info.alignment } };
+        const info = try layout.array(.{ .size = elem.size, .alignment = elem.alignment, .uninhabited = elem.uninhabited }, len);
+        return .{ .elem = t, .len = len, .stride = elem.size, .shape = .{ .size = info.size, .alignment = info.alignment, .uninhabited = info.uninhabited } };
     }
 
     /// Work on many bytes at once counts as steps of 1024 bytes each, so that a table of 16 MB, which `new` makes and
@@ -303,22 +313,22 @@ pub const Frame = struct {
         const t = self.ts.bare(whole);
         if (records.nominal(self.ts, t)) {
             const rec = try records.lookup(self.table, t);
-            if (rec.emptyRecord()) return .{ .size = 0, .alignment = rec.info.alignment };
-            if (rec.enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
+            if (rec.emptyRecord()) return .{ .size = 0, .alignment = rec.info.alignment, .uninhabited = rec.info.uninhabited };
+            if (rec.enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment, .uninhabited = e.info.uninhabited };
             if (rec.info.metadata != .none) return error.GapMetadata;
-            return .{ .size = rec.info.size, .alignment = rec.info.alignment };
+            return .{ .size = rec.info.size, .alignment = rec.info.alignment, .uninhabited = rec.info.uninhabited };
         }
         if (self.ts.tag(t) == .fn_ptr) return .{ .size = 8, .alignment = 8 };
         if (slices.fat(self.ts, self.table, t)) return .{ .size = 16, .alignment = 8 };
         if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
-        if (t == ty.Ty.unit or t == ty.Ty.never or self.ts.tag(t) == .fn_def) return .{ .size = 0, .alignment = 1 };
+        if (t == ty.Ty.unit or t == ty.Ty.never or self.ts.tag(t) == .fn_def) return .{ .size = 0, .alignment = 1, .uninhabited = t == ty.Ty.never };
         if (self.ts.tag(t) == .ptr or self.ts.tag(t) == .ref) {
             _ = try self.pointee(t);
             return .{ .size = 8, .alignment = 8 };
         }
         if (self.ts.tag(t) == .tuple) {
             const fields = self.ts.items(self.ts.get(t).tuple.elems);
-            if (try self.tuple(t)) |rec| return .{ .size = rec.info.size, .alignment = rec.info.alignment, .offsets = if (fields.len == 2) .{ @intCast(rec.info.offsets[0]), @intCast(rec.info.offsets[1]) } else .{ 0, 0 } };
+            if (try self.tuple(t)) |rec| return .{ .size = rec.info.size, .alignment = rec.info.alignment, .uninhabited = rec.info.uninhabited, .offsets = if (fields.len == 2) .{ @intCast(rec.info.offsets[0]), @intCast(rec.info.offsets[1]) } else .{ 0, 0 } };
             if (fields.len != 2) return error.GapTupleLayout;
             var info: [2]layout.Layout = undefined;
             for (fields, 0..) |f, i| {
@@ -552,6 +562,7 @@ pub const Frame = struct {
                     const src = try self.place(p);
                     if (!try interchangeable(self.ts, dst.t, src.t)) return error.InvalidAssignment;
                     const s = try self.shape(dst.t);
+                    try s.readable();
                     try self.charge(s.size);
                     if (!self.ours(p) and self.ts.tag(dst.t) == .prim) try self.mem.numeric(src.address, s.size, src.by(s.alignment));
                     try self.mem.copy(dst.address, src.address, s.size, dst.by(src.by(s.alignment)), false);
@@ -739,6 +750,7 @@ pub const Frame = struct {
         const from = try self.shape(src.t);
         const to = try self.shape(dst.t);
         if (from.size != to.size) return error.InvalidTransmuteSize;
+        try to.readable();
         try self.mem.copy(dst.address, src.address, to.size, 1, false);
         try self.consume(op, src);
         return true;

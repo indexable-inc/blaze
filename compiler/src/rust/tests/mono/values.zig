@@ -230,6 +230,36 @@ test "rust.mono nothing writes through a pointer that comes from a shared refere
     try rows.end();
 }
 
+test "rust.mono a constant reads no value of a type that has none" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    const more = "#[rustc_intrinsic] const unsafe fn transmute<A, B>(a: A) -> B; impl<T: PointeeSized> Copy for *const T {} enum No {} impl Copy for No {} struct H { n: No } impl Copy for H {} struct K { n: No, v: u8 } impl Copy for K {} impl Copy for u8 {} impl<T: Copy, const N: usize> Copy for [T; N] {} enum O { N, S(No) } impl Copy for O {} union U { a: H, b: (), c: No, d: [No; 0], e: [No; 2], f: O, g: u8, k: K } ";
+    for ([_]struct { bool, S }{
+        .{ false, "let x = u.a;" },
+        .{ false, "let x = u.a.n;" },
+        .{ false, "let x = u.c;" },
+        .{ true, "let _ = u.a;" },
+        .{ true, "let x = &u.a;" },
+        .{ true, "let x = u.d;" },
+        .{ false, "let x = u.e;" },
+        .{ true, "let x = u.f;" },
+        .{ true, "let x = U { g: 1 }; let y = x.k.v;" },
+        .{ false, "let x = U { g: 1 }; let y = x.k;" },
+        .{ false, "let x = &raw const u.c; let y = *x;" },
+        .{ false, "let x: [No; 1] = transmute(());" },
+        .{ false, "let x = (u.a, 1u8);" },
+        .{ false, "let H { n } = u.a;" },
+    }) |case| {
+        const a = arena.allocator();
+        const source = try std.fmt.allocPrint(a, "const A: () = unsafe {{ let u = U {{ b: () }}; {s} }};", .{case[1]});
+        rows.check(expectCodes(a, more, source, if (case[0]) &.{} else &.{80}));
+        _ = arena.reset(.retain_capacity);
+    }
+    try rows.end();
+}
+
 test "rust.mono a constant reads numbers only from memory that holds them" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
