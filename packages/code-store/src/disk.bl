@@ -542,3 +542,25 @@ pub fn checkpoint(
     store.pin(name, next)?;
     Ok(super::Landing::Published(next))
 }
+
+/// A service allocates unique labels within the store. The same operation
+/// names a local branch, an imported fork or a frozen backup.
+pub fn name(store: &Store<'_>, target: &super::Name<'_>, at: Digest) -> Result<super::Landing, Error> {
+    branch(store, target.label, at)
+}
+
+/// Follow between calls. A local edit returns Retry with the local head
+/// for explicit reconciliation, never overwriting unpublished work.
+pub fn follow(store: &Store<'_>, target: &super::Name<'_>, base: Digest) -> Result<super::Landing, Error> {
+    let local = store.root(target.label)?;
+    if local != Some(base) { return Ok(super::Landing::Retry(local)); }
+    let Some(parent) = target.parent else { return Ok(super::Landing::Published(base)); };
+    let head = store.root(parent)?.ok_or(Error::Name)?;
+    if head != base { store.pin(target.label, head)?; }
+    Ok(super::Landing::Published(head))
+}
+
+pub fn copy(cx: &Cx, store: &Store<'_>, from: Index, id: Id, fresh: Id) -> Result<super::Change, Error> {
+    let item = from.get(cx, store, id)?.ok_or(Error::Name)?;
+    Ok(super::Change { id: fresh, edit: super::Edit::Put(item) })
+}

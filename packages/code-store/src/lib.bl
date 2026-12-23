@@ -242,3 +242,65 @@ pub mod disk;
 mod tests;
 
 pub mod measure;
+
+/// Edges are those resolved at the supplied head. Keep the head with
+/// every answer so a caller can detect stale results across branches.
+pub struct Calls<'a> {
+    pub head: Digest,
+    pub edges: &'a [Edge],
+}
+
+pub fn callers<'a>(branches: &'a [Calls<'a>], id: Id) -> impl Iterator<Item = (Digest, Id)> + 'a {
+    branches.iter().flat_map(move |branch| {
+        branch.edges.iter().filter(move |edge| edge.dependency == id)
+            .map(move |edge| (branch.head, edge.caller))
+    })
+}
+
+pub fn rename(id: Id, label: Digest) -> Change {
+    Change { id, edit: Edit::Rename(label) }
+}
+
+pub fn relocate(id: Id, owner: Digest, place: u64) -> Change {
+    Change { id, edit: Edit::Move { owner, place } }
+}
+
+/// Authority is scoped to one identity at one name. The owner service
+/// retains this table and authenticates actors before consulting it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Right { Read, Write }
+
+#[derive(Clone, Copy)]
+pub struct Grant {
+    pub actor: Digest,
+    pub part: Id,
+    pub right: Right,
+}
+
+pub struct Name<'a> {
+    pub owner: Digest,
+    pub label: &'a str,
+    pub parent: Option<&'a str>,
+    pub grants: &'a mut [Option<Grant>],
+}
+
+impl Name<'_> {
+    pub fn allows(self, actor: Digest, part: Id, right: Right) -> bool {
+        self.owner == actor || self.grants.iter().flatten().any(|g| {
+            g.actor == actor && g.part == part && (g.right == Right::Write || right == Right::Read)
+        })
+    }
+
+    pub fn revoke(mut self, actor: Digest, part: Id) {
+        for slot in self.grants.iter_mut() {
+            if slot.is_some_and(|g| g.actor == actor && g.part == part) { *slot = None; }
+        }
+    }
+
+    pub fn give(mut self, grant: Grant) -> Result<(), Error> {
+        self.revoke(grant.actor, grant.part);
+        let slot = self.grants.iter_mut().find(|s| s.is_none()).ok_or(Error::Scratch)?;
+        *slot = Some(grant);
+        Ok(())
+    }
+}
