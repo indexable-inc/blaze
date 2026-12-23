@@ -29,6 +29,7 @@ const entries = [_]Entry{
     .{ .name = "probes", .writer = "project/prober.zig", .apart = &.{ "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
     // What these ask of the stages above them goes through `DB.Above`, and `types/asked.zig` keeps the answers.
     .{ .name = "checked", .writer = "rust/body/stored.zig", .apart = &(above_bodies ++ .{"rust/flow/"}), .also = &.{"project/bodies.zig"} },
+    .{ .name = "contracts", .writer = "rust/flow/contracts.zig", .apart = &above_bodies, .also = &.{"project/bodies.zig"} },
     .{ .name = "graphs", .writer = "rust/flow/stored.zig", .apart = &above_bodies, .also = &.{"project/bodies.zig"} },
     // Which instances a crate needs and what becomes of each. Bodies and graphs reach these stages through `DB.Above`, and
     // `ladder/carry.zig` compares what came through it. The unseen files give them that, and `flow.family` for the bodies
@@ -188,11 +189,14 @@ fn digest(t: *Tree, e: Entry) !?[32]u8 {
 }
 
 fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), packages: S, comptime crate: S, names: []const S) !void {
-    // Without an exception the ending of its files says the language.
+    const project = try std.fs.path.join(a, &.{ packages, "..", "project.bl" });
     var why: S = "";
-    const facts = try @import("src/rust/package/package_file.zig").read(a, io, try std.fs.path.join(a, &.{ packages, crate }), &why);
-    if (facts) |known| if (known.edition) |edition| {
-        std.debug.print("{s}/{s}/package.bl: an embedded cell dependency has the language of the cell, found edition {s}\n", .{ packages, crate, edition });
+    const known = @import("src/rust/package/project_file.zig").parse(a, try std.Io.Dir.cwd().readFileAlloc(io, project, a, .limited(1 << 20)), &why) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ project, why });
+        return err;
+    };
+    for (known.older) |older| if (std.mem.eql(u8, older.package, crate)) {
+        std.debug.print("project.bl: {s} is a dependency of each cell, so it cannot be in `older`\n", .{crate});
         return error.WrongEmbeddedEdition;
     };
     try text.print(a, "pub const {s} = [_]struct {{ name: []const u8, text: []const u8 }}{{\n", .{crate});

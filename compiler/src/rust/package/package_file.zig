@@ -10,7 +10,6 @@ pub const Package = struct {
     bin: ?S = null,
     summary: ?S = null,
     /// Only for code that has not moved to what the ending of its files says.
-    edition: ?S = null,
     features: []const Feature = &.{},
     /// Features that each build turns on.
     default: []const S = &.{},
@@ -25,16 +24,20 @@ pub const Package = struct {
 pub const Feature = struct { name: S, values: []const S };
 
 pub fn parse(a: A, bytes: S, why: ?*S) !Package {
-    var r = try Reader.start(a, bytes, "Package", error.ExpectedPackage);
+    var r = try Reader.start(a, bytes, why);
     const Field = std.meta.FieldEnum(Package);
     var seen = std.EnumArray(Field, bool).initFill(false);
     var out: Package = .{};
-    while (try r.field(Field, &seen, why)) |field| {
+    while (r.field(Field, &seen) catch |err| {
+        if (err == error.UnknownField) if (why) |text| if (std.mem.startsWith(u8, text.*, "unknown field 'edition'")) {
+            text.* = "a package has no edition: there is one Blaze. `older` in project.bl lists the packages that are not moved to it yet";
+        };
+        return err;
+    }) |field| {
         switch (field) {
             .source => out.source = try r.string(),
             .bin => out.bin = try r.string(),
             .summary => out.summary = try r.string(),
-            .edition => out.edition = try r.string(),
             .features => out.features = try features(&r),
             .default => out.default = try r.strings(),
             .@"test" => out.@"test" = try r.strings(),
@@ -44,10 +47,11 @@ pub fn parse(a: A, bytes: S, why: ?*S) !Package {
         try r.comma();
     }
     if (out.bin) |bin| if (bin.len == 0) return error.InvalidBin;
-    const all = for (std.enums.values(Field)) |field| {
-        if (!seen.get(field)) break false;
-    } else true;
-    try r.finish(!all, error.ExpectedEndOfPackage);
+    try r.finish();
+    if (std.mem.findScalar(bool, &seen.values, true) == null) {
+        if (why) |text| text.* = "it says nothing: delete the file";
+        return error.EmptyPackage;
+    }
     return out;
 }
 
@@ -65,9 +69,9 @@ pub fn read(a: A, io: std.Io, dir: S, why: *S) !?Package {
 }
 
 fn features(r: *Reader) ![]const Feature {
-    if (!r.take(.l_brace)) return error.ExpectedTable;
+    try r.open();
     var out: std.StringArrayHashMapUnmanaged(Feature) = .empty;
-    while (!r.take(.r_brace)) {
+    while (!r.take(.r_paren)) {
         const name = try r.key();
         const slot = try out.getOrPut(r.a, name);
         if (slot.found_existing) return error.DuplicateField;
@@ -84,16 +88,24 @@ test "package.bl holds a pin or the facts of a source package" {
     const a = arena.allocator();
     var why: S = "";
     const p = try parse(a,
-        \\Package { edition: "blaze-2026.11", features: { std: [], "h-3": ["std", "quic/fast"] }, default: ["std"], test: ["h-3"], .. }
+        \\features: (std: [], "h-3": ["std", "quic/fast"]), default: ["std"], test: ["h-3"]
     , &why);
     try t.expect(p.source == null);
-    try t.expectEqualStrings("blaze-2026.11", p.edition.?);
     try t.expectEqualStrings("h-3", p.features[1].name);
     try t.expectEqualStrings("quic/fast", p.features[1].values[1]);
     try t.expectEqualStrings("std", p.default[0]);
     try t.expectEqualStrings("h-3", p.@"test"[0]);
-    try t.expectError(error.UnknownField, parse(a, "Package { name: \"x\", .. }", &why));
-    try t.expect(std.mem.find(u8, why, "edition") != null);
-    try t.expectError(error.DuplicateField, parse(a, "Package { features: { a: [], a: [] }, .. }", &why));
-    try t.expectError(error.ExpectedDefaults, parse(a, "Package { default: [] }", &why));
+    try t.expectError(error.UnknownField, parse(a, "name: \"x\"", &why));
+    try t.expect(std.mem.find(u8, why, "summary") != null);
+    try t.expectError(error.UnknownField, parse(a, "edition: \"2024\"", &why));
+    try t.expect(std.mem.startsWith(u8, why, "a package has no edition"));
+    try t.expectError(error.DuplicateField, parse(a, "features: (a: [], a: [])", &why));
+    try t.expectError(error.EmptyPackage, parse(a, "// Nothing.", &why));
+    try t.expectError(error.ExpectedRecord, parse(a, "Package { default: [] }", &why));
+    try t.expectEqualStrings("write only the fields, as in a call: name: \"value\", with no type and no bracket around them", why);
+    try t.expectError(error.ExpectedRecord, parse(a, "{ default: [] }", &why));
+    try t.expectError(error.ExpectedRecord, parse(a, "features: { a: [] }", &why));
+    try t.expectEqualStrings("write a record in ( ): { } holds code", why);
+    try t.expectError(error.ExpectedEndOfFile, parse(a, "default: [], ..", &why));
+    try t.expect(std.mem.startsWith(u8, why, "remove `..`"));
 }

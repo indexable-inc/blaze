@@ -1,7 +1,3 @@
-Package {
-    edition: "2024",
-    features: {
-        requests: ["runtime/requests"],
-    },
-    ..
-}
+features: (
+    requests: ["entry/requests"],
+),

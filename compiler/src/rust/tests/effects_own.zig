@@ -194,3 +194,27 @@ test "rust.ext_effects trust is about the function's own code, not about what it
         .{ safe ++ "fn f<F:Fn()->i32>(f:F)->i32 / {} { safe(||booms() ^ f()) } " ++ entry ++ "{ f(||3) }", .{ .fault = "Forbidden effect panic in main -> f -> safe -> <closure in f> -> booms -> boom" } },
     });
 }
+
+test "rust.effects interception forwards a user's methods through one generic function" {
+    try expect(.{
+        \\struct Meter<T>(T);
+        \\impl<T> Meter<T> {
+        \\    fn intercept<Q,R,F:FnOnce(&mut T,Q)->R>(&mut self, name:&str, q:Q, run:F)->R {
+        \\        reads();
+        \\        run(&mut self.0,q)
+        \\    }
+        \\}
+        \\#[blaze::intercept(Meter)]
+        \\trait Gauge {
+        \\    fn sample(&mut self, offset:i32)->i32;
+        \\    fn base(&mut self)->i32 { 3 }
+        \\}
+        \\impl Gauge for i32 { fn sample(&mut self, offset:i32)->i32 { *self ^ offset } }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 {
+        \\    let mut g=Meter(4i32);
+        \\    g.base() ^ g.sample(2)
+        \\}
+        ,
+        .{ .row = effect.bit(.io) },
+    });
+}

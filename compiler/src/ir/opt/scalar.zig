@@ -24,10 +24,12 @@ pub const DevConst = struct { val: u64 = 0, ty: IrType = .void, id: ValueId = NO
 /// Shared scalar facts for one pass. Only release mode owns a value table.
 /// The pass itself sees `canonical` as read-only: every replacement of a value
 /// is made here, and an algebraic one comes from `rules.zig`.
-pub fn Scalar(comptime release: bool) type {
+const explain = @import("../explain.zig");
+pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
     return struct {
         const Self = @This();
         func: *Function,
+        log: if (tracing) *explain.Scalar else void,
         scratch: Allocator,
         canonical: []ValueId,
         is_const: l1.DenseBitset,
@@ -48,6 +50,7 @@ pub fn Scalar(comptime release: bool) type {
             const mask = slots.len - 1;
             const existing = gvnLookup(slots, mask, key);
             if (existing != NONE) {
+                if (key.op == @backingInt(Op.call) and !std.mem.eql(ValueId, self.func.callArgsOf(existing), self.func.callArgsOf(i))) return true;
                 self.canonical[i] = existing;
                 self.stats.cse_hits += 1;
                 return false;
@@ -86,6 +89,11 @@ pub fn Scalar(comptime release: bool) type {
         }
 
         pub fn copy(self: *const Self, i: ValueId) void {
+            if (ssa.Borrow.decode(self.func.insts.get(i)) != null) {
+                const source = &self.func.insts.items(.lhs)[i];
+                source.* = self.canonical[source.*];
+                return;
+            }
             self.alias(i, self.canonical[self.func.insts.items(.lhs)[i]]);
         }
 
@@ -117,7 +125,9 @@ pub fn Scalar(comptime release: bool) type {
             insts.items(.rhs)[i] = b;
             insts.items(.aux)[i] = c;
             const known = self.facts();
-            if (rules.rewrite(&known, .{ .op = op }, .{ a, b, c })) |found| {
+            var proof: explain.Rule = undefined;
+            if (rules.rewriteWith(&known, .{ .op = op }, .{ a, b, c }, if (tracing) &proof else {})) |found| {
+                if (tracing) try self.log.rule(i, insts.get(i), proof, found.value);
                 self.alias(i, found.value);
                 self.stats.folded += 1;
                 return;
@@ -272,21 +282,47 @@ pub fn Scalar(comptime release: bool) type {
             if (!release) return;
 
             const known = self.facts();
+            // Rust reference validity excludes zero and fixes low address bits.
+            if (a < orig_n and is_const.get(b) and (cur_op == .cmp_eq or cur_op == .cmp_ne or cur_op == .bit_and)) {
+                if (func.borrow(a)) |proof| {
+                    if (proof.alignment != 0) {
+                        if (cur_op == .bit_and and const_val[b] < proof.alignment) return self.constant(i, ty, 0);
+                        if (cur_op != .bit_and and const_val[b] == 0) return self.constant(i, ty, @intFromBool(cur_op == .cmp_ne));
+                    }
+                }
+            }
+            var proof: explain.Rule = undefined;
             if (cur_op == .bit_and and ty == .u64 and is_const.get(b) and known.fitsMask(a, const_val[b])) {
+                // Bounds alone are not a rule. Only claim a table match
+                // when it produces the very value we are forwarding.
+                if (tracing) {
+                    const match = rules.applyWith(&known, cur_op, a, b, &proof);
+                    const proven = if (match) |r| switch (r) {
+                        .value => |v| v == a,
+                        .op => |o| o.op == ops[a] and o.l == .value and o.l.value == lhss[a] and o.r == .value and o.r.value == rhss[a],
+                        else => false,
+                    } else false;
+                    try self.log.rule(i, func.insts.get(i), if (proven) proof else null, a);
+                }
                 self.alias(i, a);
                 stats.folded += 1;
                 return;
             }
-            while (rules.apply(&known, cur_op, a, b)) |found| switch (found) {
+            while (rules.applyWith(&known, cur_op, a, b, if (tracing) &proof else {})) |found| switch (found) {
                 .value => |id| {
+                    if (tracing) try self.log.rule(i, func.insts.get(i), proof, id);
                     canonical[i] = id;
                     stats.folded += 1;
                     return;
                 },
-                .constant => |v| return self.constant(i, ty, v),
+                .constant => |v| {
+                    if (tracing) try self.log.rule(i, func.insts.get(i), proof, null);
+                    return self.constant(i, ty, v);
+                },
                 .op => |to| {
                     const l = try self.materialize(to.l) orelse break;
                     const r = try self.materialize(to.r) orelse break;
+                    if (tracing) try self.log.rule(i, func.insts.get(i), proof, null);
                     cur_op = to.op;
                     a = l;
                     b = r;
@@ -399,6 +435,27 @@ test "inliner recovers field addresses and exact float bits after word argument 
         try std.testing.expectEqual(Op.param, f.insts.get(f.insts.get(store).lhs).op);
         const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
         try std.testing.expectEqual(mask == 0xffffffff, result.op == .param);
+    }
+}
+
+test "only a reference folds a null test and the low bits implied by alignment" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |known| {
+        var b = try ssa.SsaBuilder.init(a, "address", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        if (known) b.insts.items(.rhs)[p] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 8 });
+        const zero = try b.cmp(.cmp_eq, p, try b.constU64(0));
+        const low = try b.bitAnd(p, try b.constU64(7));
+        try b.ret(try b.select(.u64, zero, try b.constU64(1), low));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("driver.zig").optimizeFunc(a, &f);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
+        try std.testing.expectEqual(known, result.op == .const_u64);
+        if (known) try std.testing.expectEqual(0, result.constVal());
     }
 }
 

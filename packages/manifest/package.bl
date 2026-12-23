@@ -1,8 +1,4 @@
-Package {
-    edition: "blaze-2027",
-    features: {
-        native: ["toml/data"],
-    },
-    test: ["native"],
-    ..
-}
+features: (
+    native: ["toml/data"],
+),
+test: ["native"],

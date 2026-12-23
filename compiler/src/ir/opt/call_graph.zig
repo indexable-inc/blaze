@@ -5,13 +5,18 @@ const ssa = @import("../ssa/mod.zig");
 const l1 = @import("../../l1_frontier.zig");
 const A = std.mem.Allocator;
 
-pub const Graph = struct { call: u32 = ssa.NONE };
+pub const Graph = struct {
+    call: u32 = ssa.NONE,
+    pair_words: u8 = 0,
+    returns: u8 = 0,
+};
 pub const growth_limit = 4096;
 const State = enum { fresh, visiting, done };
 
 pub const Work = struct {
     active: []bool,
     remaining: []u16,
+    program_remaining: ?usize = null,
     leaves: l1.DenseBitset,
     graphs: []?Graph,
     targets: []std.ArrayList(u32),
