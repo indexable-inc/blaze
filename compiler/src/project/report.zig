@@ -428,14 +428,14 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             const code = if (f.codes.len == 1) f.codes[0] else 0;
             // The evaluator says why after the number.
             if (code == 80 and f.reason.len > "E0080 ".len) return w.print("this cannot be evaluated: {s}", .{f.reason["E0080 ".len..]});
-            return w.writeAll(rule(code));
+            return w.writeAll(rule(code) orelse "this item breaks a rule of the language");
         },
         .script, .failed, .cut => return skip(w, f),
     }
 }
 
 /// Rules between items, by rustc's number.
-fn rule(code: u16) S {
+fn rule(code: u16) ?S {
     return switch (code) {
         15 => "a constant cannot call a function that is not `const`",
         34 => "more than one trait gives this item: name the trait",
@@ -524,7 +524,7 @@ fn rule(code: u16) S {
         782 => "a trait object is written with `dyn`",
         785 => "an inherent impl for a trait object needs a trait of this crate",
         801 => "`self` cannot have a type parameter of the method as its type",
-        else => "this item breaks a rule of the language",
+        else => null,
     };
 }
 
