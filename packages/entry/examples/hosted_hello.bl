@@ -13,7 +13,8 @@ use blaze_entry::hosting::Hosting;
 
 mod program {
     use blaze_runtime::Cx;
-    use blaze_entry::{entry::Error, out::Out};
+    use blaze_entry::{entry::Error};
+    use blaze_output::out::Out;
 
     #[blaze_entry::main]
     pub fn main(cx: &Cx, out: Out) -> Result<(), Error> {

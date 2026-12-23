@@ -74,7 +74,7 @@ pub struct Wall {
 }
 
 impl Wall {
-    /// Nanoseconds since the Unix epoch: what [`crate::fs::Stamp`]'s times count.
+    /// Nanoseconds since the Unix epoch: what [`blaze_file_system::Stamp`]'s times count.
     pub fn as_ns(self) -> u64 {
         self.ns
     }
@@ -173,7 +173,7 @@ impl Clock {
         self.now().since(at)
     }
 
-    /// The wall clock now, on the time base a [`crate::fs::Stamp`]'s times are on (the file
+    /// The wall clock now, on the time base a [`blaze_file_system::Stamp`]'s times are on (the file
     /// system's: ns since the Unix epoch), so a stamp can be set against it: a change within
     /// the file system's clock step of a sweep's start is racy. A native driver reads the
     /// system's; the simulation's is its seed's start plus the virtual clock, the clock its

@@ -22,7 +22,7 @@ pub fn check_dir_private(dir: &Path) -> io::Result<Access> {
     os::check_single(dir)
 }
 
-/// `#![no_std]`-friendly wrapper around [`check_dir_private`] for `blaze_entry::fs::Fs::home`: checks
+/// `#![no_std]`-friendly wrapper around [`check_dir_private`] for `blaze_file_system::Fs::home`: checks
 /// `<home>/<folder>` on the host filesystem, returning `None` when absent or `Access::Alone`,
 /// or `Some((full_path, access))` when the directory is not private to this user (wrong owner,
 /// group/other write bits, macOS extended ACL, or unreadable metadata).

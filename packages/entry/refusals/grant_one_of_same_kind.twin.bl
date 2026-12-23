@@ -2,7 +2,8 @@
 #![feature(macro_attr)]
 
 use blaze_runtime::Cx;
-use blaze_entry::{fs::{Dir, ReadOnly}, grant::OneOf, net::Net};
+use blaze_entry::{grant::OneOf, net::Net};
+use blaze_file_system::{Dir, ReadOnly};
 
 #[blaze_entry::main]
 pub fn main(_cx: &Cx, store: OneOf<(Dir<ReadOnly>, Net)>) {

@@ -22,15 +22,15 @@
 use super::path;
 use blaze_runtime::Cx;
 use crate::{
-    fs::{Content, Dir, FsError, FsKind, ReadWrite, Unsynced},
     grant::{Given, Kind, LaunchAlloc, Manifest, Param, Refused},
     test::{Failed, Fault, Given as SeedsGiven, Planned, Replay, Setup, Test, one_seed, report, simulated},
 };
+use blaze_file_system::{Content, Dir, FsError, FsKind, ReadWrite, Unsynced};
 
 #[test]
 fn the_disk_runner_grants_only_the_filesystem() {
     use blaze_runtime::io::Offers;
-    let (io, _fs) = crate::test::disk(7, Some(0));
+    let (io, _fs) = blaze_file_system::test::disk(7, Some(0));
     assert_eq!(io.offers(), Offers { fs: true, ..Offers::NONE });
 }
 

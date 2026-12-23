@@ -6,7 +6,7 @@ use super::{
     ReadOnlyFileSystem, ReadOnlyFs, SubtreeFs, VfsPath, VfsPathBuf, VfsPathError,
 };
 use crate::block_fs::BlockFs;
-use blaze_entry::fs::Fs;
+use blaze_file_system::Fs;
 use blaze_runtime::Cx;
 use blaze_storage::{SimBlockVol, TimeTravelVolume};
 

@@ -38,7 +38,7 @@ use blaze_core::FileName;
 use super::{BlockError, BlockKind, BlockOp, BlockSize, Blocks, Device, DeviceFacts, DeviceFactsOpts, Durable, Lba};
 use blaze_path::Path;
 use blaze_runtime::cx::Cx;
-use blaze_entry::fs::{Dir, File, ReadWrite, Unsynced};
+use blaze_file_system::{Dir, File, ReadWrite, Unsynced};
 
 /// A file standing in for a block device. Linear, as its file is: finished with
 /// [`OverFile::close`] or [`OverFile::close_unsynced`].

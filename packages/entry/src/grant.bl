@@ -43,11 +43,11 @@ use blaze_path::Path;
 use blaze_runtime::{cx::Cx, rt::Outcome, io::{Io, Missing}};
 use crate::{
     entry::Status,
-    fs::{Dir, ReadOnly, ReadWrite},
     net::{Addr, HostPort},
-    out::Out,
     spec::{Granted, Layers, Provider, RunSpec, Scope},
 };
+use blaze_file_system::{Dir, ReadOnly, ReadWrite};
+use blaze_output::out::Out;
 
 mod compose;
 mod defaults;
@@ -540,15 +540,15 @@ impl Grant for Out {
 
     fn grant(from: &Granting<'_>) -> Result<Out, Want> {
         match from.name {
-            "err" => crate::out::Out::need_err(from.process()).map_err(Want::NotOffered),
-            _ => crate::out::Out::need(from.process()).map_err(Want::NotOffered),
+            "err" => blaze_output::out::Out::need_err(from.process()).map_err(Want::NotOffered),
+            _ => blaze_output::out::Out::need(from.process()).map_err(Want::NotOffered),
         }
     }
 
     fn hosted(io: &Io, name: &str) -> Option<Out> {
         match name {
-            "err" => crate::out::Out::err(io),
-            _ => crate::out::Out::of(io),
+            "err" => blaze_output::out::Out::err(io),
+            _ => blaze_output::out::Out::of(io),
         }
     }
 }
@@ -616,7 +616,7 @@ fn granted_dir(from: &Granting<'_>, wants_write: bool) -> Result<Dir<ReadWrite>,
     if wants_write && !*write {
         return Err(Want::Widens);
     }
-    let fs = crate::fs::Fs::need(io).map_err(Want::NotOffered)?;
+    let fs = blaze_file_system::Fs::need(io).map_err(Want::NotOffered)?;
     if path.as_str() == START_FOLDER {
         return Ok(fs.root());
     }
@@ -691,11 +691,11 @@ impl<'g> Granting<'g> {
     }
 }
 
-impl Grant for crate::fs::Fs {
+impl Grant for blaze_file_system::Fs {
     const KIND: Kind = Kind::Whole("fs");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::fs::Fs::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_file_system::Fs::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -731,11 +731,11 @@ impl Grant for crate::streams::Streams {
     }
 }
 
-impl Grant for crate::term::Term {
+impl Grant for blaze_output::term::Term {
     const KIND: Kind = Kind::Whole("term");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::term::Term::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_output::term::Term::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 

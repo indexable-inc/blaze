@@ -51,48 +51,6 @@ fn interp_search_matches_binary_search_on_uniform_and_skewed_keys() {
 }
 
 #[test]
-fn flat_dir_capability_narrows_and_rejects_nested_leaf() {
-    use crate::fs::{Content, Flat, Leaf, LeafError, ReadOnly, ReadWrite, Scope, Subtree};
-    use blaze_runtime::io::{Io, Limits, SimWorld};
-    use blaze_path::Path;
-
-    assert!(Subtree::RECURSIVE);
-    assert!(!Flat::RECURSIVE);
-
-    // Leaf rejects nested paths, parent traversal, roots, and empty names.
-    assert!(Leaf::new("config.toml").is_ok());
-    assert!(matches!(Leaf::new("sub/config.toml"), Err(LeafError::Nested { .. })));
-    assert!(matches!(Leaf::new("../secret"), Err(LeafError::Path(_))));
-    assert!(matches!(Leaf::new("/etc/passwd"), Err(LeafError::Path(_))));
-    assert!(matches!(Leaf::new(""), Err(LeafError::Path(_))));
-
-    // Simulated OS run: Subtree -> subdir -> flat -> quota -> read_only.
-    let io = Io::simulated(SimWorld::new(42, Limits::USUAL));
-    let cx = super::root(&io);
-    let root: crate::fs::Dir<ReadWrite, Subtree> = crate::fs::Fs::need(&io).expect("sim offers fs").root();
-    let pkg = root.subdir(&Path::new("pkg").unwrap());
-    let flat_rw: crate::fs::Dir<ReadWrite, Flat> = pkg.flat().quota(1024);
-    assert_eq!(flat_rw.quota_left(), Some(1024));
-
-    let leaf = Leaf::new("manifest.toml").unwrap();
-    flat_rw.publish_leaf_synced(&cx, &leaf, Content::bytes(b"name = \"demo\"")).unwrap();
-    assert_eq!(flat_rw.quota_left(), Some(1024 - 13));
-
-    let flat_ro: crate::fs::Dir<ReadOnly, Flat> = flat_rw.read_only();
-    let meta = flat_ro.stat_leaf(&cx, &leaf).unwrap().expect("file exists");
-    assert_eq!(meta.len, 13);
-    let entries = flat_ro.own_entries(&cx).unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries.name(0), "manifest.toml");
-
-    let file = flat_ro.open_leaf(&cx, &leaf).unwrap();
-    let frame = Frame::with_reserve(TASK_FRAME, Tag::Frames).unwrap();
-    let mut buf = blaze_runtime::mem::Bytes::new_in(&frame, "flat read");
-    file.read_all(&cx, &mut buf).unwrap();
-    assert_eq!(buf.as_slice(), b"name = \"demo\"");
-}
-
-#[test]
 fn simd_primitives_match_scalar_across_block_boundaries() {
     use blaze_runtime::mem::{simd_count_byte, simd_find_byte_any4, simd_mismatch, simd_prefix_sum_u32};
 

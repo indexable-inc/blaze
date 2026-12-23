@@ -59,9 +59,8 @@
 // `fs` (std.md, "Contracts"); each `ensures` names only its return and by-value arguments.
 extern crate alloc;
 
-/// File and process sources checked by the confinement audit.
+/// Process sources checked by the confinement audit.
 pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
-    include_bytes!("fs.bl"),
     include_bytes!("procs.bl"),
     include_bytes!("procs/linked.bl"),
     include_bytes!("procs/linked/run.bl"),
@@ -86,9 +85,6 @@ pub mod code;
 pub mod device;
 pub mod entry;
 pub mod env;
-/// Macro-free formatting to text, byte sinks and output streams.
-pub mod fmt;
-pub mod fs;
 #[expect(
     unsafe_code,
     reason = "two calls of `Workers::each_made`, whose contract `&mut Gathered` (the only key, lent only to `with`) meets, each with its SAFETY"
@@ -105,7 +101,6 @@ pub mod network;
 pub mod par;
 /// Handing a URL to the user's default application: `Opener`, narrowed to a scheme.
 pub mod opener;
-pub mod out;
 // `main`'s parameters as grants, and the run spec that grants them.
 pub mod gpu;
 pub mod grant;
@@ -136,8 +131,6 @@ mod simtest;
 pub mod streams;
 /// Writing a telemetry report to a granted file or stream.
 pub mod report_sink;
-/// The terminal as a device: `Term`, its size, raw mode, styled text and keys.
-pub mod term;
 /// Who is running: `User`, its name, ids and home directory.
 pub mod user;
 /// The program's windows: `Window`, a surface's size and its events.
@@ -145,7 +138,6 @@ pub mod window;
 mod launch;
 pub use blaze_runtime::{Cx, Io, guest};
 pub use blaze_wire as wire;
-pub use out::{eprint, panic, print, todo, unreachable};
 #[cfg(test)]
 mod tests;
 
@@ -167,7 +159,7 @@ pub mod test {
     };
 
     pub use blaze_runtime::rt::BUDGET;
-    pub use crate::simtest::{Outcome, disk, seeded};
+    pub use crate::simtest::{Outcome, seeded};
     /// `#[blaze_entry::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
     /// the test entry, and its one-block report.
     pub use crate::simtest::granted::{
@@ -188,11 +180,6 @@ pub mod test {
 pub use crate::{
     clock::Clock,
     env::{EnvVar, VarName},
-    fmt::{
-        ByteSink, DebugVal, FmtArg, FmtArgs, FmtArity, FmtError, FmtInput, FmtSpec, FmtSpecError,
-        PlaceholderKind, PrintError, dbg, format, format_into, format_to, format_to_bytes,
-        println, validate_fmt,
-    },
     net::HostPort,
 };
 #[cfg(feature = "requests")]

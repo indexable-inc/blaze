@@ -58,7 +58,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
     let clock = crate::clock::Clock::need(&io)?;
-    let dir = crate::fs::Fs::need(&io)?.open_dir(&cx, &path("data"))?;
+    let dir = blaze_file_system::Fs::need(&io)?.open_dir(&cx, &path("data"))?;
     write_synced(&cx, &dir, &path("f"), b"bytes")?;
     let mut ended: Vec<(usize, Ended, Ended)> = Vec::new();
     let result = cx.scope_with(|s| {

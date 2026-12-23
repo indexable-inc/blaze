@@ -155,7 +155,7 @@ pub fn launch_in<R: Outcome>(
         crate::spec::RunSpec::defaults(args, env, blaze_own::String::from_str_in("/", alloc), alloc)
     };
     match crate::grant::prepare(manifest, delivered, defaults, &[], alloc) {
-        crate::grant::Prepared::Manifest(text) => match io.write_out(crate::out::Stream::Out, &[text.as_bytes(), b"\n"]) {
+        crate::grant::Prepared::Manifest(text) => match io.write_out(blaze_output::out::Stream::Out, &[text.as_bytes(), b"\n"]) {
             Ok(()) => Status::OK,
             Err(why) => {
                 let _ = write!(said, "{why}");

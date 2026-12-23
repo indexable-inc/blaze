@@ -5,7 +5,8 @@
 #![forbid(unsafe_code)]
 
 use blaze_runtime::Cx;
-use blaze_entry::{entry::Error, out::Out};
+use blaze_entry::{entry::Error};
+use blaze_output::out::Out;
 
 #[blaze_entry::main]
 fn main(cx: &Cx, out: Out) -> Result<(), Error> {

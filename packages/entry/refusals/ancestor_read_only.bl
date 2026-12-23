@@ -3,7 +3,7 @@
 // `read_all` and `list`, and no method that makes, writes or removes a file.
 use blaze_path::Path;
 use blaze_runtime::Cx;
-use blaze_entry::fs::Ancestor;
+use blaze_file_system::Ancestor;
 
 pub fn run(cx: &Cx, above: &Ancestor, at: &Path) {
     let _ = above.create(cx, at);

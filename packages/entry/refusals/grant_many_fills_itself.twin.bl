@@ -2,7 +2,8 @@
 #![feature(macro_attr)]
 
 use blaze_runtime::Cx;
-use blaze_entry::{fs::{Dir, ReadOnly}, grant::Many};
+use blaze_entry::{grant::Many};
+use blaze_file_system::{Dir, ReadOnly};
 
 #[blaze_entry::main]
 pub fn main(_cx: &Cx, inputs: Many<Dir<ReadOnly>>) {

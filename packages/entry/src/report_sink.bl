@@ -14,7 +14,8 @@ use blaze_own::Vec;
 use blaze_telemetry::{Level, Report, TelemetryError};
 use blaze_path::Path;
 use blaze_runtime::cx::Cx;
-use crate::{fs::{Content, Dir, Durable, FsError, ReadWrite}, out::{Out, OutError}};
+use blaze_file_system::{Content, Dir, Durable, FsError, ReadWrite};
+use blaze_output::out::{Out, OutError};
 
 /// The report's form.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

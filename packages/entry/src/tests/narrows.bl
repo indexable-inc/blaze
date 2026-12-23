@@ -22,7 +22,8 @@ use blaze_runtime::{Cx, narrow::Plant, hosted::Refused, io::Io};
 use crate::{audio::{AudioIn, AudioOut, Pcm}, automation::Automation, code::Code, device::{
         Bluetooth, Camera, Clipboard, DeviceKind, Location, Position, Precision, Screen, Serial, SimDevice, Target,
         Usb,
-    }, keys::{Keys, SimKey}, net::local::Local, net::{HostPort, NetKind}, opener::Opener, procs::{Procs, SimProc}, resolver::Resolver, roots::{Anchor, Roots}, streams::Streams, term::{Key, KeyEvent}, window::{SimWindow, Surface, Window, WindowId}};
+    }, keys::{Keys, SimKey}, net::local::Local, net::{HostPort, NetKind}, opener::Opener, procs::{Procs, SimProc}, resolver::Resolver, roots::{Anchor, Roots}, streams::Streams, window::{SimWindow, Surface, Window, WindowId}};
+use blaze_output::term::{Key, KeyEvent};
 
 /// A capability with a narrowing, as the harness tries it.
 trait Narrows {
@@ -643,7 +644,7 @@ impl Narrows for LocalCase {
     type Cap = Local;
 
     fn whole(io: &Io, cx: &Cx) -> Result<Local, Broke> {
-        let fs = crate::fs::Fs::need(io)?;
+        let fs = blaze_file_system::Fs::need(io)?;
         let dir = fs.open_dir(cx, &path("run"))?;
         let net = crate::net::Net::need(io)?;
         Local::beneath(&net, &dir).ok_or_else(|| Broke::Harness("different worlds".to_owned()))

@@ -1,7 +1,7 @@
 // The twin: the same folder granted read and write makes the file.
 use blaze_path::Path;
 use blaze_runtime::Cx;
-use blaze_entry::fs::{Dir, ReadWrite};
+use blaze_file_system::{Dir, ReadWrite};
 
 pub fn run(cx: &Cx, data: Dir<ReadWrite>, at: &Path) {
     let _ = data.create(cx, at);

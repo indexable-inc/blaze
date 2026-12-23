@@ -10,7 +10,7 @@ pub(crate) const DERIVE_GUIDANCE: &str =
 pub(crate) const VECTOR_GUIDANCE: &str =
     "Use `blaze_own::cap::Vec<T>` with `using alloc: Alloc<'_>` for growth and `free()` or `DropWith` for teardown. For a scoped brand use `blaze_own::cap::BrandedVec<'id, T>`.";
 pub(crate) const WRITE_GUIDANCE: &str =
-    "For atomic publication replace `std::fs::write` with `blaze_entry::fs::write_atomic(cx, dir, path, data)` using `&Cx`, `&Dir<ReadWrite>`, `&Path` and `&[u8]`. Handle `FsError` and review replacement semantics.";
+    "For atomic publication replace `std::fs::write` with `blaze_file_system::write_atomic(cx, dir, path, data)` using `&Cx`, `&Dir<ReadWrite>`, `&Path` and `&[u8]`. Handle `FsError` and review replacement semantics.";
 pub(crate) const JOIN_GUIDANCE: &str =
     "Validate the relative component with `blaze_path::RelPath::parse(name)?.join_under(root)` using a trusted `&blaze_path::Path`. Check symlink traversal separately.";
 
@@ -920,10 +920,10 @@ impl EffectKind {
     pub const fn runtime_capability(self) -> &'static str {
         match self {
             Self::ReadFileString | Self::ReadFileBytes | Self::ReadDir | Self::StatFile => {
-                "fs: &blaze_entry::fs::Dir<blaze_entry::fs::ReadOnly>"
+                "fs: &blaze_file_system::Dir<blaze_file_system::ReadOnly>"
             }
             Self::WriteFile | Self::CreateDir | Self::RemoveFile | Self::RenameFile => {
-                "fs: &blaze_entry::fs::Dir<blaze_entry::fs::ReadWrite>"
+                "fs: &blaze_file_system::Dir<blaze_file_system::ReadWrite>"
             }
             Self::ReadEnv => "env: &blaze_entry::env::Env",
             Self::ReadArgs => "args: &blaze_entry::args::Args",
@@ -932,8 +932,8 @@ impl EffectKind {
             Self::HttpGet | Self::HttpPost => "http: &blaze_entry::requests::Http",
             Self::RunProcess => "procs: &blaze_entry::procs::Procs",
             Self::SpawnThread => "scope: &mut blaze_runtime::task::Scope",
-            Self::WriteOut => "out: &mut blaze_entry::out::Out",
-            Self::WriteErr => "err: &mut blaze_entry::out::Out",
+            Self::WriteOut => "out: &mut blaze_output::out::Out",
+            Self::WriteErr => "err: &mut blaze_output::out::Out",
             Self::Random => "rng: &mut blaze_entry::rng::Rng",
             Self::AwaitFuture => "cx: &blaze_runtime::Cx",
         }

@@ -154,7 +154,7 @@ impl<'a, T: ::core::fmt::Debug> __BlazeEmit<'a> for __BlazeWrap<T> {
         src.push_str(trimmed);
         src.push_str("\n\n");
     }
-    src.push_str("fn main(cx: &::blaze_runtime::cx::Cx, out: ::blaze_entry::out::Out) -> ::core::result::Result<(), ::blaze_entry::entry::Error> {\n");
+    src.push_str("fn main(cx: &::blaze_runtime::cx::Cx, out: ::blaze_output::out::Out) -> ::core::result::Result<(), ::blaze_entry::entry::Error> {\n");
     if item {
         src.push_str("    out.line(cx, \"");
         src.push_str(CELL_JSON_SENTINEL);

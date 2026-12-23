@@ -6,7 +6,7 @@
 //! (`&dyn FileSystem` / `<F: FileSystem>`) runs identically across:
 //! - Any raw [`blaze_storage::BlockDriver`] via [`crate::block_fs::BlockFs`],
 //! - Time-traveling read-only block snapshots via [`crate::block_fs::BlockFs::open_read_only`],
-//! - The host OS filesystem via [`OsFs`] (capability-rooted over [`blaze_entry::fs::Dir`]),
+//! - The host OS filesystem via [`OsFs`] (capability-rooted over [`blaze_file_system::Dir`]),
 //! - Composable VFS combinators: [`ReadOnlyFs`], [`SubtreeFs`], [`OverlayFs`], and [`MemFs`].
 //!
 //! Every path is validated upfront into a proof-carrying [`VfsPath`] (normalized relative path
@@ -74,7 +74,7 @@ use core::fmt;
 use blaze_int::Int as _;
 
 use blaze_runtime::cx::Cx;
-use blaze_entry::fs::{
+use blaze_file_system::{
     Content, Dir, EntryKind, FsError as DirFsError, FsKind, ReadWrite, RemoveAllOpts, Unsynced,
     WalkError, WalkLimits,
 };
@@ -881,13 +881,13 @@ impl<F: ReadOnlyFileSystem> FileSystem for ReadOnlyFs<F> {
 }
 
 // ============================================================================
-// OsFs: Capability-Rooted Host OS Filesystem Over `blaze_entry::fs::Dir`
+// OsFs: Capability-Rooted Host OS Filesystem Over `blaze_file_system::Dir`
 // ============================================================================
 
-/// Capability-rooted host OS filesystem backed by [`blaze_entry::fs::Dir`] and [`blaze_runtime::cx::Cx`].
+/// Capability-rooted host OS filesystem backed by [`blaze_file_system::Dir`] and [`blaze_runtime::cx::Cx`].
 ///
 /// Every path is validated via [`VfsPath`] and resolved strictly beneath `dir` through
-/// `blaze_entry::fs`'s driver effects (zero ambient `std::fs::` calls, works identically on macOS,
+/// `blaze_file_system`'s driver effects (zero ambient `std::fs::` calls, works identically on macOS,
 /// Linux, Windows, and `Io::sim`).
 pub struct OsFs {
     dir: Dir<ReadWrite>,

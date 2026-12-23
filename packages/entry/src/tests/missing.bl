@@ -44,7 +44,7 @@ fn asked(io: &Io, name: &str) -> Option<(bool, Result<(), Missing>)> {
         got.map(|_| ())
     }
     Some(match name {
-        "fs" => (crate::fs::Fs::of(io).is_some(), need(crate::fs::Fs::need(io))),
+        "fs" => (blaze_file_system::Fs::of(io).is_some(), need(blaze_file_system::Fs::need(io))),
         "net" => (crate::net::Net::of(io).is_some(), need(crate::net::Net::need(io))),
         "env" => (crate::env::Env::of(io).is_some(), need(crate::env::Env::need(io))),
         "args" => (crate::args::Args::of(io).is_some(), need(crate::args::Args::need(io))),
@@ -52,7 +52,7 @@ fn asked(io: &Io, name: &str) -> Option<(bool, Result<(), Missing>)> {
         "rng" => (crate::rng::Rng::of(io).is_some(), need(crate::rng::Rng::need(io))),
         "mem" => (blaze_runtime::mem::Mem::of(io).is_some(), need(blaze_runtime::mem::Mem::need(io))),
         "host" => (crate::host::Host::of(io).is_some(), need(crate::host::Host::need(io))),
-        "term" => (crate::term::Term::of(io).is_some(), need(crate::term::Term::need(io))),
+        "term" => (blaze_output::term::Term::of(io).is_some(), need(blaze_output::term::Term::need(io))),
         "keys" => (crate::keys::Keys::of(io).is_some(), need(crate::keys::Keys::need(io))),
         "roots" => (crate::roots::Roots::of(io).is_some(), need(crate::roots::Roots::need(io))),
         "locale" => (io.locale().is_some(), need(io.need_locale())),
@@ -82,8 +82,8 @@ fn asked(io: &Io, name: &str) -> Option<(bool, Result<(), Missing>)> {
         #[cfg(feature = "requests")]
         "http" => (crate::requests::Http::of(io).is_some(), need(crate::requests::Http::need(io))),
         "streams" => (crate::streams::Streams::of(io).is_some(), need(crate::streams::Streams::need(io))),
-        "out" => (crate::out::Out::of(io).is_some(), need(crate::out::Out::need(io))),
-        "err" => (crate::out::Out::err(io).is_some(), need(crate::out::Out::need_err(io))),
+        "out" => (blaze_output::out::Out::of(io).is_some(), need(blaze_output::out::Out::need(io))),
+        "err" => (blaze_output::out::Out::err(io).is_some(), need(blaze_output::out::Out::need_err(io))),
         _ => return None,
     })
 }
@@ -152,7 +152,7 @@ fn sim_offers_everything_and_sim_with_withholds() {
     assert_eq!(Io::sim(1).offers(), Offers::ALL);
     let io = Io::sim_with(1, Offers { net: false, ..Offers::ALL });
     assert!(crate::net::Net::of(&io).is_none());
-    assert!(crate::fs::Fs::of(&io).is_some());
+    assert!(blaze_file_system::Fs::of(&io).is_some());
     let missing = crate::net::Net::need(&io).expect_err("net is withheld");
     assert_eq!(missing, Missing { capability: "net" });
     assert!(missing.to_string().contains("`net`"), "{missing}");
@@ -161,7 +161,7 @@ fn sim_offers_everything_and_sim_with_withholds() {
 #[test]
 fn stream_operations_respect_independent_offers() {
     use blaze_runtime::io::Stream;
-    use crate::out::Out;
+    use blaze_output::out::Out;
     let io = Io::sim_with(1, Offers { err: true, ..Offers::NONE });
     assert!(Out::of(&io).is_none());
     assert!(Out::err(&io).is_some());

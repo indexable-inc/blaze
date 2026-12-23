@@ -823,7 +823,7 @@ pub(super) fn emit_runtime_driver(
             }
             EffectKind::WriteFile => {
                 let ef = err_fmt("\"{e}\"");
-                format_into(&mut out, format_args!("                    {p}Effect::WriteFile {{ path, data }} => {{ let r = blaze_path::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| blaze_entry::fs::write_atomic(cx, fs, &p, data.as_bytes()).map_err(|e| {ef})); {p}Event::WriteFileDone(r) }}\n"
+                format_into(&mut out, format_args!("                    {p}Effect::WriteFile {{ path, data }} => {{ let r = blaze_path::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| blaze_file_system::write_atomic(cx, fs, &p, data.as_bytes()).map_err(|e| {ef})); {p}Event::WriteFileDone(r) }}\n"
                 ));
             }
             EffectKind::ReadEnv => {

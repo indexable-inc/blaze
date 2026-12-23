@@ -911,7 +911,7 @@ where
         Ok(cx) => cx,
         Err(stopped) => could_not(test, &stopped, alloc),
     };
-    let fs = match crate::fs::Fs::need(&io) {
+    let fs = match blaze_file_system::Fs::need(&io) {
         Ok(fs) => fs,
         Err(why) => could_not(test, &why, alloc),
     };
@@ -920,7 +920,7 @@ where
             Ok(path) => path,
             Err(why) => could_not(test, &why, alloc),
         };
-        if let Err(why) = fs.root().publish_synced(&cx, &path, crate::fs::Content::bytes(file.bytes)) {
+        if let Err(why) = fs.root().publish_synced(&cx, &path, blaze_file_system::Content::bytes(file.bytes)) {
             could_not(test, &why, alloc);
         }
     }

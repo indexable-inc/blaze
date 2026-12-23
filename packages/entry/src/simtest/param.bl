@@ -37,9 +37,9 @@ use blaze_own::String;
 use crate::grant::LaunchAlloc;
 use blaze_runtime::cx::Cx;
 use crate::{
-    fs::{Dir, ReadOnly, ReadWrite},
     grant::{self, Alternatives, Checking, Form, Grant, Kind, Many, Maybe, Narrow, OneOf},
 };
+use blaze_file_system::{Dir, ReadOnly, ReadWrite};
 
 /// Where a parameter comes from, by its type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -335,7 +335,7 @@ impl<'f, T: Sealed<'f>> Param<'f> for T {
 }
 
 // Keep the allowed capability list explicit. A whole Io is never a test parameter.
-impl<'f> Sealed<'f> for crate::out::Out { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_output::out::Out { type Provider = Granted; }
 impl<'f> Sealed<'f> for crate::args::Args { type Provider = Granted; }
 impl<'f> Sealed<'f> for crate::clock::Clock { type Provider = Granted; }
 impl<'f> Sealed<'f> for blaze_runtime::mem::Mem { type Provider = Granted; }
@@ -346,11 +346,11 @@ impl<'f> Sealed<'f> for Dir<ReadWrite> { type Provider = Granted; }
 impl<'f> Sealed<'f> for crate::net::Net { type Provider = Granted; }
 impl<'f> Sealed<'f> for crate::env::Env { type Provider = Granted; }
 impl<'f> Sealed<'f> for crate::input::In { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::fs::Fs { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_file_system::Fs { type Provider = Granted; }
 impl<'f> Sealed<'f> for crate::rng::Rng { type Provider = Granted; }
 impl<'f> Sealed<'f> for crate::host::Host { type Provider = Granted; }
 impl<'f> Sealed<'f> for crate::streams::Streams { type Provider = Granted; }
-impl<'f> Sealed<'f> for crate::term::Term { type Provider = Granted; }
+impl<'f> Sealed<'f> for blaze_output::term::Term { type Provider = Granted; }
 impl<'f> Sealed<'f> for crate::keys::Keys { type Provider = Granted; }
 impl<'f> Sealed<'f> for crate::roots::Roots { type Provider = Granted; }
 impl<'f> Sealed<'f> for blaze_locale::Locale { type Provider = Granted; }

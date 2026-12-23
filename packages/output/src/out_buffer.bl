@@ -1,0 +1,233 @@
+//! The world's stream buffer ([`crate::out`], "Buffering"): how many writes the host is
+//! handed for what a program says, that the bytes are exactly what was said, in order, that a
+//! text larger than the buffer goes through whole without being copied in,
+//! and that the integer writer says what `core::fmt` says.
+
+use blaze_int::Int;
+use blaze_runtime::{test::expect_ok, io::{Io, Limits, SimWorld}};
+use crate::{out::{BUFFER, Stream, HELD, OutError, OutWhy}, term::Tty};
+
+/// What the simulated host was handed on standard output, and in how many writes. Reading it
+/// hands over what the buffer still holds, as one write ([`Io::script`]).
+fn handed(io: &Io) -> (String, u64) {
+    io.script(|host| (String::from_utf8(host.out.clone()).expect("UTF-8"), host.writes[0])).expect("a simulated world")
+}
+
+/// 1,000 lines of ten bytes to a pipe: the host is handed `ceil(10,000 / BUFFER)` writes, the
+/// first exactly when the buffer filled (what is left waits in it), and the bytes are the
+/// lines in order. Without the buffer it is 1,000 writes. Prints
+/// `1000 lines, 10000 bytes, to a pipe: 2 writes`.
+#[test]
+fn lines_to_a_pipe_are_written_a_buffer_at_a_time() {
+    let io = Io::sim(41);
+    let cx = blaze_runtime::test::root(&io);
+    let out = crate::out::Out::of(&io).expect("Io::sim offers out");
+    let mut expected = String::new();
+    for n in 0..1000u32 {
+        out.line(&cx, format_args!("line {n:04}")).unwrap();
+        expected.push_str(&format!("line {n:04}\n"));
+    }
+    assert_eq!(expected.len(), 10_000);
+    assert_eq!(io.held_out(Stream::Out), 10_000 - BUFFER, "one buffer written when full, the rest held");
+    let (bytes, writes) = handed(&io);
+    println!("1000 lines, {} bytes, to a pipe: {writes} writes", bytes.len());
+    assert_eq!(bytes, expected, "exactly the lines, in order");
+    assert!(writes <= blaze_core::chunks_for(expected.len(), BUFFER).widen_to::<u64>(), "{writes} writes");
+    assert_eq!(writes, 2);
+}
+
+/// The same 1,000 lines to a terminal: each call's bytes are on the screen when it returns,
+/// so the host is handed exactly 1,000 writes, one a line, and nothing is left held. Prints
+/// `1000 lines to a terminal: 1000 writes`.
+#[test]
+fn lines_to_a_terminal_are_written_one_a_line() {
+    let mut world = SimWorld::new(42, Limits::USUAL);
+    world.ttys = [Tty::Terminal(None), Tty::NotTerminal];
+    let io = Io::simulated(world);
+    let cx = blaze_runtime::test::root(&io);
+    let out = crate::out::Out::of(&io).expect("Io::sim offers out");
+    let mut expected = String::new();
+    for n in 0..1000u32 {
+        out.line(&cx, format_args!("line {n:04}")).unwrap();
+        expected.push_str(&format!("line {n:04}\n"));
+    }
+    assert_eq!(io.held_out(Stream::Out), 0, "a terminal's line is written when its call returns");
+    let (bytes, writes) = handed(&io);
+    println!("1000 lines to a terminal: {writes} writes");
+    assert_eq!((bytes, writes), (expected, 1000));
+}
+
+/// A text three times the buffer, after two short lines: it arrives whole and in order, in one
+/// write with the two lines before it (what the buffer held and the text, vectored, not
+/// copied through the buffer a buffer at a time, which would be four writes), and its line
+/// feed is held after it. Prints `3 x BUFFER text: 2 writes`.
+#[test]
+fn a_text_larger_than_the_buffer_goes_through_whole() {
+    let io = Io::sim(43);
+    let cx = blaze_runtime::test::root(&io);
+    let out = crate::out::Out::of(&io).expect("Io::sim offers out");
+    let big: String = (0..3 * BUFFER).map(|at| char::from(b'a' + u8::try_from(at % 26).expect("remainder below 26"))).collect();
+    out.line(&cx, "a").unwrap();
+    out.line(&cx, "b").unwrap();
+    out.line(&cx, big.as_str()).unwrap();
+    assert_eq!(io.held_out(Stream::Out), 1, "the line feed after the text waits");
+    let (bytes, writes) = handed(&io);
+    println!("3 x BUFFER text: {writes} writes");
+    assert_eq!(bytes, format!("a\nb\n{big}\n"), "whole and in order");
+    assert_eq!(writes, 2);
+}
+
+/// The integer writer (blaze-text's two digits at a time, which `Out::line` of an integer and
+/// `Writes::int` use, with no `core::fmt`) says what `core::fmt`'s `{}` says, at the edges.
+/// Prints `integers agree with core::fmt: 8 values`.
+#[test]
+fn the_integer_writer_agrees_with_core_fmt() {
+    use blaze_text::Writes as _;
+    let io = Io::sim(45);
+    let cx = blaze_runtime::test::root(&io);
+    let out = crate::out::Out::of(&io).expect("Io::sim offers out");
+    let mut expected = String::new();
+    fn write_pair(
+        out: &crate::out::Out,
+        cx: &blaze_runtime::Cx,
+        expected: &mut String,
+        value: impl blaze_text::Integer + blaze_text::Show + core::fmt::Display,
+    ) {
+        out.line(cx, value).unwrap();
+        out.line_with(cx, |o| o.int(value)).unwrap();
+        expected.push_str(&format!("{value}\n{value}\n"));
+    }
+    let unsigned = [0, 9, 10, 99, 100, u64::MAX];
+    for value in unsigned {
+        write_pair(&out, &cx, &mut expected, value);
+    }
+    write_pair(&out, &cx, &mut expected, i64::MIN);
+    write_pair(&out, &cx, &mut expected, u128::MAX);
+    let (bytes, _) = handed(&io);
+    println!("integers agree with core::fmt: {} values", unsigned.len() + 2);
+    assert_eq!(bytes, expected);
+}
+/// A write under a context that stopped writes nothing and says why.
+#[test]
+fn a_write_under_a_stopped_context_writes_nothing() {
+    let io = Io::sim(5);
+    let cx = expect_ok(io.cx(core::time::Duration::ZERO, blaze_runtime::mem::TASK_FRAME));
+    let out = expect_ok(crate::out::Out::need(&io));
+    let refused: OutError = out.line(&cx, "late").expect_err("the deadline passed");
+    assert!(matches!(refused.why, OutWhy::Stopped(blaze_stop::Stopped::Deadline { .. })), "{refused}");
+    assert_eq!(handed(&io).0, "");
+}
+
+/// What the simulated world's standard error holds.
+fn written_err(io: &Io) -> String {
+    let Some(bytes) = io.script(|host| host.err.clone()) else { panic!("expected a simulated world") };
+    expect_ok(String::from_utf8(bytes))
+}
+
+/// Invariant: what `line` and `write` put on a stream is exactly what `format!` of the
+/// same values gives, for text, for formatted values, and for text longer than what one call
+/// holds (which is handed over in pieces and loses nothing).
+#[test]
+fn line_and_write_say_what_format_gives() {
+    let io = Io::sim(6);
+    let cx = blaze_runtime::test::root(&io);
+    let out = expect_ok(crate::out::Out::need(&io));
+    let (x, name) = (42u64, "Ada");
+    expect_ok(out.line(&cx, "plain"));
+    expect_ok(out.line(&cx, format_args!("x = {x}, name = {name:?}")));
+    expect_ok(out.write(&cx, format_args!("{x:>5}|")));
+    expect_ok(out.write(&cx, 7.5f64));
+    expect_ok(out.write_all(&cx, b"\n"));
+    let long = "abcdefghij".repeat(HELD / 4);
+    assert!(long.len() > 2 * HELD);
+    expect_ok(out.line(&cx, format_args!("<{long}>")));
+    let expected = format!("plain\nx = {x}, name = {name:?}\n{x:>5}|7.5\n<{long}>\n");
+    assert_eq!(handed(&io).0, expected);
+    assert_eq!(written_err(&io), "", "nothing went to standard error");
+}
+
+/// Standard error is a capability of its own: what is written through `crate::out::Out::err(&io)` is on
+/// standard error and not on standard output, and its errors name their stream.
+#[test]
+fn err_is_its_own_stream() {
+    let io = Io::sim(7);
+    let cx = blaze_runtime::test::root(&io);
+    let err = expect_ok(crate::out::Out::need_err(&io));
+    assert_eq!(err.stream(), Stream::Err);
+    expect_ok(err.line(&cx, format_args!("warning: {} left", 3)));
+    assert_eq!((handed(&io).0.as_str(), written_err(&io).as_str()), ("", "warning: 3 left\n"));
+    let stopped = expect_ok(io.cx(core::time::Duration::ZERO, blaze_runtime::mem::TASK_FRAME));
+    let refused = err.line(&stopped, "late").expect_err("the deadline passed");
+    assert_eq!(refused.stream, Stream::Err);
+    assert!(refused.to_string().contains("standard error"), "{refused}");
+}
+
+/// `write!` and `writeln!` work on `out.with(cx)`, and where a write fails the writer has
+/// why, which `fmt::Error` cannot say; after a failure it writes nothing more.
+#[test]
+fn the_writer_takes_write_macros_and_keeps_the_first_error() {
+    use core::fmt::Write as _;
+    let io = Io::sim(8);
+    let cx = blaze_runtime::test::root(&io);
+    let out = expect_ok(crate::out::Out::need(&io));
+    let mut to = out.with(&cx);
+    expect_ok(write!(to, "a{}", 1));
+    expect_ok(writeln!(to, " b{}", 2));
+    assert!(to.failed().is_none());
+    expect_ok(to.finish());
+    assert_eq!(handed(&io).0, "a1 b2\n");
+    let stopped = expect_ok(io.cx(core::time::Duration::ZERO, blaze_runtime::mem::TASK_FRAME));
+    let mut late = out.with(&stopped);
+    assert!(writeln!(late, "late {}", 1).is_err());
+    let why = late.finish().expect_err("the deadline passed");
+    assert!(matches!(why.why, OutWhy::Stopped(blaze_stop::Stopped::Deadline { .. })), "{why}");
+    assert_eq!(handed(&io).0, "a1 b2\n", "nothing of the late write is there");
+}
+
+/// A value whose `Display` fails on its own breaks `Display`'s contract: the write stops with a
+/// panic that says so (as `ToString` does), never a silent short line.
+#[test]
+fn a_display_that_fails_is_said() {
+    struct Broken;
+    impl core::fmt::Display for Broken {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("half")?;
+            Err(core::fmt::Error)
+        }
+    }
+    let io = Io::sim(9);
+    let cx = blaze_runtime::test::root(&io);
+    let out = expect_ok(crate::out::Out::need(&io));
+    let said = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| out.line(&cx, format_args!("{Broken}"))))
+        .expect_err("a `Display` that fails on its own stops the write");
+    let said = said.downcast_ref::<&str>().copied().or_else(|| said.downcast_ref::<String>().map(String::as_str));
+    assert_eq!(said, Some("blaze_text: a `Display` inside `format_args!` returned an error on its own"));
+    assert_eq!(handed(&io).0, "", "nothing of the failed line was written");
+}
+
+/// A simulated world's streams are not terminals unless the test says so: then each says
+/// what it was given, standard output and standard error apart.
+#[test]
+fn a_streams_terminal_facts_are_the_worlds() {
+    use crate::term::{Size, Tty};
+    let io = Io::sim(3);
+    let (out, err) = (crate::out::Out::of(&io).expect("Io::sim offers out"), crate::out::Out::err(&io).expect("Io::sim offers err"));
+    assert!(!out.is_terminal() && !err.is_terminal(), "not terminals by default");
+    assert_eq!((out.size(), err.size()), (None, None));
+
+    let mut world = SimWorld::new(3, Limits::USUAL);
+    world.ttys = [Tty::Terminal(Some(Size { cols: 120, rows: 40 })), Tty::NotTerminal];
+    let io = Io::simulated(world);
+    let (out, err) = (crate::out::Out::of(&io).expect("out"), crate::out::Out::err(&io).expect("err"));
+    assert!(out.is_terminal());
+    assert_eq!(out.size(), Some(Size { cols: 120, rows: 40 }));
+    assert!(!err.is_terminal(), "standard error is piped: its own fact");
+    assert_eq!(err.size(), None);
+
+    let mut world = SimWorld::new(3, Limits::USUAL);
+    world.ttys = [Tty::NotTerminal, Tty::Terminal(None)];
+    let io = Io::simulated(world);
+    let err = crate::out::Out::err(&io).expect("err");
+    assert!(err.is_terminal(), "a terminal that says no size is still a terminal");
+    assert_eq!(err.size(), None);
+}

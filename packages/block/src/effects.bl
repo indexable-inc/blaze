@@ -1,6 +1,6 @@
 use blaze_core::Effect;
 use blaze_path::Path;
-use blaze_entry::test::disk;
+use blaze_file_system::test::disk;
 use blaze_runtime::mem::TASK_FRAME;
 use core::time::Duration;
 
@@ -8,7 +8,7 @@ use core::time::Duration;
 fn over_file_preallocates_and_discards_holes() {
     use blaze_core::planted::NoPlant;
     use crate::{Aligned, AlignedMut, Block, BlockSize, Blocks, Lba, OverFile};
-    use blaze_entry::fs::Durable;
+    use blaze_file_system::Durable;
 
     let (io, fs) = disk(39, None);
     let cx = io.cx(Duration::from_secs(3600), TASK_FRAME).expect("a root context");

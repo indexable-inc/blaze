@@ -1,14 +1,14 @@
 //! Walk a supplied directory with ordered exclusions. Use glob for pattern matching alone.
 //!
 //! Unix shell glob matching (`Pattern`, `GlobSet`) and capability-confined directory globbing
-//! (`glob_dir`) over [`blaze_entry::fs::Dir`].
+//! (`glob_dir`) over [`blaze_file_system::Dir`].
 //!
 //! Re-exports [`blaze_glob::Pattern`] (O(t * n) non-backtracking matcher — one home, rule 30) and
 //! adds:
 //! - [`GlobSet`]: multi-pattern include/exclude matching (`!pattern` negation rules, last match
 //!   wins, like `.gitignore` / `Bun.Glob` sets).
 //! - [`glob_dir`]: capability-confined, iterative (zero recursion), bounded directory walker over
-//!   [`blaze_entry::fs::Dir::own_entries`] and [`blaze_entry::fs::Dir::entries`] — never leaves the granted
+//!   [`blaze_file_system::Dir::own_entries`] and [`blaze_file_system::Dir::entries`] — never leaves the granted
 //!   directory and works identically under `Io`'s simulation.
 
 #![cfg_attr(not(test), no_std)]
@@ -64,7 +64,7 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec, cap};
 
 use blaze_path::{Path, PathError};
 use blaze_runtime::cx::Cx;
-use blaze_entry::fs::{Dir, EntryKind, FsError, Rights};
+use blaze_file_system::{Dir, EntryKind, FsError, Rights};
 
 /// A set of include/exclude glob rules evaluated in order (last matching rule wins, or any
 /// include matches if no exclude overrides it).
@@ -209,7 +209,7 @@ mod tests {
     use blaze_own::testing::heap;
 
     use super::*;
-    use blaze_entry::fs::{Content, Durable};
+    use blaze_file_system::{Content, Durable};
     use blaze_runtime::{io::{Io, Limits, SimWorld}, mem::TASK_FRAME};
 
     #[test]
@@ -228,7 +228,7 @@ mod tests {
         let cx = io
             .cx(core::time::Duration::from_secs(60), TASK_FRAME)
             .expect("cx");
-        let root = blaze_entry::fs::Fs::need(&io).expect("fs").root();
+        let root = blaze_file_system::Fs::need(&io).expect("fs").root();
         root.publish(&cx, &Path::new("src/lib.rs").expect("p"), Content::bytes(b""), Durable::No)
             .expect("write");
         root.publish(&cx, &Path::new("src/sub/mod.rs").expect("p"), Content::bytes(b""), Durable::No)

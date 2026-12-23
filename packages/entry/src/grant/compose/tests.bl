@@ -8,10 +8,10 @@ use super::{Chosen2, Connect, Listen, Many, Maybe, OneOf};
 use blaze_runtime::{test::expect_ok, cx::Cx, io::Io};
 use crate::{
     entry::{Status, launch_in},
-    fs::{Dir, ReadOnly, ReadWrite},
     grant::{LaunchAlloc, Manifest, Param},
     spec::{GrantName, Granted, RunSpec, Scope, delivery},
 };
+use blaze_file_system::{Dir, ReadOnly, ReadWrite};
 
 fn alloc() -> LaunchAlloc {
     blaze_own::testing::heap().shared()

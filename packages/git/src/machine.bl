@@ -2,7 +2,7 @@
 //!
 //! The machine never touches the filesystem, clock, or environment. Instead, [`StatusMachine::poll`]
 //! returns either [`Step::Need`] with a batched [`Want`] request or [`Step::Done`] with the final
-//! [`PromptStatus`]. The driver executes each batch (e.g. `blaze_entry::fs::Dir::read_all_many`,
+//! [`PromptStatus`]. The driver executes each batch (e.g. `blaze_file_system::Dir::read_all_many`,
 //! `Dir::map_read`, `Dir::entries` via `getattrlistbulk`, `Dir::facts_of`, `Dir::read_link`) and
 //! passes the reply into [`StatusMachine::feed`].
 

@@ -674,7 +674,7 @@ impl Io {
             blaze_core::threads::inline::ConfinedEntries::Listed(listing) => Some(Ok(Ok(Some(listing)))),
             blaze_core::threads::inline::ConfinedEntries::NotFound => Some(Ok(Ok(None))),
             blaze_core::threads::inline::ConfinedEntries::OutOfMemory => {
-                Some(Err(Stopped::OutOfMemory { arena: "blaze_entry::fs entries_confined", asked: 0 }))
+                Some(Err(Stopped::OutOfMemory { arena: "blaze_file_system entries_confined", asked: 0 }))
             }
             blaze_core::threads::inline::ConfinedEntries::Failed(err) => Some(Ok(Err(err))),
         }

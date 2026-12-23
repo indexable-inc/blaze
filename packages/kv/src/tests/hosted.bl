@@ -1,6 +1,6 @@
 use super::{path, write_synced};
 use crate::blobs::{BlobId, Blobs, BlobsKind};
-use blaze_entry::fs::{Dir, ReadWrite};
+use blaze_file_system::{Dir, ReadWrite};
 use blaze_runtime::Cx;
 use blaze_sim::{Broke, Context};
 
