@@ -180,7 +180,17 @@ pub fn resolve(c: *Crate, scope: Def, seg: []const Symbol, ns: defs.Namespace, p
     if (matches.items.len == 0) return null;
     if (matches.items.len > 1) {
         const paths = try std.mem.join(c.work, ", ", matches.items);
-        try c.fault(p, if (ns == .macros) .unresolved_macro else .unresolved_path, try std.fmt.allocPrint(c.a, "{s} is ambiguous, write one of {s}", .{ c.text(seg[0]), paths }));
+        try c.issues.append(c.a, .{
+            .place = p,
+            .token = c.ast(p.buffer).token(p.node),
+            .code = if (ns == .macros) .unresolved_macro else .unresolved_path,
+            .choices = if (seg.len > 1) .prefix else switch (ns) {
+                .types => .type_name,
+                .values => .value,
+                .macros => .macro,
+            },
+            .text = try std.fmt.allocPrint(c.a, "`{s}` is ambiguous. Write one of {s}", .{ c.text(seg[0]), paths }),
+        });
         return .{ .res = .err };
     }
     if (selected.root != c.table.root) try c.table.named.put(c.table.a, selected.root, {});
@@ -189,7 +199,10 @@ pub fn resolve(c: *Crate, scope: Def, seg: []const Symbol, ns: defs.Namespace, p
     if (seg.len > 1 and c.table.isModule(d)) {
         const answer = try c.table.afterFirst(scope, d, ns, seg);
         if (answer.binding) |b| return .{ .res = b.res(), .unresolved = answer.rest };
-        try c.fault(p, answer.problem orelse if (ns == .macros) .unresolved_macro else .unresolved_path, try std.mem.concat(c.a, u8, &.{ selected.path, "::", c.text(seg[1]) }));
+        const parts = try c.work.alloc(Str, seg.len);
+        parts[0] = selected.path;
+        for (parts[1..], seg[1..]) |*part, name| part.* = c.text(name);
+        try c.fault(p, answer.problem orelse if (ns == .macros) .unresolved_macro else .unresolved_path, try std.mem.join(c.a, "::", parts));
         return .{ .res = .err };
     }
     return .{ .res = .{ .def = d }, .unresolved = @intCast(seg.len - 1) };

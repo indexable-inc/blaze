@@ -170,7 +170,13 @@ pub fn integerName(word: []const u8) ?Res {
     return .{ .arbitrary_int = .{ .signed = word[0] == 'i', .bits = @intCast(bits) } };
 }
 
-pub const Fault = struct { place: Place, token: tree.Token, code: Code, text: []const u8 };
+pub const Fault = struct {
+    place: Place,
+    token: tree.Token,
+    code: Code,
+    text: []const u8,
+    choices: ?enum { type_name, value, prefix, macro } = null,
+};
 pub const Code = enum {
     syntax,
     unresolved_import,
