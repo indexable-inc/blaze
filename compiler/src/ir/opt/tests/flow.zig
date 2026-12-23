@@ -336,6 +336,35 @@ test "a tested index compared with a constant option asks for the index and the 
     }
 }
 
+test "the question which of two constants was chosen is the condition, whatever word that is" {
+    const t = std.testing;
+    for ([_]ssa.Op{ .cmp_eq, .cmp_ne }) |op| for ([_]u64{ 3, 7 }) |asked| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "which", &.{.u64}, .u64);
+        b.switchToBlock(try b.createBlock());
+        const one = try b.select(.u64, try b.param(0), try b.constU64(3), try b.constU64(7));
+        try b.ret(try b.cmp(op, one, try b.constU64(asked)));
+        var f = try b.finish();
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        var asks = false;
+        for (0..f.insts.len) |i| {
+            const x = f.insts.get(i);
+            asks = asks or x.op.isCompare() and f.insts.items(.op)[x.lhs] == .select;
+        }
+        try t.expect(!asks);
+        var m: ssa.Module = .{};
+        _ = try m.addFunction(a, f);
+        for ([_]u64{ 0, 1, 2, 1 << 63 }) |word| {
+            var i = ssa.Interp.init(a, &m, .{});
+            const same = (word != 0) == (asked == 3);
+            try t.expectEqual(@intFromBool(same == (op == .cmp_eq)), (try i.call(0, &.{.{ .word = word }})).bits());
+        }
+    };
+}
+
 test "a pointer that is its own answer is not selected again, and one of two that may differ is" {
     const t = std.testing;
     // `NonNull::new(p).ok_or(..)?`: `p != 0 ? p : 0`, whichever way it is asked.
