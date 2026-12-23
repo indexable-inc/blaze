@@ -185,8 +185,10 @@ test "rust.sig 2024 distinguishes trait declarations and implementations and nam
     });
 }
 
+const ownership_traits = "#[lang=\"sized\"] trait Sized {} #[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} ";
+
 test "rust.sig 2026 keeps parameters by value and shows inferred effects" {
-    try packageGoldens("blaze-2026.11", "#[lang=\"sized\"] trait Sized {} #[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} mod parser;",
+    try packageGoldens("blaze-2026.11", ownership_traits ++ "mod parser;",
         \\struct Token;
         \\fn pass(x: Token) -> Token { x }
     , &.{.{ .path = "pass", .expected =
@@ -198,7 +200,7 @@ test "rust.sig 2026 keeps parameters by value and shows inferred effects" {
 }
 
 test "rust.sig 2027 qualifies a type found in a sibling module" {
-    try packageGoldens("blaze-2027", "mod parser; fn consume(move x: Token) {}", "pub struct Token;", &.{.{ .path = "consume", .expected =
+    try packageGoldens("blaze-2027", ownership_traits ++ "mod parser; fn consume(move x: Token) {}", "pub struct Token;", &.{.{ .path = "consume", .expected =
         \\src/lib.rs:1
         \\blaze  fn consume(move x: crate::parser::Token) / {}
         \\rust   fn consume(x: crate::parser::Token)
