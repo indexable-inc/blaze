@@ -6,7 +6,8 @@
 //! The new tokens and nodes go behind those of its file, so each place of the crate stays what it was. Closures
 //! and other definitions without a name have no more than their order, so the new ones take the old ones' numbers in
 //! that order. What is left over is gone, and what is more goes behind all others. The items in a body are all gone, and
-//! those of the new one are new: only the body can name them, and nothing that the index of impls has may be one.
+//! those of the new one are new: only the body can name them. Whoever has an index of impls renews it, for an impl in a
+//! body counts everywhere.
 //! All else is `error.NotSpliced`, and the crate, which can be half changed then, must not be used again.
 const std = @import("std");
 const ids = @import("../ids.zig");
@@ -48,11 +49,15 @@ pub const Splice = struct {
         const inside = r.parent.index >= s.fresh;
         switch (r.kind) {
             .closure, .anon_const, .opaque_type, .param_impl => {},
-            // A block with items.
-            .module => return if (r.name == .empty) null else error.NotSpliced,
+            // A block with items has no name.
+            .module => return if (inside or r.name == .empty) null else error.NotSpliced,
             .use, .static, .const_, .macro => return if (inside) null else error.NotSpliced,
+            .struct_, .union_, .enum_, .variant, .constructor, .field, .trait, .trait_alias, .type_alias, .assoc_type, .assoc_const => return if (inside) null else error.NotSpliced,
+            // Of two impls the later one is at fault, and a new function has no place among the others.
+            .impl => return if (inside and !s.whole) null else error.NotSpliced,
             .fn_, .assoc_fn, .param_type, .param_const, .param_lifetime => return if (s.whole or inside) null else error.NotSpliced,
-            .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .assoc_type, .assoc_const, .field, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
+            // The crate has lists of these, or names them outside.
+            .foreign_type, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
         }
         // A row that is taken keeps the attributes that it had. Those behind a new one are new too, for the order.
         if (m.places.len != 0) {
@@ -83,7 +88,7 @@ fn plain(c: *const Crate, at: Place) bool {
     const path = t.as(.path, t.as(.attr, at.node).path);
     if (path.segments.len != 1 or path.global != .no) return false;
     const word = c.view(at.buffer).tokens.text.at(@backingInt(t.token(t.list(path.segments)[0])));
-    inline for (.{ "allow", "warn", "deny", "forbid", "expect", "cfg", "doc", "inline", "cold", "must_use" }) |name| if (word == known(name)) return true;
+    inline for (.{ "allow", "warn", "deny", "forbid", "expect", "cfg", "doc", "inline", "cold", "must_use", "repr", "non_exhaustive" }) |name| if (word == known(name)) return true;
     return false;
 }
 
@@ -718,10 +723,9 @@ fn within(a: A, c: *const Crate, d: Def, inside: bool, out: *std.ArrayList(Def))
             .closure, .anon_const, .opaque_type, .param_impl => try out.append(a, x),
             // The declaration was read before, but for one in the body.
             .param_type, .param_const, .param_lifetime => if (inside) try out.append(a, x),
-            .module => if (row.name == .empty) try out.append(a, x) else return error.NotSpliced,
-            .use, .static, .const_, .fn_, .macro => try out.append(a, x),
-            // The index has the impls, and what a type is for is in its attributes.
-            .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .assoc_type, .assoc_fn, .assoc_const, .field, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
+            .module, .use, .static, .const_, .fn_, .macro => try out.append(a, x),
+            .struct_, .union_, .enum_, .variant, .constructor, .field, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .assoc_fn, .assoc_const => try out.append(a, x),
+            .foreign_type, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
         }
         try within(a, c, x, inside or row.kind == .module, out);
     }

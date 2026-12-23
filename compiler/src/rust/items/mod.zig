@@ -655,7 +655,7 @@ pub fn Database(comptime Names: type) type {
             pub fn implFollows(q: *Q, tr: Def, d: Def, other: Def) bool {
                 if (d.crate != other.crate) return d.crate > other.crate;
                 q.sought(.all(tr));
-                return d.index > other.index;
+                return q.db.crates[d.crate].follows(d, other);
             }
             /// Notes a search of the index, which reads the bucket also when it is empty.
             inline fn sought(q: *Q, key: idx.Key) void {

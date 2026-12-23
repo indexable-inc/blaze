@@ -545,6 +545,45 @@ pub const Crate = struct {
         while (kinds[cur.index] != .module) cur = parents[cur.index];
         return cur;
     }
+    /// Whether `x` comes after `y`, both of one crate, when it is read from nothing: what stands in no body first, and
+    /// then what each body has, in the order of those. An edited body gives its items higher numbers.
+    pub fn follows(c: *const Crate, x: Def, y: Def) bool {
+        const depth = .{ c.bodiesAround(x), c.bodiesAround(y) };
+        if (depth[0] != depth[1]) return depth[0] > depth[1];
+        var at = .{ x, y };
+        for (0..depth[0]) |_| {
+            const next = .{ c.bodyOf(at[0]).?, c.bodyOf(at[1]).? };
+            if (next[0] == next[1]) break;
+            at = next;
+        }
+        return at[0].index > at[1].index;
+    }
+    fn bodiesAround(c: *const Crate, d: Def) usize {
+        var n: usize = 0;
+        var at = d;
+        while (c.bodyOf(at)) |of| : (n += 1) at = of;
+        return n;
+    }
+    /// The definition whose body declares `d`, or what `d` stands in.
+    fn bodyOf(c: *const Crate, d: Def) ?Def {
+        const h = c.home(d);
+        const kinds = h.rows.items(.kind);
+        const parents = h.rows.items(.parent);
+        const words = h.rows.items(.name);
+        var at = d;
+        while (kinds[at.index] != .module or words[at.index] != .empty) {
+            at = parents[at.index];
+            if (at == Def.none) return null;
+        }
+        // The crate itself.
+        if (at.index == 0) return null;
+        // Blocks and closures are read with what is around them.
+        while (true) : (at = parents[at.index]) switch (kinds[at.index]) {
+            .module => if (words[at.index] != .empty) return at,
+            .closure, .anon_const, .opaque_type => {},
+            else => return at,
+        };
+    }
     pub fn candidate(c: *const Crate, owner: Def, name: Symbol, ns: defs.Namespace) ?defs.Res {
         const rows = c.home(owner).rows;
         const kinds = rows.items(.kind);
