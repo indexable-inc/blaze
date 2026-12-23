@@ -26,10 +26,15 @@ pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
     return result;
 }
 
-pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
+fn limit(marks: std.EnumSet(Mark)) Row {
     var allowed: Row = effect.all;
-    var iter = (try attributes(q, d)).iterator();
+    var iter = marks.iterator();
     while (iter.next()) |m| allowed &= effect.limit(m);
+    return allowed;
+}
+
+pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
+    var allowed = limit(try attributes(q, d));
     const node = q.node(d);
     if (node == .item_fn) {
         const range = node.item_fn.effects;
