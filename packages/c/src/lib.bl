@@ -1,9 +1,8 @@
 //! C in blaze, step 1 (packages/c/c.md, decision D174): everything of a header import
 //! that needs no C compiler.
 //!
-//! `blaze::c::import! { mod rocksdb; header "rocksdb/c.h"; include "vendor/rocksdb/include"; }`
-//! is a built-in macro whose expansion is ordinary Rust declarations. This crate is that macro's
-//! whole core, sans-IO:
+//! The import function takes a typed request and a declaration provider.
+//! The legacy macro grammar is one way to construct the request.
 //!
 //! | module | what |
 //! |---|---|
@@ -15,7 +14,7 @@
 //! | [`key`] | the request key (from text, before the work), the read list and the import key |
 //! | [`front`] | the seam: [`CFrontEnd`], a machine that asks for file texts by effect and yields declarations |
 //! | `front::aro` (feature `aro`) | C preprocessing and parsing into a syntax tree |
-//! | [`import`] | the import machine over a front end, and [`import::import`], what the expansion side calls |
+//! | [`import`] | the import machine over a front end, and [`import::import`], the function returning typed declarations |
 //! | [`render`] | a record to Rust text, with each declaration it could not render as a [`Finding`] |
 //! | [`differ`] | the first difference between two records of one request, for the differential test |
 //!
@@ -103,7 +102,7 @@ pub use grammar::{
     Pattern, Request, Tok, TokKind, parse,
 };
 pub use import::{
-    Expansion, Files, Import, ImportEffect, ImportError, ImportEvent, ImportOpts, ImportState, Imported, import,
+    Files, Import, ImportEffect, ImportError, ImportEvent, ImportOpts, ImportState, Imported, import,
 };
 pub use key::{
     CAbi, CDataModel, CDialect, CSafetyMode, CTarget, Endian, ImportKey, KeyInputs, Read, ReadList, ReadsError, ReadsOpenError, ReadsView,
@@ -164,6 +163,7 @@ impl RecordBytes<'_> {
 }
 
 impl Drop for RecordBytes<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.alloc { self.bytes.clear_and_free() }
     }
@@ -175,10 +175,9 @@ pub struct RecordIn<'a>(Alloc<'a>);
 impl<'a> WriterIn for RecordIn<'a> {
     type Buffer = RecordBytes<'a>;
 
-    fn buffer(self, capacity: usize) -> Self::Buffer {
-        with alloc = self.0 {
-            RecordBytes { bytes: Vec::with_capacity(capacity), alloc: self.0 }
-        }
+    fn buffer(self, capacity: usize) -> RecordBytes<'a> {
+        let bytes = with alloc = self.0 { Vec::with_capacity(capacity) };
+        RecordBytes { bytes, alloc: self.0 }
     }
 }
 

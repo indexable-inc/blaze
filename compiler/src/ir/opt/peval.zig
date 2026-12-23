@@ -89,6 +89,12 @@ const Interp = struct {
         return (self.init_bits[addr >> 6] & (@as(u64, 1) << @intCast(addr & 63))) != 0;
     }
 
+    /// After this a load of any byte of the object fails.
+    fn forget(self: *Interp, object: SlotRef) void {
+        for (object.base..@as(usize, object.base) + object.size) |addr| self.clearInitBit(addr);
+        @memset(self.ptr_tags[object.base / 8 .. (@as(usize, object.base) + object.size + 7) / 8], .unknown);
+    }
+
     fn store(self: *Interp, ptr: Val, off: u32, width: u32, val: Val) EvalError!void {
         const s = switch (ptr) {
             .slot => |sr| sr,
@@ -536,6 +542,8 @@ const EntryEnv = struct {
                     const root = origin[inst.lhs];
                     if (root == NONE or !eligible.get(root)) continue;
                     env.interp.store(env.slot_vals[inst.lhs], inst.aux, inst.op.accessWidth(), env.slot_vals[inst.rhs]) catch {
+                        // A pointer into the slot may have a value already, so forgetting the slot alone is not enough.
+                        if (env.slot_vals[root] == .slot) env.interp.forget(env.slot_vals[root].slot);
                         eligible.clear(root);
                         env.slot_vals[root] = .unknown;
                     };
@@ -870,10 +878,10 @@ test "peval synthesizes a bitmask lookup for a pure loop callee over a constant 
     try t.expect(found_mask);
 }
 
-test "peval leaves a call whose table changes after the load" {
+test "peval leaves a call whose table is not what the load reads" {
     const t = std.testing;
     const a = t.allocator;
-    for ([_]bool{ false, true }) |changed| {
+    for ([_]enum { same, later, somewhere }{ .same, .later, .somewhere }) |change| {
         var m: Module = .{};
         defer m.deinit(a);
         var cb = try ssa.SsaBuilder.init(a, "square", &.{.u64}, .u64);
@@ -883,19 +891,22 @@ test "peval leaves a call whose table changes after the load" {
         try cb.ret(try cb.binop(.mul, .u64, x, x));
         const square = try m.addFunction(a, try cb.finish());
 
-        var b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+        var b = try ssa.SsaBuilder.init(a, "caller", &.{ .u64, .u64 }, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
-        const k = try b.bitAnd(try b.param(0), try b.constU64(3));
+        const k = try b.bitAnd(try b.param(0), try b.constU64(1));
         const table = try b.stackAlloc(32, 8);
         for (0..4) |i| try b.store64(table, try b.constU64(i + 5), @intCast(i * 8));
-        const before = try b.load64(try b.gep(table, k, 8), 0);
-        if (changed) try b.store64(table, try b.constU64(99), 0);
-        try b.ret(try b.call(square, .u64, &.{before}));
+        const tail = try b.gep(table, try b.constU64(1), 8);
+        const other = try b.bitAnd(try b.param(1), try b.constU64(3));
+        if (change == .somewhere) try b.store64(try b.gep(table, other, 8), try b.constU64(99), 0);
+        const read = try b.load64(try b.gep(tail, k, 8), 0);
+        if (change == .later) try b.store64(table, try b.constU64(99), 8);
+        try b.ret(try b.call(square, .u64, &.{read}));
         const caller = try m.addFunction(a, try b.finish());
 
         const f = &m.functions.items[caller];
-        try t.expectEqual(@as(u32, @intFromBool(!changed)), try runModule(a, &m, null));
-        try t.expectEqual(changed, std.mem.findScalar(Op, f.insts.items(.op), .call) != null);
+        try t.expectEqual(@as(u32, @intFromBool(change == .same)), try runModule(a, &m, null));
+        try t.expectEqual(change != .same, std.mem.findScalar(Op, f.insts.items(.op), .call) != null);
     }
 }

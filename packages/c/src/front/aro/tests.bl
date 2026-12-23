@@ -5,6 +5,7 @@
 
 use core::mem::size_of;
 
+use blaze_ids::ContentId;
 use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
@@ -27,6 +28,8 @@ use crate::{
 
 fn arm64_macos_target() -> CTarget<'static> {
     CTarget {
+        sdk: ContentId([1; 32]),
+        macos_min: Some(130000),
         triple: "aarch64-apple-darwin",
         abi: CAbi {
             endian: Endian::Little,
@@ -48,6 +51,8 @@ fn arm64_macos_target() -> CTarget<'static> {
 
 fn x86_64_linux_target() -> CTarget<'static> {
     CTarget {
+        sdk: ContentId([2; 32]),
+        macos_min: None,
         triple: "x86_64-unknown-linux-gnu",
         abi: CAbi {
             endian: Endian::Little,
@@ -69,6 +74,8 @@ fn x86_64_linux_target() -> CTarget<'static> {
 
 fn big_endian_32_target() -> CTarget<'static> {
     CTarget {
+        sdk: ContentId([3; 32]),
+        macos_min: None,
         triple: "powerpc-unknown-linux-gnu",
         abi: CAbi {
             endian: Endian::Big,
@@ -1148,7 +1155,7 @@ __BYTE_ORDER__ __SIZEOF_POINTER__ __STDC_VERSION__ __DATE__ __TIME__ __TIMESTAMP
 ARM64
 #endif
 #ifdef __APPLE__
-APPLE
+APPLE __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__
 #endif
 #ifdef __x86_64__
 X64
@@ -1183,7 +1190,7 @@ UCHAR
         expected_mac.push_str(FIXED_TIME);
         expected_mac.push(' ');
         expected_mac.push_str(FIXED_TIMESTAMP);
-        expected_mac.push_str(" 0 1 \"m.h\" 2 ARM64 APPLE");
+        expected_mac.push_str(" 0 1 \"m.h\" 2 ARM64 APPLE 130000");
         assert_eq!(t_mac.as_str(), expected_mac.as_str());
         expected_mac.free();
         t_mac.free();
