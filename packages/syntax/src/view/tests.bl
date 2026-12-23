@@ -1062,20 +1062,18 @@ fn comptime_type_names_are_visible_on_handles_and_views() {
 }
 
 #[test]
-fn match_and_pipe_views() {
-    use ast::prec::ExprPrecedence::{Pipe, Postfix, Unambiguous};
+fn match_views() {
+    use ast::prec::ExprPrecedence::{Postfix, Unambiguous};
 
     let f = Fixture::new(
-        "fn f() { match x {} x.await?.match { _ => 0 }; \
-         x |> f(1) |> g(2, _) |> match { _ => 1 }; x |> obj.f(g(_)); }",
+        "fn f() { match x {} x.await?.match { _ => 0 }; }",
     );
     assert!(f.parse.errors().is_empty());
     let forms = f.nodes::<ast::MatchExpr, view::MatchExpr<'_>>();
-    assert_eq!(forms.len(), 3);
-    for ((h, v), prec) in forms.into_iter().zip([Unambiguous, Postfix, Pipe]) {
+    assert_eq!(forms.len(), 2);
+    for ((h, v), prec) in forms.into_iter().zip([Unambiguous, Postfix]) {
         assert_eq!(h.is_postfix(), v.is_postfix());
         assert_eq!(hto(h.dot_token()), vto(v.dot_token()));
-        assert_eq!(hto(h.pipe_gt_token()), vto(v.pipe_gt_token()));
         assert_eq!(ho(h.expr()), vo(v.expr()));
         assert_eq!(ho(h.match_arm_list()), vo(v.match_arm_list()));
         let (h, v) = (ast::Expr::MatchExpr(h), view::Expr::MatchExpr(v));
@@ -1083,22 +1081,6 @@ fn match_and_pipe_views() {
         assert_eq!(v.is_block_like(), h.is_block_like());
         assert_eq!(h.precedence(), prec);
         assert_eq!(v.precedence(), prec);
-    }
-    let pipes = f.nodes::<ast::BinExpr, view::BinExpr<'_>>();
-    // Descendants visit the outer pipe before its left-hand pipe.
-    assert_eq!(pipes.len(), 3);
-    for ((h, v), expected) in pipes.into_iter().zip([true, false, false]) {
-        assert_eq!(h.has_placeholder(), expected);
-        assert_eq!(v.has_placeholder(), expected);
-    }
-
-    let named = Fixture::blaze("fn f() { x |> foo(offset: _, len: 2); x |> foo(offset: g(_)); }");
-    assert!(named.parse.errors().is_empty());
-    let pipes = named.nodes::<ast::BinExpr, view::BinExpr<'_>>();
-    assert_eq!(pipes.len(), 2);
-    for ((h, v), expected) in pipes.into_iter().zip([true, false]) {
-        assert_eq!(h.has_placeholder(), expected);
-        assert_eq!(v.has_placeholder(), expected);
     }
 }
 

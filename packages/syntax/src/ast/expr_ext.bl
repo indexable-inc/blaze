@@ -4,9 +4,9 @@
 
 use crate::{
     SyntaxKind::{
-        self, ARG_LIST, BLOCK_EXPR, BYTE, BYTE_STRING, CHAR, CONST_BLOCK_PAT, C_STRING, FALSE_KW,
+        self, BLOCK_EXPR, BYTE, BYTE_STRING, CHAR, CONST_BLOCK_PAT, C_STRING, FALSE_KW,
         FLOAT_NUMBER, FN, FOR_EXPR, F_STRING, IF_EXPR, INT_NUMBER, LET_ELSE, LOOP_EXPR, MATCH_EXPR,
-        RECORD_EXPR_FIELD, RECORD_EXPR_FIELD_LIST, REGEX_STRING, STRING, TRUE_KW, UNDERSCORE_EXPR,
+        RECORD_EXPR_FIELD_LIST, REGEX_STRING, STRING, TRUE_KW,
         WHILE_EXPR,
     },
     NodeOrToken, SyntaxError, SyntaxNode, SyntaxToken,
@@ -90,7 +90,7 @@ impl AstNode for ElseBranch {
 }
 
 impl ast::MatchExpr {
-    /// True for `value.match { ... }`, distinct from `value |> match { ... }`.
+    /// True for `value.match { ... }`.
     pub fn is_postfix(&self) -> bool {
         self.dot_token().is_some()
     }
@@ -258,7 +258,6 @@ pub(crate) fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
     if kind == SyntaxKind::AMPEQ  { return assign(ArithOp::BitAnd); }
 
     if kind == SyntaxKind::QUESTION_COLON  { return Some(BinaryOp::Coalesce); }
-    if kind == SyntaxKind::PIPE_GT  { return Some(BinaryOp::Pipe); }
     None
 }
 
@@ -279,43 +278,7 @@ pub(crate) fn binary_details<N, T>(
     })
 }
 
-#[inline]
-pub(crate) fn pipe_has_placeholder<N, I: Iterator<Item = N>>(
-    op: Option<BinaryOp>,
-    operands: impl FnOnce() -> I,
-    kind: impl Fn(&N) -> SyntaxKind,
-    children: impl Fn(&N) -> I,
-) -> bool {
-    if op != Some(BinaryOp::Pipe) {
-        return false;
-    }
-    let Some(call) = operands().filter(|node| ast::Expr::can_cast(kind(node))).nth(1) else {
-        return false;
-    };
-    CallableExpr::can_cast(kind(&call))
-        && children(&call)
-            .find(|node| kind(node) == ARG_LIST)
-            .is_some_and(|list| {
-                children(&list).any(|arg| {
-                    let arg_kind = kind(&arg);
-                    arg_kind == UNDERSCORE_EXPR
-                        || (arg_kind == RECORD_EXPR_FIELD
-                            && children(&arg).any(|value| kind(&value) == UNDERSCORE_EXPR))
-                })
-            })
-}
-
 impl ast::BinExpr {
-    /// Whether the pipe target has a direct positional or named `_` argument.
-    pub fn has_placeholder(&self) -> bool {
-        pipe_has_placeholder(
-            self.op_kind(),
-            || self.syntax().children(),
-            SyntaxNode::kind,
-            SyntaxNode::children,
-        )
-    }
-
     pub fn op_details(&self) -> Option<(SyntaxToken, BinaryOp)> {
         binary_details(self.syntax().children_with_tokens(), SyntaxToken::kind)
     }

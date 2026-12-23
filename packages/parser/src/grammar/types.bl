@@ -9,7 +9,7 @@ use crate::SyntaxKind::{
     INFER_TYPE, INT_NUMBER, IN_KW, IN_REGION_TYPE, IS_KW, LIFETIME_IDENT, L_ANGLE, L_BRACK, L_CURLY,
     L_PAREN, MACRO_CALL, MACRO_TYPE, MINUS, MOVE_KW, MUT_KW, NAME_REF, NEQ, NEVER_TYPE, OUT_KW, PAREN_EXPR,
     PAREN_TYPE, PATH, PATH_EXPR, PATH_SEGMENT, PATH_TYPE, PATTERN_TYPE, PATTERN_TYPE_KW, PIPE,
-    PIPE2, PIPEEQ, PIPE_GT, PLUS, POUND, PTR_TYPE, PUB_KW, PURE_KW, QUESTION,
+    PIPE2, PIPEEQ, PLUS, POUND, PTR_TYPE, PUB_KW, PURE_KW, QUESTION,
     RECORD_FIELD, RECORD_FIELD_LIST, RECORD_TYPE, REFINED_TYPE, REF_EXPR, REF_TYPE, R_ANGLE,
     R_BRACK, R_CURLY, R_PAREN, SELF_KW, SELF_TYPE_KW, SEMICOLON, SLASH, SLASHEQ, SLICE_TYPE, STAR,
     STRING, SUPER_KW, TRUE_KW, TUPLE_TYPE, TYPE_BOUND, TYPE_KW, UNDERSCORE, UNION_TYPE,
@@ -210,7 +210,7 @@ fn union_members<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
 /// A union bar is a lone `|` from a crate with the extension. Leave composite operators intact.
 fn at_union_bar<S: Sink>(p: &Parser<'_, S>, offset: usize) -> bool {
     p.nth_at(offset, PIPE) && !p.nth_at(offset, PIPE2) && !p.nth_at(offset, PIPEEQ)
-        && !p.nth_at(offset, PIPE_GT) && p.union_bar_gate(offset)
+        && p.union_bar_gate(offset)
 }
 
 fn at_in_region<S: Sink>(p: &Parser<'_, S>) -> bool {

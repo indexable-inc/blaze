@@ -9,7 +9,7 @@ use crate::{
     },
     ast::expr_ext::{
         binary_details, first_two, is_block_like, is_full_range, leading_token,
-        pipe_has_placeholder, range_details, standalone_block, unary_op,
+        range_details, standalone_block, unary_op,
     },
     ast::node_ext::{block_head, second_or_first},
     view::{
@@ -89,7 +89,7 @@ impl<'t> AstNode<'t> for ElseBranch<'t> {
 }
 
 impl<'t> ast::MatchExpr<'t> {
-    /// True for `value.match { ... }`, distinct from `value |> match { ... }`.
+    /// True for `value.match { ... }`.
     pub fn is_postfix(self) -> bool {
         self.dot_token().is_some()
     }
@@ -124,16 +124,6 @@ impl<'t> ast::PrefixExpr<'t> {
 }
 
 impl<'t> ast::BinExpr<'t> {
-    /// Whether the pipe target has a direct positional or named `_` argument.
-    pub fn has_placeholder(self) -> bool {
-        pipe_has_placeholder(
-            self.op_kind(),
-            || self.syntax.children(),
-            |node: &Node<'t>| node.kind(),
-            |node| node.children(),
-        )
-    }
-
     pub fn op_details(self) -> Option<(Token<'t>, BinaryOp)> {
         binary_details(self.syntax.children_with_tokens(), |token| token.kind())
     }

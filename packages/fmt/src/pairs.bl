@@ -2,12 +2,11 @@
 
 use crate::ast::ExprKind as E;
 use crate::ast::{self, token};
-use crate::comment::{CharClasses, contains_comment, recover_missing_comment_in_span};
 use crate::span::Span;
 
 use crate::config::IndentStyle;
 use crate::config::lists::SeparatorPlace;
-use crate::rewrite::{Rewrite, RewriteContext, RewriteError, RewriteErrorExt, RewriteResult};
+use crate::rewrite::{Rewrite, RewriteContext, RewriteErrorExt, RewriteResult};
 use crate::shape::Shape;
 use crate::spanned::Spanned;
 use crate::utils::{
@@ -63,7 +62,7 @@ fn rewrite_pairs_one_line(
     let mut prefix_width = 0usize;
 
     let s = list.op.as_str();
-    for (_, rewrite, comments) in &list.prefix {
+    for (_, rewrite) in &list.prefix {
         if let Ok(rewrite) = rewrite {
             if !is_single_line(rewrite) {
                 return None;
@@ -74,19 +73,10 @@ fn rewrite_pairs_one_line(
                 return None;
             }
             result.push_str(rewrite);
-            if let Some(comments) = comments {
-                let start = result.len();
-                let used = shape.used_width().saturating_add(prefix_width);
-                if comments.append(&mut result, context, shape, used, None).is_err() {
-                    return None;
-                }
-                prefix_width = prefix_width.saturating_add(first_line_width(result.get(start..)?));
-            } else {
-                result.push(' ');
-                result.push_str(s);
-                result.push(' ');
-                prefix_width = prefix_width.saturating_add(s.len() + 2);
-            }
+            result.push(' ');
+            result.push_str(s);
+            result.push(' ');
+            prefix_width = prefix_width.saturating_add(s.len() + 2);
         } else {
             return None;
         }
@@ -140,26 +130,15 @@ fn rewrite_pairs_multiline(
 
     let last_rw = list.rewrite_nested(list.last, context, shape);
     let mut operands = list.prefix;
-    operands.push((list.last, last_rw, None));
+    operands.push((list.last, last_rw));
     let (first, rest) = operands.split_first().unknown_error()?;
     result.push_str(first.1.as_ref().map_err(|&err| err)?);
 
     let s = list.op.as_str();
-    for ((_, _, comments), (e, default_rw, _)) in operands.iter().zip(rest) {
-        if let Some(comments) = comments {
-            let rhs = default_rw.as_ref().map_err(|&err| err)?;
-            let used = crate::utils::last_line_used_width(
-                &result, shape.used_width(), context.config.tab_spaces(),
-            );
-            comments.append(&mut result, context, nested_shape, used, Some((&indent_str, rhs)))?;
-            result.push_str(rhs);
-            continue;
-        }
-        // Keep each pipeline stage aligned even after a short receiver.
-        if list.op != ast::BinOpKind::Pipe
-            && crate::utils::last_line_used_width(
-                &result, shape.used_width(), context.config.tab_spaces(),
-            ) <= nested_shape.used_width()
+    for (e, default_rw) in rest {
+        if crate::utils::last_line_used_width(
+            &result, shape.used_width(), context.config.tab_spaces(),
+        ) <= nested_shape.used_width()
         {
             // We must snuggle the next line onto the previous line to avoid an orphan.
             if let Some(line_shape) =
@@ -283,63 +262,8 @@ where
     ))
 }
 
-// The gaps belong to the outgoing pipe of the operand on its left.
-struct PipeComments {
-    before: Span,
-    after: Span,
-}
-
-impl PipeComments {
-    fn append(
-        &self,
-        result: &mut String,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-        used: usize,
-        multiline: Option<(&str, &str)>,
-    ) -> Result<(), RewriteError> {
-        let gap = |result: &mut String, span, place, used: usize| -> Result<(), RewriteError> {
-            let comment = recover_missing_comment_in_span(span, shape, context, used)?;
-            result.push_str(&comment);
-            // A block comment can be followed by a line comment in the same gap.
-            let must_break = comment.contains('\n')
-                || CharClasses::new(comment.chars())
-                    .last()
-                    .is_some_and(|(kind, _)| kind.inside_comment());
-            if let Some((indent, rhs)) = multiline {
-                let next = match place {
-                    SeparatorPlace::Front => "|>",
-                    SeparatorPlace::Back => rhs,
-                };
-                let width = used
-                    .saturating_add(first_line_width(&comment))
-                    .saturating_add(1)
-                    .saturating_add(first_line_width(next));
-                if must_break
-                    || context.config.binop_separator() == place
-                    || width > shape.used_width().saturating_add(shape.width)
-                {
-                    result.push_str(indent);
-                    return Ok(());
-                }
-            } else if must_break {
-                return Err(RewriteError::Unknown);
-            }
-            result.push(' ');
-            Ok(())
-        };
-        let start = result.len();
-        gap(result, self.before, SeparatorPlace::Front, used)?;
-        result.push_str("|>");
-        let used = crate::utils::last_line_used_width(
-            result.get(start..).unknown_error()?, used, context.config.tab_spaces(),
-        );
-        gap(result, self.after, SeparatorPlace::Back, used)
-    }
-}
-
 struct PairList<'a> {
-    prefix: Vec<(&'a ast::Expr, RewriteResult, Option<PipeComments>)>,
+    prefix: Vec<(&'a ast::Expr, RewriteResult)>,
     // The inline layout rewrites this operand with the actual remaining
     // width. Avoid recursively trying both layouts at every level of a RHS.
     last: &'a ast::Expr,
@@ -373,7 +297,7 @@ fn is_ident_or_bool_lit(expr: &ast::Expr) -> bool {
 impl<'a> PairList<'a> {
     fn contains_let(&self) -> bool {
         matches!(self.last.kind, ast::ExprKind::Let(..))
-            || self.prefix.iter().any(|(expr, _, _)| matches!(expr.kind, ast::ExprKind::Let(..)))
+            || self.prefix.iter().any(|(expr, _)| matches!(expr.kind, ast::ExprKind::Let(..)))
     }
 
     fn can_rewrite_let_chain_single_line(&self) -> bool {
@@ -417,17 +341,7 @@ impl<'a> PairList<'a> {
             let node = list.last;
             match node.kind {
                 ast::ExprKind::Binary(op, ref lhs, ref rhs) if op.node == top_op => {
-                    let comments = if top_op == ast::BinOpKind::Pipe
-                        && contains_comment(context.snippet(lhs.span.between(rhs.span())))
-                    {
-                        Some(PipeComments {
-                            before: lhs.span.between(op.span),
-                            after: op.span.between(rhs.span()),
-                        })
-                    } else {
-                        None
-                    };
-                    stack.push((rhs.as_ref(), comments));
+                    stack.push(rhs.as_ref());
                     list.last = lhs;
                 }
                 E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..) | E::Tup(..)
@@ -441,7 +355,7 @@ impl<'a> PairList<'a> {
                 | E::Paren(..) | E::Try(..) | E::Yield(..) | E::Yeet(..) | E::Become(..)
                 | E::IncludedBytes(..) | E::FormatArgs(..) | E::UnsafeBinderCast(..)
                 | E::GcaMacro(..) | E::Err(..) | E::Dummy => {
-                    let Some((rhs, comments)) = stack.pop() else {
+                    let Some(rhs) = stack.pop() else {
                         break;
                     };
                     let rw = if list.prefix.is_empty() {
@@ -449,7 +363,7 @@ impl<'a> PairList<'a> {
                     } else {
                         list.rewrite_nested(node, context, shape)
                     };
-                    list.prefix.push((node, rw, comments));
+                    list.prefix.push((node, rw));
                     list.last = rhs;
                 }
             }
@@ -462,25 +376,6 @@ impl<'a> PairList<'a> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn pipeline_wraps_at_display_width() {
-        let input = "éééééééééééé|>f()|>g()";
-        let inline = "éééééééééééé |> f() |> g()";
-        let wrapped = "éééééééééééé\n    |> f()\n    |> g()";
-        // The enclosing function adds one level of indentation.
-        let width = 4 + crate::utils::first_line_width(inline);
-        for (limit, expected) in [(width, inline), (width - 1, wrapped)] {
-            let mut config = crate::Config::default();
-            config.set().max_width(limit);
-            for src in [input, expected] {
-                let Some(out) = crate::format_code_block(src, &config, false) else {
-                    panic!("pipeline fits");
-                };
-                assert_eq!(out.snippet, expected);
-            }
-        }
-    }
-
-    #[test]
     fn nested_right_operands_fit_inline() {
         let mut config = crate::Config::default();
         config.set().max_width(160);
@@ -489,17 +384,5 @@ mod tests {
             panic!("sum fits");
         };
         assert_eq!(out.snippet, src);
-    }
-
-    #[test]
-    fn failed_pipeline_layout_preserves_every_stage() {
-        let mut config = crate::Config::default();
-        config.set().max_width(10);
-        let src = format!("fn f() {{ x{} }}", "|>f()".repeat(128));
-        let Some(out) = crate::format_snippet(&src, &config, false) else {
-            panic!("pipeline parses");
-        };
-        assert_eq!(out.snippet.matches("|>").count(), 128);
-        assert_eq!(out.snippet.matches("f()").count(), 129);
     }
 }

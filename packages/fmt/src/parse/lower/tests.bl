@@ -139,7 +139,7 @@ fn formatted_twice(src: &str, width: usize) -> String {
 
 #[test]
 fn chain_spans_share_the_receiver_start_but_not_the_rhs() {
-    let src = "源.read().match{} /* keep */ |> f(a) |> g(b)";
+    let src = "源.read().match{} /* keep */ + f(a) + g(b)";
     let base = BytePos(37);
     let edition = Edition::Edition2024;
     let stream = ok(lexer::lex_token_trees(src, base, edition, StripTokens::Nothing));
@@ -154,10 +154,10 @@ fn chain_spans_share_the_receiver_start_but_not_the_rhs() {
     let mut link = &*root;
     for rhs in ["g(b)", "f(a)"] {
         let ast::ExprKind::Binary(_, left, right) = &link.kind else {
-            panic!("expected a pipe");
+            panic!("expected a sum");
         };
         let Some(start) = src.find(rhs) else {
-            panic!("missing pipe stage {rhs}");
+            panic!("missing operand {rhs}");
         };
         assert_eq!(Some(right.span.lo()), base.checked_add(start));
         assert_eq!(Some(right.span.hi()), base.checked_add(start + rhs.len()));
@@ -247,7 +247,7 @@ fn effect_rows_use_slashes_on_functions_and_function_pointers() {
 
 #[test]
 fn excessive_chains_and_delimiters_are_refused_before_lowering() {
-    for suffix in [".read()", ".match{}", " |> f()"] {
+    for suffix in [".read()", ".match{}"] {
         let src = format!("fn f() {{ x{} }}", suffix.repeat(600));
         assert!(lowered(&src).is_err(), "accepted excessive {suffix} nesting");
     }
@@ -256,27 +256,7 @@ fn excessive_chains_and_delimiters_are_refused_before_lowering() {
 }
 
 #[test]
-fn short_pipes_preserve_arguments_and_grouping() {
-    for (src, want) in [
-        ("x|>f(a)", "x |> f(a)"),
-        ("x|>f(a,_)", "x |> f(a, _)"),
-        ("x|>f(a)|>g(b)", "x |> f(a) |> g(b)"),
-        ("(x|>f(a))+y", "(x |> f(a)) + y"),
-        ("x||y|>f(_)", "x || y |> f(_)"),
-    ] {
-        assert_eq!(formatted_twice(src, 100), want);
-    }
-}
-
-#[test]
-fn long_pipes_break_before_each_operator() {
-    assert_eq!(
-        formatted_twice("input_records|>normalize(config,_)|>summarize(key)", 36),
-        "input_records\n    |> normalize(config, _)\n    |> summarize(key)",
-    );
-    let matched = formatted_twice("input_records|>normalize(config,_)|>match{_=>y}", 36);
-    assert!(matched.contains("\n    |> match {"), "{matched}");
-    assert!(matched.contains("_ => y,"), "{matched}");
+fn long_postfix_match_breaks_before_the_dot() {
     assert_eq!(
         formatted_twice("input_records_from_cache.match{_=>y}", 32),
         "input_records_from_cache\n    .match {\n        _ => y,\n    }",
@@ -284,36 +264,22 @@ fn long_pipes_break_before_each_operator() {
 }
 
 #[test]
-fn pipes_and_match_headers_keep_comments_on_each_side_of_the_operator() {
-    for (src, want) in [
-        ("x/* a */|>/* b */f(a,_)", "x /* a */ |> /* b */ f(a, _)"),
-        ("x/* a */./* b */match{}", "x /* a */ . /* b */ match {}"),
-        ("x/* a */|>/* b */match{}", "x /* a */ |> /* b */ match {}"),
-    ] {
-        assert_eq!(formatted_twice(src, 100), want);
-    }
-
-    for (src, want) in [
-        ("x|>f(a)// left\n|>// right\ng(b,_)", "x |> f(a) // left |> // right g(b, _)"),
-        ("x// left\n.// right\nmatch{}", "x // left . // right match {}"),
-        ("x// left\n|>// right\nmatch{}", "x // left |> // right match {}"),
-    ] {
-        let formatted = formatted_twice(src, 36);
-        assert!(formatted.contains("// left\n"), "{formatted}");
-        assert!(formatted.contains("// right\n"), "{formatted}");
-        assert_eq!(formatted.split_whitespace().collect::<Vec<_>>().join(" "), want);
-    }
+fn match_headers_keep_comments_on_each_side_of_the_operator() {
+    assert_eq!(
+        formatted_twice("x/* a */./* b */match{}", 100),
+        "x /* a */ . /* b */ match {}",
+    );
+    let formatted = formatted_twice("x// left\n.// right\nmatch{}", 36);
+    assert!(formatted.contains("// left\n"), "{formatted}");
+    assert!(formatted.contains("// right\n"), "{formatted}");
+    assert_eq!(formatted.split_whitespace().collect::<Vec<_>>().join(" "), "x // left . // right match {}");
 }
 
 #[test]
 fn empty_matches_reserve_the_statement_semicolon() {
     // The enclosing main block adds four columns. Only the semicolon overflows.
-    for (src, header, want) in [
-        ("input_records.match{};", "input_records.match {}", "input_records\n    .match {};"),
-        ("input_records|>match{};", "input_records |> match {}", "input_records\n    |> match {};"),
-    ] {
-        assert_eq!(formatted_twice(src, 4 + header.len()), want);
-    }
+    let width = 4 + "input_records.match {}".len();
+    assert_eq!(formatted_twice("input_records.match{};", width), "input_records\n    .match {};");
 }
 
 #[test]
@@ -321,11 +287,7 @@ fn match_headers_preserve_the_scrutinee_position() {
     for (src, want) in [
         ("match x{}", "match x {}"),
         ("x.match{}", "x.match {}"),
-        ("x|>match{}", "x |> match {}"),
         ("x.match{_=>y}", "x.match {\n    _ => y,\n}"),
-        ("x|>match{_=>y}", "x |> match {\n    _ => y,\n}"),
-        ("x|>f(a)|>match{_=>y}", "x |> f(a) |> match {\n    _ => y,\n}"),
-        ("(x|>f(a)).match{}", "(x |> f(a)).match {}"),
         ("(return x).match{}", "(return x).match {}"),
         ("(x+y).match{}", "(x + y).match {}"),
         ("x.match{}.match{_=>y}", "x.match {}.match {\n    _ => y,\n}"),
@@ -347,12 +309,6 @@ fn match_chains_keep_suffixes_and_comments() {
     assert!(nested.starts_with("x.match {\n    _ =>"));
     assert!(nested.contains("y.match {"));
     assert!(nested.contains("_ => z,"));
-    for src in [
-        "x /* keep */ |> f(a, _)",
-        "x /* keep */ .match { _ => y }",
-        "x |> match { /* keep */ _ => y }",
-    ] {
-        let formatted = formatted_twice(src, 100);
-        assert_eq!(formatted.matches("/* keep */").count(), 1, "{formatted}");
-    }
+    let formatted = formatted_twice("x /* keep */ .match { _ => y }", 100);
+    assert_eq!(formatted.matches("/* keep */").count(), 1, "{formatted}");
 }

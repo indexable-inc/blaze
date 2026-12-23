@@ -167,7 +167,7 @@ impl Edition {
     /// `#[blaze::nonblocking]`, `#[blaze::expect(..)]` and `! {..}`.
     /// They drop inferred enum variants (`.Variant`), Elvis (`?:`) and string
     /// interpolation (`f"..."`). They retain macro-free `bstd::fmt::format` and
-    /// `println`, the `|>` pipe and postfix `.match`.
+    /// `println` and postfix `.match`.
     ///
     /// `bstd::Vec`, `bstd::Box` and `bstd::Soa` form the single container family
     /// replacing `ABox`, `CapVec`, `blaze_own::Vec<T, A>` and `LinearGuard`.

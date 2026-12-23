@@ -5945,11 +5945,6 @@ impl<'t> MatchExpr<'t> {
     }
 
     #[inline]
-    pub fn pipe_gt_token(self) -> Option<Token<'t>> {
-        support::token(self.syntax, SyntaxKind::PIPE_GT)
-    }
-
-    #[inline]
     pub fn match_token(self) -> Option<Token<'t>> {
         support::token(self.syntax, SyntaxKind::MATCH_KW)
     }

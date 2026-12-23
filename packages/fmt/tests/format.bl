@@ -110,13 +110,12 @@ fn a_syntax_error_is_refused() {
 }
 
 #[test]
-fn unsupported_blaze_nodes_and_incomplete_pipes_emit_no_partial_file() {
+fn unsupported_blaze_nodes_emit_no_partial_file() {
     for item in [
         "comptime fn Pair(T: type, U: type) -> type { T }",
         "fn f() using alloc: Alloc {}",
         "fn f() { inline for x in r { g(x); } }",
         "machine Conn { #[entry] state Idle { on Close => Closed, } state Closed; }",
-        "fn f() { x |> }",
         "fn f() { x ?: y }",
         "fn f() { f\"hello\" }",
         "fn f() { .Variant }",
@@ -131,7 +130,6 @@ fn unsupported_blaze_nodes_and_incomplete_pipes_emit_no_partial_file() {
 fn match_headers_keep_comments_before_the_open_brace() {
     for (src, header) in [
         ("x.match/* { α */{_=>y}", "x.match /* { α */ {"),
-        ("x|>match// note\n{}", "x |> match // note\n    {}"),
         ("match x/* keep */{_=>y}", "match x /* keep */ {"),
     ] {
         let (out, refused) = format(&format!("fn f(){{{src}}}\n"), &[]);

@@ -92,7 +92,7 @@ fn unicode_diacritics_ligatures_greek_cyrillic_and_cjk_folding() {
 
 #[test]
 fn blaze_operators_separate_search_terms_without_shifting_offsets() {
-    let source = "pub comptime fn shape()->type { input|>resolve.match {} }";
+    let source = "pub comptime fn shape()->type { input.resolve().match {} }";
     let mut expected = ["pub", "comptime", "fn", "shape", "type", "input", "resolve", "match"]
         .into_iter();
     for_each_token(source, |term, start, end, _| {

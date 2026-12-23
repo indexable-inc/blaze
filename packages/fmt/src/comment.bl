@@ -1068,7 +1068,7 @@ pub(crate) fn recover_missing_comment_in_span(
 
 #[test]
 fn unicode_match_comments_fit_at_the_column_limit() {
-    for src in ["x /* αααα */ |> match {}", "x.match /* αααα */ {}"] {
+    for src in ["x /* αααα */ .match {}", "x.match /* αααα */ {}"] {
         let mut config = Config::default();
         let width = unicode_str_width(src) + config.tab_spaces();
         config.set().max_width(width);

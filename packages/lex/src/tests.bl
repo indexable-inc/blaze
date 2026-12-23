@@ -447,7 +447,7 @@ fn token_spans_match_at_every_word_offset() -> Result<(), Broke> {
             let pad = ";".repeat(offset);
             let text = format!(
                 "{pad}{run}é漢_9{run};{spaces}\t\u{2028}{spaces}\r\n\
-                 x.match {{ _ => 0 }} |> f(_); x | > y;\
+                 x.match {{ _ => 0 }}.f(); x | > y;\
                  //{run}🦀\r\n/*{run}/*é*/{run}*/ //{run}\n\
                  \"{run}\\\"{run}🦀\"é{run}; 'é' 'a{run} 'r#é; \
                  0b{separators}; 0o{separators}7; 1e+{separators}; 1e-{separators}9f32"

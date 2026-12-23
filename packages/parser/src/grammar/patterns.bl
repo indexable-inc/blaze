@@ -7,7 +7,7 @@ use crate::SyntaxKind::{
     CONST_BLOCK_PAT, CONST_KW, DEREF_KW, DEREF_PAT, DOT, DOT2, DOT2EQ, DOT3, EOF, EQ, ERROR,
     FLOAT_NUMBER, GUARD_PAT, IDENT, IDENT_PAT, IF_KW, INT_NUMBER, LET_KW, LITERAL_PAT, LOOP_KW,
     LTEQ, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MACRO_CALL, MACRO_PAT, MATCH_GUARD, MATCH_KW, MINUS,
-    MUT_KW, NEQ, NOT_NULL, NULL_KW, OR_PAT, PAREN_PAT, PATH_PAT, PIN_KW, PIPE, PIPE2, PIPEEQ, PIPE_GT,
+    MUT_KW, NEQ, NOT_NULL, NULL_KW, OR_PAT, PAREN_PAT, PATH_PAT, PIN_KW, PIPE, PIPE2, PIPEEQ,
     POUND, RANGE_PAT, RECORD_PAT, RECORD_PAT_FIELD, RECORD_PAT_FIELD_LIST, REF_KW, REF_PAT,
     REGEX_PAT, REGEX_STRING, REST_PAT, R_BRACK, R_CURLY, R_PAREN, SHLEQ, SLICE_PAT, STRING, TUPLE_PAT,
     TUPLE_STRUCT_PAT, UNDERSCORE, WHERE_KW, WHILE_KW, WILDCARD_PAT,
@@ -120,7 +120,7 @@ fn pattern_list<S: Sink>(
 ) -> Option<CompletedMarker> {
     let in_expr = matches!(context, PatternContext::IsExpr | PatternContext::IsCondition);
     let at_bar = |p: &Parser<'_, S>| {
-        p.at(PIPE) && !(in_expr && (p.at(PIPE2) || p.at(PIPEEQ) || p.at(PIPE_GT)))
+        p.at(PIPE) && !(in_expr && (p.at(PIPE2) || p.at(PIPEEQ)))
     };
     let m = p.start();
     let has_leading_pipe = at_bar(p) && p.eat(PIPE);

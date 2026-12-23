@@ -878,17 +878,12 @@ fn strings_parse_formats_and_builtins() {
 fn rust_operators_reach_the_host_as_one_cell() {
     let mut host = FakeHost::new();
     for code in [
-        "x |> f(_, 2) |> g",
-        "x |> f.match { Some(v) => v, None => 0 }",
-        "x.match { a => a } |> g",
-        "x\n  |> f\n  |> g",
-        "(x |> Some)\n  .match { Some(n) => n, None => 0 }",
-        "(x |> f(_, 2)).match\n {\n v => v,\n }",
-        "x |> // first stage\n match\n { v => v }",
+        "Some(x)\n  .match { Some(n) => n, None => 0 }",
+        "x.f(2).match\n {\n v => v,\n }",
         "x.match { a => a.match { v => v } };",
-        r##"r#" } |> .match "# |> f"##,
-        r"('\\', '{', '\'', '}') /* { /* |> */ } */ |> f",
-        "x |> f(\n [1, 2], // )\n 3)",
+        r##"r#" } .match "#.f()"##,
+        r"('\\', '{', '\'', '}') /* { /* .match */ } */.f()",
+        "x.f(\n [1, 2], // )\n 3)",
         "comptime fn Partial(comptime T: Type)\n -> Type // body follows\n { T }",
         "comptime // modifier\n fn Partial(T: Type) -> Type\n { T }",
         "comptime\n // modifier\n /* nested /* note */ */ fn Id(T: type) -> type\n { T }",
@@ -918,7 +913,7 @@ fn comptime_header_waits_for_body_without_swallowing_the_next_command() {
     for src in [
         ":rs comptime fn", ":rs comptime fn Partial(", ":rs comptime fn(T: type)",
         ":rs comptime fn Partial(T: Type) ->", ":rs comptime fn Partial(T: Type) -> Type /* { */",
-        ":rs comptime fn Partial(T: Type) -> Type\n { T |> f.match { x =>",
+        ":rs comptime fn Partial(T: Type) -> Type\n { T.f().match { x =>",
     ] {
         assert!(is_incomplete(src), "{src}");
         assert_eq!(err(crate::lex::tokenize(src, alloc())).kind, ErrorKind::Lex);
@@ -968,11 +963,11 @@ fn malformed_rust_reply_preserves_history_and_next_cell_recovers() {
 fn shorthand_continuation_stops_before_the_next_shell_command() {
     use crate::lex::TokKind;
 
-    for src in [":rs x |>", ":rs x |> /* ... */", ":rs x |> match", ":rs x.match", ":rs x.match {"] {
+    for src in [":rs x.match", ":rs x.match {"] {
         assert!(is_incomplete(src), "{src}");
     }
     for src in [
-        r#":rs "|>""#, ":rs x // |>", ":rs |x| x > 0", ":rs x.matches()",
+        r#":rs ".match""#, ":rs x // .match", ":rs |x| x > 0", ":rs x.matches()",
         ":rs x.match_foo()", ":rs x /* .match */", ":rs x | y > 0",
     ] {
         assert!(!is_incomplete(src), "{src}");
@@ -1009,14 +1004,14 @@ fn shorthand_continuation_stops_before_the_next_shell_command() {
                 && pair[1].span == err.span
         }), "{src}");
     }
-    for src in [":rs x // |>\recho 1", ":rs x\n.match.name", ":rs x\n.match_foo"] {
+    for src in [":rs x // .match\recho 1", ":rs x\n.match.name", ":rs x\n.match_foo"] {
         let tokens = ok(crate::lex::tokenize(src, alloc()));
         assert!(matches!(&tokens.as_slice()[1].kind, TokKind::Newline), "{src}");
     }
-    let src = ":rs x |>\n f\necho 1 | where $it > 0";
+    let src = ":rs x.match\n {}\necho 1 | where $it > 0";
     let tokens = ok(crate::lex::tokenize(src, alloc()));
     let tokens = tokens.as_slice();
-    assert!(matches!(&tokens[0].kind, TokKind::RustCell(code) if code.as_str() == "x |>\n f"));
+    assert!(matches!(&tokens[0].kind, TokKind::RustCell(code) if code.as_str() == "x.match\n {}"));
     assert!(matches!(&tokens[1].kind, TokKind::Newline));
     assert_eq!(tokens.iter().filter(|t| matches!(&t.kind, TokKind::Pipe)).count(), 1);
     assert_eq!(tokens.iter().filter(|t| matches!(&t.kind, TokKind::Gt)).count(), 1);

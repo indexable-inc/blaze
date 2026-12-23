@@ -1156,7 +1156,7 @@ fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
                 if let Some(next) = src.get(i..).map(str::trim_start).filter(|s| {
                     // A shell field path such as `.match.name` is a separate command.
                     (after_comptime && starts_rust_keyword(s, "fn"))
-                        || s.starts_with("|>") || s.strip_prefix(".match").is_some_and(|rest| {
+                        || s.strip_prefix(".match").is_some_and(|rest| {
                         let rest = rest.trim_start();
                         rest.is_empty() || rest.starts_with('{')
                             || rest.starts_with("//") || rest.starts_with("/*")
@@ -1233,14 +1233,7 @@ fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
                     continue;
                 }
             }
-            if b == b'|' && bytes.get(i + 1) == Some(&b'>') {
-                needs_rhs = true;
-                after_dot = false;
-                i += 2;
-                continue;
-            }
-            // A pipe can also supply the scrutinee directly: `x |> match { ... }`.
-            if (after_dot || needs_rhs) && src.get(i..).is_some_and(|s| starts_rust_keyword(s, "match")) {
+            if after_dot && src.get(i..).is_some_and(|s| starts_rust_keyword(s, "match")) {
                 needs_rhs = true;
                 after_dot = false;
                 i += 5;
@@ -1394,7 +1387,7 @@ fn scan_rust_cell(src: &str, start: RustStart) -> RustBlockScan {
 /// in the interactive shell editor:
 /// - unclosed `{`, `[`, or `(`,
 /// - unclosed `"..."`, `'...'`, `r#'...'#`, or `rust { ... }`,
-/// - unfinished `:rs` delimiters, `comptime fn` headers, `|>` or postfix `.match`,
+/// - unfinished `:rs` delimiters, `comptime fn` headers or postfix `.match`,
 /// - or ends with a trailing `|` or `\` (ignoring trailing spaces/tabs/comments).
 pub fn is_incomplete(src: &str) -> bool {
     // Once full, the editor must submit the input so the lexer can diagnose it.

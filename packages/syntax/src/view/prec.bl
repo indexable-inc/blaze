@@ -48,7 +48,6 @@ impl<'t> Expr<'t> {
             Expr::RangeExpr(..) => ExprPrecedence::Range,
 
             Expr::BinExpr(e) => binary_precedence(e.op_kind()).0,
-            Expr::MatchExpr(e) if e.pipe_gt_token().is_some() => ExprPrecedence::Pipe,
             Expr::MatchExpr(e) if e.is_postfix() => ExprPrecedence::Postfix,
             Expr::CastExpr(_) => ExprPrecedence::Cast,
 
@@ -104,7 +103,6 @@ impl<'t> Expr<'t> {
             RangeExpr(_) => (5, 5),
 
             BinExpr(e) => binary_precedence(e.op_kind()).1,
-            MatchExpr(e) if e.pipe_gt_token().is_some() => binary_precedence(Some(BinaryOp::Pipe)).1,
             MatchExpr(e) if e.is_postfix() => (33, 0),
 
             CastExpr(_) => (29, 30),
@@ -407,7 +405,7 @@ impl<'t> Expr<'t> {
                 && self.is_ordered_before_parent_in_place_of(parent, place_of);
         }
 
-        // Keep parens when a ret-like expr is followed by `||`, `|>` or `&&`.
+        // Keep parens when a ret-like expr is followed by `||` or `&&`.
         // A leading bar can start a closure in the jump's operand.
         // For `&&`, we avoid introducing `<ret-like> && <expr>` into a binary chain.
 
@@ -415,7 +413,7 @@ impl<'t> Expr<'t> {
             .and_then(next_token_of)
             .map(|token| token.kind());
         if self.precedence() == ExprPrecedence::Jump
-            && matches!(next_kind(), Some(SyntaxKind::PIPE2 | SyntaxKind::PIPE_GT | SyntaxKind::AMP2))
+            && matches!(next_kind(), Some(SyntaxKind::PIPE2 | SyntaxKind::AMP2))
         {
             return true;
         }
@@ -520,7 +518,7 @@ impl<'t> Expr<'t> {
                 CastExpr(e) => e.as_token(),
                 FieldExpr(e) => e.dot_token(),
                 AwaitExpr(e) => e.dot_token(),
-                MatchExpr(e) => e.dot_token().or_else(|| e.pipe_gt_token()),
+                MatchExpr(e) => e.dot_token(),
                 BreakExpr(e) => e.break_token(),
                 CallExpr(e) => e.arg_list().and_then(|args| args.l_paren_token()),
                 ClosureExpr(e) => e.param_list().and_then(|params| params.l_paren_token()),

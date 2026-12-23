@@ -45,16 +45,6 @@ from similarly spelled items would let a new dependency change old code.
 Even a public signature can omit a fact if callers can ask for it and the
 compiler can track which callers depend on its value.
 
-## Pipes and postfix match
-
-Evaluate the input once before each stage. Bind it to a fresh temporary
-if substitution could reorder effects or change a local read.
-
-- `x |> f` calls `f(x)`. `x |> f(a)` calls `f(x, a)` and `x |> obj.m(a)` calls `obj.m(x, a)`.
-- `x |> f(a, _)` calls `f(a, x)`. Reject nested and repeated placeholders.
-- Postfix match binds tighter than a pipe. Match the whole result with
-  `(x |> f(a, _)).match { ... }`.
-
 ## The changes
 
 The [2027 ownership rules](look-change-keep.md) make the caller's intent visible.

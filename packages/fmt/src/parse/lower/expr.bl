@@ -265,8 +265,6 @@ impl Lower<'_> {
                 let keyword = self.tsp(token);
                 let kind = if let Some(dot) = m.dot_token() {
                     ast::MatchKind::Postfix { op: self.tsp(dot), keyword }
-                } else if let Some(pipe) = m.pipe_gt_token() {
-                    ast::MatchKind::Pipe { op: self.tsp(pipe), keyword }
                 } else {
                     ast::MatchKind::Prefix
                 };
@@ -336,7 +334,7 @@ impl Lower<'_> {
                         Spanned { node: assign_op(a), span: op_span }, lhs, rhs,
                     ),
                     ra::BinaryOp::ArithOp(_) | ra::BinaryOp::CmpOp(_)
-                    | ra::BinaryOp::LogicOp(_) | ra::BinaryOp::Pipe => {
+                    | ra::BinaryOp::LogicOp(_) => {
                         let Some(node) = bin_op(op) else {
                             return self.expr_err(span);
                         };
@@ -1022,7 +1020,7 @@ pub(super) fn range_op(node: ra::Node<'_>) -> Option<ra::Token<'_>> {
 
 fn bin_op(op: ra::BinaryOp) -> Option<ast::BinOpKind> {
     use ast::BinOpKind::{
-        Add, And, BitAnd, BitOr, BitXor, Div, Eq, Ge, Gt, Le, Lt, Mul, Ne, Or, Pipe, Rem, Shl,
+        Add, And, BitAnd, BitOr, BitXor, Div, Eq, Ge, Gt, Le, Lt, Mul, Ne, Or, Rem, Shl,
         Shr, Sub,
     };
     use ra::{ArithOp, BinaryOp, CmpOp, LogicOp, Ordering};
@@ -1045,7 +1043,6 @@ fn bin_op(op: ra::BinaryOp) -> Option<ast::BinOpKind> {
         BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Less, strict: false }) => Le,
         BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Greater, strict: true }) => Gt,
         BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Greater, strict: false }) => Ge,
-        BinaryOp::Pipe => Pipe,
         BinaryOp::Assignment { .. } | BinaryOp::Coalesce => return None,
     })
 }

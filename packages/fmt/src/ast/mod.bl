@@ -968,8 +968,6 @@ pub enum BorrowKind {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BinOpKind {
-    /// Left-associative pipeline, between ranges and logical OR.
-    Pipe,
     /// The `+` operator (addition)
     Add,
     /// The `-` operator (subtraction)
@@ -1011,7 +1009,6 @@ pub enum BinOpKind {
 impl BinOpKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Pipe => "|>",
             Self::Add => "+",
             Self::Sub => "-",
             Self::Mul => "*",
@@ -1040,7 +1037,7 @@ impl BinOpKind {
     pub fn is_comparison(self) -> bool {
         match self {
             Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge => true,
-            Self::Pipe | Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::And
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::And
             | Self::Or | Self::BitXor | Self::BitAnd | Self::BitOr | Self::Shl | Self::Shr => false,
         }
     }
@@ -2058,8 +2055,6 @@ pub enum MatchKind {
     Prefix,
     /// expr.match { ... }
     Postfix { op: Span, keyword: Span },
-    /// expr |> match { ... }
-    Pipe { op: Span, keyword: Span },
 }
 
 /// The kind of yield expression
