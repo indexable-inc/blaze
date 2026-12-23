@@ -3392,3 +3392,21 @@ fn traceDrops(a: A, ts: ty.Types, body: @import("../flow/graph.zig").Body) !@imp
     try flow.validate(&out);
     return out;
 }
+
+test "rust.flow variadic cursor lives only for this invocation" {
+    const list = " #[lang=\"va_list\"] struct VaList<'a>(&'a u8); ";
+    for ([_][]const u8{
+        "unsafe extern \"C\" fn f(n:i32, mut a: ...) -> i32 { let _x=&mut a; n }",
+        "unsafe extern \"C\" fn f(n:i32, ...) -> i32 { n }",
+        "unsafe extern \"C\" fn f(n:i32, a: ...) -> VaList<'static> { a }",
+    }, 0..) |src, i| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(@import("../mod.zig").names.Symbols);
+        try symbols.init(a);
+        const ts = try types(a);
+        const result = try outcome(false, a, ts, symbols, try std.mem.concat(a, u8, &.{src, list}));
+        if (i == 2) try t.expect(result == .fault) else try t.expect(result == .accepted);
+    }
+}

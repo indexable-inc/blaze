@@ -2664,7 +2664,11 @@ pub fn Constraints(comptime Q: type) type {
                     if (s.coroutine != null) continue :sw .closure;
                     const sig = try s.q.signature(owner);
                     const tys = s.ts.items(s.ts.get(try s.declared(sig.sig, .unknown)).sig.tys);
-                    if (tys.len != params.len + 1) return error.GapRegionSignature;
+                    const fixed = tys.len - 1;
+                    const variadic = s.ts.get(sig.sig).sig.flags.variadic;
+                    if (fixed + @as(usize, @intFromBool(variadic)) != params.len) return error.GapRegionSignature;
+                    // The incoming va_list belongs to this invocation and cannot escape.
+                    if (variadic) try s.distinct(params[fixed]);
                     for (tys) |t| {
                         try s.implied(t.term(), 0);
                         var inner = t.term();
@@ -2678,9 +2682,9 @@ pub fn Constraints(comptime Q: type) type {
                     if (s.ts.flags(sig.sig).has_alias)
                         try s.implied(s.ts.get(try fold.open(s.ts, try fold.subst(s.ts, sig.sig, s.generic), s.late)).sig.tys, 0);
                     try s.settle();
-                    for (tys[0..params.len], params) |x, y| try s.equate(x.term(), y);
+                    for (tys[0..fixed], params[0..fixed]) |x, y| try s.equate(x.term(), y);
                     s.out = .returned;
-                    try s.sub(ret, tys[params.len].term());
+                    try s.sub(ret, tys[fixed].term());
                 },
                 .closure => {
                     // The language hands what fails here to the enclosing body.
@@ -2913,6 +2917,14 @@ pub fn Constraints(comptime Q: type) type {
                 s.at = block.origin;
                 switch (block.terminator) {
                     .call => |v| try s.call(v.callee, s.b.operands[v.args.start..][0..v.args.len], v.dest),
+                    .drop => |v| if (v.with) |w| {
+                        // The erased impl lookup could not compare the two brands.
+                        if (w == .call and w.call.linked) {
+                            const tr = s.q.lang(.drop_with) orelse return error.GapTeardownBrand;
+                            const args = try s.ts.list(&.{ .of(.ty, try s.place(v.place)), .of(.ty, try s.place(w.call.context)) });
+                            _ = try s.select(tr, args, 0) orelse return error.GapTeardownBrand;
+                        }
+                    },
                     .tail_call => |v| try s.call(v.callee, s.b.operands[v.args.start..][0..v.args.len], .of(.ret)),
                     .yield => |v| {
                         try s.sub(try s.operand(v.value), s.yielded);
@@ -2925,7 +2937,7 @@ pub fn Constraints(comptime Q: type) type {
                     .switch_int => |v| if (v.value == .constant) {
                         _ = try s.operand(v.value);
                     },
-                    .goto, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .assert, .drop, .false_edge, .false_unwind => {},
+                    .goto, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .assert, .false_edge, .false_unwind => {},
                 }
             }
         }

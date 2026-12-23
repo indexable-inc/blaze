@@ -272,7 +272,7 @@ pub const Queue = struct {
     const keeps: reads.Keeps = .{
         .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "solve_cache", "validity" },
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
-        .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_names", "unwinding" },
+        .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_ids", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
         .nothing = &.{ "a", "ahead", "arena", "asks", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
@@ -318,6 +318,7 @@ pub const Queue = struct {
     proof_cache: types.solve.Cache = .{},
     /// What each `impl Trait` of a trait's method is. See `hidden.zig`.
     hidden: IdMap(T, T) = .empty,
+    type_ids: IdMap(u128, T) = .empty,
     type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
     /// What `represent` answered lately. A program has more types than are worth a table: the instances with one list
@@ -481,6 +482,11 @@ pub const Queue = struct {
             return p.queue.frozen(t);
         }
 
+        fn reflect(context: *anyopaque, request: code.calls.intrinsics.Reflection) anyerror!code.calls.intrinsics.Reflection.Answer {
+            const p: *Program = @ptrCast(@alignCast(context));
+            return @import("reflection.zig").query(p.queue, request);
+        }
+
         /// A body is made once and runs for many constants, so what it calls is a part of it.
         fn enters(context: *anyopaque, from: *const Body, to: *const Body) void {
             const p: *Program = @ptrCast(@alignCast(context));
@@ -569,7 +575,7 @@ pub const Queue = struct {
         self.scratch = arena.allocator();
         if (self.known == null) self.known = .{ .a = self.a };
         const g = try instancing.make(self, generic, args, depth);
-        return code.evaluator.image(self.scratch, self.ts, &g, &self.called, code.evaluator.limit, .{ .known = &self.known.?, .source = .{ .context = &program, .load = Program.load, .enters = Program.enters, .tracked = Program.tracked, .located = Program.located, .frozen = Program.frozen }, .pool = &self.pool, .stage = if (self.q.kind(program.owner) == .static) .static else .constant, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
+        return code.evaluator.image(self.scratch, self.ts, &g, &self.called, code.evaluator.limit, .{ .known = &self.known.?, .source = .{ .context = &program, .load = Program.load, .enters = Program.enters, .tracked = Program.tracked, .located = Program.located, .frozen = Program.frozen, .reflect = Program.reflect }, .pool = &self.pool, .stage = if (self.q.kind(program.owner) == .static) .static else .constant, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
     }
 
     pub fn evaluate(self: *Queue, key: Item) anyerror!void {

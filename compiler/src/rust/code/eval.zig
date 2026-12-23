@@ -191,6 +191,7 @@ pub const Source = struct {
     located: *const fn (*anyopaque, constants.Site) anyerror!constants.ImageId,
     /// Whether a type has no interior mutability.
     frozen: *const fn (*anyopaque, ty.Ty) anyerror!bool,
+    reflect: *const fn (*anyopaque, @import("intrinsics.zig").Reflection) anyerror!@import("intrinsics.zig").Reflection.Answer,
     context: *anyopaque,
     load: *const fn (*anyopaque, ty.Ty) anyerror!*const graph.Body,
     /// The first body is about to call the second for the first time.

@@ -176,6 +176,63 @@ const reflective =
     \\
 ;
 
+test "rust.code type_id_fields follows the actual TypeId and variant in constants" {
+    const source = reflective ++
+        \\#[rustc_intrinsic] #[rustc_comptime] fn type_id_fields(id:Id,v:usize)->usize;
+        \\impl Id {const fn of<T>()->Id{const{type_id::<T>()}}}
+        \\#[rustc_comptime] fn count(id:Id,v:usize)->usize{type_id_fields(id,v)}
+        \\#[repr(u8)] enum Choice{A(u32,())=7,B=2,C{a:u8,b:u8,c:u8}=3}
+        \\const CHOICE:Id=Id::of::<Choice>();
+        \\
+    ;
+    try @import("../programs.zig").expectSource(source ++
+        \\const K:bool=count(CHOICE,0)==2 && count(CHOICE,1)==0 && count(CHOICE,2)==3
+        \\  && count(Id::of::<W<()>>(),0)==1 && count(Id::of::<U>(),0)==2
+        \\  && count(type_id::<((),u8)>(),0)==2 && count(type_id::<u32>(),0)==0;
+        \\fn f()->i32{if K{37}else{0}}
+    , 37);
+}
+
+test "rust.code type_id_fields reflects generic fields by name, offset and type" {
+    try @import("../programs.zig").expectSource(reflective ++
+        \\#[lang="field_representing_type"] struct Field<T,const V:u32,const I:u32>(T);
+        \\#[rustc_intrinsic] #[rustc_comptime] fn type_id_field_representing_type(id:Id,v:usize,i:usize)->Id;
+        \\#[rustc_intrinsic] #[rustc_comptime] fn field_representing_type_name(id:Id)->&'static str;
+        \\#[rustc_intrinsic] #[rustc_comptime] fn field_representing_type_offset(id:Id)->usize;
+        \\#[rustc_intrinsic] #[rustc_comptime] fn field_representing_type_actual_type_id(id:Id)->Id;
+        \\#[repr(C)] struct Record<T>{first:u8,second:T}
+        \\#[repr(C)] struct Bytes{at:*const u8,len:usize}
+        \\const F:Id=type_id_field_representing_type(type_id::<Record<u32>>(),0,1);
+        \\const NAME:&str=field_representing_type_name(F);
+        \\const INDEX:&str=field_representing_type_name(type_id_field_representing_type(type_id::<(u8,u8)>(),0,1));
+        \\const K:bool=unsafe{transmute::<Id,u128>(F)==id::<Field<Record<u32>,0,1>>()
+        \\ && transmute::<Id,u128>(field_representing_type_actual_type_id(F))==id::<u32>()
+        \\ && field_representing_type_offset(F)==4
+        \\ && field_representing_type_offset(type_id_field_representing_type(type_id::<U>(),0,1))==0
+        \\ && transmute::<Id,u128>(field_representing_type_actual_type_id(type_id_field_representing_type(type_id::<Opt<i8>>(),1,0)))==id::<i8>()};
+        \\fn f()->i32{unsafe{let s=transmute::<&str,Bytes>(NAME);let i=transmute::<&str,Bytes>(INDEX);
+        \\ if K && s.len==6 && *s.at==115 && i.len==1 && *i.at==49{37}else{0}}}
+    , 37);
+}
+
+test "rust.code type_id_fields schema checks use the library's TypeKind and variant count" {
+    try @import("../programs.zig").expectSource(reflective ++
+        \\struct Info{kind:Kind}
+        \\struct Empty{}
+        \\enum Kind{Padding(&'static u8,usize),Union,Struct,Enum,Tuple,Str(Empty),Int}
+        \\#[rustc_intrinsic] #[rustc_comptime] fn type_id_type_of(id:Id)->Info;
+        \\#[rustc_intrinsic] #[rustc_comptime] fn type_id_variants(id:Id)->usize;
+        \\const fn info<T:PointeeSized>()->Info{const{type_id_type_of(type_id::<T>())}}
+        \\const K:bool=(if let Kind::Struct=info::<W<()>>().kind{true}else{false})
+        \\ && (if let Kind::Enum=info::<Two>().kind{type_id_variants(type_id::<Two>())==2}else{false})
+        \\ && (if let Kind::Union=info::<U>().kind{true}else{false})
+        \\ && (if let Kind::Str(_)=info::<str>().kind{true}else{false})
+        \\ && (if let Kind::Tuple=info::<(u8,)>().kind{true}else{false})
+        \\ && (if let Kind::Int=info::<u8>().kind{type_id_variants(type_id::<u8>())==1}else{false});
+        \\fn f()->i32{if K{37}else{0}}
+    , 37);
+}
+
 test "rust.code types have identities and names" {
     const dispatch = @import("../programs.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -14,7 +14,7 @@ const A = std.mem.Allocator;
 const Shapes = @import("check/shapes.zig").Shapes;
 
 /// How one binding type provides the context of one value type.
-const Way = struct { callee: ?Ty = null, context: Ty, by: ?g.BorrowKind, deref: bool };
+const Way = struct { callee: ?Ty = null, context: Ty, by: ?g.BorrowKind, deref: bool, linked: bool = false };
 const Key = struct { value: Ty, binding: Ty };
 /// Null when the same binding provides two contexts.
 pub const Ways = IdMap(Key, ?Way);
@@ -73,7 +73,7 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                     if (tys.len != 3 or tys[2].term() != Ty.unit) return error.GapTeardownTrait;
                     method = items[0];
                 }
-                if (behavior.get(value) == .move and !try branded(&shapes, solver, chosen.def, implementation, value, way.context)) {
+                if (behavior.get(value) == .move and !try branded(&shapes, solver, chosen.def, implementation, value, way)) {
                     way.callee = try ts.make(.{ .fn_def = .{ .def = method.?, .args = args } });
                 }
                 if (found != null) several = true;
@@ -87,16 +87,24 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
 
 /// Keep the candidate even if we cannot generate its call. Only initialization
 /// knows whether a value still needs it on a normal or unwinding path.
-fn branded(shapes: *Shapes, solver: anytype, impl_def: Def, implementation: *const query.Impl, value: Ty, context: Ty) !bool {
+fn branded(shapes: *Shapes, solver: anytype, impl_def: Def, implementation: *const query.Impl, value: Ty, way: *Way) !bool {
     const ts = shapes.ts;
     const q = solver.q;
+    const context = way.context;
+    // A shared reference already in scope passes through unchanged.
+    // The region checker relates its actual lifetimes to the owner.
+    const actual_context = ts.get(context);
+    if (way.by == null and actual_context == .ref and actual_context.ref.mutability == .not and try shapes.holds(actual_context.ref.ty)) {
+        way.linked = true;
+        return false;
+    }
     const header = implementation.trait.?;
     const head = ts.items(header.args);
     const predicates = try q.predicates(impl_def);
-    for (predicates) |p| if (ts.flags(p).has_region) return true;
     const inner = if (ts.tag(context) == .ref) ts.get(context).ref.ty else context;
     const wanted = ts.get(head[1].term());
     if (!try shapes.holds(inner)) {
+        for (predicates) |p| if (ts.flags(p).has_region) return true;
         if (try shapes.holds(value) or ts.flags(head[0].term()).has_region) return true;
         return ts.flags(if (wanted == .ref) wanted.ref.ty else head[1].term()).has_region;
     }
@@ -125,6 +133,15 @@ fn branded(shapes: *Shapes, solver: anytype, impl_def: Def, implementation: *con
     var required: std.ArrayList(Def) = .empty;
     defer required.deinit(shapes.a);
     for (predicates) |p| {
+        // A wrapper can forward C to a payload, or require C: ReleaseIn<'id>.
+        // Prove those bounds with the actual lifetimes at each live drop.
+        if (ts.flags(p).has_region or (ts.tag(p) == .is_trait and ts.get(p).is_trait.trait == header.def)) {
+            if (wanted != .param or ts.tag(p) != .is_trait) return true;
+            const pred = ts.get(p).is_trait;
+            if (pred.polarity != .positive or pred.constness != .not or pred.regions != 0) return true;
+            way.linked = true;
+            continue;
+        }
         const bound = unary(ts, p) orelse return true;
         if (@import("../types/outlives.zig").indifferent(q.langOf(bound.tr))) continue;
         if (wanted == .param and bound.index == wanted.param.index) {
@@ -232,7 +249,17 @@ fn candidate(s: anytype, value: Ty, c: g.Local, out: *?g.Teardown) !bool {
     if (way.by == .mutable and !way.deref and !info.mutable) return false;
     if (out.* != null) return true;
     const place: g.Place = .of(c);
-    out.* = if (way.callee) |callee| .{ .call = .{ .callee = callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context } } else .branded;
+    // A new teardown in an instance cannot rely on the generic body's loan proof.
+    out.* = .branded;
+    if (way.linked and s.facts.part == .instance) return false;
+    const callee = way.callee orelse return false;
+    out.* = .{ .call = .{
+        .callee = callee,
+        .context = if (way.deref) try s.project(place, .deref) else place,
+        .by = way.by,
+        .ty = way.context,
+        .linked = way.linked,
+    } };
     return false;
 }
 

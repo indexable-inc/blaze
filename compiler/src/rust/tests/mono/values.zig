@@ -31,6 +31,25 @@ fn expectCodes(a: std.mem.Allocator, more: S, source: S, want: []const u16) !voi
     try t.expectEqualSlices(u16, want, codes.items);
 }
 
+test "rust.mono type_id_fields rejects missing variants" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const declarations =
+        \\struct Id { data: [*const (); 2] }
+        \\#[rustc_intrinsic] #[rustc_comptime] fn type_id<T>() -> Id;
+        \\#[rustc_intrinsic] #[rustc_comptime] fn type_id_fields(id: Id, index: usize) -> usize;
+        \\#[rustc_intrinsic] #[rustc_comptime] fn type_id_field_representing_type(id: Id, v: usize, i: usize) -> Id;
+        \\enum Empty {}
+        \\enum E { A, B(u32) }
+        \\
+    ;
+    try expectCodes(arena.allocator(), declarations, "const N: usize = type_id_fields(type_id::<E>(), 1);", &.{});
+    try expectCodes(arena.allocator(), declarations, "const N: usize = type_id_fields(type_id::<E>(), 2);", &.{80});
+    try expectCodes(arena.allocator(), declarations, "const N: usize = type_id_fields(type_id::<Empty>(), 0);", &.{80});
+    try expectCodes(arena.allocator(), declarations, "const N: usize = type_id_fields(type_id::<u8>(), 1);", &.{80});
+    try expectCodes(arena.allocator(), declarations, "const F: Id = type_id_field_representing_type(type_id::<E>(), 1, 1);", &.{80});
+}
+
 test "rust.mono every constant and static has a value, used or not" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

@@ -50,7 +50,7 @@ const Sink = struct {
                 .catch_panic => self.unknown(),
                 .va_arg, .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
             },
-            .vector => {},
+            .vector, .reflection => {},
             .atomic, .transfer, .barrier => self.seed(.state),
             .heap, .float => unreachable,
         };

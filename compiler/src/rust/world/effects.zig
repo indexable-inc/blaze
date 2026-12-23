@@ -498,7 +498,7 @@ const One = struct {
 
     fn intrinsic(o: *One, rule: intrinsics.Rule, args: T) !void {
         switch (rule) {
-            .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .type_name, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .barrier, .vendor, .distance, .raw_equal, .three_way, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {},
+            .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .reflection, .type_name, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .barrier, .vendor, .distance, .raw_equal, .three_way, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {},
             .valid => o.rows.yes |= bit(.panics),
             .abort => o.rows.yes |= bit(.abort),
             // Only a constant asks the evaluator for memory; a program that runs never does.

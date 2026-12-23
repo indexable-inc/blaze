@@ -19,7 +19,7 @@ const measure = @import("measure.zig");
 pub const heap = @import("heap.zig");
 pub const float_calls = @import("float_calls.zig");
 pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment, catch_panic };
-pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec, barrier: ssa.Barrier.Kind, heap: heap.Op, float: float_calls.Op };
+pub const Binding = union(enum) { simple: Op, reflection: Reflection.Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec, barrier: ssa.Barrier.Kind, heap: heap.Op, float: float_calls.Op };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
     pub const empty: Table = .{};
@@ -120,7 +120,7 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
     if (binding == .vector) return vectors.emit(c, binding.vector, dest, args);
     if (binding == .transfer) return transfer.emit(c, binding.transfer, args);
     if (binding == .barrier) return barrier(c, binding.barrier, args);
-    if (binding == .heap or binding == .float) return error.InvalidIntrinsic;
+    if (binding == .heap or binding == .float or binding == .reflection) return error.InvalidIntrinsic;
     const op = binding.simple;
     switch (op) {
         .caller_location => {
@@ -205,6 +205,7 @@ fn accessed(ts: @import("../types/ty.zig").Types, records: ?*const @import("reco
 }
 
 pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const g.Operand) !void {
+    if (binding == .reflection) return Reflection.evaluate(f, binding.reflection, dest, args);
     if (binding == .atomic) return atomic.evaluate(f, binding.atomic, dest, args);
     // A body for the evaluator has its lanes spelled out.
     if (binding == .vector) return error.InvalidVectorEvaluation;
@@ -345,3 +346,71 @@ fn evalLanes(f: *eval.Frame, op: Op, dest: eval.Slot, args: []const g.Operand) !
         try f.write(dest, result);
     }
 }
+
+/// The evaluator reads the TypeId as the same sixteen bytes as a transmute.
+/// Its source owns the type and declaration tables that give those bytes meaning.
+pub const Reflection = struct {
+    op: Reflection.Op,
+    id: u128,
+    dest: Ty,
+    variant: usize = 0,
+    field: usize = 0,
+
+    pub const Op = enum { kind, variants, count, field, name, offset, actual };
+    pub const Answer = union(enum) { kind: u32, number: usize, id: u128, text: g.Operand };
+
+    fn index(f: *eval.Frame, arg: g.Operand) !usize {
+        const x = try f.operand(arg);
+        if (x.t != Ty.prim(.usize)) return error.InvalidIntrinsic;
+        return @intCast(x.bits);
+    }
+
+    fn evaluate(f: *eval.Frame, op: Reflection.Op, dest: eval.Slot, args: []const g.Operand) !void {
+        const arity: usize = switch (op) {
+            .count => 2,
+            .field => 3,
+            .kind, .variants, .name, .offset, .actual => 1,
+        };
+        if (args.len != arity) return error.CallArity;
+        const src = f.source orelse return error.InvalidIntrinsic;
+        const id = try f.slotOperand(args[0]);
+        const info = try f.shape(id.t);
+        if (info.size != 16) return error.InvalidIntrinsic;
+        const bits = try f.mem.read(id.address, 16, id.by(info.alignment));
+        try f.consume(args[0], id);
+        const out = if (op == .kind) blk: {
+            const record = try @import("records.zig").lookup(f.table, dest.t);
+            if (record.fields.len != 1 or record.info.offsets.len != 1) return error.InvalidIntrinsic;
+            break :blk try dest.part(f.mem, record.fields[0], record.info.offsets[0]);
+        } else dest;
+        const answer = try src.reflect(src.context, .{
+            .op = op,
+            .dest = out.t,
+            .id = bits,
+            .variant = if (arity >= 2) try index(f, args[1]) else 0,
+            .field = if (arity >= 3) try index(f, args[2]) else 0,
+        });
+        switch (answer) {
+            .kind => |variant| {
+                const enums = @import("enums.zig");
+                const e = try enums.get(f.table, out.t);
+                if (variant >= e.variants.len) return error.InvalidIntrinsic;
+                // Str has an empty record. DynTrait needs a slice of predicates.
+                for (e.variants[variant]) |t| {
+                    const payload = try f.shape(t);
+                    if (payload.size != 0 or payload.uninhabited) return error.GapTypeInfo;
+                }
+                try enums.evalSet(f, out, variant);
+            },
+            .text => |text| try f.assign(dest, .{ .use = text }),
+            .number => |n| {
+                if (dest.t != Ty.prim(.usize)) return error.InvalidIntrinsic;
+                try f.write(dest, n);
+            },
+            .id => |value| {
+                if (dest.t != id.t) return error.InvalidIntrinsic;
+                try f.mem.write(dest.address, 16, dest.by(info.alignment), value);
+            },
+        }
+    }
+};

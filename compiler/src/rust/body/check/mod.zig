@@ -231,12 +231,20 @@ pub fn Context(comptime Q: type) type {
                     const s = try c.q.signature(c.b.owner);
                     c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
                     const args = c.ts.items(c.ts.field(try types.fold.erase(c.ts, s.sig), .sig, .tys));
-                    if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
+                    const variadic = c.ts.get(s.sig).sig.flags.variadic;
+                    const fixed = args.len - 1;
+                    if (fixed + @as(usize, @intFromBool(variadic)) != c.b.params.len) return error.BodySignatureArity;
                     const declared = c.ts.items(c.ts.field(s.sig, .sig, .tys));
                     c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.is_async);
                     // `items/wf.zig` sees the future, not what it gives.
                     if (s.is_async and c.ts.tag(c.output) == .dynamic) return c.fault(c.b.value, .object_return, c.output, .err);
-                    for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move);
+                    for (c.b.params[0..fixed], args[0..fixed]) |p, arg| try pattern(c, p, try @import("opaque.zig").declared(c, arg.term()), .move);
+                    // Only the body sees the cursor. Callers supply the trailing arguments.
+                    if (variadic) {
+                        const list = c.q.lang(.va_list) orelse return error.MissingLangItem;
+                        const regions = try c.ts.list(&.{.of(.region, .re_erased)});
+                        try pattern(c, c.b.params[fixed], try c.ts.make(.{ .adt = .{ .def = list, .args = regions } }), .move);
+                    }
                 },
                 else => return error.BodyOwner,
             }
