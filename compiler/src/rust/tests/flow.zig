@@ -1995,6 +1995,20 @@ test "rust.flow in a closure, a projection's own bound holds beside what the fun
     });
 }
 
+test "rust.flow try_as_dyn ties the object lifetime to the requested lifetime in both directions" {
+    const solve = @import("solve.zig");
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"try_as_dyn\"] trait Marker<'a>{} trait Q{} fn need<'a,T:?S+Marker<'a>>(){}";
+    try t.expect(try solve.accepts("fn f<'a>(){need::<'a,dyn Q+'a>()}" ++ defs));
+    try t.expect(try solve.accepts("fn f(){need::<dyn Q>()}" ++ defs));
+    for ([_][]const u8{
+        "fn f<'a>(){need::<'a,dyn Q+'static>()}" ++ defs,
+        "fn f<'a>(){need::<'static,dyn Q+'a>()}" ++ defs,
+    }) |text| {
+        try t.expect(try solve.goals(text) != 0);
+        try t.expect(!try solve.accepts(text));
+    }
+}
+
 test "rust.flow the metadata of a thin pointer relates no lifetimes" {
     const m = " trait Q{} #[lang=\"pointee_trait\"] trait Pt{#[lang=\"metadata_type\"] type Meta;} fn thin<T:Pt<Meta=()>>(x:T,y:T){}";
     try sources(false, [_]struct { []const u8, u16 }{

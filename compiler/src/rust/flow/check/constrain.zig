@@ -1493,6 +1493,11 @@ pub fn Constraints(comptime Q: type) type {
             if (lang) |item| switch (item) {
                 .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => if (try s.callable(self, .proven, if (item == .fn_once or item == .async_fn_once) .given else .some, depth + 1)) |sig| return s.pass(items[1].term(), sig, .proven),
                 .unsize, .coerce_unsized, .dispatch_from_dyn => if (items.len == 2) return s.unsize(self, items[1].term(), depth + 1),
+                // Erasing the source type must not extend the lifetime of the object recovered from it.
+                .try_as_dyn => if (s.ts.tag(self) == .dynamic) {
+                    if (items.len != 2 or items[1].sort != .region) return error.InvalidTraitArguments;
+                    return s.equate(s.ts.get(self).dynamic.region, items[1].term());
+                },
                 else => {},
             };
             switch (s.ts.get(self)) {
