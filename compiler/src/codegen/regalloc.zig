@@ -712,7 +712,6 @@ pub fn For(comptime Config: type) type {
                     if (mode == .native) {
                         // Only reuse a partner whose interval has ended. Check both
                         // directions since scan order can differ from definition order.
-                        var depth: u32 = 0;
                         const hint = hints[i];
                         if (hint.phi != NONE) {
                             const reuse_at: u32 = if (cur_start == i and iv_end[hint.phi] == i and canReuseDeadOperand(ops[i])) i + 1 else cur_start;
@@ -723,16 +722,20 @@ pub fn For(comptime Config: type) type {
                                     coalesced_backedge = true;
                                 }
                             }
-                            depth = hint.depth;
                         }
                         if (ops[i] == .copy and lhss[i] < n_insts and cur_start == i and iv_end[lhss[i]] == i) {
                             chosen = freePartner(locs[lhss[i]], i + 1, &reg_free_at, eligible, callee_pool) orelse chosen;
                         }
                         if (ops[i] == .phi) {
+                            // Several mutually exclusive arms can end in the
+                            // same register. Count every move saved there.
+                            var scores: [Config.MAX_REGS]u32 = @splat(0);
+                            if (chosen) |r| scores[r] = live.useCost(hint.depth);
                             for (func.phiArgsOf(i)) |inc| {
-                                if (inc.value >= n_insts or (chosen != null and loop_depth[inc.block] <= depth)) continue;
-                                chosen = freePartner(locs[inc.value], cur_start, &reg_free_at, eligible, callee_pool) orelse continue;
-                                depth = loop_depth[inc.block];
+                                if (inc.value >= n_insts) continue;
+                                const r = freePartner(locs[inc.value], cur_start, &reg_free_at, eligible, callee_pool) orelse continue;
+                                scores[r] +|= live.useCost(loop_depth[inc.block]);
+                                if (chosen == null or scores[r] > scores[chosen.?]) chosen = r;
                             }
                         }
                     }

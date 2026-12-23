@@ -1,0 +1,14 @@
+use blaze_runtime::{Plant, test::{root, world}};
+use blaze_output::term::{Key, KeyEvent};
+
+#[test]
+fn automation_records_the_key_press() {
+    let io = world(7, Plant::None);
+    let cx = root(&io);
+    let app = blaze_name::AppName::new("editor").expect("a name");
+    // clone: a test's name, a refcount.
+    io.script(|host| host.script::<crate::SimAutomation>().apps.push(app.clone()));
+    let key = KeyEvent { key: Key::Char('s'), ctrl: true, alt: false };
+    crate::Automation::need(&io).expect("the simulation has automation").press(&cx, &app, key).expect("a key pressed");
+    assert_eq!(io.script(|host| host.script::<crate::SimAutomation>().pressed.clone()), Some(vec![(app, key)]));
+}

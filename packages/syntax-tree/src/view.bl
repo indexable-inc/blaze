@@ -701,7 +701,7 @@ impl<'t, L: Language> Token<'t, L> {
 
 impl<'t, L: Language> NodeOrToken<Node<'t, L>, Token<'t, L>> {
     #[inline]
-    fn siblings_with_tokens(self, direction: Direction) -> impl Iterator<Item = Self> {
+    fn siblings_with_tokens(self, direction: Direction) -> impl Iterator<Item = Element<'t, L>> {
         iter::successors(Some(self), move |it| match direction {
             Direction::Next => it.next_sibling_or_token(),
             Direction::Prev => it.prev_sibling_or_token(),

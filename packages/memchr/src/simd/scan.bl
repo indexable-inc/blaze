@@ -1,6 +1,12 @@
 // Each backend supplies its own chunk and hardware flag.
 use super::{ByteChunk, is_hardware_simd_active};
 
+// Only one to four needles. Slice::contains would dispatch to another memchr.
+#[inline]
+fn matches_byte<const N: usize>(needles: &[u8; N], byte: u8) -> bool {
+    needles.iter().any(|&needle| needle == byte)
+}
+
 #[inline]
 fn first_of<const N: usize>(bytes: &[u8], needles: [u8; N]) -> Option<usize> {
     let vectors = needles.map(|needle| ByteChunk::splat(needle));
@@ -24,7 +30,7 @@ fn first_of<const N: usize>(bytes: &[u8], needles: [u8; N]) -> Option<usize> {
         rest = rest.get(ByteChunk::WIDTH..)?;
     }
     let base = bytes.len() - rest.len();
-    rest.iter().position(|byte| needles.contains(byte)).map(|lane| base + lane)
+    rest.iter().position(|&byte| matches_byte(&needles, byte)).map(|lane| base + lane)
 }
 
 #[inline]
@@ -68,7 +74,7 @@ fn last_of<const N: usize>(mut bytes: &[u8], needles: [u8; N]) -> Option<usize> 
         }
         bytes = head;
     }
-    bytes.iter().rposition(|byte| needles.contains(byte))
+    bytes.iter().rposition(|&byte| matches_byte(&needles, byte))
 }
 
 /// Finds the first occurrence of a byte.

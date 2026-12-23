@@ -42,7 +42,7 @@ watch with `take` before collecting, counting or sorting it.
 ```rust
 use blaze_rows::prelude::*;
 
-struct Build { target: String, failed: bool }
+type Build(target: String, failed: bool)
 
 impl Codec for Build {
     fn shape() -> String {
@@ -90,8 +90,8 @@ also works, as in `let jobs: Vec<String> = channel("jobs")?.rows().run()?;`.
 
 `channel_shape("jobs")?` returns the stored shape or `None` for an unknown
 name. From blaze-channel, call `channel_shape(&disk, "jobs")?`.
-`row_type(&shape)` returns the type spelling in `ty` and any struct definitions
-in `declarations`, or `None` for an unsupported shape. A struct still needs
+`row_type(&shape)` returns the type spelling in `ty` and any record definitions
+in `declarations`, or `None` for an unsupported shape. A record still needs
 its Codec implementation.
 
 Creating a channel, sending and acknowledging need write access. Existing

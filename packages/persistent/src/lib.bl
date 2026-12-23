@@ -4,19 +4,19 @@
 #![forbid(unsafe_code)]
 type Link<'a, K, V> = Option<&'a Node<'a, K, V>>;
 
-struct Node<'a, K, V> {
+type Node<'a, K, V>(
     pair: (K, V),
     left: Link<'a, K, V>,
     right: Link<'a, K, V>,
     height: usize,
     size: usize,
-}
+)
 
 #[derive(Clone, Copy)]
-pub struct Tree<'a, K, V> {
+pub type Tree<'a, K, V>(
     arena: own::Arena<'a>,
     root: Link<'a, K, V>,
-}
+)
 
 fn height<K,V>(root: Link<'_, K, V>) -> usize { root.map_or(0, |n| n.height) }
 fn size<K,V>(root: Link<'_, K, V>) -> usize { root.map_or(0, |n| n.size) }
@@ -165,11 +165,11 @@ impl<'a,K: Ord + Copy,V: Copy> Tree<'a,K,V> {
     pub fn contains(self, key: K) -> bool { self.get(key).is_some() }
 }
 
-pub struct Change<K,V> {
+pub type Change<K,V>(
     pub key: K,
     pub before: Option<V>,
     pub after: Option<V>,
-}
+)
 
 impl<'a,K: Ord + Copy,V: Copy + Eq> Tree<'a,K,V> {
     // Both snapshots can have different shapes after a rotation. Find a
@@ -222,7 +222,7 @@ impl<'a,K: Ord + Copy,V: Copy + Eq> Tree<'a,K,V> {
 }
 
 #[derive(Clone, Copy)]
-pub struct Set<'a,K>(Tree<'a,K,()>);
+pub type Set<'a,K>(Tree<'a,K,()>)
 
 impl<'a,K: Copy + Ord> Set<'a,K> {
     pub fn new(arena: own::Arena<'a>) -> Self { Self(Tree::new(arena)) }
@@ -235,7 +235,7 @@ impl<'a,K: Copy + Ord> Set<'a,K> {
 }
 
 #[derive(Clone, Copy)]
-pub struct List<'a,V>(Tree<'a,usize,V>);
+pub type List<'a,V>(Tree<'a,usize,V>)
 
 impl<'a,V: Copy> List<'a,V> {
     pub fn new(arena: own::Arena<'a>) -> Self { Self(Tree::new(arena)) }

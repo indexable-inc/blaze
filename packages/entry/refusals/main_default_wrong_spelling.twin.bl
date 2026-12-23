@@ -2,7 +2,8 @@
 #![feature(macro_attr)]
 
 use blaze_runtime::Cx;
-use blaze_entry::{fs::{Dir, ReadOnly}, net::Net};
+use blaze_net::Net;
+use blaze_file_system::{Dir, ReadOnly};
 
 #[blaze_entry::main(data = dir("."), api = connect("example.com:443"))]
 pub fn main(_cx: &Cx, data: Dir<ReadOnly>, api: Net) {
