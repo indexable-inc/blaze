@@ -150,7 +150,10 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
             var given: [4]u8 = undefined;
             var n: usize = 0;
             inline for (params, 0..) |T, k| switch (T.?) {
-                u5 => {
+                // ROR W takes a five-bit immediate after its two registers.
+                u5 => if (comptime k == 2 and named(name, .{"rorW"})) {
+                    args[k] = if (flag) 31 else 0;
+                } else {
                     args[k] = regs[n];
                     given[n] = regs[n];
                     n += 1;
