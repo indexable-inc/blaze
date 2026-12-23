@@ -12,6 +12,7 @@ const Io = std.Io;
 const pack = @import("../ir/opt/pack.zig");
 pub const Goal = pack.Goal;
 pub const Options = pack.Options;
+pub const TestFiles = pack.Files;
 
 // The rest of Frame.saved is undefined.
 pub const Frame = struct {

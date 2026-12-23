@@ -17,9 +17,39 @@ const Io = std.Io;
 pub const Goal = enum { build, speed, size };
 
 pub const Options = struct {
+    files: if (builtin.is_test) ?*Files else void = if (builtin.is_test) null else {},
     goal: Goal = .build,
     name: S,
     omit_instructions: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+};
+
+/// Test storage below the wire format. Readers own a snapshot even when
+/// another optimization round replaces the same slot.
+pub const Files = struct {
+    a: A,
+    contents: std.StringHashMapUnmanaged(S) = .empty,
+
+    pub fn deinit(files: *Files) void {
+        var it = files.contents.iterator();
+        while (it.next()) |entry| {
+            files.a.free(entry.key_ptr.*);
+            files.a.free(entry.value_ptr.*);
+        }
+        files.contents.deinit(files.a);
+    }
+
+    fn write(files: *Files, path: S, sum_bytes: Key, bytes: S) A.Error!void {
+        const next = try std.mem.concat(files.a, u8, &.{ &sum_bytes, bytes });
+        errdefer files.a.free(next);
+        if (files.contents.getPtr(path)) |old| {
+            files.a.free(old.*);
+            old.* = next;
+            return;
+        }
+        const name = try files.a.dupe(u8, path);
+        errdefer files.a.free(name);
+        try files.contents.put(files.a, name, next);
+    }
 };
 
 const Row = struct { bytes: S, base: bool };
@@ -38,12 +68,20 @@ pub const Store = struct {
         var h = Hash.init(.{});
         h.update(&@import("sources").native);
         h.update(builtin.zig_version_string);
-        add(&h, .{ builtin.cpu.arch, builtin.os.tag, builtin.mode, builtin.is_test, target, cpu, m.personality != null, options, round });
+        add(&h, .{ builtin.cpu.arch, builtin.os.tag, builtin.mode, builtin.is_test, target, cpu, m.personality != null });
+        inline for (comptime std.meta.fieldNames(Options)) |field| {
+            if (comptime !std.mem.eql(u8, field, "files")) add(&h, @field(options, field));
+        }
+        add(&h, round);
         const slot: u8 = @truncate(std.hash.Wyhash.hash(0, options.name));
         const path = if (round) |r| try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.{d}", .{ home, slot, @tagName(options.goal), r }) else try std.fmt.allocPrint(a, "{s}/.blaze/store/native-1/{x:0>2}", .{ home, slot });
         var s: Store = .{ .a = a, .io = io, .options = options, .domain = h.finalResult(), .paths = .{ path, try std.mem.concat(a, u8, &.{ path, ".changes" }) }, .keys = try a.alloc(?Key, m.functions.items.len) };
         @memset(s.keys, null);
         for (s.paths, 0..) |file, i| {
+            if (builtin.is_test) if (options.files) |files| {
+                try s.read(try a.dupe(u8, files.contents.get(file) orelse continue), i == 0);
+                continue;
+            };
             const bytes = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(limit)) catch |err| switch (err) {
                 error.FileNotFound, error.StreamTooLong => continue,
                 else => return err,
@@ -109,7 +147,10 @@ pub const Store = struct {
             if (w.bytes.items.len > limit - 32) return;
             std.mem.writeInt(u32, w.bytes.items[pos..][0..4], @intCast(w.bytes.items.len - pos - 4), .little);
         }
-        publication.write(s.io, Io.Dir.cwd(), s.paths[@intFromBool(!replace)], &.{ &s.sum(w.bytes.items), w.bytes.items }, .{ .kind = .private, .make_path = true }) catch |err| {
+        const path = s.paths[@intFromBool(!replace)];
+        const checksum = s.sum(w.bytes.items);
+        if (builtin.is_test) if (s.options.files) |files| return files.write(path, checksum, w.bytes.items);
+        publication.write(s.io, Io.Dir.cwd(), path, &.{ &checksum, w.bytes.items }, .{ .kind = .private, .make_path = true }) catch |err| {
             std.debug.print("could not keep native code for the next build ({t})\n", .{err});
         };
     }
