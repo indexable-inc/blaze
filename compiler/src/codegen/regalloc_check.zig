@@ -695,7 +695,8 @@ pub fn For(comptime Isa: type) type {
                     c.must |= c.group_deps[i];
                     if (ssa.VectorOp.decode(c.aux[i])) |v| if (v.ordered()) {
                         const args = c.in.f.callArgsOf(i);
-                        if (v == .cas128) c.shared = try c.operand(args[1]) else try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
+                        // Without a register that both other inputs share, a pick takes the second one by the mask first.
+                        if (v == .vpick128) try c.pair(.arith, try c.operand(args[0]) | try c.operand(args[2]), try c.operand(args[1])) else if (v == .cas128) c.shared = try c.operand(args[1]) else try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
                     };
                     return;
                 },

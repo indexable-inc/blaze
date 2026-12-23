@@ -28,6 +28,8 @@ pub const Pass = enum {
     scalar_evolution,
     divisions,
     hoisting,
+    /// `vector_rules`: what is known of vectors, above all of masks.
+    masks,
     // A module.
     reach,
     settled,
@@ -46,6 +48,8 @@ pub const Pass = enum {
     rotation,
     renames,
     register_wishes,
+    /// `vector_homes`: a choice by a mask as one instruction.
+    picks,
 };
 
 pub const Set = std.EnumSet(Pass);

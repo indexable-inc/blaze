@@ -1,0 +1,121 @@
+//! Many sorted sources as one.
+
+use crate::Order;
+use pieces::Pieces;
+use std::io::{Read, Result};
+
+/// Lines in order, one at a time.
+pub(crate) trait Source {
+    /// The next line, without its end. None after the last one.
+    fn line(self) -> Option<&[u8]>;
+    /// Goes on to the line after it.
+    fn advance(mut self) -> Result<()>;
+}
+
+/// Lines as a stream gives them.
+pub(crate) type Stream<R>(pieces: Pieces<R>, len: Option<usize>, last: u8)
+
+impl<R: Read> Stream<R> {
+    pub(crate) fn new(move source: R, last: u8) -> Result<Stream<R>> {
+        let mut stream = Stream { pieces: Pieces::of_size(move source, 64 << 10), len: None, last };
+        stream.find()?;
+        Ok(stream)
+    }
+
+    fn find(mut self) -> Result<()> {
+        let mut seen = 0;
+        loop {
+            let held = self.pieces.held();
+            if let Some(at) = memchr::memchr(self.last, &held[seen..]) {
+                self.len = Some(seen + at);
+                return Ok(());
+            }
+            seen = held.len();
+            if !self.pieces.more()? {
+                self.len = if seen == 0 { None } else { Some(seen) };
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl<R: Read> Source for Stream<R> {
+    fn line(self) -> Option<&[u8]> {
+        self.pieces.held().get(..self.len?)
+    }
+
+    fn advance(mut self) -> Result<()> {
+        if let Some(len) = self.len {
+            self.pieces.take(len + 1);
+        }
+        self.find()
+    }
+}
+
+/// Gives all lines of the sources in order, without their ends. Equal lines come from the earlier source first. With `unique` only
+/// the first of equal lines comes.
+pub(crate) fn merge<S: Source>(move sources: Vec<S>, order: &Order, unique: bool, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let mut sources = sources;
+    let mut last: Option<Vec<u8>> = None;
+    let mut give = |line: &[u8]| {
+        if unique {
+            if last.as_ref().is_some_and(|last| order.same(last, line)) {
+                return Ok(());
+            }
+            let last = last.get_or_insert_default();
+            last.clear();
+            last.extend_from_slice(line);
+        }
+        sink(line)
+    };
+    // The image of the next line of each source that has one, the smallest first and each no larger than the
+    // two at twice its place.
+    let mut heads: Vec<(u64, usize)> = Vec::new();
+    for (at, source) in sources.iter().enumerate() {
+        if let Some(line) = source.line() {
+            heads.push((order.image(line), at));
+        }
+    }
+    let before = |a: &(u64, usize), b: &(u64, usize), sources: &[S]| {
+        let lines = || match (sources.get(a.1).and_then(|source| source.line()), sources.get(b.1).and_then(|source| source.line())) {
+            (Some(a), Some(b)) => order.compare(a, b),
+            _ => std::cmp::Ordering::Equal,
+        };
+        a.0.cmp(&b.0).then_with(lines).then(a.1.cmp(&b.1)) == .Less
+    };
+    let sink_down = |heads: &mut [(u64, usize)], from: usize, sources: &[S]| {
+        let mut at = from;
+        loop {
+            let (left, right) = (2 * at + 1, 2 * at + 2);
+            let child = match (heads.get(left), heads.get(right)) {
+                (Some(a), Some(b)) if before(b, a, sources) => right,
+                (Some(_), Some(_) | None) => left,
+                (None, Some(_) | None) => return,
+            };
+            let (Some(head), Some(above)) = (heads.get(child), heads.get(at)) else { return };
+            if !before(head, above, sources) {
+                return;
+            }
+            heads.swap(at, child);
+            at = child;
+        }
+    };
+    for from in (0..heads.len() / 2).rev() {
+        sink_down(&mut heads, from, &sources);
+    }
+    while let Some(&(_, at)) = heads.first() {
+        let source = &mut sources[at];
+        if let Some(line) = source.line() {
+            give(line)?;
+        }
+        source.advance()?;
+        match source.line() {
+            Some(line) => heads[0].0 = order.image(line),
+            None => {
+                heads.swap_remove(0);
+            },
+        }
+        sink_down(&mut heads, 0, &sources);
+    }
+    Ok(())
+}

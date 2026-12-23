@@ -415,9 +415,11 @@ fn lanes(w: u32) ?Step {
     if (w & 0xFFE08400 == 0x6E000400) return onto;
     if (w & 0x9F200400 == 0x0E200400) return switch (w & 0xFFE0FC00) {
         0x4EA09400, 0x4E60CC00 => accumulate,
+        // BSL, BIT and BIF.
+        0x6E601C00, 0x6EA01C00, 0x6EE01C00 => .{ .kind = .op, .rd = d, .a = n, .b = m, .c = d, .order = .arith },
         else => switch (w >> 11 & 31) {
             // SUB and CMTST share an opcode, as FADD and FSUB, FDIV and FRECPS do.
-            0x05, 0x06, 0x07 => joined,
+            0x05, 0x06, 0x07, 0x08 => joined,
             0x10 => if (w >> 29 & 1 == 1) joined else two,
             0x1A => if (w >> 23 & 1 == 1) joined else two,
             0x1F => joined,
@@ -426,7 +428,10 @@ fn lanes(w: u32) ?Step {
     };
     if (w & 0xBFE0FC00 == 0x2EA08000) return accumulate;
     if (w & 0x9F3E0C00 == 0x0E200800 or w & 0x9F3E0C00 == 0x0E300800 or w & 0xDF3E0C00 == 0x5E300800) return one;
-    if (w & 0x9F800400 == 0x0F000400) return if (w >> 11 & 31 == 2) onto else one;
+    // MOVI has no register to read.
+    if (w & 0x9FF80C00 == 0x0F000400) return .{ .kind = .op, .rd = d };
+    // SRA, SRI and SLI keep some of what was there.
+    if (w & 0x9F800400 == 0x0F000400) return if (w >> 11 & 31 == 2 or w >> 29 & 1 == 1 and (w >> 11 & 31 == 8 or w >> 11 & 31 == 10)) onto else one;
     if (w & 0xBF208C00 == 0x0E000800 or w & 0xBFE0FC00 == 0x0E000000) return joined;
     return null;
 }
