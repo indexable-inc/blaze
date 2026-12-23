@@ -54,7 +54,7 @@ pub fn consumesFields(q: anytype, def: Def) !bool {
     if (header.items.len != 1 or q.kind(header.items[0]) != .assoc_fn or !(try q.marks(header.items[0])).contains(.consumes)) return false;
     // Drop can have other methods. Glue calls the one taking &mut Self.
     const sig = try q.signature(header.items[0]);
-    if (!sig.has_self or sig.is_async) return false;
+    if (!sig.has_self or sig.suspends()) return false;
     const terms = q.types.items(q.types.get(sig.sig).sig.tys);
     if (terms.len != 2 or terms[1].term() != ty.Ty.unit) return false;
     const receiver = q.types.get(terms[0].term());

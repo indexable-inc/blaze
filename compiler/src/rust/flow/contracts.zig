@@ -646,7 +646,7 @@ fn helpers(a: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *const Typed, im
         };
         if (d == b.owner) continue;
         const n = q.node(d);
-        if (n != .item_fn or n.item_fn.body == .none or n.item_fn.flags.is_unsafe or n.item_fn.flags.is_async) continue;
+        if (n != .item_fn or n.item_fn.body == .none or n.item_fn.flags.is_unsafe or n.item_fn.flags.suspends()) continue;
         if (left == 0) break;
         left -= 1;
         const mark = q.mark();

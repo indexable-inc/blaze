@@ -40,6 +40,7 @@ const Printer = struct {
                     const source = self.tree.list(item.from)[0];
                     self.emit(@backingInt(self.tree.token(source)) - 1);
                 }
+                if (kind == .item_fn and item.flags.yields) self.emit(@backingInt(self.tree.token(item.ret)) - 1);
                 if (kind == .item_fn and item.flags.names_hazard) {
                     for (first..@backingInt(item.name)) |i| if (self.source.tags[i] == .ident) self.emit(i);
                 }

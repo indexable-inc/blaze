@@ -285,7 +285,7 @@ pub fn Context(comptime Q: type) type {
             switch (c.q.kind(c.b.owner)) {
                 .const_, .assoc_const, .static, .anon_const => {
                     c.const_context = .const_;
-                    c.output = try @import("opaque.zig").declared(c, try @import("opaque.zig").output(c, try c.q.typeOf(c.b.owner), false));
+                    c.output = try @import("opaque.zig").declared(c, try @import("opaque.zig").output(c, try c.q.typeOf(c.b.owner), null));
                 },
                 .global_asm => c.output = .never,
                 .fn_, .assoc_fn => {
@@ -297,9 +297,12 @@ pub fn Context(comptime Q: type) type {
                     if (args.len == 0 or args.len != c.b.params.len + @as(usize, @intFromBool(!variadic))) return error.BodySignatureArity;
                     const fixed = args.len - 1;
                     const declared = c.ts.items(c.ts.field(s.sig, .sig, .tys));
-                    c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.is_async);
-                    // `items/wf.zig` sees the future, not what it gives.
-                    if (s.is_async and c.ts.tag(c.output) == .dynamic) return c.fault(c.b.value, .object_return, c.output, .err);
+                    c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.hides());
+                    // `items/wf.zig` sees the future or the walk, not what it gives.
+                    if (s.hides()) |kind| {
+                        const gives = if (kind == .gen) c.suspension.?.yield_ty else c.output;
+                        if (c.ts.tag(gives) == .dynamic) return c.fault(c.b.value, .object_return, gives, .err);
+                    }
                     for (c.b.params[0..fixed], 0..) |p, i| pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move) catch |err| if (!c.tolerates(err)) return err;
                     if (variadic) {
                         const def = c.q.lang(.va_list) orelse return error.MissingLangItem;
