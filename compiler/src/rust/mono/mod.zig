@@ -1929,6 +1929,7 @@ pub const Queue = struct {
             while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         }
         try @import("effects/mod.zig").check(self);
+        try @import("effects/callbacks.zig").check(self);
         try self.pool.finish(&self.ids);
         if (self.root) |root| if (root.harness != Def.none) {
             self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);

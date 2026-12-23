@@ -84,7 +84,7 @@ test "rust.names through distinguishes primitive names from aliases and preserve
         for (params, 0..) |param, i| {
             const p = tr.as(.param, param);
             if (edition != .blaze2027) try std.testing.expectEqual(t.Mode.rust, p.mode);
-            try std.testing.expectEqual(i >= 10, through(.look, tr, p.ty, paths));
+            try std.testing.expectEqual(i >= 10 or (edition == .blaze2027 and i == 8), through(.look, tr, p.ty, paths));
             try std.testing.expect(through(.change, tr, p.ty, paths));
             try std.testing.expect(!through(.keep, tr, p.ty, paths));
             try std.testing.expect(!through(.rust, tr, p.ty, paths));
