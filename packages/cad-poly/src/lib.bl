@@ -64,7 +64,7 @@ pub enum PolyError {
 
 impl From<AllocFailure> for PolyError {
     #[inline]
-    fn from(e: AllocFailure) -> Self {
+    fn from(move e: AllocFailure) -> Self {
         PolyError::Alloc(e)
     }
 }

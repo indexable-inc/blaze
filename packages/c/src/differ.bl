@@ -111,26 +111,26 @@ struct At<'b> {
 }
 
 impl<'b> At<'b> {
-    fn at(&self, column: Column) -> Difference<'b> {
+    fn at(self, move column: Column) -> Difference<'b> {
         Difference { table: self.table, row: self.row, decl: self.decl, part: self.part, column }
     }
 
-    fn part(&self, index: usize, name: Option<&'b str>) -> At<'b> {
+    fn part(self, index: usize, move name: Option<&'b str>) -> At<'b> {
         At { table: self.table, row: self.row, decl: self.decl, part: Some(Part { index: narrow(index).unwrap_or(NONE), name }) }
     }
 }
 
 /// Returns `Err(difference)` when the two values differ.
-fn check_same<'b, T: PartialEq>(at: At<'b>, column: Column, x: T, y: T) -> Result<(), Difference<'b>> {
+fn check_same<'b, T: PartialEq>(move at: At<'b>, move column: Column, move x: T, move y: T) -> Result<(), Difference<'b>> {
     if x != y { Err(at.at(column)) } else { Ok(()) }
 }
 
 /// The first difference of `a` from `b`, `None` when they hold the same declarations.
-pub fn first_difference<'b>(a: &DeclsView<'b>, b: &DeclsView<'b>, plant: impl Planted<DifferPlant>) -> Option<Difference<'b>> {
+pub fn first_difference<'b>(a: &DeclsView<'b>, b: &DeclsView<'b>, move plant: impl Planted<DifferPlant>) -> Option<Difference<'b>> {
     first_difference_inner(a, b, plant).err()
 }
 
-fn first_difference_inner<'b>(a: &DeclsView<'b>, b: &DeclsView<'b>, plant: impl Planted<DifferPlant>) -> Result<(), Difference<'b>> {
+fn first_difference_inner<'b>(a: &DeclsView<'b>, b: &DeclsView<'b>, move plant: impl Planted<DifferPlant>) -> Result<(), Difference<'b>> {
     let row = |table: Table, k: usize, name_a: u32, name_b: u32| At {
         table,
         row: narrow(k).unwrap_or(NONE),

@@ -48,7 +48,7 @@ pub struct Scalar {
 
 impl Scalar {
     /// Consecutive array elements must each satisfy the scalar alignment.
-    pub const fn is_valid(self) -> bool {
+    pub const fn is_valid(move self) -> bool {
         self.size != 0 && self.align.is_power_of_two() && self.size % self.align == 0
     }
 }
@@ -63,7 +63,7 @@ pub enum CDataModel {
 
 impl CDataModel {
     /// Signed and unsigned pointer-sized C integer spellings.
-    pub const fn pointer_types(self) -> (&'static str, &'static str) {
+    pub const fn pointer_types(move self) -> (&'static str, &'static str) {
         match self {
             Self::Ilp32 => ("int", "unsigned int"),
             Self::Lp64 => ("long", "unsigned long"),
@@ -79,7 +79,7 @@ pub enum Endian {
 }
 
 impl Endian {
-    const fn byte(self) -> u8 {
+    const fn byte(move self) -> u8 {
         match self {
             Self::Little => 0,
             Self::Big => 1,
@@ -109,18 +109,18 @@ pub struct CAbi {
 }
 
 impl CAbi {
-    fn scalars(&self) -> [Scalar; 9] {
+    fn scalars(self) -> [Scalar; 9] {
         [self.pointer, self.bool_, self.short, self.int, self.long, self.long_long,
             self.float, self.double, self.long_double]
     }
 
     /// max_align_t need not cover extended types such as __int128.
-    pub fn biggest_alignment(&self) -> u8 {
+    pub fn biggest_alignment(self) -> u8 {
         self.scalars().into_iter().chain(self.int128)
             .fold(self.max_align, |align, scalar| align.max(scalar.align))
     }
 
-    pub fn is_valid(&self) -> bool {
+    pub fn is_valid(self) -> bool {
         self.max_align.is_power_of_two()
             && self.scalars().into_iter().all(Scalar::is_valid)
             && self.int128.map_or(true, |s| s.is_valid() && s.size == 16)
@@ -130,7 +130,7 @@ impl CAbi {
     }
 
     /// Refuse unsupported widths before installing fixed-width macros or typing literals.
-    pub fn data_model(&self) -> Option<CDataModel> {
+    pub fn data_model(self) -> Option<CDataModel> {
         if !self.is_valid() || (self.short.size, self.int.size, self.long_long.size) != (2, 4, 8) {
             return None;
         }
@@ -142,7 +142,7 @@ impl CAbi {
         }
     }
 
-    pub const fn integer(&self, kind: IntKind) -> Option<Scalar> {
+    pub const fn integer(self, move kind: IntKind) -> Option<Scalar> {
         Some(match kind {
             IntKind::Char | IntKind::SChar | IntKind::UChar => Scalar { size: 1, align: 1 },
             IntKind::Short | IntKind::UShort => self.short,
@@ -154,7 +154,7 @@ impl CAbi {
     }
 
     /// The facts in the order the key hashes them.
-    fn bytes(&self) -> [u8; 26] {
+    fn bytes(self) -> [u8; 26] {
         let s = |s: Scalar| [s.size, s.align];
         let int128 = self.int128.map_or([0, 0], s);
         let mut out = [0u8; 26];
@@ -188,16 +188,16 @@ pub struct CTarget<'t> {
 }
 
 impl CTarget<'_> {
-    pub fn is_apple(&self) -> bool {
+    pub fn is_apple(self) -> bool {
         self.triple.split('-').any(|part| part == "apple" || part.starts_with("darwin"))
     }
 
-    pub fn is_windows(&self) -> bool {
+    pub fn is_windows(self) -> bool {
         self.triple.split('-').any(|part| matches!(part, "windows" | "win32" | "mingw32"))
     }
 
     /// Platform defaults in the absence of a short-wchar compiler option.
-    pub fn wchar_kind(&self) -> IntKind {
+    pub fn wchar_kind(self) -> IntKind {
         if self.is_windows() {
             IntKind::UShort
         } else if (self.triple.starts_with("arm") || self.triple.starts_with("thumb")
@@ -227,7 +227,7 @@ pub enum CDialect {
 impl CDialect {
     pub const ALL: [Self; 6] = [Self::C11, Self::C17, Self::C23, Self::Gnu11, Self::Gnu17, Self::Gnu23];
 
-    const fn byte(self) -> u8 {
+    const fn byte(move self) -> u8 {
         match self {
             Self::Gnu11 => 0,
             Self::Gnu17 => 1,
@@ -238,7 +238,7 @@ impl CDialect {
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub const fn as_str(move self) -> &'static str {
         match self {
             Self::C11 => "c11",
             Self::C17 => "c17",
@@ -249,7 +249,7 @@ impl CDialect {
         }
     }
 
-    pub const fn is_c23(self) -> bool {
+    pub const fn is_c23(move self) -> bool {
         matches!(self, Self::C23 | Self::Gnu23)
     }
 }
@@ -270,7 +270,7 @@ impl CSafetyMode {
             .find(|mode| mode.as_str() == s)
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub const fn as_str(move self) -> &'static str {
         match self {
             Self::CheckedPointers => "checked",
             Self::RawC => "raw",
@@ -282,7 +282,7 @@ impl CSafetyMode {
         if is_blaze_edition { Self::CheckedPointers } else { Self::RawC }
     }
 
-    pub const fn tag_byte(self) -> u8 {
+    pub const fn tag_byte(move self) -> u8 {
         match self {
             Self::CheckedPointers => 0,
             Self::RawC => 1,
@@ -292,7 +292,7 @@ impl CSafetyMode {
 }
 
 impl fmt::Display for CSafetyMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
@@ -320,7 +320,7 @@ pub struct ImportKey(pub ContentId);
 pub struct RenderKey(pub ContentId);
 
 impl RequestKey {
-    pub fn of(inputs: KeyInputs<'_>) -> RequestKey {
+    pub fn of(move inputs: KeyInputs<'_>) -> RequestKey {
         let request = inputs.request;
         let mut h = Hasher::new("blaze-c request key");
         h.part(b"headers");
@@ -352,7 +352,7 @@ impl RequestKey {
 }
 
 impl ImportKey {
-    pub fn of(request: RequestKey, reads: &ReadList<'_>) -> ImportKey {
+    pub fn of(move request: RequestKey, reads: &ReadList<'_>) -> ImportKey {
         let mut h = Hasher::new("blaze-c import key");
         h.id(&request.0);
         h.id(&reads.digest());
@@ -363,7 +363,7 @@ impl ImportKey {
 impl RenderKey {
     /// `unit`: the import's unit the rendering binds bodies and header-local variables to
     /// ([`UnitKey`]); `None` when there is none (each such declaration is then a finding).
-    pub fn of(import: ImportKey, request: &Request<'_>, unit: Option<UnitKey>) -> RenderKey {
+    pub fn of(move import: ImportKey, request: &Request<'_>, move unit: Option<UnitKey>) -> RenderKey {
         let mut h = Hasher::new("blaze-c render key v3");
         h.id(&import.0);
         h.part(request.module.as_bytes());
@@ -412,7 +412,7 @@ pub struct UnitKey(pub ContentId);
 const SYMBOL_KEY_BYTES: usize = 8;
 
 impl UnitKey {
-    pub fn of(import: ImportKey, site: ContentId, request: &Request<'_>) -> UnitKey {
+    pub fn of(move import: ImportKey, move site: ContentId, request: &Request<'_>) -> UnitKey {
         let mut h = Hasher::new("blaze-c unit key");
         h.id(&import.0);
         h.id(&site);
@@ -425,7 +425,7 @@ impl UnitKey {
     /// `__blaze_c_<16 hex digits of the key>_<name>`. Equal for the rendering and the compile
     /// side, which both compute it from the key; `__` begins a name C reserves, so no header's
     /// own symbol is one.
-    pub fn symbol(&self, name: &str, out: &mut String) using alloc: Alloc<'_> {
+    pub fn symbol(self, name: &str, out: &mut String) using alloc: Alloc<'_> {
         out.push_str("__blaze_c_");
         for &byte in self.0.0.iter().take(SYMBOL_KEY_BYTES) {
             let [hi, lo] = blaze_hex::byte(byte);
@@ -460,7 +460,7 @@ fn unit_parts(h: &mut Hasher, request: &Request<'_>) {
         h.part(&usize_to_u64(params.len()).to_le_bytes());
         for p in params {
             h.part(p.name.as_bytes());
-            ty(h, &p.ty);
+            ty(mut h, &p.ty);
         }
         match &f.result {
             None => {
@@ -468,7 +468,7 @@ fn unit_parts(h: &mut Hasher, request: &Request<'_>) {
             }
             Some(t) => {
                 h.part(&[1]);
-                ty(h, t);
+                ty(mut h, t);
             }
         }
     }
@@ -508,7 +508,7 @@ pub(crate) struct ReadsBuilder<'a> {
 }
 
 impl Drop for ReadsBuilder<'_> {
-    fn drop(&mut self) {
+    fn drop(mut self) {
         with alloc = self.alloc {
             self.text.clear_and_free();
             self.entries.clear_and_free();
@@ -517,11 +517,11 @@ impl Drop for ReadsBuilder<'_> {
 }
 
 impl<'a> ReadsBuilder<'a> {
-    pub(crate) fn new(alloc: Alloc<'a>) -> ReadsBuilder<'a> {
+    pub(crate) fn new(move alloc: Alloc<'a>) -> ReadsBuilder<'a> {
         ReadsBuilder { text: Vec::new(), entries: Vec::new(), alloc }
     }
 
-    pub(crate) fn push(&mut self, place: Place<'_>, bytes: Option<&[u8]>) -> Result<(), ReadsError> {
+    pub(crate) fn push(mut self, move place: Place<'_>, move bytes: Option<&[u8]>) -> Result<(), ReadsError> {
         with alloc = self.alloc {
             let start = narrow(self.text.len()).ok_or(ReadsError::TooMany)?;
             let path = place.path.as_str().as_bytes();
@@ -535,7 +535,7 @@ impl<'a> ReadsBuilder<'a> {
 
     /// The read list: sorted by place, one entry a place, refused when a place was answered two
     /// ways.
-    pub(crate) fn seal(mut self) -> Result<ReadList<'a>, ReadsError> {
+    pub(crate) fn seal(move mut self) -> Result<ReadList<'a>, ReadsError> {
         with alloc = self.alloc {
             let text = &self.text;
             let path = |e: &Entry| text.as_slice().get(at(e.start)..at(e.end));
@@ -574,7 +574,7 @@ pub struct ReadList<'a> {
 }
 
 impl Drop for ReadList<'_> {
-    fn drop(&mut self) {
+    fn drop(mut self) {
         with alloc = self.alloc {
             self.text.clear_and_free();
             self.entries.clear_and_free();
@@ -583,15 +583,15 @@ impl Drop for ReadList<'_> {
 }
 
 impl<'a> ReadList<'a> {
-    pub fn len(&self) -> usize {
+    pub fn len(self) -> usize {
         self.entries.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(self) -> bool {
         self.entries.is_empty()
     }
 
-    pub fn get(&self, k: usize) -> Option<Read<'_>> {
+    pub fn get(self, k: usize) -> Option<Read<'_>> {
         let e = self.entries.get(k)?;
         let bytes = self.text.as_slice().get(at(e.start)..at(e.end))?;
         let Ok(text) = core::str::from_utf8(bytes) else { return None };
@@ -599,14 +599,14 @@ impl<'a> ReadList<'a> {
         Some(Read { place: Place { root: e.root, path }, digest: e.digest })
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = Read<'_>> + '_ {
+    pub fn iter(self) -> impl Iterator<Item = Read<'_>> + '_ {
         // seal copies each complete RelPath into an immutable packed range.
         // Every in-range index therefore yields exactly one read.
         (0..self.entries.len()).filter_map(move |k| self.get(k))
     }
 
     /// The list's digest: what the import key holds of it.
-    pub fn digest(&self) -> ContentId {
+    pub fn digest(self) -> ContentId {
         let mut h = Hasher::new("blaze-c read list");
         for read in self.iter() {
             h.update(&[read.place.root.byte(), u8::from(read.digest.is_some())]);
@@ -617,7 +617,7 @@ impl<'a> ReadList<'a> {
     }
 
     /// The list as a record (equal lists, equal bytes), read back by [`ReadsView::open`].
-    pub fn encode<'b>(&self) -> Result<crate::RecordBytes<'b>, ReadsError> using alloc: Alloc<'b> {
+    pub fn encode<'b>(self) -> Result<crate::RecordBytes<'b>, ReadsError> using alloc: Alloc<'b> {
         // All three columns have byte alignment. Bound the relative offsets
         // and the complete allocation before materializing the wire rows.
         let bytes = self.entries.len().checked_mul(core::mem::size_of::<ReadRow>())
@@ -843,15 +843,15 @@ impl<'b> ReadsView<'b> {
         Ok(view)
     }
 
-    pub fn len(&self) -> usize {
+    pub fn len(self) -> usize {
         self.rows.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(self) -> bool {
         self.rows.is_empty()
     }
 
-    pub fn get(&self, k: usize) -> Option<Read<'b>> {
+    pub fn get(self, k: usize) -> Option<Read<'b>> {
         let row = self.rows.get(k)?;
         let bytes = self.text.get(at(row.start)..at(row.end))?;
         let Ok(text) = core::str::from_utf8(bytes) else { return None };
@@ -865,7 +865,7 @@ impl<'b> ReadsView<'b> {
         })
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = Read<'b>> + '_ {
+    pub fn iter(self) -> impl Iterator<Item = Read<'b>> + '_ {
         // open validated every root, range and path against these same
         // immutable bytes. Each in-range lookup yields exactly one read.
         (0..self.rows.len()).filter_map(move |k| self.get(k))
@@ -874,7 +874,7 @@ impl<'b> ReadsView<'b> {
     /// The first read whose place holds something else today (`today` gives a place's digest
     /// now, `None` for nothing there), or `None` when every read still holds: the record under
     /// this list's import key is then the import's answer, and no front end runs.
-    pub fn first_change(&self, mut today: impl FnMut(Place<'b>) -> Option<ContentId>) -> Option<Read<'b>> {
+    pub fn first_change(self, move mut today: impl FnMut(Place<'b>) -> Option<ContentId>) -> Option<Read<'b>> {
         self.iter().find(|read| today(read.place) != read.digest)
     }
 }

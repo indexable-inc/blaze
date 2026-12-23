@@ -33,7 +33,7 @@ pub enum BuiltinProfile {
 
 impl BuiltinProfile {
     /// The table's name under `[profile]`.
-    pub const fn name(self) -> &'static str {
+    pub const fn name(move self) -> &'static str {
         match self {
             BuiltinProfile::Dev => "dev",
             BuiltinProfile::Release => "release",
@@ -41,7 +41,7 @@ impl BuiltinProfile {
     }
 
     /// The profile's `overflow-checks` when the manifest does not set it.
-    pub const fn default_overflow_checks(self) -> bool {
+    pub const fn default_overflow_checks(move self) -> bool {
         match self {
             BuiltinProfile::Dev => true,
             BuiltinProfile::Release => false,
@@ -49,7 +49,7 @@ impl BuiltinProfile {
     }
 
     /// The profile's `opt-level` when the manifest does not set it.
-    pub const fn default_opt_level(self) -> OptLevel {
+    pub const fn default_opt_level(move self) -> OptLevel {
         match self {
             BuiltinProfile::Dev => OptLevel::Zero,
             BuiltinProfile::Release => OptLevel::Three,
@@ -57,7 +57,7 @@ impl BuiltinProfile {
     }
 
     /// The profile's `debug` setting when the manifest does not set it.
-    pub const fn default_debug(self) -> DebugInfo {
+    pub const fn default_debug(move self) -> DebugInfo {
         match self {
             BuiltinProfile::Dev => DebugInfo::Full,
             BuiltinProfile::Release => DebugInfo::None,
@@ -65,7 +65,7 @@ impl BuiltinProfile {
     }
 
     /// The profile's `lto` setting when the manifest does not set it.
-    pub const fn default_lto(self) -> Lto {
+    pub const fn default_lto(move self) -> Lto {
         Lto::ThinLocal
     }
 }
@@ -83,7 +83,7 @@ pub enum OptLevel {
 
 impl OptLevel {
     /// Cargo's canonical spelling (`"0"`, `"1"`, `"2"`, `"3"`, `"s"`, `"z"`).
-    pub const fn as_str(self) -> &'static str {
+    pub const fn as_str(move self) -> &'static str {
         match self {
             OptLevel::Zero => "0",
             OptLevel::One => "1",
@@ -202,9 +202,9 @@ pub enum ProfileError<'a> {
 
 impl ProfileError<'_> {
     /// Renders this profile error as text in `alloc`.
-    pub fn describe_in<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
+    pub fn describe_in<'b>(self, move alloc: Alloc<'b>) -> Text<'b> {
         let prefix = |manifest: &Text<'_>, span: &Span| {
-            blaze_own::format_in!(alloc, "{} bytes {}..{}: ", manifest.as_str(), span.start, span.end)
+            blaze_own::text::format(alloc, core::format_args!("{} bytes {}..{}: ", manifest.as_str(), span.start, span.end))
         };
         let push_key_prefix = |out: &mut Text<'b>, profile: &Text<'_>, package: Option<&Text<'_>>| {
             out.push_str("profile.");
@@ -215,7 +215,7 @@ impl ProfileError<'_> {
             }
         };
         match self {
-            ProfileError::Layout(error) => blaze_own::format_in!(alloc, "{error}"),
+            ProfileError::Layout(error) => blaze_own::text::format(alloc, core::format_args!("{error}")),
             ProfileError::InvalidOptLevel { manifest, profile, package, written, at: span } => {
                 let mut out = prefix(manifest, span);
                 out.push('`');
@@ -247,7 +247,7 @@ impl ProfileError<'_> {
                 let mut out = prefix(manifest, span);
                 out.push('`');
                 push_key_prefix(&mut out, profile, package.as_ref());
-                let tail = blaze_own::format_in!(alloc, ".codegen-units = {written}` is invalid: expected an integer in `1..={}`", u32::MAX);
+                let tail = blaze_own::text::format(alloc, core::format_args!(".codegen-units = {written}` is invalid: expected an integer in `1..={}`", u32::MAX));
                 out.push_str(tail.as_str());
                 out
             }
@@ -313,7 +313,7 @@ pub enum UnknownProfileError<'p> {
 
 impl UnknownProfileError<'_> {
     /// Renders this lookup error as text in `alloc`.
-    pub fn describe_in<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
+    pub fn describe_in<'b>(self, move alloc: Alloc<'b>) -> Text<'b> {
         match self {
             UnknownProfileError::UnknownProfile { profile } => {
                 let mut out = String::from_str_in("unknown profile `", alloc);
@@ -333,7 +333,7 @@ pub struct Profiles<'a> {
 
 impl<'a> Profiles<'a> {
     /// Parses and validates all `[profile.*]` tables in the workspace root manifest `text`.
-    pub fn parse(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>) -> Result<Profiles<'a>, ProfileError<'a>> {
+    pub fn parse(text: &str, move id: ManifestId, path: &str, move alloc: Alloc<'a>) -> Result<Profiles<'a>, ProfileError<'a>> {
         Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
             let parser = ProfileParser { id, path, alloc };
             let mut tables: BTreeMap<Text<'a>, ProfileTable<'a>, Alloc<'a>> = BTreeMap::new_in(alloc);
@@ -355,7 +355,7 @@ impl<'a> Profiles<'a> {
                 if let Some(span) = inherits_span {
                     inherits_spans.insert(name.clone_in(alloc), span);
                 }
-                tables.insert(name, table);
+                tables.insert(move name, move table);
             }
 
             let parsed = Profiles { tables };
@@ -391,14 +391,14 @@ impl<'a> Profiles<'a> {
                     }
                 }
             }
-            drop(visited);
+            drop(move visited);
             Ok(parsed)
         })
         .map_err(|error| ProfileError::Layout(LayoutError::Toml { manifest: String::from_str_in(path, alloc), error }))?
     }
 
     /// Returns the parsed `[profile.<name>]` table if explicitly written in the manifest.
-    pub fn table(&self, profile: &str) -> Option<&ProfileTable<'a>> {
+    pub fn table(self, profile: &str) -> Option<&ProfileTable<'a>> {
         self.tables.get(profile)
     }
 
@@ -410,17 +410,17 @@ impl<'a> Profiles<'a> {
     /// 2. `[profile.<name>.package."*"]` `opt-level`
     /// 3. `[profile.<name>]` `opt-level`
     /// 4. Root built-in default (`dev` -> `0`, `release` -> `3`).
-    pub fn resolve_opt_level<'p>(&self, profile: &'p str, pkg_name: &str) -> Result<OptLevel, UnknownProfileError<'p>> {
+    pub fn resolve_opt_level<'p>(self, profile: &'p str, pkg_name: &str) -> Result<OptLevel, UnknownProfileError<'p>> {
         self.resolve_opt_level_for(profile, pkg_name, PackageScope::Dependency)
     }
 
     /// Resolves the effective [`OptLevel`] for `pkg_name` under `profile`, respecting `scope`
     /// (`PackageScope::WorkspaceMember` skips `[profile.<name>.package."*"]` per Cargo's rule).
     pub fn resolve_opt_level_for<'p>(
-        &self,
+        self,
         profile: &'p str,
         pkg_name: &str,
-        scope: PackageScope,
+        move scope: PackageScope,
     ) -> Result<OptLevel, UnknownProfileError<'p>> {
         let root = self.root_builtin(profile).ok_or(UnknownProfileError::UnknownProfile { profile })?;
         if let Some(opt) = self.walk_chain(profile, |t| t.packages.get(pkg_name).and_then(|p| p.opt_level)) {
@@ -438,16 +438,16 @@ impl<'a> Profiles<'a> {
     }
 
     /// Resolves the effective [`DebugInfo`] for `pkg_name` under `profile` (as a dependency).
-    pub fn resolve_debug<'p>(&self, profile: &'p str, pkg_name: &str) -> Result<DebugInfo, UnknownProfileError<'p>> {
+    pub fn resolve_debug<'p>(self, profile: &'p str, pkg_name: &str) -> Result<DebugInfo, UnknownProfileError<'p>> {
         self.resolve_debug_for(profile, pkg_name, PackageScope::Dependency)
     }
 
     /// Resolves the effective [`DebugInfo`] for `pkg_name` under `profile`, respecting `scope`.
     pub fn resolve_debug_for<'p>(
-        &self,
+        self,
         profile: &'p str,
         pkg_name: &str,
-        scope: PackageScope,
+        move scope: PackageScope,
     ) -> Result<DebugInfo, UnknownProfileError<'p>> {
         let root = self.root_builtin(profile).ok_or(UnknownProfileError::UnknownProfile { profile })?;
         if let Some(d) = self.walk_chain(profile, |t| t.packages.get(pkg_name).and_then(|p| p.debug)) {
@@ -465,16 +465,16 @@ impl<'a> Profiles<'a> {
     }
 
     /// Resolves the effective `overflow-checks` for `pkg_name` under `profile` (as a dependency).
-    pub fn resolve_overflow_checks<'p>(&self, profile: &'p str, pkg_name: &str) -> Result<bool, UnknownProfileError<'p>> {
+    pub fn resolve_overflow_checks<'p>(self, profile: &'p str, pkg_name: &str) -> Result<bool, UnknownProfileError<'p>> {
         self.resolve_overflow_checks_for(profile, pkg_name, PackageScope::Dependency)
     }
 
     /// Resolves the effective `overflow-checks` for `pkg_name` under `profile`, respecting `scope`.
     pub fn resolve_overflow_checks_for<'p>(
-        &self,
+        self,
         profile: &'p str,
         pkg_name: &str,
-        scope: PackageScope,
+        move scope: PackageScope,
     ) -> Result<bool, UnknownProfileError<'p>> {
         let root = self.root_builtin(profile).ok_or(UnknownProfileError::UnknownProfile { profile })?;
         if let Some(v) = self.walk_chain(profile, |t| t.packages.get(pkg_name).and_then(|p| p.overflow_checks)) {
@@ -492,16 +492,16 @@ impl<'a> Profiles<'a> {
     }
 
     /// Resolves the effective `codegen-units` for `pkg_name` under `profile` (`None` when unset).
-    pub fn resolve_codegen_units<'p>(&self, profile: &'p str, pkg_name: &str) -> Result<Option<NonZeroU32>, UnknownProfileError<'p>> {
+    pub fn resolve_codegen_units<'p>(self, profile: &'p str, pkg_name: &str) -> Result<Option<NonZeroU32>, UnknownProfileError<'p>> {
         self.resolve_codegen_units_for(profile, pkg_name, PackageScope::Dependency)
     }
 
     /// Resolves the effective `codegen-units` for `pkg_name` under `profile`, respecting `scope`.
     pub fn resolve_codegen_units_for<'p>(
-        &self,
+        self,
         profile: &'p str,
         pkg_name: &str,
-        scope: PackageScope,
+        move scope: PackageScope,
     ) -> Result<Option<NonZeroU32>, UnknownProfileError<'p>> {
         let _root = self.root_builtin(profile).ok_or(UnknownProfileError::UnknownProfile { profile })?;
         if let Some(cgu) = self.walk_chain(profile, |t| t.packages.get(pkg_name).and_then(|p| p.codegen_units)) {
@@ -516,7 +516,7 @@ impl<'a> Profiles<'a> {
     }
 
     /// Resolves the effective [`Lto`] setting for `profile`.
-    pub fn resolve_lto<'p>(&self, profile: &'p str) -> Result<Lto, UnknownProfileError<'p>> {
+    pub fn resolve_lto<'p>(self, profile: &'p str) -> Result<Lto, UnknownProfileError<'p>> {
         let root = self.root_builtin(profile).ok_or(UnknownProfileError::UnknownProfile { profile })?;
         if let Some(lto) = self.walk_chain(profile, |t| t.lto) {
             return Ok(lto);
@@ -524,11 +524,11 @@ impl<'a> Profiles<'a> {
         Ok(root.default_lto())
     }
 
-    fn is_known(&self, name: &str) -> bool {
+    fn is_known(self, name: &str) -> bool {
         matches!(name, "dev" | "release" | "test" | "bench") || self.tables.contains_key(name)
     }
 
-    fn parent_of<'s>(&'s self, name: &str) -> Option<&'s str> {
+    fn parent_of(self, name: &str) -> Option<&str> from self {
         if let Some(inherits) = self.tables.get(name).and_then(|table| table.inherits.as_ref()) {
             return Some(inherits.as_str());
         }
@@ -540,7 +540,7 @@ impl<'a> Profiles<'a> {
         }
     }
 
-    fn root_builtin(&self, profile: &str) -> Option<BuiltinProfile> {
+    fn root_builtin(self, profile: &str) -> Option<BuiltinProfile> {
         if !self.is_known(profile) {
             return None;
         }
@@ -559,7 +559,7 @@ impl<'a> Profiles<'a> {
         None
     }
 
-    fn walk_chain<T>(&self, profile: &str, mut f: impl FnMut(&ProfileTable<'a>) -> Option<T>) -> Option<T> {
+    fn walk_chain<T>(self, profile: &str, move mut f: impl FnMut(&ProfileTable<'a>) -> Option<T>) -> Option<T> {
         let mut cur = profile;
         let max_steps = self.tables.len().saturating_add(4);
         for _ in 0..=max_steps {
@@ -582,19 +582,19 @@ struct ProfileParser<'p, 'a> {
 }
 
 impl<'p, 'a> ProfileParser<'p, 'a> {
-    fn span(&self, range: core::ops::Range<usize>) -> Span {
+    fn span(self, move range: core::ops::Range<usize>) -> Span {
         Span::new(self.id, range.start, range.end)
     }
 
-    fn manifest(&self) -> Text<'a> {
+    fn manifest(self) -> Text<'a> {
         String::from_str_in(self.path, self.alloc)
     }
 
-    fn text(&self, s: &str) -> Text<'a> {
+    fn text(self, s: &str) -> Text<'a> {
         String::from_str_in(s, self.alloc)
     }
 
-    fn parse_profile_table(&self, entry: Item<'_, '_, '_>) -> Result<(ProfileTable<'a>, Option<Span>), ProfileError<'a>> {
+    fn parse_profile_table(self, move entry: Item<'_, '_, '_>) -> Result<(ProfileTable<'a>, Option<Span>), ProfileError<'a>> {
         let name = entry.key();
         let table_span = self.span(entry.span());
         if entry.kind() != Kind::Table {
@@ -716,8 +716,8 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
     }
 
     fn parse_package_override(
-        &self,
-        entry: Item<'_, '_, '_>,
+        self,
+        move entry: Item<'_, '_, '_>,
         profile: &str,
         package: &str,
     ) -> Result<PackageProfile, ProfileError<'a>> {
@@ -775,10 +775,10 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
     }
 
     fn parse_opt_level(
-        &self,
-        item: Item<'_, '_, '_>,
+        self,
+        move item: Item<'_, '_, '_>,
         profile: &str,
-        package: Option<&str>,
+        move package: Option<&str>,
     ) -> Result<OptLevel, ProfileError<'a>> {
         let at = self.span(item.span());
         if let Some(n) = item.as_integer() {
@@ -786,7 +786,7 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
                 manifest: self.manifest(),
                 profile: self.text(profile),
                 package: package.map(|p| self.text(p)),
-                written: blaze_own::format_in!(self.alloc, "{n}"),
+                written: blaze_own::text::format(self.alloc, core::format_args!("{n}")),
                 at,
             });
         }
@@ -795,7 +795,7 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
                 manifest: self.manifest(),
                 profile: self.text(profile),
                 package: package.map(|p| self.text(p)),
-                written: blaze_own::format_in!(self.alloc, "\"{s}\""),
+                written: blaze_own::text::format(self.alloc, core::format_args!("\"{s}\"")),
                 at,
             });
         }
@@ -811,10 +811,10 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
     }
 
     fn parse_debug(
-        &self,
-        item: Item<'_, '_, '_>,
+        self,
+        move item: Item<'_, '_, '_>,
         profile: &str,
-        package: Option<&str>,
+        move package: Option<&str>,
     ) -> Result<DebugInfo, ProfileError<'a>> {
         let at = self.span(item.span());
         if let Some(b) = item.as_bool() {
@@ -829,7 +829,7 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
                     manifest: self.manifest(),
                     profile: self.text(profile),
                     package: package.map(|p| self.text(p)),
-                    written: blaze_own::format_in!(self.alloc, "{n}"),
+                    written: blaze_own::text::format(self.alloc, core::format_args!("{n}")),
                     at,
                 }),
             };
@@ -845,7 +845,7 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
                     manifest: self.manifest(),
                     profile: self.text(profile),
                     package: package.map(|p| self.text(p)),
-                    written: blaze_own::format_in!(self.alloc, "\"{s}\""),
+                    written: blaze_own::text::format(self.alloc, core::format_args!("\"{s}\"")),
                     at,
                 }),
             };
@@ -861,7 +861,7 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
         }))
     }
 
-    fn parse_lto(&self, item: Item<'_, '_, '_>, profile: &str) -> Result<Lto, ProfileError<'a>> {
+    fn parse_lto(self, move item: Item<'_, '_, '_>, profile: &str) -> Result<Lto, ProfileError<'a>> {
         let at = self.span(item.span());
         if let Some(b) = item.as_bool() {
             return Ok(if b { Lto::Fat } else { Lto::ThinLocal });
@@ -874,7 +874,7 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
                 _ => Err(ProfileError::InvalidLto {
                     manifest: self.manifest(),
                     profile: self.text(profile),
-                    written: blaze_own::format_in!(self.alloc, "\"{s}\""),
+                    written: blaze_own::text::format(self.alloc, core::format_args!("\"{s}\"")),
                     at,
                 }),
             };
@@ -887,10 +887,10 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
     }
 
     fn parse_codegen_units(
-        &self,
-        item: Item<'_, '_, '_>,
+        self,
+        move item: Item<'_, '_, '_>,
         profile: &str,
-        package: Option<&str>,
+        move package: Option<&str>,
     ) -> Result<NonZeroU32, ProfileError<'a>> {
         let at = self.span(item.span());
         let Some(n) = item.as_integer() else {
@@ -923,7 +923,7 @@ impl<'p, 'a> ProfileParser<'p, 'a> {
 /// (whose path, for an error, is `path`; its id `id`): the table's `overflow-checks` when it
 /// is there, else the profile's built-in value. A value that is not a bool, or a `profile` or
 /// `profile.<name>` that is not a table, is refused naming its line.
-pub fn overflow_checks<'a>(text: &str, id: ManifestId, path: &str, profile: BuiltinProfile, alloc: Alloc<'a>) -> Result<bool, LayoutError<'a>> {
+pub fn overflow_checks<'a>(text: &str, move id: ManifestId, path: &str, move profile: BuiltinProfile, move alloc: Alloc<'a>) -> Result<bool, LayoutError<'a>> {
     Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
         let at = |span: core::ops::Range<usize>| Span::new(id, span.start, span.end);
         let Some(profiles) = doc.root().get("profile") else {

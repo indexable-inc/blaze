@@ -178,7 +178,7 @@ pub struct Pattern<'r> {
 }
 
 impl Pattern<'_> {
-    pub fn matches(&self, name: &str) -> bool {
+    pub fn matches(self, name: &str) -> bool {
         match self.prefix {
             true => name.starts_with(self.text),
             false => name == self.text,
@@ -206,7 +206,7 @@ pub struct MacroType<'r> {
 
 impl MacroType<'_> {
     /// Whether the name is a `core::ffi` scalar (else a type of the header).
-    pub fn is_scalar(&self) -> bool {
+    pub fn is_scalar(self) -> bool {
         C_SCALARS.contains(&self.name)
     }
 }
@@ -249,7 +249,7 @@ pub struct Request<'r> {
 }
 
 impl Drop for Request<'_> {
-    fn drop(&mut self) {
+    fn drop(mut self) {
         with alloc = self.alloc {
             self.headers.clear_and_free();
             self.include.clear_and_free();
@@ -263,7 +263,7 @@ impl Drop for Request<'_> {
 }
 
 impl<'r> Request<'r> {
-    pub fn new(module: &'r str, alloc: Alloc<'r>) -> Self {
+    pub fn new(module: &'r str, move alloc: Alloc<'r>) -> Self {
         Self {
             module,
             alloc,
@@ -280,7 +280,7 @@ impl<'r> Request<'r> {
     }
 
     /// The parameters of `f`, or None for an out-of-range request assembled by hand.
-    pub fn params_of(&self, f: &MacroFn<'r>) -> Option<&[MacroParam<'r>]> {
+    pub fn params_of(self, f: &MacroFn<'r>) -> Option<&[MacroParam<'r>]> {
         let start = crate::at(f.params_start);
         let end = f.params_start.checked_add(f.params_len)?;
         self.macro_params.as_slice().get(start..crate::at(end))
@@ -290,7 +290,7 @@ impl<'r> Request<'r> {
 impl Request<'_> {
     /// Whether the rendering keeps a declaration named `name`: allowed (by any pattern, or
     /// every name when there is no `allow`) and not blocked.
-    pub fn selects(&self, name: &str) -> bool {
+    pub fn selects(self, name: &str) -> bool {
         let allowed = self.allow.is_empty() || self.allow.iter().any(|p| p.matches(name));
         allowed && !self.block.iter().any(|p| p.matches(name))
     }
@@ -306,24 +306,24 @@ struct Cursor<'k, 't> {
 const _: () = assert!(core::mem::size_of::<Cursor<'_, '_>>() == 24);
 
 impl<'k, 't> Cursor<'k, 't> {
-    fn peek(&self) -> Option<Tok<'t>> {
+    fn peek(self) -> Option<Tok<'t>> {
         self.remaining.first().copied()
     }
 
-    fn take(&mut self) -> Option<Tok<'t>> {
+    fn take(mut self) -> Option<Tok<'t>> {
         let (&tok, rest) = self.remaining.split_first()?;
         self.remaining = rest;
         Some(tok)
     }
 
-    fn error(&self, arg: Option<Arg>, tok: Option<Tok<'t>>, fault: GrammarFault) -> GrammarError {
+    fn error(self, move arg: Option<Arg>, move tok: Option<Tok<'t>>, move fault: GrammarFault) -> GrammarError {
         match tok {
             Some(tok) => GrammarError { arg, at: tok.at, len: tok.len, fault },
             None => GrammarError { arg, at: self.end, len: 0, fault },
         }
     }
 
-    fn ident(&mut self, arg: Arg) -> Result<(&'t str, Tok<'t>), GrammarError> {
+    fn ident(mut self, move arg: Arg) -> Result<(&'t str, Tok<'t>), GrammarError> {
         match self.take() {
             Some(tok @ Tok { kind: TokKind::Ident(text), .. }) => Ok((text, tok)),
             other @ (Some(Tok { kind: TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
@@ -332,7 +332,7 @@ impl<'k, 't> Cursor<'k, 't> {
         }
     }
 
-    fn string(&mut self, arg: Arg) -> Result<(&'t str, Tok<'t>), GrammarError> {
+    fn string(mut self, move arg: Arg) -> Result<(&'t str, Tok<'t>), GrammarError> {
         match self.take() {
             Some(tok @ Tok { kind: TokKind::Str(text), .. }) => Ok((text, tok)),
             other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
@@ -341,7 +341,7 @@ impl<'k, 't> Cursor<'k, 't> {
         }
     }
 
-    fn semi(&mut self, arg: Arg) -> Result<(), GrammarError> {
+    fn semi(mut self, move arg: Arg) -> Result<(), GrammarError> {
         match self.take() {
             Some(Tok { kind: TokKind::Punct(';'), .. }) => Ok(()),
             other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
@@ -350,12 +350,12 @@ impl<'k, 't> Cursor<'k, 't> {
         }
     }
 
-    fn path(&mut self, arg: Arg) -> Result<RelPath<'t>, GrammarError> {
+    fn path(mut self, move arg: Arg) -> Result<RelPath<'t>, GrammarError> {
         let (text, tok) = self.string(arg)?;
         RelPath::new(text).map_err(|e| self.error(Some(arg), Some(tok), GrammarFault::Path(e)))
     }
 
-    fn pattern(&mut self, arg: Arg) -> Result<Pattern<'t>, GrammarError> {
+    fn pattern(mut self, move arg: Arg) -> Result<Pattern<'t>, GrammarError> {
         let (text, tok) = self.string(arg)?;
         let (name, prefix) = match text.strip_suffix('*') {
             Some(name) => (name, true),
@@ -372,7 +372,7 @@ impl<'k, 't> Cursor<'k, 't> {
         }
     }
 
-    fn punct(&mut self, arg: Arg, want: char) -> Result<(), GrammarError> {
+    fn punct(mut self, move arg: Arg, want: char) -> Result<(), GrammarError> {
         match self.take() {
             Some(Tok { kind: TokKind::Punct(p), .. }) if p == want => Ok(()),
             other @ (Some(Tok { kind: TokKind::Ident(_) | TokKind::Str(_) | TokKind::Int(_) | TokKind::Punct(_), .. }) | None) => {
@@ -381,12 +381,12 @@ impl<'k, 't> Cursor<'k, 't> {
         }
     }
 
-    fn at_punct(&self, want: char) -> bool {
+    fn at_punct(self, want: char) -> bool {
         matches!(self.peek(), Some(Tok { kind: TokKind::Punct(p), .. }) if p == want)
     }
 
     /// A C identifier (a macro's or a parameter's name).
-    fn c_name(&mut self, arg: Arg) -> Result<(&'t str, Tok<'t>), GrammarError> {
+    fn c_name(mut self, move arg: Arg) -> Result<(&'t str, Tok<'t>), GrammarError> {
         let (text, tok) = self.ident(arg)?;
         match is_c_identifier(text) {
             true => Ok((text, tok)),
@@ -395,7 +395,7 @@ impl<'k, 't> Cursor<'k, 't> {
     }
 
     /// `*const T`, `*mut T` or a name.
-    fn macro_type(&mut self, arg: Arg) -> Result<MacroType<'t>, GrammarError> {
+    fn macro_type(mut self, move arg: Arg) -> Result<MacroType<'t>, GrammarError> {
         let (mut depth, mut muts) = (0u8, 0u8);
         loop {
             let star = self.peek();
@@ -586,7 +586,7 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
     result.defines.sort_unstable_by_key(|define| define.name);
     for list in [&mut result.allow, &mut result.block] {
         list.sort_unstable();
-        crate::dedup(list, |pattern| pattern);
+        crate::dedup(mut list, |pattern| pattern);
     }
     // `macro_fn`s by name (names are unique), each one's parameters laid out in that order.
     macro_fns.sort_unstable_by(|x, y| x.0.name.cmp(y.0.name));
@@ -608,6 +608,6 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
 }
 
 /// `n` as a row number of the request, or the fault at `tok`.
-fn narrow_count<'t>(n: usize, c: &Cursor<'_, 't>, arg: Arg, tok: Option<Tok<'t>>) -> Result<u32, GrammarError> {
+fn narrow_count<'t>(n: usize, c: &Cursor<'_, 't>, move arg: Arg, move tok: Option<Tok<'t>>) -> Result<u32, GrammarError> {
     crate::narrow(n).ok_or_else(|| c.error(Some(arg), tok, GrammarFault::TooMany))
 }

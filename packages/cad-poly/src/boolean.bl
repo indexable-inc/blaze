@@ -68,24 +68,24 @@ struct Bvh {
 
 impl<'a> DropWith<Alloc<'a>> for Bvh {
     #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'a>) {
+    fn drop_with(move self, move alloc: Alloc<'a>) {
         self.nodes.drop_with(alloc);
         self.indices.drop_with(alloc);
     }
 }
 
 impl Bvh {
-    fn root_aabb(&self) -> Option<([f64; 3], [f64; 3])> {
+    fn root_aabb(self) -> Option<([f64; 3], [f64; 3])> {
         self.nodes.as_slice().first().map(|node| (node.min, node.max))
     }
 
     /// Appends candidate item indices from leaves intersecting the query box.
     fn query_aabb(
-        &self,
-        qmin: [f64; 3],
-        qmax: [f64; 3],
+        self,
+        move qmin: [f64; 3],
+        move qmax: [f64; 3],
         out: &mut CompactVec<u32>,
-        alloc: Alloc<'_>,
+        move alloc: Alloc<'_>,
     ) -> Result<(), PolyError> {
         if self.nodes.is_empty() {
             return Ok(());
@@ -131,12 +131,12 @@ impl Bvh {
 }
 
 #[inline]
-fn aabb_overlaps(amin: [f64; 3], amax: [f64; 3], bmin: [f64; 3], bmax: [f64; 3]) -> bool {
+fn aabb_overlaps(move amin: [f64; 3], move amax: [f64; 3], move bmin: [f64; 3], move bmax: [f64; 3]) -> bool {
     amin.iter().zip(bmax).all(|(&lo, hi)| lo <= hi) && bmin.iter().zip(amax).all(|(&lo, hi)| lo <= hi)
 }
 
 #[inline]
-fn tri_aabb(p: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
+fn tri_aabb(move p: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
     let [first, second, third] = p;
     let mut lo = first;
     let mut hi = first;
@@ -154,15 +154,15 @@ fn tri_aabb(p: [[f64; 3]; 3]) -> ([f64; 3], [f64; 3]) {
 }
 
 #[inline]
-fn expand_aabb(lo: [f64; 3], hi: [f64; 3], eps: f64) -> ([f64; 3], [f64; 3]) {
+fn expand_aabb(move lo: [f64; 3], move hi: [f64; 3], eps: f64) -> ([f64; 3], [f64; 3]) {
     (lo.map(|x| x - eps), hi.map(|x| x + eps))
 }
 
 /// Builds a flat deterministic binary AABB-BVH over precomputed bounds or points.
 fn build_bvh<T>(
     items: &[T],
-    bounds: impl Fn(&T) -> Option<([f64; 3], [f64; 3])>,
-    alloc: Alloc<'_>,
+    move bounds: impl Fn(&T) -> Option<([f64; 3], [f64; 3])>,
+    move alloc: Alloc<'_>,
 ) -> Result<Bvh, PolyError> {
     let n = items.len();
     // The largest build is over one point per retained triangle corner.
@@ -288,7 +288,7 @@ fn build_bvh<T>(
 }
 
 /// Triangulates a [`PolyMesh`] into `WorkTri` records (preserving metadata).
-fn extract_work_tris(mesh: &PolyMesh, default_tag: FaceTag, alloc: Alloc<'_>) -> Result<CompactVec<WorkTri>, PolyError> {
+fn extract_work_tris(mesh: &PolyMesh, move default_tag: FaceTag, move alloc: Alloc<'_>) -> Result<CompactVec<WorkTri>, PolyError> {
     let fc = mesh.face_count();
     if idx(fc) > MAX_CSG_TRIS || mesh.vertices().len() > 3 * MAX_CSG_TRIS {
         return Err(PolyError::InvalidParameter);
@@ -376,11 +376,11 @@ fn extract_work_tris(mesh: &PolyMesh, default_tag: FaceTag, alloc: Alloc<'_>) ->
 /// (`dot(x - plane_p, plane_n) <= 0`) and positive side (`>= 0`). Returns `(has_neg, has_pos)`.
 fn split_convex_polygon_by_plane(
     poly: &[[f64; 3]],
-    plane_p: [f64; 3],
-    plane_n: [f64; 3],
+    move plane_p: [f64; 3],
+    move plane_n: [f64; 3],
     neg_out: &mut CompactVec<[f64; 3]>,
     pos_out: &mut CompactVec<[f64; 3]>,
-    alloc: Alloc<'_>,
+    move alloc: Alloc<'_>,
 ) -> Result<(bool, bool), AllocFailure> {
     neg_out.clear();
     pos_out.clear();
@@ -452,7 +452,7 @@ fn split_convex_polygon_by_plane(
     Ok((neg_out.len() >= 3, pos_out.len() >= 3))
 }
 
-fn push_unique_p3(v: &mut CompactVec<[f64; 3]>, p: [f64; 3], alloc: Alloc<'_>) -> Result<(), AllocFailure> {
+fn push_unique_p3(v: &mut CompactVec<[f64; 3]>, move p: [f64; 3], move alloc: Alloc<'_>) -> Result<(), AllocFailure> {
     if v.as_slice().last().is_some_and(|&last| dist_sq(last, p) <= 1e-18) {
         return Ok(());
     }
@@ -465,11 +465,11 @@ fn push_unique_p3(v: &mut CompactVec<[f64; 3]>, p: [f64; 3], alloc: Alloc<'_>) -
 /// candidate cutter triangles referenced by `candidates`, appending the resulting
 /// non-degenerate sub-triangles into `out_subtris`.
 fn split_tri_against_cutters(
-    tri: WorkTri,
+    move tri: WorkTri,
     other_tris: &[WorkTri],
     candidates: &[u32],
     out_subtris: &mut CompactVec<([[f64; 3]; 3], FaceMeta)>,
-    alloc: Alloc<'_>,
+    move alloc: Alloc<'_>,
 ) -> Result<(), PolyError> {
     with alloc = alloc {
         if candidates.is_empty() {
@@ -650,10 +650,10 @@ fn split_tri_against_cutters(
 
 fn push_unique_plane(
     planes: &mut CompactVec<([f64; 3], [f64; 3])>,
-    source: [[f64; 3]; 3],
-    origin: [f64; 3],
-    normal: [f64; 3],
-    alloc: Alloc<'_>,
+    move source: [[f64; 3]; 3],
+    move origin: [f64; 3],
+    move normal: [f64; 3],
+    move alloc: Alloc<'_>,
 ) -> Result<(), PolyError> {
     // Subsequent pieces are convex subsets of the original triangle. A plane
     // that doesn't separate its vertices cannot split any of those pieces.
@@ -689,13 +689,13 @@ enum TriClass {
     CoplanarOpposite,
 }
 
-fn on_plane(points: [[f64; 3]; 3], u: WorkTri) -> bool {
+fn on_plane(move points: [[f64; 3]; 3], move u: WorkTri) -> bool {
     let [origin, ..] = u.p;
     points.iter().all(|&p| abs(dot(sub(p, origin), u.normal)) <= PLANE_EPS)
 }
 
 /// Signed edge distances avoid cancellation in the Gram determinant for thin faces.
-fn point_on_triangle(p: [f64; 3], u: WorkTri) -> bool {
+fn point_on_triangle(move p: [f64; 3], move u: WorkTri) -> bool {
     let [a, b, c] = u.p;
     for (from, to) in [(a, b), (b, c), (c, a)] {
         let edge = sub(to, from);
@@ -709,7 +709,7 @@ fn point_on_triangle(p: [f64; 3], u: WorkTri) -> bool {
 /// Signed intersection of the +X ray with a YZ-projected triangle. Orient the
 /// projection CCW and include just one direction of each shared edge (top-left
 /// rule). Reversing an edge negates the same two products, including at a seam.
-fn crossing(p: [f64; 3], tri: WorkTri) -> i64 {
+fn crossing(move p: [f64; 3], move tri: WorkTri) -> i64 {
     let [nx, ..] = tri.normal;
     if nx == 0.0 {
         return 0;
@@ -730,12 +730,12 @@ fn crossing(p: [f64; 3], tri: WorkTri) -> i64 {
 
 /// Classifies triangle `tri_p` against a closed solid via BVH point and ray queries.
 fn classify_triangle(
-    tri_p: [[f64; 3]; 3],
-    tri_n: [f64; 3],
+    move tri_p: [[f64; 3]; 3],
+    move tri_n: [f64; 3],
     other_tris: &[WorkTri],
     other_bvh: &Bvh,
     query_buf: &mut CompactVec<u32>,
-    alloc: Alloc<'_>,
+    move alloc: Alloc<'_>,
 ) -> Result<TriClass, PolyError> {
     let [p0, p1, p2] = tri_p;
     let c = scale(add(add(p0, p1), p2), 1.0 / 3.0);
@@ -783,7 +783,7 @@ fn classify_triangle(
 
 /// Rotate triangle vertex indices to start at the minimum vertex index, preserving orientation.
 #[inline]
-fn canonical_tri(t: [u32; 3]) -> [u32; 3] {
+fn canonical_tri(move t: [u32; 3]) -> [u32; 3] {
     let [a, b, c] = t;
     if a <= b && a <= c {
         t
@@ -794,7 +794,7 @@ fn canonical_tri(t: [u32; 3]) -> [u32; 3] {
     }
 }
 
-fn triangle_items<T: Copy>(slice: &[T], [a, b, c]: [u32; 3]) -> Result<[T; 3], PolyError> {
+fn triangle_items<T: Copy>(slice: &[T], move [a, b, c]: [u32; 3]) -> Result<[T; 3], PolyError> {
     Ok([item(slice, idx(a))?, item(slice, idx(b))?, item(slice, idx(c))?])
 }
 
@@ -805,9 +805,9 @@ fn assemble_watertight_mesh(
     raw_tris: &[([[f64; 3]; 3], FaceMeta)],
     next_lineage: u64,
     next_op: u32,
-    op: OpId,
-    alloc: Alloc<'_>,
-    scratch: Alloc<'_>,
+    move op: OpId,
+    move alloc: Alloc<'_>,
+    move scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     let n_raw = raw_tris.len();
     if n_raw == 0 {
@@ -986,7 +986,7 @@ fn assemble_watertight_mesh(
 }
 
 /// Removes duplicate oriented triangles and opposite-twin pairs from `tris`.
-fn dedup_and_drop_twins(tris: &mut CompactVec<([u32; 3], FaceMeta)>, scratch: Alloc<'_>) -> Result<(), PolyError> {
+fn dedup_and_drop_twins(tris: &mut CompactVec<([u32; 3], FaceMeta)>, move scratch: Alloc<'_>) -> Result<(), PolyError> {
     if tris.is_empty() {
         return Ok(());
     }
@@ -1032,7 +1032,7 @@ fn dedup_and_drop_twins(tris: &mut CompactVec<([u32; 3], FaceMeta)>, scratch: Al
 fn resolve_tjunctions_pass(
     verts: &[[f64; 3]],
     tris: &mut CompactVec<([u32; 3], FaceMeta)>,
-    scratch: Alloc<'_>,
+    move scratch: Alloc<'_>,
 ) -> Result<usize, PolyError> {
     let nt = tris.len();
     if nt == 0 {
@@ -1146,7 +1146,7 @@ fn resolve_tjunctions_pass(
 
 /// The signed crossing count requires closed, consistently oriented surfaces.
 /// Empty solids are valid, including disjoint intersections.
-fn check_solid(mesh: &PolyMesh, scratch: Alloc<'_>) -> Result<(), PolyError> {
+fn check_solid(mesh: &PolyMesh, move scratch: Alloc<'_>) -> Result<(), PolyError> {
     if mesh.face_count() != 0 {
         let inv = mesh.invariants(scratch)?;
         if !inv.is_watertight {
@@ -1168,9 +1168,9 @@ fn check_solid(mesh: &PolyMesh, scratch: Alloc<'_>) -> Result<(), PolyError> {
 pub fn boolean_op(
     a: &PolyMesh,
     b: &PolyMesh,
-    op_kind: BoolOp,
-    alloc: Alloc<'_>,
-    scratch: Alloc<'_>,
+    move op_kind: BoolOp,
+    move alloc: Alloc<'_>,
+    move scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
     let op = OpId(a.next_op_counter().max(b.next_op_counter()));
     let next_op = op.0.checked_add(1).ok_or(PolyError::OperationExhausted)?;
@@ -1282,18 +1282,18 @@ pub fn boolean_op(
 
 /// Computes the watertight manifold CSG union `A ∪ B`.
 #[inline]
-pub fn union(a: &PolyMesh, b: &PolyMesh, alloc: Alloc<'_>, scratch: Alloc<'_>) -> Result<PolyMesh, PolyError> {
+pub fn union(a: &PolyMesh, b: &PolyMesh, move alloc: Alloc<'_>, move scratch: Alloc<'_>) -> Result<PolyMesh, PolyError> {
     boolean_op(a, b, BoolOp::Union, alloc, scratch)
 }
 
 /// Computes the watertight manifold CSG difference `A \ B`.
 #[inline]
-pub fn difference(a: &PolyMesh, b: &PolyMesh, alloc: Alloc<'_>, scratch: Alloc<'_>) -> Result<PolyMesh, PolyError> {
+pub fn difference(a: &PolyMesh, b: &PolyMesh, move alloc: Alloc<'_>, move scratch: Alloc<'_>) -> Result<PolyMesh, PolyError> {
     boolean_op(a, b, BoolOp::Difference, alloc, scratch)
 }
 
 /// Computes the watertight manifold CSG intersection `A ∩ B`.
 #[inline]
-pub fn intersection(a: &PolyMesh, b: &PolyMesh, alloc: Alloc<'_>, scratch: Alloc<'_>) -> Result<PolyMesh, PolyError> {
+pub fn intersection(a: &PolyMesh, b: &PolyMesh, move alloc: Alloc<'_>, move scratch: Alloc<'_>) -> Result<PolyMesh, PolyError> {
     boolean_op(a, b, BoolOp::Intersection, alloc, scratch)
 }

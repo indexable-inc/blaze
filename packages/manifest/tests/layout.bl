@@ -58,7 +58,7 @@ fn read(anchor: &Path, start: &str) -> TestResult<Units<'static>> {
     Err("the reader did not finish in 64 passes".into())
 }
 
-fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+fn optional<T>(move result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -119,7 +119,7 @@ fn expected_deps(package: &Json) -> TestResult<BTreeSet<DepRow>> {
 }
 
 /// cargo's printed requirement: none is `*`; a bare version is a caret one.
-fn req(written: Option<&str>) -> String {
+fn req(move written: Option<&str>) -> String {
     match written {
         None => "*".to_owned(),
         Some(req) if req.starts_with(|c: char| c.is_ascii_digit()) => format!("^{req}"),

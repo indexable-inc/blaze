@@ -78,12 +78,12 @@ pub struct Grant<'a> {
 
 impl NativeInput<'_> {
     /// The guest path the input is mounted at: `/native/<name>`.
-    pub fn mount(&self) -> GuestPath<'_> {
+    pub fn mount(self) -> GuestPath<'_> {
         GuestPath { name: self.name.as_str() }
     }
 
     /// Whether `package`'s script is given this input, `on` saying which of its features are on.
-    pub fn granted(&self, package: &str, on: impl Fn(&str) -> bool) -> bool {
+    pub fn granted(self, package: &str, move on: impl Fn(&str) -> bool) -> bool {
         self.grants.iter().any(|grant| {
             grant.package.as_str() == package
                 && match &grant.feature {
@@ -101,7 +101,7 @@ pub struct GuestPath<'n> {
 }
 
 impl fmt::Display for GuestPath<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{MOUNT}/{}", self.name)
     }
 }
@@ -116,13 +116,13 @@ pub struct NativeRefused<'a> {
 }
 
 impl fmt::Display for NativeRefused<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Cargo.toml:{}:{}: [workspace.metadata.blaze.native] {}", self.line, self.column, self.error)
     }
 }
 
 impl fmt::Debug for NativeRefused<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "NativeRefused({self})")
     }
 }
@@ -132,7 +132,7 @@ impl core::error::Error for NativeRefused<'_> {}
 impl<'a> NativeInputs<'a> {
     /// The native inputs `manifest` (the workspace root's, already read) declares; none when it
     /// has no `[workspace.metadata.blaze.native]`.
-    pub fn read(manifest: &Document<'_, '_>, alloc: Alloc<'a>) -> Result<NativeInputs<'a>, NativeRefused<'a>> {
+    pub fn read(manifest: &Document<'_, '_>, move alloc: Alloc<'a>) -> Result<NativeInputs<'a>, NativeRefused<'a>> {
         let mut inputs = Vec::new_in(alloc);
         let root = manifest.root();
         let Some(table) = root.get("workspace").and_then(|w| w.get("metadata")).and_then(|m| m.get("blaze")).and_then(|b| b.get("native")) else {
@@ -144,32 +144,32 @@ impl<'a> NativeInputs<'a> {
             NativeRefused { line, column, span: at.span(), error }
         };
         let cursor = Cursor::root(&value, alloc);
-        let map = cursor.map().map_err(|error| refuse(&table, error))?;
+        let map = cursor.map().map_err(|error| refuse(&table, move error))?;
         let mut variables = BTreeMap::new_in(alloc);
         for (name, _) in map.iter() {
             let item = table.get(name).unwrap_or(table);
-            let input = cursor.field(name).map_err(|error| refuse(&item, error))?;
-            let read = read_input(name, &input, item).map_err(|error| refuse(&item, error))?;
+            let input = cursor.field(name).map_err(|error| refuse(&item, move error))?;
+            let read = read_input(name, &input, item).map_err(|error| refuse(&item, move error))?;
             // One variable is set by one input: two would make the script's view depend on
             // which was laid last.
             if let Some(first) = variables.insert(read.env.clone_in(alloc), name) {
                 let why = Twice { var: read.env.as_str(), first };
                 return Err(refuse(&item, input.invalid("variable set by one native input", &why)));
             }
-            inputs.push(read);
+            inputs.push(move read);
         }
         inputs.sort_unstable_by(|a: &NativeInput<'_>, b: &NativeInput<'_>| a.name.as_str().cmp(b.name.as_str()));
         Ok(NativeInputs { inputs })
     }
 
     /// The input called `name`.
-    pub fn get(&self, name: &str) -> Option<&NativeInput<'a>> {
+    pub fn get(self, name: &str) -> Option<&NativeInput<'a>> {
         let at = self.inputs.partition_point(|input| input.name.as_str() < name);
         self.inputs.get(at).filter(|input| input.name.as_str() == name)
     }
 
     /// Each input `package`'s script is given, `on` saying which of its features are on.
-    pub fn granted<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> Granted<'s, 'a>
+    pub fn granted<'s>(self: &'s Self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> Granted<'s, 'a>
     where
         'a: 's,
     {
@@ -187,7 +187,7 @@ pub struct Granted<'s, 'a> {
 impl<'s, 'a> Iterator for Granted<'s, 'a> {
     type Item = &'s NativeInput<'a>;
 
-    fn next(&mut self) -> Option<Self::Item> {
+    fn next(mut self) -> Option<Self::Item> {
         while let Some(input) = self.iter.next() {
             if input.granted(self.package, self.on) {
                 return Some(input);
@@ -196,7 +196,7 @@ impl<'s, 'a> Iterator for Granted<'s, 'a> {
         None
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
+    fn size_hint(self) -> (usize, Option<usize>) {
         (0, Some(self.iter.len()))
     }
 }
@@ -207,7 +207,7 @@ struct Twice<'t> {
 }
 
 impl fmt::Display for Twice<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "`{}` is already set by the native input `{}`", self.var, self.first)
     }
 }
@@ -216,12 +216,12 @@ impl fmt::Display for Twice<'_> {
 struct Says(&'static str);
 
 impl fmt::Display for Says {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
     }
 }
 
-fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>, table: Item<'_, '_, '_>) -> Result<NativeInput<'a>, ShapeError<Alloc<'a>>> {
+fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>, move table: Item<'_, '_, '_>) -> Result<NativeInput<'a>, ShapeError<Alloc<'a>>> {
     let alloc = *c.alloc();
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
         return Err(c.invalid("native input name", &Says("a name is lowercase ASCII letters, digits and `-`")));
@@ -332,14 +332,14 @@ pub enum TreePin {
 impl<'a> NativePin<'a> {
     /// The pin file's `bytes` read, every owner in `alloc`; the caller names the file in its
     /// error.
-    pub fn read(bytes: &[u8], alloc: Alloc<'a>) -> Result<NativePin<'a>, blaze_json::FromJsonError<Alloc<'a>>> {
+    pub fn read(bytes: &[u8], move alloc: Alloc<'a>) -> Result<NativePin<'a>, blaze_json::FromJsonError<Alloc<'a>>> {
         let mut pin: NativePin<'a> = blaze_json::from_slice_in(bytes, blaze_json::Limits::SHIPPED, alloc)?;
         pin.targets.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         Ok(pin)
     }
 
     /// The archive for `target`; a target the pin does not name is the caller's refusal.
-    pub fn archive(&self, target: &str) -> Option<&Archive<'a>> {
+    pub fn archive(self, target: &str) -> Option<&Archive<'a>> {
         self.targets.iter().find(|(triple, _)| triple.as_str() == target).map(|(_, archive)| archive)
     }
 }
@@ -471,13 +471,13 @@ pub struct PackageNativeRefused<'a> {
 }
 
 impl fmt::Display for PackageNativeRefused<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Cargo.toml:{}:{}: [{PACKAGE_NATIVE}] {}", self.line, self.column, self.error)
     }
 }
 
 impl fmt::Debug for PackageNativeRefused<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "PackageNativeRefused({self})")
     }
 }
@@ -488,8 +488,8 @@ impl<'a> PackageNativeC<'a> {
     /// Read the package's C units, with the safety default selected by its edition.
     pub fn read(
         manifest: &Document<'_, '_>,
-        edition: edition::PackageEdition,
-        alloc: Alloc<'a>,
+        move edition: edition::PackageEdition,
+        move alloc: Alloc<'a>,
     ) -> Result<Self, PackageNativeRefused<'a>> {
         let mut units = Vec::new_in(alloc);
         let mut table = manifest.root();
@@ -506,19 +506,19 @@ impl<'a> PackageNativeC<'a> {
             let (line, column) = at.line_col();
             PackageNativeRefused { line, column, span: at.span(), error }
         };
-        let map = cursor.map().map_err(|error| refuse(table, error))?;
+        let map = cursor.map().map_err(|error| refuse(table, move error))?;
         // A named unit may use a field name, such as `sources`, as its table key.
         let flat_field = map.iter().any(|(key, value)| C_UNIT_FIELDS.contains(&key) && value.as_map().is_none());
         let only_scalar_fields = !map.is_empty() && map.iter().all(|(_, value)| value.as_map().is_none());
         if flat_field || only_scalar_fields {
             let unit = read_c_unit(DEFAULT_C_UNIT, &cursor, table, default_safety)
-                .map_err(|error| refuse(table, error))?;
-            units.push(unit);
+                .map_err(|error| refuse(table, move error))?;
+            units.push(move unit);
         } else {
             for (name, _) in map.iter() {
                 let at = table.get(name).unwrap_or(table);
-                let unit = cursor.field(name).map_err(|error| refuse(at, error))?;
-                units.push(read_c_unit(name, &unit, at, default_safety).map_err(|error| refuse(at, error))?);
+                let unit = cursor.field(name).map_err(|error| refuse(at, move error))?;
+                units.push(read_c_unit(name, &unit, at, default_safety).map_err(|error| refuse(at, move error))?);
             }
             units.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
         }
@@ -526,7 +526,7 @@ impl<'a> PackageNativeC<'a> {
     }
 
     /// Render a canonical TOML fragment for these units, with each resolved safety mode explicit.
-    pub fn render_toml<'b>(&self, alloc: Alloc<'b>) -> String<Alloc<'b>> {
+    pub fn render_toml<'b>(self, move alloc: Alloc<'b>) -> String<Alloc<'b>> {
         let mut out = String::new_in(alloc);
         let mut define_text = String::new_in(alloc);
         for unit in self.units.iter() {
@@ -540,8 +540,8 @@ impl<'a> PackageNativeC<'a> {
                 blaze_toml::write_key(unit.name.as_str(), &mut out);
             }
             out.push_str("]\n");
-            write_c_list(&mut out, SOURCES, &unit.sources, |text, out| blaze_toml::write_string(text.as_str(), out));
-            write_c_list(&mut out, INCLUDE_DIRS, &unit.include_dirs, |text, out| blaze_toml::write_string(text.as_str(), out));
+            write_c_list(&mut out, SOURCES, &unit.sources, |text, out| blaze_toml::write_string(text.as_str(), mut out));
+            write_c_list(&mut out, INCLUDE_DIRS, &unit.include_dirs, |text, out| blaze_toml::write_string(text.as_str(), mut out));
             write_c_list(&mut out, DEFINES, &unit.defines, |define, out| {
                 define_text.clear();
                 define_text.push_str(define.name.as_str());
@@ -549,9 +549,9 @@ impl<'a> PackageNativeC<'a> {
                     define_text.push('=');
                     define_text.push_str(value.as_str());
                 }
-                blaze_toml::write_string(define_text.as_str(), out);
+                blaze_toml::write_string(define_text.as_str(), mut out);
             });
-            write_c_list(&mut out, LINK_LIBS, &unit.link_libs, |text, out| blaze_toml::write_string(text.as_str(), out));
+            write_c_list(&mut out, LINK_LIBS, &unit.link_libs, |text, out| blaze_toml::write_string(text.as_str(), mut out));
             write_c_text(&mut out, SAFETY, unit.safety.as_str());
             if let Some(dialect) = unit.dialect {
                 write_c_text(&mut out, DIALECT, dialect.as_str());
@@ -573,8 +573,8 @@ fn check_c_unit_fields<'a>(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<(), ShapeErr
 fn read_c_unit<'a>(
     name: &str,
     c: &Cursor<'_, '_, Alloc<'a>>,
-    table: Item<'_, '_, '_>,
-    default_safety: CSafetyMode,
+    move table: Item<'_, '_, '_>,
+    move default_safety: CSafetyMode,
 ) -> Result<NativeCUnit<'a>, ShapeError<Alloc<'a>>> {
     // Validate the shape first so an unknown key is reported even when `sources` is absent.
     check_c_unit_fields(c)?;
@@ -608,7 +608,7 @@ fn read_c_unit<'a>(
     if defines.len() > 1 {
         BrandedAlloc::scope(alloc, |cx| {
             let names = BrandedVec::with_capacity_in(cx, defines.len().min(crate::MAX_INITIAL_CAPACITY));
-            let mut names = LinearGuard::new(names, |v| v.free(cx));
+            let mut names = LinearGuard::new(move names, |v| v.free(cx));
             for (index, define) in defines.iter().enumerate() {
                 names.push(cx, (define.name.as_str(), index));
             }
@@ -644,9 +644,9 @@ fn read_c_unit<'a>(
 
 fn read_c_list<'a, T>(
     c: &Cursor<'_, '_, Alloc<'a>>,
-    table: Item<'_, '_, '_>,
+    move table: Item<'_, '_, '_>,
     key: &str,
-    mut read: impl FnMut(&Cursor<'_, '_, Alloc<'a>>, &str) -> Result<T, ShapeError<Alloc<'a>>>,
+    move mut read: impl FnMut(&Cursor<'_, '_, Alloc<'a>>, &str) -> Result<T, ShapeError<Alloc<'a>>>,
 ) -> Result<Vec<T, Alloc<'a>>, ShapeError<Alloc<'a>>> {
     let mut list = Vec::new_in(*c.alloc());
     if let Some(field) = c.field_opt(key)? {
@@ -667,7 +667,7 @@ fn write_c_list<'a, T>(
     out: &mut String<Alloc<'a>>,
     key: &str,
     values: &[T],
-    mut write: impl FnMut(&T, &mut String<Alloc<'a>>),
+    move mut write: impl FnMut(&T, &mut String<Alloc<'a>>),
 ) {
     if values.is_empty() {
         return;
@@ -678,7 +678,7 @@ fn write_c_list<'a, T>(
         if index != 0 {
             out.push_str(", ");
         }
-        write(value, out);
+        write(value, mut out);
     }
     out.push_str("]\n");
 }
@@ -686,7 +686,7 @@ fn write_c_list<'a, T>(
 fn write_c_text(out: &mut String<Alloc<'_>>, key: &str, value: &str) {
     out.push_str(key);
     out.push_str(" = ");
-    blaze_toml::write_string(value, out);
+    blaze_toml::write_string(value, mut out);
     out.push('\n');
 }
 

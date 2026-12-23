@@ -1,5 +1,5 @@
 Package {
-    edition: "blaze-2026.11",
+    edition: "blaze-2027",
     features: {
         // C preprocessing and syntax trees, independent of the model provider.
         aro: [],

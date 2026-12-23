@@ -38,17 +38,17 @@ impl TokenFlags {
     pub(super) const INCOMPLETE: TokenFlags = TokenFlags(1 << 6);
 
     #[inline]
-    pub const fn contains(self, flag: TokenFlags) -> bool {
+    pub const fn contains(move self, move flag: TokenFlags) -> bool {
         (self.0 & flag.0) == flag.0
     }
 
     #[inline]
-    pub const fn with(self, flag: TokenFlags) -> TokenFlags {
+    pub const fn with(move self, move flag: TokenFlags) -> TokenFlags {
         TokenFlags(self.0 | flag.0)
     }
 
     #[inline]
-    pub const fn without(self, flag: TokenFlags) -> TokenFlags {
+    pub const fn without(move self, move flag: TokenFlags) -> TokenFlags {
         TokenFlags(self.0 & !flag.0)
     }
 }
@@ -155,7 +155,7 @@ pub enum TokenKind {
 impl TokenKind {
     /// True for any string literal variant (`"..."`, `u8"..."`, `u"..."`, `U"..."`, `L"..."`).
     #[inline]
-    pub const fn is_string_lit(self) -> bool {
+    pub const fn is_string_lit(move self) -> bool {
         matches!(
             self,
             TokenKind::StrLit
@@ -168,7 +168,7 @@ impl TokenKind {
 
     /// True for any character literal variant (`'...'`, `u8'...'`, `u'...'`, `U'...'`, `L'...'`).
     #[inline]
-    pub const fn is_char_lit(self) -> bool {
+    pub const fn is_char_lit(move self) -> bool {
         matches!(
             self,
             TokenKind::CharLit
@@ -181,7 +181,7 @@ impl TokenKind {
 
     /// Returns the encoding prefix for string/character literals.
     #[inline]
-    pub const fn literal_prefix(self) -> Option<LiteralPrefix> {
+    pub const fn literal_prefix(move self) -> Option<LiteralPrefix> {
         match self {
             TokenKind::StrLit | TokenKind::CharLit => Some(LiteralPrefix::None),
             TokenKind::U8StrLit | TokenKind::U8CharLit => Some(LiteralPrefix::Utf8),
@@ -208,7 +208,7 @@ impl TokenKind {
     }
 
     /// Canonical spelling for fixed punctuators, or `None` for identifiers/literals/sentinels.
-    pub const fn punct_str(self) -> Option<&'static str> {
+    pub const fn punct_str(move self) -> Option<&'static str> {
         match self {
             TokenKind::LParen => Some("("),
             TokenKind::RParen => Some(")"),
@@ -379,7 +379,7 @@ pub enum Keyword {
 
 impl Keyword {
     /// Classifies an identifier spelling according to `dialect` and `lang`.
-    pub fn from_bytes(bytes: &[u8], dialect: CDialect, lang: Lang) -> Option<Keyword> {
+    pub fn from_bytes(bytes: &[u8], move dialect: CDialect, move lang: Lang) -> Option<Keyword> {
         let is_c23 = dialect.is_c23();
         let is_cxx = matches!(lang, Lang::Cxx);
         match bytes {
@@ -503,13 +503,13 @@ pub struct RawToken {
 impl RawToken {
     /// Exclusive logical end offset.
     #[inline]
-    pub const fn end(self) -> u32 {
+    pub const fn end(move self) -> u32 {
         self.start.saturating_add(self.len)
     }
 
     /// Slices the token's text out of the lexer's input buffer.
     #[inline]
-    pub fn bytes<'src>(self, src: &'src [u8]) -> &'src [u8] {
+    pub fn bytes<'src>(move self, src: &'src [u8]) -> &'src [u8] {
         let s = at(self.start);
         let e = s.saturating_add(at(self.len));
         src.get(s..e).unwrap_or(b"")
@@ -532,7 +532,7 @@ const _: () = assert!(core::mem::size_of::<Lexer<'_>>() == 24);
 impl<'src> Lexer<'src> {
     /// Creates a new lexer at offset 0 of a Phase 1–2 spliced buffer.
     #[inline]
-    pub const fn new(src: &'src [u8], dialect: CDialect, lang: Lang) -> Lexer<'src> {
+    pub const fn new(src: &'src [u8], move dialect: CDialect, move lang: Lang) -> Lexer<'src> {
         Lexer { src, pos: 0, dialect, lang, at_line_start: true }
     }
 
@@ -541,48 +541,48 @@ impl<'src> Lexer<'src> {
         src: &'src [u8],
         pos: u32,
         at_line_start: bool,
-        dialect: CDialect,
-        lang: Lang,
+        move dialect: CDialect,
+        move lang: Lang,
     ) -> Option<Self> {
         (at(pos) <= src.len()).then_some(Self { src, pos, dialect, lang, at_line_start })
     }
 
     /// Current logical byte offset.
     #[inline]
-    pub const fn offset(&self) -> u32 {
+    pub const fn offset(self) -> u32 {
         self.pos
     }
 
     /// Underlying spliced source slice.
     #[inline]
-    pub const fn source(&self) -> &'src [u8] {
+    pub const fn source(self) -> &'src [u8] {
         self.src
     }
 
     /// Dialect configured for this lexer.
     #[inline]
-    pub const fn dialect(&self) -> CDialect {
+    pub const fn dialect(self) -> CDialect {
         self.dialect
     }
 
     /// Language (`C` or `Cxx`) configured for this lexer.
     #[inline]
-    pub const fn lang(&self) -> Lang {
+    pub const fn lang(self) -> Lang {
         self.lang
     }
 
     #[inline]
-    fn peek(&self) -> Option<u8> {
+    fn peek(self) -> Option<u8> {
         self.src.get(at(self.pos)).copied()
     }
 
     #[inline]
-    fn peek_at(&self, delta: usize) -> Option<u8> {
+    fn peek_at(self, delta: usize) -> Option<u8> {
         self.src.get(at(self.pos).checked_add(delta)?).copied()
     }
 
     #[inline]
-    fn bump(&mut self) -> Option<u8> {
+    fn bump(mut self) -> Option<u8> {
         let b = self.peek()?;
         self.pos += 1;
         Some(b)
@@ -591,7 +591,7 @@ impl<'src> Lexer<'src> {
     /// Skips horizontal whitespace (` `, `\t`, `\x0B`, `\x0C`) and comments (`//...`, `/*...*/`).
     /// Does NOT consume `\n` (newlines are returned as [`TokenKind::Newline`] for `#` directives).
     /// An unfinished block comment is an invalid token, never ordinary EOF.
-    fn skip_ws_and_comments(&mut self) -> Result<bool, RawToken> {
+    fn skip_ws_and_comments(mut self) -> Result<bool, RawToken> {
         // SourceMap enforces this bound, but callers can also lex a raw slice.
         // Use the reserved offset to report the error once, then return EOF.
         if self.src.len() > at(super::source::MAX_SOURCE_BYTES) {
@@ -647,7 +647,7 @@ impl<'src> Lexer<'src> {
     ///
     /// If the next token does not begin with `<` or `"`, falls back to normal [`Self::next_token`]
     /// so computed includes (`#include MACRO_NAME`) can be macro-expanded.
-    pub fn next_header_name(&mut self) -> RawToken {
+    pub fn next_header_name(mut self) -> RawToken {
         let leading_space = match self.skip_ws_and_comments() {
             Ok(skipped) => skipped,
             Err(token) => return token,
@@ -722,14 +722,14 @@ impl<'src> Lexer<'src> {
 
     /// Returns the next preprocessing token (emitting [`TokenKind::Newline`] at line endings and
     /// [`TokenKind::Eof`] at the end of input).
-    pub fn next_token(&mut self) -> RawToken {
+    pub fn next_token(mut self) -> RawToken {
         match self.skip_ws_and_comments() {
             Ok(skipped) => self.next_token_after_ws(skipped),
             Err(token) => token,
         }
     }
 
-    fn next_token_after_ws(&mut self, leading_space: bool) -> RawToken {
+    fn next_token_after_ws(mut self, leading_space: bool) -> RawToken {
         let mut flags = TokenFlags::NONE;
         if leading_space {
             flags = flags.with(TokenFlags::LEADING_SPACE);
@@ -811,7 +811,7 @@ impl<'src> Lexer<'src> {
         self.lex_punct(start, b, flags)
     }
 
-    fn lex_ident(&mut self, start: u32, mut flags: TokenFlags) -> RawToken {
+    fn lex_ident(mut self, start: u32, move mut flags: TokenFlags) -> RawToken {
         while let Some(b) = self.peek() {
             if is_ident_continue(b) {
                 self.pos += 1;
@@ -837,7 +837,7 @@ impl<'src> Lexer<'src> {
         RawToken { start, len: self.pos - start, kind: TokenKind::Ident, flags }
     }
 
-    fn lex_pp_number(&mut self, start: u32, mut flags: TokenFlags) -> RawToken {
+    fn lex_pp_number(mut self, start: u32, move mut flags: TokenFlags) -> RawToken {
         // Consume leading `.` if present, then the first digit.
         if self.peek() == Some(b'.') {
             self.pos += 1;
@@ -875,11 +875,11 @@ impl<'src> Lexer<'src> {
     }
 
     fn lex_quoted(
-        &mut self,
+        mut self,
         start: u32,
         quote: u8,
-        kind: TokenKind,
-        mut flags: TokenFlags,
+        move kind: TokenKind,
+        move mut flags: TokenFlags,
     ) -> RawToken {
         // Consume opening quote.
         self.pos += 1;
@@ -926,7 +926,7 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    fn lex_punct(&mut self, start: u32, b: u8, flags: TokenFlags) -> RawToken {
+    fn lex_punct(mut self, start: u32, b: u8, move flags: TokenFlags) -> RawToken {
         let is_cxx = matches!(self.lang, Lang::Cxx);
         self.pos += 1;
         let next = self.peek();
@@ -1165,7 +1165,7 @@ pub(super) fn needs_wide_int(bits: u64, unsigned: bool) -> bool {
 }
 
 impl IntegerLiteral {
-    pub(super) fn ordinary_type(&self, long_is_64: bool) -> Option<(bool, bool)> {
+    pub(super) fn ordinary_type(self, long_is_64: bool) -> Option<(bool, bool)> {
         // ExprIntLit represents only the ordinary 32- and 64-bit candidates.
         if self.bit_precise {
             return None;
@@ -1177,7 +1177,7 @@ impl IntegerLiteral {
     }
 }
 
-pub(super) fn dialect_integer(bytes: &[u8], dialect: CDialect, lang: Lang) -> Option<IntegerLiteral> {
+pub(super) fn dialect_integer(bytes: &[u8], move dialect: CDialect, move lang: Lang) -> Option<IntegerLiteral> {
     if lang == Lang::C && !dialect.is_c23() && bytes.contains(&b'\'') {
         return None;
     }
@@ -1300,7 +1300,7 @@ pub fn parse_char_literal(bytes: &[u8]) -> Option<i64> {
     parse_target_char_literal(bytes, false, IntKind::UInt)
 }
 
-pub(super) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: IntKind) -> Option<i64> {
+pub(super) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, move wchar: IntKind) -> Option<i64> {
     let start_quote = bytes.iter().position(|&b| b == b'\'')?;
     let prefix = bytes.get(..start_quote)?;
     let escape_max = match prefix {

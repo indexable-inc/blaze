@@ -17,7 +17,7 @@ const LINUX: [(&str, Option<&str>); 3] = [("unix", None), ("target_os", Some("li
 const LIB: Unit = Unit { target_given: false, host_unit: false };
 const SCRIPT: Unit = Unit { target_given: false, host_unit: true };
 
-fn chosen(files: &[&str], env: RustflagsEnv<'_>, atoms: &[(&str, Option<&str>)], unit: Unit) -> Result<(FlagsFrom, Vec<String>, Vec<String>, bool), String> {
+fn chosen(files: &[&str], move env: RustflagsEnv<'_>, atoms: &[(&str, Option<&str>)], move unit: Unit) -> Result<(FlagsFrom, Vec<String>, Vec<String>, bool), String> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut config = RustflagsConfig::new(alloc);
     for (at, text) in files.iter().enumerate() {

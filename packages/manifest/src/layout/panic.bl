@@ -61,24 +61,24 @@ pub enum PanicError<'a> {
 }
 
 impl fmt::Display for PanicError<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let at = |f: &mut fmt::Formatter<'_>, manifest: &Text<'_>, span: &Span| write!(f, "{} bytes {}..{}: ", manifest.as_str(), span.start, span.end);
         match self {
             PanicError::Layout(error) => write!(f, "{error}"),
             PanicError::ImmediateAbort { manifest, profile, at: span } => {
-                at(f, manifest, span)?;
+                at(mut f, manifest, span)?;
                 write!(f, "`profile.{profile}.panic = \"immediate-abort\"` is a `-Zbuild-std` strategy blaze does not build")
             }
             PanicError::Unknown { manifest, profile, written, at: span } => {
-                at(f, manifest, span)?;
+                at(mut f, manifest, span)?;
                 write!(f, "`profile.{profile}.panic = \"{}\"` is no panic strategy: it is `\"unwind\"` or `\"abort\"`", written.as_str())
             }
             PanicError::InheritsInRoot { manifest, profile, at: span } => {
-                at(f, manifest, span)?;
+                at(mut f, manifest, span)?;
                 write!(f, "`profile.{profile}.inherits`: `{profile}` is a root profile and inherits from none (Cargo's profiles)")
             }
             PanicError::InPackageOverride { manifest, profile, package, at: span } => {
-                at(f, manifest, span)?;
+                at(mut f, manifest, span)?;
                 write!(
                     f,
                     "`profile.{profile}.package.{}.panic`: the panic strategy is the whole program's and may not be set for one package",
@@ -96,7 +96,7 @@ impl core::error::Error for PanicError<'_> {}
 /// rule: a profile with no `panic` key unwinds). A value other than `"unwind"` or `"abort"`, an
 /// `inherits` in the root profile, a `panic` in a package override, or a `profile`,
 /// `profile.<name>` or `panic` of the wrong kind is refused naming the manifest and the key.
-pub fn panic_strategy<'a>(text: &str, id: ManifestId, path: &str, profile: BuiltinProfile, alloc: Alloc<'a>) -> Result<ProfilePanic, PanicError<'a>> {
+pub fn panic_strategy<'a>(text: &str, move id: ManifestId, path: &str, move profile: BuiltinProfile, move alloc: Alloc<'a>) -> Result<ProfilePanic, PanicError<'a>> {
     Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
         let at = |span: core::ops::Range<usize>| Span::new(id, span.start, span.end);
         let manifest = || String::from_str_in(path, alloc);

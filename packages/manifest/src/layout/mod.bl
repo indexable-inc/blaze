@@ -87,13 +87,13 @@ pub struct Span {
 }
 
 impl Span {
-    fn new(manifest: ManifestId, start: usize, end: usize) -> Span {
+    fn new(move manifest: ManifestId, start: usize, end: usize) -> Span {
         // A manifest past `u32::MAX` bytes is refused by the TOML reader's limit.
         let narrow = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         Span { manifest, start: narrow(start), end: narrow(end) }
     }
 
-    pub fn range(self) -> core::ops::Range<usize> {
+    pub fn range(move self) -> core::ops::Range<usize> {
         let offset = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
         offset(self.start)..offset(self.end)
     }
@@ -176,7 +176,7 @@ pub enum Source<'a> {
 impl Source<'_> {
     /// Whether this dependency resolves outside the workspace's members (a registry, git,
     /// excluded path, or outside-anchor dependency).
-    pub const fn is_external(&self) -> bool {
+    pub const fn is_external(self) -> bool {
         !matches!(self, Source::Member(_))
     }
 }
@@ -204,7 +204,7 @@ pub struct Dependency<'a> {
 impl Dependency<'_> {
     /// Whether this is a normal `[dependencies]` (or `[target.<cfg>.dependencies]`) entry
     /// resolving outside the workspace's members.
-    pub const fn is_external_normal(&self) -> bool {
+    pub const fn is_external_normal(self) -> bool {
         matches!(self.kind, DepKind::Normal) && self.source.is_external()
     }
 }
@@ -241,7 +241,7 @@ pub struct Feature<'a> {
 }
 
 impl<'a> Feature<'a> {
-    fn clone_in(&self, alloc: Alloc<'a>) -> Feature<'a> {
+    fn clone_in(self, move alloc: Alloc<'a>) -> Feature<'a> {
         Feature { name: self.name.clone_in(alloc), enables: self.enables.clone_in(alloc), span: self.span }
     }
 }
@@ -378,30 +378,30 @@ pub enum LayoutError<'a> {
 }
 
 impl fmt::Display for LayoutError<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let at = |f: &mut fmt::Formatter<'_>, span: &Span| write!(f, "manifest {} bytes {}..{}: ", span.manifest.0, span.start, span.end);
         match self {
             LayoutError::Toml { manifest, error } => write!(f, "{}: {error}", manifest.as_str()),
             LayoutError::Expected { at: span, key, kind } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 write!(f, "`{key}` must be {kind}")
             }
             LayoutError::NoManifest { path } => write!(f, "{}: no such manifest", path.as_str()),
             LayoutError::NoPackageName { at: span } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 f.write_str("`[package]` has no `name`")
             }
             LayoutError::NotAPackage { manifest } => write!(f, "{}: a member's manifest has no `[package]`", manifest.as_str()),
             LayoutError::NotARoot { at: span } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 f.write_str("`package.workspace` names a manifest with no `[workspace]`")
             }
             LayoutError::Edition { at: span, why } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 write!(f, "the edition is {why}")
             }
             LayoutError::BlazeEditionBuildScript { package, root, at: span } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 write!(
                     f,
                     "package `{}` cannot use build script `{}` (`package.build` or automatic `build.rs` discovery). \
@@ -413,7 +413,7 @@ impl fmt::Display for LayoutError<'_> {
                 )
             }
             LayoutError::BlazeEditionProcMacro { package, at: span } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 write!(
                     f,
                     "package `{}` cannot declare a procedural macro library (such as `[lib] proc-macro = true`). \
@@ -423,19 +423,19 @@ impl fmt::Display for LayoutError<'_> {
                 )
             }
             LayoutError::NotInherited { at: span, key } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 write!(f, "`{key}` is inherited with `workspace = true`, and the root's `[workspace]` does not offer it")
             }
             LayoutError::OutsideAnchor { at: span } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 f.write_str("the path leaves the directory the workspace is read under, or is absolute")
             }
             LayoutError::Pattern { at: span, error } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 write!(f, "{error}")
             }
             LayoutError::RecursiveGlob { at: span } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 f.write_str("`**` in `workspace.members` is not read by blaze")
             }
             LayoutError::NotAMember { start, root } => write!(
@@ -445,31 +445,31 @@ impl fmt::Display for LayoutError<'_> {
                 root.as_str()
             ),
             LayoutError::NoTargetFile { at: span } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 f.write_str("no root file for this target where cargo looks")
             }
             LayoutError::AmbiguousTarget { at: span, first, second } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 write!(f, "ambiguous target root: both `{}` and `{}` exist", first.as_str(), second.as_str())
             }
             LayoutError::DuplicateName { first, second } => {
-                at(f, second)?;
+                at(mut f, second)?;
                 write!(f, "a second member of the name the member at manifest {} has", first.manifest.0)
             }
             LayoutError::GitReferences { at: span } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 f.write_str("only one of `branch`, `tag` or `rev` may be given")
             }
             LayoutError::GitAndPath { at: span } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 f.write_str("a dependency is either by `git` or by `path`")
             }
             LayoutError::Underscored { at: span } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 f.write_str("the underscored table name is refused from the 2024 edition on; use the dashed one")
             }
             LayoutError::Target { package, kind, target, at: span, why } => {
-                at(f, span)?;
+                at(mut f, span)?;
                 write!(f, "package `{}`: {} target `{}`: {why}", package.as_str(), kind.table(), target.as_str())
             }
         }
@@ -477,8 +477,8 @@ impl fmt::Display for LayoutError<'_> {
 }
 
 impl fmt::Debug for LayoutError<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, mut f)
     }
 }
 
@@ -513,12 +513,12 @@ pub struct Layout<'a> {
 
 impl Drop for Layout<'_> {
     #[blaze::consumes]
-    fn drop(&mut self) {
+    fn drop(mut self) {
         let alloc = self.alloc;
         replace_linear(&mut self.manifests, CapVec::new()).drop_with(alloc);
         with alloc = alloc {
             for entries in self.listings.values_mut() {
-                take_option(entries).drop_with(alloc);
+                take_option(mut entries).drop_with(alloc);
             }
         }
     }
@@ -530,7 +530,7 @@ impl<'a> Layout<'a> {
     /// published without `tests/`, `examples/` and `benches/` as a matter of course and its
     /// targets of those kinds are never built, so a dependency's layout is read with [`Layout::new`]
     /// alone, which finds none of them and reads their tables for shape only.
-    pub fn with_test_targets(mut self) -> Layout<'a> {
+    pub fn with_test_targets(move mut self) -> Layout<'a> {
         self.test_targets = true;
         self
     }
@@ -539,14 +539,14 @@ impl<'a> Layout<'a> {
     /// `[patch.*]` tables, excluded `path` dependencies of workspace members, and their transitive
     /// normal/build `path` dependencies ([`Units::path_packages`]). Only for the workspace the user
     /// builds: cargo ignores `[patch]` in fetched dependencies.
-    pub fn with_path_packages(mut self) -> Layout<'a> {
+    pub fn with_path_packages(move mut self) -> Layout<'a> {
         self.path_packages = true;
         self
     }
 
     /// A reader of the workspace of the package in `start` (anchor-relative; normalized here).
     /// A `start` that leaves the anchor is refused.
-    pub fn new(start: &str, alloc: Alloc<'a>) -> Result<Layout<'a>, LayoutError<'a>> {
+    pub fn new(start: &str, move alloc: Alloc<'a>) -> Result<Layout<'a>, LayoutError<'a>> {
         let start = match join("", start, alloc) {
             Some(start) => start,
             None => return Err(LayoutError::NoManifest { path: String::from_str_in(start, alloc) }),
@@ -565,7 +565,7 @@ impl<'a> Layout<'a> {
 
     /// The text of the manifest at `path` (as a [`Need::Manifest`] named it), `None` when there
     /// is none; read now, so a manifest that is no TOML is refused here.
-    pub fn manifest(&mut self, path: &str, text: Option<&str>) -> Result<(), LayoutError<'a>> {
+    pub fn manifest(mut self, path: &str, move text: Option<&str>) -> Result<(), LayoutError<'a>> {
         let Some(path) = join("", path, self.alloc) else {
             return Err(LayoutError::NoManifest { path: String::from_str_in(path, self.alloc) });
         };
@@ -593,16 +593,16 @@ impl<'a> Layout<'a> {
 
     /// The entries of the directory `dir` (as a [`Need::Listing`] named it), `None` when there
     /// is no such directory.
-    pub fn listing(&mut self, dir: &str, entries: Option<&[Entry<'_>]>) {
+    pub fn listing(mut self, dir: &str, move entries: Option<&[Entry<'_>]>) {
         let Some(dir) = join("", dir, self.alloc) else {
             self.invalid_listing = true;
             return;
         };
         let alloc = self.alloc;
         with alloc = alloc {
-            let slot = self.listings.entry(dir).or_insert(None);
+            let slot = self.listings.entry(move dir).or_insert(None);
             let Some(entries) = entries else {
-                take_option(slot).drop_with(alloc);
+                take_option(mut slot).drop_with(alloc);
                 return;
             };
             let mut out = LinearGuard::new(
@@ -624,18 +624,18 @@ impl<'a> Layout<'a> {
             if out.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
                 self.invalid_listing = true;
             }
-            replace_linear(slot, Some(LinearGuard::dismiss(out))).drop_with(alloc);
+            replace_linear(mut slot, Some(LinearGuard::dismiss(move out))).drop_with(alloc);
         }
     }
 
-    fn answer(&self, id: ManifestId) -> Option<&Answer<'a>> {
+    fn answer(self, move id: ManifestId) -> Option<&Answer<'a>> {
         let Ok(at) = usize::try_from(id.0) else { return None };
         self.manifests.get(at).map(|entry| &entry.1)
     }
 
     /// Everything the answers so far decide: the layout, or every request the reader can see
     /// it needs.
-    pub fn pass(&self) -> Result<Pass<'a>, LayoutError<'a>> {
+    pub fn pass(self) -> Result<Pass<'a>, LayoutError<'a>> {
         if self.invalid_listing {
             return Err(LayoutError::Expected {
                 at: Span::new(ManifestId(u32::MAX), 0, 0),
@@ -645,7 +645,7 @@ impl<'a> Layout<'a> {
         }
         BrandedAlloc::scope(self.alloc, |grant| {
             let mut p = Passing {
-                layout: self,
+                layout: &self,
                 scratch: *grant,
                 needs: Vec::new_in(self.alloc),
                 pending_manifests: BTreeMap::new_in(self.alloc),
@@ -697,7 +697,7 @@ struct LocalPackage<'l, 'a> {
     version: Option<&'l (Text<'a>, blaze_semver::Version<Alloc<'a>>)>,
 }
 
-fn invalid_version<'a>(at: Span, key: &'static str, error: blaze_semver::Error) -> LayoutError<'a> {
+fn invalid_version<'a>(move at: Span, key: &'static str, move error: blaze_semver::Error) -> LayoutError<'a> {
     use blaze_semver::What;
     let kind = match error.what {
         What::End => "complete (the version ended early)",
@@ -715,13 +715,13 @@ fn invalid_version<'a>(at: Span, key: &'static str, error: blaze_semver::Error) 
 }
 
 impl<'l, 'a> LocalPackage<'l, 'a> {
-    fn validate(&self, dep: &RawDep<'a>) -> Result<(), LayoutError<'a>> {
+    fn validate(self, dep: &RawDep<'a>) -> Result<(), LayoutError<'a>> {
         if self.name != dep.package.as_ref().unwrap_or(&dep.key).as_str() {
             return Err(LayoutError::Expected { at: dep.span, key: "package", kind: "the package at the dependency path" });
         }
         if let Some(req) = &dep.requirement {
             let default = blaze_semver::Version::<Alloc<'a>>::new(0, 0, 0);
-            if !req.matches(self.version.map_or(&default, |(_, version)| version)) {
+            if !req.matches(&*self.version.map_or(&default, |(_, version)| version)) {
                 return Err(LayoutError::Expected { at: dep.span, key: "version", kind: "satisfied by the package at the dependency path" });
             }
         }
@@ -730,7 +730,7 @@ impl<'l, 'a> LocalPackage<'l, 'a> {
 }
 
 impl<'l, 'a> Found<'l, 'a> {
-    fn local(&self, member: Option<usize>, ws: Option<&'l RawWorkspace<'a>>) -> Result<LocalPackage<'l, 'a>, LayoutError<'a>> {
+    fn local(self, move member: Option<usize>, move ws: Option<&'l RawWorkspace<'a>>) -> Result<LocalPackage<'l, 'a>, LayoutError<'a>> {
         let version = match &self.package.version {
             RawVersion::Absent => None,
             RawVersion::Written(version) => Some(version),
@@ -755,14 +755,14 @@ struct TargetIndex<'a, 'id> {
 
 impl Drop for TargetIndex<'_, '_> {
     #[blaze::consumes]
-    fn drop(&mut self) {
+    fn drop(mut self) {
         replace_linear(&mut self.inferred, BrandedVec::new()).free(&self.scratch);
         replace_linear(&mut self.ambiguous, BrandedVec::new()).free(&self.scratch);
     }
 }
 
 impl<'a, 'id> TargetIndex<'a, 'id> {
-    fn new(scratch: BrandedAlloc<'id, Alloc<'a>>) -> Self {
+    fn new(move scratch: BrandedAlloc<'id, Alloc<'a>>) -> Self {
         let alloc = *scratch.alloc();
         Self {
             scratch,
@@ -773,20 +773,20 @@ impl<'a, 'id> TargetIndex<'a, 'id> {
         }
     }
 
-    fn first(&self, name: &str) -> Option<&Text<'a>> {
+    fn first(self, name: &str) -> Option<&Text<'a>> {
         self.inferred.get(*self.by_name.get(name)?).map(|entry| &entry.1)
     }
 
-    fn conflict(&self, name: &str) -> Option<&(Text<'a>, Text<'a>, Text<'a>)> {
+    fn conflict(self, name: &str) -> Option<&(Text<'a>, Text<'a>, Text<'a>)> {
         self.ambiguous.get(*self.by_conflict.get(name)?)
     }
 
-    fn collision(&mut self, name: Text<'a>, first: Text<'a>, second: Text<'a>) {
-        self.record(name.clone(), first);
-        self.record(name, second);
+    fn collision(mut self, move name: Text<'a>, move first: Text<'a>, move second: Text<'a>) {
+        self.record(name.clone(), move first);
+        self.record(move name, move second);
     }
 
-    fn record(&mut self, name: Text<'a>, root: Text<'a>) {
+    fn record(mut self, move name: Text<'a>, move root: Text<'a>) {
         if let Some(existing) = self.first(name.as_str()) {
             if !self.by_conflict.contains_key(name.as_str()) {
                 let first = existing.clone();
@@ -801,7 +801,7 @@ impl<'a, 'id> TargetIndex<'a, 'id> {
 
     // A renamed, written target can claim one of several candidates. Resolve
     // discovery conflicts only among the remaining roots, preserving file order.
-    fn exclude_written<'p>(&mut self, dir: &str, paths: impl Iterator<Item = &'p str>) {
+    fn exclude_written<'p>(mut self, dir: &str, move paths: impl Iterator<Item = &'p str>) {
         if self.ambiguous.is_empty() {
             return;
         }
@@ -810,7 +810,7 @@ impl<'a, 'id> TargetIndex<'a, 'id> {
         for path in paths.filter(|path| raw::file_path(path)) {
             // Invalid paths are diagnosed when resolving the written table.
             if let Some(root) = join(dir, path, alloc) {
-                roots.insert(root, ());
+                roots.insert(move root, ());
             }
         }
         if roots.is_empty() {
@@ -823,7 +823,7 @@ impl<'a, 'id> TargetIndex<'a, 'id> {
         rows.as_mut_slice().reverse();
         while let Some((name, root)) = rows.pop() {
             if !conflicts.contains_key(name.as_str()) || !roots.contains_key(root.as_str()) {
-                self.record(name, root);
+                self.record(move name, move root);
             }
         }
         rows.free(&self.scratch);
@@ -831,11 +831,11 @@ impl<'a, 'id> TargetIndex<'a, 'id> {
 }
 
 impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
-    fn alloc(&self) -> Alloc<'a> {
+    fn alloc(self) -> Alloc<'a> {
         self.layout.alloc
     }
 
-    fn look(&mut self, manifest: &str) -> Look<'l, 'a> {
+    fn look(mut self, manifest: &str) -> Look<'l, 'a> {
         let layout = self.layout;
         match layout.by_path.get(manifest) {
             Some(&id) => match layout.answer(ManifestId(id)) {
@@ -854,7 +854,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
 
     /// The entries of `dir`: `None` when not answered yet (asked now), `Some(None)` for no such
     /// directory.
-    fn list(&mut self, dir: &str) -> Option<Option<&'l [(Text<'a>, bool)]>> {
+    fn list(mut self, dir: &str) -> Option<Option<&'l [(Text<'a>, bool)]>> {
         let layout = self.layout;
         match layout.listings.get(dir) {
             Some(entries) => Some(entries.as_ref().map(|it| it.as_slice())),
@@ -865,7 +865,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         }
     }
 
-    fn queue_missing_listing(&mut self, dir: &str) {
+    fn queue_missing_listing(mut self, dir: &str) {
         if !self.pending_listings.contains_key(dir) {
             self.pending_listings.insert(String::from_str_in(dir, self.layout.alloc), ());
             self.needs.push(Need::Listing(String::from_str_in(dir, self.layout.alloc)));
@@ -874,7 +874,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
 
     /// Asks for `dir/src` and `dir/src/bin` with the package's manifest, so its targets are
     /// known a pass sooner; a directory that is no package is answered `None` at little cost.
-    fn prefetch(&mut self, dir: &str, role: MemberRole) {
+    fn prefetch(mut self, dir: &str, move role: MemberRole) {
         let alloc = self.alloc();
         let src = file(dir, "src", alloc);
         let bin = file(&src, "bin", alloc);
@@ -897,7 +897,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         }
     }
 
-    fn manifest_of(&self, dir: &str) -> Text<'a> {
+    fn manifest_of(self, dir: &str) -> Text<'a> {
         let mut path = String::from_str_in(dir, self.alloc());
         if !path.is_empty() {
             path.push('/');
@@ -906,12 +906,12 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         path
     }
 
-    fn missing(&self, path: &str) -> LayoutError<'a> {
+    fn missing(self, path: &str) -> LayoutError<'a> {
         LayoutError::NoManifest { path: String::from_str_in(path, self.alloc()) }
     }
 
     /// `None` when some answer is still to come.
-    fn run(&mut self) -> Result<Option<Units<'a>>, LayoutError<'a>> {
+    fn run(mut self) -> Result<Option<Units<'a>>, LayoutError<'a>> {
         let alloc = self.alloc();
         let start = self.layout.start.clone_in(alloc);
         let start_manifest = self.manifest_of(&start);
@@ -1107,14 +1107,14 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         let mut out = Vec::with_capacity_in(members.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for found in members.iter() {
             match self.member(found, &locals, root_ws, &root_dir, MemberRole::Workspace)? {
-                Some(member) => out.push(member),
+                Some(member) => out.push(move member),
                 None => complete = false,
             }
         }
         let mut path_packages = Vec::with_capacity_in(path_found.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for (found, pkg_ws, pkg_root_dir) in path_found.iter() {
             match self.member(found, &locals, *pkg_ws, pkg_root_dir, MemberRole::PathPackage)? {
-                Some(pkg) => path_packages.push(pkg),
+                Some(pkg) => path_packages.push(move pkg),
                 None => complete = false,
             }
         }
@@ -1154,9 +1154,9 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
     /// The root: its directory, manifest and `[workspace]` (`None` for a start in no
     /// workspace); `Ok(None)` while an answer is still to come.
     fn root(
-        &mut self,
+        mut self,
         start: &Text<'a>,
-        start_id: ManifestId,
+        move start_id: ManifestId,
         start_raw: &'l Raw<'a>,
     ) -> Result<Option<(Text<'a>, ManifestId, Option<&'l RawWorkspace<'a>>)>, LayoutError<'a>> {
         let alloc = self.alloc();
@@ -1205,7 +1205,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
 
     /// The directories `glob` (relative to `root`) names, pushed onto `out`; `false` while a
     /// listing is still to come.
-    fn expand(&mut self, root: &str, glob: &str, span: Span, out: &mut BrandedVec<'id, Text<'a>>) -> Result<bool, LayoutError<'a>> {
+    fn expand(mut self, root: &str, glob: &str, move span: Span, out: &mut BrandedVec<'id, Text<'a>>) -> Result<bool, LayoutError<'a>> {
         let alloc = self.alloc();
         let scratch = self.scratch;
         // Validate the whole path even when an earlier wildcard has no matches.
@@ -1215,7 +1215,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             Err(error) => return Err(LayoutError::Pattern { at: span, error }),
         };
         if !pattern.has_metachars() {
-            out.push(&scratch, literal);
+            out.push(&scratch, move literal);
             return Ok(true);
         }
         // Component by component: a literal one is joined, a pattern one matched against the
@@ -1251,7 +1251,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             for dir in dirs.iter() {
                 if !component.has_metachars() {
                     match join(dir, part, alloc) {
-                        Some(joined) => next.push(&scratch, joined),
+                        Some(joined) => next.push(&scratch, move joined),
                         None => return Err(LayoutError::OutsideAnchor { at: span }),
                     }
                     continue;
@@ -1282,12 +1282,12 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
     /// The member `found` with its targets and dependencies; `None` while a listing is still
     /// to come.
     fn member(
-        &mut self,
+        mut self,
         found: &Found<'l, 'a>,
         locals: &BTreeMap<&str, LocalPackage<'l, 'a>, Alloc<'a>>,
-        ws: Option<&'l RawWorkspace<'a>>,
+        move ws: Option<&'l RawWorkspace<'a>>,
         root_dir: &str,
-        role: MemberRole,
+        move role: MemberRole,
     ) -> Result<Option<Member<'a>>, LayoutError<'a>> {
         let alloc = self.alloc();
         let package = found.package;
@@ -1318,7 +1318,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                 RawBuild::Auto(Some(span)) => Some((file(&found.dir, "build.rs", alloc), *span)),
                 RawBuild::Auto(None) | RawBuild::None => None,
             };
-            if let Some((root, at)) = explicit {
+            if let Some((root, at)) = move explicit {
                 return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root, at });
             }
             if let Some(lib) = package.lib.as_ref().filter(|lib| lib.proc_macro || lib.shadowed_proc_macro) {
@@ -1360,7 +1360,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             },
         };
         if forbids_scripts {
-            if let Some(build) = build {
+            if let Some(build) = move build {
                 return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root: build.root, at: build.span });
             }
         }
@@ -1372,13 +1372,13 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             *value = match raw {
                 RawMeta::Written(value) => value.clone_in(alloc),
                 RawMeta::Inherited(span) => match ws.and_then(|ws| ws.meta.get(at)).and_then(Option::as_ref) {
-                    None => return Err(LayoutError::NotInherited { at: *span, key }),
+                    None => return Err(LayoutError::NotInherited { at: span, key }),
                     // A path the root states is the root's: made relative to this package's
                     // directory (cargo's `resolve_relative_path`).
                     Some(value) if (at == meta::README || at == meta::LICENSE_FILE) && !value.is_empty() => {
-                        let from_anchor = self.rooted(root_dir, value, *span)?;
+                        let from_anchor = self.rooted(root_dir, value, span)?;
                         if within(&found.dir, &from_anchor) {
-                            return Err(LayoutError::Expected { at: *span, key, kind: "a file, not a package directory or its ancestor" });
+                            return Err(LayoutError::Expected { at: span, key, kind: "a file, not a package directory or its ancestor" });
                         }
                         meta::relative_to(&from_anchor, &found.dir, alloc)
                     }
@@ -1401,7 +1401,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                 RawMeta::Absent => String::new_in(alloc),
             };
         }
-        let meta = PackageMeta::new(values);
+        let meta = PackageMeta::new(move values);
         let mut dependencies = Vec::with_capacity_in(package.dependencies.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         for dep in package.dependencies.iter() {
             if role == MemberRole::PathPackage && dep.kind == DepKind::Dev {
@@ -1442,7 +1442,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                     let mut enables = Vec::with_capacity_in(1, alloc);
                     let mut turn_on = String::from_str_in("dep:", alloc);
                     turn_on.push_str(&dep.name);
-                    enables.push(turn_on);
+                    enables.push(move turn_on);
                     features.push(Feature { name: dep.name.clone_in(alloc), enables, span: dep.span });
                 } else if !activations.contains_key(dep.name.as_str()) {
                     // A same-named feature replaces the implicit one. Weak forwarding
@@ -1488,9 +1488,9 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
     /// Whether any declared or auto-discovered target of `found` uses a `.bl` source file;
     /// `None` while any required directory listing is still pending.
     fn has_bl_target(
-        &mut self,
+        mut self,
         found: &Found<'l, 'a>,
-        role: MemberRole,
+        move role: MemberRole,
     ) -> Result<Option<bool>, LayoutError<'a>> {
         let alloc = self.alloc();
         let package = found.package;
@@ -1560,7 +1560,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
 
     /// Whether a target directory (`src/bin`, `tests`, `examples`, `benches`) contains any
     /// non-hidden `*.bl` file or `*/main.bl` entry; `None` while any listing is still pending.
-    fn dir_has_bl(&mut self, base: &str, infer: impl Fn(&str) -> bool) -> Option<bool> {
+    fn dir_has_bl(mut self, base: &str, move infer: impl Fn(&str) -> bool) -> Option<bool> {
         let alloc = self.alloc();
         let entries = match self.list(base)? {
             None => return Some(false),
@@ -1596,9 +1596,9 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
 
     /// The library and the binaries; `None` while a listing is still to come.
     fn targets(
-        &mut self,
+        mut self,
         found: &Found<'l, 'a>,
-        edition: PackageEdition,
+        move edition: PackageEdition,
     ) -> Result<Option<(Option<Target<'a>>, Vec<Target<'a>, Alloc<'a>>)>, LayoutError<'a>> {
         let alloc = self.alloc();
         let package = found.package;
@@ -1731,7 +1731,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             if names.insert(target.name.clone_in(alloc), ()).is_some() {
                 return Err(LayoutError::Expected { at: bin.span, key: "bin.name", kind: "unique within the package" });
             }
-            bins.push(target);
+            bins.push(move target);
         }
         if autobins {
             let mut roots = BTreeMap::new_in(alloc);
@@ -1772,7 +1772,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
     }
 
     fn bin(
-        &self,
+        self,
         bin: &RawTarget<'a>,
         dir: &str,
         index: &TargetIndex<'a, 'id>,
@@ -1806,11 +1806,12 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         })
     }
 
-    fn rooted(&self, dir: &str, path: &str, span: Span) -> Result<Text<'a>, LayoutError<'a>> {
+    fn rooted(self, dir: &str, path: &str, move span: Span) -> Result<Text<'a>, LayoutError<'a>> {
         if !raw::file_path(path) {
             return Err(LayoutError::Expected { at: span, key: "path", kind: "a file path" });
         }
-        match join(dir, path, self.alloc()) {
+        let joined = join(dir, path, self.alloc());
+        match move joined {
             Some(root) if within(dir, &root) => Err(LayoutError::Expected { at: span, key: "path", kind: "a file path" }),
             Some(root) => Ok(root),
             None => Err(LayoutError::OutsideAnchor { at: span }),
@@ -1818,13 +1819,13 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
     }
 
     fn dependency(
-        &self,
+        self,
         dep: &RawDep<'a>,
-        ws: Option<&'l RawWorkspace<'a>>,
+        move ws: Option<&'l RawWorkspace<'a>>,
         root_dir: &str,
         dir: &str,
         locals: &BTreeMap<&str, LocalPackage<'l, 'a>, Alloc<'a>>,
-        edition: PackageEdition,
+        move edition: PackageEdition,
     ) -> Result<Dependency<'a>, LayoutError<'a>> {
         let alloc = self.alloc();
         // An inherited one takes the root's entry, with this one's features added and its
@@ -1939,10 +1940,10 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
 /// relative to: the member's, or for an inherited one the root's.
 fn dep_path<'a>(
     dep: &RawDep<'a>,
-    ws: Option<&RawWorkspace<'a>>,
+    move ws: Option<&RawWorkspace<'a>>,
     root_dir: &str,
     dir: &str,
-    alloc: Alloc<'a>,
+    move alloc: Alloc<'a>,
 ) -> Result<Option<(Text<'a>, Span)>, LayoutError<'a>> {
     let (path, base) = match dep.workspace {
         false => (dep.path.as_ref(), dir),
@@ -1962,7 +1963,7 @@ fn dep_path<'a>(
 }
 
 /// The library's name: `[lib] name`, else the package's with `-` as `_`.
-fn lib_name<'a>(written: Option<&Text<'a>>, package: &str, alloc: Alloc<'a>) -> Text<'a> {
+fn lib_name<'a>(move written: Option<&Text<'a>>, package: &str, move alloc: Alloc<'a>) -> Text<'a> {
     if let Some(name) = written {
         return name.clone_in(alloc);
     }
@@ -1974,7 +1975,7 @@ fn lib_name<'a>(written: Option<&Text<'a>>, package: &str, alloc: Alloc<'a>) -> 
 }
 
 /// `dir/name`, for a name from a listing (one component).
-fn file<'a>(dir: &str, name: &str, alloc: Alloc<'a>) -> Text<'a> {
+fn file<'a>(dir: &str, name: &str, move alloc: Alloc<'a>) -> Text<'a> {
     let mut out = String::from_str_in(dir, alloc);
     if !out.is_empty() {
         out.push('/');
@@ -1986,7 +1987,7 @@ fn file<'a>(dir: &str, name: &str, alloc: Alloc<'a>) -> Text<'a> {
 /// `rel` joined to `dir` and normalized (`.` dropped, `..` taking a component off), as cargo
 /// normalizes paths without reading the file system; `None` when it leaves the anchor or is
 /// absolute.
-pub(crate) fn join<'a>(dir: &str, rel: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
+pub(crate) fn join<'a>(dir: &str, rel: &str, move alloc: Alloc<'a>) -> Option<Text<'a>> {
     if !relative_path(rel) {
         return None;
     }
