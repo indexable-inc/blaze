@@ -164,6 +164,9 @@ const teardowns = [_]Case{
 
 /// The digits are the order in which values ended.
 const orders = [_]struct { i32, []const u8, []const u8 }{
+    // The nearer provider has the same type, but never received the request.
+    .{ 7, "fn make(h: &mut Heap) -> Buf { Buf(7) }", "let mut outer = Heap(0); let mut inner = Heap(0); with alloc = &mut inner { let x = make(&mut outer); } outer.0 + inner.0 * 10" },
+    .{ 5, "fn make() -> Buf using h: &mut Heap { Buf(5) }", "let mut outer = Heap(0); let mut inner = Heap(0); with alloc = &mut outer { let x = make(); } outer.0 + inner.0 * 10" },
     // Fields in declaration order, each at most once.
     .{ 123, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); { let _c = Buf(3); let _t = Two { a: Buf(1), b: Buf(2) }; } h.0" },
     .{ 21, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); { let t = Two { a: Buf(1), b: Buf(2) }; free(t.b, &mut h); } h.0" },
@@ -267,7 +270,7 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
         const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);
         try std.testing.expectEqual(case[0], main());
     }
-    try audit.expect(.{ .drop_with = 11 });
+    try audit.expect(.{ .drop_with = 13 });
 }
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);
@@ -346,17 +349,19 @@ test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind con
         \\fn call() {}
     ;
     try run(&.{
+        .{ null, setup, "let h = Heap(0); with alloc = h { let t = open(); call(); } 0" },
         .{ null, setup, "let rollback = &Heap(0); let alloc = *rollback; let t = open(); call(); t.end(alloc); 0" },
         .{ "linear_context", setup, "let rollback = Heap(0); let alloc = rollback; let t = open(); call(); t.end(alloc); 0" },
     }, false);
-    try audit.expect(.{ .drop_with = 1 });
+    try audit.expect(.{ .drop_with = 2 });
 }
 
 test "rust.ext_effects the maker selects the end provider across moves and joins" {
     const make = contexts ++ "fn make(h: &mut Heap) -> Buf { Buf(h.0) } fn relay(h: &mut Heap) -> Buf { make(h) } fn tick() {} ";
     try run(&.{
         .{ null, make ++ "fn f(a: &Heap) { let b = &*a; let c = b; let v = Slot(1); }", "0" },
-        .{ null, make, "let h = Heap(1); let mut a = h; let v = Buf(2); 0" },
+        .{ "provider_signature", make ++ "fn choose(a: &mut Heap, b: &mut Heap) -> Buf { make(a) }", "0" },
+        .{ null, make, "let mut h = Heap(1); let mut a = h; let v = Buf(2); 0" },
         .{ null, make ++ "struct Boxed(Buf);", "let mut a = Heap(1); let mut b = Heap(2); let x = relay(&mut a); let y = Boxed(x); tick(); 0" },
         .{ null, make, "let mut a = Heap(1); let mut b = Heap(2); loop { let x = make(&mut a); tick(); if b.0 == 2 { break; } } 0" },
         .{ "wrong_provider", make, "let mut a = Heap(1); let mut b = Heap(2); let x = make(&mut a); x.end(&mut b); 0" },
