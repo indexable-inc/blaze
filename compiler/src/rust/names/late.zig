@@ -536,6 +536,25 @@ pub const Walk = struct {
         w.enclosing = w.c.owners.get(.{ .buffer = w.at.buffer, .node = param }) orelse return error.UncollectedParameter;
         try w.visit(n);
     }
+    fn binary(w: *Walk, n: Index) anyerror!void {
+        const t = w.ast();
+        // The left side of a long chain is as deep as the chain is long.
+        const mark = w.c.scratch.mark();
+        defer w.c.scratch.rewind(mark);
+        const a = w.c.scratch.allocator();
+        var right: std.ArrayList(Index) = .empty;
+        var left = n;
+        while (true) switch (t.get(left)) {
+            .expr_binary => |p| {
+                try right.append(a, p.rhs);
+                left = p.lhs;
+            },
+            .expr_paren => |p| left = p.value,
+            else => break,
+        };
+        try w.visit(left);
+        while (right.pop()) |x| try w.visit(x);
+    }
     fn condition(w: *Walk, n: Index) anyerror!void {
         if (n != .none and w.ast().tag(n) == .block and w.ast().as(.block, n).kind == .const_)
             return w.constant(n, .condition);
@@ -827,24 +846,7 @@ pub const Walk = struct {
             },
             .arg_const => |p| try w.constant(p.value, .argument),
             inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_mode, .expr_field, .expr_try, .expr_await, .expr_yield, .expr_become, .expr_return, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
-            .expr_binary => {
-                // The left side of a long chain is as deep as the chain is long.
-                const mark = w.c.scratch.mark();
-                defer w.c.scratch.rewind(mark);
-                const a = w.c.scratch.allocator();
-                var right: std.ArrayList(Index) = .empty;
-                var left = n;
-                while (true) switch (t.get(left)) {
-                    .expr_binary => |p| {
-                        try right.append(a, p.rhs);
-                        left = p.lhs;
-                    },
-                    .expr_paren => |p| left = p.value,
-                    else => break,
-                };
-                try w.visit(left);
-                while (right.pop()) |x| try w.visit(x);
-            },
+            .expr_binary => try w.binary(n),
             inline .expr_assign, .expr_assign_op => |p| {
                 try w.visit(p.lhs);
                 try w.visit(p.rhs);
