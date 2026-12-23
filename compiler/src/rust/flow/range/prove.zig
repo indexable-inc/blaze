@@ -454,7 +454,8 @@ fn Walk(comptime Q: type) type {
                 .shl => .shl,
                 .bit_and => .bit_and,
                 .bit_or => .bit_or,
-                .bit_xor, .offset, .cmp, .eq, .ne, .lt, .le, .gt, .ge => return null,
+                .bit_xor => .bit_xor,
+                .offset, .cmp, .eq, .ne, .lt, .le, .gt, .ge => return null,
             };
             return try w.t.op(kind, x, y, r.lo, r.hi);
         }

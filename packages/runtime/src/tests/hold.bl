@@ -325,6 +325,35 @@ fn the_run_spec_picks_the_holding() {
     assert!(matches!(of(&spec, Some(Record::default()), false, Fakes::default()), Ok((Hold::Replay(_), false, false))));
 }
 
+#[test]
+fn inspect_recorded_bytes_and_observed_time_without_a_world() {
+    use crate::hosting::Called;
+    let clock = |which, value| Called {
+        call: Call::Clock { which }, code: code::OK, value, back: Vec::new(),
+    };
+    let mut record = Record { calls: vec![
+        clock(wire::clock::MONOTONIC, 3),
+        clock(wire::clock::WALL, 100),
+        Called {
+            // CBOR [READ_ALL, "a"] and [READ, bytes(0, 255)].
+            call: Call::Effect { bytes: vec![0x82, 3, 0x61, b'a'], budget_ns: 5 },
+            code: code::OK, value: 5, back: vec![0x82, 3, 0x42, 0, 255],
+        },
+    ] };
+    assert_eq!(record.observed_time(), None);
+    record.calls.push(clock(wire::clock::MONOTONIC, 10));
+    assert_eq!(record.observed_time(), Some(Duration::from_nanos(7)));
+    let row = record.contents().nth(2).unwrap();
+    assert_eq!((row.entry, row.question_bytes, row.answer_bytes), ("effect", 4, 5));
+    assert!(!format!("{record:?}").contains("255"));
+    let exchange = record.exchanges().next().unwrap().unwrap();
+    assert_eq!(exchange.at, 2);
+    assert_eq!(crate::layers::scope(&exchange.question).to_string(), "a");
+    assert!(matches!(exchange.answer, Ok(blaze_core::Done::Read(bytes)) if bytes == [0, 255]));
+    assert_eq!(record.at(2).unwrap().value, 5);
+    assert!(record.at(4).is_none());
+}
+
 /// Internal simulation control. A test disables a safeguard to check its oracle.
 /// Outside tests the driver always uses [`Plant::None`].
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]

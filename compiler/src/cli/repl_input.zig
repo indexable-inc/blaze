@@ -37,7 +37,7 @@ pub const Input = struct {
         var buf: [4096]u8 = undefined;
         var out = Io.File.stderr().writerStreaming(self.io, &buf);
         try std.posix.tcsetattr(fd, .NOW, mode);
-        const result = readCell(a, r, .{ .history = history, .w = &out.interface });
+        const result = readCell(a, r, .{ .history = history, .w = &out.interface, .io = self.io });
         try std.posix.tcsetattr(fd, .NOW, old);
         return result;
     }
@@ -50,7 +50,38 @@ const History = struct {
 
 const Terminal = struct {
     history: *History,
+    io: Io,
     w: *Io.Writer,
+
+    fn complete(t: Terminal, a: A, line: *std.ArrayList(u8), room: usize) !void {
+        const prefix = line.items;
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const temp = scratch.allocator();
+        var matches: std.ArrayList(S) = .empty;
+        if (std.mem.find(u8, prefix, "::") == null) {
+            for (try @import("command_index.zig").members(temp, t.io)) |member| {
+                const name = try @import("../rust/package/units.zig").normalized(temp, member.short);
+                if (std.mem.startsWith(u8, name, prefix)) try matches.append(temp, name);
+            }
+        } else {
+            var rows: @import("../project/rows.zig").Rows = .{ .a = temp };
+            var log: Io.Writer.Allocating = .init(temp);
+            if (try @import("call.zig").collect(temp, t.io, &log.writer, &rows, prefix) != 0) return error.ProjectCommandFailed;
+            for (rows.items.items) |row| if (std.mem.startsWith(u8, row.crate, prefix)) {
+                try matches.append(temp, row.crate);
+            };
+        }
+        if (matches.items.len == 1) {
+            const name = matches.items[0];
+            if (name.len > room) return error.ReplCellTooLong;
+            try line.appendSlice(a, name[prefix.len..]);
+        } else {
+            try t.w.writeByte('\n');
+            for (matches.items[0..@min(matches.items.len, 32)]) |name| try t.w.print("{s}\n", .{name});
+            if (matches.items.len > 32) try t.w.writeAll("Type more of the name to narrow the list.\n");
+        }
+    }
 
     fn draw(t: Terminal, prompt: S, bytes: S, cursor: usize) !void {
         try t.w.writeAll("\r");
@@ -116,6 +147,11 @@ fn readCell(a: A, r: *Io.Reader, term: ?Terminal) !?S {
                 4 => {
                     try t.finish();
                     return null;
+                },
+                9 => if (cursor == line.items.len and cursor != 0 and cell.items.len == 0 and std.mem.findAny(u8, line.items, " \t(") == null) {
+                    t.complete(a, &line, limit) catch |e| try t.w.print("\nCompletion failed ({t})\n", .{e});
+                    cursor = line.items.len;
+                    continue;
                 },
                 8, 127 => {
                     const start = previous(line.items, cursor);
@@ -210,7 +246,7 @@ test "repl editor recalls a line, edits UTF-8 and restores a draft" {
     var history = History{ .a = a };
     var buf: [1024]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
-    const term = Terminal{ .history = &history, .w = &w };
+    const term = Terminal{ .history = &history, .w = &w, .io = std.testing.io };
     var r = Io.Reader.fixed("é2\r\x1b[A\x1b[D\x7f4\r9\x1b[A\x1b[B\r\x04");
     try t.expectEqualStrings("é2", (try readCell(a, &r, term)).?);
     try t.expectEqualStrings("42", (try readCell(a, &r, term)).?);

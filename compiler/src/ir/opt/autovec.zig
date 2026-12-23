@@ -158,6 +158,7 @@ const Kernel = struct {
     pre: u32,
     iv: u32,
     bound: u32,
+    trips: ?u64,
     body: ssa.BlockInfo,
     result: u32,
     acc: u32 = none,
@@ -236,12 +237,13 @@ fn matchKernel(f: *const F, h: u32, loop: scev.Loop) ?Kernel {
         !constant(f, loop.init, 0) or body.inst_end - body.inst_start > max_kernel or
         body.preds_len != 1 or f.terminator(pre).op != .jump) return null;
     if (f.insts.items(.ty)[loop.bound] != .u64) return null;
-    if (f.insts.items(.op)[loop.bound] == .const_u64 and f.constValueAt(loop.bound) < 4) return null;
+    const trips = loop.trips(f);
+    if (trips) |n| if (n < 4) return null;
     const header = blocks[h];
     if (loop.bound >= header.inst_start and loop.bound < header.inst_end) return null;
     const br = f.insts.get(header.inst_end - 1);
     if (br.lhs != header.inst_end - 2 or br.rhs != loop.body) return null;
-    var k = Kernel{ .pre = pre, .iv = loop.iv, .bound = loop.bound, .body = body, .result = none };
+    var k = Kernel{ .pre = pre, .iv = loop.iv, .bound = loop.bound, .trips = trips, .body = body, .result = none };
     for (header.inst_start + 1..br.lhs) |id| {
         if (id == k.iv) continue;
         const phi = f.insts.get(id);
@@ -405,8 +407,9 @@ const Packet = struct {
                 else => return null,
             }
         }
-        if (p.size != 8 and p.find(k.iv) != null) return null;
-        if (f.insts.items(.op)[k.bound] == .const_u64 and f.constValueAt(k.bound) < p.batch()) return null;
+        // All integer data operations above commute with truncation to
+        // the store width. Addresses and loop control keep the full index.
+        if (k.trips) |n| if (n < p.batch()) return null;
         return p;
     }
 
@@ -435,6 +438,16 @@ const Packet = struct {
         }
     };
 
+    fn laneAdd(p: *const Packet) ssa.VectorOp {
+        return switch (p.size) {
+            1 => .vadd_u8x16,
+            2 => .vadd_u16x8,
+            4 => .vadd_u32x4,
+            8 => .vadd_u64x2,
+            else => unreachable,
+        };
+    }
+
     fn prepare(p: *Packet, b: *Builder, src: Source, k: Kernel, zero: u32) !void {
         for (p.live[0..p.count], 0..) |id, i| {
             if (id == none or id == k.acc or id == k.update) continue;
@@ -454,8 +467,25 @@ const Packet = struct {
             }
         }
         if (p.find(k.iv) != null) {
-            _ = try b.vector(.viota64, zero, none, p.slot(k.iv).*);
-            p.step = try b.vector(.vsplat64, try b.constU64(2), none, try b.stackAlloc(16, 16));
+            const dest = p.slot(k.iv).*;
+            var stride: u64 = 2;
+            if (p.size == 8) {
+                _ = try b.vector(.viota64, zero, none, dest);
+            } else {
+                const half: u32 = 8 / p.size;
+                var low: u64 = 0;
+                var high: u64 = 0;
+                stride = 0;
+                for (0..half) |i| {
+                    const shift: u6 = @intCast(8 * i * p.size);
+                    low |= @as(u64, i) << shift;
+                    high |= @as(u64, i + half) << shift;
+                    stride |= @as(u64, 2 * half) << shift;
+                }
+                try b.store64(dest, try b.constU64(low), 0);
+                try b.store64(dest, try b.constU64(high), 8);
+            }
+            p.step = try b.vector(.vsplat64, try b.constU64(stride), none, try b.stackAlloc(16, 16));
         }
         if (k.acc != none) {
             for (&p.sums) |*s| s.* = try b.vector(.vsplat64, zero, none, try b.stackAlloc(16, 16));
@@ -484,13 +514,7 @@ const Packet = struct {
                 else => {
                     if (p.live[offset] == none) continue;
                     const op: ssa.VectorOp = switch (x.op) {
-                        .add => switch (p.size) {
-                            1 => .vadd_u8x16,
-                            2 => .vadd_u16x8,
-                            4 => .vadd_u32x4,
-                            8 => .vadd_u64x2,
-                            else => unreachable,
-                        },
+                        .add => p.laneAdd(),
                         .sub => switch (p.size) {
                             1 => .vsub_u8x16,
                             2 => .vsub_u16x8,
@@ -515,7 +539,7 @@ const Packet = struct {
                 },
             }
         }
-        if (p.find(k.iv) != null) _ = try b.vector(.vadd_u64x2, p.slot(k.iv).*, p.step, p.slot(k.iv).*);
+        if (p.find(k.iv) != null) _ = try b.vector(p.laneAdd(), p.slot(k.iv).*, p.step, p.slot(k.iv).*);
     }
 };
 
@@ -626,7 +650,8 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
     if (packet) |*p| try p.prepare(&b, src, k, zero);
     var index = zero;
     const batch: u64 = if (product != null) Product.width else if (packet) |*p| p.batch() else 4;
-    const limit = try b.bitAnd(ids[k.bound], try b.constU64(~(batch - 1)));
+    const complete = if (k.trips) |n| n % batch == 0 else false;
+    const limit = if (complete) ids[k.bound] else try b.bitAnd(ids[k.bound], try b.constU64(~(batch - 1)));
     const step = try b.constU64(batch);
     var steps: [4]u32 = undefined;
     for (&steps, 0..) |*s, i| s.* = try b.constU64(i);
@@ -636,6 +661,7 @@ fn build(a: Allocator, f: *const F, k: Kernel, plan: ?Packet) !F {
         if (k.kind == .min or k.kind == .max) acc = @splat(ids[k.init]);
     }
     for ([_]bool{ true, false }) |wide| {
+        if (!wide and complete) break;
         const head = try b.createBlock();
         const body = try b.createBlock();
         const done = try b.createBlock();
@@ -895,7 +921,7 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
     var block: u32 = 0;
     var pred: u32 = none;
     const args = [_]u64{ 0, dst * 8, n };
-    for (0..128) |_| {
+    for (0..256) |_| {
         const info = f.blocks.items[block];
         const old = block;
         for (info.inst_start + 1..info.inst_end) |id| {
@@ -984,7 +1010,9 @@ pub fn executeLoop(f: *const F, n: usize, dst: usize, mem: *[64]u64) !u64 {
                 },
                 .load64 => mem[(vals[x.lhs] + x.rhs) / 8],
                 .store64 => {
-                    mem[(vals[x.lhs] + x.aux) / 8] = vals[x.rhs];
+                    if (f.insts.items(.op)[x.lhs] == .stack_alloc) {
+                        vec[x.lhs][x.aux / 8] = vals[x.rhs];
+                    } else mem[(vals[x.lhs] + x.aux) / 8] = vals[x.rhs];
                     continue;
                 },
                 .jump => {
@@ -1037,7 +1065,7 @@ test "autovec vectorizes an inner map inside a large function and preserves the 
     try b.branch(try b.cmp(.cmp_ult, i, len), body, row);
     b.switchToBlock(body);
     const x = try b.load8(try b.add(i, src), 0);
-    try b.store8(try b.gep(dst, i, 1), try b.bitXor(x, j), 0);
+    try b.store8(try b.gep(dst, i, 1), try b.bitXor(try b.bitXor(x, j), i), 0);
     try b.writeVar(1, body, try b.add(i, one));
     try b.jump(inner);
     b.switchToBlock(row);
@@ -1069,7 +1097,7 @@ test "autovec vectorizes an inner map inside a large function and preserves the 
         if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) stores += 1;
     }
     try std.testing.expectEqual(1, stores);
-    for (0..25) |n| {
+    for (0..41) |n| {
         var expected: [64]u64 = @splat(0xaabbccddeeff7654);
         var actual = expected;
         try std.testing.expectEqual(try executeLoop(&scalar, n, 16, &expected), try executeLoop(&vector, n, 16, &actual));

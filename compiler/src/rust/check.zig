@@ -505,6 +505,31 @@ pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, repo
     return out;
 }
 
+/// Offer a trial only for syntax whose two tokens are unambiguous. In
+/// particular an async block could be a task or a delayed computation.
+fn waitingFix(a: A, c: *const Crate, f: defs.Fault) ![]const Fix {
+    const src = &c.sources()[@backingInt(f.place.buffer)];
+    const i = @backingInt(f.token);
+    if (src.from != .file or i >= src.tokens.tags.len or src.tokens.editionAt(i) != .blaze2027) return &.{};
+    const tags = src.tokens.tags;
+    const function = tags[i] == .kw_async and i + 1 < tags.len and tags[i + 1] == .kw_fn;
+    const call = tags[i] == .kw_await and i > 0 and tags[i - 1] == .dot;
+    if (!function and !call) return &.{};
+    const spot = try c.find(f.place, i) orelse return &.{};
+    if (spot.expanded or spot.len != 5) return &.{};
+    const edits = try a.alloc(Edit, if (call) 2 else 1);
+    if (call) {
+        // A comment between the dot and keyword belongs to the caller.
+        const dot = try c.find(f.place, i - 1) orelse return &.{};
+        if (dot.expanded or dot.len != 1 or dot.offset >= spot.offset) return &.{};
+        edits[0] = .{ .file = dot.file, .start = dot.offset, .end = dot.offset + dot.len, .text = "" };
+    }
+    edits[edits.len - 1] = .{ .file = spot.file, .start = spot.offset, .end = spot.offset + spot.len, .text = "" };
+    const fixes = try a.alloc(Fix, 1);
+    fixes[0] = .{ .name = if (call) "call directly" else "use an ordinary function", .kind = .choice, .edits = edits };
+    return fixes;
+}
+
 fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, edit: ?reuse.Edit, depth: Depth, pause: ?Pause) !Report {
     var out: std.ArrayList(Fault) = .empty;
     const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true, lost: bool = false }, db.offsets.len);
@@ -542,6 +567,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             if (state.lost and (f.code != .syntax or !c.lost)) continue;
             try out.append(a, .{
                 .cause = .{ .names = f.code },
+                .fixes = if (f.code == .syntax) try waitingFix(a, c, f) else &.{},
                 .state = f.code.state(),
                 .codes = if (f.choices) |choices| switch (choices) {
                     .type_name => &.{412},

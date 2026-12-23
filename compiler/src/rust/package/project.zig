@@ -81,6 +81,11 @@ pub fn locate(a: A, c: *graph.Cache, dir: S) !?Location {
 const Candidate = union(enum) { member: Member, outside: file.Use };
 const Visible = std.StringArrayHashMapUnmanaged(Candidate);
 
+pub fn reserved(name: S) bool {
+    for ([_]S{ "std", "core", "alloc", "proc_macro", "test" }) |taken| if (eq(name, taken)) return true;
+    return false;
+}
+
 /// First segments available to every member, including its own library.
 fn visiblePackages(a: A, project: Project, why: *S) !Visible {
     var out: Visible = .empty;
@@ -93,10 +98,10 @@ fn visiblePackages(a: A, project: Project, why: *S) !Visible {
         }
         try out.put(a, key, .{ .outside = use });
     }
-    next: for (project.members) |member| if (member.lib != null) {
+    for (project.members) |member| if (member.lib != null) {
         // Rust's own crates and those from outside keep their names. The whole name still works.
         const key = try units.normalized(a, member.short);
-        for ([_]S{ "std", "core", "alloc", "proc_macro", "test" }) |taken| if (eq(key, taken)) continue :next;
+        if (reserved(key)) continue;
         const slot = try out.getOrPut(a, key);
         if (!slot.found_existing) slot.value_ptr.* = .{ .member = member };
     };

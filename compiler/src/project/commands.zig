@@ -729,16 +729,22 @@ pub const Artifact = struct {
 };
 
 pub const Result = struct { a: A, program: ?Artifact = null };
+pub fn sampleProgram(a: A, q: anytype, product: *const mono.Product, target: Target) !samples.Program {
+    const symbols = try @import("../rust/mono/symbols.zig").of(a, q, product.owners, product.module.functions.items.len);
+    return .{ .module = &product.module, .target = target.triple(), .symbols = symbols };
+}
 
 const Optimization = struct {
     inventory: ?*native.Inventory = null,
     goal: native.Goal,
     counts: ?S = null,
+    project_samples: bool = false,
+    opportunistic: bool = false,
     map: ?*S = null,
 
     fn identity(opt: Optimization, a: A, key: S) !S {
         const data = opt.counts orelse return key;
-        return std.fmt.allocPrint(a, "samples {x} {s}", .{ std.hash.Wyhash.hash(0, data), key });
+        return std.fmt.allocPrint(a, "{s} {x} {s}", .{ if (opt.project_samples) "bodies" else "samples", std.hash.Wyhash.hash(0, data), key });
     }
 };
 
@@ -747,6 +753,7 @@ pub const BuildOptions = struct {
     result: ?*Result = null,
     profile: ?S = null,
     profile_map: ?S = null,
+    sample_run: bool = false,
     goal: native.Goal = .build,
     limits: []const caps.Limit = &.{},
     caps_default: ?u16 = null,
@@ -821,7 +828,7 @@ pub const BuildOptions = struct {
             .build => "",
             inline .speed, .size => |goal| @tagName(goal) ++ " ",
         };
-        return std.fmt.allocPrint(a, "{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{ prefix, if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "", if (o.module == null) "" else " module ", o.module orelse "" });
+        return std.fmt.allocPrint(a, "{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{ if (o.sample_run) "sample-map " else "", prefix, if (o.single_package) "package " else "", target, o.tests, o.stored_macros, o.each, o.until orelse "", o.bin orelse "", if (o.module == null) "" else " module ", o.module orelse "" });
     }
 };
 
@@ -996,6 +1003,8 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
         if (given.saved) return error.UnresolvedGrants;
     } else o.rows = requested orelse &local;
     const isolated = try fetched(a, io, &o, w);
+    const others = isolated or given.restricted;
+    o.sample_run = launch != null and !others and o.goal != .size and Target.host == .aarch64_macos;
     const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
@@ -1014,14 +1023,18 @@ fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, request
         return 1;
     }
     try w.flush();
-    return runFile(a, io, given, if (made.alone) null else made.dir, isolated, made.programs[0], args);
+    var run_options = given;
+    run_options.build.sample_run = o.sample_run;
+    return runFile(a, io, run_options, if (made.alone) null else made.dir, isolated, made.programs[0], args);
 }
 
 /// Session images and fetched programs receive only explicit grants.
 pub fn runFile(a: A, io: Io, given: RunOptions, package_dir: ?S, isolated: bool, file: S, args: []const S) !u8 {
     const others = isolated or given.restricted;
     const started: []const S = if (given.restricted and !isolated) &.{"."} else &.{};
-    return confined.run(a, io, .{
+    var captured: S = "";
+    const status = try confined.run(a, io, .{
+        .sample_report = if (given.build.sample_run and package_dir != null) &captured else null,
         .package = if (isolated) null else package_dir,
         .isolated = isolated,
         .protected = if (isolated) try std.fs.path.join(a, &.{ try userHome(), ".blaze" }) else null,
@@ -1035,6 +1048,32 @@ pub fn runFile(a: A, io: Io, given: RunOptions, package_dir: ?S, isolated: bool,
         .net = given.net or !others,
         .env = if (others) given.env else null,
     }, file, args);
+    if (status == 0 and captured.len != 0) {
+        const counts = importSamples(a, io, file, captured) catch return status;
+        saveSamples(io, package_dir.?, "run-samples", counts) catch {};
+    }
+    return status;
+}
+
+fn importSamples(a: A, io: Io, file: S, captured: S) !S {
+    const map_file = try std.mem.concat(a, u8, &.{ file, ".sample-map" });
+    const map = try Io.Dir.cwd().readFileAlloc(io, map_file, a, .limited(samples.max_bytes));
+    return @import("sample_report.zig").convert(a, map, captured);
+}
+
+fn saveSamples(io: Io, root: S, name: S, counts: S) !void {
+    const package = try Io.Dir.cwd().openDir(io, root, .{});
+    defer package.close(io);
+    try publishSamples(io, package, name, counts);
+}
+
+pub fn publishSamples(io: Io, package: Io.Dir, name: S, counts: S) !void {
+    const dir = try package.createDirPathOpen(io, ".blaze", .{ .open_options = .{ .follow_symlinks = false } });
+    defer dir.close(io);
+    var tmp = try dir.createFileAtomic(io, name, .{ .replace = true, .permissions = .fromMode(0o600) });
+    defer tmp.deinit(io);
+    try tmp.file.writeStreamingAll(io, counts);
+    try tmp.replace(io);
 }
 
 /// Builds the package's tests and runs them, one program after the other. The status is the first that is not 0.
@@ -1077,6 +1116,7 @@ pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, 
 fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 {
     if (asked.why) for (made.started) |exe| try passed.explainProgram(a, io, exe, w);
     var status: u8 = 0;
+    var sampled: std.ArrayList(u8) = .empty;
     for (made.programs) |file| {
         var env = try confined.environment(a);
         _ = try confined.programPaths(a, io, &env, made.started);
@@ -1102,6 +1142,8 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
             try passed.tell(a, io, file, p, folder, &retries);
             const launch = now();
             var may: confined.May = .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
+            var captured: S = "";
+            if (!made.alone and asked.build.goal != .size and Target.host == .aarch64_macos) may.sample_report = &captured;
             const said = if (asked.capture) |out| try runCaptured(a, io, &may, folder, file, args, out, w) else try confined.run(a, io, may, file, args);
             if (asked.why) {
                 const why = Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ folder, "outside" }), a, .limited(1 << 20)) catch |err| if (err == error.FileNotFound) "" else return err;
@@ -1120,6 +1162,10 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
                 try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
             };
             const verdict: u8 = if (retries.failed) 101 else said;
+            if (verdict == 0 and captured.len != 0) {
+                const counts = importSamples(a, io, file, captured) catch "";
+                if (counts.len <= samples.max_bytes - sampled.items.len) sampled.appendSlice(a, counts) catch {};
+            }
             if (verdict != 0) if (asked.build.rows) |result| try result.add(.{
                 .crate = std.fs.path.basename(file),
                 .file = file,
@@ -1130,6 +1176,7 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
             break;
         }
     }
+    if (sampled.items.len != 0) saveSamples(io, made.dir, "test-samples", sampled.items) catch {};
     return status;
 }
 
@@ -1218,10 +1265,27 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var optimization = Optimization{ .inventory = if (o.result != null) &inventory else null, .goal = o.goal, .map = if (o.profile_map != null) &map else null };
     if (o.profile != null or o.profile_map != null) {
         if (o.goal != .speed or o.module != null or o.tests or (o.profile != null and o.profile_map != null)) return error.InvalidProfileOptions;
-        if (o.profile) |file| optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
-            try notDone(a, w, "read", file, err);
-            return .{ .status = 2 };
+        if (o.profile) |file| if (!std.mem.eql(u8, file, "none")) {
+            optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
+                try notDone(a, w, "read", file, err);
+                return .{ .status = 2 };
+            };
         };
+    } else if (o.goal == .speed and o.module == null and !o.tests) {
+        const file = try std.fs.path.join(a, &.{ o.dir, ".blaze-samples" });
+        optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => null,
+            else => {
+                try notDone(a, w, "read", file, err);
+                return .{ .status = 2 };
+            },
+        };
+        for ([_]S{ "live-samples", "test-samples", "run-samples" }) |name| {
+            const sample_file = try std.fs.path.join(a, &.{ o.dir, ".blaze", name });
+            const window = Io.Dir.cwd().readFileAlloc(io, sample_file, a, .limited(samples.max_bytes)) catch continue;
+            optimization.counts = if (optimization.counts) |manual| try std.mem.concat(a, u8, &.{ manual, "\n", window }) else window;
+        }
+        optimization.project_samples = optimization.counts != null;
     }
     var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
@@ -1297,7 +1361,11 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             break :blk try placeFor(a, io, l.dir, try @import("../rust/package/units.zig").program(a, l.dir, place, target.triple()));
         };
         var dest: TestOutput = .{ .file = out, .name = name, .goal = o.goal };
-        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, at >= asked, optimization, null, if (o.tests and at < asked and o.output == null) &dest else null) orelse {
+        var settings = optimization;
+        const collect = (o.tests or o.sample_run) and target == .aarch64_macos and o.goal != .size and !l.alone and at < asked and o.output == null;
+        if (collect) settings.map = &dest.sampler_map;
+        settings.opportunistic = collect;
+        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, at >= asked, settings, null, if (o.tests and at < asked and o.output == null) &dest else null) orelse {
             status = 2;
             continue;
         };
@@ -1318,17 +1386,13 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
                 .x86_64_linux, .x86_64_windows => |*x| x.failed_field = &failed,
                 .aarch64_macos, .aarch64_linux => {},
             }
+            dest.owners = p.product.module.functions.items.len;
             if (o.profile_map) |file| {
                 // Use the bytes just installed. Another build may replace the file.
                 const bytes = try image.install(a, io, out, p.product.entry, name);
                 defer a.free(bytes);
                 if (image.* == .aarch64_macos) {
-                    const layout = try @import("../codegen/macho.zig").debugLayout(bytes);
-                    // Do not charge samples from private specializations to the final source function.
-                    const offsets = image.aarch64_macos.fn_byte_offsets.items;
-                    const owners = p.product.module.functions.items.len;
-                    const end = if (owners < offsets.len) offsets[owners] else layout.text_size;
-                    map = try samples.machMap(a, map, layout.uuid, layout.text_offset, end, offsets[0..owners]);
+                    map = try machMap(a, map, image, bytes, dest.owners);
                 }
                 writeProfileMap(io, file, map) catch |err| {
                     try notDone(a, w, "write", file, err);
@@ -1364,6 +1428,14 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // Nobody notes the archives and the system's libraries that a script asked for.
     if (status == 0 and !linked and o.result == null) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
+}
+
+pub fn machMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
+    const layout = try @import("../codegen/macho.zig").debugLayout(bytes);
+    // Private specializations have no source row.
+    const offsets = image.aarch64_macos.fn_byte_offsets.items;
+    const end = if (owners < offsets.len) offsets[owners] else layout.text_size;
+    return samples.machMap(a, template, layout.uuid, layout.text_offset, end, offsets[0..owners]);
 }
 
 fn writeProfileMap(io: Io, file: S, map: S) !void {
@@ -1528,7 +1600,8 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const lowered = now();
     if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
     const goal = optimization.goal;
-    const symbols: []const S = if (goal == .size) &.{} else try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len);
+    const measured: samples.Program = if (goal == .size) .{ .module = &product.module, .target = target.triple(), .symbols = &.{} } else try sampleProgram(a, &q, &product, target);
+    const symbols = measured.symbols;
     if (if (early) place.?.kept.proof else null) |proof| {
         try dest.?.remember(a, io, home, target, proof, tests, &product.module);
     } else if (dest) |d| if (!external and try d.holds(a, io, home, &product.module, symbols, target, product.entry)) {
@@ -1538,9 +1611,8 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
         }
     };
     var hits: usize = 0;
-    const measured: samples.Program = .{ .module = &product.module, .target = target.triple(), .symbols = symbols };
-    if (optimization.map) |out| out.* = try measured.template(a);
-    const input = if (optimization.counts) |counts| measured.apply(a, counts) catch |err| {
+    if (optimization.map) |out| out.* = measured.template(a) catch |err| if (optimization.opportunistic) "" else return err;
+    const input = if (optimization.counts) |counts| (if (optimization.project_samples) measured.reuse(a, counts) else measured.apply(a, counts)) catch |err| {
         if (err == error.OutOfMemory) return err;
         try w.print("Cannot use profile ({t}). Rebuild with --opt speed --profile-map NEW_FILE and fill in fresh sample counts.\n", .{err});
         return null;

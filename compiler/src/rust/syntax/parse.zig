@@ -119,6 +119,9 @@ pub const Parser = struct {
     pub fn leave(p: *Parser) void {
         p.depth -= 1;
     }
+    pub fn rustWaiting(p: *Parser, comptime message: []const u8) Error!void {
+        if (p.tokens.editionAt(p.pos) == .blaze2027) return p.fail(message);
+    }
     pub fn fail(p: *Parser, comptime msg: []const u8) Error {
         p.message = msg;
         return error.Syntax;

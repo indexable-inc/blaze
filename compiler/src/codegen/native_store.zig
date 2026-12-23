@@ -59,11 +59,24 @@ pub const Store = struct {
         return .{ .pack = try .openPack(a, io, home, options, @tagName(target), cpu, m, null) };
     }
 
+    /// Once per group of functions with final masks. Install verified
+    /// replies before dispatch. The ordinary take path handles all hits.
+    pub fn missing(s: *const Store, a: A, m: *const ssa.Module, order: []const usize, masks: ?[]const u32) !pack.Batch {
+        std.debug.assert(m.functions.items.len == s.pack.keys.len);
+        var batch: pack.Batch = .{ .domain = s.pack.domain };
+        for (order) |i| {
+            std.debug.assert(i < m.functions.items.len);
+            const key = s.keyOf(&m.functions.items[i], masks) orelse continue;
+            if (!s.pack.rows.contains(key)) try batch.want(a, key);
+        }
+        return batch;
+    }
+
     /// Called by disjoint jobs after inlining, vectorization and publication
     /// of the exact callee masks seen by this allocation. Numbers in the SSA
     /// are relocation targets. The merge resolves their addresses anew.
-    pub fn take(s: *Store, a: A, i: usize, f: *const ssa.Function, masks: ?[]const u32, result: anytype) A.Error!bool {
-        if (f.machine != null) return false;
+    fn keyOf(s: *const Store, f: *const ssa.Function, masks: ?[]const u32) ?pack.Key {
+        if (f.machine != null) return null;
         var h = Hash.init(.{});
         var body = f.*;
         body.name = "";
@@ -71,11 +84,15 @@ pub const Store = struct {
         add(&h, body);
         if (masks) |table| {
             for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) {
-                if (id >= table.len) return false;
+                if (id >= table.len) return null;
                 add(&h, table[id]);
             };
         }
-        const key = h.finalResult();
+        return h.finalResult();
+    }
+
+    pub fn take(s: *Store, a: A, i: usize, f: *const ssa.Function, masks: ?[]const u32, result: anytype) A.Error!bool {
+        const key = s.keyOf(f, masks) orelse return false;
         var r = s.pack.lookup(i, key) orelse return false;
         const T = std.meta.Child(@TypeOf(result));
         const x = r.one(a, T.Saved) catch |err| switch (err) {

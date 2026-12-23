@@ -905,7 +905,28 @@ pub fn Context(comptime Q: type) type {
             // A declared type, such as a constant's, can name a projection.
             if (c.ts.tag(value) == .alias) value = try calls.known(c, value);
             c.expr_ty[@backingInt(e)] = value;
+            // Keep the future as the call's destination. The conversion consumes
+            // it before any coercion of the expression's public result.
+            if (c.ts.tag(value) == .alias and c.ts.field(value, .alias, .kind) == .opaque_)
+                return c.waitForCall(e, value);
             return value;
+        }
+
+        fn waitForCall(c: *C, e: E, value: T) anyerror!T {
+            const i = @backingInt(e);
+            const node = c.b.exprs[i];
+            if (node != .call and node != .method) return value;
+            if (c.b.editionAt(c.b.expr_origins[i]) != .blaze2027) return value;
+            const resolution = c.resolution[i];
+            if (resolution != .item) return value;
+            const def = resolution.item.def;
+            const kind = c.q.kind(def);
+            if (kind != .fn_ and kind != .assoc_fn) return value;
+            if (!(try c.q.signature(def)).is_async) return value;
+            const wait = c.q.lang(.wait_future) orelse return error.MissingLangItem;
+            const output = try calls.normalized(c, try @import("opaque.zig").futureOutput(c, value));
+            try c.adjust(e, .{ .convert = wait }, output);
+            return output;
         }
         /// What the parts of an expression coerce to. No value has an unsized type, so the parts take
         /// a type of their own and the whole coerces, as in `Box::new(f()?)` for a `Box<dyn Error>`.

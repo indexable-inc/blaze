@@ -158,12 +158,11 @@ test "rust.syntax modes call arguments and pattern inputs" {
         try expect(s.tree.as(.expr_closure, args[1]).flags.row);
         try s.marked(args[2], .keep, .expr_field);
     }
-    const c = try fixture.read(.blaze2027, .whole_expr, "f(move |mut x| x, move || x, move async || x, static move || x)", null);
+    const c = try fixture.read(.blaze2027, .whole_expr, "f(move |mut x| x, move || x, static move || x)", null);
     const closures = c.tree.list(c.tree.as(.expr_call, c.node).args);
     for (closures) |n| try expect(c.tree.as(.expr_closure, n).flags.is_move);
     try c.binding(c.tree.list(c.tree.as(.expr_closure, closures[0]).params)[0], .rust, true);
-    try expect(c.tree.as(.expr_closure, closures[2]).flags.is_async);
-    try expect(c.tree.as(.expr_closure, closures[3]).flags.is_static);
+    try expect(c.tree.as(.expr_closure, closures[2]).flags.is_static);
     const b = try fixture.read(.blaze2027, .stmts,
         \\let (a,b) = move v;
         \\match mut v {}
@@ -295,4 +294,18 @@ test "rust.syntax sealed qualifies only a Blaze 2027 struct or union" {
         _ = try fixture.read(ed, .file, "sealed struct S;", "");
         _ = try fixture.read(ed, .file, "struct sealed { sealed: u32 }", null);
     }
+}
+
+test "rust.syntax waiting is not a function qualifier in Blaze 2027" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    const source = "async fn read() {}";
+    _ = try fixture.read(.rust2024, .file, source, null);
+    _ = try fixture.read(.blaze2027, .file, source, "remove async");
+    for ([_][]const u8{ "async move {}", "async || x", "f().await", "for await x in xs {}" }) |expr| {
+        _ = try fixture.read(.rust2024, .whole_expr, expr, null);
+        _ = try fixture.read(.blaze2027, .whole_expr, expr, "wait");
+    }
+    _ = try fixture.read(.blaze2027, .file, "struct Pin; fn read() { f(); m!(async); }", null);
 }

@@ -3056,3 +3056,19 @@ test "rust.names blaze-2027 refuses the same macros from blaze_runtime and other
         }
     }
 }
+
+test "rust.flow Blaze calls a Rust async function or method for its output" {
+    const library =
+        \\#[lang="sized"] pub trait Sized {}
+        \\#[lang="copy"] pub trait Copy {}
+        \\#[lang="future_trait"] pub trait Future { #[lang="future_output"] type Output; }
+        \\#[lang="wait_future"] pub fn drive<F:Future<Output=T>,T>(f:F)->T { loop {} }
+        \\pub async fn number()->u32 { 41 }
+        \\pub struct Source;
+        \\impl Source { pub async fn read(&self)->u32 { 42 } }
+    ;
+    for ([_][]const u8{ "fn f()->u32 { dep::number() }", "fn f()->u32 { dep::Source.read() }" }) |source| {
+        const result = try told(run(.flow, .{ .edition = .blaze2027, .dep = library }, source));
+        try std.testing.expect(result.accepted);
+    }
+}

@@ -325,7 +325,7 @@ const Encoder = struct {
         for (adjustments) |a| switch (a.kind) {
             .borrow, .borrow_raw, .witness, .unsafe_fn, .mut_to_const_ptr, .never_to_any => {},
             .deref => |via| n += @intFromBool(via != null),
-            .unsize, .reify_fn, .closure_fn, .union_widen => return p.refuse(@tagName(a.kind)),
+            .unsize, .reify_fn, .closure_fn, .convert => return p.refuse(@tagName(a.kind)),
         };
         if (depth + n > 200) return p.refuse("too deep");
         // The last adjustment is the outermost call and receives the first number.
