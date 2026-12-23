@@ -889,19 +889,21 @@ const _: () = assert!(
     size_of::<SpanRef>() == 36 && size_of::<SpanRef>() == size_of::<ContentId>() + size_of::<u32>()
 );
 
+impl SpanRef {
+    const fn field_offset(name: &str) -> u64 {
+        wire_size(Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>(name))
+    }
+}
+
 impl crate::declared::Declared for SpanRef {
     const SCHEMA: SchemaHash = schema_of(&[
         Part::Str("SpanRef"),
         Part::U64(1),
         Part::Str("anchor"),
-        Part::U64(wire_size(Reflected::<SpanRef>::checked_offset::<{
-            Reflected::<SpanRef>::COUNT
-        }>("anchor"))),
+        Part::U64(Self::field_offset("anchor")),
         Part::Schema(<ContentId as Record>::SCHEMA),
         Part::Str("index"),
-        Part::U64(wire_size(Reflected::<SpanRef>::checked_offset::<{
-            Reflected::<SpanRef>::COUNT
-        }>("index"))),
+        Part::U64(Self::field_offset("index")),
         Part::Schema(<u32 as Record>::SCHEMA),
     ]);
     type Layout = crate::declared::Fields<(ContentId, (u32, ()))>;
@@ -922,19 +924,21 @@ const _: () = assert!(
     size_of::<RelSpan>() == 8 && size_of::<RelSpan>() == size_of::<u32>() + size_of::<u32>()
 );
 
+impl RelSpan {
+    const fn field_offset(name: &str) -> u64 {
+        wire_size(Reflected::<Self>::checked_offset::<{ Reflected::<Self>::COUNT }>(name))
+    }
+}
+
 impl crate::declared::Declared for RelSpan {
     const SCHEMA: SchemaHash = schema_of(&[
         Part::Str("RelSpan"),
         Part::U64(1),
         Part::Str("start"),
-        Part::U64(wire_size(Reflected::<RelSpan>::checked_offset::<{
-            Reflected::<RelSpan>::COUNT
-        }>("start"))),
+        Part::U64(Self::field_offset("start")),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("len"),
-        Part::U64(wire_size(Reflected::<RelSpan>::checked_offset::<{
-            Reflected::<RelSpan>::COUNT
-        }>("len"))),
+        Part::U64(Self::field_offset("len")),
         Part::Schema(<u32 as Record>::SCHEMA),
     ]);
     type Layout = crate::declared::Fields<(u32, (u32, ()))>;
