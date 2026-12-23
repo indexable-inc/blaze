@@ -759,7 +759,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
                     .macro => &.{},
                 } else nameCodes(f.code),
                 .right = if (f.choices != null) f.text else "",
-                .reason = if (f.text.len != 0) f.text else @tagName(f.code),
+                .reason = if (f.word.len != 0) f.word else if (f.text.len != 0) f.text else @tagName(f.code),
                 .at = .{ .crate = c, .place = f.place, .token = @backingInt(f.token) },
                 .certain = state.whole and f.code.state() == .wrong,
             });

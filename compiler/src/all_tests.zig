@@ -393,6 +393,7 @@ comptime {
     _ = @import("rust/syntax/printer.zig");
     _ = @import("rust/syntax/scale.zig");
     _ = @import("rust/syntax/source.zig");
+    _ = @import("rust/syntax/spelled.zig");
     _ = @import("rust/syntax/tokens.zig");
     _ = @import("rust/syntax/tree.zig");
     _ = @import("rust/syntax/types.zig");
