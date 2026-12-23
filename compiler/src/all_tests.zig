@@ -30,6 +30,9 @@ comptime {
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/eval_cmd.zig");
+    _ = @import("cli/mcp.zig");
+    _ = @import("cli/mcp_cmd.zig");
+    _ = @import("cli/mcp_text.zig");
     _ = @import("cli/older.zig");
     _ = @import("cli/repl_cmd.zig");
     _ = @import("cli/repl_input.zig");
@@ -40,6 +43,7 @@ comptime {
     _ = @import("cli/sig_cmd.zig");
     _ = @import("cli/sig_facts.zig");
     _ = @import("cli/store_cmd.zig");
+    _ = @import("cli/wasm_cmd.zig");
     _ = @import("cli/worker/client.zig");
     _ = @import("cli/worker/image.zig");
     _ = @import("cli/worker/protocol.zig");
@@ -67,6 +71,7 @@ comptime {
     _ = @import("codegen/regalloc_decode_test.zig");
     _ = @import("codegen/tier0_aarch64.zig");
     _ = @import("codegen/unwind_tables_test.zig");
+    _ = @import("codegen/wasm.zig");
     _ = @import("codegen/x86_64.zig");
     _ = @import("codegen/x86_64/asm.zig");
     _ = @import("codegen/x86_64/jit_data_test.zig");
@@ -94,6 +99,7 @@ comptime {
     _ = @import("ir/opt/autovec.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/fast_math.zig");
+    _ = @import("ir/opt/inliner.zig");
     _ = @import("ir/opt/remap.zig");
     _ = @import("ir/opt/rules.zig");
     _ = @import("ir/opt/scev.zig");
