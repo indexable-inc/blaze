@@ -19,7 +19,7 @@ pub fn outside(c: anytype, owner: Def) !bool {
 }
 
 pub fn blaze(c: anytype) bool {
-    return c.q.db.crates[c.b.owner.crate].options.edition == .blaze2027;
+    return c.q.db.crates.inReuseKey()[c.b.owner.crate].options.edition == .blaze2027;
 }
 
 pub fn copied(c: anytype, value: ty.Ty) !bool {

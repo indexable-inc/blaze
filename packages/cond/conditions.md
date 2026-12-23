@@ -2,7 +2,7 @@
 
 ## Today
 
-Use [presence conditions](src/lib.rs) in compiler
+Use [presence conditions](src/lib.bl) in compiler
 records. Assigning every switch before checking a module can produce
 exponentially many copies of the same scope.
 

@@ -2,7 +2,7 @@
 
 ## Today
 
-[`packages/own/src/cap.rs`](src/cap.rs) supplies containers for
+[`packages/own/src/cap.bl`](src/cap.bl) supplies containers for
 both heaps and arenas. Packages still use types that store the allocator.
 
 ## What must survive the move

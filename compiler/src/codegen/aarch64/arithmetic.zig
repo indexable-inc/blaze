@@ -69,6 +69,7 @@ pub fn integer(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
         .add => try code.append(allocator, enc.addReg(rd, ra, rb)),
         .sub => try code.append(allocator, enc.subReg(rd, ra, rb)),
         .umulh => try code.append(allocator, enc.umulhReg(rd, ra, rb)),
+        .smulh => try code.append(allocator, enc.smulhReg(rd, ra, rb)),
         .adds_c => {
             try code.append(allocator, enc.addsReg(SCR2, ra, rb));
             try code.append(allocator, enc.adcsReg(rd, XZR, XZR));
@@ -151,28 +152,38 @@ pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
 
 const mir = @import("../mfunc.zig");
 
+fn floatHome(loc: Loc) ?u5 {
+    const fp = @import("../regalloc_check.zig").FP;
+    return if (loc.tag == .reg and loc.val >= fp) @intCast(loc.val - fp) else null;
+}
+
+fn floatOperand(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, mode: CodegenMode, loc: Loc, single: bool, scratch: u5, temp: u5) CodegenError!u5 {
+    if (floatHome(loc)) |r| return r;
+    const gp = try emitLoadFromLoc(a, code, f, mode, loc, scratch);
+    try code.append(a, enc.precision(enc.fmovGprToD(temp, gp), single));
+    return temp;
+}
+
 pub fn emitFloat(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, mode: CodegenMode, locs: []const Loc, i: u32, inst: mir.Inst, held: mir.VReg) CodegenError!void {
     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
     const single = inst.fp.bank == .s;
     // A held operand is already in v0, including in the right-hand position
     // of subtraction and division. The other input then goes to v1.
-    const left: u5 = @intFromBool(held != .zero and inst.lhs != held);
-    const right: u5 = 1 - left;
-    const x = if (inst.lhs != held) try emitLoadFromLoc(a, code, f, mode, locs[inst.lhs.id()], SCR0) else null;
-    const y = if (inst.rhs != .zero and inst.rhs != held) try emitLoadFromLoc(a, code, f, mode, locs[inst.rhs.id()], SCR1) else null;
-    if (x) |r| try code.append(a, enc.precision(enc.fmovGprToD(left, r), single));
-    if (y) |r| try code.append(a, enc.precision(enc.fmovGprToD(right, r), single));
+    const temp: u5 = @intFromBool(held != .zero and inst.lhs != held);
+    const left = if (inst.lhs == held) 0 else try floatOperand(a, code, f, mode, locs[inst.lhs.id()], single, SCR0, temp);
+    const right = if (inst.rhs == .zero or inst.rhs == held) 0 else try floatOperand(a, code, f, mode, locs[inst.rhs.id()], single, SCR1, 1 - temp);
+    const dst = locs[i];
+    const target = floatHome(dst) orelse 0;
     const word = switch (inst.fp.op) {
-        .add => enc.faddD(0, left, right),
-        .sub => enc.fsubD(0, left, right),
-        .mul => enc.fmulD(0, left, right),
-        .div => enc.fdivD(0, left, right),
-        .neg => enc.fnegD(0, left),
-        .sqrt => enc.fsqrtD(0, left),
+        .add => enc.faddD(target, left, right),
+        .sub => enc.fsubD(target, left, right),
+        .mul => enc.fmulD(target, left, right),
+        .div => enc.fdivD(target, left, right),
+        .neg => enc.fnegD(target, left),
+        .sqrt => enc.fsqrtD(target, left),
     };
     try code.append(a, enc.precision(word, single));
-    if (inst.fp.forward) return;
-    const dst = locs[i];
+    if (inst.fp.forward or target != 0) return;
     const rd = dstRegOr(dst, SCR0);
     try code.append(a, enc.precision(enc.fmovDToGpr(rd, 0), single));
     if (dst.tag != .reg) try emitStoreToLoc(a, code, dst, rd);
@@ -335,6 +346,28 @@ fn absolute(p: Pattern, i: u32) ?Unary {
 
 const Unary = struct { kind: emit.Scalar, src: u32 };
 
+// A final low-word mask discards high bits of the left shift only.
+// The logical right shift must start from a zero-extended word.
+fn rotateWord(p: Pattern, i: u32) ?Unary {
+    const join = p.narrow(u32, i) orelse return null;
+    if (p.ops[join] != .bit_or) return null;
+    const reversed = p.ops[p.r[join]] == .lsr;
+    const right = if (reversed) p.r[join] else p.l[join];
+    if (p.ops[right] != .lsr or p.ops[p.r[right]] != .const_u64) return null;
+    const k = p.f.constValueAt(p.r[right]);
+    if (k == 0 or k >= 32) return null;
+    const left_arm = if (reversed) p.l[join] else p.r[join];
+    const left = p.narrow(u32, left_arm) orelse left_arm;
+    if (p.ops[left] != .shl or !p.lit(p.r[left], 32 - k)) return null;
+    const word = p.l[right];
+    const src = p.narrow(u32, word) orelse switch (p.ops[word]) {
+        .load8, .load16, .load32 => word,
+        else => return null,
+    };
+    if (p.l[left] != word and p.l[left] != src) return null;
+    return .{ .kind = .{ .ror32 = @intCast(k) }, .src = src };
+}
+
 // Present a unary use to register allocation without changing shared SSA.
 pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Function, cssc: bool) ![]emit.Scalar {
     const f = if (lowered.*) |*v| v else original;
@@ -343,11 +376,12 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
     for (p.ops, 0..) |op, idx| {
         const i: u32 = @intCast(idx);
         const match = switch (op) {
+            .bit_and => rotateWord(p, i),
             .lsr => count(p, i, u64) orelse count(p, i, u32),
             .select => if (cssc) absolute(p, i) else null,
             else => null,
         } orelse continue;
-        if (!cssc and match.kind != .clz and match.kind != .clz32) continue;
+        if (!cssc and match.kind != .clz and match.kind != .clz32 and match.kind != .ror32) continue;
         if (kinds.len == 0) {
             kinds = try scratch.alloc(emit.Scalar, f.insts.len);
             @memset(kinds, .ordinary);
@@ -368,7 +402,7 @@ pub fn prune(scratch: Allocator, f: *const Function, kinds: []emit.Scalar, uses:
         i -= 1;
         if (counts[i] != 0) continue;
         switch (f.insts.items(.op)[i]) {
-            .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .cmp_lt, .cmp_le => {
+            .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .shl, .cmp_lt, .cmp_le => {
                 counts[f.insts.items(.lhs)[i]] -= 1;
                 counts[f.insts.items(.rhs)[i]] -= 1;
                 kinds[i] = .dead;

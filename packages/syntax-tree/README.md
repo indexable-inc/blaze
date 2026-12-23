@@ -1,6 +1,6 @@
 # syntax-tree
 
-blaze's lossless syntax trees: flat trees (`src/flat.rs`) and the cursors
+blaze's lossless syntax trees: flat trees (`src/flat.bl`) and the cursors
 over them (`SyntaxNode`, `SyntaxToken`). Every parse makes a flat tree, and nothing changes one: an
 edit makes a new tree. The crate began as rowan 0.17.0; only its cursor API remains.
 
@@ -29,7 +29,7 @@ own.
 
 ## Testing
 
-`src/flat.rs`'s tests compare flat trees with an independent model built from the same shape
+`src/flat.bl`'s tests compare flat trees with an independent model built from the same shape
 (random trees, and trees past what an element's word holds) through every move of the cursor,
 outlines with the same trees in full, parsing a part once under threads (and its errors with
 it), and `replace_subtree`, `replace_token` and `splice_children` with building the edited tree

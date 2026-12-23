@@ -78,12 +78,12 @@ pub fn names(a: std.mem.Allocator, q: anytype, adt: ids.Def, field: ids.Def) ![]
         if (impl.crate != adt.crate) continue;
         for (q.children(impl)) |method| {
             if (q.kind(method) != .assoc_fn) continue;
-            q.whole(method);
+            const home = q.bodySource(method);
             const f = q.node(method).item_fn;
             if (f.body == .none or q.source(method).tree.tag(f.body) == .lazy_body) continue;
             var arena: std.heap.ArenaAllocator = .init(a);
             defer arena.deinit();
-            const b = try @import("lower/mod.zig").lower(arena.allocator(), q.db.crates[method.crate], method, q.db.symbols);
+            const b = try @import("lower/mod.zig").lower(arena.allocator(), home, method, q.db.symbols);
             if (!try changes(q, adt, &b, target)) continue;
             if (out.items.len != 0) try out.appendSlice(a, ", ");
             try out.appendSlice(a, q.text(q.name(method)));

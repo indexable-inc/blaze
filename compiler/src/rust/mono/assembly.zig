@@ -236,7 +236,7 @@ pub const Globals = struct {
         if (body.asms.len != 1) return error.InvalidAsm;
         const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
         // A symbol that nothing defines is null then. Code here never asks for one, except for the ends of a section.
-        for (b.o.weak.items) |name| if (!Sections.bounds(queue.q.db.crates[d.crate], name)) {
+        for (b.o.weak.items) |name| if (!Sections.bounds(queue.q.db.crates.inReuseKey()[d.crate], name)) {
             queue.out.fault = try std.fmt.allocPrint(queue.a, "GapAssembly .weak {s}", .{name});
             return error.GapAssembly;
         };

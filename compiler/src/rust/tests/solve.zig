@@ -93,6 +93,10 @@ pub fn accepts(source: []const u8) !bool {
     return (try told(run(.flow, .{}, source))).accepted;
 }
 
+pub fn acceptsIn(edition: Edition, source: []const u8) !bool {
+    return (try told(run(.flow, .{ .edition = edition }, source))).accepted;
+}
+
 /// The same for a crate of the 2024 edition and `dep`, of an older one.
 pub fn acceptsFrom(dep: []const u8, source: []const u8) !bool {
     return (try told(run(.flow, .{ .dep = dep, .older = .rust2021 }, source))).accepted;
@@ -2821,7 +2825,8 @@ test "rust.names found names leave scoped names and pattern bindings alone" {
     table.row("fn f()->N{N} mod a{pub type N=u8;} mod b{pub const N:u8=7;}", null);
     table.row("fn f(_:Array<WIDTH>){} struct Array<const N:usize>; mod a{pub const WIDTH:usize=7;}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{pub use crate::a::pick;}", null);
-    table.row("fn f()->u8{pick()} mod a{pub(self) fn pick()->u8{1}}", error.NameFault);
+    // No mark makes a function private in this edition.
+    table.row("fn f()->u8{pick()} mod a{pub(self) fn pick()->u8{1}}", null);
     table.row("fn f()->u8{pick()} mod a{pub(crate) fn pick()->u8{1}}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn pick()->u8{1}} mod b{#[deprecated] pub fn pick()->bool{true}}", null);
     table.row("fn f()->u8{pick()} mod a{pub fn original()->u8{1}} mod b{#[doc(hidden)] pub use crate::a::original as pick;}", error.NameFault);

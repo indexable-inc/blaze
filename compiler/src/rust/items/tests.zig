@@ -28,7 +28,7 @@ test "rust.items signatures and definitions through parser tables" {
         \\fn g<T:A<u8>>(x:T)->T::X { x.get() }
     );
     var q = db.worker(a, 0);
-    const c = db.crates[0];
+    const c = db.crates.unkept[0];
     errdefer for (q.faults.items) |f| std.debug.print("{s} {t} {s}\n", .{ q.text(q.name(f.def)), q.kind(f.def), q.text(f.reason) });
     for (db.definitions) |d| try q.answer(d);
     try q.buildIndex();
@@ -67,7 +67,7 @@ test "rust.items defaults, constants, objects, bounds and opacities" {
         \\fn copy(x:impl A<X=u8>)->impl A<X=u8> { x }
     );
     var q = db.worker(a, 0);
-    const c = db.crates[0];
+    const c = db.crates.unkept[0];
     errdefer for (q.faults.items) |f| std.debug.print("{s} {t} {s}\n", .{ q.text(q.name(f.def)), q.kind(f.def), q.text(f.reason) });
     for (db.definitions) |d| try q.answer(d);
     for ([_]u32{ 4, 3 }, [_][]const u8{ "Four", "Three" }) |expected, name| {
@@ -96,7 +96,7 @@ test "rust.items errors are cached with paths and distinct pass codes" {
         \\impl i32 {}
     );
     var q = db.worker(a, 0);
-    const c = db.crates[0];
+    const c = db.crates.unkept[0];
     try t.expectError(error.Cycle, q.typeOf(c.named("A")));
     try t.expectError(error.Cycle, q.typeOf(c.named("B")));
     try t.expectEqual(1, q.faults.items.len);
@@ -119,7 +119,7 @@ test "rust.items incomplete headers preserve unrelated impl buckets" {
         \\impl A {} impl Tr for A {} impl Tr for D {} impl D {}
     );
     var q = db.worker(a, 0);
-    const c = db.crates[0];
+    const c = db.crates.unkept[0];
     try t.expectError(error.Reported, q.buildIndex());
     try t.expect(db.indexed);
     try t.expectError(error.Reported, q.buildIndex());
@@ -154,7 +154,7 @@ test "rust.items concurrent query views export as one relocatable record" {
         fn run(self: *@This(), shared: *DB, lane: u32) void {
             var q = shared.worker(self.arena.allocator(), lane);
             for (shared.definitions) |d| q.answer(d) catch return;
-            self.result = q.generics(shared.crates[0].named("R")) catch return;
+            self.result = q.generics(shared.crates.unkept[0].named("R")) catch return;
         }
     };
     var lanes: [2]Lane = .{ .{}, .{} };
@@ -183,7 +183,7 @@ test "rust.items impl elision binds independent early regions across self and tr
         \\fn opaque(x: &u8) -> impl Ret + '_ { x }
     );
     var q = db.worker(a, 0);
-    const d = db.crates[0].first(.impl);
+    const d = db.crates.unkept[0].first(.impl);
     const g = try q.generics(d);
     try t.expectEqual(4, g.count());
     const header = try q.impl(d);
@@ -301,7 +301,7 @@ test "rust.items a lifetime that no header fixes is in no associated type" {
         errdefer std.debug.print("{s}\n", .{row[0]});
         errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
-        const d = db.crates[0].first(.impl);
+        const d = db.crates.unkept[0].first(.impl);
         _ = try q.impl(d);
         if (items.check.wellFormed(&q, d)) try t.expect(row[1]) else |err| {
             try t.expect(!row[1]);
@@ -382,7 +382,7 @@ test "rust.items associated type equalities constrain impl parameters in depende
         var q = db.worker(a, 0);
         errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
-        const result = items.check.wellFormed(&q, db.crates[0].first(.impl));
+        const result = items.check.wellFormed(&q, db.crates.unkept[0].first(.impl));
         if (i == 0) {
             try result;
         } else {
@@ -429,7 +429,7 @@ test "rust.items match closed constant arguments by resolved expression" {
         var q = db.worker(a, 0);
         errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
-        const result = items.check.wellFormed(&q, db.crates[0].first(.impl));
+        const result = items.check.wellFormed(&q, db.crates.unkept[0].first(.impl));
         if (i == 0) try result else try t.expectError(error.Reported, result);
     }
 }
@@ -447,7 +447,7 @@ test "rust.items normalize method signatures under impl projection bounds" {
     var q = db.worker(a, 0);
     errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
     try q.buildIndex();
-    try items.check.wellFormed(&q, db.crates[0].first(.impl));
+    try items.check.wellFormed(&q, db.crates.unkept[0].first(.impl));
 }
 
 test "rust.items conditional const impl bounds permit ordinary overlap" {
@@ -577,7 +577,7 @@ test "rust.items predicate specialization requires strict implication" {
         var q = db.worker(a, 0);
         errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
         try q.buildIndex();
-        var child = db.crates[0].first(.impl);
+        var child = db.crates.unkept[0].first(.impl);
         for (db.definitions) |d| {
             if (q.kind(d) == .impl) child = d;
         }
@@ -684,7 +684,7 @@ test "rust.items outlives bounds of impls and fields hold or are refused" {
         var db = try database(a, try std.mem.concat(a, u8, &.{ case[0], decl }));
         var q = db.worker(a, 0);
         try q.buildIndex();
-        const d = db.crates[0].first(if (case[0][0] == 'i') .impl else if (case[0][0] == 's') .struct_ else .fn_);
+        const d = db.crates.unkept[0].first(if (case[0][0] == 'i') .impl else if (case[0][0] == 's') .struct_ else .fn_);
         const result = items.check.wellFormed(&q, d);
         errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{q.text(f.reason)});
         if (case[1]) |code| {

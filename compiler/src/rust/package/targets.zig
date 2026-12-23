@@ -185,6 +185,10 @@ const Source = struct {
 
     fn script(self: Source, pkg: Table) !?m.Target {
         const path: S = blk: {
+            // Even build=false cannot hide a script in this edition.
+            if (self.package.edition == .blaze2027) {
+                if (try self.default("build")) |found| break :blk found;
+            }
             if (pkg.field("build")) |field| {
                 if (field.quoted) break :blk try self.explicit(field.value);
                 if (!try flag(pkg, "build", true)) return null;

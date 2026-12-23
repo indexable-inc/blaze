@@ -1,4 +1,4 @@
-Brand marks harness-native draws as vector outlines (src/icons.rs parses the path data at load, src/slug.rs packs it
+Brand marks harness-native draws as vector outlines (src/icons.bl parses the path data at load, src/slug.bl packs it
 for the Slug outline draw in `harness-native-shaders::harness`).
 
 Source: Simple Icons (https://simpleicons.org, https://github.com/simple-icons/simple-icons), the simple-icons npm package.

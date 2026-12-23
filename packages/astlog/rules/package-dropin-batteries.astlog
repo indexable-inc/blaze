@@ -185,7 +185,7 @@
   (replace root "blaze_unicode"))
 
 ;; ---------------------------------------------------------------------------
-;; 3. Mechanical drop-in: `crc32c` -> `blaze_ids::crc32c` (`packages/ids/src/crc32c.rs`)
+;; 3. Mechanical drop-in: `crc32c` -> `blaze_ids::crc32c` (`packages/ids/src/crc32c.bl`)
 ;; ---------------------------------------------------------------------------
 
 (rule (crc32c-use-list-elem list elem)

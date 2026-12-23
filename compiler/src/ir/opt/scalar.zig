@@ -396,3 +396,24 @@ test "inliner recovers field addresses and exact float bits after word argument 
         try std.testing.expectEqual(mask == 0xffffffff, result.op == .param);
     }
 }
+
+test "select of one and zero needs a proven boolean to reuse its condition" {
+    const a = std.testing.allocator;
+    const driver = @import("driver.zig");
+    for ([_]bool{ false, true }) |release| {
+        for ([_]bool{ false, true }) |proven| {
+            var b = try ssa.SsaBuilder.init(a, "tag", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const value = try b.param(0);
+            const flag = if (proven) try b.cmp(.cmp_ult, value, try b.constU64(42)) else value;
+            try b.ret(try b.select(.u64, flag, try b.constU64(1), try b.constU64(0)));
+            var f = try b.finish();
+            defer f.deinit(a);
+            _ = if (release) try driver.optimizeFunc(a, &f) else try driver.optimizeFuncDev(a, &f);
+            try @import("validate.zig").validateFunc(a, &f, null);
+            const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
+            try std.testing.expectEqual(if (release and proven) Op.cmp_ult else Op.select, result.op);
+        }
+    }
+}

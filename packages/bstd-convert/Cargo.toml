@@ -15,7 +15,7 @@ doctest = false
 
 [[bin]]
 name = "blaze-bstd-convert"
-path = "src/bin/blaze-bstd-convert.rs"
+path = "src/bin/blaze-bstd-convert.bl"
 
 [dependencies]
 # Full lossless Rust 2024 CST/AST parser (zero third-party deps).

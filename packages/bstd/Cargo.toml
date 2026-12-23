@@ -10,24 +10,27 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[package.metadata.blaze]
+call-grant = "grant::Grant"
+call-context = "Cx"
+
 [lib]
 name = "bstd"
 doctest = false
 
-[[example]]
-name = "git_prompt"
-required-features = ["git"]
-
 [dependencies]
+blaze-actors.workspace = true
 blaze-alloc_stacks.workspace = true
 blaze-archive.workspace = true
 blaze-assert.workspace = true
 blaze-autodiff.workspace = true
 blaze-automaton.workspace = true
+blaze-block.workspace = true
+blaze-boot.workspace = true
 blaze-budget.workspace = true
 blaze-cell.workspace = true
 blaze-cidr.workspace = true
-blaze-cli.workspace = true
+blaze-cli-output.workspace = true
 blaze-cookie.workspace = true
 blaze-cpu.workspace = true
 blaze-cron.workspace = true
@@ -39,14 +42,18 @@ blaze-dns.workspace = true
 blaze-dotenv.workspace = true
 blaze-enum_int.workspace = true
 blaze-error.workspace = true
+blaze-eval.workspace = true
 blaze-flat.workspace = true
 blaze-frame.workspace = true
+blaze-git-status = { workspace = true, optional = true }
+blaze-glob-dir.workspace = true
 blaze-graphql.workspace = true
 blaze-hw.workspace = true
 blaze-image = { workspace = true, optional = true }
 blaze-iter.workspace = true
 blaze-jwt.workspace = true
 blaze-keyof.workspace = true
+blaze-kv.workspace = true
 blaze-locale.workspace = true
 blaze-logical_table.workspace = true
 blaze-lz4.workspace = true
@@ -60,6 +67,8 @@ blaze-order.workspace = true
 blaze-otp.workspace = true
 blaze-ownership.workspace = true
 blaze-pattern_domain.workspace = true
+blaze-prelude.workspace = true
+blaze-program.workspace = true
 blaze-query.workspace = true
 blaze-rate.workspace = true
 blaze-reflect.workspace = true
@@ -70,13 +79,15 @@ blaze-secret.workspace = true
 blaze-snappy.workspace = true
 blaze-soa_reflect.workspace = true
 blaze-sse.workspace = true
+blaze-storage.workspace = true
 blaze-strx.workspace = true
 blaze-template.workspace = true
 blaze-terminal.workspace = true
 blaze-test_kit = { workspace = true, optional = true }
 blaze-time.workspace = true
 blaze-uuid.workspace = true
-blaze-video = { workspace = true, optional = true }
+blaze-vfs.workspace = true
+blaze-video-encoder = { workspace = true, optional = true }
 blaze-watch.workspace = true
 blaze-wire.workspace = true
 blaze-ws.workspace = true
@@ -85,8 +96,6 @@ blaze-zip.workspace = true
 
 blaze-core.workspace = true
 blaze-machine.workspace = true
-blaze-mem.workspace = true
-# The facade (lib.rs, "Batteries"): each re-exported under bstd's names, none depending on bstd.
 blaze-algebra = { workspace = true, optional = true }
 blaze-bytes.workspace = true
 blaze-format.workspace = true
@@ -128,7 +137,6 @@ blaze-bitflags.workspace = true
 blaze-columns.workspace = true
 blaze-deflate.workspace = true
 blaze-ecs = { workspace = true, optional = true }
-blaze-glob.workspace = true
 blaze-h2 = { workspace = true, optional = true }
 blaze-int.workspace = true
 blaze-math.workspace = true
@@ -141,8 +149,6 @@ blaze-tar.workspace = true
 blaze-toml.workspace = true
 blaze-unicode.workspace = true
 blaze-units = { workspace = true, optional = true }
-# bstd::git: sans-IO Starship-class Git prompt and status core driven over bstd::fs.
-blaze-git = { workspace = true, optional = true }
 # bstd::cad: pure `#![no_std]` sans-IO implicit/mesh CAD, PBR, 3D-print DFM, and garment cloth stack.
 blaze-cad = { workspace = true, optional = true }
 blaze-cad-cloth = { workspace = true, optional = true }
@@ -152,12 +158,6 @@ blaze-cad-out = { workspace = true, optional = true }
 blaze-cad-picture = { workspace = true, optional = true }
 blaze-cad-print = { workspace = true, optional = true }
 blaze-pbr = { workspace = true, optional = true }
-
-# Direct block I/O and memory-mapped files.
-blaze-sys.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-blaze-video-toolbox = { path = "../video-toolbox", optional = true }
 
 [features]
 # Keep the full facade for applications and implicit bstd. Compiler hosts use
@@ -180,7 +180,7 @@ batteries = [
 net = ["requests", "dep:blaze-h1", "dep:blaze-http", "blaze-http/h3"]
 # `bstd::requests` (`Http`) alone: blaze-h1's sans-IO HTTP/1.1 core driven over `Net`, with no
 # TLS stack and none of blaze-http. blaze-cli's shared-cache origin turns on this one.
-requests = ["blaze-runtime/requests"]
+requests = ["blaze-runtime/requests", "blaze-prelude/requests"]
 # `#[bstd::test]`'s drawn parameters (D109): `fn t(cx: &Cx, xs: Vec<u32, _>)`, each value drawn
 # from a tape by blaze-sim, shrunk and replayed. Turn it on in [dev-dependencies]
 # only.
@@ -188,7 +188,7 @@ sim-draws = ["blaze-runtime/sim-draws"]
 # `bstd::image`: PNG decode and encode (zlib/deflate is always available via `bstd::compress`).
 image = ["dep:blaze-image"]
 # `bstd::git`: fast sans-IO Starship-class Git prompt and status driven over `bstd::fs`.
-git = ["dep:blaze-git"]
+git = ["dep:blaze-git-status"]
 # `bstd::cad`: implicit SDF/CSG CAD, verified meshing, PBR baking/rendering, GLB/STL/SVG/PNG export.
 cad = [
     "dep:blaze-cad",
@@ -213,7 +213,7 @@ testing = ["blaze-runtime/testing", "blaze-core/testing", "blaze-own/testing", "
 std-bridge = ["blaze-own/std"]
 # `bstd::video`: the MP4 muxer, and the HEVC encoder on VideoToolbox on macOS, which links
 # VideoToolbox, CoreMedia, CoreVideo, CoreFoundation.
-video = ["dep:blaze-video", "dep:blaze-video-toolbox"]
+video = ["dep:blaze-video-encoder"]
 
 [dev-dependencies]
 blaze-runtime = { workspace = true, features = ["testing", "sim-draws"] }
@@ -223,7 +223,7 @@ blaze-algebra.workspace = true
 blaze-units.workspace = true
 blaze-sim.workspace = true
 # `blaze_own::testing::heap()`: a test's root allocator capability (D102).
-blaze-own = { workspace = true, features = ["testing"] }
+blaze-own = { workspace = true, features = ["testing", "std"] }
 # `blaze_core::testing::os()`: a test's root of real-OS authority (`bstd::test::native`).
 blaze-core = { workspace = true, features = ["testing"] }
 
