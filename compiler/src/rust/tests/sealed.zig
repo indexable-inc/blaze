@@ -162,3 +162,53 @@ test "rust.sealed a Rust module keeps its private names and restricted exports" 
         try t.expectError(error.NameFault, pair.check("use dep::N;", null, null));
     }
 }
+
+const labels =
+    \\#[blaze::given(marker)] pub trait Label {}
+    \\impl Label for usize {}
+    \\pub struct Item<T>(pub T);
+    \\pub enum Event<T> { Ready, Data(Item<T>) }
+    \\
+;
+
+test "rust.sealed given bounds follow the defining edition and every variant" {
+    const need = "fn need<T: dep::Label>() {} ";
+    const good = need ++ "fn f() { need::<dep::Event<usize>>(); }";
+    const pair: Pair = .{ .dep = labels, .to = .rust2021 };
+    try pair.check(good, null, null);
+    try pair.check(need ++ "fn f() { need::<dep::Event<u8>>(); }", .unsatisfied_bound, null);
+    const frozen: Pair = .{ .dep = labels, .from = .rust2021 };
+    try frozen.check(good, .unsatisfied_bound, null);
+}
+
+test "rust.sealed a written impl survives sealing and an opt-out" {
+    const pair: Pair = .{ .dep = labels ++
+        \\sealed struct Secret(usize);
+        \\#[blaze::no(Label)] struct Hidden(usize);
+        \\#[blaze::no(Label)] sealed struct Written(u8);
+        \\impl Label for Written {}
+    };
+    const need = "fn need<T: dep::Label>() {} fn f() { need::<dep::";
+    try pair.check(need ++ "Written>(); }", null, null);
+    try pair.check(need ++ "Secret>(); }", .unsatisfied_bound, null);
+    try pair.check(need ++ "Hidden>(); }", .unsatisfied_bound, null);
+}
+
+test "rust.sealed duplication excludes resources even when their fields can duplicate" {
+    const pair: Pair = .{ .dep =
+        \\#[blaze::given(duplicate)] trait Duplicate { fn dup(&self) -> Self; }
+        \\impl Duplicate for usize { fn dup(&self) -> Self { *self } }
+        \\impl Copy for *const usize {}
+        \\impl Duplicate for *const usize { fn dup(&self) -> Self { *self } }
+        \\struct Value(usize);
+        \\struct Address(*const usize);
+        \\#[blaze::linear] struct Ticket(usize);
+        \\struct Guard(usize);
+        \\impl Drop for Guard {}
+    };
+    const need = "fn need<T: dep::Duplicate>() {} fn f() { need::<dep::";
+    try pair.check(need ++ "Value>(); }", null, null);
+    try pair.check(need ++ "Address>(); }", .unsatisfied_bound, null);
+    try pair.check(need ++ "Ticket>(); }", .unsatisfied_bound, null);
+    try pair.check(need ++ "Guard>(); }", .unsatisfied_bound, null);
+}
