@@ -144,6 +144,10 @@ pub const Spot = struct {
 /// A test by the path that a filter knows. `how` is all that its attributes ask of the harness, but for places.
 pub const Case = struct { path: []const u8, how: []const u8, ignored: bool };
 
+/// `staged_api`: the crate is the standard library. `generic_const_exprs`: what a constant inside a type knows.
+/// The other two: what a header says beyond its words, which blaze-2027 always has.
+const meanings = [_][]const u8{ "staged_api", "generic_const_exprs", "blaze_implied_bounds", "blaze_anon_params" };
+
 pub const Crate = struct {
     pub const unsaved = .{ "scratch", "work", "files", "reader", "raw", "splice" };
     /// Other crates point to it.
@@ -405,13 +409,14 @@ pub const Crate = struct {
     pub fn gated(c: *const Crate, item: Def) bool {
         return c.needs(item) != null;
     }
-    /// Everything in our language may change, so a `.bl` crate names no feature: it has them all. Two are not about
-    /// stability: `staged_api` says that the crate is the standard library, `generic_const_exprs` changes what a constant
-    /// inside a type knows.
+    /// Everything in our language may change, so a `.bl` crate names no feature: it may use whatever a feature allows.
+    /// What changes the meaning of code that is right without it belongs to the form of the crate and is still named.
     pub fn enables(c: *const Crate, feature: Symbol) bool {
         if (c.options.edition.isBlaze() or std.mem.endsWith(u8, c.options.file, ".bl")) {
             const name = c.text(feature);
-            if (!std.mem.eql(u8, name, "staged_api") and !std.mem.eql(u8, name, "generic_const_exprs")) return true;
+            for (meanings) |m| {
+                if (std.mem.eql(u8, name, m)) break;
+            } else return true;
         }
         return std.mem.findScalar(Symbol, c.metadata.items[0].features.items, feature) != null;
     }
