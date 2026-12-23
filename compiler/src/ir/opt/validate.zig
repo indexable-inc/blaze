@@ -104,6 +104,41 @@ pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*c
     return validateFuncWithScratch(slab.allocator(), func, module_opt);
 }
 
+/// Validate layout before trusting instruction ranges or reading terminators.
+fn definitionBlocks(scratch: Allocator, func: *const Function) ValidateError![]const BlockId {
+    const ops = func.insts.items(.op);
+    const auxs = func.insts.items(.aux);
+    const n_insts = func.insts.len;
+    const def_block = try scratch.alloc(BlockId, n_insts);
+    var expected_start: u32 = 0;
+    for (func.blocks.items, 0..) |blk, b_idx| {
+        if (blk.inst_start != expected_start or blk.inst_end <= blk.inst_start or blk.inst_end > n_insts) {
+            return error.BlockBoundsInvalid;
+        }
+        expected_start = blk.inst_end;
+
+        if (ops[blk.inst_start] != .block) return error.MissingBlockHeader;
+        if (auxs[blk.inst_start] != b_idx) return error.BlockIdMismatch;
+        def_block[blk.inst_start] = @intCast(b_idx);
+
+        var in_phis = true;
+        var i = blk.inst_start + 1;
+        while (i < blk.inst_end) : (i += 1) {
+            def_block[i] = @intCast(b_idx);
+            const op = ops[i];
+            if (op == .block) return error.BlockBoundsInvalid;
+            if (op == .phi and !in_phis) return error.PhiAfterNonPhi;
+            in_phis = op == .phi;
+            if (op.isTerminator()) {
+                if (i + 1 != blk.inst_end) return error.InstructionAfterTerminator;
+                break;
+            }
+        } else return error.MissingTerminator;
+    }
+    if (expected_start != n_insts) return error.BlockBoundsInvalid;
+    return def_block;
+}
+
 pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module_opt: ?*const Module) ValidateError!void {
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
@@ -123,42 +158,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
     const rhss = func.insts.items(.rhs);
     const auxs = func.insts.items(.aux);
 
-    const def_block = try scratch.alloc(BlockId, n_insts);
-    @memset(def_block, NONE);
-
-    // Pass 1: Verify block layout, headers, phi grouping, terminators, and record def_block.
-    var expected_start: u32 = 0;
-    for (func.blocks.items, 0..) |blk, b_idx| {
-        if (blk.inst_start != expected_start or blk.inst_end <= blk.inst_start or blk.inst_end > n_insts) {
-            return error.BlockBoundsInvalid;
-        }
-        expected_start = blk.inst_end;
-
-        if (ops[blk.inst_start] != .block) return error.MissingBlockHeader;
-        if (auxs[blk.inst_start] != b_idx) return error.BlockIdMismatch;
-        def_block[blk.inst_start] = @intCast(b_idx);
-
-        var seen_non_phi = false;
-        var seen_term = false;
-        var i: u32 = blk.inst_start + 1;
-        while (i < blk.inst_end) : (i += 1) {
-            if (seen_term) return error.InstructionAfterTerminator;
-            def_block[i] = @intCast(b_idx);
-            const op = ops[i];
-            if (op == .block) return error.BlockBoundsInvalid;
-            if (op == .phi) {
-                if (seen_non_phi) return error.PhiAfterNonPhi;
-            } else {
-                seen_non_phi = true;
-            }
-            if (op.isTerminator()) {
-                seen_term = true;
-            }
-        }
-        if (!seen_term) return error.MissingTerminator;
-    }
-    if (expected_start != n_insts) return error.BlockBoundsInvalid;
-
+    const def_block = try definitionBlocks(scratch, func);
     // Header and phi instruction IDs are disjoint stamps. No clearing per block or phi.
     const seen = try scratch.alloc(u32, n_blocks);
     @memset(seen, NONE);
@@ -176,7 +176,6 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
     }
     const uses: Uses = .{ .func = func, .dom = &dom, .def_block = def_block, .ops = ops, .returned = returned };
 
-    // Pass 2: Validate operands, dominance, branch/call targets, and types.
     for (func.blocks.items, 0..) |blk, b_idx_usize| {
         const b_idx: BlockId = @intCast(b_idx_usize);
         // Unreachable blocks are still structurally checked, skip dominance on dead blocks.
