@@ -14,9 +14,8 @@
 //! - **A sink** ([`Sink`]) is the other consumer: a span or an event handed to it as it happens,
 //!   its fields' values borrowed ([`Value`]). It is how a recorder and the tests read spans; a
 //!   site the rings record does not go to a sink.
-//! - The macros have the call shape crates already wrote (`info_span!(target: "blaze", "name",
-//!   krate = %k, unit)`, `warn!(%dir, "text {x}")`, `field::Empty` then `span.record(..)`), so
-//!   moving a crate here changes its import and nothing else.
+//! - Sites accept named fields (`info_span!(target: "blaze", "name",
+//!   krate = %k, unit)`, `event!(Level::WARN, %dir, "text {x}")`, `field::Empty` then `span.record(..)`).
 //!
 //! # What this crate is (D170, C7): the profile ring's driver, over cores
 //!
@@ -48,7 +47,7 @@
 //!
 //! Recorded by nobody: no field is evaluated. Recorded by the rings: one open slot per
 //! span and, per edge, a counter read and one 32-byte slot written.
-//! `trace!` and `trace_span!` compile out of builds without debug assertions
+//! Sites at `Level::TRACE` compile out of builds without debug assertions
 //! ([`Level::COMPILED`]). Evidence: [`tests::no_sink_evaluates_no_field`], `examples/cost.bl`.
 //!
 //! Historical measurements before eager span IDs, 2026-11-15, an arm64 Mac, `examples/cost.bl` in release,
