@@ -45,6 +45,14 @@ pub fn find(a: A, io: Io, root: *const names.Crate, target: links.Target, missin
     return .{ .archives = walk.found.items, .libraries = walk.libraries, .crates = walk.seen.keys() };
 }
 
+fn archiveNames(a: A, target: links.Target, name: S) ![]const S {
+    const gnu = try std.fmt.allocPrint(a, "lib{s}.a", .{name});
+    const files = try a.alloc(S, if (target == .win64) 2 else 1);
+    files[files.len - 1] = gnu;
+    if (target == .win64) files[0] = try std.mem.concat(a, u8, &.{ name, ".lib" });
+    return files;
+}
+
 const Walk = struct {
     a: A,
     io: Io,
@@ -58,8 +66,8 @@ const Walk = struct {
         if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
         each: for (c.options.links) |text| {
             const wanted = Wanted.parse(text) orelse continue;
-            const file = try std.fmt.allocPrint(w.a, "lib{s}.a", .{wanted.name});
-            if (wanted.kind == .any or wanted.kind == .static) for (c.options.link_dirs) |dir| {
+            const files = try archiveNames(w.a, w.target, wanted.name);
+            if (wanted.kind == .any or wanted.kind == .static) for (c.options.link_dirs) |dir| for (files) |file| {
                 const path = try std.fs.path.join(w.a, &.{ place(dir) orelse continue, file });
                 if ((try w.paths.getOrPut(w.a, path)).found_existing) continue :each;
                 const bytes = Io.Dir.cwd().readFileAlloc(w.io, path, w.a, .limited(1 << 30)) catch |err| switch (err) {
@@ -126,6 +134,10 @@ test "project.archives lines that ask for a library" {
         .{ "raw-dylib=x", null },
         .{ "static=", null },
     }) |case| try t.expectEqualDeep(case[1], Wanted.parse(case[0]));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try t.expectEqualDeep(@as([]const S, &.{ "answer.lib", "libanswer.a" }), try archiveNames(arena.allocator(), .win64, "answer"));
+    try t.expectEqualDeep(@as([]const S, &.{"libanswer.a"}), try archiveNames(arena.allocator(), .sysv, "answer"));
     try t.expectEqualStrings("/a=b", place("/a=b").?);
     try t.expectEqualStrings("/a", place("native=/a").?);
     try t.expectEqual(null, place("dependency=/a"));
