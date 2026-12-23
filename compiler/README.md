@@ -26,6 +26,19 @@ Tests must be independent. Bound loops by input size or charge fuel for each ste
 cache hits or work counts. Measure speed in `test-bench`. Native Zig has no instruction meter, so a
 deadlock needs external cancellation. An interrupted run has no test verdict.
 
+### Reuse samples across executables
+
+For a macOS speed build, generate a map with `blaze build --opt speed --profile-map MAP`.
+Collect a report with `sample PID 10 -file REPORT` while the sandboxed program runs.
+Run `dev profile MAP REPORT .blaze-samples` in the package directory with a fresh output path.
+The converter checks the image UUID. The rows carry the sample count, body digest and symbol.
+You can concatenate converted reports. Matching counts add with saturation.
+
+Directory builds with `--opt speed` read that file once and include its digest in the build key.
+Unmatched bodies and zero counts leave the compiler's estimates intact. Use `--profile none`
+to ignore project samples or `--profile FILE` to require an exact program match, including
+zero counts as cold. Generating a map also ignores project samples.
+
 The runner prints each skipped test by name. The randomized edit suites default to 160 edits
 with seed 1. Set `BLAZE_EDIT_FUEL` and `BLAZE_SEED` to replay a run. On Mac, `dev fast random 160 1`
 runs the reuse suite. Append package directories to attempt that many edits per package.

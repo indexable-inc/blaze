@@ -680,11 +680,12 @@ const samples = @import("../ir/opt/profile.zig");
 const Optimization = struct {
     goal: native.Goal,
     counts: ?S = null,
+    project_samples: bool = false,
     map: ?*S = null,
 
     fn identity(opt: Optimization, a: A, key: S) !S {
         const data = opt.counts orelse return key;
-        return std.fmt.allocPrint(a, "samples {x} {s}", .{ std.hash.Wyhash.hash(0, data), key });
+        return std.fmt.allocPrint(a, "{s} {x} {s}", .{ if (opt.project_samples) "bodies" else "samples", std.hash.Wyhash.hash(0, data), key });
     }
 };
 
@@ -1156,10 +1157,22 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var optimization = Optimization{ .goal = o.goal, .map = if (o.profile_map != null) &map else null };
     if (o.profile != null or o.profile_map != null) {
         if (o.goal != .speed or o.module != null or o.tests or (o.profile != null and o.profile_map != null)) return error.InvalidProfileOptions;
-        if (o.profile) |file| optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
-            try notDone(a, w, "read", file, err);
-            return .{ .status = 2 };
+        if (o.profile) |file| if (!std.mem.eql(u8, file, "none")) {
+            optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| {
+                try notDone(a, w, "read", file, err);
+                return .{ .status = 2 };
+            };
         };
+    } else if (o.goal == .speed and o.module == null and !o.tests) {
+        const file = try std.fs.path.join(a, &.{ o.dir, ".blaze-samples" });
+        optimization.counts = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(samples.max_bytes)) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => null,
+            else => {
+                try notDone(a, w, "read", file, err);
+                return .{ .status = 2 };
+            },
+        };
+        optimization.project_samples = optimization.counts != null;
     }
     var built: Built = .{ .what = try optimization.identity(a, try o.identity(a, target)) };
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
@@ -1472,7 +1485,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     var hits: usize = 0;
     const measured: samples.Program = .{ .module = &product.module, .target = target.triple(), .symbols = symbols };
     if (optimization.map) |out| out.* = try measured.template(a);
-    const input = if (optimization.counts) |counts| measured.apply(a, counts) catch |err| {
+    const input = if (optimization.counts) |counts| (if (optimization.project_samples) measured.reuse(a, counts) else measured.apply(a, counts)) catch |err| {
         if (err == error.OutOfMemory) return err;
         try w.print("Cannot use profile ({t}). Rebuild with --opt speed --profile-map NEW_FILE and fill in fresh sample counts.\n", .{err});
         return null;
