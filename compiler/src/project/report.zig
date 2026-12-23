@@ -62,8 +62,9 @@ pub fn places(a: A, r: check.Report) ![]const Where {
     return out.items;
 }
 
-/// Paths below `dir` are shown from there.
-pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
+const Lines = struct { wrong: []Line, open: []Line, cut: usize };
+
+fn collect(a: A, dir: S, r: check.Report) !Lines {
     var errors: std.ArrayList(Line) = .empty;
     var skipped: std.ArrayList(Line) = .empty;
     var cut: usize = 0;
@@ -77,8 +78,15 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
         const line: Line = .{ .fault = f, .spot = spot, .file = try paths.shown(a, dir, file) };
         try (if (f.certain) &errors else &skipped).append(a, line);
     }
-    const wrong = try sorted(errors.items);
-    const open = try sorted(skipped.items);
+    return .{ .wrong = try sorted(errors.items), .open = try sorted(skipped.items), .cut = cut };
+}
+
+/// Paths below `dir` are shown from there.
+pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
+    const lines = try collect(a, dir, r);
+    const wrong = lines.wrong;
+    const open = lines.open;
+    const cut = lines.cut;
     for (wrong) |line| {
         try w.writeAll("error");
         // Several numbers are guesses between rustc's own cases.
