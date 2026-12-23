@@ -1,7 +1,6 @@
 //! The program `wc`.
 
-use std::io::Write;
-use std::process::ExitCode;
+const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 1 };
 
 const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
     name: "wc",
@@ -19,54 +18,11 @@ const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
     ..
 };
 
-/// Something to count.
-type Input<'a>(
-    name: Option<&'a str>,
-    stdin: bool,
-)
-
-impl Input<'_> {
-    fn open(self) -> std::io::Result<std::fs::File> {
-        match self.name {
-            Some(name) if !self.stdin => std::fs::File::open(name),
-            Some(_) | None => {
-                let stdin = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?;
-                Ok(stdin.into())
-            }
-        }
-    }
-
-    fn size(self) -> Option<wc::table::Size> {
-        let facts = match self.name {
-            Some(name) if !self.stdin => std::fs::metadata(name).ok()?,
-            Some(_) | None => self.open().ok()?.metadata().ok()?,
-        };
-        Some(if facts.is_file() { .Known(facts.len()) } else { .Unknown })
-    }
+fn main() -> std::process::ExitCode {
+    TOOL.main(run)
 }
 
-fn main() -> ExitCode {
-    let args: Result<Vec<String>, std::ffi::OsString> =
-        std::env::args_os().skip(1).map(|arg| arg.into_string()).collect();
-    let args = match move args {
-        Ok(args) => args,
-        Err(arg) => return refuse(&format!("{} is not UTF-8", arg.display())),
-    };
-    let args: Vec<&str> = args.iter().map(|arg| arg.as_str()).collect();
-    match cli::parse_in(&SPEC, &args, own::Alloc::global()) {
-        Ok(cli::ParseOutcome::Matched(matches)) => run(&matches),
-        Ok(cli::ParseOutcome::Help { .. }) => match cli::format_help_in(&SPEC, false, own::Alloc::global()) {
-            Ok(help) => end(std::io::stdout().write_all(help.as_str().as_bytes()), true),
-            Err(error) => refuse(&error.to_string()),
-        },
-        Ok(cli::ParseOutcome::Version { name, version }) => {
-            end(std::io::stdout().write_all(format!("{name} {version}\n").as_bytes()), true)
-        }
-        Err(error) => refuse(&format!("{error}\nTry 'wc --help'.")),
-    }
-}
-
-fn run(matches: &cli::Matches<'_, own::Alloc<'_>>) -> ExitCode {
+fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> std::io::Result<u8> {
     let mut want = wc::Want {
         lines: matches.flag("lines"),
         words: matches.flag("words"),
@@ -77,46 +33,51 @@ fn run(matches: &cli::Matches<'_, own::Alloc<'_>>) -> ExitCode {
     if want == wc::Want::default() {
         want = wc::Want { lines: true, words: true, bytes: true, ..want };
     }
-    let mut inputs: Vec<Input> = Vec::new();
-    for &name in matches.positionals() {
-        inputs.push(Input { name: Some(name), stdin: name == "-" });
+    let mut names: Vec<Option<&str>> = matches.positionals().iter().map(|&name| Some(name)).collect();
+    if names.is_empty() {
+        names.push(None);
     }
-    if inputs.is_empty() {
-        inputs.push(Input { name: None, stdin: true });
-    }
-    let sizes: Vec<wc::table::Size> = inputs.iter().filter_map(|input| input.size()).collect();
-    let width = wc::table::width(want, inputs.len(), &sizes);
+    let sizes: Vec<wc::table::Size> = names.iter().filter_map(|&name| size(name)).collect();
+    let width = wc::table::width(want, names.len(), &sizes);
 
     let encoding = encoding();
     let mut out = pieces::Gather::new(std::io::stdout().lock());
     let mut total = wc::Counts::default();
-    let mut good = true;
-    for input in &inputs {
-        let counted = input.open().map(|file| wc::files::count_file(move file, want, encoding));
-        let (row, error) = match move counted {
-            Ok(Ok(counts)) => (Some(counts), None),
-            // What can be opened and not read, such as a directory, still has its row.
-            Ok(Err(error)) => (Some(wc::Counts::default()), Some(error)),
-            Err(error) => (None, Some(error)),
+    let mut status = 0;
+    for &name in &names {
+        let opened = tool::open(name);
+        let (row, error) = match move opened {
+            Ok(file) => match wc::files::count_file(move file, want, encoding) {
+                Ok(counts) => (Some(counts), None),
+                // What can be opened and not read, such as a directory, still has its row.
+                Err(error) => (Some(wc::Counts::default()), Some(tool::why(&error))),
+            },
+            Err(error) => (None, Some(tool::why(&error))),
         };
-        if let Some(error) = error {
-            good = false;
-            if let Err(error) = out.flush() {
-                return end(Err(error), good);
-            }
-            complain(&format!("{}: {}", input.name.unwrap_or("standard input"), why(&error)));
+        if let Some(why) = error {
+            status = 1;
+            out.flush()?;
+            tool.complain(&format!("{}: {why}", tool::quoted(name.unwrap_or("standard input"))));
         }
         if let Some(counts) = row {
             total = total.plus(counts);
-            if let Err(error) = out.put(wc::table::row(&counts, want, width, input.name).as_bytes()) {
-                return end(Err(error), good);
-            }
+            out.put(wc::table::row(&counts, want, width, name).as_bytes())?;
         }
     }
-    if inputs.len() > 1 && let Err(error) = out.put(wc::table::row(&total, want, width, Some("total")).as_bytes()) {
-        return end(Err(error), good);
+    if names.len() > 1 {
+        out.put(wc::table::row(&total, want, width, Some("total")).as_bytes())?;
     }
-    end(out.finish().map(|_| ()), good)
+    out.finish()?;
+    Ok(status)
+}
+
+/// How much there is to read, if the system knows it.
+fn size(name: Option<&str>) -> Option<wc::table::Size> {
+    let facts = match name {
+        None | Some("-") => tool::open(None).ok()?.metadata().ok()?,
+        Some(name) => std::fs::metadata(name).ok()?,
+    };
+    Some(if facts.is_file() { .Known(facts.len()) } else { .Unknown })
 }
 
 /// The locale that the user chose for characters.
@@ -125,29 +86,4 @@ fn encoding() -> wc::Encoding {
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
     wc::Encoding::of_locale(&chosen.unwrap_or_default())
-}
-
-/// The system's words without the number that Rust adds.
-fn why(error: &std::io::Error) -> String {
-    let text = error.to_string();
-    text.split(" (os error").next().unwrap_or(&text).to_owned()
-}
-
-fn complain(text: &str) {
-    // Nobody is left to tell when this fails.
-    let _ = std::io::stderr().write_all(format!("wc: {text}\n").as_bytes());
-}
-
-fn refuse(text: &str) -> ExitCode {
-    complain(text);
-    ExitCode::FAILURE
-}
-
-/// A reader that closed the pipe has what it wanted.
-fn end(written: std::io::Result<()>, good: bool) -> ExitCode {
-    match written {
-        Err(error) if error.kind() != .BrokenPipe => refuse(&format!("write error: {}", why(&error))),
-        Ok(()) | Err(_) if good => ExitCode::SUCCESS,
-        Ok(()) | Err(_) => ExitCode::FAILURE,
-    }
 }

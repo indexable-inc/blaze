@@ -18,7 +18,7 @@ pub fn row(counts: &Counts, want: Want, width: usize, name: Option<&str>) -> Str
     }
     if let Some(name) = name {
         row.push(' ');
-        row += &quoted(name);
+        row += &tool::quoted(name);
     }
     row.push('\n');
     row
@@ -47,14 +47,4 @@ pub fn width(want: Want, inputs: usize, sizes: &[Size]) -> usize {
 pub type Size {
     Known(u64)
     | Unknown
-}
-
-/// A name on one line: a name with a newline is written as the shell reads it back.
-pub fn quoted(name: &str) -> std::borrow::Cow<'_, str> {
-    if !name.contains('\n') {
-        return name.into();
-    }
-    let parts: Vec<String> = name.split('\n').map(|part| format!("'{}'", part.replace('\'', "'\\''"))).collect();
-    let whole = parts.join("$'\\n'");
-    whole.strip_suffix("''").unwrap_or(&whole).to_owned().into()
 }
