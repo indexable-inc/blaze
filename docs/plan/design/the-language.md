@@ -1,6 +1,8 @@
 ---
 status: plan
 summary: "The Blaze language on one page: what a program says, what it leaves out, the one way to do each thing, what is refused on purpose, and what is built today."
+date: 2026-12-23
+phase: unstarted
 ---
 # The language on one page
 

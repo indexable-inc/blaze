@@ -18,6 +18,8 @@ Ask before you search: `blaze know <path|words>` for facts, `dev docs WORD...` f
 
 Models read and maintain everything internal. Spend the fewest tokens to find, change and verify it.
 
+- **Be highly opinionated.** One way to do each thing, one format, no style options or config files for taste. Choose the best default and delete the knob. Drop what only served human habit (editor and vendor folders, badges, alternative spellings). Keep a setting only where the correct answer differs between users.
+- Keep agent files vendor-neutral: `AGENTS.md` and `.agents/`. No folder for one vendor's agent.
 - Give each concept one home and one unique, searchable name. Check [homes](tools/homes.txt) before you add one.
 - Comment only why, invariants and traps.
 - Before you write docs, instructions, tool output or a report, read the [writing skill](.agents/skills/writing/SKILL.md).
@@ -71,6 +73,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - Aim for the hardware limit. Read [design hot code](.agents/skills/compiler/SKILL.md#design-hot-code) first: it orders what to try.
 - Pay per item and pipeline. No barrier per crate, no heap allocation per node.
 - Compare the shortest idiomatic program with the best known version. Read the emitted code. Report instructions, cycles, peak memory and an unchanged answer count.
+- Compare kernels with Blood on Apple silicon: `dev pkgbench PATH/TO/BLOOD/pkg [BLOOD_EXE BLAZE_EXE [NAME]]` lists coverage or times pairs. Record both revisions and claim only the named workload.
 - Drop complexity that gains nothing.
 
 ## Evolve
