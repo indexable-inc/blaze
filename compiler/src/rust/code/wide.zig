@@ -57,13 +57,24 @@ fn divide(c: *Context, x: Pair, y: Pair, signed: bool, rem: bool) !Pair {
     const sy = if (signed) try b.cmp(.cmp_lt, y.hi, z) else z;
     const dividend = if (signed) try choose(b, sx, try negate(b, x), x) else x;
     const divisor = if (signed) try choose(b, sy, try negate(b, y), y) else y;
+    const word = try b.createBlock();
     const head = try b.createBlock();
     const exit = try b.createBlock();
     const base: u32 = @intCast(c.body.locals.len * lower.stride);
     if (base > std.math.maxInt(u32) - 4) return error.TooManyLocals;
     const init = [_]V{ dividend.lo, dividend.hi, z, z, try b.constU64(128) };
     for (init, 0..) |v, i| try b.writeVar(base + @as(u32, @intCast(i)), b.current_block, v);
-    try b.jump(head);
+    // Widening a word for intermediate arithmetic need not cost 128
+    // rounds when both magnitudes still fit. Leave zero on the old path.
+    const fits = try b.cmp(.cmp_eq, try b.bitOr(dividend.hi, divisor.hi), z);
+    const nonzero = try b.cmp(.cmp_ne, divisor.lo, z);
+    try b.branch(try b.binop(.bit_and, .i1, fits, nonzero), word, head);
+    b.switchToBlock(word);
+    const output = if (rem) base + 2 else base;
+    const low = if (rem) try b.urem(dividend.lo, divisor.lo) else try b.udiv(dividend.lo, divisor.lo);
+    try b.writeVar(output, word, low);
+    try b.writeVar(output + 1, word, z);
+    try b.jump(exit);
     b.switchToBlock(head);
     const q = Pair{ .lo = try b.readVar(base, head), .hi = try b.readVar(base + 1, head) };
     const r = Pair{ .lo = try b.readVar(base + 2, head), .hi = try b.readVar(base + 3, head) };
@@ -77,7 +88,7 @@ fn divide(c: *Context, x: Pair, y: Pair, signed: bool, rem: bool) !Pair {
     for (next, 0..) |v, i| try b.writeVar(base + @as(u32, @intCast(i)), head, v);
     try b.branch(try b.cmp(.cmp_ne, left, z), head, exit);
     b.switchToBlock(exit);
-    const result = if (rem) next_r else next_q;
+    const result = Pair{ .lo = try b.readVar(output, exit), .hi = try b.readVar(output + 1, exit) };
     if (!signed) return result;
     return choose(b, if (rem) sx else try b.bitXor(sx, sy), try negate(b, result), result);
 }
@@ -289,10 +300,15 @@ test "rust.code full width division preserves both result limbs" {
             var code = try native.publish(alloc, &module);
             defer code.deinit();
             const run = try code.getFn(*const fn (u64, u64, u64, u64) callconv(.c) u128, id);
-            for (0..4096) |i| {
+            // Both sides of the word-sized magnitude cutoff, including
+            // negative operands and wide divisors with a zero low word.
+            const high: u128 = 1 << 64;
+            const edges = [_]u128{ 1, 3, high - 1, high, high + 1, 0 -% @as(u128, 3), 1 -% high, 0 -% high };
+            const pairs = edges.len * edges.len;
+            for (0..4096 + pairs) |i| {
                 defer _ = scratch.reset(.retain_capacity);
-                const x = if (i < 128) @as(u128, 1) << @intCast(i) else rng.int(u128);
-                const y = if (i < 128) x else @max(1, rng.int(u128) >> rng.int(u7));
+                const x = if (i < 128) @as(u128, 1) << @intCast(i) else if (i < 4096) rng.int(u128) else edges[(i - 4096) / edges.len];
+                const y = if (i < 128) x else if (i < 4096) @max(1, rng.int(u128) >> rng.int(u7)) else edges[(i - 4096) % edges.len];
                 const expected = try lower.eval(scratch.allocator(), ts, &body, &.{ x, y });
                 try std.testing.expectEqual(expected, run(@truncate(x), @truncate(x >> 64), @truncate(y), @truncate(y >> 64)));
             }

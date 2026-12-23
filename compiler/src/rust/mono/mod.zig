@@ -1961,6 +1961,7 @@ pub const Queue = struct {
             self.out.module.functions.items[j] = lowered;
         }
         for (self.out.module.functions.items, owners) |*f, d| {
+            try @import("slice_iteration.zig").lower(self, f);
             if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
         }
         self.out.at = Def.none;
