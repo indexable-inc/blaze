@@ -38,6 +38,8 @@ pub const Section = struct {
         data,
         /// Addresses of functions to call before `main`, one after the other.
         start,
+        /// The same for the exit, where the last one runs first.
+        stop,
         zero,
         /// Mach-O's three words for each thread-local: the loader's function, a key of the loader, where its first bytes are.
         descriptors,
@@ -409,14 +411,15 @@ fn elf(r: Reader, whole: bool) Error!Object {
         else switch (h.kind) {
             1 => if (h.flags & 4 != 0) .code else if (h.flags & 1 != 0) .data else .constant,
             8 => .zero,
-            // One with a priority has it in its name, and the linker sorts them.
-            14 => if (std.mem.eql(u8, name, ".init_array") or (machine == .x86_64 and std.mem.startsWith(u8, name, ".init_array."))) .start else return r.refuse(error.GapObjectSection, "{s}", .{name}),
+            // Run before `main`, and at the exit. One with a priority has it in its name, and the linker sorts them.
+            14 => if (array(name, ".init_array")) .start else return r.refuse(error.GapObjectSection, "{s}", .{name}),
+            15 => if (array(name, ".fini_array")) .stop else return r.refuse(error.GapObjectSection, "{s}", .{name}),
             // Notes, and what x86-64 may mark the unwind table with.
             7, 0x7000_0001 => .ignored,
             else => return r.refuse(error.GapObjectSection, "{s} of kind {x}", .{ name, h.kind }),
         };
         to.* = .{ .name = name, .kind = kind, .tls = h.flags & 0x400 != 0 };
-        if (kind == .start) if (std.mem.cutPrefix(u8, name, ".init_array.")) |digits| {
+        if (kind == .start or kind == .stop) if (std.mem.cutPrefix(u8, name[".init_array".len..], ".")) |digits| {
             to.priority = std.fmt.parseInt(u16, digits, 10) catch return error.InvalidObject;
         };
         if (kind == .ignored) continue;
@@ -553,6 +556,11 @@ pub const Archive = struct {
         return null;
     }
 };
+
+fn array(name: S, all: S) bool {
+    const rest = std.mem.cutPrefix(u8, name, all) orelse return false;
+    return rest.len == 0 or rest[0] == '.';
+}
 
 pub fn relocationName(format: Format, number: u32) S {
     const E = std.coff.IMAGE.REL.AMD64;

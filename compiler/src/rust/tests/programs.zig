@@ -490,7 +490,8 @@ test "rust.code every thread of a program has its own thread-locals of an archiv
             \\#[link(name="given", kind="static")] unsafe extern "C" { fn threads() -> i32; fn threads_wide() -> i32; }
             \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
             \\    let (plain, wide) = unsafe { (threads(), threads_wide()) };
-            \\    if plain != 37 { plain } else if wide != 37 { 10 + wide } else { 37 }
+            \\    // An exit function of the archive makes 37 of it.
+            \\    if plain != 37 { plain } else if wide != 37 { 10 + wide } else { 30 }
             \\}
         , null, &out);
         try t.expectEqual(null, try @import("../mono/linked.zig").unlinked(&out.module));
@@ -523,28 +524,25 @@ test "rust.code the entry of a program for Linux calls the constructors of an ar
         const a = arena.allocator();
         var out: mono.Product = .{ .target = .aapcs64, .cfg = &.{.{ .key = "target_os", .value = "linux" }}, .archives = &.{.{ .name = given.name, .bytes = given.bytes, .whole = whole }} };
         errdefer std.debug.print("{?s}\n", .{out.fault});
-        const made = compile.single(a, source, null, &out);
-        if (whole) {
-            // The fourth member has one with a priority.
-            try t.expectError(error.GapObjectSection, made);
-            try t.expect(std.mem.endsWith(u8, out.fault.?, ".init_array.200"));
-            continue;
-        }
-        try made;
+        try compile.single(a, source, null, &out);
         // It loads each address from the globals, and the loader puts the code of the archive there.
         const insts = out.module.functions.items[out.entry].insts;
         var calls: usize = 0;
+        var last: u64 = std.math.maxInt(u64);
         for (insts.items(.op), insts.items(.aux)) |op, callee| {
             if (op != .call_indirect or insts.items(.op)[callee] != .load64) continue;
             const from = insts.get(insts.items(.lhs)[callee]);
             try t.expectEqual(.global_addr, from.op);
+            // The fourth member lies behind the second and has a priority, so it comes first.
+            try t.expect(from.lhs < last);
+            last = from.lhs;
             const held = for (out.module.data_pointers.items) |p| {
                 if (p.at == from.lhs) break p.target.external;
             } else return error.NoPointer;
             try t.expectEqualStrings("\x01archives", out.module.extern_syms.items[held.sym]);
             calls += 1;
         }
-        try t.expectEqual(1, calls);
+        try t.expectEqual(if (whole) 2 else 1, calls);
     }
 }
 
