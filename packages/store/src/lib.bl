@@ -35,12 +35,12 @@ const TREE: [u8; 8] = *b"BLZTREE1";
 const SCHEMA: blaze_format_core::SchemaHash = blaze_format_core::schema("store.tree(front,ids32)");
 const HEADER: usize = blaze_format_core::derive_record::PREAMBLE_LEN;
 
-pub struct Tree<'a> {
+sealed struct Tree<'a> {
     names: blaze_columns::enc::front::FrontView<'a>,
     ids: blaze_columns::enc::IdView<'a, 32>,
 }
 
-fn check_name(last: Option<&str>, name: &str) -> Result<(), Error> {
+fn check_name(move last: Option<&str>, name: &str) -> Result<(), Error> {
     blaze_runtime::fs::Leaf::new(name).map_err(|_| Error::Name)?;
     if last.is_some_and(|prev| prev >= name) {
         return Err(Error::Order);
@@ -116,7 +116,7 @@ fn root_path(name: &str) -> Result<blaze_path::Path, Error> {
     Ok(path("roots")?.join(leaf.as_path()))
 }
 
-pub struct Store<'a> {
+sealed struct Store<'a> {
     dir: Dir,
     cx: &'a blaze_runtime::Cx,
 }
@@ -125,11 +125,11 @@ pub fn with_store<T>(
     cx: &blaze_runtime::Cx,
     parent: &Dir,
     folder: &blaze_path::Path,
-    action: impl FnOnce(&Store<'_>) -> Result<T, Error>,
+    move action: impl FnOnce(&Store<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let dir = parent.subdir(folder);
     let lock = dir.lock_exclusive(cx, &path("lock")?).map_err(Error::Fs)?;
-    let result = sync_folder(cx, parent, folder).and_then(|()| action(&Store { dir, cx }));
+    let result = sync_folder(cx, parent, folder).and_then(move |()| action(&Store { dir, cx }));
     lock.unlock(cx).map_err(Error::Fs)?;
     result
 }
@@ -155,7 +155,7 @@ impl Store<'_> {
             return Ok(id);
         }
         let content = blaze_runtime::fs::Content::bytes(bytes);
-        match self.dir.publish_new_synced(self.cx, &file, content).map_err(Error::Fs)? {
+        match self.dir.publish_new_synced(self.cx, &file, move content).map_err(Error::Fs)? {
             blaze_runtime::fs::Put::Made => {}
             blaze_runtime::fs::Put::Held => {
                 // The filesystem checked the length only.
@@ -228,7 +228,7 @@ impl Store<'_> {
 
     /// A previous collection may have stopped halfway through an unrooted
     /// tree. Check the entire closure before making a new root visible.
-    pub fn pin(&self, name: &str, id: Digest) -> Result<(), Error> {
+    pub fn pin(&self, name: &str, move id: Digest) -> Result<(), Error> {
         let file = root_path(name)?;
         self.trace(Some(id))?;
         self.dir.subdir(&path("objects")?).sync_names(self.cx).map_err(Error::Fs)?;
@@ -247,7 +247,7 @@ impl Store<'_> {
 
     /// With a candidate, validate only. Otherwise mark all roots before
     /// touching any object. The work list also bounds stack use for deep trees.
-    fn trace(&self, candidate: Option<Digest>) -> Result<usize, Error> {
+    fn trace(&self, move candidate: Option<Digest>) -> Result<usize, Error> {
         let mut work = blaze_own::Vec::new_in(self.cx.frame());
         let mut live = blaze_hash::HashSet::new_in(self.cx.frame());
         if let Some(id) = candidate {
