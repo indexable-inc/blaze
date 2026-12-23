@@ -6,7 +6,6 @@ description: Load when triaging issues, reviewing contributions, preparing a pul
 # Triage
 
 Compare the reported command and platform on current main and the latest release.
-The pin in `.github/blaze-cli-version` is a bootstrap floor.
 Search open and closed reports by crate and diagnostic. Link exact duplicates to the
 original. Keep distinct reproductions open. Agree with a maintainer before closing
 or merging external contributions.
@@ -42,5 +41,5 @@ Then `dev land "Title" body.md` rebases, runs the compiler gate, pushes and merg
 
 ## Publish
 
-Follow [release.md](../../../docs/release.md): `release.yaml` publishes a version, `channel.yml` moves a channel to it.
+Follow [release.md](../../../docs/release.md): `release.yaml` publishes a version, installs it on clean machines and makes it the latest.
 Never upload by hand, and never call a version working before `install.yml` passed for it.

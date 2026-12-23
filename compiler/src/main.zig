@@ -85,7 +85,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     }
     if (eq(cmd, "mono")) return @import("ladder/code.zig").native(a, io, args, stdout, @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "HOME") orelse return error.MissingHome);
     if (eq(cmd, "know")) return @import("know/mod.zig").command(a, io, .cwd(), args, stdout);
-    if (eq(cmd, "toolchain") or eq(cmd, "self")) return @import("cli/toolchain_cmd.zig").command(init, cmd, args, stdout);
+    if (eq(cmd, "self")) return @import("cli/self_cmd.zig").command(init, args, stdout);
     if (eq(cmd, "env")) return @import("cli/env_cmd.zig").command(init, args, stdout);
     if (eq(cmd, "store")) return @import("cli/store_cmd.zig").cmdStore(init, args, stdout);
     if (eq(cmd, "deploy")) return @import("cli/deploy_cmd.zig").run(init, args, stdout);
@@ -95,11 +95,11 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         return 2;
     };
     if (eq(cmd, "--version") or eq(cmd, "-V") or eq(cmd, "version")) {
-        try stdout.print("blaze {s}\n", .{@import("store/toolchain.zig").current_version});
+        try stdout.print("blaze {s}\n", .{@import("sources").version});
         return 0;
     }
     if (eq(cmd, "--help") or eq(cmd, "-h") or eq(cmd, "help")) {
-        try stdout.writeAll("blaze check [--fresh] [DIR | FILE.rs]\nblaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\nblaze run [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze test [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze mono FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze toolchain | self | env | store ...\nblaze --version\nblaze --old | --new COMMAND   with the older compiler of a release, or with this one. The older one serves run, test and more: blaze --old --help\n");
+        try stdout.writeAll("blaze check [--fresh] [DIR | FILE.rs]\nblaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\nblaze run [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze test [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze mono FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze self update [--check]\nblaze env | store ...\nblaze --version\nblaze --old | --new COMMAND   with the older compiler of a release, or with this one. The older one serves run, test and more: blaze --old --help\n");
         return 0;
     }
     return diagnose("unknown command '{s}', see blaze --help", .{cmd});

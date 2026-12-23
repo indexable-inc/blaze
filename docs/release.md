@@ -1,19 +1,17 @@
 ---
 status: current
-summary: "Releases: the three workflows, what an archive holds, the R2 layout, the smoke corpus and installing a channel."
+summary: "Releases: the two workflows, what an archive holds, the R2 layout and the smoke corpus."
 ---
 # Releases
 
-Three workflows, each with one job to do:
+There are no channels: the newest release that installs everywhere is the one that everybody gets. Two workflows:
 
 | workflow | does |
 |---|---|
 | `archive.yml` | builds an archive for each system, uses it as a new user does, and publishes nothing. Pull requests that touch a release run it too. |
-| `release.yaml` | by hand, on `main`: runs `archive.yml`, signs the archives, publishes them to R2 and GitHub, then runs `install.yml`. It moves no channel. |
-| `channel.yml` | by hand: runs `install.yml` for a published version, then points `stable` or `canary` at it. |
+| `release.yaml` | by hand, on `main`: runs `archive.yml`, signs the archives, publishes them to R2 and GitHub, runs `install.yml` for them, and then makes the version the latest. |
 
     gh workflow run release.yaml -f version=0.20261222.0
-    gh workflow run channel.yml -f channel=canary -f version=0.20261222.0
 
 A version is `0.YYYYMMDD.N`. A version once published never changes; a bad one gets a successor.
 
@@ -57,9 +55,10 @@ pinned checksum or the release's `SHA256SUMS`.
 | key | what | `Cache-Control` |
 |---|---|---|
 | `v<version>/<asset>` | `blaze-v<version>-<triple>.tar.gz` and `SHA256SUMS` | a year, `immutable` |
-| `channels/<channel>` | the version that `stable` or `canary` names, and a newline | 60 s |
+| `latest` | the version of the latest release, and a newline | 60 s |
+| `channels/stable`, `channels/canary` | the same as `latest`, for a blaze or an installer from before it | 60 s |
 | `native/<name>` | an input that blaze fetches; its name ends in the first 16 digits of its SHA-256 | a year, `immutable` |
-| `install.sh` | `site/install.sh` with stable's checksums in it; `channel.yml` writes it | 60 s |
+| `install.sh` | `site/install.sh` with the latest release's checksums in it | 60 s |
 
 ## The smoke corpus
 
@@ -101,24 +100,14 @@ pinned checksum or the release's `SHA256SUMS`.
   and codex-features, which need no model, network or credentials). What a runner without a
   GPU cannot build or test is listed with why in the entry's `excluded`.
 
-## Before a stable release
+## Before a release
 
-`channel.yml` refuses to move a channel to a version that fails `install.yml`. Before `stable`, `ci.yml`
-must pass on the commit, and `ecosystem.yml` for the version: it builds every `stable-required` project in
-`ci/ecosystem.json`.
+`ci.yml` must pass on the commit. A version that fails `install.yml` is published but never becomes the
+latest: fix the cause and publish the next one. `ecosystem.yml` builds the projects in `ci/ecosystem.json`
+with the latest release every day.
 
 ## Hermetic CI
 
 Every external GitHub Action under `.github/` (workflows and composite actions) is pinned to an immutable 40-character
 commit SHA (zero floating major tags). The compiler under
 `compiler/` builds with Zig `0.17.1`; there is no C bootstrap.
-
-## Installing a channel
-
-```sh
-curl -fsSL https://blaze-releases.ix.dev/install.sh | sh                         # stable
-curl -fsSL https://blaze-releases.ix.dev/install.sh | sh -s -- --channel canary
-curl -fsSL https://blaze-releases.ix.dev/install.sh | sh -s -- --version 0.20261222.0
-```
-
-`BLAZE_CHANNEL=canary` is the same as `--channel canary`; `--version` wins over a channel.
