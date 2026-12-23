@@ -318,7 +318,7 @@ test "mcp the end of a cell is told when its output does not tell it" {
         try t.expectEqualStrings(case[2], got.text);
         try t.expectEqual(case[3], got.failed);
     }
-    const killed: std.process.Child.Term = .{ .signal = .KILL };
+    const killed: std.process.Child.Term = if (windows) .{ .exited = 1 } else .{ .signal = .KILL };
     try t.expect(std.mem.startsWith(u8, (try explain(a, killed, .{ .seconds = 60 }, "1", "row", "/w", false)).text, "row\nblaze: this cell was stopped after 60 s"));
     try t.expect(std.mem.endsWith(u8, (try explain(a, killed, .output, "1", "", "/w", false)).text, "It had printed nothing."));
     // It ended by itself just before.
