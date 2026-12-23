@@ -16,7 +16,7 @@ publish = false
 blaze-core.workspace = true
 blaze-bytes.workspace = true
 blaze-hash.workspace = true
-blaze-ids.workspace = true
+blaze-ids = { workspace = true, features = ["radix"] }
 blaze-mem.workspace = true
 blaze-text-size.workspace = true
 

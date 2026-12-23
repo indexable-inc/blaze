@@ -137,7 +137,9 @@ pub trait KeptBodies {
     /// Called right after `ByKind::check_one` checks a body on a [`BodySource::Run`] miss, so
     /// implementations may persist deterministic checked records for dependency and toolchain
     /// bodies into the content-addressed store (rule 51).
-    fn keep_checked(&mut self, _key: ItemKey, _kind: RunChecked, _checked: &Checked<'static>) {}
+    fn keep_checked(&mut self, _key: ItemKey, _kind: RunChecked, _checked: &Checked<'static>) -> Result<(), TypedGap> {
+        Ok(())
+    }
 }
 
 /// Whether checker key `key` is a fn declared in a body: the inner bit of its library key
@@ -164,7 +166,7 @@ impl TypedRecords for Given {
     }
 }
 
-/// Why a body's typed record was not read: each names the body (rule 19).
+/// Why a body's typed record could not be read or kept. Each names the body.
 #[derive(Debug)]
 pub enum TypedGap {
     /// No typed record of the body is kept: no body row, no out today, or nothing under its key
@@ -179,6 +181,13 @@ pub enum TypedGap {
     /// The record source failed to read the body's record (the command's store: blaze-cli
     /// engine_body_record.rs `TypedReadError`, which names the body and the store key).
     Read { key: ItemKey, why: Box<dyn std::error::Error> },
+    Write { key: ItemKey, why: Box<dyn std::error::Error> },
+}
+
+impl TypedGap {
+    pub(crate) fn at(self, function: Box<str>) -> crate::run::RunError {
+        crate::run::RunError::Front2(crate::front2::program::Front2Refusal::Lazy(LazyRefusal::Typed { function, gap: self }))
+    }
 }
 
 impl core::fmt::Display for TypedGap {
@@ -189,6 +198,7 @@ impl core::fmt::Display for TypedGap {
             TypedGap::Refused { key, why } => write!(f, "the second check of the body {:032x} refused: {why}", key.0),
             TypedGap::Record { key, why } => write!(f, "the typed record of the body {:032x}: {why} (blaze-typeck checked_record.rs)", key.0),
             TypedGap::Read { key, why } => write!(f, "the typed record of the body {:032x} was not read: {why}", key.0),
+            TypedGap::Write { key, why } => write!(f, "could not save the typed record of body {:032x} because {why}", key.0),
         }
     }
 }
@@ -444,26 +454,21 @@ impl<'n, S: PositionSource<'n>, K: KeptBodies> Typing<LazyProgram<'n, S>> for Ti
             let share = !is_local(key) && cached.is_none()
                 && matches!(kind, None | Some(RunChecked::Dependency | RunChecked::Toolchain))
                 && body.diags.is_empty() && body.why.is_empty() && body.stalled.is_empty() && body.undecided.is_empty();
-            let persist = if share {
-                let slot = Slot::live(body, self.shared.alloc()).map_err(|error| {
-                    crate::run::RunError::Front2(crate::front2::program::Front2Refusal::Lazy(LazyRefusal::Typed {
-                        function: program.shown(key).into_boxed_str(),
-                        gap: TypedGap::Record { key, why: error },
-                    }))
-                })?;
-                self.shared.put_slot(key, || slot) || !self.shared.has_slot(key)
-            } else {
-                true
-            };
             if let Some(kind) = kind {
                 if let Some(count) = self.counts.checked.get_mut(kind.index()) {
                     *count += 1;
                 }
-                if persist {
-                    self.kept.keep_checked(key, kind, body);
+                if !share || !self.shared.has_slot(key) {
+                    self.kept.keep_checked(key, kind, body).map_err(|gap| gap.at(program.refused_shown(key)))?;
                 }
             } else {
                 self.counts.read += 1;
+            }
+            // Publication wakes other workers. A failed write must leave the claim retryable.
+            if share {
+                let slot = Slot::live(body, self.shared.alloc())
+                    .map_err(|why| TypedGap::Record { key, why }.at(program.refused_shown(key)))?;
+                self.shared.put_slot(key, || slot);
             }
         }
         drop(claim);

@@ -110,7 +110,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         with alloc = storage.handle() {
             let rows = &mut list.rows;
             rows.heights.try_reserve_exact(n)?;
-            rows.fenwick.try_reserve_exact(n.saturating_add(1))?;
+            rows.fenwick.try_reserve_exact(n.checked_add(1).ok_or(UiError::CapacityExceeded)?)?;
             rows.fenwick.try_push(0.0).map_err(|r| UiError::Alloc(r.why))?;
             for &h in row_heights {
                 let clamped = h.max(8.0).min(f32::MAX);
@@ -120,7 +120,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         }
         for i in 0..n {
             let h = list.rows.heights.get(i).copied().unwrap_or(22.0);
-            list.fenwick_add(i + 1, f64::from(h));
+            list.fenwick_add(i.strict_add(1), f64::from(h));
         }
         Ok(list)
     }
@@ -151,7 +151,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
             let delta = f64::from(clamped) - f64::from(*slot);
             if delta.abs() > 1e-4 {
                 *slot = clamped;
-                self.fenwick_add(index + 1, delta);
+                self.fenwick_add(index.strict_add(1), delta);
             }
         }
     }
@@ -185,12 +185,11 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         let mut idx: usize = 0;
         let mut acc: f64 = 0.0;
         let mut bit: usize = 1;
-        while (bit << 1) <= n {
+        while bit <= n / 2 {
             bit <<= 1;
         }
         while bit > 0 {
-            let next = idx + bit;
-            if next <= n {
+            if let Some(next) = idx.checked_add(bit).filter(|&next| next <= n) {
                 let v = self.rows.fenwick.get(next).copied().unwrap_or(0.0);
                 if acc + v <= scroll_y {
                     acc += v;
@@ -217,7 +216,8 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
             let first = self.variable_row_at(sy);
             let end_y = sy + height;
             let last = self.variable_row_at(end_y);
-            let end = last + usize::from(self.fenwick_sum(last) < end_y);
+            // variable_row_at returns an index strictly below total_items.
+            let end = last.strict_add(usize::from(self.fenwick_sum(last) < end_y));
             (first, end.saturating_sub(first))
         } else {
             let sy = self.scroll_y.max(0.0).min((total_h - viewport_h).max(0.0));
@@ -225,7 +225,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
             let span = (sy - self.offset_of(first)).max(0.0) + viewport_h;
             (first, f32_floor_usize(gpu::math::ceil(span / self.default_row_h)))
         };
-        let with_over = count.max(1).saturating_add(overscan).min(self.total_items - first_row);
+        let with_over = count.max(1).saturating_add(overscan).min(self.total_items.strict_sub(first_row));
         VisibleRange { first_row, count: with_over, first_row_y: self.offset_of(first_row), total_height: total_h }
     }
 
@@ -312,7 +312,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         for slot_i in 0..pool_n {
             let Some(&row_ent) = self.pool.get(slot_i) else { continue };
             if slot_i < visible_n {
-                let item_idx = range.first_row + slot_i;
+                let item_idx = range.first_row.checked_add(slot_i).ok_or(UiError::CapacityExceeded)?;
                 let index = u32::try_from(item_idx)?;
                 let action = self.action_base.checked_add(index).ok_or(UiError::CapacityExceeded)?;
                 if ui.world.has_tag_typed::<Hidden>(row_ent)? {
@@ -332,7 +332,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
                         *b = item_idx;
                     }
                     if c1 || c2 {
-                        updated += 1;
+                        updated = updated.strict_add(1);
                     }
                 }
             } else if !ui.world.has_tag_typed::<Hidden>(row_ent)? {
@@ -366,18 +366,19 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
             // Re-sum from the already updated child blocks if subtraction
             // would lose more than one f32 unit of relative precision.
             if delta < 0.0 && old * f64::EPSILON > next * f64::from(f32::EPSILON) {
-                let mut child = i - 1;
+                let mut child = i.strict_sub(1);
+                let start = i & child;
                 let Some(&height) = self.rows.heights.get(child) else { return };
                 next = f64::from(height);
-                while child > i - width {
+                while child > start {
                     let Some(&sum) = self.rows.fenwick.get(child) else { return };
                     next += sum;
-                    child -= child & child.wrapping_neg();
+                    child &= child.strict_sub(1);
                 }
             }
             let Some(slot) = self.rows.fenwick.get_mut(i) else { return };
             *slot = next;
-            i += width;
+            i = i.strict_add(width);
         }
     }
 
@@ -387,7 +388,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         i = i.min(max_i);
         while i > 0 {
             s += self.rows.fenwick.get(i).copied().unwrap_or(0.0);
-            i -= i & i.wrapping_neg();
+            i &= i.strict_sub(1);
         }
         s
     }
@@ -423,14 +424,14 @@ fn f32_floor_usize(v: f32) -> usize {
         return 0;
     }
     // Positive normal values have a 24-bit significand with an implicit leading one.
-    let exponent = (v.to_bits() >> 23) - 127;
+    let exponent = (v.to_bits() >> 23).strict_sub(127);
     if exponent >= usize::BITS {
         return usize::MAX;
     }
     let significand = blaze_int::idx((v.to_bits() & 0x7f_ffff) | 0x80_0000);
     if exponent < 23 {
-        significand >> (23 - exponent)
+        significand.strict_shr(23u32.strict_sub(exponent))
     } else {
-        significand << (exponent - 23)
+        significand.strict_shl(exponent.strict_sub(23))
     }
 }

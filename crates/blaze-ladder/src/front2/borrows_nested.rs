@@ -591,11 +591,11 @@ pub fn classify_closure_env_use<'a>(
     let is_fn_or_mut = |tr: tc::ItemKey| Some(tr) == fn_ || Some(tr) == fn_mut;
     let is_fn_once = |tr: tc::ItemKey| Some(tr) == fn_once;
     let check_call_fn_once_only = |expr: tc::ExprId, clause_nth: u32, expect_fn_once: bool| -> ClosureEnvUse {
-        let direct = match view.exprs.get(expr.ix()) {
-            Some(tc::Expr::MethodCall { args, .. }) => arg_contains_closure(view, done, *args, closure),
-            Some(tc::Expr::Call { args, .. }) => arg_contains_closure(view, done, *args, closure),
-            _ => false,
-        };
+        let candidate = view.exprs.get(expr.ix());
+        let direct = matches!(candidate, Some(tc::Expr::MethodCall { args, .. })
+            if arg_contains_closure(view, done, *args, closure))
+            || matches!(candidate, Some(tc::Expr::Call { args, .. })
+                if arg_contains_closure(view, done, *args, closure));
         let call_expr = direct.then_some(expr).or_else(|| {
             view.exprs.iter().enumerate().find_map(|(ix, x)| {
                 let tc::Expr::Call { callee, args } = *x else { return None };

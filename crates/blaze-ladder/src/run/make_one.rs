@@ -1419,7 +1419,7 @@ impl<'n, S: crate::front2::program::lazy::PositionSource<'n>, K: crate::front2::
                         *self.counts.checked.get_mut(kind.index()).ok_or(RunError::OneBody {
                             key, why: "checked body kind outside the typing counters",
                         })? += 1;
-                        self.kept.keep_checked(key, kind, checked);
+                        self.kept.keep_checked(key, kind, checked).map_err(|gap| gap.at(program.item_shown(key).boxed()))?;
                     }
                     return Ok(made);
                 }
@@ -5381,9 +5381,9 @@ fn build_regular_air<'a>(
         use blaze_typeck::typed_body::{CastKind, StmtKind, Value};
         let proof = air.body.verify().map_err(BuildError::AirBody)?;
         proof.view().statements.iter().any(|stmt| matches!(stmt.kind,
-                StmtKind::Assign { value: Value::Cast {
-                    kind: CastKind::ReifyFnPointer | CastKind::ClosureFnPointer, ..
-                }, .. } | StmtKind::MakeClosure { .. } | StmtKind::InlineAsm { .. }
+            StmtKind::Assign { value: Value::Cast {
+                kind: CastKind::ReifyFnPointer | CastKind::ClosureFnPointer, ..
+            }, .. } | StmtKind::MakeClosure { .. } | StmtKind::InlineAsm { .. }
         ))
     } else {
         false

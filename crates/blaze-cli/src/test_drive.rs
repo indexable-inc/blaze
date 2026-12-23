@@ -133,6 +133,8 @@ enum Ignore {
     AfterStop,
     /// A second cause of the pool's stop, met after the first was kept (`OneEach::keep_stop`).
     SecondStop,
+    /// A refused binary invalidates the child's earlier outcome, including any cache decision.
+    SupersededEnd,
     /// A spilled stderr file not removed after the test's run had already failed (`Launched::run`).
     CaptureAfterFailure,
     /// A child's stop refused after its test had already failed in blaze ([`stop_after`]).
@@ -148,6 +150,7 @@ impl bstd::error::Why for Ignore {
             Ignore::CleanupReported => "cleanup-reported: the guard reported the failed code flush during cleanup",
             Ignore::AfterStop => "after-stop: the run already stopped and its own error is the one returned; saying the stop, its summary or saving verified binary pairs failed after it",
             Ignore::SecondStop => "second-stop: the pool already stopped on its first cause, which is kept and said; a cause met after it is not the stop's",
+            Ignore::SupersededEnd => "superseded-end: a binary refusal invalidated the earlier test outcome",
             Ignore::CaptureAfterFailure => "capture-after-failure: the test's run already failed and that error is returned; its spilled stderr file is in the command's own temp folder, removed whole at the command's end (`MineCleanup`)",
             Ignore::StopAfterFailure => "stop-after-failure: the test already failed in blaze and that error is returned; a child whose explicit stop was refused is still killed and reaped when its run is dropped",
             Ignore::SecondClose => "second-close: the command already returns the first failure from running or closing the test suite",
@@ -1558,7 +1561,8 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
         if let Some(item) = heard {
             if let Item::Ended { test, .. } = item {
                 let test = *test;
-                *item = Item::NotServed { row, test, why };
+                let invalid = blaze_own::replace_linear(item, Item::NotServed { row, test, why });
+                bstd::error::ignored(invalid, Ignore::SupersededEnd);
                 return Ok(());
             }
         }
@@ -1585,14 +1589,14 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
         match row {
             Some(row) => {
                 if self.failed.is_none() {
-                    self.failed = Some((row, error));
+                    let _stored = self.failed.insert((row, error));
                 } else {
                     bstd::error::ignored(error, Ignore::SecondStop);
                 }
             }
             None => {
                 if self.failed_unowned.is_none() {
-                    self.failed_unowned = Some(error);
+                    let _stored = self.failed_unowned.insert(error);
                 } else {
                     bstd::error::ignored(error, Ignore::SecondStop);
                 }
@@ -1783,19 +1787,20 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
             let alloc = self.alloc;
             let pumped = runs.pump_bins(&mut |row, why| with alloc = alloc { not_served.push((row, why)); });
             // Each test a binary was not served to gets its own NOT RUN first; the others go on.
-            let mut refused = core::mem::replace(&mut self.not_served, with alloc = alloc { Scratch::new() });
-            refused.reverse();
-            while let Some((row, why)) = refused.pop() {
+            self.not_served.reverse();
+            while let Some((row, why)) = self.not_served.pop() {
                 if let Err(stop) = self.bin_not_run(row, why) {
                     // The pump's own failure, when it failed too, is kept after the first cause
                     // (a `?` here dropped it).
                     if let Err(error) = pumped {
                         self.pump_failed(error);
                     }
+                    while let Some((_, later)) = self.not_served.pop() {
+                        bstd::error::ignored(later, Ignore::SecondStop);
+                    }
                     return Err(stop);
                 }
             }
-            self.not_served = refused;
             let bin_progress = match pumped {
                 Ok(prog) => prog,
                 Err(error) => {
@@ -5077,14 +5082,23 @@ impl RunOne for Selected<'_, Option<Launched<'_, '_, '_, '_, '_, '_, '_, '_>>> {
         let Some(first) = self.suites.iter().find_map(|s| s.as_ref()) else { return Ok(false) };
         let Some(bins) = first.bins else { return Ok(false) };
         let mut bins = bins.borrow_mut();
-        let pumped = bins.pump(first.cx, first.clock, first.ids, first.watch);
-        for why in bins.not_served() {
+        let mut unowned = None;
+        let pumped = bins.pump(first.cx, first.clock, first.ids, first.watch, &mut |why| {
             // A test's own failure names its spawning test; one naming no row of this run is
             // blaze's own fault and stops the command.
-            match why.owner.and_then(|(suite, row)| self.flat_of(suite, row)) {
-                Some(row) => not_served(row, why),
-                None => return Err(OneError::BinServe(why)),
+            if unowned.is_some() {
+                bstd::error::ignored(why, Ignore::SecondStop);
+            } else if let Some(row) = why.owner.and_then(|(suite, row)| self.flat_of(suite, row)) {
+                not_served(row, why);
+            } else {
+                let _stored = unowned.insert(why);
             }
+        });
+        if let Some(why) = unowned {
+            if let Err(later) = pumped {
+                bstd::error::ignored(later, Ignore::SecondStop);
+            }
+            return Err(OneError::BinServe(why));
         }
         pumped.map_err(OneError::BinServe)
     }
@@ -5848,28 +5862,18 @@ fn stopped(stop: DriveError, said: Result<bool, DriveError>, summed: Result<(), 
 /// ignored by name ([`Ignore::SecondClose`]), never written over the first (a `?` on each
 /// dropped the later ones).
 fn first_close(said: Result<bool, DriveError>, summed: Result<(), DriveError>, bin_saved: Result<(), DriveError>) -> Result<(), DriveError> {
-    let mut first: Option<DriveError> = None;
-    if let Err(why) = said {
-        first = Some(why);
-    }
-    if let Err(why) = summed {
-        if first.is_none() {
-            first = Some(why);
-        } else {
-            bstd::error::ignored(why, Ignore::SecondClose);
+    fn earlier(first: Result<(), DriveError>, next: Result<(), DriveError>) -> Result<(), DriveError> {
+        match first {
+            Ok(()) => next,
+            Err(why) => {
+                if let Err(later) = next {
+                    bstd::error::ignored(later, Ignore::SecondClose);
+                }
+                Err(why)
+            }
         }
     }
-    if let Err(why) = bin_saved {
-        if first.is_none() {
-            first = Some(why);
-        } else {
-            bstd::error::ignored(why, Ignore::SecondClose);
-        }
-    }
-    match first {
-        None => Ok(()),
-        Some(why) => Err(why),
-    }
+    earlier(earlier(said.map(|_| ()), summed), bin_saved)
 }
 
 /// Removes the command's temp directory even when setup fails before tests run.

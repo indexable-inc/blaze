@@ -1001,9 +1001,10 @@ impl Records<'static> for Mapped<'_, '_> {
             }
             // The first unmapped record is kept; a later one ends by name.
             Err(error) => {
-                match *self.error {
-                    None => *self.error = Some(error),
-                    Some(_) => bstd::error::ignored(error, Ignore::AfterFirstUnmapped),
+                if self.error.is_none() {
+                    self.error.get_or_insert(error);
+                } else {
+                    bstd::error::ignored(error, Ignore::AfterFirstUnmapped);
                 }
                 None
             }

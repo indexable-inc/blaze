@@ -209,13 +209,11 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
                 p.first_child = first_child;
                 p.child_count = count;
             }
-            cursor += 1;
+            cursor = cursor.strict_add(1);
         }
 
         // Phase 1: Bottom-up intrinsic measurement (reverse BFS guarantees children before parent).
-        let mut idx = self.nodes.len();
-        while idx > 0 {
-            idx -= 1;
+        for idx in (0..self.nodes.len()).rev() {
             let (entity, style, first_child, child_count) = match self.nodes.get(idx) {
                 Some(n) => (n.entity, n.style, n.first_child, n.child_count),
                 None => continue,
@@ -235,13 +233,14 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
                 let mut max_h: f32 = 0.0;
                 let mut flow_count: usize = 0;
 
-                let children = self.nodes.as_slice().get(first_child..first_child + child_count)
+                let end = first_child.checked_add(child_count).ok_or(UiError::CapacityExceeded)?;
+                let children = self.nodes.as_slice().get(first_child..end)
                     .ok_or(UiError::InvalidEntity(entity))?;
                 for cn in children {
                     if cn.style.abs_pos.is_some() {
                         continue;
                     }
-                    flow_count += 1;
+                    flow_count = flow_count.strict_add(1);
                     sum_w += f64::from(cn.intrinsic.x);
                     max_w = max_w.max(cn.intrinsic.x);
                     sum_h += f64::from(cn.intrinsic.y);
@@ -323,7 +322,8 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
             if !scroll.x.is_finite() || !scroll.y.is_finite() {
                 return Err(UiError::InvalidEntity(entity));
             }
-            let children = self.nodes.as_mut_slice().get_mut(first_child..first_child + child_count)
+            let end = first_child.checked_add(child_count).ok_or(UiError::CapacityExceeded)?;
+            let children = self.nodes.as_mut_slice().get_mut(first_child..end)
                 .ok_or(UiError::InvalidEntity(entity))?;
             let updated = place_children(style, rect, content_rect, child_clip_id, children, scroll)?;
             if style.scrollable {
@@ -367,8 +367,10 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
                 loop {
                     let Some(pi) = parent else { break 'paint };
                     let p = self.nodes.get(pi).ok_or(UiError::InvalidEntity(root))?;
-                    if ni + 1 < p.first_child + p.child_count {
-                        ni += 1;
+                    let next = ni.checked_add(1).ok_or(UiError::CapacityExceeded)?;
+                    let end = p.first_child.checked_add(p.child_count).ok_or(UiError::CapacityExceeded)?;
+                    if next < end {
+                        ni = next;
                         break;
                     }
                     ni = pi;
@@ -415,12 +417,12 @@ fn place_children(
 ) -> Result<ScrollOffset, UiError> {
     let mut fixed = 0.0;
     let mut flex = 0.0;
-    let mut count = 0;
+    let mut count = 0usize;
     for child in children.iter() {
         if child.style.abs_pos.is_some() {
             continue;
         }
-        count += 1;
+        count = count.checked_add(1).ok_or(UiError::CapacityExceeded)?;
         let (size, measured) = match style.dir {
             Direction::Row => (child.style.width, child.intrinsic.x),
             Direction::Column => (child.style.height, child.intrinsic.y),

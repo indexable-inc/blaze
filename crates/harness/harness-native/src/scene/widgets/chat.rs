@@ -141,7 +141,7 @@ pub fn build(w: WorldRef<'_>) {
     let chat_plan_meter_radius = tok(w, "chat_plan_meter_radius");
     let chat_plan_meter_w = tok(w, "chat_plan_meter_w");
     let chat_plan_meter_h = tok(w, "chat_plan_meter_h");
-    let chat_working = tok(w, "chat_working");
+    let working_size = tok(w, "chat_working");
     let chat_working_stroke = tok(w, "chat_working_stroke");
     let chat_working_breath = tok(w, "chat_working_breath");
 
@@ -567,7 +567,7 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Row"))
         .set(Tooltip { text: ScriptString::from("Working  esc to stop") })
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
-        .set(Size { w: Sizing::fixed(chat_working), h: Sizing::fixed(chat_working) });
+        .set(Size { w: Sizing::fixed(working_size), h: Sizing::fixed(working_size) });
     chat_working
         .child("ring")
         .is_a(w.lookup("ui::Node"))
@@ -584,7 +584,7 @@ pub fn build(w: WorldRef<'_>) {
             inset_t: 0.0,
             inset_r: 0.0,
             inset_b: 0.0,
-            stroke_w: chat_working_stroke * 20.0 / chat_working,
+            stroke_w: chat_working_stroke * 20.0 / working_size,
             ..Vector::default()
         })
         .set(Breath { spring: Spring { x: 1.0, v: 0.0 }, up: false, low: chat_working_breath });

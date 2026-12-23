@@ -285,22 +285,26 @@ impl<'a> Lines<'a> {
             let at = block.len();
             word(block, 0);
             let payload = block.len();
-            let mut size = Ok(0u32);
+            let mut size = 0u32;
+            let mut failure = None;
             blaze_report::finding::encode(subject, cause, &mut |piece| {
-                size = size.and_then(|len| {
-                    let next = bstd::int::idx(len) + piece.len();
-                    let checked = wire_len(next, "a noted finding exceeds the lines record limit")?;
-                    block.extend_from_slice(piece);
-                    Ok(checked)
-                });
-            });
-            match size {
-                Ok(len) => block[at..payload].copy_from_slice(&len.to_le_bytes()),
-                Err(error) => {
-                    block.truncate(start);
-                    return Err(error);
+                if failure.is_some() { return; }
+                let what = "a noted finding exceeds the lines record limit";
+                let next = bstd::int::idx(size).checked_add(piece.len())
+                    .ok_or(SizeError { what, len: usize::MAX });
+                match next.and_then(|len| wire_len(len, what)) {
+                    Ok(len) => {
+                        block.extend_from_slice(piece);
+                        size = len;
+                    }
+                    Err(error) => { failure.get_or_insert(error); }
                 }
+            });
+            if let Some(error) = failure {
+                block.truncate(start);
+                return Err(error);
             }
+            block[at..payload].copy_from_slice(&size.to_le_bytes());
             Ok(())
         });
     }

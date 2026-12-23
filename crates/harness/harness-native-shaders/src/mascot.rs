@@ -172,7 +172,7 @@ pub fn mascot_quad_vs(vid: VertexIndex, frame: &Frame, quad: &MascotQuad) -> Qua
     let c = crate::harness::corner_uv(vid.get());
     let pt = quad.rect.xy() + c * quad.rect.zw();
     QuadV {
-        pos: Position(crate::harness::clip_pos(pt, frame)),
+        pos: Position(crate::harness::clip_pos(pt, frame.place.xy(), frame.view)),
         uv: c,
     }
 }

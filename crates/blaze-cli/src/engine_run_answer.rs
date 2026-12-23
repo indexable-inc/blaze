@@ -351,13 +351,7 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
 pub(crate) struct SyncEngineAnswer<'r, 's> {
     records: &'r dyn Records,
     snapshot: &'s StoreSnapshot,
-    units: std::sync::OnceLock<(Key, Result<UnitsRecord<'s>, UnitsReadError>)>,
-}
-
-enum UnitsReadError {
-    Missing,
-    Store(blaze_cas::plain::SnapshotError),
-    Record(WireError),
+    units: std::sync::OnceLock<(Key, UnitsRecord<'s>)>,
 }
 
 impl<'r, 's> SyncEngineAnswer<'r, 's> {
@@ -383,23 +377,22 @@ impl SyncAnswer for SyncEngineAnswer<'_, '_> {
         };
         if name.kind == Kind::Units {
             let refused = |why| SyncWalkError::AnswerRecord { name, why };
-            let (key, units) = self.units.get_or_init(|| {
-                let record = match self.snapshot.get(at) {
-                    Ok(Some(bytes)) => UnitsRecord::open(bytes).map_err(UnitsReadError::Record),
-                    Ok(None) => Err(UnitsReadError::Missing),
-                    Err(why) => Err(UnitsReadError::Store(why)),
-                };
-                (at, record)
-            });
+            // Publish only validated bytes. Concurrent first readers may open
+            // the same immutable record, but every failed read reaches its caller.
+            let (key, units) = match self.units.get() {
+                Some(cached) => cached,
+                None => {
+                    let bytes = self.snapshot.get(at)
+                        .map_err(|why| SyncWalkError::SnapshotStore { name, key: at, why })?
+                        .ok_or(SyncWalkError::AnswerGone { name })?;
+                    let opened = UnitsRecord::open(bytes).map_err(refused)?;
+                    self.units.get_or_init(|| (at, opened))
+                }
+            };
             if *key != at {
                 return Err(refused(UnitsRecord::error(WireWhy::Magic)));
             }
-            return match units {
-                Ok(units) => units.visit(name, seen, refused),
-                Err(UnitsReadError::Missing) => Err(SyncWalkError::AnswerGone { name }),
-                Err(UnitsReadError::Store(why)) => Err(SyncWalkError::SnapshotStore { name, key: at, why: why.clone() }),
-                Err(UnitsReadError::Record(why)) => Err(refused(*why)),
-            };
+            return units.visit(name, seen, refused);
         }
         let bytes = self
             .snapshot

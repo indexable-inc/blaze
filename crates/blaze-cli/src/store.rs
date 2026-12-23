@@ -574,6 +574,8 @@ pub enum StoreFailure {
     /// A put of other bytes under a key the store holds (rule 21): the store's refusal, and
     /// the two records opened, so the refusal names the record and where they differ.
     TwoValues { key: Key, lent: blaze_cas::plain::LentError, clash: Clash },
+    /// Comparing the conflicting records failed. Keep the original refusal and the failed read.
+    ClashRead { key: Key, lent: blaze_cas::plain::LentError, why: PlaceError },
     /// A class root of store/roots.rs could not be set (the toolchain's, from the engine's answer).
     Root(roots::RootError),
     /// The committed snapshot refused a read (never read as absent, rule 3): `reading` says what
@@ -885,6 +887,9 @@ impl fmt::Display for StoreFailure {
             StoreFailure::Published(error) => write!(f, "{error}"),
             StoreFailure::Take(error) => write!(f, "{error}"),
             StoreFailure::EnvSecret(error) => write!(f, "{error}"),
+            StoreFailure::ClashRead { key, lent, why } => {
+                write!(f, "the store refused a put under {key}: {lent}. Reading the conflicting record failed: {why}")
+            }
             StoreFailure::TwoValues { key, lent, clash } => {
                 write!(f, "the store under the home's .blaze/{}: two values under one key {key}: the record of ", plain_place::STORE_DIR)?;
                 clash.write_subject(f)?;
@@ -1598,6 +1603,34 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
         self.stage_drive_parts(cx, key, parts, true)
     }
 
+    /// Open the existing record only on a conflict. A diagnostic read must
+    /// never replace the write failure that prompted it.
+    fn put_failure(&self, key: Key, parts: &[&[u8]], error: PlaceError) -> CliError {
+        let lent = match error {
+            PlaceError::Lent(lent) => lent,
+            other => return other.into(),
+        };
+        if !matches!(&lent, blaze_cas::plain::LentError::TwoValues { .. }) {
+            return PlaceError::Lent(lent).into();
+        }
+        let held = match self.place.get(key) {
+            Ok(record) => record.map(|held| held.bytes),
+            Err(why) => return CliError::Store(StoreFailure::ClashRead { key, lent, why }),
+        };
+        let clash = match parts {
+            [bytes] => Clash::of(held, bytes),
+            _ => {
+                let alloc = *self.place.lent().alloc();
+                let mut bytes = with alloc = alloc { Scratch::new() };
+                for part in parts {
+                    with alloc = alloc { bytes.extend_from_slice(part); }
+                }
+                Clash::of(held, bytes.as_slice())
+            }
+        };
+        CliError::Store(StoreFailure::TwoValues { key, lent, clash })
+    }
+
     fn stage_drive_parts(&mut self, cx: &Cx, key: Key, parts: &[&[u8]], refresh: bool) -> Result<(), CliError> {
         let public = self.place.is_public_writer() && self.sharing.all_names_public(parts);
         let par = CxPar::new(cx);
@@ -1606,18 +1639,7 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
                 self.note_remote_cas_produced(key, parts);
                 Ok(())
             }
-            Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
-                let held = self.place.get(key)?;
-                // A refusal alone joins the parts, to name the first differing byte.
-                let alloc = *self.place.lent().alloc();
-                let mut bytes = with alloc = alloc { Scratch::new() };
-                for part in parts {
-                    with alloc = alloc { bytes.extend_from_slice(part); }
-                }
-                let clash = Clash::of(held.map(|held| held.bytes), bytes.as_slice());
-                Err(CliError::Store(StoreFailure::TwoValues { key, lent, clash }))
-            }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(self.put_failure(key, parts, error)),
         }
     }
 
@@ -1933,12 +1955,7 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
                 self.note_remote_cas_produced(key, &[bytes]);
                 Ok(())
             }
-            Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
-                let held = self.place.get(key)?;
-                let clash = Clash::of(held.map(|held| held.bytes), bytes);
-                Err(CliError::Store(StoreFailure::TwoValues { key, lent, clash }))
-            }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(self.put_failure(key, &[bytes], error)),
         }
     }
 
@@ -2076,15 +2093,10 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
                 }
                 Ok(())
             }
-            Err((idx, PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. }))) => {
-                let Some(&(key, _tag, bytes, _crc)) = items.get(idx) else {
-                    return Err(PlaceError::Lent(lent).into());
-                };
-                let held = self.place.get(key)?;
-                let clash = Clash::of(held.map(|held| held.bytes), bytes);
-                Err(CliError::Store(StoreFailure::TwoValues { key, lent, clash }))
-            }
-            Err((_idx, error)) => Err(error.into()),
+            Err((idx, error)) => match items.get(idx) {
+                Some(&(key, _, bytes, _)) => Err(self.put_failure(key, &[bytes], error)),
+                None => Err(error.into()),
+            },
         }
     }
 
@@ -2102,12 +2114,7 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
                 }
                 Ok(put)
             }
-            Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
-                let held = self.place.get(key)?;
-                let clash = Clash::of(held.map(|held| held.bytes), bytes);
-                Err(CliError::Store(StoreFailure::TwoValues { key, lent, clash }))
-            }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(self.put_failure(key, &[bytes], error)),
         }
     }
 

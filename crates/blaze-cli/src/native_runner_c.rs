@@ -599,9 +599,10 @@ impl<'x, 'm, 'a> OnCStore<'x, 'm, 'a> {
     /// Keeps `error` as the run's store failure ([`OnCStore::failed`]): the first one kept, a
     /// later one ignored by name ([`Ignore::AfterFirstStore`]), never written over the first.
     fn keep_failed(&mut self, error: CStoreError) {
-        match self.failed {
-            None => self.failed = Some(error),
-            Some(_) => error.accounted_for(Ignore::AfterFirstStore),
+        if self.failed.is_none() {
+            self.failed.get_or_insert(error);
+        } else {
+            error.accounted_for(Ignore::AfterFirstStore);
         }
     }
 }

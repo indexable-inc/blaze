@@ -77,16 +77,31 @@ impl bstd::error::Why for Ignore {
     }
 }
 
-/// Combines two ranked stop results, keeping the first error and ignoring the later one by name.
-pub(crate) fn join_stop(first: Result<(), CliError>, next: Result<(), CliError>) -> Result<(), CliError> {
-    match (first, next) {
-        (Err(first), Err(later)) => {
-            bstd::error::ignored(later, Ignore::AfterStop);
-            Err(first)
+/// Account for both results of concurrent work, ranking the first failure ahead of the second.
+pub(crate) fn join_results<A, B>(first: Result<A, CliError>, next: Result<B, CliError>) -> Result<(A, B), CliError> {
+    match first {
+        Ok(a) => next.map(|b| (a, b)),
+        Err(error) => {
+            if let Err(later) = next {
+                bstd::error::ignored(later, Ignore::AfterStop);
+            }
+            Err(error)
         }
-        (Ok(()), next) => next,
-        (Err(first), Ok(())) => Err(first),
     }
+}
+
+pub(crate) fn join_stop(first: Result<(), CliError>, next: Result<(), CliError>) -> Result<(), CliError> {
+    join_results(first, next).map(|_| ())
+}
+
+#[test]
+fn joined_results_return_both_values_or_the_first_error() {
+    let first = || CliError::Text { what: "first" };
+    let second = || CliError::Text { what: "second" };
+    assert!(matches!(join_results(Ok(17u32), Ok(true)), Ok((17, true))));
+    assert!(matches!(join_results(Ok(()), Err::<(), _>(second())), Err(CliError::Text { what: "second" })));
+    assert!(matches!(join_stop(Err(first()), Ok(())), Err(CliError::Text { what: "first" })));
+    assert!(matches!(join_stop(Err(first()), Err(second())), Err(CliError::Text { what: "first" })));
 }
 
 /// The first error of 4 ranked stops, the rest ignored by name.
@@ -104,7 +119,7 @@ fn first_stop5(a: Result<(), CliError>, b: Result<(), CliError>, c: Result<(), C
 /// for "the first error wins" where the error is met inside a callback that cannot return it.
 pub(crate) fn keep_first(slot: &mut Option<CliError>, fault: CliError) {
     match *slot {
-        None => *slot = Some(fault),
+        None => { slot.get_or_insert(fault); },
         Some(_) => bstd::error::ignored(fault, Ignore::AfterFirstFault),
     }
 }

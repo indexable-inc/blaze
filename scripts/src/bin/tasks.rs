@@ -3082,11 +3082,10 @@ fn check_paths_conflict_prefix_star_and_boundaries() {
     let member = "crates/foo_bar";
     let frame = make_frame();
     with alloc = Alloc::of(&frame) {
-        let tasks = [
-            make_test_task("active", dag::Status::InProgress, 0, &[], &[stem]),
-            make_test_task("candidate", dag::Status::Pending, 1, &[], &[member]),
-        ];
-        let report = dag::compute_ready(&tasks, false);
+        let mut tasks = cap::Vec::new();
+        tasks.push(make_test_task("active", dag::Status::InProgress, 0, &[], &[stem]));
+        tasks.push(make_test_task("candidate", dag::Status::Pending, 1, &[], &[member]));
+        let report = dag::compute_ready(tasks.as_slice(), false);
         check_ok(
             changed::converge::paths_conflict(stem, member)
                 && report.parallel_wave.is_empty()
@@ -3095,9 +3094,8 @@ fn check_paths_conflict_prefix_star_and_boundaries() {
                         && entry.conflicts_with.iter().map(|id| id.as_str()).eq(["active"])),
             "the DAG defers an underscore stem conflict with the active task",
         );
-        let [active, candidate] = tasks;
-        active.drop_with(alloc);
-        candidate.drop_with(alloc);
+        report.drop_with(alloc);
+        tasks.drop_with(alloc);
     }
     check_ok(dag::paths_conflict("*", "crates/foo/src/lib.rs"), "wildcard conflicts");
     check_ok(

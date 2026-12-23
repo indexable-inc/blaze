@@ -263,7 +263,7 @@ fn measure_boxes<A: Allocator + Copy>(
         for (i, w) in words.iter().enumerate() {
             let size = ctx.size(w.role);
             let prev = if i > 0 { words.get(i - 1) } else { None };
-            let next = words.get(i + 1);
+            let next = i.checked_add(1).and_then(|idx| words.get(idx));
             let in_chip = |other: Option<&Word<A>>| -> bool {
                 match (w.chip, other.and_then(|o| o.chip)) {
                     (Some(a), Some(b)) => a == b,
@@ -300,13 +300,13 @@ fn break_lines(mut bs: &mut [WordBox], max_w: f32) -> impl Iterator<Item = &[Wor
         if bs.is_empty() {
             return None;
         }
-        let mut len = 0;
+        let mut len = 0usize;
         let mut x = 0.0f32;
         let mut gap = 0.0f32;
         for unit in bs.split_inclusive(|b| b.brk) {
             let mut uw = 0.0f32;
             for (i, b) in unit.iter().enumerate() {
-                uw += b.span() + if i + 1 < unit.len() { b.gap } else { 0.0 };
+                uw += b.span() + if i < unit.len().saturating_sub(1) { b.gap } else { 0.0 };
             }
             if len != 0 {
                 if x + gap + uw > max_w + 0.01 {
@@ -314,7 +314,7 @@ fn break_lines(mut bs: &mut [WordBox], max_w: f32) -> impl Iterator<Item = &[Wor
                 }
                 x += gap;
             }
-            len += unit.len();
+            len = len.saturating_add(unit.len());
             x += uw;
             gap = unit.last().map_or(0.0, |u| u.gap);
         }
@@ -468,7 +468,7 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                 let y = baseline - w.raise * e.base_size;
                 for (k, ch) in w.text.as_str().chars().enumerate() {
                     let gx = x + w.xs.get(k).copied().unwrap_or(0.0) * b.size;
-                    let gx1 = x + w.xs.get(k + 1).copied().unwrap_or(w.adv) * b.size;
+                    let gx1 = x + k.checked_add(1).and_then(|next| w.xs.get(next)).copied().unwrap_or(w.adv) * b.size;
                     let char_idx = if !w.deco && e.button.is_none() {
                         Some(self.push_char(gx, gx1, top, bottom, ch)?)
                     } else {
@@ -497,7 +497,7 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                     .map_err(|r| SiteError::Alloc(r.why))?;
                 }
             }
-            let is_last = i + 1 == line.len();
+            let is_last = i == line.len().saturating_sub(1);
             if b.gap > 0.0 && !w.deco && w.image.is_none() && e.button.is_none() && !(is_last && e.final_line) {
                 let x0 = left + b.x + b.span();
                 let x1 = if is_last { e.tail_to.unwrap_or(x0 + b.gap) } else { x0 + b.gap };
@@ -513,14 +513,11 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                 i += 1;
                 continue;
             };
-            let mut j = i;
-            while j + 1 < line.len()
-                && line.get(j + 1).and_then(|b| words.get(b.word_idx)).and_then(|w| w.chip) == Some(cid)
-            {
-                j += 1;
-            }
+            let (j, end) = crate::run_bounds(i, line.len(), |next| {
+                line.get(next).and_then(|b| words.get(b.word_idx)).and_then(|w| w.chip) == Some(cid)
+            });
             let (Some(&bi), Some(&bj)) = (line.get(i), line.get(j)) else {
-                i = j + 1;
+                i = end;
                 continue;
             };
             let mut first_b = bi;
@@ -535,7 +532,7 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                 }
             }
             let Some(fw) = words.get(first_b.word_idx) else {
-                i = j + 1;
+                i = end;
                 continue;
             };
             let (ma, md, _) = self.ctx.metrics(fw.role, first_b.size);
@@ -572,7 +569,7 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                 self.page.shapes.try_push(shape)
             }
             .map_err(|r| SiteError::Alloc(r.why))?;
-            i = j + 1;
+            i = end;
         }
 
         // Link hit boxes
@@ -580,12 +577,9 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
         while i < line.len() {
             let link = line.get(i).and_then(|b| words.get(b.word_idx)).and_then(|w| w.link);
             let Some(lid) = link else { i += 1; continue; };
-            let mut j = i;
-            while j + 1 < line.len()
-                && line.get(j + 1).and_then(|b| words.get(b.word_idx)).and_then(|w| w.link) == Some(lid)
-            {
-                j += 1;
-            }
+            let (j, end) = crate::run_bounds(i, line.len(), |next| {
+                line.get(next).and_then(|b| words.get(b.word_idx)).and_then(|w| w.link) == Some(lid)
+            });
             if let (Some(&bi), Some(&bj), Some(list)) = (
                 line.get(i),
                 line.get(j),
@@ -597,7 +591,7 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                 }
                 .map_err(|r| SiteError::Alloc(r.why))?;
             }
-            i = j + 1;
+            i = end;
         }
 
         // Link underlines
@@ -613,10 +607,9 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                 }
             };
             let Some(lid) = key(i) else { i += 1; continue; };
-            let mut j = i;
-            while j + 1 < line.len() && key(j + 1) == Some(lid) {
-                j += 1;
-            }
+            let (j, end) = crate::run_bounds(i, line.len(), |next| {
+                key(next) == Some(lid)
+            });
             if let (Some(&bi), Some(&bj)) = (line.get(i), line.get(j)) {
                 let x0 = left + bi.x + bi.lead;
                 let x1 = left + bj.x + bj.lead + bj.body;
@@ -635,7 +628,7 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                 }
                 .map_err(|r| SiteError::Alloc(r.why))?;
             }
-            i = j + 1;
+            i = end;
         }
 
         // Hover plates for links inside Rust code chips (`Cx`, `Out`, `Dir`, `ReadOnly`)
@@ -647,10 +640,9 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                 if w.chip.is_some() && w.image.is_none() { w.link } else { None }
             };
             let Some(lid) = key(i) else { i += 1; continue; };
-            let mut j = i;
-            while j + 1 < line.len() && key(j + 1) == Some(lid) {
-                j += 1;
-            }
+            let (j, end) = crate::run_bounds(i, line.len(), |next| {
+                key(next) == Some(lid)
+            });
             if let (Some(&bi), Some(&bj)) = (line.get(i), line.get(j)) {
                 if let Some(w0) = words.get(bi.word_idx) {
                     let (ma, md, _) = self.ctx.metrics(w0.role, bi.size);
@@ -672,7 +664,7 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                     .map_err(|r| SiteError::Alloc(r.why))?;
                 }
             }
-            i = j + 1;
+            i = end;
         }
 
         // Command part hit rects + hover plates
@@ -680,12 +672,9 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
         while i < line.len() {
             let pid_opt = line.get(i).and_then(|b| words.get(b.word_idx)).and_then(|w| w.part);
             let Some(pid) = pid_opt else { i += 1; continue; };
-            let mut j = i;
-            while j + 1 < line.len()
-                && line.get(j + 1).and_then(|b| words.get(b.word_idx)).and_then(|w| w.part) == Some(pid)
-            {
-                j += 1;
-            }
+            let (j, end) = crate::run_bounds(i, line.len(), |next| {
+                line.get(next).and_then(|b| words.get(b.word_idx)).and_then(|w| w.part) == Some(pid)
+            });
             if let (Some(&bi), Some(&bj)) = (line.get(i), line.get(j)) {
                 if let Some(w0) = words.get(bi.word_idx) {
                     let (ma, md, _) = self.ctx.metrics(w0.role, bi.size);
@@ -721,7 +710,7 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                     .map_err(|r| SiteError::Alloc(r.why))?;
                 }
             }
-            i = j + 1;
+            i = end;
         }
 
         Ok(())
@@ -826,7 +815,7 @@ fn layout_flex<A: Allocator + Copy>(
         }
 
         let mut y = top;
-        let nr = row_ranges.len();
+        let last_row = row_ranges.len().saturating_sub(1);
         for (r_idx, &(a, b)) in row_ranges.as_slice().iter().enumerate() {
             let mut max_h = 0.0f32;
             let mut total_w = 0.0f32;
@@ -848,7 +837,7 @@ fn layout_flex<A: Allocator + Copy>(
                 let Some(it) = items.get(idx) else { continue };
                 let lh = it.above + it.below;
                 let next_x = at_x + it.w + gap;
-                let final_line = r_idx + 1 == nr && idx + 1 == b;
+                let final_line = r_idx == last_row && idx + 1 == b;
                 let tail_to = if final_line {
                     None
                 } else if idx + 1 < b {
@@ -868,7 +857,7 @@ fn layout_flex<A: Allocator + Copy>(
                 )?;
                 at_x = next_x;
             }
-            y += rh + if r_idx + 1 < nr { gap } else { 0.0 };
+            y += rh + if r_idx < last_row { gap } else { 0.0 };
         }
         Ok(y)
     })
@@ -1121,11 +1110,11 @@ pub fn layout_page<A: Allocator + Copy>(
                 }
                 .map_err(|r| SiteError::Alloc(r.why))?;
                 y += 15.0;
-                for (ni, n) in block_notes.as_slice().iter().enumerate() {
-                    if ni > 0 {
+                for (number, n) in (1usize..).zip(block_notes.as_slice()) {
+                    if number > 1 {
                         y += 4.0;
                     }
-                    out.item = Some(u32::try_from(ni + 1).unwrap_or(1));
+                    out.item = Some(u32::try_from(number).map_err(SiteError::Integer)?);
                     out.row('\n');
                     let ny0 = y;
                     y = out.para(n.words.as_slice(), RoleName::Note, PAD, cw, y, false)?;
@@ -1560,7 +1549,7 @@ pub fn char_at_point<A: Allocator + Copy>(layout: &PageLayout<A>, x: f32, y: f32
         let score = dy * 1000.0 + dx;
         if score < best_dist {
             best_dist = score;
-            best_idx = if x > cx && dy == 0.0 { i + 1 } else { i };
+            best_idx = if x > cx && dy == 0.0 { i.saturating_add(1) } else { i };
         }
     }
     best_idx.min(chars.len())
@@ -1605,10 +1594,7 @@ pub fn char_index_at_point<A: Allocator + Copy>(layout: &PageLayout<A>, x: f32, 
 /// Word boundary range for double-click / long-press selection around character index `idx`.
 pub fn word_range<A: Allocator + Copy>(layout: &PageLayout<A>, idx: usize) -> CharRange {
     let chars = layout.chars.as_slice();
-    if chars.is_empty() {
-        return CharRange { from: 0, to: 0 };
-    }
-    let i = idx.min(chars.len() - 1);
+    let i = idx.min(chars.len().saturating_sub(1));
     let Some(ci) = chars.get(i) else {
         return CharRange { from: 0, to: 0 };
     };
@@ -1628,7 +1614,7 @@ pub fn word_range<A: Allocator + Copy>(layout: &PageLayout<A>, idx: usize) -> Ch
             break;
         }
     }
-    let mut to = i + 1;
+    let mut to = i.saturating_add(1);
     while to < chars.len() {
         let Some(next) = chars.get(to) else { break };
         if next.before.is_some() {
@@ -1646,10 +1632,7 @@ pub fn word_range<A: Allocator + Copy>(layout: &PageLayout<A>, idx: usize) -> Ch
 /// Block/item range for triple-click selection around `idx`.
 pub fn block_item_range<A: Allocator + Copy>(layout: &PageLayout<A>, idx: usize) -> CharRange {
     let chars = layout.chars.as_slice();
-    if chars.is_empty() {
-        return CharRange { from: 0, to: 0 };
-    }
-    let i = idx.min(chars.len() - 1);
+    let i = idx.min(chars.len().saturating_sub(1));
     let Some(ci) = chars.get(i) else {
         return CharRange { from: 0, to: 0 };
     };
@@ -1664,7 +1647,7 @@ pub fn block_item_range<A: Allocator + Copy>(layout: &PageLayout<A>, idx: usize)
             break;
         }
     }
-    let mut to = i + 1;
+    let mut to = i.saturating_add(1);
     while to < chars.len() {
         let Some(next) = chars.get(to) else { break };
         if next.block == blk && next.item == it {

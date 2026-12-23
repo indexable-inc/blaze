@@ -22,12 +22,13 @@ pub(crate) fn f64_to_f32(value: f64) -> f32 {
         return f32::from_bits(sign | 0x7f80_0000);
     }
     let mantissa = (bits & 0x000f_ffff_ffff_ffff) | (1 << 52);
-    let shift = 29 + 897u32.saturating_sub(exp);
-    let half = 1u64 << (shift - 1);
-    let odd = (mantissa >> shift) & 1;
-    let rounded = (mantissa + (half - 1) + odd) >> shift;
+    // For 873..=1150 the shift is 29..=53 and the rounded sum fits in 54 bits.
+    let shift = 29u32.strict_add(897u32.saturating_sub(exp));
+    let half = 1u64.strict_shl(shift.strict_sub(1));
+    let odd = mantissa.strict_shr(shift) & 1;
+    let rounded = mantissa.strict_add(half.strict_sub(1)).strict_add(odd).strict_shr(shift);
     let base = exp.saturating_sub(897) << 23;
-    f32::from_bits(sign | (base + rounded.truncate_to::<u32>()))
+    f32::from_bits(sign | base.strict_add(rounded.truncate_to::<u32>()))
 }
 
 #[test]

@@ -3453,7 +3453,7 @@ fn build_member_group<'f, 'r>(
             }
             scope.scope.sort_unstable();
             scope.scope.dedup();
-            let (cut_words, cut_missing) = member_scope_cut(ctx, &scope.cut);
+            let (cut_words, cut_missing) = member_scope_cut(ctx, scope.cut);
             (
                 GroupCrates::Opened(scope.crates),
                 &*ctx.frame.alloc_slice_copy(&scope.lang),
@@ -3525,13 +3525,13 @@ fn placed_scope_name(ctx: &GroupsStage1Ctx<'_, '_, '_, '_, '_, '_, '_>, _own: Na
 
 fn member_scope_cut(
     ctx: &GroupsStage1Ctx<'_, '_, '_, '_, '_, '_, '_>,
-    cut: &Option<(usize, CutWhy)>,
+    cut: Option<(usize, CutWhy)>,
 ) -> (Option<&'static str>, Option<(Name, bool)>) {
     let Some((at, why)) = cut else { return (None, None) };
-    let cause = CutCause { krate: CrateGraph::name(ctx.list, *at), why };
+    let cause = CutCause { krate: CrateGraph::name(ctx.list, at), why: &why };
     let words = crate::engine_head_notes::leak(ctx.heap.alloc(), format_args!("its member's {cause}"));
     let missing = match why {
-        CutWhy::NoNamesRecord { failed } => Some((blaze_drive::key::crate_scope_name(&ctx.list.key(*at)), *failed)),
+        CutWhy::NoNamesRecord { failed } => Some((blaze_drive::key::crate_scope_name(&ctx.list.key(at)), failed)),
         CutWhy::Unreadable(_) => None,
     };
     (Some(words), missing)
@@ -3800,7 +3800,7 @@ fn visit_stage1_member<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
     state.tally.scopes_needed = state.tally.scopes_needed.saturating_add(u32::from(needs_scope));
     if needs_scope && whole_scope.is_none() {
         match scope_by_need(ctx, &scratch.scopes, slot.member, own_records, no_core, defer_scope_inputs)? {
-            Ok(made) => whole_scope = Some(made),
+            Ok(made) => { whole_scope.get_or_insert(made); },
             Err(cause) => {
                 state.heads.truncate(heads_at);
                 push_refused_member_files(
@@ -4577,7 +4577,16 @@ pub(crate) enum CutWhy {
     /// (`failed`), or no `Names` task was planned for it.
     NoNamesRecord { failed: bool },
     /// Its names record is defined but could not be read in place (engine_records.rs).
-    Unreadable(crate::engine_records::ReadError),
+    Unreadable(blaze_own::String<blaze_own::Alloc<'static>>),
+}
+
+impl CutWhy {
+    // A cut may be shared by many member jobs. Keep the diagnostic as owned refusal text.
+    pub(crate) fn unreadable(error: crate::engine_records::ReadError, alloc: blaze_own::Alloc<'static>) -> Self {
+        let words = blaze_own::text::format(alloc, format_args!("{error}"));
+        bstd::error::ignored(error, Ignore::SaidInRefusal);
+        Self::Unreadable(words)
+    }
 }
 
 /// A cut scope's crate and its [`CutWhy`], printed after "its crate's" or "its member's".
@@ -4660,7 +4669,7 @@ pub(crate) fn scope_of_cached<'r>(
             }
             Err(ScopeRefusal::Records { error, .. }) => {
                 whole = false;
-                scope.cut = Some((one, CutWhy::Unreadable(error)));
+                scope.cut = Some((one, CutWhy::unreadable(error, g)));
                 break;
             }
             Err(ScopeRefusal::CheckScope { error }) => return Err(ScopeRefusal::CheckScope { error }),
@@ -4730,7 +4739,7 @@ fn scope_by_need<'f, 'r>(
                 })?
             };
             if let Err(error) = present {
-                cut = Some((one, CutWhy::Unreadable(error)));
+                cut = Some((one, CutWhy::unreadable(error, ctx.g)));
                 break;
             }
         }
@@ -4750,10 +4759,7 @@ fn scope_by_need<'f, 'r>(
     }
     names.sort_unstable();
     names.dedup();
-    let (cut_words, cut_missing) = member_scope_cut(ctx, &cut);
-    if let Some((_, CutWhy::Unreadable(error))) = cut {
-        bstd::error::ignored(error, Ignore::SaidInRefusal);
-    }
+    let (cut_words, cut_missing) = member_scope_cut(ctx, cut);
     let row = *slot.get_or_init(|| ByNeedScopeRow {
         rest: ctx.frame.alloc_slice_copy(&rest),
         lang: ctx.frame.alloc_slice_copy(&lang),
@@ -11607,9 +11613,9 @@ where
     // The same preparation table serves bodies and their dependency constants. ScopedBy
     // calls Tables::macro_at (including the definition text read) before probing this table.
     let prepared = PreparedStretch::new(stretch_bump);
-    let seed_owner = match &stretch_heads {
-        None => None,
-        Some(table) => Some(LazyBodySeed {
+    let seed_owner;
+    let seed = if let Some(table) = &stretch_heads {
+        seed_owner = LazyBodySeed {
             names: opened.records,
             heads: table,
             dep_flights: shared.dep_flights,
@@ -11634,9 +11640,11 @@ where
                 alloc: g,
                 capacity: None,
             })),
-        }),
+        };
+        Some(&seed_owner)
+    } else {
+        None
     };
-    let seed = seed_owner.as_ref();
     // Clock-backed `Cost` meter reporting the 7 internal `cost::Part` buckets (`setup`, `lower`,
     // `heads`, `rounds`, `impls`, `borrows`, `reads`) and rounds into `.blaze/profile.txt`.
     let gauge: &BodyGauge<'_> = frame.alloc(BodyGauge { clock });
@@ -11679,7 +11687,11 @@ where
     } else {
         None
     };
-    let body_frame = BodyFrame { frame, alloc: g, plant_drop: None, cost: Some(cost), needs: NeedsMet::First, heads: seed.map(|s| s as &dyn HeadSeed<'_>), sources: Some(opened.sources), goals: goals_ref, prepared: Some(prepared.as_prepares()), front: front_ref, body_scopes: body_scopes_ref };
+    let heads: Option<&dyn HeadSeed<'_>> = match seed {
+        Some(owner) => Some(owner),
+        None => None,
+    };
+    let body_frame = BodyFrame { frame, alloc: g, plant_drop: None, cost: Some(cost), needs: NeedsMet::First, heads, sources: Some(opened.sources), goals: goals_ref, prepared: Some(prepared.as_prepares()), front: front_ref, body_scopes: body_scopes_ref };
     // Each crate's listing from the request's table (engine_heads.rs `Listings`): made once a
     // request, not once a stretch that places a read in it.
     let set_lang = clock.now();

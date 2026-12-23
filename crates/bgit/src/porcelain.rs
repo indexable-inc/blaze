@@ -2726,9 +2726,11 @@ pub(crate) fn cmd_pull<'a>(
         return Ok(());
     }
 
-    let cg = store.commit_graph()?;
-    let bases = find_merge_bases(&store, cg.as_ref(), ours, theirs_oid, MergeLimits::SHIPPED, alloc)
-        .map_err(|e| io::Error::other(format!("{e}")))?;
+    let bases = {
+        let cg = store.commit_graph()?;
+        find_merge_bases(&store, cg.as_ref(), ours, theirs_oid, MergeLimits::SHIPPED, alloc)
+            .map_err(|e| io::Error::other(format!("{e}")))?
+    };
     if bases.iter().any(|b| *b == theirs_oid) {
         writeln!(io.out, "Already up to date.")?;
         return Ok(());

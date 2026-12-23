@@ -554,9 +554,14 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
                     }
                 }
             },
-            (State::ClosingBeforeRename { lock, .. }, FsAnswer::Closed(Err(err)))
-            | (State::Renaming { lock, .. }, FsAnswer::Renamed(Err(err)))
-            | (State::SyncingDir { lock, .. }, FsAnswer::SyncedDir(Err(err))) => {
+            // Each failure transfers a linear lock from a different state variant.
+            (State::ClosingBeforeRename { lock, .. }, FsAnswer::Closed(Err(err))) => {
+                Self::unlock_or_fail_on_error(dir, bytes, plant, lock, err)
+            }
+            (State::Renaming { lock, .. }, FsAnswer::Renamed(Err(err))) => {
+                Self::unlock_or_fail_on_error(dir, bytes, plant, lock, err)
+            }
+            (State::SyncingDir { lock, .. }, FsAnswer::SyncedDir(Err(err))) => {
                 Self::unlock_or_fail_on_error(dir, bytes, plant, lock, err)
             }
             (State::Renaming { ref_path, lock, sync_dir }, FsAnswer::Renamed(Ok(()))) => {

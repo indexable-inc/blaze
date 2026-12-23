@@ -1899,12 +1899,12 @@ fn dispatch_stage<B: GpuBackend>(
     enc: bstd::gpu::DispatchEncoder<'_>,
     grid: [u32; 3],
 ) -> Result<(GpuDispatchNeed, GpuDispatchOutcome), TtsError> {
-    let sub = match enc.submit(gpu, backend, grid, u64::from(kernel.kernel_ref.max_gpu_fuel())) {
-        Ok(sub) => sub,
-        Err(err) => return Err(TtsError::Gpu(err)),
-    };
-    let need = *sub.need();
-    let outcome = GpuSubmission::wait(sub, gpu, backend).map_err(TtsError::Gpu)?;
+    let (need, outcome) = enc.submit(gpu, backend, grid, u64::from(kernel.kernel_ref.max_gpu_fuel()))
+        .and_then(|sub| {
+            let need = *sub.need();
+            GpuSubmission::wait(sub, gpu, backend).map(|outcome| (need, outcome))
+        })
+        .map_err(TtsError::Gpu)?;
     if outcome.status != GpuDispatchStatus::Completed {
         return Err(TtsError::VocoderDispatchFailed { stage: kernel.stage.entry_name(), status: outcome.status });
     }

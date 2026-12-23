@@ -1276,7 +1276,7 @@ fn decode_root_from_store<'a, 'm>(
             Ok(found) => found.map(|h| Ok(blaze_engine::pages::Sealed::by_store(sub_key, h.bytes, h.proof))),
             Err(err) => {
                 match store_err {
-                    None => store_err = Some(err),
+                    None => { store_err.get_or_insert(err); },
                     Some(_) => bstd::error::ignored(err, Ignore::AfterFirstRead),
                 }
                 None
@@ -1329,7 +1329,7 @@ fn decode_task_table_from_store<'m>(
                 Ok(None) => None,
                 Err(error) => {
                     match store_err {
-                        None => store_err = Some(error),
+                        None => { store_err.get_or_insert(error); },
                         Some(_) => bstd::error::ignored(error, Ignore::AfterFirstRead),
                     }
                     None
@@ -1824,11 +1824,11 @@ pub(crate) fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     let walk = if let Some(sync_answer) = snapshot.and_then(|snap| {
         crate::engine_run_answer::SyncEngineAnswer::from_records(standing.records(), snap)
     }) {
-        crate::run_ids::workspace_of_scoped_sync(cx, &sync_answer, body_tool, &units, walk_from, alloc).map_err(refused)?
+        crate::run_ids::workspace_of_scoped_sync(cx, &sync_answer, body_tool, &units, walk_from, alloc)
     } else {
         let mut answer = standing.answer();
-        crate::run_ids::workspace_of_scoped(cx, &mut answer, body_tool, &units, walk_from, None, alloc).map_err(refused)?
-    };
+        crate::run_ids::workspace_of_scoped(cx, &mut answer, body_tool, &units, walk_from, None, alloc)
+    }.map_err(refused)?;
     let mut answer = standing.answer();
     let ids = RunIds::from_walked_with_page_bits(cx, toolchain, &crate_table, scoped.as_ref(), &tools, &walk, &mut answer, None, page_bits, most, bump).map_err(refused)?;
     drop(answer);
@@ -2765,12 +2765,31 @@ fn run_program_with(
         let shown = blaze_own::text::format(frame, core::format_args!("{error}")).as_str().into();
         bstd::error::ignored(error, Ignore::KeptAsWords);
         CliError::Start(StartError::Native { shown })
-    })?;
+    });
     phases.mark_cx(cx, "run_inventory", frame);
-    let (profile_panic, overflow) = match prefetch.profile_settings {
-        Ok(v) => v,
-        Err(err) => err.into_cli_or(|| dev_profile_settings(cx, root, root_manifest, frame))?,
+    let profile = match prefetch.profile_settings {
+        Ok(v) => Ok(v),
+        Err(err) => err.into_cli_or(|| dev_profile_settings(cx, root, root_manifest, frame)),
     };
+    let external = match prefetch.ext_pgo {
+        Ok(v) => Ok(v),
+        Err(err) => err.into_cli_or(|| match pgo_profile {
+            Some(path) => crate::pgo_store::load_external_blzpgo(cx, launch.fs, path, frame).map(|(bytes, digest)| {
+                let mut copied = std::vec::Vec::with_capacity_in(bytes.len(), heap.shared());
+                copied.extend_from_slice(bytes.as_slice());
+                Some((copied, digest))
+            }),
+            None => Ok(None),
+        }),
+    };
+    let own = |why| CliError::OwnProcess(blaze_own::Box::new_in(why, heap.alloc()));
+    let pgo_error = |why| own(crate::own_process::OwnError::Pgo(why));
+    // Consume every worker result before later setup can return early.
+    use crate::engine_names::join_results;
+    let ((native, (profile_panic, overflow)), (ext_pgo_val, home_digest)) = join_results(
+        join_results(native, profile),
+        join_results(external, prefetch.home_blzpgo_digest.map_err(pgo_error)),
+    )?;
     let panic = blaze_ladder::panic_strategy::of_profile(profile_panic);
     let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
     let parent = move |why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Parent(why), heap.alloc()));
@@ -2798,25 +2817,12 @@ fn run_program_with(
     if overrides.workspace_root.is_none() {
         overrides.workspace_root = standing.place.served.root_text();
     }
-    let ext_pgo_val = match prefetch.ext_pgo {
-        Ok(v) => v,
-        Err(err) => err.into_cli_or(|| match pgo_profile {
-            Some(path) => crate::pgo_store::load_external_blzpgo(cx, launch.fs, path, frame).map(|(bytes, digest)| {
-                let mut copied = std::vec::Vec::with_capacity_in(bytes.len(), heap.shared());
-                copied.extend_from_slice(bytes.as_slice());
-                Some((copied, digest))
-            }),
-            None => Ok(None),
-        })?,
-    };
     // The joined worker's buffer outlives program::run. Borrow the verified bytes
     // directly so a large profile doesn't also occupy the command frame.
     if let Some((ext_bytes, ext_digest)) = &ext_pgo_val {
         overrides.external_blzpgo = Some(ext_bytes.as_slice());
         overrides.external_blzpgo_digest = Some(*ext_digest);
     }
-    let own = |why| CliError::OwnProcess(blaze_own::Box::new_in(why, heap.alloc()));
-    let pgo_error = |why| own(crate::own_process::OwnError::Pgo(why));
     let (pgo_keys, _) = crate::pgo_store::PgoKeyBundle::derive_for_store(
         standing.lent,
         producer,
@@ -2834,7 +2840,7 @@ fn run_program_with(
         native_library,
         overrides.pgo_key.as_ref(),
         overrides.pgo_shape,
-        prefetch.home_blzpgo_digest.map_err(pgo_error)?,
+        home_digest,
         overrides.external_blzpgo_digest,
         alloc,
     ).map_err(own)?;

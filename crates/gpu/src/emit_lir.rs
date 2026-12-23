@@ -690,14 +690,14 @@ pub fn compile_bound_kernel_verified(
         |compiled: CompiledGpuKernel| compiled.drop_with(alloc),
     );
     if want_msl {
-        output.msl = Some(
+        let _ = output.msl.insert(
             emit_msl(&module, safe.verified(), safe.func_idx(), emit_opts)
                 .map_err(LowerGpuError::Emit)?,
         );
     }
 
     if want_wgsl {
-        output.wgsl = Some(
+        let _ = output.wgsl.insert(
             emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts)
                 .map_err(LowerGpuError::Emit)?,
         );
@@ -712,7 +712,7 @@ pub fn compile_bound_kernel_verified(
     }
 
     if want_ptx {
-        output.ptx = Some(
+        let _ = output.ptx.insert(
             emit_ptx(
                 &module,
                 safe.verified(),

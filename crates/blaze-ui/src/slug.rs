@@ -148,17 +148,12 @@ pub fn cubic_quads<'a>(
     let dx = dx / tol;
     let dy = dy / tol;
     let err_sq = (dx * dx + dy * dy) / 432.0;
-    let mut n: usize = 1;
-    loop {
-        let limit = f64::from(u32::try_from(n * n * n)?);
-        if err_sq <= limit * limit {
-            break;
-        }
-        if n == 64 {
-            return Err(UiError::CapacityExceeded);
-        }
-        n += 1;
-    }
+    // Every integer cube through 64³ is exactly representable as f64.
+    let n = (1u32..=64).find(|&pieces| {
+        let x = f64::from(pieces);
+        let limit = x * x * x;
+        err_sq <= limit * limit
+    }).ok_or(UiError::CapacityExceeded)?;
 
     let split = |p: [[f64; 2]; 4], t: f64| -> ([[f64; 2]; 4], [[f64; 2]; 4]) {
         let [a, b, c, d] = p;
@@ -175,12 +170,11 @@ pub fn cubic_quads<'a>(
     };
 
     let mut out = blaze_ecs::guarded::guard(Vec::<[[f64; 2]; 3]>::new(), alloc);
-    with alloc = alloc { out.0.try_reserve_exact(n) }?;
-    let nf = f64::from(u32::try_from(n).unwrap_or(1));
+    with alloc = alloc { out.0.try_reserve_exact(idx(n)) }?;
     let mut rest = c;
-    for i in 0..n {
-        let t = 1.0 / (nf - f64::from(u32::try_from(i).unwrap_or(0)));
-        let (piece, next_rest) = if i + 1 == n { (rest, rest) } else { split(rest, t) };
+    for remaining in (1..=n).rev() {
+        let t = 1.0 / f64::from(remaining);
+        let (piece, next_rest) = if remaining == 1 { (rest, rest) } else { split(rest, t) };
         rest = next_rest;
         let [[ax, ay], [bx, by], [cx, cy], [dx, dy]] = piece;
         let qx = (3.0 * (bx + cx) - (ax + dx)) * 0.25;
@@ -403,8 +397,9 @@ pub fn pack_outline_into<A: Allocator + Copy>(
     let cx = storage.handle();
     let mut bands = LinearGuard::new(Vec::<Vec<u32>>::new(), |v| v.drop_with_alloc_elems(cx));
     with alloc = cx {
-        bands.try_reserve(n * 2)?;
-        for _ in 0..n * 2 {
+        let count = n.checked_mul(2).ok_or(UiError::CapacityExceeded)?;
+        bands.try_reserve(count)?;
+        for _ in 0..count {
             if let Err(r) = bands.try_push(Vec::new()) {
                 r.value.drop_with(cx);
                 return Err(UiError::Alloc(r.why));
@@ -416,7 +411,7 @@ pub fn pack_outline_into<A: Allocator + Copy>(
         assign_bands(outline.curves.as_slice(), 0, vertical, x0, x1)?;
     }
     let lists = bands.as_slice().iter();
-    let header = u32::try_from(n * 2)? * BAND_HEADER;
+    let header = u32::try_from(bands.len())?.checked_mul(BAND_HEADER).ok_or(UiError::CapacityExceeded)?;
     let mut words = header;
     for list in lists.clone() {
         let len = u32::try_from(list.len())?;
@@ -441,11 +436,11 @@ pub fn pack_outline_into<A: Allocator + Copy>(
             let len = u32::try_from(list.len())?;
             bands_out.try_push(len).map_err(|r| UiError::Alloc(r.why))?;
             bands_out.try_push(cursor).map_err(|r| UiError::Alloc(r.why))?;
-            cursor += len;
+            cursor = cursor.strict_add(len);
         }
         for list in lists {
             for &ci in list.as_slice() {
-                bands_out.try_push(curve_base + ci * CURVE_SLOTS).map_err(|r| UiError::Alloc(r.why))?;
+                bands_out.try_push(curve_base.strict_add(ci.strict_mul(CURVE_SLOTS))).map_err(|r| UiError::Alloc(r.why))?;
             }
         }
     }
@@ -478,8 +473,8 @@ fn glyph_meta(bbox: [f32; 4], nh: usize, nv: usize, base: u32) -> Result<SlugGly
         band_tf,
         gdata: [
             base,
-            u32::try_from(nv - 1).map_err(glyph_offset_error)?,
-            u32::try_from(nh - 1).map_err(glyph_offset_error)?,
+            u32::try_from(nv.strict_sub(1)).map_err(glyph_offset_error)?,
+            u32::try_from(nh.strict_sub(1)).map_err(glyph_offset_error)?,
             0,
         ],
         drawable: true,
@@ -494,7 +489,7 @@ fn assign_bands(
     hi: f32,
 ) -> Result<(), UiError> using alloc: Alloc<'_> {
     let thick = (hi - lo).max(1e-6) / usize_to_f32(bands.len());
-    let other = 1 - axis;
+    let other = axis ^ 1;
     for (idx, q) in curves.iter().enumerate() {
         if q.flat(axis) {
             continue;
@@ -503,7 +498,7 @@ fn assign_bands(
         let ci = u32::try_from(idx)?;
         for (b, list) in bands.iter_mut().enumerate() {
             let b_lo = lo + usize_to_f32(b) * thick - BAND_EPS;
-            let b_hi = lo + usize_to_f32(b + 1) * thick + BAND_EPS;
+            let b_hi = lo + usize_to_f32(b.strict_add(1)) * thick + BAND_EPS;
             if q_hi >= b_lo && q_lo <= b_hi {
                 list.try_push(ci).map_err(|r| UiError::Alloc(r.why))?;
             }
@@ -636,30 +631,28 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
             return Err(UiError::InvalidGlyphTable);
         }
         let total_words = bytes.len() / 4;
-        let magic = read_u32(bytes, 0)?;
-        let version = read_u32(bytes, 1)?;
-        let inst_count = idx(read_u32(bytes, 2)?);
-        let glyph_count = idx(read_u32(bytes, 3)?);
-        let inst_at = idx(read_u32(bytes, 4)?);
-        let map_at = idx(read_u32(bytes, 5)?);
-        let dir_at = idx(read_u32(bytes, 6)?);
-        let curves_at = idx(read_u32(bytes, 7)?);
-        let bands_at = idx(read_u32(bytes, 8)?);
-        let declared_words = idx(read_u32(bytes, 9)?);
+        let [magic, version, inst_count, glyph_count, inst_at, map_at, dir_at, curves_at, bands_at, declared_words, ..] =
+            read_words::<BZG1_HEADER_WORDS>(bytes, 0)?;
+        let [inst_count, glyph_count, inst_at, map_at, dir_at, curves_at, bands_at, declared_words] =
+            [inst_count, glyph_count, inst_at, map_at, dir_at, curves_at, bands_at, declared_words].map(idx);
 
         if magic != BZG1_MAGIC || version != BZG1_VERSION || declared_words != total_words {
             return Err(UiError::InvalidGlyphTable);
         }
 
-        // Bound all record counts by their source sections before allocating.
-        if inst_at < BZG1_HEADER_WORDS || inst_at > map_at || map_at > dir_at
-            || dir_at > curves_at || curves_at > bands_at || bands_at > total_words
-            || inst_count > (map_at - inst_at) / BZG1_INSTANCE_WORDS
-            || glyph_count > (curves_at - dir_at) / BZG1_DIR_WORDS
+        // Validate monotonically ordered sections before reserving any output.
+        let section_len = |start: usize, end: usize| end.checked_sub(start).ok_or(UiError::InvalidGlyphTable);
+        let instance_words = section_len(inst_at, map_at)?;
+        let map_words = section_len(map_at, dir_at)?;
+        let directory_words = section_len(dir_at, curves_at)?;
+        let curve_words = section_len(curves_at, bands_at)?;
+        let band_halves = section_len(bands_at, total_words)?.checked_mul(2).ok_or(UiError::InvalidGlyphTable)?;
+        if inst_at < BZG1_HEADER_WORDS
+            || inst_count > instance_words / BZG1_INSTANCE_WORDS
+            || glyph_count > directory_words / BZG1_DIR_WORDS
         {
             return Err(UiError::InvalidGlyphTable);
         }
-        let band_halves = (total_words - bands_at) * 2;
 
         // 1. Read font instances
         let storage = Erased::new(alloc);
@@ -669,22 +662,19 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
         with alloc = cx { instances.try_reserve_exact(inst_count) }?;
         let mut max_map_end: usize = 0;
         for i in 0..inst_count {
-            let base = inst_at.saturating_add(i.saturating_mul(BZG1_INSTANCE_WORDS));
-            let map_start = read_u32(bytes, base + 6)?;
-            let map_count = read_u32(bytes, base + 7)?;
+            let base = inst_at.strict_add(i.strict_mul(BZG1_INSTANCE_WORDS));
+            let [family, wght, opsz, upem, ascent, descent, map_start, map_count] =
+                read_words::<BZG1_INSTANCE_WORDS>(bytes, base)?;
             let end = idx(map_start).checked_add(idx(map_count)).ok_or(UiError::InvalidGlyphTable)?;
             max_map_end = max_map_end.max(end);
-            let opsz = f32::from_bits(read_u32(bytes, base + 2)?);
-            let upem = read_u32(bytes, base + 3)?;
-            let ascent = f32::from_bits(read_u32(bytes, base + 4)?);
-            let descent = f32::from_bits(read_u32(bytes, base + 5)?);
+            let [opsz, ascent, descent] = [opsz, ascent, descent].map(f32::from_bits);
             if upem == 0 || !opsz.is_finite() || !ascent.is_finite() || !descent.is_finite() {
                 return Err(UiError::InvalidGlyphTable);
             }
             with alloc = cx {
                 instances.try_push(FontInstanceMeta {
-                    family: read_u32(bytes, base)?,
-                    wght: read_u32(bytes, base + 1)?,
+                    family,
+                    wght,
                     opsz,
                     upem,
                     ascent,
@@ -696,7 +686,7 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
         }
 
         // 2. Read sorted character map entries
-        if max_map_end > (dir_at - map_at) / 2 {
+        if max_map_end > map_words / 2 {
             return Err(UiError::InvalidGlyphTable);
         }
         let cmap = &mut table.cmap;
@@ -705,9 +695,8 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
         // ranges cannot force repeated scans of the same entries.
         let mut breaks = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cx));
         for m in 0..max_map_end {
-            let base = map_at.saturating_add(m.saturating_mul(2));
-            let cp = read_u32(bytes, base)?;
-            let g = read_u32(bytes, base + 1)?;
+            let base = map_at.strict_add(m.strict_mul(2));
+            let [cp, g] = read_words::<2>(bytes, base)?;
             if char::from_u32(cp).is_none() || (g != BZG1_NO_OUTLINE && idx(g) >= glyph_count) {
                 return Err(UiError::InvalidGlyphTable);
             }
@@ -719,7 +708,7 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
         for inst in instances.as_slice() {
             let start = idx(inst.map_start);
             let first = breaks.as_slice().partition_point(|&m| m <= start);
-            if breaks.get(first).map_or(false, |&m| m < start + idx(inst.map_count)) {
+            if breaks.get(first).map_or(false, |&m| m < start.strict_add(idx(inst.map_count))) {
                 return Err(UiError::InvalidGlyphTable);
             }
         }
@@ -734,16 +723,14 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
         let mut rel_to_slot = LinearGuard::new(Vec::<(usize, u32)>::new(), |v| v.drop_with(cx));
 
         for g in 0..glyph_count {
-            let d_base = dir_at.saturating_add(g.saturating_mul(BZG1_DIR_WORDS));
-            let curve_start = idx(read_u32(bytes, d_base)?);
-            let band_start = idx(read_u32(bytes, d_base + 1)?);
-            let nh_nv = read_u32(bytes, d_base + 2)?;
+            let d_base = dir_at.strict_add(g.strict_mul(BZG1_DIR_WORDS));
+            let [curve_start, band_start, nh_nv, _, bx0, by0, bx1, by1] =
+                read_words::<BZG1_DIR_WORDS>(bytes, d_base)?;
+            let curve_start = idx(curve_start);
+            let band_start = idx(band_start);
             let nh = idx(nh_nv & 0xffff);
             let nv = idx(nh_nv >> 16);
-            let bx0 = f32::from_bits(read_u32(bytes, d_base + 4)?);
-            let by0 = f32::from_bits(read_u32(bytes, d_base + 5)?);
-            let bx1 = f32::from_bits(read_u32(bytes, d_base + 6)?);
-            let by1 = f32::from_bits(read_u32(bytes, d_base + 7)?);
+            let bbox = [bx0, by0, bx1, by1].map(f32::from_bits);
 
             if nh == 0 && nv == 0 {
                 with alloc = cx { glyphs.try_push(SlugGlyphMeta::default()) }.map_err(|r| UiError::Alloc(r.why))?;
@@ -754,17 +741,18 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
                 return Err(UiError::InvalidGlyphTable);
             }
             let den_band_start = u32::try_from(bands.len()).map_err(glyph_offset_error)?;
-            let meta = glyph_meta([bx0, by0, bx1, by1], nh, nv, den_band_start)?;
-            let total_bands = nh + nv;
-            let header_words = u32::try_from(total_bands).map_err(glyph_offset_error)? * BAND_HEADER;
-            if total_bands > (band_halves - band_start) / 2 {
+            let meta = glyph_meta(bbox, nh, nv, den_band_start)?;
+            let total_bands = nh.strict_add(nv);
+            let header_words = u32::try_from(total_bands).map_err(glyph_offset_error)?.strict_mul(BAND_HEADER);
+            let remaining = section_len(band_start, band_halves)?;
+            if total_bands > remaining / 2 {
                 return Err(UiError::InvalidGlyphTable);
             }
 
             // Emit den band headers first (`count`, `offset_from_den_band_start`), then curve slot lists.
             let mut list_cursor = header_words;
             for bi in 0..total_bands {
-                let cnt = u32::from(read_band_u16(bytes, bands_at, band_start + bi * 2)?);
+                let cnt = u32::from(read_band_u16(bytes, bands_at, band_start.strict_add(bi.strict_mul(2)))?);
                 with alloc = cx { bands.try_push(cnt) }.map_err(|r| UiError::Alloc(r.why))?;
                 with alloc = cx { bands.try_push(list_cursor) }.map_err(|r| UiError::Alloc(r.why))?;
                 list_cursor = list_cursor.checked_add(cnt).ok_or(UiError::InvalidGlyphTable)?;
@@ -777,13 +765,13 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
                 return Err(UiError::InvalidGlyphTable);
             }
             for bi in 0..total_bands {
-                let cnt = usize::from(read_band_u16(bytes, bands_at, band_start + bi * 2)?);
-                let list_off = usize::from(read_band_u16(bytes, bands_at, band_start + bi * 2 + 1)?);
-                if cnt != 0 && (list_off < idx(header_words) || list_off + cnt > band_halves - band_start) {
+                let cnt = usize::from(read_band_u16(bytes, bands_at, band_start.strict_add(bi.strict_mul(2)))?);
+                let list_off = usize::from(read_band_u16(bytes, bands_at, band_start.strict_add(bi.strict_mul(2)).strict_add(1))?);
+                if cnt != 0 && (list_off < idx(header_words) || list_off.checked_add(cnt).is_none_or(|end| end > remaining)) {
                     return Err(UiError::InvalidGlyphTable);
                 }
                 for k in 0..cnt {
-                    let rel_t = usize::from(read_band_u16(bytes, bands_at, band_start + list_off + k)?);
+                    let rel_t = usize::from(read_band_u16(bytes, bands_at, band_start.strict_add(list_off).strict_add(k))?);
                     while rel_to_slot.len() <= rel_t {
                         with alloc = cx { rel_to_slot.try_push((usize::MAX, 0)) }
                             .map_err(|r| UiError::Alloc(r.why))?;
@@ -792,13 +780,11 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
                     if entry.0 != g {
                         let s = u32::try_from(curves.len()).map_err(glyph_offset_error)?;
                         let t = curve_start.checked_add(rel_t).ok_or(UiError::InvalidGlyphTable)?;
-                        if t >= (bands_at - curves_at).saturating_sub(1) / 2 {
+                        if t >= curve_words.saturating_sub(1) / 2 {
                             return Err(UiError::InvalidGlyphTable);
                         }
-                        let base = curves_at + t * 2;
-                        let w0 = read_u32(bytes, base)?;
-                        let w1 = read_u32(bytes, base + 1)?;
-                        let w2 = read_u32(bytes, base + 2)?;
+                        let base = curves_at.strict_add(t.strict_mul(2));
+                        let [w0, w1, w2] = read_words::<3>(bytes, base)?;
                         let (x1, y1) = unpack_2xf16(w0);
                         let (x2, y2) = unpack_2xf16(w1);
                         let (x3, y3) = unpack_2xf16(w2);
@@ -828,16 +814,23 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
     }
 }
 
-fn read_u32(bytes: &[u8], word_idx: usize) -> Result<u32, UiError> {
+fn read_words<const N: usize>(bytes: &[u8], word_idx: usize) -> Result<[u32; N], UiError> {
     let off = word_idx.checked_mul(4).ok_or(UiError::InvalidGlyphTable)?;
-    let Some(&[a, b, c, d, ..]) = bytes.get(off..) else { return Err(UiError::InvalidGlyphTable) };
-    Ok(u32::from_le_bytes([a, b, c, d]))
+    let mut src = bytes.get(off..).ok_or(UiError::InvalidGlyphTable)?.chunks_exact(4);
+    let mut words = [0; N];
+    for dst in &mut words {
+        let Some(&[a, b, c, d]) = src.next() else { return Err(UiError::InvalidGlyphTable) };
+        *dst = u32::from_le_bytes([a, b, c, d]);
+    }
+    Ok(words)
 }
 
 fn read_band_u16(bytes: &[u8], bands_at: usize, half_idx: usize) -> Result<u16, UiError> {
-    let word = read_u32(bytes, bands_at.saturating_add(half_idx / 2))?;
-    let shift = if half_idx % 2 == 0 { 0u32 } else { 16u32 };
-    Ok(u16::try_from((word >> shift) & 0xffff).unwrap_or(0))
+    let off = bands_at.checked_mul(4)
+        .and_then(|base| base.checked_add(half_idx.checked_mul(2)?))
+        .ok_or(UiError::InvalidGlyphTable)?;
+    let Some(&[lo, hi, ..]) = bytes.get(off..) else { return Err(UiError::InvalidGlyphTable) };
+    Ok(u16::from_le_bytes([lo, hi]))
 }
 
 fn unpack_2xf16(word: u32) -> (f32, f32) {
@@ -869,7 +862,7 @@ pub fn f16_to_f32(h: u16) -> f32 {
         let nan_bit = if mant != 0 { 0x0040_0000 } else { 0 };
         return f32::from_bits(sign | 0x7f80_0000 | nan_bit);
     }
-    let exp32 = exp + (127 - 15);
+    let exp32 = exp.strict_add(127 - 15);
     f32::from_bits(sign | (exp32 << 23) | (mant << 13))
 }
 
@@ -1073,7 +1066,8 @@ fn bzg1_checks_map_order_and_band_records_before_upload() {
     assert_eq!(table.curves.len(), 2);
 
     for (index, value) in [
-        (7, 27), (18, f32::NAN.to_bits()), (19, 0), (24, 0xd800), (26, 65),
+        (2, u32::MAX), (3, u32::MAX), (4, 25), (5, 29), (6, 37), (7, 27), (8, u32::MAX),
+        (18, f32::NAN.to_bits()), (19, 0), (24, 0xd800), (26, 65),
         (30, 1), (34, f32::NAN.to_bits()), (36, 0x7c00), (39, 0x0002_0001),
         (40, 0x0006_0001), (41, 1),
     ] {

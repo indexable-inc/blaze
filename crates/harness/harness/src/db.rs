@@ -79,6 +79,10 @@ fn log<T>(what: &str, r: rusqlite::Result<T>) -> Option<T> { r.map_err(|e| eprin
 
 fn size(p: &Path) -> Option<i64> { i64::try_from(std::fs::metadata(p).ok()?.len()).ok() }
 
+fn sql_ms(ms: u64) -> rusqlite::Result<i64> {
+    i64::try_from(ms).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
 pub struct Obj<'a> {
     pub id: &'a str,
     pub kind: &'a str,
@@ -203,7 +207,7 @@ pub fn set_compacted(root: &str, archive: &Path, ms: u64) -> rusqlite::Result<()
     conn()?.execute(
         "update streams set compacted_ms = ?3, archive_path = ?2, bytes = coalesce(bytes, 0)
          where stream not in ('messages', 'chat') and object in (select id from objects where id = ?1 or (parent = ?1 and kind = 'stage'))",
-        params![root, archive.display().to_string(), ms],
+        params![root, archive.display().to_string(), sql_ms(ms)?],
     )?;
     Ok(())
 }
@@ -282,7 +286,7 @@ pub fn session_start(s: &SessionRow, a: H) {
         put_obj(&tx, &Obj {
             id: &id, kind: s.kind, name: s.name, parent: s.parent.map(|p| format!("s{p}")).as_deref(), cwd: Some(s.cwd),
             args: value!(in a; s.argv),
-            created_ms: Some(i64::try_from(s.created_ms).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?),
+            created_ms: Some(sql_ms(s.created_ms)?),
             status: Some("running"), meta: s.meta.copy_in(a),
             ..Default::default()
         }, a)?;
@@ -298,10 +302,10 @@ pub fn session_end(id: u64, code: i32, status: &str, ended_ms: u64) {
     let Some(c) = log("session_end open", conn()) else { return };
     log(
         "session_end",
-        c.execute(
+        sql_ms(ended_ms).and_then(|ended_ms| c.execute(
             "update objects set status = ?4, exit_code = ?2, ended_ms = ?3 where id = ?1",
             params![oid, code, ended_ms, status],
-        ),
+        )),
     );
     for stream in ["pty", "chat"] {
         let path = object_dir(&oid).join(stream);
@@ -322,7 +326,7 @@ pub fn mark_lost_sessions() {
             let heard = ["pty", "chat"].iter().find_map(|f| std::fs::metadata(object_dir(&id).join(f)).and_then(|m| m.modified()).ok());
             let ms = heard.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or_else(crate::runs::now_ms, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-            c.execute("update objects set status = 'lost', ended_ms = coalesce(ended_ms, ?2) where id = ?1", params![id, ms])?;
+            c.execute("update objects set status = 'lost', ended_ms = coalesce(ended_ms, ?2) where id = ?1", params![id, sql_ms(ms)?])?;
         }
         Ok(())
     })();
@@ -434,7 +438,7 @@ pub fn agent_sessions(only_running: bool, a: H) -> Vec<(String, String, Value)> 
         let mut st = c.prepare(
             "select id, kind, meta from objects where kind in ('claude', 'codex') and (?1 = 0 or status = 'running' or ended_ms > ?2)",
         )?;
-        let cutoff = i64::try_from(crate::runs::now_ms()).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))? - 10_000;
+        let cutoff = sql_ms(crate::runs::now_ms())? - 10_000;
         let rows = st.query_map(params![i64::from(only_running), cutoff], |r| {
             let meta: Option<String> = r.get(2)?;
             Ok((r.get(0)?, r.get(1)?, meta.and_then(|m| json::read(&m, a).ok()).unwrap_or(Value::Null)))

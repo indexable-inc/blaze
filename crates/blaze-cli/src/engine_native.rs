@@ -894,17 +894,15 @@ struct PreparedCrates<'r, 's> {
 /// Gathers the program's link-closure crates in link order, runs any deferred C tasks on macOS,
 /// and reads each crate's link table into `scratch`. Shared by [`image_for`] (`run`/`test`) and
 /// [`export_native_for`] (`export`).
-fn prepare_crates<'task, 'r: 'task, 'm: 's, 's>(
+fn prepare_crates<'r, 'm: 's, 's>(
     cx: &Cx,
-    standing: &'task mut Standing<'r, 'm>,
+    standing: &mut Standing<'r, 'm>,
     closure: &[CrateAt],
     watch: &dyn blaze_screen::Watch,
     scratch: &'s Frame,
 ) -> Result<PreparedCrates<'r, 's>, NativeError<'r>> {
     let target = standing.target;
-    let Some(platform) = native_image::link_platform(target).native_platform() else {
-        return Err(NativeError::Platform { triple: target.as_str() });
-    };
+    let platform = native_image::platform_for(target).ok_or(NativeError::Platform { triple: target.as_str() })?;
     let Some(first) = closure.first() else { return Err(NativeError::NoProgram) };
     // macOS: each library's install name is the SDK's stub's, so resolve the SDK lazily on demand
     // here (at most once per command via `Standing::resolve_sdk`, reusing the open `~/.blaze` dir
@@ -922,7 +920,7 @@ fn prepare_crates<'task, 'r: 'task, 'm: 's, 's>(
         })?),
         Platform::LinuxArm64 | Platform::LinuxX86_64 => None,
     };
-    let target_sdk: crate::native_runner_c::TargetSdk<'task> = match sdk {
+    let target_sdk = match sdk {
         Some(sdk) if use_pinned_darwin => crate::native_runner_c::TargetSdk::PinnedDarwin(sdk, &standing.native.sdk_tree),
         Some(sdk) => crate::native_runner_c::TargetSdk::Macos(sdk, &standing.native.sdk_tree),
         None if target.is_host() => crate::native_runner_c::TargetSdk::LinuxHost(standing.linux_sysroot_resolver()),

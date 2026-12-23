@@ -1548,7 +1548,7 @@ impl DirGit<'_> {
     /// ([`Ignore::AfterFirstFault`]), never written over the first.
     fn keep(&mut self, error: bstd::fs::FsError) {
         match self.fault {
-            None => self.fault = Some(CliError::from(error)),
+            None => { self.fault.get_or_insert(CliError::from(error)); },
             Some(_) => bstd::error::ignored(error, Ignore::AfterFirstFault),
         }
     }

@@ -745,8 +745,12 @@ fn drain_shards<D: blaze_core::Driver>((driver, cx): PendingShards<'_, D>) {
     use std::io::Write;
     if let Err(errors) = driver.finish_and_sync() {
         cx.event("walk: shard barrier failed during unwind");
-        if writeln!(std::io::stderr().lock(), "blaze: shard barrier during unwind: {errors:?}").is_err() {
-            cx.event("walk: could not report shard barrier failure");
+        match writeln!(std::io::stderr().lock(), "blaze: shard barrier during unwind: {errors:?}") {
+            Ok(()) => bstd::error::ignored(errors, crate::Ignore::SaidOnStderr),
+            Err(_) => {
+                cx.event("walk: could not report shard barrier failure");
+                bstd::error::ignored(errors, super::error::Ignore::AfterFailure);
+            }
         }
     }
 }
@@ -778,13 +782,14 @@ fn instance_flusher<'r, D: blaze_core::Driver>(
         ] {
             if let Err(why) = guarded.0.insert(row.krate, row.item, phase, bytes) {
                 let barrier = LinearGuard::dismiss(guarded).0.finish_and_sync();
-                return Err(box_err(ExportCliError::Walk {
-                    symbol: [0; 32],
-                    shown: owned_fmt(
-                        format_args!("cold instance {:?} {phase:?}: {why:?}, barrier: {barrier:?}", row.key),
-                        frame, heap.alloc(),
-                    ),
-                }, heap));
+                let shown = owned_fmt(
+                    format_args!("cold instance {:?} {phase:?}: {why:?}, barrier: {barrier:?}", row.key),
+                    frame, heap.alloc(),
+                );
+                if let Err(errors) = barrier {
+                    bstd::error::ignored(errors, crate::Ignore::ReturnedAsText);
+                }
+                return Err(box_err(ExportCliError::Walk { symbol: [0; 32], shown }, heap));
             }
         }
     }
@@ -978,7 +983,11 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
         // A failed write may have partially committed. Never replay this batch
         // when the pool returns its error to the outer barrier.
         self.made.clear();
-        synced?.map(|_| ()).map_err(|errors| self.infra_error(format_args!("worker shard durability barrier: {errors:?}")))
+        synced?.map(|_| ()).map_err(|errors| {
+            let failure = self.infra_error(format_args!("worker shard durability barrier: {errors:?}"));
+            bstd::error::ignored(errors, crate::Ignore::ReturnedAsText);
+            failure
+        })
     }
 
     fn record_staged_puts(&mut self, added: usize) -> Result<(), CliError> {
@@ -2321,7 +2330,9 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         }
     });
     let early_sync = synced.map(|_| ()).map_err(|errors| {
-        host.infra_error(format_args!("cold JIT shard durability barrier: {errors:?}"))
+        let failure = host.infra_error(format_args!("cold JIT shard durability barrier: {errors:?}"));
+        bstd::error::ignored(errors, crate::Ignore::ReturnedAsText);
+        failure
     });
     let combine = |result: Result<(), CliError>, barrier: Result<(), CliError>| {
         match (result, barrier) {

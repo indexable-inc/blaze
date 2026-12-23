@@ -439,14 +439,13 @@ impl<K> SharedTyping<K> {
                         key, why: "checked body kind outside the typing counters",
                     })?;
                     *count += 1;
-                    let mut should_persist = true;
+                    if let Err(gap) = self.kept.keep_checked(key, kind, checked) {
+                        return use_typed(ctx, key, Err(gap));
+                    }
                     if shareable {
                         if let Ok(encoded) = blaze_typeck::checked_record::encode(checked, self.alloc) {
-                            should_persist = self.shared.put_typed_bytes(key, encoded.as_slice());
+                            self.shared.put_typed_bytes(key, encoded.as_slice());
                         }
-                    }
-                    if should_persist {
-                        self.kept.keep_checked(key, kind, checked);
                     }
                 }
                 Ok(made)
@@ -479,7 +478,10 @@ impl<'n, K: KeptBodies> Typing<RecordsProgram<'n>> for SharedTyping<K> {
             program,
             key,
             |prog, k| prog.check_one(k),
-            |prog, k, got| prog.check_one_typed(k, &mut Given { key: k, got: Some(got) }),
+            |prog, k, got| {
+                let checked = got.map_err(|gap| gap.at(prog.item_shown(k).boxed()))?;
+                prog.check_one_typed(k, &mut Given { key: k, got: Some(Ok(checked)) })
+            },
         )
     }
 
@@ -694,6 +696,39 @@ mod tests {
     }
 
     #[test]
+    fn shared_typing_failed_write_releases_claim_without_publishing() {
+        use crate::front2::program::{Front2Refusal, lazy::LazyRefusal};
+        use std::sync::Arc;
+
+        struct FailWrite;
+        impl KeptBodies for FailWrite {
+            fn source(&mut self, _: ItemKey) -> Result<BodySource, TypedGap> {
+                Ok(BodySource::Run(RunChecked::Dependency))
+            }
+
+            fn keep_checked(&mut self, key: ItemKey, _: RunChecked, _: &Checked<'static>) -> Result<(), TypedGap> {
+                Err(TypedGap::Write { key, why: Box::new(core::fmt::Error) })
+            }
+        }
+
+        let alloc = heap().alloc();
+        let shared = Arc::new_in(SharedLazyFront::new_in(heap().shared()), heap().shared());
+        let key = ItemKey(7);
+        let mut writer = SharedTyping::new(FailWrite, &shared, alloc);
+        let result = writer.check_one_with(
+            key,
+            |_| Ok(Some((0, empty_checked(alloc)))),
+            |_, got| got.map(|checked| Some((0, checked))).map_err(|gap| gap.at("test_body".into())),
+        );
+        assert!(matches!(result, Err(RunError::Front2(Front2Refusal::Lazy(LazyRefusal::Typed {
+            gap: TypedGap::Write { key: failed, .. }, ..
+        }))) if failed == key));
+        assert_eq!(shared.typed_len(), 0);
+        assert!(matches!(shared.claim_or_wait_typed(key, core::time::Duration::ZERO), super::SingleflightClaim::Claimed));
+        shared.abandon_typed_claim(key);
+    }
+
+    #[test]
     fn shared_typing_singleflight_deduplicates_concurrent_check_one_and_caches_read() {
         use core::sync::atomic::{AtomicUsize, Ordering};
         use core::time::Duration;
@@ -720,8 +755,9 @@ mod tests {
             fn source(&mut self, _key: ItemKey) -> Result<BodySource, TypedGap> {
                 Ok(BodySource::Run(RunChecked::Dependency))
             }
-            fn keep_checked(&mut self, _key: ItemKey, _kind: RunChecked, _checked: &Checked<'static>) {
+            fn keep_checked(&mut self, _key: ItemKey, _kind: RunChecked, _checked: &Checked<'static>) -> Result<(), TypedGap> {
                 self.keeps.fetch_add(1, Ordering::SeqCst);
+                Ok(())
             }
         }
 

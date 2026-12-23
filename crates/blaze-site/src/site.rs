@@ -1338,7 +1338,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
         };
         let mut word = word_range(&self.layout, idx);
         if word.from >= word.to {
-            word = CharRange { from: idx, to: (idx + 1).min(self.layout.chars.len()) };
+            word = CharRange { from: idx, to: idx.saturating_add(1).min(self.layout.chars.len()) };
         }
         self.selection = Some(SelectionState { anchor: word.from, focus: word.to });
         self.touch_selection = true;
@@ -1406,7 +1406,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
                     self.touch_drag_mode = TouchDragMode::StartHandle;
                     self.selection = Some(SelectionState { anchor: lo, focus: idx });
                 } else {
-                    let hi = idx.max((lo + 1).min(len));
+                    let hi = idx.max(lo.saturating_add(1).min(len));
                     self.selection = Some(SelectionState { anchor: lo, focus: hi });
                 }
             }
@@ -1415,7 +1415,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
                     if idx < w.from {
                         self.selection = Some(SelectionState { anchor: w.to, focus: idx });
                     } else if idx >= w.to {
-                        let hi = (idx + 1).min(len);
+                        let hi = idx.saturating_add(1).min(len);
                         self.selection = Some(SelectionState { anchor: w.from, focus: hi });
                     } else {
                         self.selection = Some(SelectionState { anchor: w.from, focus: w.to });
@@ -1572,7 +1572,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
             for (i, c) in self.layout.chars.as_slice().iter().enumerate() {
                 if c.top >= cmd_r.y && c.bottom <= cmd_r.y + cmd_r.h {
                     from = from.min(i);
-                    to = to.max(i + 1);
+                    to = to.max(i.saturating_add(1));
                 }
             }
             if from < to {
@@ -1712,7 +1712,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
             return;
         }
         if delta >= 0 {
-            self.find_current = (self.find_current + 1) % n;
+            self.find_current = if self.find_current < n - 1 { self.find_current + 1 } else { 0 };
         } else if self.find_current == 0 {
             self.find_current = n - 1;
         } else {
@@ -2300,37 +2300,19 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
                 let own_mid = (left + right) * 0.5;
                 let tol = (0.12 * own_w).max(0.05);
 
-                // Count similar-width glyphs in pool without allocating
-                let mut like_count = 0usize;
-                for &cand in pool {
-                    if let Some(cm) = self.table.glyphs().get(usize::try_from(cand).unwrap_or(usize::MAX)) {
+                let similar = pool.iter().copied().filter(|&cand| {
+                    self.table.glyphs().get(usize::try_from(cand).unwrap_or(usize::MAX)).is_some_and(|cm| {
                         let [left, _, right, _] = cm.bbox;
-                        if ((right - left) - own_w).abs() <= tol {
-                            like_count += 1;
-                        }
-                    }
-                }
-                if like_count >= 2 {
-                    let target = usize::try_from(h).unwrap_or(0) % like_count;
-                    let mut seen = 0usize;
-                    for &cand in pool {
-                        if let Some(cm) = self.table.glyphs().get(usize::try_from(cand).unwrap_or(usize::MAX)) {
-                            let [left, _, right, _] = cm.bbox;
-                            if ((right - left) - own_w).abs() <= tol {
-                                if seen == target {
-                                    drawn = cand;
-                                    break;
-                                }
-                                seen += 1;
-                            }
-                        }
-                    }
+                        ((right - left) - own_w).abs() <= tol
+                    })
+                });
+                let like_count = similar.clone().count();
+                let hash = usize::try_from(h).map_err(SiteError::Integer)?;
+                drawn = if like_count >= 2 {
+                    similar.into_iter().nth(hash % like_count)
                 } else {
-                    let idx = usize::try_from(h).unwrap_or(0) % pool.len();
-                    if let Some(&cand) = pool.get(idx) {
-                        drawn = cand;
-                    }
-                }
+                    hash.checked_rem(pool.len()).and_then(|idx| pool.get(idx)).copied()
+                }.ok_or(SiteError::InvalidModel)?;
                 if let Some(dm) = self.table.glyphs().get(usize::try_from(drawn).unwrap_or(usize::MAX)) {
                     let [left, _, right, _] = dm.bbox;
                     let d_mid = (left + right) * 0.5;
@@ -2565,7 +2547,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
             if total == 0 {
                 write!(&mut cnt, "0/0")?;
             } else {
-                write!(&mut cnt, "{} of {}", self.find_current + 1, total)?;
+                write!(&mut cnt, "{} of {}", self.find_current.checked_add(1).ok_or(SiteError::InvalidModel)?, total)?;
             }
             let cnt_x = g.prev_btn.x - 46.0;
             let _ = self.emit_ui_slug_text(
@@ -2859,18 +2841,10 @@ fn f32_to_u32_wrap(v: f32) -> u32 {
     let clamped = v.min(16_777_215.0);
     // Exact IEEE-754 f32 -> integer extraction (zero `as` cast!)
     let bits = clamped.to_bits();
-    let exp = i32::try_from((bits >> 23) & 0xff).unwrap_or(0) - 127;
-    if exp < 0 {
-        return 0;
-    }
+    let Some(exp) = ((bits >> 23) & 0xff).checked_sub(127) else { return 0 };
     let mant = (bits & 0x007f_ffff) | 0x0080_0000;
-    if exp >= 23 {
-        let sh = u32::try_from(exp - 23).unwrap_or(0).min(8);
-        mant.wrapping_shl(sh)
-    } else {
-        let sh = u32::try_from(23 - exp).unwrap_or(0);
-        mant >> sh
-    }
+    // Clamping below 2^24 bounds the unbiased exponent to 0..=23.
+    mant.unbounded_shr(23u32.saturating_sub(exp))
 }
 
 fn f64_to_f32(v: f64) -> f32 {
@@ -2879,14 +2853,14 @@ fn f64_to_f32(v: f64) -> f32 {
     }
     let bits = v.to_bits();
     let sign = u32::try_from((bits >> 63) & 1).unwrap_or(0) << 31;
-    let exp64 = i32::try_from((bits >> 52) & 0x7ff).unwrap_or(0);
+    let exp64 = (bits >> 52) & 0x7ff;
     let mant64 = bits & 0x000f_ffff_ffff_ffff;
     if exp64 == 0x7ff {
         let nan = if mant64 != 0 { 0x0040_0000 } else { 0 };
         return f32::from_bits(sign | 0x7f80_0000 | nan);
     }
-    let exp32 = exp64 - 1023 + 127;
-    if exp32 <= 0 {
+    let exp32 = exp64.saturating_sub(1023 - 127);
+    if exp32 == 0 {
         return f32::from_bits(sign);
     }
     if exp32 >= 255 {
@@ -2902,17 +2876,14 @@ fn f64_to_u32_wrap(v: f64) -> u32 {
         return 0;
     }
     let bits = v.to_bits();
-    let exp = i32::try_from((bits >> 52) & 0x7ff).unwrap_or(0) - 1023;
-    if exp < 0 {
-        return 0;
-    }
+    let Some(exp) = ((bits >> 52) & 0x7ff).checked_sub(1023) else { return 0 };
     let mant = (bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000;
     let shifted = if exp >= 52 {
-        let sh = u32::try_from(exp - 52).unwrap_or(0).min(31);
+        let sh = u32::try_from(exp.abs_diff(52)).unwrap_or(0).min(31);
         mant.wrapping_shl(sh)
     } else {
-        let sh = u32::try_from(52 - exp).unwrap_or(0);
-        mant >> sh
+        let sh = u32::try_from(exp.abs_diff(52)).unwrap_or(0);
+        mant.unbounded_shr(sh)
     };
     u32::try_from(shifted & 0xffff_ffff).unwrap_or(0)
 }

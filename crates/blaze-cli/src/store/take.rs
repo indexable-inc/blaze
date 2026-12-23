@@ -108,7 +108,7 @@ impl bstd::error::Why for Ignore {
 
 fn keep_first_store_error(slot: &mut Option<TakeError>, err: TakeError) {
     if slot.is_none() {
-        *slot = Some(err);
+        slot.get_or_insert(err);
     } else {
         bstd::error::ignored(err, Ignore::AfterFirstStoreError);
     }

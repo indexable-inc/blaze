@@ -154,6 +154,7 @@ enum Ignore {
     WithdrawInFlight,
     AfterFirstTierFailure,
     ShutdownReported,
+    GeometryReported,
 }
 
 impl bstd::error::Why for Ignore {
@@ -165,6 +166,7 @@ impl bstd::error::Why for Ignore {
             Ignore::DemandHintUnavailable => "demand-hint-unavailable: the launch can discover demand without a saved symbol order",
             Ignore::WithdrawInFlight => "withdraw-in-flight: abandoning speculative in-flight walk jobs when switching to serial mode or after child exit failed; the run's own outcome is preserved",
             Ignore::AfterFirstTierFailure => "after-first-tier-failure: the first callback failure already prevents publication and is reported after draining the workers",
+            Ignore::GeometryReported => "geometry-reported: wire placement needs no boot image and the geometry refusal was reported",
             Ignore::ShutdownReported => "shutdown-reported: the run failure takes precedence over a secondary shutdown diagnostic",
         }
     }
@@ -1654,7 +1656,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 Err(why) if overrides.is_remote => return Err(OwnError::FleetRead(why)),
                 Err(why) => {
                     fleet_stats.rejected_untrusted = fleet_stats.rejected_untrusted.max(1);
-                    err.line(cx, format_args!("blaze run fleet PGO: {why} ({fleet_stats})")).map_err(OwnError::Out)?;
+                    if let Err(unsaid) = err.line(cx, format_args!("blaze run fleet PGO: {why} ({fleet_stats})")) {
+                        bstd::error::ignored(unsaid, Ignore::Unsaid);
+                    }
                     return Err(OwnError::FleetRead(why));
                 }
             }
@@ -1728,7 +1732,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let boot_geom = match crate::boot_image::Geometry::for_host() {
             Ok(geom) => Some(geom),
             Err(why @ crate::boot_image::BootImageError::InvalidGeometry { .. }) => {
-                err.line(cx, format_args!("blaze run: {why}, using wire placement")).map_err(OwnError::Out)?;
+                let told = err.line(cx, format_args!("blaze run: {why}, using wire placement"));
+                bstd::error::ignored(why, Ignore::GeometryReported);
+                told.map_err(OwnError::Out)?;
                 None
             }
             Err(why) => return Err(OwnError::BootImage(why)),
@@ -3050,6 +3056,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             return Err(OwnError::PersistCode(why));
         }
         let told = err.line(cx, format_args!("blaze run: refreshing persisted code entries before rooting failed: {why}"));
+        bstd::error::ignored(why, Ignore::KeptAfterRun);
         keep_unsaid(&mut unsaid, told);
     }
     let mut walked = codes.reached();
@@ -3688,9 +3695,10 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
 
     fn defer_error(&self, why: ParentError) {
         let slot = &mut *self.deferred_error.borrow_mut();
-        match *slot {
-            None => *slot = Some(why),
-            Some(_) => bstd::error::ignored(why, Ignore::AfterFirstTierFailure),
+        if slot.is_none() {
+            slot.get_or_insert(why);
+        } else {
+            bstd::error::ignored(why, Ignore::AfterFirstTierFailure);
         }
     }
 
@@ -4082,10 +4090,9 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
                     overlay.insert(symbol);
                 }
             }
-            Err(why) => match self.opt_save_error {
-                None => self.opt_save_error = Some(why),
-                Some(_) => bstd::error::ignored(why, Ignore::AfterFirstTierFailure),
-            },
+            Err(why) => {
+                self.opt_save_error.get_or_insert(why);
+            }
         }
     }
 

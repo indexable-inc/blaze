@@ -325,7 +325,8 @@ pub(crate) fn command(
     let finished = session.finish(cx, phases, err);
     let status = match (result, finished) {
         (Ok(status), Ok(())) => status,
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
+        (Err(error), Ok(())) => return Err(error),
+        (Ok(_), Err(error)) => return Err(error),
         (Err(error), Err(finish_error)) => {
             #[derive(Clone, Copy)]
             struct BuildAlreadyFailed;

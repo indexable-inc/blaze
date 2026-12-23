@@ -1949,10 +1949,11 @@ mod net {
     impl Scope<'_, '_> {
         /// Keeps `error` as the task's first tool error (`failed`), which the step's caller
         /// returns after the step; a later one in the same step is ended by its reason.
-        fn keep_first(&mut self, error: CliError) {
-            match &self.failed {
-                None => self.failed = Some(error),
-                Some(_) => bstd::error::ignored(error, Ignore::AfterFirstToolError),
+        fn keep_first(failed: &mut Option<CliError>, error: CliError) {
+            if failed.is_none() {
+                failed.get_or_insert(error);
+            } else {
+                bstd::error::ignored(error, Ignore::AfterFirstToolError);
             }
         }
     }
@@ -1976,7 +1977,7 @@ mod net {
                 Ok(true) => return true,
                 Ok(false) => {}
                 Err(error) => {
-                    self.keep_first(error);
+                    Self::keep_first(&mut self.failed, error);
                     return false;
                 }
             }
@@ -1995,7 +1996,7 @@ mod net {
                     false
                 }
                 Err(error) => {
-                    self.keep_first(error);
+                    Self::keep_first(&mut self.failed, error);
                     false
                 }
             }
@@ -2007,7 +2008,7 @@ mod net {
             let path = match record_path(key) {
                 Ok(path) => path,
                 Err(error) => {
-                    self.keep_first(error);
+                    Self::keep_first(&mut self.failed, error);
                     return Err(StoreFailure::Io);
                 }
             };
@@ -2015,7 +2016,7 @@ mod net {
                 Ok(_) => Ok(()),
                 Err(error) if matches!(error.kind, FsKind::OverQuota(_)) => Err(StoreFailure::Full),
                 Err(error) => {
-                    self.keep_first(error.into());
+                    Self::keep_first(&mut self.failed, error.into());
                     Err(StoreFailure::Io)
                 }
             }
