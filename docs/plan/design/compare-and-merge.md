@@ -1,11 +1,8 @@
 ---
 status: plan
-summary: How `project.diff` and `project.merge` work in the REPL: why source stays text, named pieces for each format, and the rules of a merge.
+summary: "How `project.diff` and `project.merge` work in the REPL: why source stays text, named pieces for each format, and the rules of a merge."
 date: 2026-12-23
-phase: partial
-built: [compiler/src/project/report.zig, compiler/src/project/recheck.zig, compiler/src/rust/names/candidates.zig, compiler/src/project/wrappers.zig, crates/blaze-rows/src/project.rs]
 ---
-
 # Compare and merge by item
 
 Source, `blaze.lock` and docs stay text. A model reads and writes text directly, git stores it, and to read it costs little: a file of 32,000

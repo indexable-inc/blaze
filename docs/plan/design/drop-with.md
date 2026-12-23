@@ -5,6 +5,8 @@ date: 2026-11-27
 ---
 # Contextual teardown
 
+In `blaze-2027` this becomes one part of [how a value ends](end-of-a-value.md).
+
 [`blaze_own::DropWith`](../../../crates/blaze-own/src/brand.rs) consumes a value with
 an external context. For [canonical vectors](using-alloc-unification.md), growth and
 destruction must use the allocator that owns the block. The rules below specify automatic
