@@ -171,8 +171,9 @@ in the binary and hash as run spec. `cx` alone gets one fault-free run.
 **Isolation.** Single-threaded zygote shares suite code, forks per test. Child applies
 macOS `sandbox_init` or Linux namespaces/Landlock/seccomp (native_sandbox.rs), creates
 temp, starts control thread and enters row. Keep statics, pools, cwd and mark ownership
-private. Longest last run first, width = performance cores or `threads = n`.
-Manifest timeout defaults to 60 s. Capture stacks, kill group, return `TimedOut`.
+private. Stable path order, width = performance cores or `threads = n`.
+Charge fuel per logical step. Report exhaustion with the seed and step count. External cancellation
+stops the group and leaves the run incomplete.
 Signal, sandbox refusal or unexpected panic fails one test. Descriptor 3 carries verdict,
 panic text and marks. Print captured failures immediately and again in path order.
 
@@ -329,20 +330,19 @@ traces workspace `Spawn` and merges child reads and marks. Other spawns stay
 `NotKept::Foreign`. Use `ConnectOwnLoopback` for test servers. Keep monotonic and
 CPU clocks for async polling. Wall time disables reuse.
 
-On failure or timeout, report every child's symbolized stacks (zygote.rs
+On failure or cancellation, report every child's symbolized stacks (zygote.rs
 `Effect::Stacks`, wire.rs `Stacks`), per-thread blocked operation and resource
 (Linux `/proc/self/task/*/syscall`, macOS `thread_info`), open blaze_core wait
 spans (rules 15, 44), entered test functions in item order with active ones marked,
 and last 20 output lines/process.
 
 ```
-FAILED tests::place_order: deadline 60 s
+INCOMPLETE tests::place_order: cancelled
   step   place_order > wait_ready (still inside)
-  waits  main: read(fd 7: pipe from `shop-server` pid 412) for 59.8 s
-         shop-server main: span "load payment form" deadline 30 s, expired
+  waits  main: read(fd 7: pipe from `shop-server` pid 412)
+         shop-server main: span "load payment form"
   output shop-server: "error: payment config missing: config/payment.toml"
 ```
-never `timed out`.
 
 **Expectations (snapshots).** An expectation is a file under the root a test reads (insta's
 `snapshots/*.snap`, an expect-test file); it is an ask, so a changed expectation reruns the test.

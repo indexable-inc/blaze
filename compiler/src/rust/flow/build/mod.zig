@@ -654,7 +654,13 @@ const Builder = struct {
             else => return s.facts.unknown(s.ts, t),
         }
     }
-    pub fn literal(s: *Builder, t: T, v: hir.Lit) !g.Operand {
+    fn literal(s: *Builder, i: usize, t: T, v: hir.Lit) !g.Operand {
+        if (v == .str and s.t.resolution[i] == .item) {
+            const call = s.facts.literals.get(i) orelse return error.MissingLiteralCall;
+            const body = try s.a.create(g.Body);
+            body.* = try call.body(s.a, s.ts, s.h.owner, t, v.str, s.h.expr_origins[i]);
+            return s.promotions.register(s, t, body);
+        }
         return s.integer(t, switch (v) {
             .bool => |x| @intFromBool(x),
             .char => |x| x,
@@ -715,7 +721,7 @@ const Builder = struct {
         if (s.adjustments(e).len == 0) {
             // It is passed where it stands. An instance may well know its size.
             if (s.facts.unsized.contains(t)) return .{ .move = try s.rawPlace(e) };
-            if (s.h.exprs[i] == .lit) return s.literal(t, s.h.exprs[i].lit);
+            if (s.h.exprs[i] == .lit) return s.literal(i, t, s.h.exprs[i].lit);
             // A shuffle takes its lane numbers from the operand itself, a block or a named constant.
             if (s.h.exprs[i] == .const_block) return s.inlineConstant(t, s.h.exprs[i].const_block);
             if (s.ts.tag(t) == .fn_def and s.h.exprs[i] == .path and s.t.resolution[i] == .item) return .{ .constant = .{ .ty = t, .value = .zero_sized, .written = s.annotations.of(i) } };
@@ -854,7 +860,7 @@ const Builder = struct {
         const mark = s.active.items.len;
         if (s.facts.constructors.count() != 0 and try nominal.construct(s, i, d)) return;
         switch (s.h.exprs[i]) {
-            .lit => |v| try s.assign(d, .{ .use = try s.literal(t, v) }, o),
+            .lit => |v| try s.assign(d, .{ .use = try s.literal(i, t, v) }, o),
             .path, .local, .field, .downcast, .index => {
                 if (s.named(i)) |c| return s.assign(d, .{ .use = .{ .constant = c } }, o);
                 if (r == .const_param) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = r.const_param } } } }, o);

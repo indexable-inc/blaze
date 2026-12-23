@@ -143,6 +143,7 @@ pub const Bodies = struct {
             const d = try Def.init(c.options.id, @intCast(i));
             _ = scratch.reset(.retain_capacity);
             switch (kind) {
+                .struct_, .union_, .enum_ => if (o.by_def.contains(d) and @import("../items/generics.zig").modes(&q, d)) try b.ask(.head, scratch.allocator(), &cache, d),
                 .fn_, .assoc_fn, .impl, .const_, .assoc_const, .static, .trait, .foreign_mod => if (o.by_def.contains(d)) try b.ask(.head, scratch.allocator(), &cache, d),
                 else => {},
             }
@@ -263,7 +264,7 @@ pub const Bodies = struct {
         const q = b.q;
         const kept = switch ((try stored.checked(q, d)).*) {
             .body => |*x| x,
-            .fault => |f| return b.lost(d, @tagName(f.code)),
+            .faults => |fs| return b.lost(d, @tagName(fs[0].code)),
             .refused => |r| return b.lost(d, @errorName(r.err)),
         };
         const x = try kept.take(scratch, q.db, .judge);

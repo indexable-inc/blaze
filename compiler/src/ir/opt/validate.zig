@@ -11,6 +11,7 @@ const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 const DomInfo = @import("dom.zig").DomInfo;
 const computeDominators = @import("dom.zig").computeDominators;
+const edges = @import("cfg.zig").edges;
 const runBatch = @import("driver.zig").runBatch;
 
 pub const ValidateError = error{
@@ -64,6 +65,35 @@ const Uses = struct {
         if (!self.returned.get(d_blk) or !self.dom.dominates(self.func.terminator(d_blk).aux, use_blk)) return error.ResultOfUnwoundCall;
     }
 };
+
+/// Dominance follows terminators forward but the stored predecessor lists
+/// backward. Distinct real edges of equal total count make the two agree.
+fn checkEdges(func: *const Function, seen: []u32) ValidateError!void {
+    var outgoing: usize = 0;
+    var incoming: usize = 0;
+    for (func.blocks.items, 0..) |blk, b| {
+        var term = func.terminator(@intCast(b));
+        for (term.targets()) |target| {
+            if (target) |dst| if (dst.* >= seen.len) return error.InvalidBlockTarget;
+        }
+        if (term.op == .unwind and term.rhs == term.aux) return error.InvalidLandingPad;
+        for (edges(term)) |dst| outgoing += @intFromBool(dst != NONE);
+
+        const end = std.math.add(u32, blk.preds_start, blk.preds_len) catch return error.InvalidBlockTarget;
+        if (end > func.block_preds.items.len) return error.InvalidBlockTarget;
+        for (func.predsOf(@intCast(b))) |p| {
+            if (p >= seen.len or seen[p] == blk.inst_start or !hasEdge(func, p, @intCast(b))) return error.InvalidBlockTarget;
+            seen[p] = blk.inst_start;
+        }
+        incoming += blk.preds_len;
+    }
+    if (incoming != outgoing) return error.InvalidBlockTarget;
+}
+
+fn hasEdge(func: *const Function, from: BlockId, to: BlockId) bool {
+    const targets = edges(func.terminator(from));
+    return targets[0] == to or targets[1] == to;
+}
 
 /// Rattle-style `O(n)` linear SSA validator.
 /// Proves block structure, terminator completeness, target bounds, type consistency,
@@ -129,16 +159,18 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
     }
     if (expected_start != n_insts) return error.BlockBoundsInvalid;
 
-    // Compute dominators for strict dominance verification.
+    // Header and phi instruction IDs are disjoint stamps. No clearing per block or phi.
+    const seen = try scratch.alloc(u32, n_blocks);
+    @memset(seen, NONE);
+    try checkEdges(func, seen);
     var dom = try computeDominators(scratch, func);
 
     // Which blocks end in an `unwind` whose normal edge is the only way into its target.
     const returned = try l1.DenseBitset.init(scratch, n_blocks);
     for (func.blocks.items, 0..) |_, b| {
         const term = func.terminator(@intCast(b));
-        if (term.op != .unwind or term.aux >= n_blocks) continue;
+        if (term.op != .unwind) continue;
         for (func.predsOf(term.aux)) |p| {
-            if (p >= n_blocks) return error.InvalidBlockTarget;
             if (p != b and dom.rpo_num[p] != NONE and !dom.dominates(term.aux, p)) break;
         } else returned.set(b);
     }
@@ -149,6 +181,10 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
         const b_idx: BlockId = @intCast(b_idx_usize);
         // Unreachable blocks are still structurally checked, skip dominance on dead blocks.
         const reachable = dom.rpo_num[b_idx] != NONE;
+        var live_preds: usize = 0;
+        if (reachable and ops[blk.inst_start + 1] == .phi) {
+            for (func.predsOf(b_idx)) |p| live_preds += @intFromBool(dom.rpo_num[p] != NONE);
+        }
 
         var i: u32 = blk.inst_start + 1;
         while (i < blk.inst_end) : (i += 1) {
@@ -162,11 +198,8 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 .param => {
                     if (auxs[i] >= func.param_count) return error.InvalidParamIndex;
                 },
-                .jump => {
-                    if (auxs[i] >= n_blocks) return error.InvalidBlockTarget;
-                },
+                .jump => {},
                 .branch => {
-                    if (rhss[i] >= n_blocks or auxs[i] >= n_blocks) return error.InvalidBlockTarget;
                     if (reachable) {
                         try uses.check(i, b_idx, lhss[i]);
                         if (!tys[lhss[i]].isInt()) return error.TypeMismatch;
@@ -176,10 +209,9 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     if (ty != .void or lhss[i] != NONE) return error.TypeMismatch;
                     if (ops[i - 1] != .call and ops[i - 1] != .call_indirect) return error.UnwindWithoutCall;
                     const pad = rhss[i];
-                    if (pad >= n_blocks or auxs[i] >= n_blocks) return error.InvalidBlockTarget;
                     // One predecessor and no phis: no pass may ever place a move on this edge.
                     const preds = func.predsOf(pad);
-                    if (pad == 0 or pad == auxs[i] or preds.len != 1 or preds[0] != b_idx) return error.InvalidLandingPad;
+                    if (pad == 0 or preds.len != 1 or preds[0] != b_idx) return error.InvalidLandingPad;
                     if (ops[func.blocks.items[pad].inst_start + 1] != .caught) return error.InvalidLandingPad;
                 },
                 .caught => {
@@ -207,10 +239,17 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 .phi => {
                     const start = lhss[i];
                     const count = rhss[i];
-                    if (start + count > func.phi_incomings.items.len) return error.OperandOutOfBounds;
-                    const incs = func.phi_incomings.items[start .. start + count];
+                    const end = std.math.add(u32, start, count) catch return error.OperandOutOfBounds;
+                    if (end > func.phi_incomings.items.len) return error.OperandOutOfBounds;
+                    const incs = func.phi_incomings.items[start..end];
+                    var covered: usize = 0;
                     for (incs) |inc| {
                         if (inc.block >= n_blocks) return error.PhiPredInvalid;
+                        if (reachable) {
+                            if (seen[inc.block] == i or !hasEdge(func, inc.block, b_idx)) return error.PhiPredInvalid;
+                            seen[inc.block] = i;
+                            covered += @intFromBool(dom.rpo_num[inc.block] != NONE);
+                        }
                         if (inc.value >= n_insts) return error.OperandOutOfBounds;
                         if (!ops[inc.value].producesValue()) return error.OperandProducesNoValue;
                         if (reachable and dom.rpo_num[inc.block] != NONE) {
@@ -222,6 +261,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                             } else if (func.unwinds(inc.value) and func.terminator(d_blk).aux != b_idx) return error.ResultOfUnwoundCall;
                         }
                     }
+                    if (covered != live_preds) return error.PhiPredInvalid;
                 },
                 .add,
                 .sub,
@@ -421,4 +461,72 @@ fn quadsWhole(tys: []const IrType, args: []const ssa.ValueId) bool {
         floats += @intFromBool(open or ty.isFloat());
     }
     return !open and (!quads or floats <= 8);
+}
+
+test "phi coverage follows distinct reachable predecessors in any order" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "diamond", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    const dead = try b.createBlock();
+    const join = try b.createBlock();
+    b.switchToBlock(entry);
+    const cond = try b.param(0);
+    const other = try b.constU64(42);
+    try b.branch(cond, left, right);
+    b.switchToBlock(left);
+    try b.writeVar(0, left, cond);
+    try b.branch(cond, join, join);
+    b.switchToBlock(right);
+    try b.writeVar(0, right, other);
+    try b.jump(join);
+    b.switchToBlock(dead);
+    try b.writeVar(0, dead, other);
+    try b.jump(join);
+    b.switchToBlock(join);
+    try b.ret(try b.readVar(0, join));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try validateFunc(a, &f, null);
+
+    const phi = f.blocks.items[join].inst_start + 1;
+    const count = &f.insts.items(.rhs)[phi];
+    const inc = f.phi_incomings.items;
+    try std.testing.expectEqual(3, count.*);
+    try std.testing.expectEqual(dead, inc[2].block);
+    count.* = 2; // The dead edge needs no value.
+    std.mem.swap(ssa.PhiIncoming, &inc[0], &inc[1]);
+    try validateFunc(a, &f, null);
+    count.* = 1;
+    try std.testing.expectError(error.PhiPredInvalid, validateFunc(a, &f, null));
+    count.* = 2;
+    inc[1].block = inc[0].block;
+    try std.testing.expectError(error.PhiPredInvalid, validateFunc(a, &f, null));
+    inc[1].block = entry;
+    try std.testing.expectError(error.PhiPredInvalid, validateFunc(a, &f, null));
+}
+
+test "phi coverage validates both CFG directions before dominance" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "edge", &.{}, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.jump(exit);
+    b.switchToBlock(exit);
+    try b.ret(null);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try validateFunc(a, &f, null);
+    const target = &f.insts.items(.aux)[f.blocks.items[entry].inst_end - 1];
+    target.* = NONE;
+    try std.testing.expectError(error.InvalidBlockTarget, validateFunc(a, &f, null));
+    target.* = exit;
+    f.block_preds.items[0] = exit;
+    try std.testing.expectError(error.InvalidBlockTarget, validateFunc(a, &f, null));
+    f.blocks.items[exit].preds_len = 0;
+    try std.testing.expectError(error.InvalidBlockTarget, validateFunc(a, &f, null));
 }

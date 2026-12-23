@@ -82,6 +82,7 @@ pub const Facts = struct {
     closed_env: ty.List = .no_args,
     /// The `const` operands of inline assembly.
     assembly: IdMap(ids.Def, @FieldType(@import("../graph.zig").Asm.Operand, "const_")) = .empty,
+    literals: IdMap(usize, @import("../literal.zig").Call) = .empty,
     floats: IdMap(ids.Symbol, []const u8) = .empty,
     /// What a pattern compares with, part by part, by its expression.
     values: IdMap(hir.Expr, ty.Term) = .empty,
@@ -229,7 +230,11 @@ pub const Facts = struct {
         const args = try ts.list(&.{.of(.ty, v)});
         // What finding the type itself owes is not counted: the body's own check has that.
         const debts = solver.table.owed.items.len;
-        if (try solver.selectImpl(solver.q.lang(.copy).?, args) != null) return .{ .copy = true, .guarded = solver.table.owed.items.len != debts };
+        if (try solver.selectImpl(solver.q.lang(.copy).?, args)) |inst| {
+            // `impl<T: Copy> Copy for Pair<T, T>`: both have one lifetime.
+            const all = (try solver.q.impl(inst.def)).trait.?.any_lifetimes or !@import("../../types/outlives.zig").mentions(ts, v);
+            return .{ .copy = true, .guarded = !all or solver.table.owed.items.len != debts };
+        }
         const drop = try types.select.needsDrop(solver, v);
         // A struct that owes a teardown for a field ends field by field too.
         const owes = comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db");
@@ -535,6 +540,11 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     var indexed: IdMap(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution, 0..) |node, value, res, i| {
         if (res != .item) continue;
+        if (node == .lit and node.lit == .str) {
+            const ft = try ts.make(.{ .fn_def = .{ .def = res.item.def, .args = res.item.args } });
+            try facts.literals.put(a, i, try @import("../literal.zig").Call.init(ts, q, ft));
+            continue;
+        }
         if (node == .index or (node == .unary and node.unary.op == .deref)) {
             const slot = try facts.projected.getOrPut(a, res.item.def);
             if (slot.found_existing) continue;

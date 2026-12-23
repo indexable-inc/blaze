@@ -1,0 +1,63 @@
+//! Report arenas end before a project query can use its answer.
+const std = @import("std");
+const S = []const u8;
+
+pub const Row = struct {
+    crate: S = "",
+    file: S = "",
+    line: usize = 0,
+    code: S = "",
+    message: S = "",
+};
+
+pub const Rows = struct {
+    a: std.mem.Allocator,
+    items: std.ArrayList(Row) = .empty,
+    count_only: bool = false,
+    total: usize = 0,
+    counts: std.StringHashMapUnmanaged(usize) = .empty,
+    best: S = "",
+    high: usize = 0,
+
+    pub fn add(self: *Rows, row: Row) !void {
+        const entry = try self.counts.getOrPut(self.a, row.code);
+        if (!entry.found_existing) {
+            entry.key_ptr.* = try self.a.dupe(u8, row.code);
+            entry.value_ptr.* = 0;
+        }
+        entry.value_ptr.* += 1;
+        self.total += 1;
+        if (entry.value_ptr.* > self.high) {
+            self.high = entry.value_ptr.*;
+            self.best = entry.key_ptr.*;
+        }
+        if (!self.count_only) try self.items.append(self.a, .{
+            .crate = try self.a.dupe(u8, row.crate),
+            .file = try self.a.dupe(u8, row.file),
+            .line = row.line,
+            .code = entry.key_ptr.*,
+            .message = try self.a.dupe(u8, row.message),
+        });
+    }
+
+    pub fn hint(self: *const Rows, w: *std.Io.Writer, json: bool, ci: bool) !void {
+        if (json or ci or self.total <= 20) return;
+        try w.print("hint: blaze eval 'project.check().where(.code == \"{s}\")' filters these; blaze repl keeps the session\n", .{self.best});
+    }
+};
+
+test "project hint counts diagnostics across codes and stays silent for JSON and CI" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{ .a = arena.allocator(), .count_only = true };
+    var out = std.Io.Writer.Allocating.init(rows.a);
+    for (0..20) |i| try rows.add(.{ .code = if (i < 9) "E0507" else "E0308" });
+    try rows.hint(&out.writer, false, false);
+    try rows.add(.{ .code = "E0507" });
+    try rows.hint(&out.writer, true, false);
+    try rows.hint(&out.writer, false, true);
+    try t.expectEqual(0, out.written().len);
+    try rows.hint(&out.writer, false, false);
+    try t.expectEqualStrings("hint: blaze eval 'project.check().where(.code == \"E0308\")' filters these; blaze repl keeps the session\n", out.written());
+}

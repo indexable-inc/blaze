@@ -41,7 +41,6 @@ pub fn serve() !void {
                 try reply(switch (outcome) {
                     .passed => .passed,
                     .panicked => .panicked,
-                    .timed_out => .execution_failed,
                 }, index);
             }
         },

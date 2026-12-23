@@ -11,7 +11,7 @@ pub use crate::safety::{RelPath, RelPathError};
 
 /// A relative path: `/`-separated parts, each non-empty and none `.` or `..`, with no root, no
 /// `\` and no NUL.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)] // clone: a refcount, no allocation
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)] // clone: shared text, no allocation
 pub struct Path(FileName);
 
 /// What [`Path::new`] refused.
@@ -166,28 +166,31 @@ const fn refused(raw: &str, parent: bool) -> Option<PathWhy> {
     }
 }
 
-/// [`Path::new`]'s check, as a compile-time panic: what [`crate::path!`] evaluates in a
-/// `const`.
+/// Use the native path rule with the diagnostics of `ConstPath`. Its portable
+/// restrictions and length limit would reject valid native paths.
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub const fn check_literal(raw: &str) {
-    if let Some(why) = refused(raw, false) {
-        panic!("{}", why.says());
-    }
-}
+    use blaze_paths::ConstPathError as Error;
 
-#[doc(hidden)]
-#[derive(Clone, Copy)]
-pub struct CheckedLiteral<'a>(&'a str);
-
-impl<'a> CheckedLiteral<'a> {
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    pub const fn new(raw: &'a str) -> Self {
-        check_literal(raw);
-        Self(raw)
+    if let Err(why) = validate_relative(raw, false, false) {
+        let error = match why {
+            RelPathError::Empty => Error::Empty,
+            RelPathError::Rooted if matches!(raw.as_bytes(), [b'/', ..]) => Error::Absolute,
+            RelPathError::Rooted => Error::Drive,
+            RelPathError::Colon => Error::Colon,
+            RelPathError::ParentDir => Error::Parent,
+            RelPathError::EmptySegment if matches!(raw.as_bytes(), [.., b'/']) => Error::TrailingSlash,
+            RelPathError::EmptySegment => Error::EmptySegment,
+            RelPathError::CurrentDir => Error::Current,
+            RelPathError::Backslash => Error::Backslash,
+            RelPathError::Nul => Error::Nul,
+            RelPathError::Control => Error::Control,
+            RelPathError::Device => panic!("path contains a reserved device name"),
+            RelPathError::TrailingDotOrSpace => Error::TrailingDotOrSpace,
+        };
+        panic!("{}", error.message());
     }
 }
 
@@ -200,9 +203,7 @@ impl<'a> CheckedLiteral<'a> {
 #[macro_export]
 macro_rules! path {
     ($raw:literal) => {{
-        const CHECKED: $crate::path::CheckedLiteral<'static> =
-            $crate::path::CheckedLiteral::new($raw);
-        $crate::path::Path::from_checked_literal(CHECKED)
+        const { $crate::path::Path::literal($raw) }
     }};
 }
 
@@ -223,11 +224,14 @@ impl Path {
         Self::validated(path.as_str())
     }
 
-    #[doc(hidden)]
-    #[blaze::pure(trusted = "FileName::new only allocates the validated name")]
-    #[blaze::nonblocking(trusted = "FileName::new never blocks")]
-    pub fn from_checked_literal(raw: CheckedLiteral<'_>) -> Path {
-        Self::validated(raw.0)
+    /// Borrows the literal's storage. An invalid name panics during constant evaluation.
+    #[blaze::literal]
+    #[blaze::pure]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub const fn literal(raw: &'static str) -> Self {
+        check_literal(raw);
+        Self(FileName::from_static(raw))
     }
 
     /// Portable paths and joins of validated components satisfy the driver's lexical rules.
@@ -446,6 +450,32 @@ mod tests {
 
     fn path(raw: &str) -> Path {
         crate::test::expect_ok(Path::new(raw))
+    }
+
+    #[test]
+    fn literal_borrows_its_text_and_obeys_the_native_rule() {
+        static BYTES: [u8; 8] = *b"src/\xe8\x91\x89.";
+        const RAW: &str = match core::str::from_utf8(&BYTES) {
+            Ok(text) => text,
+            Err(_) => panic!("invalid test fixture"),
+        };
+        const SOURCE: Path = Path::literal(RAW);
+        const MACRO: Path = crate::path!("src/葉.");
+        assert_eq!(SOURCE.as_str().as_ptr(), RAW.as_ptr());
+        assert_eq!(SOURCE, path(RAW));
+        assert_eq!(SOURCE, MACRO);
+    }
+
+    #[test]
+    #[should_panic(expected = "ConstPath must be relative (no leading `/`)")]
+    fn literal_refuses_a_root() {
+        let _ = Path::literal("/etc");
+    }
+
+    #[test]
+    #[should_panic(expected = "ConstPath cannot contain `..` segment")]
+    fn literal_refuses_a_parent() {
+        let _ = Path::literal("src/../etc");
     }
 
     /// The accessors std's `Path` callers move onto. The law: a path is its parent, a `/`, and

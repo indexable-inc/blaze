@@ -37,7 +37,7 @@
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
-This installs the latest release, for macOS on Apple silicon and for Linux on ARM64 and x86-64. There is no build for Windows yet. [More about installing](docs/install.md).
+This installs the latest release, for macOS on Apple silicon and for Linux on ARM64 and x86-64. There is no build for Windows yet. [Install with Homebrew](docs/install.md#homebrew) or read [more about installing](docs/install.md).
 
 ## <img src="docs/brand/fire/edit.svg" width="24" height="24" alt=""> The edit loop
 
@@ -49,11 +49,13 @@ blaze test
 blaze run
 ```
 
-Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` runs a test again only when something it can reach has changed. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
+Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` gives each self-contained test its own clock, random seed, environment and empty temporary directory. Blaze remembers what the test read, including missing files, and skips a passing test until its code or inputs change. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
 
 `blaze build -o app` writes a runnable JIT executable.
 
 **What to expect.** On macOS and on Linux it checks, runs, builds and tests small programs, and [ripgrep](https://github.com/BurntSushi/ripgrep) with all of its own tests. `blaze run github:BurntSushi/ripgrep -- PATTERN` runs a program straight from GitHub. [What works today](docs/install.md#what-works-today) has the table.
+
+Use `blaze pkgs` to browse [Blazepkgs](docs/blazepkgs.md), the community catalog of pinned Rust tools. Try `blaze run ripgrep -- --version`.
 
 ## <img src="docs/brand/fire/target.svg" width="24" height="24" alt=""> Scorecard
 
@@ -61,11 +63,14 @@ What we want from Blaze. A tick means that a check or a test in this repository 
 
 **Tests**
 
-- [x] A test runs again only when a function, constant or value it can reach has changed
-- [x] A test that reads files, the clock or the environment, or starts threads or programs, runs every time, and `blaze test --why` says what makes it
+- [x] A passing test that depends only on its code and fixed inputs runs again only when one of them changes
+- [x] Changes to file contents, directory entries and missing files rerun the tests that read them
+- [x] Tests can write in their private temporary directory. Writes elsewhere make the test run every time
+- [x] Tests that use file times, inode numbers, the network, threads or other programs run every time. `blaze test --why` explains why
 - [x] `blaze test --rerun` runs everything, and a failure there clears the earlier pass
-- [ ] A lazily set value doesn’t make a test run again only because a test that uses files shares it
-- [ ] Tests get a simulated clock, files and network, so that they can be skipped too
+- [ ] A lazily set value doesn’t make a test run again only because a test that runs every time shares it
+- [x] Self-contained tests get repeatable random numbers, a private environment and a clock that advances through sleep without waiting
+- [ ] Tests get simulated network access so they can be skipped too
 - [ ] `blaze test` changes a function on purpose and lists the tests that don’t notice
 
 **The edit loop**
@@ -85,8 +90,6 @@ What we want from Blaze. A tick means that a check or a test in this repository 
 
 - [x] macOS on Apple silicon, Linux on ARM64 and x86-64
 - [ ] Windows on x86-64
-
-A test that fails only for some orders of a `HashMap` can pass once and then be skipped. Use `--rerun` to look for those.
 
 ## <img src="docs/brand/fire/speed.svg" width="24" height="24" alt=""> Rebuild times
 
@@ -115,9 +118,18 @@ In October 2026, we compared Blaze v1 and Cargo on a 16-core Linux ARM64 machine
 
 </details>
 
-## What we believe
+## Language editions
 
-Agents now write most code, so the whole stack should be built for them. Rust you already have must keep working. Where Rust itself should change, the opt-in blaze edition changes it. Everything else follows from [the philosophy](docs/philosophy.md).
+Rust editions and `blaze-2026.11` keep Rust’s ownership rules. The experimental `blaze-2027` edition lets you see at a call which values can change and which ones you give away.
+
+```rust
+add(mut cart, move item);
+let n = total(cart);
+```
+
+`add` can change the cart and takes ownership of the item. `total` only reads the cart. You can still use the cart after both calls.
+
+See [Ownership in Blaze 2027](docs/language/ownership.md) for the Rust equivalents and [the design philosophy](docs/philosophy.md) for why Blaze makes these choices.
 
 ## <img src="docs/brand/fire/target.svg" width="24" height="24" alt=""> Platform support
 

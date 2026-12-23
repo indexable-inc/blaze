@@ -50,6 +50,9 @@ pub const Effects = struct {
     ts: ty.Types,
     cache: *types.solve.Cache,
     keep: ?*keep.Keep,
+    /// For a single signature, also follow unwind edges and collect Blaze's
+    /// effects outside the world schema. World records do not cache these.
+    signature: ?*row.Row = null,
     /// Of those that no other run can name, or all where nothing is kept.
     numbers: Map(Key, Node) = .empty,
     named: Map(u128, Node) = .empty,
@@ -301,6 +304,12 @@ pub const Effects = struct {
             try perhaps.append(e.a, own.perhaps);
         }
         try starts.append(e.a, e.edges.items.len);
+        if (e.signature) |bits| {
+            const empty = try arena.allocator().alloc(row.Row, i);
+            @memset(empty, 0);
+            const cycles = try settle(row.Row, arena.allocator(), starts.items, e.edges.items, empty, row.cycle);
+            bits.* |= cycles[0];
+        }
         const out = try e.a.alloc(Rows, i);
         const can = try settle(Row, e.a, starts.items, e.edges.items, yes.items, 0);
         const could = try settle(Row, e.a, starts.items, e.edges.items, perhaps.items, 0);
@@ -366,6 +375,13 @@ const One = struct {
         switch (q.kind(parent)) {
             .foreign_mod => {
                 q.read(f.def, .shell);
+                if (o.e.signature) |bits| {
+                    const range = q.node(f.def).item_fn.effects;
+                    if (range.start != range.end) {
+                        bits.* |= (try mono.declaration(q, f.def, true)).allowed;
+                        return;
+                    }
+                }
                 return o.known(try dispatch.linkName(q, f.def));
             },
             .trait => {
@@ -456,22 +472,36 @@ const One = struct {
         try o.scan(&try glue.expand(o.a, ts, &o.solver, &body, if (given.len == 2) .shell else .whole), T.no_args);
     }
 
+    const Calls = struct {
+        one: *One,
+        args: T,
+
+        pub fn seed(c: Calls, effect: row.Effect) void {
+            c.one.e.signature.?.* |= row.bit(effect);
+        }
+
+        pub fn call(c: Calls, op: g.Operand) !void {
+            const o = c.one;
+            const callee = direct(o.e.ts, op) orelse return o.unknown();
+            try o.e.edges.append(o.e.a, @backingInt(try o.e.node(try o.instance(callee, c.args), o.env)));
+        }
+
+        pub fn drop(c: Calls, body: *const g.Body, x: @FieldType(g.Terminator, "drop")) !void {
+            const o = c.one;
+            const t = try o.instance(try g.placeType(o.e.ts, body.locals, body.projections, x.place), c.args);
+            try o.ended(t, if (x.shell) .shell else .whole);
+        }
+    };
+
     /// Lists what `body` calls and ends for `args`.
     fn scan(o: *One, body: *const g.Body, args: T) !void {
+        const calls: Calls = .{ .one = o, .args = args };
+        if (o.e.signature != null) return @import("../mono/effects/flow.zig").scan(o.a, body, calls);
         const ts = o.e.ts;
         const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };
         for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
-            inline .call, .tail_call => |x| {
-                const callee = direct(ts, x.callee) orelse {
-                    o.unknown();
-                    continue;
-                };
-                try o.e.edges.append(o.e.a, @backingInt(try o.e.node(try o.instance(callee, args), o.env)));
-            },
-            .drop => |x| {
-                const t = try o.instance(try g.placeType(ts, body.locals, body.projections, x.place), args);
-                try o.ended(t, if (x.shell) .shell else .whole);
-            },
+            inline .call, .tail_call => |x| try calls.call(x.callee),
+            .drop => |x| try calls.drop(body, x),
             .assert => |x| switch (x.message) {
                 .bounds, .div_by_zero, .rem_by_zero, .resumed => if (!try certain.holds(n, x)) {
                     o.rows.yes |= bit(.panics);
@@ -498,7 +528,10 @@ const One = struct {
 
     fn intrinsic(o: *One, rule: intrinsics.Rule, args: T) !void {
         switch (rule) {
-            .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .type_name, .code_of, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .barrier, .vendor, .distance, .raw_equal, .three_way, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {},
+            .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .type_name, .code_of, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .vendor, .distance, .raw_equal, .three_way => {},
+            .barrier, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {
+                if (o.e.signature) |bits| bits.* |= row.bit(.state);
+            },
             .valid => o.rows.yes |= bit(.panics),
             .abort => o.rows.yes |= bit(.abort),
             // Only a constant asks the evaluator for memory; a program that runs never does.

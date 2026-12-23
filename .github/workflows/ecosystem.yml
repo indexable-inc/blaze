@@ -10,7 +10,7 @@ on:
     tags: ['v*']
   pull_request:
     # It tests a published blaze, not the one of this tree, so only a change to its own projects says anything.
-    paths: ['ci/ecosystem.json', 'tools/dev/ecosystem.zig']
+    paths: ['.github/workflows/ecosystem.yml', 'ci/ecosystem.json', 'ci/ecosystem/**', 'tools/dev/ecosystem.zig']
   workflow_dispatch:
 
 permissions:
@@ -23,7 +23,6 @@ concurrency:
 jobs:
   ecosystem:
     runs-on: macos-15
-    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,3 +31,21 @@ jobs:
       - uses: ./.github/actions/zig
       - run: cd compiler && zig build dev
       - run: tools/bin/dev ecosystem
+
+  dependencies:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./
+        with:
+          cache: 'false'
+      - uses: ./.github/actions/zig
+      - id: setup
+        run: cd compiler && zig build dev
+      - name: Parse JSON5 in a build script (#4500)
+        run: tools/bin/dev ecosystem json5-build
+      - name: Serialize JSON in a test (#3251)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: tools/bin/dev ecosystem serde-json

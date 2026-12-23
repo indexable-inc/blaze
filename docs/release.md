@@ -4,16 +4,39 @@ summary: "Releases: the two workflows, what an archive holds, the R2 layout and 
 ---
 # Releases
 
-There are no channels: the newest release that installs everywhere is the one that everybody gets. Two workflows:
+The installer follows the newest release that installs everywhere. The Homebrew tap follows
+the reviewed formula. Two workflows publish and test the release archives.
 
 | workflow | does |
 |---|---|
-| `archive.yml` | builds an archive for each system, uses it as a new user does, and publishes nothing. Pull requests that touch a release run it too. |
+| `archive.yml` | builds an archive for each system, uses it as a new user does, and publishes nothing. It also runs on `main` when what a release ships changed. |
 | `release.yaml` | by hand, on `main`: runs `archive.yml`, signs the archives, publishes them to R2 and GitHub, runs `install.yml` for them, and then makes the version the latest. |
 
     gh workflow run release.yaml -f version=0.20261222.0
 
 A version is `0.YYYYMMDD.N`. A version once published never changes; a bad one gets a successor.
+
+## Updating the Homebrew tap
+
+After `latest` succeeds, download the run's `homebrew` artifact. Review its
+`blaze.rb` as a change to [Formula/blaze.rb](../Formula/blaze.rb) and land it by PR.
+The install workflow tests the proposed tap on Apple silicon. The tap updates when the
+PR merges. Never stamp the tap from a failed or prerelease build.
+
+To reproduce the change from the promoted manifest, run this from the checkout root.
+
+```sh
+(
+  set -eu
+  base=https://blaze-releases.ix.dev
+  version=$(curl -fsS "$base/channels/stable")
+  sums=$(mktemp)
+  trap 'rm -f "$sums"' EXIT
+  curl -fsS "$base/v$version/SHA256SUMS" > "$sums"
+  (cd compiler && zig build release -- formula "$version" "$sums" ../Formula/blaze.rb)
+  git diff -- Formula/blaze.rb
+)
+```
 
 ## What an archive holds
 
@@ -101,7 +124,8 @@ pinned checksum or the release's `SHA256SUMS`.
 
 ## Before a release
 
-`ci.yml` must pass on the commit. A version that fails `install.yml` is published but never becomes the
+`ci.yml` must pass on the commit. `main` tests only the newest commit of a queue, so take one that has a run,
+or start one with `gh workflow run ci.yml --ref main`. A version that fails `install.yml` is published but never becomes the
 latest: fix the cause and publish the next one. `ecosystem.yml` builds the projects in `ci/ecosystem.json`
 with the latest release every day.
 

@@ -1,0 +1,252 @@
+//! Show what the caller of an item gets, without checking unrelated bodies.
+const std = @import("std");
+const commands = @import("../project/commands.zig");
+const Crate = @import("../rust/names/crate.zig").Crate;
+const Worker = @import("../rust/session.zig").Database.Worker;
+const S = []const u8;
+const A = std.mem.Allocator;
+const W = std.Io.Writer;
+
+pub const usage = "blaze sig PATH [FILE.rs] [-p PKG] [--json]";
+
+const Options = struct {
+    path: S = "",
+    dir: S = ".",
+    member: ?S = null,
+    json: bool = false,
+
+    fn parse(args: []const S) ?Options {
+        var o: Options = .{};
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--json")) {
+                if (o.json) return null;
+                o.json = true;
+            } else if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--package")) {
+                i += 1;
+                if (i == args.len or o.member != null or args[i].len == 0 or args[i][0] == '-') return null;
+                o.member = args[i];
+            } else if (arg.len == 0 or arg[0] == '-') return null else if (std.mem.endsWith(u8, arg, ".rs")) {
+                if (!std.mem.eql(u8, o.dir, ".")) return null;
+                o.dir = arg;
+            } else if (o.path.len == 0) o.path = arg else return null;
+        }
+        if (o.path.len == 0 or (o.member != null and !std.mem.eql(u8, o.dir, "."))) return null;
+        return o;
+    }
+};
+
+pub fn run(a: A, io: std.Io, args: []const S, out: *W, err: *W) !u8 {
+    if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) {
+        try out.writeAll(usage ++ "\nShow a function's signature and effects or a type's fields and layout.\nQuote paths with spaces, such as 'Clone for Parser'. A ? marks unknown effects.\n");
+        return 0;
+    }
+    const o = Options.parse(args) orelse {
+        try err.writeAll("usage: " ++ usage ++ "\n");
+        return 2;
+    };
+    return execute(a, io, o, out, err);
+}
+
+fn execute(a: A, io: std.Io, o: Options, out: *W, err: *W) !u8 {
+    return commands.inspect(a, io, o.dir, o.member, err, Request{ .o = o, .out = out }) catch |failure| {
+        if (failure == error.OpaqueSignature) {
+            try err.print("cannot expand impl Trait in '{s}'. Write a named type or type parameter with bounds.\n", .{o.path});
+            return 2;
+        }
+        if (failure == error.OutOfMemory or failure == error.WriteFailed) return failure;
+        try err.print("cannot show '{s}' ({t}). Run blaze check {s} to check the declaration.\n", .{ o.path, failure, o.dir });
+        return 2;
+    };
+}
+
+const output = @import("sig_print.zig");
+const Record = output.Record;
+
+const Rows = @import("../project/rows.zig").Rows;
+
+pub fn collect(a: A, io: std.Io, path: S, err: *W, rows: *Rows) !u8 {
+    return commands.inspect(a, io, ".", null, err, Request{ .o = .{ .path = path }, .out = err, .rows = rows });
+}
+
+const Request = struct {
+    rows: ?*Rows = null,
+    o: Options,
+    out: *W,
+
+    pub fn write(r: Request, a: A, dir: S, roots: []const *const Crate, q: *Worker, err: *W) !u8 {
+        const found = try @import("sig_lookup.zig").find(a, q, roots, r.o.path, err);
+        if (found.len == 0) return 1;
+        const records = try a.alloc(Record, found.len);
+        for (found, records) |d, *rec| {
+            rec.* = try output.describe(a, dir, q, d);
+            if (r.rows) |rows| try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = rec.rust });
+        }
+        if (r.rows != null) return 0;
+        std.mem.sort(Record, records, {}, Record.before);
+        if (r.o.json) {
+            try r.out.writeAll(try std.json.Stringify.valueAlloc(a, .{ .items = records }, .{}));
+            try r.out.writeByte('\n');
+        } else for (records) |rec| try rec.print(r.out);
+        return 0;
+    }
+};
+
+test "rust.sig selects a member or one file" {
+    const t = std.testing;
+    try t.expectEqualDeep(Options{ .path = "total", .dir = "one.rs" }, Options.parse(&.{ "one.rs", "total" }).?);
+    try t.expectEqualDeep(Options{ .path = "Read for Parser", .member = "demo", .json = true }, Options.parse(&.{ "-p", "demo", "Read for Parser", "--json" }).?);
+    for ([_][]const S{ &.{}, &.{ "f", "g" }, &.{ "f", "-p" }, &.{ "f", "--json", "--json" }, &.{ "f", "a.rs", "-p", "x" } }) |args| try t.expect(Options.parse(args) == null);
+}
+
+const Golden = struct { path: S, expected: S, status: u8 = 0, json: bool = false };
+
+fn packageGoldens(edition: S, lib: S, parser: S, cases: []const Golden) !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = try std.fmt.allocPrint(a, "[package]\nname='demo'\nversion='1.0.0'\nedition='{s}'\n", .{edition}) });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data = lib });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/parser.rs", .data = parser });
+    for (cases) |case| {
+        var out: W.Allocating = .init(a);
+        var err: W.Allocating = .init(a);
+        errdefer std.debug.print("{s}{s}", .{ out.written(), err.written() });
+        try t.expectEqual(case.status, try execute(a, t.io, .{ .dir = root, .path = case.path, .member = "demo", .json = case.json }, &out.writer, &err.writer));
+        try t.expectEqualStrings(if (case.status == 0) case.expected else "", out.written());
+        try t.expectEqualStrings(if (case.status == 0) "" else case.expected, err.written());
+    }
+}
+
+test "rust.sig 2024 distinguishes trait declarations and implementations and names elisions" {
+    const method =
+        \\src/parser.rs:3
+        \\blaze  fn read(&self) -> u32 // effects: {}
+        \\rust   fn read<'a>(self: &'a Parser) -> u32
+        \\
+    ;
+    try packageGoldens("2024",
+        \\mod parser;
+        \\#[lang="sized"] pub trait Sized {}
+        \\pub trait Mark {}
+        \\pub fn keep<T>(x: &T) -> &T where T: Mark { x }
+        \\fn unrelated() -> u8 { false }
+        \\fn again() {}
+        \\fn forever() { loop {} }
+    ,
+        \\pub struct Parser;
+        \\pub trait Read { fn read(&self) -> u32; }
+        \\impl Read for Parser { fn read(&self) -> u32 { 1 } }
+        \\fn again() {}
+    , &.{
+        .{ .path = "keep", .expected =
+        \\src/lib.rs:4
+        \\blaze  pub fn keep<T>(x: &T) -> &T where T: Mark // effects: {}
+        \\rust   pub fn keep<'a, T>(x: &'a T) -> &'a T where T: Mark, T: Sized
+        \\
+        },
+        .{ .path = "parser::Read::read", .expected =
+        \\src/parser.rs:2
+        \\blaze  fn read(&self) -> u32 // effects: {?}
+        \\rust   fn read<'a>(self: &'a Self) -> u32
+        \\
+        },
+        .{ .path = "<Parser as Read>::read", .expected = method },
+        .{ .path = "Read for Parser", .expected = method },
+        .{ .path = "forever", .expected =
+        \\src/lib.rs:7
+        \\blaze  fn forever() // effects: {diverge, unbounded}
+        \\rust   fn forever()
+        \\
+        },
+        .{ .path = "again", .expected =
+        \\src/lib.rs:6
+        \\blaze  fn again() // effects: {}
+        \\rust   fn again()
+        \\src/parser.rs:4
+        \\blaze  fn again() // effects: {}
+        \\rust   fn again()
+        \\
+        },
+        .{ .path = "missing", .expected = "unknown item 'missing'\n", .status = 1 },
+    });
+}
+
+test "rust.sig 2026 keeps parameters by value and shows inferred effects" {
+    try packageGoldens("blaze-2026.11", "#[lang=\"sized\"] trait Sized {} #[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {} mod parser;",
+        \\struct Token;
+        \\fn pass(x: Token) -> Token { x }
+    , &.{.{ .path = "pass", .expected =
+        \\src/parser.rs:2
+        \\blaze  fn pass(x: Token) -> Token / {}
+        \\rust   fn pass(x: Token) -> Token
+        \\
+    }});
+}
+
+test "rust.sig 2027 expands modes and follows a borrow into a field" {
+    try packageGoldens("blaze-2027", "mod parser;",
+        \\pub struct Parser { text: &str }
+        \\impl Parser {
+        \\    pub fn word(mut self) -> &str from self.text { self.text }
+        \\}
+        \\fn total(items: [u32], mut n: u32, move x: u32) -> u32 { x }
+    , &.{
+        .{ .path = "parser::Parser::word", .expected =
+        \\src/parser.rs:3
+        \\blaze  fn word(mut self) -> &str from self.text / {}
+        \\rust   pub fn word<'a, 'b>(self: &'b mut Parser<'a>) -> &'a str
+        \\
+        },
+        .{ .path = "Parser", .expected =
+        \\src/parser.rs:1
+        \\rust   pub struct Parser<'a> { text: &'a str }
+        \\layout size 16, align 8
+        \\variance 'a covariant
+        \\
+        },
+        .{ .path = "Parser", .json = true, .expected =
+        \\{"items":[{"file":"src/parser.rs","line":1,"source":null,"rust":"pub struct Parser<'a> { text: &'a str }","effects":null,"layout":"size 16, align 8","variance":"'a covariant"}]}
+        \\
+        },
+        .{ .path = "total", .expected =
+        \\src/parser.rs:5
+        \\blaze  fn total(items: [u32], mut n: u32, move x: u32) -> u32 / {}
+        \\rust   fn total<'a, 'b>(items: &'a [u32], n: &'b mut u32, x: u32) -> u32
+        \\
+        },
+    });
+}
+
+test "rust.sig selects a workspace binary alongside its library and reads a standalone file" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['first','second']\n" });
+    inline for (.{ "first", "second" }) |member| {
+        try tmp.dir.createDirPath(t.io, member ++ "/src");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = member ++ "/Cargo.toml", .data = "[package]\nname='" ++ member ++ "'\nversion='1.0.0'\nedition='2024'\n" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = member ++ "/src/lib.rs", .data = "pub fn library() {}" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = member ++ "/src/main.rs", .data = "fn main() {}" });
+    }
+    var out: W.Allocating = .init(a);
+    var err: W.Allocating = .init(a);
+    errdefer std.debug.print("{s}{s}", .{ out.written(), err.written() });
+    try t.expectEqual(0, try execute(a, t.io, .{ .dir = root, .member = "second", .path = "main" }, &out.writer, &err.writer));
+    try t.expectEqualStrings("second/src/main.rs:1\nblaze  fn main() // effects: {}\nrust   fn main()\n", out.written());
+    out.clearRetainingCapacity();
+    const single = try std.fs.path.join(a, &.{ root, "first", "src", "main.rs" });
+    try t.expectEqual(0, try run(a, t.io, &.{ "main", single }, &out.writer, &err.writer));
+    try t.expectEqualStrings("main.rs:1\nblaze  fn main() // effects: {}\nrust   fn main()\n", out.written());
+    try t.expectEqualStrings("", err.written());
+}

@@ -262,6 +262,8 @@ pub const Watch = struct {
         .held = &held,
         .revealed = &revealed,
         .constant = real.constant,
+        .left = real.left,
+        .literal = real.literal,
         .judge = real.judge,
         .dismiss = real.dismiss,
         .keeps = real.keeps,
@@ -351,7 +353,7 @@ pub const Watch = struct {
                         if (b.unrolled != 0) return unknown;
                         try value(&w, a, b.outside());
                     },
-                    .fault => |f| try value(&w, a, f),
+                    .faults => |f| try value(&w, a, f),
                     .refused => |r| try value(&w, a, refusal(r)),
                 },
                 .graph => switch (@as(*const graphs.Graph, @ptrCast(@alignCast(answer.body))).*) {

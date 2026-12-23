@@ -261,6 +261,10 @@ pub fn Database(comptime Names: type) type {
             revealed: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
+            /// The value of a trait's constant that an impl leaves to the trait. `args` can name parameters of the body that has `bounds`.
+            left: *const fn (q: *Worker, d: Def, args: ty.Term, bounds: ty.Term) A.Error!query.Answer,
+            /// The panic message, if any, of a literal conversion.
+            literal: *const fn (*Worker, Def, ty.Term, ty.Term, ids.Symbol) anyerror!?ids.Symbol,
             /// Reports a constant or static without parameters that has no value.
             judge: *const fn (*Worker, Def) Error!void,
             /// Releases `instances` when no program above runs any more.
@@ -273,7 +277,7 @@ pub fn Database(comptime Names: type) type {
             const keeps_worker: Keeps = .{
                 // `Queue` in `mono/mod.zig` names those of `evaluator`.
                 .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent", "holding" },
-                .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_scratch", "cycles", "reads", "trail", "heard", "why" },
+                .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_memory", "cycles", "reads", "trail", "heard", "why" },
             };
             comptime {
                 keeps_worker.names(Q);
@@ -294,8 +298,8 @@ pub fn Database(comptime Names: type) type {
             projection: ?*const @import("paths.zig").Projection = null,
             /// Kept by `Above.constant` between constants.
             evaluator: ?*anyopaque = null,
-            /// Scratch of an evaluator that a type created. `body/stored.zig` frees it with `checker`.
-            evaluator_scratch: ?*std.heap.ArenaAllocator = null,
+            /// All that an evaluator which a type created keeps, and its scratch. `body/stored.zig` frees them with `checker`.
+            evaluator_memory: ?*[2]std.heap.ArenaAllocator = null,
             /// Kept by `Above.checked` between bodies.
             checker: ?*anyopaque = null,
             /// Cycles met so far. A failure that met one is not final.
@@ -331,7 +335,7 @@ pub fn Database(comptime Names: type) type {
                 q.lent = w;
                 return w;
             }
-            /// Hands the library's worker to the next program, with what it remembers.
+            /// Hands the library's worker to the next one that asks. `release` in `body/stored.zig` empties it before.
             pub fn giveBack(q: *Q) void {
                 const w = q.lent orelse return;
                 const base = q.db.base.?;
@@ -749,6 +753,9 @@ pub fn Database(comptime Names: type) type {
                 std.debug.assert(q.db.indexed);
                 q.sought(.own(k, sym));
                 return q.db.index.inherentItems(k, sym);
+            }
+            pub fn literal(q: *Q, adt_def: Def) Error!?Def {
+                return @import("literal.zig").lookup(q, adt_def);
             }
             pub fn traitsWithMember(q: *Q, sym: ids.Symbol) []const Def {
                 std.debug.assert(q.db.indexed);

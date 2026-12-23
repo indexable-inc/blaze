@@ -72,6 +72,12 @@ fn objectRegion(q: anytype, d: Def, n: Index, param: Def, prefix: []const ty.Arg
     return answer;
 }
 
+fn fieldContext(c: *const Context) bool {
+    var scope = c;
+    while (!scope.shut) scope = scope.around orelse return true;
+    return false;
+}
+
 pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, prefix: ty.List) Error!ty.List {
     const tr = &q.source(d).tree;
     const g = try q.generics(target);
@@ -131,7 +137,14 @@ pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, pref
             if (written) return q.fail(d, "E0747");
             // Only a type's own name may leave them out: what a trait's item borrows from is not to be seen there.
             if (q.kind(target) == .assoc_type) return q.fail(d, "E0107");
-            all[i] = .of(.region, try lo.hidden(q, d, c));
+            // A hidden region is explicit in fields, even when a sibling
+            // field already established the enclosing type's lifetime.
+            if (q.kind(d) == .field and fieldContext(c) and try @import("generics.zig").fieldOwner(q, d) != null) {
+                const message = try std.fmt.allocPrint(q.a, "missing lifetime in field, write `{s}<'_>`", .{q.text(q.name(target))});
+                defer q.a.free(message);
+                return q.fail(d, message);
+            }
+            all[i] = .of(.region, if (p.synthetic) try lo.lifetime(q, d, c, .none) else try lo.hidden(q, d, c));
             continue;
         }
         if (n == .none) {

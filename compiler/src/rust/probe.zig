@@ -169,7 +169,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
             },
             .edition => {
                 const ed = ids.Edition.fromString(value);
-                if (ed == .blaze or !eql(ed.name(), value)) return error.InvalidProbeEdition;
+                if (ed.isBlaze() or !eql(ed.name(), value)) return error.InvalidProbeEdition;
                 opts.edition = ed;
             },
             .target => {
@@ -431,7 +431,7 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
     }
     const checked = switch ((try body.stored.checked(q, d)).*) {
         .body => |*x| try x.open(mem, .judge),
-        .fault => |fault| {
+        .faults => |faults| for (faults) |fault| {
             // Codes from 60000 are rules of the blaze edition, which no probe selects.
             const real = switch (fault.code) {
                 .gap, .other, .wildcard_enum_arm, .write_the_type, .no_such_member => false,
@@ -439,8 +439,8 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
             };
             const word = if (fault.name == .empty) "" else root.symbols.get(fault.name);
             const reason = try std.fmt.allocPrint(mem, "{t} {s}", .{ fault.code, word });
-            return verdict.note(real, std.mem.trimEnd(u8, reason, " "), d, fault.origin.place, @backingInt(fault.origin.token));
-        },
+            try verdict.note(real, std.mem.trimEnd(u8, reason, " "), d, fault.origin.place, @backingInt(fault.origin.token));
+        } else return,
         .refused => |r| {
             try r.list(q);
             // `run` ends with every fault of the worker.

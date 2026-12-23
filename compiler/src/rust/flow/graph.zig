@@ -97,7 +97,8 @@ pub const Rvalue = union(enum) {
     ref: struct { region: Region, kind: BorrowKind, place: Place },
     raw_ref: struct { mutability: ty.Mutability, place: Place },
     thread_local: Def,
-    cast: struct { kind: CastKind, value: Operand, ty: ty.Ty },
+    /// `coerced`: lifetimes stay, which an `as` from one raw pointer to another lets go.
+    cast: struct { kind: CastKind, value: Operand, ty: ty.Ty, coerced: bool = false },
     /// Wraps. Shifts mask. Division and remainder were checked before.
     binary: struct { op: BinaryOp, lhs: Operand, rhs: Operand },
     /// `(result, overflowed)` for add, sub, mul, shl and shr.

@@ -56,6 +56,8 @@ pub const Options = struct {
     host: S,
     target: S,
     testing: bool = false,
+    /// Build the package in the selected directory even if it declares other default members.
+    single_package: bool = false,
     features: []const S = &.{},
     all_features: bool = false,
     default_features: bool = true,
@@ -72,6 +74,7 @@ pub const Options = struct {
     /// For the packages of Rust's library, which has none of the features that a user names.
     pub fn library(o: Options) Options {
         var x = o;
+        x.testing = false;
         x.features = &.{};
         x.all_features = false;
         x.default_features = true;

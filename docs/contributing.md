@@ -328,9 +328,9 @@ main with all the others, so:
 - **Work runs on the Mac**: builds, tests, smokes and benches, at most three heavy builds at
   once; no VM and no AWS host. Linux-only work runs in CI. Where neither can do something, stop
   and say what is missing (rule `work-on-the-mac`).
-- **Every command has a timeout** sized to its expected time, and on expiry the status or
-  stall line (`--status-every`, SIGINFO or SIGUSR1) is taken and quoted; a hang is a bug to
-  report, never waited out (rule `every-command-has-a-timeout`).
+- For reproducible checks, use a fixed seed and count logical steps. Report the seed, input and
+  consumed fuel on exhaustion. An interrupted run is incomplete. Collect progress or stacks to
+  diagnose stalls. Measure elapsed time separately in benchmarks.
 - **Lanes write; the main agent compiles.** A lane writes in the one integration directory, in
   new files or one area's files no other lane touches, with the edit tools or `ast-grep` and
   never a heredoc, `sed` or a script (rule `edit-rust-by-syntax`), and commits its own piece;
@@ -354,8 +354,9 @@ Commit the work on a branch, write the pull request's text to a file, and run
     export PATH=$PWD/tools/bin:$PATH      # `zig build dev` in compiler/ builds the tools there
     dev land "What the change does" body.md
 
-It rebases onto main, runs the compiler's gate when `compiler/` changed, pushes, opens the pull
-request and squash-merges it. It stops at the first failure.
+It merges main in, runs `zig build quick` when `compiler/` or `tools/` changed, pushes, opens the pull
+request and squash-merges it. It stops at the first failure and starts over when main moved. All tests
+run on main afterwards ([CI](harness.md#ci)), so run those of what you changed yourself.
 
 - Land each fix as soon as it passes. A small branch does not conflict; a batch does.
 - The body says what changed, what you ran, and what you did not run.

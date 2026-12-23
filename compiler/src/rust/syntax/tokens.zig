@@ -248,6 +248,17 @@ pub const Tokens = struct {
         };
     }
 
+    /// For the one-byte markers `?` and `f` with a following token.
+    /// Macro templates retain punctuation joints even when spacing is lost.
+    pub fn touchesNext(self: *const Tokens, pos: u32) bool {
+        if (self.origin != .file) {
+            const o = self.origin.at(pos);
+            return o.spacing == .joined or (self.tags[pos] == .question and o.joint);
+        }
+        const offsets = self.starts orelse return false;
+        return offsets.at(pos + 1) -% offsets.at(pos) == 1;
+    }
+
     pub fn editionAt(self: *const Tokens, token: u32) ids.Edition {
         return switch (self.origin) {
             .file => self.edition,

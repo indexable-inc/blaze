@@ -13,7 +13,7 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Does it typecheck? | `zig build check` |
 | Link the correctness suite without running it | `zig build test-link -Dtarget=x86_64-windows-gnu` |
 | Test one topic | `zig build test -Dfilter=<topic> --summary all` |
-| Before a pull request | `zig build gate` |
+| Before a pull request | `zig build quick`; `main` runs `zig build test` afterwards |
 | After changing `codegen/` or hardware kernels | `zig build test-bench` |
 | Try it on a project | `zig build run -- check <dir>` |
 | Compile one file to a program | `zig build run -- mono <file.rs> -o <out>` |
@@ -21,12 +21,14 @@ Use Zig 0.17.1. The build refuses other versions and says where to look.
 | Files no program or suite imports | `dev reach` |
 | Files only the suites import | `dev reach main.zig ladder_main.zig` |
 
-`test_runner.zig` runs tests in parallel worker processes, slowest first, and prints the count, the
-total time and the slowest five. `BLAZE_TEST_JOBS` sets the workers and `BLAZE_TEST_LIMIT` the seconds
-one test may take. Tests must not depend on order. Never assert on elapsed time in `test`: assert the
-cause (a cache hit, a count, an outcome) and measure in `test-bench`, which runs one test at a time.
+`test_runner.zig` reports results in declaration order across parallel workers (`BLAZE_TEST_JOBS`).
+Tests must be independent. Bound loops by input size or charge fuel for each step. Assert outcomes,
+cache hits or work counts. Measure speed in `test-bench`. Native Zig has no instruction meter, so a
+deadlock needs external cancellation. An interrupted run has no test verdict.
 
-The runner prints each skipped test by name.
+The runner prints each skipped test by name. Both randomized edit suites default to 160 edits
+with seed 1. Set `BLAZE_EDIT_FUEL` and `BLAZE_SEED` to replay a run. On Mac, `dev fast random 160 1`
+runs the reuse suite. Append package directories to attempt that many edits per package.
 
 A filter that names no test fails the run. The count includes about 30 unnamed import tests. A new file
 with tests needs its line in `src/all_tests.zig` (the test there prints the missing line) or
@@ -118,3 +120,13 @@ A compiler bug on a large project can consume all memory on the machine in under
 Cap memory and time on the first run of any new project.
 
 Before a new experiment, search the recorded facts and dead ends: `rg -i <topic> agents/kb/`.
+
+Set `BLAZE_TIMES=1 BLAZE_JOBS=3` on `blaze world` or `blaze test` to print microseconds to stderr.
+Package parse and names are part of read. World includes the outline, facts and digests inside check.
+Read and parse lines are per file and can overlap. Types and flow sum worker times.
+Lower includes preparation, monomorphization, saving and test footprints. Compare native hits
+with the function count after an edit. Main excludes process startup and teardown.
+
+For `zig build test -j3 -Dfilter='rust.check tests run again'` on macOS, set `BLAZE_STD` to
+the unpacked library named by `src/store/pins.zig` and unset `RUST_BACKTRACE`,
+`RUST_LIB_BACKTRACE` and `RUST_TEST_THREADS`. Otherwise the rerun checks can skip.

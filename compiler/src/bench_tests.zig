@@ -1,5 +1,6 @@
 //! Hardware microbenchmarks and load-sensitive performance thresholds.
 comptime {
+    _ = @import("accel/m5_alien.zig");
     _ = @import("codegen/sfi/pmull_sfi_tests.zig");
     _ = @import("codegen/neon_kernels.zig");
 }

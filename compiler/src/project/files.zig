@@ -52,6 +52,8 @@ pub const Reader = struct {
     }
 
     pub fn bytes(self: Reader, a: A, file: []const u8) ![]const u8 {
+        const timer = @import("../accel/platform.zig").Timer.start();
+        defer timer.report("read");
         try self.named(a, file);
         const cwd = Io.Dir.cwd();
         // Opening something else can wait for ever.
@@ -87,7 +89,13 @@ pub const Reader = struct {
 
 /// Reads a source once more, to show a part of it. Its crate was built from a file that `Reader.read` had allowed.
 pub fn again(a: A, file: S) anyerror!S {
-    const self: Reader = .{ .io = Io.Threaded.global_single_threaded.io(), .roots = &.{path.dirname(file) orelse return error.InvalidPath} };
+    const io = Io.Threaded.global_single_threaded.io();
+    // `#[path = "../x.rs"]` leaves `..` in the path, and a folder on the way can be a link.
+    const clean = try path.resolveAlloc(a, &.{file});
+    defer a.free(clean);
+    const real = try Io.Dir.cwd().realPathFileAlloc(io, file, a);
+    defer a.free(real);
+    const self: Reader = .{ .io = io, .roots = &.{ path.dirname(clean) orelse return error.InvalidPath, path.dirname(real) orelse return error.InvalidPath } };
     return self.bytes(a, file);
 }
 
@@ -358,6 +366,25 @@ test "rust.names reads only below the given roots" {
     try t.expectEqualStrings("mod a;", try Reader.read(a, try path.join(a, &.{ base, "lib.rs" })));
     try t.expectError(error.OutsideSourceRoot, Reader.read(a, try path.join(a, &.{ base, "..", "outside" })));
     try t.expectError(error.FileNotFound, Reader.read(a, try path.join(a, &.{ base, "missing.rs" })));
+}
+
+test "rust.names a source is read again by any path that led to it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "src/deep");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/x.rs", .data = "mod a;" });
+    try tmp.dir.symLink(t.io, "src", "link", .{ .is_directory = true });
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(base);
+    for ([_]S{ "src/x.rs", "src/deep/../x.rs", "link/x.rs", "link/deep/../x.rs" }) |file| {
+        const full = try path.join(t.allocator, &.{ base, file });
+        defer t.allocator.free(full);
+        const text = try again(t.allocator, full);
+        defer t.allocator.free(text);
+        try t.expectEqualStrings("mod a;", text);
+    }
 }
 
 test "rust.check reading directories tells the same changes as a look at each file" {

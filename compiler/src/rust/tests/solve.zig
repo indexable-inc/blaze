@@ -2139,6 +2139,21 @@ test "rust.body a raw pointer cast keeps the metadata of an associated type" {
     try t.end();
 }
 
+test "rust.body a raw pointer to one object becomes a pointer to another with the same method table" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} auto trait Sn{} auto trait Sy{} trait Q{} trait R:Sn{} trait G<T>{} trait U:Q{} struct W<T:?Z>(T); #[lang=\"unsize\"] trait Un<T:?Z>{}" };
+    t.row("fn f(x:*mut (dyn Sn))->*const (dyn Sy){x as _}", null);
+    t.row("fn f(x:*mut (dyn Q+Sn))->*mut W<dyn Q>{x as _}", null);
+    t.row("fn f(x:*mut (dyn Q+Sn))->*mut W<dyn Sn>{x as _}", .invalid_cast);
+    t.row("fn f(x:*mut dyn Q)->*mut (dyn Q+Sn){x as _}", .added_auto_trait);
+    t.row("fn f(x:*mut dyn Q)->*mut W<dyn Q+Sn>{x as _}", .added_auto_trait);
+    t.row("fn f(x:*mut dyn R)->*mut (dyn R+Sn){x as _}", null);
+    t.row("fn f(x:*mut dyn Q)->*mut dyn R{x as _}", .invalid_cast);
+    t.row("fn f(x:*const dyn G<u8>)->*const dyn G<u16>{x as _}", .invalid_cast);
+    t.row("fn f(x:*const dyn U)->*const W<dyn Q>{x as _}", .invalid_cast);
+    t.row("fn f(x:*const (dyn Sn+Sy))->*const dyn Q{x as _}", .invalid_cast);
+    try t.end();
+}
+
 test "rust.body a deref follows a type whose field is solved late, and an enum has no field" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} struct S{d:u8} enum E{A{d:u16},B(S)} impl D for E{type Target=S; fn deref(&self)->&S{loop{}}} enum F{A{d:u16}}" };
     t.row("fn f(e:E)->u8{e.d}", null);
@@ -2660,4 +2675,16 @@ test "rust.types.solve a refutation that runs out takes steps in proportion to t
 test "rust.body a bound without variables that rests on itself is not taken apart" {
     const decl = " #[lang=\"sized\"] trait Sized{} trait T<R>:Sized{type P:T<R,P=Self>;} trait I<L:T<R>,R>:T<R,P=<L::P as T<R>>::P>{} impl<L,R> I<L,R> for R where L:T<R>,R:T<R,P=<L::P as T<R>>::P>{} impl<L,R> T<R> for L where L:T<R>,R:I<L,R>{type P=R;} fn t<L:T<R>,R>(r:L)-><L::P as T<R>>::P{loop{}}";
     try std.testing.expectEqual(.endless_goal, try check("fn f(){let s:u16=t::<_,u16>(1u8);}" ++ decl));
+}
+
+test "rust.types.solve text and format call the same non-const function" {
+    const header =
+        \\#[rustc_diagnostic_item="format_macro"]
+        \\macro_rules! format { ($fmt:literal) => { allocate() } }
+        \\const fn f()->u8 {
+    ;
+    const tail = "} fn allocate()->u8{1} #[lang=\"sized\"] trait Sized{}";
+    try std.testing.expectEqual(.not_const, try checkIn(.blaze2027, header ++ "f\"text\"" ++ tail));
+    for ([_]Edition{ .rust2024, .blaze, .blaze2027 }) |edition|
+        try std.testing.expectEqual(.not_const, try checkIn(edition, header ++ "format!(\"text\")" ++ tail));
 }

@@ -46,10 +46,9 @@ A crate's edition picks the language it is written in. There are two kinds, with
 - **Do not split a feature without a reason.** One that cannot change valid Rust may work in every
   edition. One that is only good as a default, or needs syntax Rust has taken, belongs to Blaze.
 
-Borrowing is the clearest example. Rust makes the caller build a reference with `&` or `&mut`. A
-Blaze edition may let the signature say whether a function looks at a value, changes it or keeps
-it. A Rust crate still sees ordinary references. See [the edition](plan/design/edition.md) for
-what is planned and what is built.
+In [`blaze-2027`](plan/design/look-change-keep.md), `add(mut cart, move item)` lets
+`add` change the cart and keep the item. A Rust caller writes `add(&mut cart, item)`.
+Both calls have the same effect. A crate on `blaze-2026.11` keeps the Rust spelling.
 
 *Rules out:* "Rust does it this way" as a reason inside a Blaze edition, and a change to a Rust
 edition's meaning because the new meaning is nicer.
@@ -60,11 +59,11 @@ Judge a language feature by the mistakes it prevents and by how much else must b
 the code. Do not judge it by the number of characters.
 
 - **A signature tells the truth.** If a function allocates, reads a file or checks the clock, it
-  takes that power as an argument. If it can panic or block, its type says so.
-- **Write what you decide. Ask for the rest.** Source holds the author's choices. What the
-  compiler can work out, such as a type or an effect, may be left out, in a `pub` function
-  as in a private one. It must then be there to ask for: as an inlay hint in an editor, and as
-  the full signature from one command. Left out is fine. Unknowable is not.
+  takes that power as an argument. If it can panic or block, its signature says so, written or shown on request.
+- The compiler may infer types and effects in both public and private functions.
+  Show what it inferred in the editor and with [`blaze sig PATH`](plan/design/look-change-keep.md#7-blaze-sig).
+  The command should show the effects and the full Rust signature, including references,
+  lifetimes and bounds.
 - **Types carry the facts.** Prefer `ByteLen` to `u64`, a named choice to a `bool`, and
   `usize is 1..` to a comment saying "never zero".
 - **Obligations cannot be forgotten.** A value that must be closed, committed or freed is an
@@ -148,6 +147,26 @@ Many agents will work on one program at the same time, each with a small and tem
   the whole once.
 - If the same mistake could happen again, change the tool or the type so that it cannot. A written
   rule is the last choice, because someone has to remember to read it.
+
+## 10. Design the language for models
+
+Models write and read almost all Blaze code. A person's comfort at a keyboard, how code looks and
+what an editor can complete are no arguments for a design. These are, the strongest first:
+
+1. **Wrong code does not compile.** A model's mistakes look right, so reading does not find them.
+2. **It is spelled the way models already write.** They have read a great deal of Rust and Python.
+   A new spelling costs an error now and then, for ever, so it must earn more than that.
+3. **There is one way to say a thing.** A choice that means nothing still has to be made each time,
+   and then read as if it meant something.
+4. **It can be written forward.** A model writes from left to right and does not go back. What
+   decides the meaning comes first: the value before the method, as in `ls("src").where(..)`.
+5. **What is left out can be asked for.** Infer it, and let one short query print it in full.
+6. **One run tells all.** Every error at once, each with its place and the exact edit that fixes
+   it. A round trip costs more than a longer answer.
+7. **What is common is short.** Count tokens, not characters, and count those of the retries.
+
+*Rules out:* two spellings for one meaning, punctuation that needs the rest of the line to be
+understood, and an error that says what is wrong but not what to write.
 
 ## When these conflict
 

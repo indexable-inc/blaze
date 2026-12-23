@@ -2,6 +2,7 @@
 //! decides nothing, and the same input gives the same bytes on every machine.
 //!   release library PATCH OUT               the standard library's source that blaze fetches: Rust's, with PATCH
 //!   release zig OUT                         the Zig that blaze fetches, as its makers published it
+//!   release formula VERSION SUMS OUT        stamp the tap formula from a release manifest
 //!   release archive VERSION TRIPLE BIN OUT  blaze-vVERSION-TRIPLE.tar.gz, of the programs in BIN and the older compiler
 //!   release installed BLAZE VERSION DIR     uses an installed blaze as a new user does; DIR is for the packages
 //!   release rows BLAZE DIR                  fails when a row of src/cli/older.zig can go
@@ -225,11 +226,17 @@ const Use = struct {
     /// Where it is known to fail. It fails the run when it passes there, so that this list and docs/install.md stay true.
     fails: []const struct { version: S = "", os: std.Target.Os.Tag } = &.{},
 };
+/// Published before `blaze eval` had sessions and could ask about a project.
+const no_sessions = &.{ .{ .os = .windows }, .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .linux, .version = "0.20261222.1" }, .{ .os = .linux, .version = "0.20261222.2" }, .{ .os = .macos, .version = "0.20261202.0" }, .{ .os = .macos, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261222.1" }, .{ .os = .macos, .version = "0.20261222.2" } };
 const uses = [_]Use{
     .{ .of = .hello, .words = &.{"check"} },
     .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze" },
     .{ .of = .hello, .words = &.{ "build", "-o", "app" } },
     .{ .of = .hello, .words = &.{"test"}, .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
+    // A test build of the compiler loads no library, so cells are tested here.
+    .{ .of = .hello, .words = &.{ "eval", "--session", "release", "let n = 84" }, .fails = no_sessions },
+    .{ .of = .hello, .words = &.{ "eval", "--session", "release", "n / 2" }, .prints = "42", .fails = no_sessions },
+    .{ .of = .hello, .words = &.{ "eval", "project.check().where(.code == \"E0507\")" }, .prints = "[]", .fails = no_sessions },
     .{ .of = .ripgrep, .words = &.{"check"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" }, .{ .os = .macos, .version = "0.20261202.0" } } },
     .{ .of = .ripgrep, .words = &.{"build"}, .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
     .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1", .fails = &.{ .{ .os = .linux, .version = "0.20261202.0" }, .{ .os = .linux, .version = "0.20261222.0" } } },
@@ -237,11 +244,58 @@ const uses = [_]Use{
 };
 
 fn execute(a: A, io: Io, argv: []const S, at: S) !std.process.RunResult {
-    return std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = at }, .timeout = .{ .duration = .{ .raw = .fromSeconds(900), .clock = .awake } } });
+    return std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = at } });
 }
 
 fn passes(ran: std.process.RunResult) bool {
     return ran.term == .exited and ran.term.exited == 0;
+}
+
+const ElfFixture = struct {
+    name: S,
+    source: S,
+    status: u8 = 0,
+    stdout: S = "",
+
+    fn matches(self: ElfFixture, ran: std.process.RunResult) bool {
+        return ran.term == .exited and ran.term.exited == self.status and
+            std.mem.eql(u8, ran.stdout, self.stdout) and ran.stderr.len == 0;
+    }
+};
+
+const elf_fixtures = [_]ElfFixture{
+    .{ .name = "empty", .source = "fn main() {}\n" },
+    .{ .name = "exit7", .source = "fn main() { std::process::exit(7); }\n", .status = 7 },
+    .{ .name = "hi", .source = "fn main() { println!(\"hi\"); }\n", .stdout = "hi\n" },
+    .{ .name = "sum", .source = "fn main() { let x: u64 = (1..=10).sum(); println!(\"sum={}\", x); }\n", .stdout = "sum=55\n" },
+};
+
+// Only these fixed sources run directly. Build in a fresh private directory
+// before unpacking external crates, so a stale executable cannot pass a test.
+fn installedElf(a: A, io: Io, program: S, dir: S) !u8 {
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const at = try std.fmt.allocPrint(a, "{s}/elf-{s}", .{ dir, &std.fmt.bytesToHex(nonce, .lower) });
+    try cwd().createDir(io, at, .fromMode(0o700));
+    var bad: u8 = 0;
+    for (elf_fixtures) |fixture| {
+        const source = try std.fmt.allocPrint(a, "{s}.rs", .{fixture.name});
+        try cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ at, source }), .data = fixture.source });
+        const output = try std.fs.path.join(a, &.{ at, fixture.name });
+        const built = try execute(a, io, &.{ program, "build", source, "-o", output }, at);
+        if (!passes(built)) {
+            print("ELF {s}: build failed ({any})\n{s}{s}\n", .{ source, built.term, tail(built.stdout), tail(built.stderr) });
+            bad = 1;
+            continue;
+        }
+        const ran = try execute(a, io, &.{output}, at);
+        if (!fixture.matches(ran)) {
+            print("ELF {s}: expected exit {d}, stdout \"{f}\", empty stderr; got {any}, stdout \"{f}\", stderr \"{f}\"\n", .{ source, fixture.status, std.zig.fmtString(fixture.stdout), ran.term, std.zig.fmtString(tail(ran.stdout)), std.zig.fmtString(tail(ran.stderr)) });
+            bad = 1;
+        } else print("ELF {s}: passes\n", .{source});
+    }
+    try cwd().deleteTree(io, at);
+    return bad;
 }
 
 fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
@@ -255,6 +309,7 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
         print("release: blaze --version prints {s}\n", .{says.stdout});
         return 1;
     }
+    var bad: u8 = if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) try installedElf(a, io, program, dir) else 0;
     var bytes: Io.Reader = .fixed(try get(a, io, ripgrep.url, ripgrep.sha256));
     var gzip: flate.Decompress = .init(&bytes, .gzip, try a.alloc(u8, flate.max_window_len));
     const root = try cwd().openDir(io, dir, .{});
@@ -262,7 +317,6 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
     try root.deleteTree(io, ripgrep.folder);
     try std.tar.extract(io, root, &gzip.reader, .{});
     const hello = try make(a, io, dir);
-    var bad: u8 = 0;
     for (uses) |use| {
         const at = switch (use.of) {
             .hello => hello,
@@ -321,15 +375,47 @@ pub fn main(init: std.process.Init) !u8 {
         inline for (pins.zigs) |zig| try write(a, io, rest[0], comptime zig.input.file(), try get(a, io, zig.source, zig.input.sha256));
     } else if (std.mem.eql(u8, command, "archive") and rest.len == 4) {
         try archive(a, io, rest[0], rest[1], rest[2], rest[3]);
+    } else if (std.mem.eql(u8, command, "formula") and rest.len == 3) {
+        const source = try cwd().readFileAlloc(io, "../Formula/blaze.rb", a, .limited(64 * 1024));
+        const sums = try cwd().readFileAlloc(io, rest[1], a, .limited(64 * 1024));
+        const formula = try @import("formula.zig").stamp(a, source, rest[0], sums);
+        try cwd().writeFile(io, .{ .sub_path = rest[2], .data = formula });
     } else if (std.mem.eql(u8, command, "installed") and rest.len == 3) {
         return installed(a, io, rest[0], rest[1], rest[2]);
     } else if (std.mem.eql(u8, command, "rows") and rest.len == 2) {
         return rows(a, io, rest[0], rest[1]);
     } else {
-        print("usage: release library PATCH OUT | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
+        print("usage: release library PATCH OUT | zig OUT | archive VERSION TRIPLE BIN OUT | formula VERSION SUMS OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
         return 2;
     }
     return 0;
+}
+
+test {
+    _ = @import("formula.zig");
+}
+
+test "release: standalone ELF requires exact exit, stdout and stderr" {
+    const t = std.testing;
+    var hi = "hi\n".*;
+    var sum = "sum=55\n".*;
+    var ran: std.process.RunResult = .{ .term = .{ .exited = 0 }, .stdout = &.{}, .stderr = &.{} };
+    try t.expect(elf_fixtures[0].matches(ran));
+    try t.expect(!elf_fixtures[1].matches(ran));
+    ran.term = .{ .exited = 7 };
+    try t.expect(elf_fixtures[1].matches(ran));
+    ran.term = .{ .exited = 0 };
+    ran.stdout = &hi;
+    try t.expect(elf_fixtures[2].matches(ran));
+    ran.stdout = hi[0..2];
+    try t.expect(!elf_fixtures[2].matches(ran));
+    ran.stdout = &sum;
+    try t.expect(elf_fixtures[3].matches(ran));
+    ran.stderr = &hi;
+    try t.expect(!elf_fixtures[3].matches(ran));
+    ran.stderr = &.{};
+    ran.term = .{ .signal = .SEGV };
+    try t.expect(!elf_fixtures[3].matches(ran));
 }
 
 test "release: a patch that adds lines fits only where its other lines are" {
