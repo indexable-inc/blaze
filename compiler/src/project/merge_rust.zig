@@ -103,12 +103,14 @@ const Reader = struct {
         var lo = r.boundary(if (list.len == 0) stop else r.first(list[0]));
         p.begin = lo - offset;
         p.ordered = ordered;
-        p.separator = if (comma) "," else "";
         for (list, 0..) |n, i| {
             const next = if (i + 1 < list.len) r.first(list[i + 1]) else stop;
             const hi = r.boundary(next);
             const end = next - @as(usize, @intFromBool(comma and r.tokens.tags[next - 1] == .comma));
             children[i] = try r.child(n, lo, hi, end);
+            // A trailing comment hides an existing comma from a byte suffix
+            // check. Only the final child can need one on a later append.
+            if (comma and next == stop and end == next) children[i].terminator = ",";
             lo = hi;
         }
         p.end = lo - offset;
@@ -215,9 +217,13 @@ const Reader = struct {
             if (r.tokens.tags[i] != .kw_match) continue;
             const n = r.matches.get(i) orelse continue;
             const arms = r.tree.list(r.tree.as(.expr_match, n).arms);
-            if (arms.len == 0) continue;
-            var open = r.first(arms[0]);
-            while (open > i and r.tokens.tags[open] != .l_brace) open -= 1;
+            var open = if (arms.len == 0) i + 1 else r.first(arms[0]);
+            if (arms.len == 0) {
+                while (open < end and r.tokens.tags[open] != .l_brace) open += 1;
+                if (open == end or open + 1 >= end or r.tokens.tags[open + 1] != .r_brace) continue;
+            } else {
+                while (open > i and r.tokens.tags[open] != .l_brace) open -= 1;
+            }
             if (open == i) continue;
             const close = r.closing(open, end);
             if (close >= end) continue;
@@ -281,12 +287,15 @@ test "merge Rust and Blaze fields, variants, methods and arms according to order
         const ours = "struct S{x:u8,y:u8,}";
         const theirs = "struct S{x:u8,z:u8,}";
         try check(path, base, ours, theirs, "struct S{x:u8,y:u8,z:u8,}");
+        const fields = "struct S{\nx:u8, // x\n";
+        try check(path, fields ++ "}", fields ++ "y:u8,\n}", fields ++ "z:u8,\n}", fields ++ "y:u8,\nz:u8,\n}");
         const repr = "#[repr(C)]\n";
         try check(path, repr ++ base, repr ++ ours, repr ++ theirs, null);
         try check(path, "enum E{A,}", "enum E{A,B,}", "enum E{A,C,}", null);
         try check(path, "enum E{A=0,}", "enum E{A=0,B=1,}", "enum E{A=0,C=2,}", "enum E{A=0,B=1,C=2,}");
         try check(path, "impl T for X{}", "impl T for X{fn f(){}}", "impl T for X{fn g(){}}", "impl T for X{fn f(){}fn g(){}}");
         const m = "fn f(){match x {0=>0,";
+        try check(path, "fn f(){match x {}}", "fn f(){match x {1=>1,}}", "fn f(){match x {2=>2,}}", "fn f(){match x {1=>1,2=>2,}}");
         try check(path, m ++ "}}", m ++ "1=>1,}}", m ++ "2=>2,}}", m ++ "1=>1,2=>2,}}");
         try check(path, m ++ "}}", m ++ "_=>1,}}", m ++ "2=>2,}}", null);
     }
