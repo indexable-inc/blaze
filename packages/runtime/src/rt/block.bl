@@ -453,7 +453,7 @@ mod tests {
         let path = super::super::std::env::var("PATH").expect("a test runs with PATH set");
         let found = block.env.iter().find_map(|it| it.to_bytes().strip_prefix(b"PATH=")).expect("PATH in the block");
         assert_eq!(found, path.as_bytes());
-        let env = crate::env::Env::new(crate::io::Vars::process(block), crate::Plant::None);
+        let env = crate::env::Env::new(crate::io::Vars::process(block), crate::env::Plant::None);
         let name = crate::env::VarName::new("PATH").expect("a name");
         assert_eq!(env.get(&name), Ok(Some(path.as_str())), "`Env` finds it by a scan of the block");
         let args = crate::args::Args::from_list(crate::io::ArgList::process(block));

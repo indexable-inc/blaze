@@ -43,7 +43,6 @@ use blaze_stop::Stopped;
 use blaze_stop::Unfinished;
 use blaze_path::Path;
 use crate::{
-    Plant,
     cx::Cx,
     env::{Env, NotAllowed, VarName},
     io::{Ends, Io},
@@ -268,12 +267,9 @@ impl Net {
         Net { io, connect: Allowed::Any, listen: Allowed::Any, bind: Allowed::Any, budget: None }
     }
 
-    /// The world it is in.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    pub(crate) fn io(&self) -> &Io {
-        &self.io
+    /// Read a simulated control without exposing the network’s world.
+    pub(crate) fn control<T: Copy + Default + 'static>(&self) -> T {
+        self.io.control()
     }
 
     /// Name lookup alone, for the hosts this may connect to: for code that should resolve and
@@ -462,8 +458,8 @@ impl Listener {
     /// The next connection made to it: finished with [`Conn::finish`].
     #[track_caller]
     pub fn accept(&mut self, cx: &Cx) -> Result<Conn, NetError> {
-        let done = cx
-            .wait(&self.listening.io, self.listening.tag, Ends::Stream)
+        let done = self.listening.io
+            .wait(cx, self.listening.tag, Ends::Stream)
             .map_err(|stopped| error(NetOp::Accept, &self.at, NetKind::Stopped(stopped)))?;
         self.accept_done(done)
     }
@@ -502,7 +498,7 @@ impl Listener {
         let most = io.limits().close_most;
         let mut accepted = 0usize;
         loop {
-            let done = match cx.wait(&io, tag, Ends::Stream) {
+            let done = match io.wait(cx, tag, Ends::Stream) {
                 Ok(done) => done,
                 Err(stopped) => {
                     io.forget(tag, Ends::Stream);
@@ -647,7 +643,7 @@ impl Conn {
         let peer = &self.peer;
         let asked = Cast::<usize, u64>::widen(from.len());
         // The planted bug of the budget tests: the limit is looked at once the bytes are gone.
-        let after = self.link.io.plant() == Plant::BudgetCheckedAfter;
+        let after = self.link.io.control::<Plant>() == Plant::BudgetCheckedAfter;
         let budget = self.budget.as_deref();
         let short = match budget {
             Some(budget) if !after => budget.take(asked).err(),
@@ -682,7 +678,7 @@ impl Conn {
         let total = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len()))
             .ok_or_else(|| out_of_memory(usize::MAX))?;
         let asked = Cast::<usize, u64>::widen(total);
-        let after = self.link.io.plant() == Plant::BudgetCheckedAfter;
+        let after = self.link.io.control::<Plant>() == Plant::BudgetCheckedAfter;
         let budget = self.budget.as_deref();
         if let Some(budget) = budget.filter(|_| !after) {
             budget.take(asked).map_err(|short| error(NetOp::Send, &self.peer, NetKind::OverLimit(short)))?;
@@ -865,4 +861,16 @@ impl crate::io::WriteAll for &Conn {
     fn flush_held(&mut self, _cx: &Cx) -> Result<(), NetError> {
         Ok(())
     }
+}
+
+/// Internal simulation control. A test disables a safeguard to check its oracle.
+/// Outside tests the driver always uses [`Plant::None`].
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the planted bugs are made by the tests only"))]
+#[cfg_attr(not(test), expect(blaze::unwired, reason = "wired: a planted-bug control only its tests make"))]
+pub(crate) enum Plant {
+    #[default]
+    None,
+    /// The byte limit is checked after the transfer.
+    BudgetCheckedAfter,
 }

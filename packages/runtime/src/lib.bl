@@ -312,17 +312,12 @@ pub use blaze_core::wait::Deadline;
 
 /// Internal simulation control. A test disables a safeguard to check its oracle.
 /// Outside tests the driver always uses [`Plant::None`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(not(test), expect(dead_code, reason = "the planted bugs are made by the tests only"))]
 #[cfg_attr(not(test), expect(blaze::unwired, reason = "wired: a planted-bug control only its tests make"))]
-pub enum Plant {
+pub(crate) enum Plant {
+    #[default]
     None,
-    /// `Dir::subdir` keeps its parent's base: a narrowed directory reaches its parent.
-    SubdirKeepsParent,
-    /// `Dir::open` of a missing file makes it, through a read-only directory too.
-    OpenCreates,
-    /// A path's `..` is let in and resolved by text after the join, as `a/../../x`.
-    LexicalParent,
     /// A wait polls with no deadline, so it ends when its effect does.
     WaitIgnoresDeadline,
     /// `Cx::until` takes the deadline it is given, later than its parent's or not.
@@ -331,40 +326,12 @@ pub enum Plant {
     WaitIgnoresCancel,
     /// An arena is made with no limit of its own.
     ArenaUnlimited,
-    /// `File::flush` says it flushed without asking the driver.
-    SyncSkipped,
-    /// `Env::only` replaces what is allowed rather than narrowing it.
-    EnvOnlyReplaces,
     /// `Pending::cancel` returns without waiting for its op to end.
     CancelSkipsWait,
-    /// `File::close_synced` says it closed without flushing.
-    CloseSkipsSync,
     /// `Scope::join` returns `Ok` though a task failed.
     JoinDropsFailure,
     /// Every root accessor of `Io` hands its capability out, offered or not.
     OffersIgnored,
-    /// A narrowing of the capabilities on `narrow::Allowed` (`Keys::only`, `Opener::only`, ...)
-    /// and of `Location` and `Clipboard` gives what was asked for, reached before or not.
-    OnlyWidens,
-    /// Recording omits the last response.
-    RecordDropsBack,
-    /// `Http::only` hands back the capability it was given.
-    HttpOnlyIgnored,
-    /// A `Net`'s byte limit and a `Dir`'s quota are looked at after the bytes are sent or
-    /// written, not before.
-    BudgetCheckedAfter,
-    /// Replay accepts an unchecked request.
-    ReplayUnchecked,
-    /// A publish hands its rename to the driver and reports done without waiting for it.
-    PublishBeforeRename,
-    /// A `_synced` file call skips the sync of its directory's names.
-    DurableSkipsNameSync,
-    /// An `_unsynced` rename or publish renames through the syncing `Effect::Rename`.
-    UnsyncedRenameSyncs,
-    /// `Written::flush` asks for the flush and hands out its `Flushed` without waiting for it.
-    FlushedBeforeFlush,
-    /// `Flushed::clone_to` does not look at whether its file was changed behind it.
-    StaleFlushedCloned,
     /// `Swap::publish` drops the value it replaced at once, not after its grace.
     SwapFreesAtOnce,
     /// A `Flight` asked for a key already being computed starts a second computation.
@@ -375,14 +342,6 @@ pub enum Plant {
     OrderTokenTwice,
     /// A task resumed from a wait is put on another worker than the one it started on.
     TaskMigrates,
-    /// `Fs::ancestors_in` asks the driver for every folder above the start, not only the granted
-    /// ones: the bound not checked.
-    AncestorsUnbounded,
-    /// A publish's temporary file is named by the world's counter alone, without its per-world
-    /// nonce: two processes running the same calls share it (fs.bl `beside`).
-    SharedTemporary,
-    /// `Dir::publish_new` renames over what its path holds rather than linking beside it.
-    ReplaceOnPublish,
 }
 
 

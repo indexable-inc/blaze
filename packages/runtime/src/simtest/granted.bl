@@ -719,7 +719,7 @@ where
 /// it, never `std::env`. A test entry hands its errors to no one, so a failure panics naming it.
 fn entry_env() -> crate::env::Env {
     match crate::rt::process_start() {
-        Ok(block) => crate::env::Env::new(crate::env::Vars::process(block), crate::Plant::None),
+        Ok(block) => crate::env::Env::new(crate::env::Vars::process(block), crate::env::Plant::None),
         Err(why) => panic!("runtime::test: {why}"),
     }
 }
