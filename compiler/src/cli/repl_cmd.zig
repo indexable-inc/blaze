@@ -220,7 +220,7 @@ test "repl JSON reports edits separately and omits private session data" {
         status: u8,
         output: S,
         diagnostics: S,
-        did: []const behavior.Did,
+        did: []const struct { name: S, edit: S },
     }, a, out.written(), .{});
     try t.expectEqualStrings("42\n", reply.output);
     try t.expectEqualStrings("question", reply.did[0].name);

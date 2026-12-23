@@ -5,6 +5,16 @@ const engine = @import("cell.zig");
 const e = @import("events.zig");
 const S = []const u8;
 
+// The public command replies omit internal source spans kept for undo.
+pub const Edits = struct {
+    items: []const @import("behavior.zig").Did,
+    pub fn jsonStringify(self: Edits, writer: *std.json.Stringify) std.json.Stringify.Error!void {
+        try writer.beginArray();
+        for (self.items) |item| try writer.write(.{ .name = item.name, .edit = item.edit });
+        try writer.endArray();
+    }
+};
+
 pub fn emit(result: engine.Result, json: bool, out: *Writer, err: *Writer) !u8 {
     if (!json) {
         try render(result, out, err, .terminal);
@@ -17,7 +27,7 @@ pub fn emit(result: engine.Result, json: bool, out: *Writer, err: *Writer) !u8 {
     try render(result, &output.writer, &diagnostics.writer, .json);
     try std.json.Stringify.value(.{
         .status = result.status,
-        .did = result.did,
+        .did = Edits{ .items = result.did },
         .output = try valid(&output),
         .diagnostics = try valid(&diagnostics),
     }, .{}, out);
