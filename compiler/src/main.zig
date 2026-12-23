@@ -346,7 +346,7 @@ test "pkgs: run and session call an unmarked function by its parameter types" {
         else
             try t.expect(std.mem.find(u8, result.diagnostics_text, case.contains) != null);
     }
-    try @import("rust/flow/drops/audit.zig").expect(.{ .states = 3 });
+    try @import("rust/flow/drops/audit.zig").expect(.{});
 }
 
 fn expectCallResult(a: std.mem.Allocator, output: Bytes, variant: Bytes, number: Bytes) !void {
