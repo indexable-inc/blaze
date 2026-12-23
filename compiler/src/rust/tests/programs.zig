@@ -553,3 +553,163 @@ test "rust.code statics lie in the sections they name, and start functions run b
         try t.expectEqual(case[1], run(1, &.{ "x", null }));
     }
 }
+
+const ArchiveImage = struct {
+    const S = []const u8;
+    fn read(comptime T: type, b: S, at: usize) T {
+        return std.mem.readInt(T, b[at..][0..@sizeOf(T)], .little);
+    }
+    // Use only the loader's view of the output to derive virtual addresses.
+    fn address(b: S, win: bool, at: usize) !u64 {
+        if (win) {
+            for (0..read(u16, b, 134)) |i| {
+                const row = 0x98 + 240 + 40 * i;
+                const file = read(u32, b, row + 20);
+                if (at >= file and at - file < read(u32, b, row + 16)) return read(u64, b, 0x98 + 24) + read(u32, b, row + 12) + (at - file);
+            }
+        } else for (0..read(u16, b, 56)) |i| {
+            const row = read(u64, b, 32) + i * 56;
+            if (read(u32, b, row) != 1) continue;
+            const file = read(u64, b, row + 8);
+            if (at >= file and at - file < read(u64, b, row + 32)) return read(u64, b, row + 16) + (at - file);
+        }
+        return error.Unmapped;
+    }
+    // LLVM encodes trailing bytes as addends. Exercise the equivalent COFF
+    // relocation types in the six adjacent fields reserved by the fixture.
+    fn trailing(a: std.mem.Allocator) ![]u8 {
+        const bytes = try a.dupe(u8, @embedFile("x86_64-windows-gnu.a"));
+        var ar = @import("../../codegen/object.zig").Archive.init(bytes).?;
+        const obj = (try ar.next()).?.bytes;
+        const rel = @intFromPtr(obj.ptr) - @intFromPtr(bytes.ptr) + read(u32, obj, 20 + 24);
+        for (0..6) |i| {
+            const row = rel + (4 + i) * 10;
+            try std.testing.expectEqual(22 + i * 4, read(u32, bytes, row));
+            try std.testing.expectEqual(4, read(u16, bytes, row + 8));
+            bytes[row + 8] = @intCast(4 + i);
+        }
+        return bytes;
+    }
+    fn check(win: bool) !void {
+        const t = std.testing;
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const target: @import("../../codegen/executable.zig").Target = if (win) .x86_64_windows else .x86_64_linux;
+        const archive: mono.Archive = .{ .name = "answer", .bytes = if (win) try trailing(a) else @embedFile("x86_64-linux-gnu.a") };
+        var out: mono.Product = .{ .target = target.convention(), .cfg = &.{.{ .key = "target_os", .value = if (win) "windows" else "linux" }}, .archives = &.{archive} };
+        errdefer std.debug.print("{?s}\n", .{out.fault});
+        const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+        try compile.single(a, start ++
+            \\#[link(name="answer",kind="static")] unsafe extern "C" { fn answer() -> i32; }
+            \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 { unsafe { answer() } }
+        , null, &out);
+        try t.expectEqual(null, try @import("../mono/linked.zig").unlinked(&out.module));
+        var hits: usize = 0;
+        const image = try @import("../../codegen/native.zig").build(a, t.io, null, target, &out.module, &hits, .{ .name = "answer" });
+        const b = try image.link(a, out.entry, "answer");
+        const code = std.mem.find(u8, b, "\x3b\xe2\x4f\x17") orelse return error.NoCode;
+        const marker = std.mem.find(u8, b, "\xbd\x5a\x23\x64") orelse return error.NoData;
+        const p = try address(b, win, code);
+        const m = try address(b, win, marker);
+        const v = try address(b, win, std.mem.find(u8, b, "\x55\x48\x89\xe5\xb8\x29\x00\x00\x00\x5d\xc3") orelse return error.NoValue);
+        try t.expectEqual(1, std.mem.count(u8, b, "\x12\x95\xed\x74"));
+        const text = b[code..];
+        // The real C call, the C++ function pointer and the constructor.
+        const call: usize = if (win) 0x3b else 0x45;
+        try t.expectEqual(v - p - call - 4, read(u32, text, call));
+        const entry = out.module.functions.items[out.entry].insts;
+        var starts: usize = 0;
+        for (entry.items(.op), entry.items(.aux)) |op, callee| {
+            if (op != .call_indirect or entry.items(.op)[callee] != .load64) continue;
+            const from = entry.get(entry.items(.lhs)[callee]);
+            if (from.op != .global_addr) continue;
+            const globals = if (win) image.x86_64_windows.globals else image.x86_64_linux.globals;
+            const data = marker - (std.mem.find(u8, globals, "\xbd\x5a\x23\x64") orelse return error.NoData);
+            try t.expectEqual(p + 0x50, read(u64, b, data + from.lhs));
+            try t.expectEqual(v, read(u64, b, data + from.lhs - 8));
+            starts += 1;
+        }
+        try t.expectEqual(1, starts);
+        if (win) {
+            const info = try @import("../../codegen/pe_coff.zig").verifyPe32Plus(b);
+            try t.expectEqual(m + 2, read(u64, text, 4));
+            try t.expectEqual(m + 3 - info.image_base, read(u32, text, 12));
+            try t.expectEqual(m - info.image_base - info.data_rva, read(u32, text, 16));
+            try t.expectEqual(3, read(u16, text, 20));
+            for (0..6) |i| {
+                const at = 22 + 4 * i;
+                try t.expectEqual(m - p - at - 4 - i, read(u32, text, at));
+            }
+            const ref = p + 0x5b + read(u32, text, 0x57);
+            try t.expectEqual(m, read(u64, b, marker + ref - m));
+            // The common int is the last global, padded to the TLS directory's alignment.
+            const directory = info.image_base + read(u32, b, 0x98 + 184);
+            try t.expectEqual(directory - 8 - p - 0x63, read(u32, text, 0x5f));
+            const index = directory + 40;
+            try t.expectEqual(index - p - 0x7a, read(u32, text, 0x76));
+            try t.expectEqual(0, read(u32, text, 0x8c));
+        } else {
+            try t.expectEqual(m + 1 - p - 4, read(u32, text, 4));
+            try t.expectEqual(v - p - 13, read(u32, text, 9));
+            try t.expectEqual(m + 2, read(u32, text, 13));
+            try t.expectEqual(m + 3, read(u32, text, 20));
+            try t.expectEqual(m + 4, read(u64, text, 24));
+            try t.expectEqual(m + 5 - p - 32, read(u64, text, 32));
+            const initial = v - p + 0x17;
+            const first_tls: u64 = @bitCast(@as(i64, -8));
+            try t.expectEqual(-4, read(i32, text, v - p + 0x28));
+            const resolver = std.mem.find(u8, text, "\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x03\x07\xc3") orelse return error.NoResolver;
+            try t.expectEqual(resolver - 0x84, read(u32, text, 0x80));
+            for ([_]usize{ 40, 46, 53, 0x57, 0x60, 0x78, initial }, [_]u64{ m, v, m, m, m + 8, first_tls, first_tls }) |at, want| {
+                const got = p + at + read(u32, text, at) + @as(usize, if (at == 40) 0 else 4);
+                try t.expectEqual(want, read(u64, b, marker + got - m));
+            }
+        }
+    }
+};
+test "rust.code x86 archive ELF relocation bytes" {
+    try ArchiveImage.check(false);
+}
+test "rust.code x86 archive COFF relocation bytes" {
+    try ArchiveImage.check(true);
+}
+
+test "rust.code x86 archive refuses an unknown relocation by member and kind" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try ArchiveImage.trailing(a);
+    var ar = @import("../../codegen/object.zig").Archive.init(bytes).?;
+    const obj = (try ar.next()).?.bytes;
+    const rel = @intFromPtr(obj.ptr) - @intFromPtr(bytes.ptr) + ArchiveImage.read(u32, obj, 44);
+    bytes[rel + 8] = 12;
+    var out: mono.Product = .{ .target = .win64, .cfg = &.{.{ .key = "target_os", .value = "windows" }}, .archives = &.{.{ .name = "answer", .bytes = bytes, .whole = true }} };
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    try t.expectError(error.GapObjectRelocation, compile.single(a, start ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { 0 }", null, &out));
+    try t.expect(std.mem.find(u8, out.fault.?, "answer.o") != null);
+    try t.expect(std.mem.find(u8, out.fault.?, "SECREL7") != null);
+}
+
+test "rust.code x86 archive refuses overflow before writing any byte of a field" {
+    const t = std.testing;
+    const Field = @import("../../ir/ssa/mod.zig").Machine.Field;
+    var failed: ?Field.Origin = null;
+    const image: @import("../../codegen/x86_64/fields.zig").Layout = .{ .code = 0, .data = 0, .failed = &failed };
+    const unchanged: [8]u8 = @splat(0xcc);
+    for ([_]struct { Field.Kind, u64, i64 }{
+        .{ .pointer, std.math.maxInt(u64), 1 }, .{ .pointer, 0, -1 },
+        .{ .pc32, 1 << 31, 0 },                 .{ .pc32, 0, -(1 << 31) - 1 },
+        .{ .pc64, 1 << 63, 0 },                 .{ .unsigned32, 1 << 32, 0 },
+        .{ .signed32, 1 << 31, 0 },             .{ .rva, 0, -1 },
+        .{ .secrel, 1 << 32, 0 },               .{ .section, 0, 65535 },
+        .{ .tpoff32, 0, -(1 << 31) - 1 },       .{ .tpoff64, 1 << 63, 0 },
+    }) |case| {
+        var code = unchanged;
+        const f: Field = .{ .data = false, .at = 0, .target = if (case[0] == .section) .{ .code = 0 } else .{ .absolute = case[1] }, .addend = case[2], .kind = case[0], .origin = .{ .member = "test.o", .relocation = @tagName(case[0]) } };
+        try t.expectError(error.ObjectRelocationOverflow, image.apply(&.{f}, &code, &.{}));
+        try t.expectEqualDeep(f.origin, failed.?);
+        try t.expectEqualSlices(u8, &unchanged, &code);
+    }
+}

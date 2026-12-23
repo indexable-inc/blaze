@@ -1243,7 +1243,14 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         times.native += p.native_ns;
         if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
-        if (p.image) |*image| {
+        if (p.image) |compiled| {
+            var copy = compiled;
+            const image = &copy;
+            var failed: ?@import("../ir/ssa/mod.zig").Machine.Field.Origin = null;
+            switch (image.*) {
+                .x86_64_linux, .x86_64_windows => |*x| x.failed_field = &failed,
+                .aarch64_macos, .aarch64_linux => {},
+            }
             if (o.profile_map) |file| {
                 // Use the bytes just installed. Another build may replace the file.
                 const bytes = try image.install(a, io, out, p.product.entry, name);
@@ -1260,7 +1267,12 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
                     try notDone(a, w, "write", file, err);
                     return .{ .status = 2, .library = l.library };
                 };
-            } else try dest.write(a, io, image, p.product.entry);
+            } else dest.write(a, io, image, p.product.entry) catch |err| {
+                const origin = failed orelse return err;
+                try w.print("not built: `{s}`: {t} {s}: {s}\n", .{ name, err, origin.member, origin.relocation });
+                status = 2;
+                continue;
+            };
         }
         if (o.tests) try passed.note(a, io, out, p.tests);
         times.write += now() - start;
