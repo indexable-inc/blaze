@@ -1,14 +1,14 @@
-//! Tokio driver for [`harness_proto::frame`]. Each write flushes before returning.
+//! Async driver for [`harness_proto::frame`]. Each write flushes before returning.
 
 use std::io;
 
 use harness_proto::frame::{self, HEAD};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use blaze_tasks::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use blaze_own::{DropWith, cap::Vec, replace_linear};
 use crate::proto::H;
 
-/// A frame can cross Tokio threads or be cancelled during a read. Keep the shared grant
+/// A frame can cross threads or be cancelled during a read. Keep the shared grant
 /// for teardown and borrow its local form only while growing or freeing the bytes.
 pub struct Payload {
     bytes: Vec<u8>,
@@ -105,7 +105,97 @@ mod tests {
     use core::pin::Pin;
     use core::task::{Context, Poll};
     use harness_proto::frame::{MAX_FRAME, T_CBOR, T_DATA};
-    use tokio::io::ReadBuf;
+    use blaze_tasks::io::ReadBuf;
+    use crate::proto::{Body, Bytes, Event};
+
+    /// The peer accepts exactly a prefix of a batch of frames, then closes its socket.
+    struct Disconnect {
+        remaining: usize,
+        received: Bytes,
+        flushed: bool,
+    }
+
+    impl AsyncWrite for Disconnect {
+        fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+            if self.remaining == 0 {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let n = self.remaining.min(bytes.len()).min(3);
+            self.received.extend_from_slice(&bytes[..n]);
+            self.remaining -= n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushed = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn disconnect_at_every_byte_of_a_replay() -> crate::err::Result<()> {
+        blaze_tasks::runtime::Runtime::new()?.block_on(async {
+            let a = blaze_own::testing::heap().shared();
+            let mut history = frame::frame(T_DATA, b"before", a)?;
+            let boundary = history.len();
+            history.extend_from_slice(frame::frame(T_DATA, b"after", a)?.as_slice());
+            for cut in 0..=history.len() {
+                let mut peer = Disconnect { remaining: cut, received: Bytes::new_in(a), flushed: false };
+                let result = write_frames(&mut peer, history.as_slice()).await;
+                assert_eq!(result.err().map(|e| e.kind()), (cut < history.len()).then_some(io::ErrorKind::BrokenPipe));
+                assert_eq!(peer.flushed, cut == history.len());
+                assert_eq!(peer.received.as_slice(), &history.as_slice()[..cut]);
+                let mut wire = peer.received.as_slice();
+                if cut >= boundary {
+                    assert!(matches!(read(&mut wire, a).await?, Some((T_DATA, p)) if p.as_slice() == b"before"));
+                }
+                if cut == history.len() {
+                    assert!(matches!(read(&mut wire, a).await?, Some((T_DATA, p)) if p.as_slice() == b"after"));
+                }
+                if cut == 0 || cut == boundary || cut == history.len() {
+                    assert!(read(&mut wire, a).await?.is_none());
+                } else {
+                    assert_eq!(read(&mut wire, a).await.err().map(|e| e.kind()), Some(io::ErrorKind::UnexpectedEof));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Stop the daemon at every byte of an append. Restart at the boundary Chat::open
+    /// uses and verify that the next event survives a second restart.
+    #[test]
+    fn stop_at_every_byte_of_a_chat_append() -> crate::err::Result<()> {
+        use harness_proto::log;
+        let a = blaze_own::testing::heap().shared();
+        let first = Event { ts: 1, body: Body::Busy { busy: true } }.frame(a)?;
+        let pending = Event { ts: 2, body: crate::chat::note("writing", a) }.frame(a)?;
+        let next = Event { ts: 3, body: Body::Busy { busy: false } }.frame(a)?;
+        for cut in 0..=pending.len() {
+            let mut disk = Bytes::new_in(a);
+            disk.extend_from_slice(log::MAGIC);
+            disk.extend_from_slice(first.as_slice());
+            let boundary = disk.len();
+            disk.extend_from_slice(&pending.as_slice()[..cut]);
+            let recovered = log::read(disk.as_slice(), a)?;
+            let whole = cut == pending.len();
+            assert_eq!(recovered.torn, (cut > 0 && !whole).then_some((boundary, cut)));
+            assert_eq!(recovered.end, if whole { disk.len() } else { boundary });
+            let mut restarted = Bytes::new_in(a);
+            restarted.extend_from_slice(&disk.as_slice()[..recovered.end]);
+            restarted.extend_from_slice(next.as_slice());
+            let again = log::read(restarted.as_slice(), a)?;
+            assert_eq!(again.torn, None);
+            assert_eq!(again.records.len(), if whole { 3 } else { 2 });
+            assert!(again.records.iter().all(|r| r.event.is_ok()));
+            assert_eq!(again.records.first().map(|r| r.frame), Some(first.as_slice()));
+            if whole {
+                assert_eq!(again.records.get(1).map(|r| r.frame), Some(pending.as_slice()));
+            }
+            assert_eq!(again.records.last().map(|r| r.frame), Some(next.as_slice()));
+        }
+        Ok(())
+    }
 
     struct FlakyReader<'a> {
         data: &'a [u8],
@@ -129,7 +219,7 @@ mod tests {
 
     #[test]
     fn read_handles_eof_truncation_oversized_and_eintr() -> io::Result<()> {
-        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(check_frame_reads())
+        blaze_tasks::runtime::Runtime::new()?.block_on(check_frame_reads())
     }
 
     async fn check_frame_reads() -> io::Result<()> {

@@ -28,11 +28,9 @@ use core::ptr;
 use super::io::IoSliceMut;
 #[cfg(target_os = "macos")]
 use super::io::{counted, said};
-#[cfg(target_os = "macos")]
-use super::types::pid_t;
 #[cfg(target_os = "linux")]
 use super::types::size_t;
-use super::types::{sa_family_t, socklen_t};
+use super::types::{pid_t, sa_family_t, socklen_t};
 use crate::{Errno, Fd};
 
 // ---------------------------------------------------------------------------------------------
@@ -1675,14 +1673,16 @@ pub fn pending_error(socket: Fd) -> Result<Option<Errno>, Errno> {
     }
 }
 
-/// `getsockopt(SOL_LOCAL, LOCAL_PEERPID)` (macOS): the process id of a connected Unix
-/// socket's peer, as it was when it connected.
-/// replaces libc::getsockopt (LOCAL_PEERPID)
-#[cfg(target_os = "macos")]
+/// Process id at connection time on a Unix socket. Linux can report zero when the
+/// peer is outside the caller's PID namespace. Never use that value as a signal target.
+/// replaces libc::getsockopt (LOCAL_PEERPID on macOS, SO_PEERCRED on Linux)
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn peer_pid(socket: Fd) -> Result<pid_t, Errno> {
-    getsockopt_int(socket, SOL_LOCAL, LOCAL_PEERPID).map(pid_t::from)
+    #[cfg(target_os = "linux")]
+    return peer_cred(socket).map(|cred| cred.pid);
+    #[cfg(target_os = "macos")]
+    return getsockopt_int(socket, SOL_LOCAL, LOCAL_PEERPID).map(pid_t::from);
 }
 
 /// `setsockopt` of a value of the option's own C type (`struct timeval` for `SO_RCVTIMEO`
@@ -1736,16 +1736,20 @@ pub fn peer_cred(socket: Fd) -> Result<ucred, Errno> {
     Ok(cred)
 }
 
-/// `getpeereid` (macOS): a connected Unix socket's peer's effective user and group.
-/// replaces libc::getpeereid
-#[cfg(target_os = "macos")]
+/// Effective user and group of the peer on a connected Unix socket.
+/// replaces libc::getpeereid on macOS and libc::getsockopt (SO_PEERCRED) on Linux
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn peer_ids(socket: Fd) -> Result<(super::types::uid_t, super::types::gid_t), Errno> {
-    let (mut uid, mut gid) = (0, 0);
-    // SAFETY: `uid` and `gid` are live and writable for the call, which keeps nothing.
-    said(unsafe { c::getpeereid(socket.raw(), ptr::addr_of_mut!(uid), ptr::addr_of_mut!(gid)) })?;
-    Ok((uid, gid))
+    #[cfg(target_os = "linux")]
+    return peer_cred(socket).map(|cred| (cred.uid, cred.gid));
+    #[cfg(target_os = "macos")]
+    {
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: `uid` and `gid` are live and writable for the call, which keeps nothing.
+        said(unsafe { c::getpeereid(socket.raw(), ptr::addr_of_mut!(uid), ptr::addr_of_mut!(gid)) })?;
+        Ok((uid, gid))
+    }
 }
 
 /// Returns `Ok(true)` if the connected Unix domain socket's peer has the same effective UID as
@@ -1754,10 +1758,7 @@ pub fn peer_ids(socket: Fd) -> Result<(super::types::uid_t, super::types::gid_t)
 #[blaze::nopanic]
 pub fn peer_is_self_uid(socket: Fd) -> Result<bool, Errno> {
     let me = super::thread::geteuid();
-    #[cfg(target_os = "linux")]
-    return peer_cred(socket).map(|cred| cred.uid == me);
-    #[cfg(target_os = "macos")]
-    return peer_ids(socket).map(|(uid, _)| uid == me);
+    peer_ids(socket).map(|(uid, _)| uid == me)
 }
 
 /// `getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN)` (macOS): a connected Unix socket's peer's audit
@@ -1886,7 +1887,8 @@ mod tests {
         SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE,
         TCP_FASTOPEN, TCP_KEEPCNT, TCP_KEEPINTVL, TCP_NODELAY, bind, cmsghdr, getsockname,
         getsockopt_int, in6_addr, in6_pktinfo, in_addr, in_pktinfo, ip_mreq, linger, listen_unix,
-        msghdr, pending_error, ptr, recv, sa_family_t, send, setsockopt_int, size_of, sockaddr,
+        msghdr, peer_ids, peer_is_self_uid, peer_pid, pending_error, ptr, recv, sa_family_t,
+        send, setsockopt_int, size_of, sockaddr,
         sockaddr_in, sockaddr_in6, sockaddr_storage, sockaddr_un, socket, socketpair, socklen_t,
     };
     #[cfg(target_os = "linux")]
@@ -1902,7 +1904,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     use super::{
         IP_DONTFRAG, IP_RECVDSTADDR, LOCAL_PEERPID, LOCAL_PEERTOKEN, SOL_LOCAL, SO_LINGER_SEC,
-        SO_NOSIGPIPE, TCP_KEEPALIVE, c, peer_ids, peer_pid, peer_token,
+        SO_NOSIGPIPE, TCP_KEEPALIVE, c, peer_token,
     };
     use crate::test_support::ok;
     use super::super::io::OwnedFd;
@@ -2352,13 +2354,12 @@ mod tests {
         assert_eq!(&into[..5], b"hello");
         ok(setsockopt_int(a, SOL_SOCKET, SO_SNDBUF, 65536));
         assert!(ok(getsockopt_int(a, SOL_SOCKET, SO_SNDBUF)) >= 65536);
+        assert_eq!(peer_pid(b), Ok(i32::from_ne_bytes(std::process::id().to_ne_bytes())));
+        // SAFETY: `geteuid` and `getegid` have no preconditions.
+        assert_eq!(peer_ids(b), Ok(unsafe { (libc::geteuid(), libc::getegid()) }));
+        assert_eq!(peer_is_self_uid(b), Ok(true));
         #[cfg(target_os = "macos")]
-        {
-            assert_eq!(peer_pid(b), Ok(i32::from_ne_bytes(std::process::id().to_ne_bytes())));
-            // SAFETY: `geteuid` has no preconditions.
-            assert_eq!(peer_ids(b).map(|(uid, _)| uid), Ok(unsafe { libc::geteuid() }));
-            assert!(peer_token(b).is_ok());
-        }
+        assert!(peer_token(b).is_ok());
         #[cfg(target_os = "linux")]
         assert_eq!(peer_cred(b).map(|cred| u32::from_ne_bytes(cred.pid.to_ne_bytes())), Ok(std::process::id()));
     }

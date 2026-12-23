@@ -15,7 +15,7 @@ use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ const TAIL_BYTES: u64 = 4096;
 
 /// The running host.
 struct Host {
-    child: WatchedChild<Child>,
+    child: WatchedChild,
     /// The pid its ready line said.
     pid: u32,
 }

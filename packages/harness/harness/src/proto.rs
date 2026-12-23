@@ -3,7 +3,7 @@
 //! allocator the daemon and the client hold those values in, the names every module uses for them, and the conversions
 //! at the edge with the modules still on std (`std::string::String`).
 //!
-//! The allocator is the process heap's shared handle ([`H`]): `Send` and `Copy`, so a message may cross tokio's
+//! The allocator is the process heap's shared handle ([`H`]): `Send` and `Copy`, so a message may cross the runtime's
 //! threads and be handed down by value. `main` takes it once (`blaze_own::Heap::process().shared()`) and passes it
 //! on; nothing here names it.
 

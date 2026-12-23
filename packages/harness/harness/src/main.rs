@@ -91,7 +91,7 @@ harness stop                  stop the daemon and every session";
 
 #[cfg(target_os = "macos")]
 fn main() -> Result<()> {
-    tokio::runtime::Runtime::new()?.block_on(cli())
+    blaze_tasks::runtime::Runtime::new()?.block_on(cli())
 }
 
 #[cfg(target_os = "macos")]
@@ -318,7 +318,7 @@ async fn run_cmd(cmd: String, a: H) -> Result<i32> {
             }
         }
     };
-    tokio::try_join!(pump("out"), pump("err"))?;
+    blaze_tasks::try_join(pump("out"), pump("err")).await?;
     let m = client::Ctl::connect(a).await?.record(Request::Runs(RunReq::RunStatus { id: proto::text(&id, a) })).await?;
     let jm = J::of(&m);
     let code = match (jm.k("exit_code").i64(), jm.k("signal").str()) {
