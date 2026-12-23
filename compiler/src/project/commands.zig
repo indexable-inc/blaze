@@ -1476,6 +1476,8 @@ const Trial = struct {
 };
 
 test "rust.check tests run again only when something they can reach changed, and no failure hides" {
+    // Known when this is compiled, so that nothing below is compiled for such a system.
+    if (comptime Target.host == null) return error.SkipZigTest;
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1528,6 +1530,8 @@ test "rust.check tests run again only when something they can reach changed, and
 }
 
 test "rust.check tests run again always where something else than their code can change them" {
+    // Known when this is compiled, so that nothing below is compiled for such a system.
+    if (comptime Target.host == null) return error.SkipZigTest;
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
