@@ -15,8 +15,7 @@ company can afford a few such bets. Use what is well understood for everything e
 how you would solve the problem with what you already have.
 
 Blaze bets on a new language, compiler, library, store and build system together, which this article
-would call reckless. What it takes is the habit of adding little: [third-party
-code](../../tools/ratchets/third-party.txt) is on a list that may only get shorter.
+would call reckless. Blaze does try to [reduce third-party dependencies](../plan/third-party.md).
 
 The article makes one exception, for a company whose product is the technology, and Blaze is that
 case. It also assumes that people pay for every added part with attention. Agents change that price,

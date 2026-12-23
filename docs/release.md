@@ -72,8 +72,7 @@ pinned checksum or the release's `SHA256SUMS`.
 ## The smoke corpus
 
 `tools/harness/smoke/` holds small programs, each with the output it must print, and `smoke.json` names them with real
-projects at pinned commits. No tool in the tree runs the corpus today: `scripts/src/bin/smoke.rs` covers only the two
-fixtures of `harness/versus/`. A release is tested by `release installed`
+projects at pinned commits. No tool in the tree runs this corpus today. A release is tested by `release installed`
 ([what it must pass](install.md#what-works-today)) and by `ecosystem.yml`.
 
 - **std** (no dependencies):

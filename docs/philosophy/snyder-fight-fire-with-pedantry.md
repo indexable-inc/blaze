@@ -16,8 +16,7 @@ or allocate. The author also says that a model writes best what it has seen, so 
 pointless and stricter checks on Go or Rust are the way to try this.
 
 Blaze took that route first. Its [effects](../plan/design/effects.md), contracts and linear values
-are attributes on ordinary Rust, and AGENTS.md rules are backed by [counts that should
-shrink](../../tools/ratchets/casts.txt).
+are attributes on ordinary Rust. `dev rules` checks some of the requirements in AGENTS.md.
 
 The edition goes against the second half. It bets that a small distance from Rust costs less than it
 gains. Blaze also asks for fewer written marks than the author does, since a written one can be

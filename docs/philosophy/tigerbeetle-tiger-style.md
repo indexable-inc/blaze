@@ -15,8 +15,7 @@ yet. Every loop and queue has a bound, recursion is forbidden, memory is taken o
 a function has at least two assertions on average. There are no dependencies and no debt left for
 later.
 
-Much of this is in Blaze: [bounds with an owner](../plan/design/bounds-have-parents.md), a [list of
-recursive functions](../../tools/ratchets/recursion.txt) that should shrink, and a floor worked out
+Blaze gives [bounds an owner](../plan/design/bounds-have-parents.md) and works out a floor
 before measuring.
 
 An assertion finds the bug at run time. Blaze ranks it below a type or a contract. It does not fix
