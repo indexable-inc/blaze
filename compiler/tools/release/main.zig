@@ -2,7 +2,6 @@
 //! decides nothing, and the same input gives the same bytes on every machine.
 //!   release library PATCH OUT               the standard library's source that blaze fetches: Rust's, with PATCH
 //!   release zig OUT                         the Zig that blaze fetches, as its makers published it
-//!   release formula VERSION SUMS OUT        stamp the tap formula from a release manifest
 //!   release archive VERSION TRIPLE BIN OUT  blaze-vVERSION-TRIPLE.tar.gz, of the programs in BIN and the older compiler
 //!   release installed BLAZE VERSION DIR     uses an installed blaze as a new user does; DIR is for the packages
 //!   release rows BLAZE DIR                  fails when a row of src/cli/older.zig can go
@@ -411,24 +410,15 @@ pub fn main(init: std.process.Init) !u8 {
         inline for (pins.zigs) |zig| try write(a, io, rest[0], comptime zig.input.file(), try get(a, io, zig.source, zig.input.sha256));
     } else if (std.mem.eql(u8, command, "archive") and rest.len == 4) {
         try archive(a, io, rest[0], rest[1], rest[2], rest[3]);
-    } else if (std.mem.eql(u8, command, "formula") and rest.len == 3) {
-        const source = try cwd().readFileAlloc(io, "../Formula/blaze.rb", a, .limited(64 * 1024));
-        const sums = try cwd().readFileAlloc(io, rest[1], a, .limited(64 * 1024));
-        const formula = try @import("formula.zig").stamp(a, source, rest[0], sums);
-        try cwd().writeFile(io, .{ .sub_path = rest[2], .data = formula });
     } else if (std.mem.eql(u8, command, "installed") and rest.len == 3) {
         return installed(a, io, rest[0], rest[1], rest[2]);
     } else if (std.mem.eql(u8, command, "rows") and rest.len == 2) {
         return rows(a, io, rest[0], rest[1]);
     } else {
-        print("usage: release library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | formula VERSION SUMS OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
+        print("usage: release library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
         return 2;
     }
     return 0;
-}
-
-test {
-    _ = @import("formula.zig");
 }
 
 test "release: standalone ELF requires exact exit, stdout and stderr" {

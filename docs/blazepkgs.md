@@ -4,7 +4,7 @@ summary: "Find, run and review Rust tools pinned in the Blazepkgs community cata
 ---
 # Blazepkgs
 
-Blazepkgs is the community catalog of Rust command-line tools in the public Blaze repository. Each [catalog entry](../pkgs/) identifies a binary at a specific GitHub commit.
+Blazepkgs is the community catalog of Rust command-line tools in the public Blaze repository. Each [catalog entry](../catalog/) identifies a binary at a specific GitHub commit.
 
 ## Run a tool
 
@@ -52,7 +52,9 @@ For an agent, have the host choose the package and grant flags, then put agent a
 
 ### Limit a library
 
-`blaze run . --caps parser=none --caps dates=clock` asks the compiler to reject a linked function in package `parser` that may use a host service, and lets `dates` use only the clock. Use the Cargo package name, even for a renamed dependency. One limit covers all linked versions. Omitted packages have no individual limit. A limit never adds runtime permissions.
+`blaze run . --caps parser=none --caps dates=clock` asks the compiler to reject a linked function in package `parser` that may use a host service, and lets `dates` use only the clock. Use the Cargo package name, even for a renamed dependency. One limit covers all linked versions. A limit never adds runtime permissions.
+
+`blaze run . --caps-default none --caps dates=clock` applies a ceiling to every linked Rust dependency, including transitive and local path dependencies. Here only `dates` may use the clock. An explicit `--caps` replaces the default for that name in either order. The default excludes the selected binary’s own package, including its library. Use its package name to limit it too. Without a default, only listed packages are checked.
 
 The supported list is `none` or a comma-separated subset of `files,network,clock,environment,process,random`. Blaze follows calls from compiled Rust instances across editions, including calls into other packages. It rejects unmatched names, unknown effects in the selected package, and builds that link custom native libraries. An operation on a file descriptor may count as both files and network.
 
@@ -60,7 +62,7 @@ This check covers the compiler’s model of host calls. It trusts the mapping fr
 
 ## Add or update a package
 
-Create `pkgs/NAME/package.bl` with a single named Blaze literal. The catalog reads it as data and executes no code. Here is [ripgrep](../pkgs/ripgrep/package.bl).
+Create `catalog/NAME/package.bl` with a single named Blaze literal. The catalog reads it as data and executes no code. Here is [ripgrep](../catalog/ripgrep/package.bl).
 
 ```blaze
 Package {
@@ -74,7 +76,7 @@ Package {
 - Start `NAME` with a lowercase letter. Use up to 64 lowercase ASCII letters, digits and single hyphens between words.
 - Pin a public GitHub repository to a full 40-character lowercase commit ID. Append `/PATH` for a package in a subdirectory.
 - If the binary matches the folder name, omit `bin` and keep `..` to use that default. Write a summary of 1 to 120 printable ASCII characters without surrounding spaces.
-- To list volunteer reviewers, ask for consent first. Put one numeric GitHub user ID per line in the optional sibling file `pkgs/NAME/maintainers`.
+- To list volunteer reviewers, ask for consent first. Put one numeric GitHub user ID per line in the optional sibling file `catalog/NAME/maintainers`.
 
 1. Check the upstream owner, source and binary at the chosen commit. For an update, review the changes since the previous pin.
 2. Run `zig run compiler/catalog.zig` from the Blaze repository root to validate the checkout offline.

@@ -392,3 +392,14 @@ test "the last lines of a text" {
     try std.testing.expectEqualStrings("a", tail("a", 1));
     try std.testing.expectEqualStrings("", tail("", 3));
 }
+
+pub fn testSummary(log: S) !S {
+    var it = lines(log);
+    while (it.next()) |line| if (has(line, " passed, ")) return line;
+    return error.NoTestsRan;
+}
+
+test "test reports require a completed test run" {
+    try std.testing.expectEqualStrings("8 passed, 0 failed", try testSummary("noise\n8 passed, 0 failed\n"));
+    try std.testing.expectError(error.NoTestsRan, testSummary("compiling"));
+}

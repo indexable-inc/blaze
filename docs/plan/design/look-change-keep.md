@@ -44,12 +44,16 @@ See the [ownership guide](../../language/ownership.md) for Rust and Blaze exampl
 | written | type others see | in the body `x` is |
 |---|---|---|
 | `x: T` | `&T` | a `T` that is only read |
-| `x: T`, where `T` is a number, `bool`, `char`, `()`, `!`, `&U`, `*const U` or `fn(..)` | `T` | the value |
+| `x: T`, where `T` is a number, `bool`, `char`, `()`, `!`, `&U`, `*const U` or an unsafe or foreign function pointer | `T` | the value |
+| `f: fn(A) -> B` | `&impl Fn(A) -> B` | a callback it can call repeatedly |
+| `move f: fn(A) -> B` | `impl FnOnce(A) -> B` | a callback it can call at most once |
 | `mut x: T` | `&mut T` | a `T` that can be changed |
 | `move x: T` | `T` | the value; `move mut x: T` can change it |
 | `self`, `mut self`, `move self` | `&self`, `&mut self`, `self` | the same |
 
 - The second row is decided by [syntax and names](../../../compiler/src/rust/names/modes.zig), not by `Copy`. An alias counts as a `T`.
+- Only a whole parameter gets the callback rule. Fields, results, aliases and nested types such as `Option<fn()>` keep pointers. `mut f: fn()` lends a slot the callee can overwrite. Use `mut f: impl FnMut()` to change captures.
+- `pure fn()` and `fn() / {}` both require a callback with no effects. `blaze sig` marks functions compiled per callback. A method with such a parameter cannot be called through `dyn`.
 - `x: str`, `x: [T]` and `x: dyn Tr` are fine: they are `&str`, `&[T]`, `&dyn Tr`.
 - `x` stands for the place. `x.len()` reads it and `x = v` writes it through `mut`. Moving out of it is
   the usual error, E0507. To return or store the borrow, write `&x`.
