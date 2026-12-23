@@ -212,3 +212,87 @@ test "flow lowers a division that rounds down, cancels it against a product, and
         try t.expectEqual(@as(usize, 1), std.mem.countScalar(ssa.Op, f.insts.items(.op), .bit_and));
     }
 }
+
+test "a tag made from a tested pointer asks the test once" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `match s.get(at) { Some(_) => 1, None => 0 }`: the tag is 0 for a null pointer and 1 for another.
+    var b = try ssa.SsaBuilder.init(a, "tag", &.{ .u64, .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const some = try b.createBlock();
+    const none = try b.createBlock();
+    b.switchToBlock(entry);
+    const base = try b.know(try b.param(0), .{ .nonzero = true });
+    const zero = try b.constU64(0);
+    const inside = try b.cmp(.cmp_ult, try b.param(1), try b.param(2));
+    const pointer = try b.select(.u64, inside, base, zero);
+    const tag = try b.select(.u64, try b.cmp(.cmp_eq, pointer, zero), pointer, try b.constU64(1));
+    try b.branch(tag, some, none);
+    b.switchToBlock(some);
+    try b.ret(pointer);
+    b.switchToBlock(none);
+    try b.ret(zero);
+    var f = try b.finish();
+    _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
+    try ssa.validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    try t.expectEqual(@as(usize, 1), std.mem.countScalar(ssa.Op, ops, .cmp_ult) + std.mem.countScalar(ssa.Op, ops, .cmp_ule));
+    try t.expectEqual(null, std.mem.findScalar(ssa.Op, ops, .cmp_eq));
+    try t.expect(std.mem.countScalar(ssa.Op, ops, .select) + std.mem.countScalar(ssa.Op, ops, .branch) <= 1);
+}
+
+test "a sum of tested bytes cannot overflow in a loop that ends when its counter is the length" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `s.iter().filter(..).count()`. A step of two may overflow, and so may a loop that nobody entered with a length.
+    for ([_]struct { step: u64, guarded: bool, ahead: bool }{
+        .{ .step = 1, .guarded = true, .ahead = true },
+        .{ .step = 1, .guarded = true, .ahead = false },
+        .{ .step = 2, .guarded = true, .ahead = true },
+        .{ .step = 1, .guarded = false, .ahead = true },
+    }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "count", &.{ .ptr, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const start = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const more = try b.createBlock();
+        const fault = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const base = try b.param(0);
+        const len = try b.param(1);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        try b.writeVar(0, entry, zero);
+        try b.writeVar(1, entry, zero);
+        if (case.guarded) try b.branch(try b.cmp(.cmp_eq, try b.gep(base, len, 1), base), exit, start) else try b.jump(start);
+        b.switchToBlock(start);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const n = try b.readVar(1, head);
+        if (case.ahead) try b.jump(body) else try b.branch(try b.cmp(.cmp_eq, i, len), exit, body);
+        b.switchToBlock(body);
+        const hit = try b.cmp(.cmp_eq, try b.load8(try b.gep(base, i, 1), 0), try b.constU64(10));
+        const sum = try b.add(n, if (case.step == 1) hit else try b.shl(hit, one));
+        const up = try b.add(i, one);
+        try b.writeVar(0, body, up);
+        try b.writeVar(1, body, sum);
+        try b.branch(try b.cmp(.cmp_ult, sum, n), fault, more);
+        b.switchToBlock(more);
+        if (case.ahead) try b.branch(try b.cmp(.cmp_eq, up, len), exit, head) else try b.jump(head);
+        b.switchToBlock(fault);
+        try b.trap();
+        b.switchToBlock(exit);
+        try b.ret(try b.readVar(1, exit));
+        var f = try b.finish();
+        _ = try flow.run(a, &f, a, false);
+        try ssa.validateFunc(a, &f, null);
+        try t.expectEqual(case.step == 2 or !case.guarded, std.mem.findScalar(ssa.Op, f.insts.items(.op), .trap) != null);
+    }
+}

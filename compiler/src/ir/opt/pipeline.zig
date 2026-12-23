@@ -77,9 +77,27 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     const cheaper = to.last and try passes.divisions();
     const moved = try licm.runLicmWithFacts(allocator, func, scratch.allocator(), callees);
     try passes.done("licm");
-    const told = to.last and passes.forget();
+    const told = to.last and forget(func);
     if (moved or loops or cheaper or told) try passes.scalar();
     return passes.stats;
+}
+
+/// Nobody asks any more what the front end knew of a word, so the copies that say it have no readers.
+pub fn forget(f: *Function) bool {
+    const ops = f.insts.items(.op);
+    const values = f.insts.items(.lhs);
+    var any = false;
+    for (0..ops.len) |i| any = any or ssa.Known.decode(f.insts.get(i)) != null;
+    if (!any) return false;
+    for (0..ops.len) |user| {
+        var inputs = f.operands(user);
+        while (inputs.next()) |input| {
+            var v = input.value;
+            while (v < ops.len and ops[v] == .copy and ssa.Known.decode(f.insts.get(v)) != null) v = values[v];
+            if (v != input.value) input.set(f, @intCast(user), v);
+        }
+    }
+    return true;
 }
 
 const Passes = struct {
@@ -96,17 +114,6 @@ const Passes = struct {
     fn done(p: *Passes, name: []const u8) !void {
         if (p.trace) |t| try t.record(p.func, name);
         p.scratch.reset();
-    }
-
-    /// Nobody asks any more what the front end knew of a word, so the copies that say it go.
-    fn forget(p: *Passes) bool {
-        var any = false;
-        for (0..p.func.insts.len) |i| {
-            if (ssa.Known.decode(p.func.insts.get(i)) == null) continue;
-            p.func.insts.items(.rhs)[i] = ssa.NONE;
-            any = true;
-        }
-        return any;
     }
 
     fn scalar(p: *Passes) !void {
@@ -155,7 +162,7 @@ const Passes = struct {
 
     /// What holds at each place decides comparisons and branches, which makes more hold.
     fn narrow(p: *Passes, limit: usize) !void {
-        const known = try @import("loads.zig").run(p.func, p.callees, p.module, p.scratch.allocator());
+        const known = try @import("loads.zig").run(p.allocator, p.func, p.callees, p.module, p.scratch.allocator());
         try p.done("loads");
         if (known) try p.scalar();
         for (0..limit) |_| {

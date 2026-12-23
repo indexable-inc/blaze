@@ -346,6 +346,7 @@ pub const Pool = struct {
         const inner = if (it.static) it.mutable else writable;
         const home: Image.Home = .{ .global = global, .offset = if (global) try pool.module.addGlobal(pool.allocator, bytes, alignment) else try pool.module.addAlignedRodata(pool.allocator, bytes, alignment) };
         it.state = .{ .placed = home };
+        if (global and !it.writable) try pool.module.fix(pool.allocator, home.offset, @intCast(bytes.len));
         if (pool.traced) try pool.homes.put(pool.allocator, .{ .offset = home.offset, .global = @intFromBool(global) }, id);
         if (it.pointers.len != 0) try pool.linked.append(pool.allocator, id);
         if (!shared) for (it.pointers) |p| if (pool.image(p.target).state != .placed) try pool.place(p.target, inner);
@@ -381,7 +382,7 @@ pub const Pool = struct {
                     continue;
                 }
                 const offset = std.math.cast(u32, to.offset +| try it.word(p.offset)) orelse return error.InvalidDataPointer;
-                try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = if (to.global) .{ .global = offset } else .{ .rodata = offset } });
+                try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = if (to.global) .{ .global = offset } else .{ .rodata = offset }, .len = to.offset + @as(u32, @intCast(pool.image(p.target).bytes.len)) -| offset });
             }
         }
         pool.linked.clearRetainingCapacity();

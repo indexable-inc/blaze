@@ -66,10 +66,7 @@ const Round = struct {
         input.name = "";
         digest.add(&h, input);
         digest.add(&h, c.layout);
-        for (f.insts.items(.op), 0..) |op, id| if (op == .str_ptr) {
-            const x = f.insts.get(id);
-            digest.add(&h, c.module.constant(x.lhs, x.rhs));
-        };
+        for (f.insts.items(.op), 0..) |op, id| if (op == .str_ptr or op == .global_addr) digest.add(&h, c.module.constant(f.insts.get(id)));
         if (c.store.options.goal == .speed) {
             for (f.insts.items(.op), f.insts.items(.aux)) |op, id| {
                 if (op != .call) continue;

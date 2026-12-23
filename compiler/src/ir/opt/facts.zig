@@ -133,6 +133,8 @@ orders: std.ArrayList(Order) = .empty,
 first: []u32,
 /// What each input of a phi is on its edge. `null` until the walk has left that predecessor.
 incoming: []?Range,
+/// The arms of a `select` when its condition is false and when it is true, as its definition found them.
+arms: std.AutoHashMapUnmanaged(Id, struct { of: ssa.Inst, ranges: [2]Range }) = .empty,
 undo: std.ArrayList(Undo) = .empty,
 block: Block = 0,
 /// Set while a pass asks what an edge would mean, and so what is learned holds nowhere else.
@@ -162,6 +164,7 @@ pub fn init(a: A, f: *const F, tree: *const ssa.DomInfo) !Store {
 
 pub fn deinit(s: *Store) void {
     s.orders.deinit(s.a);
+    s.arms.deinit(s.a);
     s.undo.deinit(s.a);
     s.a.free(s.home);
     s.a.free(s.ranges);
@@ -217,9 +220,10 @@ pub fn estimate(s: *const Store, id: Id, left: u8) Range {
     const known = s.of(id);
     if (left == 0 or !s.word(id)) return known;
     const x = s.f.insts.get(id);
+    if (x.op.isCompare()) return known.meet(.upTo(1));
     if (x.op.operands() == .pair and x.op.isPureValue() and !s.wide(x))
         return known.meet(arithmetic(x.op, s.estimate(x.lhs, left - 1), s.estimate(x.rhs, left - 1)));
-    if (x.op == .select) return known.meet(s.estimate(x.rhs, left - 1).join(s.estimate(x.aux, left - 1)));
+    if (x.op == .select and s.of(x.lhs).single() == null) return known.meet(s.estimate(x.rhs, left - 1).join(s.estimate(x.aux, left - 1)));
     if (x.op == .phi) return known;
     return known.meet(s.transfer(id));
 }
@@ -246,7 +250,7 @@ pub fn define(s: *Store, id: Id) !void {
     if (!s.word(id)) return;
     try s.learn(id, s.transfer(id), .operation);
     const x = s.f.insts.get(id);
-    if (x.op == .select and !s.supposing) try s.learn(id, try s.chosen(x), .operation);
+    if (x.op == .select and !s.supposing) try s.learn(id, try s.chosen(id, x), .operation);
     s.settled[id] = s.settled[id].meet(s.ranges[id]);
 }
 
@@ -304,7 +308,7 @@ pub fn assume(s: *Store, id: Id, truth: bool, because: Because) !void {
                 list[n] = .{ .id = x.lhs, .truth = !at.truth };
                 n += 1;
             },
-            .select => if (s.arm(x, if (at.truth) .{ .umin = 1 } else .exact(0))) |taken| {
+            .select => if (s.arm(at.id, if (at.truth) .{ .umin = 1 } else .exact(0))) |taken| {
                 list[n] = .{ .id = x.lhs, .truth = taken };
                 n += 1;
             },
@@ -315,7 +319,7 @@ pub fn assume(s: *Store, id: Id, truth: bool, because: Because) !void {
                 try s.equal(x.lhs, x.rhs, because);
                 for ([_][2]Id{ .{ x.lhs, x.rhs }, .{ x.rhs, x.lhs } }) |pair| {
                     const c = s.of(pair[1]).single() orelse continue;
-                    if (s.f.insts.items(.op)[pair[0]] == .select) if (s.arm(s.f.insts.get(pair[0]), .exact(c))) |taken| {
+                    if (s.f.insts.items(.op)[pair[0]] == .select) if (s.arm(pair[0], .exact(c))) |taken| {
                         list[n] = .{ .id = s.f.insts.items(.lhs)[pair[0]], .truth = taken };
                         n += 1;
                         break;
@@ -346,15 +350,22 @@ pub fn flag(s: *const Store, x: ssa.Inst) ?struct { id: Id, truth: bool } {
     return null;
 }
 
-/// Which condition a `select` had, if only one arm can be in `r`.
-pub fn arm(s: *const Store, x: ssa.Inst, r: Range) ?bool {
-    const yes = s.disjoint(x.rhs, r);
-    const no = s.disjoint(x.aux, r);
+/// Which condition the `select` `id` had, if only one arm can be in `r`.
+pub fn arm(s: *const Store, id: Id, r: Range) ?bool {
+    const yes = disjoint(s.armOf(id, true), r);
+    const no = disjoint(s.armOf(id, false), r);
     return if (yes != no) no else null;
 }
 
-fn disjoint(s: *const Store, id: Id, r: Range) bool {
-    const q = s.of(id);
+/// The range of the `select` `id` when its condition is `truth`.
+pub fn armOf(s: *const Store, id: Id, truth: bool) Range {
+    const x = s.f.insts.get(id);
+    const now = s.of(if (truth) x.rhs else x.aux);
+    const arms = s.arms.get(id) orelse return now;
+    return if (std.meta.eql(arms.of, x)) now.meet(arms.ranges[@intFromBool(truth)]) else now;
+}
+
+fn disjoint(q: Range, r: Range) bool {
     return q.umax < r.umin or r.umax < q.umin or q.smax < r.smin or r.smax < q.smin or q.ones & r.zeros != 0 or q.zeros & r.ones != 0;
 }
 
@@ -388,8 +399,14 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
         const mask = s.of(s.f.insts.items(.rhs)[v]).single() orelse continue;
         if (@popCount(mask) == 1) try s.learn(s.f.insts.items(.lhs)[v], .{ .ones = mask, .umin = mask }, because);
     }
+    // What gives another word than it was added to is not zero.
+    for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| {
+        if (!s.word(p[0])) continue;
+        const v = s.f.insts.get(p[0]);
+        if ((v.op == .add or v.op == .gep) and !s.wide(v) and v.lhs == p[1]) try s.learn(v.rhs, .{ .umin = 1 }, because);
+    }
     // Different and in order is strictly in order.
-    for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| if (s.bounded(p[0], p[1], 0)) try s.precede(p[0], p[1], -1, because);
+    for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| if (s.bounded(p[0], p[1], 0)) try s.less(p[0], p[1], true, because);
 }
 
 fn less(s: *Store, x: Id, y: Id, strict: bool, because: Because) !void {
@@ -493,7 +510,7 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
     const r = s.of(y);
     switch (op) {
         .cmp_eq, .cmp_ne => {
-            const same: ?bool = if (x == y) true else if (l.umin == l.umax and r.umin == r.umax) l.umin == r.umin else if (s.disjoint(x, r)) false else null;
+            const same: ?bool = if (x == y) true else if (l.umin == l.umax and r.umin == r.umax) l.umin == r.umin else if (disjoint(s.of(x), r)) false else null;
             if (same) |v| return v == (op == .cmp_eq);
             if (s.bounded(x, y, -1) or s.bounded(y, x, -1)) return op == .cmp_ne;
             if (s.bounded(x, y, 0) and s.bounded(y, x, 0)) return op == .cmp_eq;
@@ -647,8 +664,23 @@ fn shift(s: *const Store, v: ssa.Inst, at: ?Block) ?i128 {
 fn fits(s: *const Store, v: ssa.Inst, at: ?Block) bool {
     const l = s.rangeAt(v.lhs, at);
     const r = s.rangeAt(v.rhs, at);
-    if (v.op == .add) return @as(u128, l.umax) + r.umax <= full;
+    if (v.op == .add) {
+        if (@as(u128, l.umax) + r.umax <= full) return true;
+        return at == null and (@as(i128, s.most(v.lhs)) + r.umax <= full or @as(i128, s.most(v.rhs)) + l.umax <= full);
+    }
     return l.umin >= r.umax or at == null and v.lhs != NONE and s.ordered(v.rhs, v.lhs, 0, false);
+}
+
+/// The greatest that `id` can be here, also by what it is known to be below.
+fn most(s: *const Store, id: Id) u64 {
+    var all: i128 = s.of(id).umax;
+    var next = if (id < s.first.len) s.first[id] else NONE;
+    while (next != NONE) {
+        const o = s.orders.items[next];
+        next = o.next;
+        if (!o.signed and s.holds(o, null)) all = @min(all, @as(i128, s.of(o.b).umax) + o.gap);
+    }
+    return @intCast(@max(all, 0));
 }
 
 /// Whether a branch said just this.
@@ -746,15 +778,16 @@ fn choice(s: *const Store, x: ssa.Inst) Range {
 }
 
 /// The range of a `select` whose arms are each read only when the condition lets them.
-fn chosen(s: *Store, x: ssa.Inst) !Range {
+fn chosen(s: *Store, id: Id, x: ssa.Inst) !Range {
     if (!s.word(x.rhs) or !s.word(x.aux) or s.of(x.lhs).single() != null) return .top;
     var arms: [2]Range = undefined;
-    for (&arms, [_]Id{ x.rhs, x.aux }, [_]bool{ true, false }) |*r, id, truth| {
+    for (&arms, [_]Id{ x.aux, x.rhs }, [_]bool{ false, true }) |*r, taken, truth| {
         const case = s.suppose();
         defer s.forget(case);
         try s.assume(x.lhs, truth, .operation);
-        r.* = s.estimate(id, 3);
+        r.* = s.estimate(taken, 3);
     }
+    try s.arms.put(s.a, id, .{ .of = x, .ranges = arms });
     return arms[0].join(arms[1]);
 }
 

@@ -574,7 +574,14 @@ pub const DataPointer = struct {
     },
     /// The vtables that code can read through this address. Pruning keeps their functions.
     tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
+    /// How many bytes there are from the target on, or 0 if nobody said.
+    len: u32 = 0,
 };
+
+const Fixed = struct { at: u32, len: u32 };
+
+/// Bytes of the image that the program cannot change, but for the addresses at `pointers`, which count from `at`.
+pub const Constant = struct { bytes: []const u8 = "", pointers: []const DataPointer = &.{}, at: u32 = 0 };
 
 /// Where an import lies after all: this program defines it, in the code of a function or in the globals. Code and
 /// data name it as an import, and the code generator makes each such reference a direct one.
@@ -684,6 +691,7 @@ pub const Module = struct {
     globals: std.ArrayListUnmanaged(u8) = .empty,
     globals_alignment: u32 = 1,
     data_pointers: std.ArrayListUnmanaged(DataPointer) = .empty,
+    fixed: std.ArrayListUnmanaged(Fixed) = .empty,
     sections: std.ArrayListUnmanaged(Section) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
@@ -699,6 +707,7 @@ pub const Module = struct {
         self.globals.deinit(allocator);
         allocator.free(self.threads.offsets);
         self.data_pointers.deinit(allocator);
+        self.fixed.deinit(allocator);
         for (self.sections.items) |s| s.deinit(allocator);
         self.sections.deinit(allocator);
         self.vtable_entries.deinit(allocator);
@@ -846,12 +855,30 @@ pub const Module = struct {
     }
 
     /// The bytes of `header`, then the entries. Returns where they start: on eight bytes with a header.
-    /// The start of the `len` bytes at `offset` of the read-only data, as far as it is short and says now what it
-    /// will say when the program runs. The linker still fills in the entries of a vtable.
-    pub fn constant(self: *const Module, offset: u32, len: u32) []const u8 {
+    /// Nothing writes to these bytes of `globals` once the loader has filled in the addresses. The offsets go up.
+    pub fn fix(self: *Module, allocator: Allocator, offset: u32, len: u32) !void {
+        const list = self.fixed.items;
+        std.debug.assert(list.len == 0 or list[list.len - 1].at + list[list.len - 1].len <= offset);
+        std.debug.assert(@as(u64, offset) + len <= self.globals.items.len);
+        try self.fixed.append(allocator, .{ .at = offset, .len = len });
+    }
+
+    /// What the program finds at the address that `x` makes, as far as that is short and known before it runs.
+    pub fn constant(self: *const Module, x: Inst) Constant {
+        return switch (x.op) {
+            .str_ptr => .{ .bytes = self.readOnly(x.lhs, x.rhs) },
+            .global_addr => self.global(x.lhs),
+            else => .{},
+        };
+    }
+
+    const most_constant = 64;
+
+    /// Up to where the linker still fills in the entry of a vtable.
+    fn readOnly(self: *const Module, offset: u32, len: u32) []const u8 {
         const all = self.rodata.items;
         if (offset > all.len) return "";
-        const bytes = all[offset..][0..@min(len, 16, all.len - offset)];
+        const bytes = all[offset..][0..@min(len, most_constant, all.len - offset)];
         const entries = self.vtable_entries.items;
         const next = std.sort.partitionPoint(VtableEntry, entries, offset, struct {
             fn before(at: u32, e: VtableEntry) bool {
@@ -860,6 +887,27 @@ pub const Module = struct {
         }.before);
         if (next == entries.len) return bytes;
         return bytes[0..@min(bytes.len, entries[next].rodata_offset -| offset)];
+    }
+
+    fn global(self: *const Module, offset: u32) Constant {
+        const n = std.sort.partitionPoint(Fixed, self.fixed.items, offset, struct {
+            fn before(at: u32, p: Fixed) bool {
+                return p.at + p.len <= at;
+            }
+        }.before);
+        if (n == self.fixed.items.len) return .{};
+        const part = self.fixed.items[n];
+        if (part.at > offset) return .{};
+        const len = @min(part.at + part.len - offset, most_constant);
+        const list = self.data_pointers.items;
+        const before = struct {
+            fn before(at: u32, p: DataPointer) bool {
+                return p.at + 8 <= at;
+            }
+        }.before;
+        const first = std.sort.partitionPoint(DataPointer, list, offset, before);
+        const last = std.sort.partitionPoint(DataPointer, list, offset + len + 7, before);
+        return .{ .bytes = self.globals.items[offset..][0..len], .pointers = list[first..last], .at = offset };
     }
 
     pub fn addVtable(self: *Module, allocator: Allocator, header: []const u8, callees: []const FnId) !u32 {

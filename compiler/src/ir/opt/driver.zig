@@ -193,6 +193,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     var divides = false;
     for (module.functions.items, 0..) |*f, i| {
         sroa.promoteLocal(f, module.functions.items);
+        _ = pipeline.forget(f);
         var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer local.deinit();
         if (try @import("private_layout.zig").heap(allocator, f, local.allocator(), module.functions.items)) changes[i] = true;

@@ -3,6 +3,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Bitset = @import("../../fast/bitset.zig").Bitset;
+const Plan = @import("rewrite.zig");
 const EscapeScan = @import("store_forward.zig").EscapeScan;
 const A = std.mem.Allocator;
 const F = ssa.Function;
@@ -77,14 +78,14 @@ const Memory = struct {
 const Key = struct { op: ssa.Op, ty: ssa.IrType, ptr: Id, offset: u32, version: Version };
 
 /// Leaves a copy or a constant where the load was.
-pub fn run(f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, scratch: A) !bool {
+pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, scratch: A) !bool {
     var arena = std.heap.ArenaAllocator.init(scratch);
     defer arena.deinit();
     const a = arena.allocator();
     var loads: usize = 0;
     for (f.insts.items(.op)) |op| loads += @intFromBool(op == .load8 or op == .load16 or op == .load32 or op == .load64);
     if (loads == 0) return false;
-    var changed = if (module) |all| constants(f, all) else false;
+    var changed = if (module) |all| try constants(gpa, f, all, a) else false;
     if (loads == 1) return changed;
     const tree = try ssa.computeDominators(a, f);
     const m = try Memory.of(f, tree.rpo_order, callees, a) orelse return changed;
@@ -119,8 +120,9 @@ pub fn run(f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, scratch:
     return changed;
 }
 
-fn constants(f: *F, module: *const ssa.Module) bool {
-    var changed = false;
+fn constants(a: A, f: *F, module: *const ssa.Module, scratch: A) !bool {
+    var plan: Plan = .{ .a = scratch, .base = f.insts.len };
+    defer plan.deinit();
     for (f.insts.items(.op), 0..) |op, i| {
         const width: u32 = switch (op) {
             .load8 => 1,
@@ -131,15 +133,37 @@ fn constants(f: *F, module: *const ssa.Module) bool {
         };
         const x = f.insts.get(i);
         var base = x.lhs;
-        while (base < f.insts.len and f.insts.items(.op)[base] == .copy) base = f.insts.items(.lhs)[base];
-        if (base >= f.insts.len or f.insts.items(.op)[base] != .str_ptr) continue;
-        const data = f.insts.get(base);
-        const bytes = module.constant(data.lhs, data.rhs);
-        if (@as(u64, x.rhs) + width > bytes.len) continue;
-        f.insts.set(i, ssa.Inst.makeConst(x.ty, std.mem.readVarInt(u64, bytes[x.rhs..][0..width], .little)));
-        changed = true;
+        while (base < f.insts.len and (f.insts.items(.op)[base] == .copy or f.insts.items(.op)[base] == .reinterpret)) base = f.insts.items(.lhs)[base];
+        if (base >= f.insts.len) continue;
+        const data = module.constant(f.insts.get(base));
+        if (@as(u64, x.rhs) + width > data.bytes.len) continue;
+        const at = data.at + x.rhs;
+        const address = for (data.pointers) |p| {
+            if (p.at + 8 > at and p.at < at + width) break p;
+        } else {
+            _ = try plan.emit(ssa.Inst.makeConst(x.ty, std.mem.readVarInt(u64, data.bytes[x.rhs..][0..width], .little)));
+            try plan.stage(@intCast(i), .replace);
+            continue;
+        };
+        if (address.at != at or width != 8 or x.ty != .u64 and x.ty != .ptr) continue;
+        const target = try plan.emit(place(address) orelse continue);
+        if (x.ty != .ptr) _ = try plan.emit(.{ .op = .reinterpret, .ty = x.ty, .lhs = target });
+        try plan.stage(@intCast(i), .replace);
     }
-    return changed;
+    if (plan.edits.items.len == 0) return false;
+    _ = try plan.commit(a, f);
+    return true;
+}
+
+/// The code for an address that the loader puts into data. The functions of a vtable are kept by whoever names it.
+fn place(p: ssa.DataPointer) ?ssa.Inst {
+    if (p.tables.len != 0) return null;
+    return switch (p.target) {
+        .rodata => |at| .{ .op = .str_ptr, .ty = .ptr, .lhs = at, .rhs = p.len },
+        .global => |at| .{ .op = .global_addr, .ty = .ptr, .lhs = at },
+        .function => |id| .{ .op = .fn_ptr, .ty = .ptr, .aux = id },
+        .external => null,
+    };
 }
 
 test "a load of a constant is the constant, but not where the linker writes" {
@@ -150,17 +174,27 @@ test "a load of a constant is the constant, but not where the linker writes" {
     var m: ssa.Module = .{};
     const at = try m.addVtable(a, "headword", &.{0});
     const text = try m.addRodata(a, ":;");
+    const slot = try m.addGlobal(a, &@as([24]u8, @splat(3)), 8);
+    try m.fix(a, slot, 16);
+    try m.addDataPointer(a, .{ .at = slot + 8, .target = .{ .rodata = text }, .len = 2 });
     var b = try ssa.SsaBuilder.init(a, "constant", &.{}, .u64);
     b.switchToBlock(try b.createBlock());
     const table = try b.strPtr(at, 12);
-    const sum = try b.add(try b.load64(table, 0), try b.load32(table, 8));
+    var sum = try b.add(try b.load64(table, 0), try b.load32(table, 8));
+    // A pointer to ";" in a place that is fixed, and a word beside it that is not.
+    const global = try b.globalAddr(slot);
+    sum = try b.add(sum, try b.load8(try b.load64(global, 8), 1));
+    sum = try b.add(sum, try b.load64(global, 16));
     try b.ret(try b.add(sum, try b.load8(try b.strPtr(text, 2), 1)));
     var f = try b.finish();
-    try t.expect(try run(&f, &.{}, &m, a));
+    try t.expect(try run(a, &f, &.{}, &m, a));
+    // The byte behind the pointer takes a second look.
+    try t.expect(try run(a, &f, &.{}, &m, a));
+    try ssa.validateFunc(a, &f, null);
     var seen: usize = 0;
     for (0..f.insts.len) |i| {
         const x = f.insts.get(i);
-        try t.expect(x.op != .load64 and x.op != .load8);
+        try t.expect(x.op != .load8 and (x.op != .load64 or x.rhs == 16));
         if (x.op == .load32) seen += 1;
         if (x.op == .const_u64) try t.expect(x.constVal() == ';' or x.constVal() == std.mem.readInt(u64, "headword", .little));
     }
@@ -188,7 +222,7 @@ test "a load is reused below it, and not where one way in writes" {
         b.switchToBlock(both);
         try b.ret(try b.add(first, try b.load64(p, 8)));
         var f = try b.finish();
-        try t.expectEqual(!written, try run(&f, &.{}, null, a));
+        try t.expectEqual(!written, try run(a, &f, &.{}, null, a));
         try ssa.validateFunc(a, &f, null);
         try t.expectEqual(@as(usize, if (written) 2 else 1), std.mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
     }
