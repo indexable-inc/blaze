@@ -52,8 +52,10 @@ pub fn run(a: A, io: Io, args: []const S) !u8 {
         const temp = std.fmt.bytesToHex(id, .lower);
         const file = try dir.createFile(io, &temp, .{ .exclusive = true, .lock = .exclusive, .permissions = .fromMode(0o600) });
         defer file.close(io);
+        var journal_path: S = &temp;
+        defer dir.deleteFile(io, journal_path) catch |err| std.debug.print("session cleanup failed ({t})\n", .{err});
         try dir.rename(&temp, dir, "events", io);
-        defer dir.deleteFile(io, "events") catch |err| std.debug.print("session cleanup failed ({t})\n", .{err});
+        journal_path = "events";
         server.journal = file;
         try server.serve();
     } else try server.serve();
