@@ -374,6 +374,20 @@ fn panics(body: impl FnOnce()) -> Result<(), Broke> {
     }
 }
 
+/// As [`panics`], where `end` ends `value`: no closure can hold a value that must be used up.
+fn panics_ending<T>(value: T, end: impl Fn(T)) -> Result<(), Broke> {
+    let mut slot = crate::LinearGuard::new(Some(value), |left| {
+        if let Some(value) = left {
+            end(value);
+        }
+    });
+    panics(|| {
+        if let Some(value) = crate::take_option(&mut slot) {
+            end(value);
+        }
+    })
+}
+
 /// An over-aligned value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(align(64))]

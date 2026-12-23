@@ -1,0 +1,11 @@
+//! A PNG as its pixels, four bytes each.
+type Failure = Box<dyn std::error::Error>;
+
+fn main() -> Result<(), Failure> {
+    let name = std::env::args().nth(1).ok_or("usage: image FILE")?;
+    let bytes = std::fs::read(move name)?;
+    let limits = image::Limits { width: 1 << 16, height: 1 << 16, bytes: 1 << 30 };
+    let picture = image::decode_rgba8(&bytes, own::Heap::process().shared(), limits, 32_000_000)?;
+    std::io::Write::write_all(mut std::io::stdout(), picture.pixels())?;
+    Ok(())
+}

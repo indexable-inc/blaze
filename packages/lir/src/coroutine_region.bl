@@ -111,13 +111,54 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
     if slots == 0 || body.suspends.is_empty() {
         return Ok(out);
     }
-    // An address that leaves its slot's own loads and stores anywhere in the body (stored to
-    // memory, passed to a call, made into a derived pointer) may be read after a suspension
-    // through another place, which no `slot_addr` after it shows: such a slot counts as
-    // reached. A `load` through it (operand 0), a `store` through it (operand 1; operand 0 is
-    // the value stored), `memcpy`/`memmove`/`memcmp` through it (operands 0 and 1), and
-    // `memset` through it (operand 0) only read or write the slot's bytes and keep it
-    // unescaped.
+    // Map each `SlotAddr` and pure `PtrAdd` chain rooted at a `SlotAddr` to its base
+    // slot id. A derived pointer only escapes its slot if used outside direct memory ops
+    // or another `PtrAdd` within the chain bound.
+    let n_vals = view.ops.len();
+    let mut base_slot = try_filled(n_vals, NONE, alloc)?;
+    for b in 0..blocks {
+        if !held(b)? {
+            continue;
+        }
+        for at in view.block(Block(index_word(b)?)) {
+            if view.op(at) == Op::SlotAddr {
+                let id = *view.data.get(at).ok_or(CoroutineError::TooLarge)?;
+                if SlotId(id).index() >= slots {
+                    return Err(CoroutineError::SlotName { slot: id });
+                }
+                *base_slot.get_mut(at).ok_or(CoroutineError::TooLarge)? = id;
+            }
+        }
+    }
+    for _ in 0..64 {
+        let mut changed = false;
+        for b in 0..blocks {
+            if !held(b)? {
+                continue;
+            }
+            for at in view.block(Block(index_word(b)?)) {
+                if view.op(at) != Op::PtrAdd {
+                    continue;
+                }
+                let cur_slot = *base_slot.get(at).ok_or(CoroutineError::TooLarge)?;
+                if cur_slot != NONE {
+                    continue;
+                }
+                let base = view.operands(at).value();
+                let inherited = base_slot.get(base.index()).copied().unwrap_or(NONE);
+                if inherited != NONE {
+                    *base_slot.get_mut(at).ok_or(CoroutineError::TooLarge)? = inherited;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // An address that leaves its slot's own loads, stores, bulk memory ops, and `PtrAdd`
+    // field projections (stored to memory, passed to a call, or passed as a block arg) may
+    // be read after a suspension through another place: such a slot counts as reached.
     for b in 0..blocks {
         if !held(b)? {
             continue;
@@ -127,12 +168,14 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
             let mut k = 0usize;
             let mut escape = Ok(());
             view.try_each_value(at, |v| {
+                let v_slot = base_slot.get(crate::index(v)).copied().unwrap_or(NONE);
                 let through = (op == Op::Load && k == 0)
                     || (op == Op::Store && k == 1)
                     || (matches!(op, Op::Memcpy | Op::Memmove | Op::Memcmp) && (k == 0 || k == 1))
-                    || (op == Op::Memset && k == 0);
-                if !through && view.op(crate::index(v)) == Op::SlotAddr {
-                    match view.data.get(crate::index(v)).and_then(|&s| out.get_mut(crate::index(s))) {
+                    || (op == Op::Memset && k == 0)
+                    || (op == Op::PtrAdd && k == 0 && base_slot.get(at).copied().unwrap_or(NONE) == v_slot);
+                if !through && v_slot != NONE {
+                    match out.get_mut(crate::index(v_slot)) {
                         Some(escaped) => *escaped = true,
                         None => escape = Err(CoroutineError::TooLarge),
                     }
@@ -194,7 +237,20 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
         }
     }
     let mut cur = zero_words(1, words, alloc)?;
-    let slot_of = |v: crate::Value| -> Result<Option<usize>, CoroutineError> {
+    // Reads track both direct `SlotAddr` and `PtrAdd`-projected addresses.
+    let any_slot_of = |v: crate::Value| -> Result<Option<usize>, CoroutineError> {
+        let id = base_slot.get(v.index()).copied().unwrap_or(NONE);
+        if id == NONE {
+            return Ok(None);
+        }
+        let s = SlotId(id).index();
+        if s >= slots {
+            return Err(CoroutineError::SlotName { slot: id });
+        }
+        Ok(Some(s))
+    };
+    // Full-slot overwrite kills require a direct `SlotAddr` at offset 0.
+    let direct_slot_of = |v: crate::Value| -> Result<Option<usize>, CoroutineError> {
         let ix = v.index();
         if view.op(ix) != Op::SlotAddr {
             return Ok(None);
@@ -229,7 +285,7 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
             match op.memory_role() {
                 MemoryRole::Load => {
                     let mut o = view.operands(at);
-                    if let Some(s) = slot_of(o.value())? {
+                    if let Some(s) = any_slot_of(o.value())? {
                         mark_read(&mut out, &cur, s)?;
                     }
                 }
@@ -238,7 +294,7 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
                     let val = o.value();
                     let ptr = o.value();
                     let off = o.imm();
-                    if let (Some(s), Some(&raw_ty)) = (slot_of(ptr)?, view.tys.get(val.index())) {
+                    if let (Some(s), Some(&raw_ty)) = (direct_slot_of(ptr)?, view.tys.get(val.index())) {
                         let bits = Ty(raw_ty).bits(ptr_bits);
                         if off == 0 && bits >= 8 && slot_size(s).is_some_and(|size| bits / 8 >= size) {
                             bit_clear(&mut cur, s)?;
@@ -251,11 +307,11 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
                     let src_or_byte = o.value();
                     let len = o.value();
                     if op != Op::Memset {
-                        if let Some(s) = slot_of(src_or_byte)? {
+                        if let Some(s) = any_slot_of(src_or_byte)? {
                             mark_read(&mut out, &cur, s)?;
                         }
                     }
-                    if let (Some(s), Some(n)) = (slot_of(dst)?, iconst_u32(len)) {
+                    if let (Some(s), Some(n)) = (direct_slot_of(dst)?, iconst_u32(len)) {
                         if slot_size(s).is_some_and(|size| n >= size) {
                             bit_clear(&mut cur, s)?;
                         }
@@ -264,7 +320,7 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
                 MemoryRole::Memcmp => {
                     let mut o = view.operands(at);
                     for p in [o.value(), o.value()] {
-                        if let Some(s) = slot_of(p)? {
+                        if let Some(s) = any_slot_of(p)? {
                             mark_read(&mut out, &cur, s)?;
                         }
                     }

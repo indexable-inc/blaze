@@ -150,6 +150,8 @@ fn published(a: A, p: m.Package) !m.Package {
     const deps = try a.dupe(m.Dep, p.deps);
     for (deps) |*d| d.path = null;
     out.deps = deps;
+    // It has no workspace here.
+    out.wanted_reads = &.{};
     return out;
 }
 
@@ -225,6 +227,7 @@ fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     if (w.profile.len != 0) for (nodes) |*n| {
         n.checks = try @import("profile.zig").of(w.profile, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));
     };
+    try @import("build_reads.zig").settle(a, c.io, w.dir, nodes, &c.clash);
     return nodes;
 }
 

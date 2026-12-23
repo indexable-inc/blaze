@@ -113,6 +113,61 @@ impl Dir<ReadWrite> {
         }
     }
 
+    /// Ensures this directory and its absent ancestor directories exist under the driver root,
+    /// and syncs each new parent so later durable renames inside it survive a crash from the root
+    /// down. Returns `Ok(true)` when at least one absent directory was created or raced into
+    /// existence, or `Ok(false)` when this directory is the driver root, already exists, or is
+    /// blocked by a non-directory ancestor.
+    pub(super) fn ensure_base_exists(&self, cx: &Cx) -> Result<bool, FsError> {
+        let Some(base) = self.base.name() else {
+            return Ok(false);
+        };
+        let text = base.as_str();
+        let mut end = text.len();
+        let existing_len = loop {
+            let Some(prefix) = text.get(..end) else {
+                return Ok(false);
+            };
+            let Some(name) = FileName::new(prefix) else {
+                return Ok(false);
+            };
+            match stat(&self.io, cx, FsOp::MakeDir, &name)? {
+                Some(meta) if meta.dir => break end,
+                Some(_) => return Ok(false),
+                None => match prefix.rfind('/') {
+                    Some(slash) => end = slash,
+                    None => break 0,
+                },
+            }
+        };
+        if existing_len == text.len() {
+            return Ok(false);
+        }
+        let mut pos = existing_len;
+        while pos < text.len() {
+            let start = if pos == 0 { 0 } else { pos + 1 };
+            let next_end = match text.get(start..).and_then(|rest| rest.find('/')) {
+                Some(rel) => start + rel,
+                None => text.len(),
+            };
+            let Some(prefix) = text.get(..next_end) else {
+                return Ok(false);
+            };
+            let Some(name) = FileName::new(prefix) else {
+                return Ok(false);
+            };
+            match self.made(cx, &name) {
+                Ok(()) => sync_names(&self.io, cx, FsOp::MakeDir, &name, None)?,
+                Err(err) if matches!(err.kind, FsKind::Exists) => {
+                    sync_names(&self.io, cx, FsOp::MakeDir, &name, None)?;
+                }
+                Err(err) => return Err(err),
+            }
+            pos = next_end;
+        }
+        Ok(true)
+    }
+
     /// `name` made empty by the driver; nothing synced.
     fn made(&self, cx: &Cx, name: &FileName) -> Result<(), FsError> {
         // clone: the effect's name, a refcount.

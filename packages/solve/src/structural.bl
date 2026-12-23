@@ -290,9 +290,11 @@ impl<'a> DropWith<Alloc<'a>> for Buffers {
 /// `ImplWhereBound` goals. A cycle through them is coinductive (auto traits are), which the
 /// search graph answers.
 fn step_auto<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Result<Step, Stop> {
-    let mut buffers = core::mem::replace(&mut cx.scratch.structural, guard(Buffers::new(), cx.alloc));
-    let res = with alloc = buffers.1 { step_auto_in(cx, cand, &mut buffers.0) };
-    cx.scratch.structural = buffers;
+    let alloc = cx.alloc;
+    let mut buffers = guard(Buffers::new(), alloc);
+    blaze_own::swap_linear(&mut cx.scratch.structural.0, &mut buffers.0);
+    let res = with alloc = alloc { step_auto_in(cx, cand, &mut buffers.0) };
+    blaze_own::swap_linear(&mut cx.scratch.structural.0, &mut buffers.0);
     res
 }
 
@@ -468,9 +470,11 @@ fn step_wf<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Result<S
     if matches!(k, TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Int | VarKind::Float | VarKind::Const, .. })) {
         return Ok(Step::Done(Certainty::Ambiguous));
     }
-    let mut buffers = core::mem::replace(&mut cx.scratch.structural, guard(Buffers::new(), cx.alloc));
-    let res = with alloc = buffers.1 { step_wf_in(cx, t, k, &mut buffers.0) };
-    cx.scratch.structural = buffers;
+    let alloc = cx.alloc;
+    let mut buffers = guard(Buffers::new(), alloc);
+    blaze_own::swap_linear(&mut cx.scratch.structural.0, &mut buffers.0);
+    let res = with alloc = alloc { step_wf_in(cx, t, k, &mut buffers.0) };
+    blaze_own::swap_linear(&mut cx.scratch.structural.0, &mut buffers.0);
     res
 }
 
