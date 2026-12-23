@@ -2,7 +2,7 @@
 //! still hold a pointer into any earlier library or slot.
 const std = @import("std");
 const builtin = @import("builtin");
-const live = @import("../live_session.zig");
+const live = @import("live_session.zig");
 const t = std.testing;
 const S = []const u8;
 const Entry = *const fn ([*]const [*]u8, *live.Report) callconv(.c) u32;
