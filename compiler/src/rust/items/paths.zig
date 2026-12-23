@@ -328,7 +328,7 @@ const Search = struct {
             const segments = tr.list(tr.as(.path, b.path).segments);
             const a = if (segments.len == 0) .none else tr.as(.segment, segments[segments.len - 1]).args;
             const input = a != .none and tr.tag(a) == .paren_args;
-            var ctx: Context = .{ .binder = names, .regions = names.len, .input = input, .shut = input, .named = true };
+            var ctx: Context = .{ .binder = .of(q, d, names), .regions = names.len, .input = input, .shut = input, .named = true };
             try s.bound(q, d, &ctx, b.path, subject);
         }
     }

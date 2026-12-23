@@ -63,9 +63,9 @@ const Set = struct {
         const t = &q.source(d).tree;
         var c = base;
         if (b.binder.len != 0) {
-            if (c.binder.len != 0) return q.fail(d, "E0316");
+            if (c.binder.names.len != 0) return q.fail(d, "E0316");
             if (c.regions != 0) return q.gap(d, "binder in a constraint through a higher-ranked supertrait");
-            c.binder = b.binder;
+            c.binder = .of(q, d, b.binder);
             c.regions = b.binder.len;
         }
         const segments = t.list(t.as(.path, b.path).segments);
@@ -206,7 +206,7 @@ const Set = struct {
                         }
                     },
                 }
-                var c: Context = .{ .regions = b.binder.len, .binder = b.binder, .named = true };
+                var c: Context = .{ .regions = b.binder.len, .binder = .of(q, d, b.binder), .named = true };
                 const sub = try lower.lower(q, d, &c, b.ty);
                 if (which == .of_item and sub != which.of_item.ty) continue;
                 try s.bounds(q, d, c, sub, b.bounds);
@@ -272,7 +272,7 @@ pub fn unbounded(q: anytype, d: Def, out: *std.ArrayList(Term), a: std.mem.Alloc
     for (t.list(t.as(.generics, g).where_)) |n| if (t.tag(n) == .where_bound) {
         const b = t.as(.where_bound, n);
         if (b.bounds.len != 0) continue;
-        var c: Context = .{ .regions = b.binder.len, .binder = b.binder, .named = true };
+        var c: Context = .{ .regions = b.binder.len, .binder = .of(q, d, b.binder), .named = true };
         const lowered = try lower.lower(q, d, &c, b.ty);
         const regions = try a.alloc(ty.Arg, b.binder.len);
         @memset(regions, .of(.region, .re_erased));

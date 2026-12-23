@@ -1,7 +1,8 @@
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
-const Def = @import("../ids.zig").Def;
+const ids = @import("../ids.zig");
+const Def = ids.Def;
 
 /// The lifetimes that the inputs of a function write or elide, for what its output elides. One that only a type's
 /// value shows is not among them: neither those of `Self`, nor of `Self::X`, nor of an alias. Nor is one inside
@@ -28,6 +29,16 @@ pub const Said = struct {
     }
 };
 
+/// The lifetimes of a `for<..>`. A macro under it is lowered from another buffer than the one that names them.
+pub const Binder = struct {
+    names: tree.List = .{},
+    buffer: ids.Buffer = @fromBackingInt(0),
+
+    pub fn of(q: anytype, d: Def, names: tree.List) Binder {
+        return if (names.len == 0) .{} else .{ .names = names, .buffer = q.bufferOf(d) };
+    }
+};
+
 pub const Context = struct {
     regions: u32 = 0,
     input: bool = false,
@@ -41,7 +52,7 @@ pub const Context = struct {
     /// Set when the output leaves a lifetime out that only the body says, as a closure's always does.
     unsaid: ?*bool = null,
     object: ?ty.Region = null,
-    binder: tree.List = .{},
+    binder: Binder = .{},
     depth: u32 = 0,
     /// Outside the nearest trait object or `fn` pointer, one binder further out.
     around: ?*Context = null,
