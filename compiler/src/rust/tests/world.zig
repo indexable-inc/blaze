@@ -14,11 +14,15 @@ threadlocal var text: S = "";
 const beside = "#![feature(no_core)] #![no_core] pub struct Beside;";
 
 fn read(_: std.mem.Allocator, file: S) !S {
+    if (std.mem.eql(u8, file, "leaf.rs") or std.mem.eql(u8, file, "renamed.rs")) return leaf_text;
+    if (std.mem.eql(u8, file, "bridge.rs")) return bridge_text;
     return if (std.mem.eql(u8, file, "beside.rs")) beside else text;
 }
 
 /// One `blaze world`, with what it leaves for the next.
 const Run = struct {
+    report: S,
+    asked: [3]usize,
     text: S,
     left: []align(16) const u8,
     /// Bodies' heads, bodies and functions that were read.
@@ -51,7 +55,19 @@ const Run = struct {
         var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read };
         var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
         // As the command does.
-        _ = try check.program(mem, std.testing.allocator, &db, roots, .{}, if (before == null) null else &past, .flow, null);
+        const found = try check.program(mem, std.testing.allocator, &db, roots, .{}, if (before == null) null else &past, .flow, null);
+        var diagnostics: std.ArrayList(u8) = .empty;
+        try diagnostics.print(a, "{d} {d}/{d} {any}\n", .{ found.status(), found.checked, found.bodies, found.clean });
+        for (found.faults) |f| {
+            try diagnostics.print(a, "{any} {any} {any} {s} {s} {s} {s} {s}", .{ f.cause, f.codes, f.certain, f.reason, f.left, f.right, f.field, f.through });
+            for ([_]?check.Site{ f.at, f.related, f.implied_by }) |site| {
+                try diagnostics.append(a, '|');
+                if (site) |x| if (try x.crate.find(x.place, x.token)) |spot| {
+                    try diagnostics.print(a, "{s}:{d}+{d}", .{ spot.file, spot.offset, spot.len });
+                };
+            }
+            try diagnostics.append(a, '\n');
+        }
         if (before == null) try asked.run(&db, null);
         const w = try asked.made;
         try std.testing.expectEqual(null, try w.outline.broken());
@@ -59,7 +75,7 @@ const Run = struct {
         try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = edition.name(), .target = "none" }, &to.writer);
         const left = try a.alignedAlloc(u8, .@"16", (past.left orelse past.bytes).len);
         @memcpy(left, past.left orelse past.bytes);
-        return .{ .text = to.written(), .left = left, .made = w.made orelse @splat(0) };
+        return .{ .report = diagnostics.items, .asked = past.counts.asked, .text = to.written(), .left = left, .made = w.made orelse @splat(0) };
     }
 };
 
@@ -1041,4 +1057,143 @@ test "rust.world record labels survive reuse and field reordering" {
     try std.testing.expectEqualStrings(first.text, (try Run.of(a, src, first.left)).text);
     const moved = try std.mem.replaceOwned(u8, a, src, "x: i32, y: i32", "y: i32, x: i32");
     try std.testing.expectEqualStrings((try Run.of(a, moved, null)).text, (try Run.of(a, moved, first.left)).text);
+}
+
+threadlocal var leaf_text: S = "";
+threadlocal var bridge_text: S = "";
+
+const Project = struct {
+    const Change = enum { body, signature, implementation, visibility, attribute, feature, target, rename, comment, move, extra, effect, dependency, undo };
+    const Part = enum { generic, errors, record, unrelated };
+    flags: std.EnumSet(Change) = .{},
+    parts: std.EnumSet(Part) = std.EnumSet(Part).initFull(),
+
+    fn run(p: Project, a: std.mem.Allocator, before: ?[]align(16) const u8) !Run {
+        const f = p.flags;
+        const generic = p.parts.contains(.generic);
+        const extra = if (p.parts.contains(.unrelated) and f.contains(.extra)) "pub fn spare() {}" else "";
+        leaf_text = try std.mem.concat(a, u8, &.{
+            header,
+            "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); }",
+            if (f.contains(.move)) extra else "",
+            if (f.contains(.comment)) "// changed\n" else "",
+            "#[cfg(feature=\"wide\")] pub const N:i32=5; #[cfg(not(feature=\"wide\"))] pub const N:i32=7;",
+            if (generic) "pub trait Get { fn get(&self)->i32 { N } } pub struct Item; impl Get for Item {" else "",
+            if (generic and f.contains(.implementation)) "fn get(&self)->i32 { 2 }" else "",
+            if (generic) "} fn via<T:Get>(x:&T)->i32 { x.get() }" else "",
+            if (f.contains(.attribute)) "#[inline(always)]" else "",
+            if (f.contains(.visibility)) "" else "pub ",
+            if (f.contains(.signature)) "fn value()->bool { true }" else if (f.contains(.body)) "fn value()->i32 { 4 }" else if (generic) "fn value()->i32 { via(&Item) }" else "fn value()->i32 { N }",
+            if (f.contains(.move)) "" else extra,
+        });
+        bridge_text = "pub use leaf::value; pub fn middle()->i32 { value() }";
+        // The inferred error edit from rust.reuse, and the field reorder from world.
+        text = try std.mem.concat(a, u8, &.{
+            "fn top()->i32 { bridge::middle() } fn indirect()->i32 { bridge::value() }",
+            "#[cfg(target_arch=\"aarch64\")] fn arch()->i32 { top() }",
+            if (p.parts.contains(.record)) (if (f.contains(.move)) "struct P { y:i32,x:i32 }" else "struct P { x:i32,y:i32 }") else "",
+            if (p.parts.contains(.record)) "fn make(x:i32,y:i32)->P { P { x,y } }" else "",
+            if (p.parts.contains(.errors)) "enum Result<T,E> { #[lang=\"Ok\"] Ok(T), #[lang=\"Err\"] Err(E) } use Result::*; struct Low; struct High; fn first()->Result<i32,_> { " else "",
+            if (p.parts.contains(.errors)) (if (f.contains(.effect)) "Err(High)" else "Err(Low)") else "",
+            if (p.parts.contains(.errors)) "} fn second()->Result<i32,_> { first() } fn third()->Result<i32,_> { second() }" else "",
+        });
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const mem = arena.allocator();
+        var s = try rustSession.init(mem, &.{});
+        const leaf = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "leaf", .file = if (f.contains(.rename)) "renamed.rs" else "leaf.rs", .read = read, .edition = .rust2024, .cfg = .{ .features = if (f.contains(.feature)) &.{"wide"} else &.{} } });
+        const bridge = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "bridge", .file = "bridge.rs", .read = read, .edition = .rust2024, .deps = &.{.{ .name = "leaf", .crate = leaf }} });
+        const entry = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(2), .name = "entry", .file = "entry.rs", .read = read, .edition = .blaze, .deps = &.{.{ .name = if (f.contains(.dependency)) "other" else "bridge", .crate = bridge }}, .cfg = .{ .values = &.{.{ .key = "target_arch", .value = if (f.contains(.target)) "aarch64" else "x86_64" }} } });
+        return Run.finish(a, mem, &s, &.{ .{ .crate = leaf }, .{ .crate = bridge }, .{ .crate = entry } }, before, .blaze);
+    }
+};
+
+const Simulation = struct {
+    const Change = Project.Change;
+    const Difference = enum { diagnostics, records, reopened_diagnostics, reopened_records };
+    checks: [3]usize = @splat(0),
+    records: [3]usize = @splat(0),
+
+    // Only the published bytes cross an edit boundary. The store and scheduling
+    // adapter can replace run without changing generation or reduction.
+    fn play(sim: *Simulation, initial: Project, tape: []const ?Change, verbose: bool) !?Difference {
+        var held = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer held.deinit();
+        var bytes: []align(16) const u8 = &.{};
+        var p = initial;
+        var undo = p;
+        for (0..tape.len + 1) |i| {
+            if (i != 0) {
+                const change = tape[i - 1] orelse continue;
+                const last = p;
+                if (change == .undo) p = undo else p.flags.toggle(change);
+                undo = last;
+            }
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const fresh = try p.run(a, null);
+            const warm = try p.run(a, bytes);
+            const reopened = try p.run(a, warm.left);
+            for ([_]Run{ warm, reopened }, 0..) |got, j| {
+                const diagnostic = !std.mem.eql(u8, fresh.report, got.report);
+                if (diagnostic or !std.mem.eql(u8, fresh.text, got.text)) {
+                    if (verbose) std.debug.print("edit {d}\n{s}\n{s}\n{s}\nfresh\n{s}\nkept\n{s}\n", .{ i, leaf_text, bridge_text, text, if (diagnostic) fresh.report else fresh.text, if (diagnostic) got.report else got.text });
+                    if (diagnostic) return if (j == 0) .diagnostics else .reopened_diagnostics;
+                    return if (j == 0) .records else .reopened_records;
+                }
+            }
+            for (&sim.checks, reopened.asked) |*n, k| n.* += k;
+            for (&sim.records, reopened.made) |*n, k| n.* += k;
+            _ = held.reset(.retain_capacity);
+            const next = try held.allocator().alignedAlloc(u8, .@"16", warm.left.len);
+            @memcpy(next, warm.left);
+            bytes = next;
+        }
+        return null;
+    }
+
+    fn reduce(initial: Project, tape: []?Change, difference: Difference) !void {
+        var scratch: Simulation = .{};
+        var p = initial;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (tape) |*slot| {
+                const saved = slot.* orelse continue;
+                slot.* = null;
+                if (try scratch.play(p, tape, false) != difference) slot.* = saved else changed = true;
+            }
+            for (std.enums.values(Project.Part)) |part| {
+                if (!p.parts.contains(part)) continue;
+                p.parts.remove(part);
+                if (try scratch.play(p, tape, false) != difference) p.parts.insert(part) else changed = true;
+            }
+        }
+        std.debug.print("{t} initial {any} parts {any} edits {any}\n", .{ difference, p.flags, p.parts, tape });
+        _ = try scratch.play(p, tape, true);
+    }
+};
+
+test "rust.world cache simulation" {
+    const trial = try edits.EditRun.init();
+    std.debug.print("cache BLAZE_SEED={d} BLAZE_EDIT_FUEL={d}\n", .{ trial.seed, trial.count });
+    var generator = std.Random.DefaultPrng.init(trial.seed);
+    const random = generator.random();
+    var sim: Simulation = .{};
+    var remaining = trial.count;
+    while (remaining != 0) {
+        var initial: Project = .{};
+        if (random.boolean()) initial.flags.insert(.feature);
+        if (random.boolean()) initial.flags.insert(.extra);
+        var buf: [16]?Project.Change = undefined;
+        const tape = buf[0..@min(buf.len, remaining)];
+        for (tape) |*slot| slot.* = random.enumValue(Project.Change);
+        if (try sim.play(initial, tape, false)) |difference| {
+            try Simulation.reduce(initial, tape, difference);
+            return error.TestUnexpectedResult;
+        }
+        remaining -= tape.len;
+    }
+    std.debug.print("unchanged replay answer/rule/body {any} world head/body/function {any}\n", .{ sim.checks, sim.records });
 }
