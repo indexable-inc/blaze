@@ -143,12 +143,17 @@ pub const Members = struct {
     }
     pub fn name(f: Members, q: anytype, i: u32) !ids.Symbol {
         if (comptime !@hasField(std.meta.Child(@TypeOf(q)), "db")) return error.MemberFacts;
+        switch (f.kind) {
+            .tuple => {},
+            .fields => |s| {
+                const label = q.name(s.defs[i]);
+                if (label != .empty) return label;
+            },
+            .variants => |v| return q.name(v[i].def),
+        }
+        // Tuple structs and tuple variants have no field token either.
         var digits: [10]u8 = undefined;
-        return switch (f.kind) {
-            .tuple => try q.db.symbols.intern(std.fmt.bufPrint(&digits, "{d}", .{i}) catch return error.MemberCount),
-            .fields => |s| q.name(s.defs[i]),
-            .variants => |v| q.name(v[i].def),
-        };
+        return q.db.symbols.intern(std.fmt.bufPrint(&digits, "{d}", .{i}) catch return error.MemberCount);
     }
     pub fn at(f: Members, ts: ty.Types, q: anytype, i: u32) !Params {
         if (f.kind == .variants) {

@@ -511,10 +511,19 @@ pub const Queue = struct {
             const p: *Program = @ptrCast(@alignCast(context));
             const q = p.queue;
             const info = @import("type_info.zig");
-            if (args_.len != @as(usize, if (op == .vtable) 2 else 1)) return error.CallArity;
+            const arity: usize = switch (op) {
+                .info, .size, .signed, .variants, .actual, .field_name, .offset, .element, .pointee, .generics, .function => 1,
+                .vtable, .variant_name, .fields => 2,
+                .field_id => 3,
+            };
+            if (args_.len != arity) return error.CallArity;
             if (q.q.reads) |r| r.touch(.faulty);
             const t = try p.represented(active, args_[0]);
             switch (op) {
+                .variants, .fields, .variant_name, .field_id, .actual, .field_name, .offset => try info.member(q, active, dst, t, op, args_[1..]),
+                .element, .pointee => try info.indirect(q, active, dst, t, op == .element),
+                .generics => try info.generics(q, active, dst, t),
+                .function => try info.function(q, active, dst, t),
                 .info => try info.write(q, active, dst, t),
                 .size => try info.size(q, active, dst, t),
                 .signed => {
