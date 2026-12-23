@@ -130,7 +130,7 @@ pub fn verifyPacketWithVisitor(bytes: []const u8, expected_isa: u8, visitor: any
 /// Function.deinit owns the columns and side tables. The immutable name is
 /// borrowed from the module, just as in the original Function.
 pub fn cloneFunction(gpa: Allocator, src: *const ssa.Function) !ssa.Function {
-    var dst = ssa.Function{ .machine = src.machine, .name = src.name, .attrs = src.attrs, .param_noalias_mask = src.param_noalias_mask, .param_types = src.param_types, .param_count = src.param_count, .ret_type = src.ret_type, .convention = src.convention };
+    var dst = src.emptyBody();
     errdefer dst.deinit(gpa);
     dst.insts = try src.insts.clone(gpa);
     inline for (.{ "blocks", "block_preds", "phi_incomings", "call_args" }) |field| {
