@@ -2,6 +2,7 @@
 #![feature(intrinsics, lang_items)]
 #![allow(internal_features)]
 
+pub mod channel;
 pub mod code;
 mod explain;
 pub mod files;
@@ -16,6 +17,7 @@ pub mod edit;
 pub use query::{Error, Query, Source};
 
 pub mod prelude {
+    pub use crate::channel::{Channel, ChannelQuery, Codec, Disk, channel};
     pub use crate::edit::edit;
     pub use crate::lines::Line;
     pub use crate::storage::{read, write};

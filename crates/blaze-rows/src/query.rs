@@ -117,7 +117,8 @@ impl<S: Source, P: Checks<S>> Query<S, P> {
         self.tests.explain(&mut out, ROW);
         out
     }
-    fn drive(self, emit: impl FnMut(S::Row) -> bool) -> Result<(), Error> {
+    /// Stream matching rows until the consumer returns false.
+    pub fn drive(self, emit: impl FnMut(S::Row) -> bool) -> Result<(), Error> {
         self.source.scan(&self.tests, &Cell::new(None), emit)
     }
     pub(crate) fn try_drive(
