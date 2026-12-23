@@ -105,14 +105,12 @@ where
             }
         }
         let hibernate = &mut self.hibernate_after;
-        let out = record_step(self.inner, self.journal, request, |perf| {
+        record_step(self.inner, self.journal, &mut self.steps_recorded, request, |perf| {
             if matches!(&perf, Perform::Stopped(_)) {
                 *hibernate = None;
             }
             deliver(perf)
-        })?;
-        self.steps_recorded += 1;
-        Ok(out)
+        })
     }
 }
 
@@ -247,6 +245,7 @@ impl<const E: usize, const P: usize> DurableJournal<E, P> {
 fn record_step<H, Req, Out, const E: usize, const P: usize>(
     inner: &mut H,
     journal: &mut DurableJournal<E, P>,
+    steps: &mut usize,
     request: Req,
     deliver: impl FnOnce(Perform<Req::Answer<'_>>) -> Out,
 ) -> Result<Out, DurableHandlerError<H::Error>>
@@ -275,7 +274,7 @@ where
         inner.discard(request).map_err(DurableHandlerError::Inner)?;
         return Err(DurableHandlerError::Durable(err));
     }
-    inner.perform(request, |perf| {
+    let out = inner.perform(request, |perf| {
         match &perf {
             Perform::Answered(ans) => {
                 let mut buf = [0u8; P];
@@ -297,7 +296,9 @@ where
             }
         }
         Ok(deliver(perf))
-    }).map_err(DurableHandlerError::Inner)?.map_err(DurableHandlerError::Durable)
+    }).map_err(DurableHandlerError::Inner)?.map_err(DurableHandlerError::Durable)?;
+    *steps += 1;
+    Ok(out)
 }
 
 /// Deterministic replay-then-live [`Handler`] backed by a restored [`DurableJournal`].
@@ -437,14 +438,13 @@ where
         }
 
         let hibernate = &mut self.hibernate_after_total;
-        let out = record_step(self.inner, self.journal, request, |perf| {
+        let out = record_step(self.inner, self.journal, &mut self.live_steps, request, |perf| {
             if matches!(&perf, Perform::Stopped(_)) {
                 *hibernate = None;
             }
             deliver(perf)
         })?;
         self.cursor = self.journal.len();
-        self.live_steps += 1;
         Ok(out)
     }
 }
@@ -507,7 +507,7 @@ where
                     }
                     return Err(exhausted);
                 }
-                let outcome = record_step(handler, journal, request, |perf| match perf {
+                let outcome = record_step(handler, journal, &mut recorded, request, |perf| match perf {
                     Perform::Answered(ans) => Ok(next.resume(ans, cx)),
                     Perform::Stopped(stopped) => {
                         let (original, notice) = budget.stop(stopped);
@@ -521,7 +521,6 @@ where
                     Ok(next_turn) => next_turn,
                     Err(stopped) => break Err(DriveError::Stopped(stopped)),
                 };
-                recorded += 1;
             }
         }
     };
