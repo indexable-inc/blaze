@@ -23,7 +23,7 @@ pub enum Refused {
     Closed,
 }
 
-/// Where a feed's events go (daemon.rs: a bounded tokio channel the connection drains).
+/// Where a feed's events go (daemon.rs: a bounded channel the connection drains).
 pub trait Sink {
     /// Queue `ev`, or say why not, without waiting.
     fn offer(&self, ev: UiEv) -> Result<(), Refused>;

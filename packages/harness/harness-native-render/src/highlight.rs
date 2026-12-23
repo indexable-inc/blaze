@@ -1,57 +1,28 @@
-//! Syntax highlighting for words marked `Highlight: {file}`: tree-sitter parses them in the language the file's name says
-//! and its highlight query names each stretch (`function`, `string`, `operator`...). Which names are coloured, and in what
-//! ink, is script: every entity under `code_ink` with a `Fill`, named by its path below it (`code_ink.punctuation.delimiter`
-//! colours the capture `punctuation.delimiter`). A stretch no token names keeps the node's own ink.
+//! Lex each changed line once. Cache relative UTF-16 offsets independently
+//! of the theme so recolouring and moving a suffix need no source conversion.
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter as Ts};
-
-/// The languages a `Highlight`'s file can be, by its extension or name.
-fn language(file: &str) -> Option<(&'static str, tree_sitter::Language, &'static str)> {
+fn language(file: &str) -> Option<blaze_highlight::Language> {
     let name = file.rsplit('/').next().unwrap_or(file);
     let ext = name.rsplit_once('.').map_or(name, |(_, e)| e);
     match ext {
-        "sh" | "bash" | "zsh" | "shell" => {
-            Some(("bash", tree_sitter_bash::LANGUAGE.into(), tree_sitter_bash::HIGHLIGHT_QUERY))
-        }
-        "rs" | "rust" => {
-            Some(("rust", tree_sitter_rust::LANGUAGE.into(), tree_sitter_rust::HIGHLIGHTS_QUERY))
-        }
-        "ts" | "typescript" | "mts" | "cts" => {
-            Some(("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), ts_query()))
-        }
-        "tsx" => Some(("tsx", tree_sitter_typescript::LANGUAGE_TSX.into(), ts_query())),
-        "js" | "javascript" | "mjs" | "cjs" | "jsx" => Some((
-            "javascript",
-            tree_sitter_javascript::LANGUAGE.into(),
-            tree_sitter_javascript::HIGHLIGHT_QUERY,
-        )),
-        "py" | "python" => {
-            Some(("python", tree_sitter_python::LANGUAGE.into(), tree_sitter_python::HIGHLIGHTS_QUERY))
-        }
-        "json" | "jsonc" => {
-            Some(("json", tree_sitter_json::LANGUAGE.into(), tree_sitter_json::HIGHLIGHTS_QUERY))
-        }
+        "sh" | "bash" | "zsh" | "shell" => Some(blaze_highlight::BASH),
+        "rs" | "rust" => Some(blaze_highlight::RUST),
+        "bl" | "blaze" => Some(blaze_highlight::BLAZE),
+        "ts" | "typescript" | "mts" | "cts" | "tsx" => Some(blaze_highlight::TYPESCRIPT),
+        "js" | "javascript" | "mjs" | "cjs" | "jsx" => Some(blaze_highlight::JAVASCRIPT),
+        "py" | "python" => Some(blaze_highlight::PYTHON),
+        "json" | "jsonc" => Some(blaze_highlight::JSON),
         _ => None,
     }
 }
 
-/// TypeScript's highlight query extends JavaScript's: both, JavaScript's first.
-fn ts_query() -> &'static str {
-    static TS_QUERY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    TS_QUERY.get_or_init(|| {
-        format!("{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY)
-    })
-}
-
-/// Whether blaze has a grammar for `file`'s kind (a code card colours only those).
 #[must_use]
 pub fn knows(file: &str) -> bool {
     language(file).is_some()
 }
 
-/// A stretch of the words, as UTF-16 units `start..end`, and which of the names it was asked about it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     pub start: usize,
@@ -59,80 +30,85 @@ pub struct Span {
     pub name: usize,
 }
 
+struct Line {
+    source: String,
+    after: blaze_highlight::State,
+    units: usize,
+    tokens: Vec<(usize, usize, &'static str)>,
+}
+
+#[derive(Default)]
+struct Document {
+    lines: Vec<Line>,
+    rendered: Option<(Vec<String>, Rc<[Span]>)>,
+}
+
 #[derive(Default)]
 pub struct Highlighter {
-    ts: Option<Ts>,
-    configs: HashMap<(&'static str, Vec<String>), Rc<HighlightConfiguration>>,
-    spans: HashMap<(String, String, Vec<String>), Rc<[Span]>>,
+    documents: HashMap<String, Document>,
 }
 
 impl Highlighter {
-    /// `text`'s stretches that `names` (capture names, dotted) cover, as tree-sitter reads it in `file`'s language. Err
-    /// names the file when blaze has no grammar for it.
     pub fn spans(
         &mut self,
         file: &str,
         text: &str,
         names: &[String],
     ) -> Result<Rc<[Span]>, String> {
-        let key = (file.to_owned(), text.to_owned(), names.to_vec());
-        if let Some(s) = self.spans.get(&key) {
-            return Ok(s.clone());
-        }
-        let Some((lang_name, lang, query)) = language(file) else {
+        let Some(language) = language(file) else {
             return Err(format!(
-                "Highlight {file:?}: no grammar for this file's kind (shell, rust, typescript, javascript, python, json)"
+                "Highlight {file:?}: unknown language (shell, rust, blaze, typescript, javascript, python, json)"
             ));
         };
-        let config = match self.configs.get(&(lang_name, names.to_vec())) {
-            Some(c) => c.clone(),
-            None => {
-                let mut c =
-                    HighlightConfiguration::new(lang, lang_name, query, "", "").map_err(|e| {
-                        format!("Highlight {file:?}: the {lang_name} highlight query: {e}")
-                    })?;
-                c.configure(names);
-                let c = Rc::new(c);
-                self.configs.insert((lang_name, names.to_vec()), c.clone());
-                c
-            }
-        };
-        // UTF-16 index of each byte offset, for the layout's glyph indices.
-        let mut u16_at = Vec::with_capacity(text.len().min(64 * 1024) + 1);
-        let mut u = 0usize;
-        for ch in text.chars() {
-            for _ in 0..ch.len_utf8() {
-                u16_at.push(u);
-            }
-            u += ch.len_utf16();
+        if self.documents.len() >= 1024 && !self.documents.contains_key(file) {
+            self.documents.clear();
         }
-        u16_at.push(u);
-        let ts = self.ts.get_or_insert_with(Ts::new);
-        let events = ts
-            .highlight(&config, text.as_bytes(), None, |_| None)
-            .map_err(|e| format!("Highlight {file:?}: {e}"))?;
-        let (mut out, mut stack) = (Vec::new(), Vec::new());
-        for ev in events {
-            match ev.map_err(|e| format!("Highlight {file:?}: {e}"))? {
-                HighlightEvent::HighlightStart(h) => stack.push(h.0),
-                HighlightEvent::HighlightEnd => {
-                    stack.pop();
-                }
-                HighlightEvent::Source { start, end } => {
-                    if let Some(&name) = stack.last() {
-                        let (Some(&start), Some(&end)) = (u16_at.get(start), u16_at.get(end)) else {
-                            return Err(format!("Highlight {file:?}: source span {start}..{end} outside text"));
-                        };
-                        out.push(Span { start, end, name });
-                    }
+        let doc = self.documents.entry(file.to_owned()).or_default();
+        let mut changed = Vec::new();
+        let range = blaze_highlight::update(
+            &doc.lines,
+            text,
+            &|line: &Line| (line.source.as_str(), line.after),
+            |source, incoming| {
+                let mut tokens = Vec::new();
+                let (mut byte, mut units) = (0, 0);
+                let after = language.line(source, incoming, |a, b, kind| {
+                    units += source[byte..a].encode_utf16().count();
+                    let start = units;
+                    units += source[a..b].encode_utf16().count();
+                    byte = b;
+                    tokens.push((start, units, kind));
+                });
+                units += source[byte..].encode_utf16().count();
+                changed.push(Line { source: source.to_owned(), after, units, tokens });
+                after
+            },
+        );
+        if range.is_empty() && changed.is_empty() {
+            if let Some((previous, spans)) = &doc.rendered {
+                if previous == names {
+                    return Ok(spans.clone());
                 }
             }
+        } else {
+            doc.lines.splice(range, changed);
+        }
+        let mut out = Vec::new();
+        let mut base = 0;
+        for line in &doc.lines {
+            for &(a, b, kind) in &line.tokens {
+                let matched = names.iter().position(|n| n == kind).or_else(|| {
+                    let (parent, _) = kind.split_once('.')?;
+                    names.iter().position(|n| n == parent)
+                });
+                if let Some(name) = matched {
+                    out.push(Span { start: base + a, end: base + b, name });
+                }
+            }
+            base += line.units;
         }
         let spans: Rc<[Span]> = out.into();
-        if self.spans.len() > 1024 {
-            self.spans.clear();
-        }
-        self.spans.insert(key, spans.clone());
+        doc.rendered = Some((names.to_vec(), spans.clone()));
         Ok(spans)
     }
 }
@@ -152,6 +128,19 @@ mod tests {
         let named = |n: usize| spans.iter().filter(|s| s.name == n).count();
         assert!(named(0) >= 1 && named(1) >= 1 && named(2) >= 1, "{spans:?}");
         assert!(h.spans("code.rust", text, &[])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn moving_a_suffix_preserves_utf16_offsets_and_recolours_it() -> Result<(), String> {
+        let mut h = Highlighter::default();
+        let names = ["keyword".to_owned()];
+        let first = h.spans("a.bl", "inline\nfn f()", &names)?;
+        assert_eq!(first[1], Span { start: 7, end: 9, name: 0 });
+        let second = h.spans("a.bl", "// 𐐀\nfn f()", &names)?;
+        assert_eq!(&*second, &[Span { start: 6, end: 8, name: 0 }]);
+        let third = h.spans("a.bl", "// 𐐀\nfn f()", &["function".to_owned()])?;
+        assert_eq!(&*third, &[Span { start: 9, end: 10, name: 0 }]);
         Ok(())
     }
 }
