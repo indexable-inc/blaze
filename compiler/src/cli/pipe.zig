@@ -7,13 +7,28 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const heap = std.heap.page_allocator;
 
+const commands = @import("../project/commands.zig");
+const executable = @import("../codegen/executable.zig");
+const confined = @import("../project/confined.zig");
+const S = []const u8;
+
 pub const Pipe = struct {
+    // Only images produced by this connection can run with its grants.
+    const Saved = struct { target: executable.Target, bytes: S };
+    images: std.StringHashMapUnmanaged(Saved) = .empty,
+    size_bytes: usize = 0,
     runtime: engine.Runtime = .{},
     snapshot: []const u8 = "",
     publish: ?*const fn (*anyopaque, ev.Event) anyerror!void = null,
     context: ?*anyopaque = null,
 
     pub fn deinit(p: *Pipe) void {
+        var it = p.images.iterator();
+        while (it.next()) |item| {
+            heap.free(item.key_ptr.*);
+            heap.free(item.value_ptr.bytes);
+        }
+        p.images.deinit(heap);
         p.runtime.deinit();
         heap.free(p.snapshot);
     }
@@ -25,6 +40,7 @@ pub const Pipe = struct {
         const start = Io.Clock.awake.now(io);
         const id = switch (req) {
             .Cell => try std.math.add(u32, clock.cells, 1),
+            .Compile, .Run, .Export => 0,
             .Sample => |v| v.cell,
             .Undo => |v| v.cell,
             .Stop => return &.{},
@@ -35,10 +51,77 @@ pub const Pipe = struct {
             const what: ev.What = .{ .Started = req.Cell };
             if (p.publish) |send| try send(p.context.?, try clock.next(id, what)) else try batch.add(what);
         }
-        p.answer(a, io, base, req, &batch) catch |err| try batch.failure(err);
+        const response = switch (req) {
+            .Compile => |v| p.compile(io, v.function, v.target, &batch),
+            .Run => |v| p.run(io, base.options, v.digest, &batch),
+            .Export => |v| p.exportImage(v.digest, &batch),
+            .Cell, .Sample, .Undo => p.answer(a, io, base, req, &batch),
+            .Stop => unreachable,
+        };
+        response catch |err| try batch.failure(err);
         const ns = start.durationTo(Io.Clock.awake.now(io)).nanoseconds;
         return batch.finish(clock, @intCast(@divTrunc(@max(0, ns), 1000)));
     }
+    fn compile(p: *Pipe, io: Io, function: S, triple: S, b: *Batch) !void {
+        const target = executable.Target.parse(triple) orelse return error.InvalidTarget;
+        const dir = try @import("call.zig").entry(b.a, io, function);
+        var rows: @import("../project/rows.zig").Rows = .{ .a = b.a };
+        var log = Io.Writer.Allocating.init(b.a);
+        var result: commands.Result = .{ .a = b.a };
+        const status = try commands.buildRows(io, .{ .dir = dir, .stays = true, .target = target, .result = &result }, &log.writer, &rows);
+        if (status != 0) {
+            if (rows.items.items.len == 0) return error.ProjectCommandFailed;
+            return b.diagnostics(rows.items.items);
+        }
+        const program = result.program orelse return error.ProjectCommandFailed;
+        if (!p.images.contains(program.info.digest)) {
+            if (program.bytes.len > (256 << 20) - p.size_bytes) return error.SessionTooLarge;
+            const key = try heap.dupe(u8, program.info.digest);
+            errdefer heap.free(key);
+            const bytes = try heap.dupe(u8, program.bytes);
+            errdefer heap.free(bytes);
+            try p.images.put(heap, key, .{ .target = target, .bytes = bytes });
+            p.size_bytes += bytes.len;
+        }
+        try b.add(.{ .Compiled = program.info });
+    }
+
+    fn exportImage(p: *Pipe, digest: S, b: *Batch) !void {
+        const image = p.images.get(digest) orelse return error.InvalidTarget;
+        try b.output(.Out, image.bytes);
+    }
+
+    fn run(p: *Pipe, io: Io, grants: commands.RunOptions, digest: S, b: *Batch) !void {
+        const image = p.images.get(digest) orelse return error.InvalidTarget;
+        if (image.target != executable.Target.host) return error.GapConfinedRunner;
+        try confined.supported();
+        const dir = try std.fs.path.join(b.a, &.{ try commands.userHome(), ".blaze" });
+        var id: [16]u8 = undefined;
+        io.random(&id);
+        const path = try std.fs.path.join(b.a, &.{ dir, &std.fmt.bytesToHex(id, .lower) });
+        try executable.publish(b.a, io, path, image.bytes);
+        defer Io.Dir.cwd().deleteFile(io, path) catch |err| std.debug.print("program cleanup failed ({t})\n", .{err});
+        const out = try engine.capture(b.a, io, dir);
+        defer out.close(io);
+        const errors = try engine.capture(b.a, io, dir);
+        defer errors.close(io);
+        const status = try confined.run(b.a, io, .{
+            .isolated = true,
+            .protected = dir,
+            .package = null,
+            .input = "",
+            .output = out,
+            .errors = errors,
+            .read = grants.read,
+            .write = grants.write,
+            .net = grants.net,
+            .env = grants.env,
+        }, path, &.{});
+        try b.output(.Out, try engine.readOutput(b.a, io, out));
+        try b.output(.Err, try engine.readOutput(b.a, io, errors));
+        if (status != 0) b.ending = .{ .Failed = .{ .ty = "ProcessExit", .message = try std.fmt.allocPrint(b.a, "{d}", .{status}) } };
+    }
+
     const Listener = struct {
         pipe: *Pipe,
         batch: *Batch,
@@ -101,7 +184,7 @@ pub const Pipe = struct {
                     },
                 }
             },
-            .Stop => unreachable,
+            .Compile, .Run, .Export, .Stop => unreachable,
         }
     }
 };

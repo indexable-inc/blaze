@@ -316,12 +316,34 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, r
     if (grants) try w.writeAll("Ok(runtime::entry::Status(code)) }); Ok(exit.0.0) }\n") else try w.writeAll("Ok(code) }\n");
 }
 
-fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows, err: *W) !?S {
+fn directory(a: A, io: Io, target: Target) !S {
     const here = Io.Dir.cwd();
-    const dir = here.realPathFileAlloc(io, target.package, a) catch |e| blk: {
+    return here.realPathFileAlloc(io, target.package, a) catch |e| blk: {
         if (e != error.FileNotFound or std.mem.findScalar(u8, target.package, '/') != null) return e;
         break :blk try here.realPathFileAlloc(io, try std.fs.path.join(a, &.{ "packages", target.package }), a);
     };
+}
+
+/// Check the entry in the requested target's graph, including cfg.
+pub fn entry(a: A, io: Io, path: S) !S {
+    const target = Target.parse(path) orelse return error.InvalidTarget;
+    if (std.mem.findScalar(u8, target.package, 0) != null) return error.InvalidTarget;
+    const dir = try directory(a, io, target);
+    const m = try readManifest(a, io, dir);
+    var cargo: W.Allocating = .init(a);
+    try cargo.writer.writeAll(comptime generated.manifest("blaze-entry") ++ "[dependencies]\n");
+    try dependency(a, &cargo.writer, "target", m.package.name, dir);
+    const source = try std.fmt.allocPrint(a, "fn main() {{ let entry: fn() = target::{s}; entry(); }}\n", .{target.function});
+    const files = [_]cell.File{
+        .{ .path = "Cargo.toml", .text = cargo.written() },
+        .{ .path = generated.main_file, .text = source },
+    };
+    const key = @import("../store/bundle.zig").keyedDomainHash("function entry", &.{ cargo.written(), source });
+    return cell.publish(a, io, &files, key);
+}
+
+fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows, err: *W) !?S {
+    const dir = try directory(a, io, target);
     const m = try readManifest(a, io, dir);
     var cargo: W.Allocating = .init(a);
     var source: W.Allocating = .init(a);
