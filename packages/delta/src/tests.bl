@@ -26,10 +26,15 @@ fn law<T: Clone + Eq, A: core::alloc::Allocator + Copy,
     Ok(())
 }
 
+// The harness formats returned errors through an I/O writer. Keep the
+// circuit's no-I/O contract even in its tests.
 #[test]
-fn changes_equal_a_fresh_run() -> Result<(), Error> {
-    let heap = blaze_own::testing::TestHeap;
-    let a = heap;
+fn changes_equal_a_fresh_run() {
+    assert!(compare_plans().is_ok());
+}
+
+fn compare_plans() -> Result<(), Error> {
+    let a = blaze_own::testing::TestHeap;
     let even = |x: &i64| x % 2 == 0;
     let key = |x: &i64| x % 3;
     let pair = |x: &i64, y: &i64| (key(x) == key(y)).then_some(x + y);
@@ -52,7 +57,11 @@ fn changes_equal_a_fresh_run() -> Result<(), Error> {
 }
 
 #[test]
-fn deleting_the_only_exit_retracts_a_cycle() -> Result<(), Error> {
+fn deleting_the_only_exit_retracts_a_cycle() {
+    assert!(cycle().is_ok());
+}
+
+fn cycle() -> Result<(), Error> {
     type Call = (u8, u8);
     let a = blaze_own::testing::TestHeap;
     let mut q = input::<Call, _>().fix(6, |calls, reach: &Reach<u8, _>| {
@@ -73,7 +82,11 @@ fn deleting_the_only_exit_retracts_a_cycle() -> Result<(), Error> {
 }
 
 #[test]
-fn failed_step_leaves_group_state_unchanged() -> Result<(), Error> {
+fn failed_step_leaves_group_state_unchanged() {
+    assert!(retry_group().is_ok());
+}
+
+fn retry_group() -> Result<(), Error> {
     let mut q = input::<i64, _>().group(|_| (), |x| *x).keep(blaze_own::testing::TestHeap);
     let change = Change { row: 5, count: 1 };
     let first = q.apply(&[change])?;
@@ -84,9 +97,8 @@ fn failed_step_leaves_group_state_unchanged() -> Result<(), Error> {
 }
 
 #[test]
-fn subtraction_widens_before_negation() -> Result<(), Error> {
+fn subtraction_widens_before_negation() {
     let mut b = Bag::new(blaze_own::testing::TestHeap);
-    b.add(1, i64::MIN)?;
-    assert!(b.minus(&b)?.rows().is_empty());
-    Ok(())
+    assert!(b.add(1, i64::MIN).is_ok());
+    assert!(b.minus(&b).is_ok_and(|rows| rows.rows().is_empty()));
 }
