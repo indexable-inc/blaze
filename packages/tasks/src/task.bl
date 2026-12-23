@@ -7,7 +7,6 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
@@ -95,11 +94,9 @@ impl<T> JoinHandle<T> {
 #[must_use = "dropping this handle cancels the job"]
 pub struct Scoped<T>(JoinHandle<T>);
 
-impl<T> Future for Scoped<T> {
-    type Output = Result<T, JoinError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(cx)
+impl<T> Scoped<T> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
+        self.0.poll_ready(cx)
     }
 }
 
@@ -109,10 +106,8 @@ impl<T> Drop for Scoped<T> {
     }
 }
 
-impl<T> Future for JoinHandle<T> {
-    type Output = Result<T, JoinError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+impl<T> JoinHandle<T> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
         let mut slot = lock(&self.join.result);
         match slot.output.take() {
             Some(output) => Poll::Ready(output),

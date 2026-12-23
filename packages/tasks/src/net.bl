@@ -34,7 +34,6 @@ mod tests {
 
 use crate::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::time::{Sleep, sleep};
-use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use core::time::Duration;
 use std::io::{self, ErrorKind, Write};
@@ -59,7 +58,7 @@ impl Endpoint {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     let timer = self.retry.get_or_insert_with(|| sleep(RETRY));
-                    ready!(Pin::new(timer).poll(cx));
+                    ready!(timer.poll_ready(cx));
                     self.retry = None;
                 }
                 result => {
@@ -86,7 +85,7 @@ impl UnixListener {
             match self.0.accept() {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    ready!(Pin::new(retry.get_or_insert_with(|| sleep(RETRY))).poll(cx));
+                    ready!(retry.get_or_insert_with(|| sleep(RETRY)).poll_ready(cx));
                     retry = None;
                 }
                 Err(e) => return Poll::Ready(Err(e)),
@@ -117,7 +116,7 @@ impl UnixStream {
                 let path = path.as_ref().to_owned();
                 crate::task::spawn_blocking(move || host::UnixStream::connect(path))
             });
-            let socket = ready!(Pin::new(connect).poll(cx)).map_err(|e| io::Error::other(e.to_string()))??;
+            let socket = ready!(connect.poll_ready(cx)).map_err(|e| io::Error::other(e.to_string()))??;
             Poll::Ready(Self::from_std(socket))
         })
     }

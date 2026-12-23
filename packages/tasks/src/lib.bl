@@ -13,6 +13,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(blaze, feature(lang_items))]
 
+#[path = "future.rs"]
+mod future;
 pub mod scope;
 
 #[cfg(test)]

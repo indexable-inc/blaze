@@ -3,7 +3,6 @@
 
 use crate::runtime::{Handle, Queue};
 use std::future::{Future, poll_fn};
-use std::pin::Pin;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
@@ -20,12 +19,8 @@ impl Sleep {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         Self { deadline, id: NEXT.fetch_add(1, Ordering::Relaxed), queue: Weak::new() }
     }
-}
 
-impl Future for Sleep {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         // Deadlines past the clock's representable range cannot arrive.
         let Some(deadline) = self.deadline else { return Poll::Pending };
         if Instant::now() >= deadline {
@@ -72,7 +67,7 @@ pub fn timeout<F: Future>(duration: Duration, future: F) -> impl Future<Output =
         if let Poll::Ready(output) = future.as_mut().poll(cx) {
             return Poll::Ready(Ok(output));
         }
-        Pin::new(delay).poll(cx).map(|()| Err(Elapsed))
+        delay.poll_ready(cx).map(|()| Err(Elapsed))
     })
 }
 
@@ -91,7 +86,7 @@ impl Interval {
     pub fn tick(&mut self) -> impl Future<Output = ()> {
         let mut delay = Sleep::until(self.next);
         poll_fn(move |cx| {
-            core::task::ready!(Pin::new(&mut delay).poll(cx));
+            core::task::ready!(delay.poll_ready(cx));
             self.next = self.next.and_then(|when| when.checked_add(self.period));
             Poll::Ready(())
         })
