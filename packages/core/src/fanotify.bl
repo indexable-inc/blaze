@@ -508,7 +508,7 @@ impl Fanotify {
             let fsid = fsid_at(c).map_err(|error| {
                 named(&error, &format!("statfs of {}", c.to_string_lossy()))
             })?;
-            let handle = handle_at(c).map_err(|error| no_handles(error, c))?;
+            let handle = handle_at(c).map_err(|error| HandleProbe::Name.failure(error, c))?;
             *calls += 2;
             // One on a file system not marked sends nothing to place.
             if mounts.iter().any(|it| it.fsid == fsid) {
@@ -720,7 +720,7 @@ fn mark<A: Allocator>(
     let raw = opened.as_raw_fd();
     let fsid = fsid(raw)
         .map_err(|error| named(&error, &format!("statfs of {}", path.to_string_lossy())))?;
-    let handle = handle_of(raw).map_err(|error| no_handles(error, path))?;
+    let handle = handle_of(raw).map_err(|error| HandleProbe::Name.failure(error, path))?;
     *calls += 2;
     if mounts.iter().any(|it| it.fsid == fsid) {
         return Ok((fsid, handle));
@@ -737,24 +737,13 @@ fn mark<A: Allocator>(
     *calls += 1;
     if let Err(errno) = marked {
         let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
-        return Err(if matches!(errno, Errno::XDev | Errno::OpNotSupp | Errno::NoDev) {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "fanotify cannot watch the file system of {} by file handles: {error}",
-                    path.to_string_lossy()
-                ),
-            )
-        } else {
-            keep_eperm(error, &format!("fanotify_mark of {}", path.to_string_lossy()))
-        });
+        return Err(HandleProbe::Mark.failure(error, path));
     }
     // Opening a handle needs CAP_DAC_READ_SEARCH, which marking did not: asked here, once per
     // file system, so a process without it fails the start (and watches with inotify) rather
     // than fail each event.
-    open_by_handle(raw, handle.handle_type, handle.bytes()).map_err(|error| {
-        keep_eperm(error, &format!("open_by_handle_at in {}", path.to_string_lossy()))
-    })?;
+    open_by_handle(raw, handle.handle_type, handle.bytes())
+        .map_err(|error| HandleProbe::Open.failure(error, path))?;
     *calls += 2;
     mounts.push(Mount { fsid, fd: opened });
     Ok((fsid, handle))
@@ -777,13 +766,36 @@ pub(super) fn use_inotify(error: &io::Error) -> bool {
         || error.get_ref().is_some_and(|cause| cause.is::<NoFileHandles>())
 }
 
-pub(super) fn no_handles(error: io::Error, path: &CStr) -> io::Error {
-    match error.raw_os_error() {
-        Some(code) if code == i32::from(Errno::OpNotSupp.raw()) => io::Error::new(
-            io::ErrorKind::Unsupported,
-            NoFileHandles(format!("name_to_handle_at of {}: {error}", path.to_string_lossy())),
-        ),
-        Some(_) | None => keep_eperm(error, &format!("name_to_handle_at of {}", path.to_string_lossy())),
+/// A mount can give a handle but refuse to mark it or open it. Only these
+/// probes during startup can switch the entire tree to inotify.
+#[derive(Clone, Copy)]
+pub(super) enum HandleProbe {
+    Name,
+    Mark,
+    Open,
+}
+
+impl HandleProbe {
+    pub(super) fn failure(self, error: io::Error, path: &CStr) -> io::Error {
+        let call = match self {
+            Self::Name => "name_to_handle_at",
+            Self::Mark => "fanotify_mark",
+            Self::Open => "open_by_handle_at",
+        };
+        let code = error.raw_os_error().and_then(|n| u16::try_from(n).ok()).map(Errno::from_raw);
+        if code == Some(Errno::Perm) {
+            return error;
+        }
+        let message = format!("{call} of {}: {error}", path.to_string_lossy());
+        if code == Some(Errno::OpNotSupp) {
+            return io::Error::new(io::ErrorKind::Unsupported, NoFileHandles(message));
+        }
+        let kind = if matches!((self, code), (Self::Mark, Some(Errno::XDev | Errno::NoDev))) {
+            io::ErrorKind::Unsupported
+        } else {
+            error.kind()
+        };
+        io::Error::new(kind, message)
     }
 }
 

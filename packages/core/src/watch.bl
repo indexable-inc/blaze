@@ -1377,6 +1377,14 @@ mod tests {
 
     #[test]
     fn missing_handles_fall_back_to_a_recursive_watch() {
+        use crate::fanotify::HandleProbe;
+
+        for probe in [HandleProbe::Name, HandleProbe::Mark, HandleProbe::Open] {
+            recursive_watch_after_refusal(probe);
+        }
+    }
+
+    fn recursive_watch_after_refusal(probe: crate::fanotify::HandleProbe) {
         use super::{Errno, io};
         let root = crate::temp::TempDir::for_test("blaze-watch-handles-");
         ok(std::fs::create_dir_all(root.join("src/sub")));
@@ -1384,7 +1392,7 @@ mod tests {
         ok(std::fs::write(&path, b"old"));
         let src = some(FileName::new("src"));
         let unsupported = io::Error::from_raw_os_error(i32::from(Errno::OpNotSupp.raw()));
-        let error = crate::fanotify::no_handles(unsupported, c"src");
+        let error = probe.failure(unsupported, c"src");
         let Begun::Walk(walk) = ok(Tree::after_fanotify(Err(error), &src, true)) else {
             panic!("expected inotify walk");
         };
@@ -1403,12 +1411,26 @@ mod tests {
     #[test]
     fn unrelated_fanotify_errors_still_fail_startup() {
         use super::{Errno, io};
+        use crate::fanotify::HandleProbe;
         let src = some(FileName::new("src"));
         let unsupported = io::Error::from_raw_os_error(i32::from(Errno::OpNotSupp.raw()));
-        let absent = io::Error::from(io::ErrorKind::NotFound);
-        for error in [unsupported, io::Error::from(io::ErrorKind::Unsupported), crate::fanotify::no_handles(absent, c"src")] {
+        for error in [unsupported, io::Error::from(io::ErrorKind::Unsupported)] {
             let kind = error.kind();
             assert!(matches!(Tree::after_fanotify(Err(error), &src, true), Err(why) if why.kind() == kind));
+        }
+        for probe in [HandleProbe::Name, HandleProbe::Mark, HandleProbe::Open] {
+            let perm = io::Error::from_raw_os_error(i32::from(Errno::Perm.raw()));
+            assert!(crate::fanotify::use_inotify(&probe.failure(perm, c"src")));
+            for errno in [Errno::NoEnt, Errno::Acces, Errno::Stale, Errno::XDev, Errno::NoDev] {
+                let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
+                let kind = if matches!((probe, errno), (HandleProbe::Mark, Errno::XDev | Errno::NoDev)) {
+                    io::ErrorKind::Unsupported
+                } else {
+                    error.kind()
+                };
+                let error = probe.failure(error, c"src");
+                assert!(matches!(Tree::after_fanotify(Err(error), &src, true), Err(why) if why.kind() == kind));
+            }
         }
     }
 
