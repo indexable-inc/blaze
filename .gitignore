@@ -9,3 +9,5 @@ blaze-hvbox/
 
 # `dev` and its `zig`, built by `zig build dev` in compiler/.
 /compiler/tools/bin/
+# Built by an older checkout. It once got committed by accident.
+/tools/
