@@ -366,13 +366,7 @@ fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *c
         const used: ?ids.Def = switch (node) {
             .method => item,
             .path => |x| if (x.base != .lang and x.rest.len != 0) item else null,
-            .field => |x| blk: {
-                var base = typed.expr_ty[@backingInt(x.value)];
-                const end = typed.adjust_at[@backingInt(x.value) + 1];
-                if (end != typed.adjust_at[@backingInt(x.value)]) base = typed.adjusts[end - 1].target;
-                if (types.tag(base) != .adt or typed.resolution[i] != .field) break :blk null;
-                break :blk (try q.adt(types.get(base).adt.def)).variants[0].fields[typed.resolution[i].field];
-            },
+            .field => |x| try typed.fieldDef(types, q, i, x.value),
             else => null,
         };
         if (used) |def| if (root.needs(def)) |feature| try unstable(verdict, root, h.owner, origin.place, origin.token, feature);

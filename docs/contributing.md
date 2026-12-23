@@ -24,7 +24,6 @@ one level down:
     compiler/                 the native compiler, in Zig; fix compiler bugs here (compiler/README.md)
     crates/                   bstd, and the older Rust compiler (below)
     catalog/                  the Blazepkgs catalog
-    library/                  the standard library the older compiler builds, upstream's sources with changes
     tools/                    what checks and measures blaze: dev/ (the `dev` command), ratchets/, astlog/, pins/ (the
                               pinned toolchain), lean/ (the proofs) and harness/ (test harnesses and fixtures)
     docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
@@ -131,7 +130,7 @@ one file; everything else reads it or is written from it:
   since every nightly of a release has the same number.
 - What mirrors rustc, all from that commit: `crates/rustc_lexer`,
   `crates/blaze-proc-macro` (blaze's proc-macro runner, which speaks the pinned
-  `library/proc_macro` bridge's protocol by hand and checks it at load), the answers to rustc's
+  `proc_macro` bridge's protocol by hand and checks it at load), the answers to rustc's
   questions (`tools/pins/answers/rustc.json`), and the code written by hand to agree with rustc:
   the Rust ABI in the code generator, `vtable.rs`, `type_id.rs`, symbol names (v0) in
   `symbols.rs`, the intrinsics and lang items, the test harness's call into libtest.

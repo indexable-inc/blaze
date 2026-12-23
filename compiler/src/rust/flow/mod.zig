@@ -142,8 +142,7 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
 }
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid, thorough: bool) !Result {
     // Evaluation never runs a closure, so what a constant checks is no concern of the closures in it.
-    const inside = safe.proves(q, h.owner, edition);
-    const overflow = checks or inside or @import("../body/written.zig").overflows(q, h.owner);
+    const overflow = checks or @import("../body/written.zig").overflows(q, h.owner);
     const task = taskOf(h, t);
     var walk = try Reveal.of(a, ts, t);
     const output = try walk.erased(declared);
@@ -174,7 +173,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
         const c = &inner[i];
         c.out = child: {
             const result = if (c.record.coroutine == null) ty.Ty.unit else walk.erased(c.record.return_ty) catch |err| break :child err;
-            break :child closure(a, ts, q, h, t, c.*, result, edition, inside or @import("../body/written.zig").overflows(q, c.record.def), facts);
+            break :child closure(a, ts, q, h, t, c.*, result, edition, @import("../body/written.zig").overflows(q, c.record.def), facts);
         };
         _ = c.out catch |err| if (err == error.OutOfMemory) return err;
     }
@@ -188,9 +187,8 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
 }
 /// A closure is one body, and a coroutine the two of its machine.
 const Made = union(enum) { bodies: []const g.Body, fault: Fault };
-fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, c: anytype, output: ty.Ty, edition: ids.Edition, overflow: bool, around: @import("build/facts.zig").Facts) anyerror!Made {
+fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, c: anytype, output: ty.Ty, edition: ids.Edition, checks: bool, around: @import("build/facts.zig").Facts) anyerror!Made {
     var facts = around;
-    const checks = overflow or safe.proves(q, h.owner, edition);
     const made = switch (ts.tag(c.ty)) {
         .closure => try @import("build/closure.zig").child(a, ts, h, t, c.expr, checks, facts),
         .coroutine_closure => call: {

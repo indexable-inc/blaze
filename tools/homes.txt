@@ -19,6 +19,7 @@ calling conventions and argument placement	crates/blaze-abi	blaze_abi
 cbor	crates/blaze-cbor	blaze_cbor
 cli parsing, man pages, and completions	crates/blaze-std	bstd::cli
 closure code as text	crates/blaze-rows	compiler/src/rust/mono/quote.zig
+code that is loaded and replaced	crates/blaze-live	blaze_live::Code
 codemod (syntax-aware rust rewrites)	crates/blaze-codemod	blaze_codemod
 control-flow analysis and basic-block layout	crates/blaze-cfg-layout	blaze_cfg_layout
 cpu LIR optimization and verified rewrites	crates/blaze-lir	blaze_lir::simplify

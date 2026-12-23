@@ -36,7 +36,7 @@ fn read(q: anytype, d: Def) !Attributes {
         }
         switch (m) {
             .nopanic, .pure, .noalloc, .nonblocking => {},
-            .sans_io, .linear, .consumes, .must_handle, .drop_with, .reflect => return error.GapEffectArguments,
+            .sans_io, .linear, .consumes, .must_handle, .drop_with, .reflect, .module => return error.GapEffectArguments,
         }
         const i = @backingInt(attr.args.start);
         const tags = q.src(d, place).tokens.tags[i..@backingInt(attr.args.end)];

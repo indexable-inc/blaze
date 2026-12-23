@@ -328,6 +328,25 @@ test "lexer preserves counts and spans across vector boundaries" {
     try std.testing.expectEqualSlices(TokenTag, &.{ .ident, .int_lit, .semi, .invalid, .eof }, result.tokens.items(.tag));
 }
 
+test "string blocks preserve escape parity across boundaries and short tails" {
+    const scanner = rules.Scanner(.parser);
+    for (0..64) |offset| {
+        for (0..130) |slashes| {
+            var src: [17 + 63 + 129 + 65]u8 = @splat('a');
+            src[0] = '"';
+            const start = 17 + offset;
+            const end = start + slashes;
+            @memset(src[start..end], '\\');
+            src[end] = '"';
+            src[end + 64] = '"';
+            for ([_]usize{ end, end + 1, end + 65 }) |len| {
+                const s = src[0..len];
+                try std.testing.expectEqual(scanner.nextToken(false, s), scanner.nextToken(true, s));
+            }
+        }
+    }
+}
+
 test "all token columns and counts match scalar scans through four vectors" {
     const gpa = std.testing.allocator;
     const spaces = @as([64]u8, @splat(' '));

@@ -44,6 +44,7 @@ const Sections = sections.Sections;
 const calls = code.calls;
 const unrolling = @import("expand.zig");
 pub const record = @import("record.zig");
+pub const loaded = @import("module.zig");
 const digest = @import("digest.zig");
 pub const footprint = @import("footprint.zig");
 const recursion = @import("../recursion.zig");
@@ -87,6 +88,8 @@ pub const Product = struct {
     cfg_flags: []const S = &.{},
     /// What build scripts made for the program to link.
     archives: []const Archive = &.{},
+    /// Set for code that a running program loads, in place of `entry`.
+    loads: ?loaded.Module = null,
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     /// What each function of `module` was made from.
@@ -98,6 +101,8 @@ pub const Product = struct {
     begins: bool = false,
     chain: u32 = 0,
     audit_caps: bool = false,
+    /// Refuses a generic function with an effect that is neither its own nor of what it was given. For tests.
+    audit_rows: bool = false,
     capabilities: []const u16 = &.{},
     effects: []const @import("../effect.zig").Row = &.{},
     fault: ?S = null,
@@ -1117,12 +1122,15 @@ pub const Queue = struct {
             if (q.kind(owner) != .foreign_mod) return adapters.unwritten(self, f.def, f.args, error.GapMethodDispatch);
             // Rust's own convention: a crate that uses this one can still define it, a C library cannot.
             if (foreign_abi == null) if (try self.globals.demand(self, try adapters.linkName(q, f.def), depth) != null) return error.GapForeignAbi;
-            if (foreign_abi == null and !self.open) {
+            const gives = foreign_abi == null and self.out.loads != null and loaded.isGiven(try adapters.linkName(q, f.def));
+            if (foreign_abi == null and !self.open and !gives) {
                 self.out.fault = try std.fmt.allocPrint(self.a, "UndefinedRustSymbol {s}", .{try adapters.linkName(q, f.def)});
                 return error.UndefinedRustSymbol;
             }
             if (has(q, f.def, .link_ordinal)) return error.GapForeignName;
-            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self, owner, f.def));
+            const name = try adapters.importName(self, owner, f.def);
+            // No library has it: the program that opens the module writes its address.
+            break :blk try self.out.module.internExternSym(self.a, if (gives) try std.fmt.allocPrint(self.a, "{s}?", .{name}) else name);
         } else null;
         if (symbol != null and (foreign_abi != null or try self.dispatch.symbol(self, f.def) == null)) {
             const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
@@ -2146,6 +2154,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         queue.open = !root.options.program;
         return queue.measure(m.backing, m.coverage, workers, root);
     };
+    if (out.loads) |*x| return loaded.make(&queue, x, workers);
     if (out.cell) |cell| return cell.make(&queue, workers);
     if (out.roots.len != 0) {
         for (out.roots, 0..) |request, i| {

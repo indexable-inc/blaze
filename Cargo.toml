@@ -48,12 +48,12 @@ members = [
     "tools/astlog/langs",
 ]
 exclude = [
+    "crates/blaze-live",
     "crates/blaze-rows",
+    "crates/blaze-channel",
     # Holds no manifest itself. Its crates are named above.
     "crates/harness",
     "tools/harness",
-    # The standard library's own workspace (docs/toolchain.md).
-    "library",
 ]
 resolver = "2"
 

@@ -59,19 +59,17 @@ Drivers pass in the clock and write the bytes. Change this crate instead of prin
 holds: Cargo.toml has `std = "bstd"`
 Exempt crates are listed under `std-allow-rust`, which only shrinks.
 
-## The native compiler's std is not library/ but Rust's source with compiler/library.patch
-about: library, compiler/library.patch, compiler/src/store/pins.zig
+## Our std is Rust's source with compiler/library.patch
+about: library, std, compiler/library.patch, compiler/src/store/pins.zig
 holds: compiler/src/store/pins.zig has `library_digest`
-An edit in `library/` changes only the older compiler. After a change to the patch: new `DIGEST` and `library_digest`,
+The full tree is in `~/.blaze/library/<library_digest>/library`, not in the checkout. After a change to the patch: new `DIGEST` and `library_digest`,
 then the SHA-256. `zig build release -- library library.patch OUT` prints each that is wrong, and `zig build quick`
 fails on a stale digest. docs/release.md.
 
-## Both of our stds can hand a test its randomness, clock and environment
-about: library/std/src/sys/provider, compiler/library.patch, compiler/src/rust/mono/footprint.zig
-holds: library/std/src/sys/provider/caps.rs has `pub trait HostHooks`
-`library/` (older compiler): `HostHooks` per thread at every file, network, clock and random call. Native compiler:
+## Our std can hand a test its randomness, clock and environment
+about: compiler/library.patch, compiler/src/rust/mono/footprint.zig
+holds: compiler/library.patch has `src/sys/world.rs`
 `std/src/sys/world.rs` in `compiler/library.patch`, installed around each test that `footprint` calls fixed.
-Look at the first before adding a seam to the second.
 
 ## LIR passes that emit blocks out of order must patch forward operands
 about: crates/blaze-lir/src/simplify
@@ -191,11 +189,10 @@ docs/plan/design/linear.md describes the older compiler.
 ## crates/ holds three things: bstd, the older compiler, and apps
 about: crates, library, apps, scripts
 holds: Cargo.toml has `"crates/harness/harness"`
-holds: library/DIGEST
 seen: 2026-12-23
 bstd reaches about 80 crates and the older compiler about 100 more. The rest are apps (harness, shell, UI, CAD) and tools.
-All are in one workspace. `library/` is read by the older compiler alone.
-`scripts/` is gone. The plan is to delete the older compiler with `library/` and keep bstd.
+All are in one workspace. `library/` and `scripts/` are gone.
+The plan is to delete the older compiler and to keep bstd.
 
 ## A `zig build` with no CPU time for minutes hangs and does not wait
 about: compiler

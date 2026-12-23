@@ -1906,6 +1906,14 @@
    "recommended": "Keep the split of D235: rejected. It kept 300 packages out of the lock file of the compiler, which is written in Zig now and has no lock file.",
    "why": "`apps/` held a second manifest and lock, and no program. Every lint, profile and pin was written twice.",
    "state": "done 2026-12-23"
+  },
+  {
+   "id": "D237",
+   "date": "2026-12-23",
+   "decision": "In the Blaze edition integer `+ - * << >>`, unary `-` and the compound forms give the right number or panic, in every build and at every optimization level; they never wrap. What the prover shows to fit has no check and no effect. The rest has the effect `panic`: it is refused only in a function that promised not to panic, or where it always overflows. Rust editions follow the profile as in D101 (docs/plan/design/explicit-overflow.md).",
+   "recommended": "Refuse every operation that is not proved (the rule until now): rejected because `x + x` and a counter `n += 1` in a loop did not compile, so ordinary code needed `wrapping_*` or `checked_*` where nobody meant either.",
+   "why": "A wrong number is worse than a stopped program, and a program that does not compile for a loop counter teaches people to write `wrapping_add`.",
+   "state": "built in the native compiler"
   }
  ]
 }

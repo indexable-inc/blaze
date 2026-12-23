@@ -14,6 +14,7 @@ const outline = @import("outline.zig");
 const Uses = @import("uses.zig").Uses;
 const reuse = @import("../reuse.zig");
 const effects = @import("../mono/effects/reach.zig");
+const editions = @import("../body/written.zig");
 const Certain = @import("../mono/effects/certain.zig").Certain;
 const lifetimes = @import("lifetimes.zig");
 const symbols = @import("../mono/effects/symbols.zig");
@@ -88,7 +89,7 @@ const Row = union(enum) {
     /// What a body calls at a place, or ends there. Without a function nobody knows what it is.
     call: struct { owner: Item, token: ?u32, node: ?Node, why: Text },
     uses: struct { owner: Item, hidden: bool, target: Def },
-    word: struct { owner: Item, token: u32, means: Def },
+    word: struct { owner: Item, token: u32, means: Def, shorthand: bool },
     unread: struct { owner: Item, why: S },
 };
 
@@ -222,7 +223,8 @@ pub const Bodies = struct {
             .uses => |x| try b.uses.add(@backingInt(x.owner), x.hidden, x.target),
             .word => |x| {
                 const at = &o.definitions[@backingInt(x.owner)];
-                try b.uses.mark(.{ .buffer = at.place.buffer, .token = at.extent.first + x.token }, if (x.means == Def.none) null else x.means);
+                const span: ids.Span = .{ .buffer = at.place.buffer, .token = at.extent.first + x.token };
+                try b.uses.mark(span, if (x.means == Def.none) null else x.means, x.shorthand);
             },
             .unread => |x| try o.unread.append(b.a, .{ .id = o.definitions[@backingInt(x.owner)].id, .why = x.why }),
         };
@@ -248,16 +250,16 @@ pub const Bodies = struct {
         try b.rows.append(b.a, .{ .uses = .{ .owner = @fromBackingInt(b.o.owner(buffer, token)), .hidden = b.o.hidden(buffer, token), .target = d } });
     }
 
-    fn meant(b: *Bodies, buffer: ids.Buffer, token: u32, d: ?Def) !void {
+    fn meant(b: *Bodies, buffer: ids.Buffer, token: u32, d: ?Def, shorthand: bool) !void {
         const at = b.uses.identifier(buffer, token) orelse return;
         const owner = b.o.owner(at.buffer, at.token);
         const x = &b.o.definitions[owner];
         // In the file of a module that is declared in another one.
         if (x.place.buffer != at.buffer) {
             b.loose = true;
-            return b.uses.mark(at, d);
+            return b.uses.mark(at, d, shorthand);
         }
-        try b.rows.append(b.a, .{ .word = .{ .owner = @fromBackingInt(owner), .token = at.token - x.extent.first, .means = d orelse .none } });
+        try b.rows.append(b.a, .{ .word = .{ .owner = @fromBackingInt(owner), .token = at.token - x.extent.first, .means = d orelse .none, .shorthand = shorthand } });
     }
 
     fn one(b: *Bodies, scratch: A, cache: *flows.Cache, d: Def) !void {
@@ -291,16 +293,66 @@ pub const Bodies = struct {
 
     /// The items that methods, operators and the ends of paths turned out to be.
     fn words(b: *Bodies, h: *const hir.Body, t: *const typed.Typed) !void {
-        for (h.exprs, h.expr_origins, t.resolution) |*node, at, means| switch (node.*) {
+        for (h.exprs, h.expr_origins, t.resolution, 0..) |*node, at, means, i| switch (node.*) {
             .method => try b.word(at, .method, means),
-            .field, .member => try b.word(at, .field, means),
-            .path, .struct_ => try b.word(at, .path, means),
+            .field => |x| {
+                if (means != .field or b.ts.flags(t.expr_ty[i]).has_err) continue;
+                const d = try t.fieldDef(b.ts, b.q, i, x.value);
+                if (d) |field| {
+                    if (field.isMade()) continue;
+                    try b.target(at.place.buffer, @backingInt(at.token), field);
+                }
+                const tree = b.o.c.ast(at.place.buffer);
+                if (tree.tag(at.place.node) == .expr_field)
+                    try b.meant(at.place.buffer, @backingInt(tree.as(.expr_field, at.place.node).name), d, false);
+            },
+            .member => {},
+            .path => try b.word(at, .path, means),
+            .struct_ => |x| {
+                try b.word(at, .path, means);
+                if (means != .item or means.item.def.isMade() or b.ts.flags(t.expr_ty[i]).has_err) continue;
+                const fields = try @import("../items/data.zig").members(b.q, means.item.def, .fields);
+                try b.labels(.expr_struct, at, fields, t.label_indices[x.fields.start..][0..x.fields.len]);
+            },
             else => try b.word(at, .none, means),
         };
-        for (h.pat_origins, t.pat_resolution) |at, means| try b.word(at, .path, means);
+        for (h.pats, h.pat_origins, t.pat_resolution, t.pat_ty) |*node, at, means, record_type| {
+            try b.word(at, .path, means);
+            if (node.* != .struct_ or means != .variant or b.ts.tag(record_type) != .adt or b.ts.flags(record_type).has_err) continue;
+            const d = b.ts.get(record_type).adt.def;
+            if (d.isMade()) continue;
+            const v = (try b.q.adt(d)).variants[means.variant];
+            const range = node.struct_.fields;
+            const indices = t.label_indices[h.field_inits.len + range.start ..][0..range.len];
+            // Destructuring assignment lowers a literal to a pattern.
+            if (b.o.c.ast(at.place.buffer).tag(at.place.node) == .expr_struct)
+                try b.labels(.expr_struct, at, v.fields, indices)
+            else
+                try b.labels(.pat_struct, at, v.fields, indices);
+        }
     }
 
-    fn word(b: *Bodies, at: hir.Origin, what: enum { none, method, field, path }, means: typed.Resolution) !void {
+    /// Lowering preserves active label order. Only the checker supplies a field index.
+    fn labels(b: *Bodies, comptime tag: @import("../syntax/tree.zig").Tag, at: hir.Origin, fields: []const Def, indices: []const u32) !void {
+        const buffer = at.place.buffer;
+        const tree = b.o.c.ast(buffer);
+        if (tree.tag(at.place.node) != tag) return;
+        const nodes = tree.list(tree.as(tag, at.place.node).fields);
+        var i: usize = 0;
+        for (nodes) |node| {
+            if (!b.o.c.active(.{ .buffer = buffer, .node = node })) continue;
+            const index = indices[i];
+            i += 1;
+            if (index == std.math.maxInt(u32)) continue;
+            const d = fields[index];
+            if (d.isMade()) continue;
+            const f = tree.as(if (tag == .expr_struct) .expr_struct_field else .pat_field, node);
+            try b.target(buffer, @backingInt(f.name), d);
+            try b.meant(buffer, @backingInt(f.name), d, f.shorthand == .yes);
+        }
+    }
+
+    fn word(b: *Bodies, at: hir.Origin, what: enum { none, method, path }, means: typed.Resolution) !void {
         const buffer = at.place.buffer;
         const t = b.o.c.ast(buffer);
         const d: ?Def = switch (means) {
@@ -310,7 +362,6 @@ pub const Bodies = struct {
         if (d) |x| try b.target(buffer, @backingInt(at.token), x);
         const name: u32 = switch (t.get(at.place.node)) {
             .expr_method => |x| if (what == .method) @backingInt(x.name) else return,
-            .expr_field => |x| if (what == .field) @backingInt(x.name) else return,
             inline .expr_path, .expr_struct, .pat_path, .pat_tuple_struct, .pat_struct => |x| blk: {
                 if (what != .path or t.tag(x.path) != .path) return;
                 const place: @TypeOf(at.place) = .{ .buffer = buffer, .node = x.path };
@@ -323,8 +374,8 @@ pub const Bodies = struct {
             },
             else => return,
         };
-        if (d == null and what == .path and means != .variant) return;
-        try b.meant(buffer, name, d);
+        if (d == null and means != .variant) return;
+        try b.meant(buffer, name, d, false);
     }
 
     /// What the head of `d` asks its users, or promises for its type, that no compiler checks.
@@ -461,8 +512,8 @@ pub const Bodies = struct {
                 },
                 .assert => |x| if (env != null and !try (Certain{ .q = b.q, .ts = b.ts, .body = body }).holds(n, x)) try b.say(owner, .panics, .{ .place = block.origin.place, .token = b.operation(block.origin) }, switch (x.message) {
                     .bounds => "index out of bounds",
-                    .overflow => |op| try std.fmt.allocPrint(b.a, "overflow of {t}, where checked", .{op}),
-                    .overflow_neg => "overflow of neg, where checked",
+                    .overflow => |op| try std.fmt.allocPrint(b.a, "overflow of {t}{s}", .{ op, if (editions.stops(b.q, body.owner)) "" else ", where checked" }),
+                    .overflow_neg => if (editions.stops(b.q, body.owner)) "overflow of neg" else "overflow of neg, where checked",
                     .div_by_zero => "division by zero",
                     .rem_by_zero => "remainder by zero",
                     .misaligned => "misaligned pointer",

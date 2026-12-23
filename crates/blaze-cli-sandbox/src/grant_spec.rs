@@ -28,7 +28,7 @@ use blaze_tool_rt::guarded::{Guarded, guard};
 
 /// Shared capability-grants wire grammar included verbatim from `library/std` so encoder
 /// (`blaze-cli`) and startup decoder (`library/std`) can never disagree.
-#[path = "../../../library/std/src/sys/provider/grants_wire.rs"]
+#[path = "grants_wire.rs"]
 pub mod wire;
 
 pub use wire::{GrantToken, VAR, VERSION_PREFIX};

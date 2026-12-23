@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "What still reads the Rust compiler crates and library/ after releases switch to one compiler, and what to move before deleting them."
+summary: "What still reads the Rust compiler crates after releases switch to one compiler, and what to move before deleting them."
 date: 2026-12-23
 phase: unstarted
 ---
@@ -8,8 +8,7 @@ phase: unstarted
 
 ## Today
 
-A release needs one compiler. Building the repository still needs parts of `crates/` and some
-tests and tools still open the checkout's `library/`. Keep the libraries that programs use.
+A release needs one compiler. Building the repository still needs parts of `crates/`. Keep the libraries that programs use.
 The references below group readers by the change they need. Line numbers refer to this checkout.
 This is a source and manifest inventory. A clean build with the old sources absent is still due.
 
@@ -40,25 +39,9 @@ This is a source and manifest inventory. A clean build with the old sources abse
   `tools/ci/ecosystem.json:50` use local libraries too. Preserve the paths or update the
   fixtures and benchmark inputs alongside the crates.
 
-## Remove the checkout's standard library
+## The checkout's standard library is gone
 
-The native compiler finds its pinned copy at `compiler/src/rust/front.zig:24`.
-`.github/actions/library/action.yml:16` supplies a separate tree to CI. Keep the pin,
-`compiler/library.patch` and that action.
-
-- Point `tools/dev/vendor.zig:35` at the pinned stdarch sources and compare regenerated
-  declarations. Give the macOS enumeration test at `compiler/src/store/store_tests/system.zig:97`
-  a controlled directory tree. Remove the obsolete allowance and test in `tools/dev/rules.zig:16,83`.
-- Delete the old compiler's direct imports with their consumers. `crates/blaze-cli-sandbox/src/grant_spec.rs:31`
-  includes the provider wire format and `crates/blaze-proc-macro/src/protocol.rs:9–20` embeds
-  bridge files. `crates/blaze-bootstrap/src/graph.rs:1178` and `crates/blaze-cli/src/build_id_graph.rs:597`
-  track that bridge. `crates/blaze-cli-source/src/toolchain/ensure.rs:401–402` detects a checkout
-  and `crates/blaze-cli-source/src/toolchain/cut.rs:1176` reads it.
-- Give surviving lexer comparisons and benchmarks a pinned corpus. Under `crates/`, see
-  `blaze-lex/src/tests.rs:260`, `blaze-lex/examples/cost.rs:108`,
-  `parser/src/lexed_str/differential.rs:392` and `parser/benches/lex.rs:115`.
-  Move useful regression cases before retiring `blaze-zir/tests/outline.rs:735,1045`,
-  `blaze-zir/tests/split.rs:17`, `blaze-scope/src/lib_features/tests.rs:186,221`,
-  `blaze-scope/examples/cost.rs:97` and the ladder tests under `blaze-ladder/tests/`
-  (`exo_std_pal.rs:50`, `jit_run/intrinsics_of_core.rs:88`,
-  `jit_run/foreign_census_of_library.rs:31`, `front2_consts_macros/front2_hex_literal.rs:326`).
+`library/` was the older compiler's copy. The native compiler finds its pinned copy in `~/.blaze/library` and CI unpacks one
+(`.github/actions/library/action.yml`). What the older compiler still reads goes with it:
+`crates/blaze-cli-source/src/toolchain/`, `crates/blaze-bootstrap/src/graph.rs`, `crates/blaze-cli/src/build_id_graph.rs`, and the
+tests of `blaze-zir`, `blaze-scope` and `blaze-ladder` that take `library/` as a corpus.

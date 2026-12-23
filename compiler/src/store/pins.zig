@@ -18,7 +18,7 @@ pub const Input = struct {
     }
 };
 
-/// The digest that library/DIGEST names.
+/// The digest that the DIGEST of the patched library names.
 pub const library_digest = "cdbdff0ae911885894fe4e59e6ab38c0d82c924bc230ce1896726e047eb2c525";
 /// Made by `release library`, which refuses another checksum.
 pub const library: Input = .{
