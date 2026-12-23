@@ -28,6 +28,8 @@ A fact is missing? Run `blaze know --check` and repair its [condition](../../kno
 
 ## Rebuild library.patch offline
 
+For scratch inside the checkout, run both Git operations from its root with `git apply --directory=.work/base -R compiler/library.patch` and `git apply --directory=.work/base --check .work/patch`. Git from inside `base` can silently skip the paths. Confirm that reversing removes `base/DIGEST`. Give `BLAZE_STD` an absolute path without `..` or the source reader rejects it.
+
 The patch may only add lines. On a Mac clone the pinned library twice into scratch (`cp -Rc`), as `base` and `lib`. Reverse one with `git -C base apply -R "$checkout/compiler/library.patch"`. Edit only `lib`. From scratch regenerate:
 
 ```
