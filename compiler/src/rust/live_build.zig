@@ -1,0 +1,101 @@
+//! Check the complete session before mono selects the new statements. The source is in memory.
+//! In particular, a module or include! in a cell cannot read the compiler's files.
+const std = @import("std");
+const check = @import("check.zig");
+const mono = @import("mono/mod.zig");
+const names = @import("names/crate.zig");
+const cfg = @import("names/cfg.zig");
+const report = @import("../project/report.zig");
+const Library = @import("../project/library.zig").Library;
+const A = std.mem.Allocator;
+const S = []const u8;
+
+/// Byte offsets in the generated crate. The client knows which cells they belong to.
+pub const Fault = struct {
+    message: S,
+    start: ?u32 = null,
+    end: ?u32 = null,
+    related: ?u32 = null,
+    open_type: bool = false,
+    temporary: bool = false,
+};
+
+fn noFile(_: A, _: S) !S {
+    return error.FileNotFound;
+}
+
+fn locate(root: *const names.Crate, site: ?check.Site) !?names.Spot {
+    const at = site orelse return null;
+    if (at.crate != root) return null;
+    return root.find(at.place, at.token);
+}
+
+fn diagnostics(a: A, root: *const names.Crate, result: check.Report) ![]const Fault {
+    var faults: std.ArrayList(Fault) = .empty;
+    for (result.faults) |f| {
+        if (f.cause == .cut) continue;
+        const open = f.cause == .typed and (f.cause.typed == .type_annotations_needed or f.cause.typed == .write_the_type);
+        var text: std.Io.Writer.Allocating = .init(a);
+        if (!f.certain) try text.writer.writeAll("not checked: ");
+        try report.describe(&text.writer, f);
+        if (open) try text.writer.writeAll(". Give the binding a type in this cell, for example `let mut v: Vec<i32> = Vec::new();`");
+        var fault: Fault = .{
+            .message = text.written(),
+            .open_type = open,
+            .temporary = f.cause == .flow and f.cause.flow == .temporary,
+        };
+        if (try locate(root, f.at)) |spot| {
+            fault.start = spot.offset;
+            fault.end = std.math.cast(u32, spot.offset + spot.len) orelse return error.SessionTooLarge;
+        }
+        if (try locate(root, f.related)) |spot| fault.related = spot.offset;
+        try faults.append(a, fault);
+    }
+    if (faults.items.len == 0) return error.IncompleteCellCheck;
+    return faults.items;
+}
+
+/// Keep the library in the same arena as the generated code. Its symbols and literals
+/// can still be referenced while emitting the library.
+pub fn build(a: A, backing: A, io: std.Io, source: S, out: *mono.Product, path: S) ![]const Fault {
+    if (source.len > 64 << 20) return error.SessionTooLarge;
+    var lib = try Library.open(a, backing, io, try @import("session.zig").pinned(a), .own, null, null);
+    defer lib.close();
+    _ = try lib.index(a, backing, 1);
+    var front = try lib.program(a, backing);
+    defer front.lane.deinit();
+    var flags: std.ArrayList(S) = .empty;
+    var values: std.ArrayList(cfg.Value) = .empty;
+    for (try @import("package/cfg.zig").flags(lib.triple, .target)) |flag| {
+        if (std.mem.indexOfScalar(u8, flag, '=')) |i| {
+            try values.append(a, .{ .key = flag[0..i], .value = std.mem.trim(u8, flag[i + 1 ..], "\"") });
+        } else try flags.append(a, flag);
+    }
+    const root = try front.add(.{
+        .id = @fromBackingInt(@as(u32, @intCast(front.crates.items.len))),
+        .symbols = front.symbols,
+        .libraries = front.libraries,
+        .name = "session",
+        .file = "session.rs",
+        .source = source,
+        .read = noFile,
+        .edition = .rust2024,
+        .cfg = .{ .flags = flags.items, .values = values.items },
+    });
+    var db = try front.queries(1);
+    defer @import("body/stored.zig").dismiss(&db);
+    if (root.table.resolve(root.table.root, .values, &.{try root.intern("__blaze_body")}, .scope)) |found| {
+        if (found.unresolved == 0 and found.res == .def) db.session_body = found.res.def;
+    }
+    const result = try check.program(a, backing, &db, &.{.{ .crate = root }}, .{}, null, .graph, null);
+    if (result.status() != 0) return diagnostics(a, root, result);
+    out.bytes = source.len;
+    mono.fromDatabase(a, &db, root, null, out, null) catch |err| {
+        const why = out.fault orelse return err;
+        const faults = try a.alloc(Fault, 1);
+        faults[0] = .{ .message = try a.dupe(u8, why) };
+        return faults;
+    };
+    try @import("../codegen/executable.zig").writeCell(a, io, path, &out.module, out.entry);
+    return &.{};
+}

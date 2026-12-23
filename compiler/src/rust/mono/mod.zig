@@ -67,6 +67,7 @@ pub const intrinsic_fixture = @embedFile("intrinsics.rs");
 pub const Root = struct { name: S, scalar: tys.Prim, arity: ?usize = null };
 
 pub const Product = struct {
+    cell: ?*@import("cell.zig").Cell = null,
     roots: []const Root = &.{},
     /// Makes every instance that the library shares once more, and refuses the program at a difference.
     compare: bool = false,
@@ -1454,6 +1455,17 @@ pub const Queue = struct {
         if (made.machine) |m| return assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else self.ids.get(job.key).?.signature);
         if (made.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location());
         var opts = self.options(i);
+        if (self.out.cell) |cell| if (mine.body) |body| {
+            if (body.owner == cell.entry) {
+                const slots = try a.alloc(?u32, body.locals.len);
+                defer a.free(slots);
+                @memset(slots, null);
+                const n = @min(slots.len, cell.slots.len);
+                @memcpy(slots[0..n], cell.slots[0..n]);
+                opts.slots = slots;
+                return code.lowerWith(a, self.ts, body, opts);
+            }
+        };
         if (made.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, if (to) |target| self.ids.get(target).? else null, opts);
         if (made.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
         if (made.external) |symbol| return adapters.thunk(a, self.ts, made.external_signature.?, symbol, opts);
@@ -2118,6 +2130,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         queue.open = !root.options.program;
         return queue.measure(m.backing, m.coverage, workers, root);
     };
+    if (out.cell) |cell| return cell.make(&queue, workers);
     if (out.roots.len != 0) {
         for (out.roots, 0..) |request, i| {
             const path = [_]ids.Symbol{try root.intern(request.name)};
