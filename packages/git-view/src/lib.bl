@@ -436,7 +436,7 @@ pub type Root = Option<[u8; 32]>;
 pub trait Transactions {
     type Receipt;
     type Failure;
-    fn submit(&mut self, branch: &str, read: Root, original: Option<&[u8]>, edits: &Delta<'_, '_>)
+    fn submit(mut self, branch: &str, read: Root, original: Option<&[u8]>, edits: &Delta<'_, '_>)
         -> Result<Self::Receipt, Self::Failure>;
 }
 
@@ -448,7 +448,7 @@ pub struct Folder<'b> {
 }
 
 impl Folder<'_> {
-    pub fn save<'a, T: Transactions>(&self, store: &mut T, before: &[File<'a>], after: &[File<'a>])
+    pub fn save<'a, T: Transactions>(self, store: &mut T, before: &[File<'a>], after: &[File<'a>])
         -> Result<Result<T::Receipt, T::Failure>, Error> using alloc: own::Alloc<'a>
     {
         let edits = delta(before, after)?;
@@ -456,7 +456,7 @@ impl Folder<'_> {
     }
 
     /// The caller supplies the first parent's projection, empty for a root.
-    pub fn receive<'a, T: Transactions>(&self, store: &mut T, db: &impl git::storage::ObjectStore<'a>,
+    pub fn receive<'a, T: Transactions>(self, store: &mut T, db: &impl git::storage::ObjectStore<'a>,
         id: Oid, parent: Option<&State<'a>>)
         -> Result<Result<T::Receipt, T::Failure>, Error> using alloc: own::Alloc<'a>
     {

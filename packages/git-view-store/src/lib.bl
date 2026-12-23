@@ -46,7 +46,7 @@ impl git_view::Transactions for Branch<'_, '_> {
     type Receipt = Receipt;
     type Failure = Error;
 
-    fn submit(&mut self, branch: &str, read: git_view::Root, original: Option<&[u8]>,
+    fn submit(mut self, branch: &str, read: git_view::Root, original: Option<&[u8]>,
         edits: &git_view::Delta<'_, '_>) -> Result<Receipt, Error>
     {
         let head = self.store.root(branch).map_err(Error::Disk)?;
