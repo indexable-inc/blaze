@@ -144,7 +144,7 @@ fn equal(x: anytype, y: @TypeOf(x)) bool {
     const T = @TypeOf(x);
     if (T == S) return std.mem.eql(u8, x, y);
     if (@typeInfo(T) == .@"struct") {
-        inline for (std.meta.fieldNames(T)) |field| {
+        inline for (comptime std.meta.fieldNames(T)) |field| {
             if (!equal(@field(x, field), @field(y, field))) return false;
         }
         return true;
@@ -152,7 +152,7 @@ fn equal(x: anytype, y: @TypeOf(x)) bool {
     if (@typeInfo(T) == .@"union") {
         const tag: std.meta.Tag(T) = x;
         if (tag != std.meta.activeTag(y)) return false;
-        inline for (std.meta.fieldNames(T)) |field| {
+        inline for (comptime std.meta.fieldNames(T)) |field| {
             if (tag == @field(std.meta.Tag(T), field)) return equal(@field(x, field), @field(y, field));
         }
         unreachable; // Tag names exhaust both tagged unions.
