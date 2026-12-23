@@ -321,6 +321,32 @@ test "rust.code a framework import reaches the library its block names" {
     }
 }
 
+test "rust.code a block for Linux names the file of a library that every system has under one name" {
+    const t = std.testing;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "#[link(name=\"asound\")]", "libasound.so.2!f", true },
+        .{ "#[link(name=\"asound\", kind=\"dylib\")]", "libasound.so.2!f", true },
+        .{ "#[link(name=\"c\")]", "f", true },
+        // Each name finds its library by itself.
+        .{ "#[link(name=\"X11\")] #[link(name=\"Xi\")]", "f", true },
+        .{ "#[link(name=\"z\")]", "z!f", false },
+        .{ "#[link(name=\"X11\")] #[link(name=\"z\")]", "libX11.so.6 or z!f", false },
+        .{ "#[link(name=\"asound\", kind=\"static\")]", "asound!f", false },
+        .{ "#[link(name=\"asound\", kind=\"framework\")]", "asound!f", false },
+    }) |case| for ([_]@import("../../ir/ssa/mod.zig").convention.Target{ .sysv, .aapcs64 }) |target| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{ .target = target };
+        errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        try compile.single(a, try std.mem.concat(a, u8, &.{ start, case[0], " unsafe extern \"C\" { fn f() -> i32; } #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { unsafe { f() } }" }), null, &out);
+        try t.expectEqual(1, out.module.extern_syms.items.len);
+        try t.expectEqualStrings(case[1], out.module.extern_syms.items[0]);
+        try t.expectEqual(case[2], try @import("../mono/linked.zig").unlinked(&out.module) == null);
+    };
+}
+
 test "rust.code a library that a block names is loaded by its own path" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;

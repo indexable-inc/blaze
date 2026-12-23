@@ -492,11 +492,13 @@ pub const Import = struct {
         return .{ .library = if (at == 0) null else text[0..at], .name = text[at + 1 ..], .weak = weak };
     }
 
-    /// A bare name stands for a library that nobody found. Code can call it, and no macOS image can load it.
+    /// A bare name stands for a library that nobody found. Code can call it, and no image can load it.
     pub fn found(i: Import) bool {
         const path = i.library orelse return true;
         // Windows looks for a file by its name alone.
-        return std.mem.findScalar(u8, path, '/') != null or std.ascii.endsWithIgnoreCase(path, ".dll") or std.ascii.endsWithIgnoreCase(path, ".drv");
+        if (std.mem.findScalar(u8, path, '/') != null or std.ascii.endsWithIgnoreCase(path, ".dll") or std.ascii.endsWithIgnoreCase(path, ".drv")) return true;
+        // So does Linux, where only these have the same name everywhere.
+        return @import("../../fast/system_libraries.zig").ofFile(path) != null;
     }
 };
 

@@ -394,6 +394,113 @@ test "Linux images name the libraries and symbols that the loader binds" {
     }
 }
 
+test "Linux images name a library of the system only when they use it, and the version that they mean" {
+    const a = testing.allocator;
+    const code: [16]u8 = @splat(0);
+    const asked = [_][]const u8{ "libGL.so.1", "libX11.so.6", "libXi.so.6", "libasound.so.2" };
+    for (std.enums.values(elf64.Machine)) |machine| for ([_]struct { []const []const u8, []const []const u8, []const []const u8, []const ?[2][]const u8 }{
+        // `glob` is not of OpenGL.
+        .{ &.{"glob"}, &asked, &.{"libc.so.6"}, &.{.{ "libc.so.6", "GLIBC_2.27" }} },
+        .{ &.{ "snd_pcm_open", "snd_pcm_hw_params_set_rate_near", "XInternAtom", "sin" }, &asked, &.{ "libc.so.6", "libm.so.6", "libasound.so.2", "libX11.so.6" }, &.{ null, .{ "libasound.so.2", "ALSA_0.9.0rc4" }, null, null } },
+        .{ &.{"XIQueryVersion"}, &asked, &.{ "libc.so.6", "libXi.so.6" }, &.{null} },
+        // An import can say it, and then nobody has to ask.
+        .{ &.{ "libasound.so.2!snd_pcm_hw_params_get_rate", "libasound.so.2!snd_pcm_sw_params_get_avail_min" }, &.{}, &.{ "libc.so.6", "libasound.so.2" }, &.{ .{ "libasound.so.2", "ALSA_0.9.0rc4" }, .{ "libasound.so.2", "ALSA_0.9.0rc4" } } },
+        .{ &.{"snd_pcm_hw_params_get_rate"}, &.{}, &.{"libc.so.6"}, &.{null} },
+    }) |case| {
+        const bytes = try elf64.emitLinkedElf(a, machine, .{ .code = &code, .extern_syms = case[0], .libraries = case[1] });
+        defer a.free(bytes);
+        const r = try Reader.init(bytes);
+        try r.check(machine);
+        const strings = (try r.section(".dynstr")).?.addr;
+        const dynamic = (try r.section(".dynamic")).?;
+        for (case[2], 0..) |name, i| {
+            try testing.expectEqual(elf.DT_NEEDED, try r.word(dynamic.addr + 16 * i));
+            try testing.expectEqualStrings(name, std.mem.sliceTo(try r.data(strings + try r.word(dynamic.addr + 16 * i + 8)), 0));
+        }
+        try testing.expect(elf.DT_NEEDED != try r.word(dynamic.addr + 16 * case[2].len));
+        for (case[3], 1..) |wanted, i| {
+            const version = wanted orelse {
+                if (try r.section(".gnu.version")) |of| try testing.expectEqual(1, std.mem.readInt(u16, (try r.data(of.addr + 2 * i))[0..2], .little));
+                continue;
+            };
+            const number = std.mem.readInt(u16, (try r.data((try r.section(".gnu.version")).?.addr + 2 * i))[0..2], .little);
+            const need = (try r.data((try r.section(".gnu.version_r")).?.addr + 32 * (number - 2)))[0..32];
+            try testing.expectEqual(number, std.mem.readInt(u16, need[22..24], .little));
+            for (version, [_]usize{ 4, 24 }) |text, at| try testing.expectEqualStrings(text, std.mem.sliceTo(try r.data(strings + std.mem.readInt(u32, need[at..][0..4], .little)), 0));
+        }
+    };
+}
+
+test "rust.code a program for Linux loads ALSA of its machine and hears its errors" {
+    const mono = @import("../rust/mono/mod.zig");
+    // The second block says no library, as a crate whose build script does. Before 0.9.0rc4 `get_channels_max` gave the
+    // number back and wrote nothing, and a program without a version would get that one.
+    const source = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?] ++
+        \\#[link(name = "asound")] unsafe extern "C" { fn snd_pcm_open(pcm: *mut *mut u8, name: *const u8, stream: i32, mode: i32) -> i32; }
+        \\unsafe extern "C" {
+        \\    fn snd_pcm_hw_params_malloc(to: *mut *mut u8) -> i32;
+        \\    fn snd_pcm_hw_params_any(pcm: *mut u8, params: *mut u8) -> i32;
+        \\    fn snd_pcm_hw_params_get_channels_max(params: *const u8, to: *mut u32) -> i32;
+        \\}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+        \\    let mut pcm = 0usize as *mut u8;
+        \\    let mut params = 0usize as *mut u8;
+        \\    let mut channels = 0u32;
+        \\    // `?` and `null`.
+        \\    let none = [63u8, 0u8];
+        \\    let null = [110u8, 117u8, 108u8, 108u8, 0u8];
+        \\    unsafe {
+        \\        if snd_pcm_open(&mut pcm as *mut *mut u8, &none as *const [u8; 2] as *const u8, 0, 0) >= 0 { return 1; }
+        \\        if snd_pcm_open(&mut pcm as *mut *mut u8, &null as *const [u8; 5] as *const u8, 0, 0) < 0 { return 36; }
+        \\        if snd_pcm_hw_params_malloc(&mut params as *mut *mut u8) < 0 { return 2; }
+        \\        if snd_pcm_hw_params_any(pcm, params) < 0 { return 3; }
+        \\        if snd_pcm_hw_params_get_channels_max(params as *const u8, &mut channels as *mut u32) != 0 { return 4; }
+        \\    }
+        \\    if channels == 0 { 5 } else { 37 }
+        \\}
+    ;
+    for (std.enums.values(elf64.Machine)) |machine| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var product: mono.Product = .{ .target = switch (machine) {
+            .x86_64 => .sysv,
+            .aarch64 => .aapcs64,
+        } };
+        errdefer std.debug.print("{?s}\n", .{product.fault});
+        try @import("../rust/compile.zig").single(a, source, null, &product);
+        const asked = [_][]const u8{"libasound.so.2"};
+        const bytes = switch (machine) {
+            .x86_64 => blk: {
+                var code = try x86_64.compileModule(a, &product.module, .native);
+                code.libraries = &asked;
+                break :blk try elf64.emitExecutable(a, .{ .x86_64 = &code }, product.entry);
+            },
+            .aarch64 => blk: {
+                var code = try aarch64.compileModule(a, &product.module, .linux, .{});
+                code.libraries = &asked;
+                break :blk try elf64.emitExecutable(a, .{ .aarch64 = &code }, product.entry);
+            },
+        };
+        try (try Reader.init(bytes)).check(machine);
+        if (here != machine) continue;
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "program", .data = bytes, .flags = .{ .permissions = .executable_file } });
+        const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", a), "program" });
+        const got = try std.process.run(a, testing.io, .{ .argv = &.{path} });
+        errdefer std.debug.print("{any}: {s}\n", .{ got.term, got.stderr });
+        if (std.mem.find(u8, got.stderr, "libasound.so.2: cannot open shared object file") != null) {
+            try testing.expectEqual(127, got.term.exited);
+            continue;
+        }
+        try testing.expect(std.mem.find(u8, got.stderr, "ALSA lib ") != null);
+        // The description of `null` is a file of ALSA's own data.
+        const described = if (std.Io.Dir.cwd().access(testing.io, "/usr/share/alsa/alsa.conf", .{})) |_| true else |_| false;
+        try testing.expectEqual(@as(u8, if (described) 37 else 36), got.term.exited);
+    }
+}
+
 test "rust.code a C main's result is the exit status on Linux" {
     const mono = @import("../rust/mono/mod.zig");
     const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
