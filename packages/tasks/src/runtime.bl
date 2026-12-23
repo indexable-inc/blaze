@@ -1,7 +1,7 @@
-//! Hosted driver for detached Send futures. A worker runs one poll at a time.
-//! Timers and work share one condition variable, so changing the earliest
-//! deadline or waking a task can never race a worker going to sleep.
-
+//! One thread owns all hosted stacks. Timer wakes use the same ready queue
+//! as completions from blocking jobs and foreign futures.
+use crate::scope::{Child, Fifo, Ready, Signal};
+use crate::task::JoinError;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -15,49 +15,78 @@ pub(crate) fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(crate) trait Job: Send + Sync {
-    fn run(self: Arc<Self>);
-    fn cancel(&self);
+pub(crate) struct Job {
+    pub(crate) run: Box<dyn FnOnce() + Send>,
+    pub(crate) fail: Box<dyn FnOnce(JoinError) + Send>,
 }
 
 #[derive(Default)]
 struct State {
     closed: bool,
-    active: HashMap<usize, Arc<dyn Job>>,
-    ready: VecDeque<usize>,
+    next: usize,
+    pending: HashMap<usize, (Arc<Signal>, Job)>,
     timers: BTreeMap<(Instant, usize), Waker>,
 }
 
 #[derive(Default)]
 pub(crate) struct Queue {
+    ready: Arc<Ready>,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 impl Queue {
-    pub(crate) fn start(&self, id: usize, job: Arc<dyn Job>) {
+    pub(crate) fn start(&self, job: Job) -> io::Result<Weak<Signal>> {
         let mut state = lock(&self.state);
         if state.closed {
-            drop(state);
-            job.cancel();
-            return;
+            return Err(io::Error::other("task runtime closed"));
         }
-        state.active.insert(id, job);
-        state.ready.push_back(id);
-        self.changed.notify_one();
+        let id = state.next;
+        state.next = id.checked_add(1).ok_or_else(|| io::Error::other("task index exhausted"))?;
+        let signal = self.ready.signal(id);
+        state.pending.insert(id, (signal.clone(), job));
+        signal.wake_by_ref();
+        Ok(Arc::downgrade(&signal))
     }
 
-    pub(crate) fn ready(&self, id: usize) {
-        let mut state = lock(&self.state);
-        if state.active.contains_key(&id) {
-            state.ready.push_back(id);
-            self.changed.notify_one();
+    fn serve(&self, host: &blaze_check::stack::Host) {
+        let mut active = HashMap::new();
+        let mut ids = VecDeque::new();
+        let mut stopping = false;
+        loop {
+            if stopping && active.is_empty() { return }
+            // FIFO always chooses zero from a nonempty queue.
+            let id = match self.ready.next(&mut ids, &mut Fifo) {
+                Ok(id) => id,
+                Err(error) => std::panic::resume_unwind(Box::new(error)),
+            };
+            if id == usize::MAX {
+                stopping = true;
+                let pending = std::mem::take(&mut lock(&self.state).pending);
+                for (_, job) in pending.into_values() {
+                    drop(job.run);
+                    (job.fail)(JoinError::Cancelled);
+                }
+                for (child, _) in active.values() {
+                    let child: &Child<'_> = child;
+                    child.signal.cancel();
+                }
+                continue;
+            }
+            let pending = lock(&self.state).pending.remove(&id);
+            if let Some((signal, job)) = pending {
+                match host.start(512 << 10, job.run) {
+                    Ok(stack) => { active.insert(id, (Child { stack, signal }, job.fail)); }
+                    Err(message) => (job.fail)(JoinError::Start(io::Error::other(message))),
+                }
+            }
+            let Some((child, _)) = active.get_mut(&id) else { continue };
+            if let Poll::Ready(result) = child.resume() {
+                if let Some((_, fail)) = active.remove(&id) {
+                    if let Err(payload) = result { fail(JoinError::Panic(payload)) }
+                }
+            }
         }
-    }
-
-    pub(crate) fn finish(&self, id: usize) {
-        let job = lock(&self.state).active.remove(&id);
-        drop(job);
     }
 
     pub(crate) fn register(&self, key: (Instant, usize), waker: Waker) {
@@ -86,12 +115,6 @@ impl Queue {
                 if let Some((_, waker)) = state.timers.pop_first() {
                     drop(state);
                     waker.wake();
-                    state = lock(&self.state);
-                }
-            } else if let Some(id) = state.ready.pop_front() {
-                if let Some(job) = state.active.get(&id).cloned() {
-                    drop(state);
-                    job.run();
                     state = lock(&self.state);
                 }
             } else {
@@ -170,10 +193,21 @@ impl Runtime {
 
     pub fn new() -> io::Result<Self> {
         let mut runtime = Self { handle: Handle(Arc::new(Queue::default())), workers: Vec::new() };
-        for _ in 0..4 {
-            let worker = Handle(runtime.handle.0.clone());
-            runtime.workers.push(thread::Builder::new().spawn(move || worker.enter(|| worker.0.work()))?);
-        }
+        let worker = Handle(runtime.handle.0.clone());
+        runtime.workers.push(thread::Builder::new().spawn(move || worker.enter(|| worker.0.work()))?);
+        let worker = Handle(runtime.handle.0.clone());
+        let (started, status) = std::sync::mpsc::sync_channel(1);
+        runtime.workers.push(thread::Builder::new().spawn(move || {
+            match blaze_check::stack::Host::new() {
+                Ok(host) => {
+                    if started.send(Ok(())).is_ok() {
+                        worker.enter(|| worker.0.serve(&host));
+                    }
+                }
+                Err(message) => { drop(started.send(Err(io::Error::other(message)))); }
+            }
+        })?);
+        status.recv().map_err(io::Error::other)??;
         Ok(runtime)
     }
 
@@ -187,7 +221,7 @@ impl Drop for Runtime {
         let queue = &self.handle.0;
         let mut state = lock(&queue.state);
         state.closed = true;
-        let active = std::mem::take(&mut state.active);
+        queue.ready.signal(usize::MAX).wake_by_ref();
         let timers = std::mem::take(&mut state.timers);
         drop(state);
         queue.changed.notify_all();
@@ -198,9 +232,6 @@ impl Drop for Runtime {
                     std::panic::resume_unwind(payload);
                 }
             }
-        }
-        for job in active.into_values() {
-            job.cancel();
         }
     }
 }

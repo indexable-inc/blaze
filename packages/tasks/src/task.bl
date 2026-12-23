@@ -1,16 +1,16 @@
-//! A dropped join handle detaches. Aborting asks the worker to drop the future
-//! before delivering cancellation, so awaiting the handle also waits for cleanup.
-
-use crate::runtime::{Handle, Job, Queue, lock};
+//! The runtime owns each job through cleanup. A handle observes the result
+//! or requests cancellation at the next wait.
+use crate::runtime::{Handle, Job, lock};
+use crate::scope::{Signal, wait};
 use std::any::Any;
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 
 #[derive(Debug)]
 pub enum JoinError {
@@ -68,7 +68,7 @@ impl<T> Join<T> {
 
 pub struct JoinHandle<T> {
     join: Arc<Join<T>>,
-    task: Option<Weak<Task<T>>>,
+    task: Option<Weak<Signal>>,
 }
 
 impl<T> JoinHandle<T> {
@@ -81,7 +81,7 @@ impl<T> JoinHandle<T> {
     pub fn abort(&self) {
         self.join.aborted.store(true, Ordering::Release);
         if let Some(task) = self.task.as_ref().and_then(Weak::upgrade) {
-            task.schedule();
+            task.cancel();
         }
     }
 
@@ -124,85 +124,41 @@ impl<T> Future for JoinHandle<T> {
     }
 }
 
-struct Task<T> {
-    id: usize,
-    queue: Weak<Queue>,
-    queued: AtomicBool,
-    future: Mutex<Option<Pin<Box<dyn Future<Output = T> + Send>>>>,
-    join: Arc<Join<T>>,
-}
-
-impl<T> Task<T> {
-    fn schedule(&self) {
-        if !self.queued.swap(true, Ordering::AcqRel) {
-            if let Some(queue) = self.queue.upgrade() {
-                queue.ready(self.id);
-            }
-        }
-    }
-}
-
-impl<T: Send + 'static> Wake for Task<T> {
-    fn wake(self: Arc<Self>) {
-        self.schedule();
-    }
-}
-
-impl<T: Send + 'static> Job for Task<T> {
-    fn run(self: Arc<Self>) {
-        let mut slot = lock(&self.future);
-        let Some(future) = slot.as_mut() else { return };
-        // A concurrent wake may have found this task queued already. Acquire
-        // its writes (including abort) before polling on that wake's behalf.
-        self.queued.swap(false, Ordering::Acquire);
-        let waker = Waker::from(self.clone());
-        let outcome = if self.join.aborted.load(Ordering::Acquire) {
-            Err(JoinError::Cancelled)
-        } else {
-            match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut Context::from_waker(&waker)))) {
-                Ok(Poll::Ready(value)) => Ok(value),
-                Ok(Poll::Pending) => return,
-                Err(payload) => Err(JoinError::Panic(payload)),
-            }
-        };
-        let completed = slot.take();
-        drop(slot);
-        if let Some(queue) = self.queue.upgrade() {
-            queue.finish(self.id);
-        }
-        let dropped = catch_unwind(AssertUnwindSafe(|| drop(completed)));
-        self.join.finish(dropped.map_err(JoinError::Panic).and(outcome));
-    }
-
-    fn cancel(&self) {
-        let future = lock(&self.future).take();
-        if let Some(future) = future {
-            let dropped = catch_unwind(AssertUnwindSafe(|| drop(future)));
-            self.join.finish(dropped.map_err(JoinError::Panic).and(Err(JoinError::Cancelled)));
-        }
-    }
-}
-
 pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    start(move || wait(future).map_err(|_| JoinError::Cancelled))
+}
+
+pub fn call<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+    start(move || Ok(body()))
+}
+
+fn start<T: Send + 'static>(body: impl FnOnce() -> Result<T, JoinError> + Send + 'static) -> JoinHandle<T> {
     let runtime = match Handle::try_current() {
         Ok(runtime) => runtime,
         Err(error) => return JoinHandle::failed(error),
     };
-    let task = Arc::new(Task {
-        id: NEXT.fetch_add(1, Ordering::Relaxed),
-        queue: Arc::downgrade(&runtime.0),
-        queued: AtomicBool::new(true),
-        future: Mutex::new(Some(Box::pin(future))),
-        join: Join::new(),
-    });
-    let handle = JoinHandle { join: task.join.clone(), task: Some(Arc::downgrade(&task)) };
-    runtime.0.start(task.id, task);
-    handle
+    let join = Join::new();
+    let result = join.clone();
+    let failed = join.clone();
+    let job = Job {
+        run: Box::new(move || {
+            if result.aborted.load(Ordering::Acquire) {
+                drop(body);
+                result.finish(Err(JoinError::Cancelled));
+            } else {
+                result.finish(body());
+            }
+        }),
+        fail: Box::new(move |error| failed.finish(Err(error))),
+    };
+    match runtime.0.start(job) {
+        Ok(task) => JoinHandle { join, task: Some(task) },
+        Err(error) => JoinHandle::failed(error),
+    }
 }
 
 pub fn try_spawn_blocking<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> io::Result<JoinHandle<T>> {
