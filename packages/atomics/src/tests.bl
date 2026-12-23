@@ -1,9 +1,7 @@
 //! The named atomics against a model, in the order the tape draws: a `PublishOnce` keeps its
 //! first value and gives every later one back, a `Counter` totals its adds and `take` empties
 //! it, a `Flag` says whether it was set, and a `Seq` steps up by one from each step taken.
-//! These are their meanings, on one thread; their memory orderings, chosen inside each type,
-//! are argued in its doc and not tested here (the runtime's simulation runs one thread; blaze-check's
-//! interleaving of atomics is not wired into the runtime).
+//! Under `blaze_check`, weak-memory tests also exercise publication, snapshots and handoff.
 //!
 //! Plant: [`Plant::PublishOnceOverwrites`], a second `set` that replaces the published value.
 
