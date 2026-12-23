@@ -3,11 +3,11 @@
 use core::alloc::Allocator;
 use crate::{Bag, Change, Error, Reach, Shape, Stats};
 
-sealed struct Plan<I, T, A: Allocator, F> {
+sealed type Plan<I, T, A: Allocator, F>(
     step: F,
     shape: Shape,
     types: core::marker::PhantomData<(I, T, A)>,
-}
+)
 
 fn plan<I, T, A: Allocator, F>(move shape: Shape, move step: F) -> Plan<I, T, A, F> {
     Plan { step, shape, types: core::marker::PhantomData }
@@ -19,11 +19,11 @@ pub fn input<I: Eq + Clone, A: Allocator + Copy>()
     plan(Shape::default(), |_: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<I, A>>| d.filter(|_| true))
 }
 
-sealed struct Kept<I, T, A: Allocator, F> {
+sealed type Kept<I, T, A: Allocator, F>(
     query: Plan<I, T, A, F>,
     old: Bag<I, A>,
     result: Bag<T, A>,
-}
+)
 
 impl<I: Eq + Clone, T: Eq + Clone, A: Allocator + Copy,
     F: Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>> Kept<I, T, A, F>

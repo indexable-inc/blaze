@@ -1,6 +1,6 @@
 //! Physical operators used by a circuit. Linear circuits need no input history.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Shape {
+pub type Shape(
     pub filters: usize,
     pub projections: usize,
     pub unions: usize,
@@ -9,7 +9,7 @@ pub struct Shape {
     pub groups: usize,
     pub thresholds: usize,
     pub loops: usize,
-}
+)
 
 impl Shape {
     pub fn linear(self) -> bool {

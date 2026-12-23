@@ -5,20 +5,15 @@
 #![forbid(unsafe_code)]
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Change<T> {
+pub type Change<T>(
     pub row: T,
     pub count: i64,
-}
+)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    Allocation,
-    Overflow,
-    NegativeGroup,
-    RoundLimit,
-}
+pub type Error { Allocation | Overflow | NegativeGroup | RoundLimit }
 
-sealed struct Bag<T, A: core::alloc::Allocator>(blaze_own::Vec<Change<T>, A>);
+sealed type Bag<T, A: core::alloc::Allocator>(blaze_own::Vec<Change<T>, A>)
 
 impl<T: Eq + Clone, A: core::alloc::Allocator + Copy> Bag<T, A> {
     pub fn new(move alloc: A) -> Self {
@@ -165,16 +160,16 @@ impl<T: Eq + Clone, A: core::alloc::Allocator + Copy> Bag<T, A> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stats {
+pub type Stats(
     pub count: i64,
     pub sum: i64,
     pub min: i64,
     pub max: i64,
-}
+)
 
 /// A positive relation inside a recursive body. No subtraction, aggregation
 /// or observation of absence is available on the feedback path.
-sealed struct Reach<T, A: core::alloc::Allocator>(Bag<T, A>);
+sealed type Reach<T, A: core::alloc::Allocator>(Bag<T, A>)
 
 impl<T: Eq + Clone, A: core::alloc::Allocator + Copy> Reach<T, A> {
     pub fn union(self, other: &Self) -> Result<Self, Error> {
