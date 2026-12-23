@@ -179,3 +179,47 @@ pub fn run(init: std.process.Init, args: []const S, out: *Io.Writer, err: *Io.Wr
     try out.print("{s} {d} objects\n", .{ cas.formatHex(id), s.objects.items.len });
     return 0;
 }
+
+test "repeated content is staged once and loss before the root cannot publish a name" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var s: Stage = .{ .a = a, .io = t.io, .dir = dir };
+    var entries: Rows = .empty;
+    try s.file(&entries, "b", "same");
+    try s.file(&entries, "a", "same");
+    const id = try s.folder(entries, true);
+    try t.expectEqual(2, s.objects.items.len);
+    try t.expectEqualStrings(&cas.formatHex(cas.hashRaw("\x00same")), s.objects.items[0].name);
+    try t.expectEqualStrings(&cas.formatHex(id), s.objects.items[1].name[5..]);
+    const Peer = struct {
+        have: ?Id = null,
+        lost: bool = true,
+        uploads: u32 = 0,
+        published: bool = false,
+
+        fn put(p: *@This(), name: S, _: S, digest: Id) !void {
+            if (std.mem.startsWith(u8, name, "root-")) {
+                if (p.have == null) return error.MissingChild;
+                p.published = true;
+            } else if (p.have) |old| {
+                if (!cas.idEql(old, digest)) return error.ConflictingAsset;
+            } else {
+                p.have = digest;
+                p.uploads += 1;
+                if (p.lost) return error.LostReply;
+            }
+        }
+    };
+    var peer: Peer = .{};
+    try t.expectError(error.LostReply, s.publish(&peer));
+    try t.expect(!peer.published);
+    peer.lost = false;
+    try s.publish(&peer);
+    try t.expect(peer.published);
+    try t.expectEqual(1, peer.uploads);
+}

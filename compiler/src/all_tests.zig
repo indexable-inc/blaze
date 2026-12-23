@@ -43,6 +43,7 @@ comptime {
     _ = @import("cli/mcp.zig");
     _ = @import("cli/mcp_cmd.zig");
     _ = @import("cli/mcp_text.zig");
+    _ = @import("cli/release.zig");
     _ = @import("cli/release_github.zig");
     _ = @import("cli/removed.zig");
     _ = @import("cli/render.zig");
