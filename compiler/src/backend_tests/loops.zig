@@ -5,7 +5,7 @@ const autovec = @import("../ir/opt/autovec.zig");
 
 test "autovec four-way reductions, ordered overlapping map and every tail" {
     const a = std.testing.allocator;
-    const Case = enum { fp, sum, product, union_bits, intersection, parity, dot, mac, quotient, min, max, map, map16, overlap16, map32, bytes, inplace, overlap, stride, index, multiply, independent, scan, saxpy, fill };
+    const Case = enum { fp, sum, product, union_bits, intersection, parity, dot, mac, quotient, min, max, map, map16, overlap16, map32, bytes, inplace, overlap, stride, index, multiply, independent, scan, scan_after, saxpy, fill };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("autovec case {s}\n", .{@tagName(case)});
         const byte = case == .bytes or case == .inplace or case == .overlap or case == .stride or case == .index or case == .multiply;
@@ -65,7 +65,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
         } else {
             const next = switch (case) {
                 .fp => try b.fadd(acc, item),
-                .sum, .scan => try b.add(acc, item),
+                .sum, .scan, .scan_after => try b.add(acc, item),
                 .product => try b.mul(acc, item),
                 .union_bits => try b.bitOr(item, acc),
                 .intersection => try b.bitAnd(acc, item),
@@ -77,7 +77,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
                 .max => try b.select(.u64, try b.cmp(.cmp_ult, item, acc), acc, item),
                 .map, .map16, .overlap16, .map32, .bytes, .inplace, .overlap, .stride, .index, .multiply, .independent, .saxpy, .fill => unreachable,
             };
-            if (case == .scan) try b.store64(try b.gep(dst, i, 8), acc, 0);
+            if (case == .scan or case == .scan_after) try b.store64(try b.gep(dst, i, 8), if (case == .scan) acc else next, 0);
             try b.writeVar(1, body, next);
         }
         try b.writeVar(0, body, try b.add(i, one));
@@ -114,7 +114,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
             defer image.deinit(a);
             for (0..lengths) |len| {
                 var data: [64]u64 = undefined;
-                for (&data, 0..) |*v, j| v.* = 0xfedcba9876543210 *% j;
+                for (&data, 0..) |*v, j| v.* = 0xfedcba9876543210 *% j | 1;
                 var reference = data;
                 const expected = try autovec.executeLoop(&original, len, 32, &reference);
                 const size = @sizeOf(@TypeOf(data));
@@ -127,7 +127,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
                 if (byte) try std.testing.expect(storage[0] == 0x55 and storage[size + 1] == 0x55);
             }
         }
-        const expected: usize = if (writes or vector) 1 else if (case == .scan or case == .fp or case == .mac) 2 else 5;
+        const expected: usize = if (writes or vector) 1 else if (case == .scan or case == .scan_after or case == .fp or case == .mac) 2 else 5;
         try std.testing.expectEqual(expected, std.mem.countScalar(ssa.Op, f.insts.items(.op)[header.inst_start..header.inst_end], .phi));
         for ([_]usize{ 1, 32 }) |offset| {
             if (independent and offset < 32) continue;
