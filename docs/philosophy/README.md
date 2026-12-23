@@ -25,8 +25,7 @@ first command finds more.
    `year` is the year it was read.
 3. Write at most 12 lines: what it argues in your own words, what Blaze takes with a link to a place
    that exists, and where Blaze differs and why. Quote no more than a dozen words.
-4. Add one line below with at most eight words, then regenerate and check the index:
-   `blaze run -q -p scripts --bin docs -- write`, then the same with `check`.
+4. Add one line below with at most eight words.
 
 An article earns its place by changing a decision or by arguing against one. Remove one that does not.
 
