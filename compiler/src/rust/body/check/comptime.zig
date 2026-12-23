@@ -34,9 +34,17 @@ fn bound(c: anytype, e: E, container: T, comptime item: @import("../../types/que
 }
 
 pub fn metadata(c: anytype, e: E, x: @FieldType(hir.Node, "field"), base: T) !?T {
-    const l = c.table.loops.find(base) orelse return null;
+    // A payload loop binds the field borrow directly, without a separate key.
+    const l = c.table.loops.find(base) orelse blk: {
+        if (c.ts.tag(base) != .ref) return null;
+        const subject = c.table.shallow(c.ts.field(base, .ref, .ty));
+        for (c.table.loops.items.items) |*candidate| {
+            if (candidate.payload and candidate.value == subject) break :blk candidate;
+        }
+        return null;
+    };
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.MemberFacts;
-    if (!l.active and !c.b.editionAt(l.origin).isBlaze() and hir.reflection(c.b.exprs[@backingInt(l.unroll.domain)]) == null) return null;
+    if (!l.active and !l.payload and !c.b.editionAt(l.origin).isBlaze() and hir.reflection(c.b.exprs[@backingInt(l.unroll.domain)]) == null) return null;
     if (c.lambda.scope != null) return error.GapMemberCapture;
     if (c.resolution[@backingInt(x.value)] != .local) return error.GapMemberExpression;
     if (operator.mutating(c, e)) return c.fault(e, .invalid_place, base, .err);
