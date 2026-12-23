@@ -26,8 +26,8 @@ const asks = [_]Ask{
     .{ .words = &.{"run"}, .says = "answer 42\n", .leaves = edited },
 };
 
-/// One package of each kind: Rust, both editions of Blaze, macros.
-const packages = [_]S{ "base64", "codemod", "rows", "gpu-macros" };
+/// One package of each kind: Rust, both editions of Blaze, macros. A `package.bl` has no source to check.
+const packages = [_]S{ "base64", "edition", "rows", "gpu-macros" };
 
 fn seconds(io: Io, start: Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(start.untilNow(io, .awake).toMilliseconds())) / 1000;
