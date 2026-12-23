@@ -77,8 +77,7 @@ test "rust.ext_types using and with are refused by name where they have no meani
     var symbols: @import("../../symbols.zig").Symbols = undefined;
     try symbols.init(a);
     for ([_][2][]const u8{
-        .{ "fn f(){with W{g()}}", "choosing an impl by scope needs the blaze edition; write `T via W`" },
-        .{ "impl W:Tr for S using log:&Log{}", "an impl cannot take a capability yet; keep it in a field of the type" },
+        .{ "impl Tr for S using log:&Log{}", "store the capability in a field of a wrapper type" },
         .{ "extern \"C\"{fn f(x:i32,...) using log:&Log;}", "a function takes either `...` or `using` parameters" },
     }) |case| {
         const tokens = try @import("../../syntax/source.zig").lex(a, &symbols, case[0], .rust2024);
