@@ -6,7 +6,7 @@
 
 #[derive(Debug)]
 pub enum Error {
-    Fs(runtime::fs::FsError),
+    Fs(entry::fs::FsError),
     View(git_view::Error),
     LocalEdit,
     Path,
@@ -206,7 +206,7 @@ pub fn restore<'a>(cx: &runtime::Cx, db: &store::Store<'_>, snapshot: &code_stor
     })
 }
 
-type Dir = runtime::fs::Dir<runtime::fs::ReadWrite>;
+type Dir = entry::fs::Dir<entry::fs::ReadWrite>;
 
 /// The caller serializes folder operations, including ancestor changes.
 /// Absent leaves become removals. Never infer a deletion from a read error.
@@ -230,17 +230,17 @@ fn observe<'a>(cx: &runtime::Cx, dir: &Dir, name: &path::Path)
     let Some(i) = entries.find(leaf) else { return Ok(None) };
     let mut data = cx.bytes();
     let mode = match entries.kind(i) {
-        runtime::fs::EntryKind::File => {
+        entry::fs::EntryKind::File => {
             dir.read_all_confined(cx, name, &mut data).map_err(Error::Fs)?;
             if entries.executable(i) { 0o100755 } else { 0o100644 }
         }
-        runtime::fs::EntryKind::Link => {
+        entry::fs::EntryKind::Link => {
             dir.read_link(cx, name, &mut data).map_err(Error::Fs)?;
             0o120000
         }
-        runtime::fs::EntryKind::Gone => return Ok(None),
-        runtime::fs::EntryKind::Dir | runtime::fs::EntryKind::Other |
-        runtime::fs::EntryKind::Unknown => return Err(Error::Mode),
+        entry::fs::EntryKind::Gone => return Ok(None),
+        entry::fs::EntryKind::Dir | entry::fs::EntryKind::Other |
+        entry::fs::EntryKind::Unknown => return Err(Error::Mode),
     };
     let mut path = git_view::Buffer::new_in(alloc);
     path.try_extend_from_slice(text.as_bytes()).map_err(|_| Error::Scratch)?;
@@ -306,7 +306,7 @@ pub fn follow<'a>(cx: &runtime::Cx, dir: &Dir, before: &git_view::State<'a>, aft
             None => dir.remove_synced(cx, &path).map_err(Error::Fs)?,
             Some(file) => {
                 let git_view::Content::Bytes(bytes) = &file.content else { return Err(Error::Mode) };
-                runtime::fs::write_atomic(cx, dir, &path, bytes).map_err(Error::Fs)?;
+                entry::fs::write_atomic(cx, dir, &path, bytes).map_err(Error::Fs)?;
             }
         }
     }
