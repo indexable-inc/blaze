@@ -624,6 +624,13 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, task.captures), 0);
         }
     }
+    // A returned carrier can come straight from another call. Its success
+    // payload may have no expression of its own in this body.
+    if (facts.endings.count() != 0) {
+        if (try @import("../try_exit.zig").collect(&solver, output)) |tr| {
+            _ = try facts.classify(&solver, tr.success, 0);
+        }
+    }
     facts.annotations = .{};
     try facts.annotations.?.collect(a, h, t);
     if (t.closures.len != 0) {
