@@ -116,3 +116,25 @@ test "rust.world lifetimes that a head leaves out" {
     };
     try std.testing.expectEqualStrings("lifetime @&: its own\nlifetime @&: its own\nlifetime @&: of self\n", method.?);
 }
+
+test "rust.world what is unsafe in a head, with a body or without one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a,
+        \\unsafe extern "C" { fn raw() -> i32; safe fn calm() -> i32; }
+        \\unsafe trait Vow { unsafe fn asks(&self); fn free(&self) {} }
+        \\struct P;
+        \\unsafe impl Vow for P { unsafe fn asks(&self) {} }
+        \\fn run() -> i32 { calm() }
+    );
+    var seen: std.ArrayList(u8) = .empty;
+    for (r.lines) |x| if (x.object.get("facts")) |list| for (list.array.items) |f| {
+        if (!std.mem.eql(u8, f.object.get("fact").?.string, "unsafe")) continue;
+        try seen.print(a, "{s}: {s}\n", .{ x.object.get("id").?.string, f.object.get("value").?.string });
+    };
+    for ([_]S{ "crate::raw: unsafe fn\n", "crate::Vow: unsafe trait\n", "crate::Vow::asks: unsafe fn\n", ": unsafe impl\n", ": unsafe extern\n" }) |x|
+        try std.testing.expect(std.mem.indexOf(u8, seen.items, x) != null);
+    // The method of the impl too, and nothing for `calm`, `free`, `P` and `run`.
+    try std.testing.expectEqual(6, std.mem.count(u8, seen.items, "\n"));
+}

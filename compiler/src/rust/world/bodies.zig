@@ -103,6 +103,10 @@ pub const Bodies = struct {
                 },
                 else => {},
             }
+            switch (kind) {
+                .fn_, .assoc_fn, .impl, .trait, .foreign_mod => if (o.by_def.get(d)) |owner| try b.hazard(owner, d),
+                else => {},
+            }
             if (!hasBody(c, d, kind)) continue;
             _ = scratch.reset(.retain_capacity);
             b.one(scratch.allocator(), &cache, d) catch |err| switch (err) {
@@ -190,14 +194,28 @@ pub const Bodies = struct {
         try b.uses.word(buffer, name, d);
     }
 
+    /// What the head of `d` asks its users, or promises for its type, that no compiler checks.
+    fn hazard(b: *Bodies, owner: u32, d: Def) !void {
+        const place = b.o.c.column(d, .place);
+        const first = b.q.source(d).tree.token(place.node);
+        const token, const what: S = switch (b.q.node(d)) {
+            .item_fn => |f| blk: {
+                // A function of an `extern` block is unsafe unless it says `safe`.
+                const foreign = if (b.q.parent(d)) |x| b.q.kind(x) == .foreign_mod else false;
+                if (!f.flags.is_unsafe and !(foreign and !f.flags.is_safe)) return;
+                break :blk .{ f.name, "unsafe fn" };
+            },
+            .item_trait => |x| if (x.flags.is_unsafe) .{ x.name, "unsafe trait" } else return,
+            .item_impl => |x| if (x.flags.is_unsafe) .{ first, "unsafe impl" } else return,
+            .item_foreign_mod => |x| if (x.flags.is_unsafe) .{ first, "unsafe extern" } else return,
+            else => return,
+        };
+        try b.say(owner, .unsafe, .{ .place = place, .token = token }, what);
+    }
+
     /// What the text of a body says or leaves out.
     fn written(b: *Bodies, owner: u32, h: *const hir.Body, t: *const typed.Typed) !void {
-        const c = b.o.c;
         const q = b.q;
-        if (q.kind(h.owner) == .fn_ or q.kind(h.owner) == .assoc_fn) switch (q.node(h.owner)) {
-            .item_fn => |f| if (f.flags.is_unsafe) try b.say(owner, .unsafe, .{ .place = c.column(h.owner, .place), .token = f.name }, "unsafe fn"),
-            else => {},
-        };
         for (h.stmts) |s| switch (s) {
             .let => |x| if (x.ty == .none) try b.pattern(owner, h, t, x.pat),
             .expr, .item => {},
