@@ -4,41 +4,35 @@ A programming system for machines that write code.
 
 ```
 type Blaze(language, compiler, tests, code)
-type Source = Blaze | Rust
 ```
 
-One language. One compiler. It compiles Rust too.
-No rustc. No Cargo. No LLVM.
+Compiles `Blaze | Rust`. No `(rustc | cargo | llvm)`.
 
-An edit is checked only as far as it reaches.
-A passing test runs again only when something it read has changed.
-If safe Blaze cannot reach the fastest machine code, that is a bug.
+An edit rechecks what it can reach. A passing test runs again if something it read changed.
+If safe Blaze is slower than the best machine code, that is a bug.
 
 ```rust
 add(mut cart, move item);
 let n = total(cart);
 ```
 
-`add` changes the cart and keeps the item. `total` only reads. A call says what it does.
+`add` changes the cart and keeps the item. `total` only reads.
 
 ## Use
 
 ```sh
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
-blaze check
-blaze test
-blaze run
 ```
 
-macOS on Apple silicon. Linux on ARM64 and x86-64.
+Then `blaze (check | test | run)`, on `macOS(arm64) | Linux(arm64 | x86_64)`.
 
 ## Not yet
 
 - Every crate. [What works today](packages/site-web/guides/install.md#what-works-today).
-- Skipped tests in the release. `0.20261222.2` still runs them all, `main` does not.
+- Skipping tests in the release. `0.20261222.2` runs them all, `main` does not.
 - Windows. It comes with the next release.
 - A stable language. `blaze-2027` changes every day.
-- Code in a database, with files and Git as views of it. [The design](compiler/design/code-store.md).
+- Code in a database, with `files | git` as views of it. [The design](compiler/design/code-store.md).
 
 ## Read
 
