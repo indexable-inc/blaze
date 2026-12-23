@@ -480,6 +480,7 @@ test "eval tries two imports together, never runs trials and keeps the original 
     defer arena.deinit();
     const a = arena.allocator();
     // Use the real diagnostic and trial paths with a self-contained crate.
+    // A cell finds a name that only one item has. The older form asks for its import.
     const Driver = struct {
         executions: usize = 0,
         searches: usize = 0,
@@ -490,8 +491,10 @@ test "eval tries two imports together, never runs trials and keeps the original 
         fn check(self: *@This(), alloc: A, _: Io, _: *commands.RunOptions, expr: S, _: bool, w: *Io.Writer, rows: *Rows) !u8 {
             self.checks += 1;
             var front: @import("../rust/session.zig").Session = try .init(alloc, &.{});
-            const padding: [prefix.len]u8 = @splat(' ');
-            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.bl", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = generated_source.edition });
+            // Only what stands after the first line is the person's.
+            var padding: [prefix.len]u8 = undefined;
+            for (prefix, &padding) |c, *x| x.* = if (c == '\n') c else ' ';
+            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.bl", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = .blaze });
             var db = try front.queries(1);
             const report = try @import("../rust/check.zig").program(alloc, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
             try @import("../project/report.zig").diagnose(alloc, w, ".", "cell", report, rows, &db);

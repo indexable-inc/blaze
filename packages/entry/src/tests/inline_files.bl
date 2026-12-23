@@ -251,8 +251,9 @@ fn parallel_facts_of_has_zero_world_lock_contention() {
         let scope = cx_par.scope();
         let io_ref = &io_fast;
         let asked_slice = asked.as_slice();
-        let tasks: Vec<_> = rounds.iter_mut().map(|slot| {
-            scope.may_overlap("facts", blaze_runtime::mem::TASK_FRAME, move |_| -> Result<(), &'static str> {
+        let mut tasks = scope.batch(64, std::alloc::Global).expect("room for each round");
+        for slot in &mut rounds {
+            tasks.may_overlap("facts", blaze_runtime::mem::TASK_FRAME, move |_| -> Result<(), &'static str> {
                 let cx = root(io_ref);
                 let dir = crate::fs::Fs::need(&io_ref).expect("fs").root();
                 let got = dir.facts_of(&cx, asked_slice, cx.frame()).expect("parallel facts_of");
@@ -262,11 +263,9 @@ fn parallel_facts_of_has_zero_world_lock_contention() {
                 );
                 *slot = 1;
                 Ok(())
-            })
-        }).collect();
-        for task in tasks {
-            task.join(cx_par).expect("facts task");
+            }).expect("room for each round");
         }
+        tasks.join_each(cx_par, |joined| joined.result.expect("facts task"));
         scope.join(cx_par).expect("scope join");
 
         assert!(rounds.iter().all(|&r| r == 1), "every round ran");

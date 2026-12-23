@@ -18,8 +18,7 @@
 //!
 //! The one process-wide hook and the per-thread depth are state outside any value, which runtime
 //! otherwise never keeps: Rust std's hook is process-wide by its design, and this is the form
-//! libtest's own output capture takes. It exists only with the `testing` feature (and runtime's own
-//! tests), never in a shipped program.
+//! libtest's own output capture takes. Only a test may call it.
 
 use core::cell::Cell;
 

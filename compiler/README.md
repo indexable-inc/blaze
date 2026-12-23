@@ -58,6 +58,11 @@ same query. Inspect `reason`, `cost`, `folded`, `checks`, `direct` and both samp
 before rewriting changes instruction numbers. The cost is an estimate in SSA operations.
 
 The runner prints each skipped test by name. The randomized edit suites default to 160 edits
+with the cache simulation also comparing diagnostics and world records through a re-export.
+`zig build quick` runs eight cache edits with seed 5087. Main prints a new seed and runs
+1000 edits per suite. Replay the cache case with `BLAZE_SEED=5087 BLAZE_EDIT_FUEL=8 zig build test -Dfilter="rust.world cache simulation"`.
+The unchanged replay counts include refused answers. A mismatch prints the reduced edit tape and sources.
+Local runs start
 with seed 1. Set `BLAZE_EDIT_FUEL` and `BLAZE_SEED` to replay a run. On Mac, `dev fast random 160 1`
 runs the reuse suite. Append package directories to attempt that many edits per package.
 Use `BLAZE_EDIT_FUEL=1000 zig build test -j3 -Dfilter='rust.mono native edits'` to compare

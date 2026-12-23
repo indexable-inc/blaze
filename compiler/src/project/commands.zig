@@ -95,7 +95,8 @@ pub const Persistent = struct {
     pub fn loadTestLibrary(p: *Persistent, home: S) !void {
         const io = std.testing.io;
         const a = p.memory.allocator();
-        const source = @import("../fast/os_fast.zig").envVar("BLAZE_STD") orelse try session.pinned(a);
+        // The variable can have other separators than the paths of its files.
+        const source = try Io.Dir.cwd().realPathFileAlloc(io, @import("../fast/os_fast.zig").envVar("BLAZE_STD") orelse try session.pinned(a), a);
         const lib = try a.create(Library);
         lib.* = try Library.open(a, general, io, source, .to(checked.triple()), null, p.lease.pool);
         p.lib = lib;

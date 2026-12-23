@@ -3,13 +3,13 @@
 //! measuring thread scheduling. Supply a monotonic clock in nanoseconds.
 
 #[derive(Clone, Copy)]
-pub struct Counters([u16; 100]);
+pub type Counters([u16; 100])
 
 #[derive(Clone, Copy, Debug)]
-pub enum Invalid {
-    Key,
-    CannotRemove,
-    Overflow,
+pub type Invalid {
+    Key |
+    CannotRemove |
+    Overflow
 }
 
 impl crate::State for Counters {
@@ -34,24 +34,24 @@ impl crate::State for Counters {
 }
 
 
-pub enum Failure {
-    Transaction(crate::Error<Counters>),
-    ClockDidNotAdvance,
-    LostIncrement,
+pub type Failure {
+    Transaction(crate::Error<Counters>) |
+    ClockDidNotAdvance |
+    LostIncrement
 }
 
-pub struct Rate {
+pub type Rate(
     pub writers: usize,
     pub shared_key: bool,
     pub elapsed_ns: u64,
     pub transactions_per_second: u64,
-}
+)
 
-pub struct Report {
+pub type Report(
     pub rates: [Rate; 6],
     pub follow_ns: u64,
     pub reruns: usize,
-}
+)
 
 fn elapsed(start: u64, end: u64) -> Result<u64, Failure> {
     if end <= start {

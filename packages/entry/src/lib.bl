@@ -121,8 +121,7 @@ pub mod layers;
 pub mod power;
 /// Other processes: `Procs`, from `Host`, narrowed to one.
 pub mod procs;
-/// Making requests: `Http`, one type over a `Net`, the host or a handler. Behind `requests`.
-#[cfg(feature = "requests")]
+/// Making requests: `Http`, one type over a `Net`, the host or a handler.
 pub mod requests;
 /// Name lookup alone: `Resolver`, from a `Net`, with no connect.
 pub mod resolver;
@@ -155,11 +154,10 @@ mod tests;
 /// seed and the line that replays it ([`test::granted`]; packages/entry/sim-test.md).
 /// Then blaze-core's seeded simulation itself ([`test::Sim`]: a virtual clock, shuffled
 /// completions, failures, crashes), allocation counting
-/// (`test::Counting`, `test::measure` with `batteries`).
+/// (`test::Counting`, `test::measure`).
 /// A property test over generated inputs is `blaze_sim::check`, a direct dev-dependency
 /// (packages/sim/sim.md), not re-exported here: it is blaze's own tests' engine.
 pub mod test {
-    #[cfg(feature = "batteries")]
     pub use blaze_alloc_count::{Counting, Used, assert_at_most, installed, measure};
     pub use blaze_core::sim::{
         Faults, Journal, KILLED, Program, Ran, Sim, SimAbove,
@@ -178,10 +176,8 @@ pub mod test {
     pub use crate::simtest::param::{
         Draws, DrawnReport, From, Making, Param, Slot, drawn, grant_count, grants, slot,
     };
-    /// The drawn half (D109), with runtime's feature `sim-draws`.
-    #[cfg(any(test, feature = "sim-draws"))]
+    /// The drawn half (D109).
     pub use crate::simtest::drawn::{CASES, CASES_MOST, DrawnGiven, TAPE_SALT, cases};
-    #[cfg(feature = "sim-draws")]
     pub use blaze_sim::{Any, AnyIn};
 }
 
@@ -195,5 +191,4 @@ pub use crate::{
     },
     net::HostPort,
 };
-#[cfg(feature = "requests")]
 pub use crate::requests::Http;

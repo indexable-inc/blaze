@@ -3,6 +3,7 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
 const saved = @import("native_store.zig");
+pub const TestFiles = @import("native_store.zig").TestFiles;
 const arm = @import("aarch64/module.zig");
 const executable = @import("executable.zig");
 const Image = executable.Image;

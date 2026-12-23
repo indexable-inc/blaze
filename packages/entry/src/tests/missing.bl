@@ -79,7 +79,6 @@ fn asked(io: &Io, name: &str) -> Option<(bool, Result<(), Missing>)> {
         "serial" => (crate::device::Serial::of(io).is_some(), need(crate::device::Serial::need(io))),
         "clipboard" => (crate::device::Clipboard::of(io).is_some(), need(crate::device::Clipboard::need(io))),
         "notify" => (crate::device::Notify::of(io).is_some(), need(crate::device::Notify::need(io))),
-        #[cfg(feature = "requests")]
         "http" => (crate::requests::Http::of(io).is_some(), need(crate::requests::Http::need(io))),
         "streams" => (crate::streams::Streams::of(io).is_some(), need(crate::streams::Streams::need(io))),
         "out" => (crate::out::Out::of(io).is_some(), need(crate::out::Out::need(io))),
@@ -111,10 +110,6 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
             (Some(outer), false) => outer,
             _ => name,
         };
-        // `Http` is behind the `requests` feature: without it the flag has no accessor.
-        if cfg!(not(feature = "requests")) && name == "http" {
-            continue;
-        }
         let Some((handed, needed)) = asked(&io, name) else {
             return Err(Broke::Harness(format!("Offers has the flag {name}, and this test knows no accessor for it")));
         };

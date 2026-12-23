@@ -544,13 +544,10 @@ fn origin(at: usize) -> Origin {
     origins()[at].origin().expect("a test's URL has an origin").clone()
 }
 
-#[cfg(feature = "requests")]
 use crate::requests::{Http, HttpKind, Request, SimRoute};
 
-#[cfg(feature = "requests")]
 struct HttpCase;
 
-#[cfg(feature = "requests")]
 impl Narrows for HttpCase {
     type Cap = Http;
 
@@ -754,10 +751,8 @@ fn clipboard_narrowing_never_widens() { never_widens::<ClipboardCase>(); }
 #[test]
 fn the_oracle_catches_a_clipboard_that_widens() { catches_widening::<ClipboardCase>(); }
 
-#[cfg(feature = "requests")]
 #[test]
 fn http_only_never_widens() { never_widens::<HttpCase>(); }
-#[cfg(feature = "requests")]
 #[test]
 fn the_oracle_catches_http_that_widens() { catches_widening::<HttpCase>(); }
 

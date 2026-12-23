@@ -186,7 +186,7 @@ fn path() -> std::path::PathBuf {
 fn today() -> harness_learn::Day {
     let now = model::now_ms() / 1000;
     let off = match super::archive::local_time(now) {
-        Some(tm) => tm.tm_gmtoff,
+        Some(tm) => tm.gmtoff,
         None => {
             eprintln!("harness-native: learn: local day unavailable for {now} s, using UTC");
             0

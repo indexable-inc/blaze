@@ -107,8 +107,14 @@ jobs:
           # The installed CLI uses its versioned store. BLAZE_STD is for compiler tests.
           pin=$(basename "$(dirname "$BLAZE_STD")")
           [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
+          # Source checks also need the pinned C compiler. Resolve the host symlink before the bind.
+          zig_version=$(zig version)
+          zig_root=$(realpath "$HOME/.blaze/zig/$zig_version")
+          test -x "$zig_root/zig"
+          test -d "$zig_root/lib"
           docker run "${opts[@]}" --security-opt "seccomp=$guide/seccomp-blaze.json" \
             --mount "type=bind,src=$BLAZE_STD,dst=/root/.blaze/library/$pin/library,readonly" \
+            --mount "type=bind,src=$zig_root,dst=/root/.blaze/zig/$zig_version,readonly" \
             -w /tmp "$image" sh -ec '
               /opt/blaze/blaze warm-toolchain
               echo "fn main() { println!(\"hello\"); }" > main.rs

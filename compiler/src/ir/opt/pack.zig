@@ -17,15 +17,45 @@ const Io = std.Io;
 pub const Goal = enum { build, speed, size };
 
 pub const Options = struct {
+    files: if (builtin.is_test) ?*Files else void = if (builtin.is_test) null else {},
     goal: Goal = .build,
     name: S,
     omit_instructions: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 };
 
+/// Test storage below the wire format. Readers own a snapshot even when
+/// another optimization round replaces the same slot.
+pub const Files = struct {
+    a: A,
+    contents: std.StringHashMapUnmanaged(S) = .empty,
+
+    pub fn deinit(files: *Files) void {
+        var it = files.contents.iterator();
+        while (it.next()) |entry| {
+            files.a.free(entry.key_ptr.*);
+            files.a.free(entry.value_ptr.*);
+        }
+        files.contents.deinit(files.a);
+    }
+
+    fn write(files: *Files, path: S, sum_bytes: Key, bytes: S) A.Error!void {
+        const next = try std.mem.concat(files.a, u8, &.{ &sum_bytes, bytes });
+        errdefer files.a.free(next);
+        if (files.contents.getPtr(path)) |old| {
+            files.a.free(old.*);
+            old.* = next;
+            return;
+        }
+        const name = try files.a.dupe(u8, path);
+        errdefer files.a.free(name);
+        try files.contents.put(files.a, name, next);
+    }
+};
+
 const Row = struct { bytes: S, base: bool };
 const limit = 64 << 20;
 
-// Slot names choose local files. Only code and encoding inputs travel.
+// Slot names and test storage choose where bytes live. Only code and encoding inputs travel.
 fn namespace(options: Options, target: S, cpu: @import("../../cpu_features.zig").CpuFeatures, personality: bool, round: ?usize) Key {
     var h = Hash.init(.{});
     h.update("blaze.pack.v2");
@@ -61,6 +91,10 @@ pub const Store = struct {
         var s: Store = .{ .a = a, .io = io, .options = options, .domain = domain, .paths = .{ path, try std.mem.concat(a, u8, &.{ path, ".changes" }) }, .keys = try a.alloc(?Key, m.functions.items.len) };
         @memset(s.keys, null);
         for (s.paths, 0..) |file, i| {
+            if (builtin.is_test) if (options.files) |files| {
+                try s.read(try a.dupe(u8, files.contents.get(file) orelse continue), i == 0);
+                continue;
+            };
             const bytes = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(limit)) catch |err| switch (err) {
                 error.FileNotFound, error.StreamTooLong => continue,
                 else => return err,
@@ -135,7 +169,10 @@ pub const Store = struct {
         if (@import("../../accel/platform.zig").timing()) {
             std.debug.print("pack {s} missing functions {d} distinct {d} key bytes {d} payload bytes {d}\n", .{ s.paths[0], made, misses, misses * @sizeOf(Key), payload_bytes });
         }
-        publication.write(s.io, Io.Dir.cwd(), s.paths[@intFromBool(!replace)], &.{ &s.sum(w.bytes.items), w.bytes.items }, .{ .kind = .private, .make_path = true }) catch |err| {
+        const path = s.paths[@intFromBool(!replace)];
+        const checksum = s.sum(w.bytes.items);
+        if (builtin.is_test) if (s.options.files) |files| return files.write(path, checksum, w.bytes.items);
+        publication.write(s.io, Io.Dir.cwd(), path, &.{ &checksum, w.bytes.items }, .{ .kind = .private, .make_path = true }) catch |err| {
             std.debug.print("could not keep native code for the next build ({t})\n", .{err});
         };
     }
