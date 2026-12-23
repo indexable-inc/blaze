@@ -62,8 +62,9 @@ pub const Report = struct {
     build: ?S = null,
     omitted: usize = 0,
 
+    // Script workers, rerun records and the plan can release their storage before finish.
     pub fn tree(r: *Report, path: S, digest: Digest) !void {
-        try r.current.append(r.a, .{ .path = path, .kind = .tree, .digest = digest });
+        try r.current.append(r.a, .{ .path = try r.a.dupe(u8, path), .kind = .tree, .digest = digest });
     }
 
     pub fn ran(r: *Report, index: usize, module: Digest, config: Digest, seed: ?Digest, executed: bool) !void {
@@ -71,7 +72,9 @@ pub const Report = struct {
     }
 
     pub fn watch(r: *Report, seed: Digest, values: []const Observation, reused: bool) !void {
-        try r.watches.put(r.a, seed, .{ .values = values, .reused = reused });
+        const owned = try r.a.dupe(Observation, values);
+        for (owned) |*subject| subject.path = try r.a.dupe(u8, subject.path);
+        try r.watches.put(r.a, seed, .{ .values = owned, .reused = reused });
     }
 
     /// The same workspace that determines the source names. Include the host
@@ -88,7 +91,7 @@ pub const Report = struct {
             const script = unit.build_script orelse continue;
             const slot = try consumers.getOrPut(a, script);
             if (!slot.found_existing) slot.value_ptr.* = .empty;
-            try slot.value_ptr.append(a, .{ .name = unit.target.name, .kind = @tagName(unit.target.kind), .host = unit.host, .triple = unit.triple });
+            try slot.value_ptr.append(a, .{ .name = try a.dupe(u8, unit.target.name), .kind = @tagName(unit.target.kind), .host = unit.host, .triple = try a.dupe(u8, unit.triple) });
         }
         for (units, host, 0..) |unit, used, i| {
             if (!used or unit.target.kind != .build) continue;
@@ -96,19 +99,19 @@ pub const Report = struct {
                 r.omitted += 1;
                 continue;
             };
-            var item = Script{ .package = unit.package.name, .version = unit.package.version, .path = path, .consumers = if (consumers.get(i)) |list| list.items else &.{} };
+            var item = Script{ .package = try a.dupe(u8, unit.package.name), .version = try a.dupe(u8, unit.package.version), .path = path, .consumers = if (consumers.get(i)) |list| list.items else &.{} };
             file_hash.add(&h, path);
             if (r.runs.get(i)) |run| {
                 file_hash.add(&h, &run.config);
                 item.module = try hex(a, run.module);
                 item.configuration = try hex(a, run.config);
                 item.result = if (run.executed) .executed else .reused;
-                item.evidence = .cache_inputs;
+                item.evidence = if (run.trees.len == 0) .partial else .cache_inputs;
                 const watch_set = if (run.seed) |seed| r.watches.get(seed) else null;
                 // On narrow reuse the package's saved digest is historical.
                 // Its validated watches, not that old tree, are the evidence.
                 const narrow = if (watch_set) |set| set.reused else false;
-                const trees = run.trees[@intFromBool(narrow and run.trees.len != 0)..];
+                const trees = if (narrow and run.trees.len != 0) run.trees[1..] else run.trees;
                 var subjects: std.ArrayList(Subject) = .empty;
                 for ([_][]const Observation{ trees, if (watch_set) |set| set.values else &.{} }) |observations| {
                     for (observations) |observation| {
@@ -171,7 +174,9 @@ test "rust.host 5015 script inputs on a run, a hit and a missing transcript" {
         var r: Report = .{ .a = a, .out = &out.writer };
         if (result != .unavailable) {
             try r.tree("/workspace/pkg", @splat(3));
-            try r.tree("/workspace/data", @splat(4));
+            const grant = try a.dupe(u8, "/workspace/data");
+            try r.tree(grant, @splat(4));
+            @memset(grant, 'x');
             try r.tree("/workspace-other/private", @splat(5));
             try r.ran(0, @splat(2), @splat(6), seed, result == .executed);
             try r.watch(seed, &.{.{ .path = "/workspace/pkg/absent", .kind = .missing, .digest = @splat(7) }}, result == .reused);
@@ -196,4 +201,27 @@ test "rust.host 5015 script inputs on a run, a hit and a missing transcript" {
         try t.expectEqualStrings("data", subjects[subjects.len - 2].object.get("path").?.string);
         try t.expectEqualStrings("missing", subjects[subjects.len - 1].object.get("kind").?.string);
     }
+
+    // A validated watch can outlive the record it came from, even without
+    // a package tree. Keep the observation but report the missing evidence.
+    var out: std.Io.Writer.Allocating = .init(a);
+    var r: Report = .{ .a = a, .out = &out.writer };
+    const path = try a.dupe(u8, "/workspace/pkg/watched");
+    var observed = [_]Observation{.{ .path = path, .kind = .missing, .digest = @splat(7) }};
+    try r.ran(0, @splat(2), @splat(6), seed, false);
+    try r.watch(seed, &observed, true);
+    @memset(path, 'x');
+    observed[0].kind = .file;
+    const name = try a.dupe(u8, "consumer");
+    app.target.name = name;
+    try r.plan("/workspace", &.{ script, app }, &.{ false, true }, &.{ @splat(0), @splat(1) });
+    @memset(name, 'x');
+    try r.finish(0);
+    const json = (try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{})).object;
+    const row = json.get("scripts").?.array.items[0].object;
+    try t.expectEqualStrings("consumer", row.get("consumers").?.array.items[0].object.get("name").?.string);
+    try t.expectEqualStrings("partial", row.get("evidence").?.string);
+    const subject = row.get("subjects").?.array.items[0].object;
+    try t.expectEqualStrings("pkg/watched", subject.get("path").?.string);
+    try t.expectEqualStrings("missing", subject.get("kind").?.string);
 }
