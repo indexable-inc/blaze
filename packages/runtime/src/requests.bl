@@ -57,7 +57,6 @@ use blaze_url::{Origin, Url, UrlError};
 use blaze_stop::Stopped;
 use blaze_stop::Unfinished;
 use crate::{
-    Plant,
     clock::Clock,
     cx::Cx,
     io::Io,
@@ -384,6 +383,7 @@ pub struct Http {
     provider: Provider,
     allowed: Allowed<Origin>,
     plant: Plant,
+    narrowing: crate::narrow::Plant,
 }
 
 impl Http {
@@ -391,10 +391,11 @@ impl Http {
     /// plain `http://` only (see the module's doc for what it refuses and why). It makes one
     /// connection a request and never retries, redirects or pools.
     pub fn over(net: &Net, clock: &Clock, roots: &Roots, wire: Wire) -> Http {
-        let plant = net.io().plant();
+        let plant = net.control();
+        let narrowing = net.control();
         // clone: authority held, copied: refcounts.
         let provider = Provider::Over { net: net.clone(), clock: clock.clone(), roots: roots.clone(), wire };
-        Http { provider, allowed: Allowed::Any, plant }
+        Http { provider, allowed: Allowed::Any, plant, narrowing }
     }
 
     /// Requests answered by `handler`: a fake for a test, a cache, a proxy. The handler is kept
@@ -407,13 +408,14 @@ impl Http {
     ) -> Http {
         // alloc: once per capability, its handler, in the maker's allocator.
         let kept: Handled = blaze_own::Arc::new_in(handler, alloc);
-        Http { provider: Provider::Handler(kept), allowed: Allowed::Any, plant: Plant::None }
+        Http { provider: Provider::Handler(kept), allowed: Allowed::Any, plant: Plant::None, narrowing: crate::narrow::Plant::None }
     }
 
     /// Requests the host makes for the program.
     fn host(io: Io) -> Http {
-        let plant = io.plant();
-        Http { provider: Provider::Host(io), allowed: Allowed::Any, plant }
+        let plant = io.control();
+        let narrowing = io.control();
+        Http { provider: Provider::Host(io), allowed: Allowed::Any, plant, narrowing }
     }
 
     /// Only requests to `origin`, if this reaches it already.
@@ -423,7 +425,7 @@ impl Http {
             return self.clone();
         }
         // clone: authority held, narrowed: refcounts.
-        Http { provider: self.provider.clone(), allowed: self.allowed.one(origin, self.plant), plant: self.plant }
+        Http { provider: self.provider.clone(), allowed: self.allowed.one(origin, self.narrowing), plant: self.plant, narrowing: self.narrowing }
     }
 
     /// `request` sent: its answer is read with [`Exchange::finish`].
@@ -824,7 +826,7 @@ fn map_exchange_error(
     handler: &mut BorrowedConnHttpHandler<'_, '_>,
     err: blaze_machine::DriveError<HttpExchangeError, NetHttpHandlerError>,
 ) -> HttpKind {
-    let map_stopped = |stopped: blaze_machine::Stopped| match cx.stopped_by(cx.io().now()) {
+    let map_stopped = |stopped: blaze_machine::Stopped| match cx.bound().check() {
         Err(runtime_stopped) => HttpKind::Net(crate::net::error(
             crate::net::NetOp::Recv,
             conn.peer(),
@@ -887,4 +889,16 @@ impl Http {
     pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
         Self::of(io).ok_or(crate::io::Missing { capability: "http" })
     }
+}
+
+/// Internal simulation control. A test disables a safeguard to check its oracle.
+/// Outside tests the driver always uses [`Plant::None`].
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the planted bugs are made by the tests only"))]
+#[cfg_attr(not(test), expect(blaze::unwired, reason = "wired: a planted-bug control only its tests make"))]
+pub(crate) enum Plant {
+    #[default]
+    None,
+    /// `Http::only` hands back the capability it was given.
+    HttpOnlyIgnored,
 }

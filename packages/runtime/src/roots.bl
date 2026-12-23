@@ -11,7 +11,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::fmt;
 
 use blaze_name::Authority;
-use crate::{Plant, narrow::Allowed};
+use crate::{narrow::Plant, narrow::Allowed};
 
 pub use crate::io::Anchor;
 
@@ -93,7 +93,7 @@ impl Roots {
         }
         // clone: the anchors handed out, refcounts; alloc: once per call, their list.
         let anchors: Arc<[Anchor]> = io.script(|host| host.roots.iter().cloned().collect())?;
-        Some(Roots::new(anchors, io.plant()))
+        Some(Roots::new(anchors, io.control()))
     }
 
     /// Require the roots capability, naming the missing offer on failure.

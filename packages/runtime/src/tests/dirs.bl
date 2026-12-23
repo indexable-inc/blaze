@@ -23,7 +23,7 @@ use blaze_core::{DirName, FileName};
 
 use super::{path, root, world, write_synced};
 use crate::{
-    Plant,
+    fs::Plant,
     fs::{Content, Dir, DirsPlant, Durable, FsError, FsKind, FsOp, ReadWrite, Unsynced},
     io::Io,
 };

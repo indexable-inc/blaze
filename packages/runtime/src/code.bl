@@ -75,7 +75,7 @@ impl Code {
 
     /// Only the module `module`, if this reaches it already; and no region of memory.
     pub fn only(&self, module: &ModuleName) -> Code {
-        Code { io: self.io.clone(), allowed: self.allowed.one(module, self.io.plant()) }
+        Code { io: self.io.clone(), allowed: self.allowed.one(module, self.io.control()) }
     }
 
     /// The region `code` made executable. Refused by a `Code` narrowed to a module.

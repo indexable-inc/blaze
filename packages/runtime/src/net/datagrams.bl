@@ -16,7 +16,7 @@
 //! **Finishing.** Linear: [`Datagrams::close`] unbinds and waits for the driver's word; a
 //! panic that drops one unbinds it without waiting.
 //!
-//! **Waits.** A send or receive waits under its `Cx` ([`Cx::wait`]: its span and its
+//! **Waits.** A send or receive waits under its `Cx` ([`Io::wait`]: its span and its
 //! deadline): a receive with nothing coming ends at the deadline as
 //! [`NetKind::Stopped`], its batch left with the driver.
 
@@ -33,7 +33,7 @@ use super::{Addr, Allowed, Arc, Conn, HostPort, Listener, Net, NetError, NetKind
 use blaze_budget::Budget;
 use blaze_stop::Unfinished;
 use crate::{
-    Plant,
+    net::Plant,
     cx::Cx,
     io::{Ends, Io},
 };
@@ -210,7 +210,7 @@ impl Datagrams {
         }
         let asked = carried(&batch);
         // The planted bug of the budget tests: the limit is looked at once the bytes are gone.
-        let after = io.plant() == Plant::BudgetCheckedAfter;
+        let after = io.control::<Plant>() == Plant::BudgetCheckedAfter;
         let budget = self.budget.as_deref();
         match budget {
             Some(budget) if !after => {
@@ -271,7 +271,7 @@ impl Datagrams {
         };
         let sock = self.socket.sock;
         let tag: Tag = io.submit(|tag| Effect::RecvFrom { sock, into, slots, tag });
-        let done = match cx.wait(io, tag, Ends::Once) {
+        let done = match io.wait(cx, tag, Ends::Once) {
             Ok(done) => done,
             Err(stopped) => {
                 // wait already settled or forgot this one-shot tag.
