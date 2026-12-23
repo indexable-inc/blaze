@@ -86,15 +86,22 @@ fn byteFacts(a: Allocator, f: *Function) !Bits {
 const Plan = @import("rewrite.zig");
 
 pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool {
-    const forwarded = try forwardSlots(a, f, scratch);
+    return runTracked(a, f, scratch, null);
+}
+
+const Trace = @import("../explain.zig").Trace;
+pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
+    const forwarded = try forwardSlots(a, f, scratch, trace);
+    if (trace) |t| try t.record(f, "sroa");
     return try runSwarPacks(a, f, scratch) or forwarded;
 }
 
-fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
+fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
     if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
     const promoted = try @import("mem2reg.zig").run(a, f, tracked, scratch);
+    if (trace) |t| try t.record(f, "mem2reg");
     if (promoted) {
         const fresh = try directSlots(scratch, f);
         tracked.deinit(scratch);

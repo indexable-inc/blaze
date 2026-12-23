@@ -1,3 +1,4 @@
+const Trace = @import("../explain.zig").Trace;
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -113,7 +114,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
     const eligible = try a.alloc(Replacement, funcs.len);
     defer a.free(eligible);
     for (funcs, eligible) |*f, *ok| ok.* = singleOperation(f);
-    for (view.functions.items) |*caller| {
+    for (view.functions.items, 0..) |*caller, caller_id| {
         var shared = true;
         var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
         sites: while (edges.next(false)) |site| {
@@ -139,9 +140,11 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
                 caller.insts = try caller.insts.clone(a);
                 shared = false;
             }
+            if (Trace.get(&view, caller_id)) |t| try t.insert(&view, id, site, f, site, site + 1, @intCast(site), eligible[id] != .forward);
             caller.insts.set(site, result);
         }
     }
+    try Trace.capture(&view, "inline");
     try nativeExpressions(a, &view);
     return view;
 }
@@ -345,6 +348,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         // Promote before classifying the remaining graphs, since a guard
         // changes both the block count and the caller instruction IDs.
         const promoted = try @import("devirt.zig").promote(allocator, module, i, specialize);
+        if (Trace.get(module, i)) |t| try t.record(f, "devirt");
         if (modified) |mask| {
             mask[i] = promoted != 0;
             total += promoted;
@@ -510,6 +514,28 @@ fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: 
     return plan.emit(.{ .op = .phi, .ty = result_type, .lhs = start, .rhs = n, .aux = cont });
 }
 
+// prepare has resolved forwarded results. Read the same links as apply
+// before compaction consumes them as its visited set.
+fn tracePlan(t: *Trace, module: *const Module, caller: *const ssa.Function, plan: *const Plan, eligible: l1.DenseBitset) ![]const ValueId {
+    try t.record(caller, "specialize");
+    const map = try plan.a.dupe(ValueId, plan.map);
+    const blocks = try plan.a.dupe(ssa.BlockInfo, caller.blocks.items);
+    const len = @import("../ssa/order.zig").finish(map, blocks);
+    std.debug.assert(len + plan.edits.items.len == map.len);
+    for (plan.edits.items, 0..) |edit, removed| {
+        const target = caller.insts.items(.aux)[edit.at];
+        const f = &module.functions.items[target];
+        const value = edit.result.?;
+        map[edit.at] = if (value == NONE) NONE else map[value];
+        // One slot removed per preceding site, including empty substitutions.
+        const start = edit.at - removed + (edit.first - plan.base);
+        const end = start + (edit.end - edit.first);
+        std.debug.assert(start == end or start == map[edit.first]);
+        try t.insert(module, target, edit.at, f, start, end, map[edit.at], eligible.get(target) and !f.ret_type.isPair());
+    }
+    return map[0..plan.base];
+}
+
 fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph, ownership: enum { owned, borrowed }) !void {
     const caller = &module.functions.items[id];
     var plan = Plan{ .a = scratch, .base = caller.insts.len };
@@ -554,6 +580,8 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
     // Finish all allocations before changing any owned column or side table.
     if (ownership == .borrowed) caller.* = try @import("../verify_packet.zig").cloneFunction(allocator, caller);
     try plan.prepare(allocator, caller);
+    const trace = Trace.get(module, id);
+    const map = if (trace) |t| try tracePlan(t, module, caller, &plan, eligible) else undefined;
     try caller.call_args.ensureTotalCapacity(allocator, tables.call_args.items.len);
     if (splits != 0) {
         const blocks = caller.blocks.items.len + splits;
@@ -577,8 +605,11 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
     caller.call_args.clearRetainingCapacity();
     caller.call_args.appendSliceAssumeCapacity(tables.call_args.items);
     plan.apply(caller);
-    if (splits == 0) return;
+    if (splits != 0) try rebuildBlocks(allocator, caller);
+    if (trace) |t| try t.mapped(caller, map, starts, "inline");
+}
 
+fn rebuildBlocks(allocator: Allocator, caller: *ssa.Function) !void {
     caller.blocks.clearRetainingCapacity();
     for (caller.insts.items(.op), 0..) |op, i| {
         if (op != .block) continue;
@@ -649,7 +680,11 @@ fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent
         cfg.dropPad(f, b.inst_end - 2);
         changed = true;
     }
-    if (changed) _ = try cfg.simplifyCfgWithScratch(a, f, scratch);
+    if (changed) {
+        const trace = Trace.get(module, id);
+        if (trace) |t| try t.record(f, "unwind");
+        _ = try cfg.simplifyTracked(a, f, scratch, trace);
+    }
     return changed;
 }
 
@@ -793,7 +828,7 @@ pub fn relocate(a: Allocator, out: *ssa.Function, source: *const ssa.Function, i
     }
 }
 
-test "inliner keeps caller IDs through two graph splits without parameter copies" {
+test "explain inliner keeps caller IDs through two graph splits without parameter copies" {
     const a = std.testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
@@ -824,6 +859,10 @@ test "inliner keeps caller IDs through two graph splits without parameter copies
     b.switchToBlock(exit);
     try b.ret(try b.add(last, first));
     const caller = try m.addFunction(a, try b.finish());
+    var traces = [_]Trace{ .{ .enabled = false }, .{} };
+    defer traces[caller].arena.deinit();
+    m.traces = &traces;
+    try Trace.capture(&m, "input");
     try std.testing.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
     try @import("validate.zig").validateModule(a, &m);
     const f = &m.functions.items[caller];
@@ -834,6 +873,18 @@ test "inliner keeps caller IDs through two graph splits without parameter copies
     const incoming = f.phiArgsOf(result.lhs);
     try std.testing.expectEqual(42, f.constValueAt(incoming[0].value));
     try std.testing.expectEqual(result.rhs, f.insts.get(incoming[1].value).lhs);
+    const sites = traces[caller].sites.items;
+    try std.testing.expectEqual(2, sites.len);
+    const stage = traces[caller].states.items[1];
+    try std.testing.expectEqualSlices(u32, &.{ 0, 7 }, stage.blocks);
+    for (sites, [_]u32{ 3, 5 }, [_]u32{ result.rhs, result.lhs }) |site, old, new| {
+        try std.testing.expectEqual(callee, site.callee);
+        try std.testing.expectEqual(old, site.site);
+        try std.testing.expectEqual(new, site.result);
+        try std.testing.expectEqual(new, stage.remap[old]);
+        try std.testing.expectEqual(new + 1, site.end);
+        try std.testing.expectEqual(ssa.Op.cmp_ult, f.insts.get(site.start).op);
+    }
 }
 
 test "inliner maps two-word returns after argument side effects and keeps escaping slots local" {
@@ -993,7 +1044,7 @@ test "inliner leaves an exhausted caller intact and still processes another call
     try @import("validate.zig").validateModule(a, &m);
 }
 
-test "inliner splices forward identity chains in place and drops only removed argument rows" {
+test "explain inliner splices forward identity chains in place and drops only removed argument rows" {
     const t = std.testing;
     const a = t.allocator;
     var m: Module = .{};
@@ -1026,6 +1077,10 @@ test "inliner splices forward identity chains in place and drops only removed ar
     const id = try m.addFunction(a, try b.finish());
     const f = &m.functions.items[id];
     const storage = f.insts.items(.op).ptr;
+    var traces = [_]Trace{ .{ .enabled = false }, .{ .enabled = false }, .{} };
+    defer traces[id].arena.deinit();
+    m.traces = &traces;
+    try Trace.capture(&m, "input");
     try t.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
     try @import("validate.zig").validateModule(a, &m);
     try t.expect(f.insts.items(.op).ptr == storage);
@@ -1036,5 +1091,11 @@ test "inliner splices forward identity chains in place and drops only removed ar
     try t.expectEqual(args[0], f.call_args.items[2]);
     try t.expectEqual(ssa.Op.stack_alloc, f.insts.get(args[1]).op);
     try t.expectEqual(ssa.Op.param, f.insts.get(f.call_args.items[0]).op);
+    try t.expectEqual(2, traces[id].sites.items.len);
+    for (traces[id].sites.items, 0..) |site, removed| {
+        try t.expectEqual(site.site - removed, site.start);
+        try t.expectEqual(site.start, site.end);
+        try t.expectEqual(args[0], site.result);
+    }
     try t.expectEqual(0, std.mem.countScalar(ssa.Op, f.insts.items(.op), .copy));
 }
