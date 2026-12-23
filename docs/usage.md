@@ -1,10 +1,10 @@
 ---
 status: current
-summary: "Getting started: check, test, run and build a project, run a program from GitHub, evaluate an expression, and what does not work yet."
+summary: "Try Blaze in a Rust project, test the build you ship, export WebAssembly and handle incomplete checks."
 ---
 # Using blaze
 
-Not installed yet: [install.md](install.md).
+[Install Blaze](install.md) first.
 
 ## Use it on your project
 
@@ -17,35 +17,22 @@ blaze test
 blaze run
 ```
 
-| Command | What it does |
-|---|---|
-| `blaze check` | reports the errors and makes no code |
-| `blaze test` | builds and runs the tests, and skips those that passed and cannot have changed |
-| `blaze test --why` | also says why a test runs every time; `--rerun` runs them all |
-| `blaze run -- ARGS` | builds the program and runs it with `ARGS` |
-| `blaze build -o app` | writes a native executable to `app`; without `-o`, to `target/blaze/NAME` |
+Treat exit status 2 from `blaze check` as an incomplete check. If rustc accepts the
+program, please [report the gap](https://github.com/indexable-inc/blaze/issues).
+Keep running CI with [your project's Rust toolchain](toolchain.md#what-it-means-for-a-project).
 
-Each takes a folder or one `.rs` file in place of the current folder. When a package has several programs,
-`run` and `build` need `--bin NAME`. In a workspace, `blaze run -p NAME` picks the package.
-`blaze --help` lists every command with its flags.
+Test with the optimization goal you plan to ship. For example, pair
+`blaze test --opt speed` with `blaze build --opt speed -o app`.
+Each goal keeps its own test results.
 
-`blaze check` exits 0 when everything was checked, 1 for errors in the program, and 2 when blaze could not
-check something, which it names. It never hands a build to cargo ([the rule](no-rustc.md)). An exit code of 2
-on code that rustc accepts is a bug: please open an [issue](https://github.com/indexable-inc/blaze/issues).
+## Ask one process about several packages
 
-## Choose a native optimization goal
-
-Native `build`, `run` and `test` accept the same `--opt` option. The default favors short builds.
-
-| Goal | Use it when |
-|---|---|
-| `--opt build` | You edit and rebuild often. |
-| `--opt speed` | The program runs often enough to justify more compiler work across functions and loops. |
-| `--opt size` | You want a smaller file and can give up local names in backtraces. |
-
-For example, use `blaze test --opt speed` to test the same optimizations as
-`blaze build --opt speed -o app`. Changing the goal keeps test results separate.
-Measure the workload you plan to ship. A smaller file can still take longer to run.
+Use the `blaze session` protocol in `blaze --help`. Start in the directory
+where you would run the commands. Drain the process's stderr separately
+for crashes and optional `BLAZE_TIMES` traces. An invalid request can return
+status 1 with a null id. Discard incomplete replies and treat unanswered
+requests as unfinished. Close stdin after the last request and wait for exit
+status 0.
 
 ## Export functions to WebAssembly
 
@@ -83,54 +70,11 @@ Branches, loops, memory, host imports, packages and WASI are outside this subset
 blaze run github:BurntSushi/ripgrep --grant fs=ro:. -- text .
 ```
 
-This builds the newest ripgrep and searches the folder you are in. A fetched program gets no files, input or
-network unless you [grant them](blazepkgs.md#grant-access) before `--`: `fs=ro:PATH`, `fs=rw:PATH`, `stdin`, `net` or
-`env=NAME` for one variable of your environment.
-Your own program may use the network and write to its package and a temporary folder.
-
-`blaze run ripgrep --grant fs=ro:. -- text .` runs the version pinned in [Blazepkgs](blazepkgs.md).
-
-## Evaluate an expression
-
-```sh
-blaze eval 'ls("src").where(.size > 10k).sort(-.size)'
-```
-
-This prints a table of the entries in `src` larger than 10,000 bytes, largest first. The expression can read the
-working directory. It cannot write, use the network or see the environment, unless you add a `--grant` as above.
-[repl.md](repl.md) has sessions and questions about your project.
+This searches the current folder with read-only access. To use a pinned version,
+replace `github:BurntSushi/ripgrep` with `ripgrep`. See [Blazepkgs](blazepkgs.md)
+for access grants and [the REPL](repl.md) for interactive queries.
 
 ## Choose an edition
 
-Stay on a Rust edition (2015–2024) if the package relies on macros. The [Blaze edition](plan/design/edition.md) is
-experimental. To try it, set `edition = "blaze-2026.11"` under `[package]`. For calls that show what can
-change, set [`blaze-2027`](language/ownership.md).
-
-Blaze editions ban `macro_rules!` and procedural macros. `blaze check` does not refuse them yet, so do
-not rely on them. It also rejects the pipe `|>` and postfix `.match`, which are still planned for it.
-[extensions.md](../compiler/src/rust/extensions.md) says which forms work, each with its test.
-
-## Diagnostics and maintenance
-
-`blaze explain E0308` prints the diagnostic and a short example. A number such as `308`
-also works. Use `blaze sig PATH` to inspect a declaration and
-`blaze eval 'project.check()'` to query diagnostics.
-
-Preview [store cleanup](gc.md) with `blaze gc --dry-run` or `blaze clean --dry-run`.
-`blaze toolchain` and `blaze warm-toolchain` show the library pin offline.
-The compiler fetches inputs on first use.
-
-## Plain `cargo build`
-
-Plain cargo does not build through blaze: `blaze` is the only way in.
-
-## What works and what doesn't yet
-
-- **Platforms.** macOS on Apple silicon, and Linux on ARM64 and x86-64. [Windows x86-64](install.md#windows) runs no build scripts or procedural macros yet. Intel Macs are not supported.
-  [What works today](install.md#what-works-today) has what each release must pass.
-- **One pinned Rust nightly.** blaze builds with the dated nightly it pins
-  (`compiler/library.patch`, bumped by hand) whatever toolchain the project pins. Stable code and
-  `#![feature(...)]` code both build. Code that needs what that nightly lacks, such as a feature
-  it removed, fails with blaze's error ([toolchain.md](toolchain.md#what-it-means-for-a-project)).
-- **Correctness.** If a program behaves differently under blaze, that's a bug, and an
-  [issue](https://github.com/indexable-inc/blaze/issues) is welcome.
+Stay on a Rust edition if the package relies on macros. To try the experimental
+[Blaze language](language.md), set `edition = "blaze-2027"` under `[package]`.
