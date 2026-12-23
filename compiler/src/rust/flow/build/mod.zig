@@ -1093,7 +1093,6 @@ const Builder = struct {
                 if (array != .array) return error.GapNonCopyRepeat;
                 // Few enough elements that none is copied.
                 if (@import("../paths.zig").count(s.ts, t)) |n| if (n < 2 and !try s.copyable(array.array.elem, 0)) {
-                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
                     if (n == 0) {
                         const kept = s.active.items.len;
                         const value = try s.temp(s.result(v.value), o);
@@ -1101,6 +1100,8 @@ const Builder = struct {
                         try s.end(kept, o);
                     }
                     const one = if (n == 1) try s.operand(v.value) else null;
+                    // Taken here: the element may have put operands of its own there.
+                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
                     if (one) |x| try s.operands.append(s.a, x);
                     return s.assign(d, .{ .aggregate = .{ .kind = .{ .array = array.array.elem }, .fields = .{ .start = at, .len = n } } }, o);
                 };

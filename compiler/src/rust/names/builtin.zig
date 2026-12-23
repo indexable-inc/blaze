@@ -21,8 +21,6 @@ pub const Options = struct {
     needs: *cfg.Needs,
     file: ?[]const u8 = null,
     included: ?*input.Included = null,
-    source: ?[]const u8 = null,
-    offset: ?u32 = null,
     module: ?[]const u8 = null,
     read: ?@import("modules.zig").Read = null,
 };
@@ -84,18 +82,11 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             }
             return string(a, v, start, included.source, key == .include_bytes);
         },
-        .line, .column, .file, .module_path => {
+        .module_path => {
             if (start != end) return error.UnexpectedArguments;
-            if (key == .file) return string(a, v, start, opts.file orelse return error.MissingLocation, false);
-            if (key == .module_path) return string(a, v, start, opts.module orelse return error.MissingModule, false);
-            const offset = opts.offset orelse return error.MissingLocation;
-            const source = opts.source orelse return error.MissingLocation;
-            if (offset > source.len) return error.InvalidOffset;
-            const prefix = source[0..offset];
-            const begin = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |n| n + 1 else 0;
-            const pos = if (key == .line) std.mem.countScalar(u8, prefix, '\n') else try std.unicode.utf8CountCodepoints(prefix[begin..]);
-            return literal(a, v, start, .int_lit, try std.fmt.allocPrint(a, "{d}u32", .{pos + 1}));
+            return string(a, v, start, opts.module orelse return error.MissingModule, false);
         },
+        .line, .column, .file => return error.RequiresExpansionContext,
         .pattern_type => return input.pattern(a, v, start, end),
         .format_args, .format_args_nl, .const_format_args, .compile_error => return error.RequiresExpansionContext,
     }
@@ -348,8 +339,6 @@ test "rust.builtin values, selected token origins and expansion context" {
     var needs: cfg.Needs = .{};
     const opts: Options = .{
         .needs = &needs,
-        .source = "x\nβ ",
-        .offset = 5,
         .module = "a::b",
         .file = "x.rs",
         .read = struct {
@@ -364,8 +353,6 @@ test "rust.builtin values, selected token origins and expansion context" {
         .{ "concat_bytes", "b\"ab\", b'c', [0x44, 255], [33; 2]", "b\"abcD\\xff!!\"" },
         .{ "stringify", "a::b(r#type, x)", "\"a::b(r#type, x)\"" },
         .{ "cfg_select", "any() => { disabled } _ => { enabled }", "enabled" },
-        .{ "column", "", "3u32" },
-        .{ "line", "", "2u32" },
         .{ "module_path", "", "\"a::b\"" },
         .{ "include_str", "\"msg\"", "\"ok\"" },
         .{ "include_bytes", "\"msg\"", "b\"ok\"" },
@@ -430,17 +417,17 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
     const v = c.view(p.buffer);
     var at = p;
     while (!c.texts.contains(at.buffer)) at = c.sources()[@backingInt(at.buffer)].from.call;
-    const file = c.sources()[@backingInt(at.buffer)];
     const loc = c.texts.getPtr(at.buffer).?;
     const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     var needs: cfg.Needs = .{};
-    var options: Options = .{ .cfg = c.options.cfg, .needs = &needs, .file = loc.file, .source = loc.bytes.?, .offset = if (file.tokens.starts) |s| s.at(@backingInt(file.tree.token(at.node))) else null, .read = c.options.read };
+    var options: Options = .{ .cfg = c.options.cfg, .needs = &needs, .file = loc.file, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, c.table.enclosingModule(c.scope(scope)));
     switch (key) {
-        .line, .column => {
+        .line, .column, .file => {
             if (start != end) return error.UnexpectedArguments;
             const n = try input.location(c, p.buffer, @backingInt(c.ast(p.buffer).token(p.node)), name);
+            if (key == .file) return string(c.a, v, start, n, false);
             return literal(c.a, v, start, .int_lit, try std.mem.concat(c.a, u8, &.{ n, "u32" }));
         },
         .compile_error => {

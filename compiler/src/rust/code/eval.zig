@@ -337,7 +337,7 @@ pub const Frame = struct {
             }
             var scratch: [64]u8 align(8) = undefined;
             var stack = std.heap.FixedBufferAllocator.init(&scratch);
-            const pair = try layout.record(stack.allocator(), &info, .{});
+            const pair = try layout.unsizable(stack.allocator(), &info, .{});
             return .{ .size = pair.size, .alignment = pair.alignment, .offsets = .{ @intCast(pair.offsets[0]), @intCast(pair.offsets[1]) } };
         }
         _ = try Int.storage(self.ts, t);

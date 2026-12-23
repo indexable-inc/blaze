@@ -237,6 +237,9 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         const last = s.chain.items[use.start];
         var borrow = changes.borrows.get(last);
         var follows: usize = if (changes.derefs.get(last)) |d| d.n else 0;
+        if (changes.derefs.get(last)) |d| if (!d.open) {
+            called = true;
+        };
         // A cast from a reference lends what the reference points at. `lateCasts` writes the steps, and has not run yet.
         if (follows == 0 and borrow == null and c.ts.tag(base) == .ref) if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
             .cast => |as| switch (c.ts.get(c.table.shallow(c.expr_ty[@backingInt(parent)]))) {
