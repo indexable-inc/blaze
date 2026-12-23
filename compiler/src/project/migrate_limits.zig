@@ -89,7 +89,9 @@ const File = struct {
         var result: Row = 0;
         for (std.enums.values(effects.Effect)) |e| {
             const bit = effects.bit(e);
-            if (bit & f.defaults != 0) continue;
+            // A parent file can already require io through sans_io. A new
+            // may(io) here would erase that obligation.
+            if (bit & f.defaults != 0 or e == .io) continue;
             var count: usize = 0;
             var total: usize = 0;
             for (f.functions) |fun| {
@@ -119,9 +121,10 @@ fn remaining(a: A, bytes: S) !S {
     const tags = view.tokens.tags;
     const starts = view.tokens.starts.?;
     var edits: std.ArrayList(Edit) = .empty;
-    var i: u32 = 2;
+    var i: u32 = 3;
     while (i + 1 < tags.len) : (i += 1) {
         if (tags[i - 1] != .colon_colon or !std.mem.eql(u8, view.word(i - 2), "blaze")) continue;
+        if (tags[i - 3] != .l_bracket and tags[i - 3] != .comma) continue;
         const m = effects.mark(view.word(i)) orelse continue;
         const bits = ~effects.limit(m);
         if (bits == 0) continue;
@@ -172,7 +175,7 @@ fn migrate(a: A, bytes: S) !S {
             try change(a, &edits, bytes, start, end + 1, "");
             local |= ~effects.limit(m);
         }
-        const deny = local & ~inherited;
+        const deny = local & ~inherited & ~(if (fun.body) f.defaults else @as(Row, 0));
         const may = inherited & ~fun.promise.checked;
         if (deny == 0 and may == 0) continue;
         const at = starts.at(@backingInt(f.tree.token(fun.node)));
@@ -184,8 +187,17 @@ fn migrate(a: A, bytes: S) !S {
         if (may != 0) try text.print(a, "{s}\n{s}", .{ try attribute(a, may, "#[blaze::may("), pad });
         try change(a, &edits, bytes, at, at, text.items);
     }
+    var prepend = scope != 0;
+    if (prepend) for (f.tree.list(f.tree.as(.root, .none).attrs)) |n| {
+        if (f.mark(n) != .sans_io) continue;
+        const start = starts.at(@backingInt(f.tree.token(n)));
+        const end = starts.at(@backingInt(f.tree.as(.attr, n).args.end)) + 1;
+        try change(a, &edits, bytes, start, end, try attribute(a, scope | effects.bit(.io), "#![blaze::limit("));
+        prepend = false;
+        break;
+    };
     const body = try remaining(a, try apply(a, bytes, edits.items));
-    const result = if (scope == 0) body else try std.fmt.allocPrint(a, "{s}\n{s}", .{ try attribute(a, scope, "#![blaze::limit("), body });
+    const result = if (!prepend) body else try std.fmt.allocPrint(a, "{s}\n{s}", .{ try attribute(a, scope, "#![blaze::limit("), body });
     try f.verify(try File.parse(a, result));
     return result;
 }
