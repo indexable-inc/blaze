@@ -1217,11 +1217,25 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         times.native += p.native_ns;
         if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
         const start = now();
-        if (p.image) |*image| try dest.write(a, io, image, p.product.entry);
-        if (o.profile_map) |file| Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = map, .flags = .{ .exclusive = true } }) catch |err| {
-            try notDone(a, w, "write", file, err);
-            return .{ .status = 2, .library = l.library };
-        };
+        if (p.image) |*image| {
+            if (o.profile_map) |file| {
+                // Use the bytes just installed. Another build may replace the file.
+                const bytes = try image.install(a, io, out, p.product.entry, name);
+                defer a.free(bytes);
+                if (image.* == .aarch64_macos) {
+                    const layout = try @import("../codegen/macho.zig").debugLayout(bytes);
+                    // Do not charge samples from private specializations to the final source function.
+                    const offsets = image.aarch64_macos.fn_byte_offsets.items;
+                    const owners = p.product.module.functions.items.len;
+                    const end = if (owners < offsets.len) offsets[owners] else layout.text_size;
+                    map = try samples.machMap(a, map, layout.uuid, layout.text_offset, end, offsets[0..owners]);
+                }
+                writeProfileMap(io, file, map) catch |err| {
+                    try notDone(a, w, "write", file, err);
+                    return .{ .status = 2, .library = l.library };
+                };
+            } else try dest.write(a, io, image, p.product.entry);
+        }
         if (at < asked and o.tests) try passed.note(a, io, out, p.tests);
         times.write += now() - start;
         try (if (at < asked) &made else &started).append(a, out);
@@ -1245,6 +1259,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // Nobody notes the archives and the system's libraries that a script asked for.
     if (status == 0 and !linked) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, &.{}, .{ .made = made.items, .started = started.items, .modules = modules.items }) catch |err| try w.print("the next build makes all of this again, because its record is not written: {t}\n", .{err});
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .started = started.items, .modules = modules.items, .plan = l.package.plan, .times = times, .library = l.library };
+}
+
+fn writeProfileMap(io: Io, file: S, map: S) !void {
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = map, .flags = .{ .exclusive = true } });
 }
 
 /// What a build read or looked for, one file on each line: its size, inode, and times of change in nanoseconds, or `-`
