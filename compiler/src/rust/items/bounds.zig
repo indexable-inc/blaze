@@ -293,9 +293,10 @@ pub fn predicates(q: anytype, d: Def) Error!@import("../types/cache.zig").Predic
             _ = try header.visit(tr.args);
         } else _ = try header.visit(block.self);
     } else {
-        const sig = try q.signature(d);
+        // Inferring errors needs this environment, so visit only the written signature.
+        const sig = try query.outline(q, d);
         _ = try header.visit(sig.sig);
-        if (sig.is_async) _ = try header.visit(try @import("signature.zig").declared(q, d));
+        if (sig.is_async) _ = try header.visit(try @import("signature.zig").outlined(q, d));
     }
     if (header.origins.items.len == 0) return bare;
     return .{ .all = header.all.items, .origins = header.origins.items };
