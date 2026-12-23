@@ -14,6 +14,8 @@
 #define asked wide_asked
 #define slot wide_slot
 #define own wide_own
+#define held wide_held
+#define call wide_call
 __attribute__((aligned(256))) static __thread char first[70000];
 #else
 #define run threads
@@ -25,13 +27,19 @@ __thread int asked = 5;
 MODEL("initial-exec") __thread long slot = 7;
 MODEL("local-exec") __thread short own = 11;
 static __thread long zero[2];
+// The loader writes these addresses once, and each thread starts with them.
+static int numbers[2] = {0, 13};
+static int nothing(void) { return 0; }
+static int minus(void) { return -13; }
+__thread int *held = &numbers[1];
+__thread int (*call)(void) = minus;
 
 extern int passed;
 extern int pthread_create(void **, const void *, void *(*)(void *), void *);
 extern int pthread_join(void *, void **);
 
 __attribute__((noinline)) static int sum(void) {
-    return first[0] + first[sizeof first - 1] + asked + (int)slot + own + (int)(zero[0] + zero[1]);
+    return first[0] + first[sizeof first - 1] + asked + (int)slot + own + (int)(zero[0] + zero[1]) + *held + call();
 }
 __attribute__((noinline)) static void set(int to) {
     first[0] = to;
@@ -41,6 +49,8 @@ __attribute__((noinline)) static void set(int to) {
     own = to;
     zero[0] = to;
     zero[1] = to;
+    held = &numbers[0];
+    call = nothing;
 }
 static void *other(void *mine) {
     // A new thread starts with the first values, wherever the one that made it is.

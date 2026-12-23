@@ -69,7 +69,11 @@ pub const Natives = struct {
     outside: std.StringArrayHashMapUnmanaged(Outside) = .empty,
     /// The imports of the program that a member defines.
     given: std.ArrayList(struct { sym: u32, name: S }) = .empty,
+    /// What each descriptor of a Mach-O file made of a section.
+    parts: std.ArrayList(Part) = .empty,
     fault: object.Fault,
+
+    const Part = struct { member: u32, section: u32, begin: u64, end: u64, number: u32 };
 
     pub fn init(queue: anytype) !Natives {
         var n: Natives = .{ .a = queue.a, .fault = .{ .a = queue.a } };
@@ -252,7 +256,6 @@ pub const Natives = struct {
             if (home.* == .discarded or home.* == .descriptors) continue;
             if (s.tls and s.kind != .ignored) {
                 if (!first) continue;
-                if (s.relocations.len != 0) return n.refuse(queue, error.GapObjectRelocation, n.members.items[x.member].name, try std.fmt.allocPrint(n.a, "{s} in {s}", .{ object.relocationName(x.object.format, s.relocations[0].number), s.name }));
                 home.* = if (x.object.format == .macho) .described else .{ .thread = try n.thread(queue, x, s, 0, s.size) };
                 continue;
             }
@@ -303,10 +306,10 @@ pub const Natives = struct {
         link.anchor = try module.internExternSym(queue.a, "\x01archives");
         try module.definitions.append(queue.a, .{ .sym = link.anchor, .at = .{ .code = .{ .function = id, .offset = 0 } } });
 
-        for (n.loaded.items) |x| for (x.object.sections, x.homes) |s, home| for (s.relocations) |r| {
+        for (n.loaded.items) |x| for (x.object.sections, x.homes, 0..) |s, home, index| for (s.relocations) |r| {
             if (home == .discarded or home == .descriptors) continue;
             const before_fields = link.fields.items.len;
-            const made = if (x.object.machine == .x86_64) link.intel(queue, x, home, r, &pointers) else link.apply(queue, x, home, r, &pointers);
+            const made = if (home == .thread or home == .described) link.first(queue, x, @intCast(index), r) else if (x.object.machine == .x86_64) link.intel(queue, x, home, r, &pointers) else link.apply(queue, x, home, r, &pointers);
             made catch |err| {
                 if (queue.out.fault != null) return err;
                 const what = switch (r.target) {
@@ -341,7 +344,10 @@ pub const Natives = struct {
         // An address in the section has no more than what divides its distance from the start.
         const alignment: u32 = if (begin == 0) s.alignment else @intCast(@min(s.alignment, @as(u64, 1) << @intCast(@ctz(begin))));
         const number: u32 = @intCast(pool.thread_images.items.len + pool.native_threads.items.len);
-        try pool.native_threads.append(pool.allocator, .{ .bytes = bytes, .alignment = alignment });
+        const linked = for (s.relocations) |r| {
+            if (r.at >= begin and r.at < begin + size) break true;
+        } else false;
+        try pool.native_threads.append(pool.allocator, .{ .bytes = bytes, .alignment = alignment, .linked = linked });
         return number;
     }
 
@@ -379,6 +385,7 @@ pub const Natives = struct {
                 end = @min(end, o.offset);
             };
             number.* = try n.thread(queue, x, home, at.offset, end - at.offset);
+            try n.parts.append(n.a, .{ .member = x.member, .section = at.section, .begin = at.offset, .end = end, .number = number.* });
         }
         return numbers;
     }
@@ -574,6 +581,37 @@ const Link = struct {
         try l.refs.append(l.n.a, .{ .at = at, .kind = kind, .part = part });
     }
 
+    /// What a pointer in data holds.
+    fn address(l: *Link, to: Place, addend: i64) !@FieldType(ssa.DataPointer, "target") {
+        const distance = std.math.cast(i32, addend) orelse return error.GapObjectRelocation;
+        return switch (to) {
+            .code => |offset| .{ .external = .{ .sym = l.anchor, .distance = std.math.cast(i32, try moved(offset, addend)) orelse return error.GapObjectRelocation } },
+            .global => |offset| .{ .global = try moved(offset, addend) },
+            .function => |id| if (distance == 0) .{ .function = id } else error.GapObjectRelocation,
+            .import => |sym| .{ .external = .{ .sym = sym, .distance = distance } },
+            .absolute, .thread, .tls_index => error.GapObjectRelocation,
+        };
+    }
+
+    /// An address among the first values of thread-locals. The loader writes it once, and each thread copies it.
+    fn first(l: *Link, queue: anytype, x: Loaded, index: u32, r: object.Relocation) !void {
+        const s = x.object.sections[index];
+        if (r.kind != .pointer) return error.GapObjectRelocation;
+        // What the import table holds has an address too, but no data asks for it.
+        if (r.target == .symbol and x.object.format == .coff and std.mem.startsWith(u8, x.object.symbols[r.target.symbol].name, "__imp_")) return error.GapObjectRelocation;
+        const number: u32, const begin: u64, const end: u64 = switch (x.homes[index]) {
+            .thread => |number| .{ number, 0, s.size },
+            .described => for (l.n.parts.items) |p| {
+                if (p.member == x.member and p.section == index and r.at >= p.begin and r.at < p.end) break .{ p.number, p.begin, p.end };
+            } else return error.GapObjectSection,
+            else => unreachable,
+        };
+        const pool = &queue.pool;
+        const at = std.math.cast(u32, r.at - begin) orelse return error.GapObjectSection;
+        if (at % 8 != 0 or r.at + 8 > end or s.alignment < 8) return error.GapObjectRelocation;
+        try pool.thread_pointers.append(pool.allocator, .{ .number = number, .pointer = .{ .at = at, .target = try l.address(try l.n.target(x, r.target), r.addend) } });
+    }
+
     fn apply(l: *Link, queue: anytype, x: Loaded, home: Loaded.Home, r: object.Relocation, pointers: *std.ArrayList(ssa.DataPointer)) !void {
         const to = try l.n.target(x, r.target);
         const module = &queue.out.module;
@@ -583,16 +621,10 @@ const Link = struct {
                 const at = start + r.at;
                 switch (r.kind) {
                     .pointer => {
-                        const distance = std.math.cast(i32, r.addend) orelse return error.GapObjectRelocation;
+                        const pointer: ssa.DataPointer = .{ .at = at, .target = try l.address(to, r.addend) };
                         // The writer of the image adds nothing to what is there.
                         @memset(module.globals.items[at..][0..8], 0);
-                        try pointers.append(l.n.a, .{ .at = at, .target = switch (to) {
-                            .code => |offset| .{ .external = .{ .sym = l.anchor, .distance = std.math.cast(i32, try moved(offset, r.addend)) orelse return error.GapObjectRelocation } },
-                            .global => |offset| .{ .global = try moved(offset, r.addend) },
-                            .function => |id| if (distance == 0) .{ .function = id } else return error.GapObjectRelocation,
-                            .import => |sym| .{ .external = .{ .sym = sym, .distance = distance } },
-                            .absolute, .thread, .tls_index => return error.GapObjectRelocation,
-                        } });
+                        try pointers.append(l.n.a, pointer);
                     },
                     .distance, .difference => {
                         const start_of: u32, const width: u8 = switch (r.kind) {
