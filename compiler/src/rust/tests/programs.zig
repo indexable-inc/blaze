@@ -775,3 +775,11 @@ test "rust.ext_named alias defaults are independent of record identity" {
         \\fn f() -> i32 { read() }
     , 14);
 }
+
+test "rust.ext_named record update inherits fields from a single base" {
+    try expectSourceIn(.blaze,
+        \\fn base() -> { x: i32, show: bool } { { x: 7, show: false } }
+        \\fn updated() -> { show: bool, x: i32 } { { show: true, ..base() } }
+        \\fn f() -> i32 { let row = updated(); if row.show { row.x } else { 0 } }
+    , 7);
+}

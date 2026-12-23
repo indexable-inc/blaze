@@ -994,15 +994,25 @@ pub fn Context(comptime Q: type) type {
                 },
                 .block => |x| {
                     const sized = try c.demand(expected);
+                    if (x.record_update and x.stmts.len == 0) {
+                        const want = sized orelse return c.fault(e, .type_annotations_needed, .err, .err);
+                        const shape = c.ts.get(try calls.known(c, want));
+                        if (shape != .tuple or shape.tuple.names == .empty) return c.fault(e, .type_annotations_needed, want, .err);
+                        const choices = c.choices orelse return error.ExpressionSyntax;
+                        const slot = try choices.update_fields.getOrPut(c.a, c.b.expr_origins[i].place);
+                        if (slot.found_existing) return error.ExpressionSyntax;
+                        slot.value_ptr.* = shape.tuple.names;
+                        return error.RelowerBody;
+                    }
                     const target = if (x.labelled) sized orelse try c.fresh(.general) else sized;
                     if (x.labelled) try c.loops.append(c.a, .{ .label = e, .ty = target.? });
                     defer if (x.labelled) {
                         _ = c.loops.pop();
                     };
                     var diverges = false;
-                    for (c.b.list(x.stmts)) |stmt| switch (stmt) {
+                    for (c.b.list(x.stmts), 0..) |stmt, pos| switch (stmt) {
                         .let => |l| {
-                            const hint = if (l.ty.unwrap()) |id| try c.written(id, .{ .pat = l.pat }) else null;
+                            const hint = if (l.ty.unwrap()) |id| try c.written(id, .{ .pat = l.pat }) else if (x.record_update and pos + 1 == x.stmts.len) sized else null;
                             var value = if (l.init.unwrap()) |init| try c.expr(init, hint) else hint orelse try c.fresh(.general);
                             // What the source says of `x` in `let x: u8 = true;` still holds.
                             if (value == T.err) value = hint orelse value;

@@ -62,6 +62,7 @@ pub const Choices = struct {
     pending: IdMap(E, Site) = .empty,
     borrowed: IdMap(Place, Place) = .empty,
     widen: IdMap(Place, void) = .empty,
+    update_fields: IdMap(Place, ids.Symbol) = .empty,
     rest_fields: IdMap(Place, ids.Symbol) = .empty,
     methods: IdMap(Place, ids.Def) = .empty,
 };
@@ -540,6 +541,48 @@ fn Builder(comptime Names: type) type {
             }
             return b.layoutTuple(T, entries[0..len]);
         }
+        // Bind the written values before the base. Each inherited field
+        // projects from the same temporary, even if the base is a call.
+        fn recordUpdate(b: *B, i: I, x: @FieldType(t.Node, "expr_struct")) Error!h.Node {
+            const choices = b.choices orelse return error.ExpressionSyntax;
+            const names = choices.update_fields.get(b.placeOf(i)) orelse
+                return .{ .block = .{ .record_update = true, .stmts = .{}, .tail = .none, .labelled = false, .is_unsafe = false } };
+            const labels = b.symbols.get(names);
+            const given = try b.active(x.fields);
+            const entries = try b.a.alloc(Member, given.len + std.mem.count(u8, labels, ","));
+            defer b.a.free(entries);
+            const count: u32 = @intCast(given.len + 1);
+            const start = try reserve(h.Stmt, b.a, &b.stmts, count);
+            var base: h.Local = undefined;
+            for (0..count) |j| {
+                const last = j == given.len;
+                const at = if (last) x.base else b.tree().as(.expr_struct_field, given[j]).value;
+                const init = try b.expr(at);
+                const local = try b.addLocal(at, .empty, .temp);
+                const pattern = try b.pushPat(at, .{ .bind = .{ .local = local, .mode = .{}, .sub = .none } });
+                b.stmts.items[start + j] = .{ .let = .{ .pat = pattern, .ty = .none, .init = .of(init), .else_ = .none } };
+                if (last) {
+                    base = local;
+                } else {
+                    const label_id = b.text(b.tree().as(.expr_struct_field, given[j]).name);
+                    entries[j] = .{ .name = b.symbols.get(label_id), .child = @backingInt(try b.push(at, .{ .local = local })), .written = j };
+                }
+            }
+            var len = given.len;
+            var fields = std.mem.tokenizeScalar(u8, labels, ',');
+            while (fields.next()) |name| {
+                for (entries[0..given.len]) |entry| {
+                    if (std.mem.eql(u8, name, entry.name)) break;
+                } else {
+                    const value = try b.push(x.base, .{ .local = base });
+                    const field = try b.push(i, .{ .field = .{ .value = value, .name = try b.symbols.intern(name) } });
+                    entries[len] = .{ .name = name, .child = @backingInt(field), .written = len };
+                    len += 1;
+                }
+            }
+            const tail = try b.push(i, .{ .tuple = try b.layoutTuple(E, entries[0..len]) });
+            return .{ .block = .{ .record_update = true, .stmts = .{ .start = start, .len = count }, .tail = .of(tail), .labelled = false, .is_unsafe = false } };
+        }
         fn layoutTuple(b: *B, comptime T: type, entries: []Member) Error!h.Range(T) {
             std.mem.sort(Member, entries, {}, Member.before);
             const len: u32 = @intCast(entries.len);
@@ -856,7 +899,7 @@ fn Builder(comptime Names: type) type {
             const at = if (arg == .none) call_site else arg;
             const given: []const I = if (arg == .none) &.{} else blk: {
                 const x = b.tree().as(.expr_struct, arg);
-                if (x.base != .none) return error.ExpressionSyntax;
+                if (x.base != .none) return b.passed(arg, b.implicitMode(call_site), false);
                 break :blk try b.active(x.fields);
             };
             const entries = try b.a.alloc(Member, given.len + fields.len);
@@ -1063,7 +1106,7 @@ fn Builder(comptime Names: type) type {
                 .expr_repeat => |x| .{ .repeat = .{ .value = try b.expr(x.value), .len = try b.child(x.len) } },
                 .expr_struct => |x| blk: {
                     if (x.path == .none) {
-                        if (x.base != .none) return error.ExpressionSyntax;
+                        if (x.base != .none) break :blk try b.recordUpdate(i, x);
                         break :blk .{ .tuple = try b.namedTuple(E, try b.active(x.fields), {}, .none) };
                     }
                     const enabled = try b.active(x.fields);
