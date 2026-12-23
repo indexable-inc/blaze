@@ -2710,7 +2710,7 @@ test "rust.check a confined program changes a file by its path only where it may
     defer arena.deinit();
     const a = arena.allocator();
     try tmp.dir.createDirPath(t.io, "app/src");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[profile.dev]\noverflow-checks=false\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "outside", .data = "s", .flags = .{ .permissions = .fromMode(0o644) } });
     // The status is the number of the step that went wrong.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
@@ -2763,7 +2763,8 @@ test "rust.check a confined program changes a file by its path only where it may
         \\        if utimensat(HERE, a.own, null, 0) != 0 { return 5; }
         \\        // A file that can be started is no permission to start it.
         \\        let none = [null];
-        \\        if execve(a.own, &none[0], &none[0]) != -1 { return 6; }
+        \\        let list = &none as *const [*const u8; 1] as *const *const u8;
+        \\        if execve(a.own, list, list) != -1 { return 6; }
         \\        if chmod(a.outside, 511) == 0 { return 7; }
         \\        if chown(a.outside, geteuid(), getegid()) == 0 { return 8; }
         \\        if utimensat(HERE, a.outside, null, 0) == 0 { return 9; }
