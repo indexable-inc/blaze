@@ -1,0 +1,45 @@
+use alloc::{format, string::String};
+use core::fmt;
+use blaze_sim::{Broke, Config, Tape};
+use crate::{Cx, Io, io::{Limits, SimWorld}, mem::TASK_FRAME};
+
+/// Seeded plans a control runs looking for one its plant breaks.
+pub const CONTROL_SEEDS: u32 = 256;
+
+use crate::rt::BUDGET;
+
+/// A test failure carries the replayable diagnosis.
+pub type Outcome<T = ()> = Result<T, String>;
+
+/// One case of a `blaze_sim::check`: `plan`, drawn from the case's tape, run with no plant; a
+/// broken invariant fails it with the plan (the tape that replays it is in the report).
+pub fn check<P: fmt::Debug, B: Default>(plan: P, run: impl Fn(&P, B) -> Outcome) {
+    if let Err(why) = run(&plan, B::default()) {
+        panic!("{why}\nreplay: plan {plan:?}");
+    }
+}
+
+/// A plant the oracle must catch in one of [`CONTROL_SEEDS`] seeded plans, and the code as it is
+/// passes all of them (test-the-cause on the test itself). Any error of `run` is the oracle's,
+/// as it was when this looped seeds by hand, so the words it must say are none in particular.
+#[track_caller]
+pub fn control<P: fmt::Debug, B: Default + Copy + fmt::Debug>(
+    plant: B,
+    plan: impl Fn(&Tape) -> P,
+    run: impl Fn(&P, B) -> Outcome,
+) {
+    blaze_sim::control(Config::cases(CONTROL_SEEDS), B::default(), plant, "", |tape, plant| {
+        let plan = plan(tape);
+        run(&plan, plant).map_err(|why| Broke::Oracle(format!("{why}\nplan {plan:?}")))
+    });
+}
+
+/// A simulated world of `seed` with `plant`.
+pub fn world(seed: u64, plant: impl Copy + Send + Sync + 'static) -> Io {
+    Io::planted(blaze_core::testing::os(), SimWorld::new(seed, Limits::USUAL), plant)
+}
+
+/// The root context of `io`.
+pub fn root(io: &Io) -> Cx {
+    io.cx(BUDGET, TASK_FRAME).expect("a test's root frame is made")
+}

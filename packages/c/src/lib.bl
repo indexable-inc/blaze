@@ -14,7 +14,7 @@
 //! | [`place`] | where a header is read from: a root and a checked relative path, never a path of the machine |
 //! | [`key`] | the request key (from text, before the work), the read list and the import key |
 //! | [`front`] | the seam: [`CFrontEnd`], a machine that asks for file texts by effect and yields declarations |
-//! | `front::aro` | C preprocessing and parsing into a syntax tree |
+//! | `front::aro` (feature `aro`) | C preprocessing and parsing into a syntax tree |
 //! | [`import`] | the import machine over a front end, and [`import::import`], what the expansion side calls |
 //! | [`render`] | a record to Rust text, with each declaration it could not render as a [`Finding`] |
 //! | [`differ`] | the first difference between two records of one request, for the differential test |
@@ -96,6 +96,7 @@ pub use front::{
     CFrontEnd, FileNo, FrontEffect, FrontError, FrontFault, FrontInput, FrontState, ModelInclude, Search, SearchList,
     abi_row,
 };
+#[cfg(any(test, feature = "model-front-end"))]
 pub use front::ModelFrontEnd;
 pub use grammar::{
     Arg, C_SCALARS, Define, DefineValue, Expected, GrammarError, GrammarFault, MOST_POINTERS, MacroFn, MacroParam, MacroType,
