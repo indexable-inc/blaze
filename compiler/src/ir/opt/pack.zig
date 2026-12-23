@@ -153,13 +153,13 @@ pub const batch_max = limit / 36;
 pub fn answer(store: *const Store, request: Request, out: []Answer) []Answer {
     if (!std.mem.eql(u8, &store.domain, &request.domain)) return out[0..0];
     if (request.keys.len > batch_max) return out[0..0];
-    var left: usize = limit;
+    var left: usize = limit - @sizeOf(Key);
     var count: usize = 0;
     for (request.keys) |key| {
         if (count == out.len) break;
         const row = store.rows.get(key) orelse continue;
-        if (row.bytes.len > left) break;
-        left -= row.bytes.len;
+        if (left < 36 or row.bytes.len > left - 36) break;
+        left -= 36 + row.bytes.len;
         out[count] = .{ .domain = store.domain, .key = key, .bytes = row.bytes };
         count += 1;
     }
@@ -169,7 +169,7 @@ pub fn answer(store: *const Store, request: Request, out: []Answer) []Answer {
 pub const Batch = struct {
     domain: Key,
     wanted: std.AutoArrayHashMapUnmanaged(Key, ?S) = .empty,
-    left: usize = limit,
+    left: usize = limit - @sizeOf(Key),
 
     /// Add in function order. Equal bodies share both request and result.
     pub fn want(b: *Batch, a: A, key: Key) !void {
@@ -194,10 +194,21 @@ pub const Batch = struct {
     pub fn acceptVerified(b: *Batch, row: Answer) bool {
         if (!std.mem.eql(u8, &b.domain, &row.domain)) return false;
         const slot = b.wanted.getPtr(row.key) orelse return false;
-        if (slot.* != null or row.bytes.len > b.left) return false;
-        b.left -= row.bytes.len;
+        if (slot.* != null or b.left < 36 or row.bytes.len > b.left - 36) return false;
+        b.left -= 36 + row.bytes.len;
         slot.* = row.bytes;
         return true;
+    }
+
+    /// Keep reply storage alive for the lifetime of the receiving pack.
+    /// No concurrent lookups until the whole merge has finished.
+    pub fn install(b: *const Batch, dest: *Store) A.Error!void {
+        std.debug.assert(std.mem.eql(u8, &b.domain, &dest.domain));
+        for (b.wanted.keys(), b.wanted.values()) |key, maybe| {
+            const bytes = maybe orelse continue;
+            const slot = try dest.rows.getOrPut(dest.a, key);
+            if (!slot.found_existing) slot.value_ptr.* = .{ .bytes = bytes, .base = false };
+        }
     }
 };
 
@@ -228,5 +239,11 @@ test "native pack exchange loses repeats and reorders replies" {
     try t.expectEqual(1, retry.len);
     try t.expect(batch.acceptVerified(retry[0]));
     try t.expectEqual(0, batch.ask(&keys).keys.len);
-    for (values, batch.wanted.values()) |expected, got| try t.expectEqualSlices(u8, expected, got.?);
+    var local_keys: [values.len]?Key = @splat(null);
+    var local: Store = .{ .a = a, .io = t.io, .options = .{ .name = "local" }, .domain = domain, .paths = .{ "", "" }, .keys = &local_keys };
+    try batch.install(&local);
+    for (values, 0..) |expected, i| {
+        const got = local.lookup(i, @splat(@intCast(i))) orelse return error.TestUnexpectedResult;
+        try t.expectEqualSlices(u8, expected, got.bytes);
+    }
 }
