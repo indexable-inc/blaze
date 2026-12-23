@@ -92,12 +92,12 @@ impl ArgList {
     }
 
     /// The process's own, borrowed from its start block.
-    pub(crate) fn process(block: &'static crate::rt::block::Block) -> ArgList {
+    pub fn process(block: &'static crate::rt::block::Block) -> ArgList {
         ArgList::process_after(block, 0)
     }
 
     /// The process's own less the `skip` arguments after its name, which the launcher took.
-    pub(crate) fn process_after(block: &'static crate::rt::block::Block, skip: usize) -> ArgList {
+    pub fn process_after(block: &'static crate::rt::block::Block, skip: usize) -> ArgList {
         ArgList(ArgSource::Process { args: &block.args, skip })
     }
 
@@ -177,7 +177,7 @@ impl Vars {
     }
 
     /// The process's own, borrowed from its start block.
-    pub(crate) fn process(block: &'static crate::rt::block::Block) -> Vars {
+    pub fn process(block: &'static crate::rt::block::Block) -> Vars {
         Vars(VarSource::Process(&block.env))
     }
 

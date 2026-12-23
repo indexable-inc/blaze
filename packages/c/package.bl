@@ -1,4 +1,3 @@
-edition: "blaze-2026.11",
 features: (
     // C preprocessing and syntax trees, independent of the model provider.
     aro: [],
