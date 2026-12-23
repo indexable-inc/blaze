@@ -18,8 +18,7 @@ no inlining across crates. They would have paid for this with speed, and say few
 liked the result.
 
 Several of these return in the Blaze edition's plan: a signature that says how a value is used,
-[reflection](/compiler/design/comptime.md) in place of macros, and [arithmetic that must show it
-fits](/compiler/design/explicit-overflow.md).
+[reflection](/compiler/design/comptime.md) in place of macros, and checked arithmetic.
 
 Blaze refuses the price. It keeps specialized code and library containers, and wants simplicity to
 come from what can be left out and asked for. The author warns that this adds load on the reader, so

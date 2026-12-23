@@ -43,14 +43,12 @@ applicable stages work and link the exact Zig test name to its file.
 | Views | `&self.{a}` | pending | — |
 | Unique references | `&uniq T` | pending | — |
 | Handles | `#![blaze::handles]`, `#[lang = "blaze_handle"]` | pending | — |
-| No reference counting | `#[blaze::norefcount]` | pending | — |
 | Implied bounds | `fn total<I>(it: Wrapper<I>) -> I::Item` in `blaze-2027` or with `#![feature(blaze_implied_bounds)]` | pending | [rust.items implied bounds follow the edition of the header](tests/solve.zig) |
 | Anonymous parameters | `fn len(pool: &Pool<_, _>)`, `impl Block<_>` for type or const arguments in `blaze-2027` or with `#![feature(blaze_anon_params)]` | pending | [rust.body anonymous parameters are independent and inferred at the call](tests/solve.zig) |
 | Constant predicates | `where const { COND }` | pending | — |
 | Generic constant expressions | `[T; N + 1]` (`blaze_const_exprs`) | pending | — |
 | Sealed traits | `#[blaze::sealed]` | pending | — |
 | Specialization | `#![blaze::specialization]` | pending | — |
-| Specializable traits | `#[blaze::specialization_trait]` | pending | — |
 | Drop policy | `#[blaze::drop(early)]`, `#[blaze::drop(scoped)]` | pending | — |
 | Early drop | `#![blaze::early_drop]` | pending | — |
 | Head temporaries | In `blaze-2027`, `match`, `if let`, `while let`, `let … else` and `for` release temporary guards before the body. Copy a field out or name the guard with `let` to borrow it. A temporary that [only frees memory](flow/early-drop.md#1-which-values) keeps its usual scope. | pending verification | [rust.ownership a head releases its guards before the arm in 2027](tests/ownership.zig), [rust.flow a head borrowing a guard names the guard, a vector of integers can stay](tests/flow/pattern.zig) |
@@ -75,31 +73,20 @@ applicable stages work and link the exact Zig test name to its file.
 | [Test footprints](#test-footprints) | `#[blaze::footprint(clock, trusted = "samples a timer")]` | pending verification | [rust.check tests run again according to trusted footprints in their own crate](/compiler/src/project/commands.zig) |
 | Purity | `#[blaze::pure]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Memoization | `#[blaze::memo]` | pending | — |
-| Request handling | `#[blaze::answers_request]` | pending | — |
-| Bounded work | `#[blaze::bounded_turn]` | pending | — |
-| Lock checking | `#[blaze::lock_checked]` | pending | — |
-| Suspension | `#[blaze::may_suspend]` | pending | — |
 | I/O isolation | `#[blaze::sans_io]` | names, instance check | [rust.ext_effects instances and witnesses][effects] |
 | Capability checking | `#![blaze::capabilities]` | pending | — |
-| Position rendering | `#[blaze::renders_positions]` | pending | — |
 | Linearity | `#[blaze::linear]`; `<#[blaze::linear] T>` is merged into the check of each instance | names, flow | [rust.ext_effects linear values and errors end exactly once][linear] |
 | Consumption | `#[blaze::consumes]` | names, flow | [rust.ext_effects linear values and errors end exactly once][linear] |
 | Held resources | `#[blaze::holds]` is merged into a `PhantomData<T>` field, which owes what `T` owes | names, flow | [rust.ext_effects linear values and errors end exactly once][linear] |
 | Required handling | `#[blaze::must_handle]` | names, flow | [rust.ext_effects linear values and errors end exactly once][linear] |
-| Program lifetime | `#[blaze::program_lifetime]` | pending | — |
 | Trust | `#![blaze::trust(...)]` | pending | — |
-| Canonical encoding | `#![blaze::canonical_cbor]` | pending | — |
 | Policy fields | `#[blaze::policy]` | pending | — |
-| Pairing | `#[blaze::pairs_with]` | pending | — |
 | Checked arithmetic | in the blaze edition `a + b` and `a[i]` lose their check when proved; one that stays is a panic, in every build, which a function that promises none cannot have; what always overflows is refused | flow; the proof removes the check | [rust.ext_safe arithmetic that may overflow keeps its check unless the function promised not to panic][safe] |
 | No silent panic | in the blaze edition a function without a row does not panic; tests may | instance check | [rust.ext_safe a function does not panic unasked][safe] |
 | Named hazards | `unsafe(ptr \| bounds) { }`, `unsafe(ffi) fn f()`; required in the blaze edition, allowed in all | syntax, items, body | [rust.ext_safe a grant allows only the hazards it names][safe] |
 | Complete enum matches | no `_` arm over a finite enum in the blaze edition | body | [rust.ext_safe a match on a finite enum names every variant][safe] |
-| Check elimination | `#[blaze::checkfree]`: merged into checked arithmetic | flow | [rust.ext_safe arithmetic and indexing are proved or refused][safe] |
 | Invariants | `#[blaze::invariant(...)]` | pending | — |
 | Proven unreachable | `blaze::unreachable!()` | pending | — |
-| Overflow lint | `blaze::implicit_overflow`: merged into checked arithmetic | flow | [rust.ext_safe arithmetic and indexing are proved or refused][safe] |
-| Cast lint | `blaze::lossy_as` | pending | — |
 | Theorems | `#[blaze::theorem]` | pending | — |
 | Verification clauses | `requires`, `ensures`, `decreases`, `recommends` | pending | — |
 | Contract testing | `#[blaze::contract_test]` | pending | — |
@@ -111,9 +98,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Marks | `#[blaze::mark(M)]` | pending | — |
 | Attribute definitions | `#[blaze::attr]` | pending | — |
 | Reflected types | `const { ROW }` in a type | partial, unverified. [Status](/compiler/design/type-of.md) | [rust.ext_comptime line descriptions](tests/comptime.zig) |
-| Multiple target versions | `#[blaze::multiversion]` | pending | — |
 | Portable SIMD | `#![blaze::simd]`, `native_lanes!()` | pending | — |
-| Differentiation | `#[blaze::differentiable]` | pending | — |
 | Loop dispatch | `#[loop_match]`, `#[const_continue]` | pending | — |
 | Tail calls | `become f()` | syntax, body lowering | — |
 

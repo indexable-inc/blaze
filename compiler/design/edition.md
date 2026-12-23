@@ -70,9 +70,6 @@ can use a provider in scope.
 - A use of a handle that would move it, when the handle is used again on some later path, is a
   copy. The last use on every path is a move, so nothing is counted twice needlessly. A closure
   that must own its captures takes a copy of each handle it names.
-- No mark at the use (upstream's experiment writes `cfg.use`): it tells the reader nothing. Where
-  the cost matters, `#[blaze::norefcount]` on a function, an effect beside `noalloc`, makes each
-  implied copy an error naming the line.
 - Observable difference: a value lives until its last copy drops, and `Arc::strong_count`,
   `get_mut` and `try_unwrap` can see copies. So it is edition-only, never on ordinary Rust.
 
