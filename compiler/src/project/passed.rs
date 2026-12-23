@@ -110,7 +110,7 @@ static INIT: OnceLock<i32> = OnceLock::new();
 }
 #[test] fn t_count() { COUNT.fetch_add(1, Ordering::SeqCst); assert!(COUNT.load(Ordering::SeqCst) > 0); }
 #[test] fn t_once() { assert_eq!(*ONCE.get_or_init(|| 4), 4); }
-#[test] fn x_command() { let _ = std::process::Command::new("cat"); }
+#[test] fn x_command() { let _ = std::process::Command::new("cat").status(); }
 use std::thread;
 use std::sync::{Barrier, Condvar, Mutex, mpsc};
 #[test] fn x_pthread() {

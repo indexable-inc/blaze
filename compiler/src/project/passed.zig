@@ -104,6 +104,7 @@ const Filter = struct {
 
 pub const Plan = struct {
     record: Record,
+    programs: answers.Programs = .empty,
     /// What every key of this run is made with besides the test's own.
     salt: [16]u8,
     /// By test of the record.
@@ -141,9 +142,18 @@ pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.E
     if (env.get("RUST_TEST_THREADS") != null or (std.Thread.getCpuCount() catch 1) == 1) return null;
     const r = try read(a, io, program);
     if (!std.meta.eql(r.program, try stamp(io, program))) return null;
-    var p: Plan = .{ .record = r, .salt = try outside(a, io, env), .leave = &.{}, .takes = &.{} };
+    var p: Plan = .{ .record = r, .salt = try outside(a, io, env, program), .leave = &.{}, .takes = &.{} };
     var had: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
     var replay: answers.Replay = .{ .a = a, .io = io, .root = try Io.Dir.cwd().realPathFileAlloc(io, package, a) };
+    var programs = env.iterator();
+    while (programs.next()) |entry| {
+        if (!std.mem.startsWith(u8, entry.key_ptr.*, @import("../rust/package/units.zig").program_env)) continue;
+        // An unreadable program prevents reuse of just the tests that started it.
+        const child = try read(a, io, entry.value_ptr.*);
+        if (child.tests.len != 1 or !child.tests[0].fixed or !std.meta.eql(child.program, stamp(io, entry.value_ptr.*) catch continue)) continue;
+        replay.program(entry.value_ptr.*) catch |err| if (err == error.OutOfMemory) return err;
+    }
+    p.programs = replay.programs;
     for (r.passed) |pass| {
         for (pass.inputs) |q| {
             if (!replay.matches(q)) break;
@@ -166,8 +176,10 @@ pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.E
 }
 
 /// What a test can depend on without naming it: the compiler, the system with its C library, the processor and the settings of Rust's runtime.
-fn outside(a: A, io: Io, env: *const std.process.Environ.Map) ![16]u8 {
+fn outside(a: A, io: Io, env: *const std.process.Environ.Map, program: S) ![16]u8 {
     var h: std.crypto.hash.Blake3 = .init(.{});
+    h.update(try Io.Dir.cwd().realPathFileAlloc(io, program, a));
+    h.update("\x00");
     const own = try std.process.executablePathAlloc(io, a);
     h.update(@import("sources").version);
     h.update(std.mem.asBytes(&(try Io.Dir.cwd().statFile(io, own, .{})).size));
@@ -294,7 +306,7 @@ pub fn learn(a: A, io: Io, program: S, p: *const Plan, folder: S) !void {
         if (!t.fixed) continue;
         defer index += 1;
         if (leave or t.outside != null or !ok.contains(t.path)) continue;
-        inputs.* = observations(a, io, folder, index, &hashes) catch continue;
+        inputs.* = observations(a, io, folder, index, &hashes, &p.programs) catch continue;
         to.* = true;
     }
     // A part of a group says nothing: the others may be what makes it pass.
@@ -361,7 +373,7 @@ fn field(r: *Io.Reader) !S {
     return r.take(n);
 }
 
-fn observations(a: A, io: Io, folder: S, index: usize, hashes: *std.StringHashMapUnmanaged(Snapshot)) ![]const answers.Question {
+fn observations(a: A, io: Io, folder: S, index: usize, hashes: *std.StringHashMapUnmanaged(Snapshot), programs: *const answers.Programs) ![]const answers.Question {
     const name = try std.fmt.allocPrint(a, "{s}/inputs-{d}", .{ folder, index });
     const data = try Io.Dir.cwd().readFileAlloc(io, name, a, .limited(100 << 20));
     if (data.len == 0) return error.InvalidLog;
@@ -383,7 +395,10 @@ fn observations(a: A, io: Io, folder: S, index: usize, hashes: *std.StringHashMa
         const bytes = try field(&r);
         if (!std.unicode.utf8ValidateSlice(given) or !std.unicode.utf8ValidateSlice(absolute)) return error.InvalidPath;
         var digest: [64]u8 = undefined;
-        if (kind == 'f' and !missing) {
+        if (kind == 'p') {
+            if (missing or bytes.len != 0 or !std.mem.eql(u8, given, absolute)) return error.InvalidLog;
+            digest = programs.get(absolute) orelse return error.UnknownProgram;
+        } else if (kind == 'f' and !missing) {
             const entry = try hashes.getOrPut(a, absolute);
             if (!entry.found_existing) entry.value_ptr.* = .{ .bytes = bytes, .digest = hash(bytes) };
             if (!std.mem.eql(u8, entry.value_ptr.bytes, bytes)) return error.ChangedFile;

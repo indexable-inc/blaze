@@ -50,6 +50,13 @@ const quiet = [_]S{ "std::sys::sync::once::", "std::sys::sync::mutex::", "std::s
 // here in the graph, including the child's code and everything it reaches.
 fn scheduled(module: S, name: S) bool {
     const eql = std.mem.eql;
+    // Command arguments and conversions stay in the graph. At spawn the
+    // world records the selected executable, or refuses the pass. Direct
+    // system calls still reach `asked`.
+    if (eql(u8, module, "std::sys::paths::unix")) return eql(u8, name, "current_exe");
+    if (eql(u8, module, "std::process")) {
+        for ([_]S{ "spawn", "output", "status", "wait", "wait_with_output", "write", "write_vectored", "read_to_end" }) |s| if (eql(u8, name, s)) return true;
+    }
     if (eql(u8, module, "std::sys::thread::unix")) {
         for ([_]S{ "new", "join", "drop", "yield_now", "available_parallelism" }) |s| if (eql(u8, name, s)) return true;
     }
@@ -105,7 +112,8 @@ const Does = packed struct(u8) {
     sets: bool = false,
     /// It asks for a backtrace, which `passed.zig` allows only where the environment turns it off.
     traces: bool = false,
-    _: u5 = 0,
+    native_process: bool = false,
+    _: u4 = 0,
 
     fn add(x: *Does, y: Does) void {
         x.* = @bitCast(@as(u8, @bitCast(x.*)) | @as(u8, @bitCast(y)));
@@ -130,7 +138,7 @@ const Graph = struct {
     core: ?u32,
     schedules: bool = false,
 
-    const Role = enum { ordinary, closed, looks, instruction, hooks, traces, sets, file_time, inode, descriptor, command, other_metadata, native_thread };
+    const Role = enum { ordinary, closed, looks, instruction, hooks, traces, sets, file_time, inode, descriptor, native_process, pre_exec, other_metadata, native_thread };
 
     // Only the operations recorded by sys::world. Keep walking e.g. directory
     // handles (openat), locks and new operations until we can replay them too.
@@ -191,9 +199,12 @@ const Graph = struct {
                 if (g.schedules and scheduled(out.written(), own)) break :role .closed;
                 if ((std.mem.eql(u8, out.written(), "std::thread::thread") and std.mem.eql(u8, own, "os_id")) or
                     (std.mem.eql(u8, out.written(), "std::sys::thread::unix") and (std.mem.eql(u8, own, "id") or std.mem.eql(u8, own, "into_id")))) break :role .native_thread;
-                // A program search (e.g. PATH plus metadata) can precede
-                // Command construction even when the test never spawns it.
-                if (std.mem.eql(u8, out.written(), "std::process") and std.mem.eql(u8, own, "new")) break :role .command;
+                // Native identifiers, partial pipe reads and races with
+                // exit still need a scheduled world, but cannot be reused.
+                if (g.schedules and std.mem.eql(u8, out.written(), "std::process")) {
+                    for ([_]S{ "id", "try_wait", "kill", "read", "read_buf", "read_vectored" }) |s| if (std.mem.eql(u8, own, s)) break :role .native_process;
+                }
+                if (std.mem.eql(u8, out.written(), "std::os::unix::process") and std.mem.eql(u8, own, "pre_exec")) break :role .pre_exec;
                 const file = fileRole(out.written(), own);
                 if (file != .ordinary) break :role file;
                 if (std.mem.eql(u8, out.written(), "std::sys::time::unix") and std.mem.eql(u8, own, "now")) break :role .closed;
@@ -308,16 +319,20 @@ const Graph = struct {
         const f = &g.m.functions.items[i];
         const owner = if (i < g.owners.len) g.owners[i] else Def.none;
         const is = if (owner == Def.none) .ordinary else try g.role(owner);
-        if (is == .closed or is == .traces or is == .sets) return .{ .own = keyOf(g.q.text(g.q.name(owner))), .edges = &.{}, .does = .{ .sets = is == .sets, .traces = is == .traces } };
+        if (is == .closed or is == .traces or is == .sets or is == .native_process) return .{
+            .own = keyOf(g.q.text(g.q.name(owner))),
+            .edges = &.{},
+            .does = .{ .sets = is == .sets, .traces = is == .traces, .native_process = is == .native_process },
+        };
         var out: Node = .{ .own = undefined, .edges = &.{}, .looks = is == .looks, .does = .{ .hooks = is == .hooks } };
         out.outside = switch (is) {
             .file_time => "it reads a file time",
             .inode => "it reads an inode number",
-            .command => "it prepares a command",
+            .pre_exec => "it runs code between fork and exec",
             .descriptor => "it uses a raw file descriptor or custom open flags",
             .native_thread => "it reads a native thread identifier",
             .other_metadata => "it reads platform-specific file metadata",
-            .ordinary, .closed, .looks, .instruction, .hooks, .traces, .sets => null,
+            .ordinary, .closed, .looks, .instruction, .hooks, .traces, .sets, .native_process => null,
         };
         if (f.machine != null) {
             out.own = @splat(0);
@@ -564,6 +579,27 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     @memset(seen, 0);
     const number = try work.alloc(u32, total);
     var order: std.ArrayList(u32) = .empty;
+    if (root.harness == Def.none) {
+        // A fresh process has no shared state with the harness. Its main
+        // still has to obey the same limits on unrecorded observations.
+        const entry = try @import("../items/entry.zig").find(q, root) orelse return error.MissingMain;
+        const one = try a.alloc(Test, 1);
+        one[0] = .{ .path = "main", .key = @splat(0), .outside = "unknown startup code" };
+        if (!begins) for (owners, 0..) |d, i| if (d == entry) {
+            const key, const why = try g.walk(@intCast(i), "main", "", seen, 1, number, &order);
+            if (why) |reason| {
+                one[0].outside = try a.dupe(u8, reason);
+                break;
+            }
+            for (order.items) |at| {
+                if (g.nodes[at]) |n| if (n.does.native_process) break;
+            } else {
+                one[0] = .{ .path = "main", .key = key, .fixed = true, .outside = null };
+            }
+            break;
+        };
+        return one;
+    }
     const out = try a.alloc(Test, root.tests.len);
     // By test, another of its group, or itself.
     const groups = try work.alloc(u32, out.len);
@@ -638,8 +674,9 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     if (begins) for (out) |*t| if (t.outside == null) {
         t.outside = "some code of the program runs before `main`";
     };
-    for (out) |*t| if (t.outside == null) {
+    for (out, does) |*t, effect| if (t.outside == null) {
         t.fixed = true;
+        if (effect.native_process) t.outside = "it observes a process identifier or the timing of a child";
     };
     for (does, 0..) |x, i| for (out, does) |*t, y| if (t.outside == null) {
         if (x.hooks) t.outside = try std.fmt.allocPrint(a, "{s} says what a panic does", .{out[i].path});
