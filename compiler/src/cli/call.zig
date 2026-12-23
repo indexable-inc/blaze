@@ -1,5 +1,6 @@
 //! Reflect a library signature into an ordinary confined start.
 const sources = @import("sources");
+const modes = @import("../rust/names/modes.zig");
 const generated = @import("../rust/live_source.zig");
 const std = @import("std");
 const commands = @import("../project/commands.zig");
@@ -109,6 +110,7 @@ const Param = struct {
     text: S,
     kind: enum { data, context, grant } = .data,
     fields: []const Field = &.{},
+    change: bool = false,
 
     fn reflect(a: A, q: *Worker, d: Def, name: S, t: ty.Term, runtime: ?Runtime) !Param {
         var p: Param = .{ .name = name, .text = try spelling(a, q, d, t) };
@@ -222,8 +224,14 @@ const Request = struct {
                 return Problem.report(.{ .no_text = .{ .name = r.function, .parameter = i + 1 } }, a, err);
             }
             const name = v.word(@backingInt(tr.as(.pat_bind, arg.pat).name));
-            const t = parts[i].term();
-            p.* = try Param.reflect(a, q, d, name, t, runtime);
+            // A look or change parameter travels by reference. Read an owned
+            // value of its written type, then let the call borrow that value.
+            const input = parts[i].term();
+            const through = shape.abi == .empty and modes.through(arg.mode, tr, arg.ty, modes.at(q.fact(d, .shell), q.bufferOf(d)));
+            const t = if (through) q.types.get(input).ref.ty else input;
+            p.* = try Param.reflect(a, q, d, name, input, runtime);
+            if (through and p.kind == .data) p.* = try Param.reflect(a, q, d, name, t, runtime);
+            p.change = through and arg.mode == .change;
             if (p.kind != .data) grants = true;
             // Preserve a root re-export's spelling even when its definition has another name.
             if (p.kind == .data and q.types.tag(t) == .adt and q.types.items(q.types.get(t).adt.args).len == 0) {
@@ -267,7 +275,7 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !
     try w.print("], {d})?;\n", .{count});
     for (params, 0..) |p, i| {
         if (p.kind != .data) continue;
-        try w.print("let p{d} = ", .{i});
+        try w.print("let {s}p{d} = ", .{ if (p.change) "mut " else "", i });
         if (p.fields.len != 0) try w.print("if scalar{d} {{ ", .{i});
         try w.print("(&&&arguments::probe::<{s}>()).read_text(\"{s}\", args.get(\"{s}\")?)?", .{ p.text, p.name, p.name });
         if (p.fields.len != 0) {
@@ -297,11 +305,11 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize) !
         var i = params.len;
         while (i != 0) {
             i -= 1;
-            if (params[i].kind == .grant) try w.print("let (values, p{d}) = values;\n", .{i});
+            if (params[i].kind == .grant) try w.print("let (values, {s}p{d}) = values;\n", .{ if (params[i].change) "mut " else "", i });
         }
     }
     try w.print("let answer = target::{s}(", .{name});
-    for (params, 0..) |p, i| if (p.kind == .context) try w.writeAll("cx,") else try w.print("p{d},", .{i});
+    for (params, 0..) |p, i| if (p.kind == .context) try w.writeAll("cx,") else try w.print("{s}p{d},", .{ if (p.change) "mut " else "", i });
     try w.writeAll("); let code = view::finish(answer, arguments::send);\n");
     if (grants) try w.writeAll("Ok(runtime::entry::Status(code)) }); Ok(exit.0.0) }\n") else try w.writeAll("Ok(code) }\n");
 }
@@ -429,7 +437,7 @@ test "cell edition checks a call with embedded arguments, session and view" {
             .{ .name = "x", .text = "u32", .default = false },
             .{ .name = "y", .text = "u32", .default = true },
         } },
-        .{ .name = "scale", .text = "u32" },
+        .{ .name = "scale", .text = "u32", .change = true },
     }, false, 0);
     const files = try package(a, call_manifest ++ "target = { path = \"numbers\" }\n", source.written());
     const target = [_]cell.File{
@@ -437,7 +445,7 @@ test "cell edition checks a call with embedded arguments, session and view" {
         .{ .path = "numbers/src/lib.bl", .text =
         \\#![feature(default_field_values)]
         \\pub struct Pair { pub x: u32, pub y: u32 = 4 }
-        \\pub fn total(pair: Pair, scale: u32) -> u32 { (pair.x + pair.y) * scale }
+        \\pub fn total(pair: Pair, mut scale: u32) -> u32 { (pair.x + pair.y) * scale }
         },
     };
     try cell.checkTemplate(a, &(files ++ target));

@@ -63,7 +63,7 @@ pub fn send(bytes: &[u8]) -> bool {
 }
 
 pub fn exit(move result: Result<u8, Error>) -> std::process::ExitCode {
-    match result {
+    match move result {
         Ok(code) => std::process::ExitCode::from(code),
         Err(error) => {
             let mut message = error.to_string();
@@ -146,7 +146,8 @@ impl Arguments {
                             return Err(Error::Missing(field.unwrap_or(param.0)));
                         }
                     }
-                    words.next().ok_or(Error::Missing(field.unwrap_or(param.0)))??
+                    let next = words.next().ok_or(Error::Missing(field.unwrap_or(param.0)))?;
+                    next?
                 };
                 (param, field, value)
             } else {
