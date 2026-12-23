@@ -19,6 +19,7 @@ comptime {
     _ = @import("cas.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
+    _ = @import("cli/older.zig");
     _ = @import("cli/store_cmd.zig");
     _ = @import("cli/worker/client.zig");
     _ = @import("cli/worker/image.zig");
@@ -116,6 +117,7 @@ comptime {
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/image_room.zig");
+    _ = @import("project/inputs.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/program_image.zig");

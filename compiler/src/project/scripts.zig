@@ -5,6 +5,7 @@ const std = @import("std");
 const host = @import("../rust/host/mod.zig");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
+const inputs = @import("inputs.zig");
 const replay = @import("replay.zig");
 const Replay = replay.Replay;
 const Place = replay.Place;
@@ -43,11 +44,14 @@ fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]bool {
 }
 
 /// The tools beside this program, or those that `published` uses. Null when neither has them.
-fn tools(a: A, io: Io, home: S, published: ?host.images.Store) !?host.images.Parts {
-    const parts = try host.images.Parts.beside(a, io, home);
+fn tools(a: A, io: Io, home: S, published: ?host.images.Store, w: *Io.Writer) !?host.images.Parts {
+    const parts = try host.images.Parts.beside(a, io, try host.images.Parts.compiler(a, home));
     for ([_]S{ parts.worker, parts.library, parts.shim, parts.parents }) |file| {
         if (!try files.hasFile(io, file)) break;
-    } else return parts;
+    } else {
+        if (inputs.zig) |zig| try inputs.need(a, io, zig, parts.zig, w) else return null;
+        return parts;
+    }
     return .installed(a, published orelse return null);
 }
 
@@ -85,7 +89,7 @@ const Making = struct {
     fn install(m: *const Making, dir: S, published: ?host.images.Store) !?host.images.Store {
         const guard = try Io.Dir.cwd().createFile(m.io, try path.join(m.a, &.{ dir, "lock" }), .{ .truncate = false, .lock = .exclusive });
         defer guard.close(m.io);
-        const parts = try tools(m.a, m.io, m.home, published) orelse return null;
+        const parts = try tools(m.a, m.io, m.home, published, m.w) orelse return null;
         const native = try host_program.Compiler.digest(m.a);
         if (try host.images.Store.open(m.a, m.io, dir)) |store| {
             if (store.native != null and std.mem.eql(u8, &store.native.?, &native) and try parts.same(m.a, store)) return store;

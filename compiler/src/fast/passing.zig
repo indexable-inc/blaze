@@ -6,8 +6,9 @@ const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const Passing = @This();
 
-/// Also the alignment of a chunk, so that a piece finds its own by its address.
-const size = 256 << 10;
+/// Also the alignment of a chunk, so that a piece finds its own by its address. Windows places memory at multiples of
+/// 64 KiB, and Zig's page allocator there refuses a larger alignment.
+const size = if (@import("builtin").os.tag == .windows) 64 << 10 else 256 << 10;
 /// What is longer has a chunk of its own.
 const largest = size / 8;
 

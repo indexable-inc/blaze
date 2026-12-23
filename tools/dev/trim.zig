@@ -42,18 +42,20 @@ pub fn trim(d: *Dev, dir: S, minutes: i64) !void {
     try cache.writeFile(d.io, .{ .sub_path = "trimmed", .data = "" });
     // A manifest (h/) is written just after the output (o/) that it names, so it goes a minute earlier: none is left
     // that names a removed output.
-    try old(d, cache, "h", minutes - 1);
-    try old(d, cache, "o", minutes);
+    const now = std.Io.Timestamp.now(d.io, .real).nanoseconds;
+    try old(d, cache, "h", .{ .nanoseconds = now - (minutes - 1) * std.time.ns_per_min });
+    try old(d, cache, "o", .{ .nanoseconds = now - minutes * std.time.ns_per_min });
 }
 
-fn old(d: *Dev, cache: std.Io.Dir, name: S, minutes: i64) !void {
+/// Removes what was last changed before `limit`.
+fn old(d: *Dev, cache: std.Io.Dir, name: S, limit: std.Io.Timestamp) !void {
     var dir = cache.openDir(d.io, name, .{ .iterate = true }) catch |err| return if (err == error.FileNotFound) {} else err;
     defer dir.close(d.io);
     var it = dir.iterate();
     while (try it.next(d.io)) |entry| {
         // Another build may remove or replace it meanwhile.
         const stat = dir.statFile(d.io, entry.name, .{ .follow_symlinks = false }) catch |err| if (err == error.FileNotFound) continue else return err;
-        if (stat.mtime.untilNow(d.io, .real).toSeconds() <= minutes * 60) continue;
+        if (stat.mtime.nanoseconds >= limit.nanoseconds) continue;
         dir.deleteTree(d.io, entry.name) catch |err| try d.note("trim: {s}/{s} stays: {t}\n", .{ name, entry.name, err });
     }
 }
@@ -63,13 +65,16 @@ test "only what is old goes" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var d: Dev = .{ .a = std.testing.allocator, .io = io, .env = undefined, .root = "", .compiler = "", .home = "" };
-    for ([_]S{ "o/old", "o/new", "h" }) |dir| try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.createDirPath(io, "o/old");
     try tmp.dir.writeFile(io, .{ .sub_path = "o/old/f", .data = "x" });
-    var dir = try tmp.dir.openDir(io, "o/old", .{ .iterate = true });
-    defer dir.close(io);
-    const past: std.Io.Timestamp = .{ .nanoseconds = std.Io.Timestamp.now(io, .real).nanoseconds - 3600 * std.time.ns_per_s };
-    try tmp.dir.setTimestamps(io, "o/old", .{ .modify_timestamp = .{ .new = past }, .access_timestamp = .{ .new = past } });
-    try old(&d, tmp.dir, "o", 30);
+    const limit = (try tmp.dir.statFile(io, "o/old", .{})).mtime.nanoseconds + 1;
+    // Until the file system's clock has passed the limit.
+    while (true) {
+        try tmp.dir.createDirPath(io, "o/new");
+        if ((try tmp.dir.statFile(io, "o/new", .{})).mtime.nanoseconds >= limit) break;
+        try tmp.dir.deleteDir(io, "o/new");
+    }
+    try old(&d, tmp.dir, "o", .{ .nanoseconds = limit });
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "o/old", .{}));
     try tmp.dir.access(io, "o/new", .{});
 }

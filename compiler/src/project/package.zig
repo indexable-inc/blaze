@@ -209,6 +209,21 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
     };
 }
 
+/// Fetches what the plan of `dir` needs and is not here, each source checked against its checksum in the index.
+/// Call it only after a plan failed, so that a command with all of its sources stays offline.
+pub fn fetchMissing(a: A, io: std.Io, dir: S, o: graph.Options, w: *std.Io.Writer) !void {
+    const corpus = @import("../rust/package/corpus.zig");
+    while (true) {
+        var cache = try registry(a, io);
+        try std.Io.Dir.cwd().createDirPath(io, cache.src_dir);
+        try std.Io.Dir.cwd().createDirPath(io, cache.index_dir);
+        cache.online = general;
+        const missing = try graph.missingSources(a, &cache, dir, o);
+        if (missing.len == 0) return;
+        try corpus.install(a, io, try files.corpus(a), cache.src_dir, &cache, missing, w);
+    }
+}
+
 /// Published sources that were fetched before. Nothing here reaches the network.
 pub fn registry(a: A, io: std.Io) !graph.Cache {
     const home = try files.corpus(a);

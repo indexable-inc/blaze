@@ -1754,7 +1754,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     defer for (&queue.shared) |*s| if (s.*) |*source| source.close();
     try queue.assemblies(if (measurement) |m| m.coverage else null, false);
     if (measurement) |m| if (m.from == .crate) {
-        queue.open = true;
+        // Nobody uses a program, so what it lacks stays missing.
+        queue.open = !root.options.program;
         return queue.measure(m.backing, m.coverage, workers, root);
     };
     if (out.roots.len != 0) {
