@@ -33,6 +33,6 @@ Everything else of another package is written with the package: `window::Error`,
 ## The rest of a name
 
 A name does not begin with the name of its package: `tls::Error`, not `tls::TlsError`. This is advice and not an error, since a word can be
-needed: `path::Buf` is worse than `PathBuf`. The 173 names that do it were decided once, in the rewrite.
+needed: `path::Buf` is worse than `PathBuf`. The rewrite decides the 173 names that do it, once.
 
 Most repetition goes away without any name. A method needs none (`window.close()`), and neither does a value whose type is known (`.Hidden`).
