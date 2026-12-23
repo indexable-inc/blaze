@@ -124,6 +124,16 @@ fn buildBlaze(b: *std.Build) void {
     b.step("test-mcp", "Talk to blaze mcp as an agent does").dependOn(&talking.step);
     check.dependOn(&b.addExecutable(.{ .name = "mcp", .root_module = talk }).step);
 
+    // What "main works" means: works.yml runs it on main.
+    const works = b.createModule(.{ .root_source_file = b.path("tools/works/main.zig"), .target = b.graph.host });
+    const working = b.addRunArtifact(b.addExecutable(.{ .name = "works", .root_module = works }));
+    working.addArtifactArg(exe);
+    _ = working.addOutputDirectoryArg("works");
+    working.addDirectoryArg(b.path("."));
+    working.has_side_effects = true;
+    b.step("works", "Ask blaze for three cells, a program and a package of each kind").dependOn(&working.step);
+    check.dependOn(&b.addExecutable(.{ .name = "works", .root_module = works }).step);
+
     const dev_tests = devTool(b, target, &.{ dev_step, try_step, score_step, user_step, check });
     check.dependOn(dev_tests);
     // Fail on stale manifests and import violations before typechecking large roots.
@@ -160,7 +170,7 @@ fn buildBlaze(b: *std.Build) void {
     quick.dependOn(dev_tests);
     const gate = b.step("gate", "Everything that quick checks, and the correctness tests");
     gate.dependOn(quick);
-    quick.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/mcp"), b.path("tools/to_blaze"), b.path("tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("catalog.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
+    quick.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/mcp"), b.path("tools/works"), b.path("tools/to_blaze"), b.path("tools/dev"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("catalog.zig"), b.path("sources.zig"), b.path("test_runner.zig") } }).step);
     const systems = [_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
