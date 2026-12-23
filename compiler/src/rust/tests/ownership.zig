@@ -58,6 +58,24 @@ fn runPair(rows: *programs.Rows, comptime pair: Pair) void {
     }
 }
 
+test "rust.ownership an upstream generic copies a caller-defined type during instance flow" {
+    // A linear type in the dependency enables instance checks, as in bstd.
+    const library = base ++
+        \\#[blaze::linear] pub struct Token(pub i32);
+        \\pub fn copied<T: Duplicable>(value: &T) -> T { *value }
+    ;
+    const caller = imports ++
+        \\struct Id(i32);
+        \\impl Duplicable for Id {}
+        \\fn f() -> i32 {
+        \\    let Token(n) = Token(37);
+        \\    let id = Id(n);
+        \\    copied(&id).0
+        \\}
+    ;
+    try programs.expectAcross(library, caller ++ entry, .{ .rust2024, .rust2024 }, 37);
+}
+
 test "rust.ownership cart and a parser whose result survives the next call" {
     var rows: programs.Rows = .{};
     runPair(&rows, .{

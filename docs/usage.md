@@ -33,6 +33,36 @@ Each takes a folder or one `.rs` file in place of the current folder. When a pac
 check something, which it names. It never hands a build to cargo ([the rule](no-rustc.md)). An exit code of 2
 on code that rustc accepts is a bug: please open an [issue](https://github.com/indexable-inc/blaze/issues).
 
+## Export functions to WebAssembly
+
+Save this as `math.rs`.
+
+```rust
+pub fn add(a: u32, b: u32) -> u32 { a + b }
+pub fn scale(a: f64, factor: f64) -> f64 { a * factor }
+```
+
+```sh
+blaze build math.rs --target wasm32-unknown-unknown --export add --export scale -o math.wasm
+```
+
+Serve `math.wasm` next to your page. In a browser module, load it and call the functions by name.
+
+```js
+const bytes = await (await fetch("./math.wasm")).arrayBuffer()
+const { instance } = await WebAssembly.instantiate(bytes)
+console.log(instance.exports.add(17, 25))    // 42
+console.log(instance.exports.scale(28, 1.5)) // 42
+```
+
+Each `--export` selects a top-level function. The file needs no `main`. The module has no imports.
+Use `i32`, `u32`, `i64`, `u64`, `f32` or `f64` for arguments and results. JavaScript uses
+`BigInt` for 64-bit integers and `Number` for the other types. Use `>>> 0` to read a `u32`
+result as unsigned. Integer arithmetic uses release overflow rules.
+
+This target accepts one self-contained source file with straight-line scalar code and direct calls.
+Branches, loops, memory, host imports, packages and WASI are outside this subset.
+
 ## Run a program from GitHub
 
 ```sh
