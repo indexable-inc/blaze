@@ -2,7 +2,6 @@
 //! decides nothing, and the same input gives the same bytes on every machine.
 //!   release library PATCH OUT               the standard library's source that blaze fetches: Rust's, with PATCH
 //!   release zig OUT                         the Zig that blaze fetches, as its makers published it
-//!   release formula VERSION SUMS OUT        stamp the tap formula from a release manifest
 //!   release archive VERSION TRIPLE BIN OUT  blaze-vVERSION-TRIPLE.tar.gz, of the programs in BIN and the older compiler
 //!   release installed BLAZE VERSION DIR     uses an installed blaze as a new user does; DIR is for the packages
 //!   release rows BLAZE DIR                  fails when a row of src/cli/older.zig can go
@@ -175,6 +174,28 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
         return error.ChecksumMismatch;
     }
     try write(a, io, out, comptime pins.library.file(), packed_);
+}
+
+/// The checksum of the archive that `library` makes, from a patched library on this disk, without a download.
+fn librarySum(a: A, io: Io, from: S) !void {
+    // The archive says which files are executable, and Windows keeps no such bit.
+    if (@import("builtin").os.tag == .windows) return error.NoExecutableBit;
+    var files: Files = .empty;
+    var dir = try cwd().openDir(io, from, .{ .iterate = true });
+    defer dir.close(io);
+    const digest = std.mem.trim(u8, try dir.readFileAlloc(io, "DIGEST", a, .limited(256)), " \n");
+    if (!std.mem.eql(u8, digest, pins.library_digest)) return error.WrongLibrary;
+    var it = try dir.walk(a);
+    defer it.deinit();
+    while (try it.next(io)) |e| switch (e.kind) {
+        .directory => {},
+        .file => {
+            const mode = (try e.dir.statFile(io, e.basename, .{})).permissions.toMode();
+            try files.put(a, try a.dupe(u8, e.path), .{ .bytes = try e.dir.readFileAlloc(io, e.basename, a, .unlimited), .executable = mode & 0o100 != 0 });
+        },
+        else => return error.LinkInLibrary,
+    };
+    print("{s}\n", .{sha256(try pack(a, &files, "library"))});
 }
 
 fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
@@ -383,28 +404,21 @@ pub fn main(init: std.process.Init) !u8 {
     const rest = args[@min(2, args.len)..];
     if (std.mem.eql(u8, command, "library") and rest.len == 2) {
         try library(a, io, rest[0], rest[1]);
+    } else if (std.mem.eql(u8, command, "sum") and rest.len == 1) {
+        try librarySum(a, io, rest[0]);
     } else if (std.mem.eql(u8, command, "zig") and rest.len == 1) {
         inline for (pins.zigs) |zig| try write(a, io, rest[0], comptime zig.input.file(), try get(a, io, zig.source, zig.input.sha256));
     } else if (std.mem.eql(u8, command, "archive") and rest.len == 4) {
         try archive(a, io, rest[0], rest[1], rest[2], rest[3]);
-    } else if (std.mem.eql(u8, command, "formula") and rest.len == 3) {
-        const source = try cwd().readFileAlloc(io, "../Formula/blaze.rb", a, .limited(64 * 1024));
-        const sums = try cwd().readFileAlloc(io, rest[1], a, .limited(64 * 1024));
-        const formula = try @import("formula.zig").stamp(a, source, rest[0], sums);
-        try cwd().writeFile(io, .{ .sub_path = rest[2], .data = formula });
     } else if (std.mem.eql(u8, command, "installed") and rest.len == 3) {
         return installed(a, io, rest[0], rest[1], rest[2]);
     } else if (std.mem.eql(u8, command, "rows") and rest.len == 2) {
         return rows(a, io, rest[0], rest[1]);
     } else {
-        print("usage: release library PATCH OUT | zig OUT | archive VERSION TRIPLE BIN OUT | formula VERSION SUMS OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
+        print("usage: release library PATCH OUT | sum LIBRARY | zig OUT | archive VERSION TRIPLE BIN OUT | installed BLAZE VERSION DIR | rows BLAZE DIR\n", .{});
         return 2;
     }
     return 0;
-}
-
-test {
-    _ = @import("formula.zig");
 }
 
 test "release: standalone ELF requires exact exit, stdout and stderr" {

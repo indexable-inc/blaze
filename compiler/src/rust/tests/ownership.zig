@@ -426,7 +426,7 @@ test "rust.ownership f-string passes an expression to format" {
 test "rust.ownership a row is a promise, and without one the effects are inferred" {
     const src = struct {
         fn of(comptime written: []const u8) []const u8 {
-            return "fn g()->i32 { 37 } fn call(p: fn()->i32) -> i32" ++ written ++ " { p() } fn f()->i32 { call(g) }";
+            return "extern \"C\" fn g()->i32 { 37 } fn call(p: extern \"C\" fn()->i32) -> i32" ++ written ++ " { p() } fn f()->i32 { call(g) }";
         }
     };
     const Edition = rust.ids.Edition;
@@ -534,4 +534,122 @@ test "rust.ownership each refusal identifies the offending place" {
         .{ 597, "text", "struct Parser { text: &X } fn f()->i32 { let p; { let text = X(3); p = Parser { text: &text }; } p.text.0 }" },
     }) |case| rows.check(refused(case));
     try rows.end();
+}
+
+test "rust.ownership callback parameters accept captures, items and pointers" {
+    var rows: programs.Rows = .{};
+    inline for (.{
+        \\struct Row(i32);
+        \\impl Row { fn value(self)->i32 { self.0 } }
+        \\fn map<T,U>(x:&T, g:fn(&T)->U)->U { g(x) }
+        \\fn f()->i32 {
+        \\    let x = Row(5);
+        \\    let extra = 32i32;
+        \\    let p:fn(&Row)->i32 = Row::value;
+        \\    map(&x, |r| r.0 | extra) | map::<Row,i32>(&x, Row::value) | map(&x, p)
+        \\}
+        ,
+        \\struct Token(i32);
+        \\fn take(move t:Token)->i32 { t.0 }
+        \\fn once(move g:fn()->i32)->i32 { g() }
+        \\fn f()->i32 { let t = Token(37); let g = move || take(move t); once(move g) }
+        ,
+        \\fn twice(mut g:impl FnMut()->i32)->i32 { g() | g() }
+        \\fn f()->i32 {
+        \\    let mut n = 5i32;
+        \\    let mut next = || { n = n ^ 33; n };
+        \\    twice(mut next)
+        \\}
+        ,
+        \\fn run(g:fn()->i32)->i32 { g() }
+        \\fn f()->i32 { let p:fn()->i32 = ||37; let address:fn(&fn()->i32)->i32 = run; address(&p) }
+        ,
+        \\trait Apply { fn run(self, g:fn(i32)->i32)->i32; }
+        \\struct N(i32);
+        \\impl Apply for N { fn run(self, g:fn(i32)->i32)->i32 { g(self.0) } }
+        \\fn twice(x:i32, g:fn(i32)->i32)->i32 { g(g(x)) }
+        \\fn f()->i32 { let n = 32i32; N(5).run(|x| twice(x, |y| y | n)) }
+        ,
+    }) |src| rows.check(programs.expectAcross(base, imports ++ src ++ entry, .{ .rust2024, .blaze2027 }, 37));
+    try rows.end();
+}
+
+test "rust.ownership stored, mutable and foreign signatures stay pointers" {
+    try programs.expectAcross(base, imports ++
+        \\type P = fn()->i32;
+        \\struct Slot { p: fn()->i32 }
+        \\fn store(move p:P)->Slot { Slot { p } }
+        \\fn get(p:&fn()->i32)->fn()->i32 { *p }
+        \\fn optional(move p:Option<fn()->i32>)->Option<P> { p }
+        \\fn foreign(p:extern "C" fn()->i32)->extern "C" fn()->i32 { p }
+        \\fn unchecked(p:unsafe fn()->i32)->unsafe fn()->i32 { p }
+        \\extern "C" fn seven()->i32 { 33 }
+        \\fn ten()->i32 { 4 }
+        \\fn reset(mut p:fn()->i32) { p = ten; }
+        \\fn f()->i32 {
+        \\    let mut p:fn()->i32 = ||0;
+        \\    reset(mut p);
+        \\    let s = store(p);
+        \\    let a = match optional(Some(s.p)) { Some(g) => g(), None => 0 };
+        \\    a | get(&s.p)() | foreign(seven)() | unsafe(contract) { unchecked(ten)() }
+        \\}
+    ++ entry, .{ .rust2024, .blaze2027 }, 37);
+    try programs.expectAcross(base, imports ++
+        \\fn pass(p:fn()->i32)->fn()->i32 { p }
+        \\fn f()->i32 { let address:fn(fn()->i32)->fn()->i32 = pass; address(||37)() }
+    ++ entry, .{ .rust2024, .rust2021 }, 37);
+}
+
+test "rust.ownership callback errors name the bad result and the consumed callback" {
+    const traits =
+        \\#[lang="tuple_trait"] trait Tuple {}
+        \\#[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A:Tuple> {
+        \\    #[lang="fn_once_output"] type Output;
+        \\    fn call_once(move self, move args:A)->Self::Output;
+        \\}
+        \\#[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A:Tuple>:FnOnce<A> {}
+        \\#[lang="fn"] #[rustc_paren_sugar] trait Fn<A:Tuple>:FnMut<A> {}
+    ;
+    try refused(.{ 382, "g", traits ++ "fn twice(move g:fn()->i32)->i32 { g() | g() }" });
+    try refused(.{ 382, "g", traits ++ "fn once(move g:fn()->i32)->i32 { g() } fn again(move g:fn()->i32)->i32 { once(move g) | g() }" });
+    try refused(.{ 308, "wrong", traits ++ "fn run(g:fn(i32)->i32) {} fn f(){ let wrong = false; run(|x| wrong); }" });
+    const dyn = programs.items ++ traits ++ "trait Run { fn run(self, g:fn(i32)->i32); } fn f(x:&dyn Run) {}";
+    try std.testing.expectEqualStrings("E0038 callback", (try @import("solve.zig").itemsIn(.blaze2027, dyn)) orelse return error.Accepted);
+}
+
+test "rust.ownership a callback row checks the closure even without a row on the caller" {
+    inline for (.{
+        "fn run(g:pure fn()->i32)->i32 { g() } ",
+        "fn run(g:fn()->i32 / {})->i32 { 37 } ",
+    }) |run| {
+        const source = imports ++ run;
+        try programs.expectAcross(base, source ++ "fn f()->i32 { let x = 37; run(||x) }" ++ entry, .{ .rust2024, .blaze2027 }, 37);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var session = try rust.session.Session.init(a, &.{});
+        var product: rust.mono.Product = .{};
+        const dep = try rust.compile.add(&session, base, &product, .rust2024, &.{});
+        const bad = source ++ "fn spin()->i32 { loop {} } fn f()->i32 { let x = true; run(||if x { spin() } else { 37 }) }" ++ entry;
+        try std.testing.expectError(error.EffectViolation, rust.compile.onTop(a, &session, bad, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }}));
+    }
+}
+
+test "rust.ownership a specialized callback has no indirect call after optimization" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try rust.session.Session.init(a, &.{});
+    var product: rust.mono.Product = .{};
+    const dep = try rust.compile.add(&session, base, &product, .rust2024, &.{});
+    const source = imports ++
+        \\fn apply(g:fn(i32)->i32)->i32 { g(5) }
+        \\#[unsafe(no_mangle)] pub extern "C" fn probe(x:i32)->i32 { apply(|y| y|x) }
+        \\fn f()->i32 { probe(32) }
+    ++ entry;
+    try rust.compile.onTop(a, &session, source, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
+    _ = try @import("../../ir/opt.zig").optimizeModule(a, &product.module);
+    for (product.module.functions.items) |func| {
+        for (func.insts.items(.op)) |op| try std.testing.expect(op != .call_indirect);
+    }
 }

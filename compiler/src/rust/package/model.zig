@@ -2,6 +2,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 pub const S = []const u8;
 pub const Edition = @import("../ids.zig").Edition;
+pub const Patch = struct {
+    package: S,
+    source: union(enum) { path: S, git },
+};
 pub const Dep = struct {
     name: S,
     package: S,
