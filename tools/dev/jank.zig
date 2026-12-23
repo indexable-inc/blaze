@@ -10,7 +10,7 @@ const S = []const u8;
 
 pub const usage =
     \\dev jank [--all] [--rust] [--history] [DIR...]    First 10 per kind or all. Default: compiler/src and tools/dev.
-    \\                              --rust: Rust only, default crates. Directories: Zig and Rust separately. Skips test_data subtrees.
+    \\                              --rust: Rust only, default crates. Directories: Zig and Rust separately. Skips caches and test_data.
     \\                              --history: files edited together in >=4 and >=50% of their small commits (last 250).
     \\                              Bodies of 40+ tokens, names normalized. Blocks: 60+ consecutive tokens, sampled by winnowing.
     \\                              Similar: >=70% Jaccard on >=32 distinct five-token windows with local names.
@@ -146,9 +146,33 @@ fn scan(d: *r.Dev, paths: []const S, comptime is_rs: bool, limit: usize) !bool {
 }
 
 fn skip(name: S) bool {
-    for ([_]S{ ".git", ".zig-cache", "zig-out", "node_modules", "test_data" }) |dir|
+    for ([_]S{ ".git", ".zig-cache", "zig-cache", "zig-out", "node_modules", "test_data" }) |dir|
         if (r.eql(name, dir)) return true;
     return false;
+}
+
+// Cargo target paths are configurable. Source modules can also be named target.
+fn cached(dir: std.Io.Dir, io: std.Io, path: S) !bool {
+    const signature = "Signature: 8a477f597d28d172789f06886806bc55";
+    var buf: [signature.len]u8 = undefined;
+    const prefix = dir.readFile(io, path, &buf) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return r.eql(prefix, signature);
+}
+
+test "jank skips marked caches and retains ordinary target modules" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const tag = "CACHEDIR.TAG";
+    try t.expect(!skip("target"));
+    try t.expect(!try cached(tmp.dir, t.io, tag));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = tag, .data = "other" });
+    try t.expect(!try cached(tmp.dir, t.io, tag));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = tag, .data = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo" });
+    try t.expect(try cached(tmp.dir, t.io, tag));
 }
 
 pub fn run(d: *r.Dev, args: []const S) !r.Exit {
@@ -167,7 +191,10 @@ pub fn run(d: *r.Dev, args: []const S) !r.Exit {
         var walk = try dir.walkSelectively(d.a);
         defer walk.deinit();
         while (try walk.next(d.io)) |entry| {
-            if (entry.kind == .directory and !skip(entry.basename)) try walk.enter(d.io, entry);
+            if (entry.kind == .directory and !skip(entry.basename)) {
+                const tag = try d.path(&.{ entry.basename, "CACHEDIR.TAG" });
+                if (!try cached(entry.dir, d.io, tag)) try walk.enter(d.io, entry);
+            }
             if (entry.kind != .file) continue;
             if (!std.mem.endsWith(u8, entry.path, ".rs") and (rust_only or !std.mem.endsWith(u8, entry.path, ".zig"))) continue;
             try paths.append(d.a, if (r.eql(root, ".")) try d.a.dupe(u8, entry.path) else try d.path(&.{ root, entry.path }));

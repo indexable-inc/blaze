@@ -178,8 +178,9 @@ test "rust.body modes calls keep the rules of the calling edition" {
         .{ "fn f(x:&Row){see(x)}", null, null },
         .{ "fn f(x:&mut Row){write(x)}", .unmarked_change, null },
         .{ "fn f(){let x=Row(0); let g=|v:&Row|{}; g(x)}", null, .mismatched_types },
-        .{ "fn f(g:fn(&Row)){let x=Row(0); g(x)}", null, .mismatched_types },
-        .{ "fn f(g:fn(Row)){let x=Row(0); g(x)}", .unmarked_keep, null },
+        // A bare fn parameter in Blaze 2027 would test a generic callback.
+        .{ "fn f(){let g:fn(&Row)=see; let x=Row(0); g(x)}", null, .mismatched_types },
+        .{ "fn f(){let g:fn(Row)=|_|{}; let x=Row(0); g(x)}", .unmarked_keep, null },
         .{ "fn f(){let x=Row(0); let _=Wrapper(x);} struct Wrapper(Row);", null, null },
         .{ "fn f(x:&str){sized(x)}", null, .unsatisfied_bound },
         .{ "fn f(x:&str){any(x)}", null, null },
