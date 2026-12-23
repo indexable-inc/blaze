@@ -454,7 +454,12 @@ pub fn Database(comptime Names: type) type {
                 return (try cache.ask(q, d, .param, @import("generics.zig").param)).*;
             }
             pub fn predicates(q: *Q, d: Def) Error![]const ty.Pred {
-                return (try cache.ask(q, d, .predicates, @import("bounds.zig").predicates)).*;
+                return (try cache.ask(q, d, .predicates, @import("bounds.zig").predicates)).all;
+            }
+            pub fn predicateOrigin(q: *Q, d: Def, pred: ty.Pred) Error!?Def {
+                const set = try cache.ask(q, d, .predicates, @import("bounds.zig").predicates);
+                for (set.all[set.all.len - set.origins.len ..], set.origins) |p, origin| if (p == pred) return origin;
+                return null;
             }
             pub fn superPredicates(q: *Q, d: Def) Error![]const ty.Pred {
                 return (try cache.ask(q, d, .superPredicates, @import("bounds.zig").superPredicates)).*;
@@ -599,6 +604,15 @@ pub fn Database(comptime Names: type) type {
             pub fn enables(q: *Q, user: Def, feature: []const u8) A.Error!bool {
                 q.read(.{ .crate = user.crate, .index = 0 }, .shell);
                 return q.db.crates[user.crate].enables(try q.symbol(feature));
+            }
+            /// The receiving crate decides, even when a macro wrote the header.
+            pub fn anonParams(q: *Q, user: Def) A.Error!bool {
+                const c = q.db.crates[user.crate];
+                const edition = if (comptime @hasField(Names, "options")) c.options.edition else c.source.tokens.edition;
+                return edition == .blaze2027 or try q.enables(user, "blaze_anon_params");
+            }
+            pub fn impliedBounds(q: *Q, user: Def) A.Error!bool {
+                return try q.anonParams(user) or try q.enables(user, "blaze_implied_bounds");
             }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);
