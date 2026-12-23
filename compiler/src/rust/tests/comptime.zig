@@ -181,6 +181,24 @@ test "rust.ext_comptime refuses by name and names the field" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.ext_comptime Rust 2024 inline domains need no imports" {
+    const items =
+        \\fn count<E: Enum, T: Struct>() -> i32 {
+        \\    let mut n = 0;
+        \\    inline for _ in variants::<E>() { n += 1; }
+        \\    inline for v in variants::<E>() { if v.index == 0 { let _ = v.name; } }
+        \\    inline for f in fields::<T>() { let _ = f.offset; }
+        \\    n
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: mono.Product = .{};
+    errdefer std.debug.print("fault {?s}\n", .{out.fault});
+    try rust.compile.singleEdition(a, try source(a, items, "count::<Shape, P>()"), null, &out, .rust2024);
+}
+
 test "rust.ext_comptime generic variants expand per enum and return static names" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const items =

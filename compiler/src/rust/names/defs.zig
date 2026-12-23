@@ -16,7 +16,7 @@ pub const Source = struct {
     from: union(enum) { file: []const u8, call: Place },
 };
 
-/// Only the bare, zero-argument domain in a Blaze inline loop is special.
+/// Only the bare, zero-argument domain in an inline loop is special.
 /// Its type argument still resolves in the enclosing lexical scope.
 pub const Reflection = struct {
     kind: enum { variants, fields },
@@ -33,7 +33,7 @@ pub const Reflection = struct {
         if (p.global != .no or p.qself != .none or p.segments.len != 1) return null;
         const seg = t.list(p.segments)[0];
         const tok = @backingInt(t.token(seg));
-        if (!src.tokens.editionAt(tok).isBlaze()) return null;
+        if (!@import("../edition.zig").enabled(.reflection, src.tokens.editionAt(tok))) return null;
         const args = t.as(.segment, seg).args;
         if (args == .none or t.tag(args) != .angle_args) return null;
         const word = symbols.get(src.tokens.text.at(tok));
