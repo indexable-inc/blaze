@@ -27,10 +27,6 @@ const CONTROL_SEEDS: u32 = 256;
 /// end them.
 const BUDGET: Duration = Duration::from_secs(3600);
 
-fn world(seed: u64) -> Io {
-    Io::sim(seed)
-}
-
 /// The root context of `io`.
 fn root(io: &Io) -> Cx {
     io.cx(BUDGET, TASK_FRAME).expect("a test's root frame is made")

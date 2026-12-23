@@ -87,7 +87,7 @@ fn agrees(cx: &Cx, kv: &Kv<ReadWrite>, model: &BTreeMap<usize, Vec<u8>>, at: usi
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let (io, fs) = blaze_runtime::test::disk(plan.seed, Some(plan.latency_us));
-    with fs = fs { exercise(plan, plant, &io) }
+    with fs = &fs { exercise(plan, plant, &io) }
 }
 
 fn exercise(plan: &Plan, plant: Plant, io: &Io) -> Result<(), Broke> using fs: &Fs {
