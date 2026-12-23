@@ -27,7 +27,7 @@ pub trait State: Copy {
 #[derive(Clone, Copy, Debug)]
 pub enum Error<S: State> {
     Rejected(S::Error), TraceFull, JournalFull, Missing, Dependent(usize),
-    WrongName, Exhausted, Delivery,
+    WrongName, Exhausted, Delivery, Allocation(own::AllocFailure),
 }
 
 pub type Body<S, const N: usize> = pure fn(&mut Tx<S, N>, <S as State>::Input) -> Result<(), Error<S>>;
@@ -53,7 +53,7 @@ enum Step<S: State> {
     Saw(Read<S>),
     Failed(S::Key, Option<S::Value>),
     Write(S::Key, Option<S::Value>, Option<S::Value>),
-    Join(S::Key, Option<S::Value>, S::Value, pure fn(Option<S::Value>, S::Value) -> S::Value),
+    Join(S::Key, Option<S::Value>, S::Value, Combine<S::Value>),
     Send(S::Mail),
     Save, Restore, Keep,
 }
@@ -127,7 +127,13 @@ impl<S: State, const N: usize> Tx<S,N> {
     pub fn merge(&mut self, key: S::Key, delta: S::Value) -> Result<(), Error<S>>
     where S::Value: converge::Merge {
         let old = self.trace.state.get(key);
-        let value = join(old, delta);
+        let value = match join(old, delta) {
+            Ok(value) => value,
+            Err(e) => {
+                self.push(Step::Failed(key, old))?;
+                return Err(Error::Allocation(e));
+            }
+        };
         self.put(key, Some(value))?;
         self.trace.steps[self.trace.len - 1] = Some(Step::Join(key, old, delta, join::<S::Value>));
         Ok(())
@@ -174,7 +180,8 @@ impl<S: State, const N: usize> Trace<S,N> {
                 Step::Join(k, previous, delta, combine) => {
                     let old = state.get(k);
                     if previous.is_some() && old.is_none() { return Err(Read::Key(k, previous)); }
-                    if state.put(k, Some(combine(old, delta))).is_err() {
+                    let value = combine(old, delta).map_err(|_| Read::Key(k, previous))?;
+                    if state.put(k, Some(value)).is_err() {
                         return Err(Read::Key(k, previous));
                     }
                     *event = Step::Join(k, old, delta, combine);
@@ -200,13 +207,12 @@ impl<S: State, const N: usize> Trace<S,N> {
     }
 }
 
-pure fn join<V: Copy + converge::Merge>(old: Option<V>, delta: V) -> V {
+type Combine<V> = pure fn(Option<V>, V) -> Result<V, own::AllocFailure>;
+
+pure fn join<V: Copy + converge::Merge>(old: Option<V>, delta: V) -> Result<V, own::AllocFailure> {
     match old {
-        Some(mut value) => {
-            converge::Merge::merge(&mut value, &delta);
-            value
-        }
-        None => delta,
+        Some(value) => converge::Merge::joined(&value, &delta),
+        None => Ok(delta),
     }
 }
 
