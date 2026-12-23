@@ -363,7 +363,10 @@ const Walk = struct {
         }
         var verdict: Verdict = .now;
         var m = try attrs.readIn(c, p, attrs_list, ctx.scope, &verdict, last) orelse switch (verdict) {
-            .now => return c.inactive.put(c.a, p, {}),
+            .now => {
+                if (c.options.again) try c.left.append(c.a, p);
+                return c.inactive.put(c.a, p, {});
+            },
             .wait => |g| {
                 try w.guarded.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
                 c.current.end += 1;

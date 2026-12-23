@@ -86,7 +86,8 @@ fn plain(c: *const Crate, at: Place) bool {
     return false;
 }
 
-/// A function that stands in a file itself, and its braces there.
+/// A function that stands in a file itself, and its braces there. Or an item without a definition, which its attributes
+/// left out: nobody reads what is in its braces, but it has to parse.
 const Body = struct { def: Def, node: tree.Index, open: u32, close: u32 };
 
 /// Those that are in no other one, by their place.
@@ -110,6 +111,19 @@ fn bodies(a: A, c: *const Crate, b: ids.Buffer) ![]const Body {
         if (v.tokens.tags[open] != .l_brace) continue;
         try out.append(a, .{ .def = d, .node = n, .open = open, .close = v.mate(open) });
     }
+    for (c.left.items) |p| if (p.buffer == b) {
+        var open = @backingInt(t.token(p.node));
+        switch (t.get(p.node)) {
+            .item_fn => |x| if (x.body == .none or t.tag(x.body) != .block) continue else {
+                open = @backingInt(t.token(x.body));
+            },
+            .item_mod => |x| if (x.inline_ != .inline_) continue,
+            .item_impl, .item_trait => {},
+            else => continue,
+        }
+        while (v.tokens.tags[open] != .l_brace) open += 1;
+        try out.append(a, .{ .def = .none, .node = p.node, .open = open, .close = v.mate(open) });
+    };
     std.mem.sort(Body, out.items, {}, struct {
         fn before(_: void, x: Body, y: Body) bool {
             return x.open < y.open;
@@ -275,6 +289,11 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         const now_text: Text = try .of(keep, text.file, file.src);
         const edits = try renumbered(a, c, file.buffer, new, now_text, list, try compare(a, old, new, file.src, list, try slots(a, c, file.buffer), &now));
         if (c.provided.count() != 0 and docs(&new.tokens, file.src, now.items) != text.docs) return error.NotSpliced;
+        for (edits) |x| if (x.new == null and x.of.def == Def.none) {
+            const again = try @import("../syntax/parse.zig").parseFull(a, &new.tokens);
+            if (again.tree.errors.items.len != 0) return error.NotSpliced;
+            break;
+        };
         for (edits) |x| if (x.new) |f| {
             if (written.has(f.name)) return error.NotSpliced;
             try names.put(a, f.name, {});
@@ -334,7 +353,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     for (changed, works) |file, w| {
         var start = w.start;
         for (w.edits) |x| {
-            if (x.new == null) {
+            if (x.new == null and x.of.def != Def.none) {
                 const old_ones = try replace(keep, a, c, file.buffer, x.of, start, file.src, &added);
                 for (old_ones.nested, 0..) |of, i| try (if (old_ones.taken.isSet(i)) &nested else &gone).append(keep, of);
                 try functions.append(keep, x.of.def);

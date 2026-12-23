@@ -205,6 +205,8 @@ pub const Crate = struct {
     /// What `sites` is to a definition, for each item that has none, and for the end of each module that is no block and of each impl.
     /// Only for a crate that `options.again` keeps.
     stops: Map(Place, Snapshot) = .empty,
+    /// The items that their attributes left out, so that nobody read them. For a crate that is read `again`.
+    left: List(Place) = .empty,
     ends: Map(Def, Snapshot) = .empty,
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
