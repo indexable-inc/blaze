@@ -234,3 +234,38 @@ pub fn redirect(out: *ssa.Function, k: Outputs, setup: u32, cur_block: u32, acc:
         }
     }
 }
+
+test "embedded counted loop guards values passed to calls after exit" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "count", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const header = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(1, entry, zero);
+    try b.jump(header);
+    b.switchToBlock(header);
+    const i = try b.readVar(0, header);
+    const sum = try b.readVar(1, header);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+    b.switchToBlock(body);
+    try b.writeVar(1, body, try b.add(sum, i));
+    try b.writeVar(0, body, try b.add(i, one));
+    try b.jump(header);
+    b.switchToBlock(exit);
+    try b.ret(try b.call(0, .u64, &.{ sum, i }));
+    var f = try b.finish();
+    defer f.deinit(a);
+    var facts = try Facts.init(a, &f);
+    defer facts.deinit(a);
+    const loop = counted(&f, header, &facts.doms, facts.defs) orelse return error.MissingLoop;
+    try std.testing.expect(!loop.hasExternalUse(&f));
+    f.call_args.items[0] = f.terminator(header).lhs;
+    try std.testing.expect(loop.hasExternalUse(&f));
+}
