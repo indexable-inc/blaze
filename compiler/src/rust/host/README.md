@@ -141,8 +141,14 @@ The digest of Zig and its library is part of the tool set and of each script's i
 Trap: clang stats the files behind its stdout and stderr, so give a guest pipes. A file outside its
 grants fails every compile without a message.
 
-`pkg-config` (`libraries.zig`) knows the libraries of the tool set, none so far, and never the machine's.
-A script that fails after it heard that one is missing is refused with `MissingSystemLibrary` and its name.
+`pkg-config` (`libraries.zig`) knows the libraries of the tool set, none so far, and on Linux then the machine's: the
+driver reads the `.pc` files of pkg-config's default search path, never `PKG_CONFIG_PATH`. The script's `.asked` record
+holds the digest of each `.pc` that it asked for, also of one that was not there, so installing, removing or updating
+a library runs it again. After such an answer, the C compiler (not the script) may read the answer's `-I` directories
+and, after Zig's own headers, `/usr/include` (`-idirafter`, as with the Apple SDK). A program links what the script
+names by its `DT_SONAME` (`project/sonames.zig`).
+A script that fails after it heard that one is missing is refused with `MissingSystemLibrary` and its name; that
+refusal is not stored, because the library can be installed.
 If the script reads `DOCS_RS`, it first gets a second run with that variable, and `Cache.output` keeps what
 it says as an output for checking only: `Output.without` names the libraries, also in every script above.
 - it is never the script's own output. That has another key, and it comes first when the library is there.

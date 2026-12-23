@@ -96,6 +96,11 @@ pub const Records = struct {
         try r.write(try std.mem.concat(a, u8, &.{ "apple-sdk-", std.fmt.bytesToHex(asked.answer, .lower)[0..16] }), try std.fmt.allocPrint(a, "{s} {s}\n", .{ version, build }));
     }
 
+    /// Which library of this machine a question names, so that `current` can read it again.
+    pub fn library(r: Records, a: A, asked: Asked, name: S) !void {
+        try r.write(try std.mem.concat(a, u8, &.{ &std.fmt.bytesToHex(asked.question, .lower), ".library" }), name);
+    }
+
     /// Whether the questions would be answered now as they were.
     pub fn same(r: Records, a: A, list: []const Asked) !bool {
         for (list) |old| if (!std.mem.eql(u8, &try r.current(a, old.question), &old.answer)) return false;
@@ -106,6 +111,10 @@ pub const Records = struct {
     fn current(r: Records, a: A, question: Digest) !Digest {
         if (std.mem.eql(u8, &question, &apple_sdk.question)) return apple_sdk.asked(try apple_sdk.installed(a, r.io)).answer;
         const name = std.fmt.bytesToHex(question, .lower);
+        if (r.dir.readFileAlloc(r.io, try std.mem.concat(a, u8, &.{ &name, ".library" }), a, .limited(4096))) |pc| {
+            const libraries = @import("libraries.zig");
+            return (try libraries.machine(a, r.io, &libraries.places, pc)).digest;
+        } else |err| if (err != error.FileNotFound) return err;
         if (r.stored(a, &name)) |given| return given.digest() else |err| if (err != error.FileNotFound) return err;
         const text = try r.dir.readFileAlloc(r.io, try std.mem.concat(a, u8, &.{ &name, ".json" }), a, .limited(32 << 20));
         const q = std.json.parseFromSliceLeaky(Question, a, text, .{}) catch return error.CorruptProbeRecord;

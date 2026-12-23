@@ -73,6 +73,10 @@ pub const Broker = struct {
     finder: ?apple_sdk.Finder = null,
     /// The system libraries that it wanted and that are not here, each once. Read it after `finish`.
     missing: std.ArrayList(S) = .empty,
+    /// Whether `pkg-config` answered with a library of this machine, and the `-I` directories of its answers: the C
+    /// compiler may then read them and the system's headers. The script itself never reads them.
+    headers: bool = false,
+    includes: std.ArrayList(S) = .empty,
     /// One for a request, one for what outlives it. The runner's own allocator belongs to another thread.
     kept: std.heap.ArenaAllocator,
     arena: std.heap.ArenaAllocator,
@@ -213,6 +217,10 @@ pub const Broker = struct {
         const sdk = try b.apple(a, request.cwd, command, why);
         const ran = if (sdk) |one|
             try b.run(a, request.cwd, try std.mem.concat(a, S, &.{ command, &try one.flags(a) }), &.{one.dir})
+        else if (b.headers and (std.mem.eql(u8, command[0], "cc") or std.mem.eql(u8, command[0], "c++")))
+            // After a library of this machine, a compiler reads its headers, and those of the system after Zig's, as
+            // with the SDK. `ar` would take `-idirafter` for its letters.
+            try b.run(a, request.cwd, try std.mem.concat(a, S, &.{ command, &.{ "-idirafter", libraries.include[0], "-idirafter", libraries.include[1] } }), try std.mem.concat(a, S, &.{ &libraries.include, b.includes.items }))
         else
             try b.run(a, request.cwd, command, &.{});
         try b.log.writer.print("+ {s} {f}\n{s}", .{ request.program, std.json.fmt(request.args, .{}), ran.stderr });
@@ -276,7 +284,32 @@ pub const Broker = struct {
     }
 
     fn library(b: *Broker, a: A, name: S, args: []const S) !S {
-        const text = switch (try libraries.answer(a, b.o.tools.libraries, args)) {
+        const keep = b.kept.allocator();
+        var have: std.ArrayList(libraries.Library) = .empty;
+        try have.appendSlice(a, b.o.tools.libraries);
+        // What the tool set lacks, this machine may have: each name that the script asked for is in its record.
+        if (@import("builtin").os.tag == .linux) if (try libraries.answer(a, have.items, args) == .missing) {
+            for (try libraries.asks(a, args)) |want| {
+                const found = try libraries.machine(keep, b.io, &libraries.places, want);
+                const asked = libraries.asked(want, found);
+                for (b.asked.items) |old| {
+                    if (std.meta.eql(old, asked)) break;
+                } else {
+                    try b.asked.append(keep, asked);
+                    if (b.o.probes) |records| try records.library(a, asked, want);
+                }
+                const lib = found.library orelse continue;
+                try have.append(a, lib);
+                b.headers = true;
+                var flags = std.mem.tokenizeAny(u8, lib.cflags, " \t");
+                // A grant is canonical and there.
+                while (flags.next()) |flag| if (std.mem.startsWith(u8, flag, "-I")) {
+                    const dir = flag[2..];
+                    if (std.mem.eql(u8, dir, Dir.cwd().realPathFileAlloc(b.io, dir, a) catch continue)) try b.includes.append(keep, dir);
+                };
+            }
+        };
+        const text = switch (try libraries.answer(a, have.items, args)) {
             .stdout => |text| {
                 try b.write(a, name, ".out", text);
                 return "0";
