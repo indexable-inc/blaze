@@ -10,7 +10,7 @@ const Literal = @import("../types/query.zig").Literal;
 pub fn scalar(ts: ty.Types, input: T, value: Literal) !g.Operand {
     return .{ .constant = .{ .ty = input, .value = switch (value) {
         .text => |text| .{ .bytes = .{ .text = text, .kind = .str } },
-        .number => |bits| .{ .term = try ts.make(.{ .ct_int = .{ .ty = input, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } }) },
+        .number => |bits| .{ .term = try g.integerTerm(ts, input, bits) },
     } } };
 }
 

@@ -1,0 +1,527 @@
+//! Zero-alloc typed linear filesystem requests (`blaze_core::request`), typestate handles
+//! (`blaze_core::handle`), and verified `#![blaze::sans_io]` filesystem machines
+//! (`AtomicPublishMachine`).
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
+#![feature(
+    allocator_ext,
+    atomic_internals,
+    auto_traits,
+    coerce_unsized,
+    const_cmp,
+    const_trait_impl,
+    contracts,
+    core_intrinsics,
+    custom_inner_attributes,
+    default_field_values,
+    fn_static,
+    freeze,
+    generic_atomic,
+    intrinsics,
+    macro_attr,
+    marker_trait_attr,
+    negative_impls,
+    portable_simd,
+    register_tool,
+    rustc_attrs,
+    specialization,
+    thread_local,
+    type_info,
+    unsize
+)]
+#![allow(
+    internal_features,
+    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
+              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
+              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
+              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
+              reflection's compile-time-only functions and so is compile-time-only itself"
+)]
+#![allow(
+    incomplete_features,
+    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
+              builders read"
+)]
+#![register_tool(blaze)]
+
+#![blaze::sans_io]
+
+use core::fmt;
+
+use blaze_core::FileName;
+use blaze_machine::{
+    CancelAction, CancelReason, EdgeKind, GraphEdge, HandleOp, HandleSlot, Machine, MachineGraph,
+    StateId, StateNode, Stopped, Turn,
+};
+use blaze_own::Share as _;
+
+use blaze_core::handle::{Dir, File, ReadWrite, Unflushed};
+use blaze_core::request::{
+    ByteOffset, DmaBuf, FlushedProof, FsAnswer, FsError, FsRequest, LockOutcome, OpenOpts,
+    RenameFlushedOpts, WriteFromOpts,
+};
+
+/// Options for [`AtomicPublishMachine::new`].
+#[blaze::args]
+pub struct AtomicPublishOpts<'io, 'a> {
+    pub dir: Dir<'io, ReadWrite>,
+    pub tmp: FileName,
+    pub target: FileName,
+    pub buf: DmaBuf<'a>,
+}
+
+/// Typed failure returned by [`AtomicPublishMachine`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AtomicPublishError {
+    /// An underlying filesystem step failed (any open temporary file handle was closed first).
+    Fs(FsError),
+    /// Publish was cancelled or exceeded its deadline and finished bounded cleanup (`Close` +
+    /// `Remove`).
+    Stopped(CancelReason),
+    /// Machine was driven in an invalid state or received an answer for another state.
+    InvalidState,
+}
+
+impl fmt::Display for AtomicPublishError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AtomicPublishError::Fs(err) => write!(f, "atomic publish failed: {err}"),
+            AtomicPublishError::Stopped(reason) => {
+                write!(f, "atomic publish stopped ({reason:?}) after cleanup")
+            }
+            AtomicPublishError::InvalidState => {
+                f.write_str("atomic publish machine received an unexpected state transition")
+            }
+        }
+    }
+}
+
+impl core::error::Error for AtomicPublishError {}
+
+enum AtomicPublishState<'io, 'a> {
+    Start {
+        dir: Dir<'io, ReadWrite>,
+        tmp: FileName,
+        target: FileName,
+        buf: DmaBuf<'a>,
+    },
+    Opening {
+        dir: Dir<'io, ReadWrite>,
+        tmp: FileName,
+        target: FileName,
+        buf: DmaBuf<'a>,
+    },
+    Writing {
+        dir: Dir<'io, ReadWrite>,
+        tmp: FileName,
+        target: FileName,
+        file: File<'io, Unflushed>,
+    },
+    Flushing {
+        dir: Dir<'io, ReadWrite>,
+        tmp: FileName,
+        target: FileName,
+    },
+    ClosingBeforeRename {
+        dir: Dir<'io, ReadWrite>,
+        tmp: FileName,
+        target: FileName,
+        proof: FlushedProof,
+    },
+    Renaming {
+        dir: Dir<'io, ReadWrite>,
+    },
+    SyncingDir,
+    ClosingToCleanup {
+        dir: Dir<'io, ReadWrite>,
+        tmp: FileName,
+        err: AtomicPublishError,
+    },
+    RemovingTmp {
+        err: AtomicPublishError,
+    },
+    ClosingUnexpected {
+        extra: Option<FsRequest<'io, 'a>>,
+    },
+}
+
+fn cleanup_unexpected_fs_answer<'io, 'a>(answer: FsAnswer<'io, 'a, '_>) -> Option<FsRequest<'io, 'a>> {
+    match answer {
+        FsAnswer::OpenedWrite(Ok(file)) => Some(FsRequest::Close(file.close())),
+        FsAnswer::OpenedRead(Ok(file)) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Flushed(Ok((file, _))) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Flushed(Err((file, _))) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Locked(Ok(LockOutcome::Acquired(lock))) => Some(FsRequest::Unlock(lock.unlock())),
+        FsAnswer::ReadInto(Ok(filled)) | FsAnswer::ReadAll(Ok(filled)) => {
+            filled.buf.release();
+            None
+        }
+        FsAnswer::ReadInto(Err(be))
+        | FsAnswer::ReadAll(Err(be))
+        | FsAnswer::Written(Err(be))
+        | FsAnswer::WrittenDurable(Err(be)) => {
+            be.buf.release();
+            None
+        }
+        FsAnswer::Written(Ok(buf)) | FsAnswer::WrittenDurable(Ok(buf)) => {
+            buf.release();
+            None
+        }
+        FsAnswer::OpenedWrite(Err(_))
+        | FsAnswer::OpenedRead(Err(_))
+        | FsAnswer::Closed(_)
+        | FsAnswer::Read(_)
+        | FsAnswer::Renamed(_)
+        | FsAnswer::SyncedDir(_)
+        | FsAnswer::Stat(_)
+        | FsAnswer::Listed(_)
+        | FsAnswer::Removed(_)
+        | FsAnswer::MadeDir(_)
+        | FsAnswer::RemovedDir(_)
+        | FsAnswer::Truncated(_)
+        | FsAnswer::Locked(Ok(LockOutcome::Contended))
+        | FsAnswer::Locked(Err(_))
+        | FsAnswer::Unlocked(_)
+        | FsAnswer::CopiedData(_) => None,
+    }
+}
+
+/// Explicit sans-IO [`Machine`] that durably publishes bytes to a target path via:
+/// `OpenWrite(tmp) -> WriteFrom(tmp, buf) -> Flush(tmp) -> Close(tmp) -> RenameFlushed(tmp -> target) -> SyncDir`.
+///
+/// Closes its linear [`File`] and removes `tmp` on every write/flush error path, and implements
+/// bounded `on_cancel` cleanup (`Close` -> `Remove(tmp)`). Its state graph is returned by
+/// [`atomic_publish_graph`] and verified by [`blaze_machine::verify_graph`].
+pub struct AtomicPublishMachine<'io, 'a>(AtomicPublishState<'io, 'a>);
+
+impl<'io, 'a> AtomicPublishMachine<'io, 'a> {
+    /// Creates a new durable atomic-publish machine ready to be driven by `Cx::drive_machine` or
+    /// `blaze_machine::drive`.
+    #[inline]
+    pub fn new(opts: AtomicPublishOpts<'io, 'a>) -> Self {
+        Self(AtomicPublishState::Start {
+            dir: opts.dir,
+            tmp: opts.tmp,
+            target: opts.target,
+            buf: opts.buf,
+        })
+    }
+}
+
+impl<'io, 'a> Machine for AtomicPublishMachine<'io, 'a> {
+    type Req = FsRequest<'io, 'a>;
+    type Out = ();
+    type Err = AtomicPublishError;
+
+    fn start(self, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        match self.0 {
+            AtomicPublishState::Start { dir, tmp, target, buf } => {
+                let req = dir.open_write(OpenOpts {
+                    path: tmp.share(),
+                    create: true,
+                    truncate: true,
+                });
+                Turn::Ask {
+                    request: FsRequest::OpenWrite(req),
+                    next: Self(AtomicPublishState::Opening { dir, tmp, target, buf }),
+                }
+            }
+            AtomicPublishState::Opening { buf, .. } => {
+                buf.release();
+                Turn::Fail(AtomicPublishError::InvalidState)
+            }
+            AtomicPublishState::Writing { file, .. } => Turn::Ask {
+                request: FsRequest::Close(file.close()),
+                next: Self(AtomicPublishState::ClosingUnexpected { extra: None }),
+            },
+            AtomicPublishState::ClosingUnexpected { extra: Some(req) } => Turn::Ask {
+                request: req,
+                next: Self(AtomicPublishState::ClosingUnexpected { extra: None }),
+            },
+            AtomicPublishState::Flushing { .. }
+            | AtomicPublishState::ClosingBeforeRename { .. }
+            | AtomicPublishState::Renaming { .. }
+            | AtomicPublishState::SyncingDir
+            | AtomicPublishState::ClosingToCleanup { .. }
+            | AtomicPublishState::RemovingTmp { .. }
+            | AtomicPublishState::ClosingUnexpected { extra: None } => {
+                Turn::Fail(AtomicPublishError::InvalidState)
+            }
+        }
+    }
+
+    fn resume(
+        self,
+        answer: FsAnswer<'io, 'a, '_>,
+        _cx: &mut (),
+    ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        match (self.0, answer) {
+            (
+                AtomicPublishState::Opening { dir, tmp, target, buf },
+                FsAnswer::OpenedWrite(Ok(file)),
+            ) => {
+                let req = file.write_from(WriteFromOpts { at: ByteOffset(0), buf });
+                Turn::Ask {
+                    request: FsRequest::WriteFrom(req),
+                    next: Self(AtomicPublishState::Writing { dir, tmp, target, file }),
+                }
+            }
+            (AtomicPublishState::Opening { buf, .. }, FsAnswer::OpenedWrite(Err(err))) => {
+                buf.release();
+                Turn::Fail(AtomicPublishError::Fs(err))
+            }
+            (
+                AtomicPublishState::Writing { dir, tmp, target, file },
+                FsAnswer::Written(Ok(buf)),
+            ) => {
+                buf.release();
+                Turn::Ask {
+                    request: FsRequest::Flush(file.flush()),
+                    next: Self(AtomicPublishState::Flushing { dir, tmp, target }),
+                }
+            }
+            (AtomicPublishState::Writing { dir, tmp, file, .. }, FsAnswer::Written(Err(be))) => {
+                be.buf.release();
+                Turn::Ask {
+                    request: FsRequest::Close(file.close()),
+                    next: Self(AtomicPublishState::ClosingToCleanup {
+                        dir,
+                        tmp,
+                        err: AtomicPublishError::Fs(be.error),
+                    }),
+                }
+            }
+            (
+                AtomicPublishState::Flushing { dir, tmp, target },
+                FsAnswer::Flushed(Ok((file, proof))),
+            ) => Turn::Ask {
+                request: FsRequest::Close(file.close()),
+                next: Self(AtomicPublishState::ClosingBeforeRename { dir, tmp, target, proof }),
+            },
+            (AtomicPublishState::Flushing { dir, tmp, .. }, FsAnswer::Flushed(Err((file, err)))) => {
+                Turn::Ask {
+                    request: FsRequest::Close(file.close()),
+                    next: Self(AtomicPublishState::ClosingToCleanup {
+                        dir,
+                        tmp,
+                        err: AtomicPublishError::Fs(err),
+                    }),
+                }
+            }
+            (
+                AtomicPublishState::ClosingBeforeRename { dir, target, proof, .. },
+                FsAnswer::Closed(Ok(())),
+            ) => {
+                let req = dir.rename_flushed(RenameFlushedOpts { flushed: proof, to: target });
+                Turn::Ask {
+                    request: FsRequest::RenameFlushed(req),
+                    next: Self(AtomicPublishState::Renaming { dir }),
+                }
+            }
+            (
+                AtomicPublishState::ClosingBeforeRename { dir, tmp, .. },
+                FsAnswer::Closed(Err(err)),
+            ) => Turn::Ask {
+                request: FsRequest::Remove(dir.remove(tmp)),
+                next: Self(AtomicPublishState::RemovingTmp { err: AtomicPublishError::Fs(err) }),
+            },
+            (AtomicPublishState::Renaming { dir }, FsAnswer::Renamed(Ok(()))) => Turn::Ask {
+                request: FsRequest::SyncDir(dir.sync_dir()),
+                next: Self(AtomicPublishState::SyncingDir),
+            },
+            (AtomicPublishState::SyncingDir, FsAnswer::SyncedDir(Ok(()))) => Turn::Done(()),
+            (AtomicPublishState::Renaming { .. }, FsAnswer::Renamed(Err(err)))
+            | (AtomicPublishState::SyncingDir, FsAnswer::SyncedDir(Err(err))) => {
+                Turn::Fail(AtomicPublishError::Fs(err))
+            }
+            (AtomicPublishState::ClosingToCleanup { dir, tmp, err }, FsAnswer::Closed(_)) => {
+                Turn::Ask {
+                    request: FsRequest::Remove(dir.remove(tmp)),
+                    next: Self(AtomicPublishState::RemovingTmp { err }),
+                }
+            }
+            (AtomicPublishState::RemovingTmp { err }, FsAnswer::Removed(_)) => Turn::Fail(err),
+            (
+                AtomicPublishState::ClosingUnexpected { extra: Some(req) },
+                FsAnswer::Closed(_) | FsAnswer::Unlocked(_),
+            ) => Turn::Ask {
+                request: req,
+                next: Self(AtomicPublishState::ClosingUnexpected { extra: None }),
+            },
+            (
+                AtomicPublishState::ClosingUnexpected { extra: None },
+                FsAnswer::Closed(_) | FsAnswer::Unlocked(_),
+            ) => Turn::Fail(AtomicPublishError::InvalidState),
+            (state, answer) => {
+                let first = match state {
+                    AtomicPublishState::Start { buf, .. }
+                    | AtomicPublishState::Opening { buf, .. } => {
+                        buf.release();
+                        None
+                    }
+                    AtomicPublishState::Writing { file, .. } => {
+                        Some(FsRequest::Close(file.close()))
+                    }
+                    AtomicPublishState::ClosingUnexpected { extra } => extra,
+                    AtomicPublishState::Flushing { .. }
+                    | AtomicPublishState::ClosingBeforeRename { .. }
+                    | AtomicPublishState::Renaming { .. }
+                    | AtomicPublishState::SyncingDir
+                    | AtomicPublishState::ClosingToCleanup { .. }
+                    | AtomicPublishState::RemovingTmp { .. } => None,
+                };
+                let second = cleanup_unexpected_fs_answer(answer);
+                match (first, second) {
+                    (Some(req), extra) => Turn::Ask {
+                        request: req,
+                        next: Self(AtomicPublishState::ClosingUnexpected { extra }),
+                    },
+                    (None, Some(req)) => Turn::Ask {
+                        request: req,
+                        next: Self(AtomicPublishState::ClosingUnexpected { extra: None }),
+                    },
+                    (None, None) => Turn::Fail(AtomicPublishError::InvalidState),
+                }
+            }
+        }
+    }
+
+    fn on_cancel(
+        self,
+        stopped: Stopped,
+        _cx: &mut (),
+    ) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
+        match self.0 {
+            AtomicPublishState::Start { buf, .. } | AtomicPublishState::Opening { buf, .. } => {
+                buf.release();
+                CancelAction::Abandon
+            }
+            AtomicPublishState::Writing { dir, tmp, file, .. } => {
+                CancelAction::Cleanup(Turn::Ask {
+                    request: FsRequest::Close(file.close()),
+                    next: Self(AtomicPublishState::ClosingToCleanup {
+                        dir,
+                        tmp,
+                        err: AtomicPublishError::Stopped(stopped.reason),
+                    }),
+                })
+            }
+            AtomicPublishState::ClosingBeforeRename { dir, tmp, .. } => {
+                CancelAction::Cleanup(Turn::Ask {
+                    request: FsRequest::Remove(dir.remove(tmp)),
+                    next: Self(AtomicPublishState::RemovingTmp {
+                        err: AtomicPublishError::Stopped(stopped.reason),
+                    }),
+                })
+            }
+            AtomicPublishState::ClosingUnexpected { extra: Some(req) } => {
+                CancelAction::Cleanup(Turn::Ask {
+                    request: req,
+                    next: Self(AtomicPublishState::ClosingUnexpected { extra: None }),
+                })
+            }
+            AtomicPublishState::Flushing { .. }
+            | AtomicPublishState::Renaming { .. }
+            | AtomicPublishState::SyncingDir
+            | AtomicPublishState::ClosingToCleanup { .. }
+            | AtomicPublishState::RemovingTmp { .. }
+            | AtomicPublishState::ClosingUnexpected { extra: None } => CancelAction::Abandon,
+        }
+    }
+}
+
+const S_START: StateId = StateId(0);
+const S_OPENING: StateId = StateId(1);
+const S_WRITING: StateId = StateId(2);
+const S_FLUSHING: StateId = StateId(3);
+const S_CLOSING_BEFORE_RENAME: StateId = StateId(4);
+const S_RENAMING: StateId = StateId(5);
+const S_SYNCING_DIR: StateId = StateId(6);
+const S_CLOSING_TO_CLEANUP: StateId = StateId(7);
+const S_REMOVING_TMP: StateId = StateId(8);
+const H_TMP_FILE: HandleSlot = HandleSlot(0);
+
+const fn state(id: StateId, name: &'static str) -> StateNode {
+    StateNode { id, name, loop_state: false, initial_handles: 0 }
+}
+
+const fn edge(from: StateId, kind: EdgeKind, handle_op: HandleOp, label: &'static str) -> GraphEdge {
+    GraphEdge { from, kind, handle_op, label }
+}
+
+const ATOMIC_PUBLISH_STATES: [StateNode; 9] = [
+    state(S_START, "Start"),
+    state(S_OPENING, "Opening"),
+    state(S_WRITING, "Writing"),
+    state(S_FLUSHING, "Flushing"),
+    state(S_CLOSING_BEFORE_RENAME, "ClosingBeforeRename"),
+    state(S_RENAMING, "Renaming"),
+    state(S_SYNCING_DIR, "SyncingDir"),
+    state(S_CLOSING_TO_CLEANUP, "ClosingToCleanup"),
+    state(S_REMOVING_TMP, "RemovingTmp"),
+];
+
+const ATOMIC_PUBLISH_EDGES: [GraphEdge; 23] = [
+    edge(S_START, EdgeKind::Ask { to: S_OPENING }, HandleOp::None, "start_open"),
+    edge(S_OPENING, EdgeKind::Ask { to: S_WRITING }, HandleOp::Open(H_TMP_FILE), "open_ok_write"),
+    edge(S_OPENING, EdgeKind::Fail, HandleOp::None, "open_err"),
+    edge(S_OPENING, EdgeKind::Abandon, HandleOp::None, "open_cancel_abandon"),
+    edge(S_WRITING, EdgeKind::Ask { to: S_FLUSHING }, HandleOp::None, "write_ok_flush"),
+    edge(S_WRITING, EdgeKind::Ask { to: S_CLOSING_TO_CLEANUP }, HandleOp::Close(H_TMP_FILE), "write_err_close"),
+    edge(S_WRITING, EdgeKind::CancelCleanup { to: S_CLOSING_TO_CLEANUP }, HandleOp::Close(H_TMP_FILE), "write_cancel_close"),
+    edge(S_FLUSHING, EdgeKind::Ask { to: S_CLOSING_BEFORE_RENAME }, HandleOp::Close(H_TMP_FILE), "flush_ok_close"),
+    edge(S_FLUSHING, EdgeKind::Ask { to: S_CLOSING_TO_CLEANUP }, HandleOp::Close(H_TMP_FILE), "flush_err_close"),
+    edge(S_FLUSHING, EdgeKind::Abandon, HandleOp::None, "flush_cancel_abandon"),
+    edge(S_CLOSING_BEFORE_RENAME, EdgeKind::Ask { to: S_RENAMING }, HandleOp::None, "close_ok_rename"),
+    edge(S_CLOSING_BEFORE_RENAME, EdgeKind::Ask { to: S_REMOVING_TMP }, HandleOp::None, "close_err_remove"),
+    edge(S_CLOSING_BEFORE_RENAME, EdgeKind::CancelCleanup { to: S_REMOVING_TMP }, HandleOp::None, "close_cancel_remove"),
+    edge(S_RENAMING, EdgeKind::Ask { to: S_SYNCING_DIR }, HandleOp::None, "rename_ok_sync_dir"),
+    edge(S_RENAMING, EdgeKind::Fail, HandleOp::None, "rename_err"),
+    edge(S_RENAMING, EdgeKind::Abandon, HandleOp::None, "rename_cancel_abandon"),
+    edge(S_SYNCING_DIR, EdgeKind::Done, HandleOp::None, "sync_dir_ok"),
+    edge(S_SYNCING_DIR, EdgeKind::Fail, HandleOp::None, "sync_dir_err"),
+    edge(S_SYNCING_DIR, EdgeKind::Abandon, HandleOp::None, "sync_dir_cancel_abandon"),
+    edge(S_CLOSING_TO_CLEANUP, EdgeKind::Ask { to: S_REMOVING_TMP }, HandleOp::None, "cleanup_close_remove"),
+    edge(S_CLOSING_TO_CLEANUP, EdgeKind::Abandon, HandleOp::None, "cleanup_close_abandon"),
+    edge(S_REMOVING_TMP, EdgeKind::Fail, HandleOp::None, "cleanup_remove_fail"),
+    edge(S_REMOVING_TMP, EdgeKind::Abandon, HandleOp::None, "cleanup_remove_abandon"),
+];
+
+/// Exact reflected state graph of [`AtomicPublishMachine`], verified by
+/// [`blaze_machine::verify_graph`].
+pub const fn atomic_publish_graph() -> MachineGraph<'static> {
+    MachineGraph {
+        name: "AtomicPublish",
+        entry: S_START,
+        grace_max_steps: 2,
+        states: &ATOMIC_PUBLISH_STATES,
+        edges: &ATOMIC_PUBLISH_EDGES,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::atomic_publish_graph;
+    use blaze_machine::{emit_lean, verify_graph};
+    use blaze_own::FixedString;
+
+    #[test]
+    fn atomic_publish_machine_graph_is_verified_and_emits_lean() {
+        let graph = atomic_publish_graph();
+        assert_eq!(verify_graph(&graph), Ok(()));
+
+        let mut lean = FixedString::<8192>::new();
+        assert_eq!(emit_lean(&graph, &mut lean), Ok(()));
+        let text = lean.text().expect("Lean output fits in 8192 bytes");
+        assert!(text.contains("namespace AtomicPublish"), "missing namespace:\n{text}");
+        assert!(text.contains("inductive State where"), "missing State:\n{text}");
+        assert!(
+            text.contains("theorem verified_machine_no_leak"),
+            "missing verified_machine_no_leak:\n{text}"
+        );
+        assert!(text.contains("end AtomicPublish"), "missing end namespace:\n{text}");
+    }
+}

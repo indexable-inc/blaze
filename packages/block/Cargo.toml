@@ -20,7 +20,9 @@ blaze-digest.workspace = true
 blaze-int.workspace = true
 blaze-mem.workspace = true
 blaze-own.workspace = true
+blaze-path.workspace = true
 blaze-runtime.workspace = true
+blaze-stop.workspace = true
 blaze-sys.workspace = true
 
 [dev-dependencies]

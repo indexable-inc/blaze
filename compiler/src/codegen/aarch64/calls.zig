@@ -205,13 +205,8 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
     if (cas and ty == .u8) try self.code.append(self.allocator, enc.andImm(1, 1, comptime enc.LogicalImm64.lowMask(0xff).?));
     if (cas and ty == .u16) try self.code.append(self.allocator, enc.andImm(1, 1, comptime enc.LogicalImm64.lowMask(0xffff).?));
     const retry = self.code.items.len;
-    try self.code.append(self.allocator, switch (ty) {
-        .u64 => enc.ldaxr64(3, 0),
-        .u32 => enc.ldaxr32(3, 0),
-        .u16 => enc.ldaxrh(3, 0),
-        .u8 => enc.ldaxrb(3, 0),
-        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .floats3, .floats4, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr => return error.UnsupportedOp,
-    });
+    const width = ty.atomicWidth() orelse return error.UnsupportedOp;
+    try self.code.append(self.allocator, enc.ldaxr(width, 3, 0));
     try self.code.append(self.allocator, switch (op) {
         .cas => if (ty == .u64) enc.cmpReg(3, 1) else enc.cmpWReg(3, 1),
         .add => enc.addReg(2, 3, 1),
@@ -223,13 +218,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
     });
     const mismatch = self.code.items.len;
     if (cas) try self.code.append(self.allocator, 0);
-    try self.code.append(self.allocator, switch (ty) {
-        .u64 => enc.stlxr64(4, 2, 0),
-        .u32 => enc.stlxr32(4, 2, 0),
-        .u16 => enc.stlxrh(4, 2, 0),
-        .u8 => enc.stlxrb(4, 2, 0),
-        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .floats3, .floats4, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr => unreachable,
-    });
+    try self.code.append(self.allocator, enc.stlxr(width, 4, 2, 0));
     try self.code.append(self.allocator, enc.cbnzW(4, -@as(i19, @intCast(self.code.items.len - retry))));
     if (cas) {
         try self.code.append(self.allocator, enc.b(2));

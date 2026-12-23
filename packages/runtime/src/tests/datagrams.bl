@@ -25,7 +25,7 @@ use blaze_sim::{Config, Tape};
 use super::{Outcome, check, control, root, world};
 use blaze_int::Int;
 use crate::{
-    Cx, Plant,
+    Cx, net::Plant,
     io::Io,
     net::{Addr, Datagrams, HostPort, Net, NetKind},
 };
@@ -281,7 +281,7 @@ fn run(plan: &Plan, plant: Plant) -> Outcome {
     })
     .ok_or("harness: the world is not simulated")?;
     let cx = root(&io);
-    let open = io.need_net().map_err(|error| format!("harness: {error}"))?;
+    let open = crate::net::Net::need(&io).map_err(|error| format!("harness: {error}"))?;
     let net = open.limit(plan.limit).bind_only(&host(MINE)).peers_only(&host(PEER));
     // QUIC's marks without coalescing: a coalescing socket's slots are each RUN_MOST bytes.
     let quic = Options { ecn: true, local_address: true, ..Options::default() };
@@ -316,7 +316,7 @@ fn run(plan: &Plan, plant: Plant) -> Outcome {
 fn one_datagram_crosses_the_simulation() {
     let io: Io = world(7, Plant::None);
     let cx = root(&io);
-    let net = io.need_net().expect("a net");
+    let net = crate::net::Net::need(&io).expect("a net");
     // Fixed ports: a `HostPort` has no port 0 (blaze-url refuses it as BadPort).
     let options = Options::default();
     let a = net.bind_datagrams(&cx, &host("127.0.0.1:7100"), &options).expect("the first bind");

@@ -27,12 +27,13 @@ use core::{fmt, marker::PhantomData};
 use blaze_core::{Done, Effect, Tag, wait::Deadline};
 use blaze_own::Vec;
 
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::Cx,
     io::{Ends, Io},
     trace::RecordKind,
-    unfinished::Unfinished,
 };
 
 /// How a [`Pending`] turns its driver completion into its caller's outcome, inline with zero
@@ -126,7 +127,7 @@ impl<'buf, C: Complete<'buf>> Pending<'buf, C> {
         let Pending { into, from: _, finish, mut settle, unfinished } = self;
         unfinished.finished();
         let done = match settle.tag {
-            Some(tag) => cx.wait(&settle.io, tag, Ends::Once),
+            Some(tag) => settle.io.wait(cx, tag, Ends::Once),
             // Refused before it started: its outcome is made already and reads no completion.
             None => Err(Stopped::Cancelled { span: settle.span }),
         };

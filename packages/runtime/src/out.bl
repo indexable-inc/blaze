@@ -1,6 +1,6 @@
 //! Standard output and standard error (packages/runtime/std.md, `Out`): what a program
 //! says to whoever started it. A program can write to either only if it was handed its
-//! [`Out`]: [`Io::out`] for standard output, [`Io::err`] for standard error, two capabilities
+//! [`Out`]: [`crate::out::Out::of`] for standard output, [`crate::out::Out::err`] for standard error, two capabilities
 //! of one type, so a function that takes `&Out` writes where its caller chose.
 //!
 //! [`Out::print`] and [`Out::println`] validate a [`crate::fmt`] template against its arguments
@@ -65,138 +65,14 @@ use core::fmt;
 use blaze_text::{Show, Text};
 
 pub use crate::fmt::println;
-use crate::{Stopped, cx::Cx, io::Io};
+use blaze_stop::Stopped;
+use crate::{cx::Cx, io::Io};
 
 /// The most bytes one `line` or `write` formats on the stack before appending them to the
 /// world's buffer: a call that says no more than this is appended whole, at once.
 pub const HELD: usize = 1024;
 
-/// The bytes a world holds for each of its two streams before writing them: every write to a
-/// pipe or a file but a flush's is exactly this long. Eight KiB: std's `BufWriter`'s size, and
-/// two pages of a pipe's default 64 KiB on Linux, so a reader is woken per eight KiB, not per
-/// line.
-pub const BUFFER: usize = 8 * 1024;
-
-/// One stream's buffer, inline in its world ([`Io`]'s): the bytes said and not yet written.
-/// A sans-IO core: [`Pending::put`] and [`Pending::flush`] say what to write through the
-/// `write` they are handed and hold the rest. After a refused write what it held is dropped
-/// (the host had it and said no), so a refusal is said once.
-pub(crate) struct Pending {
-    bytes: [u8; BUFFER],
-    len: usize,
-}
-
-impl Pending {
-    pub(crate) const fn new() -> Pending {
-        Pending { bytes: [0; BUFFER], len: 0 }
-    }
-
-    /// How many bytes it holds.
-    pub(crate) fn held(&self) -> usize {
-        self.len
-    }
-
-    /// `more` after what it holds. What fits is copied in. What does not fit fills the
-    /// buffer to its end, the full buffer is one write and the rest is held; `more` too large
-    /// for that (as long as the buffer or longer once it is topped up) is written with what is
-    /// held in one write of two parts, not copied.
-    ///
-    /// Plain on purpose, as `Held::take` is: byte loops and built-in indexing, on every hosted
-    /// hello's path.
-    pub(crate) fn put<E>(&mut self, more: &[u8], write: &mut impl FnMut(&[&[u8]]) -> Result<(), E>) -> Result<(), E> {
-        let room = BUFFER - self.len;
-        if more.len() <= room {
-            let mut at = 0;
-            while at < more.len() {
-                self.bytes[self.len + at] = more[at];
-                at += 1;
-            }
-            self.len += more.len();
-            return Ok(());
-        }
-        if more.len() - room < BUFFER {
-            let mut at = 0;
-            while at < room {
-                self.bytes[self.len + at] = more[at];
-                at += 1;
-            }
-            self.len = 0;
-            write(&[&self.bytes[..]])?;
-            let rest = more.len() - room;
-            let mut at = 0;
-            while at < rest {
-                self.bytes[at] = more[room + at];
-                at += 1;
-            }
-            self.len = rest;
-            return Ok(());
-        }
-        let held = self.len;
-        self.len = 0;
-        write(&[&self.bytes[..held], more])
-    }
-
-    /// What it holds, as one write; nothing when it holds nothing.
-    pub(crate) fn flush<E>(&mut self, write: &mut impl FnMut(&[&[u8]]) -> Result<(), E>) -> Result<(), E> {
-        if self.len == 0 {
-            return Ok(());
-        }
-        let held = self.len;
-        self.len = 0;
-        write(&[&self.bytes[..held]])
-    }
-}
-
-/// Which of the process's streams an [`Out`] is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Stream {
-    /// Standard output.
-    Out,
-    /// Standard error.
-    Err,
-}
-
-impl Stream {
-    const fn name(self) -> &'static str {
-        match self {
-            Stream::Out => "standard output",
-            Stream::Err => "standard error",
-        }
-    }
-}
-
-/// Why a write did not happen.
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
-pub enum OutWhy {
-    /// The context stopped first: nothing more was written.
-    Stopped(Stopped),
-    /// The host refused the write, saying this (a closed pipe, a full disk behind a
-    /// redirection).
-    // TODO: Preserve errno through write_out so callers can distinguish a closed pipe from other failures.
-    Host(String),
-    /// A custom [`OutSink`] refused the write, saying this.
-    Sink(&'static str),
-}
-
-/// A write that failed: the stream, and how.
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
-pub struct OutError {
-    pub stream: Stream,
-    pub why: OutWhy,
-}
-
-impl fmt::Display for OutError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let stream = self.stream.name();
-        match &self.why {
-            OutWhy::Stopped(stopped) => write!(f, "blaze_runtime::out write to {stream}: {stopped}"),
-            OutWhy::Host(said) => write!(f, "blaze_runtime::out write to {stream}: the host refused: {said}"),
-            OutWhy::Sink(said) => write!(f, "blaze_runtime::out write to {stream}: {said}"),
-        }
-    }
-}
-
-impl core::error::Error for OutError {}
+pub use crate::io::{BUFFER, OutError, OutWhy, Stream};
 
 /// A custom output sink backing an [`Out`] capability (e.g. a resident daemon streaming
 /// `ServerFrame::Out` / `ServerFrame::Err` over a client Unix socket while faithfully reporting
@@ -215,8 +91,8 @@ enum Target {
     Sink { tty: crate::term::Tty, sink: SharedSink },
 }
 
-/// One of the process's streams: standard output from [`Io::out`], standard error from
-/// [`Io::err`].
+/// One of the process's streams: standard output from [`crate::out::Out::of`], standard error from
+/// [`crate::out::Out::err`].
 #[derive(Clone)] // clone: copying authority held adds none
 pub struct Out {
     target: Target,
@@ -224,7 +100,7 @@ pub struct Out {
 }
 
 impl Out {
-    pub(crate) fn new(io: Io, stream: Stream) -> Out {
+    fn new(io: Io, stream: Stream) -> Out {
         Out { target: Target::World(io), stream }
     }
 
@@ -706,7 +582,7 @@ fn typed_lines_respect_stream_grants_and_writer_boundaries() {
     let Ok(cx) = io.cx(core::time::Duration::from_secs(1), crate::mem::TASK_FRAME) else {
         panic!("simulation requires a context")
     };
-    let (Some(stdout), Some(stderr)) = (io.out(), io.err()) else {
+    let (Some(stdout), Some(stderr)) = (crate::out::Out::of(&io), crate::out::Out::err(&io)) else {
         panic!("simulation requires both streams")
     };
     with cx = &cx {
@@ -725,4 +601,50 @@ fn typed_lines_respect_stream_grants_and_writer_boundaries() {
     assert_eq!(writer.finish(), Ok(()));
     assert_eq!(io.script(|host| host.out.as_slice() == "{λ}    7\nn=3!".as_bytes()), Some(true));
     assert_eq!(io.script(|host| host.err.as_slice() == b"failure {}\n"), Some(true));
+}
+
+impl Out {
+    /// Acquire standard output if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        match io.offers_stream(Stream::Out) {
+            true => Some(Out::new(io.clone(), Stream::Out)),
+            false => None,
+        }
+    }
+
+    /// Require standard output, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "out" })
+    }
+}
+
+impl Out {
+    /// Acquire standard error if this world offers it.
+    pub fn err(io: &Io) -> Option<Self> {
+        match io.offers_stream(Stream::Err) {
+            true => Some(Out::new(io.clone(), Stream::Err)),
+            false => None,
+        }
+    }
+
+    /// Require standard error, naming the missing offer on failure.
+    pub fn need_err(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::err(io).ok_or(crate::io::Missing { capability: "err" })
+    }
+}
+
+/// The stream's bytes, appended to its world's buffer ([`Out::write_all`]) and written as the
+/// out module says; `flush_held` is [`Out::flush`].
+impl crate::io::WriteAll for &Out {
+    type Error = OutError;
+
+    fn write_all(&mut self, cx: &Cx, bytes: &[u8]) -> Result<(), OutError> {
+        let out: &Out = self;
+        out.write_all(cx, bytes)
+    }
+
+    fn flush_held(&mut self, cx: &Cx) -> Result<(), OutError> {
+        let out: &Out = self;
+        out.flush(cx)
+    }
 }

@@ -28,6 +28,7 @@ comptime {
     _ = @import("base/tool.zig");
     _ = @import("cas.zig");
     _ = @import("cli/behavior.zig");
+    _ = @import("cli/call.zig");
     _ = @import("cli/cell.zig");
     _ = @import("cli/cell_events.zig");
     _ = @import("cli/deploy_cmd.zig");

@@ -12,12 +12,12 @@
 //!   came from ([`crate::Io::trace`]), never into a global one.
 //! - The frame: the task's bump allocator ([`blaze_mem::Frame`]), freed whole when the task
 //!   and every context made from it are gone.
-//! - The one wait ([`Cx::wait`]): every call in runtime that waits (IO, sleeps) waits through it,
+//! - The one wait ([`Io::wait`]): every call in runtime that waits (IO, sleeps) waits through it,
 //!   until the deadline, ending ready or in [`Stopped::Deadline`] or [`Stopped::Cancelled`].
 //! - Effects: what only reads the context ([`Cx::deadline`], [`Cx::name`],
 //!   [`Cx::cancelled`], [`Cx::check`]) is `#[blaze::noalloc]` and `#[blaze::nonblocking]`,
 //!   checked: the one line a long computation calls never waits and never allocates.
-//!   [`Cx::span`] and [`Cx::event`] take the world's lock to record, and [`Cx::wait`] is the
+//!   [`Cx::span`] and [`Cx::event`] take the world's lock to record, and [`Io::wait`] is the
 //!   wait; none of the three is marked.
 //! - Tasks: [`Cx::scope`] makes a scope of tasks, a linear [`Scope`] value joined with
 //!   [`Scope::join`] ([`crate::task`]); [`Cx::scope_with`] runs a closure as one. There is no
@@ -43,8 +43,10 @@ use blaze_core::{Done, Tag, wait::Deadline};
 use blaze_mem::Frame;
 use blaze_own::planted::NoPlant;
 
+use blaze_stop::Stopped;
+use blaze_telemetry::{Begun, Slot as OpenSlot, SpanPath};
 use crate::{
-    Plant, Stopped,
+    Plant,
     io::{Ends, Io},
     mem::Bytes,
     task::{
@@ -52,7 +54,6 @@ use crate::{
         threads::{Class, Pool},
     },
     trace::RecordKind,
-    telemetry::{Begun, Slot as OpenSlot, SpanPath},
     workers::{Lease, Worker, WorkerId, Workers, charge_wait_at},
 };
 
@@ -62,7 +63,7 @@ fn ns_of(at: core::time::Duration) -> u64 {
     u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The end of a span opened by [`Cx::span`] (decision 1 of [`crate::telemetry`]'s doc): held
+/// The end of a span opened by [`Cx::span`] (decision 1 of [`blaze_telemetry`]'s doc): held
 /// by the context `span` returned and by nothing else (a child of it, `until`, `scoped`, a
 /// task's context, takes `None`), so the span is exactly that value's life, and its drop is
 /// the close: no close call to forget (rule 76). `Cx` is not `Send`, so it drops on the thread,
@@ -910,7 +911,7 @@ impl Cx {
     pub fn until(&self, deadline: Deadline) -> Cx {
         let deadline = match self.plant {
             Plant::UntilWidens => deadline,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.deadline().min(deadline),
+            Plant::None | Plant::WaitIgnoresDeadline | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => self.deadline().min(deadline),
         };
         Cx { deadline: Some(deadline), ..self.child() }
     }
@@ -943,7 +944,7 @@ impl Cx {
     /// A child named `name`, inside this one's span: its waits say they are `name`'s, and the
     /// span's opening is recorded.
     ///
-    /// For the telemetry ([`crate::telemetry`], "Spans across tasks") the span is the life of
+    /// For the telemetry ([`blaze_telemetry`], "Spans across tasks") the span is the life of
     /// the value returned: from `Spans` its worker's cell opens it now and its drop closes it;
     /// its children and the tasks it spawns are charged under its path. At `Totals`, or on a
     /// world with no cells, nothing more than the trace's record is done.
@@ -952,7 +953,7 @@ impl Cx {
         io.record_trace(name, RecordKind::Opened { parent: self.span });
         let child = Cx { span: name, ..self.child() };
         let workers = io.workers();
-        if !workers.telemetry_level().is_some_and(|level| level.keeps(crate::telemetry::Level::Spans)) {
+        if !workers.telemetry_level().is_some_and(|level| level.keeps(blaze_telemetry::Level::Spans)) {
             return child;
         }
         let wall = ns_of(io.now());
@@ -986,6 +987,11 @@ impl Cx {
             Some(deadline) => deadline,
             None => Deadline::NEVER,
         }
+    }
+
+    /// A deadline on this context's driver clock, without lending its world.
+    pub fn deadline_after(&self, timeout: core::time::Duration) -> Deadline {
+        Deadline::after(self.io().now(), timeout)
     }
 
     /// The span's name.
@@ -1268,8 +1274,10 @@ impl Cx {
     {
         self.run_with(span_name, handler, request, |ans| ans)
     }
+}
 
-    /// The one wait: the next completion of `tag` from `io`, until this context's deadline.
+impl Io {
+    /// Wait for the next completion of `tag` until the deadline of `cx`.
     /// It ends ready, or with [`Stopped::Cancelled`] once the scope is cancelled, or
     /// [`Stopped::Deadline`] once the deadline passes on the driver's clock, or
     /// [`Stopped::Stalled`] if the driver keeps answering early (rule bounded-progress). A
@@ -1280,10 +1288,12 @@ impl Cx {
     ///
     /// In S1's `Inline` layout it polls the driver on the calling thread ([`Io::poll`]); a
     /// fiber layout parks the task here instead.
-    pub(crate) fn wait(&self, io: &Io, tag: Tag, ends: Ends) -> Result<Done, Stopped> {
-        self.charged(io, self.span, None, || self.wait_now(io, tag, ends))
+    pub fn wait(&self, cx: &Cx, tag: Tag, ends: Ends) -> Result<Done, Stopped> {
+        cx.charged(self, cx.span, None, || cx.wait_now(self, tag, ends))
     }
+}
 
+impl Cx {
     /// Waits for any tag in `tags` to complete, returning `(index, done)` for the first ready
     /// op, or `Err(stopped)` without abandoning any tag (so linear callers can finish or cancel
     /// every still-in-flight `Pending` explicitly).
@@ -1367,7 +1377,7 @@ impl Cx {
     fn wait_now(&self, io: &Io, tag: Tag, ends: Ends) -> Result<Done, Stopped> {
         let deadline = match self.plant {
             Plant::WaitIgnoresDeadline => Deadline::NEVER,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.deadline(),
+            Plant::None | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => self.deadline(),
         };
         self.waits();
         let mut idle = 0;
@@ -1418,7 +1428,7 @@ impl Cx {
     /// The one wait, for a condition runtime keeps itself rather than a completion of the
     /// driver's (bytes in an in-memory pipe, a key the simulated terminal will send): until
     /// `ready` gives a value, or this context's deadline or cancellation, with the same typed
-    /// stops as [`Cx::wait`]. `ready` is asked before each poll of the driver.
+    /// stops as [`Io::wait`]. `ready` is asked before each poll of the driver.
     ///
     /// In S1's `Inline` layout nothing else runs while a task waits, so a condition only
     /// another task could make true ends here at the deadline; a fiber layout parks the task
@@ -1437,7 +1447,7 @@ impl Cx {
     fn wait_for_now<T>(&self, io: &Io, mut ready: impl FnMut() -> Option<T>) -> Result<T, Stopped> {
         let deadline = match self.plant {
             Plant::WaitIgnoresDeadline => Deadline::NEVER,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.deadline(),
+            Plant::None | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => self.deadline(),
         };
         self.waits();
         let mut idle = 0;
@@ -1523,7 +1533,7 @@ impl Cx {
     /// Whether this context stopped already at `now`: then a call asks nothing of the driver.
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn stopped_by(&self, now: core::time::Duration) -> Result<(), Stopped> {
+    pub fn stopped_by(&self, now: core::time::Duration) -> Result<(), Stopped> {
         if self.plant != Plant::WaitIgnoresCancel {
             self.check()?;
         }
@@ -1539,7 +1549,7 @@ impl Cx {
     /// with: a context with none (a hello's root) asks the clock nothing.
     #[blaze::noalloc(trusted = "Io::now reads the monotonic clock without allocating")]
     #[blaze::nonblocking(trusted = "Io::now reads the monotonic clock without blocking")]
-    pub(crate) fn stopped(&self, io: &Io) -> Result<(), Stopped> {
+    pub fn stopped(&self, io: &Io) -> Result<(), Stopped> {
         match self.deadline {
             Some(_) => self.stopped_by(io.now()),
             None if self.plant == Plant::WaitIgnoresCancel => Ok(()),
@@ -1847,8 +1857,9 @@ mod cx_bound_dst {
 
     use blaze_sim::{Broke, Config, Tape, check, control};
 
+    use blaze_stop::Stopped;
     use crate::{
-        Plant, Stopped,
+        Plant,
         io::{Io, Limits, SimWorld},
         mem::format_in,
     };
@@ -1865,11 +1876,9 @@ mod cx_bound_dst {
 
         let caller_io = Io::planted(SimWorld::new(seed, Limits::USUAL), plant);
         let secondary_io = Io::planted(SimWorld::new(seed.wrapping_add(1), Limits::USUAL), plant);
-        let caller_clock = caller_io
-            .need_clock()
+        let caller_clock = crate::clock::Clock::need(&caller_io)
             .map_err(|_| Broke::Oracle("missing caller clock".into()))?;
-        let secondary_clock = secondary_io
-            .need_clock()
+        let secondary_clock = crate::clock::Clock::need(&secondary_io)
             .map_err(|_| Broke::Oracle("missing secondary clock".into()))?;
 
         let caller_root = caller_io
@@ -2234,7 +2243,7 @@ mod drive_machine_tests {
     fn drive_machine_translates_expired_deadline_to_machine_stopped() {
         let io = Io::simulated(SimWorld::new(13, Limits::USUAL));
         let root = io.cx(Duration::from_secs(60), TASK_FRAME).expect("root cx");
-        let clock = io.need_clock().expect("clock");
+        let clock = crate::clock::Clock::need(&io).expect("clock");
         let short = root.until(blaze_core::wait::Deadline::after(
             io.now(),
             Duration::from_millis(10),
@@ -2296,7 +2305,7 @@ mod drive_machine_tests {
         .expect("scope ok");
 
         // 3. Expired deadline: refuses before dispatching to handler.
-        let clock = io.need_clock().expect("clock");
+        let clock = crate::clock::Clock::need(&io).expect("clock");
         let short = root.until(blaze_core::wait::Deadline::after(
             io.now(),
             Duration::from_millis(10),
@@ -2385,8 +2394,9 @@ mod structured_cx_tests {
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{CancelSource, CancelToken, TimeoutError, with_timeout, with_timeout_or_none};
+    use blaze_stop::Stopped;
     use crate::{
-        Plant, Stopped,
+        Plant,
         clock::SleepError,
         io::{Io, Limits, SimWorld},
         mem::{TASK_FRAME, format_in},
@@ -2501,8 +2511,7 @@ mod structured_cx_tests {
         let root = io
             .cx(Duration::from_secs(60), TASK_FRAME)
             .map_err(|e| Broke::Oracle(alloc::format!("root cx failed: {}", e)))?;
-        let clock = io
-            .need_clock()
+        let clock = crate::clock::Clock::need(&io)
             .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing clock: {}", e).as_str().into()))?;
 
         let parent_deadline = Deadline::after(io.now(), Duration::from_millis(parent_ms));
@@ -2599,8 +2608,7 @@ mod structured_cx_tests {
 
         // Verify `with_timeout_or_none` returns `None` when past deadline and `Some` when within.
         let fresh_io = Io::planted(SimWorld::new(seed.wrapping_add(5), Limits::USUAL), plant);
-        let fresh_clock = fresh_io
-            .need_clock()
+        let fresh_clock = crate::clock::Clock::need(&fresh_io)
             .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing fresh clock: {}", e).as_str().into()))?;
         let fresh_root = fresh_io
             .cx(Duration::from_secs(60), TASK_FRAME)
@@ -2624,8 +2632,7 @@ mod structured_cx_tests {
         }
 
         let quick_io = Io::planted(SimWorld::new(seed.wrapping_add(9), Limits::USUAL), plant);
-        let quick_clock = quick_io
-            .need_clock()
+        let quick_clock = crate::clock::Clock::need(&quick_io)
             .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing quick clock: {}", e).as_str().into()))?;
         let quick_root = quick_io
             .cx(Duration::from_secs(60), TASK_FRAME)

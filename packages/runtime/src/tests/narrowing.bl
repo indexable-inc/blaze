@@ -7,7 +7,7 @@
 use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root, world, write_synced};
-use crate::Plant;
+use crate::fs::Plant;
 
 /// The names a call picks from: some written before, some never.
 const NAMES: [&str; 4] = ["f", "g", "deep/h", "never"];
@@ -43,7 +43,7 @@ fn plan(tape: &Tape) -> Plan {
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let top = io.need_fs().map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("top")).map_err(|e| format!("harness: {e}"))?;
+    let top = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("top")).map_err(|e| format!("harness: {e}"))?;
     write_synced(&cx, &top, &path("secret"), b"parent's").map_err(|e| format!("harness: {e}"))?;
     let sub = top.subdir(&path("sub"));
     // Where `sub` is: the oracle's yardstick, whatever the narrowing says.

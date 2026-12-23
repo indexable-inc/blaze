@@ -34,7 +34,7 @@ use crate::{
 
 pub use crate::rt::{Exit, StartBlock, run, run_io, run_with, run_with_heap, run_with_heap_at, start_block};
 #[cfg(target_os = "macos")]
-pub use crate::rt::block::run_with_argv;
+pub use crate::rt::run_with_argv;
 
 /// The process's heap, as the grant a `main` or a test is handed ([`crate::mem::Heap`]): the
 /// ONE call of `blaze_own::Heap::process()` in the tree (D120). Every entry of runtime takes its
@@ -274,7 +274,7 @@ pub(crate) fn run_on<R: Outcome>(
     let frame = match blaze_mem::Frame::with_reserve(MAIN_SCRATCH, blaze_mem::Tag::Frames) {
         Ok(frame) => frame,
         Err(_) => {
-            let stopped = crate::Stopped::OutOfMemory { arena: "main's frame", asked: MAIN_SCRATCH };
+            let stopped = blaze_stop::Stopped::OutOfMemory { arena: "main's frame", asked: MAIN_SCRATCH };
             let _ = write!(said, "runtime::entry: the root context of `main` could not be made: {stopped}");
             return Status::FAILED;
         }

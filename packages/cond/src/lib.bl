@@ -1,3 +1,5 @@
+//! Compute when cfg-gated items exist. Use iter to filter a sequence of values.
+//!
 //! Presence conditions (packages/cond/conditions.md): the boolean function of a request's cfg variables under which an entry of a
 //! record exists, as a reduced ordered binary decision diagram, hash-consed, so equal functions
 //! are equal ids.

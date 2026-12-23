@@ -20,7 +20,6 @@ use blaze_sim::{Config, Tape};
 use super::{check, control};
 use blaze_wire::{self as wire, Answer, HostTable, code};
 use crate::{
-    Plant,
     cx::Cx,
     entry::{Error, Status},
     guest,
@@ -36,13 +35,13 @@ fn host(io: Io, hold: Hold) -> Box<Hosting> {
 
 /// Every capability the hosted wire offers, touched once each.
 fn touch(cx: &Cx, io: &Io, said: &str) -> Result<(), Error> {
-    io.need_out()?.line(cx, said)?;
-    io.need_err()?.line(cx, "to err")?;
-    let clock = io.need_clock()?;
+    crate::out::Out::need(&io)?.line(cx, said)?;
+    crate::out::Out::need_err(&io)?.line(cx, "to err")?;
+    let clock = crate::clock::Clock::need(&io)?;
     let _ = clock.now();
     let _ = clock.wall();
-    let _ = io.need_args()?.get(0);
-    let _ = io.need_rng()?.next_u64();
+    let _ = crate::args::Args::need(&io)?.get(0);
+    let _ = crate::rng::Rng::need(&io)?.next_u64();
     clock.sleep(cx, Duration::from_millis(1)).map_err(|_| Error::new("the sleep stopped"))?;
     Ok(())
 }
@@ -64,7 +63,7 @@ fn other_toucher(cx: &Cx, io: Io) -> Status {
 fn toucher_without_rng(cx: &Cx, io: Io) -> Status {
     let Some(_out) = guest::grant::<crate::out::Out>(&io, "out") else { return Status::REFUSED };
     let ran = (|| {
-        io.need_out()?.line(cx, "to out")?;
+        crate::out::Out::need(&io)?.line(cx, "to out")?;
         Ok::<(), Error>(())
     })();
     guest::finish(&io, ran)
@@ -324,4 +323,16 @@ fn the_run_spec_picks_the_holding() {
     spec.layers = Layers::NONE;
     assert!(matches!(of(&spec, None, false, Fakes::default()), Err(HoldError::NoRecord)));
     assert!(matches!(of(&spec, Some(Record::default()), false, Fakes::default()), Ok((Hold::Replay(_), false, false))));
+}
+
+/// Internal simulation control. A test disables a safeguard to check its oracle.
+/// Outside tests the driver always uses [`Plant::None`].
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Plant {
+    #[default]
+    None,
+    /// Recording omits the last response.
+    RecordDropsBack,
+    /// Replay accepts an unchecked request.
+    ReplayUnchecked,
 }

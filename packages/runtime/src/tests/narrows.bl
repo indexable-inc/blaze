@@ -17,8 +17,9 @@ use super::{check, control, path, root, world};
 use blaze_int::Int;
 use blaze_name::{AppName, Authority, DeviceName, KeyName, ModuleName, ServiceName};
 use blaze_url::{Origin, Url};
+use blaze_process_effects::ProcId;
 use crate::{
-    Cx, Plant,
+    Cx, narrow::Plant,
     audio::{AudioIn, AudioOut, Pcm},
     automation::Automation,
     code::Code,
@@ -32,7 +33,7 @@ use crate::{
     net::local::Local,
     net::{HostPort, NetKind},
     opener::Opener,
-    procs::{ProcId, Procs, SimProc},
+    procs::{Procs, SimProc},
     resolver::Resolver,
     roots::{Anchor, Roots},
     streams::Streams,
@@ -136,8 +137,9 @@ fn scripted(io: &Io, f: impl FnOnce(&mut crate::hosted::SimHost)) -> Result<(), 
 /// The devices `first`, `second` and `third` of `kind`, each with something to read.
 fn devices(io: &Io, kind: DeviceKind) -> Result<(), String> {
     scripted(io, |host| {
+        let script = host.script::<crate::device::SimDevices>();
         for name in three(device) {
-            host.devices.push(SimDevice { kind, name, input: vec![1, 2, 3], output: Vec::new() });
+            script.devices.push(SimDevice { kind, name, input: vec![1, 2, 3], output: Vec::new() });
         }
     })
 }
@@ -155,11 +157,12 @@ impl Narrows for KeysCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Keys, String> {
         scripted(io, |host| {
+            let script = host.script::<crate::keys::SimKeys>();
             for name in three(|raw| KeyName::new(raw).expect("a test's key name")) {
-                host.keys.push(SimKey { name, material: &[7; 4], hardware: false });
+                script.keys.push(SimKey { name, material: &[7; 4], hardware: false });
             }
         })?;
-        io.need_keys().map_err(|e| format!("harness: {e}"))
+        crate::keys::Keys::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Keys, step: usize) -> Keys {
@@ -188,7 +191,7 @@ impl Narrows for RootsCase {
                 host.roots.push(Anchor { name, der: std::sync::Arc::from(vec![0x30]) });
             }
         })?;
-        io.need_roots().map_err(|e| format!("harness: {e}"))
+        crate::roots::Roots::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Roots, step: usize) -> Roots {
@@ -211,11 +214,12 @@ impl Narrows for ProcsCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Procs, String> {
         scripted(io, |host| {
+            let script = host.script::<crate::procs::SimProcs>();
             for id in 0..3 {
-                host.procs.push(SimProc { id: ProcId(10 + id), parent: ProcId(1), alive: true });
+                script.procs.push(SimProc { id: ProcId(10 + id), parent: ProcId(1), alive: true });
             }
         })?;
-        io.need_host().and_then(|host| host.need_procs()).map_err(|e| format!("harness: {e}"))
+        crate::procs::Procs::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Procs, step: usize) -> Procs {
@@ -237,8 +241,8 @@ impl Narrows for CodeCase {
     type Cap = Code;
 
     fn whole(io: &Io, _: &Cx) -> Result<Code, String> {
-        scripted(io, |host| host.modules.extend(three(module)))?;
-        io.need_code().map_err(|e| format!("harness: {e}"))
+        scripted(io, |host| host.script::<crate::code::SimCode>().modules.extend(three(module)))?;
+        crate::code::Code::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Code, step: usize) -> Code {
@@ -257,12 +261,13 @@ impl Narrows for WindowCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Window, String> {
         scripted(io, |host| {
+            let script = host.script::<crate::window::SimWindows>();
             for id in 0..3 {
                 let surface = Surface { width: 640, height: 480 };
-                host.windows.push(SimWindow { id: WindowId(id), surface, events: VecDeque::new(), pixels: vec![9] });
+                script.windows.push(SimWindow { id: WindowId(id), surface, events: VecDeque::new(), pixels: vec![9] });
             }
         })?;
-        io.need_windows().map_err(|e| format!("harness: {e}"))
+        crate::window::Window::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Window, step: usize) -> Window {
@@ -284,8 +289,8 @@ impl Narrows for AutomationCase {
     type Cap = Automation;
 
     fn whole(io: &Io, _: &Cx) -> Result<Automation, String> {
-        scripted(io, |host| host.apps.extend(three(app)))?;
-        io.need_automation().map_err(|e| format!("harness: {e}"))
+        scripted(io, |host| host.script::<crate::automation::SimAutomation>().apps.extend(three(app)))?;
+        crate::automation::Automation::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Automation, step: usize) -> Automation {
@@ -309,7 +314,7 @@ impl Narrows for OpenerCase {
     type Cap = Opener;
 
     fn whole(io: &Io, _: &Cx) -> Result<Opener, String> {
-        io.need_opener().map_err(|e| format!("harness: {e}"))
+        crate::opener::Opener::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Opener, step: usize) -> Opener {
@@ -329,8 +334,8 @@ impl Narrows for AudioOutCase {
     type Cap = AudioOut;
 
     fn whole(io: &Io, _: &Cx) -> Result<AudioOut, String> {
-        scripted(io, |host| host.audio.outputs.extend(three(device)))?;
-        Ok(io.need_audio().map_err(|e| format!("harness: {e}"))?.out())
+        scripted(io, |host| host.script::<crate::audio::SimAudio>().outputs.extend(three(device)))?;
+        Ok(crate::audio::Audio::need(io).map_err(|e| format!("harness: {e}"))?.out())
     }
 
     fn narrow(cap: &AudioOut, step: usize) -> AudioOut {
@@ -348,8 +353,8 @@ impl Narrows for AudioInCase {
     type Cap = AudioIn;
 
     fn whole(io: &Io, _: &Cx) -> Result<AudioIn, String> {
-        scripted(io, |host| host.audio.inputs.extend(three(device)))?;
-        io.need_audio().and_then(|audio| audio.need_input()).map_err(|e| format!("harness: {e}"))
+        scripted(io, |host| host.script::<crate::audio::SimAudio>().inputs.extend(three(device)))?;
+        crate::audio::Audio::need(io).and_then(|audio| audio.need_input()).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &AudioIn, step: usize) -> AudioIn {
@@ -369,7 +374,7 @@ impl Narrows for CameraCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Camera, String> {
         devices(io, DeviceKind::Camera)?;
-        io.need_camera().map_err(|e| format!("harness: {e}"))
+        crate::device::Camera::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Camera, step: usize) -> Camera {
@@ -388,7 +393,7 @@ impl Narrows for UsbCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Usb, String> {
         devices(io, DeviceKind::Usb)?;
-        io.need_usb().map_err(|e| format!("harness: {e}"))
+        crate::device::Usb::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Usb, step: usize) -> Usb {
@@ -407,7 +412,7 @@ impl Narrows for SerialCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Serial, String> {
         devices(io, DeviceKind::Serial)?;
-        io.need_serial().map_err(|e| format!("harness: {e}"))
+        crate::device::Serial::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Serial, step: usize) -> Serial {
@@ -433,9 +438,9 @@ impl Narrows for ScreenCase {
         devices(io, DeviceKind::Display)?;
         scripted(io, |host| {
             let surface = Surface { width: 8, height: 8 };
-            host.windows.push(SimWindow { id: WindowId(7), surface, events: VecDeque::new(), pixels: vec![5; 4] });
+            host.script::<crate::window::SimWindows>().windows.push(SimWindow { id: WindowId(7), surface, events: VecDeque::new(), pixels: vec![5; 4] });
         })?;
-        io.need_screen().map_err(|e| format!("harness: {e}"))
+        crate::device::Screen::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Screen, step: usize) -> Screen {
@@ -461,8 +466,8 @@ impl Narrows for LocationCase {
     const THINGS: usize = 2;
 
     fn whole(io: &Io, _: &Cx) -> Result<Location, String> {
-        scripted(io, |host| host.position = HERE)?;
-        io.need_location().map_err(|e| format!("harness: {e}"))
+        scripted(io, |host| host.script::<crate::device::SimDevices>().position = HERE)?;
+        crate::device::Location::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Location, step: usize) -> Location {
@@ -497,7 +502,7 @@ impl Narrows for BluetoothCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Bluetooth, String> {
         devices(io, DeviceKind::Bluetooth)?;
-        io.need_bluetooth().map_err(|e| format!("harness: {e}"))
+        crate::device::Bluetooth::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Bluetooth, step: usize) -> Bluetooth {
@@ -527,7 +532,7 @@ impl Narrows for ClipboardCase {
     const STEPS: usize = 2;
 
     fn whole(io: &Io, _: &Cx) -> Result<Clipboard, String> {
-        io.need_clipboard().map_err(|e| format!("harness: {e}"))
+        crate::device::Clipboard::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Clipboard, step: usize) -> Clipboard {
@@ -568,11 +573,12 @@ impl Narrows for HttpCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Http, String> {
         scripted(io, |host| {
+            let script = host.script::<crate::requests::SimHttp>();
             for url in origins() {
-                host.http.routes.push(SimRoute { url, status: 200, body: b"ok".to_vec() });
+                script.routes.push(SimRoute { url, status: 200, body: b"ok".to_vec() });
             }
         })?;
-        io.need_http().map_err(|e| format!("harness: {e}"))
+        crate::requests::Http::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Http, step: usize) -> Http {
@@ -594,7 +600,7 @@ impl Narrows for StreamsCase {
     type Cap = Streams;
 
     fn whole(io: &Io, _: &Cx) -> Result<Streams, String> {
-        io.need_streams().map_err(|e| format!("harness: {e}"))
+        crate::streams::Streams::need(io).map_err(|e| format!("harness: {e}"))
     }
 
     fn narrow(cap: &Streams, step: usize) -> Streams {
@@ -632,7 +638,7 @@ impl Narrows for ResolverCase {
                 host.names.push((name.host().to_owned(), ip));
             }
         })?;
-        Ok(io.need_net().map_err(|e| format!("harness: {e}"))?.resolver())
+        Ok(crate::net::Net::need(io).map_err(|e| format!("harness: {e}"))?.resolver())
     }
 
     fn narrow(cap: &Resolver, step: usize) -> Resolver {
@@ -654,9 +660,10 @@ impl Narrows for LocalCase {
     type Cap = Local;
 
     fn whole(io: &Io, cx: &Cx) -> Result<Local, String> {
-        let fs = io.need_fs().map_err(|e| format!("harness: {e}"))?;
+        let fs = crate::fs::Fs::need(io).map_err(|e| format!("harness: {e}"))?;
         let dir = fs.open_dir(cx, &path("run")).map_err(|e| format!("harness: {e}"))?;
-        Ok(Local::beneath(&dir))
+        let net = crate::net::Net::need(io).map_err(|e| format!("harness: {e}"))?;
+        Local::beneath(&net, &dir).ok_or_else(|| format!("different worlds"))
     }
 
     fn narrow(cap: &Local, step: usize) -> Local {

@@ -1,3 +1,5 @@
+//! Derive schedules from measurements. Use silicon to collect them on Apple hardware.
+//!
 //! `blaze-hw-probe`: Automated Hardware Microbenchmark Prober & Constraint-Driven Schedule
 //! Synthesizer.
 //!

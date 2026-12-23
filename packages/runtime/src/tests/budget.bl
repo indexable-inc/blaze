@@ -14,7 +14,7 @@ use blaze_sim::{Config, Tape};
 use super::{check, control, path, root, world};
 use blaze_int::Int;
 use crate::{
-    Cx, Plant,
+    Cx, fs::Plant,
     fs::{Content, Dir, FsKind, ReadWrite, Unsynced},
     io::Io,
     net::{Addr, Conn, HostPort, Listener, NetKind},
@@ -130,11 +130,11 @@ fn served(plan: &NetPlan, io: &Io, cx: &Cx, listener: &mut Listener, peer: blaze
     }
 }
 
-fn net_run(plan: &NetPlan, plant: Plant) -> Result<(), String> {
+fn net_run(plan: &NetPlan, plant: crate::net::Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
     let at = Addr::Tcp(HostPort::parse(AT).expect("a test's address"));
-    let net = io.need_net().map_err(|e| format!("harness: {e}"))?.limit(plan.limit);
+    let net = crate::net::Net::need(&io).map_err(|e| format!("harness: {e}"))?.limit(plan.limit);
     let (net, limit) = match plan.inner {
         Some(inner) => (net.limit(inner), plan.limit.min(inner)),
         None => (net, plan.limit),
@@ -172,7 +172,7 @@ fn a_net_never_passes_its_byte_limit() {
 
 #[test]
 fn the_oracle_catches_a_limit_checked_after_the_send() {
-    control(Plant::BudgetCheckedAfter, net_plan, net_run);
+    control(crate::net::Plant::BudgetCheckedAfter, net_plan, net_run);
 }
 
 const FILES: [&str; 3] = ["a", "b", "sub/c"];
@@ -224,7 +224,7 @@ fn append(cx: &Cx, limited: &Dir<ReadWrite>, name: &str, len: usize) -> Result<O
 fn quota_run(plan: &QuotaPlan, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let fs = io.need_fs().map_err(|e| format!("harness: {e}"))?;
+    let fs = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
     let dir = fs.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
     let limited = dir.quota(plan.quota);
     let mut used: u64 = 0;

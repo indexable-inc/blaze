@@ -47,7 +47,7 @@ use blaze_runtime::entry::{Exit, Os, Status};
 #[cfg(target_os = "macos")]
 use blaze_runtime::fs::{Content, Dir, Fs, FsError, HomeError, ReadWrite, RemoveAllOpts, TempDirError, Unsynced, WalkError, WalkLimits};
 #[cfg(target_os = "macos")]
-use blaze_runtime::path::PathError;
+use blaze_path::PathError;
 #[cfg(target_os = "macos")]
 use blaze_image::{Color, Depth, Image, ImageError};
 #[cfg(target_os = "macos")]
@@ -634,7 +634,7 @@ enum WriteWhy {
     NoName,
     /// A file directly in `/`: the runtime's `Fs` opens no second tree at the root itself.
     AtRoot,
-    /// A part of the path the runtime's `Path` refuses (`.`, `..`, an empty part).
+    /// A part of the path `blaze_path::Path` refuses (`.`, `..`, an empty part).
     Path(PathError),
     /// The absolute directory could not be opened as a second tree.
     Home(HomeError),
@@ -662,7 +662,7 @@ impl Show for WriteWhy {
 #[cfg(target_os = "macos")]
 struct Place {
     dir: Dir<ReadWrite>,
-    leaf: blaze_runtime::path::Path,
+    leaf: blaze_path::Path,
 }
 
 #[cfg(target_os = "macos")]
@@ -671,7 +671,7 @@ fn place(cx: &Cx, fs: &Fs, raw: &str) -> Result<Place, WriteWhy> {
     if name.is_empty() {
         return Err(WriteWhy::NoName);
     }
-    let leaf = blaze_runtime::path::Path::new(name).map_err(WriteWhy::Path)?;
+    let leaf = blaze_path::Path::new(name).map_err(WriteWhy::Path)?;
     let dir = if raw.starts_with('/') {
         // `/a/b/out.png`: the tree over `/a`, folder `b`; `/a/out.png`: the tree over `/`, folder `a`.
         let (parent, base) = folder.rsplit_once('/').ok_or(WriteWhy::AtRoot)?;
@@ -679,11 +679,11 @@ fn place(cx: &Cx, fs: &Fs, raw: &str) -> Result<Place, WriteWhy> {
             return Err(WriteWhy::AtRoot);
         }
         let parent = if parent.is_empty() { "/" } else { parent };
-        fs.home(cx, parent, &blaze_runtime::path::Path::new(base).map_err(WriteWhy::Path)?).map_err(WriteWhy::Home)?
+        fs.home(cx, parent, &blaze_path::Path::new(base).map_err(WriteWhy::Path)?).map_err(WriteWhy::Home)?
     } else if folder.is_empty() {
         fs.root()
     } else {
-        fs.open_dir(cx, &blaze_runtime::path::Path::new(folder).map_err(WriteWhy::Path)?).map_err(WriteWhy::Fs)?
+        fs.open_dir(cx, &blaze_path::Path::new(folder).map_err(WriteWhy::Path)?).map_err(WriteWhy::Fs)?
     };
     Ok(Place { dir, leaf })
 }
@@ -783,10 +783,10 @@ fn main() -> Exit {
 /// its failure said on standard error, `harness-video: ` first.
 #[cfg(target_os = "macos")]
 fn run(cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
-    let args = io.need_args().map_err(Entry::Missing)?;
-    let err = io.need_err().map_err(Entry::Missing)?;
-    let fs = io.need_fs().map_err(Entry::Missing)?;
-    let clock = io.need_clock().map_err(Entry::Missing)?;
+    let args = blaze_runtime::args::Args::need(&io).map_err(Entry::Missing)?;
+    let err = blaze_runtime::out::Out::need_err(&io).map_err(Entry::Missing)?;
+    let fs = blaze_runtime::fs::Fs::need(&io).map_err(Entry::Missing)?;
+    let clock = blaze_runtime::clock::Clock::need(&io).map_err(Entry::Missing)?;
     // Nothing below holds the whole world.
     drop(io);
     let alloc = heap.alloc();

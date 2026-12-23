@@ -32,7 +32,7 @@ use blaze_sim::{Config, Tape};
 use super::{check, control, path, root};
 use blaze_int::Int;
 use crate::{
-    Cx, Plant,
+    Cx, fs::Plant,
     fs::{Content, Dir, Durable, FsKind, Put, ReadWrite, Staged},
     io::{Io, Limits, SimWorld},
 };
@@ -131,13 +131,13 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
     let io = Io::planted(world, plant);
     let cx = root(&io);
-    let fs = io.need_fs().map_err(|e| format!("harness: {e}"))?;
+    let fs = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
     let dir = fs.open_dir(&cx, &path("store")).map_err(|e| format!("harness: {e}"))?;
     let mut writers: Vec<Writer> = Vec::with_capacity(plan.ops.len());
     for w in 0..plan.ops.len() {
         let peer_io = io.peer_world_for_test(Some(100 + w.widen_to::<u64>())).ok_or("harness: the world is not simulated")?;
         let peer_cx = root(&peer_io);
-        let peer_fs = peer_io.need_fs().map_err(|e| format!("harness: {e}"))?;
+        let peer_fs = crate::fs::Fs::need(&peer_io).map_err(|e| format!("harness: {e}"))?;
         let peer_dir = peer_fs.open_dir(&peer_cx, &path("store")).map_err(|e| format!("harness: {e}"))?;
         writers.push(Writer { cx: peer_cx, dir: peer_dir, op: 0, staged: None, wrote: 0 });
     }
@@ -267,7 +267,7 @@ fn publish_new_refuses_two_contents_under_one_name() {
     let world = SimWorld::new(7, Limits::USUAL);
     let io = Io::planted(world, Plant::None);
     let cx = root(&io);
-    let fs = io.need_fs().unwrap();
+    let fs = crate::fs::Fs::need(&io).unwrap();
     let dir = fs.open_dir(&cx, &path("store")).unwrap();
     assert_eq!(dir.publish_new_synced(&cx, &path("digest"), Content::bytes(b"first")).unwrap(), Put::Made);
     assert_eq!(dir.publish_new_synced(&cx, &path("digest"), Content::bytes(b"first")).unwrap(), Put::Held);

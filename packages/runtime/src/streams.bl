@@ -4,7 +4,7 @@
 //! above `Net`. Narrowed to one origin by [`Streams::only`], which never widens.
 //!
 //! **Providers.** Two of the three exist: [`Streams::handler`], a function you pass, and
-//! [`crate::Io::streams`], the host's, which today is the simulation's alone
+//! [`crate::streams::Streams::of`], the host's, which today is the simulation's alone
 //! ([`SimStreams`]). The third, streams made by runtime itself over `quic` from a `Net`'s
 //! datagram socket, a `Clock` and a `Roots`, is not written: blaze-core has no datagram
 //! effects, so `Net` has no `Datagrams` to make it from.
@@ -16,21 +16,21 @@ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::fmt;
 
 use blaze_url::Origin;
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
 use crate::{
-    Stopped,
     cx::Cx,
     hosted::{self, Refused},
     io::Io,
     mem::Bytes,
     narrow::Allowed,
-    unfinished::Unfinished,
 };
 
 /// What [`Streams::handler`] takes: what was sent on a stream to an origin in, the peer's
 /// reply added to the bytes out.
 pub type StreamHandler = dyn Fn(&Cx, &Origin, &[u8], &mut Bytes<'_>) -> Result<(), Stopped> + Send + Sync;
 
-/// The simulated host's streams ([`crate::Io::streams`]).
+/// The simulated host's streams ([`crate::streams::Streams::of`]).
 #[derive(Debug, Default)]
 pub struct SimStreams {
     /// Everything sent, in order, with the origin it was sent to.
@@ -81,18 +81,18 @@ impl Clone for Provider {
     }
 }
 
-/// Streams to origins: from [`crate::Io::streams`] or [`Streams::handler`].
+/// Streams to origins: from [`crate::streams::Streams::of`] or [`Streams::handler`].
 #[derive(Clone)]
 pub struct Streams {
     provider: Provider,
     allowed: Allowed<Origin>,
-    plant: crate::Plant,
+    plant: crate::narrow::Plant,
 }
 
 impl Streams {
     /// Streams the host carries for the program.
-    pub(crate) fn host(io: Io) -> Streams {
-        let plant = io.plant();
+    fn host(io: Io) -> Streams {
+        let plant = io.control();
         Streams { provider: Provider::Host(io), allowed: Allowed::Any, plant }
     }
 
@@ -103,7 +103,7 @@ impl Streams {
         handler: impl Fn(&Cx, &Origin, &[u8], &mut Bytes<'_>) -> Result<(), Stopped> + Send + Sync + 'static,
     ) -> Streams {
         // alloc: once per capability, its handler.
-        Streams { provider: Provider::Handler(Arc::new(handler)), allowed: Allowed::Any, plant: crate::Plant::None }
+        Streams { provider: Provider::Handler(Arc::new(handler)), allowed: Allowed::Any, plant: crate::narrow::Plant::None }
     }
 
     /// Only streams to `origin`, if this reaches it already.
@@ -184,7 +184,7 @@ impl Stream {
         let sent = match &self.provider {
             Provider::Host(io) => hosted::call(io, cx, |host| {
                 // clone: the simulated host's record: refcounts, and alloc: the bytes sent.
-                host.streams.sent.push((self.origin.clone(), bytes.to_vec()));
+                host.script::<SimStreams>().sent.push((self.origin.clone(), bytes.to_vec()));
                 Ok(())
             }),
             Provider::Handler(handler) => {
@@ -215,13 +215,14 @@ impl Stream {
     pub fn recv(&mut self, cx: &Cx, most: usize, into: &mut Bytes<'_>) -> Result<usize, StreamsError> {
         let received = match &self.provider {
             Provider::Host(io) => hosted::wait(io, cx, "blaze_runtime::streams recv", |host| {
-                let reply = host.streams.replies.front_mut()?;
+                let script = host.script::<SimStreams>();
+                let reply = script.replies.front_mut()?;
                 let take = most.min(reply.len());
                 let taken = into.try_extend(&reply[..take]).map(|()| take).map_err(Refused::Stopped);
                 if taken.is_ok() {
                     reply.drain(..take);
                     if reply.is_empty() {
-                        host.streams.replies.pop_front();
+                        script.replies.pop_front();
                     }
                 }
                 Some(taken)
@@ -250,7 +251,7 @@ impl Stream {
         unfinished.finished();
         let finished = match &provider {
             Provider::Host(io) => hosted::call(io, cx, |host| {
-                host.streams.finished += 1;
+                host.script::<SimStreams>().finished += 1;
                 Ok(())
             }),
             Provider::Handler(_) => Ok(()),
@@ -262,5 +263,17 @@ impl Stream {
 impl fmt::Debug for Stream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Stream(to {})", self.origin)
+    }
+}
+
+impl Streams {
+    /// Acquire the streams capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.streams, Streams::host)
+    }
+
+    /// Require the streams capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "streams" })
     }
 }

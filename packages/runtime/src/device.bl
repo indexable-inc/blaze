@@ -14,7 +14,7 @@
 //! | [`Clipboard`] | read or write | holds whatever the user last copied |
 //! | [`Notify`] | | interrupts the user |
 //!
-//! **Provider.** The simulation only ([`crate::hosted::SimHost::devices`] and beside it): each
+//! **Provider.** The simulation only ([`SimDevices`] and beside it): each
 //! has just the operations one test needs, a scripted value in and a recorded value out.
 //! blaze-core has no effect for any of them.
 
@@ -24,8 +24,9 @@ use core::fmt;
 use blaze_mem::Frame;
 
 use blaze_name::{DeviceName, ServiceName};
+use blaze_stop::Stopped;
 use crate::{
-    Plant, Stopped,
+    narrow::Plant,
     cx::Cx,
     hosted::{self, Refused, SimHost},
     io::Io,
@@ -90,7 +91,7 @@ impl core::error::Error for DeviceError {}
 
 /// The simulated device `name` of `kind`.
 fn device<'a>(host: &'a mut SimHost, kind: DeviceKind, name: &DeviceName) -> Result<&'a mut SimDevice, Refused> {
-    host.devices.iter_mut().find(|it| it.kind == kind && &it.name == name).ok_or(Refused::NotFound)
+    host.script::<SimDevices>().devices.iter_mut().find(|it| it.kind == kind && &it.name == name).ok_or(Refused::NotFound)
 }
 
 /// `bytes` added to `into`, or the stop that it has no room.
@@ -140,7 +141,7 @@ fn write(
     .map_err(refuse)
 }
 
-/// Cameras: from [`Io::camera`]. Narrowed to a device.
+/// Cameras: from [`crate::device::Camera::of`]. Narrowed to a device.
 #[derive(Clone)]
 pub struct Camera {
     io: Io,
@@ -151,13 +152,13 @@ impl Camera {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Camera {
+    fn new(io: Io) -> Camera {
         Camera { io, allowed: Allowed::Any }
     }
 
     /// Only the camera `device`, if this reaches it already.
     pub fn only(&self, device: &DeviceName) -> Camera {
-        Camera { io: self.io.clone(), allowed: self.allowed.one(device, self.io.plant()) }
+        Camera { io: self.io.clone(), allowed: self.allowed.one(device, self.io.control()) }
     }
 
     /// One frame from the camera `device`, added to `into`; how many bytes.
@@ -173,7 +174,7 @@ pub enum Target {
     Window(WindowId),
 }
 
-/// The screen's contents: from [`Io::screen`]. Narrowed to a display or a window.
+/// The screen's contents: from [`crate::device::Screen::of`]. Narrowed to a display or a window.
 #[derive(Clone)]
 pub struct Screen {
     io: Io,
@@ -184,13 +185,13 @@ impl Screen {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Screen {
+    fn new(io: Io) -> Screen {
         Screen { io, allowed: Allowed::Any }
     }
 
     /// Only `target`, if this captures it already.
     pub fn only(&self, target: &Target) -> Screen {
-        Screen { io: self.io.clone(), allowed: self.allowed.one(target, self.io.plant()) }
+        Screen { io: self.io.clone(), allowed: self.allowed.one(target, self.io.control()) }
     }
 
     /// What `target` shows now, added to `into`; how many bytes.
@@ -206,7 +207,7 @@ impl Screen {
         }
         let captured = hosted::call(&self.io, cx, |host| match target {
             Target::Display(display) => extend(into, &device(host, DeviceKind::Display, display)?.input),
-            Target::Window(window) => match host.windows.iter().find(|it| it.id == *window) {
+            Target::Window(window) => match host.script::<crate::window::SimWindows>().windows.iter().find(|it| it.id == *window) {
                 Some(found) => extend(into, &found.pixels),
                 None => Err(Refused::NotFound),
             },
@@ -216,7 +217,7 @@ impl Screen {
 }
 
 /// A place, in units of 1e-7 degrees.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Position {
     pub lat_e7: i64,
     pub lon_e7: i64,
@@ -249,7 +250,7 @@ impl Precision {
     }
 }
 
-/// Where the machine is: from [`Io::location`]. Narrowed to a precision.
+/// Where the machine is: from [`crate::device::Location::of`]. Narrowed to a precision.
 #[derive(Clone)]
 pub struct Location {
     io: Io,
@@ -260,15 +261,15 @@ impl Location {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Location {
+    fn new(io: Io) -> Location {
         Location { io, precision: Precision::Exact }
     }
 
     /// No finer than `precision`, and no finer than this is already.
     pub fn coarser(&self, precision: Precision) -> Location {
-        let precision = match self.io.plant() {
+        let precision = match self.io.control() {
             Plant::OnlyWidens => precision,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.precision.max(precision),
+            Plant::None => self.precision.max(precision),
         };
         Location { io: self.io.clone(), precision }
     }
@@ -282,12 +283,12 @@ impl Location {
 
     /// Where the machine is, as finely as this may say.
     pub fn fix(&self, cx: &Cx) -> Result<Position, DeviceError> {
-        hosted::call(&self.io, cx, |host| Ok(self.precision.round(host.position)))
+        hosted::call(&self.io, cx, |host| Ok(self.precision.round(host.script::<SimDevices>().position)))
             .map_err(|kind| DeviceError { capability: "Location", op: DeviceOp::Fix, device: None, kind })
     }
 }
 
-/// Bluetooth: from [`Io::bluetooth`]. Narrowed to a device, and to a service.
+/// Bluetooth: from [`crate::device::Bluetooth::of`]. Narrowed to a device, and to a service.
 #[derive(Clone)]
 pub struct Bluetooth {
     io: Io,
@@ -299,7 +300,7 @@ impl Bluetooth {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Bluetooth {
+    fn new(io: Io) -> Bluetooth {
         Bluetooth { io, devices: Allowed::Any, services: Allowed::Any }
     }
 
@@ -307,7 +308,7 @@ impl Bluetooth {
     pub fn only(&self, device: &DeviceName) -> Bluetooth {
         Bluetooth {
             io: self.io.clone(),
-            devices: self.devices.one(device, self.io.plant()),
+            devices: self.devices.one(device, self.io.control()),
             // clone: authority held, kept: a refcount.
             services: self.services.clone(),
         }
@@ -319,7 +320,7 @@ impl Bluetooth {
             io: self.io.clone(),
             // clone: authority held, kept: a refcount.
             devices: self.devices.clone(),
-            services: self.services.one(service, self.io.plant()),
+            services: self.services.one(service, self.io.control()),
         }
     }
 
@@ -327,7 +328,8 @@ impl Bluetooth {
     pub fn scan<'a>(&self, cx: &Cx, frame: &'a Frame) -> Result<Vec<DeviceName, &'a Frame>, DeviceError> {
         let mut found = Vec::new_in(frame);
         let scanned = hosted::call(&self.io, cx, |host| {
-            let near = host.devices.iter().filter(|it| it.kind == DeviceKind::Bluetooth);
+            let script = host.script::<SimDevices>();
+            let near = script.devices.iter().filter(|it| it.kind == DeviceKind::Bluetooth);
             for it in near.filter(|it| self.devices.allows(&it.name)) {
                 found
                     .try_reserve(1)
@@ -354,14 +356,14 @@ impl Bluetooth {
         hosted::call(&self.io, cx, |host| {
             self::device(host, DeviceKind::Bluetooth, device)?;
             // clone: the simulated host's record: refcounts, and alloc: the bytes written.
-            host.bluetooth_sent.push((device.clone(), service.clone(), bytes.to_vec()));
+            host.script::<SimDevices>().bluetooth_sent.push((device.clone(), service.clone(), bytes.to_vec()));
             Ok(())
         })
         .map_err(refuse)
     }
 }
 
-/// USB devices: from [`Io::usb`]. Narrowed to a device.
+/// USB devices: from [`crate::device::Usb::of`]. Narrowed to a device.
 #[derive(Clone)]
 pub struct Usb {
     io: Io,
@@ -369,13 +371,13 @@ pub struct Usb {
 }
 
 impl Usb {
-    pub(crate) fn new(io: Io) -> Self {
+    fn new(io: Io) -> Self {
         Self { io, allowed: Allowed::Any }
     }
 
     /// Only the device `device`, if this reaches it already.
     pub fn only(&self, device: &DeviceName) -> Self {
-        Self { io: self.io.clone(), allowed: self.allowed.one(device, self.io.plant()) }
+        Self { io: self.io.clone(), allowed: self.allowed.one(device, self.io.control()) }
     }
 
     /// What the device `device` sent, added to `into`; how many bytes.
@@ -390,7 +392,7 @@ impl Usb {
     }
 }
 
-/// Serial ports: from [`Io::serial`]. Narrowed to a device.
+/// Serial ports: from [`crate::device::Serial::of`]. Narrowed to a device.
 #[derive(Clone)]
 pub struct Serial {
     io: Io,
@@ -398,13 +400,13 @@ pub struct Serial {
 }
 
 impl Serial {
-    pub(crate) fn new(io: Io) -> Self {
+    fn new(io: Io) -> Self {
         Self { io, allowed: Allowed::Any }
     }
 
     /// Only the device `device`, if this reaches it already.
     pub fn only(&self, device: &DeviceName) -> Self {
-        Self { io: self.io.clone(), allowed: self.allowed.one(device, self.io.plant()) }
+        Self { io: self.io.clone(), allowed: self.allowed.one(device, self.io.control()) }
     }
 
     /// What the device `device` sent, added to `into`; how many bytes.
@@ -419,7 +421,7 @@ impl Serial {
     }
 }
 
-/// The clipboard: from [`Io::clipboard`]. Narrowed to reading or to writing.
+/// The clipboard: from [`crate::device::Clipboard::of`]. Narrowed to reading or to writing.
 #[derive(Clone)]
 pub struct Clipboard {
     io: Io,
@@ -431,19 +433,19 @@ impl Clipboard {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Clipboard {
+    fn new(io: Io) -> Clipboard {
         Clipboard { io, reads: true, writes: true }
     }
 
     /// Reads only, if this reads already.
     pub fn read_only(&self) -> Clipboard {
-        let reads = self.reads || self.io.plant() == Plant::OnlyWidens;
+        let reads = self.reads || self.io.control::<Plant>() == Plant::OnlyWidens;
         Clipboard { io: self.io.clone(), reads, writes: false }
     }
 
     /// Writes only, if this writes already.
     pub fn write_only(&self) -> Clipboard {
-        let writes = self.writes || self.io.plant() == Plant::OnlyWidens;
+        let writes = self.writes || self.io.control::<Plant>() == Plant::OnlyWidens;
         Clipboard { io: self.io.clone(), reads: false, writes }
     }
 
@@ -453,7 +455,7 @@ impl Clipboard {
         if !self.reads {
             return Err(refuse(Refused::NotAllowed));
         }
-        hosted::call(&self.io, cx, |host| extend(into, &host.clipboard)).map_err(refuse)
+        hosted::call(&self.io, cx, |host| extend(into, &host.script::<SimDevices>().clipboard)).map_err(refuse)
     }
 
     /// `bytes` put on the clipboard, replacing what was there.
@@ -463,8 +465,9 @@ impl Clipboard {
             return Err(refuse(Refused::NotAllowed));
         }
         hosted::call(&self.io, cx, |host| {
-            host.clipboard.clear();
-            host.clipboard.extend_from_slice(bytes);
+            let script = host.script::<SimDevices>();
+            script.clipboard.clear();
+            script.clipboard.extend_from_slice(bytes);
             Ok(())
         })
         .map_err(refuse)
@@ -478,7 +481,7 @@ pub struct Notice<'a> {
     pub body: &'a str,
 }
 
-/// Notifications: from [`Io::notify`]. It has no narrowing.
+/// Notifications: from [`crate::device::Notify::of`]. It has no narrowing.
 #[derive(Clone)]
 pub struct Notify {
     io: Io,
@@ -488,7 +491,7 @@ impl Notify {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Notify {
+    fn new(io: Io) -> Notify {
         Notify { io }
     }
 
@@ -496,9 +499,119 @@ impl Notify {
     pub fn post(&self, cx: &Cx, notice: &Notice<'_>) -> Result<(), DeviceError> {
         hosted::call(&self.io, cx, |host| {
             // alloc: the simulated host's record of what was posted.
-            host.notices.push((notice.title.to_owned(), notice.body.to_owned()));
+            host.script::<SimDevices>().notices.push((notice.title.to_owned(), notice.body.to_owned()));
             Ok(())
         })
         .map_err(|kind| DeviceError { capability: "Notify", op: DeviceOp::Post, device: None, kind })
     }
+}
+
+impl Camera {
+    /// Acquire the camera capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.camera, Camera::new)
+    }
+
+    /// Require the camera capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "camera" })
+    }
+}
+
+impl Screen {
+    /// Acquire the screen capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.screen, Screen::new)
+    }
+
+    /// Require the screen capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "screen" })
+    }
+}
+
+impl Location {
+    /// Acquire the location capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.location, Location::new)
+    }
+
+    /// Require the location capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "location" })
+    }
+}
+
+impl Bluetooth {
+    /// Acquire the bluetooth capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.bluetooth, Bluetooth::new)
+    }
+
+    /// Require the bluetooth capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "bluetooth" })
+    }
+}
+
+impl Usb {
+    /// Acquire the usb capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.usb, Usb::new)
+    }
+
+    /// Require the usb capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "usb" })
+    }
+}
+
+impl Serial {
+    /// Acquire the serial capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.serial, Serial::new)
+    }
+
+    /// Require the serial capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "serial" })
+    }
+}
+
+impl Clipboard {
+    /// Acquire the clipboard capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.clipboard, Clipboard::new)
+    }
+
+    /// Require the clipboard capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "clipboard" })
+    }
+}
+
+impl Notify {
+    /// Acquire the notify capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.notify, Notify::new)
+    }
+
+    /// Require the notify capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "notify" })
+    }
+}
+
+/// Scripted answers and recorded operations of the simulated device provider.
+#[derive(Debug, Default)]
+pub struct SimDevices {
+    /// Cameras, displays, Bluetooth, USB and serial devices.
+    pub devices: Vec<SimDevice>,
+    /// Everything written to a Bluetooth device's service, in order.
+    pub bluetooth_sent: Vec<(DeviceName, ServiceName, Vec<u8>)>,
+    pub clipboard: Vec<u8>,
+    /// Every notification posted, title then body, in order.
+    pub notices: Vec<(alloc::string::String, alloc::string::String)>,
+    /// Where the machine is.
+    pub position: Position,
 }

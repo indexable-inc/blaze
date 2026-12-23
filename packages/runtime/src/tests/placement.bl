@@ -50,7 +50,7 @@ fn sleep_in_place(cx: &Cx, clock: &Clock, ms: u64, what: &str) -> Result<(), Str
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let clock = io.need_clock().map_err(|e| format!("harness: {e}"))?;
+    let clock = crate::clock::Clock::need(&io).map_err(|e| format!("harness: {e}"))?;
     // Behind a lock: a task's closure is `Send`.
     let wrong: Lock<Option<String>> = Lock::new("test.wrong", None);
     let note = |found: Result<(), String>| {

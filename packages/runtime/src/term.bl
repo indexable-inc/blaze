@@ -7,37 +7,20 @@
 //! [`RawMode::end`]. A panic that unwinds past one runs its abandonment path, its `Drop`, which
 //! puts the terminal back without waiting.
 //!
-//! **Provider.** The simulation only ([`crate::hosted::SimHost::term`]): blaze-core has no
+//! **Provider.** The simulation only ([`SimTerm`]): blaze-core has no
 //! effect for a terminal's size, its modes or its input, so a native `Io` does not offer one.
 
 use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec::Vec};
 use core::fmt;
 
+use blaze_stop::Unfinished;
 use crate::{
     cx::Cx,
     hosted::{self, Refused},
     io::Io,
-    unfinished::Unfinished,
 };
 
-/// A terminal's size in cells.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Size {
-    pub cols: u16,
-    pub rows: u16,
-}
-
-/// What a standard stream is drawn on: what [`crate::out::Out::is_terminal`] and
-/// [`crate::out::Out::size`] read. A fact of the process's own descriptor, so no grant is
-/// needed for it (unlike a [`Term`], which reads keys and changes modes).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Tty {
-    /// A file, a pipe or a socket: nothing to size, and no one to read colours.
-    #[default]
-    NotTerminal,
-    /// A terminal, with its size in cells when the kernel says one.
-    Terminal(Option<Size>),
-}
+pub use crate::io::{Size, Tty};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Color {
@@ -162,7 +145,7 @@ impl fmt::Display for TermError {
 
 impl core::error::Error for TermError {}
 
-/// The terminal: from [`Io::term`].
+/// The terminal: from [`crate::term::Term::of`].
 #[derive(Clone)]
 pub struct Term {
     io: Io,
@@ -172,25 +155,26 @@ impl Term {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Term {
+    fn new(io: Io) -> Term {
         Term { io }
     }
 
     /// Its size now.
     pub fn size(&self, cx: &Cx) -> Result<Size, TermError> {
-        hosted::call(&self.io, cx, |host| Ok(host.term.size)).map_err(|kind| TermError { op: TermOp::Size, kind })
+        hosted::call(&self.io, cx, |host| Ok(host.script::<SimTerm>().size)).map_err(|kind| TermError { op: TermOp::Size, kind })
     }
 
     /// The terminal put in raw mode (keys come as pressed, nothing is echoed) until the guard
     /// is ended. One that is raw already is refused: two guards would each put it back.
     #[track_caller]
     pub fn raw(&self, cx: &Cx) -> Result<RawMode, TermError> {
-        let entered = hosted::call(&self.io, cx, |host| match host.term.raw {
-            true => Err(Refused::Host("the terminal is in raw mode already")),
-            false => {
-                host.term.raw = true;
-                Ok(())
+        let entered = hosted::call(&self.io, cx, |host| {
+            let term = host.script::<SimTerm>();
+            if term.raw {
+                return Err(Refused::Host("the terminal is in raw mode already"));
             }
+            term.raw = true;
+            Ok(())
         });
         match entered {
             Ok(()) => Ok(RawMode {
@@ -204,9 +188,10 @@ impl Term {
     /// `text` drawn at the cursor, each piece in its style.
     pub fn write(&self, cx: &Cx, text: &[Styled<'_>]) -> Result<(), TermError> {
         hosted::call(&self.io, cx, |host| {
+            let script = host.script::<SimTerm>();
             for piece in text {
                 // alloc: the simulated terminal's record of what was written.
-                host.term.written.push((piece.text.to_owned(), piece.style));
+                script.written.push((piece.text.to_owned(), piece.style));
             }
             Ok(())
         })
@@ -215,7 +200,7 @@ impl Term {
 
     /// The next key pressed: waits for it until `cx`'s deadline.
     pub fn key(&self, cx: &Cx) -> Result<KeyEvent, TermError> {
-        hosted::wait(&self.io, cx, "blaze_runtime::term key", |host| host.term.keys.pop_front().map(Ok))
+        hosted::wait(&self.io, cx, "blaze_runtime::term key", |host| host.script::<SimTerm>().keys.pop_front().map(Ok))
             .map_err(|kind| TermError { op: TermOp::Key, kind })
     }
 }
@@ -245,7 +230,7 @@ struct Held {
 impl Drop for Held {
     fn drop(&mut self) {
         if self.on {
-            let _ = self.io.script(|host| host.term.raw = false);
+            let _ = self.io.script(|host| host.script::<SimTerm>().raw = false);
         }
     }
 }
@@ -258,7 +243,7 @@ impl RawMode {
         self.unfinished.finished();
         self.held.on = false;
         cx.event("runtime::term: raw mode ended");
-        match self.held.io.script(|host| host.term.raw = false) {
+        match self.held.io.script(|host| host.script::<SimTerm>().raw = false) {
             Some(()) => Ok(()),
             None => Err(TermError { op: TermOp::EndRaw, kind: Refused::NoProvider }),
         }
@@ -268,5 +253,17 @@ impl RawMode {
 impl fmt::Debug for RawMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("RawMode")
+    }
+}
+
+impl Term {
+    /// Acquire the term capability if this world offers it.
+    pub fn of(io: &Io) -> Option<Self> {
+        io.capability(|it| it.term, Term::new)
+    }
+
+    /// Require the term capability, naming the missing offer on failure.
+    pub fn need(io: &Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "term" })
     }
 }

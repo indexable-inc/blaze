@@ -19,6 +19,7 @@ path = "src/main.bl"
 doctest = false
 
 [dependencies]
+blaze-path.workspace = true
 blaze-runtime.workspace = true
 blaze-safety.workspace = true
 blaze-ecs.workspace = true

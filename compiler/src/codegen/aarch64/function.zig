@@ -272,13 +272,8 @@ const Emitter = struct {
                 const ptr = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[e.func.insts.items(.lhs)[i]], SCR1);
                 const load = op == .atomic_load;
                 const rt = if (load) dstRegOr(dst, SCR0) else try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[e.func.insts.items(.rhs)[i]], SCR0);
-                try e.code.append(e.allocator, switch (e.func.insts.items(.ty)[i]) {
-                    .u64 => if (load) enc.ldar64(rt, ptr) else enc.stlr64(rt, ptr),
-                    .u32 => if (load) enc.ldar32(rt, ptr) else enc.stlr32(rt, ptr),
-                    .u16 => if (load) enc.ldarh(rt, ptr) else enc.stlrh(rt, ptr),
-                    .u8 => if (load) enc.ldarb(rt, ptr) else enc.stlrb(rt, ptr),
-                    else => return error.UnsupportedOp,
-                });
+                const width = e.func.insts.items(.ty)[i].atomicWidth() orelse return error.UnsupportedOp;
+                try e.code.append(e.allocator, if (load) enc.ldar(width, rt, ptr) else enc.stlr(width, rt, ptr));
                 if (load and dst.tag != .none) try emitStoreToLoc(e.allocator, e.code, dst, rt);
             },
             .atomic_rmw_add => try e.calls.atomic(i, .add),
@@ -461,25 +456,19 @@ const Emitter = struct {
             return @import("branch.zig").native(e.cold, e.allocator, e.code, e.scratch, &e.branch_patches, e.func, locs, i, b_idx + 1, t_moves.items, f_moves.items, fused);
         }
         const cond_reg = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[cond], SCR2);
-        if (e.mode.isSfi() and t_moves.items.len == 0 and f_moves.items.len == 0) {
-            if (t_blk <= b_idx or e.dom.?.dominates(t_blk, b_idx)) try emitFuelCheck(e.allocator, e.code, e.scratch, &e.fuel_trap_patches, 1);
-            try e.appendBranch(t_blk, .cbnz, cond_reg);
-            if (f_blk <= b_idx or e.dom.?.dominates(f_blk, b_idx)) try emitFuelCheck(e.allocator, e.code, e.scratch, &e.fuel_trap_patches, 1);
-            try e.appendBranch(f_blk, .b, 0);
-            return;
+        const direct = t_moves.items.len == 0 and f_moves.items.len == 0;
+        const skip = e.code.items.len;
+        if (!direct) try e.code.append(e.allocator, enc.NOP);
+        inline for (.{ t_blk, f_blk }, .{ t_moves.items, f_moves.items }, 0..) |target, moves, edge| {
+            if (!direct) {
+                if (edge == 1) e.code.items[skip] = enc.cbz(cond_reg, @intCast(e.code.items.len - skip));
+                try emitParallelMoves(e.allocator, e.code, e.func, e.mode, moves);
+            }
+            if (target <= b_idx or e.dom.?.dominates(target, b_idx)) {
+                try emitFuelCheck(e.allocator, e.code, e.scratch, &e.fuel_trap_patches, 1);
+            }
+            try e.appendBranch(target, if (edge == 0 and direct) .cbnz else .b, if (edge == 0 and direct) cond_reg else 0);
         }
-        // cbz cond_reg, .false_edge
-        const skip_true_idx: u32 = @intCast(e.code.items.len);
-        try e.code.append(e.allocator, enc.NOP);
-        try emitParallelMoves(e.allocator, e.code, e.func, e.mode, t_moves.items);
-        if (e.mode.isSfi() and (t_blk <= b_idx or e.dom.?.dominates(t_blk, b_idx))) try emitFuelCheck(e.allocator, e.code, e.scratch, &e.fuel_trap_patches, 1);
-        try e.appendBranch(t_blk, .b, 0);
-
-        const false_edge_idx: u32 = @intCast(e.code.items.len);
-        e.code.items[skip_true_idx] = enc.cbz(cond_reg, @intCast(@as(i64, false_edge_idx) - @as(i64, skip_true_idx)));
-        try emitParallelMoves(e.allocator, e.code, e.func, e.mode, f_moves.items);
-        if (e.mode.isSfi() and (f_blk <= b_idx or e.dom.?.dominates(f_blk, b_idx))) try emitFuelCheck(e.allocator, e.code, e.scratch, &e.fuel_trap_patches, 1);
-        try e.appendBranch(f_blk, .b, 0);
     }
 
     fn emitRet(e: *Emitter, lhs: u32) CodegenError!void {
@@ -600,9 +589,10 @@ pub fn compileFunction(
     var page_safe = false;
     if (mode == .native) {
         lowered = try reductions.lower(scratch, original, &sum);
-        if (original.blocks.items.len == 6 and original.insts.len <= 128) {
+        const autovec = @import("../../ir/opt/autovec.zig");
+        if (autovec.searchCandidate(original)) {
             var copy = try @import("../../ir/verify_packet.zig").cloneFunction(scratch, original);
-            page_safe = @import("../../ir/opt/autovec.zig").runPageSafe(&copy);
+            page_safe = autovec.runPageSafe(&copy);
             if (page_safe) lowered = copy else copy.deinit(scratch);
         }
     }

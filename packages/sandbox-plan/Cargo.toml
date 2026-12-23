@@ -1,0 +1,27 @@
+[package]
+name = "blaze-sandbox-plan"
+description = "Hermetic run specifications, policy rendering and execution state machines"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-core.workspace = true
+blaze-digest.workspace = true
+blaze-int.workspace = true
+blaze-own.workspace = true
+blaze-process-effects.workspace = true
+blaze-roots.workspace = true
+blaze-stop.workspace = true
+blaze-sys.workspace = true
+
+[lints]
+workspace = true

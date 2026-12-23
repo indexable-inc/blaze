@@ -8,7 +8,8 @@
 use blaze_sim::{Config, Tape};
 
 use super::{check, control, world};
-use crate::{Plant, Stopped};
+use blaze_stop::Stopped;
+use crate::Plant;
 
 #[derive(Debug)]
 struct Plan {
@@ -26,7 +27,7 @@ fn plan(tape: &Tape) -> Plan {
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
-    let arena = io.need_mem().map_err(|e| format!("harness: {e}"))?.arena("test arena", plan.limit).map_err(|e| format!("harness: {e}"))?;
+    let arena = crate::mem::Mem::need(&io).map_err(|e| format!("harness: {e}"))?.arena("test arena", plan.limit).map_err(|e| format!("harness: {e}"))?;
     let mut bytes = arena.bytes();
     let mut model: Vec<u8> = Vec::new();
     for (at, &len) in plan.appends.iter().enumerate() {

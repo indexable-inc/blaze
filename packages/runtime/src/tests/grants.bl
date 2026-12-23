@@ -61,7 +61,7 @@ fn written(io: &Io) -> StdString {
 fn with_fixture(seed: u64) -> Io {
     let io = Io::sim(seed);
     let cx = root(&io);
-    let fs = expect_ok(io.need_fs());
+    let fs = expect_ok(crate::fs::Fs::need(&io));
     let fixtures = expect_ok(fs.open_dir(&cx, &path("fixtures")));
     expect_ok(super::write_synced(&cx, &fixtures, &path("hello.txt"), b"hello from data"));
     io

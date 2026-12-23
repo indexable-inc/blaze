@@ -30,7 +30,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root};
 use crate::{
-    Plant,
+    fs::Plant,
     fs::{Content, Durable, FsError, FsKind},
     io::{Io, Limits, SimWorld},
 };
@@ -219,7 +219,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
     let io = Io::planted(world, plant);
     let cx = root(&io);
-    let fs = io.need_fs().map_err(|e| format!("harness: {e}"))?;
+    let fs = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
     let dir = fs.open_dir(&cx, &path(DIR)).map_err(|e| format!("harness: {e}"))?;
     io.record();
     for (step, &call) in plan.calls.iter().enumerate() {
@@ -277,7 +277,7 @@ fn the_oracle_catches_an_unsynced_rename_that_syncs() {
 fn entries_list_one_level_sorted_by_bytes() {
     let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
     let cx = root(&io);
-    let top = io.need_fs().expect("Io::sim offers files").root();
+    let top = crate::fs::Fs::need(&io).expect("Io::sim offers files").root();
     for (at, it) in ["src/b.rs", "src/a.rs", "src/Z", "src/deep/x.rs"].iter().enumerate() {
         top.publish(&cx, &path(it), Content::bytes(&b"bytes"[..at]), Durable::No).expect("a publish");
     }
@@ -319,7 +319,7 @@ fn the_root_lists_and_syncs_as_any_directory() {
         world.faults = Faults { max_latency: Duration::from_micros(seed * 7), ..Faults::default() };
         let io = Io::simulated(world);
         let cx = root(&io);
-        let fs = io.need_fs().expect("Io::sim offers files");
+        let fs = crate::fs::Fs::need(&io).expect("Io::sim offers files");
         let top = fs.root();
         assert_eq!(top.name(), &DirName::Root);
         // An empty root lists as empty: it is there before anything is made in it.

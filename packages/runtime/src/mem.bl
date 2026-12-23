@@ -82,7 +82,8 @@ pub use fast::{
 };
 
 use blaze_own::{AllocFailure, Vec};
-use crate::{Plant, Stopped, io::Io};
+use blaze_stop::Stopped;
+use crate::{Plant, io::Io};
 
 pub(crate) use blaze_own::allocation_bytes;
 
@@ -354,7 +355,7 @@ impl core::fmt::Debug for Bytes<'_> {
     }
 }
 
-/// Hands out named arenas, each with a limit: from [`Io::mem`].
+/// Hands out named arenas, each with a limit: from [`crate::mem::Mem::of`].
 #[derive(Clone)]
 pub struct Mem {
     io: Io,
@@ -364,7 +365,7 @@ impl Mem {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub(crate) fn new(io: Io) -> Mem {
+    fn new(io: Io) -> Mem {
         Mem { io }
     }
 
@@ -372,7 +373,7 @@ impl Mem {
     pub fn arena(&self, name: &'static str, limit: usize) -> Result<Arena, Stopped> {
         let reserve = match self.io.plant() {
             Plant::ArenaUnlimited => TASK_FRAME,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::RecordDropsBack | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::ReplayUnchecked | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => limit,
+            Plant::None | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::CancelSkipsWait | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::OrderTokenTwice | Plant::TaskMigrates => limit,
         };
         let frame = Frame::with_reserve(reserve, Tag::Other)
             .map_err(|_| Stopped::OutOfMemory { arena: name, asked: limit })?;
@@ -532,3 +533,17 @@ fn arena_fallible_copies_share_the_frame_limit() {
 
 impl blaze_module_region::OwnedMarker for Heap {}
 impl blaze_module_region::StableBacking for Arena {}
+
+impl Mem {
+    /// Acquire the mem capability if this world offers it.
+    pub fn of(io: &crate::io::Io) -> Option<Self> {
+        io.capability(|it| it.mem, Mem::new)
+    }
+
+    /// Require the mem capability, naming the missing offer on failure.
+    pub fn need(io: &crate::io::Io) -> Result<Self, crate::io::Missing> {
+        Self::of(io).ok_or(crate::io::Missing { capability: "mem" })
+    }
+}
+
+impl blaze_reach::Capability for Mem {}
