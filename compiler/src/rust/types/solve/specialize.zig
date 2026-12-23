@@ -71,7 +71,6 @@ fn implies(a: std.mem.Allocator, global: *ty.Global, q: anytype, child: Def, par
     defer local.deinit();
     const ts: ty.Types = .{ .global = global, .local = &local };
     var table: infer.Table = .init(a, ts, child.owner());
-    table.intercrate = true;
     defer table.deinit();
     const vars = try fresh(q, parent, &table);
     const facts = try q.predicates(child);

@@ -86,7 +86,7 @@ fn valued(q: anytype, d: Def, i: *const query.Impl) anyerror!void {
     var pass: u32 = 0;
     while (true) : (pass += 1) {
         const left = aliases.items.len;
-        if (!try settle(q, &solver, d, &aliases, .fixed)) return error.HeaderWithoutValue;
+        if (!try settle(q, &solver, d, &aliases)) return error.HeaderWithoutValue;
         if (aliases.items.len == 0 or pass != 0 and aliases.items.len >= left) break;
     }
     return covered(q, ts, d, i, try table.resolve(head));
@@ -127,9 +127,8 @@ pub fn propagate(q: anytype, d: Def, err: anyerror) Error {
 }
 
 /// Compares each alias that has a value by now with what stands in its place.
-/// The rest stay in `aliases`. False when a value differs. `fixed`: only a value that no other
-/// crate can change counts.
-fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.relate.Deferred), which: enum { any, fixed }) !bool {
+/// The rest stay in `aliases`. False when a value differs. Only a value that no other crate can change counts.
+fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.relate.Deferred)) !bool {
     const table = solver.table;
     const ts = table.ts;
     var goals: std.ArrayList(ty.Term) = .empty;
@@ -149,12 +148,12 @@ fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.rel
         const alias = aliases.items[i];
         var value = try table.resolve(alias.alias);
         if (value == try table.resolve(alias.target)) continue;
-        if (which == .fixed and ts.tag(value) == .alias) {
+        if (ts.tag(value) == .alias) {
             var p = ts.get(value).alias;
             p.args = try types.relate.generalize(table, p.args, aliases, .refuse);
             value = try ts.make(.{ .alias = p });
         }
-        const open = which == .fixed and !try fixed(q, ts, d, value);
+        const open = !try fixed(q, ts, d, value);
         const known = (if (open) null else switch ((try solver.normalize(&value)).status) {
             .yes => value,
             .no, .ambiguous => try onlyValue(q, solver, d, alias, &goals),
@@ -175,7 +174,7 @@ fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.rel
 /// `settle`, which leaves the table as it was and drops the aliases when their values have no end.
 fn settleSome(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.relate.Deferred), endless: *bool) !bool {
     const before = solver.table.snapshot();
-    const apart = !(settle(q, solver, d, aliases, .any) catch |err| {
+    const apart = !(settle(q, solver, d, aliases) catch |err| {
         solver.table.rollback(before);
         if (err != error.OverlapOverflow) return err;
         endless.* = true;
@@ -267,7 +266,6 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     };
     const given = try a.dupe(ty.Term, goals.items);
     defer a.free(given);
-    var unknowable = false;
     var passes: u32 = 0;
     // One condition can ask for ever longer types while another tells the impls apart at once. So all get a short
     // search first, and a long one only when that left no answer. One cut short refutes nothing.
@@ -289,24 +287,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             break :status (try solver.prove(goal)).status;
         }) {
             .yes => {},
-            .no => {
-                if (try denied(q, &solver, first, goal, given)) return false;
-                const missing = switch (ts.get(try table.resolve(goal))) {
-                    .is_trait => |x| x,
-                    .is_projection => |x| blk: {
-                        // An impl that exists fixes its associated types.
-                        const tr = q.parent(x.def) orelse return error.IntercrateOverlap;
-                        const own = try ts.list(ts.items(x.args)[0..(try q.generics(tr)).count()]);
-                        const holds = try ts.make(.{ .is_trait = .{ .regions = x.regions, .trait = tr, .args = own, .polarity = .positive, .constness = .not } });
-                        if ((try solver.prove(holds)).status == .yes) return false;
-                        break :blk ts.get(holds).is_trait;
-                    },
-                    else => return error.IntercrateOverlap,
-                };
-                if (try orphans.knowable(q, ts, first.owner(), missing.trait, missing.args)) return false;
-                // A later bound may still separate the impls.
-                unknowable = true;
-            },
+            .no => return false,
             // Division of `UInt<?A, ?B>` by a variable asks for ever longer numbers. Another
             // condition can still keep the impls apart.
             .overflow => if (brief) {
@@ -335,7 +316,6 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             cache = .{};
         }
     }
-    if (unknowable) return error.IntercrateOverlap;
     if (overflowed and !try contradictory(q, &solver, first, goals.items)) return error.OverlapOverflow;
     // Two impls are apart only when a condition fails. One that stays open can hold.
     return !try contradictory(q, &solver, first, goals.items);

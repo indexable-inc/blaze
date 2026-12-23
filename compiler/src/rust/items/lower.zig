@@ -113,11 +113,15 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken, unseen: bool) Erro
             while (at) |inner| : ({
                 at = inner.around;
                 depth += 1;
-            }) for (src.tree.list(inner.binder), 0..) |param, i| {
-                if (src.tree.tag(param) != .param_lifetime) return q.fail(d, "non-region binder");
-                if (src.tokens.text.at(@backingInt(src.tree.as(.param_lifetime, param).name)) == name)
-                    return q.types.make(.{ .re_bound = .{ .depth = depth, .index = @intCast(i) } });
-            };
+            }) {
+                if (inner.binder.names.len == 0) continue;
+                const of = q.src(d, .{ .buffer = inner.binder.buffer, .node = .none });
+                for (of.tree.list(inner.binder.names), 0..) |param, i| {
+                    if (of.tree.tag(param) != .param_lifetime) return q.fail(d, "non-region binder");
+                    if (of.tokens.text.at(@backingInt(of.tree.as(.param_lifetime, param).name)) == name)
+                        return q.types.make(.{ .re_bound = .{ .depth = depth, .index = @intCast(i) } });
+                }
+            }
             var g = c.generics orelse try q.generics(d);
             while (true) {
                 for (g.own, 0..) |p, i| {

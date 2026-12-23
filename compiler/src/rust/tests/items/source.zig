@@ -11,21 +11,28 @@ test "rust.items overlap relies only on impls that no other crate may add" {
             .{ .source = "trait B {} struct W; impl<T:dep::A> B for T {} impl B for W {}" },
             .{ .source = "trait B {} struct W<T>(T); impl<T:dep::A> B for T {} impl<U> B for W<U> {}" },
             .{ .source = "trait B {} impl<T:dep::A+dep::F> B for T {} impl B for u8 {}" },
-            .{ .source = "trait B {} impl<T:dep::A> B for T {} impl B for u8 {}", .fault = "IntercrateOverlap" },
+            .{ .source = "trait B {} impl<T:dep::A> B for T {} impl B for u8 {}", .fault = "E0119" },
             .{ .source = "trait B {} impl<T:dep::F> B for T {} impl B for u8 {}" },
             // The crate below cannot tell, but it is not asked.
             .{ .source = "struct W; struct X; impl dep::E<X> for W {}" },
             // A downstream crate may write `P<Theirs> for W`.
-            .{ .source = "trait B<X> {} struct W; impl<X,T:dep::P<X>> B<X> for T {} impl<X> B<X> for W {}", .fault = "IntercrateOverlap" },
+            .{ .source = "trait B<X> {} struct W; impl<X,T:dep::P<X>> B<X> for T {} impl<X> B<X> for W {}", .fault = "E0119" },
             .{ .source = "trait B {} struct W; impl dep::I for W { type O=u8; } impl<T:dep::I<O=u16>> B for T {} impl B for W {}" },
             .{ .source = "trait B {} struct W; impl<T> B for T where <T as dep::I>::O:B, T:dep::I {} impl B for W {}" },
-            .{ .source = "trait B {} impl<T:dep::I<O=u16>> B for T {} impl B for u8 {}", .fault = "IntercrateOverlap" },
+            .{ .source = "trait B {} impl<T:dep::I<O=u16>> B for T {} impl B for u8 {}", .fault = "E0119" },
             .{ .source = "trait B {} struct W<T>(T); impl<T> dep::I for W<T> { type O=u8; } impl<T:dep::I<O=u16>> B for T {} impl<U> B for W<U> {}" },
             .{ .source = "trait B {} struct W<T>(T); impl<T> dep::I for W<T> { type O=T; } impl<T:dep::I<O=u16>> B for T {} impl<U> B for W<U> {}", .fault = "E0119" },
+            // One goal down it is the same rule.
+            .{ .source = "trait B {} trait C {} impl<T:dep::A> C for T {} impl<T:C> B for T {} impl B for u8 {}", .fault = "E0119" },
+            .{ .source = "trait B {} trait C {} struct W; impl<T:dep::A> C for T {} impl<T:C> B for T {} impl B for W {}" },
+            .{ .source = "trait B {} trait C {} impl C for u16 {} impl<T:C> B for T {} impl B for u8 {}" },
+            // An impl that is there keeps nothing apart either if another crate could have had it.
+            .{ .source = "trait B {} impl<T:dep::I<O=u16>> B for T {} impl B for dep::V {}", .fault = "E0119" },
+            .{ .source = "trait B {} trait C {} impl<T:dep::I<O=u16>> C for T {} impl<T:C> B for T {} impl B for dep::V {}", .fault = "E0119" },
         };
         threadlocal var source: []const u8 = "";
         fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
-            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] #[fundamental] pub trait S {} pub trait A {} #[fundamental] pub trait F {} pub trait P<X> {} pub trait I { type O; } pub trait E<K> {} impl<Q:A,K> E<K> for Q {}";
+            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] #[fundamental] pub trait S {} pub trait A {} #[fundamental] pub trait F {} pub trait P<X> {} pub trait I { type O; } pub struct V; impl I for V { type O=u8; } pub trait E<K> {} impl<Q:A,K> E<K> for Q {}";
             return source;
         }
     };

@@ -6,10 +6,13 @@ const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const outlives = @import("../types/outlives.zig");
-const concat = @import("../types/solve/root.zig").concat;
+const solve = @import("../types/solve/root.zig");
+const infer = @import("../types/infer.zig");
+const concat = solve.concat;
 const bounds = @import("../types/solve/bounds.zig");
 const Reason = @import("../state.zig").Reason;
 const query = @import("../types/query.zig");
+const generics = @import("generics.zig");
 const Def = @import("../ids.zig").Def;
 const Term = ty.Term;
 
@@ -38,7 +41,7 @@ fn implementor(q: anytype, d: Def) anyerror![]const ty.Pred {
 }
 
 /// Every type that an item writes has the lifetimes its parts ask for: `&'a T` needs `T: 'a`.
-/// What a function's signature needs is not asked here, because its callers prove that.
+/// A function's callers prove what its signature needs, but not what a projection in it needs and its value does not show.
 pub fn check(q: anytype, d: Def) !void {
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.types.allocator());
     defer arena.deinit();
@@ -87,7 +90,10 @@ pub fn check(q: anytype, d: Def) !void {
             };
         },
         .const_, .assoc_const, .static => try c.written(try q.typeOf(d)),
-        .fn_, .assoc_fn => try c.clauses(try q.predicates(d)),
+        .fn_, .assoc_fn => {
+            try c.clauses(try q.predicates(d));
+            try c.signature(d);
+        },
         else => return,
     }
     return finish(c);
@@ -119,8 +125,11 @@ fn Checker(comptime Q: type) type {
         at: Def,
         refused: bool = false,
         built: bool = false,
-        /// A projection in a header could be a type that says more.
+        /// A projection under a binder in a header or a signature could stand for a type that says more.
         hidden: bool = false,
+        /// The clauses in scope, with their lifetimes.
+        env: ?Term = null,
+        values: IdMap(Term, Term) = .empty,
         facts: Facts = .empty,
         /// How many of them `close` is through with.
         closed: usize = 0,
@@ -138,20 +147,21 @@ fn Checker(comptime Q: type) type {
             try c.say(walk.code);
         }
 
-        /// A clause is assumed, but the types it names are not.
+        /// A clause is assumed, but the types it names are not. As in rustc, a whole argument that names a
+        /// lifetime of the clause's binder is passed over: `F: Fn(&u8, Of<T>)` asks nothing of `T`.
         fn clauses(c: *Self, list: []const ty.Pred) anyerror!void {
             for (list) |p| {
                 var walk: Needs = .{ .c = c };
                 switch (c.ts.get(p)) {
                     .is_trait => |x| {
                         for (try c.q.predicates(x.trait)) |need| try walk.declared(need, x.args);
-                        _ = try walk.visit(x.args);
+                        try walk.each(x.args);
                     },
                     .is_projection => |x| {
                         const tr = c.q.parent(x.def) orelse return error.MissingProjectionParent;
                         const args = try query.front(c.q, c.ts, tr, x.args);
                         for (try c.q.predicates(tr)) |need| try walk.declared(need, args);
-                        _ = try walk.visit(x.args);
+                        try walk.each(x.args);
                         _ = try walk.visit(x.term.term());
                     },
                     .outlives_ty => |x| _ = try walk.visit(x.ty),
@@ -210,7 +220,7 @@ fn Checker(comptime Q: type) type {
                     .adt => |x| for ([_][]const ty.Pred{ try c.q.predicates(x.def), try c.q.inferredOutlives(x.def) }) |list|
                         for (list) |p| try w.declared(p, x.args),
                     .alias => |x| {
-                        if (w.learn) c.hidden = true;
+                        if (w.learn and flags.outer != 0) c.hidden = true;
                         for (try c.q.predicates(x.def)) |p| try w.declared(p, x.args);
                         if (x.kind == .projection) {
                             const tr = c.q.parent(x.def) orelse return error.MissingProjectionParent;
@@ -227,6 +237,12 @@ fn Checker(comptime Q: type) type {
                     else => {},
                 }
                 return fold.mapChildren(c.ts, t, w);
+            }
+
+            fn each(w: *Needs, args: ty.List) anyerror!void {
+                for (w.c.ts.items(args)) |arg| if (w.c.ts.flags(arg.term()).outer == 0) {
+                    _ = try w.visit(arg.term());
+                };
             }
 
             /// `dyn Tr + 'r` is no more than `'r` if `Tr` or a trait above it asks its implementors, here `err`, for more.
@@ -290,6 +306,10 @@ fn Checker(comptime Q: type) type {
                     else => {},
                 }
                 if ((try w.seen.getOrPut(c.a, t)).found_existing) return t;
+                if (k == .alias) {
+                    const value = try c.standing(t);
+                    if (value != t) return w.visit(value);
+                }
                 switch (k) {
                     .param, .re_param, .re_bound => {
                         w.code = try c.atom(t, w.bound, w.wrong);
@@ -341,8 +361,124 @@ fn Checker(comptime Q: type) type {
             } else return null;
             if (c.hidden) return .{ .state = .gap, .text = "outlives evidence behind a projection" };
             if (c.region(t)) return .{ .state = .wrong, .text = wrong };
+            if (c.ts.tag(bound) == .re_param and c.ts.field(bound, .re_param, .name) == .empty) return .{ .state = .wrong, .text = "E0311" };
             return .{ .state = .wrong, .text = if (bound == Term.re_static) "E0310" else "E0309" };
         }
+        /// `t` with the value of each projection that has one under the clauses in scope. Lifetimes stay.
+        fn standing(c: *Self, t: Term) anyerror!Term {
+            const flags = c.ts.flags(t);
+            if (!flags.has_alias or flags.outer != 0) return t;
+            if (c.values.get(t)) |known| return known;
+            // A value that asks for itself is not known yet.
+            try c.values.put(c.a, t, t);
+            const out = try c.reduced(t, null);
+            try c.values.put(c.a, t, out);
+            return out;
+        }
+
+        /// `standing`, and what the impls that give the values ask for.
+        fn reduced(c: *Self, t: Term, debts: ?*std.ArrayList(outlives.Owed)) anyerror!Term {
+            var table: infer.Table = .init(c.a, c.ts, c.owner.owner());
+            var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env orelse try c.scope());
+            var out = t;
+            if ((try solver.normalize(&out)).status != .yes) return error.GapUnnormalizedAlias;
+            if (debts) |list| for (table.owed.items) |debt| {
+                var one = debt;
+                one.args = try table.resolve(debt.args);
+                one.subject = try table.resolve(debt.subject);
+                try list.append(c.a, one);
+            };
+            // A lifetime that nothing fixes is any.
+            return if (c.ts.flags(out).has_infer) t else out;
+        }
+
+        /// Whoever calls function `d` proves what the types in its signature need. That is read from the values of
+        /// its projections, so what the impls behind them ask is proved here.
+        fn signature(c: *Self, d: Def) anyerror!void {
+            const tys = try c.signed(d);
+            if (!c.ts.flags(tys).has_alias) return;
+            var debts: std.ArrayList(outlives.Owed) = .empty;
+            _ = try c.reduced(tys, &debts);
+            var walk: Replaced = .{ .c = c };
+            _ = try walk.visit(tys);
+            try c.say(walk.code);
+            for (debts.items) |debt| {
+                const said: outlives.Said = switch (debt.need) {
+                    .predicate => |i| try outlives.instance(c.ts, (try outlives.declared(c.q, debt.def))[i], debt.args),
+                    .header => .{ .subject = debt.subject, .bound = .re_static, .binder = false },
+                    // Only a table that erases lifetimes owes these.
+                    .goal, .result => return error.SignatureOutlives,
+                };
+                if (said.binder) return c.say(.{ .state = .gap, .text = "quantified outlives bound" });
+                // A lifetime that a function pointer in the signature binds.
+                const open = c.ts.flags(try c.ts.list(&.{ .of(.ty, said.subject), .of(.region, said.bound) }));
+                if (open.has_placeholder or open.has_infer or open.outer != 0) continue;
+                try c.say(try c.holds(said.subject, said.bound, if (debt.need == .header) "E0478" else "E0623"));
+            }
+        }
+
+        /// Asks for the clauses on the own parameters of each projection that has a value: its impl does not owe those.
+        const Replaced = struct {
+            c: *Self,
+            code: ?Reason = null,
+            depth: u32 = 0,
+            seen: IdMap(Term, void) = .empty,
+
+            pub fn visit(w: *Replaced, t: Term) anyerror!Term {
+                const c = w.c;
+                if (w.code != null or !c.ts.flags(t).has_alias) return t;
+                if ((try w.seen.getOrPut(c.a, t)).found_existing) return t;
+                if (w.depth == ty.nesting_limit) return error.FoldOverflow;
+                w.depth += 1;
+                defer w.depth -= 1;
+                if (c.ts.tag(t) == .alias) {
+                    const x = c.ts.get(t).alias;
+                    if (x.kind == .projection and try c.standing(t) != t) for (try c.q.predicates(x.def)) |p| {
+                        if (!outlives.is(c.ts, p)) continue;
+                        const said = try outlives.instance(c.ts, p, x.args);
+                        w.code = if (said.binder) .{ .state = .gap, .text = "quantified outlives bound" } else try c.holds(said.subject, said.bound, "E0623");
+                        if (w.code != null) return t;
+                    };
+                }
+                return fold.mapChildren(c.ts, t, w);
+            }
+        };
+
+        /// The types in the signature of function `d`. The lifetimes that its binder names are parameters after
+        /// all others, and one that nobody named has no name.
+        fn signed(c: *Self, d: Def) !Term {
+            const sig = try c.q.signature(d);
+            const tys = c.ts.field(sig.sig, .sig, .tys);
+            if (sig.regions == 0) return tys;
+            const late = try c.a.alloc(ty.Arg, sig.regions);
+            const start = (try c.q.generics(d)).count();
+            for (late, 0..) |*arg, i| arg.* = .of(.region, try c.ts.make(.{ .re_param = .{ .index = @intCast(start + i), .name = .empty } }));
+            for (c.q.children(d)) |child| {
+                if (c.q.kind(child) != .param_lifetime) continue;
+                const i = try generics.lateIndex(c.q, d, c.q.name(child)) orelse continue;
+                late[i] = .of(.region, try c.ts.make(.{ .re_param = .{ .index = @intCast(start + i), .name = c.q.name(child) } }));
+            }
+            return fold.open(c.ts, tys, try c.ts.list(late));
+        }
+
+        fn scope(c: *Self) !Term {
+            var list: std.ArrayList(ty.Arg) = .empty;
+            var d = c.owner;
+            for (0..64) |_| {
+                for (try c.q.predicates(d)) |p| if (!outlives.is(c.ts, p)) try list.append(c.a, .of(.ty, p));
+                if (c.q.kind(d) == .trait) try list.append(c.a, .of(.ty, try c.ts.make(.{ .is_trait = .{
+                    .regions = 0,
+                    .trait = d,
+                    .args = try c.q.identity(d),
+                    .polarity = .positive,
+                    .constness = .not,
+                } })));
+                d = c.q.parent(d) orelse break;
+            } else return error.PredicateParentDepth;
+            c.env = try c.ts.list(list.items);
+            return c.env.?;
+        }
+
         /// Follows `t: 'x`, `'x: 'y` until the bound appears.
         fn reaches(c: *Self, t: Term, bound: Term) anyerror!bool {
             const a = c.a;
@@ -385,12 +521,10 @@ fn Checker(comptime Q: type) type {
                 switch (c.q.kind(d)) {
                     .impl => {
                         const imp = try c.q.impl(d);
-                        _ = try given.visit(imp.self);
-                        if (imp.trait) |tr| _ = try given.visit(tr.args);
+                        _ = try given.visit(try c.standing(imp.self));
+                        if (imp.trait) |tr| _ = try given.visit(try c.standing(tr.args));
                     },
-                    .fn_, .assoc_fn => for (c.ts.items(c.ts.field((try c.q.signature(d)).sig, .sig, .tys))) |t| {
-                        _ = try given.visit(t.term());
-                    },
+                    .fn_, .assoc_fn => _ = try given.visit(try c.standing(try c.signed(d))),
                     .struct_, .enum_, .union_ => for (try c.q.inferredOutlives(d)) |p| try c.learn(p),
                     .trait, .assoc_type, .assoc_const => {},
                     else => break,
@@ -403,6 +537,14 @@ fn Checker(comptime Q: type) type {
                 if (c.q.kind(d) == .trait) for (try c.q.superPredicates(d)) |p| try c.learn(p);
                 d = c.q.parent(d) orelse break;
             } else return error.PredicateParentDepth;
+            for (0..c.facts.count()) |i| switch (c.ts.get(c.facts.keys()[i])) {
+                .outlives_ty => |x| {
+                    if (c.ts.tag(x.ty) != .alias) continue;
+                    const of = try c.standing(x.ty);
+                    if (of != x.ty) try c.learn(try outlives.predicate(c.ts, of, x.region));
+                },
+                else => {},
+            };
         }
 
         fn close(c: *Self) anyerror!void {

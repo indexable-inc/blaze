@@ -2379,10 +2379,14 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn bounds(s: *S) !void {
-            // A closure sees the generics of the item around it.
+            // A closure sees the generics of the item around it. A constant in a header would need its own value for the
+            // header's bounds.
             var item = s.b.owner;
             for (0..64) |_| switch (s.q.kind(item)) {
-                .closure, .anon_const => item = s.q.parent(item) orelse break,
+                .closure, .anon_const => {
+                    if (try @import("../../body/check/calls.zig").alone(s.q, item)) break;
+                    item = s.q.parent(item) orelse break;
+                },
                 else => break,
             } else return error.GapRegionParentDepth;
             s.item = item;

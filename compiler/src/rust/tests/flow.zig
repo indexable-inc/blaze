@@ -1402,6 +1402,14 @@ test "rust.flow a signature proves what the arguments of its projections need" {
         .{ "fn g<'b,T:Gtx>(i:&'b u8){f::<T>(i);} fn f<'b,T:Gtx>(i:&'b u8)->T::I<'b>{loop{}}" ++ own, 0 },
         .{ "fn g<'b,T:Gtx+'b>(i:&'b u8){f::<T>(i);} fn f<'b,T:Gtx>(i:&'b u8)->T::I<'b>{loop{}}" ++ own, 0 },
     });
+    // The associated type's own clause is implied where the type is written.
+    const v = " trait Vx{type S<'a>:'a where Self:'a; type B<'a>:'a where Self:'a; fn by<'a,'b:'a>(v:&'a Self::S<'b>)->Self::B<'a> where Self:'b;} fn nd<'a,T:'a>(x:&'a u8){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn dx<K:Vx>(k:&K::S<'_>){K::by(k);}" ++ v, 0 },
+        .{ "fn dx<'b,K:Vx>(k:&'b u8){nd::<'b,K>(k);}" ++ v, 1 },
+        .{ "fn dx<'b,'c,K:Vx>(k:&'b K::S<'c>,u:&'c u8){nd::<'c,K>(u);}" ++ v, 0 },
+        .{ "fn dx<'b,'c,K:Vx>(k:&'b K::S<'b>,u:&'c u8){nd::<'c,K>(u);}" ++ v, 1 },
+    });
     const q = " trait Q<'a,'h>:S{type H; fn f(h:&'h mut Self::H)->Self;}";
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "impl<'a,'h> Q<'a,'h> for &'h u8{type H=&'a u8; fn f(h:&'h mut Self::H)->Self{*h}}" ++ q, 0 },
