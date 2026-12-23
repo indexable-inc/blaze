@@ -27,7 +27,7 @@ impl<'a> Source for Stream<'a> {
     }
 
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
         move mut emit: impl FnMut(Self::Row) -> bool,

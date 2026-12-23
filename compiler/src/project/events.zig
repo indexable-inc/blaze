@@ -89,7 +89,7 @@ fn binary(comptime T: type, comptime key: S) bool {
     return (T == Output and std.mem.eql(u8, key, "bytes")) or (T == Bytes and std.mem.eql(u8, key, "start"));
 }
 
-fn write(w: *Writer, v: anytype, comptime bytes: bool) (Writer.Error || error{InvalidSessionData})!void {
+pub fn write(w: *Writer, v: anytype, comptime bytes: bool) (Writer.Error || error{InvalidSessionData})!void {
     const T = @TypeOf(v);
     if (T == S and !bytes) {
         if (!std.unicode.utf8ValidateSlice(v)) return error.InvalidSessionData;

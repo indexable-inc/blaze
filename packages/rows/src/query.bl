@@ -6,6 +6,8 @@ use std::collections::BinaryHeap;
 pub use std::io::Error;
 
 pub trait Source: Sized {
+    /// Opt in only for finite scans that read without writing.
+    fn previewable(self) -> bool { false }
     type Row;
     type Entry;
     type Size: Copy;
@@ -17,7 +19,7 @@ pub trait Source: Sized {
     fn size(row: &Self::Row) -> Self::Size;
     fn explain(self) -> String;
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         cutoff: &Cell<Option<Self::Size>>,
         move emit: impl FnMut(Self::Row) -> bool,
@@ -25,6 +27,7 @@ pub trait Source: Sized {
 }
 
 pub trait Checks<S: Source> {
+    const PREVIEW: bool = false;
     const HISTORY: History;
     fn entry(self, e: &S::Entry, path: &String) -> bool;
     fn sized(self, e: &S::Entry, path: &String, move size: S::Size) -> bool;
@@ -49,6 +52,7 @@ pub trait Checks<S: Source> {
 
 pub type All(Option<usize>)
 impl<S: Source> Checks<S> for All {
+    const PREVIEW: bool = true;
     const HISTORY: History = START;
     fn entry(self, _: &S::Entry, _: &String) -> bool {
         true
@@ -70,6 +74,7 @@ impl<S: Source> Checks<S> for All {
 
 pub type Then<P, F>(P, F)
 impl<S: Source, P: Checks<S>, F: Fn(&S::Row) -> bool> Checks<S> for Then<P, F> {
+    const PREVIEW: bool = P::PREVIEW && Key::<F>::QUIET;
     const HISTORY: History = Predicate::<S, P, F, ROW>::HISTORY;
     fn entry(self, e: &S::Entry, path: &String) -> bool {
         self.0.entry(e, path) && Predicate::<S, P, F, ENTRY>::run(&self.1, (e, path))
@@ -97,6 +102,9 @@ impl<S: Source> Query<S> {
 }
 
 impl<S: Source, P: Checks<S>> Query<S, P> {
+    pub fn previewable(self) -> bool {
+        P::PREVIEW && self.source.previewable()
+    }
     pub fn r#where<F: Fn(&S::Row) -> bool>(move self, move f: F) -> Query<S, Then<P, F>> {
         Query { source: self.source, tests: Then(self.tests, f) }
     }
@@ -118,11 +126,11 @@ impl<S: Source, P: Checks<S>> Query<S, P> {
         out
     }
     /// Stream matching rows until the consumer returns false.
-    pub fn drive(move self, move emit: impl FnMut(S::Row) -> bool) -> Result<(), Error> {
+    pub fn drive(self, move emit: impl FnMut(S::Row) -> bool) -> Result<(), Error> {
         self.source.scan(&self.tests, &Cell::new(None), move emit)
     }
     pub(crate) fn try_drive(
-        move self,
+        self,
         move mut emit: impl FnMut(S::Row) -> Result<bool, Error>,
     ) -> Result<(), Error> {
         let mut result = Ok(());
@@ -155,6 +163,7 @@ impl<S: Source, P: Checks<S>> Query<S, P> {
 
 pub type Limited<S, P>(Query<S, P>, usize)
 impl<S: Source, P: Checks<S>> Source for Limited<S, P> {
+    fn previewable(self) -> bool { self.0.previewable() }
     type Row = S::Row;
     type Entry = ();
     type Size = ();
@@ -166,7 +175,7 @@ impl<S: Source, P: Checks<S>> Source for Limited<S, P> {
         self.0.explain() + "\ntake " + &self.1.to_string()
     }
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
         move mut emit: impl FnMut(Self::Row) -> bool,
@@ -188,6 +197,7 @@ pub type Sorted<S, P, F>(
     ordered: bool,
 )
 impl<S: Source, P: Checks<S>, K: Ord, F: Fn(&S::Row) -> K> Source for Sorted<S, P, F> {
+    fn previewable(self) -> bool { Key::<F>::QUIET && self.input.previewable() }
     type Row = S::Row;
     type Entry = ();
     type Size = ();
@@ -204,7 +214,7 @@ impl<S: Source, P: Checks<S>, K: Ord, F: Fn(&S::Row) -> K> Source for Sorted<S, 
         out
     }
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
         move mut emit: impl FnMut(Self::Row) -> bool,
