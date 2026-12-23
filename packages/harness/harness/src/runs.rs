@@ -708,14 +708,19 @@ fn status_at(id: &str, d: &Path, with_procs: bool, a: H) -> Result<Option<Value>
     Ok(Some(m))
 }
 
-/// Live processes under `root` (inclusive), from ps.
-fn descendants(root: u32, a: H) -> Vec<Value> {
-    let ps = {
+/// Serialize only the spawn with PTY setup. A slow command must not block new sessions.
+pub(crate) fn capture(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let child = {
         let _exec = crate::daemon::PTY_EXEC.lock();
-        std::process::Command::new("ps").args(["-axo", "pid=,ppid=,stat=,etime=,command="])
+        std::process::Command::new(program).args(args)
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()
     };
-    let Ok(o) = ps.and_then(std::process::Child::wait_with_output) else { return vec![] };
+    child.and_then(std::process::Child::wait_with_output)
+}
+
+/// Live processes under `root` (inclusive), from ps.
+fn descendants(root: u32, a: H) -> Vec<Value> {
+    let Ok(o) = capture("ps", &["-axo", "pid=,ppid=,stat=,etime=,command="]) else { return vec![] };
     let text = String::from_utf8_lossy(&o.stdout);
     let mut rows = vec![];
     for line in text.lines() {
