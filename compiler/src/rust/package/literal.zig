@@ -34,9 +34,9 @@ pub fn field(r: *Reader, comptime F: type, seen: *std.EnumArray(F, bool), why: ?
         if (why) |out| {
             var names: std.ArrayList(u8) = .empty;
             try names.print(r.a, "unknown field '{s}', expected ", .{key});
-            inline for (@typeInfo(F).@"enum".fields, 0..) |item, i| {
+            inline for (comptime std.meta.fieldNames(F), 0..) |item, i| {
                 if (i != 0) try names.appendSlice(r.a, ", ");
-                try names.appendSlice(r.a, item.name);
+                try names.appendSlice(r.a, item);
             }
             out.* = names.items;
         }
