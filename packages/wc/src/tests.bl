@@ -1,0 +1,85 @@
+/// A second counter that reads one character at a time.
+fn slowly(bytes: &[u8]) -> Counts {
+    let mut n = Counts { bytes: bytes.len() as u64, ..Counts::default() };
+    let (mut open, mut column) = (false, 0u64);
+    for part in bytes.utf8_chunks() {
+        for c in part.valid().chars() {
+            n.chars += 1;
+            n.lines += u64::from(c == '\n');
+            let space = matches!(c, ' ' | '\t'..='\r' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
+                | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{2060}' | '\u{3000}');
+            n.words += u64::from(!space && !open);
+            open = !space;
+            column = match c {
+                '\n' | '\r' | '\x0c' => 0,
+                '\t' => (column / 8 + 1) * 8,
+                _ => column + unicode::width::char_width(c).unwrap_or(0) as u64,
+            };
+            n.width = n.width.max(column);
+        }
+        if !part.invalid().is_empty() {
+            n.words += u64::from(!open);
+            open = true;
+        }
+    }
+    n
+}
+
+fn in_pieces(bytes: &[u8], size: usize) -> Counts {
+    let mut counter = Counter::new(Want::ALL, .Utf8);
+    let mut held = Vec::new();
+    for piece in bytes.chunks(size) {
+        held.extend_from_slice(piece);
+        let taken = counter.feed(&held);
+        held.drain(..taken);
+        assert!(held.len() < 4);
+    }
+    counter.end(&held)
+}
+
+#[test]
+fn counts_a_text() {
+    assert_eq!(count("one two\nthree\n"), Counts { lines: 2, words: 3, chars: 14, bytes: 14, width: 7 });
+    assert_eq!(count(""), Counts::default());
+    assert_eq!(count("a\tb"), Counts { lines: 0, words: 2, chars: 3, bytes: 3, width: 9 });
+    assert_eq!(count("日本\u{3000}語"), Counts { lines: 0, words: 2, chars: 4, bytes: 12, width: 8 });
+}
+
+#[test]
+fn every_piece_size_gives_the_same_counts() {
+    let words: [&[u8]; 16] = [
+        b"a", b"word", b" ", b"\n", b"\t", b"\r\n", b"\x0b", b"\0", "é".as_bytes(), "日本".as_bytes(),
+        "\u{3000}".as_bytes(), "\u{a0}".as_bytes(), "\u{2003}".as_bytes(), "🦀".as_bytes(), b"\xE2\x80", b"\xFF\x80",
+    ];
+    let mut state = 88172645463325252u64;
+    for round in 0..300 {
+        let mut bytes = Vec::new();
+        for _ in 0..round {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // The first rounds are plain text, so that long ASCII runs are tested too.
+            let kinds = if round % 3 == 0 { 7 } else { 16 };
+            bytes.extend_from_slice(words[(state % kinds) as usize]);
+        }
+        let want = slowly(&bytes);
+        for size in [1, 2, 3, 7, 16, 61, 4096] {
+            assert_eq!(in_pieces(&bytes, size), want, "round {round}, pieces of {size}");
+        }
+    }
+}
+
+#[test]
+fn bytes_are_characters_in_the_c_locale() {
+    let mut counter = Counter::new(Want::ALL, .Bytes);
+    let counts = { counter.feed("é b\u{a0}c".as_bytes()); counter.end(b"") };
+    assert_eq!((counts.words, counts.chars, counts.width), (3, 7, 3));
+}
+
+#[test]
+fn a_locale_names_its_encoding() {
+    assert_eq!(Encoding::of_locale("en_US.UTF-8"), Encoding::Utf8);
+    assert_eq!(Encoding::of_locale("de_DE.utf8@euro"), Encoding::Utf8);
+    assert_eq!(Encoding::of_locale("C"), Encoding::Bytes);
+    assert_eq!(Encoding::of_locale(""), Encoding::Bytes);
+}
