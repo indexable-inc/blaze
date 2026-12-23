@@ -143,8 +143,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "rand",
         rust_ident: "rand",
         disposition: DepDisposition::DirectPackage,
-        target: "blaze_entry::rng::Rng",
-        summary: "Explicit seeded RNG lives in `blaze_entry::rng::Rng` (no ambient `thread_rng`).",
+        target: "blaze_random::Rng",
+        summary: "Explicit seeded RNG lives in `blaze_random::Rng` (no ambient `thread_rng`).",
         // The runtime Rng is a capability, not a trait or ambient random source.
         path_rewrites: &[],
     },
@@ -152,8 +152,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "fastrand",
         rust_ident: "fastrand",
         disposition: DepDisposition::DirectPackage,
-        target: "blaze_entry::rng::Rng",
-        summary: "Explicit seeded RNG lives in `blaze_entry::rng::Rng`.",
+        target: "blaze_random::Rng",
+        summary: "Explicit seeded RNG lives in `blaze_random::Rng`.",
         // Obtaining a runtime Rng requires a capability.
         path_rewrites: &[],
     },
@@ -161,9 +161,9 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "rayon",
         rust_ident: "rayon",
         disposition: DepDisposition::DirectPackage,
-        target: "blaze_entry::par",
-        summary: "Deterministic chunked data parallelism lives in `blaze_entry::par::{for_each, map_into, reduce}`.",
-        // blaze_entry::par has no parallel-iterator prelude.
+        target: "blaze_parallel::par",
+        summary: "Deterministic chunked data parallelism lives in `blaze_parallel::par::{for_each, map_into, reduce}`.",
+        // blaze_parallel::par has no parallel-iterator prelude.
         path_rewrites: &[],
     },
     CrateMapping {
@@ -304,8 +304,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "pico-args",
         rust_ident: "pico_args",
         disposition: DepDisposition::DirectPackage,
-        target: "blaze_entry::args::Args",
-        summary: "CLI arguments are a capability (`blaze_entry::args::Args`) parsed without external crates.",
+        target: "blaze_args::Args",
+        summary: "CLI arguments are a capability (`blaze_args::Args`) parsed without external crates.",
         // Args is a capability, not an argument parser.
         path_rewrites: &[],
     },
@@ -313,8 +313,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "clap",
         rust_ident: "clap",
         disposition: DepDisposition::DirectPackage,
-        target: "blaze_entry::args::Args",
-        summary: "CLI arguments come through `blaze_entry::args::Args` (or typed JSON input).",
+        target: "blaze_args::Args",
+        summary: "CLI arguments come through `blaze_args::Args` (or typed JSON input).",
         path_rewrites: &[],
     },
     CrateMapping {
@@ -469,7 +469,7 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "tokio",
         rust_ident: "tokio",
         disposition: DepDisposition::NeedsDecision,
-        target: "sans-IO state machine + blaze_runtime::{Cx, Scope} + blaze_entry::{net::Net, Clock}",
+        target: "sans-IO state machine + blaze_runtime::{Cx, Scope} + blaze_entry::net::Net + blaze_clock::Clock",
         summary: "Lift `async fn` / `tokio::*` IO into explicit sans-IO state machines driven by `blaze_entry::net::Net`/`blaze_runtime::task::Scope`, or keep `tokio` in the binary driver shell.",
         // Conn is obtained from Net, not TcpStream::connect.
         path_rewrites: &[],
@@ -522,15 +522,15 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "rustls",
         disposition: DepDisposition::NeedsDecision,
         target: "blaze_entry::net",
-        summary: "Route TLS through `blaze_entry::net` / `blaze_entry::roots::Roots` or keep direct `rustls::Connection` (already sans-IO).",
+        summary: "Route TLS through `blaze_entry::net` / `blaze_trust_roots::Roots` or keep direct `rustls::Connection` (already sans-IO).",
         path_rewrites: &[],
     },
     CrateMapping {
         package: "webpki-roots",
         rust_ident: "webpki_roots",
         disposition: DepDisposition::DirectPackage,
-        target: "blaze_entry::roots::Roots",
-        summary: "Trust anchors are injected as `blaze_entry::roots::Roots` capability.",
+        target: "blaze_trust_roots::Roots",
+        summary: "Trust anchors are injected as `blaze_trust_roots::Roots` capability.",
         path_rewrites: &[],
     },
     CrateMapping {
@@ -732,8 +732,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "libloading",
         rust_ident: "libloading",
         disposition: DepDisposition::NeedsDecision,
-        target: "blaze_entry::code::Code (or keep `libloading` in host shell)",
-        summary: "Dynamic module loading: migrate to `blaze_entry::code::Code` capability or keep `libloading` in the host binary.",
+        target: "blaze_code::Code (or keep `libloading` in host shell)",
+        summary: "Dynamic module loading: migrate to `blaze_code::Code` capability or keep `libloading` in the host binary.",
         path_rewrites: &[],
     },
     CrateMapping {
@@ -925,16 +925,16 @@ impl EffectKind {
             Self::WriteFile | Self::CreateDir | Self::RemoveFile | Self::RenameFile => {
                 "fs: &blaze_file_system::Dir<blaze_file_system::ReadWrite>"
             }
-            Self::ReadEnv => "env: &blaze_entry::env::Env",
-            Self::ReadArgs => "args: &blaze_entry::args::Args",
-            Self::ReadClock | Self::ReadWallClock | Self::Sleep => "clock: &blaze_entry::clock::Clock",
+            Self::ReadEnv => "env: &blaze_env::Env",
+            Self::ReadArgs => "args: &blaze_args::Args",
+            Self::ReadClock | Self::ReadWallClock | Self::Sleep => "clock: &blaze_clock::Clock",
             Self::NetConnect | Self::NetListen | Self::NetRead | Self::NetWrite => "net: &blaze_entry::net::Net",
             Self::HttpGet | Self::HttpPost => "http: &blaze_entry::requests::Http",
             Self::RunProcess => "procs: &blaze_entry::procs::Procs",
             Self::SpawnThread => "scope: &mut blaze_runtime::task::Scope",
             Self::WriteOut => "out: &mut blaze_output::out::Out",
             Self::WriteErr => "err: &mut blaze_output::out::Out",
-            Self::Random => "rng: &mut blaze_entry::rng::Rng",
+            Self::Random => "rng: &mut blaze_random::Rng",
             Self::AwaitFuture => "cx: &blaze_runtime::Cx",
         }
     }

@@ -43,7 +43,8 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, planted::NoPlant};
 use blaze_sandbox_plan::{Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, Usage};
 use super::{StartView, native::{Confiner, NativePort, run_spec},
     run_through};
-use crate::{clock::Clock, procs::{Run, Spawner, Started, Streams}};
+use blaze_clock::Clock;
+use crate::{procs::{Run, Spawner, Started, Streams}};
 use blaze_runtime::cx::Cx;
 
 use blaze_sandbox_plan::plan::profile;

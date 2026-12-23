@@ -53,7 +53,7 @@ fn plan(tape: &Tape) -> Plan {
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
-    let clock = crate::clock::Clock::need(&io)?;
+    let clock = blaze_clock::Clock::need(&io)?;
     let mut made: Vec<Cx> = vec![root(&io)];
     for (at, &(make, from)) in plan.makes.iter().enumerate() {
         let parent = &made[from];

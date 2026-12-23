@@ -230,7 +230,7 @@ fn a_file_orders_equal_positions_by_identity_and_skips_tombstones() {
 fn measure_import_reopen_branch_and_two_publications() {
     let io = blaze_runtime::io::Io::sim(31);
     let cx = io.cx(core::time::Duration::MAX, 8 << 20).unwrap();
-    let clock = blaze_entry::clock::Clock::need(&io).unwrap();
+    let clock = blaze_clock::Clock::need(&io).unwrap();
     let dir = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
     let paths = [path("a"), path("b")];
     for file in &paths {

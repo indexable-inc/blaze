@@ -9,7 +9,8 @@ use std::{
 };
 
 use super::root;
-use crate::{clock::Born, host::{Exit, HostFacts}};
+use blaze_clock::Born;
+use crate::{host::{Exit, HostFacts}};
 use blaze_runtime::{io::{Io, Limits, SimWorld}, mem::TASK_FRAME, trace::RecordKind};
 
 #[test]
@@ -25,7 +26,7 @@ fn args_and_host_are_the_worlds() {
         exe: Some(Arc::from("/box/bin/prog")),
     };
     let io = Io::simulated(world);
-    let args = crate::args::Args::of(&io).expect("Io::sim offers args");
+    let args = blaze_args::Args::of(&io).expect("Io::sim offers args");
     assert_eq!(args.each().collect::<Vec<_>>(), ["prog", "--flag"]);
     assert_eq!(args.get(1), Some("--flag"));
     assert_eq!(args.get(2), None);
@@ -34,7 +35,7 @@ fn args_and_host_are_the_worlds() {
     assert_eq!(host.build_id().map(|it| it.as_bytes().to_vec()), Ok(vec![5; 20]), "the build id the test set");
     assert_eq!(host.exe().as_deref(), Ok("/box/bin/prog"), "the program's path the test set");
     // The process began 3 ms before the clock: an instant says 3 ms more since the start.
-    let clock = crate::clock::Clock::of(&io).expect("Io::sim offers clock");
+    let clock = blaze_clock::Clock::of(&io).expect("Io::sim offers clock");
     let now = clock.now();
     let since = clock.since_process_start(now).expect("the world says when it began");
     assert_eq!(since, now.since_start() + Duration::from_millis(3));
@@ -49,7 +50,7 @@ fn a_write_is_stamped_on_the_wall_clock() {
     use blaze_file_system::{Content, Durable};
     let io = Io::sim(11);
     let cx = root(&io);
-    let clock = crate::clock::Clock::of(&io).expect("Io::sim offers clock");
+    let clock = blaze_clock::Clock::of(&io).expect("Io::sim offers clock");
     let fs = blaze_file_system::Fs::need(&io).expect("Io::sim offers files");
     let dir = fs.open_dir(&cx, &super::path("w")).expect("a directory");
     let stamp_of = || dir.stat(&cx, &super::path("a")).expect("the stat").expect("the file").stamp;
@@ -73,7 +74,7 @@ fn an_unknown_process_start_is_an_error_naming_why() {
     let mut world = SimWorld::new(7, Limits::USUAL);
     world.host.born = Born::Unknown(Arc::from("no /proc"));
     let io = Io::simulated(world);
-    let clock = crate::clock::Clock::of(&io).expect("Io::sim offers clock");
+    let clock = blaze_clock::Clock::of(&io).expect("Io::sim offers clock");
     let refused = clock.since_process_start(clock.now()).expect_err("no start known");
     assert!(refused.to_string().contains("no /proc"), "{refused}");
 }

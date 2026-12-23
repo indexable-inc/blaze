@@ -2,22 +2,8 @@
 use std::time::Duration;
 use super::{root, world};
 use blaze_stop::Stopped;
-use crate::env::VarName;
+use blaze_env::VarName;
 use blaze_runtime::{Plant, io::{Io, Limits, SimWorld}, mem::TASK_FRAME, trace::RecordKind};
-
-#[test]
-fn an_env_says_not_allowed_apart_from_not_set() {
-    let mut sim = SimWorld::new(13, Limits::USUAL);
-    sim.env = vec![("HOME".to_owned(), "/home/sim".to_owned()), ("SECRET".to_owned(), "s3".to_owned())];
-    let io = Io::simulated(sim);
-    let name = |raw: &str| VarName::new(raw).expect("a test's variable");
-    let env = crate::env::Env::need(&io).expect("an environment").only(&[name("HOME"), name("UNSET")]);
-    assert_eq!(env.get(&name("HOME")), Ok(Some("/home/sim")));
-    assert_eq!(env.get(&name("UNSET")), Ok(None));
-    let refused = env.get(&name("SECRET")).expect_err("narrowed away");
-    assert_eq!(refused.name, name("SECRET"));
-    assert!(refused.to_string().contains("SECRET"), "{refused}");
-}
 
 #[test]
 fn a_task_gets_the_scratch_its_spawn_names() {
@@ -66,7 +52,7 @@ fn a_worlds_limits_are_the_ones_its_maker_said() {
 fn a_streams_inbox_is_bounded_by_what_its_opener_said() {
     use blaze_url::Url;
     use blaze_runtime::hosted::Refused;
-    use crate::streams::Streams;
+    use blaze_streams::Streams;
     let io = world(22, Plant::None);
     let cx = root(&io);
     let origin = Url::parse("https://relay.example/session").expect("a URL");
@@ -100,7 +86,7 @@ fn a_lock_wait_takes_a_context_and_ends_at_its_deadline() {
     use blaze_runtime::sync::Lock;
     let io = world(23, Plant::None);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io).expect("a clock");
+    let clock = blaze_clock::Clock::need(&io).expect("a clock");
     let lock = Lock::new("a test's lock", 7u32);
     match lock.lock(&cx) {
         Ok(guard) => assert_eq!(*guard, 7),

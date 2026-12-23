@@ -221,7 +221,7 @@ impl Repo {
     pub fn status_profiled<'a>(
         &self,
         cx: &Cx,
-        clock: &blaze_entry::clock::Clock,
+        clock: &blaze_clock::Clock,
         opts: StatusOpts,
         alloc: Alloc<'a>,
     ) -> Result<(PromptStatus<'a>, StatusTiming), RepoError> {
@@ -229,7 +229,7 @@ impl Repo {
             .map_err(|_| RepoError::OutOfMemory)?;
         let mut machine = StatusMachine::new(opts, self.kind, alloc, NoPlant);
         let mut timing = StatusTiming::default();
-        let elapsed_us = |start: blaze_entry::clock::Instant| {
+        let elapsed_us = |start: blaze_clock::Instant| {
             let micros = clock.now().since(start).unwrap_or_default().as_micros();
             u64::try_from(micros).unwrap_or(u64::MAX)
         };

@@ -15,10 +15,10 @@ use core::{cell::Cell, time::Duration};
 
 use super::path;
 use blaze_runtime::Cx;
+use blaze_args::Args;
+use blaze_clock::Clock;
+use blaze_env::{Env, VarName};
 use crate::{
-    args::Args,
-    clock::Clock,
-    env::{Env, VarName},
     grant::{Given, Kind, LaunchAlloc, Manifest, Param, Refused},
     test::{ALL_FAULTS, Fault, Given as SeedsGiven, Planned, Setup, Test, bit, report, simulated},
 };
@@ -135,7 +135,7 @@ fn a_test_of_cx_alone_runs_once() {
     assert_eq!((runs.get(), passed.seeds), (1, 1));
 
     runs.set(0);
-    let clocked = |given: &mut Given<'_>| -> Result<Result<(), crate::clock::SleepError>, Refused> {
+    let clocked = |given: &mut Given<'_>| -> Result<Result<(), blaze_clock::SleepError>, Refused> {
         let filled = given.checking().check::<Clock>("clock").filled()?;
         runs.set(runs.get() + 1);
         let cx = filled.cx();

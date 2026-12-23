@@ -15,7 +15,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith as _, LinearGuard};
 use blaze_site_gen::{BuildInputs, RenderBuffer, SiteGenError, generate_site};
 use blaze_runtime::cx::Cx;
-use blaze_entry::args::Args;
+use blaze_args::Args;
 use blaze_entry::entry::{Error, Status};
 use blaze_file_system::{Content, Dir, EntryKind, FsError, FsKind, ReadWrite, Unsynced, WalkError, WalkLimits};
 use blaze_runtime::mem::Bytes;

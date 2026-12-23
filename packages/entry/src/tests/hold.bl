@@ -32,11 +32,11 @@ fn host(io: Io, hold: Hold) -> Box<Hosting> {
 fn touch(cx: &Cx, io: &Io, said: &str) -> Result<(), Error> {
     blaze_output::out::Out::need(&io)?.line(cx, said)?;
     blaze_output::out::Out::need_err(&io)?.line(cx, "to err")?;
-    let clock = crate::clock::Clock::need(&io)?;
+    let clock = blaze_clock::Clock::need(&io)?;
     let _ = clock.now();
     let _ = clock.wall();
-    let _ = crate::args::Args::need(&io)?.get(0);
-    let _ = crate::rng::Rng::need(&io)?.next_u64();
+    let _ = blaze_args::Args::need(&io)?.get(0);
+    let _ = blaze_random::Rng::need(&io)?.next_u64();
     clock.sleep(cx, Duration::from_millis(1)).map_err(|_| Error::new("the sleep stopped"))?;
     Ok(())
 }

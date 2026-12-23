@@ -526,8 +526,8 @@ blaze_sim::kind_test! {
         let io = Io::native_in(blaze_core::testing::os(), blaze_runtime::io::NativeWorld {
             root: &dir,
             threads: 2,
-            env: blaze_entry::env::Vars::given(Vec::new()),
-            args: blaze_entry::args::ArgList::given(Vec::new()),
+            env: blaze_env::Vars::given(Vec::new()),
+            args: blaze_args::ArgList::given(Vec::new()),
             host_name: alloc::sync::Arc::from(""),
             seed: Some(7),
             above: 0,

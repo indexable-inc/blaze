@@ -46,7 +46,8 @@ use super::inode_record::{
 use blaze_sandbox_plan::{Budget, Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, Usage, Why};
 use super::{StartView, native::{Confiner, NativePort, run_spec},
     retry_intr, run_through};
-use crate::{clock::Clock, procs::{Run, Spawner, Started, Streams}};
+use blaze_clock::Clock;
+use crate::{procs::{Run, Spawner, Started, Streams}};
 use blaze_runtime::cx::Cx;
 
 fn open_input(path: &CStr, flags: OpenFlags) -> Result<OwnedFd, blaze_sys::Errno> {

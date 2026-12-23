@@ -13,7 +13,7 @@ use blaze_sim::{Broke, Config, Tape};
 use super::{control_case, path, root, write_synced};
 use blaze_stop::Stopped;
 use blaze_runtime::{Cx, Plant, io::Io};
-use crate::{clock::{Clock, SleepError}};
+use blaze_clock::{Clock, SleepError};
 use blaze_file_system::{Dir, File, ReadWrite};
 
 /// Writes under `slow` take this long more.
@@ -56,7 +56,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     world.offers.clock = true;
     let io = Io::planted(blaze_core::testing::os(), world, plant);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io)?;
+    let clock = blaze_clock::Clock::need(&io)?;
     let fs = blaze_file_system::Fs::need(&io)?;
     let slow = fs.open_dir(&cx, &path("slow"))?;
     let held = fs.open_dir(&cx, &path("held"))?;

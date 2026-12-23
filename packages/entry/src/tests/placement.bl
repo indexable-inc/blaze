@@ -13,7 +13,7 @@ use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, root, world};
 use blaze_runtime::{Cx, Plant};
-use crate::clock::Clock;
+use blaze_clock::Clock;
 
 /// Each task's frame: they allocate nothing in it.
 const SCRATCH: usize = 1 << 16;

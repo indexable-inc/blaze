@@ -30,13 +30,11 @@
 //!   example test a change.
 //! - [`entry`]: a program's `main` run on the simulation: its line on standard output, its
 //!   status, its error said, a withheld `Out` absent.
-//! - [`env`]: `Env::only` never widens.
 //! - [`world`]: `Args`, `Host` and the trace, each once.
 //! - [`overlap`]: under one worker, `must_overlap` refuses a producer and consumer pair with a
 //!   typed `NoParallelism` before anything waits, where `may_overlap` runs it inline into its
 //!   deadline; and `may_overlap` gives one result under one worker and many.
 //! - [`flat`]: what the `AnyAddress` walk clears and refuses, decided as the crate compiles.
-//! - [`names`]: the compile-time checks of `path!` and `var!` are the run-time ones.
 //! - [`scopes`]: when a scope joins, its tasks have all ended, and each join gives its own
 //!   outcome.
 //! - [`inflight`](/packages/file-system/src/tests/inflight.bl): a `Pending` op waited for or cancelled never lands after it returned.
@@ -88,22 +86,17 @@ mod grants;
 mod guest;
 mod hold;
 mod layers;
-mod env;
 mod explicit;
 mod flat;
 mod fast_tests;
-mod gpu_tests;
 mod hosted;
 mod inline_files;
 mod input;
 mod local;
 mod missing;
-mod names;
 mod narrows;
 mod overlap;
 mod own;
-mod par;
-mod par_upgrades;
 mod placement;
 mod reach;
 mod requests;
