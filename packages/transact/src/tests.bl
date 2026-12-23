@@ -295,3 +295,28 @@ fn nested_branches_reuse_unchanged_answers() {
     assert_eq!(view.rows[1], Some(2));
     assert!(child.log()[0].unwrap().changes().eq([(1, Some(2))]));
 }
+
+#[derive(Clone, Copy, Debug)]
+struct Item { id: u64, package: Option<u16> }
+
+type Snapshot<'a> = crate::rows::Rows<'a, Item, u64, u16, (u64,u16), bool, 2>;
+
+pure fn item(row: &Item) -> (u64, Option<u16>) { (row.id, row.package) }
+
+pure fn rename(tx: &mut crate::Tx<Snapshot<'static>,4>, (id, owner): (u64,u16))
+    -> Result<(), crate::Error<Snapshot<'static>>>
+{
+    tx.put(id, None)?;
+    tx.put(id, Some(owner))
+}
+
+#[test]
+fn overlay_exposes_a_single_final_row_to_the_store() {
+    let base = Snapshot::new(&[Item { id: 2, package: Some(4) }], item);
+    let mut rows = [None; 1];
+    let main = crate::Name::new(1, base, &mut rows);
+    let p = main.preview(rename, (2, 9)).unwrap();
+    assert!(p.changes().eq([(2, Some(9))]));
+    assert!(p.read().visible().eq([(2, 9)]));
+    assert!(base.visible().eq([(2, 4)]));
+}

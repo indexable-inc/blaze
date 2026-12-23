@@ -1,0 +1,67 @@
+//! Borrow an existing snapshot in its native row layout. Only the overlay
+//! consumes space per version. Reopen the store after publication to start
+//! another overlay. The projection must give one row per identity.
+
+#[derive(Clone, Copy, Debug)]
+pub struct Rows<'a, R, K, V, I, A, const M: usize> {
+    base: &'a [R],
+    project: pure fn(&R) -> (K, Option<V>),
+    edits: [Option<(K, Option<V>)>; M],
+    types: core::marker::PhantomData<(I,A)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Refusal<K> {
+    OverlayFull,
+    Missing(K),
+    Taken(K),
+}
+
+impl<'a, R, K: Eq + Copy, V: Copy, I, A, const M: usize> Rows<'a,R,K,V,I,A,M> {
+    pub fn new(base: &'a [R], project: pure fn(&R) -> (K, Option<V>)) -> Self {
+        Self { base, project, edits: [None; M], types: core::marker::PhantomData }
+    }
+
+    /// Queries see the overlay first, never a shadowed or deleted row.
+    pub fn visible(&self) -> impl Iterator<Item = (K,V)> + '_ {
+        let edits = self.edits.iter().flatten().filter_map(|(k,v)| v.map(|value| (*k, value)));
+        edits.chain(self.base.iter().filter_map(move |row| {
+            let (key, value) = (self.project)(row);
+            if self.edits.iter().flatten().any(|(k,_)| *k == key) { return None; }
+            value.map(|v| (key,v))
+        }))
+    }
+}
+
+impl<'a, R: Copy, K: Copy + Eq + core::fmt::Debug, V: Copy + Eq, I: Copy, A: Copy + Eq,
+    const M: usize> crate::State for Rows<'a,R,K,V,I,A,M>
+{
+    type Key = K;
+    type Value = V;
+    type Query = (pure fn(&Self, K) -> A, K);
+    type Answer = A;
+    type Error = Refusal<K>;
+    type Input = I;
+    type Mail = ();
+
+    fn get(&self, key: K) -> Option<V> {
+        if let Some((_, v)) = self.edits.iter().flatten().find(|(k,_)| *k == key) { return *v; }
+        for row in self.base {
+            let (k, v) = (self.project)(row);
+            if k == key { return v; }
+        }
+        None
+    }
+
+    fn query(&self, (f, key): Self::Query) -> A { f(self, key) }
+
+    fn put(&mut self, key: K, value: Option<V>) -> Result<(), Self::Error> {
+        for slot in &mut self.edits {
+            if slot.is_none_or(|(k,_)| k == key) {
+                *slot = Some((key, value));
+                return Ok(());
+            }
+        }
+        Err(Refusal::OverlayFull)
+    }
+}

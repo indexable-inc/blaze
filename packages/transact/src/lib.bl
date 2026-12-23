@@ -494,3 +494,4 @@ pub mod examples;
 
 #[cfg(test)]
 mod tests;
+pub mod rows;
