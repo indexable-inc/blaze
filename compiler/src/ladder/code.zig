@@ -266,7 +266,15 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         }
         var out: mono.Product = .{ .bytes = root.bytes, .target = try convention(triple), .compare = stage == .twice };
         var coverage: mono.Coverage = .{ .root = root.options.id };
+        var forms: mono.Forms = .{ .a = a };
+        if (r.forms != null) coverage.forms = &forms;
         try mono.fromDatabase(a, db, root, workers, &out, .{ .backing = scratch, .coverage = &coverage });
+        if (r.forms) |to| {
+            const all = try a.alloc(u64, forms.seen.count());
+            var seen = forms.seen.keyIterator();
+            for (all) |*x| x.* = seen.next().?.*;
+            try to.file.append(a, to.name, all);
+        }
         counts.stats = .{ .count = coverage.done.items.len, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
         counts.total = coverage.done.items.len + coverage.failures.items.len;
         counts.offered = coverage.offered;

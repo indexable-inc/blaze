@@ -223,6 +223,7 @@ pub const Source = struct {
             break :lane lane;
         };
         s.lane = lane;
+        lane.queue.forms = queue.forms;
         // A lane of the library's own database opens a graph of that database, which no job here frees.
         defer if (s.variant.db == null) {
             queue.opened = lane.queue.opened;
@@ -445,6 +446,7 @@ pub const Lane = struct {
             queue.prepare(id) catch |err| break :blk err;
             if (queue.outside) break :blk null;
             made = .{ .id = id, .function = queue.lower(id, l.scratch.allocator()) catch |err| break :blk err };
+            if (queue.forms) |all| all.note(l.scratch.allocator(), queue.ts, &queue.records, queue.jobs.items[id].work.body, &made.?.function) catch |err| break :blk err;
             break :blk null;
         };
         if (failure) |err| if (err == error.OutOfMemory) return error.OutOfMemory;

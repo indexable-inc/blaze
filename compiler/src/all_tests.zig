@@ -111,6 +111,7 @@ comptime {
     _ = @import("ladder/reject.zig");
     _ = @import("ladder/render.zig");
     _ = @import("ladder/rows.zig");
+    _ = @import("ladder/sample.zig");
     _ = @import("ladder/score.zig");
     _ = @import("ladder/script_queue.zig");
     _ = @import("ladder/scripts.zig");

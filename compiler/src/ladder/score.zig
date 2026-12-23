@@ -401,6 +401,8 @@ pub const Options = struct {
     /// A ledger whose code rows are taken over where the code rung would get the same input. Every crate is scored up to
     /// that rung. See `carry.zig`.
     from: ?S = null,
+    /// Where the forms of each crate's code go. See `sample.zig`.
+    forms: ?S = null,
     /// G instructions for one crate on all rungs.
     limit: u32 = 300,
     /// Scores also the crates whose build scripts and macros have not run, which then fail for that.
@@ -411,6 +413,30 @@ pub const Options = struct {
     /// a name of its own and is compared with no other.
     together: ?S = null,
 };
+
+/// Crates of one project have most dependencies in common, and the store for those has a limit. So each comes right
+/// after the first of those whose names begin with the same word.
+fn byFamily(a: A, all: []S) !void {
+    var first: std.StringHashMapUnmanaged(usize) = .empty;
+    for (all, 0..) |name, i| _ = try first.getOrPutValue(a, family(name), i);
+    std.mem.sort(S, all, &first, struct {
+        fn before(of: *const std.StringHashMapUnmanaged(usize), x: S, y: S) bool {
+            return of.get(family(x)).? < of.get(family(y)).?;
+        }
+    }.before);
+}
+
+fn family(name: S) S {
+    return name[0 .. std.mem.findAny(u8, name, "-_") orelse name.len];
+}
+
+test "rust.session a score takes the crates of one project together" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var all = [_]S{ "syn-2.0.1", "gix-ref-1.0.0", "serde-1.0.0", "gix-0.1.0", "syn_mid-0.6.0", "gixy-1.0.0" };
+    try byFamily(arena.allocator(), &all);
+    for ([_]S{ "syn-2.0.1", "syn_mid-0.6.0", "gix-ref-1.0.0", "gix-0.1.0", "serde-1.0.0", "gixy-1.0.0" }, all) |want, name| try std.testing.expectEqualStrings(want, name);
+}
 
 pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const files = @import("../project/files.zig");
@@ -430,6 +456,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const chosen = if (opts.crates) |list| try listed(a, in_ranks, try Io.Dir.cwd().readFileAlloc(io, list, a, .limited(1 << 20)), w) else in_ranks;
     const all = try a.alloc(S, chosen.len);
     for (all, chosen) |*name, pkg| name.* = std.fs.path.basename(pkg.root);
+    try byFamily(a, all);
 
     if (!opts.without_outputs) {
         const found = try @import("outputs.zig").count(a, io, corpus, in_ranks[0].base, try @import("outputs.zig").here(a, chosen, opts.target), if (together) |*x| &x.features else null, opts.jobs);
@@ -451,6 +478,8 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     workers.together = opts.together;
     workers.answers = stage == .code;
     workers.from = opts.from;
+    workers.forms = opts.forms;
+    if (opts.forms) |at| Io.Dir.cwd().deleteFile(io, at) catch |err| if (err != error.FileNotFound) return err;
     if (since) |*s| workers.unless = try choose(a, s, all, covered(stage));
     try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.limit, w, &report.table);
     const wall = now() - start;

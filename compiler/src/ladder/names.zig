@@ -23,6 +23,7 @@ const Session = @import("../rust/session.zig").Session;
 const Plan = @import("../rust/session.zig").Plan;
 const items = @import("items.zig");
 const ledger = @import("ledger.zig");
+const sample = @import("sample.zig");
 const Keys = @import("keys.zig").Keys;
 const defs = @import("../rust/names/defs.zig");
 const Rung = @import("mod.zig").Rung;
@@ -123,6 +124,8 @@ pub const Result = struct {
     /// See `ledger.Root`.
     built: u64 = 0,
     carried: bool = false,
+    /// Where the forms of its code go, under this name.
+    forms: ?struct { file: *sample.File, name: S } = null,
     without: S = "",
     needs: ledger.Needs = .initFill(&.{}),
     peak: u64 = 0,
@@ -295,6 +298,7 @@ const Lane = struct {
     kept: ?*stored.Kept = null,
     answers: ?*carry.Answers = null,
     before: ?*const ledger.Table = null,
+    forms: ?*sample.File = null,
 
     /// After a crate that got no memory, which can have stopped halfway in any of these.
     fn empty(l: *Lane) void {
@@ -469,6 +473,7 @@ const Lane = struct {
             return;
         }
         const watch = if (l.answers) |s| try s.watch(a, &p.plan, p.keys, p.front.crates.items, l.library.?.front.crates.items.len) else null;
+        if (l.forms) |f| r.forms = .{ .file = f, .name = path.basename(pkg.root) };
         if (watch) |x| {
             p.front.above = &x.above;
             r.built = x.token(targets, r);
@@ -741,7 +746,7 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, opts: Opti
     }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = opts.target, .bodies = opts.bodies, .together = opts.together, .from = opts.from }, stage, &discard.writer, &part);
+    _ = try execute(io, &.{corpus}, .{ .top = 0, .jobs = jobs, .unlocked = true, .target = opts.target, .bodies = opts.bodies, .together = opts.together, .from = opts.from, .forms = opts.forms }, stage, &discard.writer, &part);
     if (part.failed) |err| return err;
     return 0;
 }
@@ -860,6 +865,8 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     var base_library: ?*Library = null;
     var known: []const ?[]const u64 = &.{};
     var before: ?*ledger.Table = null;
+    var forms: ?sample.File = if (opts.forms) |at| try .open(a, io, at) else null;
+    defer if (forms) |*x| x.file.close(io);
     defer if (part) |p| if (p.answers) |s| s.close();
     const lease = try pool.acquirePool(io, opts.jobs);
     defer lease.release();
@@ -961,6 +968,9 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
                     if (before) |table| r.before = table.getPtrConst(.sysroot).getPtr(path.basename(pkg.root));
                 }
             };
+            if (forms) |*x| for (sys) |*r| {
+                r.forms = .{ .file = x, .name = sample.library };
+            };
             if (score_library or (vendored and corpus == null)) {
                 const db = try a.create(Database);
                 db.* = try library.front.queries(whole.size());
@@ -1019,6 +1029,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
         lane.kept = if (kept) |*x| x else null;
         lane.answers = if (part) |p| p.answers else null;
         lane.before = before;
+        lane.forms = if (forms) |*x| x else null;
         lane.store = if (files_of) |*x| x else null;
         lane.unlocked = opts.unlocked or opts.stored != null;
         // One package runs on the calling thread, so it may use the pool itself.
