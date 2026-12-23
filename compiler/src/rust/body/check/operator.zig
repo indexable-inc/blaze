@@ -186,7 +186,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
         }
         // `x[1]` with `x: &_`: the steps from `x` to what has elements are part of the program.
         if (k == .infer and k.infer.kind == .general and current != c.table.shallow(base)) return c.fault(e, .type_annotations_needed, base, .err);
-        if (k != .adt and k != .param and k != .dynamic) break;
+        if (k != .adt and k != .param and k != .dynamic and !(k == .alias and k.alias.kind == .opaque_)) break;
         if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
         // An index implementation on the wrapper takes precedence over

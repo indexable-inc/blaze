@@ -1264,6 +1264,27 @@ test "rust.body an operator that no right side fits is refused as the operator, 
     try table.end();
 }
 
+test "rust.body indexing follows only the exposed Deref bound of impl Trait" {
+    var table: Table = .{ .after =
+        \\ #[lang="sized"] trait S{}
+        \\ #[lang="deref"] trait Deref{#[lang="deref_target"] type Target:?S;fn deref(&self)->&Self::Target;}
+        \\ #[lang="RangeTo"] struct To<T>{end:T}
+        \\ #[lang="index"] trait Index<I>{type Output:?S;fn index(&self,i:I)->&Self::Output;}
+        \\ impl Index<To<usize>> for [u8]{type Output=[u8];fn index(&self,i:To<usize>)->&[u8]{loop{}}}
+        \\ struct Text;
+        \\ impl Deref for Text{type Target=[u8];fn deref(&self)->&[u8]{loop{}}}
+        \\ trait Marker{} impl Marker for Text{}
+        \\ fn exposed()->impl Deref<Target=[u8]>{Text}
+        \\ fn hidden()->impl Marker{Text}
+    };
+    for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024 }) |edition| {
+        table.in.edition = edition;
+        table.row("fn f(n:usize){let x=exposed();let y:&[u8]=&x[..n];}", null);
+        table.row("fn f(n:usize){let x=hidden();let y:&[u8]=&x[..n];}", true);
+    }
+    try table.end();
+}
+
 test "rust.body a trait gives str its operators" {
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"eq\"] trait Eq<R:?S=Self>{fn eq(&self,r:&R)->bool;fn ne(&self,r:&R)->bool{loop{}}} impl Eq for str{fn eq(&self,r:&str)->bool{loop{}}}" ++
         " #[lang=\"partial_ord\"] trait Ord<R:?S=Self>{fn lt(&self,r:&R)->bool;}";
