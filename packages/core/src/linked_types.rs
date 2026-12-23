@@ -10,7 +10,7 @@ pub(crate) use std::{
 
 /// How a linked child ended: an exit or a signal, nothing else. A child still running when a
 /// deadline came is no end: a wait gives it back ([`Waited::Running`]), and a kill, which
-/// reaps, always has one (states.md 16).
+/// reaps, always has one.
 ///
 /// ```compile_fail
 /// // "Still running" is not an end: the variant the old `Ended` had is gone.

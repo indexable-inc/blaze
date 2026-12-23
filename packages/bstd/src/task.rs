@@ -27,8 +27,7 @@
 //! a `Task` is not put in a `Vec` or an `Option` (the checker refuses a linear value in a type
 //! argument of a type that is not marked for it): each is joined where it was spawned.
 //!
-//! **A started task never changes its thread** (std.md, "Layouts"; docs/plan/design/bottom.md,
-//! "Fibers and `Send`"). rustc checks `Send` across an `.await`, not across a fiber's wait: a
+//! **A started task never changes its thread**. rustc checks `Send` across an `.await`, not across a fiber's wait: a
 //! task that holds an `Rc`, a lock guard or a thread-local borrow, waits and resumes on another
 //! thread is a data race rustc accepts. So, as rustc builds bstd: a new task may be placed on
 //! any worker ([`Scope::may_overlap`] places it, and [`crate::par`] spreads its chunks that way), and

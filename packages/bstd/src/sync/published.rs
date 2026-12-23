@@ -1,5 +1,4 @@
-//! [`Published`]: a value one owner fills once and every reader reads in place (D179's
-//! PUBLISHED shape; docs/plan/design/end-state.md).
+//! [`Published`] holds a value one owner fills once and every reader reads in place.
 //!
 //! ```text
 //! let table = Published::new("bstd.table");

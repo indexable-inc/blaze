@@ -795,7 +795,7 @@ pub use blaze_pool as pool;
 /// Symbolic algebra, DAG differentiation (`diff`, `grad`, `hessian`, `taylor`), bounded e-graph
 /// equality saturation (`simplify`), symbolic equation solving (`solve_for`), `const fn`
 /// compile-time expression graphs (`comptime::ConstGraph`), and CSE Rust SSA emission
-/// (`blaze-algebra`; `docs/plan/design/symbolic-algebra.md`).
+/// (`blaze-algebra`).
 #[cfg(any(test, feature = "batteries"))]
 pub mod algebra {
     pub use blaze_algebra::*;

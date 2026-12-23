@@ -1,4 +1,4 @@
-//! blaze v2's data format (docs/plan/design/bottom.md section 13): **the bytes in memory are the
+//! blaze v2's data format: **the bytes in memory are the
 //! bytes on disk**. This crate is the part that defines and reads records, the checked
 //! little-endian [`cursor`] and the [`leb`] codec. Their writers and [`derive_record`] encoders
 //! append to `blaze_own::cap::Vec<u8>`. Use the same allocator for growth and teardown.
@@ -872,7 +872,7 @@ fn verify(buffer: &[u8], key: ContentId) -> Result<(), FormatError> {
     }
 }
 
-/// A span in a span side table (docs/plan/design/bottom.md section 13): the anchor
+/// A span in a span side table: the anchor
 /// is the content ID of the item the span is relative to, `index` its place in that item's
 /// table. Never hashed into code: a formatting edit changes the table, not the code that
 /// names it.

@@ -156,7 +156,7 @@ impl Shape {
 
     /// A shape drawn by `below(n)` (a number under `n`): every field over its whole range, the
     /// device at most `most_blocks` (a test's own cap, at most [`MOST_BLOCKS`]). What the D182
-    /// limits were sized by: see `docs/plan/design/store-next.md`, "D182".
+    /// limits were sized by.
     pub fn drawn(mut below: impl FnMut(u64) -> u64, most_blocks: u64) -> Shape {
         // All draw bounds are positive. Contain out-of-range draws before shifts and products.
         let mut below = |bound: u64| below(bound).min(bound - 1);
