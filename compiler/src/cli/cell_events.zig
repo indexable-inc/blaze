@@ -160,7 +160,7 @@ test "a session warns about missing replay evidence before output" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var batch: Batch = .{ .a = arena.allocator(), .id = 1 };
-    var ready: live.Ready = .{ .path = "", .new_slots = &.{}, .bindings = &.{}, .shown = null, .type_name = null, .size = null };
+    var ready: live.Ready = .{ .layout = undefined, .path = "", .new_slots = &.{}, .bindings = &.{}, .shown = null, .type_name = null, .size = null };
     try batch.beforeRun(ready);
     ready.replay_audit = .{};
     try batch.beforeRun(ready);
