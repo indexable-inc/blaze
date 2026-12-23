@@ -1,3 +1,5 @@
+//! Write command diagnostics to process streams. Use cli for parsing without output.
+//!
 //! Command-line parsing and error reporting to the process's output streams.
 
 #![cfg_attr(not(test), no_std)]
