@@ -8,16 +8,6 @@ pub const IrType = enum(u8) {
     u64 = 4,
     ptr = 5,
 
-    /// Log base two of the access size in bytes.
-    pub const AtomicWidth = enum(u2) { byte, half, word, double };
-
-    pub fn atomicWidth(self: IrType) ?AtomicWidth {
-        return switch (self) {
-            .u8 => .byte,
-            .u16 => .half,
-            .u32 => .word,
-            .u64 => .double,
-            .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .floats3, .floats4, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr => null,
     u16 = 6,
     f32 = 7,
     f64 = 8,
@@ -69,6 +59,19 @@ pub const IrType = enum(u8) {
             .floats3 => 3,
             .floats4 => 4,
             else => 0,
+        };
+    }
+
+    /// Log base two of the access size in bytes.
+    pub const AtomicWidth = enum(u2) { byte, half, word, double };
+
+    pub fn atomicWidth(self: IrType) ?AtomicWidth {
+        return switch (self) {
+            .u8 => .byte,
+            .u16 => .half,
+            .u32 => .word,
+            .u64 => .double,
+            .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .floats3, .floats4, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr => null,
         };
     }
 
