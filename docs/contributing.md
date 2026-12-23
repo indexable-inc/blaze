@@ -31,9 +31,9 @@ one level down:
                               (the pinned PGO profiles)
     docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
                               and design specs; docs/future/ plans not started; fed1eb428d:docs/reports/
-                              historical working reports
+                              historical working reports; docs/licenses/ NOTICE and the license texts of
+                              code blaze includes
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
-    licenses/                 NOTICE and the license texts of code blaze includes
     Cargo.toml                the Rust workspace
     nix/                      release pins and the package for default.nix, overlay.nix and flake.nix
 

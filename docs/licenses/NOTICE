@@ -4,8 +4,8 @@ Licensed under MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
 
 crates derived from rust-analyzer (MIT OR Apache-2.0): the front end's crates in crates/
 (hir-ty, hir-def, hir-expand, syntax, parser, base-db, syntax-tree and the rest), copyright the
-rust-analyzer developers; their license texts are licenses/rust-analyzer-LICENSE-MIT and
-licenses/rust-analyzer-LICENSE-APACHE.
+rust-analyzer developers; their license texts are docs/licenses/rust-analyzer-LICENSE-MIT and
+docs/licenses/rust-analyzer-LICENSE-APACHE.
 
 syntax-tree started as rowan 0.17.0 (MIT/Apache-2.0); its license texts are in crates/syntax-tree.
 
@@ -24,7 +24,7 @@ licenses: its crates say theirs in their Cargo.toml. Third-party code and data i
 - Symbols Nerd Font (MIT), copyright Ryan L McIntyre: crates/harness/harness-native/fonts/nerd-symbols.
 Each font directory holds its license text.
 
-Relax (MIT), copyright (c) 2026 makepad; license text in licenses/relax-MIT.txt. Code adapted
+Relax (MIT), copyright (c) 2026 makepad; license text in docs/licenses/relax-MIT.txt. Code adapted
 from it is marked where it starts with `// adapted from makepad/relax (MIT), <file>`: in
 crates/blaze-base64, blaze-deflate, blaze-tar, blaze-watch and blaze-launch-rt, and in any
 file that carries that line. Find them with `rg "adapted from makepad/relax"`.
