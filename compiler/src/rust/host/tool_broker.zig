@@ -197,8 +197,8 @@ pub const Broker = struct {
             try b.write(a, name, ".err", try std.fmt.allocPrint(a, "{s}: \"{s}\"\n", no));
             return "1";
         }
-        if (native_tool.named(request.args)) |program| {
-            try b.write(a, name, ".out", try std.fmt.allocPrint(a, "{s}\n", .{program}));
+        if (try native_tool.told(a, request.args)) |words| {
+            try b.write(a, name, ".out", words);
             return "0";
         }
         const command = try native_tool.argv(a, call, request, why);

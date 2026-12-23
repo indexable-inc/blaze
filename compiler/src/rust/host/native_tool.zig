@@ -83,7 +83,7 @@ pub fn unknown(call: Call, program: S, args: []const S) ?struct { S, S } {
     var links = std.mem.find(u8, call.host, "-apple-") != null;
     var foreign: ?S = null;
     for (args, 0..) |arg, i| {
-        if (equals(arg, &.{ "-V", "-version", "-qversion", "-herror_on_warning" })) return .{ "error: unknown clang option", arg };
+        if (equals(arg, &.{ "-V", "-version", "-qversion", "-herror_on_warning", "-print-multi-os-directory", "-print-sysroot" })) return .{ "error: unknown clang option", arg };
         if (equals(arg, &.{ "-c", "-S", "-E", "-M", "-MM" })) links = false;
         // A command that names its target may be for another linker.
         const target: S = if (equals(arg, &.{ "-target", "--target" }) and i + 1 < args.len) args[i + 1] else if (starts(arg, &.{"--target="})) |prefix| arg[prefix.len..] else "-apple-";
@@ -94,9 +94,14 @@ pub fn unknown(call: Call, program: S, args: []const S) ?struct { S, S } {
     return if (links and foreign != null) .{ "ld: unknown options", foreign.? } else null;
 }
 
-/// `-print-prog-name=ld`: the name alone, which is what clang says of a program that is not beside it.
-pub fn named(args: []const S) ?S {
-    for (args) |arg| if (starts(arg, &.{"-print-prog-name="})) |prefix| return arg[prefix.len..];
+/// What the compiler says of itself instead of compiling. Zig would name directories of this machine, which a script
+/// cannot read.
+pub fn told(a: A, args: []const S) error{OutOfMemory}!?S {
+    for (args) |arg| {
+        // The name alone is what clang says of a program that is not beside it.
+        if (starts(arg, &.{"-print-prog-name="})) |prefix| return try std.mem.concat(a, u8, &.{ arg[prefix.len..], "\n" });
+        if (std.mem.eql(u8, arg, "-print-search-dirs")) return "programs: =\nlibraries: =\n";
+    }
     return null;
 }
 
@@ -285,6 +290,10 @@ test "rust.host native tool lets a link fail for flags of another system's linke
         const got = unknown(row[0], "cc", row[1]);
         try t.expectEqualStrings(row[2] orelse "", if (got) |g| g[0] else "");
     }
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try t.expectEqualStrings("ld\n", (try told(arena.allocator(), &.{"-print-prog-name=ld"})).?);
+    try t.expectEqual(null, try told(arena.allocator(), &.{ "-c", "a.c" }));
     try t.expectEqualStrings("@list", unknown(mac, "ar", &.{ "cr", "liba.a", "@list" }).?[1]);
     try t.expectEqual(null, unknown(linux, "ar", &.{ "cr", "liba.a", "@list" }));
 }
