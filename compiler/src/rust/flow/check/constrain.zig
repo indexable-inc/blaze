@@ -1464,7 +1464,7 @@ pub fn Constraints(comptime Q: type) type {
                     try s.pay(try s.traitGoal(p.trait, args));
                     try s.trait(p.trait, args, depth);
                 },
-                .const_has_type => {},
+                .const_has_type, .const_holds => {},
                 else => return error.GapRegionPredicate,
             }
         }

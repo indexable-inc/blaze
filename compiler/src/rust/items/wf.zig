@@ -490,6 +490,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         /// A clause that names no parameter and binds no lifetime is true or false here and now, whatever the item assumes.
         /// An alias of traits can say such a thing for a clause that does name one.
         fn grounded(c: *Self, p: Term, depth: u32) anyerror!void {
+            // Even a closed false condition excludes instances without invalidating the declaration.
+            if (c.ts.tag(p) == .const_holds) return;
             if (outlives.is(c.ts, p) or c.ts.tag(p) == .const_has_type) return;
             if (c.ts.tag(p) == .is_trait) {
                 const x = c.ts.get(p).is_trait;

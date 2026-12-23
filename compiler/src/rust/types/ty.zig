@@ -172,6 +172,7 @@ pub const Kind = union(enum(u8)) {
     outlives_region: struct { regions: u32, a: Region, b: Region },
     outlives_ty: struct { regions: u32, ty: Ty, region: Region },
     const_has_type: struct { value: Const, ty: Ty },
+    const_holds: struct { value: Const },
     /// `Self` is left out of `args`.
     exists_trait: struct { trait: Def, args: List },
     exists_projection: struct { def: Def, args: List, term: Arg },
