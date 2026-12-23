@@ -1,5 +1,5 @@
 //! den's typesetter: shapes, breaks and sets den's text, and finds its carets and hits, from HarfRust (OpenType and AAT
-//! shaping, `trak`), ICU4X (line and grapheme breaks, scripts, emoji presentation) and unicode-bidi (UAX #9). What it
+//! shaping, `trak`), ICU4X (line and grapheme breaks, scripts, emoji presentation) and blaze-bidi (UAX #9). What it
 //! asks of the platform is [`FontSource`] (text/font.rs; CoreText on macOS, fontdb and skrifa on Linux): a font's data,
 //! at the variation the system sets it at (its optical size the point size unless something else is asked for), each
 //! glyph's advance, and the font a character a font lacks falls back to (fed1eb428d:docs/research/text-shaping.md).
@@ -20,7 +20,7 @@ use read_fonts::model::{Font, Variation};
 use core::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use unicode_bidi::{BidiClass, Level};
+use blaze_bidi::{BidiClass, Level};
 
 /// Sub-units of a font unit positions are shaped in: HarfRust rounds each position to a whole unit of its scale, and a
 /// varied font's advances fall between font units.
@@ -416,7 +416,7 @@ impl Typesetter {
                 *slot = true;
             }
         }
-        let bidi = unicode_bidi::utf16::BidiInfo::new(&units, None);
+        let bidi = blaze_bidi::resolve(&units);
         let paras = bidi.paragraphs.iter().map(|p| (p.range.start, p.range.end, p.level)).collect();
         let (classes, levels) = (bidi.original_classes, bidi.levels);
 

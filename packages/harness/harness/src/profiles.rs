@@ -483,17 +483,19 @@ fn login_shell() -> Result<String> {
     // Concurrent launches must not borrow the same static passwd record.
     let mut buf = vec![0u8; 4096];
     loop {
-        let mut record = core::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut record = core::mem::MaybeUninit::<blaze_sys::posix::thread::passwd>::uninit();
         let mut result = core::ptr::null_mut();
         // SAFETY: getuid has no preconditions. The aligned passwd slot, result
         // pointer and buf.len() writable bytes are disjoint and live throughout
         // getpwuid_r. It retains none of them. Only the success path reads record.
         let status = unsafe {
-            libc::getpwuid_r(libc::getuid(), record.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len(), &mut result)
+            blaze_sys::posix::thread::getpwuid_r(
+                blaze_sys::posix::thread::getuid(), record.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len(), &mut result,
+            )
         };
-        if status == libc::EINTR {
+        if status == i32::from(blaze_sys::Errno::Intr.raw()) {
             continue;
-        } else if status == libc::ERANGE && buf.len() < 1024 * 1024 {
+        } else if status == i32::from(blaze_sys::Errno::Range.raw()) && buf.len() < 1024 * 1024 {
             buf.resize(buf.len() * 2, 0);
         } else if status != 0 {
             return Err(Error::msg(format!("look up login shell: {}", std::io::Error::from_raw_os_error(status))));

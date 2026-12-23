@@ -472,7 +472,7 @@ pub fn run_bounded(mut cmd: Command, input: &[u8], wait: Duration, what: &str) -
             }
         }
         if Instant::now() >= deadline {
-            if let Err(e) = crate::daemon::SignalTarget::Group(child.0.id()).send(libc::SIGKILL) {
+            if let Err(e) = crate::daemon::SignalTarget::Group(child.0.id()).send(blaze_sys::posix::signal::SIGKILL) {
                 return Err(format!("{what}: deadline exceeded, stopping helper group: {e}"));
             }
             return Err(format!("{what}: no answer in {}s, killed", wait.as_secs()));

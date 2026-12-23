@@ -12,27 +12,7 @@ use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::error::{ErrorMsg, FixedMsg};
-
-/// Opaque Objective-C object or class pointer (`id` / `Class`).
-pub(crate) type Id = *mut c_void;
-
-/// Opaque Objective-C selector pointer (`SEL`).
-pub(crate) type Sel = *mut c_void;
-
-// Darwin objc/objc.h defines BOOL as signed char on Intel macOS, where
-// nonzero results other than 1 are possible, and as C bool on Apple Silicon.
-#[cfg(target_arch = "x86_64")]
-pub(crate) type Bool = i8;
-#[cfg(target_arch = "x86_64")]
-pub(crate) const YES: Bool = 1;
-#[cfg(target_arch = "x86_64")]
-pub(crate) const NO: Bool = 0;
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) type Bool = bool;
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) const YES: Bool = true;
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) const NO: Bool = false;
+pub(crate) use blaze_objc::{Bool, Id, NO, YES, cls, msg0, msg1, msg2, msg3, msg4, msg7, ns_string_from_str, release, retain, sel};
 
 /// Opaque CoreFoundation `IOSurfaceRef`.
 pub(crate) type IOSurfaceRef = *mut c_void;
@@ -72,22 +52,11 @@ pub(crate) const EINTR: c_int = 4;
 pub(crate) const EEXIST: c_int = 17;
 const ENOENT: c_int = 2;
 
-/// `NSUTF8StringEncoding` from Foundation.
-const NS_UTF8_STRING_ENCODING: usize = 4;
-
-// SAFETY: Darwin id, SEL and pool tokens are opaque pointers. Message entry
-// points are only used by address, with the method ABI selected below.
+// Silicon also needs lexical pool guards around early returns.
 #[link(name = "objc")]
 unsafe extern "C" {
-    pub(crate) fn objc_getClass(name: *const c_char) -> Id;
-    pub(crate) fn sel_registerName(name: *const c_char) -> Sel;
-    pub(crate) fn objc_msgSend();
-    #[cfg(target_arch = "x86_64")]
-    fn objc_msgSend_stret();
     pub(crate) fn objc_autoreleasePoolPush() -> *mut c_void;
     pub(crate) fn objc_autoreleasePoolPop(pool: *mut c_void);
-    pub(crate) fn objc_retain(obj: Id) -> Id;
-    pub(crate) fn objc_release(obj: Id);
 }
 
 // SAFETY: NSTemporaryDirectory takes no arguments and returns a borrowed NSString.
@@ -267,188 +236,6 @@ pub(crate) fn last_errno() -> c_int {
     }
     // SAFETY: `ptr` is non-null, aligned, and points to thread-local `c_int` storage.
     unsafe { *ptr }
-}
-
-/// Registers and returns an Objective-C selector for a NUL-terminated ASCII name.
-#[inline]
-pub(crate) fn sel(name: &CStr) -> Sel {
-    // SAFETY: `name` is a valid NUL-terminated C string; `sel_registerName` is thread-safe.
-    unsafe { sel_registerName(name.as_ptr()) }
-}
-
-/// Looks up an Objective-C class by NUL-terminated name (returns null if not loaded).
-#[inline]
-pub(crate) fn cls(name: &CStr) -> Id {
-    // SAFETY: `name` is a valid NUL-terminated C string; `objc_getClass` returns a Class or null.
-    unsafe { objc_getClass(name.as_ptr()) }
-}
-
-/// Retains a non-null Objective-C object (`objc_retain`).
-///
-/// # Safety
-/// SAFETY: If non-null, `obj` must point to a live Objective-C object.
-#[inline]
-pub(crate) unsafe fn retain(obj: Id) -> Id {
-    if obj.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: Caller guarantees `obj` is a valid live Objective-C object.
-    unsafe { objc_retain(obj) }
-}
-
-/// Releases a non-null Objective-C object (`objc_release`).
-///
-/// # Safety
-/// SAFETY: If non-null, `obj` must point to an owned (+1) Objective-C object not used after release.
-#[inline]
-pub(crate) unsafe fn release(obj: Id) {
-    if obj.is_null() {
-        return;
-    }
-    // SAFETY: Caller guarantees `obj` is a valid owned (+1) Objective-C object.
-    unsafe { objc_release(obj) };
-}
-
-// All return types here are scalars, pointers, or naturally aligned C records.
-// On x86_64 the large records (MTLSize and MTLAccelerationStructureSizes) put
-// the hidden result pointer before self. On arm64 objc_msgSend handles both
-// indirect results in x8 and direct returns such as CGRect in d0..d3.
-#[inline]
-fn message_entry<R>() -> unsafe extern "C" fn() {
-    #[cfg(target_arch = "x86_64")]
-    if core::mem::size_of::<R>() > 16 {
-        return objc_msgSend_stret;
-    }
-    objc_msgSend
-}
-
-/// Sends a 0-argument Objective-C message with the platform's Objective-C ABI.
-///
-/// # Safety
-/// SAFETY: A live receiver must implement `selector` with ABI `(Id, Sel) -> R`.
-/// For aggregate results, nil need not initialize the indirect result slot.
-#[inline]
-pub(crate) unsafe fn msg0<R>(obj: Id, selector: Sel) -> R {
-    // SAFETY: The entry point and exact non-variadic signature match the result ABI.
-    let f: unsafe extern "C" fn(Id, Sel) -> R =
-        unsafe { core::mem::transmute(message_entry::<R>()) };
-    // SAFETY: Caller guarantees `obj` and `selector` match the `(Id, Sel) -> R` method signature.
-    unsafe { f(obj, selector) }
-}
-
-/// Sends a 1-argument Objective-C message with exact arm64 AAPCS64 signature.
-///
-/// # Safety
-/// SAFETY: A live receiver must implement `selector` with ABI `(Id, Sel, A1) -> R`
-/// and accept `a1`. Aggregate returns require a non-nil receiver as in `msg0`.
-#[inline]
-pub(crate) unsafe fn msg1<A1, R>(obj: Id, selector: Sel, a1: A1) -> R {
-    // SAFETY: The entry point and exact non-variadic signature match the result ABI.
-    let f: unsafe extern "C" fn(Id, Sel, A1) -> R =
-        unsafe { core::mem::transmute(message_entry::<R>()) };
-    // SAFETY: Caller guarantees `obj`, `selector`, and `a1` match the target method signature.
-    unsafe { f(obj, selector, a1) }
-}
-
-/// Sends a 2-argument Objective-C message with exact arm64 AAPCS64 signature.
-///
-/// # Safety
-/// SAFETY: `obj`, `selector`, and `(a1, a2)` must match an Objective-C method with ABI `(Id, Sel, A1, A2) -> R`.
-#[inline]
-pub(crate) unsafe fn msg2<A1, A2, R>(obj: Id, selector: Sel, a1: A1, a2: A2) -> R {
-    // SAFETY: The entry point and exact non-variadic signature match the result ABI.
-    let f: unsafe extern "C" fn(Id, Sel, A1, A2) -> R =
-        unsafe { core::mem::transmute(message_entry::<R>()) };
-    // SAFETY: Caller guarantees `obj`, `selector`, and arguments match the target method signature.
-    unsafe { f(obj, selector, a1, a2) }
-}
-
-/// Sends a 3-argument Objective-C message with exact arm64 AAPCS64 signature.
-///
-/// # Safety
-/// SAFETY: `obj`, `selector`, and `(a1, a2, a3)` must match an Objective-C method with ABI `(Id, Sel, A1, A2, A3) -> R`.
-#[inline]
-pub(crate) unsafe fn msg3<A1, A2, A3, R>(obj: Id, selector: Sel, a1: A1, a2: A2, a3: A3) -> R {
-    // SAFETY: The entry point and exact non-variadic signature match the result ABI.
-    let f: unsafe extern "C" fn(Id, Sel, A1, A2, A3) -> R =
-        unsafe { core::mem::transmute(message_entry::<R>()) };
-    // SAFETY: Caller guarantees `obj`, `selector`, and arguments match the target method signature.
-    unsafe { f(obj, selector, a1, a2, a3) }
-}
-
-/// Sends a 4-argument Objective-C message with exact arm64 AAPCS64 signature.
-///
-/// # Safety
-/// SAFETY: `obj`, `selector`, and `(a1..=a4)` must match an Objective-C method with ABI `(Id, Sel, A1, A2, A3, A4) -> R`.
-#[inline]
-pub(crate) unsafe fn msg4<A1, A2, A3, A4, R>(
-    obj: Id,
-    selector: Sel,
-    a1: A1,
-    a2: A2,
-    a3: A3,
-    a4: A4,
-) -> R {
-    // SAFETY: The entry point and exact non-variadic signature match the result ABI.
-    let f: unsafe extern "C" fn(Id, Sel, A1, A2, A3, A4) -> R =
-        unsafe { core::mem::transmute(message_entry::<R>()) };
-    // SAFETY: Caller guarantees `obj`, `selector`, and arguments match the target method signature.
-    unsafe { f(obj, selector, a1, a2, a3, a4) }
-}
-
-/// Sends a 7-argument Objective-C message with exact arm64 AAPCS64 signature (used for
-/// `_ANERequest::requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:`).
-///
-/// # Safety
-/// SAFETY: `obj`, `selector`, and `(a1..=a7)` must match an Objective-C method with the exact 7-arg ABI.
-#[inline]
-pub(crate) unsafe fn msg7<A1, A2, A3, A4, A5, A6, A7, R>(
-    obj: Id,
-    selector: Sel,
-    a1: A1,
-    a2: A2,
-    a3: A3,
-    a4: A4,
-    a5: A5,
-    a6: A6,
-    a7: A7,
-) -> R {
-    // SAFETY: The entry point and exact non-variadic signature match the result ABI.
-    let f: unsafe extern "C" fn(Id, Sel, A1, A2, A3, A4, A5, A6, A7) -> R =
-        unsafe { core::mem::transmute(message_entry::<R>()) };
-    // SAFETY: Caller guarantees `obj`, `selector`, and arguments match the target method signature.
-    unsafe { f(obj, selector, a1, a2, a3, a4, a5, a6, a7) }
-}
-
-/// Creates an autoreleased `NSString` from a Rust UTF-8 slice without NUL-termination copying.
-///
-/// Must be called within an active [`AutoreleasePool`].
-pub(crate) fn ns_string_from_str(s: &str) -> Id {
-    let string_cls = cls(c"NSString");
-    if string_cls.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: `NSString` responds to `+alloc` returning an uninitialized `NSString*`.
-    let raw: Id = unsafe { msg0(string_cls, sel(c"alloc")) };
-    if raw.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: `s.as_ptr()` is valid for `s.len()` UTF-8 bytes; `initWithBytes:length:encoding:`
-    // copies the bytes and returns an owned (+1) `NSString*` (or nil).
-    let init: Id = unsafe {
-        msg3(
-            raw,
-            sel(c"initWithBytes:length:encoding:"),
-            s.as_ptr(),
-            s.len(),
-            NS_UTF8_STRING_ENCODING,
-        )
-    };
-    if init.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: `init` is an owned (+1) `NSString*`; autoreleasing binds it to the active pool.
-    unsafe { msg0(init, sel(c"autorelease")) }
 }
 
 /// Creates an autoreleased `NSData` copying `bytes`.

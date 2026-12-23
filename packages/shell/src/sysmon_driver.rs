@@ -741,16 +741,13 @@ mod macos {
     use blaze_sysmon::{
         CoreTicks, RawGpuSample, RawMemSample, RawProcess, extract_app_bundle_path,
     };
-    use objc2::rc::autoreleasepool;
-    use objc2_app_kit::NSWorkspace;
-    use objc2_core_foundation::{
-        CFArray, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType,
+    use blaze_objc::{Id, cls, msg0, msg1, msg3, pool, sel};
+    use crate::graphics::{
+        CGBitmapContextCreate, CGColorSpaceCreateDeviceRGB, CGContext, CGContextDrawImage,
+        CGContextSetInterpolationQuality, CGImage, CGPoint, CGRect, CGSize, CFString,
+        CFStringGetLength, Cf, CFArray, CFArrayGetCount, CFArrayGetValueAtIndex, CFType,
+        CFDictionary as Properties, CFGetTypeID, CFNumber, CFNumberGetTypeID, CFNumberGetValue,
     };
-    use objc2_core_graphics::{
-        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
-        CGInterpolationQuality,
-    };
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
     use super::{PROCARGS2_MAX_LEN, parse_creator_pid, parse_kern_procargs2};
 
@@ -772,7 +769,32 @@ mod macos {
     /// Target Retina @2x icon canvas (48×48 device pixels for 24×24 pt slots).
     const ICON_RETINA_PX: u16 = 48;
 
-    type Properties = CFDictionary<CFString, CFType>;
+    #[repr(C)]
+    struct Data([u8; 0]);
+    #[repr(C)]
+    struct Destination([u8; 0]);
+
+    // SAFETY: CFIndex and CFNumberType are signed machine words, CFTypeID is
+    // unsigned and Boolean is an unsigned byte. Get results borrow the container.
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFArrayGetTypeID() -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+        fn CFStringGetCString(s: &CFString, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+        fn CFDataCreateMutable(allocator: *const c_void, capacity: isize) -> Option<NonNull<Data>>;
+        fn CFDataGetLength(data: &Data) -> isize;
+        fn CFDataGetBytePtr(data: &Data) -> *const u8;
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    // SAFETY: Create returns a retained snapshot of the bitmap context.
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGBitmapContextCreateImage(context: &CGContext) -> Option<NonNull<CGImage>>;
+    }
 
     // SAFETY: IOKit uses 32-bit Mach ports, kern_return_t and option bits,
     // and returns a retained property-list dictionary through its out pointer.
@@ -805,13 +827,13 @@ mod macos {
     #[link(name = "ImageIO", kind = "framework")]
     unsafe extern "C" {
         fn CGImageDestinationCreateWithData(
-            data: &CFMutableData,
+            data: &Data,
             uti_type: &CFString,
             count: usize,
             options: *const c_void,
-        ) -> Option<NonNull<CFType>>;
-        fn CGImageDestinationAddImage(idst: &CFType, image: &CGImage, properties: *const c_void);
-        fn CGImageDestinationFinalize(idst: &CFType) -> bool;
+        ) -> Option<NonNull<Destination>>;
+        fn CGImageDestinationAddImage(idst: &Destination, image: &CGImage, properties: *const c_void);
+        fn CGImageDestinationFinalize(idst: &Destination) -> bool;
     }
 
     // -------------------------------------------------------------------------
@@ -833,7 +855,7 @@ mod macos {
     }
 
     impl IoObjectGuard {
-        fn properties(&self) -> Option<CFRetained<Properties>> {
+        fn properties(&self) -> Option<Cf<Properties>> {
             let mut raw = null_mut();
             // SAFETY: self owns a live registry entry and raw is a writable out pointer.
             let status = unsafe {
@@ -844,32 +866,60 @@ mod macos {
             }
             // SAFETY: Create returns +1 ownership of a dictionary of CFString
             // keys and property-list objects. Check for null before taking it.
-            Some(unsafe { CFRetained::from_raw(NonNull::new(raw)?) })
+            Some(unsafe { Cf::from_raw(NonNull::new(raw)?) })
         }
     }
 
-    fn cf_string_from_str(s: &str) -> Option<CFRetained<CFString>> {
-        let len = isize::try_from(s.len()).ok()?;
-        // SAFETY: CF copies len live UTF-8 bytes using the default allocator.
-        unsafe { CFString::with_bytes(None, s.as_ptr(), len, K_CF_STRING_ENCODING_UTF8, false) }
+    fn property<'a>(dict: &'a Properties, key: &str) -> Option<&'a CFType> {
+        // SAFETY: These are immutable IOKit snapshots of string keys and CF values.
+        unsafe { dict.property(key) }
     }
 
-    fn property(dict: &Properties, key: &str) -> Option<CFRetained<CFType>> {
-        let name = cf_string_from_str(key)?;
-        dict.get(&name)
+    fn property_integer(dict: &Properties, key: &str) -> Option<i64> {
+        let item = property(dict, key)?;
+        // SAFETY: Check the dynamic type before reading kCFNumberSInt64Type (4).
+        unsafe {
+            if CFGetTypeID(item) != CFNumberGetTypeID() {
+                return None;
+            }
+            let number = &*core::ptr::from_ref(item).cast::<CFNumber>();
+            let mut value = 0i64;
+            let ok = CFNumberGetValue(number, 4, (&raw mut value).cast());
+            (ok != 0).then_some(value)
+        }
     }
 
-    fn property_number(dict: &Properties, key: &str) -> Option<CFRetained<CFNumber>> {
-        property(dict, key)?.downcast::<CFNumber>().ok()
+    fn usage_entries(dict: &Properties) -> Option<impl Iterator<Item = &Properties>> {
+        let item = property(dict, "AppUsage")?;
+        // SAFETY: The snapshot owns the immutable array, its count cannot change,
+        // and all entries are CF property-list values. Borrow only dictionaries.
+        unsafe {
+            if CFGetTypeID(item) != CFArrayGetTypeID() {
+                return None;
+            }
+            let array = &*core::ptr::from_ref(item).cast::<CFArray>();
+            Some((0..CFArrayGetCount(array)).filter_map(move |index| {
+                let value = CFArrayGetValueAtIndex(array, index);
+                value.cast::<CFType>().as_ref()?.dictionary()
+            }))
+        }
     }
 
     fn property_string(dict: &Properties, key: &str) -> Option<String> {
-        let cf = property(dict, key)?.downcast::<CFString>().ok()?;
-        let char_len = cf.length();
+        let item = property(dict, key)?;
+        // SAFETY: Check the runtime type before borrowing from the snapshot.
+        let cf = unsafe {
+            if CFGetTypeID(item) != CFStringGetTypeID() {
+                return None;
+            }
+            &*core::ptr::from_ref(item).cast::<CFString>()
+        };
+        let char_len = CFStringGetLength(cf);
         if char_len <= 0 {
             return Some(String::new());
         }
-        let max_bytes = CFString::maximum_size_for_encoding(char_len, K_CF_STRING_ENCODING_UTF8);
+        // SAFETY: char_len is a live CF string length.
+        let max_bytes = unsafe { CFStringGetMaximumSizeForEncoding(char_len, K_CF_STRING_ENCODING_UTF8) };
         let capacity = max_bytes.checked_add(1)?;
         let buf_len = usize::try_from(capacity).ok()?;
         if buf_len == 0 || buf_len > 64 * 1024 {
@@ -878,7 +928,7 @@ mod macos {
         let mut buf = vec![0u8; buf_len];
         // SAFETY: buf provides buf_len writable bytes including the terminator.
         let ok = unsafe {
-            cf.c_string(buf.as_mut_ptr().cast::<c_char>(), capacity, K_CF_STRING_ENCODING_UTF8)
+            CFStringGetCString(cf, buf.as_mut_ptr().cast::<c_char>(), capacity, K_CF_STRING_ENCODING_UTF8) != 0
         };
         if !ok {
             return None;
@@ -1012,20 +1062,16 @@ mod macos {
                         gpu.model.clear();
                         gpu.model.push_str(&model);
                     }
-                    if let Some(cores) = property_number(&props, "gpu-core-count")
-                        .and_then(|n| n.as_i64())
+                    if let Some(cores) = property_integer(&props, "gpu-core-count")
                         .filter(|&cores| cores > 0)
                     {
                         gpu.core_count = u32::try_from(cores).unwrap_or(u32::MAX);
                     }
-                    if let Some(perf) = property(&props, "PerformanceStatistics")
-                        .and_then(|v| v.downcast::<CFDictionary>().ok())
+                    if let Some(stats) = property(&props, "PerformanceStatistics")
+                        .and_then(CFType::dictionary)
                     {
-                        // SAFETY: IOKit property-list dictionaries contain string keys and CF values.
-                        let stats = unsafe { perf.cast_unchecked::<CFString, CFType>() };
-                        let percent = |key: &str| property_number(stats, key).and_then(|n| n.as_f64());
-                        let bytes = |key: &str| property_number(stats, key)
-                            .and_then(|n| n.as_i64())
+                        let percent = |key: &str| property(stats, key).and_then(CFType::number);
+                        let bytes = |key: &str| property_integer(stats, key)
                             .and_then(|v| u64::try_from(v).ok());
                         if let Some(v) = percent("Device Utilization %") {
                             gpu.device_util_pct = crate::finite_f32(v);
@@ -1076,25 +1122,14 @@ mod macos {
                     let Some(pid) = parse_creator_pid(&creator) else {
                         continue;
                     };
-                    let queues = property_number(&cprops, "CommandQueueCount")
-                        .and_then(|n| n.as_i64())
+                    let queues = property_integer(&cprops, "CommandQueueCount")
                         .filter(|&v| v > 0)
                         .map_or(0u32, |v| u32::try_from(v).unwrap_or(u32::MAX));
 
                     let mut client_gpu_ns: u64 = 0;
-                    if let Some(usage) = property(&cprops, "AppUsage")
-                        .and_then(|v| v.downcast::<CFArray>().ok())
-                    {
-                        // SAFETY: IOKit property-list arrays contain only CF objects.
-                        let entries = unsafe { usage.cast_unchecked::<CFType>() };
-                        for entry in entries.iter() {
-                            let Ok(dict) = entry.downcast::<CFDictionary>() else {
-                                continue;
-                            };
-                            // SAFETY: IOKit property-list dictionaries contain string keys and CF values.
-                            let values = unsafe { dict.cast_unchecked::<CFString, CFType>() };
-                            if let Some(ns) = property_number(values, "accumulatedGPUTime")
-                                .and_then(|n| n.as_i64())
+                    if let Some(entries) = usage_entries(&cprops) {
+                        for values in entries {
+                            if let Some(ns) = property_integer(values, "accumulatedGPUTime")
                                 .and_then(|ns| u64::try_from(ns).ok())
                             {
                                 client_gpu_ns = client_gpu_ns.saturating_add(ns);
@@ -1323,47 +1358,49 @@ mod macos {
     // -------------------------------------------------------------------------
 
     pub(super) fn render_app_icon_png_bytes(app_bundle_path: &str) -> Option<Vec<u8>> {
-        autoreleasepool(|_| {
-            let ns_path = NSString::from_str(app_bundle_path);
-            let workspace = NSWorkspace::sharedWorkspace();
-            let ns_img = workspace.iconForFile(&ns_path);
-
-            let canvas = NSRect::new(
-                NSPoint::new(0.0, 0.0),
-                NSSize::new(f64::from(ICON_RETINA_PX), f64::from(ICON_RETINA_PX)),
-            );
+        pool(|| {
+            let path = NonNull::new(blaze_objc::ns_string_from_str(app_bundle_path))?;
+            let side = f64::from(ICON_RETINA_PX);
+            let canvas = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize { width: side, height: side },
+            };
             let mut proposed = canvas;
-            // SAFETY: `proposed` is a valid mutable `NSRect` pointer; `None` context & hints are
-            // documented defaults. Returned `CGImage` is retained/released by `objc2`.
+            // SAFETY: The autorelease pool holds the path and NSImage through drawing.
+            // The context and hints are nil. NSImage owns the returned CGImage.
             let cg_img = unsafe {
-                ns_img.CGImageForProposedRect_context_hints(&raw mut proposed, None, None)
-            }?;
+                let workspace: Id = msg0(cls(c"NSWorkspace"), sel(c"sharedWorkspace"));
+                let icon: Id = msg1(workspace, sel(c"iconForFile:"), path.as_ptr());
+                let raw: *const CGImage = msg3(
+                    icon,
+                    sel(c"CGImageForProposedRect:context:hints:"),
+                    &raw mut proposed,
+                    null_mut::<c_void>(),
+                    null_mut::<c_void>(),
+                );
+                raw.as_ref()?
+            };
 
-            let cs = CGColorSpace::new_device_rgb()?;
-            // SAFETY: CoreGraphics allocates the backing store for null data.
-            // A 48×48 RGBA8 bitmap requires exactly 48 * 4 bytes per row.
+            let pixels = usize::from(ICON_RETINA_PX);
+            // SAFETY: Both Create calls transfer one reference. CoreGraphics
+            // allocates the backing store for 48 rows of 48 RGBA8 pixels.
             let ctx = unsafe {
-                CGBitmapContextCreate(
-                    null_mut(),
-                    usize::from(ICON_RETINA_PX),
-                    usize::from(ICON_RETINA_PX),
-                    8,
-                    usize::from(ICON_RETINA_PX) * 4,
-                    Some(&cs),
-                    K_CG_BITMAP_RGBA8_PREMULTIPLIED,
-                )
-            }?;
-            CGContext::set_interpolation_quality(Some(&ctx), CGInterpolationQuality::High);
-            CGContext::draw_image(Some(&ctx), canvas, Some(&cg_img));
-            let scaled = CGBitmapContextCreateImage(Some(&ctx))?;
-
-            let out_data = CFMutableData::new(None, 0)?;
-            let png_uti = cf_string_from_str("public.png")?;
+                let cs = Cf::from_raw(CGColorSpaceCreateDeviceRGB()?);
+                Cf::from_raw(CGBitmapContextCreate(
+                    null_mut(), pixels, pixels, 8, pixels * 4, &cs, K_CG_BITMAP_RGBA8_PREMULTIPLIED,
+                )?)
+            };
+            CGContextSetInterpolationQuality(&ctx, 3); // kCGInterpolationHigh
+            CGContextDrawImage(&ctx, canvas, cg_img);
+            // SAFETY: Create returns owned references or null.
+            let scaled = unsafe { Cf::from_raw(CGBitmapContextCreateImage(&ctx)?) };
+            let out_data = unsafe { Cf::from_raw(CFDataCreateMutable(null(), 0)?) };
+            let png_uti = CFString::new("public.png")?;
             // SAFETY: the exclusively owned data and PNG type outlive the
             // destination. Create transfers one reference on non-null success.
             let dest = unsafe {
                 let raw = CGImageDestinationCreateWithData(&out_data, &png_uti, 1, null())?;
-                CFRetained::from_raw(raw)
+                Cf::from_raw(raw)
             };
             // SAFETY: dest is a live ImageIO destination for exactly one
             // image. scaled remains alive until after finalization.
@@ -1372,12 +1409,19 @@ mod macos {
                 CGImageDestinationFinalize(&dest)
             };
             drop(dest);
-            if !finalized || out_data.length() <= 0 || out_data.byte_ptr().is_null() {
+            if !finalized {
                 return None;
             }
-            // SAFETY: after dropping the only writer, out_data remains live and
-            // unmodified until the finalized bytes have been copied.
-            Some(unsafe { out_data.as_bytes_unchecked() }.to_vec())
+            // SAFETY: The only writer is gone. The retained data keeps its
+            // contiguous byte storage live until after the copy.
+            unsafe {
+                let len = usize::try_from(CFDataGetLength(&out_data)).ok()?;
+                let ptr = CFDataGetBytePtr(&out_data);
+                if len == 0 || ptr.is_null() {
+                    return None;
+                }
+                Some(core::slice::from_raw_parts(ptr, len).to_vec())
+            }
         })
     }
 }

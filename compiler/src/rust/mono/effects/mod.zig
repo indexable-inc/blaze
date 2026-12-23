@@ -176,7 +176,7 @@ fn split(queue: anytype, defs: *Definitions, starts: []const usize, edges: []con
         if ((try declaration(queue.q, f.def, false)).seeds != 0) continue;
         if (all == null) all = try graph.settle(row.Row, a, starts, edges, local, row.cycle);
         if (all.?[i] & mask.* == 0) continue;
-        const targets = (try defs.givenTo(f.def, f.args)).vertices orelse {
+        const targets = (try defs.givenTo(@intCast(i))).vertices orelse {
             mask.* = 0;
             continue;
         };
@@ -315,7 +315,7 @@ pub fn check(queue: anytype) !void {
     @memset(pure, false);
     for (sink.pure.items) |target| pure[target] = true;
     if (queue.out.loads != null) try @import("../module.zig").closed(queue, starts, sink.edges.items, names);
-    var defs: Definitions = .init(queue);
+    var defs: Definitions = .init(queue, starts, sink.edges.items);
     const calls: Split = try split(queue, &defs, starts, sink.edges.items, local, trusted, names) orelse
         .{ .starts = starts, .edges = sink.edges.items, .local = local, .trusted = trusted, .names = names };
     const rows = try graph.settleMasked(row.Row, a, calls.starts, calls.edges, calls.local, row.cycle, calls.trusted);
@@ -338,7 +338,7 @@ pub fn check(queue: anytype) !void {
         if (forbidden == 0) continue;
         var seen = defs.whole;
         if (generic) {
-            seen = try defs.instance(d, queue.ts.get(jobs[i].key).fn_def.args, rows);
+            seen = try defs.instance(@intCast(i), rows);
             forbidden &= defs.of(seen, d);
             if (forbidden == 0) continue;
         }

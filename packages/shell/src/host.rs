@@ -700,8 +700,7 @@ fn run_fs_op(op: &FsOp<'_>, cwd: &str, home: &str) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn move_to_macos_trash(path: &Path, is_dir: bool) -> Result<Option<PathBuf>, String> {
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    use blaze_objc::{Bool, Id, NO, YES, cls, msg0, msg2, msg3, ns_string_from_str, pool, sel, utf8};
 
     let Some(path_str) = path.to_str() else {
         return Err(format!(
@@ -709,22 +708,31 @@ fn move_to_macos_trash(path: &Path, is_dir: bool) -> Result<Option<PathBuf>, Str
             path.display()
         ));
     };
-    autoreleasepool(|_| {
-        let ns_path = NSString::from_str(path_str);
-        let url = NSURL::fileURLWithPath_isDirectory(&ns_path, is_dir);
-        let fm = NSFileManager::defaultManager();
-        let mut resulting: Option<Retained<NSURL>> = None;
-        fm.trashItemAtURL_resultingItemURL_error(&url, Some(&mut resulting))
-            .map_err(|err| {
-                format!(
-                    "rm (trash) `{}`: {err} (pass -P/--permanent to delete permanently)",
-                    path.display()
-                )
-            })?;
-        let trashed = resulting
-            .and_then(|u| u.path())
-            .map(|p| PathBuf::from(p.to_string()));
-        Ok(trashed)
+    let failure = |err: &str| format!(
+        "rm (trash) `{}`: {err} (pass -P/--permanent to delete permanently)",
+        path.display()
+    );
+    // SAFETY: Foundation lends both out parameters until pool drain.
+    // Copy the path or error before leaving the pool.
+    pool(|| unsafe {
+        let name = ns_string_from_str(path_str);
+        if name.is_null() {
+            return Err(failure("cannot create path string"));
+        }
+        let url: Id = msg2(cls(c"NSURL"), sel(c"fileURLWithPath:isDirectory:"), name, if is_dir { YES } else { NO });
+        let manager: Id = msg0(cls(c"NSFileManager"), sel(c"defaultManager"));
+        if url.is_null() || manager.is_null() {
+            return Err(failure("cannot prepare file URL or file manager"));
+        }
+        let mut resulting: Id = core::ptr::null_mut();
+        let mut error: Id = core::ptr::null_mut();
+        let ok: Bool = msg3(manager, sel(c"trashItemAtURL:resultingItemURL:error:"),
+            url, &raw mut resulting, &raw mut error);
+        if ok == NO {
+            let description: Id = msg0(error, sel(c"localizedDescription"));
+            return Err(failure(utf8(description).unwrap_or("Trash operation failed")));
+        }
+        Ok(utf8(msg0(resulting, sel(c"path"))).map(PathBuf::from))
     })
 }
 

@@ -90,8 +90,12 @@ harness daemon                run the daemon in the foreground (normally started
 harness stop                  stop the daemon and every session";
 
 #[cfg(target_os = "macos")]
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    tokio::runtime::Runtime::new()?.block_on(cli())
+}
+
+#[cfg(target_os = "macos")]
+async fn cli() -> Result<()> {
     // The program's entry: the one place that names the process heap. The client's messages are held in its shared
     // handle; the daemon takes the heap itself.
     let a: H = blaze_own::Heap::process().shared();
@@ -101,7 +105,7 @@ async fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         None => open_app(None),
         Some(kind @ ("claude" | "codex" | "cursor" | "shell")) => {
-            let (cols, rows) = crossterm::terminal::size().unwrap_or((140, 45));
+            let (cols, rows) = client::terminal_size().unwrap_or((140, 45));
             let cwd = std::env::current_dir()?.display().to_string();
             let r = client::Ctl::connect(a)
                 .await?

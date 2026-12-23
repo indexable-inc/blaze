@@ -8,8 +8,6 @@
 use crate::gpu::{Buf, Dev, PIXEL_FORMAT, Pso, ShaderError, ShaderWhy, TEXTURE_EDGE, Tex, emitted_library, entry, slot_index, texture_2d};
 use crate::pack::Frame;
 use harness_native_kip::MascotQuad;
-use harness_native_kip::model::Vertex;
-use bytemuck::{Pod, Zeroable};
 use harness_native_shaders::mascot as shaders;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -24,12 +22,18 @@ const FORGET: u64 = 300;
 
 /// `MascotQuad` in `harness-native-shaders::mascot`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct QuadParams {
     pub(crate) rect: [f32; 4],
     pub(crate) shape: [f32; 4],
     pub(crate) color: [f32; 4],
 }
+
+blaze_own::impl_pod!(QuadParams {
+    rect: [f32; 4],
+    shape: [f32; 4],
+    color: [f32; 4],
+});
 
 struct Picture {
     tex: Tex,
@@ -53,7 +57,7 @@ pub struct Mascots {
     serial: u64,
 }
 
-fn bytes<T: Pod>(v: &T) -> (NonNull<core::ffi::c_void>, usize) {
+fn bytes<T: blaze_own::pod::NoUninit>(v: &T) -> (NonNull<core::ffi::c_void>, usize) {
     const {
         assert!(core::mem::size_of::<T>() > 0 && core::mem::size_of::<T>() <= 4096, "Metal inline uniform size");
     }
@@ -143,11 +147,11 @@ impl Mascots {
         if let Some(m) = self.meshes.get(&q.mesh_key) {
             return Some(m.clone());
         }
-        let bytes: &[u8] = bytemuck::cast_slice::<Vertex, u8>(&q.mesh);
+        let bytes: &[u8] = blaze_own::pod::bytes_of_slice(q.mesh.as_ref());
         if bytes.is_empty() || bytes.len() > self.dev.maxBufferLength() || u32::try_from(q.mesh.len()).is_err() {
             return None;
         }
-        // SAFETY: Metal copies the nonempty Pod slice synchronously, within the device limit.
+        // SAFETY: Metal copies the nonempty initialized slice synchronously, within the device limit.
         let buf = unsafe {
             self.dev.newBufferWithBytes_length_options(
                 NonNull::from(bytes).cast(), bytes.len(), MTLResourceOptions::StorageModeShared,
