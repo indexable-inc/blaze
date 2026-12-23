@@ -15,6 +15,8 @@ const Error = query.Error;
 
 pub fn signature(q: anytype, d: Def) Error!query.Signature {
     if (q.kind(d) == .constructor) return constructor(q, d);
+    // A code argument has the source of the expression the caller wrote.
+    if (q.kind(d) == .closure and q.node(d) != .expr_closure) return (try q.callable(d)).signature;
     var c = Context{ .regions = (try q.generics(d)).late_regions, .shown = lower.shows(q, d) };
     switch (q.node(d)) {
         .item_fn => |f| {

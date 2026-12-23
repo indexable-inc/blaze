@@ -629,6 +629,10 @@ pub fn Database(comptime Names: type) type {
             pub fn node(q: *Q, d: Def) tree.Node {
                 return q.src(d, q.column(d, .place)).tree.get(q.column(d, .place).node);
             }
+            pub fn codeParam(q: *Q, d: Def, i: usize) bool {
+                if (d == Def.none) return false;
+                return @import("../names/modes.zig").codeParam(q.db.crates[d.crate], q.column(d, .place), i);
+            }
             pub fn path(q: *Q, d: Def, n: tree.Index) ?defs.Partial {
                 return q.db.crates[d.crate].path(.{ .buffer = q.bufferOf(d), .node = n });
             }

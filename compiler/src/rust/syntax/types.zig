@@ -279,8 +279,13 @@ fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, kind: Signature, modes: bo
     const at = p.at();
     var pat: t.Index = .none;
     var mode: t.Mode = .rust;
+    const code = kind == .item and !flags.is_extern and p.tokens.extensions and p.word("code") and p.identAt(1) and p.peek(2) == .colon;
     if (p.tag() != .dot_dot_dot and namedParameter(p, kind)) {
-        if (modes and !namedVariadic(p)) {
+        if (code) {
+            _ = p.bump();
+            flags.code_params = true;
+            mode = .keep;
+        } else if (modes and !namedVariadic(p)) {
             mode = if (p.eat(.kw_move)) .keep else if (p.eat(.kw_mut)) .change else .look;
         }
         pat = try patterns.single(p);
@@ -289,7 +294,12 @@ fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, kind: Signature, modes: bo
     flags.variadic = p.eat(.dot_dot_dot);
     if (flags.variadic and mode == .keep) return p.fail("write `args: ...` without `move`");
     const typ = if (flags.variadic) t.Index.none else try callback(p, flags, mode, try ty(p));
-    return p.add(at, .{ .param = .{ .attrs = attrs, .pat = pat, .ty = typ, .mode = if (flags.variadic) .rust else mode } });
+    if (code and p.tree.tag(typ) != .ty_path) {
+        if (p.tree.tag(typ) != .ty_impl or p.tree.as(.ty_impl, typ).callback == .none or
+            p.tree.as(.ty_fn, p.tree.as(.ty_impl, typ).callback).params.len != 0)
+            return p.fail("write a code parameter as `code check: fn() -> T` or use a type bounded by FnOnce() -> T");
+    }
+    return p.add(at, .{ .param = .{ .attrs = attrs, .pat = pat, .ty = typ, .mode = if (flags.variadic) .rust else mode, .code = if (code) .yes else .no } });
 }
 
 // A 2015 trait declaration can start a parameter with a type. Distinguish

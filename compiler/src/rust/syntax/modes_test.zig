@@ -102,6 +102,26 @@ test "rust.syntax modes parameters and result sources" {
     _ = try fixture.read(.blaze2027, .whole_ty, "dyn Fn(&Row) -> bool", null);
 }
 
+test "rust.syntax code marks only a named callback and consumes it once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    for ([_]Edition{ .rust2024, .blaze, .blaze2027 }) |edition| {
+        const s = try fixture.read(edition, .file, "fn code(code: u8, code check: fn() -> bool) {}", null);
+        try expect(s.item().flags.code_params);
+        const params = s.tree.list(s.item().params);
+        try equal(.no, s.tree.as(.param, params[0]).code);
+        const check = s.tree.as(.param, params[1]);
+        try equal(.yes, check.code);
+        try equal(.keep, check.mode);
+        const ty = s.tree.as(.ty_impl, check.ty);
+        const bound = s.tree.as(.bound_trait, s.tree.list(ty.bounds)[0]);
+        try expect(bound.flags.callback and bound.flags.once);
+        _ = try fixture.read(edition, .file, "fn run<F: FnOnce()>(code check: F) {}", null);
+        _ = try fixture.read(edition, .file, "fn run(code check: fn(u8)) {}", "code parameter");
+    }
+}
+
 test "rust.syntax modes receivers" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
