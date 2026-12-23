@@ -486,36 +486,15 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 // Indentation Utilities
 // ---------------------------------------------------------------------------
 
-struct LinesWithEndings<'a> {
-    rest: &'a str,
-}
-
-#[inline]
-const fn lines_with_endings(input: &str) -> LinesWithEndings<'_> {
-    LinesWithEndings { rest: input }
-}
-
-impl<'a> Iterator for LinesWithEndings<'a> {
-    type Item = (&'a str, &'a str);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.rest.is_empty() {
-            return None;
-        }
-        if let Some(nl) = self.rest.as_bytes().iter().position(|&b| b == b'\n') {
-            let (line_with_nl, after) = self.rest.split_at_checked(nl + 1)?;
-            self.rest = after;
-            if let Some(content) = line_with_nl.strip_suffix("\r\n") {
-                Some((content, "\r\n"))
-            } else if let Some(content) = line_with_nl.strip_suffix('\n') {
-                Some((content, "\n"))
-            } else {
-                Some((line_with_nl, ""))
-            }
+/// Each line of `input` without its ending, and the ending.
+fn lines_with_endings(input: &str) yields (&str, &str) {
+    for line in input.split_inclusive('\n') {
+        if let Some(content) = line.strip_suffix("\r\n") {
+            yield (content, "\r\n");
+        } else if let Some(content) = line.strip_suffix('\n') {
+            yield (content, "\n");
         } else {
-            let content = self.rest;
-            self.rest = "";
-            Some((content, ""))
+            yield (line, "");
         }
     }
 }
