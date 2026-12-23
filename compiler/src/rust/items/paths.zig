@@ -233,7 +233,7 @@ fn supertrait(q: anytype, tr: Def, pred: ty.Pred) Error!?@FieldType(ty.Kind, "is
 }
 
 // Deduplicate diamonds by instantiated trait, not just by trait definition.
-const Search = struct {
+pub const Search = struct {
     name: ids.Symbol,
     found: ?TraitRef = null,
     /// The lifetimes of the binder that a constraint is read under. A supertrait's `for<'a>` adds its own to it:
@@ -246,6 +246,56 @@ const Search = struct {
     spill: IdMap(u64, void) = .empty,
     /// Whether a trait or one above it declares `name`.
     declares: IdMap(Def, bool) = .empty,
+
+    // Resolve the subject syntactically. Lowering the enclosing type here
+    // would need the very projection we are trying to resolve.
+    pub fn source(s: *Search, q: anytype, d: Def, n: Index, subject: ty.Ty) Error!void {
+        const t = &q.source(d).tree;
+        const path_node = t.as(.path, n);
+        const r = q.path(d, n) orelse return;
+        if (r.res != .def) return;
+        const qualified = path_node.trait_len != 0;
+        if (!qualified and r.unresolved != 0) return;
+        var target = r.res.def;
+        if (qualified and q.kind(target) == .assoc_type) target = q.parent(target) orelse return;
+        const kind = q.kind(target);
+        const trait = kind == .trait or kind == .trait_alias;
+        if (!trait and kind != .struct_ and kind != .enum_ and kind != .union_) return;
+        const segments = t.list(path_node.segments);
+        const end = if (qualified) path_node.trait_len else segments.len;
+        if (end == 0 or end > segments.len) return;
+        const given = segmentArgs(q, d, segments[end - 1]);
+        if (given == .none or t.tag(given) != .angle_args) return;
+        const g = try q.generics(target);
+        var slot: u32 = @intFromBool(trait);
+        for (t.list(t.as(.angle_args, given).args)) |node| {
+            if (t.tag(node) == .lifetime) continue;
+            while (slot < g.count() and g.at(slot).sort == .region) slot += 1;
+            if (slot >= g.count()) return;
+            defer slot += 1;
+            const bare = unparen(t, node);
+            if (t.tag(bare) != .ty_path) continue;
+            const arg = q.path(d, t.as(.ty_path, bare).path) orelse continue;
+            if (arg.unresolved != 0 or arg.res != .def or q.kind(arg.res.def) != .param_type) continue;
+            if (try q.param(arg.res.def) != subject) continue;
+            for (try q.declaredPredicates(target)) |pred| {
+                const k = q.types.get(pred);
+                if (k != .is_trait or k.is_trait.polarity == .negative) continue;
+                const candidate = k.is_trait;
+                const parts = q.types.items(candidate.args);
+                if (q.types.tag(parts[0].term()) != .param or q.types.field(parts[0].term(), .param, .index) != slot) continue;
+                if (!try s.leads(q, candidate.trait)) continue;
+                const actual = blk: {
+                    if (parts.len == 1) break :blk try q.types.list(&.{.of(.ty, subject)});
+                    var ctx: Context = .{ .input = true, .regions = (try q.generics(d)).late_regions };
+                    const prefix = if (trait) try q.types.list(&.{.of(.ty, if (qualified) try lo.lower(q, d, &ctx, path_node.qself) else if (q.kind(d) == .impl or q.kind(d) == .trait) try lo.selfType(q, d) else .err)}) else ty.Term.no_args;
+                    const actuals = try args(q, d, &ctx, target, given, prefix);
+                    break :blk try subst(q, d, try unbound(q, d, candidate.regions, candidate.args, null), actuals);
+                };
+                try s.visit(q, d, .{ .def = candidate.trait, .args = actual });
+            }
+        }
+    }
 
     /// False when `r` was met before.
     fn enter(s: *Search, q: anytype, d: Def, r: TraitRef) Error!bool {
@@ -379,6 +429,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     var cursor = q.projection;
     while (cursor) |frame| : (cursor = frame.parent) {
         if (frame.owner == d and frame.subject == subject and frame.name == name) {
+            if (try q.impliedBounds(d)) return q.fail(d, "E0391");
             try q.note(.{ .def = d, .state = .wrong, .reason = try q.symbol("recursive projection bound"), .path = try q.a.dupe(@import("../types/cache.zig").Step, q.stack.items) });
             return error.Cycle;
         }
@@ -408,6 +459,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     while (owner) |item| : (owner = if ((try q.generics(item)).parent == null) null else q.parent(item)) {
         const tr = &q.source(item).tree;
         const g = try q.generics(item);
+        if (try q.impliedBounds(item)) try @import("generics.zig").projectionSources(q, item, &s, subject);
         // Its supertraits are read as written: `trait T: Q + P<Self::X>` asks for the `X` of `Q`.
         if (q.kind(item) == .trait and try lo.selfType(q, item) == subject) {
             const r: TraitRef = .{ .def = item, .args = try q.identity(item) };

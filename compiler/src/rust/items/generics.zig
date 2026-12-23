@@ -303,7 +303,17 @@ pub fn omitted(q: anytype, d: Def, n: tree.Index) u32 {
     return if (count == 0 and fieldElision(q, target)) 1 else count;
 }
 
+pub fn projectionSources(q: anytype, d: Def, search: *@import("paths.zig").Search, subject: ty.Term) E!void {
+    const k = q.kind(d);
+    if (k != .fn_ and k != .assoc_fn and k != .impl and k != .trait and k != .trait_alias) return;
+    var uses = Uses(@TypeOf(q)).init(q, d);
+    uses.search = search;
+    uses.subject = subject;
+    try uses.header(.projection);
+}
+
 const Position = enum {
+    projection,
     anonymous,
     input,
     output,
@@ -323,6 +333,8 @@ fn Uses(comptime Q: type) type {
         owner: Def,
         elided: u32 = 0,
         anonymous: std.ArrayList(G.Param) = .empty,
+        search: ?*@import("paths.zig").Search = null,
+        subject: ty.Term = .err,
         failure: ?E = null,
         small: [8]struct { name: ids.Symbol, value: Use } = undefined,
         len: usize = 0,
@@ -350,7 +362,7 @@ fn Uses(comptime Q: type) type {
                 .input => value.input = true,
                 .output => value.output = true,
                 .predicate => value.predicate = true,
-                .header, .result, .storage, .anonymous => return,
+                .header, .result, .storage, .anonymous, .projection => return,
             }
         }
 
@@ -392,9 +404,12 @@ fn Uses(comptime Q: type) type {
             const item = q.node(d);
             if (item == .item_fn) {
                 for (try q.active(d, item.item_fn.params)) |n| self.walk(n, pos);
-            } else {
+                if (pos == .projection) self.walk(item.item_fn.ret, pos);
+            } else if (item == .item_impl) {
                 self.walk(item.item_impl.trait, pos);
                 self.walk(item.item_impl.self, pos);
+            } else {
+                self.list(try @import("bounds.zig").traitBounds(q, d), pos);
             }
             if (self.failure) |err| return err;
         }
@@ -459,7 +474,7 @@ fn Uses(comptime Q: type) type {
         }
 
         fn walk(self: *Self, n: tree.Index, pos: Position) void {
-            if (n == .none) return;
+            if (n == .none or self.failure != null) return;
             switch (self.t.get(n)) {
                 .generics => |x| {
                     self.list(x.params, pos);
@@ -501,7 +516,7 @@ fn Uses(comptime Q: type) type {
                 .ty_dyn => |x| self.list(x.bounds, pos),
                 .ty_impl => |x| switch (pos) {
                     .result, .storage => self.list(x.bounds, pos),
-                    .header, .anonymous => {}, // an argument of its own
+                    .header, .anonymous, .projection => {}, // an argument of its own
                     .input => self.list(x.bounds, .predicate),
                     .predicate => self.list(x.bounds, pos),
                     .output => {
@@ -514,6 +529,10 @@ fn Uses(comptime Q: type) type {
                 .ty_macro => self.expansion(n, pos),
                 .ty_path => |x| self.walk(x.path, pos),
                 .path => |x| {
+                    if (self.search) |s| s.source(self.worker, self.owner, n, self.subject) catch |err| {
+                        self.failure = err;
+                        return;
+                    };
                     // A projection in an input type, `Self::Item<'a>` too, cannot constrain its arguments.
                     if (pos == .input and (x.qself != .none or (if (self.worker.path(self.owner, n)) |r| r.unresolved != 0 else false))) return;
                     self.walk(x.qself, pos);
