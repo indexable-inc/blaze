@@ -3,7 +3,7 @@ status: plan
 summary: "A REPL session is one function that grows at its end, in one process that stays: every value lives on, a cell happens entirely or not at all, and each result has a name. What the front end, the host process and the compiler each do."
 date: 2026-12-23
 phase: partial
-built: [compiler/src/project/live_host.zig, compiler/src/project/live_client.zig]
+built: [compiler/src/project/live_session.zig, compiler/src/rust/mono/cell.zig, compiler/src/project/live_session_test.zig, compiler/src/project/live_host.zig, compiler/src/project/live_client.zig]
 ---
 # A session that stays alive
 
@@ -30,10 +30,36 @@ A session is the body of one function, and a cell is its next statements. All ru
 
 What a session does is what a program with the same cells in one function would do. So a session can be printed as a program.
 
+Each binding needs a complete type by the end of its cell. Write `let mut v: Vec<i32> = Vec::new();`, or
+push an element in that same cell. A later push cannot choose the element type. A later use cannot change
+an integer that already defaulted to `i32` either.
+
 Items are different from statements. A function, type or impl that is written again replaces the old one, as an edit of a file would:
 functions that used it are compiled again. A closure or function pointer that a value holds keeps its old code. When a type changes,
 its values are carried over by the names of the fields, as [live code](live-code.md) does. If that fails, the message names the field,
 and the cell with the new type is refused.
+
+## Today
+
+The [compiler API](../../../compiler/src/project/live_session.zig) takes Rust 2024 statements and an optional final
+expression. It checks the whole function on each call to `Session.add`. After checking, the
+[compiler](../../../compiler/src/rust/mono/cell.zig) removes earlier statements and the drops at session exit
+before it selects functions to compile. Slot addresses stay fixed. A conditional move leaves a flag in a slot
+so the next assignment can tell whether to drop the old value.
+
+Give the session a private directory with an absolute path. A refusal gives cell numbers starting at one
+and byte offsets within cells starting at zero. For a ready cell, send its path and new slots to the host.
+`ready.slotsFor(client.Slot, buffer)` fills the client's table, including the flags. Call `commit()` after
+success and `abandon()` after failure. The host must discard the failed process to undo writes to old slots.
+The client can remove the directory after host exit.
+
+The report holds the prefix of the result's `Debug` text that fits in the supplied buffer. The proposal gives
+the type, size in bytes and slot ID. An expression borrowing a temporary is shown before the temporary dies
+and gets no slot. New functions and local types get a new scope. Replacing an impl on a local type makes
+a fresh type for later constructions. Existing values retain their original type. Field migration is still planned.
+
+The library writer targets Apple silicon on macOS. Compilation and the
+[entry tests](../../../compiler/src/project/live_session_test.zig) are pending. The command line still uses replay.
 
 ## A cell happens entirely or not at all
 

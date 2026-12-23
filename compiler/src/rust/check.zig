@@ -41,13 +41,36 @@ pub const Cause = union(enum) {
     cut,
 };
 
+/// Half-open byte offsets into the unchanged source, in source order per file.
+pub const Edit = struct {
+    file: S,
+    start: usize,
+    end: usize,
+    text: S,
+    original: S = "",
+};
+
+pub const Fix = struct {
+    name: S,
+    kind: enum { sure, choice },
+    edits: []const Edit,
+    label: S = "",
+    scope: S = "",
+    outcome: enum { untried, incomplete, unchanged, then, checks } = .untried,
+    removed: S = "",
+    first: S = "",
+};
+
 pub const Fault = struct {
+    wrapper: bodies.stored.Wrapper = .none,
+    fixes: []const Fix = &.{},
     cause: Cause,
     state: State,
     /// What rustc could call it. Empty when only the text says what is wrong.
     codes: []const u16 = &.{},
     reason: S,
     at: ?Site,
+    related: ?Site = null,
     implied_by: ?Site = null,
     /// The types that `typed` is about, the temporary to name, or why a script has no output.
     left: S = "",
@@ -286,6 +309,7 @@ const Lane = struct {
                     },
                     .left = f.left,
                     .right = f.right,
+                    .wrapper = f.wrapper,
                 });
             },
             .flow => |f| try l.faults.append(l.keep, .{
@@ -295,6 +319,7 @@ const Lane = struct {
                 .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
+                .related = if (f.related) |at| .{ .crate = c, .place = at.place, .token = @backingInt(at.token) } else null,
                 .reason = @tagName(f.code),
                 .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
             }),

@@ -135,6 +135,8 @@ pub const Library = struct {
     pub const Slot = struct { name: []const u8, sym: u32 };
     functions: []const Function,
     slots: []const Slot,
+    /// Session cells keep their code and constants mapped until the host exits.
+    lifetime: enum { unloadable, process } = .unloadable,
 };
 
 /// `identifier` is also the name under which other images could ask for it.
@@ -156,7 +158,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, kind: Kind, 
         .program => |entry| if (entry >= starts_of.len) return error.InvalidEntryFn,
         .library => |x| {
             // The loader never takes an image with thread-locals out of memory again.
-            if (compiled.threads.offsets.len != 0) return error.UnsupportedThreadLocal;
+            if (x.lifetime == .unloadable and compiled.threads.offsets.len != 0) return error.UnsupportedThreadLocal;
             for (x.functions) |f| if (f.id >= starts_of.len) return error.InvalidEntryFn;
             for (x.slots) |slot| if (slot.sym >= compiled.extern_syms.items.len) return error.InvalidSymbol;
         },

@@ -15,6 +15,8 @@ A fact is missing? Run `blaze know --check` and repair its [condition](../../kno
 - [blazepkgs](../blazepkgs/SKILL.md) — pinned tools, `blaze run NAME`
 - [harness](../harness/SKILL.md) — systems, views, captures
 
+Preview individually checked fixes with `blaze eval 'project.check().fix()'` or [select one choice and grant writes](../../../docs/repl.md#preview-and-write-fixes).
+
 ## Focus a run
 
 [Check](../../../AGENTS.md#check) has the usual commands. Here is the rest.
