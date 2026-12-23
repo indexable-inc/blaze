@@ -36,8 +36,14 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/zig
       - name: Build
+        # For a named target Zig has headers of its own, which lack a part of the macOS SDK that the script tools need.
         run: |
-          zig build user -Dversion="$VERSION" -Dtarget=${{ matrix.target }} -p "$RUNNER_TEMP/built"
+          sdk=()
+          if [ "$RUNNER_OS" = macOS ]; then
+            zig libc > "$RUNNER_TEMP/libc.txt"
+            sdk=(--libc "$RUNNER_TEMP/libc.txt")
+          fi
+          zig build user -Dversion="$VERSION" -Dtarget=${{ matrix.target }} -p "$RUNNER_TEMP/built" ${sdk[@]+"${sdk[@]}"}
           zig build release -- archive "$VERSION" "$TRIPLE" "$RUNNER_TEMP/built/bin" "$RUNNER_TEMP/out"
       # A published blaze fetches these two. Here they may not be published yet; install.yml tests the fetch.
       - name: Put the library and Zig where blaze looks

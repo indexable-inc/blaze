@@ -57,10 +57,22 @@ fn place(a: A, io: Io, bytes: S, input: pins.Input, to: S) !void {
             },
         }
     }
+    if (input.read_only) try protect(a, io, tmp);
     Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), to, io) catch |err| {
         // Another command put the same bytes there first.
         if (Io.Dir.cwd().access(io, to, .{})) |_| return else |_| return err;
     };
+}
+
+/// Refuses an edit of a file in place, which `unpacked` in library_names.zig would not see. The directories stay as they
+/// are, because `rm -r ~/.blaze`, which docs/install.md gives for uninstalling, cannot empty one that is read-only.
+fn protect(a: A, io: Io, dir: S) !void {
+    if (builtin.os.tag == .windows) return;
+    const root = try Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+    defer root.close(io);
+    var walk = try root.walk(a);
+    defer walk.deinit();
+    while (try walk.next(io)) |entry| if (entry.kind == .file) try entry.dir.setFilePermissions(io, entry.basename, .fromMode(0o444), .{});
 }
 
 test "inputs: an archive with another checksum changes nothing" {
@@ -73,4 +85,30 @@ test "inputs: an archive with another checksum changes nothing" {
     defer t.allocator.free(to);
     try t.expectError(error.InputChecksumMismatch, place(t.allocator, t.io, "not it", pins.library, to));
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "one", .{}));
+}
+
+test "inputs: a placed library refuses an edit, and placing it again leaves no staging directory" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var packed_: Io.Writer.Allocating = try .initCapacity(a, 1 << 16);
+    var gzip: std.compress.flate.Compress = try .init(&packed_.writer, try a.alloc(u8, std.compress.flate.max_window_len), .gzip, .fastest);
+    var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
+    try tar.writeFileBytes("library/core/lib.rs", "one", .{ .mode = 0o644 });
+    try gzip.finish();
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(packed_.written(), &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    var input = pins.library;
+    input.sha256 = &hex;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const to = try path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "library" });
+    for (0..2) |_| try place(a, t.io, packed_.written(), input, to);
+    try t.expectError(error.AccessDenied, tmp.dir.openFile(t.io, "library/core/lib.rs", .{ .mode = .write_only }));
+    var it = tmp.dir.iterate();
+    try t.expectEqualStrings("library", (try it.next(t.io)).?.name);
+    try t.expectEqual(null, try it.next(t.io));
 }

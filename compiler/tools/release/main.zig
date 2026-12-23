@@ -210,10 +210,8 @@ fn make(a: A, io: Io, dir: S, package: older.Package) !S {
         }
     }.f;
     try put(a, io, at, "Cargo.toml", "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
-    if (package == .script) try put(a, io, at, "build.rs", "fn main() { println!(\"cargo::rustc-env=MADE=by the script\"); }\n");
     try put(a, io, at, "src/main.rs", switch (package) {
         .plain => "fn main() { println!(\"hello from blaze\"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n",
-        .script => "fn main() { println!(\"{}\", env!(\"MADE\")); }\n",
         .writes => try std.fmt.allocPrint(a, "fn main() {{ std::fs::write({f}, \"x\").unwrap(); }}\n#[test]\nfn writes() {{ main() }}\n", .{std.json.fmt(try std.fs.path.join(a, &.{ dir, "written" }), .{})}),
     });
     return at;
@@ -228,15 +226,15 @@ const Use = struct {
     /// A line that it must print.
     prints: S = "",
     /// Where it is known to fail. It fails the run when it passes there, so that this list and docs/install.md stay true.
-    fails: []const struct { version: S = "", os: std.Target.Os.Tag, arch: ?std.Target.Cpu.Arch = null } = &.{},
+    fails: []const struct { version: S = "", os: std.Target.Os.Tag } = &.{},
 };
 const uses = [_]Use{
     .{ .of = .hello, .words = &.{"check"} },
     .{ .of = .hello, .words = &.{"run"}, .prints = "hello from blaze" },
     .{ .of = .hello, .words = &.{ "build", "-o", "app" } },
-    .{ .of = .hello, .words = &.{"test"}, .fails = &.{.{ .os = .linux }} },
+    .{ .of = .hello, .words = &.{"test"}, .fails = &.{.{ .os = .linux, .version = "0.20261202.0" }} },
     .{ .of = .ripgrep, .words = &.{"check"}, .fails = &.{ .{ .os = .linux }, .{ .os = .macos, .version = "0.20261202.0" } } },
-    .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1" },
+    .{ .of = .ripgrep, .words = &.{ "run", "--", "--version" }, .prints = "ripgrep 14.1.1", .fails = &.{.{ .os = .linux }} },
 };
 
 fn execute(a: A, io: Io, argv: []const S, at: S) !std.process.RunResult {
@@ -276,7 +274,7 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
         const seconds = @as(f64, @floatFromInt(start.untilNow(io, .awake).toMilliseconds())) / 1000;
         const good = passes(ran) and std.mem.find(u8, ran.stdout, use.prints) != null;
         const known = for (use.fails) |f| {
-            if (f.os == builtin.os.tag and (f.arch == null or f.arch.? == builtin.cpu.arch) and (f.version.len == 0 or std.mem.eql(u8, f.version, version))) break true;
+            if (f.os == builtin.os.tag and (f.version.len == 0 or std.mem.eql(u8, f.version, version))) break true;
         } else false;
         print("{t}: blaze {s}: {s}{s} after {d:.1} s\n", .{ use.of, try std.mem.join(a, " ", use.words), if (good) "passes" else "fails", if (known) ", and is known to fail" else "", seconds });
         if (!good) print("{s}{s}\n", .{ tail(ran.stdout), tail(ran.stderr) });

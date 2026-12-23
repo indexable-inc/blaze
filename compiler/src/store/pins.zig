@@ -10,6 +10,8 @@ pub const Input = struct {
     sha256: *const [64]u8,
     form: enum { gz, xz },
     says: S,
+    /// Its files cannot be written after they are unpacked.
+    read_only: bool = false,
 
     pub fn file(comptime i: Input) S {
         return i.name ++ "-" ++ i.sha256[0..16] ++ ".tar." ++ @tagName(i.form);
@@ -24,6 +26,7 @@ pub const library: Input = .{
     .sha256 = "7a1c255d80dcbbc2a0df22cf81b1f4cef5f7637977532d1de977e6a6ab934049",
     .form = .gz,
     .says = "the source of the standard library",
+    .read_only = true,
 };
 
 pub const zig_version = "0.17.1";

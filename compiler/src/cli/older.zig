@@ -11,35 +11,32 @@ pub const file = "blaze-old";
 pub const Package = enum {
     /// Prints a line, and has a test.
     plain,
-    /// Has a build script, and prints what it set.
-    script,
     /// Writes a file outside of its package, and so does its test.
     writes,
 };
 
 pub const Row = struct {
     command: S,
-    systems: enum { all, linux } = .all,
+    systems: enum { all, macos } = .all,
     /// What this compiler does not do.
     why: S,
     proof: []const S,
     package: Package = .plain,
 
     fn here(r: Row) bool {
-        return r.systems == .all or builtin.os.tag == .linux;
+        return r.systems == .all or builtin.os.tag == .macos;
     }
 };
 
 const absent = "there is no such command";
 pub const rows = [_]Row{
-    .{ .command = "check", .systems = .linux, .why = "it runs build scripts on macOS only", .proof = &.{"check"}, .package = .script },
-    .{ .command = "build", .systems = .linux, .why = "it runs build scripts on macOS only", .proof = &.{"build"}, .package = .script },
     .{ .command = "run", .why = "it confines the program to its own package, without a network", .proof = &.{"run"}, .package = .writes },
-    .{ .command = "test", .why = "it confines the tests to their own package, without a network", .proof = &.{"test"}, .package = .writes },
+    // On Linux the older one runs no test.
+    .{ .command = "test", .systems = .macos, .why = "it confines the tests to their own package, without a network", .proof = &.{"test"}, .package = .writes },
     .{ .command = "ci", .why = absent, .proof = &.{"ci"} },
     .{ .command = "inspect", .why = absent, .proof = &.{ "inspect", "src/main.rs" } },
     .{ .command = "why", .why = absent, .proof = &.{ "why", "src/main.rs" } },
-    .{ .command = "explain", .why = absent, .proof = &.{ "explain", "E0308" } },
+    .{ .command = "explain", .why = absent, .proof = &.{ "explain", "1" } },
     .{ .command = "clean", .why = absent, .proof = &.{"clean"} },
     .{ .command = "gc", .why = absent, .proof = &.{"gc"} },
     .{ .command = "completions", .why = absent, .proof = &.{ "completions", "zsh" } },
@@ -60,12 +57,12 @@ pub fn row(command: S) ?Row {
     return null;
 }
 
-test "older: a command has one row, and check is this compiler's on macOS" {
+test "older: a command has one row, and check is this compiler's" {
     const t = std.testing;
     for (rows, 0..) |r, i| {
         try t.expect(r.proof.len != 0 and std.mem.eql(u8, r.proof[0], r.command));
         for (rows[0..i]) |other| try t.expect(!std.mem.eql(u8, r.command, other.command));
     }
-    if (builtin.os.tag == .macos) try t.expectEqual(null, row("check"));
+    try t.expectEqual(null, row("check"));
     try t.expectEqual(null, row("--version"));
 }

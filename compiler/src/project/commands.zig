@@ -306,11 +306,10 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     const a = arena.allocator();
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
     try confined.supported();
-    const made = blk: {
-        const lease = try pool.acquirePool(io, try threads());
-        defer lease.release();
-        break :blk try make(a, io, try store(o), null, o, lease.pool, w);
-    };
+    const lease = try pool.acquirePool(io, try threads());
+    // `keep` uses it too.
+    defer lease.release();
+    const made = try make(a, io, try store(o), null, o, lease.pool, w);
     // The program does not wait for this.
     defer if (made.library) |l| keep(l, w);
     if (made.status != 0) return made.status;
@@ -332,11 +331,10 @@ pub fn runTests(io: Io, given: BuildOptions, args: []const S, w: *Io.Writer) !u8
     o.tests = true;
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
     try confined.supported();
-    const made = blk: {
-        const lease = try pool.acquirePool(io, try threads());
-        defer lease.release();
-        break :blk try make(a, io, try store(o), null, o, lease.pool, w);
-    };
+    const lease = try pool.acquirePool(io, try threads());
+    // `keep` uses it too.
+    defer lease.release();
+    const made = try make(a, io, try store(o), null, o, lease.pool, w);
     defer if (made.library) |l| keep(l, w);
     if (made.status != 0) return made.status;
     var status: u8 = 0;
