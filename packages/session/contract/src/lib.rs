@@ -75,7 +75,11 @@ fn path_precedes_depth_and_skip() {
     ask.skip = 2;
     assert_eq!(rows.describe(ask), Sample::Text { start: "日".to_string(), len: 6 });
     ask.path = vec![Step::Item(u64::MAX)];
-    assert!(matches!(rows.describe(ask), Sample::Record { name, .. } if name == "PathError"));
+    assert_eq!(rows.describe(ask), Sample::InvalidStep);
+    ask.path = vec![Step::Item(1), Step::Field("missing".to_string())];
+    assert_eq!(rows.describe(ask), Sample::InvalidStep);
+    ask.path = vec![Step::Field("values".to_string())];
+    assert_eq!(rows.describe(ask), Sample::InvalidStep);
 }
 
 #[test]

@@ -25,7 +25,7 @@ pub enum Step {
 }
 /// Describing a value changes nothing, reads nothing from outside, and takes time by what `ask` allows and not by the size of the value.
 pub trait Describe {
-    /// A step that does not fit returns an empty `PathError::InvalidStep` record.
+    /// A step that does not fit returns `Sample::InvalidStep`.
     fn describe(self, ask: Ask) -> Sample;
 }
 
@@ -33,6 +33,8 @@ wire_types! {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sample {
+    /// The requested path has a missing field, an out-of-range index or the wrong kind of step.
+    InvalidStep,
     Unit,
     Bool(bool),
     /// As Blaze writes it. JSON numbers and `f64` would lose digits.

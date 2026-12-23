@@ -15,6 +15,7 @@ pub const Reader = struct {
     io: Io,
     /// Directories that sources may lie in. Files that build scripts generated have one too.
     roots: []const S,
+    transform: ?*const fn (A, S, S) anyerror!S = null,
     seen: ?*Seen = null,
     witness: ?*Witness = null,
 
@@ -45,10 +46,11 @@ pub const Reader = struct {
 
     pub fn read(a: A, file: []const u8) anyerror![]const u8 {
         const self = current orelse return error.NoSourceRoot;
-        return self.bytes(a, file) catch |err| {
+        const source = self.bytes(a, file) catch |err| {
             if (self.witness) |w| w.refused(file, err);
             return err;
         };
+        return if (self.transform) |apply| apply(a, file, source) else source;
     }
 
     pub fn bytes(self: Reader, a: A, file: []const u8) ![]const u8 {

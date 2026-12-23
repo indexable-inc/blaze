@@ -85,6 +85,7 @@ fn events() -> Vec<Event> {
         ended(12, 10, Ending::Panicked { message: "oops".to_string(), at: Some(place()) }),
         ended(13, 11, Ending::Stopped { limit: Limit::Asked }),
         ended(14, 12, Ending::Crashed { signal: Some(9) }),
+        Event { seq: 15, cell: 7, what: What::Value { name: "r7".to_string(), ty: "Log".to_string(), sample: Sample::InvalidStep } },
     ]
 }
 

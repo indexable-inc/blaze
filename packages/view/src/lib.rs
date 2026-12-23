@@ -156,6 +156,7 @@ impl Parts {
                             start.len() < ask.text as usize && (start.len() as u64) < len,
                         blaze_session::Sample::Bytes { start, len } =>
                             start.len() < ask.text as usize && (start.len() as u64) < len,
+                        blaze_session::Sample::InvalidStep |
                         blaze_session::Sample::Unit | blaze_session::Sample::Bool(_) |
                         blaze_session::Sample::Number(_) | blaze_session::Sample::Opaque { .. } |
                         blaze_session::Sample::Record { .. } | blaze_session::Sample::List { len: None, .. } => false,
