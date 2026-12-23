@@ -417,6 +417,27 @@ test "inliner recovers field addresses and exact float bits after word argument 
     }
 }
 
+test "only a reference folds a null test and the low bits implied by alignment" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |known| {
+        var b = try ssa.SsaBuilder.init(a, "address", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        if (known) b.insts.items(.rhs)[p] = @bitCast(ssa.Borrow{ .input = 0, .alignment = 8 });
+        const zero = try b.cmp(.cmp_eq, p, try b.constU64(0));
+        const low = try b.bitAnd(p, try b.constU64(7));
+        try b.ret(try b.select(.u64, zero, try b.constU64(1), low));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("driver.zig").optimizeFunc(a, &f);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
+        try std.testing.expectEqual(known, result.op == .const_u64);
+        if (known) try std.testing.expectEqual(0, result.constVal());
+    }
+}
+
 test "select of one and zero needs a proven boolean to reuse its condition" {
     const a = std.testing.allocator;
     const driver = @import("driver.zig");

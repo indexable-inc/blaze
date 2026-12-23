@@ -113,7 +113,8 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
         };
         EscapeScan.direct(func, local);
     }
-    if (release and has_store) _ = @import("dse.zig").run(func, local);
+    const callees: []const ssa.Attributes = if (module_opt) |m| m.callee_attrs else &.{};
+    if (release and has_store) _ = @import("dse.zig").run(func, local, callees);
     const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
     var stores: StoreTable = .{ .allocator = scratch, .local = local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = scalar.canonical, .is_const = is_const, .const_val = const_val };
 
@@ -233,9 +234,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                 .call, .call_indirect, .syscall, .vector => {
                     if (op == .call_indirect) auxs[i] = canonical[auxs[i]];
                     for (func.mutableCallArgs(i)) |*a| a.* = canonical[a.*];
-                    if (release and op == .call and ty != .void and module_opt != null and
-                        ssa.Attributes.movable(module_opt.?.callee_attrs, func, i))
-                    {
+                    if (release and op == .call and ty != .void and ssa.Attributes.movable(callees, func, i)) {
                         // The hash only selects a candidate. Compare every argument in intern.
                         var hash: u32 = 0;
                         for (func.callArgsOf(i)) |arg| hash = (hash *% 16777619) ^ arg;
