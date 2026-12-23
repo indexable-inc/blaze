@@ -423,17 +423,8 @@ mod on_macos {
         said(unsafe { cold::ftruncate(fd.raw(), len) }).map(|_| ())
     }
 
-    include!("../../iovec.bl");
-
-    // sys/_types/_iovec_t.h, macOS arm64: `void *iov_base; size_t iov_len;`.
-    const _: () = {
-        assert!(size_of::<IoSlice<'_>>() == 16);
-        assert!(align_of::<IoSlice<'_>>() == 8);
-        assert!(core::mem::offset_of!(IoSlice<'_>, len) == 8);
-        assert!(size_of::<IoSliceMut<'_>>() == 16);
-        assert!(align_of::<IoSliceMut<'_>>() == 8);
-        assert!(core::mem::offset_of!(IoSliceMut<'_>, len) == 8);
-    };
+    pub use crate::iovec::{IoSlice, IoSliceMut};
+    pub(super) use crate::iovec::IovecCount;
 
     /// `F_PREALLOCATE` (sys/fcntl.h).
     pub(in crate::posix::io) const F_PREALLOCATE: c_int = 42;

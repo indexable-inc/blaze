@@ -58,6 +58,8 @@ pub struct State {
     pub defer_global_env: bool,
     /// Whether deferred global `ParamEnv` candidates have been checked/assembled.
     pub global_env_done: bool,
+    /// The trait declares at least one associated type.
+    pub has_assoc: bool,
 }
 
 impl State {
@@ -68,6 +70,7 @@ impl State {
         early: false,
         defer_global_env: false,
         global_env_done: false,
+        has_assoc: true,
     };
 }
 
@@ -112,6 +115,7 @@ pub fn assemble<T: Tys, F: Facts>(
     st.marker = def.flags.has(TraitFlags::MARKER);
     st.prefer_alias_bounds = def.flags.has(TraitFlags::AUTO)
         || matches!(def.lang, Some(Lang::Sized | Lang::MetaSized | Lang::PointeeSized));
+    st.has_assoc = !def.assoc.is_empty();
     let g = goal_of(cx, st)?;
     // A self type that is still a type variable: forced ambiguity
     // (`try_assemble_bounds_via_registered_opaques`; no opaques are registered here).
@@ -538,9 +542,16 @@ pub fn merge(
         return Ok(Some(merge_or_bail(m, cands, Via::AliasBound)?));
     }
     crate::assembly::filter_specialized_impls(m, mode, crate::assembly::InferenceConstraints::NotAllowed, cands, specializes)?;
-    // An object candidate with no inference constraints does not establish
-    // that its vtable and a competing impl agree on associated items.
-    // Keep both for the ordinary non-marker ambiguity check below.
+    // A trait without associated types has no associated type conflict between its vtable and another impl.
+    // Keep both candidates when the trait declares associated types.
+    if !st.has_assoc
+        && cands
+            .iter()
+            .find(|c| c.cand.source == Source::Builtin(BuiltinSource::Object))
+            .is_some_and(|c| m.no_constraints(c.resp))
+    {
+        cands.retain_mut(|c| !matches!(c.cand.source, Source::Impl(_)));
+    }
     if cands.iter().all(|c| c.cand.source == Source::ParamEnv { global: true }) {
         return Ok(Some(merge_or_bail(m, cands, Via::ParamEnv)?));
     }

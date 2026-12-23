@@ -19,7 +19,7 @@ use core::convert::Infallible;
 
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
-use super::{Dir, FsError, ReadWrite, RemoveAllOpts, RemovedAll, TempTag, Unsynced, WalkError};
+use super::{Dir, FsError, FsKind, ReadWrite, RemoveAllOpts, RemovedAll, TempTag, Unsynced, WalkError};
 use blaze_stop::Stopped;
 use blaze_stop::Unfinished;
 use blaze_path::{Path, PathError};
@@ -117,7 +117,17 @@ impl Dir<ReadWrite> {
         // The prefix was checked UTF-8 text; the rest is ASCII.
         let text = core::str::from_utf8(name.as_slice()).expect("a checked prefix and ASCII digits are UTF-8");
         let path = Path::new(text).map_err(TempDirError::Name)?;
-        let dir = self.make_dir_unsynced(cx, &path, unsynced).map_err(TempDirError::Fs)?;
+        let dir = match self.make_dir_unsynced(cx, &path, unsynced) {
+            Ok(dir) => dir,
+            Err(err) if !matches!(err.kind, FsKind::Exists) => {
+                if self.ensure_base_exists(cx).map_err(TempDirError::Fs)? {
+                    self.make_dir_unsynced(cx, &path, unsynced).map_err(TempDirError::Fs)?
+                } else {
+                    return Err(TempDirError::Fs(err));
+                }
+            }
+            Err(err) => return Err(TempDirError::Fs(err)),
+        };
         Ok(TempDir { parent: self, path, dir, unfinished: Unfinished::new("fs::TempDir", "finish(cx, opts) or keep()") })
     }
 }
@@ -185,6 +195,30 @@ mod tests {
         assert!(matches!(root.stat(&cx, &path(&gone)), Ok(None)), "a finished folder is gone");
         let kept = two.keep();
         assert!(matches!(root.stat(&cx, &kept.path), Ok(Some(_))), "a kept folder stays");
+    }
+
+    #[test]
+    fn a_temp_dir_creates_absent_lazy_subdir_parents_durably() {
+        let io = Io::sim(43);
+        let Ok(cx) = io.cx(Duration::from_secs(600), TASK_FRAME) else { panic!("a test's root frame") };
+        let Ok(fs) = crate::Fs::need(&io) else { panic!("Io::sim offers fs") };
+        let nested = fs.root().subdir(&path(".blaze/store/extents"));
+        let Ok(stage) = nested.temp_dir(&cx, "bzex", Unsynced::No) else { panic!("temp_dir creates absent lazy parents") };
+        if stage.dir().publish_synced(&cx, &path("image"), Content::bytes(b"ok")).is_err() {
+            panic!("publish inside temp_dir");
+        }
+        let staged = stage.path().join(&path("image"));
+        if nested.rename_replacing(&cx, &staged, &path("image"), crate::Durable::No).is_err() {
+            panic!("rename out of temp_dir");
+        }
+        if nested.sync_names(&cx).is_err() {
+            panic!("sync nested dir");
+        }
+        assert!(stage.finish(&cx, RemoveAllOpts { limits: WIDE, frame: cx.frame() }).is_ok());
+        drop(cx);
+        assert!(io.crash());
+        let Ok(after) = io.cx(Duration::from_secs(600), TASK_FRAME) else { panic!("after crash frame") };
+        assert!(matches!(nested.stat(&after, &path("image")), Ok(Some(_))), "published file survives crash under lazily created parents");
     }
 
     #[test]

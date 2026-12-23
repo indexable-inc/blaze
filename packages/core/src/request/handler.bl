@@ -934,7 +934,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     #[inline(never)]
     fn exec_listen(
         &mut self,
-        req: Listen<'io>,
+        #[blaze::consumes] req: Listen<'io>,
     ) -> Result<Result<Listener<'io>, NetError>, DriverHandlerError> {
         let Listen { addr, _brand: _ } = req;
         self.listeners.check_capacity().map_err(DriverHandlerError::TableFull)?;
@@ -1008,7 +1008,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     #[inline(never)]
     fn exec_connect(
         &mut self,
-        req: Connect<'io>,
+        #[blaze::consumes] req: Connect<'io>,
     ) -> Result<Result<ConnHandle<'io>, NetError>, DriverHandlerError> {
         let Connect { addr, _brand: _ } = req;
         self.conns.check_capacity().map_err(DriverHandlerError::TableFull)?;
@@ -1678,9 +1678,10 @@ impl<'a, 'io, 'd, D: Driver> Handler<Chain<WriteFrom<'io, 'a>, Flush<'io>>>
     type Error = DriverHandlerError;
 
     fn discard(&mut self, #[blaze::consumes] req: Chain<WriteFrom<'io, 'a>, Flush<'io>>) -> Result<(), Self::Error> {
-        let (WriteFrom { file: _, at: _, buf }, flush) = req.split();
-        buf.release();
-        self.discard(flush)
+        let (write_from, flush) = req.split();
+        let write_res = self.discard(write_from);
+        let flush_res = self.discard(flush);
+        write_res.and(flush_res)
     }
 
     fn perform<#[blaze::linear] Out>(
