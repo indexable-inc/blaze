@@ -78,3 +78,10 @@ test "rust.body modes changing a nested pattern writes through to its scrutinee"
         \\ match x{Some(Row(n))=>n,None=>0}}
     , 8);
 }
+
+test "rust.body modes slice bindings look through the element only in 2027" {
+    const check = @import("../solve.zig").checkIn;
+    const source = "fn f(x:&[i32])->i32{match x{[head,..]=>head, []=>0}} #[lang=\"sized\"] trait Sized{}";
+    try std.testing.expectEqual(null, try check(.blaze2027, source));
+    inline for (.{ .rust2024, .blaze }) |ed| try std.testing.expectEqual(@import("../../body/typed.zig").Code.mismatched_types, try check(ed, source));
+}

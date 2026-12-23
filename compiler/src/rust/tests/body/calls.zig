@@ -117,6 +117,7 @@ test "rust.body modes each argument spelling meets the resolved formal" {
     const defs =
         \\ fn see(x:&Row){} fn write(x:&mut Row){} fn eat(move x:Row){}
         \\ fn take<T>(move x:T){} fn change(mut x:Row){} fn look(x:Row){}
+        \\ fn make<T>()->T{loop{}}
         \\ fn lend(x:&mut Row)->&mut Row{x}
         \\ struct Handler; impl Handler{fn see(self,x:Row){} fn write(self,mut x:Row){} fn eat(self,move x:Row){}}
     ;
@@ -137,6 +138,9 @@ test "rust.body modes each argument spelling meets the resolved formal" {
         .{ "let y=&x; see(y)", null },
         .{ "take(x)", .unmarked_keep },
         .{ "take(mut x)", null },
+        .{ "let y=make(); take(y); let _:&mut Row=y", .unmarked_keep },
+        .{ "let y=make(); take(y); let _:i32=y", null },
+        .{ "let y=make(); take(y); let _:Row=y", .unmarked_keep },
         .{ "take(move x)", null },
         .{ "take(x.0)", null },
         .{ "take((x,).0)", null },

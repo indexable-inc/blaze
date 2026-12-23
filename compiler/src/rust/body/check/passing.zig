@@ -82,7 +82,11 @@ pub fn apply(c: anytype, call: E, e: E, param: T, hint: T) anyerror!bool {
     }
     const suggested = c.ts.get(c.table.shallow(hint));
     const target: ?T = if (suggested == .ref) try calls.known(c, suggested.ref.ty) else if (f == .ref) try calls.known(c, f.ref.ty) else null;
-    const v = try ops.borrowedValue(c, e, target);
+    // A written borrow takes the whole reference as its hint, including for tuple elements.
+    const v = if (c.b.exprs[@backingInt(e)] == .borrow)
+        try c.hinted(e, hint)
+    else
+        try ops.borrowedValue(c, e, target);
     const k = c.ts.get(v);
     var actual: ?T = null;
     if (mark == .changed) {
