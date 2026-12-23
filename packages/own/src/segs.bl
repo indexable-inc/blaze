@@ -203,8 +203,10 @@ pub(crate) unsafe fn drop_elements_only<T>(segs: impl Iterator<Item = *mut T>, l
     };
     // Advance before dropping so unwinding visits only later initialized segments.
     let initialized = segs.enumerate().take(locate(len - 1).0 + 1);
-    let mut pending = core::mem::DropGuard::new((initialized, drop_segment), |(rest, drop_segment)| {
-        rest.for_each(drop_segment);
+    let mut pending = core::mem::DropGuard::new((initialized, drop_segment), |(rest, mut drop_segment)| {
+        for segment in rest {
+            drop_segment(segment);
+        }
     });
     while let Some(segment) = pending.0.next() {
         (pending.1)(segment);

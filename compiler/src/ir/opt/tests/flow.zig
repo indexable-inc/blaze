@@ -447,11 +447,16 @@ test "the arms of a match test the length once and load the element once" {
         var f = try b.finish();
         _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
         try ssa.validateFunc(a, &f, null);
+        // The branches that ask how long it is. Its number is another one than while building.
+        const length = for (0..f.insts.len) |i| {
+            if (f.insts.items(.op)[i] == .param and f.insts.items(.aux)[i] == 1) break i;
+        } else return error.TestUnexpectedResult;
         var tests: usize = 0;
         for (0..f.insts.len) |i| {
-            const x = f.insts.get(i);
-            // A branch on the length itself asks whether it is zero, which is what `1 <= len` becomes.
-            if ((x.op.isCompare() and (x.lhs == len or x.rhs == len)) or (x.op == .branch and x.lhs == len)) tests += 1;
+            if (f.insts.items(.op)[i] != .branch) continue;
+            const asked = f.insts.items(.lhs)[i];
+            const x = f.insts.get(asked);
+            if (asked == length or x.op.isCompare() and (x.lhs == length or x.rhs == length)) tests += 1;
         }
         try t.expectEqual(loads, std.mem.countScalar(ssa.Op, f.insts.items(.op), .load8));
         // A call is not copied, so whoever comes past it asks again.

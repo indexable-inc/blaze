@@ -126,7 +126,7 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
     /// Iterates live entries in slot order.
     #[inline]
     pub fn iter(&self) -> Iter<'_, K, V> {
-        Iter(self.table.iter())
+        self.table.iter()
     }
 
     /// Drops every entry, keeping the allocation.
@@ -175,8 +175,7 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
         debug_assert_eq!(slots, copy.table.slots(), "the slots' offset is `raw::layout`'s");
         // Each slot is tagged once its entry is written (the words start empty), so the copy
         // owns exactly the entries cloned so far, which a panicking clone has it drop.
-        let mut live = self.table.live();
-        while let Some(index) = live.next_in(self.table.ctrl, groups) {
+        for index in self.table.live().all(self.table.ctrl, groups) {
             let (key, value) = self.table.slot_entry(index);
             let entry = (key.clone(), value.clone());
             // SAFETY: `index` is a slot of the copy's block, which has the source's groups, and
@@ -475,37 +474,7 @@ impl<'r, K, V, S> IntoIterator for &'r FrameMap<'_, K, V, S> {
 }
 
 /// The entries of a [`FrameMap`] by reference, in slot order ([`FrameMap::iter`]).
-pub struct Iter<'a, K, V>(crate::cap::Iter<'a, K, V>);
-
-impl<K, V> Clone for Iter<'_, K, V> {
-    fn clone(&self) -> Self {
-        Self(self.0.snapshot())
-    }
-}
-
-// SAFETY: the map borrow keeps the slab live and read-only. Only the cursor
-// moves with the iterator, and it lends shared references to Sync keys and values.
-unsafe impl<K: Sync, V: Sync> Send for Iter<'_, K, V> {}
-// SAFETY: advancing requires exclusive cursor access. Clones share only the
-// borrowed controls and Sync pairs, each with its own cursor.
-unsafe impl<K: Sync, V: Sync> Sync for Iter<'_, K, V> {}
-
-impl<'a, K, V> Iterator for Iter<'a, K, V> {
-    type Item = (&'a K, &'a V);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
-impl<K, V> FusedIterator for Iter<'_, K, V> {}
+pub use crate::cap::Iter;
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {

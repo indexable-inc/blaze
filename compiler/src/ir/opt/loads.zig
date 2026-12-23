@@ -368,7 +368,8 @@ test "a load of a constant is the constant, but not where the linker writes" {
 
 test "a load is reused below it, and not where one way in writes" {
     const t = std.testing;
-    for ([_]bool{ false, true }) |written| {
+    for ([_]enum { nothing, beside, there }{ .nothing, .beside, .there }) |way| {
+        const written = way == .there;
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -382,7 +383,12 @@ test "a load is reused below it, and not where one way in writes" {
         const first = try b.load64(p, 8);
         try b.branch(n, one, both);
         b.switchToBlock(one);
-        if (written) try b.store8(p, n, 0);
+        // The load reads the bytes from 8 to 16.
+        switch (way) {
+            .nothing => {},
+            .beside => try b.store8(p, n, 7),
+            .there => try b.store8(p, n, 15),
+        }
         try b.jump(both);
         b.switchToBlock(both);
         try b.ret(try b.add(first, try b.load64(p, 8)));
@@ -473,7 +479,7 @@ test "what orders memory ends what is known of it, and is never reused itself" {
 
 test "a write elsewhere does not end what is known of a load, and one to the same bytes does" {
     const t = std.testing;
-    const Case = enum { field, overlap, unique, shared, promised, call_elsewhere, call_here, call_anywhere, apart, taken };
+    const Case = enum { field, overlap, unique, shared, promised, behind, slice, call_elsewhere, call_here, call_anywhere, apart, taken };
     for (std.enums.values(Case)) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -487,7 +493,9 @@ test "a write elsewhere does not end what is known of a load, and one to the sam
         const p = try b.param(0);
         const q = try b.param(1);
         const n = try b.param(2);
-        if (case == .promised) b.insts.items(.rhs)[p] = @bitCast(ssa.Borrow{ .input = 0, .frozen = true, .alignment = 8, .bytes = 16 });
+        // What is promised ends where the value ends, and of a slice it is not known where that is.
+        if (case == .promised or case == .behind or case == .slice)
+            b.insts.items(.rhs)[p] = @bitCast(ssa.Borrow{ .input = 0, .frozen = true, .alignment = 8, .bytes = if (case == .behind) 15 else 16, .counted = case == .slice });
         // The same place under two names.
         const field = try b.add(p, try b.constU64(8));
         const first = try b.load64(p, 8);
@@ -501,7 +509,7 @@ test "a write elsewhere does not end what is known of a load, and one to the sam
         switch (case) {
             .field => try b.store64(field, i, 8),
             .overlap => try b.store32(field, i, 4),
-            .unique, .shared, .promised => try b.store64(q, i, 8),
+            .unique, .shared, .promised, .behind, .slice => try b.store64(q, i, 8),
             .call_elsewhere, .call_here => _ = try b.call(0, .void, &.{ p, i }),
             .call_anywhere, .apart, .taken => _ = try b.call(1, .void, &.{ q, i }),
         }
@@ -515,7 +523,7 @@ test "a write elsewhere does not end what is known of a load, and one to the sam
         const callees = [_]ssa.Attributes{ .{ .writes_only_arg0 = true, .written_first = at, .written_end = at + 4 }, .{} };
         const kept = switch (case) {
             .field, .unique, .promised, .call_elsewhere, .apart => true,
-            .overlap, .shared, .call_here, .call_anywhere, .taken => false,
+            .overlap, .shared, .behind, .slice, .call_here, .call_anywhere, .taken => false,
         };
         errdefer std.debug.print("{s}\n", .{@tagName(case)});
         try t.expectEqual(kept, try run(a, &f, &callees, null, a));
