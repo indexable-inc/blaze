@@ -92,9 +92,9 @@ impl fmt::Display for GlobSetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             GlobSetError::Pattern { index, error } => {
-                write!(f, "bstd::glob: pattern #{index}: {error}")
+                write!(f, "glob: pattern #{index}: {error}")
             }
-            GlobSetError::Alloc(err) => write!(f, "bstd::glob: allocation failed ({err})"),
+            GlobSetError::Alloc(err) => write!(f, "glob: allocation failed ({err})"),
         }
     }
 }
@@ -143,12 +143,12 @@ pub enum GlobDirError {
 impl fmt::Display for GlobDirError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            GlobDirError::Fs(err) => write!(f, "bstd::glob: {err}"),
-            GlobDirError::Path(err) => write!(f, "bstd::glob: {err}"),
+            GlobDirError::Fs(err) => write!(f, "glob: {err}"),
+            GlobDirError::Path(err) => write!(f, "glob: {err}"),
             GlobDirError::LimitExceeded { visited, max_entries } => {
-                write!(f, "bstd::glob: visited {visited} entries, exceeding limit {max_entries}")
+                write!(f, "glob: visited {visited} entries, exceeding limit {max_entries}")
             }
-            GlobDirError::Alloc(err) => write!(f, "bstd::glob: allocation failed ({err})"),
+            GlobDirError::Alloc(err) => write!(f, "glob: allocation failed ({err})"),
         }
     }
 }

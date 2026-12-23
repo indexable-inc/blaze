@@ -1,4 +1,4 @@
-//! Typed 2040 component / program abstraction (`bstd::program`): structured typed inputs and
+//! Typed 2040 component / program abstraction (`blaze_program`): structured typed inputs and
 //! outputs with zero `stdout` inside, zero-copy typed composition ([`Pipeline`]), self-describing
 //! [`ProgramSchema`], and a dual-mode CLI edge adapter ([`run_edge`]).
 //!

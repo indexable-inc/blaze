@@ -39,7 +39,7 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
         .filter(|c| c.can_reach_zero_external_deps_with_decisions())
         .count();
 
-    append_line(&mut out, format_args!("# blaze-bstd-convert Analysis Report\n"));
+    append_line(&mut out, format_args!("# blaze-std-convert Analysis Report\n"));
     append_line(&mut out, format_args!("- **Workspace crates**: {total_crates} ({} `.rs` files, {} functions)", analysis.total_rs_files, analysis.total_functions));
     append_line(&mut out, format_args!("- **Crates already at 0 external normal deps**: {zero_already} / {total_crates}"));
     append_line(&mut out, format_args!("- **Crates with direct catalog targets for every external normal dependency**: {zero_direct} / {total_crates}"));
@@ -227,7 +227,7 @@ pub fn render_questions_markdown(questions: &[Question]) -> String {
 pub fn render_conversion_markdown(res: &ConversionResult) -> String {
     let mut out = String::new();
     let total = res.crate_summaries.len();
-    append_line(&mut out, format_args!("# blaze-bstd-convert Conversion Scoreboard\n"));
+    append_line(&mut out, format_args!("# blaze-std-convert Conversion Scoreboard\n"));
     append_line(&mut out, format_args!("- **Crates converted**: {total}"));
     append_line(&mut out, format_args!(
         "- **Crates at 0 external normal deps**: {} -> **{}** / {total}",

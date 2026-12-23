@@ -861,7 +861,7 @@ impl Sim {
     /// (a file synced and its name synced into the folder) is durable from the root down,
     /// whichever effect made the folder and however long before. The planted bug
     /// ([`Plant::MadeParentsNotSynced`]) syncs none: the drivers before 2026-11-20, under
-    /// which bstd's `publish_synced`, `close_synced`, kv puts and blaze-core's `Reserve` lost
+    /// which the runtime's `publish_synced`, `close_synced`, kv puts and blaze-core's `Reserve` lost
     /// a synced file with the folder an earlier unsynced effect of theirs had made. Made from
     /// outside, durable at once, with nothing journaled. How many were made: the nearest `n`
     /// directories above `file`, since every directory's own directories are there. A name

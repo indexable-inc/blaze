@@ -17,8 +17,8 @@
 #![forbid(unsafe_code)]
 
 use core::hint::black_box;
-// The clock is std's: bstd's facade depends on blaze-swiss (through blaze-hash), so an example
-// on bstd would link two copies of this crate.
+// The clock is std's: the runtime depends on blaze-swiss (through blaze-hash), so an example
+// on the runtime would link two copies of this crate.
 use std::time::Instant;
 
 use blaze_int::idx;

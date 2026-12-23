@@ -34,7 +34,7 @@
 //!
 //! Every inline call opens its span through [`crate::lock::io_wait`], naming what it does and
 //! the file (rule every-wait-says-what), as the queued route's own thread does for its slow
-//! calls. The asker's deadline is looked at before the call (bstd's `Io::call`), never during
+//! calls. The asker's deadline is looked at before the call (the runtime's `Io::call`), never during
 //! it: hence the table.
 
 use core::alloc::Allocator;

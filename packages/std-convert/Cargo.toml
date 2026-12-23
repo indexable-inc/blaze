@@ -1,5 +1,5 @@
 [package]
-name = "blaze-bstd-convert"
+name = "blaze-std-convert"
 description = "Sans-IO Rust-to-Blaze converter and explicit state-machine compiler: replaces std and third-party crates with Blaze packages toward zero external deps, compiles imperative/async IO into sans-IO state machines with exact live-variable analysis, and drives structured user decisions"
 publish = false
 
@@ -14,8 +14,8 @@ repository.workspace = true
 doctest = false
 
 [[bin]]
-name = "blaze-bstd-convert"
-path = "src/bin/blaze-bstd-convert.bl"
+name = "blaze-std-convert"
+path = "src/bin/blaze-std-convert.bl"
 
 [dependencies]
 # Full lossless Rust 2024 CST/AST parser (zero third-party deps).

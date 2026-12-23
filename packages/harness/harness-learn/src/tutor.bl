@@ -167,7 +167,7 @@ mod tests {
     use super::*;
     use blaze_own::String;
     use crate::OwnedVec;
-    use bstd::test::expect_ok;
+    use blaze_assert::test_asserts::expect_ok;
     use blaze_own::testing::TestHeap;
 
     const H: TestHeap = TestHeap;

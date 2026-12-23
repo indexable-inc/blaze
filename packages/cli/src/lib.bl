@@ -1333,7 +1333,7 @@ pub fn format_help_with_path_in<A: Allocator + Copy>(
     if format_help_with_path_into(spec, path, color, &mut writer).is_err() {
         let len = writer.buf.len();
         return Err(writer.err.unwrap_or(AllocFailure::CapacityOverflow {
-            what: "bstd::cli::format_help_in",
+            what: "blaze_cli::format_help_in",
             len,
             additional: 1,
         }));

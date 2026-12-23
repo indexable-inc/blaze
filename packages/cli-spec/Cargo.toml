@@ -13,10 +13,14 @@ path = "src/lib.bl"
 doctest = false
 
 [dependencies]
+blaze-cli.workspace = true
+blaze-safety.workspace = true
 blaze-own.workspace = true
-blaze-std = { path = "../bstd", default-features = false }
 
 [dev-dependencies]
+blaze-cli-output.workspace = true
+blaze-runtime = { workspace = true, features = ["testing"] }
+blaze-terminal.workspace = true
 blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]

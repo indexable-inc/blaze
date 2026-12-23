@@ -7,7 +7,7 @@
 //! dispatches hardware TLAS rebuild + hardware RT compute kernels in one pipelined command buffer.
 
 #[cfg(target_os = "macos")]
-use bstd::safety::{FiniteF64, ScopeGuard};
+use blaze_safety::{FiniteF64, ScopeGuard};
 #[cfg(target_os = "macos")]
 use core::ffi::{c_char, c_void};
 

@@ -1,4 +1,4 @@
-//! [`OverFile`]: a file standing in for a block device (D182), through bstd's file calls and so
+//! [`OverFile`]: a file standing in for a block device (D182), through the runtime's file calls and so
 //! the file effects every driver completes (`Effect::Read`, `Effect::WriteAt`, `Effect::Sync`,
 //! `Effect::Barrier`, `Effect::Allocate`, `Effect::Discard`) on its one name.
 //!
@@ -10,7 +10,7 @@
 //!   and xfs by default) is not the unit of a tear: its write-out of a page is itself torn by
 //!   sectors on a drive with no atomic 4,096-byte write.
 //! - **physical: 4,096.** The page, what a write of less costs a read of on every file system
-//!   blaze targets. Not asked of the file system today: bstd's `Meta` carries no block size
+//!   blaze targets. Not asked of the file system today: the runtime's `Meta` carries no block size
 //!   (`st_blksize`, statx `stx_blksize`); that field is the D182 edit that would make it asked.
 //! - **atomic_write: one block.** Neither file system proves more for a buffered write. APFS
 //!   says nothing of atomic writes at all (no `F_*` query; its copy-on-write metadata makes a
@@ -19,7 +19,7 @@
 //!   writes, but only for `O_DIRECT` writes with `RWF_ATOMIC`; a buffered write is torn by
 //!   sectors at write-back. So one 512-byte block: the drive's sector, which NVMe promises
 //!   whole on power loss (AWUPF's 0, one block) and SATA drives keep in practice.
-//! - **queue_depth: 1.** One call at a time through bstd's file calls; the drivers' rings
+//! - **queue_depth: 1.** One call at a time through the runtime's file calls; the drivers' rings
 //!   are below it and not the file's to say.
 //! - **volatile_cache: true.** A written page is in memory until a flush (`F_FULLFSYNC` on
 //!   Apple's systems, `fsync` on Linux): the whole page cache is a volatile cache.

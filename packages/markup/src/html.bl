@@ -55,12 +55,12 @@ impl fmt::Display for HtmlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             HtmlError::InputTooLarge { bytes, limit } => {
-                write!(f, "bstd::html: input size {bytes} bytes exceeds limit {limit}")
+                write!(f, "html: input size {bytes} bytes exceeds limit {limit}")
             }
             HtmlError::OutputTooLarge { bytes, limit } => {
-                write!(f, "bstd::html: output size {bytes} bytes exceeds limit {limit}")
+                write!(f, "html: output size {bytes} bytes exceeds limit {limit}")
             }
-            HtmlError::Alloc(err) => write!(f, "bstd::html: allocation failed ({err})"),
+            HtmlError::Alloc(err) => write!(f, "html: allocation failed ({err})"),
         }
     }
 }
@@ -163,7 +163,7 @@ pub fn unescape_html_in<A: Allocator + Copy>(
     if unescape_html_into(input, &mut writer).is_err() {
         let len = writer.buf.len();
         return Err(writer.err.unwrap_or(AllocFailure::CapacityOverflow {
-            what: "bstd::html::unescape_html_in",
+            what: "blaze_markup::html::unescape_html_in",
             len,
             additional: 1,
         }));

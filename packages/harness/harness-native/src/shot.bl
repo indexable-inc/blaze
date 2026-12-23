@@ -511,8 +511,8 @@ fn write_png(path: &str, app: &App, mut px: Vec<u8>, w: usize, h: usize) -> Resu
     let mut pixels = blaze_own::Vec::new_in(alloc);
     pixels.try_extend_from_slice(&px).map_err(|e| format!("{path}: allocating PNG pixels: {e}"))?;
     drop(px);
-    let bytes = bstd::image::Image::new(w, h, bstd::image::Color::Rgba, bstd::image::Depth::Eight, pixels)
-        .and_then(|image| bstd::image::encode(&image, alloc))
+    let bytes = blaze_image::Image::new(w, h, blaze_image::Color::Rgba, blaze_image::Depth::Eight, pixels)
+        .and_then(|image| blaze_image::encode(&image, alloc))
         .map_err(|e| format!("{path}: {e}"))?;
     std::fs::write(path, bytes.as_slice()).map_err(|e| format!("{path}: {e}"))
 }

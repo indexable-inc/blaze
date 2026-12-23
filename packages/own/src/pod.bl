@@ -3,7 +3,7 @@
 //! zero third-party dependencies, and zero `core::mem::transmute`.
 //!
 //! This module is Blaze's canonical replacement for raw `core::mem::transmute` /
-//! `core::mem::transmute_copy` / `core::mem::zeroed` across `blaze-own`, `blaze-core`, and `bstd`:
+//! `core::mem::transmute_copy` / `core::mem::zeroed` across `blaze-own`, `blaze-core`, and the runtime:
 //!
 //! | need | use | replaces |
 //! |---|---|---|
@@ -72,7 +72,7 @@ impl fmt::Display for CastError {
 
 impl core::error::Error for CastError {}
 
-/// Canonical error type returned by fallible `bstd::pod` casts (`from_bytes`, `from_bytes_mut`,
+/// Canonical error type returned by fallible `blaze_own::pod` casts (`from_bytes`, `from_bytes_mut`,
 /// `cast_slice`, `cast_slice_mut`).
 pub type PodCastError = CastError;
 

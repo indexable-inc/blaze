@@ -33,9 +33,9 @@ use blaze_tls::{
     ClientEntropy, RootStore, ServerName, TlsClientConfig, TlsClientConnection, TrustAnchor,
     X509Error, parse_trust_anchor,
 };
-use bstd::int::Cast;
-use bstd::safety::{ScopeGuard, Url, truncate_utf8};
-use bstd::secret::{Secret, zeroize_slice_volatile};
+use blaze_int::Cast;
+use blaze_safety::{ScopeGuard, Url, truncate_utf8};
+use blaze_secret::{Secret, zeroize_slice_volatile};
 
 use crate::error::{BgitError, FsOp, SocketOp, fs_err};
 
@@ -65,7 +65,7 @@ pub(crate) fn read_transfer<'a>(r: &mut impl Read, alloc: Alloc<'a>) -> io::Resu
     let mut bytes = Scratch::new_in(alloc);
     let mut chunk = [0u8; 16 << 10];
     loop {
-        let count = bstd::safety::eintr_retry(
+        let count = blaze_safety::eintr_retry(
             64,
             || r.read(&mut chunk),
             |e| e.kind() == io::ErrorKind::Interrupted,

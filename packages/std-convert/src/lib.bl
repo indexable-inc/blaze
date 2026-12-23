@@ -1,4 +1,4 @@
-//! `blaze-bstd-convert`: sans-IO Rust-to-Blaze converter and explicit state-machine compiler.
+//! `blaze-std-convert`: sans-IO Rust-to-Blaze converter and explicit state-machine compiler.
 //!
 //! - [`catalog`]: mappings from Rust `std`, `alloc`, and common third-party crates onto Blaze packages,
 //!   `blaze-*`, and `core`, plus IO/effect classification.
@@ -85,7 +85,7 @@ pub use sm_compiler::{
     generate_comptime_scaffold,
 };
 
-/// Typed error returned by `blaze-bstd-convert` serialization and CLI operations (`errors-name-the-thing`).
+/// Typed error returned by `blaze-std-convert` serialization and CLI operations (`errors-name-the-thing`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConvertError {
     /// Failed to serialize a JSON document (`blaze-json`).

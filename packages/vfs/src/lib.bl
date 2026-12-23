@@ -1,6 +1,6 @@
 //! Mount filesystems over storage. Use storage directly for block access.
 //!
-//! Composable `#![no_std]` virtual filesystem capability layer (`bstd::vfs`).
+//! Composable `#![no_std]` virtual filesystem capability layer (`blaze_vfs`).
 //!
 //! Application code written once against [`ReadOnlyFileSystem`] or [`FileSystem`]
 //! (`&dyn FileSystem` / `<F: FileSystem>`) runs identically across:
@@ -116,24 +116,24 @@ impl fmt::Display for VfsPathError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             VfsPathError::AbsolutePath => {
-                f.write_str("bstd::vfs: absolute or drive-prefixed path escapes capability root")
+                f.write_str("vfs: absolute or drive-prefixed path escapes capability root")
             }
             VfsPathError::ParentTraversal => {
-                f.write_str("bstd::vfs: `..` segment cannot escape capability root")
+                f.write_str("vfs: `..` segment cannot escape capability root")
             }
             VfsPathError::DotSegment => {
-                f.write_str("bstd::vfs: non-canonical `.` segment in VfsPath")
+                f.write_str("vfs: non-canonical `.` segment in VfsPath")
             }
             VfsPathError::EmptySegment => {
-                f.write_str("bstd::vfs: empty segment (trailing `/` or `//`) in VfsPath")
+                f.write_str("vfs: empty segment (trailing `/` or `//`) in VfsPath")
             }
-            VfsPathError::NulByte => f.write_str("bstd::vfs: NUL byte forbidden in VfsPath"),
-            VfsPathError::Backslash => f.write_str("bstd::vfs: backslash forbidden in VfsPath"),
+            VfsPathError::NulByte => f.write_str("vfs: NUL byte forbidden in VfsPath"),
+            VfsPathError::Backslash => f.write_str("vfs: backslash forbidden in VfsPath"),
             VfsPathError::SegmentTooLong { len, max } => {
-                write!(f, "bstd::vfs: path segment length {len} exceeds maximum {max}")
+                write!(f, "vfs: path segment length {len} exceeds maximum {max}")
             }
             VfsPathError::PathTooLong { len, max } => {
-                write!(f, "bstd::vfs: path length {len} exceeds maximum {max}")
+                write!(f, "vfs: path length {len} exceeds maximum {max}")
             }
         }
     }
@@ -573,18 +573,18 @@ impl From<VfsPathError> for FsError {
 impl fmt::Display for FsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FsError::NotFound => f.write_str("bstd::vfs: not found"),
-            FsError::AlreadyExists => f.write_str("bstd::vfs: already exists"),
-            FsError::NotADirectory => f.write_str("bstd::vfs: not a directory"),
-            FsError::IsADirectory => f.write_str("bstd::vfs: is a directory"),
-            FsError::DirectoryNotEmpty => f.write_str("bstd::vfs: directory not empty"),
-            FsError::ReadOnly => f.write_str("bstd::vfs: read-only filesystem"),
+            FsError::NotFound => f.write_str("vfs: not found"),
+            FsError::AlreadyExists => f.write_str("vfs: already exists"),
+            FsError::NotADirectory => f.write_str("vfs: not a directory"),
+            FsError::IsADirectory => f.write_str("vfs: is a directory"),
+            FsError::DirectoryNotEmpty => f.write_str("vfs: directory not empty"),
+            FsError::ReadOnly => f.write_str("vfs: read-only filesystem"),
             FsError::InvalidPath(err) => fmt::Display::fmt(err, f),
-            FsError::InvalidOperation(msg) => write!(f, "bstd::vfs: invalid operation: {msg}"),
-            FsError::OutOfSpace => f.write_str("bstd::vfs: out of space"),
-            FsError::FileTooLarge => f.write_str("bstd::vfs: file too large"),
-            FsError::Corrupt(msg) => write!(f, "bstd::vfs: corrupt filesystem: {msg}"),
-            FsError::Io(msg) => write!(f, "bstd::vfs: I/O error: {msg}"),
+            FsError::InvalidOperation(msg) => write!(f, "vfs: invalid operation: {msg}"),
+            FsError::OutOfSpace => f.write_str("vfs: out of space"),
+            FsError::FileTooLarge => f.write_str("vfs: file too large"),
+            FsError::Corrupt(msg) => write!(f, "vfs: corrupt filesystem: {msg}"),
+            FsError::Io(msg) => write!(f, "vfs: I/O error: {msg}"),
         }
     }
 }
@@ -881,13 +881,13 @@ impl<F: ReadOnlyFileSystem> FileSystem for ReadOnlyFs<F> {
 }
 
 // ============================================================================
-// OsFs: Capability-Rooted Host OS Filesystem Over `bstd::fs::Dir`
+// OsFs: Capability-Rooted Host OS Filesystem Over `blaze_runtime::fs::Dir`
 // ============================================================================
 
 /// Capability-rooted host OS filesystem backed by [`blaze_runtime::fs::Dir`] and [`blaze_runtime::cx::Cx`].
 ///
 /// Every path is validated via [`VfsPath`] and resolved strictly beneath `dir` through
-/// `bstd::fs`'s driver effects (zero ambient `std::fs::` calls, works identically on macOS,
+/// `blaze_runtime::fs`'s driver effects (zero ambient `std::fs::` calls, works identically on macOS,
 /// Linux, Windows, and `Io::sim`).
 pub struct OsFs {
     dir: Dir<ReadWrite>,
@@ -1069,7 +1069,7 @@ impl ReadOnlyFileSystem for OsFs {
         let reserve = buf.len().saturating_add(4096);
         self.cx
             .scratch(reserve, |scx| {
-                let mut into = Bytes::with_capacity_in(scx.frame(), "bstd::vfs::os_read", buf.len())
+                let mut into = Bytes::with_capacity_in(scx.frame(), "blaze_vfs::os_read", buf.len())
                     .map_err(|s| FsError::Io(format!("{s}")))?;
                 let n = self
                     .dir

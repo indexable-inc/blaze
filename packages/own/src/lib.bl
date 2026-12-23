@@ -164,7 +164,7 @@ pub mod heap4;
 pub mod lists;
 pub mod lz77;
 pub mod make;
-// Text and paths as the host spells them, below bstd: `OsStr`, `HostPath`, `RootedPath`,
+// Text and paths as the host spells them, below the runtime: `OsStr`, `HostPath`, `RootedPath`,
 // and `EnvView`, an environment handed down as pairs.
 pub mod os_str;
 pub mod out_ref;

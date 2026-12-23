@@ -25,7 +25,7 @@ fn cx_run_sleep_over_sim_handler_advances_time_and_reclaims_cleanly() {
         let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
         let before = handler.driver().now();
 
-        let res = cx.run("bstd.time.sleep", &mut handler, sleep(Duration::from_millis(25)));
+        let res = cx.run("time.sleep", &mut handler, sleep(Duration::from_millis(25)));
         assert_eq!(res, Ok(()));
 
         let after = handler.driver().now();

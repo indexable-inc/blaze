@@ -45,7 +45,7 @@
 //! | `f.debug_list().entries(it).finish()`, `debug_set` | `out.debug_list(\|l\| l.entries(it))`, `out.debug_set(..)` |
 //! | `f.debug_map().entries(it).finish()` | `out.debug_map(\|m\| m.entries(it))` |
 //! | `{:?}` of a type borrowing (`struct S<'a> { name: &'a str }`) | `.debug(&s)`: reflection asks no `'static` |
-//! | `println!(..)` | bstd's `out.line_with(cx, \|o\| o.str(..))?` |
+//! | `println!(..)` | the runtime's `out.line_with(cx, \|o\| o.str(..))?` |
 //!
 //! # An error type: `impl Show`, and `Shown` at the border
 //!
