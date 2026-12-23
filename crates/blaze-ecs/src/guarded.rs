@@ -459,14 +459,16 @@ mod guard_tests {
 fn bump_and_arena_drain_each_element_once_in_reverse() -> Result<(), AllocFailure> {
     blaze_own::testing::with_arena(|arena| {
         with alloc = arena.alloc() {
-            let items = cap::Vec::try_from_slice(&[1, 2, 3])?;
             let mut expected = [3, 2, 1].into_iter();
-            arena.bump().drain(items, |item| assert_eq!(expected.next(), Some(item)));
+            arena.bump().drain(cap::Vec::try_from_slice(&[1, 2, 3])?, |item| {
+                assert_eq!(expected.next(), Some(item));
+            });
             assert_eq!(expected.next(), None);
 
-            let items = VecIdx::<u8, u32>::try_from_slice(&[4, 5, 6])?;
             let mut expected = [6, 5, 4].into_iter();
-            arena.drain(items, |item| assert_eq!(expected.next(), Some(item)));
+            arena.drain(VecIdx::<u8, u32>::try_from_slice(&[4, 5, 6])?, |item| {
+                assert_eq!(expected.next(), Some(item));
+            });
             assert_eq!(expected.next(), None);
         }
         Ok(())

@@ -277,15 +277,15 @@ fn prefab_inheritance_chain_override_instantiate_and_query_exclusion() -> Result
 
         let spec_default_guard = guard_in(QuerySpec::new().with_component(hp_id)?, a);
         let spec_default = &spec_default_guard.0;
-        let q0 = w.query_entities(spec_default)?;
+        let q0_guard = guard_in(w.query_entities(spec_default)?, a);
+        let q0 = &q0_guard.0;
         assert_eq!(q0.len(), 0);
-        q0.free();
 
         let spec_with_prefabs_guard = guard_in(QuerySpec::new().with_component(hp_id)?.include_prefabs(true), a);
         let spec_with_prefabs = &spec_with_prefabs_guard.0;
-        let q_pf = w.query_entities(spec_with_prefabs)?;
+        let q_pf_guard = guard_in(w.query_entities(spec_with_prefabs)?, a);
+        let q_pf = &q_pf_guard.0;
         assert_eq!(q_pf.len(), 2);
-        q_pf.free();
 
         let raid_boss = w.instantiate(boss)?;
         assert!(w.has_pair(raid_boss, is_a, boss)?);
@@ -298,9 +298,9 @@ fn prefab_inheritance_chain_override_instantiate_and_query_exclusion() -> Result
         assert_eq!(w.get::<Health>(raid_boss)?, Some(&Health(420)));
         assert_eq!(w.get::<Health>(boss)?, Some(&Health(500)));
 
-        let matched = w.query_entities(spec_default)?;
+        let matched_guard = guard_in(w.query_entities(spec_default)?, a);
+        let matched = &matched_guard.0;
         assert_eq!(matched.as_slice(), &[raid_boss]);
-        matched.free();
         w.verify_invariants()?;
     }
     Ok(())
@@ -376,9 +376,9 @@ fn hierarchy_exclusive_reparent_cycle_cascade_transforms_and_delete_cascade() ->
         assert!(!w.is_alive(sun));
         assert!(!w.is_alive(planet));
         assert!(!w.is_alive(moon));
-        let kids = w.children_of(galaxy)?;
+        let kids_guard = guard_in(w.children_of(galaxy)?, a);
+        let kids = &kids_guard.0;
         assert_eq!(kids.len(), 0);
-        kids.free();
         w.verify_invariants()?;
     }
     Ok(())
@@ -411,17 +411,17 @@ fn symmetric_transitive_relations_and_wildcard_queries() -> Result<(), EcsError>
         let wc = w.wildcard();
         let q_any_ally_guard = guard_in(QuerySpec::new().with_pair(ally, wc)?, a);
         let q_any_ally = &q_any_ally_guard.0;
-        let ally_entities = w.query_entities(q_any_ally)?;
+        let ally_entities_guard = guard_in(w.query_entities(q_any_ally)?, a);
+        let ally_entities = &ally_entities_guard.0;
         assert_eq!(ally_entities.len(), 3);
-        ally_entities.free();
 
         let q_to_alice_guard = guard_in(QuerySpec::new().with_pair(wc, alice)?, a);
         let q_to_alice = &q_to_alice_guard.0;
-        let to_alice = w.query_entities(q_to_alice)?;
+        let to_alice_guard = guard_in(w.query_entities(q_to_alice)?, a);
+        let to_alice = &to_alice_guard.0;
         assert_eq!(to_alice.len(), 2);
         assert!(to_alice.as_slice().contains(&bob));
         assert!(to_alice.as_slice().contains(&carol));
-        to_alice.free();
 
         assert!(w.remove_pair(alice, ally, bob)?);
         assert!(!w.has_pair(alice, ally, bob)?);
@@ -573,9 +573,9 @@ fn sys_integrate_pos<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), 
         let vel_id =
             world.component_id::<Vel>().ok_or(EcsError::UnknownComponent(super::ComponentId(1)))?;
         let spec = QuerySpec::new().with_component(pos_id)?.with_component(vel_id)?;
-        let mut cached = CachedQuery::new(spec);
-        let result = (|| -> Result<(), EcsError> {
-            let tids = world.query_tables(&mut cached)?;
+        {
+            let mut cached = guard_in(CachedQuery::new(spec), alloc);
+            let tids = world.query_tables(&mut cached.0)?;
             for &tid in tids {
                 let tbl = world.table_mut(tid)?;
                 let (positions, velocities) = tbl.columns_1_mut_1_ref::<Pos, Vel>(pos_id, vel_id)?;
@@ -583,10 +583,7 @@ fn sys_integrate_pos<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), 
                     p.integrate(v);
                 }
             }
-            Ok(())
-        })();
-        cached.free();
-        result?;
+        }
         if let Some(log_ent) = world.entity_by_name("Log") {
             if let Some(log) = world.get_mut::<StepLog>(log_ent)? {
                 log.push(2);
@@ -602,9 +599,9 @@ fn sys_regen_health<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), E
             .component_id::<Health>()
             .ok_or(EcsError::UnknownComponent(super::ComponentId(2)))?;
         let spec = QuerySpec::new().with_component(hp_id)?;
-        let mut cached = CachedQuery::new(spec);
-        let result = (|| -> Result<(), EcsError> {
-            let tids = world.query_tables(&mut cached)?;
+        {
+            let mut cached = guard_in(CachedQuery::new(spec), alloc);
+            let tids = world.query_tables(&mut cached.0)?;
             for &tid in tids {
                 let tbl = world.table_mut(tid)?;
                 let hps = tbl.column_mut::<Health>(hp_id)?;
@@ -612,10 +609,7 @@ fn sys_regen_health<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), E
                     h.0 = h.0.strict_add(1);
                 }
             }
-            Ok(())
-        })();
-        cached.free();
-        result?;
+        }
         if let Some(log_ent) = world.entity_by_name("Log") {
             if let Some(log) = world.get_mut::<StepLog>(log_ent)? {
                 log.push(3);
@@ -725,14 +719,14 @@ fn snapshot_tab_is_deterministic_and_complete() -> Result<(), EcsError> {
 
         let snap1_guard = guard_in(w.snapshot_tab()?, a);
         let snap1 = &snap1_guard.0;
-        let snap2 = w.snapshot_tab()?;
+        let snap2_guard = guard_in(w.snapshot_tab()?, a);
+        let snap2 = &snap2_guard.0;
         assert_eq!(snap1.as_str(), snap2.as_str());
         assert!(snap1.as_str().starts_with("# blaze-ecs snapshot\n"));
         assert!(snap1.as_str().contains("0\tPos\t0xcafebabe00000001\ttrue\n"));
         assert!(snap1.as_str().contains("1\tVel\t-\ttrue\n"));
         assert!(snap1.as_str().contains("[Pos, #Prefab]\n"));
         assert!(snap1.as_str().contains("[Pos, Vel, (IsA, Ship)]\n"));
-        snap2.free();
     }
     Ok(())
 }
@@ -754,13 +748,15 @@ struct RefWorld {
     entities: CapFlatMap<Entity, RefEntity>,
 }
 
+impl<'a> blaze_own::DropWith<Alloc<'a>> for RefWorld {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        blaze_own::DropWith::drop_with(self.entities, alloc);
+    }
+}
+
 impl RefWorld {
     fn new() -> Self {
         Self { entities: CapFlatMap::new() }
-    }
-
-    fn free(self) using alloc: Alloc<'_> {
-        self.entities.free();
     }
 
     fn get_inherited_hp(&self, start: Entity) -> Option<Health> {
@@ -875,15 +871,13 @@ impl RefWorld {
 fn run_ecs_model_case(tape: &blaze_sim::Tape, plant_skip_swap_row: bool) -> Result<(), Broke> {
     let a = alloc();
     with alloc = a {
-        let mut world = World::new()
+        let mut world = guard_in(World::new()
             .map_err(|e| Broke::Oracle(
                 blaze_own::text::format(a, format_args!("world init failed: {e}"))
                     .as_str()
                     .into(),
-            ))?;
-        let res = run_ecs_model_body(tape, plant_skip_swap_row, &mut world, a);
-        world.free();
-        res
+            ))?, a);
+        run_ecs_model_body(tape, plant_skip_swap_row, &mut world.0, a)
     }
 }
 
@@ -913,8 +907,10 @@ using alloc: Alloc<'static> {
     let child_of = world.child_of();
     let is_a = world.is_a();
 
-    let mut ref_world = RefWorld::new();
-    let mut history = cap::Vec::<Entity>::new();
+    let mut model = guard_in(RefWorld::new(), a);
+    let ref_world = &mut model.0;
+    let mut seen = guard_in(cap::Vec::<Entity>::new(), a);
+    let history = &mut seen.0;
 
     let steps = usize::try_from(tape.int_in(4..=48, "steps")).unwrap_or(8);
     let mut outcome: Result<(), Broke> = Ok(());
@@ -1293,7 +1289,7 @@ using alloc: Alloc<'static> {
                 break 'outer;
             }
             let parents = match world.targets_of(e, child_of) {
-                Ok(ps) => ps,
+                Ok(ps) => guard_in(ps, a),
                 Err(er) => {
                     outcome = Err(Broke::Oracle(
                         blaze_own::text::format(a, format_args!("targets_of: {er}"))
@@ -1303,17 +1299,13 @@ using alloc: Alloc<'static> {
                     break 'outer;
                 }
             };
-            let too_many = parents.len() > 1;
-            parents.free();
-            if too_many {
+            if parents.0.len() > 1 {
                 outcome = Err(Broke::Oracle("ChildOf exclusivity violated".into()));
                 break 'outer;
             }
         }
     }
 
-    history.free();
-    ref_world.free();
     outcome
 }
 
@@ -1841,9 +1833,9 @@ fn flecs_4_2_dont_fragment_ordered_children_and_traversable_traits() -> Result<(
         w.relate::<DependsRel>(e1, e2)?;
         w.relate::<DependsRel>(e2, e3)?;
         assert!(w.relate::<DependsRel>(e3, e1).is_err(), "Traversable/Acyclic rejects cycle");
-        let chain = w.traverse_up::<DependsRel>(e1)?;
+        let chain_guard = guard_in(w.traverse_up::<DependsRel>(e1)?, a);
+        let chain = &chain_guard.0;
         assert_eq!(chain.as_slice(), &[e2, e3]);
-        chain.free();
 
         w.relate::<crate::ChildOf>(e1, parent)?;
         w.relate::<crate::ChildOf>(e2, parent)?;
@@ -1959,10 +1951,10 @@ fn resolved_slot_iteration_borrows_names_and_preserves_generations() -> Result<(
         let root = Entity::from_parts(1, 1);
         let body = Entity::from_parts(2, 8);
         let title = Entity::from_parts(3, 17);
-        let mut inst_guard = guard_in(
-            super::TreeInstance { root, entities: cap::Vec::new(), slots: CapFlatMap::new() },
-            a,
-        );
+        const fn empty_tree(root: Entity) -> super::TreeInstance {
+            super::TreeInstance { root, entities: cap::Vec::new(), slots: CapFlatMap::new() }
+        }
+        let mut inst_guard = guard_in(empty_tree(root), a);
         let inst = &mut inst_guard.0;
         assert_eq!(inst.slots().len(), 0);
         inst.entities.push(root);
@@ -2360,11 +2352,12 @@ fn flecs_4_2_monitor_data_bearing_pairs_and_relationship_traits() -> Result<(), 
         assert!(w.is_alive(e), "Panic policy must leave holder alive");
 
         // 7. `Any` (`_`) builtin matches any target in a query!
-        let any_spec_guard = guard_in(QuerySpec::new().with_pair(eats, w.any())?, a);
+        let any = w.any();
+        let any_spec_guard = guard_in(QuerySpec::new().with_pair(eats, any)?, a);
         let any_spec = &any_spec_guard.0;
-        let any_hits = w.query_entities(any_spec)?;
+        let any_hits_guard = guard_in(w.query_entities(any_spec)?, a);
+        let any_hits = &any_hits_guard.0;
         assert_eq!(any_hits.as_slice(), &[e]);
-        any_hits.free();
 
         w.verify_invariants()?;
     }
@@ -2465,7 +2458,8 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() -> 
         // `group_by` partitions matching entities into contiguous group slices!
         let g_spec_guard = guard_in(QuerySpec::new().with_component(pos_cid)?.group_by(faction), a);
         let g_spec = &g_spec_guard.0;
-        let grouped = w.query_grouped(g_spec)?;
+        let grouped_guard = guard_in(w.query_grouped(g_spec)?, a);
+        let grouped = &grouped_guard.0;
         assert_eq!(grouped.groups.len(), 2);
         let total_grouped: usize =
             grouped.groups.as_slice().iter().map(|g| grouped.group_entities(g).len()).sum();
@@ -2478,17 +2472,16 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() -> 
                 assert_eq!(grouped.group_entities(group), &[e1, e3]);
             }
         }
-        grouped.free();
 
         // `order_by` sorts deterministically by Pos.x ascending: e2(10), e3(20), e1(30)!
         let o_spec_guard = guard_in(QuerySpec::new().with_component(pos_cid)?, a);
         let o_spec = &o_spec_guard.0;
-        let ordered = w
+        let ordered_guard = guard_in(w
             .query_ordered_by(o_spec, |world, ent| {
                 world.get::<Pos>(ent).ok().flatten().map_or(i32::MAX, |p| p.x)
-            })?;
+            })?, a);
+        let ordered = &ordered_guard.0;
         assert_eq!(ordered.as_slice(), &[e2, e3, e1]);
-        ordered.free();
 
         // Full deterministic binary snapshot SAVE -> RESTORE into a brand-new World!
         let bytes1_guard = guard_in(w.save_snapshot()?, a);
@@ -2572,13 +2565,14 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
     blaze_sim::check(config, |tape| {
         let a = alloc();
         with alloc = a {
-            let mut w = World::new()
+            let mut world = guard_in(World::new()
                 .map_err(|e| Broke::Oracle(
                     blaze_own::text::format(a, format_args!("init: {e}"))
                         .as_str()
                         .into(),
-                ))?;
-            let setup = (|| -> Result<(), Broke> {
+                ))?, a);
+            let w = &mut world.0;
+            {
                 w.register_copy::<Pos>()
                     .map_err(|e| Broke::Oracle(
                         blaze_own::text::format(a, format_args!("Pos: {e}"))
@@ -2597,14 +2591,10 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                             .as_str()
                             .into(),
                     ))?;
-                Ok(())
-            })();
-            if let Err(e) = setup {
-                w.free();
-                return Err(e);
             }
 
-            let mut ents = cap::Vec::<Entity>::new();
+            let mut entities = guard_in(cap::Vec::<Entity>::new(), a);
+            let ents = &mut entities.0;
             let steps = usize::try_from(tape.int_in(8..=40, "steps")).unwrap_or(16);
             let mut res: Result<(), Broke> = Ok(());
 
@@ -2760,8 +2750,6 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                     ));
                 }
             }
-            ents.free();
-            w.free();
             res
         }
     });
