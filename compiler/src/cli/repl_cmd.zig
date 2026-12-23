@@ -15,6 +15,7 @@ const help =
     \\behavior  behavior.question  behavior.question = ask
     \\project.check().where(.code == "E0507")
     \\project.check().fix()  project.fix("job.rs:12", "a")
+    \\project.rename("crate::old", "new")  append .write() to apply a private function rename
     \\project.build()  project.test()  project.sig("path")
     \\PACKAGE::FUNCTION()  PACKAGE  commands().where(.name == "demo::read")
     \\call PACKAGE.FUNCTION [arguments]

@@ -225,10 +225,12 @@ pub fn main(init: std.process.Init) !u8 {
         };
         return error.UnknownEntry;
     }
-    if (args.len != 4) return error.Usage;
+    const keep_bounds = args.len == 5 and std.mem.eql(u8, args[4], "--keep-bounds");
+    if (args.len != 4 and !keep_bounds) return error.Usage;
     _ = try std.SemanticVersion.parse(args[3]);
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(a, "//! Written by sources.zig.\n");
+    try text.print(a, "pub const keep_bounds = {};\n", .{keep_bounds});
     try text.print(a, "pub const version = \"{s}\";\n", .{args[3]});
     const packages = try std.fs.path.resolve(a, &.{ args[1], "../../packages" });
     try @import("catalog.zig").emit(a, init.io, packages, &text);
@@ -250,7 +252,9 @@ pub fn main(init: std.process.Init) !u8 {
         std.mem.sortUnstable(S, names.keys(), {}, less);
         for (names.keys()) |name| try text.print(a, " {s},", .{name});
         try text.appendSlice(a, " };\n");
-        try text.print(a, "pub const {s}: [32]u8 = .{any};\n", .{ e.name, d });
+        // A differential build must never read or supply an optimized graph or object.
+        const key = if (keep_bounds) hash(&("keep-bounds".* ++ d)) else d;
+        try text.print(a, "pub const {s}: [32]u8 = .{any};\n", .{ e.name, key });
     }
     const revision = try digest(&tree, .{ .name = "compiler", .writer = "main.zig", .apart = &.{} }) orelse return 1;
     try text.print(a, "pub const revision = \"{x}\";\n", .{&revision});

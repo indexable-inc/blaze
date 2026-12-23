@@ -72,7 +72,14 @@ pub fn real() -> Real {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::real;
+    use super::{c_char, c_int, c_void, real};
+
+    // Darwin errno.h, sys/mman.h and dlfcn.h.
+    unsafe extern "C" {
+        fn __error() -> *mut c_int;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
 
     #[test]
     fn the_real_entries_are_libsystems() {
@@ -82,21 +89,22 @@ mod tests {
         // Both lookups use RTLD_DEFAULT and the same static NUL-terminated name.
         unsafe {
             let cell = (real.errno)();
-            assert_eq!(cell, libc::__error());
+            assert_eq!(cell, __error());
             let page = (real.mmap)(
                 core::ptr::null_mut(),
                 16384,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
+                1 | 2, // PROT_READ | PROT_WRITE
+                2 | 0x1000, // MAP_PRIVATE | MAP_ANON
                 -1,
                 0,
             );
-            assert_ne!(page, libc::MAP_FAILED);
-            let protected = (real.mprotect)(page, 16384, libc::PROT_READ);
-            assert_eq!(libc::munmap(page, 16384), 0);
+            assert_ne!(page.addr(), usize::MAX); // MAP_FAILED
+            let protected = (real.mprotect)(page, 16384, 1);
+            assert_eq!(munmap(page, 16384), 0);
             assert_eq!(protected, 0);
             let found = (real.dlsym)(real.default_handle, c"getpid".as_ptr());
-            assert_eq!(found, libc::dlsym(libc::RTLD_DEFAULT, c"getpid".as_ptr()));
+            let default_handle = core::ptr::without_provenance_mut(usize::MAX - 1); // RTLD_DEFAULT
+            assert_eq!(found, dlsym(default_handle, c"getpid".as_ptr()));
         }
     }
 }

@@ -4,11 +4,11 @@
 use crate::{Error, Item, Machine, Row, plan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action<'a> {
-    Stop(Item<'a>),
-    Remove(Item<'a>),
-    Put(Item<'a>),
-    Start(Item<'a>),
+pub type Action<'a> {
+    Stop(Item<'a>) |
+    Remove(Item<'a>) |
+    Put(Item<'a>) |
+    Start(Item<'a>)
 }
 
 /// Ensure the requested state, including when the previous call succeeded
@@ -19,18 +19,18 @@ pub trait Apply<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Failure<'a, E> {
-    Invalid(Error<'a>),
-    Pending,
-    NoPrevious,
-    Effect(E),
+pub type Failure<'a, E> {
+    Invalid(Error<'a>) |
+    Pending |
+    NoPrevious |
+    Effect(E)
 }
 
-pub struct Generations<'m, 'a: 'm, const N: usize, const KEEP: usize> {
+pub type Generations<'m, 'a: 'm, const N: usize, const KEEP: usize>(
     current: &'m Machine<'a, N>,
     pending: Option<&'m Machine<'a, N>>,
     previous: [Option<&'m Machine<'a, N>>; KEEP],
-}
+)
 
 impl<'m, 'a: 'm, const N: usize, const KEEP: usize> Generations<'m, 'a, N, KEEP> {
     pub fn new(current: &'m Machine<'a, N>) -> Result<Self, Error<'a>> {
@@ -89,7 +89,7 @@ impl<'m, 'a: 'm, const N: usize, const KEEP: usize> Generations<'m, 'a, N, KEEP>
         }
         let mut older = Some(self.current);
         for slot in &mut self.previous {
-            core::mem::swap(slot, &mut older);
+            core::mem::swap(mut slot, &mut older);
         }
         self.current = target;
         self.pending = None;

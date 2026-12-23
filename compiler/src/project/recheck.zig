@@ -77,7 +77,7 @@ pub fn run(a: A, fault: check.Fault, edits: []const check.Edit, original: ?*cons
     return trial(a, c, edits, original);
 }
 
-fn trial(a: A, c: *const Crate, edits: []const check.Edit, original: ?*const session.Database) !check.Report {
+pub fn trial(a: A, c: *const Crate, edits: []const check.Edit, original: ?*const session.Database) !check.Report {
     const index = @backingInt(c.options.id);
     const crates: []const *const Crate = if (original) |db| db.crates.unkept else &.{};
     if (index > crates.len) return error.InvalidCrateOrder;

@@ -148,6 +148,8 @@ fn inBounds(f: *const F, loop: Loop, index: u32, len: u32) bool {
 }
 
 fn checkedTarget(f: *const F, loop: Loop, branch: ssa.Inst) ?u32 {
+    const root = @import("root");
+    if (@hasDecl(root, "keep_bounds") and root.keep_bounds) return null;
     if (branch.op != .branch or branch.aux == branch.rhs) return null;
     const test_op = f.insts.get(branch.lhs);
     // Exact unsigned trips include the final update in the no-wrap proof.

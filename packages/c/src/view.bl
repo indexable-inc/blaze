@@ -249,17 +249,21 @@ impl<'b> DeclsView<'b> {
                 return Err(bad(Table::Records, k, "invalid size, alignment or packing"));
             }
             for (j, unit) in units.iter().enumerate() {
+                let index = at(row.units_start).checked_add(j)
+                    .ok_or_else(|| bad(Table::Records, k, "column index overflow"))?;
                 if u64::from(unit.offset) + u64::from(unit.size) > row.size {
-                    return Err(bad(Table::Units, at(row.units_start) + j, "a storage unit past the record"));
+                    return Err(bad(Table::Units, index, "a storage unit past the record"));
                 }
             }
             for (j, field) in fields.iter().enumerate() {
+                let index = at(row.fields_start).checked_add(j)
+                    .ok_or_else(|| bad(Table::Records, k, "column index overflow"))?;
                 let unit_ok = match field.bitfield {
                     0 => {
                         let field_ty = TypeRow::resolved(self.types, self.typedefs, crate::TypeId(field.ty))
                             .map_err(|error| ViewError::TypeResolution {
                                 table: Table::Fields,
-                                row: at(row.fields_start) + j,
+                                row: index,
                                 error,
                             })?;
                         field.unit == NONE && field.width == 0
@@ -271,12 +275,14 @@ impl<'b> DeclsView<'b> {
                     _ => false,
                 };
                 if !opt_name(field.name) || !ty(field.ty) || !unit_ok {
-                    return Err(bad(Table::Fields, at(row.fields_start) + j, "invalid name, type or field layout"));
+                    return Err(bad(Table::Fields, index, "invalid name, type or field layout"));
                 }
             }
             for (j, base) in bases.iter().enumerate() {
+                let index = at(row.bases_start).checked_add(j)
+                    .ok_or_else(|| bad(Table::Records, k, "column index overflow"))?;
                 if at(base.record) >= self.records.len() || base.flags > 1 {
-                    return Err(bad(Table::Bases, at(row.bases_start) + j, "a base out of range"));
+                    return Err(bad(Table::Bases, index, "a base out of range"));
                 }
             }
         }

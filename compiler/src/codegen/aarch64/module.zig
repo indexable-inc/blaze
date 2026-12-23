@@ -51,6 +51,11 @@ const FnCompiled = struct {
         unwind: ?saved.Frame,
         frame: u32,
         mask: u32,
+
+        pub fn rebind(x: Saved, f: *const ssa.Function) bool {
+            for (x.calls) |*p| if (!p.rebind(f)) return false;
+            return true;
+        }
     };
 
     pub fn save(r: *const FnCompiled, size: u32) Saved {

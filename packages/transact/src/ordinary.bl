@@ -1,8 +1,8 @@
 #[derive(Clone, Copy)]
-struct Bank<'a> { accounts: crate::Map<'a,u64,u64> }
+type Bank<'a>(accounts: crate::Map<'a,u64,u64>)
 
 #[derive(Debug, PartialEq, Eq)]
-enum Problem { Missing(u64), Funds(u64), Overflow, Allocation(own::AllocFailure) }
+type Problem { Missing(u64) | Funds(u64) | Overflow | Allocation(own::AllocFailure) }
 
 impl From<own::AllocFailure> for Problem {
     fn from(move e: own::AllocFailure) -> Self { Self::Allocation(e) }
@@ -46,17 +46,21 @@ fn bank() {
         assert_eq!(bank.read().accounts.get(1), Some(1));
         bank.undo(1).unwrap();
         assert_eq!(bank.read().accounts.get(1), Some(7));
+        assert_eq!(bank.at(0).unwrap().accounts.get(1), Some(10));
+        assert_eq!(bank.at(2).unwrap().accounts.get(1), Some(1));
+        assert_eq!(bank.at(3).unwrap().accounts.get(1), Some(7));
+        assert!(bank.at(4).is_none());
     });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Task { id: u64, priority: u64, owner: Option<u64> }
+type Task(id: u64, priority: u64, owner: Option<u64>)
 
 #[derive(Clone, Copy)]
-struct Board<'a> { tasks: crate::Map<'a,u64,Task> }
+type Board<'a>(tasks: crate::Map<'a,u64,Task>)
 
 #[derive(Debug)]
-enum Refusal { NothingToDo, Allocation(own::AllocFailure) }
+type Refusal { NothingToDo | Allocation(own::AllocFailure) }
 
 fn take(board: &mut Board<'_>, agent: u64) -> Result<Task,Refusal> {
     let mut t = board.tasks.values().filter(|t| t.owner.is_none())
@@ -106,7 +110,7 @@ fn independent_names_and_failed_parts() {
 }
 
 #[derive(Clone, Copy)]
-struct Shared<'a> {
+type Shared<'a>(
     hits: converge::Counter<'a>,
     log: converge::Log<'a,u64>,
     seen: converge::Grow<'a,u64>,
@@ -114,7 +118,7 @@ struct Shared<'a> {
     title: converge::Text<'a>,
     last: converge::Latest<u64>,
     groups: converge::Map<'a,u64,converge::Counter<'a>>,
-}
+)
 
 #[test]
 fn merge_values_are_ordinary_fields() {

@@ -70,15 +70,13 @@ pub const DEAD: u8 = 0x80;
 /// it; it is part of `intern`'s image layout, so it never changes.
 #[inline]
 pub fn tag(hash: u64) -> u8 {
-    // `hash >> 57` is seven bits: it fits a `u8`.
-    0x80 | (hash >> 57).narrow_or_stop::<u8>()
+    0x80 | (hash.to_be_bytes()[0] >> 1)
 }
 
 /// [`tag`] with 0 folded into 1, so no key's tag is [`DEAD`]: for tables that remove keys.
 #[inline]
 pub fn live_tag(hash: u64) -> u8 {
-    // `hash >> 57` is seven bits: it fits a `u8`.
-    0x80 | (hash >> 57).narrow_or_stop::<u8>().max(1)
+    tag(hash).max(DEAD | 1)
 }
 
 /// A group's control word: byte `i` (from the least significant) is slot `i`'s tag, [`EMPTY`]

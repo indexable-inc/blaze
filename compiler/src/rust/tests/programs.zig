@@ -714,6 +714,15 @@ test "rust.code x86 archive refuses overflow before writing any byte of a field"
     }
 }
 
+test "rust.calls labels check a function and a method without changing the receiver or order" {
+    try expectSourceIn(.blaze2027,
+        \\struct Score { value: i32 }
+        \\impl Score { fn add(self, r#for: i32) -> i32 { self.value + r#for } }
+        \\fn points(base: i32, bonus: i32) -> i32 { base + bonus }
+        \\fn f() -> i32 { Score { value: 30 }.add(for: points(4, bonus: 3)) }
+    , 37);
+}
+
 test "rust.ext_named direct record arguments fill declaration constants" {
     try expectSourceIn(.blaze,
         \\const BASE: i32 = 21;
@@ -786,8 +795,8 @@ test "rust.ext_named record update inherits fields from a single base" {
 
 test "rust.ext_named a place supplies nested struct types and defaults" {
     try expectSourceIn(.blaze2027,
-        \\struct Point { x: i32, y: i32 = 2 }
-        \\struct Line { start: Point, end: Point }
+        \\type Point(x: i32, y: i32 = 2)
+        \\type Line(start: Point, end: Point)
         \\fn origin() -> Point { (x: 0) }
         \\fn sum(line: Line) -> i32 { line.start.y + line.end.x }
         \\fn f() -> i32 {
@@ -800,7 +809,7 @@ test "rust.ext_named a place supplies nested struct types and defaults" {
 
 test "rust.ext_named typed constructors and empty records use field defaults" {
     try expectSourceIn(.blaze2027,
-        \\struct Setting { value: i32 = 9 }
+        \\type Setting(value: i32 = 9)
         \\fn f() -> i32 {
         \\    let initial: Setting = ();
         \\    let Setting(value: n) = Setting(value: 4);
@@ -818,4 +827,56 @@ test "rust.ext_named evaluate arguments in source order and fill omitted paramet
         \\    read(a: first)
         \\}
     , 4);
+}
+
+test "rust.ext_named macros build products and choices in Blaze 2027" {
+    try expectSourceIn(.blaze2027,
+        \\macro_rules! make {
+        \\    ($p:ident, $e:ident, $t:ty) => {
+        \\        pub type $p(pub value: $t)
+        \\        pub type $e { Empty | Full($p) }
+        \\    }
+        \\}
+        \\make!(Number, State, i32);
+        \\fn f() -> i32 {
+        \\    match State::Full(Number(value: 37)) {
+        \\        State::Empty => 0,
+        \\        State::Full(n) => n.value,
+        \\    }
+        \\}
+    , 37);
+}
+
+test "rust.mono overlapping task loans carry no atomic reference count" {
+    const program = items ++
+        \\struct Input { word: i32 }
+        \\struct Work<'a> { input: &'a Input }
+        \\fn finish(work: Work<'_>) -> i32 { work.input.word }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main(word: i32, _: *const u8) -> i32 {
+        \\    let input = Input { word };
+        \\    let a = Work { input: &input };
+        \\    let b = Work { input: &input };
+        \\    finish(a) | finish(b)
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{};
+    try compile.single(a, program, null, &product);
+    const view = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
+    try std.testing.expect(view.functions.items.len != 0);
+    for (view.functions.items) |*f| {
+        for (f.insts.items(.op)) |op| {
+            try std.testing.expect(@backingInt(op) < @backingInt(@TypeOf(op).atomic_load) or
+                @backingInt(op) > @backingInt(@TypeOf(op).atomic_fence));
+        }
+    }
+    const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &product.module);
+    try std.testing.expect(image.code_words > 0);
+    for (image.words.items[0..image.code_words]) |word| {
+        // Exclusive and acquire/release accesses, then LSE read-modify-write.
+        try std.testing.expect(word & 0x3f00_0000 != 0x0800_0000);
+        try std.testing.expect(word & 0x3f20_0c00 != 0x3820_0000);
+    }
 }

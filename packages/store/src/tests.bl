@@ -2,7 +2,7 @@
 fn two_roots_share_a_nested_file_across_crashes() {
     let io = blaze_runtime::io::Io::sim(17);
     let cx = io.cx(core::time::Duration::from_secs(60), 8 << 20).unwrap();
-    let parent = blaze_entry::fs::Fs::need(&io).unwrap().open_dir(&cx, &super::path("data").unwrap()).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &super::path("data").unwrap()).unwrap();
     let folder = super::path("images").unwrap();
     let (file, top) = super::with_store(&cx, &parent, &folder, |store| {
         let file = store.put(b"shared")?;
@@ -26,7 +26,8 @@ fn two_roots_share_a_nested_file_across_crashes() {
     super::with_store(&cx, &parent, &folder, |store| {
         assert_eq!(store.root("current")?, Some(top));
         let mut bytes = cx.bytes();
-        let super::Value::Tree(tree) = store.get(&top, &mut bytes)? else { return Err(super::Error::Corrupt) };
+        let stored = store.get(&top, &mut bytes)?;
+        let super::Value::Tree(tree) = stored else { return Err(super::Error::Corrupt) };
         assert_eq!(tree.len(), 2);
         assert_eq!(tree.entry(0, &mut [0; 16])?.name, "dir");
         assert_eq!(tree.child("two")?, Some(file));
@@ -42,7 +43,8 @@ fn two_roots_share_a_nested_file_across_crashes() {
         assert_eq!(store.root("current")?, None);
         assert_eq!(store.root("saved")?, Some(file));
         let mut buf = cx.bytes();
-        let super::Value::File(data) = store.get(&file, &mut buf)? else { return Err(super::Error::Corrupt) };
+        let stored = store.get(&file, &mut buf)?;
+        let super::Value::File(data) = stored else { return Err(super::Error::Corrupt) };
         assert_eq!(data, b"shared");
         store.unpin("saved")?;
         assert_eq!(store.collect()?, 1);
@@ -118,4 +120,32 @@ fn every_write_leaves_a_whole_object_and_a_whole_root() {
     ).unwrap();
     assert_eq!(sweep.moments, 11);
     assert!(sweep.failures().is_empty());
+}
+
+#[test]
+fn forget_rewrites_shared_history_and_backup_then_survives_restart() {
+    let io = blaze_runtime::io::Io::sim(97);
+    let cx = io.cx(core::time::Duration::MAX, 8 << 20).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &super::path("data").unwrap()).unwrap();
+    let folder = super::path("copies").unwrap();
+    let (secret, safe) = super::with_store(&cx, &parent, &folder, |store| {
+        let secret = store.put(b"private")?;
+        let safe = store.put(b"removed")?;
+        let old = store.tree(&[super::Entry { name: "data", child: secret }])?;
+        let head = store.tree(&[super::Entry { name: "parent", child: old }])?;
+        store.pin("main", head)?;
+        store.pin("backup", old)?;
+        store.pin("cache", secret)?;
+        let proof = store.forget(secret, b"removed")?;
+        assert_eq!(proof.rewritten, 3);
+        assert_eq!(proof.removed, 3);
+        Ok((secret, safe))
+    }).unwrap();
+    assert!(io.crash());
+    super::with_store(&cx, &parent, &folder, |store| {
+        assert_eq!(store.root("cache")?, Some(safe));
+        assert_eq!(store.forget(secret, b"removed")?.rewritten, 0);
+        assert!(store.get(&secret, &mut cx.bytes()).is_err());
+        Ok(())
+    }).unwrap();
 }

@@ -106,6 +106,29 @@ pub const Batch = struct {
         return .{ .edits = out, .says = f.name, .adds = f.adds, .leaves = f.leaves };
     }
 
+    pub fn diagnostics(b: *Batch, rows: []const @import("../project/rows.zig").Row) !void {
+        b.ending = .Refused;
+        for (rows) |row| {
+            var fixes: std.ArrayList(e.Fix) = .empty;
+            for (row.fixes) |f| {
+                if (f.outcome != .checks and f.outcome != .then) continue;
+                const edits = try b.a.alloc(e.Edit, f.edits.len);
+                for (edits, f.edits) |*dest, edit| {
+                    var at = place(b.id, edit.original, edit.start, edit.end);
+                    at.source = .{ .File = edit.file };
+                    dest.* = .{ .at = at, .new = edit.text };
+                }
+                try fixes.append(b.a, .{ .edits = edits, .says = f.name, .adds = f.adds, .leaves = f.leaves });
+            }
+            try b.add(.{ .Problem = .{
+                .at = .{ .source = .{ .File = row.file }, .line = @intCast(row.line), .start = 0, .end = 0 },
+                .message = row.message,
+                .code = row.code,
+                .fixes = fixes.items,
+            } });
+        }
+    }
+
     pub fn refused(b: *Batch, compiler: *const live.Session, faults: []const live.Fault, plan: behavior.Plan, rows: []const @import("../project/rows.zig").Row) !void {
         b.ending = .Refused;
         try b.edited(plan.did.items);

@@ -74,7 +74,98 @@ pub const Root = struct {
     },
 };
 
+/// A function item can cross sessions without carrying an address or a local Def.
+pub const FunctionRef = struct {
+    path: S,
+    digest: S,
+
+    fn resolve(ref: FunctionRef, queue: *Queue) !Def {
+        const root = queue.root orelse return error.InvalidRoot;
+        const q = queue.q;
+        var parts = std.mem.splitSequence(u8, ref.path, "::");
+        if (!std.mem.eql(u8, parts.first(), root.options.name)) return error.InvalidRoot;
+        var scope = root.table.root;
+        while (parts.next()) |name| {
+            const last = parts.peek() == null;
+            const found = root.table.lookup(scope, if (last) .values else .types, try root.intern(name)) orelse return error.MissingRoot;
+            if (found != .def or found.def.owner() != root.options.id or q.parent(found.def) != scope) return error.InvalidRoot;
+            scope = found.def;
+            if (!last and q.kind(scope) != .module) return error.InvalidRoot;
+        }
+        if (q.kind(scope) != .fn_) return error.InvalidRoot;
+        if (try @import("../items/entry.zig").refusal(q, scope, root.options.id)) |why| {
+            queue.out.fault = why;
+            return error.InvalidMain;
+        }
+        const sig = queue.ts.get((try q.signature(scope)).sig).sig;
+        if (queue.ts.items(sig.tys)[0].term() != T.unit) return error.InvalidRootType;
+        if (!std.mem.eql(u8, ref.digest, &try @import("quote.zig").functionDigest(queue, scope))) {
+            queue.out.fault = "The function changed. Compile again with a fresh reference.";
+            return error.InvalidRoot;
+        }
+        return scope;
+    }
+};
+
+/// Ask about one source instance in the root crate. Instruction numbers
+/// in the answer index lines, before any loop or layout rewrites.
+pub const OrderQuery = struct {
+    function: ssa.FnId,
+    file: S,
+    left: u32,
+    right: u32,
+    lines: []const u32 = &.{},
+    /// The instance as it was lowered, for `ir/opt/effects.zig` to answer from. Null when the
+    /// source has no such instance. This file must not reach the optimizer, or each edit of a
+    /// pass would empty the caches.
+    traced: ?ssa.Function = null,
+
+    fn line(query: OrderQuery, root: *const names.Crate, origin: hir.Origin) !u32 {
+        const spot = try root.find(origin.place, @backingInt(origin.token)) orelse return 0;
+        return if (std.mem.eql(u8, query.file, spot.file)) spot.line() else 0;
+    }
+
+    fn ask(query: *OrderQuery, queue: *Queue) !void {
+        query.traced = null;
+        query.lines = &.{};
+        const root = queue.root orelse return;
+        const id = query.function;
+        if (id >= queue.jobs.items.len or queue.out.cell != null) return;
+        const job = queue.jobs.items[id];
+        if (!queue.sourced(job.key)) return;
+        const how = queue.howOf(job);
+        if (how.foreign != null and queue.ids.get(job.key).?.signature.get(queue.ts).flags.variadic) return;
+        const body = queue.workOf(id).body orelse return;
+        if (body.owner.crate != @backingInt(root.options.id)) return;
+        const a = queue.a;
+        const statements = try a.alloc(u32, body.statements.len);
+        defer a.free(statements);
+        const terms = try a.alloc(u32, body.blocks.len);
+        defer a.free(terms);
+        // Stored graphs retain terminator origins but omit statement locations.
+        @memset(statements, 0);
+        if (body.statement_origins.len == statements.len) {
+            for (statements, body.statement_origins) |*dest, origin| dest.* = try query.line(root, origin);
+        }
+        for (terms, body.blocks) |*dest, block| dest.* = try query.line(root, block.origin);
+        // Trace a separate lowering so that store packing and generated
+        // code are identical with and without the diagnostic.
+        var map: ssa.SsaBuilder.Lines = .{};
+        defer map.deinit(a);
+        var f = try code.lowerLocated(a, queue.ts, body, queue.options(id), .{
+            .statements = statements,
+            .terminators = terms,
+            .out = &map,
+        });
+        errdefer f.deinit(a);
+        query.lines = try map.dense.toOwnedSlice(a);
+        query.traced = f;
+    }
+};
+
 pub const Product = struct {
+    function: ?FunctionRef = null,
+    order: ?*OrderQuery = null,
     cell: ?*@import("cell.zig").Cell = null,
     roots: []const Root = &.{},
     /// Makes every instance that the library shares once more, and refuses the program at a difference.
@@ -2096,6 +2187,7 @@ pub const Queue = struct {
             self.out.module.functions.items[j] = lowered;
         }
         timer.lap("mono emit");
+        if (self.out.order) |query| try query.ask(self);
         for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);
             try @import("slice_iteration.zig").lower(self, f);
@@ -2288,13 +2380,13 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     var wrap = false;
     {
         // `items/entry.zig` says why, where the crate was checked.
-        const d = if (root.harness != Def.none) root.harness else try @import("../items/entry.zig").find(&q, root) orelse return error.MissingMain;
+        const d = if (out.function) |ref| try ref.resolve(&queue) else if (root.harness != Def.none) root.harness else try @import("../items/entry.zig").find(&q, root) orelse return error.MissingMain;
         if ((try q.generics(d)).count() != 0) return error.GenericMain;
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
 
         const params = queue.ts.items(sig.tys);
         if (sig.flags.variadic) return error.GapMainAbi;
-        if (root.harness == Def.none and has(&q, root.table.root, .no_main)) {
+        if (out.function == null and root.harness == Def.none and has(&q, root.table.root, .no_main)) {
             // The C runtime passes the arguments in any case.
             const plain = switch (params.len) {
                 1 => true,

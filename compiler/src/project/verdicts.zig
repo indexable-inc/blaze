@@ -228,19 +228,17 @@ fn exact(a: A, plan: *const session.Plan, all: []const Key, at: At) ![]const Key
 
 /// Says that the verdict on this crate is under the key of `exact`.
 fn placedKey(key: Key) Key {
-    var h = Blake3.init(.{});
-    h.update("checked by place 1");
-    h.update(&sources.verdicts);
-    h.update(&key);
-    var out: Key = undefined;
-    h.final(&out);
-    return out;
+    return verdictKey("checked by place 1", key);
 }
 
 /// `keys` name what is checked, and this who checked it: that is more than what the library is made with.
 pub fn checkedKey(key: Key) Key {
+    return verdictKey("checked crate 3", key);
+}
+
+fn verdictKey(domain: []const u8, key: Key) Key {
     var h = Blake3.init(.{});
-    h.update("checked crate 3");
+    h.update(domain);
     h.update(&sources.verdicts);
     h.update(&key);
     var out: Key = undefined;

@@ -248,7 +248,6 @@ pub fn record<V>(body: impl FnOnce() -> V) -> Run<V> using recorder: &Recorder {
 
 /// Preserve the answer prefix even when the test body panics. The panic
 /// belongs to the returned value and never enters the recording.
-#[cfg(any(test, feature = "testing"))]
 pub fn record_test<V>(body: impl FnOnce() -> V) -> Run<Result<V, crate::test::Caught>>
 using recorder: &Recorder {
     record(|| crate::test::catch(body))
@@ -381,7 +380,6 @@ impl Stream {
 /// One cooperative scheduler turn. Bit i means that task i can advance one
 /// step. Record even the empty set so a new runnable task at termination
 /// changes the question. The tape is only consulted during capture.
-#[cfg(any(test, feature = "testing"))]
 impl Boundary<blaze_sim::Tape> {
     pub fn turn(&self, ready: u64) -> Option<u32> {
         self.intercept("scheduler::turn", (ready,), |tape, (mut tasks,)| {

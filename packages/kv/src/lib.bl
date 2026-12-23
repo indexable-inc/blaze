@@ -8,7 +8,7 @@
 //! Rights are the directory's: a `Kv<ReadOnly>` gets and lists, a `Kv<ReadWrite>` also puts
 //! and deletes, and [`Kv::read_only`] narrows.
 //!
-//! **Durability is said at every put and delete**, as for files ([`blaze_entry::fs`]): each has an
+//! **Durability is said at every put and delete**, as for files ([`blaze_file_system`]): each has an
 //! `_unsynced` form that never waits for the device, a `_synced` form that does, and a form
 //! that takes a [`Durable`] and picks one at run time. There is no default.
 //!
@@ -86,7 +86,7 @@ use blaze_own::{FixedString, Vec};
 use blaze_stop::Stopped;
 use blaze_path::Path;
 use blaze_runtime::{cx::Cx, mem::Bytes};
-use blaze_entry::fs::{Content, Dir, Durable, FsError, FsKind, ReadOnly, ReadWrite, Rights, Unsynced};
+use blaze_file_system::{Content, Dir, Durable, FsError, FsKind, ReadOnly, ReadWrite, Rights, Unsynced};
 
 /// The most bytes in a key.
 pub const KEY_MOST: usize = 128;
@@ -348,21 +348,21 @@ impl<#[blaze::linear] P: Rights> Kv<P> {
     /// Every key of the store, sorted, in `frame`. A file beneath the directory that is no
     /// key's (in a directory of its own, or with a name no [`Key`] has) is not the store's
     /// and is not listed. A key is one part of a path, so the store's own folder is listed one
-    /// level ([`blaze_entry::fs::Dir::own_entries_if_there`]), never at depth: a folder beneath it is skipped
+    /// level ([`blaze_file_system::Dir::own_entries_if_there`]), never at depth: a folder beneath it is skipped
     /// unread.
     pub fn list<'a>(&self, cx: &Cx, frame: &'a Frame) -> Result<Vec<Key, &'a Frame>, KvError> {
         let listed = self.dir.own_entries_if_there(cx).map_err(|error| Self::refuse(KvOp::List, None, error))?;
         let mut keys = Vec::new_in(frame);
         let Some(entries) = listed else { return Ok(keys) };
         for (name, kind) in entries.iter() {
-            if kind == blaze_entry::fs::EntryKind::Dir {
+            if kind == blaze_file_system::EntryKind::Dir {
                 continue;
             }
             let Ok(key) = Key::new(name) else { continue };
             keys.try_reserve(1).map_err(|_| {
                 let stopped = Stopped::OutOfMemory { arena: "blaze_kv list", asked: size_of::<Key>() };
                 // clone: an error's name of the store's directory, a refcount.
-                let under = FsError { op: blaze_entry::fs::FsOp::List, path: self.dir.name().clone(), kind: FsKind::Stopped(stopped) };
+                let under = FsError { op: blaze_file_system::FsOp::List, path: self.dir.name().clone(), kind: FsKind::Stopped(stopped) };
                 Self::refuse(KvOp::List, None, under)
             })?;
             keys.push(key);

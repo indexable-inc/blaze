@@ -16,13 +16,18 @@ const Sink = struct {
     types: @import("../../types/ty.zig").Types,
     drops: *const ends.Table,
     non_null: ?Def,
+    pool: *const code.constants.Pool,
+    vtables: *const @import("../../code/virtual.zig").Registry,
     edges: std.ArrayList(u32) = .empty,
     // Taking an address constrains its target without making it a call edge.
     pure: std.ArrayList(u32) = .empty,
     jobs: u32,
     bits: row.Row = 0,
+    /// Whether to list what `body` makes pointers and objects of. A record has it in its needs.
+    hands: bool = true,
+    records: *const code.records_api.Table,
     fn of(queue: anytype) Sink {
-        return .{ .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .jobs = @intCast(queue.jobs.items.len) };
+        return .{ .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .pool = &queue.pool, .vtables = &queue.dispatch.vtables, .records = &queue.records, .jobs = @intCast(queue.jobs.items.len) };
     }
     fn body(self: *Sink, queue: anytype, i: usize) !void {
         const work = queue.workOf(i);
@@ -34,7 +39,7 @@ const Sink = struct {
                 if (rule == .code_run) self.bits |= try @import("reach.zig").instanceRow(queue, f.def, f.args);
             }
         }
-        try @import("../../flow/effects.zig").scan(self.a, work.body.?, self);
+        try flow.scan(self.a, work.body.?, self);
         const hooks = work.assertions orelse return;
         var it = hooks.valueIterator();
         while (it.next()) |key| {
@@ -72,10 +77,67 @@ const Sink = struct {
     fn purePointer(self: *Sink, t: @import("../../types/ty.zig").Ty) bool {
         return self.types.tag(t) == .fn_ptr and self.types.field(self.types.field(t, .fn_ptr, .sig), .sig, .flags).pure;
     }
-    pub fn reify(self: *Sink, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) !void {
-        if (!self.purePointer(c.ty)) return;
-        const key = try g.operandType(self.types, b.locals, b.projections, c.value);
-        try self.requirePure(key);
+    /// Whoever makes a pointer or an object answers for all that a call through it can do.
+    pub fn cast(self: *Sink, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) !void {
+        switch (c.kind) {
+            .reify_fn, .unsize, .transmute => {},
+            else => return,
+        }
+        const from = try g.operandType(self.types, b.locals, b.projections, c.value);
+        switch (c.kind) {
+            .reify_fn => {
+                if (self.purePointer(c.ty)) try self.requirePure(from);
+                if (self.hands) try self.hand(from);
+            },
+            .unsize => if (self.hands) {
+                const places = @import("../../code/places.zig");
+                const ends_ = try code.records_api.unsized(self.types, self.records, try places.pointee(self.types, from), try places.pointee(self.types, c.ty));
+                if (self.types.tag(ends_.to) == .dynamic and self.types.tag(ends_.from) != .dynamic) try self.object(.{ .source = ends_.from, .interface = ends_.to });
+            },
+            // Bits that were no function before: nobody made this one.
+            .transmute => if (!flow.hides(self.types, from) and flow.hides(self.types, c.ty)) self.unknown(),
+            else => unreachable,
+        }
+    }
+    fn hand(self: *Sink, key: @import("../../types/ty.zig").Ty) !void {
+        const target = self.ids.get(key) orelse return self.unknown();
+        try self.edges.append(self.a, if (target.symbol() != null) self.jobs + target.id else target.id);
+    }
+    fn object(self: *Sink, key: @import("../../code/virtual.zig").Key) !void {
+        const table = self.vtables.tables.get(key) orelse return self.unknown();
+        for (table.entries) |entry| try self.hand(entry);
+    }
+    pub fn constant(self: *Sink, k: g.Constant) !void {
+        if (!self.hands) return;
+        switch (k.value) {
+            .static => |d| if (self.pool.statics.get(d)) |id| try self.memory(id),
+            .item, .term => if (try code.constants.find(self.pool, k)) |found| try self.memory(found.image),
+            .zero_sized, .bytes, .assembly => {},
+        }
+    }
+    /// The functions that an image leads to.
+    fn memory(self: *Sink, root: code.constants.ImageId) !void {
+        if (self.pool.image(root).pointers.len == 0 and self.pool.image(root).is == .data) return;
+        var seen: std.array_hash_map.Auto(code.constants.ImageId, void) = .empty;
+        try seen.put(self.a, root, {});
+        var i: usize = 0;
+        while (i < seen.count()) : (i += 1) {
+            const image = self.pool.image(seen.keys()[i]);
+            if (image.function()) |key| {
+                try self.hand(key);
+            } else if (self.pool.view(image)) |view| {
+                try self.object(view.table.key);
+            } else for (image.pointers) |p| try seen.put(self.a, p.target, {});
+        }
+    }
+    /// What the code of a record takes the address of.
+    fn needs(self: *Sink, linked: anytype) !void {
+        for (linked.code.?.needs, linked.numbers) |need, number| switch (need) {
+            .address => try self.edges.append(self.a, number.number),
+            .table => |t| try self.object(.{ .source = t.source, .interface = t.interface }),
+            .static => |s| if (self.pool.statics.get(s.def)) |id| try self.memory(id),
+            else => {},
+        };
     }
     fn requirePure(self: *Sink, key: @import("../../types/ty.zig").Ty) !void {
         const target = self.ids.get(key) orelse return error.GapPureFunctionInstance;
@@ -84,15 +146,62 @@ const Sink = struct {
     pub fn invoke(self: *Sink, b: *const g.Body, invocation: anytype) !void {
         const op = invocation.callee;
         if (self.purePointer(try g.operandType(self.types, b.locals, b.projections, op))) return;
-        try self.call(op);
+        try self.call(if (self.named(b, op)) |key| .{ .constant = .{ .ty = key, .value = .zero_sized } } else op);
+    }
+    /// The function behind a pointer that is a constant: `(const { pick::<T>() })(x)`, as `core` sorts. Null where the
+    /// pointer may come from elsewhere.
+    fn named(self: *const Sink, b: *const g.Body, callee: g.Operand) ?@import("../../types/ty.zig").Ty {
+        var op = callee;
+        // Each step goes to the only assignment of a local. The bound ends a circle, which no value starts.
+        for (0..8) |_| {
+            const place = switch (op) {
+                inline .copy, .move => |p| p,
+                .constant => |k| {
+                    if (k.value != .item) return null;
+                    const value = self.pool.items.get(k.value.item) orelse return null;
+                    const link = self.pool.image(value.image).link(0) orelse return null;
+                    const key = self.pool.image(link).function() orelse return null;
+                    // A record names these by their table.
+                    return if (self.vtables.methods.contains(key)) null else key;
+                },
+            };
+            if (place.path.len != 0) return null;
+            op = only(b, place.local) orelse return null;
+        }
+        return null;
+    }
+    /// What `local` always holds: its only assignment, where nothing else can write to it.
+    fn only(b: *const g.Body, local: g.Local) ?g.Operand {
+        const n = @backingInt(local);
+        if (n != 0 and n <= b.args) return null;
+        var found: ?g.Operand = null;
+        for (b.statements) |st| switch (st) {
+            .assign => |x| {
+                switch (x.value) {
+                    inline .ref, .raw_ref => |r| if (r.place.local == local) return null,
+                    else => {},
+                }
+                if (x.place.local != local) continue;
+                if (found != null or x.place.path.len != 0 or x.value != .use) return null;
+                found = x.value.use;
+            },
+            else => {},
+        };
+        for (b.blocks) |block| switch (block.terminator) {
+            .call => |c| if (c.dest.local == local) return null,
+            .yield => |y| if (y.resume_arg.local == local) return null,
+            else => {},
+        };
+        return found;
     }
     pub fn call(self: *Sink, op: g.Operand) !void {
-        if (op != .constant) return self.unknown();
+        if (op != .constant) return self.seed(.given);
+        if (self.vtables.methods.contains(op.constant.ty)) return self.seed(.given);
         if (self.intrinsics.native(op.constant.ty)) |intrinsic| return switch (intrinsic) {
             .simple => |simple| switch (simple) {
                 .rotate_left, .rotate_right, .caller_location, .pointer_distance, .raw_equal, .value_size, .value_alignment, .vtable_size, .vtable_alignment => {},
                 .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => self.seed(.state),
-                .catch_panic => self.unknown(),
+                .catch_panic => self.seed(.given),
                 .va_arg => {},
                 .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
             },
@@ -132,6 +241,7 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
 /// What the prepared body of job `i` calls and does by itself. An edge past the jobs is a foreign function.
 pub fn own(queue: anytype, i: usize, pure_constants: []const @import("../../types/ty.zig").Ty) !struct { edges: []const u32, pure: []const u32, bits: row.Row } {
     var sink = Sink.of(queue);
+    sink.hands = false;
     try sink.body(queue, i);
     for (pure_constants) |key| try sink.requirePure(key);
     return .{ .edges = sink.edges.items, .pure = sink.pure.items, .bits = sink.bits };
@@ -220,6 +330,9 @@ fn split(queue: anytype, defs: *Definitions, starts: []const usize, edges: []con
 
 const Definitions = @import("own.zig").Definitions;
 const opaque_call: u16 = 1 << 15;
+/// A pointer or an object ran. Whoever made it has what it can do.
+pub const given_call: u16 = 1 << 14;
+const flow = @import("../../flow/effects.zig");
 
 fn externalCaps(queue: anytype, d: Def) !u16 {
     // Match Queue.demand: a compiler intrinsic can name a different C function.
@@ -285,13 +398,14 @@ pub fn check(queue: anytype) !void {
                     const p = linked.numbers[need];
                     try sink.edges.append(a, if (p.foreign) sink.jobs + p.number else p.number);
                 }
+                try sink.needs(linked);
             } else try sink.body(queue, i);
         }
         local[i] = sink.bits;
         if (caps) |bits| {
-            // Sink.unknown writes row.all for indirect calls, also stored by own() in cached bodies.
+            // Sink.unknown writes row.all for what nobody made, also stored by own() in cached bodies.
             // An external declaration's allowed effects are no evidence of its authority.
-            bits[i] = if (made.external != null) try externalCaps(queue, d) else if (sink.bits == row.all) opaque_call else 0;
+            bits[i] = if (made.external != null) try externalCaps(queue, d) else if (sink.bits == row.all) opaque_call else if (sink.bits & row.bit(.given) != 0) given_call else 0;
         }
     }
     for (queue.foreign.items, jobs.len..) |d, i| {
@@ -310,7 +424,7 @@ pub fn check(queue: anytype) !void {
         const image = queue.pool.image(id.*);
         if (image.state == .placed) try sink.requirePure(image.function() orelse return error.GapPureFunctionInstance);
     }
-    // A pointer hides who gave what, so its type speaks of all that a call does.
+    // The type of a pure pointer speaks of all that a call does.
     const pure = try a.alloc(bool, n);
     @memset(pure, false);
     for (sink.pure.items) |target| pure[target] = true;

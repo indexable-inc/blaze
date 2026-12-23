@@ -144,6 +144,28 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     const accepted = record.take(text);
     for (cell.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
     const input = accepted orelse behavior.Choice{ .text = text, .did = &.{} };
+    const imports = @import("import.zig");
+    if (cell.snapshot != null) {
+        if (try imports.declaration(a, input.text)) |binding| {
+            if (record.imports.len >= 256) return error.SessionTooLarge;
+            for (record.imports) |old| if (common.eq(old.alias, binding.alias))
+                return commandResult(cell, .{ .status = 2, .diagnostics_text = "Choose a fresh name for this import.\n" });
+            record.imports = try std.mem.concat(a, imports.Binding, &.{ record.imports, &.{binding} });
+            return commandResult(cell, .{ .status = 0, .snapshot = try record.save(a), .diagnostics_text = "" });
+        }
+        var log: Io.Writer.Allocating = .init(a);
+        const deps = imports.dependencies(a, io, input.text, record.imports, &log.writer) catch |failure| {
+            try log.writer.print("Cannot import source ({t}).\n", .{failure});
+            return commandResult(cell, .{ .status = 2, .diagnostics_text = log.written() });
+        };
+        if (deps) |entries| {
+            var isolated = cell;
+            isolated.options = .{ .build = .{}, .restricted = true, .input = "" };
+            var answer = try respond(Native{ .deps = entries }, a, io, isolated, &record, input);
+            answer.snapshot = try record.save(a);
+            return commandResult(cell, answer);
+        }
+    }
     var hint: S = "";
     const shadowed = if (cell.runtime) |runtime| if (runtime.active) |live| live.compiler.hasBinding(input.text) else false else false;
     if (!shadowed and (record.declarations.len == 0 or std.mem.find(u8, input.text, "::") != null)) {
@@ -458,6 +480,7 @@ test "eval tries two imports together, never runs trials and keeps the original 
     defer arena.deinit();
     const a = arena.allocator();
     // Use the real diagnostic and trial paths with a self-contained crate.
+    // A cell finds a name that only one item has. The older form asks for its import.
     const Driver = struct {
         executions: usize = 0,
         searches: usize = 0,
@@ -468,8 +491,10 @@ test "eval tries two imports together, never runs trials and keeps the original 
         fn check(self: *@This(), alloc: A, _: Io, _: *commands.RunOptions, expr: S, _: bool, w: *Io.Writer, rows: *Rows) !u8 {
             self.checks += 1;
             var front: @import("../rust/session.zig").Session = try .init(alloc, &.{});
-            const padding: [prefix.len]u8 = @splat(' ');
-            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.bl", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = generated_source.edition });
+            // Only what stands after the first line is the person's.
+            var padding: [prefix.len]u8 = undefined;
+            for (prefix, &padding) |c, *x| x.* = if (c == '\n') c else ' ';
+            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.bl", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = .blaze });
             var db = try front.queries(1);
             const report = try @import("../rust/check.zig").program(alloc, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
             try @import("../project/report.zig").diagnose(alloc, w, ".", "cell", report, rows, &db);

@@ -49,15 +49,16 @@
 //! [`crate::Event::dispatch`]. The sites are `static`s the macros write, but constant data: their
 //! one word of state is the site's row in [`PROFILE`]'s table and who records it.
 
-use core::cell::{Cell, RefCell, UnsafeCell};
+use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use blaze_own::{Int as _, SharedAlloc, blaze_int::{Cast, idx}};
 
 use crate::ring::{Emitter, Producer};
-use crate::{Installed, Metadata, Parent, Sink, Value, Values};
+use blaze_atomics::PublishOnce;
+use crate::{Metadata, Parent, Sink, Value, Values};
 
 /// The words of a slot: the stamp and three payload words, 32 bytes.
 pub const SLOT: usize = 4;
@@ -186,9 +187,9 @@ pub enum How {
 /// "The process's profile ring"), capped at compile time and never allocating.
 pub struct Profile {
     /// The rings' config, written once by [`install_rings`].
-    rings: Once<RingConfig>,
+    rings: PublishOnce<RingConfig>,
     /// The entry's sink (the flight recorder), written once by [`crate::install`].
-    pub(crate) entry: Once<&'static dyn Sink>,
+    pub(crate) entry: PublishOnce<&'static dyn Sink>,
     /// The site table: row `id` is the site of that id, row 0 none.
     sites: [AtomicPtr<Site>; MOST_SITES],
     refused_sites: AtomicU64,
@@ -204,8 +205,8 @@ pub struct Profile {
 impl Profile {
     const fn new() -> Profile {
         Profile {
-            rings: Once::new(),
-            entry: Once::new(),
+            rings: PublishOnce::new(),
+            entry: PublishOnce::new(),
             sites: [const { AtomicPtr::new(ptr::null_mut()) }; MOST_SITES],
             refused_sites: AtomicU64::new(0),
             unrecorded: AtomicU64::new(0),
@@ -259,49 +260,6 @@ fn register(site: &'static Site) -> u32 {
     REFUSED
 }
 
-// --- Written once -----------------------------------------------------------------------
-
-/// A value written once, then only read: the entry's sink and the rings' config.
-pub(crate) struct Once<T> {
-    state: AtomicU8,
-    value: UnsafeCell<Option<T>>,
-}
-
-const EMPTY: u8 = 0;
-const WRITING: u8 = 1;
-const READY: u8 = 2;
-
-// SAFETY: written once, by the one `set` that moved `state` from EMPTY to WRITING, and read
-// only after `state` is READY (release, then acquire), so no read races the write.
-// Send permits transfer from the setter to the owner, Sync permits shared reads.
-unsafe impl<T: Send + Sync> Sync for Once<T> {}
-
-impl<T> Once<T> {
-    pub(crate) const fn new() -> Once<T> {
-        Once { state: AtomicU8::new(EMPTY), value: UnsafeCell::new(None) }
-    }
-
-    pub(crate) fn set(&self, value: T) -> Result<(), Installed> {
-        if self.state.compare_exchange(EMPTY, WRITING, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            return Err(Installed);
-        }
-        // SAFETY: this call alone moved the state to WRITING, and no reader reads before READY.
-        unsafe { *self.value.get() = Some(value) };
-        self.state.store(READY, Ordering::Release);
-        Ok(())
-    }
-
-    #[inline(always)]
-    pub(crate) fn get(&self) -> Option<&T> {
-        if self.state.load(Ordering::Acquire) != READY {
-            return None;
-        }
-        // SAFETY: READY was stored after the one write, with release, and read here with acquire;
-        // nothing writes it again.
-        unsafe { (*self.value.get()).as_ref() }
-    }
-}
-
 // --- The rings' config ------------------------------------------------------------------
 
 /// What the program's entry gives [`install_rings`]: every input of the recording path as a
@@ -322,13 +280,12 @@ pub struct RingConfig {
 /// enters the recording path as the entry chose it, never read from anywhere else. `Counter` is
 /// the CPU's counter, the profile ring's own clock (a register read in user space, part of the
 /// allowed static's mechanism, as the ring's stamps are). `Sim` is a simulation's clock, a `fn`
-/// the simulation hands in; it exists only with the `sim-clock` feature (and in this crate's
-/// tests) so a program's tick is one `mrs`/`rdtsc` a read, no branch and no call.
+/// the simulation hands in; it exists only in this crate's tests, so a program's tick is one `mrs`/`rdtsc` a read, no branch and no call.
 #[derive(Clone, Copy)]
 pub enum Clock {
     Counter,
     /// A simulation's clock, a call a read.
-    #[cfg(any(test, feature = "sim-clock"))]
+    #[cfg(test)]
     Sim(fn() -> u64),
 }
 
@@ -337,7 +294,7 @@ impl RingConfig {
     fn tick(&self) -> u64 {
         match self.clock {
             Clock::Counter => counter(),
-            #[cfg(any(test, feature = "sim-clock"))]
+            #[cfg(test)]
             Clock::Sim(clock) => {
                 if Callback::active() {
                     // A callback cannot publish a nested entry or invoke its own clock.
@@ -376,7 +333,7 @@ pub fn install_rings(config: RingConfig) -> Result<(), RingsRefused> {
     if matches!(config.clock, Clock::Counter) && !HAS_COUNTER {
         return Err(RingsRefused::NoCounter);
     }
-    PROFILE.rings.set(config).map_err(|Installed| RingsRefused::Installed)?;
+    PROFILE.rings.set(config).map_err(|_| RingsRefused::Installed)?;
     Ok(())
 }
 

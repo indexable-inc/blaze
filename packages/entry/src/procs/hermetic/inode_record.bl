@@ -243,7 +243,7 @@ pub enum RecordRead {
 }
 
 /// Sans-IO filesystem seam for immutable write-once ELF inode records, implemented in production
-/// by [`DirInodeRecordIo`] over `blaze_entry::fs::Dir<ReadWrite>`.
+/// by [`DirInodeRecordIo`] over `blaze_file_system::Dir<ReadWrite>`.
 pub trait InodeRecordIo {
     /// Reads `key_hex` (64 ASCII hex chars), capping size at `max_bytes` BEFORE allocating.
     fn read_bounded(&self, key_hex: &str, max_bytes: usize) -> Result<RecordRead, Fault>;
@@ -550,16 +550,16 @@ pub fn publish_inode_record_capped(
     Ok(true)
 }
 
-/// Production [`InodeRecordIo`] backed by a caller-provided capability `blaze_entry::fs::Dir<ReadWrite>`
+/// Production [`InodeRecordIo`] backed by a caller-provided capability `blaze_file_system::Dir<ReadWrite>`
 /// (zero ambient paths, zero in-process state — relies purely on the kernel page cache, Rule 51).
 pub struct DirInodeRecordIo<'a> {
-    dir: &'a crate::fs::Dir<crate::fs::ReadWrite>,
+    dir: &'a blaze_file_system::Dir<blaze_file_system::ReadWrite>,
     cx: &'a blaze_runtime::cx::Cx,
 }
 
 impl<'a> DirInodeRecordIo<'a> {
     /// Creates a production on-disk inode record handle over `dir`, bounded by `cx`.
-    pub fn new(dir: &'a crate::fs::Dir<crate::fs::ReadWrite>, cx: &'a blaze_runtime::cx::Cx) -> Self {
+    pub fn new(dir: &'a blaze_file_system::Dir<blaze_file_system::ReadWrite>, cx: &'a blaze_runtime::cx::Cx) -> Self {
         Self { dir, cx }
     }
 
@@ -578,12 +578,12 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
         let sub = self.sub_cx()?;
         let file = match self.dir.open_read(&sub, &rel) {
             Ok(f) => f,
-            Err(e) if e.kind == crate::fs::FsKind::NotFound => return Ok(RecordRead::Absent),
+            Err(e) if e.kind == blaze_file_system::FsKind::NotFound => return Ok(RecordRead::Absent),
             Err(e) => return Err(super::fs_err_to_fault("open elf inode record", e)),
         };
         let len_u64 = match file.len(&sub) {
             Ok(n) => n,
-            Err(e) if e.kind == crate::fs::FsKind::NotFound => return Ok(RecordRead::Absent),
+            Err(e) if e.kind == blaze_file_system::FsKind::NotFound => return Ok(RecordRead::Absent),
             Err(e) => return Err(super::fs_err_to_fault("stat elf inode record", e)),
         };
         let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
@@ -607,7 +607,7 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
             };
             let n = match file.read_into(dst, step_off).wait(&sub) {
                 Ok(n) => n,
-                Err(e) if e.kind == crate::fs::FsKind::NotFound => return Ok(RecordRead::Absent),
+                Err(e) if e.kind == blaze_file_system::FsKind::NotFound => return Ok(RecordRead::Absent),
                 Err(e) => return Err(super::fs_err_to_fault("read elf inode record", e)),
             };
             if n == 0 {
@@ -629,7 +629,7 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
         // `Durable::Yes` flushes the sibling temp file before atomic rename and syncs the
         // directory so even a sudden power cut never leaves a torn record at the final path.
         self.dir
-            .publish(&sub, &rel, crate::fs::Content::bytes(bytes), crate::fs::Durable::Yes)
+            .publish(&sub, &rel, blaze_file_system::Content::bytes(bytes), blaze_file_system::Durable::Yes)
             .map(|_| ())
             .map_err(|e| super::fs_err_to_fault("publish elf inode record", e))
     }
@@ -648,9 +648,9 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
         let first = bytes.get(..mid).unwrap_or(&[]);
         let second = bytes.get(mid..).unwrap_or(&[]);
         let appended = file
-            .append(&sub, first, crate::fs::Durable::No)
-            .and_then(|()| file.append(&sub, second, crate::fs::Durable::No));
-        let closed = file.close(&sub, crate::fs::Durable::No).map(|_| ());
+            .append(&sub, first, blaze_file_system::Durable::No)
+            .and_then(|()| file.append(&sub, second, blaze_file_system::Durable::No));
+        let closed = file.close(&sub, blaze_file_system::Durable::No).map(|_| ());
         appended
             .and(closed)
             .map_err(|e| super::fs_err_to_fault("direct write elf inode record (planted)", e))
@@ -660,13 +660,13 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
         let sub = self.sub_cx()?;
         let entries = match self.dir.own_entries(&sub) {
             Ok(e) => e,
-            Err(e) if e.kind == crate::fs::FsKind::NotFound => return Ok(()),
+            Err(e) if e.kind == blaze_file_system::FsKind::NotFound => return Ok(()),
             Err(e) => return Err(super::fs_err_to_fault("list elf inode records for prune", e)),
         };
         let scan_len = entries.len().min(PRUNE_SCAN_MOST);
         let mut live_count = 0usize;
         for i in 0..scan_len {
-            if entries.kind(i) == crate::fs::EntryKind::File && !entries.name(i).ends_with(".bstd-new") {
+            if entries.kind(i) == blaze_file_system::EntryKind::File && !entries.name(i).ends_with(".bstd-new") {
                 live_count += 1;
             }
         }
@@ -678,7 +678,7 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
         let mut victims: OwnVec<(u64, blaze_path::Path), &blaze_runtime::mem::Frame> =
             OwnVec::with_capacity_in(live_count, self.cx.frame());
         for i in 0..scan_len {
-            if entries.kind(i) != crate::fs::EntryKind::File {
+            if entries.kind(i) != blaze_file_system::EntryKind::File {
                 continue;
             }
             let name = entries.name(i);
@@ -691,7 +691,7 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
             let mtime_ns = match self.dir.stat(&sub, &path) {
                 Ok(Some(meta)) => meta.stamp.modified_ns,
                 Ok(None) => continue,
-                Err(e) if e.kind == crate::fs::FsKind::NotFound => continue,
+                Err(e) if e.kind == blaze_file_system::FsKind::NotFound => continue,
                 Err(_) => 0,
             };
             victims.push((mtime_ns, path));
@@ -699,9 +699,9 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
         victims.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
         let to_remove = live_count.saturating_sub(target);
         for (_, path) in victims.iter().take(to_remove) {
-            match self.dir.remove(&sub, path, crate::fs::Durable::No) {
+            match self.dir.remove(&sub, path, blaze_file_system::Durable::No) {
                 Ok(()) => {}
-                Err(e) if e.kind == crate::fs::FsKind::NotFound => {}
+                Err(e) if e.kind == blaze_file_system::FsKind::NotFound => {}
                 Err(e) => return Err(super::fs_err_to_fault("prune elf inode record", e)),
             }
         }
@@ -746,7 +746,7 @@ mod tests {
         publish_inode_record_capped,
     };
     use blaze_runtime::cx::Cx;
-    use crate::fs::{Content, Durable};
+    use blaze_file_system::{Content, Durable};
     use blaze_runtime::io::Io;
     use blaze_runtime::mem::TASK_FRAME;
     use blaze_path::Path;
@@ -833,7 +833,7 @@ mod tests {
     /// (`blaze_core::sim::Sim`): exercises real `Dir::publish(Durable::Yes)` across power cuts,
     /// sync/write/rename faults, and two racing peer worlds sharing the simulated disk.
     fn dir_io_crash_program(io: &Io, plant: InodeRecordPlant) -> Result<(), Fault> {
-        let root = crate::fs::Fs::need(&io).map_err(|_| Fault::Host { call: "sim fs", code: 5 })?.root();
+        let root = blaze_file_system::Fs::need(&io).map_err(|_| Fault::Host { call: "sim fs", code: 5 })?.root();
         let sub_path = Path::new(ELF_INODE_RECORD_SUBDIR).map_err(|_| Fault::Host { call: "sub path", code: 22 })?;
         let rec_dir = root.subdir(&sub_path);
         let cx = io
@@ -873,8 +873,8 @@ mod tests {
         let cx_b = peer_b
             .cx(Duration::from_secs(30), TASK_FRAME)
             .map_err(|_| Fault::Host { call: "cx b", code: 110 })?;
-        let dir_a = crate::fs::Fs::need(&peer_a).map_err(|_| Fault::Host { call: "fs a", code: 5 })?.root().subdir(&sub_path);
-        let dir_b = crate::fs::Fs::need(&peer_b).map_err(|_| Fault::Host { call: "fs b", code: 5 })?.root().subdir(&sub_path);
+        let dir_a = blaze_file_system::Fs::need(&peer_a).map_err(|_| Fault::Host { call: "fs a", code: 5 })?.root().subdir(&sub_path);
+        let dir_b = blaze_file_system::Fs::need(&peer_b).map_err(|_| Fault::Host { call: "fs b", code: 5 })?.root().subdir(&sub_path);
         let io_a = DirInodeRecordIo::new(&dir_a, &cx_a);
         let io_b = DirInodeRecordIo::new(&dir_b, &cx_b);
 
@@ -940,7 +940,7 @@ mod tests {
 
     fn run_dir_io_validation_and_cap_sim(plant: InodeRecordPlant) -> Result<(), std::string::String> {
         let io = Io::sim(42);
-        let root = crate::fs::Fs::need(&io).map_err(|_| "no fs")?.root();
+        let root = blaze_file_system::Fs::need(&io).map_err(|_| "no fs")?.root();
         let sub_path = Path::new(ELF_INODE_RECORD_SUBDIR).map_err(|_| "sub")?;
         let rec_dir = root.subdir(&sub_path);
         let cx = io.cx(Duration::from_secs(30), TASK_FRAME).map_err(|_| "cx")?;
@@ -1002,7 +1002,7 @@ mod tests {
         }
 
         // 4. Write-side bounded directory cap (`max_entries = 4` across 10 distinct stamps).
-        let clock = crate::clock::Clock::need(&io).map_err(|_| "clock")?;
+        let clock = blaze_clock::Clock::need(&io).map_err(|_| "clock")?;
         for idx in 10..20usize {
             let rec = record_for(idx);
             let _ = publish_inode_record_capped(&dir_io, &rec, NOW_SEC, 4, plant)
@@ -1011,7 +1011,7 @@ mod tests {
         }
         let entries = rec_dir.own_entries(&cx).map_err(|_| "list after cap")?;
         let files = (0..entries.len())
-            .filter(|&i| entries.kind(i) == crate::fs::EntryKind::File && !entries.name(i).ends_with(".bstd-new"))
+            .filter(|&i| entries.kind(i) == blaze_file_system::EntryKind::File && !entries.name(i).ends_with(".bstd-new"))
             .count();
         if files > 4 {
             return Err(std::format!("bounded cap oracle: expected <= 4 files, found {files}"));

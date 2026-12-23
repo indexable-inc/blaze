@@ -315,6 +315,8 @@ pub fn Context(comptime Q: type) type {
             // A hint from a declared type has to show its parts.
             c.output = try calls.normalized(c, c.output);
             if (c.leaving) |l| c.output = try l.open(c, c.output);
+            for (c.b.input_bounds) |bound| _ = try c.expr(bound.limit, .usize);
+            if (c.b.output_limit.unwrap()) |limit| _ = try c.expr(limit, .usize);
             const before = if (c.choices) |choices| choices.widen.count() else 0;
             for (if (c.leaving == null) c.b.contracts else &.{}) |clause| {
                 const e = clause.condition;
@@ -1065,6 +1067,7 @@ pub fn Context(comptime Q: type) type {
                     var diverges = false;
                     for (c.b.list(x.stmts), 0..) |stmt, pos| switch (stmt) {
                         .let => |l| {
+                            if (l.limit.unwrap()) |limit| _ = try c.expr(limit, .usize);
                             const hint = if (l.ty.unwrap()) |id| try c.written(id, .{ .pat = l.pat }) else if (x.record_update and pos + 1 == x.stmts.len) sized else null;
                             var value = if (l.init.unwrap()) |init| try c.expr(init, hint) else hint orelse try c.fresh(.general);
                             // What the source says of `x` in `let x: u8 = true;` still holds.

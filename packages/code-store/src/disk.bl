@@ -1,0 +1,653 @@
+//! Call inside store::with_store. Open, leave the lock, propose and
+//! check, then reenter to land. The log is a list of store trees. Every
+//! reference is a tree child so store collection sees the whole history.
+//! Store supplies both the format-core schema and the two columns.
+
+type Store<'a> = blaze_store::Store<'a>;
+type Error = blaze_store::Error;
+type Entry<'a> = blaze_store::Entry<'a>;
+type Digest = blaze_store::Digest;
+type Cx = blaze_runtime::Cx;
+type Id = super::Id;
+type Root = super::Root;
+
+/// Intern one lossless item. An unnamed syntax node has Some(b""),
+/// while None denotes an opaque file.
+pub fn intern(
+    store: &Store<'_>, path: &[u8], name: Option<&[u8]>, place: u64, bytes: &[u8], mode: u32,
+) -> Result<super::Value, Error> {
+    let owner = store.put(path)?;
+    let syntax = store.put(bytes)?;
+    match name {
+        Some(label) => Ok(super::Value::Definition {
+            name: store.put(label)?, owner, place, syntax, mode,
+        }),
+        None => Ok(super::Value::File { path: owner, bytes: syntax, mode }),
+    }
+}
+
+fn value(store: &Store<'_>, row: &super::Row) -> Result<Digest, Error> {
+    match row.value {
+        None => store.tree(&[]),
+        Some(super::Value::File { path, bytes, mode }) => store.tree(&[
+            Entry { name: "bytes", child: bytes },
+            Entry { name: "mode", child: store.put(&mode.to_le_bytes())? },
+            Entry { name: "path", child: path },
+        ]),
+        Some(super::Value::Definition { name, owner, place, syntax, mode }) => store.tree(&[
+            Entry { name: "mode", child: store.put(&mode.to_le_bytes())? },
+            Entry { name: "name", child: name },
+            Entry { name: "owner", child: owner },
+            Entry { name: "place", child: store.put(&place.to_le_bytes())? },
+            Entry { name: "syntax", child: syntax },
+        ]),
+    }
+}
+
+// Big-endian hex gives store's name column the same order as numeric ids.
+fn table(
+    cx: &Cx, store: &Store<'_>, count: usize,
+    move mut item: impl FnMut(usize) -> Result<(Id, Digest), Error>,
+) -> Result<Digest, Error> {
+    let mut names = blaze_own::Vec::new_in(cx.frame());
+    let mut entries = blaze_own::Vec::new_in(cx.frame());
+    for i in 0..count {
+        let (id, child) = item(i)?;
+        let name: [u8; 32] = blaze_hex::encode_array(&id.to_be_bytes());
+        names.try_push((name, child)).map_err(|_| Error::Scratch)?;
+    }
+    for (bytes, child) in names.as_slice() {
+        let name = core::str::from_utf8(bytes).map_err(|_| Error::Corrupt)?;
+        entries.try_push(Entry { name, child: *child }).map_err(|_| Error::Scratch)?;
+    }
+    store.tree(entries.as_slice())
+}
+
+fn append(cx: &Cx, store: &Store<'_>, request: &super::Append<'_>) -> Result<Digest, Error> {
+    let p = request.proposal;
+    let tx = p.transaction;
+    let marker = store.tree(&[])?;
+    let mut root = index(cx, store, p.parent)?.root;
+    let changes = table(cx, store, p.delta.len(), |i: usize| {
+        let row: &super::Row = p.delta.get(i).ok_or(Error::Corrupt)?;
+        let item = (row.id, value(store, row)?);
+        root = Some(insert(cx, store, root, item, 0)?.1);
+        Ok(item)
+    })?;
+    let checks = table(cx, store, p.check.len(), |i: usize| Ok((*p.check.get(i).ok_or(Error::Corrupt)?, marker)))?;
+    let mut entries = [
+        Entry { name: "author", child: tx.author },
+        Entry { name: "changes", child: changes },
+        Entry { name: "checks", child: checks },
+        Entry { name: "empty", child: marker },
+        Entry { name: "index", child: root.unwrap_or(marker) },
+        Entry { name: "message", child: tx.message },
+        Entry { name: "outcome", child: store.put(if request.open { b"open" } else { b"pass" })? },
+        Entry { name: "parent", child: marker },
+        Entry { name: "read", child: marker },
+    ];
+    let mut n = 7;
+    if let Some(parent) = p.parent {
+        entries[n].child = parent;
+        n += 1;
+    }
+    if let Some(read) = tx.read {
+        entries[n] = Entry { name: "read", child: read };
+        n += 1;
+    }
+    store.tree(&entries[..n])
+}
+
+/// The exclusive store handle covers the comparison through the synced
+/// replacement. On an IO error reread the root before retrying.
+pub fn land(
+    cx: &Cx, store: &Store<'_>, branch: &str, request: &super::Append<'_>,
+) -> Result<super::Landing, Error> {
+    let head = store.root(branch)?;
+    if head != request.proposal.parent {
+        return Ok(super::Landing::Retry(head));
+    }
+    let next = append(cx, store, request)?;
+    store.pin(branch, next)?;
+    Ok(super::Landing::Published(next))
+}
+
+/// Create a branch at a known state without rewriting any log entry.
+pub fn branch(store: &Store<'_>, name: &str, at: Digest) -> Result<super::Landing, Error> {
+    if let Some(head) = store.root(name)? {
+        return Ok(super::Landing::Retry(Some(head)));
+    }
+    store.pin(name, at)?;
+    Ok(super::Landing::Published(at))
+}
+
+fn required(tree: &blaze_store::Tree<'_>, name: &str) -> Result<Digest, Error> {
+    tree.child(name)?.ok_or(Error::Corrupt)
+}
+
+fn decode(cx: &Cx, store: &Store<'_>, id: Digest) -> Result<Option<super::Value>, Error> {
+    let mut buf = cx.bytes();
+    let stored = store.get(&id, &mut buf)?;
+    let blaze_store::Value::Tree(tree) = stored else {
+        return Err(Error::Corrupt);
+    };
+    if tree.len() == 0 {
+        return Ok(None);
+    }
+    let mut number = cx.bytes();
+    let stored = store.get(&required(&tree, "mode")?, &mut number)?;
+    let blaze_store::Value::File(bits) = stored else {
+        return Err(Error::Corrupt);
+    };
+    let mode = u32::from_le_bytes(bits.try_into().map_err(|_| Error::Corrupt)?);
+    if tree.len() == 3 {
+        return Ok(Some(super::Value::File {
+            mode,
+            path: required(&tree, "path")?,
+            bytes: required(&tree, "bytes")?,
+        }));
+    }
+    if tree.len() != 5 {
+        return Err(Error::Corrupt);
+    }
+    let stored = store.get(&required(&tree, "place")?, &mut number)?;
+    let blaze_store::Value::File(bytes) = stored else {
+        return Err(Error::Corrupt);
+    };
+    Ok(Some(super::Value::Definition {
+        mode,
+        name: required(&tree, "name")?,
+        owner: required(&tree, "owner")?,
+        place: u64::from_le_bytes(bytes.try_into().map_err(|_| Error::Corrupt)?),
+        syntax: required(&tree, "syntax")?,
+    }))
+}
+
+pub type Record(
+    pub parent: Root,
+    pub read: Root,
+    pub author: Digest,
+    pub message: Digest,
+    pub changes: Digest,
+    pub checks: Digest,
+    pub open: bool,
+)
+
+pub fn record(cx: &Cx, store: &Store<'_>, id: Digest) -> Result<Record, Error> {
+    let mut buf = cx.bytes();
+    let stored = store.get(&id, &mut buf)?;
+    let blaze_store::Value::Tree(tree) = stored else {
+        return Err(Error::Corrupt);
+    };
+    let mut status = cx.bytes();
+    let stored = store.get(&required(&tree, "outcome")?, &mut status)?;
+    let blaze_store::Value::File(bytes) = stored else {
+        return Err(Error::Corrupt);
+    };
+    if bytes != b"pass" && bytes != b"open" {
+        return Err(Error::Corrupt);
+    }
+    Ok(Record {
+        parent: tree.child("parent")?,
+        read: tree.child("read")?,
+        author: required(&tree, "author")?,
+        message: required(&tree, "message")?,
+        changes: required(&tree, "changes")?,
+        checks: required(&tree, "checks")?,
+        open: bytes == b"open",
+    })
+}
+
+pub type Open<'a> {
+    Ready(super::Snapshot<'a>) |
+    Unrelated
+}
+
+/// Feed lossless syntax and current labels to the language formatter in
+/// Snapshot::file order. Whole files bypass formatting, including binary
+/// data and files whose most recent parse failed.
+pub fn render(
+    cx: &Cx, store: &Store<'_>, ordered: &[super::Row],
+    move mut definition: impl FnMut(Id, &[u8], &[u8]) -> Result<(), Error>,
+    move mut raw: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut content = cx.bytes();
+    let mut label = cx.bytes();
+    for row in ordered {
+        match row.value {
+            Some(super::Value::Definition { name, syntax, .. }) => {
+                let stored = store.get(&syntax, &mut content)?;
+                let blaze_store::Value::File(text) = stored else {
+                    return Err(Error::Corrupt);
+                };
+                let stored = store.get(&name, &mut label)?;
+                let blaze_store::Value::File(current) = stored else {
+                    return Err(Error::Corrupt);
+                };
+                definition(row.id, current, text)?;
+            }
+            Some(super::Value::File { bytes, .. }) => {
+                let stored = store.get(&bytes, &mut content)?;
+                let blaze_store::Value::File(data) = stored else {
+                    return Err(Error::Corrupt);
+                };
+                raw(data)?;
+            }
+            None => return Err(Error::Corrupt),
+        }
+    }
+    Ok(())
+}
+
+// A compressed binary radix tree. A singleton points to a value, a pair
+// names the minimum key of each subtree. The first differing bit decides
+// the split, so a path consumes at most 128 branches even for sparse ids.
+type Link = (Id, Digest);
+
+fn link(tree: &blaze_store::Tree<'_>, i: usize) -> Result<Link, Error> {
+    let mut name = [0; 32];
+    let entry = tree.entry(i, &mut name)?;
+    let mut bytes = [0; 16];
+    if blaze_hex::decode_into(entry.name.as_bytes(), &mut bytes).map_err(|_| Error::Corrupt)? != 16 {
+        return Err(Error::Corrupt);
+    }
+    Ok((Id::from_be_bytes(bytes), entry.child))
+}
+
+fn page(cx: &Cx, store: &Store<'_>, root: Digest) -> Result<(Link, Option<Link>), Error> {
+    let mut buf = cx.bytes();
+    let stored = store.get(&root, mut buf)?;
+    let blaze_store::Value::Tree(tree) = stored else {
+        return Err(Error::Corrupt);
+    };
+    match tree.len() {
+        1 => Ok((link(&tree, 0)?, None)),
+        2 => {
+            let a = link(&tree, 0)?;
+            let b = link(&tree, 1)?;
+            if a.0 >= b.0 { return Err(Error::Corrupt); }
+            Ok((a, Some(b)))
+        }
+        _ => Err(Error::Corrupt),
+    }
+}
+
+fn pair(cx: &Cx, store: &Store<'_>, a: Link, b: Link) -> Result<Link, Error> {
+    let children = if a.0 < b.0 { [a, b] } else { [b, a] };
+    Ok((children[0].0, table(cx, store, 2, |i: usize| children.get(i).copied().ok_or(Error::Corrupt))?))
+}
+
+fn insert(cx: &Cx, store: &Store<'_>, root: Root, item: Link, depth: usize) -> Result<Link, Error> {
+    if depth > 128 { return Err(Error::Corrupt); }
+    if let Some(old) = root {
+        let (a, right) = page(cx, store, old)?;
+        if let Some(b) = right {
+            let split = (a.0 ^ b.0).leading_zeros();
+            let common = (a.0 ^ item.0).leading_zeros();
+            if common > split {
+                return pair(cx, store, insert(cx, store, Some(a.1), item, depth + 1)?, b);
+            }
+            if common == split {
+                return pair(cx, store, a, insert(cx, store, Some(b.1), item, depth + 1)?);
+            }
+        }
+        if a.0 != item.0 {
+            let leaf = insert(cx, store, None, item, 0)?;
+            return pair(cx, store, (a.0, old), leaf);
+        }
+    }
+    Ok((item.0, table(cx, store, 1, |_: usize| Ok(item))?))
+}
+
+#[derive(Clone, Copy)]
+pub type Index(
+    root: Root,
+)
+
+pub fn index(cx: &Cx, store: &Store<'_>, head: Root) -> Result<Index, Error> {
+    let Some(id) = head else { return Ok(Index { root: None }); };
+    let mut buf = cx.bytes();
+    let stored = store.get(&id, mut buf)?;
+    let blaze_store::Value::Tree(tree) = stored else {
+        return Err(Error::Corrupt);
+    };
+    let root = required(&tree, "index")?;
+    Ok(Index { root: if root == required(&tree, "empty")? { None } else { Some(root) } })
+}
+
+impl Index {
+    pub fn get(self, cx: &Cx, store: &Store<'_>, id: Id) -> Result<Option<super::Value>, Error> {
+        let Some(start) = self.root else { return Ok(None); };
+        let mut at = start;
+        for _step in 0..129 {
+            let (a, right) = page(cx, store, at)?;
+            let Some(b) = right else {
+                return if a.0 == id { decode(cx, store, a.1) } else { Ok(None) };
+            };
+            at = if id < b.0 { a.1 } else { b.1 };
+        }
+        Err(Error::Corrupt)
+    }
+}
+
+/// Full materialization for existing bulk consumers. Only a stale writer
+/// needs history, and only the suffix after its read (including ABA).
+pub fn open<'a>(
+    cx: &Cx, store: &Store<'_>, head: Root, read: Root, rows: &'a mut [super::Row],
+) -> Result<Open<'a>, Error> {
+    let mut changed = blaze_hash::HashSet::new_in(cx.frame());
+    let mut cursor = head;
+    let mut buf = cx.bytes();
+    while read.is_some() && cursor != read {
+        let Some(id) = cursor else { return Ok(Open::Unrelated); };
+        let log = record(cx, store, id)?;
+        let stored = store.get(&log.changes, mut buf)?;
+        let blaze_store::Value::Tree(tree) = stored else {
+            return Err(Error::Corrupt);
+        };
+        for i in 0..tree.len() {
+            changed.try_reserve(1).map_err(|_| Error::Scratch)?;
+            changed.insert(link(&tree, i)?.0);
+        }
+        cursor = log.parent;
+    }
+    let mut n = 0;
+    let mut concurrent = 0;
+    let mut stack = [None; 129];
+    stack[0] = index(cx, store, head)?.root;
+    let mut len = 1;
+    while len > 0 {
+        len -= 1;
+        let Some(at) = stack.get(len).copied().flatten() else { continue };
+        let (a, right) = page(cx, store, at)?;
+        if let Some(b) = right {
+            if len >= 128 { return Err(Error::Corrupt); }
+            stack[len] = Some(b.1);
+            stack[len + 1] = Some(a.1);
+            len += 2;
+        } else {
+            *rows.get_mut(n).ok_or(Error::Scratch)? = super::Row {
+                id: a.0, value: decode(cx, store, a.1)?,
+            };
+            if read.is_none() || changed.contains(&a.0) {
+                rows.swap(n, concurrent);
+                concurrent += 1;
+            }
+            n += 1;
+        }
+    }
+    Ok(Open::Ready(super::Snapshot { head, read, rows: &rows[..n], concurrent }))
+}
+
+/// Last write, including removal. The returned digest identifies the
+/// transaction and the record contains the author's explanation.
+pub fn why(cx: &Cx, store: &Store<'_>, head: Root, id: Id) -> Result<Option<(Digest, Record)>, Error> {
+    let mut cursor = head;
+    let mut buf = cx.bytes();
+    let mut name = [0; 32];
+    let key = blaze_hex::encode_array_str(&id.to_be_bytes(), mut name);
+    while let Some(at) = cursor {
+        let log = record(cx, store, at)?;
+        let stored = store.get(&log.changes, mut buf)?;
+        let blaze_store::Value::Tree(tree) = stored else {
+            return Err(Error::Corrupt);
+        };
+        if tree.child(key)?.is_some() { return Ok(Some((at, log))); }
+        cursor = log.parent;
+    }
+    Ok(None)
+}
+
+/// Check oldest first. A pass after a failure must not hide the first
+/// failure. Errors from the runner are inconclusive and stop the search.
+pub fn first_failure(
+    cx: &Cx, store: &Store<'_>, head: Root,
+    move mut passes: impl FnMut(Digest, Index) -> Result<bool, Error>,
+) -> Result<Root, Error> {
+    let mut history = blaze_own::Vec::new_in(cx.frame());
+    let mut cursor = head;
+    while let Some(at) = cursor {
+        history.try_push(at).map_err(|_| Error::Scratch)?;
+        cursor = record(cx, store, at)?.parent;
+    }
+    while let Some(at) = history.pop() {
+        if !passes(at, index(cx, store, Some(at))?)? { return Ok(Some(at)); }
+    }
+    Ok(None)
+}
+
+pub type Difference(
+    pub id: Id,
+    pub before: Option<super::Value>,
+    pub after: Option<super::Value>,
+)
+
+/// Skip equal subtrees. If a split moved, compare each leaf of that
+/// region against the other index, emitting additions only on pass two.
+fn compare(
+    cx: &Cx, store: &Store<'_>, at: Digest, other: Index, additions: bool, depth: usize,
+    emit: &mut impl FnMut(Difference) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if depth > 128 { return Err(Error::Corrupt); }
+    if other.root == Some(at) { return Ok(()); }
+    let (a, right) = page(cx, store, at)?;
+    if let Some(b) = right {
+        let mut left = other;
+        let mut high = other;
+        if let Some(root) = other.root {
+            let (first, second) = page(cx, store, root)?;
+            if let Some(last) = second {
+                if first.0 == a.0 && last.0 == b.0 {
+                    left.root = Some(first.1);
+                    high.root = Some(last.1);
+                }
+            }
+        }
+        compare(cx, store, a.1, left, additions, depth + 1, mut emit)?;
+        return compare(cx, store, b.1, high, additions, depth + 1, mut emit);
+    }
+    let here = decode(cx, store, a.1)?;
+    let there = other.get(cx, store, a.0)?;
+    let (before, after) = if additions { (there, here) } else { (here, there) };
+    if before != after && before.is_none() == additions {
+        emit(Difference { id: a.0, before, after })?;
+    }
+    Ok(())
+}
+
+pub fn diff(
+    cx: &Cx, store: &Store<'_>, before: Index, after: Index,
+    move mut emit: impl FnMut(Difference) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if let Some(root) = before.root { compare(cx, store, root, after, false, 0, mut emit)?; }
+    if let Some(root) = after.root { compare(cx, store, root, before, true, 0, mut emit)?; }
+    Ok(())
+}
+
+/// Submit the returned inverse with read = Some(target). Normal proposal
+/// conflict detection protects every later write, even a change back.
+pub fn undo<'a>(
+    cx: &Cx, store: &Store<'_>, target: Digest, changes: &'a mut [super::Change],
+) -> Result<&'a [super::Change], Error> {
+    let log = record(cx, store, target)?;
+    edits(cx, store, Some(target), log.parent, mut changes)
+}
+
+/// For offline work pass the original base and the imported tip. Submit
+/// the result against the base so concurrent writes are still checked.
+pub fn edits<'a>(
+    cx: &Cx, store: &Store<'_>, base: Root, tip: Root, changes: &'a mut [super::Change],
+) -> Result<&'a [super::Change], Error> {
+    let mut n = 0;
+    diff(cx, store, index(cx, store, base)?, index(cx, store, tip)?, |d: Difference| {
+        let edit = match d.after {
+            Some(v) => super::Edit::Put(v),
+            None => super::Edit::Remove,
+        };
+        *changes.get_mut(n).ok_or(Error::Scratch)? = super::Change { id: d.id, edit };
+        n += 1;
+        Ok(())
+    })?;
+    Ok(&changes[..n])
+}
+
+/// A hold is a named tree so collection sees it even after its branch
+/// disappears. Times are absolute ticks of the owner's supplied clock.
+#[derive(Clone, Copy)]
+pub type Hold(
+    pub state: Digest,
+    pub requester: Digest,
+    pub reason: Digest,
+    pub until: u64,
+)
+
+pub fn keep(store: &Store<'_>, name: &str, hold: Hold) -> Result<super::Landing, Error> {
+    let root = store.tree(&[
+        Entry { name: "reason", child: hold.reason },
+        Entry { name: "requester", child: hold.requester },
+        Entry { name: "state", child: hold.state },
+        Entry { name: "until", child: store.put(&hold.until.to_le_bytes())? },
+    ])?;
+    branch(store, name, root)
+}
+
+pub fn held(cx: &Cx, store: &Store<'_>, root: Digest) -> Result<Hold, Error> {
+    let mut buf = cx.bytes();
+    let stored = store.get(&root, mut buf)?;
+    let blaze_store::Value::Tree(tree) = stored else {
+        return Err(Error::Corrupt);
+    };
+    let mut time = cx.bytes();
+    let stored = store.get(&required(&tree, "until")?, mut time)?;
+    let blaze_store::Value::File(bytes) = stored else {
+        return Err(Error::Corrupt);
+    };
+    Ok(Hold {
+        reason: required(&tree, "reason")?,
+        requester: required(&tree, "requester")?,
+        state: required(&tree, "state")?,
+        until: u64::from_le_bytes(bytes.try_into().map_err(|_| Error::Corrupt)?),
+    })
+}
+
+pub fn expire(cx: &Cx, store: &Store<'_>, name: &str, now: u64) -> Result<bool, Error> {
+    let Some(root) = store.root(name)? else { return Ok(false); };
+    if held(cx, store, root)?.until > now { return Ok(false); }
+    store.unpin(name)?;
+    Ok(true)
+}
+
+/// Start a fresh history at a known head. Existing holds, forks and
+/// readers pinned separately retain their original histories. Older
+/// proposals must compare again against this unrelated checkpoint.
+pub fn checkpoint(
+    cx: &Cx, store: &Store<'_>, name: &str, expected: Digest,
+    author: Digest, message: Digest, rows: &mut [super::Row],
+) -> Result<super::Landing, Error> {
+    let head = store.root(name)?;
+    if head != Some(expected) { return Ok(super::Landing::Retry(head)); }
+    let opened = open(cx, store, head, head, mut rows)?;
+    let Open::Ready(state) = opened else {
+        return Err(Error::Corrupt);
+    };
+    let tx = super::Transaction { read: None, changes: &[], author, message };
+    let proposal = super::Proposal { parent: None, transaction: &tx, delta: state.rows, check: &[] };
+    let next = append(cx, store, &super::Append { proposal: &proposal, open: true })?;
+    store.pin(name, next)?;
+    Ok(super::Landing::Published(next))
+}
+
+/// A service allocates unique labels within the store. The same operation
+/// names a local branch, an imported fork or a frozen backup.
+pub fn name(store: &Store<'_>, target: &super::Name<'_>, at: Digest) -> Result<super::Landing, Error> {
+    branch(store, target.label, at)
+}
+
+
+pub fn copy(cx: &Cx, store: &Store<'_>, from: Index, id: Id, fresh: Id) -> Result<super::Change, Error> {
+    let item = from.get(cx, store, id)?.ok_or(Error::Name)?;
+    Ok(super::Change { id: fresh, edit: super::Edit::Put(item) })
+}
+
+pub type Subscription<'a>(
+    pub name: &'a str,
+    pub seen: Root,
+)
+
+impl Subscription<'_> {
+    /// A poll coalesces intermediate heads. Some(None) reports deletion.
+    pub fn poll(mut self, store: &Store<'_>) -> Result<Option<Root>, Error> {
+        let head = store.root(self.name)?;
+        if self.seen == head { return Ok(None); }
+        self.seen = head;
+        Ok(Some(head))
+    }
+}
+
+pub type Access<T> {
+    Allowed(T) |
+    Denied(Id)
+}
+
+/// Expose these two operations through an authenticated owner. Keep the
+/// store handle, grant table and construction of proposals private there.
+pub fn read_as(
+    cx: &Cx, store: &Store<'_>, name: &super::Name<'_>, actor: Digest, id: Id,
+) -> Result<Access<Option<super::Value>>, Error> {
+    if !name.allows(actor, id, super::Right::Read) { return Ok(Access::Denied(id)); }
+    let state = index(cx, store, store.root(name.label)?)?;
+    Ok(Access::Allowed(state.get(cx, store, id)?))
+}
+
+pub fn land_as(
+    cx: &Cx, store: &Store<'_>, name: &super::Name<'_>, actor: Digest, request: &super::Append<'_>,
+) -> Result<Access<super::Landing>, Error> {
+    for row in request.proposal.delta {
+        if !name.allows(actor, row.id, super::Right::Write) { return Ok(Access::Denied(row.id)); }
+    }
+    Ok(Access::Allowed(land(cx, store, name.label, request)?))
+}
+
+pub type Refresh {
+    Current(Digest) |
+    Advanced(head: Digest, base: Digest) |
+    Diverged |
+    Blocked(super::Error)
+}
+
+/// Carry a hand-edited overlay forward while holding the store lock.
+/// The owner remembers the returned base for next time. A blocked name
+/// stays readable. Reapplied edits are open until the compiler checks
+/// them. Pin the old tip separately to retain its individual messages.
+pub fn refresh(
+    cx: &Cx, store: &Store<'_>, target: &super::Name<'_>, base: Digest,
+    author: Digest, message: Digest, changes: &mut [super::Change],
+    rows: &mut [super::Row], delta: &mut [super::Row],
+) -> Result<Refresh, Error> {
+    let local = store.root(target.label)?.ok_or(Error::Name)?;
+    let Some(parent) = target.parent else { return Ok(Refresh::Current(local)); };
+    let next = store.root(parent)?.ok_or(Error::Name)?;
+    if next == base { return Ok(Refresh::Current(local)); }
+    if local == base {
+        store.pin(target.label, next)?;
+        return Ok(Refresh::Advanced { head: next, base: next });
+    }
+    let mut cursor = Some(local);
+    while cursor != Some(base) {
+        let Some(at) = cursor else { return Ok(Refresh::Diverged); };
+        cursor = record(cx, store, at)?.parent;
+    }
+    let overlay = edits(cx, store, Some(base), Some(local), mut changes)?;
+    let opened = open(cx, store, Some(next), Some(base), mut rows)?;
+    let Open::Ready(state) = opened else { return Ok(Refresh::Diverged); };
+    let tx = super::Transaction { read: Some(base), changes: overlay, author, message };
+    let applied = state.prepare(&tx, mut delta);
+    let ready = match applied {
+        Err(problem) => return Ok(Refresh::Blocked(problem)),
+        Ok(batch) => batch,
+    };
+    let proposal = super::Proposal { parent: Some(next), transaction: &tx, delta: ready, check: &[] };
+    let head = append(cx, store, &super::Append { proposal: &proposal, open: true })?;
+    store.pin(target.label, head)?;
+    Ok(Refresh::Advanced { head, base: next })
+}

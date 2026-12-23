@@ -218,7 +218,7 @@ const Request = struct {
         }
         const runtime = try Runtime.discover(a, r.io, q, c);
         const params = try a.alloc(Param, nodes.len);
-        const v = q.db.crates.unkept[d.crate].view(q.bufferOf(d));
+        const v = q.fact(d, .shell).view(q.bufferOf(d));
         var grants = false;
         for (nodes, params, 0..) |node, *p, i| {
             const arg = tr.as(.param, node);
@@ -324,12 +324,28 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, r
     if (grants) try w.writeAll("Ok(runtime::entry::Status(code)) }); Ok(exit.0.0) }\n") else try w.writeAll("Ok(code) }\n");
 }
 
-fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows, err: *W) !?S {
+fn directory(a: A, io: Io, target: Target) !S {
     const here = Io.Dir.cwd();
-    const dir = here.realPathFileAlloc(io, target.package, a) catch |e| blk: {
+    return here.realPathFileAlloc(io, target.package, a) catch |e| blk: {
         if (e != error.FileNotFound or std.mem.findScalar(u8, target.package, '/') != null) return e;
         break :blk try here.realPathFileAlloc(io, try std.fs.path.join(a, &.{ "packages", target.package }), a);
     };
+}
+
+/// Resolve a qualified function in this project. Only the project chooses directories.
+pub fn entry(a: A, io: Io, base: S, function: commands.FunctionRef) !S {
+    const end = std.mem.find(u8, function.path, "::") orelse return error.InvalidTarget;
+    if (end == 0 or function.digest.len != 64) return error.InvalidTarget;
+    var cache = try @import("../project/package.zig").registry(a, io, null);
+    const location = try graph.locateProject(a, &cache, base) orelse return error.InvalidTarget;
+    const project = try graph.Project.open(a, &cache, location.root);
+    const member = try @import("command_index.zig").find(a, project.members, function.path[0..end]) orelse return error.InvalidTarget;
+    if (member.lib == null) return error.InvalidTarget;
+    return member.dir;
+}
+
+fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows, err: *W) !?S {
+    const dir = try directory(a, io, target);
     const m = try about(a, io, dir);
     var cargo: W.Allocating = .init(a);
     var source: W.Allocating = .init(a);

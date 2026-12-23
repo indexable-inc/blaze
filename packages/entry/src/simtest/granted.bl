@@ -504,8 +504,6 @@ pub enum SetupError {
     VarName { name: &'static str },
     /// A `real` test's directory could not be made, or its world opened: what was said.
     Real { said: String<LaunchAlloc> },
-    /// A `real` test in a crate whose runtime is built without the `testing` feature.
-    RealNeedsTesting,
 }
 
 impl SetupError {
@@ -522,9 +520,6 @@ impl SetupError {
             }
             SetupError::Real { said } => {
                 out.str("a real test's directory: ").str(said.as_str());
-            }
-            SetupError::RealNeedsTesting => {
-                out.str("`real` needs runtime's `testing` feature in the crate's dev-dependencies");
             }
         }
     }
@@ -545,7 +540,7 @@ pub fn spec_of(test: &Test, alloc: LaunchAlloc) -> Result<Spec, SetupError> {
                 let vars = test.setup.env.unwrap_or(&[]);
                 let mut names = Vec::with_capacity_in(vars.len(), alloc);
                 for var in vars {
-                    if crate::env::VarName::new(var.name).is_err() {
+                    if blaze_env::VarName::new(var.name).is_err() {
                         return Err(SetupError::VarName { name: var.name });
                     }
                     names.push(String::from_str_in(var.name, alloc));
@@ -714,16 +709,16 @@ where
 
 /// The test entry's own environment: the process's start block, as `main`'s launcher reads
 /// it, never `std::env`. A test entry hands its errors to no one, so a failure panics naming it.
-fn entry_env() -> crate::env::Env {
+fn entry_env() -> blaze_env::Env {
     match blaze_runtime::rt::process_start(blaze_core::Os::process()) {
-        Ok(block) => crate::env::Env::new(crate::env::Vars::process(block), crate::env::Plant::None),
+        Ok(block) => blaze_env::Env::from_vars(blaze_env::Vars::process(block)),
         Err(why) => panic!("blaze_entry::test: {why}"),
     }
 }
 
 /// What the person running the test gave, the ONE narrowing outside the test's code:
 /// `BLAZE_SIM_SEED` and `BLAZE_SIM_SEEDS` of the test entry's environment ([`entry_env`]).
-fn given_by_the_person(env: &crate::env::Env) -> SeedsGiven {
+fn given_by_the_person(env: &blaze_env::Env) -> SeedsGiven {
     match SeedsGiven::read(var(env, seeds::SEED_VAR), var(env, seeds::SEEDS_VAR)) {
         Ok(given) => given,
         Err(why) => panic!("blaze_entry::test: {why}"),
@@ -732,7 +727,6 @@ fn given_by_the_person(env: &crate::env::Env) -> SeedsGiven {
 
 /// A test with drawn parameters (D109): the person's seed, count and tape, the crate's kept
 /// tapes when the attribute says `kept`, then simtest/drawn.bl; a failure panics with its block.
-#[cfg(any(test, feature = "sim-draws"))]
 fn drawn_entry<B, R>(test: &Test, alloc: LaunchAlloc, body: &B)
 where
     B: Fn(&mut Given<'_>, &super::param::Draws<'_>) -> Result<R, Refused>,
@@ -750,8 +744,8 @@ where
 }
 
 /// The variable `name` of the test entry's environment; a panic naming it when it cannot be read.
-fn var<'e>(env: &'e crate::env::Env, name: &'static str) -> Option<&'e str> {
-    let Ok(var) = crate::env::VarName::new(name) else {
+fn var<'e>(env: &'e blaze_env::Env, name: &'static str) -> Option<&'e str> {
+    let Ok(var) = blaze_env::VarName::new(name) else {
         panic!("blaze_entry::test: {name} is no variable's name");
     };
     match env.get(&var) {
@@ -773,9 +767,7 @@ where
     R: Outcome,
 {
     let alloc: LaunchAlloc = blaze_runtime::rt::process_heap(blaze_own::Heap::process()).shared();
-    // A test with drawn parameters: the drawn half's runner (simtest/drawn.bl). Without
-    // `sim-draws` no type is drawn (no blanket impl), so `drawn` is 0.
-    #[cfg(any(test, feature = "sim-draws"))]
+    // A test with drawn parameters: the drawn half's runner (simtest/drawn.bl).
     if test.planned.drawn > 0 {
         return drawn_entry(&test, alloc, &body);
     }
@@ -876,7 +868,6 @@ where
 }
 
 /// The test on the machine: its grants beneath a directory made for it, run once.
-#[cfg(any(test, feature = "testing"))]
 fn real<B, R>(test: &Test, body: &B, alloc: LaunchAlloc)
 where
     B: Fn(&mut Given<'_>) -> Result<R, Refused>,
@@ -911,7 +902,7 @@ where
         Ok(cx) => cx,
         Err(stopped) => could_not(test, &stopped, alloc),
     };
-    let fs = match crate::fs::Fs::need(&io) {
+    let fs = match blaze_file_system::Fs::need(&io) {
         Ok(fs) => fs,
         Err(why) => could_not(test, &why, alloc),
     };
@@ -920,7 +911,7 @@ where
             Ok(path) => path,
             Err(why) => could_not(test, &why, alloc),
         };
-        if let Err(why) = fs.root().publish_synced(&cx, &path, crate::fs::Content::bytes(file.bytes)) {
+        if let Err(why) = fs.root().publish_synced(&cx, &path, blaze_file_system::Content::bytes(file.bytes)) {
             could_not(test, &why, alloc);
         }
     }
@@ -937,18 +928,6 @@ where
     takes(test.manifest, &mut text);
     text.str("why: ").str(&why).str("\n");
     text.str("run again: blaze test -p ").str(test.package).str(" ").str(&listed(test.module, test.name)).str(" -- --exact");
-    panic!("{}", text.as_str());
-}
-
-#[cfg(not(any(test, feature = "testing")))]
-fn real<B, R>(test: &Test, _: &B, alloc: LaunchAlloc)
-where
-    B: Fn(&mut Given<'_>) -> Result<R, Refused>,
-    R: Outcome,
-{
-    let mut text = String::new_in(alloc);
-    text.str("blaze_entry::test: `").str(test.name).str("`: ");
-    SetupError::RealNeedsTesting.line(&mut text);
     panic!("{}", text.as_str());
 }
 

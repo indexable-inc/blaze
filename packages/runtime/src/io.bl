@@ -1298,7 +1298,6 @@ impl Io {
     }
 
     /// How many bytes `stream`'s buffer holds: a test's view of what is not written yet.
-    #[cfg(any(test, feature = "testing"))]
     pub fn held_out(&self, stream: Stream) -> usize {
         self.world().lock().pending[stream_at(stream)].held()
     }
@@ -1609,14 +1608,12 @@ impl Io {
     }
 
     /// The files effects named since [`Io::record`], and whether each effect changed it.
-    #[cfg(any(test, feature = "testing"))]
     pub fn touched(&self) -> Vec<(FileName, bool)> {
         // clone: a test's copy of the record.
         self.world().lock().touched.clone()
     }
 
     /// The effects handed to the driver since [`Io::record`], in order, the record emptied.
-    #[cfg(any(test, feature = "testing"))]
     pub fn asked(&self) -> Vec<Effect> {
         core::mem::take(&mut self.world().lock().asked)
     }
@@ -1867,7 +1864,6 @@ impl Io {
 
     /// How many effects the driver holds that have not completed: a test's view of whether
     /// anything a wait gave back is still in flight.
-    #[cfg(any(test, feature = "testing"))]
     pub fn in_flight(&self) -> usize {
         self.world().lock().driver.in_flight()
     }

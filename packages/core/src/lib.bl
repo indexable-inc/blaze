@@ -226,8 +226,7 @@ pub use crate::boot::{Boot, NoBoot};
 // The plant seam (D165), for crates that name blaze-core and not blaze-own: one home, in blaze-own.
 pub use blaze_own::planted;
 pub use crate::os::{Os, native_in, system_wall_ns_in};
-/// `blaze_core::testing::os()`: a test's root of real-OS authority (the `testing` feature).
-#[cfg(any(test, feature = "testing"))]
+/// `blaze_core::testing::os()`: a test's root of real-OS authority.
 pub use crate::os::testing;
 
 /// Makes the sandbox of a process: given to a driver by whoever owns the platform's sandbox

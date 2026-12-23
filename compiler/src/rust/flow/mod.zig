@@ -16,6 +16,8 @@ pub const Part = @import("build/facts.zig").Part;
 pub const Destructors = @import("build/facts.zig").Destructors;
 pub const Fault = @import("fault.zig").Fault;
 const safe = @import("range/mod.zig");
+pub const contracts = @import("contracts.zig");
+pub const allowance = safe.allowance;
 const future = @import("build/future.zig");
 /// Answers of the trait solver. One thread keeps it for all of its bodies.
 pub const Cache = @import("../types/mod.zig").solve.Cache;

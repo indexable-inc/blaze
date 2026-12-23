@@ -13,7 +13,21 @@ const Package = std.meta.Child(@TypeOf(packages));
 const Bytes = []const u8;
 pub const std_options: std.Options = if (@import("builtin").os.tag == .windows) .{ .enable_segfault_handler = false } else .{};
 
+pub const keep_bounds = @hasDecl(@import("sources"), "keep_bounds") and @import("sources").keep_bounds;
+
+pub var count_bounds = false;
+var sites: std.atomic.Value(u64) = .init(0);
+var removed: std.atomic.Value(u64) = .init(0);
+
+pub fn countBounds(before: u64, after: u64) void {
+    if (!count_bounds or before == 0) return;
+    _ = sites.fetchAdd(before, .monotonic);
+    _ = removed.fetchAdd(before - after, .monotonic);
+}
+
 pub fn main(init: std.process.Init) !u8 {
+    count_bounds = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "BLAZE_COUNT_BOUNDS") != null;
+    defer if (count_bounds) std.debug.print("flow subscripts {d} removed {d}\n", .{ sites.load(.monotonic), removed.load(.monotonic) });
     const timer = @import("accel/platform.zig").Timer.start();
     defer timer.report("main");
     var buf: [4096]u8 = undefined;
@@ -93,15 +107,37 @@ fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
 }
 
 const from_cargo_usage = "blaze from-cargo [--compare] [DIR [PACKAGE...]]";
-const merge_usage = "blaze merge-driver BASE OURS THEIRS PATH";
+const merge_usage = "blaze merge-file BASE OURS THEIRS [PATH]";
 
 fn mergeDriver(a: std.mem.Allocator, io: std.Io, args: []const Bytes) !u8 {
     const dir = std.Io.Dir.cwd();
     var inputs: [3]Bytes = undefined;
     for (&inputs, args[0..3]) |*input, path| input.* = try dir.readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
-    const result = try @import("project/merge.zig").merge(a, args[3], inputs[0], inputs[1], inputs[2]);
-    try @import("store/publication.zig").write(io, dir, args[1], &.{result.text}, .{ .kind = .private });
-    return @intFromBool(result.conflicts.len != 0);
+    const path = if (args.len == 4) args[3] else args[1];
+    const merge = @import("project/merge.zig").merge;
+    var result = try merge(a, path, inputs[0], inputs[1], inputs[2]);
+    // Git's temporary names carry no extension. Try the source readers
+    // only when no logical path was supplied.
+    if (args.len == 3 and result.used_lines and std.fs.path.extension(path).len == 0) {
+        for ([_]Bytes{ "source.bl", "source.zig" }) |name| {
+            result = try merge(a, name, inputs[0], inputs[1], inputs[2]);
+            if (!result.used_lines) break;
+        }
+    }
+    var text = result.text;
+    var conflict = result.conflicts.len != 0;
+    if (result.used_lines) {
+        const git = try std.process.run(a, io, .{
+            .argv = &.{ "git", "merge-file", "-p", "--", args[1], args[0], args[2] },
+            .stdout_limit = .limited(256 * 1024 * 1024),
+            .stderr_limit = .limited(64 * 1024),
+        });
+        if (git.term != .exited or git.term.exited > 127) return error.GitMergeFailed;
+        text = git.stdout;
+        conflict = git.term.exited != 0;
+    }
+    if (!eq(text, inputs[1])) try @import("store/publication.zig").write(io, dir, args[1], &.{text}, .{ .kind = .private });
+    return @intFromBool(conflict);
 }
 
 /// One line a command, so that two branches can each add one.
@@ -113,6 +149,7 @@ const help = cells.help ++ protocol.help ++
     from_cargo_usage ++ "\n" ++
     merge_usage ++ "\n" ++
     build_usage ++ "\n" ++
+    @import("cli/release.zig").usage ++ "\n" ++
     "  --explain FILE creates JSON Lines for a checker. --explain-only TEXT selects symbols containing TEXT.\n" ++
     "  With --opt speed, --profile-map FILE creates a symbol list. Replace each - with its sample count (0 cold, - unknown). Rebuild with --profile FILE.\n" ++
     "  Speed builds read matching bodies from DIR/.blaze-samples by default. Use --profile none to ignore it.\n" ++
@@ -144,11 +181,11 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     const args = argv[1..];
     const a = init.arena.allocator();
     const io = init.io;
-    if (eq(cmd, "merge-driver")) {
-        if (args.len != 4) return diagnose("usage: " ++ merge_usage, .{});
+    if (eq(cmd, "merge-file") or eq(cmd, "merge-driver")) {
+        if (args.len < 3 or args.len > 4) return diagnose("usage: " ++ merge_usage, .{});
         return mergeDriver(a, io, args) catch |err| {
             // Git treats statuses through 128 as completed merges with conflicts.
-            try stderr.print("blaze merge-driver: {s}: {t}\n", .{ args[3], err });
+            try stderr.print("blaze merge-file: {s}: {t}\n", .{ args[1], err });
             return 129;
         };
     }
@@ -156,7 +193,6 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
         if (eq(arg, "--json")) break true;
     } else false;
     const ci = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "CI") != null;
-    var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "session")) {
         if (args.len == 1 and eq(args[0], "--project")) return protocol.run(io, ci, stdout, question);
         if (args.len == 1 and eq(args[0], "--help")) {
@@ -186,15 +222,14 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     if (try @import("cli/removed.zig").report(cmd, stderr)) return 1;
     if (eq(cmd, "sig")) return sig_cmd.run(a, io, args, stdout, stderr);
 
+    if (eq(cmd, "release")) return @import("cli/release.zig").run(init, args, stdout, stderr);
     if (eq(cmd, "build")) {
         if (wasm_cmd.requested(args)) return wasm_cmd.run(a, io, args, stdout);
         const capture = args.len != 0 and eq(args[0], "--script-inputs");
         var o = commands.BuildOptions.parse(args[@intFromBool(capture)..]) orelse return diagnose("usage: " ++ build_usage, .{});
         var report: commands.ScriptInputs = .{ .a = a, .out = stdout };
         if (capture) o.script_inputs = &report;
-        const status = try commands.buildRows(io, o, stderr, &rows);
-        try rows.hint(stderr, json, ci);
-        return status;
+        return projectCommand(a, io, .{ .build = o }, stderr, json, ci);
     }
     if (eq(cmd, "eval")) return eval_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "__live_server")) return @import("cli/live_server.zig").serve(a, io, args);
@@ -274,6 +309,8 @@ test "pkgs: run and session call an unmarked function by its parameter types" {
         \\    if scale.0 == 0 { return Err(pair.x); }
         \\    Ok((pair.x + pair.y) * scale.0)
         \\}
+        \\mod inner { pub fn double(number: u32) -> u32 { number * 2 } }
+        \\pub use inner::double;
         \\pub fn callback(f: fn()) { f() }
     });
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -291,8 +328,9 @@ test "pkgs: run and session call an unmarked function by its parameter types" {
     try t.expect(std.mem.find(u8, err.written(), "total") != null);
     try t.expectEqual(@as(?u8, 1), try call.shell(a, t.io, &.{ target, "--x", "1", "--scale", "0x" }, &err.writer, &output.writer));
     try expectCallResult(a, output.written(), "Err", "1");
-    const Case = struct { input: Bytes, status: u8, contains: Bytes };
+    const Case = struct { input: Bytes, status: u8, contains: Bytes, scalar: bool = false };
     for ([_]Case{
+        .{ .input = ".double --number 7", .scalar = true, .status = 0, .contains = "14" },
         .{ .input = ".total --x 2 --scale 3x", .status = 0, .contains = "18" },
         .{ .input = ".total '{x: 2, y: 7}' 3x", .status = 0, .contains = "27" },
         .{ .input = ".total --x 2", .status = 2, .contains = "scale" },
@@ -303,7 +341,11 @@ test "pkgs: run and session call an unmarked function by its parameter types" {
         const result = try @import("cli/cell.zig").evaluate(a, t.io, .{ .options = .{ .build = .{} }, .text = text });
         errdefer std.debug.print("{s}{s}", .{ result.diagnostics_text, result.output });
         try t.expectEqual(case.status, result.status);
-        if (case.status == 0)
+        if (case.scalar) {
+            const sample = try @import("project/events.zig").sample(a, result.output);
+            try t.expect(sample == .Number);
+            try t.expectEqualStrings(case.contains, sample.Number);
+        } else if (case.status == 0)
             try expectCallResult(a, result.output, "Ok", case.contains)
         else
             try t.expect(std.mem.find(u8, result.diagnostics_text, case.contains) != null);
@@ -390,6 +432,12 @@ fn usageError(w: *std.Io.Writer, comptime message: Bytes, args: anytype) !u8 {
     return 1;
 }
 
+fn projectCommand(a: std.mem.Allocator, io: std.Io, command: commands.Command, stderr: *std.Io.Writer, json: bool, ci: bool) !u8 {
+    const result = try command.execute(io, stderr, .{ .a = a, .count_only = true });
+    try result.rows.hint(stderr, json, ci);
+    return result.status;
+}
+
 fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []const Bytes, stdout: *std.Io.Writer, stderr: *std.Io.Writer, state: ?*commands.Persistent) !u8 {
     if (state) |x| x.enter();
     defer if (state) |x| x.exit();
@@ -398,15 +446,12 @@ fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []cons
         if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArgument;
         if (eq(arg, "--json")) json = true;
     }
-    var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "check")) {
         const o = checkOptions(args) orelse return usageError(stderr, "usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
-        const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows, state != null);
-        try rows.hint(stderr, json, ci);
-        return status;
+        return projectCommand(a, io, .{ .check = .{ .dir = o.of, .from = if (o.fresh) .fresh else .kept, .stays = state != null } }, stderr, json, ci);
     }
     if (eq(cmd, "world")) {
-        const o = try commands.WorldOptions.parse(a, args) orelse return usageError(stderr, "usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached]]", .{});
+        const o = try commands.WorldOptions.parse(a, args) orelse return usageError(stderr, "usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached] | --duplicates]", .{});
         return commands.world(io, o, stdout, stderr);
     }
     if (eq(cmd, "test")) {
@@ -415,9 +460,7 @@ fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []cons
         o.build.stays = state != null;
         if (o.inventory or o.list) o.events = stdout;
         if (state != null) o.capture = if (o.events != null) stderr else stdout;
-        const status = try commands.runTestsRows(io, o, args[@min(end + 1, args.len)..], stderr, &rows);
-        try rows.hint(stderr, json, ci);
-        return status;
+        return projectCommand(a, io, .{ .tests = .{ .options = o, .args = args[@min(end + 1, args.len)..] } }, stderr, json, ci);
     }
     return usageError(stderr, "unknown question '{s}'", .{cmd});
 }

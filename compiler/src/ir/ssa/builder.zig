@@ -832,10 +832,39 @@ pub const SsaBuilder = struct {
     /// Finalizes the Braun SSA graph into a dense, contiguous, block-ordered `Function`.
     /// All trivial phis are stripped and all operand `ValueId`s are densely remapped in O(n).
     pub fn finish(self: *SsaBuilder) !Function {
+        return self.finishLocated(null);
+    }
+
+    /// End a source operation before recording its instruction range. A
+    /// delayed byte store must not acquire the next operation's location.
+    pub fn boundary(self: *SsaBuilder) usize {
+        self.flushPendingStores();
+        return self.insts.len;
+    }
+
+    pub const Lines = struct {
+        original: std.ArrayList(u32) = .empty,
+        dense: std.ArrayList(u32) = .empty,
+
+        pub fn mark(lines: *Lines, b: *SsaBuilder, start: usize, line: u32) !void {
+            const end = b.boundary();
+            std.debug.assert(lines.original.items.len <= start);
+            std.debug.assert(start <= end);
+            try lines.original.appendNTimes(b.allocator, 0, start - lines.original.items.len);
+            try lines.original.appendNTimes(b.allocator, line, end - start);
+        }
+
+        pub fn deinit(lines: *Lines, a: Allocator) void {
+            lines.original.deinit(a);
+            lines.dense.deinit(a);
+        }
+    };
+
+    pub fn finishLocated(self: *SsaBuilder, lines: ?*Lines) !Function {
         self.flushPendingStores();
 
         try @import("placement.zig").settle(self);
         graph.shorten(self);
-        return graph.linearize(self);
+        return graph.linearize(self, lines);
     }
 };

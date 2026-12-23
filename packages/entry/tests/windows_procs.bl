@@ -15,7 +15,7 @@ fn simulated_world_refuses_host_spawner_by_name() {
     assert_eq!(missing.capability, "spawner");
 }
 
-#[cfg(all(target_os = "windows", feature = "testing"))]
+#[cfg(target_os = "windows")]
 mod native_windows {
     use core::time::Duration;
 

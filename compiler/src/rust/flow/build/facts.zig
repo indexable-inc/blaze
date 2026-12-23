@@ -590,7 +590,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, part: Part) !Facts {
     var facts: Facts = .{ .part = part, .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
     if (comptime @TypeOf(q) == *@import("../../items/mod.zig").CrateDatabase.Worker) {
-        if (h.contracts.len != 0) facts.contracts = (try @import("../contracts.zig").ask(q, h.owner)).*;
+        if (h.hasContracts()) facts.contracts = (try @import("../contracts.zig").ask(q, h.owner)).*;
     }
     for (h.contracts, 0..) |clause, index| if (clause.native and !facts.contracts.proved(index)) {
         facts.contract_panic = q.lang(.panic);

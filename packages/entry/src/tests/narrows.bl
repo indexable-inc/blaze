@@ -19,10 +19,17 @@ use blaze_name::{AppName, Authority, DeviceName, KeyName, ModuleName, ServiceNam
 use blaze_url::{Origin, Url};
 use blaze_process_effects::ProcId;
 use blaze_runtime::{Cx, narrow::Plant, hosted::Refused, io::Io};
-use crate::{audio::{AudioIn, AudioOut, Pcm}, automation::Automation, code::Code, device::{
+use blaze_keys::{Keys, SimKey};
+use blaze_trust_roots::{Anchor, Roots};
+use blaze_audio::{AudioIn, AudioOut, Pcm};
+use blaze_code::Code;
+use blaze_opener::Opener;
+use blaze_streams::Streams;
+use crate::{automation::Automation, device::{
         Bluetooth, Camera, Clipboard, DeviceKind, Location, Position, Precision, Screen, Serial, SimDevice, Target,
         Usb,
-    }, keys::{Keys, SimKey}, net::local::Local, net::{HostPort, NetKind}, opener::Opener, procs::{Procs, SimProc}, resolver::Resolver, roots::{Anchor, Roots}, streams::Streams, term::{Key, KeyEvent}, window::{SimWindow, Surface, Window, WindowId}};
+    }, net::local::Local, net::{HostPort, NetKind}, procs::{Procs, SimProc}, resolver::Resolver, window::{SimWindow, Surface, Window, WindowId}};
+use blaze_output::term::{Key, KeyEvent};
 
 /// A capability with a narrowing, as the harness tries it.
 trait Narrows {
@@ -140,12 +147,12 @@ impl Narrows for KeysCase {
 
     fn whole(io: &Io, _: &Cx) -> Result<Keys, Broke> {
         scripted(io, |host| {
-            let script = host.script::<crate::keys::SimKeys>();
+            let script = host.script::<blaze_keys::SimKeys>();
             for name in three(|raw| KeyName::new(raw).expect("a test's key name")) {
                 script.keys.push(SimKey { name, material: &[7; 4], hardware: false });
             }
         })?;
-        Ok(crate::keys::Keys::need(io)?)
+        Ok(blaze_keys::Keys::need(io)?)
     }
 
     fn narrow(cap: &Keys, step: usize) -> Keys {
@@ -174,7 +181,7 @@ impl Narrows for RootsCase {
                 host.roots.push(Anchor { name, der: std::sync::Arc::from(vec![0x30]) });
             }
         })?;
-        Ok(crate::roots::Roots::need(io)?)
+        Ok(blaze_trust_roots::Roots::need(io)?)
     }
 
     fn narrow(cap: &Roots, step: usize) -> Roots {
@@ -224,8 +231,8 @@ impl Narrows for CodeCase {
     type Cap = Code;
 
     fn whole(io: &Io, _: &Cx) -> Result<Code, Broke> {
-        scripted(io, |host| host.script::<crate::code::SimCode>().modules.extend(three(module)))?;
-        Ok(crate::code::Code::need(io)?)
+        scripted(io, |host| host.script::<blaze_code::SimCode>().modules.extend(three(module)))?;
+        Ok(blaze_code::Code::need(io)?)
     }
 
     fn narrow(cap: &Code, step: usize) -> Code {
@@ -297,7 +304,7 @@ impl Narrows for OpenerCase {
     type Cap = Opener;
 
     fn whole(io: &Io, _: &Cx) -> Result<Opener, Broke> {
-        Ok(crate::opener::Opener::need(io)?)
+        Ok(blaze_opener::Opener::need(io)?)
     }
 
     fn narrow(cap: &Opener, step: usize) -> Opener {
@@ -317,8 +324,8 @@ impl Narrows for AudioOutCase {
     type Cap = AudioOut;
 
     fn whole(io: &Io, _: &Cx) -> Result<AudioOut, Broke> {
-        scripted(io, |host| host.script::<crate::audio::SimAudio>().outputs.extend(three(device)))?;
-        Ok(crate::audio::Audio::need(io)?.out())
+        scripted(io, |host| host.script::<blaze_audio::SimAudio>().outputs.extend(three(device)))?;
+        Ok(blaze_audio::Audio::need(io)?.out())
     }
 
     fn narrow(cap: &AudioOut, step: usize) -> AudioOut {
@@ -336,8 +343,8 @@ impl Narrows for AudioInCase {
     type Cap = AudioIn;
 
     fn whole(io: &Io, _: &Cx) -> Result<AudioIn, Broke> {
-        scripted(io, |host| host.script::<crate::audio::SimAudio>().inputs.extend(three(device)))?;
-        Ok(crate::audio::Audio::need(io)?.need_input()?)
+        scripted(io, |host| host.script::<blaze_audio::SimAudio>().inputs.extend(three(device)))?;
+        Ok(blaze_audio::Audio::need(io)?.need_input()?)
     }
 
     fn narrow(cap: &AudioIn, step: usize) -> AudioIn {
@@ -544,13 +551,10 @@ fn origin(at: usize) -> Origin {
     origins()[at].origin().expect("a test's URL has an origin").clone()
 }
 
-#[cfg(feature = "requests")]
 use crate::requests::{Http, HttpKind, Request, SimRoute};
 
-#[cfg(feature = "requests")]
 struct HttpCase;
 
-#[cfg(feature = "requests")]
 impl Narrows for HttpCase {
     type Cap = Http;
 
@@ -583,7 +587,7 @@ impl Narrows for StreamsCase {
     type Cap = Streams;
 
     fn whole(io: &Io, _: &Cx) -> Result<Streams, Broke> {
-        Ok(crate::streams::Streams::need(io)?)
+        Ok(blaze_streams::Streams::need(io)?)
     }
 
     fn narrow(cap: &Streams, step: usize) -> Streams {
@@ -643,7 +647,7 @@ impl Narrows for LocalCase {
     type Cap = Local;
 
     fn whole(io: &Io, cx: &Cx) -> Result<Local, Broke> {
-        let fs = crate::fs::Fs::need(io)?;
+        let fs = blaze_file_system::Fs::need(io)?;
         let dir = fs.open_dir(cx, &path("run"))?;
         let net = crate::net::Net::need(io)?;
         Local::beneath(&net, &dir).ok_or_else(|| Broke::Harness("different worlds".to_owned()))
@@ -754,10 +758,8 @@ fn clipboard_narrowing_never_widens() { never_widens::<ClipboardCase>(); }
 #[test]
 fn the_oracle_catches_a_clipboard_that_widens() { catches_widening::<ClipboardCase>(); }
 
-#[cfg(feature = "requests")]
 #[test]
 fn http_only_never_widens() { never_widens::<HttpCase>(); }
-#[cfg(feature = "requests")]
 #[test]
 fn the_oracle_catches_http_that_widens() { catches_widening::<HttpCase>(); }
 

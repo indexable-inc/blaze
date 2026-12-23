@@ -148,6 +148,23 @@ const Builder = struct {
         s.finish(.{ .assert = .{ .cond = cond, .expected = expected, .message = msg, .target = next, .unwind = s.unwind(s.active.items.len) } }, o);
         s.start(next);
     }
+    fn bounds(s: *Builder, check: @FieldType(g.Terminator.Assert, "bounds"), o: O) !void {
+        const valid = try s.temp(.bool, o);
+        try s.assign(valid, .{ .binary = .{ .op = .lt, .lhs = check.index, .rhs = check.len } }, o);
+        try s.assertion(.{ .copy = valid }, true, .{ .bounds = check }, o);
+    }
+    fn measured(s: *Builder, pat: ?hir.Pat, limit: E, input: bool) anyerror!void {
+        const mark = s.active.items.len;
+        const o = s.h.expr_origins[@backingInt(limit)];
+        const local_id = if (pat) |p|
+            s.map.get(s.h.pats[@backingInt(p)].bind.local) orelse return error.GapDestructuringBinding
+        else
+            g.Local.ret;
+        if (s.locals.items[@backingInt(local_id)].ty != T.usize or s.result(limit) != T.usize) return error.GapIndexType;
+        const len = try s.operand(limit);
+        try s.bounds(.{ .index = .{ .copy = .of(local_id) }, .len = len, .site = if (input) .input else .obligation }, o);
+        try s.end(mark, o);
+    }
     pub fn temp(s: *Builder, t: T, o: O) !P {
         const l = try s.local(t, true, .empty, o);
         try s.live(l, o);
@@ -573,10 +590,7 @@ const Builder = struct {
                     try s.length(size, root, o);
                     break :blk .{ .copy = size };
                 };
-                const at: g.Operand = .{ .copy = index };
-                const valid = try s.temp(.bool, o);
-                try s.assign(valid, .{ .binary = .{ .op = .lt, .lhs = at, .rhs = len } }, o);
-                try s.assertion(.{ .copy = valid }, true, .{ .bounds = .{ .index = at, .len = len } }, o);
+                try s.bounds(.{ .index = .{ .copy = index }, .len = len }, o);
                 return s.project(root, .{ .index = index.local });
             },
             .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .suspend_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .zero_sized, .err => return error.GapTemporaryPlace,
@@ -836,6 +850,7 @@ const Builder = struct {
         try s.bind(l.pat, value, at);
         try s.tied(l.pat, at);
         try s.endBelow(before, base, at);
+        if (l.limit.unwrap()) |limit| try s.measured(l.pat, limit, false);
     }
     /// `let _ = e`. What the value borrows must still be there.
     fn ignore(s: *Builder, p: hir.Pat, e: E, at: O) anyerror!void {
@@ -1402,6 +1417,10 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
             try s.condition(clause);
         } else if (s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
     };
+    if (env == null) {
+        for (h.input_bounds) |bound| try s.measured(bound.pat, bound.limit, true);
+        if (h.output_limit != .none and s.post == null) s.post = .{ .target = try s.block(), .mark = s.active.items.len };
+    }
     s.root = h.value;
     if (facts.session and env == null) s.cell = h.value;
     try s.into(h.value, .of(.ret));
@@ -1409,6 +1428,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         try s.end(post.mark, o);
         s.finish(.{ .goto = post.target }, o);
         s.start(post.target);
+        if (h.output_limit.unwrap()) |limit| try s.measured(null, limit, false);
         for (h.contracts, 0..) |clause, index| if (clause.native and clause.ensures and !facts.contracts.proved(index)) try s.condition(clause);
     }
     try s.end(0, o);

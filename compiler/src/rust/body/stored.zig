@@ -513,7 +513,7 @@ pub fn twice(q: *Worker, d: Def) bool {
 fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
     return .of(.{
         .judge = judged,
-        .contracts = b.h.contracts.len != 0,
+        .contracts = b.h.hasContracts(),
         .graph = true,
         // The first graph takes this back where one serves both: whether it does is not asked for each body.
         .graph_in_const = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn,
@@ -650,7 +650,7 @@ fn pack(a: A, passing: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Che
     } else false;
     var w: squeeze.Writer = .{ .by = {}, .a = scratch };
     try w.one(Checked.Body, &kept);
-    return .{ .bytes = try passing.dupe(u8, w.bytes.items), .has_contracts = kept.h.contracts.len != 0, .unrolled = kept.h.unrolled, .projects = projects, .closures = kept.t.closures.len != 0, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
+    return .{ .bytes = try passing.dupe(u8, w.bytes.items), .has_contracts = kept.h.hasContracts(), .unrolled = kept.h.unrolled, .projects = projects, .closures = kept.t.closures.len != 0, .opaque_defs = try a.dupe(typed.Opaque, kept.t.opaque_defs), .hides = try hidden(a, scratch, ts, &kept.t) };
 }
 
 /// The constants inside `d` that have a type from their use, in the order of the source.
