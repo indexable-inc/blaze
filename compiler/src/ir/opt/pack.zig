@@ -31,7 +31,7 @@ fn namespace(options: Options, target: S, cpu: @import("../../cpu_features.zig")
     h.update("blaze.pack.v2");
     h.update(&@import("sources").native);
     add(&h, @as(S, builtin.zig_version_string));
-    add(&h, .{ builtin.cpu.arch, builtin.os.tag, builtin.mode, builtin.is_test, target, cpu.mask(), personality, options.goal, round });
+    add(&h, .{ builtin.cpu.arch.endian(), @as(u8, @bitSizeOf(usize)), builtin.mode, builtin.is_test, target, cpu.mask(), personality, options.goal, round });
     if (builtin.is_test) add(&h, options.omit_instructions);
     return h.finalResult();
 }
@@ -112,6 +112,8 @@ pub const Store = struct {
         const replace = outside > s.keys.len / 8;
         var w: squeeze.Writer = .{ .by = {}, .a = s.a };
         var seen: std.AutoHashMapUnmanaged(Key, void) = .empty;
+        var misses: usize = 0;
+        var payload_bytes: usize = 0;
         for (s.keys, results) |maybe, *result| {
             const key = maybe orelse continue;
             const old = s.rows.get(key);
@@ -122,9 +124,16 @@ pub const Store = struct {
             try w.bytes.appendNTimes(s.a, 0, 4);
             if (old) |row| {
                 try w.bytes.appendSlice(s.a, row.bytes);
-            } else if (!try encode(&w, result)) return;
+            } else {
+                if (!try encode(&w, result)) return;
+                misses += 1;
+                payload_bytes += w.bytes.items.len - pos - 4;
+            }
             if (w.bytes.items.len > limit - 32) return;
             std.mem.writeInt(u32, w.bytes.items[pos..][0..4], @intCast(w.bytes.items.len - pos - 4), .little);
+        }
+        if (@import("../../accel/platform.zig").timing()) {
+            std.debug.print("pack {s} missing functions {d} distinct {d} key bytes {d} payload bytes {d}\n", .{ s.paths[0], made, misses, misses * @sizeOf(Key), payload_bytes });
         }
         publication.write(s.io, Io.Dir.cwd(), s.paths[@intFromBool(!replace)], &.{ &s.sum(w.bytes.items), w.bytes.items }, .{ .kind = .private, .make_path = true }) catch |err| {
             std.debug.print("could not keep native code for the next build ({t})\n", .{err});
