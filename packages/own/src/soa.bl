@@ -3,8 +3,8 @@
 //!
 //! [`Soa<C, A>`] takes a tuple `C` of up to [`MOST_FIELDS`] field types. Push tuples,
 //! then borrow all columns at once with [`Soa::columns`] or [`Soa::columns_mut`].
-//! For an existing struct, [soa_reflect](/packages/soa_reflect/src/lib.bl) requires
-//! an explicit `SoaRow` implementation.
+//! [Named columns inferred from an existing record](/compiler/design/columns.md)
+//! are planned. The tuple API requires you to choose the field order.
 //!
 //! In blaze-2027, user macros are disabled. For a fixed batch of existing records,
 //! project each field into an array:

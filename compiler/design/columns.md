@@ -1,6 +1,9 @@
 # Columns instead of rows
 
-One type stores rows as columns: `Soa<T>`, for any `T` with fields. No macro
+Today [`own::Soa`](/packages/own/src/soa.bl) takes tuples. Its example shows
+how to split a fixed batch of records in Blaze 2027.
+
+The proposed `Soa<T>` stores rows as columns for any `T` with fields. No macro
 names the fields again and no `unsafe impl` lists their offsets. The compiler
 knows both.
 
