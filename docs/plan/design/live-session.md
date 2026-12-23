@@ -2,7 +2,8 @@
 status: plan
 summary: "A REPL session is one function that grows at its end, in one process that stays: every value lives on, a cell happens entirely or not at all, and each result has a name. What the front end, the host process and the compiler each do."
 date: 2026-12-23
-phase: unstarted
+phase: partial
+built: [compiler/src/project/live_session.zig, compiler/src/rust/mono/cell.zig, compiler/src/project/live_session_test.zig, compiler/src/project/live_host.zig, compiler/src/project/live_client.zig]
 ---
 # A session that stays alive
 
@@ -29,10 +30,36 @@ A session is the body of one function, and a cell is its next statements. All ru
 
 What a session does is what a program with the same cells in one function would do. So a session can be printed as a program.
 
+Each binding needs a complete type by the end of its cell. Write `let mut v: Vec<i32> = Vec::new();`, or
+push an element in that same cell. A later push cannot choose the element type. A later use cannot change
+an integer that already defaulted to `i32` either.
+
 Items are different from statements. A function, type or impl that is written again replaces the old one, as an edit of a file would:
 functions that used it are compiled again. A closure or function pointer that a value holds keeps its old code. When a type changes,
 its values are carried over by the names of the fields, as [live code](live-code.md) does. If that fails, the message names the field,
 and the cell with the new type is refused.
+
+## Today
+
+The [compiler API](../../../compiler/src/project/live_session.zig) takes Rust 2024 statements and an optional final
+expression. It checks the whole function on each call to `Session.add`. After checking, the
+[compiler](../../../compiler/src/rust/mono/cell.zig) removes earlier statements and the drops at session exit
+before it selects functions to compile. Slot addresses stay fixed. A conditional move leaves a flag in a slot
+so the next assignment can tell whether to drop the old value.
+
+Give the session a private directory with an absolute path. A refusal gives cell numbers starting at one
+and byte offsets within cells starting at zero. For a ready cell, send its path and new slots to the host.
+`ready.slotsFor(client.Slot, buffer)` fills the client's table, including the flags. Call `commit()` after
+success and `abandon()` after failure. The host must discard the failed process to undo writes to old slots.
+The client can remove the directory after host exit.
+
+The report holds the prefix of the result's `Debug` text that fits in the supplied buffer. The proposal gives
+the type, size in bytes and slot ID. An expression borrowing a temporary is shown before the temporary dies
+and gets no slot. New functions and local types get a new scope. Replacing an impl on a local type makes
+a fresh type for later constructions. Existing values retain their original type. Field migration is still planned.
+
+The library writer targets Apple silicon on macOS. Compilation and the
+[entry tests](../../../compiler/src/project/live_session_test.zig) are pending. The command line still uses replay.
 
 ## A cell happens entirely or not at all
 
@@ -43,7 +70,7 @@ before. If the cell panics, crashes, is stopped or runs out of its limit, the pa
 - What a cell did outside, a file it wrote or a message it sent, stays done. The answer to a failed cell says which of these happened.
 - A fork copies one thread. So the tasks of a cell end with the cell. Work that has to go on runs in its own process and reports
   through a channel.
-- Windows has no fork. There a failed cell makes the bindings that it could change unusable, and the message names them.
+- Windows has no fork. The first host refuses live sessions there with `GapLiveHost`.
 
 ## Each result has a name
 
@@ -79,6 +106,41 @@ struct Slot { id: u32, size: usize, align: usize }                      // new o
 ```
 
 The host never looks inside a slot. Code that drops or shows a value is in the cell that does it.
+At session end the process exits without running destructors. Undo also discards a process without dropping its values.
+
+## Host contract
+
+The [client](../../../compiler/src/project/live_client.zig) starts `blaze __host` through the confined runner.
+Give it the session grants and read access to the directory of compiled modules. Each run supplies a fresh absolute
+library path. The [host](../../../compiler/src/project/live_host.zig) uses `dlopen` for relocation, imports and unwind
+tables. The JIT takes backend instructions and data. Using it would require the compiler to send those before linking.
+An address in an older module can still be in a slot, so all successful loads stay open.
+
+Slot IDs start at zero and grow by one. Alignment is a nonzero power of two. The cell indexes the pointer table by ID.
+`Report` has C layout, in order `ptr: *mut u8`, `capacity: usize`, `len: usize`. The host supplies the buffer and
+sets length to zero. The cell fills it with the shown bytes and sets length. The compiler assigns names such as `r7`.
+
+The [wire format](../../../compiler/src/project/live_wire.zig) has one outstanding request. Each frame starts with a
+little-endian u32 byte count. A run carries the path, new slots, CPU milliseconds, memory bytes and output bytes.
+Undo, state and quit carry only their tag. Replies include status, undo depth, peak resident bytes, slot descriptions,
+shown bytes and combined stdout and stderr. At most 4096 slots and 1 MiB of shown and printed bytes together.
+A malformed frame ends the session. Closing the request stream also ends it.
+
+Only the active process reads commands. The parent drains the trial's output before it agrees to commit.
+Undo exits the child and its parent answers. At depth eight the next commit tells the oldest parent to exit.
+The launcher waits for a supervisor that holds no command stream. On Linux it also reaps orphaned snapshots.
+
+The CPU timer counts user and kernel time. Linux caps address space and requires Landlock signal scopes (ABI 6).
+On macOS the parent samples resident memory and the child checks peak usage before committing. A spike can exceed
+the budget between samples. The host profile allows fork. Ordinary isolated runs keep their existing policy.
+
+Only load compiler-generated cells that obey the ABI. They must leave host descriptors, signals and timers alone.
+The host rejects calls to libc fork from a cell. Linux denies thread creation. On macOS all threads must have
+ended before the cell returns. Avoid Objective-C initialization, Foundation and dispatch work after fork.
+Raw system calls from unsafe code can bypass the fork hooks. The host cannot infer external effects from a return code.
+
+Run `zig build test-live-host` in `compiler/` to exercise the host with hand-written shared libraries.
+Runtime checks on both systems and the three front-end integrations are pending.
 
 ## Fast enough to be the first choice
 

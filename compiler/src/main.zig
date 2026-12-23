@@ -2,7 +2,7 @@ const std = @import("std");
 const eq = @import("fast/command.zig").eq;
 const diagnose = @import("fast/command.zig").diagnose;
 const commands = @import("project/commands.zig");
-const older = @import("cli/older.zig");
+const store_cmd = @import("cli/store_cmd.zig");
 const repl_cmd = @import("cli/repl_cmd.zig");
 const eval_cmd = @import("cli/eval_cmd.zig");
 const mcp_cmd = @import("cli/mcp_cmd.zig");
@@ -21,6 +21,14 @@ pub fn main(init: std.process.Init) !u8 {
     var errors: [4096]u8 = undefined;
     var err = std.Io.File.Writer.initStreaming(.stderr(), init.io, &errors);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and eq(args[1], "__host")) {
+        if (@import("builtin").os.tag == .windows) {
+            std.debug.print("blaze: live sessions require fork on macOS or Linux\n", .{});
+            return error.GapLiveHost;
+        }
+        try @import("project/live_host.zig").start();
+        return 0;
+    }
     const rc = execute(init, args[1..], &out.interface, &err.interface) catch |e| blk: {
         if (e != error.Diagnosed) try err.interface.print("blaze: {t}\n", .{e});
         break :blk @as(u8, 1);
@@ -28,36 +36,6 @@ pub fn main(init: std.process.Init) !u8 {
     try out.interface.flush();
     try err.interface.flush();
     return rc;
-}
-
-/// Becomes the older compiler for the commands in the table of cli/older.zig, and for words after `check`, `build` and `run`
-/// that this one does not know. `--old` and `--new` choose by hand.
-/// Returns the words that are for this compiler, or null when they are `argv` as it is.
-fn handOver(init: std.process.Init, argv: []const Bytes) !?[]const Bytes {
-    const a = init.arena.allocator();
-    if (eq(argv[0], "--new")) return if (argv.len == 1) diagnose("--new needs a command", .{}) else argv[1..];
-    // Even malformed native goal flags should get this compiler's usage.
-    if (eq(argv[0], "build") or eq(argv[0], "run")) {
-        for (argv[1..][0..beforeArguments(argv[1..])]) |word| if (eq(word, "--opt")) return null;
-    }
-    if (eq(argv[0], "build") and wasm_cmd.requested(argv[1..])) return null;
-    const asked = eq(argv[0], "--old");
-    const unknown = if (eq(argv[0], "run")) switch (try runRoute(a, argv[1..])) {
-        .catalog => return null,
-        .legacy => true,
-        .normal => false,
-    } else (eq(argv[0], "check") and checkOptions(argv[1..]) == null) or (eq(argv[0], "build") and commands.BuildOptions.parse(argv[1..]) == null);
-    if (!asked and !unknown and older.row(argv[0]) == null) return null;
-    const program = try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(init.io, a), older.file });
-    std.Io.Dir.cwd().access(init.io, program, .{}) catch |err| {
-        if (err != error.FileNotFound) return err;
-        return if (asked) diagnose("the older compiler is not installed: {s}", .{program}) else null;
-    };
-    var env = try init.environ_map.clone(a);
-    // Releases replace both together.
-    try env.put("BLAZE_NO_UPDATE_CHECK", "1");
-    const words = try std.mem.concat(a, Bytes, &.{ &.{program}, argv[@intFromBool(asked)..] });
-    return std.process.replace(init.io, .{ .argv = words, .environ_map = &env });
 }
 
 /// How many words stand before `--`.
@@ -74,26 +52,11 @@ fn checkOptions(args: []const Bytes) ?struct { of: Bytes, fresh: bool } {
     return .{ .of = if (rest.len == 0) "." else rest[0], .fresh = fresh };
 }
 
-fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
-    if (argv.len == 0) return diagnose("missing command, see blaze --help", .{});
-    return serve(init, try handOver(init, argv) orelse argv, stdout, stderr);
-}
-
 fn catalogName(word: Bytes) bool {
     if (eq(word, ".") or eq(word, "..") or std.mem.endsWith(u8, word, ".rs")) return false;
     if (std.mem.findAny(u8, word, "/\\") != null) return false;
     if (word.len >= 2 and std.ascii.isAlphabetic(word[0]) and word[1] == ':') return false;
     return !std.mem.startsWith(u8, word, "github:") and !std.mem.startsWith(u8, word, "gh:");
-}
-
-/// The older compiler treats a bare package name as a local directory.
-/// A word after an unsupported flag can instead be that flag's argument.
-fn runRoute(a: std.mem.Allocator, words: []const Bytes) !enum { catalog, legacy, normal } {
-    const args = words[0..beforeArguments(words)];
-    if (try commands.RunOptions.parse(a, args)) |o| return if (catalogName(o.build.dir)) .catalog else .normal;
-    if (args.len != 0 and !std.mem.startsWith(u8, args[0], "-") and catalogName(args[0])) return .catalog;
-    for (args) |arg| if (std.mem.startsWith(u8, arg, "--caps") or std.mem.startsWith(u8, arg, "--grant") or std.mem.startsWith(u8, arg, "--use-grants") or @import("rust/package/gh_fetch.zig").isRemoteSpec(arg)) return .catalog;
-    return .legacy;
 }
 
 fn byName(name: Bytes, pkg: Package) std.math.Order {
@@ -132,6 +95,7 @@ fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
 /// One line a command, so that two branches can each add one.
 const help =
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
+    "blaze lock [DIR]\n" ++
     build_usage ++ "\n" ++
     "  --opt build (default) favors compile time. speed inlines more calls. size omits local names from backtraces.\n" ++
     pkgs_usage ++ "\n" ++
@@ -147,11 +111,15 @@ const help =
     "blaze gpu run|emit ...\n" ++
     "blaze deploy --code FILE ...\n" ++
     "blaze self update [--check]\n" ++
+    store_cmd.clean_usage ++ "\n" ++
+    "blaze gc [--dry-run] [--max-bytes=N] [--reserve-free=N] [--min-age=SECONDS] [--json]\n" ++
     "blaze env | store ...\n" ++
-    "blaze --version\n" ++
-    "blaze --old | --new COMMAND   with the older compiler of a release, or with this one. The older one serves clean, explain and more: blaze --old --help\n";
+    "blaze explain CODE\n" ++
+    "blaze toolchain | warm-toolchain\n" ++
+    "blaze --version\n";
 
-fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
+fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
+    if (argv.len == 0) return diagnose("missing command, see blaze --help", .{});
     const cmd = argv[0];
     if (@import("builtin").os.tag == .windows and eq(cmd, @import("cli/worker/windows.zig").marker)) return @import("cli/worker/windows.zig").entry(init.io);
     const args = argv[1..];
@@ -162,12 +130,21 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     } else false;
     const ci = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "CI") != null;
     var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
+    if (eq(cmd, "lock")) {
+        if (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))) return diagnose("usage: blaze lock [DIR]", .{});
+        const dir = try std.Io.Dir.cwd().realPathFileAlloc(io, if (args.len == 0) "." else args[0], a);
+        try @import("project/package.zig").lock(a, io, dir, stderr);
+        return 0;
+    }
     if (eq(cmd, "check")) {
         const o = checkOptions(args) orelse return diagnose("usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
         const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows, false);
         try rows.hint(stderr, json, ci);
         return status;
     }
+    if (eq(cmd, "explain")) return @import("cli/explain.zig").run(args, stdout);
+    if (eq(cmd, "toolchain") or eq(cmd, "warm-toolchain")) return @import("cli/env_cmd.zig").toolchain(args, stdout);
+    if (try @import("cli/removed.zig").report(cmd, stderr)) return 1;
     if (eq(cmd, "sig")) return sig_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "world")) {
         const o = try commands.WorldOptions.parse(a, args) orelse return diagnose("usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached]]", .{});
@@ -208,7 +185,9 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     if (eq(cmd, "know")) return @import("know/mod.zig").command(a, io, .cwd(), args, stdout);
     if (eq(cmd, "self")) return @import("cli/self_cmd.zig").command(init, args, stdout);
     if (eq(cmd, "env")) return @import("cli/env_cmd.zig").command(init, args, stdout);
-    if (eq(cmd, "store")) return @import("cli/store_cmd.zig").cmdStore(init, args, stdout);
+    if (eq(cmd, "gc")) return store_cmd.cmdStore(init, argv, stdout);
+    if (eq(cmd, "clean")) return store_cmd.clean(init, args, stdout);
+    if (eq(cmd, "store")) return store_cmd.cmdStore(init, args, stdout);
     if (eq(cmd, "deploy")) return @import("cli/deploy_cmd.zig").run(init, args, stdout);
     if (eq(cmd, "gpu")) return @import("cli/gpu_cmd.zig").command(init.gpa, io, args, stdout);
     if (eq(cmd, "climb")) {
@@ -226,19 +205,14 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     return diagnose("unknown command '{s}', see blaze --help", .{cmd});
 }
 
-test "pkgs: legacy option arguments are not catalog names" {
+test "pkgs: reject unsupported options" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try t.expect(try runRoute(a, &.{ "-q", "-p", "scripts", "--bin", "task" }) == .legacy);
-    try t.expect(try runRoute(a, &.{ "unknown", "-q" }) == .catalog);
     for ([_][]const Bytes{ &.{"--caps-default"}, &.{ "--caps-default", "none", "--caps-default", "clock" }, &.{ "--caps-default", "all", "ripgrep" } }) |args| {
-        try t.expect(try runRoute(a, args) == .catalog);
         try t.expect(try commands.RunOptions.parse(a, args) == null);
     }
-    try t.expect(try runRoute(a, &.{ "--grant", "net", "unknown", "--", "-q" }) == .catalog);
-    try t.expect(try runRoute(a, &.{ "./unknown", "--", "-q" }) == .normal);
 }
 
 test "pkgs: run preserves explicit paths, files and remotes" {
@@ -298,7 +272,6 @@ test "pkgs: grants remain native and saved permissions require a separate invoca
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][]const Bytes{ &.{ "--grant", "all", "ripgrep" }, &.{ "--grant", "fs=ro:", "ripgrep" }, &.{ "--use-grants", "--grant", "net", "ripgrep" }, &.{ "--use-grants", "-p", "ripgrep" } }) |args| {
-        try std.testing.expect(try runRoute(a, args) == .catalog);
         try std.testing.expect(try commands.RunOptions.parse(a, args) == null);
     }
     const o = (try commands.RunOptions.parse(a, &.{ "ripgrep", "--grant", "stdin", "--grant", "fs=ro:." })).?;

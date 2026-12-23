@@ -65,7 +65,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             return check(try relate.eq(s.table, p.is_projection.term.term(), out orelse return maybe), goal);
         },
         .pointee_sized, .destruct => return yes,
-        .blaze_struct => return check(try @import("../members.zig").reflectable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
+        .blaze_struct => return check(try @import("../members.zig").reflectable(s.ts, s.q, t, null) orelse return if (k == .infer) maybe else null, goal),
         .blaze_enum => return check(try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
         .blaze_unit_enum => {
             const enumeration = try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null;
@@ -394,7 +394,7 @@ fn constBounds(s: anytype, d: Def, args: Term, condition: ty.Constness) anyerror
 /// Whether constant evaluation may run this body, under its `[const]` bounds. The signature does not
 /// say so for a method of a const trait or impl: its callers ask for the impl.
 pub fn constBody(q: anytype, d: Def) !bool {
-    if ((try q.signature(d)).constness == .const_) return true;
+    if ((try query.outline(q, d)).constness == .const_) return true;
     if (q.kind(d) != .assoc_fn) return false;
     const parent = q.parent(d) orelse return error.MissingMethodOwner;
     return switch (q.kind(parent)) {

@@ -783,6 +783,9 @@ pub mod id {
 /// `TextOffset` vs `TextLen` + `TextSpan`), [`newtype::Alignment`], [`newtype::Port`] and `newtype!`.
 pub mod newtype;
 
+/// Nodes with checked, removable links and insertion-order traversal.
+pub use blaze_pool as pool;
+
 /// Symbolic algebra, DAG differentiation (`diff`, `grad`, `hessian`, `taylor`), bounded e-graph
 /// equality saturation (`simplify`), symbolic equation solving (`solve_for`), `const fn`
 /// compile-time expression graphs (`comptime::ConstGraph`), and CSE Rust SSA emission

@@ -234,11 +234,13 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
     const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .member = how.member, .graph = options, .pool = workers };
     const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
-    var ready: project.Ready = project.Ready.of(a, &cache, from, o) catch |err| switch (err) {
+    const planned = project.Ready.of(a, &cache, from, o);
+    if (cache.note.len != 0) try w.print("{s}\n", .{cache.note});
+    var ready: project.Ready = planned catch |err| switch (err) {
         // The index here may also be older than the lock file.
         error.MissingIndex, error.MissingRegistrySource, error.VersionConflict => blk: {
             // A score asks for what was published by a day, and fetches nothing.
-            if (builtin.is_test or how.until != null) return err;
+            if (builtin.is_test or how.until != null or cache.project_root != null) return err;
             try project.fetchMissing(a, io, dir, options, w);
             cache = try project.registry(a, io, null);
             break :blk try .of(a, &cache, from, o);
@@ -272,6 +274,10 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
             .no => null,
             .edited => |x| x,
         };
+        if (cache.project_root) |root| {
+            try witness.note(try std.fs.path.join(a, &.{ root, "project.bl" }));
+            try witness.note(try std.fs.path.join(a, &.{ root, "blaze.lock" }));
+        }
         // Macros read it.
         for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
         settling = .{ .record = record, .compared = compared, .witness = witness };
@@ -361,7 +367,7 @@ fn here(a: A, io: Io, loaded: ?*Library, ready: project.Ready, options: project.
     db.* = try p.front.queries(@intCast(o.pool.?.threadCount()));
     var relief = if (lib) |l| if (l.dependencies) |*d| try d.relief(a, general) else null else null;
     const found = try verdicts.judge(scratch, general, io, db, try p.crates(scratch), &p.plan, p.keys, if (how.from == .fresh) null else placed(lib), null, .{ .pool = o.pool }, how.depth, if (relief) |*r| r.pause() else null, null);
-    if (found.status() != 0) try report.writeRows(scratch, w, dir, name, found, how.rows);
+    if (found.status() != 0) try report.diagnose(scratch, w, dir, name, found, how.rows, db);
     const stopped = try a.dupe(report.Where, try report.places(scratch, found));
     for (stopped) |*at| at.file = try a.dupe(u8, at.file);
     const faces = try a.alloc(?S, p.plan.units.len);
@@ -406,10 +412,12 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
 }
 
 /// `stays`: see `BuildOptions`.
-pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, rows: ?*Rows, stays: bool) !u8 {
+pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
     var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
+    var local: Rows = .{ .a = a, .count_only = true };
+    const rows: ?*Rows = requested orelse &local;
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
     const l = load(a, io, null, dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
@@ -421,7 +429,7 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, rows: ?*Rows, stays:
     defer if (l.library) |x| done(x, w, stays);
     // It lies above the library.
     defer if (stays) if (l.program) |p| p.close();
-    try report.writeRows(a, w, l.dir, l.name, l.report, rows);
+    try report.diagnose(a, w, l.dir, l.name, l.report, rows, l.db);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
     if (rows) |result| for (lacks) |lack| try result.add(.{ .crate = lack.crate, .code = "missing_library", .message = lack.library });
@@ -673,10 +681,12 @@ pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
     return buildRows(io, given, w, null);
 }
 
-pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, rows: ?*Rows) !u8 {
+pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
     var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
+    var local: Rows = .{ .a = a, .count_only = true };
+    const rows = requested orelse &local;
     var o = given;
     o.rows = rows;
     _ = try fetched(a, io, &o, w);
@@ -782,6 +792,14 @@ pub const RunOptions = struct {
 };
 
 fn memberDir(a: A, io: Io, dir: S, name: S, w: *Io.Writer) !?S {
+    var cache: graph.Cache = .{ .a = a, .io = io, .index_dir = "", .src_dir = "", .until = null };
+    if (try graph.locateProject(a, &cache, dir)) |location| {
+        errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
+        const members = try @import("../rust/package/discover.zig").members(a, io, location.root, &cache.clash);
+        for (members) |member| if (std.mem.eql(u8, member.name, name)) return member.dir;
+        try w.print("no package named `{s}` in this project\n", .{name});
+        return null;
+    }
     const workspace = try @import("../rust/package/workspace.zig").readSelected(a, io, dir, .all);
     var found: ?S = null;
     for (workspace.roots) |member| {
@@ -862,10 +880,12 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
     return runTestsRows(io, asked, args, w, null);
 }
 
-pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, rows: ?*Rows) !u8 {
+pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requested: ?*Rows) !u8 {
     var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
+    var local: Rows = .{ .a = a, .count_only = true };
+    const rows: ?*Rows = requested orelse &local;
     var o = asked.build;
     o.rows = rows;
     o.tests = true;
@@ -1007,7 +1027,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         return .{ .status = 2 };
     };
     errdefer if (l.library) |x| keep(x, w);
-    try report.writeRows(a, w, l.dir, l.name, l.report, o.rows);
+    try report.diagnose(a, w, l.dir, l.name, l.report, o.rows, l.db);
     if (l.own.status != 0) return .{ .status = l.own.status, .stopped = l.own.stopped, .plan = l.package.plan, .library = l.library };
     if (l.report.status() != 0 and !o.each) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
     const clean = try cleanUnits(a, &l.package.plan, l.report.clean);

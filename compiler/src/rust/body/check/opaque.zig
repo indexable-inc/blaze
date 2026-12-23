@@ -21,6 +21,12 @@ pub fn output(c: anytype, written: T, is_async: bool) anyerror!T {
     const value = c.ts.get(result);
     if (value != .alias or value.alias.kind != .opaque_) return error.AsyncOutputAlias;
     const a = value.alias;
+    if (comptime @hasField(@TypeOf(c.*), "leaving")) if (c.leaving != null) {
+        // The bounds of the future have the errors that are asked for.
+        const inner = try walk.visit(try fold.erase(c.ts, try @import("../../items/signature.zig").outlined(c.q, c.b.owner)));
+        try @import("coroutine.zig").function(c, a.def, inner);
+        return inner;
+    };
     const item = c.q.lang(.future_output) orelse return error.MissingFutureOutput;
     for (try c.q.itemBounds(a.def)) |bound| {
         const pred = c.ts.get(try fold.substErase(c.ts, bound, a.args));

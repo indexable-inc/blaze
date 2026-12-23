@@ -149,6 +149,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
     var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output, part);
     facts.paid = paid;
     facts.thorough = thorough;
+    facts.session = q.db.session_body != ids.Def.none and q.db.session_body == h.owner;
     const b = if (task) |record| try future.constructor(a, ts, h, record, output) else try @import("build/mod.zig").withFacts(a, ts, h, t, output, overflow, facts);
     const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &b)) {
         .fault => |f| return .{ .fault = f },
@@ -222,6 +223,7 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
     return finish(a, ts, b, null, .{});
 }
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anytype, proven: @import("build/facts.zig").Facts) !Result {
+    for (whole.locals) |l| if (l.head == .required) return .{ .fault = .{ .code = .head_temporary, .origin = l.origin } };
     try validate(whole);
     var apart = whole.*;
     const built = &apart;

@@ -159,6 +159,12 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
         break :blk text;
     } else null;
     const request = if (decl == null) try project.parse(a, text) else null;
+    if (request) |req| {
+        if (req.result == .write and run.write.len == 0) return .{
+            .status = 2,
+            .diagnostics_text = "project: .write() needs blaze eval --grant fs=rw:PATH for the directory containing the files\n",
+        };
+    }
     const body = if (request) |req| try req.expression(a) else decl orelse cell.text;
     const before = try session.restore(a, cell.snapshot orelse "");
     const expr = try std.mem.concat(a, u8, &.{ before, body });
@@ -181,6 +187,8 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
             return .{ .status = 2, .diagnostics_text = rendered.written() };
         };
         project_status = answer.status;
+        // An incomplete row carries the error name. The log has the remedy.
+        if (project_status == 2) try rendered.writer.writeAll(log.written());
         run.input = answer.input;
     }
     run.output = if (!cell.stream_stdout and decl == null and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
