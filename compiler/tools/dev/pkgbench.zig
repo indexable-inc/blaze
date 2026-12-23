@@ -230,8 +230,8 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
             });
         },
         .ansi => {
-            const ansi = try d.read(try d.path(&.{ crates, "bstd/src/ansi.rs" }));
-            const scanner = try section(ansi, "#[derive(Clone, Copy, PartialEq, Eq)]\npub(crate) enum EscapeMode", "/// Return `true` if `input` contains any ANSI", .before);
+            const ansi = try d.read(try d.path(&.{ crates, "terminal/src/ansi.rs" }));
+            const scanner = try section(ansi, "#[derive(Clone, Copy, PartialEq, Eq)]\npub enum EscapeMode", "/// Return `true` if `input` contains any ANSI", .before);
             return std.mem.concat(d.a, u8, &.{ scanner, source });
         },
         .math => {

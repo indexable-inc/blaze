@@ -203,3 +203,5 @@ pub const fn is_hardware_simd_active() -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod scan_tests;
