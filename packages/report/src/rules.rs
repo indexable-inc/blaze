@@ -18,7 +18,7 @@ pub const RULES: &[Rule] = &[
         text: "A build script that prints `cargo::error=MESSAGE` (or `cargo:error=`) fails the build of its \
                package, as cargo fails it, even when it exits 0. blaze shows each message it logged; a script \
                that also prints `cargo:blaze-report=` lines says its failure as a report of its own, with the \
-               facts and fixes it knows (docs/plan/design/structured-output.md, \"Build scripts\").\n\n\
+               facts and fixes it knows (packages/report/structured-output.md, \"Build scripts\").\n\n\
                Everything that depends on the package is held back: `blaze explain <package>` lists it.",
     },
     Rule {
@@ -50,7 +50,7 @@ pub const RULES: &[Rule] = &[
     Rule {
         id: "sandbox:link-arg",
         title: "a sandboxed build script may give the linker only listed arguments",
-        text: "A build script runs in the sandbox (docs/plan/design/build-scripts.md), \
+        text: "A build script runs in the sandbox (compiler/src/rust/host/images.zig), \
                and what it prints reaches every link of its package and of what links it, so its \
                `rustc-link-arg` lines (and their -bins, -bin=, -tests, -benches, -examples and -cdylib forms) \
                may give only arguments that change how the output is linked, never which program links it or \

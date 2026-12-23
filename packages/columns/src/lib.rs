@@ -39,7 +39,7 @@ use blaze_own::{AllocFailure, String, Vec};
 
 pub mod elias_fano;
 pub use elias_fano::{EliasFanoError, EliasFanoView};
-/// Lightweight encodings read in place (docs/plan/design/columns.md).
+/// Lightweight encodings read in place (packages/columns/columns.md).
 pub mod enc;
 /// SoCal-style factored multi-buffer recursive tree SoA.
 pub mod factored_tree;

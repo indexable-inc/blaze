@@ -1,4 +1,4 @@
-//! `bstd::vt`: a terminal emulator core, sans-IO (docs/plan/design/vt.md).
+//! `bstd::vt`: a terminal emulator core, sans-IO (packages/vt/vt.md).
 //!
 //! Bytes from a PTY go in; a screen, the replies the program asked for and the effects the host
 //! acts on come out as data. Nothing here reads a PTY, a clock or a file. Match Ghostty unless a test documents the difference.

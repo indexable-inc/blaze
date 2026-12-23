@@ -1,4 +1,4 @@
-//! The `gpu` crate's macros (docs/future/gpu/shaders.md), implemented in pure `proc_macro` with
+//! The `gpu` crate's macros (packages/gpu-emit/shaders.md), implemented in pure `proc_macro` with
 //! zero external dependencies.
 //!
 //! Each macro only lists what it is given — the parameters' names and types, or the fields' names
