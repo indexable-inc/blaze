@@ -1439,7 +1439,37 @@ impl<I: LenIdx> StringIdx<I> {
         Self { bytes: VecIdx::from_slice(text.as_bytes()) }
     }
 
-    utf8_buffer_methods!();
+    /// Borrow the initialized bytes as text.
+    #[inline(always)]
+    pub fn as_str(&self) -> &str {
+        // SAFETY: every mutation preserves valid UTF-8.
+        unsafe { str::from_utf8_unchecked(self.as_bytes()) }
+    }
+
+    /// Borrow the text exclusively without exposing mutable bytes.
+    #[inline(always)]
+    pub fn as_mut_str(&mut self) -> &mut str {
+        // SAFETY: the bytes are valid UTF-8 and safe str methods preserve it.
+        unsafe { str::from_utf8_unchecked_mut(self.bytes.as_mut_slice()) }
+    }
+
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] { self.bytes.as_slice() }
+
+    /// Length in bytes.
+    #[inline(always)]
+    pub fn len(&self) -> usize { self.bytes.len() }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool { self.bytes.is_empty() }
+
+    /// Allocated capacity in bytes.
+    #[inline(always)]
+    pub fn capacity(&self) -> usize { self.bytes.capacity() }
+
+    /// Empty the string while keeping its allocation.
+    #[inline]
+    pub fn clear(&mut self) { self.bytes.clear(); }
 
     /// Reserves room for at least `additional` more bytes.
     #[inline]
@@ -3464,64 +3494,43 @@ unsafe fn release_arc<T>(ptr: NonNull<ArcInner<T>>, alloc: Option<&Alloc<'_>>) {
 
 impl_container_drop!([T] Arc<T>);
 
-macro_rules! impl_shared_value_traits {
-    ($owner:ident) => {
-        impl<T> Deref for $owner<T> {
-            type Target = T;
-
-            #[inline]
-            fn deref(&self) -> &T {
-                &self.inner().value
-            }
-        }
-
-        impl<T> AsRef<T> for $owner<T> {
-            #[inline]
-            fn as_ref(&self) -> &T {
-                &self.inner().value
-            }
-        }
-
-        impl<T> Borrow<T> for $owner<T> {
-            #[inline]
-            fn borrow(&self) -> &T {
-                &self.inner().value
-            }
-        }
-
-        impl<T: PartialEq> PartialEq for $owner<T> {
-            #[inline]
-            fn eq(&self, other: &Self) -> bool {
-                **self == **other
-            }
-        }
-
-        impl<T: Eq> Eq for $owner<T> {}
-
-        impl<T: PartialOrd> PartialOrd for $owner<T> {
-            #[inline]
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                (**self).partial_cmp(&**other)
-            }
-        }
-
-        impl<T: Ord> Ord for $owner<T> {
-            #[inline]
-            fn cmp(&self, other: &Self) -> Ordering {
-                (**self).cmp(&**other)
-            }
-        }
-
-        impl<T: Hash> Hash for $owner<T> {
-            #[inline]
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                (**self).hash(state);
-            }
-        }
-    };
+impl<T> Deref for Arc<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T { &self.inner().value }
 }
 
-impl_shared_value_traits!(Arc);
+impl<T> AsRef<T> for Arc<T> {
+    #[inline]
+    fn as_ref(&self) -> &T { self }
+}
+
+impl<T> Borrow<T> for Arc<T> {
+    #[inline]
+    fn borrow(&self) -> &T { self }
+}
+
+impl<T: PartialEq> PartialEq for Arc<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { **self == **other }
+}
+
+impl<T: Eq> Eq for Arc<T> {}
+
+impl<T: PartialOrd> PartialOrd for Arc<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { (**self).partial_cmp(&**other) }
+}
+
+impl<T: Ord> Ord for Arc<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering { (**self).cmp(&**other) }
+}
+
+impl<T: Hash> Hash for Arc<T> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) { (**self).hash(state); }
+}
 
 #[repr(C)]
 struct RcInner<T> {
@@ -3682,7 +3691,43 @@ unsafe fn release_rc<T>(ptr: NonNull<RcInner<T>>, alloc: Option<&Alloc<'_>>) {
 }
 
 impl_container_drop!([T] Rc<T>);
-impl_shared_value_traits!(Rc);
+impl<T> Deref for Rc<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T { &self.inner().value }
+}
+
+impl<T> AsRef<T> for Rc<T> {
+    #[inline]
+    fn as_ref(&self) -> &T { self }
+}
+
+impl<T> Borrow<T> for Rc<T> {
+    #[inline]
+    fn borrow(&self) -> &T { self }
+}
+
+impl<T: PartialEq> PartialEq for Rc<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool { **self == **other }
+}
+
+impl<T: Eq> Eq for Rc<T> {}
+
+impl<T: PartialOrd> PartialOrd for Rc<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { (**self).partial_cmp(&**other) }
+}
+
+impl<T: Ord> Ord for Rc<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering { (**self).cmp(&**other) }
+}
+
+impl<T: Hash> Hash for Rc<T> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) { (**self).hash(state); }
+}
 
 // =================================================================================================
 // ThinArc<H, T>, ThinArcSlice<T>, ThinStr — zero-stored-allocator 1-word header + inline slice

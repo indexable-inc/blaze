@@ -489,4 +489,33 @@ test "native SSA compiles unsigned add overflow to ADDS+B.CS and 32-bit arithmet
         try t.expect(saw_add_w_imm);
         try t.expect(!saw_and32);
     }
+    // 3. Shared comparison feeding two selects across flag-preserving ALU drops cset + cmp #0.
+    {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "dual_csel", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const q = try b.param(0);
+        const rem = try b.param(1);
+        const neg = try b.cmp(.cmp_lt, rem, try b.constU64(0));
+        const q1 = try b.sub(q, try b.constU64(1));
+        const r1 = try b.add(rem, try b.constU64(86400));
+        const out_q = try b.select(.u64, neg, q1, q);
+        const out_r = try b.select(.u64, neg, r1, rem);
+        try b.ret(try b.add(out_q, out_r));
+        _ = try module.addFunction(a, try b.finish());
+
+        var image = try compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        const words = image.words.items[0..image.code_words];
+        var csets: usize = 0;
+        var csels: usize = 0;
+        for (words) |w| {
+            if (w & 0xffff_0fe0 == 0x9a9f_07e0) csets += 1;
+            if (w & 0xffe0_0c00 == 0x9a80_0000) csels += 1;
+        }
+        try t.expectEqual(@as(usize, 0), csets);
+        try t.expectEqual(@as(usize, 2), csels);
+    }
 }

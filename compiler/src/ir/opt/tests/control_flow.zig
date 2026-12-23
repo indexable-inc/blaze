@@ -688,3 +688,37 @@ test "ir.effects an unused result cannot separate a call from its unwind termina
     const call = std.mem.findScalar(Op, caller.insts.items(.op), .call) orelse return error.MissingCall;
     try std.testing.expect(caller.unwinds(call));
 }
+
+test "hot layout keeps loop body contiguous after header before post-loop exit and is idempotent" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "loop_layout", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const exit = try b.createBlock();
+    const body = try b.createBlock();
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+    b.switchToBlock(exit);
+    try b.ret(i);
+    b.switchToBlock(body);
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expect(try opt.orderHotColdBlocks(a, &f, &.{}));
+    try opt.validateFunc(a, &f, null);
+    // Block 1 is header, block 2 must be the loop body (jumping back to 1), block 3 is exit (.ret).
+    try t.expectEqual(Op.branch, f.terminator(1).op);
+    try t.expectEqual(@as(BlockId, 2), f.terminator(1).rhs);
+    try t.expectEqual(Op.jump, f.terminator(2).op);
+    try t.expectEqual(@as(BlockId, 1), f.terminator(2).aux);
+    try t.expectEqual(Op.ret, f.terminator(3).op);
+    try t.expect(!try opt.orderHotColdBlocks(a, &f, &.{}));
+}

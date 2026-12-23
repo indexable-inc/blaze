@@ -302,7 +302,8 @@ pub fn syscall(self: Calls, i: ValueId, syscall_target: CodegenMode) CodegenErro
     try self.result(i, 0);
 }
 
-pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector) CodegenError!void {
+pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) CodegenError!void {
+    const plan = inst_mir.vector;
     const neon = plan.op;
     const dst = self.locs[i];
     if (self.mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
@@ -339,7 +340,10 @@ pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector) Cod
         if (!scalar and slot != 0) {
             reg.* = slot;
         } else {
-            const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[v], SCR0);
+            const folded_base = if (j == 0) inst_mir.lhs else inst_mir.rhs;
+            const addr_v = if (!scalar and folded_base != .zero) folded_base.id() else v;
+            const imm12: u12 = if (!scalar and folded_base != .zero) (if (j == 0) plan.lhs_off else plan.rhs_off) else 0;
+            const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[addr_v], SCR0);
             if (neon == .load or neon == .vload128) reg.* = out_reg;
             if (scalar) {
                 const dup = enc.dup16B(out_reg, base);
@@ -351,7 +355,7 @@ pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector) Cod
                 }
                 continue;
             }
-            try self.code.append(self.allocator, enc.ldrQ(reg.*, base, 0));
+            try self.code.append(self.allocator, enc.ldrQ(reg.*, base, imm12));
         }
     }
     const n = inputs[0];
@@ -366,8 +370,10 @@ pub fn vector(self: Calls, i: ValueId, plan: @import("../mfunc.zig").Vector) Cod
             if (plan.rhs != 0) {
                 try self.code.append(self.allocator, enc.orr16B(plan.rhs, n, n));
             } else {
-                const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[args[1]], SCR0);
-                try self.code.append(self.allocator, enc.strQ(n, base, 0));
+                const addr_v = if (inst_mir.rhs != .zero) inst_mir.rhs.id() else args[1];
+                const imm12: u12 = if (inst_mir.rhs != .zero) plan.rhs_off else 0;
+                const base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[addr_v], SCR0);
+                try self.code.append(self.allocator, enc.strQ(n, base, imm12));
             }
             return;
         },

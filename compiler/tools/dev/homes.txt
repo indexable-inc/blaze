@@ -56,7 +56,6 @@ json string escaping	packages/text	blaze_text::escape::json
 json web tokens	packages/jwt	blaze_jwt
 key encoding (KeyPart, KeyWriter)	packages/ids	blaze_ids::key
 leb128	packages/leb128	blaze_leb128
-logical tables and branded row ids	packages/logical_table	blaze_logical_table
 lz4	packages/lz4	blaze_lz4
 lz77 match finding	packages/lz77	blaze_lz77
 markdown	packages/markdown	blaze_markdown
@@ -74,7 +73,6 @@ pools and links	packages/pool	blaze_pool::Pool
 portable PGO profiles	packages/portable-pgo	blaze_portable_pgo
 radix sort	packages/radix	blaze_radix::Radix
 ragged rows (CSR)	packages/own	blaze_own::cap::Lists
-reflected struct of arrays	packages/soa_reflect	blaze_soa_reflect
 row queries	packages/rows	blaze_rows
 secrets and constant-time equality	packages/secret	blaze_secret
 semver	packages/semver	blaze_semver::Version
