@@ -5,6 +5,7 @@ const check = @import("../check.zig");
 const world = @import("../world/mod.zig");
 const reuse = @import("../reuse.zig");
 const edits = @import("reuse.zig");
+const rustSession = @import("../session.zig").Session;
 const header = rust.mono.fixture[0..std.mem.indexOf(u8, rust.mono.fixture, "fn leaf").?];
 const S = []const u8;
 
@@ -35,9 +36,13 @@ const Run = struct {
         defer arena.deinit();
         const mem = arena.allocator();
         text = src;
-        var s = try @import("../session.zig").Session.init(mem, &.{});
+        var s = try rustSession.init(mem, &.{});
         const other = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "beside", .file = "beside.rs", .read = read, .edition = .rust2024 });
         const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = edition, .cfg = .{ .flags = &.{"test"} } });
+        return finish(a, mem, &s, &.{ .{ .crate = other }, .{ .crate = c } }, before, edition);
+    }
+    fn finish(a: std.mem.Allocator, mem: std.mem.Allocator, s: *rustSession, roots: []const check.Root, before: ?[]align(16) const u8, edition: rust.ids.Edition) !Run {
+        const c = roots[roots.len - 1].crate;
         // What a harness would run.
         const tests = try mem.alloc(rust.ids.Def, c.builtins.tests.items.len);
         for (tests, c.builtins.tests.items) |*to, x| to.* = c.owners.get(x.place).?;
@@ -46,7 +51,7 @@ const Run = struct {
         var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read };
         var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
         // As the command does.
-        _ = try check.program(mem, std.testing.allocator, &db, &.{ .{ .crate = other }, .{ .crate = c } }, .{}, if (before == null) null else &past, .flow, null);
+        _ = try check.program(mem, std.testing.allocator, &db, roots, .{}, if (before == null) null else &past, .flow, null);
         if (before == null) try asked.run(&db, null);
         const w = try asked.made;
         try std.testing.expectEqual(null, try w.outline.broken());
