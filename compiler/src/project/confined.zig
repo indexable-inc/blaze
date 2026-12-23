@@ -38,6 +38,8 @@ pub const May = struct {
     test_of: ?[]const S = null,
     /// The folder in which `passed.zig` talks with a harness.
     told: ?S = null,
+    /// What it prints goes nowhere.
+    quiet: bool = false,
 };
 
 /// The program's status, or as in a shell 128 and the signal that ended it.
@@ -61,7 +63,7 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
         to.* = try cwd.realPathFileAlloc(io, p, a);
         try env.put(try std.mem.concat(a, u8, &.{ @import("../rust/package/units.zig").program_env, std.fs.path.basename(p) }), to.*);
     };
-    const whole: May = .{ .package = null, .input = may.input, .output = may.output, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts };
+    const whole: May = .{ .package = null, .input = may.input, .output = may.output, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts, .quiet = may.quiet };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else null;
     return switch (builtin.os.tag) {
         .macos => apple(a, io, whole, home, real, args, &env),
@@ -319,7 +321,8 @@ fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const
     var pipe = try Input.open(may.input);
     defer pipe.close();
     var child = try std.process.spawn(io, .{
-        .stdout = if (may.output) |file| .{ .file = file } else .inherit,
+        .stdout = if (may.output) |file| .{ .file = file } else if (may.quiet) .ignore else .inherit,
+        .stderr = if (may.quiet) .ignore else .inherit,
         .stdin = if (may.input != null) .{ .file = .{
             .handle = pipe.child,
             .flags = .{ .nonblocking = false },
@@ -469,7 +472,14 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
     if (linux.errno(linux.pipe2(&report, .{ .CLOEXEC = true })) != .SUCCESS) return error.ConfinedPipe;
     defer _ = linux.close(report[0]);
     const forked = linux.fork();
-    if (forked == 0) become(report[1], pipe.child, if (may.output) |file| file.handle else -1, at, grants.items, starts == .scoped, program, unknown, argv, environ.slice.ptr);
+    if (forked == 0) {
+        if (may.quiet) {
+            const nowhere = linux.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+            if (linux.errno(nowhere) != .SUCCESS) linux.exit_group(127);
+            for ([_]linux.fd_t{ 1, 2 }) |fd| if (linux.errno(linux.dup2(@intCast(nowhere), fd)) != .SUCCESS) linux.exit_group(127);
+        }
+        become(report[1], pipe.child, if (may.output) |file| file.handle else -1, at, grants.items, starts == .scoped, program, unknown, argv, environ.slice.ptr);
+    }
     _ = linux.close(report[1]);
     if (linux.errno(forked) != .SUCCESS) return error.ConfinedFork;
     const pid: linux.pid_t = @intCast(forked);

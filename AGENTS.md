@@ -23,6 +23,9 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 
 ## Check
 
+- Test observable behavior and invariants. Require identical bytes only when the contract specifies them (wire format, digest, reproducible build). Ignore incidental layout, ordering and wording.
+- Replace a wrong requirement explicitly. State why, define the new behavior, migrate callers, tests and docs together. Preserve promised compatibility or provide a migration.
+
 - Rust from root, both workspaces → `blaze check .` and `blaze check apps`. Exit 0 complete, 1 errors, 2 incomplete. `blaze test DIR` per crate. Never cargo. rustc only as oracle.
 - In `compiler/`, `zig build check` (battery OK) installs `dev` in `tools/bin` (`zig build dev` alone). `dev` lists commands, `dev COMMAND --help` details. Read final FAIL and exit code in pipes.
 - `export PATH=<checkout>/tools/bin:$PATH` queues builds machine-wide (4 tests via `HEAVY=n`, 3 ladders, 1 optimized). Mac one heavy process per worker, scores ≤`--jobs=4`. Heavy tools wait for AC and 24 GB spare. Run `dev mains` before a built ladder. Battery → CI.
