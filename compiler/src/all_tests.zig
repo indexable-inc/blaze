@@ -27,6 +27,7 @@ comptime {
     _ = @import("cas.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
+    _ = @import("cli/eval_cmd.zig");
     _ = @import("cli/older.zig");
     _ = @import("cli/self_cmd.zig");
     _ = @import("cli/store_cmd.zig");
@@ -289,6 +290,7 @@ comptime {
     _ = @import("rust/syntax/paths.zig");
     _ = @import("rust/syntax/patterns.zig");
     _ = @import("rust/syntax/printer.zig");
+    _ = @import("rust/syntax/scale.zig");
     _ = @import("rust/syntax/source.zig");
     _ = @import("rust/syntax/tokens.zig");
     _ = @import("rust/syntax/tree.zig");
@@ -342,8 +344,10 @@ comptime {
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/portable.zig");
     _ = @import("rust/tests/programs.zig");
+    _ = @import("rust/tests/quote.zig");
     _ = @import("rust/tests/recursion.zig");
     _ = @import("rust/tests/reuse.zig");
+    _ = @import("rust/tests/row.zig");
     _ = @import("rust/tests/safe.zig");
     _ = @import("rust/tests/soft.zig");
     _ = @import("rust/tests/solve.zig");

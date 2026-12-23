@@ -335,8 +335,26 @@ set, so the bound has to relax a default rather than add one.
   - `matklad/drop_bomb` and `ray-kast/dispose`: runtime-checked versions, which panic in `Drop`.
   - `#[must_use]`: only warns, and only for an unused expression, not for a value dropped later.
 
-Found with `gh api -X GET search/repositories -f q="linear types rust"` and `"drop bomb rust"`, Exa,
-and fed1eb428d:docs/research (nothing about linear types there).
+### When one field needs another
+
+[matklad](https://matklad.github.io/2020/09/20/why-not-rust.html) points out the cost of choosing
+storage for every field. Choose by how long the dependency lives.
+
+- **One call.** Pass the closure when reading a lazy field. An interner can store indices and
+  borrow its string table during lookup. The owner stays movable and can mutate the table
+  between lookups. [Call Site Dependency Injection](https://matklad.github.io/2020/12/28/csdi.html)
+- **One allocation.** If two grants could free the buffer, bind the right one in a guard.
+  Test early return after the first allocation.
+- **Across moves.** Keep validated byte ranges into immutable text and borrow through the owner.
+  For graphs use [typed indices](https://matklad.github.io/2018/06/04/newtype-index-pattern.html).
+  [ArenaBase](../../../crates/blaze-own/src/arena_ptr.rs) brands handles per slab.
+  [ECS](../../../crates/blaze-ecs/src/world.rs) checks generations because slots are reused.
+  Test a handle after deletion and reinsertion.
+- **Fixed address.** [Coroutines](coroutines.md) can retain a borrow across suspension.
+  General [self-borrowing types](https://blog.yoshuawuyts.com/self-referential-types/) would
+  need construction in final storage, no move, replacement or conflicting access while borrowed,
+  and dependent-first cleanup on cancellation and partial initialization. Pinning the outer
+  struct alone cannot prevent an inner vector from reallocating.
 
 ## Applied in blaze
 

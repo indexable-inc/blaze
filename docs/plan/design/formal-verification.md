@@ -28,162 +28,100 @@ parts this one builds on, and it links to them rather than repeating them:
 
 ### Lean, not Verus
 
-- **One prover for everything.** Lean, with a program logic written in Lean, covers pure
-  code, unsafe code (separation logic), concurrent code (atomics, then weak memory), durable
-  code (crash plus concurrency), and later the compiler's own rules (layout, const eval, trait
-  resolution). Verus is built around SMT queries over a first-order encoding. It can encode
-  ownership ghost state, but weak memory and crash-aware logics are outside what it was
-  designed for, and nobody has built them on it.
-- **No SMT brittleness.** A Lean proof is a term that the kernel checks. It does not shift
-  when a solver version changes, a seed changes or a trigger heuristic changes. Lean's
-  `maxHeartbeats` is a deterministic budget, as Z3's `rlimit` was in lane verus. But a failed
-  Lean proof fails for a reason the user can read, not because of an `unknown`.
-- **Agents write most proofs, and the AI-prover ecosystem is strongest on Lean.** Microsoft's
-  SymCrypt work verifies production Rust through Aeneas and Lean, and agents write the proofs:
-  237 KLOC of Lean for 16.7 KLOC of Rust, re-checked by the Lean kernel
+- Lean covers pure code, separation logic, atomics, weak memory, crashes and compiler
+  rules (layout, const eval, traits). First-order SMT in Verus supports ownership ghost
+  state but lacked weak-memory and crash logics. [iris-lean](https://github.com/leanprover-community/iris-lean)
+  supports the default `lean` branch of [mit-pdos/perennial](https://github.com/mit-pdos/perennial) for v3.
+- Kernel checks proof terms independently of solver seeds, triggers and versions.
+  `maxHeartbeats` gives deterministic budgets like Z3 `rlimit`. Failed tactics expose
+  actionable goals instead of solver `unknown`.
+- Agents write most proofs. SymCrypt used Aeneas and Lean for 16.7 KLOC of production
+  Rust and 237 KLOC of kernel-checked Lean
   ([blog, 2026-07](https://www.microsoft.com/en-us/research/blog/verifying-rust-cryptography-in-symcrypt-from-standards-to-code/),
   [paper](https://www.microsoft.com/en-us/research/publication/scaling-verification-of-cryptographic-software-with-aeneas-rust-and-lean/)).
-  A wrong proof from an agent costs nothing, because the kernel rejects it.
-- **Expressive enough for what blaze needs to prove.** Iris is now ported to Lean
-  ([iris-lean](https://github.com/leanprover-community/iris-lean)). Perennial's default
-  branch is now `lean`, built on iris-lean ([mit-pdos/perennial](https://github.com/mit-pdos/perennial)).
-  So the crash-aware concurrent separation logic that v3 needs already exists in the target
-  prover.
-- **What Verus was better at.** First proofs came faster, SMT automates linear arithmetic and
-  quantifier reasoning, and
+- Verus gave faster first proofs and automated linear arithmetic and quantifiers.
   [AutoVerus](https://www.microsoft.com/en-us/research/publication/autoverus-automated-proof-generation-for-rust-code/)
-  shows LLMs proving Verus-Bench tasks. That was the reason to keep lane verus as the
-  near-term prover; on 2026-11-10 Andrew decided against two provers (see "Verus retired").
-- **No rustc.** Upstream Verus (`rust_verify`) and Aeneas's front end, Charon, are both
-  rustc drivers. `no-rustc` forbids them. Lane verus had replaced Verus's rustc end with a
-  lowering from blaze's HIR. blaze does the same for Aeneas: it translates from its own front
-  end, and nothing runs rustc. Neither prover was ruled out by rustc. Lean won on capability.
+  demonstrated LLM proofs on Verus-Bench. This justified the interim tier.
+- `no-rustc` excludes `rust_verify` and Charon drivers. Blaze HIR already replaced
+  Verus's driver. Blaze MIR can replace Charon. Capability decided the choice.
 
 ### DST on everything, proofs on small stable cores
 
-A proof Lean has checked in the gate is extra evidence on top of the simulation test and never
-replaces it (rule 43; D40, [proofs-for-sans-io.md](proofs-for-sans-io.md), which adds for
-sans-IO code the translator reads a conformance test per world model and each translated
-function run as its Lean model and as built code).
+Rule 43 and D40 require deterministic simulation tests (DST) of real binaries for
+concurrency, durability, crash recovery, billing and deletion. Add proofs for costly
+failures in stable small cores (codec, merge planner, ring moves, commit protocol).
+As in `testing`, defer proof maintenance while interfaces churn.
+[proofs-for-sans-io.md](proofs-for-sans-io.md) adds per-world conformance and per-function
+executable model comparisons.
 
-- **DST stays the requirement.** The bstd skill's simulation requirement holds for all
-  concurrent, durable, crash-recovering, billing and data-deleting code, proved or not. A
-  proof covers a model of the code. A DST runs the real binary that blaze built.
-- **What gets a proof.** A small core whose interface has stopped moving and whose bug would
-  cost the most: a codec, a merge plan, a ring's move protocol, a commit protocol. Proving
-  code whose shape is still changing wastes the proof, just as `testing` says about unit
-  tests.
-- **One kernel and crash model, shared.** The semantics of fsync, rename, mmap and torn
-  writes are written once, as a Lean model. The three-layer disk that `Sim` is to take
-  ([sim.md](sim.md), "Order") follows the same model. Two checks keep the model honest:
-  1. **DST traces checked against the model.** The sim's trace of effects and crash states
-     is replayed through the Lean model, compiled to an executable, which must allow every
-     state the sim produced.
-  2. **Real-kernel replay.** Crash tests run on real macOS (the Mac) and Linux (in CI), cutting
-     power at the block layer (for example with dm-log-writes). Every state observed after
-     the crash must be one the model allows.
-
-  If the model allows too little, the replay finds it. If it allows too much, both proofs
-  and DSTs get weaker, so each new rule in the model is tied to a case that actually happened.
+Share one fsync/rename/mmap/torn-write model with `Sim`'s three-layer disk
+([sim.md](sim.md), "Order"). Replay DST effects and crash states through executable Lean.
+Replay block-level power cuts on macOS and Linux CI (e.g. dm-log-writes). Require every
+observed state allowed. Tie each new rule to a real case to limit overapproximation.
 
 ### Specs written once, in blaze's extensions
 
-- **One home for specs: the Rust source.** Specs are the native clauses, plus
-  `#[blaze::pure]`, the effect attributes, and `ghost`/`tracked`/`proof fn` code
-  (`one-concept-one-home`). There are no specs in a Lean-side DSL and no second annotation
-  syntax. Every Lean theorem statement about Rust code is generated from these specs.
-  Proofs, meaning tactic scripts, live in Lean files.
-- **The translation is a front-end query** in the front end's query crates, keyed like
-  any other query (`semantics-in-front-end`). The policy (which crates get verified, the
-  proof cache, how output is rendered) lives outside the front end. The Lean-side library (the
-  monad, machine integers, the std model) is library code anyone can read
-  (`library-over-language`).
-- **Effects make models simpler.** If the effects walk proves a function `#[blaze::nopanic]`
-  and the function terminates, its model is a plain Lean function rather than a `Result`. A
-  `#[blaze::pure]` function's model can be called directly from specs. These are facts the
-  front end has already proved, so they cost no new trust.
+Rust clauses, `#[blaze::pure]`, effect attributes and `ghost`/`tracked`/`proof fn`
+generate statements (`one-concept-one-home`). Lean files supply tactics. Translate as
+keyed front-end queries (`semantics-in-front-end`). Keep crate policy, caches and rendering
+outside. Monad, machine integers and std model are Lean library code (`library-over-language`).
+Terminating functions proved `#[blaze::nopanic]` can return plain values. Specs may call
+`#[blaze::pure]` models directly. Reuse proven effects without adding trust.
 
 ### Verus retired (2026-11-10)
 
-Andrew decided on 2026-11-10 that Lean is the prover and the Verus tier goes now, not when v0
-proves every clause it proved: two provers are two trust bases and two lowerings of one spec.
+Andrew retired the second trust base and lowering before feature parity. Deleted
+hir-ty-verus (VIR lowering, Z3 driver), `vendor/verus`, tools/v2/verus_strip.py, pinned
+Z3 and `BLAZE_Z3`. `.clippy.toml` bans old names and lists replacements (`verus.md`).
 
-- **Deleted:** hir-ty-verus (the VIR lowering and the Z3 driver), `vendor/verus`,
-  tools/v2/verus_strip.py, the pinned Z3 and `BLAZE_Z3`. `.clippy.toml` bans the removed
-  names with their replacements (historically recorded in `verus.md`).
-- **One home for specs.** The clauses are in the Rust source; the front end lowers them to
-  clause groups; the translator states them in Lean and owns `proved(..)`, `Clause` and
-  `ProofKey`; the optimizer reads the groups for the facts it may use (facts.md) and asks
-  `proved`. None of this is built on the new layer.
-- **What lost its prover.** Each is reported "not proved", with why, and never passed:
-  - an `ensures` with no proof file: Z3 proved linear arithmetic over integers and booleans
-    from the clause and the body alone; Lean checks a proof someone wrote and searches for
-    none. Contracts part 3's `r < K` facts are in this class until their callees have proofs;
-  - a loop's `invariant` as an obligation, and termination from `decreases`: the Lean
-    statement of a function with a loop is partial correctness, and `decreases`, `recommends`
-    and a loop's `ensures` are refused by name;
-  - a counterexample from the solver's model: contracts part 2's blaze-sim run is the one source.
+Unbuilt on new layer: front end lowers Rust clauses to groups. Translator emits Lean and
+owns `proved(..)`, `Clause`, `ProofKey`. Optimizer reads groups and asks `proved` (facts.md).
+
+Report lost coverage as “not proved” with reasons:
+
+- Unproved `ensures`, including contracts part 3 `r < K` until callee proofs exist.
+  Z3 inferred linear integer/boolean results from body and clause. Lean requires proofs.
+- Loop `invariant` obligations and `decreases` termination. Current statements prove
+  partial correctness. Refuse `decreases`, `recommends` and loop `ensures` by name.
+- Solver counterexamples gone. Contracts part 2 blaze-sim runs supply witnesses.
 
 ## Shared pieces (all phases)
 
 ### The pipeline
 
-1. **Structured MIR.** A query over blaze's borrow-checked, built MIR (before optimization).
-   Without optimization, the model is of what the programmer wrote, under the pinned
-   nightly's semantics. The query reconstructs `if`/`match`/`loop` from the CFG, the way
-   Charon makes LLBC from ULLBC ([Charon](https://arxiv.org/abs/2410.18042)). It also folds
-   checked arithmetic and bounds assertions back into single operations. Every back end below
-   reads this one query.
-2. **Spec lowering.** The clause groups, which body lowering drops, are
-   lowered from typed HIR into Lean terms: `int`/`nat` for spec arithmetic, `forall`,
-   `==>`, `old`, and `spec fn`.
-3. **Lean emission.** One Lean module per item instance, so a module's imports are exactly
-   the item's dependencies. Each module holds the model, the generated theorem statements
-   for its clauses, and a reference to the proof by name.
-4. **Proof check.** blaze runs the pinned Lean toolchain on the generated module plus the
-   user's proof file. The toolchain is a pinned input that blaze fetches itself, as the
-   remove-nix plan requires; today `BLAZE_LEAN_PROVER` names its `lean` by an absolute path.
+1. Query borrow-checked, pre-optimization built MIR under pinned nightly semantics.
+   Reconstruct `if`/`match`/`loop` from CFG like ULLBC → LLBC
+   ([Charon](https://arxiv.org/abs/2410.18042)). Fold checked arithmetic and bounds
+   assertions into operations. All backends consume this query.
+2. Lower omitted clause groups from typed HIR: `int`/`nat`, `forall`, `==>`, `old`, `spec fn`.
+3. Emit one Lean module per instance importing exact dependencies, containing model,
+   statements and named proof reference.
+4. Check generated module and proof file with pinned Lean. Plan self-fetch per remove-nix.
+   Today `BLAZE_LEAN_PROVER` supplies absolute `lean` path.
 
 ### Where proofs live and what counts as proved
 
-- **Proof files.** A crate's proofs live in `lean/` beside its `src/`, one file per module,
-  with theorems named by item path. blaze generates the statement, and the proof file only
-  supplies `:= by ...`. If the proof file restates a theorem whose generated statement has
-  changed, that is a typed error naming the item and the clause, never a silent re-binding.
-- **Proved means all of these:**
-  - the kernel accepts the theorem;
-  - it contains no `sorry`;
-  - `#print axioms` lists only allowed axioms: Lean's three (`propext`, `Classical.choice`,
-    `Quot.sound`), the std model's named axioms, and the axioms that phase lists.
-- **Native evaluation is opt-in.** Tactics that trust the compiler (`native_decide`,
-  `bv_decide`'s `ofReduceBool`) are off unless a crate opts in. The proof key records the
-  choice (open question 5).
+Crate `lean/` beside `src/`, one file per module, theorem names by item path.
+Supply `:= by ...` only. Mismatched restatement gives typed error naming item and clause.
+Require kernel acceptance without `sorry`. `#print axioms` may list `propext`,
+`Classical.choice`, `Quot.sound`, named std axioms and phase-specific allowances.
+Key explicit opt-in for compiler-trusting `native_decide` and `bv_decide`'s
+`ofReduceBool` (open question 5).
 
 ### Incremental keys (`keys-cover-every-input`)
 
-- **The translation key** for an item instance covers:
-  - its behaviour identity ([bottom.md](bottom.md), section 3);
-  - the translator's version;
-  - the profile's `overflow-checks` and panic strategy;
-  - the target's pointer width and endianness;
-  - the std model's version;
-  - the specs of every callee. A callee's body is not an input, because verification is
-    modular.
-- **The proof key** covers:
-  - the generated module and every module it imports;
-  - the proof file;
-  - the Lean toolchain and the pins of the Lean libraries (fork of Aeneas's Lean library,
-    iris-lean, Mathlib if used);
-  - `maxHeartbeats`;
-  - the axiom allow-list.
-- **Storage and round trip.** Verdicts persist in the store under the proof key. A
-  round-trip test restores them and compares them byte for byte with a fresh run
-  (`persisted-state-round-trips`). Two verdicts under one key is a refusal.
+| Key | Inputs |
+|---|---|
+| Translation per instance | Behaviour identity ([bottom.md](bottom.md) §3), translator version, `overflow-checks`, panic strategy, pointer width, endianness, std model version, callee specs (modular verification excludes callee bodies). |
+| Proof | Generated module and imports, proof file, Lean toolchain and library pins (Aeneas fork, iris-lean, optional Mathlib), `maxHeartbeats` and axiom allow-list. |
+
+Persist verdicts by proof key. Refuse conflicting answers. Compare restored and fresh bytes
+(`persisted-state-round-trips`).
 
 ### The command and its output
 
-`blaze check --verify` (one command for checks; not built) runs every changed obligation. It reports each obligation as one record, rendered for a terminal and given to
-agents as data over the agent API ([roadmap §8](../../plan.md)):
+Proposed `blaze check --verify` runs changed obligations. Terminal and agent API
+([roadmap §8](../../plan.md)) share records:
 
 ```text
 { item, clause, prover: lean, key,
@@ -196,149 +134,76 @@ agents as data over the agent API ([roadmap §8](../../plan.md)):
   model: path of the generated Lean }
 ```
 
-- **The goal state is the main value for an agent.** An agent edits the proof file, reruns,
-  and sees the goals that are left.
-- **`Open` and `Unknown` never count as success.**
-- **The property test goes first.** A blaze-sim counterexample (contracts part 2) is reported before any
-  proof is attempted, so nobody spends effort proving a false spec.
+Report property-test witnesses before proving. Agents edit and rerun on remaining goals.
+`Open` and `Unknown` fail.
 
 ## v0: safe Rust, functional translation
 
-**Scope.** Safe, sequential Rust, translated the way Aeneas does it
+Original plan for safe sequential Rust follows Aeneas
 ([ICFP 2022](https://dl.acm.org/doi/10.1145/3547647),
-[repo](https://github.com/AeneasVerif/aeneas)).
+[repo](https://github.com/AeneasVerif/aeneas)). Historical implementation differences below.
 
-**Ownership.**
-- Borrow checking has already run, so ownership lets each `&mut` become value in, value out.
-- A function that returns a borrow gets a forward function plus one backward function per
-  lifetime. The backward function takes the updated borrowed value and returns the new values
-  of what was lent.
-- Shared borrows become plain values.
-
-**Control flow.**
-- Each loop becomes a recursive function over its live variables. A loop `invariant` and
-  `decreases` from the native clauses become its induction hypothesis and termination
-  measure.
-- A loop without `decreases` is translated as partial, either through Lean's
-  `partial_fixpoint` or through a divergence case in the monad, as Aeneas's Lean backend does.
-  Only partial correctness is proved for it.
-
-**Panics and overflow** match the pinned nightly (nightly-2026-10-27):
-- The model's monad is `Result` with `fail panic`.
-- Arithmetic `+ - * << >>` panics on overflow when the profile's `overflow-checks` is on and
-  wraps when it is off. The flag is part of the translation key.
-- Division by zero, `MIN / -1`, and indexing out of bounds always panic.
-- `panic=abort` and `panic=unwind` produce the same model in v0, and the reason is
-  structural. `catch_unwind` is refused. Safe v0 code has no interior mutability. So nothing
-  a caller can observe survives a panic: drops during unwinding change only owned memory, and
-  that memory is gone. A panic inside a drop during unwinding aborts, which is also `fail`.
-
-**Traits and generics.**
-- Each trait becomes a Lean structure, each impl an instance, and associated types become
-  fields or `outParam`s.
-- Generics become Lean polymorphism. Const generics become values (`Usize`).
-- Trait method calls resolve through blaze's own trait solver to an instance, or to a
-  dictionary argument when the item is generic.
-
-**Closures.** A closure becomes a structure of its captures plus a `Fn`, `FnMut` or `FnOnce`
-instance. An `FnMut` call is value in, value out over the captures. A function pointer is a
-closure with no captures.
-
-**The std/core model.** Hand-written Lean specs for the subset blaze's targets use: integers,
-`Option`/`Result`, slices, arrays, `Vec`, `String`/`str` basics, the iterator adapters actually
-used, `sort_unstable_by_key`, and `chunk_by`.
-- **Starting point.** It begins from a fork of Aeneas's Lean library (its `Std`, the monad,
-  and the `progress` tactic), so SymCrypt-style proof scripts and agent prompts carry over.
-- **Trust.** It is part of the trust base. Each model function carries the pinned library
-  path it stands for, and a blaze-sim differential test compares the Lean model, compiled, with
-  the real std function that blaze built, on drawn inputs.
-
-**Refused.** Each names the item, the rule and the construct (the `VerifyRefused`
-diagnostic).
-
-| Rule | What it covers |
+| Rust | Lean |
 |---|---|
-| `Unsafe` | an `unsafe` block or `unsafe fn` in a translated body |
-| `RawPointer` | raw pointers in a translated body |
-| `InteriorMutability` | a type that is not `Freeze`, naming the `UnsafeCell` path |
-| `Atomic` | atomic types and operations |
+| Checked borrows | Shared → values. `&mut` → value in/out. Returned borrow → forward function and one backward function per lifetime mapping updated borrow to updated lenders. |
+| Loops | Recurse over live variables. `invariant` gives induction hypothesis, `decreases` termination measure. Otherwise partial correctness via `partial_fixpoint` or monadic divergence. |
+| Traits | Structure per trait, instance per impl, fields or `outParam`s for associated types. Blaze solver selects instance or generic dictionary. |
+| Generics | Lean polymorphism, consts as values (`Usize`). |
+| Closures | Capture structure plus `Fn`, `FnMut` or `FnOnce` instance. `FnMut` updates captures by value. Function pointers capture nothing. |
+
+Match nightly-2026-10-27. `Result` uses `fail panic`. Under `overflow-checks`, `+ - * << >>`
+panic on overflow, otherwise wrap. Zero division, `MIN / -1` and invalid indices always
+panic. `panic=abort` and `panic=unwind` coincide: refuse `catch_unwind` and interior
+mutability, so drops only affect discarded owned memory. Double panic also fails.
+
+Original std plan: fork Aeneas `Std`, monad and `progress` to reuse SymCrypt scripts and
+prompts. Hand-model integers, `Option`/`Result`, slices, arrays, `Vec`, basic `String`/`str`,
+used iterator adapters, `sort_unstable_by_key` and `chunk_by`. Record pinned library path
+per trusted model function. Differentially execute against Blaze-built std via blaze-sim.
+
+`VerifyRefused` names item, rule, construct and shortest call chain via pure's transitive
+walk. Covered std internals may use unsafe.
+
+| Rule | Construct |
+|---|---|
+| `Unsafe` | `unsafe` block or `unsafe fn` in translated body |
+| `RawPointer` | Raw pointers in translated body |
+| `InteriorMutability` | Non-`Freeze` type with `UnsafeCell` path |
+| `Atomic` | Atomic types and operations |
 | `Ffi` | `extern` calls, `static mut` |
 | `Async` | `async`/`gen`/coroutines |
 | `CatchUnwind` | `catch_unwind` |
-| `InlineAsm` | inline assembly |
-| `DynTrait` | trait objects (v0.x lifts this) |
-| `NestedBorrow` | a borrow inside a type argument or in an ADT field, in the first cut (v0.x lifts this with per-lifetime backward functions) |
-| `NoModel` | a call into std or another crate with neither a translated body nor a model |
+| `InlineAsm` | Inline assembly |
+| `DynTrait` | Trait objects until v0.x |
+| `NestedBorrow` | Borrow in type argument or ADT field until v0.x backward functions |
+| `NoModel` | std or external call without translated body or model |
 
-Unsafe code inside std is fine when std's model covers it. The walk that decides is pure's
-transitive walk, so a refusal names the shortest call chain to the construct.
+**Oracle and trust.** Emit Lean directly. Whole-crate OCaml Aeneas lacks item queries,
+incremental caching, Blaze clauses, `ghost`/`tracked`, effects and v1 deep embedding.
+Keep its scheme and planned library fork. A separate backend exports pinned Charon LLBC
+JSON for upstream Aeneas in CI. Adapting Blaze MIR to rustc-shaped LLBC pays only as an
+oracle. Compare both executable models on drawn inputs including panics and prove Lean
+equivalence for small functions. Compare every corpus model against Blaze-built Rust.
 
-**LLBC and Aeneas versus our own translator: we write our own, and keep LLBC as an oracle.**
-- **The primary path emits Lean directly** from structured MIR. Aeneas is an OCaml batch tool
-  over a whole crate's LLBC. It does not fit per-item queries and proof caching, it cannot
-  read our extensions (`ghost`/`tracked`, effect facts, the native clauses), and v1 needs a
-  deep embedding that Aeneas does not have. Having one translator that we own also gives v4
-  something to prove correct.
-- **An LLBC emitter is a second, small back end** on the same structured-MIR query. It writes
-  Charon's JSON at Charon's pinned version, so upstream Aeneas can run on a corpus. Its
-  output is checked two ways: (a) both Lean models run on blaze-sim-drawn inputs and must agree,
-  including on panics; and (b) for small functions, a Lean equivalence theorem between the two.
-  This is the translator's test oracle in CI.
-- **It is not the bootstrap.** Charon's LLBC tracks rustc's MIR closely, and blaze's MIR
-  differs in places. Matching it costs effort that only pays off as a cross-check.
-- **Shared with Aeneas:** the Lean library (forked) and the translation scheme. Not shared:
-  the code that produces the model.
+Trust kernel, Blaze parser through MIR and borrow checking, structured-MIR query, emitter,
+std model and axioms, and codegen. Until v4, proofs cover MIR semantics only.
 
-**How the translator is checked.**
-- The LLBC oracle above.
-- Differential execution: blaze-built Rust against the compiled Lean model on blaze-sim-drawn
-  inputs, for every function in the corpus.
-- Later, v4's soundness proof.
+**Targets.** Replace `compact::plan` deleted with profile crate 2026-11-27 (end-state.md
+D178). Pure filename planner used slices, `Vec`, sorting, `chunk_by` and `Vec::remove`.
+Its `ensures` assigned each input index to at most one merge, required common (build,table)
+per merge and output covering exactly the union of `first..=last` at a higher level than
+every input. Thus merges preserved the (build,table,seq) row multiset.
 
-**Trust base:**
-- the Lean kernel;
-- blaze's parser through MIR building and borrow checking;
-- the structured-MIR query and the Lean emitter;
-- the std model and its axioms;
-- blaze's code generator, which turns the same MIR into machine code. v4 shrinks this, but
-  until then the proof is about the program's MIR semantics, not the binary.
+Next: `Name::parse(n.file_name()) == Some(n)` for well-formed `n` requires integer `format!`
+and `str::parse::<u64>` models. Manifest `encode`/`decode` waits for a small sans-IO codec
+to replace `serde_json` derives and their large model (question 3).
 
-**First target: `compact::plan` preserves rows.** Its code, the profile history's compaction
-planner, was deleted with the profile crate on 2026-11-27 (end-state.md D178), so a new first
-target of the same shape is owed. It was a pure function of file names with no IO, and it used
-only slices, `Vec`, sorting, `chunk_by`, and `Vec::remove`. The lemma, stated as an `ensures` on
-`plan`, said:
-- every input index is in at most one merge;
-- each merge's inputs share one (build, table);
-- each merge's output covers exactly the union of its inputs' `first..=last`, at a level above
-  every input.
+**Estimates.** Structured MIR and emitter 10–15k Rust lines. Fork and std model 3–6k
+Lean lines. Agent-written `plan` proof 1–3k Lean lines. Watch growth of trusted std
+and iterator models. Measure `NestedBorrow` refusals across Blaze before setting scope.
 
-So the multiset of (build, table, seq) rows listed after the merges are applied equals the
-multiset listed before.
-
-Second targets:
-- `Name::parse(n.file_name()) == Some(n)` for every well-formed `n`. This needs a model of
-  `format!` for integers and `str::parse::<u64>`.
-- The manifest's `encode`/`decode` round trip. Today it goes through `serde_json`'s derive,
-  which brings in a large std and serde model. It becomes a target once the manifest codec is
-  a small sans-IO core of its own (open question 3).
-
-**Rough size:**
-- structured MIR plus the emitter: 10 to 15k lines of Rust;
-- the forked Lean library plus std model for the targets: 3 to 6k lines of Lean;
-- the `plan` proof: 1 to 3k lines of Lean, mostly written by agents.
-
-**Risks:**
-- The std model grows with every target, and it is trusted.
-- Iterator-heavy code produces large models.
-- `NestedBorrow` refuses more of blaze's code than expected. Measure it over blaze's own
-  crates before committing to the first-cut limit.
-
-**CI:**
-- The merge gate runs `blaze check --verify` over the verified crates with the warm proof
-  cache, so only changed keys rerun.
-- The release train runs a cold replay of every proof, plus the LLBC oracle and differential
-  runs on the corpus.
+**CI.** Merge gate uses warm `blaze check --verify` on verified crates. Release train
+replays all proofs cold, LLBC oracle and corpus differential runs.
 
 ## v0 as built (2026-11-10)
 
@@ -1103,159 +968,76 @@ check and four planted bugs, one of them too small for finite differences to see
 
 ## v1: interior mutability and unsafe, by deep embedding
 
-**Scope.** Code that uses `UnsafeCell`, raw pointers, `unsafe` blocks, and the safe APIs built
-on them.
+Extend Lean MIR with heap permissions, then bytes and separation logic for `UnsafeCell`,
+raw pointers, `unsafe` and safe wrappers. Follow [RustBelt](https://plv.mpi-sws.org/rustbelt/popl18/)
+and [Iris](https://iris-project.org/) via [iris-lean](https://github.com/leanprover-community/iris-lean)
+(MoSeL, base logic and invariants ported, see `PORTING.md`). Closest precedent:
+[RefinedRust](https://dl.acm.org/doi/10.1145/3656422), Rocq Iris verifying a `Vec` variant.
 
-**How.**
-- The deep embedding of "The semantics of MIR", grown to a heap with permissions (then
-  bytes), plus a separation logic over it.
-- The logic follows [RustBelt](https://plv.mpi-sws.org/rustbelt/popl18/) and
-  [Iris](https://iris-project.org/), built on
-  [iris-lean](https://github.com/leanprover-community/iris-lean): its MoSeL proof mode, the
-  base logic, and invariants are already ported. Porting status is tracked in its
-  `PORTING.md`. RustBelt's lifetime logic is not ported, and porting it is v1's largest
-  piece of work.
-- [RefinedRust](https://dl.acm.org/doi/10.1145/3656422) (Iris in Rocq, safe and unsafe Rust,
-  a verified `Vec` variant) is the closest design to follow.
-
-**The two levels are linked by specs.** An unsafe module proves, in the deep embedding, that
-its safe API meets a functional spec. v0 code that calls the module uses that spec as the
-callee's model. This replaces the hand-written std model entry with a proved one wherever the
-module is blaze's own code.
-
-**Refused:** atomics (v2), FFI except through a modelled boundary, inline assembly, and
-anything that depends on layout beyond what the layout query proves (until v4).
-
-**Trust base:** v0's, plus the MIR semantics in Lean and its memory model, held to the MIR
-evaluator and to built code by the differential harness's runs.
-
-**First target:** the bump arena supplied to `cap::Vec` growth via `using alloc`. Every block it
-hands out is in bounds, aligned, and disjoint from every other live block, and a reset frees
-exactly the frame's blocks.
-
-**Size:** the MIR semantics and the logic instance take 20 to 40k lines of Lean. The
-lifetime-logic port is a separate effort of similar size.
-
-**Risks:**
-- iris-lean's coverage and performance.
-- Whether the embedding's memory model matches the pinned nightly's (Tree Borrows versus
-  Stacked Borrows is an open question in Rust itself). Proofs must target the rule set the
-  pinned nightly's Miri uses, and change when that changes.
-
-**CI:** as in v0.
+- Prove safe APIs' functional specs in the deep embedding. Use them as v0 callee models,
+  replacing trusted std entries for Blaze code.
+- First target: `cap::Vec` growth's `using alloc` bump arena. Every live block in bounds,
+  aligned and disjoint. Reset frees exactly the frame's blocks.
+- Refuse atomics until v2, unmodelled FFI, inline assembly and layout dependence beyond
+  proved query facts until v4.
+- Add Lean MIR and memory semantics to v0 trust. Compare to MIR evaluator and binary.
+  Follow pinned Miri's evolving Tree/Stacked Borrows rules.
+- Estimate 20–40k Lean lines for semantics and logic plus similar for RustBelt lifetime
+  port (largest task). Risks: iris-lean coverage and speed. CI as v0.
 
 ## v2: atomics, sequentially consistent first, then weak memory
 
-**Scope.** `core::sync::atomic` and fences.
-- **Step one** gives atomics an SC semantics in v1's embedding.
-- **Step two** moves to [RC11](https://plv.mpi-sws.org/scfix/) or the
-  [promising semantics](https://dl.acm.org/doi/10.1145/3009837.3009850).
-- **Prior art for the logic:** iRC11 from
-  [RustBelt Meets Relaxed Memory](https://plv.mpi-sws.org/rustbelt/rbrlx/) (it found a data
-  race in `Arc`), and [Cosmo](https://dl.acm.org/doi/10.1145/3408978) for views as an
-  abstract type.
+Model `core::sync::atomic` and fences in v1 under SC, then
+[RC11](https://plv.mpi-sws.org/scfix/) or [promising semantics](https://dl.acm.org/doi/10.1145/3009837.3009850).
+Follow iRC11 from [RustBelt Meets Relaxed Memory](https://plv.mpi-sws.org/rustbelt/rbrlx/)
+(found `Arc` race) and [Cosmo](https://dl.acm.org/doi/10.1145/3408978) for abstract views.
 
-**First target: the flight recorder's ring move** (`move_store` and `flushed`; deleted with
-the profile crate on 2026-11-27, end-state.md D178, so the protocol below stands as the shape a
-new first target needs).
-- **The invariant:** a store's `flushed` is never below a value that a `flushed()` call has
-  published for that ring.
-- **The bug it catches:** the 2026-11-04 bug breaks it. `copy_to` reads the old store's
-  `flushed`, a concurrent `flushed()` stores a higher value into the old store, and the move
-  then publishes the new store with the stale mark, so a postmortem writes rows twice.
-- **Step one is enough to find it.** The bug is a lost update under SC already, so the SC
-  model finds it.
-- **Weak memory is needed for the fix.** Proving the fixed protocol with its actual
-  `Relaxed`, `Release` and `Acquire` orderings needs step two.
-- **The DST must catch it too.** The same bug is a planted case that the DST must catch
-  under `blaze-check`'s interleaved atomics today, and in one case that interleaves the threads
-  and crashes a disk once the tape drives both ([sim.md](sim.md), "Order"). The proof and the DST pin the same invariant.
-
-**Refused:** `SeqCst` mixed with weaker accesses to the same location until the RC11 SC
-condition is modelled. Also refused: memory-model questions RC11 leaves open, such as
-mixed-size accesses.
-
-**Trust base:** v1's, plus the memory model. Each axiom is cited to the paper it comes from.
-
-**Size:** 10 to 20k lines of Lean for the SC step. Porting the iRC11-style model is about the
-size of v1.
-
-**Risks:** relaxed-memory logics are hard to use, so a single proof can take far longer than
-the code took to write. This is why it is only for small, stable rings, and why the DST stays.
-
-**CI:** as in v0.
+- Replace flight recorder `move_store`/`flushed` deleted 2026-11-27 with profile crate
+  (end-state.md D178). Preserve property: a ring's store never falls below any published
+  `flushed()` mark. On 2026-11-04 `copy_to` read old mark, concurrent `flushed()` raised
+  it, move published stale mark and postmortem duplicated rows. SC exposes lost update.
+  Prove actual `Relaxed`, `Release` and `Acquire` fix under weak semantics.
+- Plant same failure in `blaze-check` interleaved atomics DST and later combined
+  interleaving/disk crash tape ([sim.md](sim.md), "Order").
+- Refuse mixed `SeqCst`/weaker accesses to one location until modelling RC11 SC
+  condition. Refuse open questions such as mixed-size accesses.
+- Add memory model to v1 trust, citing each axiom. Estimate 10–20k Lean lines for SC,
+  about v1's size for iRC11. High proof costs restrict scope to small stable rings.
+  Retain DST and v0 CI.
 
 ## v3: crashes on files and mmap
 
-**Scope.** A crash-aware concurrent logic, in the style of
-[Perennial](https://github.com/mit-pdos/perennial) (crash framing and logically atomic crash
-specs; [GoJournal, OSDI 2021](https://www.usenix.org/conference/osdi21/presentation/chajed)).
-It sits over the Lean model of the kernel that `Sim`'s three-layer disk
-([sim.md](sim.md), "Order") shares: what fsync and
-`F_FULLFSYNC` make durable, renames made durable before their data, errseq, ENOSPC, and what a
-crash keeps of a dirty mapped page. The code under proof is a sans-IO core on blaze-core's
-effects, so the model's effects are the core's effects.
+Use [Perennial](https://github.com/mit-pdos/perennial) crash framing and logically atomic
+crash specs ([GoJournal, OSDI 2021](https://www.usenix.org/conference/osdi21/presentation/chajed)).
+Match blaze-core sans-IO effects to Lean kernel model shared with `Sim`'s three-layer
+disk ([sim.md](sim.md), "Order"). Include fsync, `F_FULLFSYNC`, rename durable before
+data, errseq, ENOSPC and dirty mapped page recovery.
 
-**First target: the profile history is exactly-once after any crash.**
-- **The property:** every row that was recorded and flushed appears exactly once after any
-  crash.
-- **What the proof covers:** the commit protocol (manifest rename under `manifest.lock`,
-  retire, pin) and the postmortem ring's `flushed` mark, together (the profile crate's
-  `history/` and `flight/postmortem.rs`, deleted on 2026-11-27 with the profile, end-state.md
-  D178; the next durable writer takes its place as the target).
-- **The crash classes it must rule out**, from the 2026-11-04 review and the original
-  simulation checklist:
-  - no fsync before the manifest rename;
-  - a crash between commit and consumption;
-  - a flush that fails part way;
-  - a hold lost in a crash.
-
-  Each of these is also a planted bug that the DST catches.
-
-**Refused:** multi-machine state, and file systems outside the model. A file system the
-model doesn't describe is a typed refusal naming it, never an assumption that it behaves like
-ext4.
-
-**Trust base:** v2's, plus the kernel model. The model is held honest by the DST trace check
-and real-kernel replay (see the decisions above).
-
-**Size:** 15 to 30k lines of Lean, depending on how much of Perennial's Lean port can be
-reused directly.
-
-**Risks:**
-- The kernel model is wrong in a way both the proof and the DST share. Real-kernel replay
-  is the only defence.
-- Perennial's Lean port is young.
-
-**CI:** as in v0, plus a real-kernel Linux replay job on the release train.
+- Target: each recorded and flushed profile row survives exactly once after any crash.
+  Prove manifest rename under `manifest.lock`, retire, pin and postmortem ring `flushed`
+  jointly. Next durable writer replaces `history/` and `flight/postmortem.rs` deleted
+  2026-11-27 (end-state.md D178).
+- Rule out and plant all 2026-11-04 review cases in DST: missing fsync before manifest
+  rename, crash between commit and consumption, partial flush failure, lost hold.
+- Refuse multi-machine state and name unsupported filesystems explicitly. Never assume ext4.
+- Add kernel model to v2 trust. Check DST traces. Only real-kernel replay catches model
+  mistakes shared with DST. Add Linux replay to v0 release train.
+- Estimate 15–30k Lean lines depending on reuse of the young Perennial port.
 
 ## v4: compiler correctness
 
-**Scope.** blaze's front end is mostly safe Rust, so v0 to v1 can translate it. Targets, in
-order:
+Use v0/v1 on mostly safe Rust front end. Remove each proved part from v0 trust in order:
 
-1. **Layout and ABI.** A Lean spec of the pinned nightly's layout rules for `repr(Rust)`, `C`,
-   `transparent` and niche filling, and a proof that blaze's layout query implements it.
-   Every rule in the spec is cited to the rustc source at the pinned commit.
-2. **Const eval.** blaze's MIR evaluator refines the MIR semantics (the differential harness tests it today).
-3. **The translator itself.** Each emitted model is proved against the MIR semantics
-   ("The semantics of MIR"); a proof of the translator once and for all would
-   replace the per-model proofs.
-4. **Trait resolution.** Coherence, and determinism of selection. Full equivalence with
-   rustc's solver is out of scope, because the solver itself is still changing upstream.
+1. Layout and ABI. Prove query against Lean `repr(Rust)`, `C`, `transparent` and niche
+   rules, each cited to pinned rustc source. Smallest project (~10k Lean lines).
+2. Prove MIR evaluator refines semantics, currently differential-tested.
+3. Prove emitted models against MIR individually until one translator proof covers all.
+4. Trait coherence and deterministic selection. Upstream solver still evolves, so exclude
+   full rustc equivalence.
 
-**Refused:** machine code generation and linking (the stencils and LLVM) stay in the trust
-base. The lowering above them is validated, not proved ("Two semantics, one lowering").
-
-**Trust base:** shrinks from v0's by the parts proved above.
-
-**Size:** each target is a project of its own. Layout is the smallest, at about 10k lines of
-Lean.
-
-**Risks:** the pinned nightly moves. A spec of rustc's rules has to be re-checked on every
-nightly bump, and a proof that breaks on a bump blocks the bump. It must not be skipped.
-
-**CI:** release train only.
+Keep machine codegen and linking (stencils and LLVM) trusted. Validate lowering above them
+("Two semantics, one lowering"). Release train only. Every nightly bump rechecks rules
+and blocks on broken proofs.
 
 ## Open questions
 

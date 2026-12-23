@@ -175,6 +175,8 @@ pub fn loop(p: *P) E!t.Index {
 
 fn closureOrBlock(p: *P, restricted: bool) E!t.Index {
     const at = p.at();
+    const saved = p.setRow(null);
+    defer p.row = saved;
     const bound = p.tag() == .kw_for;
     const binder = try paths.binder(p);
     var flags: t.ClosureFlags = .{};

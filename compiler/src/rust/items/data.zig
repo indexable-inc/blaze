@@ -193,7 +193,7 @@ const Attribute = struct {
 
     /// What follows its opening parenthesis.
     fn alignment(self: *Attribute, q: anytype, d: Def) Error!u32 {
-        const value = std.fmt.parseUnsigned(u32, self.word(q) orelse "", 0) catch return unread(q, d);
+        const value = @import("../syntax/scale.zig").unsigned(u32, self.word(q) orelse "", 0) catch return unread(q, d);
         if (!self.eat(.r_paren)) return unread(q, d);
         return value;
     }

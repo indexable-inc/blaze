@@ -25,6 +25,8 @@ pub fn stmts(p: *P) E!I {
 }
 
 fn contents(p: *P, at: t.Token, kind: t.BlockKind, label: t.OptToken, braces: bool, grant: Hazards) E!I {
+    const saved = p.setRow(null);
+    defer p.row = saved;
     try p.enter();
     defer p.leave();
     const inner = try attrs(p, true);

@@ -64,7 +64,7 @@ single file has none, so only itself) and a temporary folder of its own, uses th
 commit once. Such a program only reads its package and the folder it is started in, and has no network. `--grant net`,
 `--grant fs=ro:PATH` and `--grant fs=rw:PATH` before `--` give more. Tests have no network. That needs macOS, or
 Linux 6.2 with Landlock. Other systems are refused by name. The ladder's run rung calls the same
-function. `blaze mono` runs every step on one file without std. `repl`, `eval`, `mcp` and
+function. `blaze mono` runs every step on one file without std. `blaze eval EXPR` (or `-` for stdin) prints a value with the same grants as a GitHub program. `repl`, `mcp` and
 `climb` are refused by name until the new front end can serve them.
 
 `store/` caches results by content. `fast/` holds system calls, the thread pool and in-memory emitters.

@@ -93,6 +93,18 @@ The [formatter](../../../crates/blaze-fmt/src/parse/lower/mod.rs) rejects `PIPE_
 Its [printer](../../../crates/blaze-fmt/src/matches.rs) supports postfix match, but
 [AST lowering](../../../crates/blaze-fmt/src/parse/lower/expr.rs) selects prefix form.
 
+## Row shorthand and scaled literals
+
+Both [short forms](quoted-code.md) work in every edition. In a call or method argument,
+`.name` reads a row field. The nearest argument becomes a closure, so
+`f(.name.ends_with(".rs"))` means `f(|row| row.name.ends_with(".rs"))`.
+`.Name`, `.name(x)`, `.name { a }` and a name followed by `::` still leave out the type.
+So does `.name` outside an argument or inside a block, closure or struct literal
+within it.
+
+A scaled decimal literal gives an untyped integer. `1.5k` means `1500` and
+`4KiB` means `4096`. A fractional result is invalid.
+
 ## Design criteria
 
 Three tests decide what goes in:

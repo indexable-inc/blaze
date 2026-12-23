@@ -1077,7 +1077,7 @@ pub const Render = struct {
                 try r.w("do yeet");
                 try r.opt(" ", x.value);
             },
-            .expr_closure => |x| {
+            .expr_closure => |x| if (x.flags.row) try r.node(x.body) else {
                 try r.binder(x.binder);
                 try r.flags(x.flags, &.{ .{ "is_const", "const" }, .{ "is_static", "static" }, .{ "is_async", "async" }, .{ "is_gen", "gen" }, .{ "is_move", "move" } });
                 try r.w("|");
@@ -1116,6 +1116,7 @@ pub const Render = struct {
             },
             .expr_paren => |x| try r.wrapped("(", x.value, ")"),
             .expr_infer => try r.w("_"),
+            .expr_row => {},
             .expr_builtin => |x| {
                 try r.w("builtin # ");
                 try r.word(x.name);

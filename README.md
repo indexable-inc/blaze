@@ -49,11 +49,44 @@ blaze test
 blaze run
 ```
 
-Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` runs every test each time for now. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
+Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` runs a test again only when something it can reach has changed. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
 
 `blaze build -o app` writes a runnable JIT executable.
 
 **What to expect.** On macOS and on Linux it checks, runs, builds and tests small programs, and [ripgrep](https://github.com/BurntSushi/ripgrep) with all of its own tests. `blaze run github:BurntSushi/ripgrep -- PATTERN` runs a program straight from GitHub. [What works today](docs/install.md#what-works-today) has the table.
+
+## <img src="docs/brand/fire/target.svg" width="24" height="24" alt=""> Scorecard
+
+What we want from Blaze. A tick means that a check or a test in this repository shows it.
+
+**Tests**
+
+- [x] A test runs again only when a function, constant or value it can reach has changed
+- [x] A test that reads files, the clock or the environment, or starts threads or programs, runs every time, and `blaze test --why` says what makes it
+- [x] `blaze test --rerun` runs everything, and a failure there clears the earlier pass
+- [ ] A lazily set value doesn’t make a test run again only because a test that uses files shares it
+- [ ] Tests get a simulated clock, files and network, so that they can be skipped too
+- [ ] `blaze test` changes a function on purpose and lists the tests that don’t notice
+
+**The edit loop**
+
+- [x] After an edit, only what it can affect is checked again
+- [x] After random edits, the result is the same as that of a build from nothing
+- [ ] Rebuild times of the current compiler against Cargo, on the six projects below
+
+**Existing Rust**
+
+- [x] ripgrep builds, runs and passes its own tests
+- [ ] The 5,000 most used crates compile
+- [ ] Every program that rustc’s own tests say must be refused is refused
+- [ ] Build scripts that need cmake, perl or other tools work
+
+**Platforms**
+
+- [x] macOS on Apple silicon, Linux on ARM64 and x86-64
+- [ ] Windows on x86-64
+
+A test that fails only for some orders of a `HashMap` can pass once and then be skipped. Use `--rerun` to look for those.
 
 ## <img src="docs/brand/fire/speed.svg" width="24" height="24" alt=""> Rebuild times
 

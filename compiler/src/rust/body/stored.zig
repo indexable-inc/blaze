@@ -316,7 +316,7 @@ fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
         .suspended = for (b.t.closures) |cl| {
             if (cl.coroutine != null or cl.task.len != 0) break true;
         } else false,
-        .instances = b.h.unrolled != 0 or q.db.obligations,
+        .instances = (q.db.quotes and b.t.closures.len != 0) or b.h.unrolled != 0 or q.db.obligations,
         .file = false,
     });
 }
