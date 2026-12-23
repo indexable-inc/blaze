@@ -496,9 +496,13 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     for (acts) |act| {
         const free = try attempt(a, &p, act.do, null);
         const bound = try attempt(a, &p, act.do, job);
-        const before = free.result orelse return error.ActCrashed;
+        const before = free.result orelse {
+            std.debug.print("WRONG {s}: gave no result when free, and ended with {t}\n", .{ act.name, free.status });
+            failures += 1;
+            continue;
+        };
         const after = bound.result orelse {
-            std.debug.print("{s}: {t}\n", .{ act.name, bound.status });
+            std.debug.print("WRONG {s}: the run ended with {t}, and shall end with done\n", .{ act.name, bound.status });
             failures += 1;
             continue;
         };
@@ -511,13 +515,13 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         if (act.want == .never) std.debug.print("{s}: {t} free\n", .{ act.name, linux.errno(before) });
         if (good) continue;
         failures += 1;
-        std.debug.print("{s}: {t} free, {t} confined, {t}\n", .{ act.name, linux.errno(before), e, bound.status });
+        std.debug.print("WRONG {s}: shall be {t}, is {t} free and {t} confined, and the run ended with {t}\n", .{ act.name, act.want, linux.errno(before), e, bound.status });
     }
     for (endings) |end| {
         const got = try attempt(a, &p, end.do, job);
         if (got.status == end.status) continue;
         failures += 1;
-        std.debug.print("{s}: {t}\n", .{ end.name, got.status });
+        std.debug.print("WRONG {s}: the run ended with {t}, and shall end with {t}\n", .{ end.name, got.status, end.status });
     }
     // Only a guest with tools starts others.
     job.forks = false;
@@ -528,8 +532,12 @@ test "rust.host a confined process on Linux does what a script may and nothing e
             return pid;
         }
     }.f, job);
-    try t.expectEqual(.PERM, linux.errno(alone.result orelse return error.ActCrashed));
-    try t.expectEqual(0, failures);
+    const e: ?linux.E = if (alone.result) |result| linux.errno(result) else null;
+    if (e != .PERM) {
+        failures += 1;
+        std.debug.print("WRONG start a process without tools: shall be PERM, is {?t}, and the run ended with {t}\n", .{ e, alone.status });
+    }
+    if (failures != 0) return error.ActsWentWrong;
 }
 
 fn refuses(e: linux.E) bool {

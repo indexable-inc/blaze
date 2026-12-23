@@ -283,7 +283,9 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
     // A supervisor that ended lets nothing run on.
     if (!ok(linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0)) or !ok(linux.syscall0(.setsid))) fail(ends.tell, .preparation);
     const files: u64 = if (job.tool) 1024 else 64;
-    for ([_]linux.rlimit_resource{ .CORE, .CPU, .FSIZE, .NOFILE }, [_]u64{ 0, job.limits.cpu, job.limits.file, files }) |kind, most| {
+    // The supervisor counts the time of all of them, and names the limit. It reads whole ticks, so one that the kernel ended at
+    // the limit itself would stay just below it and look like a run that waits. The kernel's own limit is therefore a second later.
+    for ([_]linux.rlimit_resource{ .CORE, .CPU, .FSIZE, .NOFILE }, [_]u64{ 0, job.limits.cpu + 1, job.limits.file, files }) |kind, most| {
         if (!ok(linux.setrlimit(kind, &.{ .cur = most, .max = most }))) fail(ends.tell, .preparation);
     }
     const nothing = linux.open("/dev/null", .{ .CLOEXEC = true }, 0);
