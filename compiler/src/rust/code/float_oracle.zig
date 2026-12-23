@@ -100,9 +100,9 @@ pub fn check(comptime convention: api.calls.Target, ts: ty.Types, target: usize,
     };
     var module: ssa.Module = .{};
     const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = .only(abi, "C"), .target = convention }));
-    var code = try @import("native_test.zig").publishAbi(a, &module, convention);
+    var code = try @import("../../codegen/tests/calling.zig").publishAbi(a, &module, convention);
     defer code.deinit();
-    const cc = comptime @import("native_test.zig").callerConvention(convention);
+    const cc = comptime @import("../../codegen/tests/calling.zig").callerConvention(convention);
     const run = try code.getFn(*const fn (usize, u64, u64) callconv(cc) u64, id);
     const wide = try code.getFn(*const fn (usize, u64, u64) callconv(cc) u128, id);
     var prng = std.Random.DefaultPrng.init(seed);

@@ -279,6 +279,7 @@ test "rust.code wide division, remainder, unary, comparisons and switches" {
 
 test "rust.code full width division preserves both result limbs" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     const a = std.testing.allocator;
     const global = try a.create(ty.Global);
     defer a.destroy(global);
@@ -297,7 +298,7 @@ test "rust.code full width division preserves both result limbs" {
             const body = try native.parse(alloc, try std.fmt.allocPrint(alloc, "2 {s} {s} {s}; 0 {s} 1 2; ret", .{ kind, kind, kind, op }));
             var module: ssa.Module = .{};
             const id = try module.addFunction(alloc, try lower.lower(alloc, ts, &body));
-            var code = try native.publish(alloc, &module);
+            var code = try calling.publish(alloc, &module);
             defer code.deinit();
             const run = try code.getFn(*const fn (u64, u64, u64, u64) callconv(.c) u128, id);
             // Both sides of the word-sized magnitude cutoff, including
@@ -318,6 +319,7 @@ test "rust.code full width division preserves both result limbs" {
 
 test "rust.code checked wide values and flags survive field projection" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -351,7 +353,7 @@ test "rust.code checked wide values and flags survive field projection" {
                 body.projections = &.{.{ .field = .{ .index = @intCast(index), .ty = locals[0].ty } }};
                 var module: ssa.Module = .{};
                 const id = try module.addFunction(alloc, try lower.lowerWith(alloc, ts, &body, .{ .records = &records }));
-                var code = try native.publish(alloc, &module);
+                var code = try calling.publish(alloc, &module);
                 defer code.deinit();
                 const run = try code.getFn(*const fn (u64, u64, u64, u64) callconv(.c) u128, id);
                 const flag = try code.getFn(*const fn (u64, u64, u64, u64) callconv(.c) u64, id);

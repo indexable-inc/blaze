@@ -1,7 +1,7 @@
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Inst = ssa.Inst;
 const Function = ssa.Function;
 const ValueId = ssa.ValueId;
@@ -12,16 +12,17 @@ const StoreVal = struct { width: u8, val: ValueId, gen: u32 };
 
 pub const StoreTable = struct {
     allocator: Allocator,
-    local: l1.DenseBitset,
-    slot_has_narrow: l1.DenseBitset,
+    local: Bitset,
+    slot_has_narrow: Bitset,
     func: *Function,
-    is_const: l1.DenseBitset,
+    is_const: Bitset,
     const_val: []u64,
     canonical: []ValueId,
     entries: std.AutoHashMapUnmanaged(StoreKey, StoreVal) = .empty,
     escaping_gen: u32 = 1,
     pending: [8]ValueId = undefined,
     count: u8 = 0,
+    packets: bool = false,
 
     pub fn clear(self: *StoreTable) void {
         std.debug.assert(self.count == 0);
@@ -53,10 +54,12 @@ pub const StoreTable = struct {
             return self.invalidate();
 
         const off = inst.aux;
+        self.packets = self.packets or width == 16;
         if (width != 8 or off & 7 != 0 or self.slot_has_narrow.get(slot)) {
             self.slot_has_narrow.set(slot);
             // Inclusive endpoints keep the last representable offset in range.
-            var start = off -| 7;
+            // The widest store that may still reach this one.
+            var start = off -| (if (self.packets) @as(u32, 15) else 7);
             const last = off +| (width - 1);
             while (true) : (start += 1) {
                 const key = StoreKey{ .slot = slot, .off = start };
@@ -124,20 +127,20 @@ pub const StoreTable = struct {
 
 pub const EscapeScan = struct {
     f: *Function,
-    slots: l1.DenseBitset,
+    slots: Bitset,
     ops: []const ssa.Op,
     base: []const ValueId,
     ignore_ret: bool = false,
 
-    pub fn direct(f: *Function, slots: l1.DenseBitset) void {
+    pub fn direct(f: *Function, slots: Bitset) void {
         directWith(f, slots, false);
     }
 
-    pub fn directExceptRet(f: *Function, slots: l1.DenseBitset) void {
+    pub fn directExceptRet(f: *Function, slots: Bitset) void {
         directWith(f, slots, true);
     }
 
-    fn directWith(f: *Function, slots: l1.DenseBitset, ignore_ret: bool) void {
+    fn directWith(f: *Function, slots: Bitset, ignore_ret: bool) void {
         const ops = f.insts.items(.op);
         for (ops, 0..) |op, i| if (op == .stack_alloc) {
             slots.set(i);

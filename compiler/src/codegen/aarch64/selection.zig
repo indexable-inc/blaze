@@ -252,12 +252,11 @@ fn vector(m: *mir.MFunc, f: *const Function, a: regalloc.Allocation, first: u32,
     const args = f.callArgsOf(i);
     if (args.len != op.arity()) return v; // The emitter rejects the malformed call.
     if (slots.len != 0) {
-        v.lhs = slots[args[0]];
-        if (op.binary()) v.rhs = slots[args[1]];
+        if (!op.scalarInput(0)) v.lhs = slots[args[0]];
+        if (op.binary() and !op.scalarInput(1)) v.rhs = slots[args[1]];
         if (op.vectorResult()) v.dst = slots[args[args.len - 1]];
     }
-    const scalar = op == .splat or op == .vsplat64 or op == .vsplat32 or op == .viota64;
-    if (!scalar) {
+    if (!op.scalarInput(0)) {
         if (v.lhs == 0) {
             if (vectorAddrFold(f, a, first, i, args[0])) |fold| {
                 m.set(args[0], .{ .op = .folded });

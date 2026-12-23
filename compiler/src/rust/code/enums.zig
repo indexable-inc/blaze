@@ -224,6 +224,11 @@ pub fn assign(c: *C, dest: places.Slot, e: *const Enum, r: g.Rvalue) !void {
                 if (payload == ssa.NONE) payload = try c.b.constU64(0);
                 return values.put(c, dest, .{ .pair = .{ .lo = try c.b.constU64(@intCast(tag.?)), .hi = payload } });
             }
+            // Zero as the tag of another variant is no value of this one.
+            if (tag == null and payload != ssa.NONE and e.info.tag == .niche) {
+                const n = e.info.tag.niche;
+                if ((0 -% n.value) & layout.mask(n.width) <= n.last - n.first) payload = try c.b.know(payload, .{ .nonzero = true });
+            }
             const word = if (tag) |n| try c.b.constU64(@intCast(n)) else if (payload != ssa.NONE) payload else try c.b.constU64(0);
             try values.put(c, dest, .{ .word = word });
         },
@@ -336,6 +341,7 @@ const Database = struct {
 
 test "rust.code implicit discriminants and niche variants round trip through projections" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -378,7 +384,7 @@ test "rust.code implicit discriminants and niche variants round trip through pro
             } else stmts[2].assign.value = .{ .discriminant = .of(@fromBackingInt(3)) };
             var module: ssa.Module = .{};
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
-            var code = try native.publish(a, &module);
+            var code = try calling.publish(a, &module);
             defer code.deinit();
             const run = try code.getFn(*const fn (u64) callconv(.c) u64, id);
             for (0..2048) |_| {

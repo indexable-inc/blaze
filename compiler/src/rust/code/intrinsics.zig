@@ -10,7 +10,7 @@ const Slot = @import("places.zig").Slot;
 const eval = @import("eval.zig");
 const wide = @import("wide.zig");
 const floats = @import("floats.zig");
-const convention = @import("../../ir/ssa/convention.zig");
+const convention = ssa.convention;
 
 pub const atomic = @import("atomic.zig");
 const vectors = @import("vectors.zig");
@@ -386,11 +386,11 @@ fn lanes(c: *C, op: Op, dest: Slot, args: []const g.Operand) !void {
     const p = try src.address(c);
     const b = c.b;
     if (op == .widen_add_pairs) {
-        _ = try b.vector(.vpaddl_u8x16, p, ssa.NONE, try dest.address(c));
+        try b.store128(try dest.address(c), try b.v128(.vpaddl_u8x16, try b.load128(.u8x16, p, 0), ssa.NONE), 0);
     } else {
         const shift = try b.constU64(16);
-        const lo = try b.vector(.vmask_u8x16, p, ssa.NONE, ssa.NONE);
-        const hi = try b.vector(.vmask_u8x16, try b.add(p, shift), ssa.NONE, ssa.NONE);
+        const lo = try b.v128(.vmask_u8x16, try b.load128(.u8x16, p, 0), ssa.NONE);
+        const hi = try b.v128(.vmask_u8x16, try b.load128(.u8x16, p, 16), ssa.NONE);
         try dest.put(c, try b.bitOr(lo, try b.shl(hi, shift)));
     }
 }

@@ -1,7 +1,7 @@
 //! Lower an exclusive slice traversal to the same counted loop as indexing.
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
-const byte_map = @import("../../ir/ssa/byte_map.zig");
+const byte_map = ssa.byte_map;
 const F = ssa.Function;
 
 pub fn counted(a: std.mem.Allocator, f: *const F, op: ssa.Op) !F {

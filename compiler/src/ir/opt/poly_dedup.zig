@@ -4,7 +4,7 @@
 //! These IDs are local to a single module, not cross-module cache keys.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const Edges = @import("remap.zig").Edges;
+const Edges = ssa.remap.Edges;
 const Allocator = std.mem.Allocator;
 pub const ValId = @import("../../cas.zig").ContentId;
 

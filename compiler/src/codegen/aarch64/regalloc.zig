@@ -79,5 +79,3 @@ pub const referenceAllocate = Arm.referenceAllocate;
 pub const tryForward = Arm.tryForward;
 pub const Allocation = Arm.Allocation;
 pub const Clobbers = Arm.Clobbers;
-pub const vectorSlots = @import("../regalloc.zig").neonSlots;
-pub const vectorSlotsFor = @import("../regalloc.zig").neonSlotsFor;

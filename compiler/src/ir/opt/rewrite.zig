@@ -1,7 +1,7 @@
 //! Stage virtual values against original IDs, then fix operands and side tables once.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const order = @import("../ssa/order.zig");
+const order = ssa.order;
 const Plan = @This();
 const Id = ssa.ValueId;
 const A = std.mem.Allocator;
@@ -177,7 +177,7 @@ const Prepared = struct {
 /// The links become destinations, then double as a visited set. Remap
 /// values and both side tables before overwriting any destination.
 pub fn compact(f: *ssa.Function, links: []Id, code: []ssa.Inst, edits: []const order.Splice, kept: []Id) void {
-    const remap = @import("remap.zig");
+    const remap = ssa.remap;
     const base = f.insts.len;
     const len = order.finish(links, f.blocks.items);
     for (edits) |e| if (e.result) |to| {
@@ -249,7 +249,7 @@ test "SSA rewrite remaps moved values, calls and phi inputs in non-topological e
     const after = try plan.retain(moved);
     const phi = try plan.retain(f.call_args.items[0]);
     const results = try plan.commit(a, &f);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     const args = f.callArgsOf(f.insts.get(f.insts.len - 1).lhs);
     try t.expectEqual(args[1], results.get(before));
     try t.expectEqual(args[1], results.get(after));
@@ -286,7 +286,7 @@ test "SSA rewrite removes adjacent calls and resolves forward aliases before com
     try t.expectEqual(1, results.get(forwarded));
     try t.expectEqual(ssa.NONE, results.get(erased));
     try t.expectEqual(f.terminator(0).lhs, results.get(shifted));
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try t.expectEqual(@as(usize, 5), f.insts.len);
     try t.expectEqualSlices(Id, &.{ 1, 1 }, f.callArgsOf(f.terminator(0).lhs));
 }
@@ -306,7 +306,7 @@ test "SSA rewrite rejects alias cycles before changing the function" {
     try p.replace(last, first);
     try p.replace(first, last);
     try std.testing.expectError(error.InvalidRewrite, p.prepare(a, &f));
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
 }
 
 test "SSA rewrite retains original and virtual IDs on direct replacements" {

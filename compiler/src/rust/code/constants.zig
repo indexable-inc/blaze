@@ -348,6 +348,7 @@ pub const Pool = struct {
         const home: Image.Home = .{ .global = global, .offset = if (global) try pool.module.addGlobal(pool.allocator, bytes, alignment) else try pool.module.addAlignedRodata(pool.allocator, bytes, alignment) };
         it.state = .{ .placed = home };
         try pool.module.pieces.append(pool.allocator, .{ .at = home.offset, .len = @intCast(bytes.len), .alignment = alignment, .global = global, .writable = it.writable });
+        if (global and !it.writable) try pool.module.fix(pool.allocator, home.offset, @intCast(bytes.len));
         if (pool.traced) try pool.homes.put(pool.allocator, .{ .offset = home.offset, .global = @intFromBool(global) }, id);
         if (it.pointers.len != 0) try pool.linked.append(pool.allocator, id);
         if (!shared) for (it.pointers) |p| if (pool.image(p.target).state != .placed) try pool.place(p.target, inner);
@@ -390,7 +391,13 @@ pub const Pool = struct {
                     continue;
                 }
                 const offset = std.math.cast(u32, to.offset +| try it.word(p.offset)) orelse return error.InvalidDataPointer;
-                try pool.module.addDataPointer(pool.allocator, .{ .at = it.state.placed.offset + p.offset, .target = if (to.global) .{ .global = offset } else .{ .rodata = offset }, .object = to.offset });
+                const end = to.offset + @as(u32, @intCast(pool.image(p.target).bytes.len));
+                try pool.module.addDataPointer(pool.allocator, .{
+                    .at = it.state.placed.offset + p.offset,
+                    .target = if (to.global) .{ .global = offset } else .{ .rodata = offset },
+                    .object = to.offset,
+                    .len = end -| offset,
+                });
             }
         }
         pool.linked.clearRetainingCapacity();
@@ -776,6 +783,7 @@ pub const Loaded = struct {
 
 test "rust.code immutable static and string addresses relocate with the image" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -809,7 +817,7 @@ test "rust.code immutable static and string addresses relocate with the image" {
     stmts[6].assign.value.binary.rhs = .{ .constant = .{ .ty = word, .value = .{ .item = item } } };
     body.projections = &.{.deref};
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .pool = &pool }));
-    var code = try native.publish(a, &module);
+    var code = try calling.publish(a, &module);
     defer code.deinit();
     const run = try code.getFn(*const fn (u64) callconv(.c) u64, id);
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -827,6 +835,7 @@ test "rust.code immutable static and string addresses relocate with the image" {
 
 test "rust.code each thread starts with its own copy of a thread local" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     const Entry = *const fn (u64) callconv(.c) u64;
     const Lane = struct {
         fn worker(run: Entry, out: *[2]u64) void {
@@ -867,7 +876,7 @@ test "rust.code each thread starts with its own copy of a thread local" {
     try pool.placeThreads();
     // A second image starts from the image again, also in a thread that ran the first.
     for (0..2) |_| {
-        var code = try native.publish(a, &module);
+        var code = try calling.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(Entry, id);
         try std.testing.expectEqual(@as(u64, 22), run(5));
@@ -882,6 +891,7 @@ test "rust.code each thread starts with its own copy of a thread local" {
 
 test "rust.code mutable static aliases share writes within one image" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -912,7 +922,7 @@ test "rust.code mutable static aliases share writes within one image" {
     try std.testing.expectError(error.DuplicateStatic, pool.static(def, @fromBackingInt(0), .none));
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .pool = &pool }));
     for (0..2) |_| {
-        var code = try native.publish(a, &module);
+        var code = try calling.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn (u64) callconv(.c) u64, id);
         try std.testing.expectEqual(@as(u64, 4), run(2));

@@ -4,18 +4,19 @@
 const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const A = std.mem.Allocator;
-const none = ssa.NONE;
+const passes = @import("../ir/opt.zig").passes;
 
 /// Functions may share their columns with the caller's module, so one that changes gets columns of its own in `a`.
 pub fn run(a: A, m: *ssa.Module) !void {
+    if (!passes.runs(.renames)) return;
     for (m.functions.items) |*f| {
         for (0..f.insts.len) |i| {
             if (renames(f, @intCast(i))) break;
         } else continue;
-        f.* = try @import("../ir/verify_packet.zig").cloneFunction(a, f);
+        f.* = try f.clone(a);
         const map = try a.alloc(ssa.ValueId, f.insts.len);
         for (map, 0..) |*to, i| to.* = origin(f, @intCast(i));
-        @import("../ir/opt/remap.zig").values(f, map);
+        ssa.remap.values(f, map);
         for (map, 0..) |to, i| if (to != i) f.insts.set(i, .{ .op = .nop, .ty = .void });
     }
 }
@@ -56,7 +57,7 @@ test "codegen forward leaves neither copies nor casts between pointers and numbe
     const before = m.functions.items[0];
     try run(a, &m);
     const f = &m.functions.items[0];
-    try @import("../ir/opt/validate.zig").validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     const ops = f.insts.items(.op);
     try t.expectEqual(ssa.Op.param, ops[f.insts.items(.lhs)[sum]]);
     // The bits of a float live in another register.

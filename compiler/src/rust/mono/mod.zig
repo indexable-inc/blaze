@@ -45,7 +45,7 @@ const calls = code.calls;
 const unrolling = @import("expand.zig");
 pub const record = @import("record.zig");
 pub const loaded = @import("module.zig");
-const digest = @import("../../ir/ssa/digest.zig");
+const digest = ssa.digest;
 pub const footprint = @import("footprint.zig");
 const recursion = @import("../recursion.zig");
 const places = @import("../code/places.zig");
@@ -116,7 +116,7 @@ pub const OrderQuery = struct {
     left: u32,
     right: u32,
     lines: []const u32 = &.{},
-    /// The instance as it was lowered, for `ir/opt/effects.zig` to answer from. Null when the
+    /// The instance as it was lowered, for `opt.explainOrder` to answer from. Null when the
     /// source has no such instance. This file must not reach the optimizer, or each edit of a
     /// pass would empty the caches.
     traced: ?ssa.Function = null,
@@ -2196,7 +2196,12 @@ pub const Queue = struct {
             const key = self.jobs.items[index].key;
             if (self.dispatch.default_alloc == key) f.heap = .allocate;
             if (self.dispatch.default_free == key) f.heap = .release;
-            if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
+            if (d.isMade()) continue;
+            const data = @import("../items/data.zig");
+            if (f.attrs.inlining == .auto) f.attrs.inlining = switch (data.inlining(self.q, d)) {
+                inline else => |asked| @field(@TypeOf(f.attrs.inlining), @tagName(asked)),
+            };
+            if (data.hasAttribute(self.q, d, .cold)) f.attrs.cold = true;
         }
         timer.report("mono slices");
         self.out.at = Def.none;

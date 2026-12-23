@@ -1,7 +1,6 @@
 //! Partial evaluation of direct calls left after the first inlining round.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const cloneFunction = @import("../verify_packet.zig").cloneFunction;
 
 pub const max_clones = 16;
 const Key = struct {
@@ -76,7 +75,7 @@ pub const Variants = struct {
         const key = &self.keys[self.count];
         key.target = target;
         key.mask = mask;
-        var clone = try cloneFunction(a, f);
+        var clone = try f.clone(a);
         // The profile measured all calls to the generic body, not this variant.
         clone.profile_count = 0;
         errdefer clone.deinit(a);
@@ -126,7 +125,7 @@ test "native samples reserve specialization slots for hot callers and callees" {
         const counts = try std.mem.concat(a, u8, &.{ header, "\n9\tcommon\n0\trare\n", if (competing) "1" else "0", "\tcleanup\n8\tloop\n" });
         var view = try program.apply(a, counts);
         _ = try @import("driver.zig").optimizeModule(a, &view);
-        try @import("validate.zig").validateModule(a, &view);
+        try ssa.validateModule(a, &view);
         try t.expectEqual(@as(usize, if (competing) 6 else 5), view.functions.items.len);
         // Only the later, hotter caller passes 2. It must get the first clone.
         const clone = &view.functions.items[4];

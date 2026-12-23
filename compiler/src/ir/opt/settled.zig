@@ -16,7 +16,7 @@ const Place = struct { piece: u32 = none, offset: u32 = 0 };
 
 /// Replaces loads by constants. Returns how many.
 pub fn run(m: *Module) !usize {
-    if (m.entries == null) return 0;
+    if (m.entries == null or !@import("passes.zig").runs(.settled)) return 0;
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
     const a = arena.allocator();

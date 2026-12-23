@@ -87,15 +87,11 @@ fn compile(a: A, source: S, names: []const S) !S {
     }
     // Native loop transforms introduce target-specific vector syscalls.
     // Keep the portable scalar cleanup and stack promotion before emission.
-    const pass = @import("../ir/opt/pass.zig").optimizePass;
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     for (product.module.functions.items) |*f| {
         defer _ = scratch.reset(.retain_capacity);
-        _ = try pass(.release, a, f, scratch.allocator(), &.{}, false, null);
-        const simplified = try @import("../ir/opt/cfg.zig").simplifyCfg(a, f);
-        const promoted = try @import("../ir/opt/sroa.zig").runSroa(a, f);
-        if (simplified or promoted) _ = try pass(.release, a, f, scratch.allocator(), &.{}, false, null);
+        try @import("../ir/opt.zig").optimizeScalar(a, f, scratch.allocator());
     }
     return wasm.emitTyped(a, &product.module, names, exports);
 }

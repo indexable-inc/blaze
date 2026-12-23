@@ -20,6 +20,7 @@ pub const What = enum {
 /// `m` owns the list of its functions. All else may belong to someone else, and is replaced instead of changed.
 /// `a` is an arena.
 pub fn run(a: A, m: *Module, what: What) !void {
+    if (!@import("passes.zig").runs(.reach)) return;
     const entries = m.entries orelse return;
     std.debug.assert(entries.len != 0);
     var temp = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
@@ -364,6 +365,8 @@ const Reach = struct {
 
         m.vtable_entries = .empty;
         for (old.vtable_entries.items) |s| if (r.slotStays(s)) try m.vtable_entries.append(a, .{ .rodata_offset = moved(r.constants, s.rodata_offset), .callee = s.callee });
+        // Only the optimizer asks what is fixed, and it is done.
+        m.fixed = .empty;
         m.data_pointers = .empty;
         for (old.data_pointers.items) |p| if (r.pointerStays(p)) {
             var to = p;
@@ -519,7 +522,7 @@ test "reach: data that stays closes up, keeps its alignment and is named by its 
     const input = m;
     m.functions = try m.functions.clone(a);
     try run(a, &m, .all);
-    try @import("validate.zig").validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     // The kept product still reads the columns that this view borrowed.
     try testing.expectEqual(x, testPlace(&input, 0, .str_ptr));
     try testing.expectEqual(slot, testPlace(&input, 0, .global_addr));

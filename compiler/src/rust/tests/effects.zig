@@ -277,7 +277,7 @@ test "rust.ext_effects source line query follows a call result" {
     var query: mono.OrderQuery = .{ .function = 0, .file = "entry.rs", .left = 9, .right = 10 };
     var product: mono.Product = .{ .order = &query };
     try rust.compile.single(arena.allocator(), src, null, &product);
-    const answer = try @import("../../ir/opt/effects.zig").explain(arena.allocator(), &product.module, &query.traced.?, query.lines, query.left, query.right, .{
+    const answer = try @import("../../ir/opt.zig").explainOrder(arena.allocator(), &product.module, &query.traced.?, query.lines, query.left, query.right, .{
         .rows = product.effects,
         .capabilities = product.capabilities,
     });
