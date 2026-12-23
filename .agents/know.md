@@ -183,7 +183,8 @@ The build stops with "outlives a question: name it once in `keeps`". `.nothing` 
 about: compiler, docs/plan/design/linear.md, drop, close, transaction
 holds: compiler/src/rust/effect.zig has `drop_with`
 `#[blaze::linear]`: the value cannot be dropped, each path hands it on. `#[blaze::drop_with]`: ending it needs something
-handed in. So closing a file or a transaction can return an error. Forms, tests and limits: compiler/src/rust/extensions.md.
+handed in. Neither reports an error of a cleanup that runs by itself: only a call by hand can. The replacement for both is
+docs/plan/design/end-of-a-value.md. Forms, tests and limits: compiler/src/rust/extensions.md.
 docs/plan/design/linear.md describes the older compiler.
 
 ## crates/ holds three things: bstd, the older compiler, and apps
