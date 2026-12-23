@@ -89,7 +89,7 @@ pub fn compileFunction(
         }
     }
     defer if (lowered) |*f| f.deinit(scratch);
-    const scalars: []emit.Scalar = if (mode == .native and cpu.cssc) try arithmetic.scalarize(scratch, original, &lowered) else &.{};
+    const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;
     const landings = &unwind.landings;
     const n_insts = func.insts.len;
@@ -146,7 +146,7 @@ pub fn compileFunction(
             if (scalars.len != 0) switch (scalars[i]) {
                 .ordinary => {},
                 .dead => continue,
-                .cnt, .ctz, .abs => {
+                .cnt, .ctz, .clz, .abs => {
                     try emit.emitScalar(allocator, code, func, locs[lhss[i]], dst, scalars[i]);
                     continue;
                 },
