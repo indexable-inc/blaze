@@ -7,18 +7,17 @@ type Digest = code_store::Digest;
 pub enum Error {
     Disk(store::Error),
     Rejected,
-    Scratch,
 }
 
 impl super::Branch<'_> {
     /// Stage outside the store handle. Keep the read root pinned. For a
     /// retry, reopen against the same read and repeat the check.
     pub fn transaction<'b>(self, author: Digest, message: Digest, changes: &'b mut [code_store::Change])
-        -> Result<code_store::Transaction<'b>,Error>
+        -> Result<code_store::Transaction<'b>,code_store::Error>
     {
         let mut n = 0;
         for c in self.imported.changes(self.read()) {
-            *changes.get_mut(n).ok_or(Error::Scratch)? = c;
+            *changes.get_mut(n).ok_or(code_store::Error::Scratch)? = c;
             n += 1;
         }
         Ok(code_store::Transaction { read: self.imported.root, changes: &changes[..n], author, message })
