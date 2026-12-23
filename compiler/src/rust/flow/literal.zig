@@ -5,6 +5,14 @@ const ty = @import("../types/ty.zig");
 const hir = @import("../body/hir.zig");
 const g = @import("graph.zig");
 const T = ty.Term;
+const Literal = @import("../types/query.zig").Literal;
+
+pub fn scalar(ts: ty.Types, input: T, value: Literal) !g.Operand {
+    return .{ .constant = .{ .ty = input, .value = switch (value) {
+        .text => |text| .{ .bytes = .{ .text = text, .kind = .str } },
+        .number => |bits| .{ .term = try ts.make(.{ .ct_int = .{ .ty = input, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } }) },
+    } } };
+}
 
 pub const Call = struct {
     function: T,
@@ -19,7 +27,7 @@ pub const Call = struct {
         return .{ .function = function, .input = terms[0].term(), .output = terms[1].term() };
     }
 
-    pub fn body(call: Call, a: A, ts: ty.Types, owner: ids.Def, result: T, text: ids.Symbol, origin: hir.Origin) !g.Body {
+    pub fn body(call: Call, a: A, ts: ty.Types, owner: ids.Def, result: T, value: Literal, origin: hir.Origin) !g.Body {
         const borrow = result != call.output;
         if (borrow and (ts.tag(result) != .ref or ts.get(result).ref.ty != call.output)) return error.InvalidLiteralResult;
         const dest = g.Place.of(if (borrow) @fromBackingInt(1) else .ret);
@@ -41,7 +49,7 @@ pub const Call = struct {
             .args = 0,
             .locals = locals,
             .blocks = blocks,
-            .operands = try a.dupe(g.Operand, &.{.{ .constant = .{ .ty = call.input, .value = .{ .bytes = .{ .text = text, .kind = .str } } } }}),
+            .operands = try a.dupe(g.Operand, &.{try scalar(ts, call.input, value)}),
             .statements = if (borrow) try a.dupe(g.Statement, &.{.{ .assign = .{ .place = .of(.ret), .value = .{ .ref = .{ .place = dest, .region = .erased, .kind = .shared } } } }}) else &.{},
             .statement_origins = if (borrow) try a.dupe(hir.Origin, &.{origin}) else &.{},
             .projections = &.{},

@@ -65,13 +65,16 @@ test "rust.body literal constructs a value and promotes a borrowed return" {
     , 37);
 }
 
-test "rust.items literal requires a unique inherent const constructor" {
-    const method = "requires an inherent const fn";
-    const signature = "requires (&'static str) -> Self or &'static Self";
+test "rust.items literal requires a unique inherent constructor per kind" {
+    const method = "requires an inherent fn";
+    const signature = "requires one &'static str, [T; N] with const N: usize, or integer and returns Self or &'static Self";
     inline for (.{
         .{ "impl P{#[blaze::literal] const fn a(_: &'static str)->Self{P}} impl P{#[blaze::literal] const fn b(_: &'static str)->Self{P}}", "duplicate #[blaze::literal] for type" },
         .{ "#[blaze::literal] const fn a(_: &'static str)->P{P}", "#[blaze::literal] " ++ method },
-        .{ "impl P{#[blaze::literal] fn a(_: &'static str)->Self{P}}", "#[blaze::literal] " ++ method },
+        .{ "impl P{#[blaze::literal] unsafe fn a(_: &'static str)->Self{P}}", "#[blaze::literal] " ++ method },
+        .{ "impl P{#[blaze::literal] fn a(_: f32)->Self{P}}", "#[blaze::literal] " ++ signature },
+        .{ "impl P{#[blaze::literal] fn a(move x:[u8;2])->Self{P}}", "#[blaze::literal] " ++ signature },
+        .{ "impl P{#[blaze::literal] fn a(_:u8)->Self{P} #[blaze::literal] fn b(_:i32)->Self{P}}", "duplicate #[blaze::literal] for type" },
         .{ "impl P{#[blaze::literal] const fn a(_: &str)->Self{P}}", "#[blaze::literal] " ++ signature },
         .{ "impl P{#[blaze::literal] const fn a(_: &'static str)->u8{0}}", "#[blaze::literal] " ++ signature },
         .{ "impl P{#[blaze::literal] const fn a()->Self{P}}", "#[blaze::literal] " ++ signature },

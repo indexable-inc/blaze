@@ -7,7 +7,7 @@ const T = @import("../types/ty.zig").Term;
 const Call = @import("../flow/literal.zig").Call;
 const Stored = @import("../flow/stored.zig").Stored;
 
-pub fn evaluate(q: *Worker, owner: ids.Def, function: T, result: T, text: ids.Symbol) anyerror!?ids.Symbol {
+pub fn evaluate(q: *Worker, owner: ids.Def, function: T, result: T, value: @import("../types/query.zig").Literal) anyerror!?ids.Symbol {
     const queue = try Queue.evaluator(q);
     const call = try Call.init(queue.ts, q, function);
     if (call.output != result and !try queue.frozen(call.output)) return error.GapMutableLiteralPromotion;
@@ -15,7 +15,7 @@ pub fn evaluate(q: *Worker, owner: ids.Def, function: T, result: T, text: ids.Sy
     defer arena.deinit();
     const a = arena.allocator();
     const place = q.column(owner, .place);
-    const body = try call.body(a, queue.ts, owner, result, text, .{ .place = place, .token = q.src(owner, place).tree.token(place.node) });
+    const body = try call.body(a, queue.ts, owner, result, value, .{ .place = place, .token = q.src(owner, place).tree.token(place.node) });
     const stored = try Stored.of(a, a, a, body, &.{});
     const prior = .{ queue.out.fault, queue.out.flow_site, queue.out.step, queue.out.constant };
     defer {

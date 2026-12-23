@@ -187,8 +187,7 @@ const Builder = struct {
         return error.GapUnsizedLocal;
     }
     pub fn integer(s: *Builder, t: T, bits: u128) !g.Operand {
-        const k = try s.ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
-        return .{ .constant = .{ .ty = t, .value = .{ .term = k } } };
+        return @import("../literal.zig").scalar(s.ts, t, .{ .number = bits });
     }
     pub fn emit(s: *Builder, stmt: g.Statement, o: O) !void {
         if (s.statements.items.len >= std.math.maxInt(u32)) return error.TooManyStatements;
@@ -672,13 +671,7 @@ const Builder = struct {
             else => return s.facts.unknown(s.ts, t),
         }
     }
-    fn literal(s: *Builder, i: usize, t: T, v: hir.Lit) !g.Operand {
-        if (v == .str and s.t.resolution[i] == .item) {
-            const call = s.facts.literals.get(i) orelse return error.MissingLiteralCall;
-            const body = try s.a.create(g.Body);
-            body.* = try call.body(s.a, s.ts, s.h.owner, t, v.str, s.h.expr_origins[i]);
-            return s.promotions.register(s, t, body);
-        }
+    fn literal(s: *Builder, t: T, v: hir.Lit) !g.Operand {
         return s.integer(t, switch (v) {
             .bool => |x| @intFromBool(x),
             .char => |x| x,
@@ -739,7 +732,7 @@ const Builder = struct {
         if (s.adjustments(e).len == 0) {
             // It is passed where it stands. An instance may well know its size.
             if (s.facts.unsized.contains(t)) return .{ .move = try s.rawPlace(e) };
-            if (s.h.exprs[i] == .lit and !(s.t.resolution[i] == .item and s.t.resolution[i].item.runtime_literal)) return s.literal(i, t, s.h.exprs[i].lit);
+            if (s.h.exprs[i] == .lit and s.t.resolution[i] != .item) return s.literal(t, s.h.exprs[i].lit);
             // A shuffle takes its lane numbers from the operand itself, a block or a named constant.
             if (s.h.exprs[i] == .const_block) return s.inlineConstant(t, s.h.exprs[i].const_block);
             if (s.ts.tag(t) == .fn_def and s.h.exprs[i] == .path and s.t.resolution[i] == .item) return .{ .constant = .{ .ty = t, .value = .zero_sized, .written = s.annotations.of(i) } };
@@ -759,9 +752,7 @@ const Builder = struct {
     fn bodyResult(s: *Builder, i: usize, e: hir.Opt(E), d: P, o: O) anyerror!void {
         const res = s.t.resolution[i];
         if (e != .none or res != .item) return s.optional(e, d, o);
-        const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-        try s.operands.append(s.a, unit);
-        try s.dispatch(i, d, .{ .start = at, .len = 1 });
+        try s.callOne(i, d, unit);
     }
     pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
         if (e.unwrap()) |v| return s.into(v, d);
@@ -822,7 +813,7 @@ const Builder = struct {
         const diverges = s.t.expr_ty[i] == T.never and s.h.exprs[i] != .return_ and !s.facts.projected.contains(item.def);
         const dest = if (diverges) try s.temp(T.never, s.h.expr_origins[i]) else d;
         const next = try s.block();
-        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized, .written = s.annotations.of(i) } }, .args = args, .dest = dest, .allocates = item.runtime_literal, .target = if (diverges) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
+        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized, .written = s.annotations.of(i) } }, .args = args, .dest = dest, .target = if (diverges) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
         s.start(next);
     }
     /// `e` names a place that holds a `t`.
@@ -909,31 +900,46 @@ const Builder = struct {
         try s.assign(d, .{ .repeat = .{ .value = value, .len = array.array.len } }, o);
     }
 
-    fn ownedLiteral(s: *Builder, i: usize, d: P) anyerror!void {
+    fn converted(s: *Builder, i: usize, d: P, call: @import("../literal.zig").Call) anyerror!void {
         const o = s.h.expr_origins[i];
         const node = s.h.exprs[i];
-        const args = s.ts.items(s.t.resolution[i].item.args);
-        var operands: [2]g.Operand = undefined;
-        if (node == .repeat) {
-            operands[0] = try s.queued(node.repeat.value);
-            operands[1] = s.inlineConstant(.usize, node.repeat.len);
-        } else {
-            const input = args[1].term();
-            if (node == .lit) {
-                operands[0] = .{ .constant = .{ .ty = input, .value = .{ .bytes = .{ .text = node.lit.str, .kind = .str } } } };
-            } else {
-                const input_place = try s.unsettled(input, o);
-                const fields = try nominal.operands(s, node.array, null);
-                try s.assign(input_place, .{ .aggregate = .{ .kind = .{ .array = s.ts.get(input).array.elem }, .fields = fields } }, o);
-                try s.settle(input_place.local, o);
-                try s.taken(input_place.local);
-                operands[0] = .{ .move = input_place };
-            }
+        const t = s.t.expr_ty[i];
+        const runtime = s.t.resolution[i].item.literal == .runtime;
+        if (node == .array or node == .repeat) {
+            if (runtime) return s.listCall(i, d, call.input);
+            const promoted = try s.promotions.list(s, @fromBackingInt(@as(u32, @intCast(i))), call.input, call.output, t, o);
+            return s.assign(d, .{ .use = promoted }, o);
         }
-        const count: u32 = if (node == .repeat) 2 else 1;
+        const value: @import("../../types/query.zig").Literal = if (node == .unary)
+            .{ .number = 0 -% s.h.exprs[@backingInt(node.unary.value)].lit.int.value }
+        else if (node.lit == .int) .{ .number = node.lit.int.value } else .{ .text = node.lit.str };
+        if (!runtime) {
+            const body = try s.a.create(g.Body);
+            body.* = try call.body(s.a, s.ts, s.h.owner, t, value, o);
+            return s.assign(d, .{ .use = try s.promotions.register(s, t, body) }, o);
+        }
+        try s.callOne(i, d, try @import("../literal.zig").scalar(s.ts, call.input, value));
+    }
+
+    pub fn listCall(s: *Builder, i: usize, d: P, input: T) anyerror!void {
+        const o = s.h.expr_origins[i];
+        const node = s.h.exprs[i];
+        const p = try s.unsettled(input, o);
+        if (node == .repeat) {
+            try s.repeat(node.repeat.value, input, p, o);
+        } else {
+            const fields = try nominal.operands(s, node.array, null);
+            try s.assign(p, .{ .aggregate = .{ .kind = .{ .array = s.ts.get(input).array.elem }, .fields = fields } }, o);
+        }
+        try s.settle(p.local, o);
+        try s.taken(p.local);
+        try s.callOne(i, d, .{ .move = p });
+    }
+
+    fn callOne(s: *Builder, i: usize, d: P, arg: g.Operand) anyerror!void {
         const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-        try s.operands.appendSlice(s.a, operands[0..count]);
-        try s.dispatch(i, d, .{ .start = at, .len = count });
+        try s.operands.append(s.a, arg);
+        try s.dispatch(i, d, .{ .start = at, .len = 1 });
     }
 
     fn make(s: *Builder, e: E, d: P) anyerror!void {
@@ -942,10 +948,10 @@ const Builder = struct {
         const t = s.t.expr_ty[i];
         const r = s.t.resolution[i];
         const mark = s.active.items.len;
-        if (r == .item and r.item.runtime_literal) return s.ownedLiteral(i, d);
+        if (r == .item) if (s.facts.literals.get(i)) |call| return s.converted(i, d, call);
         if (s.facts.constructors.count() != 0 and try nominal.construct(s, i, d)) return;
         switch (s.h.exprs[i]) {
-            .lit => |v| try s.assign(d, .{ .use = try s.literal(i, t, v) }, o),
+            .lit => |v| try s.assign(d, .{ .use = try s.literal(t, v) }, o),
             .path, .local, .field, .downcast, .index => {
                 if (s.named(i)) |c| return s.assign(d, .{ .use = .{ .constant = c } }, o);
                 if (r == .const_param) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = r.const_param } } } }, o);

@@ -157,7 +157,7 @@ pub const Terminator = union(enum) {
     /// `shell`: a box whose contents are gone.
     drop: struct { place: Place, target: Block, unwind: Unwind, with: ?Teardown = null, shell: bool = false },
     /// Arguments are in `Body.operands`.
-    call: struct { callee: Operand, args: Range, dest: Place, target: ?Block, unwind: Unwind, allocates: bool = false },
+    call: struct { callee: Operand, args: Range, dest: Place, target: ?Block, unwind: Unwind },
     tail_call: struct { callee: Operand, args: Range },
     assert: struct { cond: Operand, expected: bool, message: Assert, target: Block, unwind: Unwind },
     yield: struct { value: Operand, resume_at: Block, resume_arg: Place, on_drop: ?Block },
