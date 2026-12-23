@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..a3376f93d9f28028402ae5dae479527eb71faf2c
+index 0000000000000000000000000000000000000000..18551d9365f65024780bd02ab088a483bbe8cdb7
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+52191719af8623f49902aa1e121be55ceba334eaa57f566f6d9fe60a70991119
++733791651f7f28219ade1c9636e5efaf9cc0ae073eae8de7b29c5d76d8389446
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..48880a38211485ecce31f4c4bb513591d999e730
@@ -3977,7 +3977,7 @@ index e15841b363d18c04f47852151142797d6ce9f3d7..ef8a0be3fc380a33f00e2f8bb63a3cbb
      with_native_path(path, &|path| imp::set_times_nofollow(path, times.clone()))
  }
 diff --git a/std/src/sys/fs/unix.rs b/std/src/sys/fs/unix.rs
-index 76560a8e2eeaef6750d0992cecdfc2929950e979..216b3796300c4483c765309e7a25bd88b4b4f9ea 100644
+index 76560a8e2eeaef6750d0992cecdfc2929950e979..3f68cb03f6396edbb3658fb74c54dbb13047c182 100644
 --- a/std/src/sys/fs/unix.rs
 +++ b/std/src/sys/fs/unix.rs
 @@ -54,6 +54,7 @@ use crate::os::unix::prelude::*;
@@ -4557,7 +4557,7 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..216b3796300c4483c765309e7a25bd88
  pub fn stat(p: &CStr) -> io::Result<FileAttr> {
      cfg_has_statx! {
          if let Some(ret) = unsafe { try_statx(
-@@ -2666,3 +2884,73 @@ mod remove_dir_impl {
+@@ -2666,3 +2884,76 @@ mod remove_dir_impl {
          run_path_with_cstr(p, &remove_dir_all_modern)
      }
  }
@@ -4622,9 +4622,12 @@ index 76560a8e2eeaef6750d0992cecdfc2929950e979..216b3796300c4483c765309e7a25bd88
 +pub(super) fn changed(path: &Path) {
 +    if !world::private(path) { return; }
 +    let Some(times) = stamp() else { return world::unsupported() };
-+    if run_path_with_cstr(path, &|p| set_times_nofollow(p, times)).is_err() {
-+        world::unsupported();
-+    }
++    // A confined Linux program may only change the times of an open file: Landlock does not limit it by path.
++    let mut opts = OpenOptions::new();
++    opts.read(true);
++    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
++    let set = |p: &CStr| File::open_c(p, &opts)?.apply_times(times);
++    if run_path_with_cstr(path, &set).is_err() { world::unsupported(); }
 +}
 +
 +#[cfg(any(target_os = "macos", target_os = "linux"))]
