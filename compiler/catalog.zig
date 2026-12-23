@@ -41,26 +41,16 @@ fn slug(s: S) bool {
 
 /// Bootstrap accepts one named Blaze literal. It never evaluates calls, macros or spreads.
 fn literal(a: A, bytes: S) !Package {
-    const lexer = @import("src/rust/syntax/lexer.zig");
-    const lexed = try lexer.lex(a, bytes);
-    const tags = lexed.tokens.items(.tag);
-    if (lexed.invalid_count != 0 or lexed.doc_comment_count != 0 or tags[0] != .ident or !std.mem.eql(u8, lexed.slice(bytes, 0), "Package") or tags[1] != .l_brace) return error.ExpectedPackage;
+    var r = try @import("src/rust/package/literal.zig").start(a, bytes, "Package", error.ExpectedPackage);
     const Field = enum { source, bin, summary };
+    var seen = std.EnumArray(Field, bool).initFill(false);
     var values = std.EnumArray(Field, ?S).initFill(null);
-    var i: usize = 2;
-    while (tags[i] == .ident) {
-        const field = std.meta.stringToEnum(Field, lexed.slice(bytes, i)) orelse return error.UnknownField;
-        if (values.get(field) != null) return error.DuplicateField;
-        if (tags[i + 1] != .colon or tags[i + 2] != .str_lit) return error.ExpectedString;
-        values.set(field, try lexer.unescapeStringLit(a, lexed.slice(bytes, i + 2), .str_lit));
-        i += 3;
-        if (tags[i] == .r_brace) break;
-        if (tags[i] != .comma) return error.ExpectedComma;
-        i += 1;
+    while (try r.field(Field, &seen, null)) |field| {
+        values.set(field, try r.string());
+        try r.comma();
     }
     if (values.get(.bin)) |bin| if (bin.len == 0) return error.InvalidBin;
-    if (tags[i] == .dot_dot) i += 1 else if (values.get(.bin) == null) return error.ExpectedDefaults;
-    if (tags[i] != .r_brace or tags[i + 1] != .eof) return error.ExpectedEndOfPackage;
+    try r.finish(values.get(.bin) == null, error.ExpectedEndOfPackage);
     return .{ .source = values.get(.source) orelse return error.MissingSource, .summary = values.get(.summary) orelse return error.MissingSummary, .bin = values.get(.bin) orelse "" };
 }
 

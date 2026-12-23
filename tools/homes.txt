@@ -43,6 +43,7 @@ memchr	crates/blaze-memchr	blaze_memchr::memchr
 memo (claimed, published, shared)	crates/blaze-std	bstd::sync::Memo
 native relocatable objects (ELF and Mach-O)	crates/blaze-native-object	blaze_native_object
 phf	crates/blaze-phf	blaze_phf::Phf
+pools and links	crates/blaze-pool	blaze_pool::Pool
 portable PGO profiles	crates/blaze-portable-pgo	blaze_portable_pgo
 query answer (have / absent / need)	crates/blaze-query	blaze_query::Answer
 radix sort	crates/blaze-radix	blaze_radix::Radix

@@ -4,8 +4,8 @@ summary: "What blaze shows while it works: the run line that the older compiler 
 ---
 # What a build shows
 
-Of what a running build shows, only the [run line](#while-run-works) is built. The older compiler draws it for
-`blaze --old run`. The native compiler, which serves `blaze run`, has no live line.
+The released `blaze run` has no live line. The [run line](#while-run-works) below
+belongs to the older Rust compiler in the source tree.
 
 The rest is the design. While a build runs, a terminal shows a region that is redrawn. When it ends the region is erased
 and at most one line stays, then the program runs on a clean terminal. Diagnostics, failures and warnings of wasted work

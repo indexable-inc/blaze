@@ -5,7 +5,7 @@ name: archive
 on:
   push:
     branches: [main]
-    paths: ['compiler/tools/release/**', 'compiler/src/cli/older.zig', 'compiler/src/store/pins.zig', 'compiler/src/project/inputs.zig', 'compiler/library.patch', 'compiler/build.zig', 'compiler/src/rust/host/**', 'compiler/src/macro_host_main.zig', 'compiler/src/host_tool_main.zig', 'compiler/src/project/scripts.zig', 'compiler/src/project/confined.zig', 'site/install.ps1', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
+    paths: ['compiler/tools/release/**', 'compiler/src/main.zig', 'compiler/src/cli/removed.zig', 'compiler/src/cli/explain.zig', 'compiler/src/cli/store_cmd.zig', 'compiler/src/cli/env_cmd.zig', 'compiler/src/store/pins.zig', 'compiler/src/project/inputs.zig', 'compiler/library.patch', 'compiler/build.zig', 'compiler/src/rust/host/**', 'compiler/src/macro_host_main.zig', 'compiler/src/host_tool_main.zig', 'compiler/src/project/scripts.zig', 'compiler/src/project/confined.zig', 'site/install.ps1', '.github/workflows/archive.yml', '.github/workflows/release.yaml']
   workflow_call:
     inputs:
       version:
@@ -90,19 +90,19 @@ jobs:
       - name: Install it
         if: runner.os != 'Windows'
         run: |
-          mkdir "$T/installed"
-          tar -xzf "$T/out/blaze-v$VERSION-$TRIPLE.tar.gz" -C "$T/installed" --strip-components 1
           mkdir "$HOME/.blaze/bin"
-          if [ -d "$T/installed/toolchain" ]; then mv "$T/installed/toolchain" "$HOME/.blaze/"; fi
-          mv "$T"/installed/* "$HOME/.blaze/bin/"
+          tar -xzf "$T/out/blaze-v$VERSION-$TRIPLE.tar.gz" -C "$HOME/.blaze/bin" --strip-components 1
+      - name: Check the installed maintenance commands
+        run: |
+          blaze="$HOME/.blaze/bin/blaze${{ runner.os == 'Windows' && '.exe' || '' }}"
+          "$blaze" toolchain
+          "$blaze" warm-toolchain
+          "$blaze" explain E0308
+          if "$blaze" explain E9999; then exit 1; fi
+          "$blaze" gc --dry-run
+          "$blaze" clean --dry-run
       - name: Use it as a new user does
         run: zig build release -- installed "$HOME/.blaze/bin/blaze${{ runner.os == 'Windows' && '.exe' || '' }}" "$VERSION" "$RUNNER_TEMP/use"
-      - name: No command goes to the older compiler without need
-        if: always() && !startsWith(matrix.triple, 'x86_64-')
-        # Ubuntu lets no user make the namespaces that the older compiler's `ci` tests in. Other systems do.
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0; fi
-          zig build release -- rows "$HOME/.blaze/bin/blaze" "$RUNNER_TEMP/rows"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: blaze-${{ matrix.triple }}
