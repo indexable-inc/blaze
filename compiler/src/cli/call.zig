@@ -305,7 +305,7 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, r
         try w.writeAll("static MANIFEST: runtime::grant::Manifest = runtime::grant::Manifest::new(&[");
         for (params) |p| if (p.kind == .grant) try w.print("runtime::grant::Param::of::<{s}>(\"{s}\"),", .{ p.text, p.name });
         try w.print("]);\nlet grants: Vec<_> = std::env::args().skip(1).take({d}).collect();\n", .{count});
-        try w.writeAll("let exit = runtime::entry::launch_call(&MANIFEST, &grants, |given| { let checking = given.checking();\n");
+        try w.writeAll("let exit = runtime::entry::launch_call(runtime::entry::Os::process(), &MANIFEST, &grants, |given| { let checking = given.checking();\n");
         for (params) |p| if (p.kind == .grant) try w.print("let checking = checking.check::<{s}>(\"{s}\");\n", .{ p.text, p.name });
         try w.writeAll("let filled = checking.filled()?; let cx = filled.cx(); let values = filled.hand_out();\n");
         var i = params.len;

@@ -1,4 +1,3 @@
-edition: "2024",
 features: (
     // `blaze_lir::eval`, the reference evaluator, for a backend's tests (its dev-dependency turns
     // it on); this crate's own tests have it always. Never on in a build.

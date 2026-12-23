@@ -101,9 +101,8 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
 fn waits(seed: u64, capacity: NonZeroUsize, plant: Plant) -> Result<(), Broke> {
     let io = world(seed, plant);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io)?;
     let chan: Chan<u32, Global> = Chan::planted("test.chan", capacity, Global, plant);
-    let brief = cx.until(clock.after(Duration::from_millis(5)));
+    let brief = cx.until(cx.deadline_after(Duration::from_millis(5)));
     match chan.recv(&brief) {
         Err(RecvError::Stopped(Stopped::Deadline { .. })) => {}
         other => return Err(Broke::Oracle(format!("a receive from an empty channel gave {other:?}, not its deadline"))),
@@ -112,7 +111,7 @@ fn waits(seed: u64, capacity: NonZeroUsize, plant: Plant) -> Result<(), Broke> {
     for value in 0..count {
         chan.send(&cx, value).map_err(|e| Broke::Oracle(format!("a send with room: {e}")))?;
     }
-    let brief = cx.until(clock.after(Duration::from_millis(5)));
+    let brief = cx.until(cx.deadline_after(Duration::from_millis(5)));
     match chan.send(&brief, 99) {
         Err(SendError::Stopped { value: 99, stopped: Stopped::Deadline { .. } }) => {}
         other => return Err(Broke::Oracle(format!("a send to a full channel gave {other:?}, not its deadline and its value"))),

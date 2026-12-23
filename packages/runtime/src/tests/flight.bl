@@ -125,7 +125,6 @@ fn the_oracle_catches_a_flight_that_computes_twice() {
 fn a_flight_keeps_successes_and_retries_failures() {
     let io = world(7, Plant::None);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io).expect("a simulated clock");
     let flight: Flight<u8, u32, String, Global> =
         Flight::with_capacity_in("test.flight", NonZeroUsize::new(2).expect("two"), Global);
     let computed = Cell::new(0u32);
@@ -145,7 +144,7 @@ fn a_flight_keeps_successes_and_retries_failures() {
     assert!(panicked.is_err());
     assert_eq!(flight.ask(&cx, 3, |_| count(30)), Ok(30), "a panicked key is computed again");
 
-    let brief = cx.until(clock.after(Duration::from_millis(5)));
+    let brief = cx.until(cx.deadline_after(Duration::from_millis(5)));
     let inner = flight.ask(&brief, 4, |cx| match flight.ask(cx, 4, |_| count(41)) {
         Err(FlightError::Stopped(Stopped::Deadline { .. })) => count(40),
         other => panic!("an asker of its own running key should wait to its deadline: {other:?}"),
