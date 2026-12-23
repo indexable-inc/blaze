@@ -16,8 +16,8 @@ every browser call fails naming it.
 | sha256 | `a27f1d856e84047657ed2a14caf355fb04480c4fe1963f04249a8a3184af1c30` (ours, taken on download 2026-11-06) |
 | Rust | the `cef` crate `=156.3.0+156.0.15` (tauri-apps/cef-rs, generated bindings of this exact CEF), default features off; its `cef-dll-sys` patched to `vendor/cef-dll-sys` |
 
-One place holds the pin: `scripts/cef.py` (`PIN`). `vendor/cef-dll-sys/build.rs` repeats the version only to find the
-directory, and fails naming `cef.py` when it is not there.
+`scripts/cef.py` holds the pin. Keep the version and hash in `vendor/cef-dll-sys/src/lib.rs` in sync for
+tools that query the verified cache with `get_cef_dir`.
 
 ## Fetch, build, bundle
 
@@ -29,10 +29,9 @@ directory, and fails naming `cef.py` when it is not there.
   `~/Library/Caches/inc.indexable.harness/cef/<version>/` (the directory named for the archive is renamed `cef_macos_aarch64`
   inside, the layout `cef-dll-sys` reads; a `.verified` file records the hashes). Nothing is fetched again while it is
   there. No nix, no Homebrew, nothing installed on the host.
-- `vendor/cef-dll-sys` is cef-rs's sys crate with its build script replaced: it never downloads and never runs cmake. It
-  reads that directory (or `CEF_PATH`), compiles the one wrapper file cef-rs's C API needs on macOS
-  (`libcef_dll/wrapper/libcef_dll_dylib.cc`, the stubs that call into the framework once it is loaded) with the `cc`
-  crate at `CEF_API_VERSION` 15600, and links AppKit. A missing or unverified CEF is an error naming `cef.py fetch`.
+- `vendor/cef-dll-sys` links AppKit and resolves the bundled CEF functions through `dlsym` on load.
+  `try_load` reports the first missing symbol before making the table available. The cef-rs entry point
+  preserves its boolean success result. Compiling the bindings needs no local CEF download.
 - `bundle` makes `target/<profile>/Harness Browser.app`, the layout CEF requires on macOS:
 
 ```text
