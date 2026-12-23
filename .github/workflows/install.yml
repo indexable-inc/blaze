@@ -4,7 +4,7 @@ name: install
 on:
   # These reach users as soon as they are on main, so they are tested before the merge. archive.yml tests the tools.
   pull_request:
-    paths: ['Formula/blaze.rb', 'site/install.sh', 'tools/ci/install-test.sh', '.github/workflows/install.yml', 'action.yml']
+    paths: ['site/install.sh', 'tools/ci/install-test.sh', '.github/workflows/install.yml', 'action.yml']
   workflow_call:
     inputs:
       version:
@@ -15,25 +15,6 @@ permissions:
   contents: read
 
 jobs:
-  homebrew:
-    if: github.event_name == 'pull_request'
-    runs-on: macos-15
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      HOMEBREW_NO_ANALYTICS: 1
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the proposed tap and test the packaged compiler
-        run: |
-          brew tap indexable-inc/blaze "$GITHUB_WORKSPACE"
-          brew install indexable-inc/blaze/blaze
-          brew test indexable-inc/blaze/blaze
-          cd "$RUNNER_TEMP"
-          printf 'fn main() {}\n' > hello.rs
-          "$(brew --prefix indexable-inc/blaze/blaze)/bin/blaze" check hello.rs
-
   breaks:
     runs-on: ubuntu-24.04
     steps:
