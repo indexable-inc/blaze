@@ -776,7 +776,7 @@ test "rust.ownership text keeps typed holes and a constant template without allo
         \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
         \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
         \\#[rustc_intrinsic] const fn blaze_text_template<F>() -> &'static str;
-        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] fn size_of_val<T: PointeeSized>(v: &T) -> usize;
         \\#[rustc_diagnostic_item="blaze_text"]
         \\pub trait Text { type Holes; const TEMPLATE: &'static str; fn holes(&self)->&Self::Holes; }
         \\impl<F,H> Text for (F,H) {
@@ -786,7 +786,7 @@ test "rust.ownership text keeps typed holes and a constant template without allo
         \\}
         \\pub struct Id(pub i32);
         \\pub fn sql<'a,T:Text<Holes=(&'a Id,&'a i32)>>(t:T)->i32 {
-        \\    let (_,len): (*const u8,usize) = unsafe { transmute(T::TEMPLATE) };
+        \\    let len = size_of_val(T::TEMPLATE);
         \\    if len != 17 { return 1; }
         \\    sum(t.holes().0.0, *t.holes().1)
         \\}
