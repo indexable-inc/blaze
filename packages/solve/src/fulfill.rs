@@ -1,4 +1,4 @@
-//! Fulfillment (solve.md (e)): a set of obligations driven to a fixpoint, the role of the
+//! Fulfillment: a set of obligations driven to a fixpoint, the role of the
 //! reference's `FulfillmentCtxt` (rustc_trait_selection solve/fulfill.rs, not vendored) over
 //! [`Solver::evaluate`]. An obligation left ambiguous is *stalled* on the inference variables
 //! its goal mentions (the reference's `GoalStalledOn`); it is evaluated again only once one of

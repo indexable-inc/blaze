@@ -1,4 +1,4 @@
-//! The loop-entry variant (WAVE-BACKEND.md piece L; backend-next.md D98, D100 points 2 and 3):
+//! The loop-entry variant:
 //! the same LIR as a fast function, entered at one of its loop headers with the loop map's
 //! values as its parameters, so a running loop tiers up at a back edge's poll.
 //!
@@ -111,26 +111,25 @@ pub enum LoopEntryError {
 
 impl fmt::Display for LoopEntryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rule = "(backend-next.md D100 point 2: the loop-entry variant)";
         match *self {
-            LoopEntryError::Header { header } => write!(f, "block{header} is not a loop header of the function {rule}"),
+            LoopEntryError::Header { header } => write!(f, "block{header} is not a loop header of the function"),
             LoopEntryError::EntryReached { header } => {
-                write!(f, "the entry block is reached from loop header block{header} {rule}")
+                write!(f, "the entry block is reached from loop header block{header}")
             }
-            LoopEntryError::Unsorted { key } => write!(f, "the loop map's key {key} is not after the key before it {rule}"),
-            LoopEntryError::Key { key } => write!(f, "the loop map's key {key} names no value and no stack slot {rule}"),
+            LoopEntryError::Unsorted { key } => write!(f, "the loop map's key {key} is not after the key before it"),
+            LoopEntryError::Key { key } => write!(f, "the loop map's key {key} names no value and no stack slot"),
             LoopEntryError::Unpassable { value, ty } => {
-                write!(f, "v{value} (type {ty}) is live into the loop but has no word to be passed in {rule}")
+                write!(f, "v{value} (type {ty}) is live into the loop but has no word to be passed in")
             }
             LoopEntryError::NotInMap { value } => {
-                write!(f, "live key {value} is missing from the loop map {rule}")
+                write!(f, "live key {value} is missing from the loop map")
             }
             LoopEntryError::RowSlotOperand { inst } => {
-                write!(f, "instruction {inst} names a slot the fast frame keeps, other than by its address {rule}")
+                write!(f, "instruction {inst} names a slot the fast frame keeps, other than by its address")
             }
-            LoopEntryError::Variadic => write!(f, "a C-variadic function has no loop-entry variant {rule}"),
-            LoopEntryError::TooLarge => write!(f, "the loop-entry variant has more words or rows than LIR numbers {rule}"),
-            LoopEntryError::Output(error) => write!(f, "the loop-entry variant breaks a rule of LIR: {error} {rule}"),
+            LoopEntryError::Variadic => write!(f, "a C-variadic function has no loop-entry variant"),
+            LoopEntryError::TooLarge => write!(f, "the loop-entry variant has more words or rows than LIR numbers"),
+            LoopEntryError::Output(error) => write!(f, "the loop-entry variant breaks a rule of LIR: {error}"),
         }
     }
 }

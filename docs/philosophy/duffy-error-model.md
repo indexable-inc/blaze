@@ -23,5 +23,5 @@ preconditions are [contracts](../plan/design/contracts.md), and a panic [ends on
 task](../plan/design/std.md#tasks-and-waiting), not the program.
 
 Midori kept abandonment out of the signature. Blaze counts `panic` as an
-[effect](../plan/design/effect-check.md), because a reader who sees one function should learn that
+[effect](../../compiler/src/rust/mono/effects/reach.zig), because a reader who sees one function should learn that
 too.

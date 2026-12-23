@@ -1,5 +1,4 @@
-//! Vectors to scalars (INTRINSICS.md 3.2, "scalarizes vector ops into ... unrolled
-//! scalars"): a fixed vector's value is its lanes, each an output value, and each vector
+//! A fixed vector's value is its lanes, each an output value, and each vector
 //! operation is unrolled lane by lane. Lane `k` of a vector in memory is at byte `k * size`
 //! of the lane, and lane 0 holds the lowest bits when a vector is reinterpreted as one integer
 //! (LLVM LangRef, "bitcast .. to": "as if the value had been stored to memory and read back

@@ -24,7 +24,7 @@ Import must reproduce each semantic `ItemId` bit for bit. Never persist demand-l
 Supply `using alloc: Alloc<'_>` for growth. For allocator identity use
 [`blaze_own::cap::BrandedVec<'id, T>`](../../../packages/own/src/cap.rs) inside `BrandedAlloc::scope`.
 
-[Safety Packs 1–4](../../../docs/plan/design/using-alloc-unification.md#safety-packs-14)
+These checks
 live in [`bstd::safety`](../../../packages/bstd/src/safety.rs) unless qualified below.
 
 - Check layout and numbers with `Align`, `FiniteF32` and `FiniteF64`. Convert absolute `FileOffset` positions to item-relative `RelSpan` for keys.

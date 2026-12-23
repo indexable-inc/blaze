@@ -13,7 +13,7 @@
 //!
 //! | target | how | built in slice 1 |
 //! |---|---|---|
-//! | Linux (aarch64, x86-64) | raw system calls by `asm!` ([`linux`]), numbers in [`linux::nr`] | every call of sys.md's table |
+//! | Linux (aarch64, x86-64) | raw system calls by `asm!` ([`linux`]), numbers in [`linux::nr`] | see [`linux`] |
 //! | macOS | libSystem's symbols, declared here ([`macos`]); private ones where they do more | the declarations and their symbol tests |
 //! | Windows | ntdll and kernel32 imports ([`windows`]) | the list of operations |
 //!
@@ -244,7 +244,7 @@ pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
 /// stands in for the call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Unbuilt {
-    /// The operation, as sys.md's table names it.
+    /// The operation name.
     pub operation: &'static str,
     /// The target that has no such call yet.
     pub target: &'static str,

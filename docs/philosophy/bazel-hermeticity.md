@@ -17,10 +17,7 @@ treats tools as inputs with a hash and isolates each step. This buys caching, pa
 builds that can be repeated. The page lists the usual leaks: timestamps, system compilers, and steps
 that write into the source tree.
 
-Blaze relies on this for [user code in a
-build](../plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key). A script or macro runs in a
-sandbox, and what it reads becomes part of its key.
-
-Bazel asks people to declare the inputs of a step, and the step is the unit of work. Blaze [observes
-the reads](../plan/design/read-addressed.md) and works on one function at a time. An undeclared read
-is then a new fact in the key, not a leak to hunt for.
+Blaze [confines build scripts and macros](../../compiler/src/project/scripts.zig).
+Inside the compiler the unit of work can be smaller than a build step. Blaze
+[records what a query read](../../compiler/src/rust/reuse.zig) so an edit need only
+invalidate answers that depend on it.

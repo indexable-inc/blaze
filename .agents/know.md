@@ -32,7 +32,7 @@ about: library, std, compiler/library.patch, compiler/src/store/pins.zig
 holds: compiler/src/store/pins.zig has `library_digest`
 The full tree is in `~/.blaze/library/<library_digest>/library`, not in the checkout. After a change to the patch: new `DIGEST` and `library_digest`,
 then the SHA-256. `zig build release -- library library.patch OUT` prints each that is wrong, and `zig build quick`
-fails on a stale digest. docs/release.md.
+fails on a stale digest. docs/toolchain.md#moving-the-pin.
 
 ## Our std can hand a test its randomness, clock and environment
 about: compiler/library.patch, compiler/src/rust/mono/footprint.zig
@@ -51,13 +51,6 @@ Overwriting in place gets every running copy killed for a bad signature. `rm`, t
 ## /tmp is a symlink on macOS
 seen: 2026-11-30
 Store paths open with `O_NOFOLLOW`. Pass `/private/tmp/...`.
-
-## Instances are seldom the same across crates with their own lock files
-about: compiler/src/rust/mono docs/plan/design/body-store.md
-holds: docs/plan/design/body-store.md has `Would stored instances be found by other crates`
-Across 53 related crates, sharing by crate key would save 7–10% of instructions. Different
-features and versions prevent most hits. Target same-root rebuilds. Instances independent
-of root items account for 85% of instructions.
 
 ## rustc_lexer is overwritten on every toolchain bump
 about: packages/rustc_lexer
@@ -117,7 +110,6 @@ holds: compiler/src/rust/effect.zig has `drop_with`
 `#[blaze::linear]`: the value cannot be dropped, each path hands it on. `#[blaze::drop_with]`: ending it needs something
 handed in. Neither reports an error of a cleanup that runs by itself: only a call by hand can. The replacement for both is
 docs/plan/design/end-of-a-value.md. Forms, tests and limits: compiler/src/rust/extensions.md.
-docs/plan/design/linear.md describes the older compiler.
 
 ## packages/ holds every package, and the older compiler is gone
 about: packages, crates, catalog, library, apps, scripts, examples
@@ -140,5 +132,5 @@ zsh execs it without forking, so it inherits the shell's birth time. A 1.2 ms ch
 
 ## Linear values must be handed over on every normal path
 about: compiler, linear, drop
-holds: docs/plan/design/linear.md has `#[blaze::consumes]`
+holds: compiler/src/rust/tests/linear.zig has `#[blaze::consumes]`
 Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.

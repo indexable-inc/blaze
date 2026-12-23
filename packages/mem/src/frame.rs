@@ -1,5 +1,5 @@
 //! The frame allocator: a bump pointer over a chain of blocks, one frame per task, reset when
-//! the task that used it ends (docs/plan/design/memory.md, "a task").
+//! the task that used it ends.
 //!
 //! [`task`] gives the closure a frame of its own, empty, and frees it when the closure returns
 //! (or unwinds); a task inside a task gets another frame, so an inner end never frees what the

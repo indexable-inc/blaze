@@ -1,5 +1,5 @@
-//! What `main` takes, said in its signature (docs/plan/design/run.md, "What a program is
-//! given"): after `cx: &Cx`, each parameter is a grant, its TYPE the kind of capability and its
+//! What `main` takes, said in its signature: after `cx: &Cx`, each parameter is a grant,
+//! its TYPE the kind of capability and its
 //! NAME the grant's name.
 //!
 //! ```ignore

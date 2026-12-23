@@ -1,4 +1,4 @@
-//! blaze v2's IDs (docs/plan/design/bottom.md section 3, "Identity and keys").
+//! blaze v2's IDs.
 //!
 //! - A [`ContentId`] is the BLAKE3 hash of what a thing is, under a domain that names the
 //!   kind of thing and its schema. It is the identity used in every hash, key and output.
@@ -7,8 +7,7 @@
 //!   output. It may be kept in the daemon's image, which is one run's state.
 //! - An [`Interner`] holds one arena and maps each way between the two; [`Sharded`] is the
 //!   one blaze uses.
-//! - A [`Fingerprint`] is the 128 bits of a result kept for early cutoff (docs/plan/design/bottom.md
-//!   section 3).
+//! - A [`Fingerprint`] is the 128 bits of a result kept for early cutoff.
 
 // `min_specialization`: implementing `blaze_hash::PlainKey`, a specialization trait, needs it.
 #![feature(allocator_api, allocator_ext, min_specialization, portable_simd, register_tool)]
@@ -18,7 +17,7 @@
 use core::{alloc::Allocator, fmt, hash, marker::PhantomData, num::NonZeroUsize};
 
 // The once-cell, the spin lock and the atomics are blaze-swiss's: `core`'s atomics, or the
-// model checker's in a model build (docs/plan/design/model-checker.md, "The switch").
+// model checker's in a model build.
 use blaze_swiss::{
     Index,
     sync::{
@@ -43,8 +42,7 @@ pub mod extent;
 #[cfg(feature = "rng")]
 pub mod fuse;
 pub mod git_oid;
-/// [`key::KeyWriter`] and [`key::KeyPart`]: the one way new code feeds a key digest
-/// (docs/plan/design/key-parts.md).
+/// [`key::KeyWriter`] and [`key::KeyPart`]: the one way new code feeds a key digest.
 pub mod key;
 pub mod keyed;
 pub mod lthash;
@@ -549,8 +547,7 @@ struct Line<T>(T);
 #[cfg_attr(not(all(target_arch = "aarch64", target_vendor = "apple")), repr(C, align(64)))]
 struct Shard<A: Allocator + Clone> {
     /// The one lock of `Sharded`, held only to probe again, insert into the index and claim a
-    /// block of indices: O(1), never the copy of a growth, never across a call
-    /// (docs/plan/design/end-state.md D179), and a find never takes it. A spin lock, as
+    /// block of indices: O(1), never the copy of a growth, never across a call, and a find never takes it. A spin lock, as
         /// nothing below this crate parks a thread.
     lock: Line<Spin<Claimed>>,
     /// How many values the shard has, written under `lock`.

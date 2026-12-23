@@ -1,4 +1,4 @@
-//! `f16` widened (INTRINSICS.md 3.5): an operation is done in `f32` and its result truncated
+//! `f16` widened: an operation is done in `f32` and its result truncated
 //! back, where that is exact, and on the bits where it changes only the sign.
 //!
 //! Why widening is exact: `f16` has p = 11 significand bits and `f32` has q = 24 >= 2p + 2,

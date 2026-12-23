@@ -5,7 +5,7 @@
 ;; each hold a comma and end no element there). Two such walks were today's two bugs:
 ;; item.rs `element_end` on reth's `ChainHardforks` (t1545) and builtin.rs `cfg_select!` on a
 ;; turbofish (t1800). Every extent comes from crates/blaze-expand/src/extent.rs, the parser's
-;; reading (end-state.md D167(d): one walk per syntax).
+;; reading (one walk per syntax).
 ;;
 ;; A site that matches one of these characters for another reason says why on an
 ;; `astlog-ignore: expand-hand-extent` comment: the macro language's own separators

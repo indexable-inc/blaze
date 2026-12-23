@@ -71,7 +71,7 @@ resolver = "2"
 experimental = ["sandboxed-tests"]
 version = "0.20261105.4"
 # A build may not change Cargo.lock or blaze.lock, here as under CI: `blaze lock` changes them,
-# saying what moved (docs/plan/design/lock-policy.md).
+# saying what moved.
 lock = "required"
 # Opt-in workspace warnings-as-errors: Blaze keeps warnings as warnings by default for external
 # users; Blaze's own workspace opts in so `blaze::external_crate_dep` warnings on
@@ -664,8 +664,8 @@ too_many_arguments = "allow"
 type_complexity = "allow"
 wrong_self_convention = "allow"
 
-## deny: allocation, dyn and clones are controlled mechanically
-## (docs/plan.md). The lints marked `no baseline yet` were lowered from deny until their
+## deny: allocation, dyn and clones are controlled mechanically.
+## The lints marked `no baseline yet` were lowered from deny until their
 ## findings are fixed.
 redundant_clone = "warn" # no baseline yet; back to deny at zero findings
 clone_on_ref_ptr = "warn" # no baseline yet; back to deny at zero findings

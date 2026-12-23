@@ -20,6 +20,5 @@ skip.
 Blaze takes the skipping first: outlines are parsed for every crate and a body only when something
 needs it ([front end](../../compiler/src/rust/README.md)).
 
-Blaze goes further than an IDE needs, because the same results also serve builds and restarts. It
-keeps them on disk, keyed by [what the work read](../plan/design/read-addressed.md), instead of in
-the memory of one server.
+The [reuse check](../../compiler/src/rust/reuse.zig) tracks what each query read. If a body edit
+leaves its signature unchanged, callers that read only the signature can keep their answers.

@@ -5,7 +5,7 @@ description: Docs, scripts, agent instructions, tool output, diagnostics, progre
 
 # Docs and scripts
 
-- Give each doc [front matter](../../../compiler/tools/dev/doc_index.zig). A partial or unwired plan needs existing `built` paths, and `## Today` or `## Where it stands` among its first two second-level headings. Keep dated events in records when you fix links.
+- Give each doc [front matter](../../../compiler/tools/dev/doc_index.zig). A partial or unwired plan needs existing `built` paths (link to the file or a file inside the directory, or name the path in backticks), and `## Today` or `## Where it stands` among its first two second-level headings. Keep dated events in records when you fix links.
 - Run `dev docs check`. If the list of [exceptions](../../../compiler/tools/dev/plan-frontmatter.txt) is stale, run `dev docs write`. There is no stored index: `dev docs WORD` finds a page.
 - `zig build check` runs `dev rules`, which rejects a new Python or shell file ([what to write instead](../../../AGENTS.md#evolve)).
 

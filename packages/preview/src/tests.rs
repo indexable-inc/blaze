@@ -142,8 +142,8 @@ fn previews_markdown_with_embedded_html_picture_comments_and_gfm_table() {
     let md = r##"
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/readme-dark.gif">
-    <img alt="blaze" src="docs/brand/readme-light.gif" width="344" height="184">
+    <source media="(prefers-color-scheme: dark)" srcset="images/readme-dark.gif">
+    <img alt="blaze" src="images/readme-light.gif" width="344" height="184">
   </picture>
 </p>
 
@@ -164,7 +164,7 @@ fn previews_markdown_with_embedded_html_picture_comments_and_gfm_table() {
     assert!(blocks.iter().any(|b| matches!(
         b,
         MdBlock::Image { src, width: Some(344), height: Some(184), align: crate::TextAlign::Center, .. }
-            if src.as_str() == "docs/brand/readme-dark.gif"
+            if src.as_str() == "images/readme-dark.gif"
     )));
     assert!(blocks.iter().any(|b| matches!(
         b,

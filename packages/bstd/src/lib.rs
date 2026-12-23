@@ -243,7 +243,7 @@ pub mod entry;
 pub use blaze_enum_int as enum_int;
 pub mod env;
 /// What may be done with an error: propagate it, match it, `absent_if` its named variants, or
-/// `ignored(err, why)`, the one counted sink (errors-must-be-handled.md).
+/// `ignored(err, why)`, the one counted sink.
 pub mod error;
 /// Who decides how a pure function is computed: `Eval` and its providers, memo points, keys.
 pub mod eval;
@@ -353,10 +353,10 @@ pub use blaze_own::pod;
 pub mod own;
 pub use blaze_ownership as ownership;
 pub mod path;
-// `main`'s parameters as grants, and the run spec that grants them (run.md).
+// `main`'s parameters as grants, and the run spec that grants them.
 pub mod grant;
 pub mod spec;
-// The hosted world (run.md, "The hosted world"): the wire, the program's side, the host's.
+// The hosted world: the wire, the program's side, the host's.
 pub use blaze_wire as wire;
 #[expect(
     unsafe_code,
@@ -368,7 +368,7 @@ pub mod guest;
     reason = "the C table's entries, its pointer back to its host and views of the exchange, each with its SAFETY"
 )]
 pub mod hosting;
-// The `dry` and `ask` layers and the `fake` providers, at the host's seam (run.md).
+// The `dry` and `ask` layers and the `fake` providers, at the host's seam.
 pub mod layers;
 /// Enum metadata for generated reflection code.
 pub mod comptime;
@@ -791,7 +791,7 @@ pub use blaze_pool as pool;
 /// Symbolic algebra, DAG differentiation (`diff`, `grad`, `hessian`, `taylor`), bounded e-graph
 /// equality saturation (`simplify`), symbolic equation solving (`solve_for`), `const fn`
 /// compile-time expression graphs (`comptime::ConstGraph`), and CSE Rust SSA emission
-/// (`blaze-algebra`; `docs/plan/design/symbolic-algebra.md`).
+/// (`blaze-algebra`).
 #[cfg(any(test, feature = "batteries"))]
 pub mod algebra {
     pub use blaze_algebra::*;

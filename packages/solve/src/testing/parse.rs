@@ -1,5 +1,4 @@
-//! The `.solve` test language's parser (the grammar is the lane brief's, kept in solve.md,
-//! "Tests"): one line per declaration, directive or goal, read into a syntax tree that
+//! The `.solve` test language's parser: one line per declaration, directive or goal, read into a syntax tree that
 //! [`super::world`] lowers into the world's portable tables or the case's arena.
 
 use alloc::string::{String, ToString};

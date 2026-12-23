@@ -1634,7 +1634,7 @@ impl Io {
     }
 
     /// A record of `span`, now on the driver's clock.
-    /// A hosted run keeps none: its spans are its host's to see (run.md, "The hosted world").
+    /// A hosted run keeps none: its spans are its host's to see.
     /// Once `trace_most` is 0 or full, takes no world lock: `trace_most == 0` returns at once,
     /// and a full trace counts its drops atomically beside the lock.
     pub(crate) fn record_trace(&self, span: &'static str, kind: RecordKind) {

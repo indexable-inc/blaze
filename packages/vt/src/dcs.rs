@@ -1,6 +1,6 @@
 //! DCS: the handler fed by the parser's `dcs_hook` / `dcs_put` / `dcs_unhook`, as ghostty's
 //! terminal/dcs.zig runs it. It knows three requests and ignores every other DCS (sixel,
-//! DECUDK, ReGIS: vt-inventory.md §8, "Deliberately NOT supported"):
+//! DECUDK, ReGIS):
 //!
 //! | hook | request | when it answers |
 //! |---|---|---|

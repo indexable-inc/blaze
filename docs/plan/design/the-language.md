@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "The Blaze language on one page: what a program says, what it leaves out, the one way to do each thing, what is refused on purpose, and what is built today."
+summary: "The Blaze language on one page: what a program says, what it leaves out, the one way to do each thing, what is refused on purpose."
 date: 2026-12-23
 phase: unstarted
 ---
@@ -28,19 +28,9 @@ compiler know all three.
 
 ## What a program says
 
-1. **What happens to a value.** A parameter looks (`x: T`), changes (`mut x: T`) or keeps (`move x: T`).
-   No lifetime is written. *Built.*
-2. **What outside things it may touch.** Files, network, clock and memory are values handed in, by `using`
-   where naming them at each call would be noise. There is no other list of permissions. *`using` is built;
-   bstd is moving to it.*
-3. **How it can fail.** `Result<T, _>`: the compiler works out the exact set, `A | B`. An error is a value,
-   so it can be kept, sent and matched. A set is written out where others store it or build on it.
-   *Sets are built, `_` is not.*
-4. **What it promises.** A row such as `/ {alloc}` says that this function does nothing else. Without one the
-   compiler infers it and [`blaze sig`](look-change-keep.md#7-blaze-sig) prints it. *Built, checked for each
-   use.*
-5. **What must hold.** `usize is 1..` in a type, and a contract where a type cannot say it. A function is
-   proved when it asks to be, not when its project reaches a level. *Ranges are built, contracts are not.*
+1. **Which capabilities it needs.** Move packages to explicit grants passed by `using`.
+2. **How it can fail.** Infer the exact error set in `Result<T, _>`. Write it out where others store it or build on it.
+3. **What must hold.** Use contracts where types cannot express a condition. Ask for proof per function.
 
 ## What it leaves out
 
@@ -71,7 +61,7 @@ loop can be vectorized. That is a reason to give the range, not a duty.
 
 - Each agent has a session of its own. Two that share variables race.
 - What they share are tables that only grow, with typed rows. To send is to add a row. To subscribe is to
-  keep a query open: `builds.where(.failed).watch()`. *Not built.*
+  keep a query open: `builds.where(.failed).watch()`.
 - A reader keeps its own place, so one that restarts misses nothing and a slow one holds nobody up.
 - A channel is handed in like a directory. Who does not hold it cannot read it, or learn that it exists.
 - Live work is an actor with an inbox. What has to outlast it is in a table.

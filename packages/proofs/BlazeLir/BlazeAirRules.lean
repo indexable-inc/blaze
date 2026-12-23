@@ -5,7 +5,7 @@ import BlazeLir.Semantics
 
 Every rule committed in `packages/lir/src/simplify/rules/rules.blzrules` carries a zero-TCB Lean 4
 theorem reference in this isolated leaf module (`proof=lean:BlazeLir.BlazeAirRules.<name>`).
-MIR proofs never import this leaf (`docs/plan/decisions.json`).
+MIR proofs never import this leaf.
 
 Architecture:
 - Search-time filtering uses fast `QF_BV` SMT (`:rlimit`) + pure-Rust CDCL bit-blasting (`superopt`).

@@ -1,239 +1,41 @@
 ---
 status: current
-summary: "How to build, test and change blaze: AI use, where new code goes, rules for code, working in parallel, landing."
+summary: "Build Blaze, choose a regression test, submit a change and credit contributors."
 ---
 # Contributing
-
-## AI use
-
-Models wrote most of this code and these documents, under human direction. The same is true of the reports under
-`fed1eb428d:docs/reports/`, where "I ran" means that the session that wrote the report ran it.
-
-Whoever or whatever wrote a change, the same holds: you understand it, you ran the checks, and you say what you ran
-and what you did not. A change lands when real crates' own test suites and tests that state their expected result
-pass. Code from a model looks right when it is wrong, so reading it is not enough.
-
-rust-analyzer has its own AI policy for contributions to rust-analyzer. It applies to what
-you send them, including fixes you find here and want to upstream.
-
-## Layout of the tree
-
-The root holds only what a reader or a tool looks for there:
-
-    compiler/     the compiler, in Zig (compiler/README.md). compiler/tools/ checks, measures and releases it: dev/ is `dev`
-    packages/     every package, one folder each ([packages.md](plan/design/packages.md)): source, or a package.bl that pins a
-                  program elsewhere. Also proofs/ (Lean), pins/ (the toolchain) and site-web/ (the website and install.sh)
-    docs/         these documents; docs/licenses/ has NOTICE and the licences of code that Blaze includes
-
-## rust-analyzer
-
-`packages/syntax`, `packages/parser` and `packages/syntax-tree` started as
-rust-analyzer's (DioxusLabs' rustd branch merged with upstream master at `0b21bd6596`); until
-2026-10-28 they were a subtree under vendor/. They are not synced with upstream or with a fork
-repository, and keep rust-analyzer's crate names. Edit them, build and test from the root, and
-commit like any other file.
 
 ## Build
 
     git clone https://github.com/indexable-inc/blaze && cd blaze/compiler
     zig build
 
-This needs Zig 0.17.1 and writes `zig-out/bin/blaze`, the native compiler.
-[compiler/README.md](../compiler/README.md) has the other steps.
-
-## Where new code goes
-
-Code that many programs need gets a package of its own in `packages/`, so that each of them can name it and not write it
-again. Do not add to `packages/bstd`, which is being split up. Break a public API when a simpler design replaces it, move all
-callers in the same change, and delete the old one.
-
-A change to the compiler goes into `compiler/src/`, by [symptom](../compiler/README.md#where-to-change-things).
-Where a body differs from rustc's semantics, the fix goes in the lowering, and the code generator relies on it.
-
-Borrow a slice or write into the caller's buffer when possible. For owned storage use
-[`bstd::cap::Vec<T>`](plan/design/using-alloc-unification.md) and supply `using alloc: Alloc<'_>`
-on growth. The vector stores zero allocator bytes. Use `blaze_own::cap::BrandedVec<'id, T>`
-when the type must tie growth and teardown to one allocator.
-
-A function that can fail returns an error type of its module: an enum or struct naming what
-failed and the thing it failed on, with `Display` (rule `errors-name-the-thing`), never
-`Result<_, String>`, `&str`, `Box<dyn Error>` or `anyhow`, which the caller can't match on and
-which can't take an allocator.
-
-blaze depends on no third-party crate in the end: every crate depends only on crates of this
-workspace, and a new crate starts at none (`docs/plan/design/bottom.md`, "Also decided on
-2026-11-15"). [Third-party packages](plan/third-party.md) lists replacements.
-
-blaze's own code uses no `std` and no `alloc` in the end: a crate is `#![no_std]` on `core`, takes
-its collections from blaze-own and blaze-hash, and is passed its allocator (the same decision; rule
-nothing-ambient).
-
-New code never adds a path to rustc ([no-rustc.md](no-rustc.md)). blaze compiles
-everything itself, so a change does not start rustc, rustdoc or a cargo that compiles, does not
-read `RUSTC` or `RUSTDOC`, does not add a reason for a build to go to cargo or a kind of function
-to leave to rustc, and does not use rustc's rlibs, objects, symbols or link line for anything
-new. Where a feature needs what rustc does, the change builds that piece in blaze, or waits for
-it. The paths that remain may be fixed where they are wrong, and are otherwise only removed.
-
-## The toolchain
-
-blaze supports one toolchain, the latest nightly, pinned by date in `packages/pins/data/toolchain`
-(`nightly-2026-10-27`, which says `rustc 1.101.0-nightly (16d1ffac1 2026-10-26)`). Stable
-Rust is not a separate target: what a stable release builds, the nightly builds. The pin is written in that
-one file; everything else reads it or is written from it:
-
-- `packages/pins/data/rust.txt` records the
-  sha256 and size of each file blaze downloads as its own toolchain, the nightly's `rustc -V`
-  line and its rust-lang/rust commit. A rustc is taken for the pinned one by that whole line,
-  since every nightly of a release has the same number.
-- What mirrors rustc, all from that commit: `packages/rustc_lexer`, the answers to rustc's
-  questions (`packages/pins/data/answers/rustc.json`), and the code written by hand to agree with rustc:
-  the Rust ABI in the code generator, `vtable.rs`, `type_id.rs`, symbol names (v0) in
-  `symbols.rs`, the intrinsics and lang items, the test harness's call into libtest.
-- Rust reads every pinned fact from `packages/pins` (constants parsed at compile time from
-  `packages/pins/data/`, [packages/pins/data/README.md](../packages/pins/data/README.md)).
-- `Cargo.toml`'s `rust-version`.
-
-### Moving to a newer nightly
-
-Follow [Moving the pin](toolchain.md#moving-the-pin) to update `packages/pins/data/toolchain`, regenerate
-`packages/pins/data/rust.txt`, and refresh the library and lint registry.
-Then verify the new pin.
-
-1. Refresh `packages/pins/data/answers/rustc.json` for the new nightly and commit it.
-2. Run `blaze check .` from the root, fixing what the new ABI and standard library
-   ask for, and mirroring by hand what changed in rustc: the Rust ABI, vtables, `TypeId`,
-   symbol names, new intrinsics and lang items. The move to `nightly-2026-10-25` needed
-   `rustc_abi`'s renamed layout calls, vectors of at most 128 bits passed in registers on
-   x86-64 and AArch64, Windows x64's rule for zero-sized types, the `f16b` and `ppcf128`
-   layouts, libtest's new entry `test_main_env_args` and the intrinsic `abort_immediate`.
-3. Compare `packages/pins/data/rust.txt` with the nightly manifest and run `dev gate`.
-4. The full tier re-measured at the new commit: the crates' own test suites.
-5. One commit for the bump, landed like any other change.
-
-A blaze built before the bump refuses the new nightly until it is rebuilt.
-
-## Rules for code
-
-1. **rustc is the reference for Rust editions.** A [Blaze edition](plan/design/edition.md) may differ. On a Rust edition, if
-   blaze's program behaves differently from rustc's, blaze is wrong, even where rustc's behaviour looks like an accident. Real crates' own test suites and tests that
-   state their expected result prove it ([harness.md](harness.md)).
-2. **Never guess.** Input the code generator has no explicit lowering for is refused with a
-   reason, not lowered on a best-effort basis. A refusal costs one
-   round. A wrong guess is a miscompile that nobody sees.
-3. **A refused function is a bug**, to be listed and fixed, not a normal path to design
-   around.
-4. **General fixes.** A fix that tests for one crate, one function name or one test is not
-   a fix. Find what the case is an instance of, so that every program gets it. When a short program is slow, fix the
-   library or the optimizer and keep the program as the test ([the goal](philosophy.md#the-goal)).
-
-Style follows rust-analyzer's guide
-([style.md](https://github.com/rust-lang/rust-analyzer/blob/master/docs/book/src/contributing/style.md)): no new
-dependencies without a reason, small focused changes. Comments say what the code is for and
-why, not what was changed. Messages printed to the user say what happened and what blaze
-did about it in one line.
-
-When a build is slow, reruns what it should reuse, holds too much memory or a cycle will not
-settle, follow the profiling steps in the [compiler skill](../.agents/skills/compiler/SKILL.md).
+Use Zig 0.17.1. The compiler lands in `zig-out/bin/blaze`. To find where to make a change,
+start with the [symptom](../compiler/README.md#where-to-change-things). Put code that many
+programs need in a package of its own under `packages/`.
 
 ## What a change needs
 
-- A test that fails before and passes after: the real crate's own tests for a bug found in
-  it, a unit test beside the code for one small enough to state, a step in the relevant edit
-  harness for an incremental-build bug ([harness.md](harness.md#adding-a-test)).
-- For concurrent, durable, crash-recovering, billing or data-deleting code: a deterministic
-  simulation test (`blaze_sim::check`) whose oracle checks the invariant, with a planted bug it
-  catches ([Tests](#tests)). A review does not stand in for it.
-- The checks, on the platform you have. Say which platforms you did not run. In `compiler/`, `zig build quick` is what a
-  pull request runs, and `zig build test` is the whole suite, which runs on [all four systems](harness.md#ci) after the merge.
-  The labels `ci:windows`, `ci:macos`, `ci:linux` and `ci:all` run it before.
-- For a change under `packages/`, run `blaze check .` from the root and `blaze test DIR` for each crate you changed.
-  CI skips these checks. Compare failures with `tools/harness/known-failures.toml`
-  ([harness.md](harness.md#ci)).
-- For anything that changes numbers in [results.md](results.md): the command, the commit
-  and the machine, so the entry can be replaced and not just appended to.
+Start with a small case that fails before your change and passes afterwards. State the expected
+answer in the test. For an incremental build bug, include the edit and check what Blaze rebuilds.
+For a bug in a real project, run its own tests with Blaze. For code that could lose data, follow
+the [simulation guide](../.agents/skills/bstd/SKILL.md#simulation-tests).
 
-When you report what you did, separate what you ran from what you inferred. The reports
-under `fed1eb428d:docs/reports/` do this and it is the reason they can be used.
+- In `compiler/`, run `zig build check` and `zig build test -Dfilter=TOPIC`. Before submitting,
+  run `zig build quick`. Run `zig build test` for the full suite.
+- For a package, run `blaze check .` from the root and `blaze test DIR` for the changed package.
+  when its test passes. A new row needs an owner and a cause.
+- For docs, follow the [writing guide](../.agents/skills/writing/SKILL.md).
 
-### Checking a change fast
-
-Check code as it is written, one commit at a time and only the packages it touches. An error then comes back while the
-change is small. In `compiler/`, `zig build check` typechecks and `zig build test -Dfilter=TOPIC` tests one topic.
-
-Under `crates/`, start with `blaze test DIR` for the crate you edited, then test its dependents.
-
-### Scripts that run commands
-
-A tool is a command of `dev`, in Zig (`compiler/tools/dev/`): every process starts through its `run.zig`, where an exit code
-other than 0 is an error that the caller must handle. `zig build check` refuses a new Python or shell file (`dev rules`).
-A command that you type into a loop checks every exit code too, and says which step failed.
-
-### Tests
-
-Use `packages/sim` for property tests and simulations. Never use proptest, quickcheck,
-arbitrary or bolero. Follow the
-[bstd skill](../.agents/skills/bstd/SKILL.md#simulation-tests) for fault injection,
-replay and controls.
-
-An incremental-build bug gets a regression test ([harness.md](harness.md#adding-a-test)): a
-test in `crates/blaze-cli/tests/` or `crates/blaze-engine` with the project, the edit and what
-must be made again.
-
-## Documents
-
-Each Markdown file opens
-with `status` and a one-line `summary`. Quote a summary containing `: ` or ` #` in double
-quotes. A `current` doc describes the live tree. Plans, records and superseded docs require
-`date: YYYY-MM-DD`. A superseded doc also names its replacement in `superseded_by` and
-drops out of the index.
-
-New plans declare `phase: unstarted`, `partial` or `unwired`. The last two require a nonempty
-`built` list and a `## Today` or `## Where it stands` section among the first two level-two
-headings. List proposed paths under `unbuilt` and mention them in backticks. In that section
-keep them under a `Not built:` or `Unbuilt:` bullet. Move a path out of `unbuilt` once it exists.
-
-`dev docs check` checks front matter. Update affected docs with the change,
-and verify links and paths.
-
-## Working in parallel
-
-Several people and agents change blaze at once. [AGENTS.md](../AGENTS.md) has the rules for who claims, builds, tests and
-merges. These protect the others:
-
-- **One task for each branch**, done when its check passes. Take one that nobody else has: `dev claim` lists what is taken.
-- **Never `git stash`.** It takes every uncommitted change in the directory, so a pop can take somebody else's.
-- **Use a fixed seed and count logical steps**, so that a result does not depend on the machine's load. Report the seed,
-  the input and the fuel used. An interrupted run is incomplete. Measure time separately, in benchmarks.
-- **Unset `RUST_BACKTRACE` when you run tests.** A panic then prints its message without a backtrace. With the variable set,
-  even to `0`, `blaze test` runs every test again.
-- **Clean up when done:** scratch directories, processes that still run and the merged branch.
+Fix the general case. Rust editions must agree with rustc. A Blaze edition can change
+the rules for every library, including ours. See [why](philosophy.md).
 
 ## Landing a change
 
-Commit the work on a branch, write the pull request's text to a file, and run
+Open a pull request from a branch. Explain the change, which checks you ran on which systems
+and what remains untested. This applies equally to changes written with AI.
 
-    export PATH=$PWD/compiler/tools/bin:$PATH      # `zig build dev` in compiler/ builds the tools there
-    dev land "What the change does" body.md
-
-It merges main in, runs `zig build quick` when `compiler/` changed, pushes, opens the pull
-request and squash-merges it. It stops at the first failure and starts over when main moved. All tests
-run on main afterwards ([CI](harness.md#ci)), so run those of what you changed yourself.
-
-- Land each fix as soon as it passes. A small branch does not conflict; a batch does.
-- The body says what changed, what you ran, and what you did not run.
-- A change under `crates/` also needs that crate's tests.
-
-## The build that ships
-
-[Releases](release.md) ship only the native compiler and its helpers.
-
-## LLVM
-
-No crate of the workspace links LLVM (the legacy LLVM tier and vendored `llvm-sys` crate were deleted):
-native code comes from blaze's own back end (`crates/blaze-emit`). `packages/pins/data/llvm.json` pins the
-reference LLVM/Clang version (23.1.4) used for CPU-alias metadata (`crates/target-features/llvm_cpus.json`)
-and pinned clang tooling.
+Maintainers can [land a branch](../.agents/skills/landing/SKILL.md#verify-the-tree)
+and request [CI](../.github/workflows/ci.yml) on a system they cannot test locally.
 
 ## Credit
 

@@ -221,8 +221,7 @@ mod held {
     }
 }
 
-/// The calls of Apple's a spawn rests on resolve at run time (rule macos-private-apis;
-/// docs/macos.md, "Processes"): `posix_spawn_file_actions_addchdir_np`, which starts the child
+/// The calls of Apple's a spawn rests on resolve at run time (rule macos-private-apis): `posix_spawn_file_actions_addchdir_np`, which starts the child
 /// in its directory with no code of blaze's run in it (in libSystem from macOS 10.15; the
 /// flag `POSIX_SPAWN_CLOEXEC_DEFAULT` beside it is a bit of `posix_spawnattr_setflags`, not a
 /// symbol). A macOS that drops it fails here, naming it.

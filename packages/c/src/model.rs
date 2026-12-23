@@ -1,5 +1,4 @@
-//! The declaration model: what a C header gives a Rust program, as columns (docs/plan/design/bottom.md section 13:
-//! a tag and a few words a row, lists as ranges into one flat column, names by number).
+//! The declaration model: what a C header gives a Rust program, as columns (a tag and a few words a row, lists as ranges into one flat column, names by number).
 //!
 //! A front end fills a [`DeclsBuilder`] in any order it likes; [`crate::canon::encode`] writes
 //! the one canonical record from it. Every reference is to something made before it (a type to

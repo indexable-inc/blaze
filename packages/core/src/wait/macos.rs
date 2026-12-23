@@ -38,7 +38,7 @@ unsafe extern "C" {
 /// `KERN_ABORTED`: the wait was interrupted.
 const KERN_ABORTED: c_int = 14;
 
-// The wait on an address and its wake (rule macos-private-apis; docs/macos.md, "Parking"):
+// The wait on an address and its wake (rule macos-private-apis):
 // libplatform's `os_sync_wait_on_address_with_deadline`, `os_sync_wait_on_address` and
 // `os_sync_wake_by_address_any` (<os/os_sync_wait_on_address.h>, macOS 14.4 and later), the
 // futex of this system: the kernel compares the word with the value expected and blocks the
