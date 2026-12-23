@@ -555,8 +555,7 @@ closures and results. Convert closure errors to task messages on the executing t
 Scope and handles stay on the creating thread. Lowest failing spawn index wins as in `Inline`.
 
 **Shutdown.** Borrowed frames must outlive all children. Join until deadline, cancel, allow
-`Limits::abandon_wait`, then stop the process naming scope and hung task
-(rule every-command-has-a-timeout). `TaskWhy::Panicked` leaves workers usable. At entry exit,
+`Limits::abandon_wait`, then stop the process naming scope and hung task. `TaskWhy::Panicked` leaves workers usable. At entry exit,
 stop and join workers by deadline. `Hung` names worker and running task and fails the program.
 
 ### What the compiler checks

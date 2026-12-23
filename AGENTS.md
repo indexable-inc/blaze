@@ -23,6 +23,9 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 
 ## Check
 
+- Test observable behavior and invariants. Require identical bytes only when the contract specifies them (wire format, digest, reproducible build). Ignore incidental layout, ordering and wording.
+- Replace a wrong requirement explicitly. State why, define the new behavior, migrate callers, tests and docs together. Preserve promised compatibility or provide a migration.
+
 - Rust from root, both workspaces → `blaze check .` and `blaze check apps`. Exit 0 complete, 1 errors, 2 incomplete. `blaze test DIR` per crate. Never cargo. rustc only as oracle.
 - In `compiler/`, `zig build check` (battery OK) installs `dev` in `tools/bin` (`zig build dev` alone). `dev` lists commands, `dev COMMAND --help` details. Read final FAIL and exit code in pipes.
 - `export PATH=<checkout>/tools/bin:$PATH` queues builds machine-wide (4 tests via `HEAVY=n`, 3 ladders, 1 optimized). Mac one heavy process per worker, scores ≤`--jobs=4`. Heavy tools wait for AC and 24 GB spare. Run `dev mains` before a built ladder. Battery → CI.
@@ -32,7 +35,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 ## Work
 
 - One fix per branch. Name steps by result, split or ask after one hour. Before editing check `dev claim`, pick FREE via `dev claim --plan OUT/plan`, then `dev claim CAUSE`.
-- Built-in subagents only, default model. No agent CLI. One worker per `/tmp/blaze-slot-1`…`8`, independent caches. Workers own files, read failures, fix causes, run `zig build check` and one filtered test, commit. Never amend/rebase, score everything, run gate or full suite.
+- Delegate independent work to built-in subagents by default. Review each diff. Default model. No agent CLI. One worker per `/tmp/blaze-slot-1`…`8`, independent caches. Workers own files, read failures, fix causes, run `zig build check` and one filtered test, commit. Never amend/rebase, score everything, run gate or full suite.
 - One coordinator merges at least hourly with `dev join BRANCH...` (tests each, rejects failures). Before push `dev join-check LEDGER`. Build and score once per round via `dev round OUT`, return OUT to workers. Library + top 300 (`ALL=1` for 5000), then failures + 10% sample. `FULL=1` before landing. Exit 1 on lost function or newly accepted invalid program.
 - `dev land "Title" body.md` merges main in, runs `dev gate` once (`zig build gate` plus Rosetta tests), pushes branch, opens PR, admin squashes. Never push main.
 
@@ -44,7 +47,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 
 ## Determinism (mandatory)
 
-- Same inputs and seed → same output, diagnostics and verdict regardless of clock, load, worker count or completion order. Sort observable results. Inject clocks and randomness.
+- Same inputs and seed → same observable behavior and verdict regardless of clock, load, worker count or completion order. Preserve contractually significant order. Inject clocks and randomness.
 - Bound work by input size or explicit fuel per logical step. Test exhaustion. Never use elapsed time, sleeps or race winners for correctness. Cancellation → incomplete, never rejection or a cached answer. Measure speed separately.
 
 ## Code
