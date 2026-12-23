@@ -476,3 +476,68 @@ fn colour(s: *State, lines: []usize, words: usize, index: []const u32) void {
         }
     }
 }
+
+/// Two accumulators that swap in a loop of `rounds`, then a call that the caller may leave out.
+fn accumulate(a: Allocator, call: bool) !Function {
+    var b = try ssa.SsaBuilder.init(a, "accumulate", &.{ .ptr, .u64 }, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const rounds = try b.param(1);
+    try b.writeVar(0, entry, try b.load128(.u8x16, p, 0));
+    try b.writeVar(1, entry, try b.load128(.u8x16, p, 16));
+    try b.writeVar(2, entry, rounds);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const x = try b.readVar(0, head);
+    const y = try b.readVar(1, head);
+    try b.writeVar(0, head, y);
+    try b.writeVar(1, head, try b.v128(.vadd_u8x16, x, y));
+    const left = try b.sub(try b.readVar(2, head), try b.constU64(1));
+    try b.writeVar(2, head, left);
+    try b.branch(left, head, exit);
+    try b.sealBlock(head);
+    b.switchToBlock(exit);
+    if (call) _ = try b.call(0, .void, &.{p});
+    try b.store128(p, try b.readVar(0, exit), 0);
+    try b.store128(p, try b.readVar(1, exit), 16);
+    try b.ret(NONE);
+    return b.finish();
+}
+
+test "vector values that go round a loop and swap have registers, and none across a call" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |call| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const source = try accumulate(a, call);
+        const f = (try lower(a, &source)).?;
+        try @import("../ir/opt/validate.zig").validateFunc(a, &f, null);
+        const counts = try a.alloc(u32, f.insts.len);
+        @memset(counts, 0);
+        for (f.insts.items(.op), 0..) |op, i| if (op == .vector) for (f.callArgsOf(@intCast(i))) |v| {
+            counts[v] += 1;
+        };
+        const regs = try registers(a, &f, counts);
+        var held: usize = 0;
+        var kept: usize = 0;
+        for (f.insts.items(.op), 0..) |op, i| {
+            if (op == .stack_alloc) if (regs[i] == 0) {
+                kept += 1;
+            } else {
+                held += 1;
+            };
+            if (op != .vector) continue;
+            // No instruction may write the register of another home that is still to be read: the two phis
+            // are live together, so they never share one.
+            const args = f.callArgsOf(@intCast(i));
+            if (args.len == 3 and regs[args[0]] != 0) try t.expect(regs[args[0]] != regs[args[1]]);
+        }
+        try t.expect(held != 0);
+        try t.expectEqual(call, kept != 0);
+    }
+}

@@ -214,3 +214,72 @@ fn quiet(ops: []const ssa.Op) bool {
     for (ops) |op| if (op.isSideEffecting() and op != .nop) return false;
     return true;
 }
+
+test "a field that is a vector on one path and two words on another is a value, unwritten or not" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "option", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const some = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const flag = try b.param(1);
+    const option = try b.stackAlloc(32, 16);
+    const moved = try b.stackAlloc(32, 16);
+    try b.store8(option, try b.constU64(0), 0);
+    try b.branch(flag, some, exit);
+    b.switchToBlock(some);
+    try b.store8(option, try b.constU64(1), 0);
+    try b.store128(option, try b.load128(.u8x16, p, 0), 16);
+    try b.jump(exit);
+    b.switchToBlock(exit);
+    for ([_]u32{ 16, 24 }) |at| try b.store64(moved, try b.load64(option, at), at);
+    const v = try b.load128(.u8x16, moved, 16);
+    try b.store128(p, try b.v128(.vxor128, v, v), 16);
+    try b.ret(try b.add(try b.load8(option, 0), try b.load64(moved, 24)));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expect(try @import("sroa.zig").runSroa(a, &f));
+    try @import("validate.zig").validateFunc(a, &f, null);
+    var loads: usize = 0;
+    var phis: usize = 0;
+    for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.ty)) |op, base, ty| {
+        if (op.accessWidth() != 0) try t.expect(f.insts.items(.op)[base] == .param);
+        loads += @intFromBool(op == .load128);
+        phis += @intFromBool(op == .phi and ty.isVector());
+    }
+    try t.expectEqual(1, loads);
+    try t.expectEqual(1, phis);
+}
+
+test "two words from memory are one vector load, except across a store" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |between| {
+        var b = try ssa.SsaBuilder.init(a, "words", &.{ .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const low = try b.load64(p, 8);
+        if (between) try b.store64(q, low, 0);
+        const v = try b.v128(.vwords, low, try b.load64(p, 16));
+        const twice = try b.v128(.vadd_u8x16, v, v);
+        try b.store64(q, try b.v128(.vword1, twice, NONE), 40);
+        try b.store64(q, try b.v128(.vword0, twice, NONE), 32);
+        try b.ret(NONE);
+        var f = try b.finish();
+        defer f.deinit(a);
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        try t.expect(try join(a, &f, arena.allocator()));
+        try @import("validate.zig").validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try t.expectEqual(@intFromBool(!between), std.mem.countScalar(ssa.Op, ops, .load128));
+        const store = std.mem.findScalar(ssa.Op, ops, .store128).?;
+        try t.expectEqual(32, f.insts.items(.aux)[store]);
+        try t.expectEqual(ssa.VectorOp.vadd_u8x16.encode(), f.insts.items(.aux)[f.insts.items(.rhs)[store]]);
+    }
+}
