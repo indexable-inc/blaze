@@ -35,7 +35,8 @@ fn note(q: anytype, what: asked.Ask.What, d: Def, args: ty.Term, answer: Answer)
     if (asked.Ask.constant(what, d, args, answer)) |x| try asked.Asked.note(q.db, x);
 }
 
-fn settle(q: anytype, d: Def, answer: Answer) Error!?ty.Term {
+/// What an `answer` about `d` means for one who needs a value. Null when that depends on a parameter.
+pub fn settle(q: anytype, d: Def, answer: Answer) Error!?ty.Term {
     return switch (answer) {
         .value => |t| t,
         .open => null,

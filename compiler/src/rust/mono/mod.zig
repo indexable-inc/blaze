@@ -191,10 +191,14 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .closures = &bodies.closures, .opaques = &bodies.opaques, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
+pub const above: DB.Above = .{ .checked = &bodies.compute, .graph = &graphs.compute, .revealed = &bodies.revealed, .closures = &bodies.closures, .opaques = &bodies.opaques, .held = &@import("../flow/held.zig").compute, .constant = &constantOf, .left = &leftOf, .judge = &@import("judge.zig").judge, .keeps = &graphs.keeps, .dismiss = &record.Store.dismiss };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
-    return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
+    return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args, null);
+}
+
+fn leftOf(q: *DB.Worker, d: Def, args: T, bounds: T) A.Error!Answer {
+    return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args, bounds);
 }
 
 /// What a body is instantiated with: one argument for each generic of its owner. Only these two
@@ -273,7 +277,7 @@ pub const Queue = struct {
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
         .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "mades", "routines", "sections", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "ahead", "arena", "asks", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
+        .nothing = &.{ "a", "ahead", "arena", "asks", "bounds", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled", "works" },
     };
     comptime {
         keeps.names(Queue);
@@ -335,6 +339,8 @@ pub const Queue = struct {
     unwinding: code.unwind.Runtime = .{},
     program: ?*Program = null,
     evaluating: IdMap(Item, void) = .empty,
+    /// Of the question that `constant` answers now.
+    bounds: ?T = null,
     /// The instances that constants call, and what the evaluator knows about them. The same few functions serve
     /// the constants of all types, so a body is made and decoded once and not for each.
     called: code.evaluator.Bodies = .empty,
@@ -394,15 +400,22 @@ pub const Queue = struct {
     }
 
     /// The value of a constant that a type names. `args` hold no regions and no inference variables.
-    pub fn constant(self: *Queue, def: Def, args: T) A.Error!Answer {
+    /// `bounds` are those of the body whose parameters `args` can name. Null where they are no body's.
+    pub fn constant(self: *Queue, def: Def, args: T, bounds: ?T) A.Error!Answer {
         const key: Item = .{ .def = def, .args = args };
         const r = self.q.reads;
-        if (self.answers.get(key)) |known| {
+        // Only a value is the same for each body that asks.
+        if (self.answers.get(key)) |known| if (bounds == null or known == .value) {
             self.origins.answers.met(r, key);
             return known;
-        }
+        };
+        const outer = self.bounds;
+        self.bounds = bounds;
+        defer self.bounds = outer;
         if (r) |x| x.open();
-        defer self.origins.answers.close(r, key);
+        var kept = false;
+        // What is not kept leaves the origin of what is, for one who asked without bounds.
+        defer if (kept) self.origins.answers.close(r, key) else if (r) |x| x.touch(x.close());
         const fault = self.out.fault;
         const step = self.out.step;
         const at = self.out.constant;
@@ -424,7 +437,10 @@ pub const Queue = struct {
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
             _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         };
-        if (answer != .cycle) try self.answers.put(self.a, key, answer);
+        if (answer != .cycle and (bounds == null or answer == .value)) {
+            try self.answers.put(self.a, key, answer);
+            kept = true;
+        }
         return answer;
     }
 
@@ -587,10 +603,17 @@ pub const Queue = struct {
             var infer = types.infer.Table.codegen(self.scratch, self.ts);
             defer infer.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &infer, &self.solve_cache, T.no_args);
-            const found = adapters.implementing(self, &solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
+            const item: Item = if (self.ts.flags(key.args).has_param) open: {
+                solver.env = self.bounds orelse return error.GapOpenInstance;
+                const from = solver.provider(key.def, key.args) catch |err| return if (err == error.AmbiguousImpl or err == error.SolverOverflow) error.GapOpenInstance else err;
+                const found = from orelse return error.GapOpenInstance;
+                break :open .{ .def = found.def, .args = try fold.forCode(self.ts, found.args) };
+            } else closed: {
+                const found = adapters.implementing(self, &solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
+                break :closed .{ .def = found.def, .args = if (found.def == key.def) key.args else try self.concrete(found.args, T.no_args) };
+            };
             // The trait's own default stays under this key.
-            if (found.def != key.def) {
-                const item: Item = .{ .def = found.def, .args = try self.concrete(found.args, T.no_args) };
+            if (item.def != key.def) {
                 try self.evaluate(item);
                 const value = self.pool.items.get(item).?;
                 return self.pool.item(key, value.t, value.image);

@@ -197,6 +197,12 @@ pub const Bodies = struct {
         const now: ?asked.Ask = switch (x.what) {
             .written => .constant(.written, x.def, .no_args, constant.written(q, x.def) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false),
             .applied => .constant(.applied, x.def, x.args, (q.db.above orelse return false).constant(q, x.def, x.args) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false),
+            .left => left: {
+                const answer = @import("../rust/body/passes/patterns.zig").Constants.left(q, x.def, x.args, x.owner) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+                var again = asked.Ask.constant(.left, x.def, x.args, answer orelse return false) orelse break :left null;
+                again.owner = x.owner;
+                break :left again;
+            },
             .held => if (@import("../rust/items/signature.zig").held(q, x.def)) |list| .{ .what = .held, .def = x.def, .outcome = .value, .value = list } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Cycle => null,

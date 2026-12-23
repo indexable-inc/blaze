@@ -15,11 +15,13 @@ pub const Ask = struct {
     what: What,
     def: Def,
     args: Term = .no_args,
+    /// Of `left`: whose body asked. Its bounds say which impl is meant.
+    owner: Def = .none,
     outcome: Outcome,
     /// `no_args` where the outcome is no value.
     value: Term = .no_args,
 
-    pub const What = enum(u8) { written, applied, held };
+    pub const What = enum(u8) { written, applied, held, left };
     pub const Outcome = enum(u8) { value, open, fault };
 
     pub fn constant(what: What, d: Def, args: Term, answer: query.Answer) ?Ask {
@@ -41,14 +43,14 @@ pub const Asked = struct {
     unsound: bool = false,
 
     /// `written` and `applied` without arguments are one.
-    const Question = struct { def: Def, args: Term, held: u32 };
+    const Question = struct { def: Def, args: Term, owner: Def, held: u32 };
 
     pub fn note(db: anytype, x: Ask) A.Error!void {
         db.lock.lock();
         defer db.lock.unlock();
         const s: *Asked = &db.asked;
         if (x.args.isLocal() or x.value.isLocal()) s.unsound = true;
-        const slot = try s.at.getOrPut(db.a, .{ .def = x.def, .args = x.args, .held = @intFromBool(x.what == .held) });
+        const slot = try s.at.getOrPut(db.a, .{ .def = x.def, .args = x.args, .owner = x.owner, .held = @intFromBool(x.what == .held) });
         if (slot.found_existing) {
             const old = s.list.items[slot.value_ptr.*];
             if (old.outcome != x.outcome or old.value != x.value) s.unsound = true;

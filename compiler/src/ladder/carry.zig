@@ -262,6 +262,7 @@ pub const Watch = struct {
         .held = &held,
         .revealed = &revealed,
         .constant = real.constant,
+        .left = real.left,
         .judge = real.judge,
         .dismiss = real.dismiss,
         .keeps = real.keeps,
