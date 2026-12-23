@@ -1,0 +1,49 @@
+//! The gamma function, which the standard library does not have.
+
+use std::f64::consts::PI;
+
+const G: f64 = 7.0;
+const LANCZOS: &[f64] = &[
+    0.999_999_999_999_809_9,
+    676.520_368_121_885_1,
+    -1_259.139_216_722_402_8,
+    771.323_428_777_653_1,
+    -176.615_029_162_140_6,
+    12.507_343_278_686_905,
+    -0.138_571_095_265_720_12,
+    9.984_369_578_019_572e-6,
+    1.505_632_735_149_311_6e-7,
+];
+
+fn series(x: f64) -> f64 {
+    let mut sum = 0.0;
+    for (place, part) in LANCZOS.iter().enumerate() {
+        sum += if place == 0 { *part } else { part / (x + place as f64) };
+    }
+    sum
+}
+
+fn gamma(x: f64) -> f64 {
+    if x.fract() == 0.0 && x > 0.0 && x < 24.0 {
+        let mut product = 1.0;
+        for factor in 2..x as u64 {
+            product *= factor as f64;
+        }
+        return product;
+    }
+    if x < 0.5 {
+        return PI / ((PI * x).sin() * gamma(1.0 - x));
+    }
+    let x = x - 1.0;
+    let t = x + G + 0.5;
+    (2.0 * PI).sqrt() * t.powf(x + 0.5) * (-t).exp() * series(x)
+}
+
+fn ln_gamma(x: f64) -> f64 {
+    if x < 20.0 {
+        return gamma(x).abs().ln();
+    }
+    let x = x - 1.0;
+    let t = x + G + 0.5;
+    0.5 * (2.0 * PI).ln() + (x + 0.5) * t.ln() - t + series(x).ln()
+}

@@ -338,17 +338,30 @@ test "rust.ext_effects drop_with leaves ordinary fields to the consumer" {
     // A pattern that takes no part leaves the whole value, so its scope still ends it.
     // The last number counts the contextual drops, which the audit cannot follow.
     for ([_]struct { []const u8, i32, u32 }{ .{ "}", 12, 1 }, .{ "v.end(&mut h);}", 12, 0 }, .{ "let Value(_)=v; log(p,3);}", 312, 1 } }) |case| {
+    // The context ends the value where the scope or a panic does. Ended by hand with no call before it, only the field is left.
+    for ([_]struct { []const u8, i32, u32 }{
+        .{ fixture ++ "}", 12, 1 },
+        .{ fixture ++ "v.end(&mut h);}", 12, 0 },
+        .{ fixture ++ "log(p,3); v.end(&mut h);}", 312, 1 },
+        .{ fixture ++ "raise()}", 1000012, 1 },
+    }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         try unwind.run(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ fixture, case[0] }), case[1], false);
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try unwind.run(arena.allocator(), case[0], case[1], false);
         if (!unwind.no_runtime) try audit.expect(.{ .drop_with = case[2] });
     }
 }
 
 test "rust.ext_effects a pattern that takes no linear part leaves the value to its scope" {
+test "rust.ext_effects a linear value taken apart after a call may not leave a field that needs drop" {
     const taken = contexts ++ "struct Field(i32); impl D for Field { fn drop(&mut self) {} } #[blaze::linear] struct Value(i32, Field); " ++
-        "impl With<&mut Heap> for Value { fn end(self, h: &mut Heap) { let Value(n, f) = self; h.0 = n; } } ";
+        "impl With<&mut Heap> for Value { fn end(self, h: &mut Heap) { let Value(n, f) = self; h.0 = n; } } fn loud() {} ";
     try run(&.{
+        // A panic in the call ends the whole value, so one flag stands for it and the field has none.
+        .{ "GapTeardownPart", taken, "let mut h=Heap(0); let v=Value(1,Field(2)); loud(); let Value(n,_)=v; n" },
+        // Here nothing ends the whole value. The field ends with the scope, and the audit counts that.
         .{ null, taken, "let mut h=Heap(0); let v=Value(1,Field(2)); let Value(n,_)=v; n" },
     }, false);
 }
