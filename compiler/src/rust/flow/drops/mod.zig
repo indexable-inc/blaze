@@ -67,6 +67,8 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     out = try s.audited(out);
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         if (drops and facts.endings.count() != 0) {
+            try s.expand(0);
+            publishBody(&s, &out, true);
             try @import("ending.zig").lower(&s, &out);
             publishBody(&s, &out, true);
         }
@@ -191,6 +193,7 @@ fn Pass(comptime Q: type) type {
         origin: Origin = undefined,
         cleanup: bool = false,
         resume_block: ?g.Block = null,
+        expanded: usize = 0,
 
         operands: std.ArrayList(g.Operand) = .empty,
         projections: std.ArrayList(g.Projection) = .empty,
@@ -858,16 +861,7 @@ fn Pass(comptime Q: type) type {
                     return s.end(n.first, null, try s.leaf(n.place, null, true, exit, earlier or held), earlier);
                 },
                 .element => {
-                    const len = paths.count(s.ts, n.t).?;
-                    if (len > 4096) return error.GapArrayDropLadder;
-                    var out = exit;
-                    var i = len;
-                    while (i > 0) {
-                        i -= 1;
-                        const step: g.Projection = .{ .constant_index = .{ .offset = i, .min_len = len, .from_end = false } };
-                        out = try s.field(id, step, s.ts.get(n.t).array.elem, .{ .parent = id, .index = i, .kind = .element }, out, earlier or i != 0);
-                    }
-                    return out;
+                    return s.elements(id, n.place, n.t, exit, earlier);
                 },
             }
 
@@ -913,6 +907,23 @@ fn Pass(comptime Q: type) type {
         /// The fields below `id`, which is `owner` or one of its variants.
         fn ladder(s: *S, id: u32, owner: u32, variant: u32, exit: Exit, earlier: bool) anyerror!Exit {
             const list = try s.fields(s.nodes.items[owner].t, variant);
+            return s.sequence(id, s.nodes.items[id].place, list, exit, earlier);
+        }
+
+        fn elements(s: *S, id: u32, base: g.Place, t: ty.Ty, exit: Exit, earlier: bool) anyerror!Exit {
+            const len = paths.count(s.ts, t) orelse return error.GapSymbolicArrayPart;
+            if (len > 4096) return error.GapArrayDropLadder;
+            var out = exit;
+            var i = len;
+            while (i > 0) {
+                i -= 1;
+                const step: g.Projection = .{ .constant_index = .{ .offset = i, .min_len = len, .from_end = false } };
+                out = try s.field(base, step, s.ts.get(t).array.elem, .{ .parent = id, .index = i, .kind = .element }, out, earlier or i != 0);
+            }
+            return out;
+        }
+
+        fn sequence(s: *S, id: u32, base: g.Place, list: []const ty.Arg, exit: Exit, earlier: bool) anyerror!Exit {
             var low: usize = 0;
             while (low < list.len and !s.droppable(list[low].term())) low += 1;
             var out = exit;
@@ -921,15 +932,51 @@ fn Pass(comptime Q: type) type {
                 i -= 1;
                 const t = list[i].term();
                 const index: u32 = @intCast(i);
-                out = try s.field(id, .{ .field = .{ .index = index, .ty = t } }, t, .{ .parent = id, .index = index, .kind = .field }, out, earlier or i != low);
+                out = try s.field(base, .{ .field = .{ .index = index, .ty = t } }, t, .{ .parent = id, .index = index, .kind = .field }, out, earlier or i != low);
             }
             return out;
         }
 
-        fn field(s: *S, id: u32, step: g.Projection, t: ty.Ty, key: Key, exit: Exit, earlier: bool) !Exit {
-            if (s.ids.get(key)) |child| return s.end(child, null, exit, earlier);
+        fn field(s: *S, base: g.Place, step: g.Projection, t: ty.Ty, key: Key, exit: Exit, earlier: bool) !Exit {
+            if (key.parent != none) if (s.ids.get(key)) |child| return s.end(child, null, exit, earlier);
             if (!s.droppable(t)) return exit;
-            return s.leaf(try s.project(s.nodes.items[id].place, step), null, false, exit, earlier);
+            return s.leaf(try s.project(base, step), null, false, exit, earlier);
+        }
+
+        /// Move analysis already guarded these whole drops. Expand only those
+        /// whose ordinary glue would skip an End. Appended drops are the queue.
+        pub fn expand(s: *S, start: usize) !void {
+            var i = start;
+            while (i < s.blocks.items.len) : (i += 1) {
+                const block = s.blocks.items[i];
+                if (block.terminator != .drop or block.terminator.drop.shell) continue;
+                const d = block.terminator.drop;
+                const t = try g.placeType(s.ts, s.locals.items, s.projections.items, d.place);
+                if (!s.facts.end_parts.derived(t)) continue;
+                // Nested arrays can have a small type and an enormous product.
+                if (s.expanded >= 4096) return error.GapArrayDropLadder;
+                s.expanded += 1;
+                s.origin = block.origin;
+                s.cleanup = block.cleanup;
+                const exit: Exit = .{ .target = d.target, .unwind = d.unwind };
+                const entry = try s.aggregate(d.place, t, exit);
+                s.blocks.items[i].terminator = .{ .goto = entry };
+            }
+        }
+
+        fn aggregate(s: *S, base: g.Place, t: ty.Ty, exit: Exit) !g.Block {
+            if (s.ts.tag(t) == .array) return (try s.elements(none, base, t, exit, false)).target;
+            if (s.facts.parts(s.ts, t)) |list| return (try s.sequence(none, base, s.ts.items(list), exit, false)).target;
+            const info = try s.solver.q.adt(s.ts.get(t).adt.def);
+            const start: u32 = @intCast(s.targets.items.len);
+            try s.targets.appendNTimes(s.a, undefined, info.variants.len);
+            for (0..info.variants.len) |i| {
+                const variant: u32 = @intCast(i);
+                const place = try s.project(base, .{ .downcast = variant });
+                const entry = try s.sequence(none, place, try s.fields(t, variant), exit, false);
+                s.targets.items[start + i] = .{ .value = variant, .block = entry.target };
+            }
+            return s.dispatch(base, .prim(info.repr.int orelse .isize), .{ .start = start, .len = @intCast(info.variants.len) }, exit.target, s.cleanup);
         }
 
         fn project(s: *S, base: g.Place, step: g.Projection) !g.Place {

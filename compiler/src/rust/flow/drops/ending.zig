@@ -128,6 +128,21 @@ fn normal(s: anytype, copies: *Copies, item: Ending, d: Drop, output: T, carrier
 }
 
 fn discard(s: anytype, place: g.Place, t: T, target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Block {
+    if (s.facts.end_parts.derived(t)) {
+        // A prepared success can itself own several values. Both the normal
+        // error path and the panic path must abandon every live field.
+        const start = s.blocks.items.len;
+        const head = try s.append(.{ .drop = .{ .place = place, .target = target, .unwind = unwind } }, .{}, cleanup);
+        try s.expand(start);
+        for (s.blocks.items[start..]) |*block| {
+            if (block.terminator != .drop) continue;
+            const d = block.terminator.drop;
+            const value = try g.placeType(s.ts, s.locals.items, s.projections.items, d.place);
+            const item = s.facts.endings.get(value) orelse continue;
+            block.terminator = try call(s, item.abandon, d.place, try s.fresh(.unit), d.target, d.unwind);
+        }
+        return head;
+    }
     const term: g.Terminator = if (s.facts.endings.get(t)) |item| try call(s, item.abandon, place, try s.fresh(.unit), target, unwind) else .{ .drop = .{ .place = place, .target = target, .unwind = unwind } };
     return s.append(term, .{}, cleanup);
 }

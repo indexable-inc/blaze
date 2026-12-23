@@ -1019,7 +1019,34 @@ test "rust.ownership End runs once on each exit and the first error wins" {
     try rows.end();
 }
 
+test "rust.ownership End visits the active payload in field order and abandons the rest" {
+    const source = guard ++
+        \\struct Pack<T>(T,Guard);
+        \\enum Slot<T>{Vacant,Full(T)}
+        \\fn work(move p:*mut i32)->Result<(),i32>{
+        \\    let a=Guard(p,4,false);
+        \\    let b=Slot::Full(Pack(([Guard(p,1,false),Guard(p,2,true)],),Guard(p,3,false)));
+        \\    Ok(())
+        \\}
+        \\fn f()->i32{
+        \\    let mut n=0;
+        \\    match move work(&raw mut n){Ok(())=>0,Err(e)=>{record(&raw mut n,e);n}}
+        \\}
+    ++ entry;
+    try programs.expectAcross(ending, source, .{ .rust2024, .blaze2027 }, 12892);
+}
+
 test "rust.ownership a failed End abandons the value already made for return" {
+    try programs.expectAcross(ending, guard ++
+        \\fn work(move p:*mut i32)->Result<(Guard,Guard),i32> {
+        \\    let a=Guard(p,1,true);
+        \\    Ok((Guard(p,2,false),Guard(p,3,false)))
+        \\}
+        \\fn f()->i32 {
+        \\    let mut n=0;
+        \\    match move work(&raw mut n) { Ok((g,h))=>{g.abandon();h.abandon();0}, Err(e)=>{record(&raw mut n,e);n} }
+        \\}
+    ++ entry, .{ .rust2024, .blaze2027 }, 1781);
     try programs.expectAcross(ending, guard ++
         \\fn make(move p:*mut i32)->Guard { record(p,3); Guard(p,2,false) }
         \\fn work(move p:*mut i32)->Result<Guard,i32> {

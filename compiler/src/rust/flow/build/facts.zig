@@ -47,6 +47,7 @@ pub const Facts = struct {
     pub const Ending = struct { err: ty.Ty, finish: ty.Ty, abandon: ty.Ty, result: ty.Ty };
     cache: ?*types.solve.Cache = null,
     endings: IdMap(ty.Ty, Ending) = .empty,
+    end_parts: @import("../../types/ending.zig").Parts = .{},
     end_receiver: ids.Def = ids.Def.none,
     blaze_end: bool = false,
     destructors: Destructors = .empty,
@@ -412,12 +413,9 @@ pub const Facts = struct {
     }
 
     // Keep edition-specific destruction out of the shared Drop cache.
-    fn endValue(f: *Facts, solver: anytype, v: ty.Ty) !bool {
+    fn endValue(f: *Facts, solver: anytype, v: ty.Ty, err: ty.Ty) !void {
         const q = solver.q;
         const ts = solver.ts;
-        var impls = q.implsOf(solver.table.home, q.lang(.end).?, .of(ts, v));
-        if (impls.next() == null) return false;
-        const err = try @import("../../types/ending.zig").lookup(solver, v) orelse return false;
         const finish = q.lang(.end_fn) orelse return error.MissingLangItem;
         const abandon = q.lang(.abandon) orelse return error.MissingLangItem;
         const args = try ts.list(&.{.of(.ty, v)});
@@ -433,13 +431,32 @@ pub const Facts = struct {
             .result = result,
         });
         try f.destructors.put(solver.table.a, v, {});
-        return true;
     }
 
     pub fn classify(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!?Behavior {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
         const ts = solver.ts;
+        if (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) {
+            if (f.blaze_end and !f.missing_index) {
+                const row = try f.end_parts.get(solver, v, depth);
+                if (row.direct) {
+                    try f.endValue(solver, v, row.errors[0]);
+                    try f.behavior.put(solver.table.a, v, .drop);
+                    return .drop;
+                }
+                if (row.errors.len != 0 and ts.tag(v) == .adt) {
+                    const info = try solver.q.adt(ts.get(v).adt.def);
+                    for (info.variants) |variant_info| for (variant_info.fields) |field| {
+                        const ft = try held(solver, field, ts.get(v).adt.args);
+                        _ = try f.classify(solver, ft, depth + 1) orelse return null;
+                    };
+                    if (info.kind == .struct_) try f.drop_fields.put(solver.table.a, v, try fields(solver, v, info));
+                    try f.behavior.put(solver.table.a, v, .drop);
+                    return .drop;
+                }
+            }
+        }
         const mode: Behavior = switch (ts.get(v)) {
             .prim => |p| if (p == .str) blk: {
                 try f.unsized.put(solver.table.a, v, {});
@@ -523,9 +540,6 @@ pub const Facts = struct {
                     if (normalized != v) break :blk try f.within(solver, v, normalized, depth) orelse return null;
                 }
                 if (flags.has_unevaluated) return null;
-                if (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) {
-                    if (f.blaze_end and try f.endValue(solver, v)) break :blk .drop;
-                }
                 if (solver.q.lang(.copy) == null or solver.q.lang(.drop) == null) return null;
                 if (flags.has_param or flags.has_alias) {
                     const mode = try f.abstract(solver, v) orelse return null;
