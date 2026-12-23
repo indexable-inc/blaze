@@ -12,12 +12,17 @@ const stored = @import("../body/stored.zig");
 const hasBody = @import("../check.zig").hasBody;
 const outline = @import("outline.zig");
 const Uses = @import("uses.zig").Uses;
+const reuse = @import("../reuse.zig");
 const effects = @import("effects.zig");
 const Certain = @import("certain.zig").Certain;
 const lifetimes = @import("lifetimes.zig");
 const symbols = @import("symbols.zig");
 const glue = @import("../mono/glue.zig");
 const id = @import("id.zig");
+const keep = @import("keep.zig");
+const Keep = keep.Keep;
+const Item = keep.Item;
+const Node = keep.Node;
 const Database = @import("../session.zig").Database;
 const Def = ids.Def;
 const A = std.mem.Allocator;
@@ -59,8 +64,30 @@ pub const Fact = struct {
     }
 };
 
+/// What a fact says, or the item whose name says it.
+const Text = union(enum) { text: S, item: Def };
+const nothing: Text = .{ .text = "" };
+
+/// What a body adds to the records. A token counts from the first of its item.
+const Row = union(enum) {
+    fact: struct {
+        owner: Item,
+        name: Name,
+        token: ?u32,
+        value: Text,
+        why: Text = nothing,
+        known: bool = true,
+        /// One place can be on several ways through a body.
+        once: bool = false,
+    },
+    /// What a body calls at a place, or ends there. Without a function nobody knows what it is.
+    call: struct { owner: Item, token: ?u32, node: ?Node, why: Text },
+    uses: struct { owner: Item, hidden: bool, target: Def },
+    word: struct { owner: Item, token: u32, means: Def },
+    unread: struct { owner: Item, why: S },
+};
+
 pub const Bodies = struct {
-    /// What a body calls at a place, or ends there. Without a number nobody knows what it is.
     const Call = struct { owner: u32, at: ?[2]u32, node: ?u32, why: S };
 
     a: A,
@@ -71,11 +98,16 @@ pub const Bodies = struct {
     effects: effects.Effects,
     calls: std.ArrayList(Call) = .empty,
     facts: std.ArrayList(Fact) = .empty,
-    /// One place can be on several ways through a body.
+    keep: ?*Keep,
+    /// Of what is read now.
+    rows: std.ArrayList(Row) = .empty,
+    /// It has a place that only this run knows.
+    loose: bool = false,
     said: @import("../map.zig").Map(u128, void) = .empty,
 
-    /// Reads every body of the crate, one after the other. `a` keeps the facts.
-    pub fn of(a: A, backing: A, db: *Database, uses: *Uses) ![]Fact {
+    /// Reads every body of the crate, one after the other, but for those that an earlier run says the same of. `a` keeps
+    /// the facts.
+    pub fn of(a: A, backing: A, db: *Database, uses: *Uses, kept: ?*Keep) ![]Fact {
         const o = uses.o;
         const c = o.c;
         var q = db.worker(a, 0);
@@ -88,7 +120,13 @@ pub const Bodies = struct {
         defer scratch.deinit();
         var cache: flows.Cache = .{};
         const ts: ty.Types = .{ .global = db.types.global, .local = &local };
-        var b: Bodies = .{ .a = a, .o = o, .uses = uses, .q = &q, .ts = ts, .effects = .{ .a = a, .q = &q, .ts = ts, .cache = &cache } };
+        if (kept) |k| {
+            cache.sources = try .create(a, .small);
+            k.ts = ts;
+            k.walk.ts = ts;
+            q.reads = k.reads;
+        }
+        var b: Bodies = .{ .a = a, .o = o, .uses = uses, .q = &q, .ts = ts, .keep = kept, .effects = .{ .a = a, .q = &q, .ts = ts, .cache = &cache, .keep = kept } };
         q.current = c.options.id;
         q.buildWholeIndex() catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -98,27 +136,93 @@ pub const Bodies = struct {
         try @import("associated.zig").all(&q, uses);
         for (c.rows.items(.kind), 0..) |kind, i| {
             const d = try Def.init(c.options.id, @intCast(i));
-            switch (kind) {
-                .fn_, .assoc_fn, .impl, .const_, .assoc_const, .static => if (o.by_def.get(d)) |owner| lifetimes.of(&b, owner, d) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => try b.unread(d, "head", @errorName(err)),
-                },
-                else => {},
-            }
-            switch (kind) {
-                .fn_, .assoc_fn, .impl, .trait, .foreign_mod => if (o.by_def.get(d)) |owner| try b.hazard(owner, d),
-                else => {},
-            }
-            if (!hasBody(c, d, kind)) continue;
             _ = scratch.reset(.retain_capacity);
-            b.one(scratch.allocator(), &cache, d) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => try b.lost(d, @errorName(err)),
-            };
+            switch (kind) {
+                .fn_, .assoc_fn, .impl, .const_, .assoc_const, .static, .trait, .foreign_mod => if (o.by_def.contains(d)) try b.ask(.head, scratch.allocator(), &cache, d),
+                else => {},
+            }
+            if (hasBody(c, d, kind)) try b.ask(.body, scratch.allocator(), &cache, d);
         }
         try b.reach(try b.effects.finish(backing));
         std.mem.sort(Fact, b.facts.items, {}, Fact.before);
         return b.facts.items;
+    }
+
+    fn ask(b: *Bodies, comptime what: keep.What, scratch: A, cache: *flows.Cache, d: Def) !void {
+        const k = b.keep orelse {
+            b.rows = .empty;
+            try b.make(what, scratch, cache, d);
+            return b.apply(b.rows.items);
+        };
+        const owner = b.o.index(d);
+        // Where a macro gave it, what a person wrote is in the call.
+        const outer = b.o.homes[@backingInt(b.o.c.column(d, .place).buffer)].outer;
+        const around = [_]u32{ owner, if (outer) |x| b.o.owner(x.buffer, @backingInt(b.o.c.ast(x.buffer).token(x.node))) else owner };
+        const list = around[0..if (around[0] == around[1]) 1 else 2];
+        const name = k.key(what, d);
+        if (try k.take([]const Row, name, list, &b.effects)) |rows| return b.apply(rows);
+        b.rows = .empty;
+        b.loose = false;
+        k.reads.open();
+        const failed = b.make(what, scratch, cache, d);
+        const from = k.reads.close();
+        try failed;
+        const rows: []const Row = b.rows.items;
+        try k.put([]const Row, what, name, if (b.loose) .faulty else from, list, b.effects.names.items, null, &rows);
+        try b.apply(rows);
+    }
+
+    fn make(b: *Bodies, comptime what: keep.What, scratch: A, cache: *flows.Cache, d: Def) !void {
+        switch (what) {
+            .head => {
+                const owner = b.o.by_def.get(d).?;
+                lifetimes.of(b, owner, d) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => try b.unread(d, "head", @errorName(err)),
+                };
+                try b.hazard(owner, d);
+            },
+            .body => b.one(scratch, cache, d) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => try b.lost(d, @errorName(err)),
+            },
+            .call => comptime unreachable,
+        }
+    }
+
+    /// Puts what a body says where it stands in this run.
+    fn apply(b: *Bodies, rows: []const Row) !void {
+        const o = b.o;
+        for (rows) |*row| switch (row.*) {
+            .fact => |x| {
+                const owner = @backingInt(x.owner);
+                const value_text = try b.shown(x.value);
+                const f: Fact = .{ .owner = owner, .name = x.name, .at = b.bytes(owner, x.token), .value = value_text, .why = try b.shown(x.why), .known = x.known, .turn = @intCast(b.facts.items.len) };
+                if (x.once) {
+                    var h: @import("../types/digest.zig").Quick = .{};
+                    h.word(owner);
+                    h.word(@backingInt(x.name));
+                    h.word(x.token orelse std.math.maxInt(u32));
+                    h.bytes(value_text);
+                    if ((try b.said.getOrPut(b.a, h.end())).found_existing) continue;
+                }
+                try b.facts.append(b.a, f);
+            },
+            .call => |x| try b.calls.append(b.a, .{ .owner = @backingInt(x.owner), .at = b.bytes(@backingInt(x.owner), x.token), .node = if (x.node) |n| @backingInt(n) else null, .why = try b.shown(x.why) }),
+            .uses => |x| try b.uses.add(@backingInt(x.owner), x.hidden, x.target),
+            .word => |x| {
+                const at = &o.definitions[@backingInt(x.owner)];
+                try b.uses.mark(.{ .buffer = at.place.buffer, .token = at.extent.first + x.token }, if (x.means == Def.none) null else x.means);
+            },
+            .unread => |x| try o.unread.append(b.a, .{ .id = o.definitions[@backingInt(x.owner)].id, .why = x.why }),
+        };
+    }
+
+    fn shown(b: *Bodies, x: Text) !S {
+        return switch (x) {
+            .text => |s| s,
+            .item => |d| b.o.names.get(id.itemOf(b.o.c, d)),
+        };
     }
 
     fn lost(b: *Bodies, d: Def, why: S) !void {
@@ -126,7 +230,24 @@ pub const Bodies = struct {
     }
 
     fn unread(b: *Bodies, d: Def, part: S, why: S) !void {
-        try b.o.unread.append(b.a, .{ .id = b.o.definitions[b.o.index(d)].id, .why = try std.fmt.allocPrint(b.a, "{s}: {s}", .{ part, why }) });
+        try b.rows.append(b.a, .{ .unread = .{ .owner = @fromBackingInt(b.o.index(d)), .why = try std.fmt.allocPrint(b.a, "{s}: {s}", .{ part, why }) } });
+    }
+
+    /// The item around a token uses the one that `d` is a part of.
+    fn target(b: *Bodies, buffer: ids.Buffer, token: u32, d: Def) !void {
+        try b.rows.append(b.a, .{ .uses = .{ .owner = @fromBackingInt(b.o.owner(buffer, token)), .hidden = b.o.hidden(buffer, token), .target = d } });
+    }
+
+    fn meant(b: *Bodies, buffer: ids.Buffer, token: u32, d: ?Def) !void {
+        const at = b.uses.identifier(buffer, token) orelse return;
+        const owner = b.o.owner(at.buffer, at.token);
+        const x = &b.o.definitions[owner];
+        // In the file of a module that is declared in another one.
+        if (x.place.buffer != at.buffer) {
+            b.loose = true;
+            return b.uses.mark(at, d);
+        }
+        try b.rows.append(b.a, .{ .word = .{ .owner = @fromBackingInt(owner), .token = at.token - x.extent.first, .means = d orelse .none } });
     }
 
     fn one(b: *Bodies, scratch: A, cache: *flows.Cache, d: Def) !void {
@@ -176,7 +297,7 @@ pub const Bodies = struct {
             .item => |x| if (x.def.isMade()) return else x.def,
             .builtin, .local, .field, .variant, .const_param, .offset => null,
         };
-        if (d) |x| try b.uses.target(buffer, @backingInt(at.token), x);
+        if (d) |x| try b.target(buffer, @backingInt(at.token), x);
         const name: u32 = switch (t.get(at.place.node)) {
             .expr_method => |x| if (what == .method) @backingInt(x.name) else return,
             .expr_field => |x| if (what == .field) @backingInt(x.name) else return,
@@ -193,7 +314,7 @@ pub const Bodies = struct {
             else => return,
         };
         if (d == null and what == .path and means != .variant) return;
-        try b.uses.word(buffer, name, d);
+        try b.meant(buffer, name, d);
     }
 
     /// What the head of `d` asks its users, or promises for its type, that no compiler checks.
@@ -231,7 +352,7 @@ pub const Bodies = struct {
             if (means != .item or means.item.def.isMade()) continue;
             const d = means.item.def;
             const parent = q.parent(d) orelse continue;
-            if (q.kind(parent) == .foreign_mod) try b.say(owner, .foreign, at, try b.o.names.get(d));
+            if (q.kind(parent) == .foreign_mod) try b.fact(owner, .foreign, at, .{ .item = d });
         }
     }
 
@@ -293,12 +414,16 @@ pub const Bodies = struct {
                     for (body.operands[x.args.start..][0..x.args.len]) |y| try b.operand(owner, body, y, block.origin);
                     if (env) |known| {
                         const callee = effects.direct(b.ts, x.callee);
-                        try b.calls.append(b.a, .{
-                            .owner = owner,
-                            .at = b.position(owner, block.origin.place.buffer, @backingInt(b.operation(block.origin))),
+                        const reason: Text = if (callee) |t| blk: {
+                            const d = b.ts.get(t).fn_def.def;
+                            break :blk if (d.isMade()) .{ .text = "made by the compiler" } else .{ .item = d };
+                        } else .{ .text = if (x.callee == .constant) "assembly" else "a function pointer" };
+                        try b.rows.append(b.a, .{ .call = .{
+                            .owner = @fromBackingInt(owner),
+                            .token = b.position(owner, block.origin.place.buffer, @backingInt(b.operation(block.origin))),
                             .node = if (callee) |t| try b.effects.node(t, known) else null,
-                            .why = if (callee) |t| try b.itemText(b.ts.get(t).fn_def.def) else if (x.callee == .constant) "assembly" else "a function pointer",
-                        });
+                            .why = reason,
+                        } });
                     }
                 },
                 .yield => |x| try b.operand(owner, body, x.value, block.origin),
@@ -316,12 +441,12 @@ pub const Bodies = struct {
                     const at: hir.Origin = .{ .place = block.origin.place, .token = @fromBackingInt(end) };
                     try b.say(owner, .drop, at, what);
                     if (env) |known| {
-                        const node: ?u32 = switch (try b.effects.ending(scratch, t, known, if (x.shell) glue.End.shell else .whole)) {
+                        const node: ?Node = switch (try b.effects.ending(scratch, t, known, if (x.shell) glue.End.shell else .whole)) {
                             .nothing => continue,
                             .unknown => null,
                             .node => |i| i,
                         };
-                        try b.calls.append(b.a, .{ .owner = owner, .at = b.position(owner, at.place.buffer, end), .node = node, .why = try std.fmt.allocPrint(b.a, "the end of {s}", .{try b.typeText(t)}) });
+                        try b.rows.append(b.a, .{ .call = .{ .owner = @fromBackingInt(owner), .token = b.position(owner, at.place.buffer, end), .node = node, .why = .{ .text = try std.fmt.allocPrint(b.a, "the end of {s}", .{try b.typeText(t)}) } } });
                     }
                 },
                 .assert => |x| if (env != null and !try (Certain{ .q = b.q, .ts = b.ts, .body = body }).holds(n, x)) try b.say(owner, .panics, .{ .place = block.origin.place, .token = b.operation(block.origin) }, switch (x.message) {
@@ -389,10 +514,6 @@ pub const Bodies = struct {
         try b.facts.append(b.a, .{ .owner = call.owner, .name = name, .at = call.at, .value = text, .why = call.why, .known = known, .turn = @intCast(b.facts.items.len) });
     }
 
-    fn itemText(b: *Bodies, d: Def) !S {
-        return if (d.isMade()) "made by the compiler" else b.o.names.get(id.itemOf(b.o.c, d));
-    }
-
     fn placeText(b: *Bodies, body: *const g.Body, p: g.Place) !S {
         var text: std.ArrayList(u8) = .empty;
         try text.appendSlice(b.a, b.o.c.text(body.locals[@backingInt(p.local)].name));
@@ -413,14 +534,10 @@ pub const Bodies = struct {
     }
 
     fn say(b: *Bodies, owner: u32, name: Name, at: hir.Origin, text: S) !void {
-        const place = b.position(owner, at.place.buffer, @backingInt(at.token));
-        var hash: [32]u8 = undefined;
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update(std.mem.asBytes(&[_]u32{ owner, @backingInt(name), if (place) |p| p[0] else std.math.maxInt(u32) }));
-        h.update(text);
-        h.final(&hash);
-        if ((try b.said.getOrPut(b.a, std.mem.readInt(u128, hash[0..16], .little))).found_existing) return;
-        try b.facts.append(b.a, .{ .owner = owner, .name = name, .at = place, .value = text, .turn = @intCast(b.facts.items.len) });
+        return b.fact(owner, name, at, .{ .text = text });
+    }
+    fn fact(b: *Bodies, owner: u32, name: Name, at: hir.Origin, what: Text) !void {
+        try b.rows.append(b.a, .{ .fact = .{ .owner = @fromBackingInt(owner), .name = name, .token = b.position(owner, at.place.buffer, @backingInt(at.token)), .value = what, .once = true } });
     }
 
     /// The word that does something: the name of a method or an operator. Else where the expression begins.
@@ -432,8 +549,8 @@ pub const Bodies = struct {
         };
     }
 
-    /// The bytes of a token in the text of `owner`. What a macro added stands at the call.
-    pub fn position(b: *const Bodies, owner: u32, buffer: ids.Buffer, token: u32) ?[2]u32 {
+    /// Which token of `owner` it is. What a macro added stands at the call.
+    pub fn position(b: *const Bodies, owner: u32, buffer: ids.Buffer, token: u32) ?u32 {
         const o = b.o;
         const at: ids.Span = b.uses.source(buffer, token) orelse blk: {
             const outer = o.homes[@backingInt(buffer)].outer orelse return null;
@@ -441,7 +558,15 @@ pub const Bodies = struct {
         };
         const x = &o.definitions[owner];
         if (x.place.buffer != at.buffer or !x.extent.holds(at.token)) return null;
-        const from = o.start(at.buffer, at.token);
-        return .{ from, from + @as(u32, @intCast(o.spelling(at.buffer, at.token).len)) };
+        return at.token - x.extent.first;
+    }
+
+    /// The bytes of a token of `owner`.
+    fn bytes(b: *const Bodies, owner: u32, token: ?u32) ?[2]u32 {
+        const o = b.o;
+        const x = &o.definitions[owner];
+        const at = x.extent.first + (token orelse return null);
+        const from = o.start(x.place.buffer, at);
+        return .{ from, from + @as(u32, @intCast(o.spelling(x.place.buffer, at).len)) };
     }
 };

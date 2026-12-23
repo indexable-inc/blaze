@@ -2,7 +2,9 @@
 const std = @import("std");
 const rust = @import("../mod.zig");
 const check = @import("../check.zig");
-const World = @import("../world/mod.zig").World;
+const world = @import("../world/mod.zig");
+const reuse = @import("../reuse.zig");
+const edits = @import("reuse.zig");
 const header = rust.mono.fixture[0..std.mem.indexOf(u8, rust.mono.fixture, "fn leaf").?];
 const S = []const u8;
 
@@ -14,25 +16,47 @@ fn read(_: std.mem.Allocator, file: S) !S {
     return if (std.mem.eql(u8, file, "beside.rs")) beside else text;
 }
 
+/// One `blaze world`, with what it leaves for the next.
+const Run = struct {
+    text: S,
+    left: []align(16) const u8,
+    /// Bodies' heads, bodies and functions that were read.
+    made: [3]usize,
+
+    /// Null keeps nothing.
+    fn of(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8) !Run {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const mem = arena.allocator();
+        text = src;
+        var s = try @import("../session.zig").Session.init(mem, &.{});
+        const other = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "beside", .file = "beside.rs", .read = read, .edition = .rust2024 });
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = .rust2024 });
+        var db = try s.queries(1);
+        var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read };
+        var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{}, .also = asked.also() };
+        // As the command does.
+        _ = try check.program(mem, std.testing.allocator, &db, &.{ .{ .crate = other }, .{ .crate = c } }, .{}, if (before == null) null else &past, .flow, null);
+        if (before == null) try past.also.?.run(&asked, &db, null);
+        const w = try asked.made;
+        try std.testing.expectEqual(null, try w.outline.broken());
+        var to: std.Io.Writer.Allocating = .init(a);
+        try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = "2024", .target = "none" }, &to.writer);
+        const left = try a.alignedAlloc(u8, .@"16", (past.left orelse past.bytes).len);
+        @memcpy(left, past.left orelse past.bytes);
+        return .{ .text = to.written(), .left = left, .made = w.made orelse @splat(0) };
+    }
+};
+
 const Records = struct {
     lines: []const std.json.Value,
     src: S,
 
     fn of(a: std.mem.Allocator, own: S) !Records {
         const src = try std.mem.concat(a, u8, &.{ header, own });
-        text = src;
-        var s = try @import("../session.zig").Session.init(a, &.{});
-        const other = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "beside", .file = "beside.rs", .read = read, .edition = .rust2024 });
-        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = .rust2024 });
-        var db = try s.queries(1);
-        // As the command does.
-        _ = try check.program(a, std.testing.allocator, &db, &.{ .{ .crate = other }, .{ .crate = c } }, .{}, null, .flow, null);
-        const w = try World.of(a, std.testing.allocator, &db, c, "", read);
-        try std.testing.expectEqual(null, try w.outline.broken());
-        var to: std.Io.Writer.Allocating = .init(a);
-        try w.write(a, .{ .name = "entry", .version = "1.0.0", .edition = "2024", .target = "none" }, &to.writer);
+        const run: Run = try .of(a, src, null);
         var lines: std.ArrayList(std.json.Value) = .empty;
-        var it = std.mem.tokenizeScalar(u8, to.written(), '\n');
+        var it = std.mem.tokenizeScalar(u8, run.text, '\n');
         while (it.next()) |line| try lines.append(a, try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}));
         return .{ .lines = lines.items, .src = src };
     }
@@ -315,4 +339,85 @@ test "rust.world a wrong name in a crate hides none of its impls" {
         \\fn run(p: &P) -> i32 { let x = p.get(); x }
     );
     try std.testing.expectEqualStrings("lifetime @&: its own\ntype @x: i32\n", try r.facts(a, "crate::run"));
+}
+
+test "rust.world an edit makes again what reads it, and nothing else" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = header ++
+        \\struct P(i32);
+        \\fn low(a: i32) -> i32 { a }
+        \\fn mid(a: i32) -> i32 { low(a) }
+        \\fn top(a: i32) -> i32 { mid(a) }
+        \\fn other(a: i32) -> i32 { let b = a; b }
+        \\fn user(p: &P) -> i32 { p.0 }
+        \\macro_rules! make { ($n:ident) => { fn $n(a: i32) -> i32 { low(a) } } }
+        \\make!(one);
+        \\
+    ;
+    const first: Run = try .of(a, src, &.{});
+    try t.expectEqualStrings((try Run.of(a, src, null)).text, first.text);
+    for ([_]struct { S, S, [3]usize }{
+        .{ "fn user", "fn user", .{ 0, 0, 0 } },
+        .{ "fn user", "// said\nfn user", .{ 0, 0, 0 } },
+        .{ "let b = a; b", "let b = 1; b", .{ 1, 1, 0 } },
+        // Who calls it hears that it can panic, and none of them is read again.
+        .{ "{ a }", "{ a / a }", .{ 1, 1, 1 } },
+        .{ "struct P(i32)", "struct P(i32, i32)", .{ 1, 1, 0 } },
+        .{ "make!(one)", "make!(two)", .{ 1, 1, 0 } },
+        // Every answer is keyed by the names that are wrong.
+        .{ "fn other", "nothing!{} fn other", .{ 9, 6, 2 } },
+    }) |case| {
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        const now = try std.mem.replaceOwned(u8, a, src, case[0], case[1]);
+        const again: Run = try .of(a, now, first.left);
+        try t.expectEqualStrings((try Run.of(a, now, null)).text, again.text);
+        try t.expectEqual(case[2], again.made);
+        try t.expectEqualStrings(first.text, (try Run.of(a, src, again.left)).text);
+    }
+}
+
+// `BLAZE_SECONDS` and `BLAZE_SEED` make it longer or another one.
+test "rust.world after any edits the records are those of a run from nothing" {
+    const t = std.testing;
+    var env = try t.environ.createMap(t.allocator);
+    defer env.deinit();
+    const given = env.get("BLAZE_SECONDS");
+    const budget = if (given) |n| try std.fmt.parseInt(u64, n, 10) else 4;
+    const start = std.Io.Clock.awake.now(t.io).nanoseconds;
+    var prng: std.Random.DefaultPrng = .init(if (env.get("BLAZE_SEED")) |n| try std.fmt.parseInt(u64, n, 10) else 1);
+    const random = prng.random();
+    const order = std.simd.iota(u8, edits.pieces.len);
+    var state: edits.State = .{ .order = order };
+    var held: std.heap.ArenaAllocator = .init(t.allocator);
+    defer held.deinit();
+    var before: []align(16) const u8 = &.{};
+    var made: [3]usize = @splat(0);
+    var all: [3]usize = @splat(0);
+    var n: usize = 0;
+    while (std.Io.Clock.awake.now(t.io).nanoseconds - start < budget * std.time.ns_per_s) : (n += 1) {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (n % 40 == 39) state = .{ .order = order };
+        const last = state;
+        _ = state.edit(random);
+        const source = try state.source(a);
+        errdefer std.debug.print("edit {d} of\n{s}\nto\n{s}\n", .{ n, last.source(a) catch "", source });
+        const whole: Run = try .of(a, source, null);
+        const again: Run = try .of(a, source, before);
+        try t.expectEqualStrings(whole.text, again.text);
+        const fresh: Run = if (given != null) try .of(a, source, &.{}) else again;
+        for (&made, &all, again.made, fresh.made) |*x, *y, m, f| {
+            x.* += m;
+            y.* += f;
+        }
+        _ = held.reset(.retain_capacity);
+        const to = try held.allocator().alignedAlloc(u8, .@"16", again.left.len);
+        @memcpy(to, again.left);
+        before = to;
+    }
+    if (given != null) std.debug.print("{d} edits: of {d} heads, {d} bodies and {d} functions, {d}, {d} and {d} were read again\n", .{ n, all[0], all[1], all[2], made[0], made[1], made[2] });
 }

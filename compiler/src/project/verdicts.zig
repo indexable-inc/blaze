@@ -78,10 +78,17 @@ pub const Own = struct {
 };
 
 /// Checks what no earlier run found right on the same library. `roots` are all built crates of `plan`, in its order.
-/// Without `at` nothing is stored.
-pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, own: ?*Own, team: Team, depth: check.Depth, pause: ?check.Pause) !check.Report {
-    if (own) |o| if (o.edit) |edit| return check.edited(a, backing, db, roots, team, edit, depth);
-    const place = at orelse return check.program(a, backing, db, roots, team, null, depth, pause);
+/// Without `at` nothing is stored. `also` runs at the end of the check, whether or not there was anything to check.
+pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, own: ?*Own, team: Team, depth: check.Depth, pause: ?check.Pause, also: ?reuse.Also) !check.Report {
+    if (own) |o| if (o.edit) |edit| {
+        std.debug.assert(also == null);
+        return check.edited(a, backing, db, roots, team, edit, depth);
+    };
+    const place = at orelse {
+        const found = try check.program(a, backing, db, roots, team, null, depth, pause);
+        if (also) |x| try x.run(x.of, db, null);
+        return found;
+    };
     const stored = try Verdicts.open(io, place.home);
     defer stored.close();
     const all = try keys(a, plan, plan_keys, place, team);
@@ -93,9 +100,10 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
         asked[n].known = try stored.has(mine[n]);
         n += 1;
     };
-    var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, for (asked) |root| {
+    var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, also != null or for (asked) |root| {
         if (!root.known) break true;
     } else false);
+    if (bodies.past) |*past| past.also = also;
     const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth, pause);
     for (mine, asked, found.clean) |key, root, clean| if (clean and !root.known) try stored.put(key);
     try bodies.keep(io);

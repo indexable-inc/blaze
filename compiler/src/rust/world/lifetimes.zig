@@ -113,15 +113,14 @@ const Walk = struct {
         w.any = true;
         if (w.dry) return;
         const b = w.b;
-        try b.facts.append(b.a, .{
-            .owner = w.owner,
+        try b.rows.append(b.a, .{ .fact = .{
+            .owner = @fromBackingInt(w.owner),
             .name = .lifetime,
-            .at = b.position(w.owner, b.q.bufferOf(w.d), @backingInt(token)),
-            .value = if (what.known) what.text else "",
-            .why = if (what.known) "" else what.text,
+            .token = b.position(w.owner, b.q.bufferOf(w.d), @backingInt(token)),
+            .value = .{ .text = if (what.known) what.text else "" },
+            .why = .{ .text = if (what.known) "" else what.text },
             .known = what.known,
-            .turn = @intCast(b.facts.items.len),
-        });
+        } });
     }
 
     fn name(w: *Walk, token: tree.Token, what: Said) !void {

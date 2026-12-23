@@ -223,6 +223,10 @@ fn within(a: A, c: *const Crate, d: Def, out: *std.ArrayList(Def)) A.Error!void 
 fn foreign(d: Def) u128 {
     return @as(u128, 1) << 64 | d.raw();
 }
+/// The definition below the program's own that has this name.
+pub fn lower(name: u128) ?Def {
+    return if (name >> 32 == 1 << 32) .fromRaw(@truncate(name)) else null;
+}
 
 /// Whether `d` has parts of its own. The others stand in one, or have a body that is checked with the one around it.
 fn item(c: *const Crate, d: Def) bool {

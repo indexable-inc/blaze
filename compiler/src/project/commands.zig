@@ -3,6 +3,8 @@ const std = @import("std");
 const general = @import("../fast/general.zig").general;
 const builtin = @import("builtin");
 const project = @import("package.zig");
+const rust_world = @import("../rust/world/mod.zig");
+const reuse = @import("../rust/reuse.zig");
 const files = @import("files.zig");
 const inputs = @import("inputs.zig");
 const pins = @import("../store/pins.zig");
@@ -84,7 +86,43 @@ const Built = struct {
 };
 
 /// What `load` does beside loading.
-const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false };
+const How = struct { from: From, depth: checker.Depth, goal: @FieldType(project.Options, "goal") = .targets, tests: bool = false, stored_macros: bool = false, records: ?*Records = null };
+
+/// The crate of a package that `world` writes, which is chosen before the check: its records are made at the end of that.
+const Records = struct {
+    bin: ?S,
+    graphs: bool,
+    /// Null after the reason was written.
+    unit: ?usize = null,
+    asked: rust_world.Asked = undefined,
+
+    fn choose(x: *Records, a: A, p: *const project.Package, dir: S, w: *Io.Writer) !?reuse.Also {
+        const units = p.plan.units;
+        var chosen: ?usize = null;
+        for (p.roots) |i| {
+            if (x.bin) |name| if (!std.mem.eql(u8, units[i].target.name, name)) continue;
+            if (chosen != null) {
+                try w.writeAll("this package has no library and several programs; name one with --bin:");
+                for (p.roots) |root| try w.print(" {s}", .{units[root].target.name});
+                try w.writeByte('\n');
+                return null;
+            }
+            chosen = i;
+        }
+        const i = chosen orelse {
+            try w.print("this package has no program {s}\n", .{x.bin orelse "or library"});
+            return null;
+        };
+        const crate = p.plan.built[i] orelse {
+            try w.print("the crate {s} was not read\n", .{units[i].crate_name});
+            return null;
+        };
+        x.unit = i;
+        if (x.graphs) return null;
+        x.asked = .{ .a = a, .backing = general, .c = crate, .dir = dir, .read = files.again };
+        return x.asked.also();
+    }
+};
 fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Loaded {
     const backing = general;
     const start = now();
@@ -193,7 +231,8 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     const built = now();
     const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
     var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
-    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else null, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null);
+    const also = if (how.records) |x| try x.choose(a, &p, dir, w) else null;
+    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else null, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
     return .{
@@ -234,7 +273,7 @@ fn here(a: A, io: Io, loaded: ?*Library, ready: project.Ready, options: project.
     const db = try scratch.create(session.Database);
     db.* = try p.front.queries(@intCast(o.pool.?.threadCount()));
     var relief = if (lib) |l| if (l.dependencies) |*d| try d.relief(a, general) else null else null;
-    const found = try verdicts.judge(scratch, general, io, db, try p.crates(scratch), &p.plan, p.keys, if (how.from == .fresh) null else placed(lib), null, .{ .pool = o.pool }, how.depth, if (relief) |*r| r.pause() else null);
+    const found = try verdicts.judge(scratch, general, io, db, try p.crates(scratch), &p.plan, p.keys, if (how.from == .fresh) null else placed(lib), null, .{ .pool = o.pool }, how.depth, if (relief) |*r| r.pause() else null, null);
     if (found.status() != 0) try report.write(scratch, w, dir, name, found);
     const stopped = try a.dupe(report.Where, try report.places(scratch, found));
     for (stopped) |*at| at.file = try a.dupe(u8, at.file);
@@ -308,38 +347,20 @@ pub fn world(io: Io, dir: S, bin: ?S, graphs: bool, out: *Io.Writer, w: *Io.Writ
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = .main }) catch |err| {
+    var asking: Records = .{ .bin = bin, .graphs = graphs };
+    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = .main, .records = &asking }) catch |err| {
         try notDone(a, w, "read", dir, err);
         return 2;
     };
     defer if (l.library) |x| keep(x, w);
-    var chosen: ?usize = null;
-    for (l.package.roots) |i| {
-        if (bin) |name| if (!std.mem.eql(u8, l.package.plan.units[i].target.name, name)) continue;
-        if (chosen != null) {
-            try w.writeAll("this package has no library and several programs; name one with --bin:");
-            for (l.package.roots) |x| try w.print(" {s}", .{l.package.plan.units[x].target.name});
-            try w.writeByte('\n');
-            return 2;
-        }
-        chosen = i;
-    }
-    const unit = l.package.plan.units[
-        chosen orelse {
-            try w.print("this package has no program {s}\n", .{bin orelse "or library"});
-            return 2;
-        }
-    ];
-    const crate = l.package.plan.built[chosen.?] orelse {
-        try w.print("the crate {s} was not read\n", .{unit.crate_name});
-        return 2;
-    };
+    const chosen = asking.unit orelse return 2;
+    const unit = l.package.plan.units[chosen];
     if (graphs) {
-        try @import("../rust/world/graphs.zig").Graphs.write(a, crate, l.db, out);
+        try @import("../rust/world/graphs.zig").Graphs.write(a, l.package.plan.built[chosen].?, l.db, out);
         try report.flat(a, w, l.dir, l.report);
         return l.report.status();
     }
-    const records = try @import("../rust/world/mod.zig").World.of(a, general, l.db, crate, l.dir, files.again);
+    const records = try asking.asked.made;
     if (try records.outline.broken()) |what| {
         try w.print("blaze world is wrong here: {s}\n", .{what});
         return 2;
@@ -805,7 +826,7 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
         try t.expectEqual(2, keys.len);
         for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(verdicts.checkedKey(key)));
-        try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team, .flow, null)).status());
+        try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team, .flow, null, null)).status());
     }
 }
 

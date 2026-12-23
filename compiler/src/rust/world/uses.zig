@@ -156,20 +156,26 @@ pub const Uses = struct {
 
     /// The item around a token uses the one that `d` is a part of.
     pub fn target(u: *Uses, b: ids.Buffer, token: u32, d: Def) !void {
-        const c = u.o.c;
-        const at = u.o.owner(b, token);
-        const item = id.itemOf(c, d);
-        if (item == u.o.definitions[at].def) return;
-        try u.all.put(u.a, .{ .owner = at, .hidden = @intFromBool(u.o.hidden(b, token)), .target = item }, {});
+        try u.add(u.o.owner(b, token), u.o.hidden(b, token), d);
+    }
+
+    pub fn add(u: *Uses, owner: u32, hidden: bool, d: Def) !void {
+        const item = id.itemOf(u.o.c, d);
+        if (item == u.o.definitions[owner].def) return;
+        try u.all.put(u.a, .{ .owner = owner, .hidden = @intFromBool(hidden), .target = item }, {});
     }
 
     /// Null: it names no item.
     pub fn word(u: *Uses, b: ids.Buffer, token: u32, d: ?Def) !void {
-        const at = u.identifier(b, token) orelse return;
-        const mark = if (d) |x| if (named(u.o.c, x)) |item| try u.number(item) else Mark.nothing else Mark.nothing;
+        try u.mark(u.identifier(b, token) orelse return, d);
+    }
+
+    /// `word` for one that a person wrote.
+    pub fn mark(u: *Uses, at: ids.Span, d: ?Def) !void {
+        const says = if (d) |x| if (named(u.o.c, x)) |item| try u.number(item) else Mark.nothing else Mark.nothing;
         const slot = &u.marks[u.o.homes[@backingInt(at.buffer)].file][at.token];
         if (slot.* == Mark.off) return;
-        slot.* = if (slot.* == Mark.unknown or slot.* == Mark.typed or slot.* == mark) mark else Mark.several;
+        slot.* = if (slot.* == Mark.unknown or slot.* == Mark.typed or slot.* == says) says else Mark.several;
     }
 
     fn later(u: *Uses, b: ids.Buffer, token: u32) void {
@@ -187,7 +193,7 @@ pub const Uses = struct {
         return e.value_ptr.*;
     }
 
-    fn identifier(u: *const Uses, b: ids.Buffer, token: u32) ?ids.Span {
+    pub fn identifier(u: *const Uses, b: ids.Buffer, token: u32) ?ids.Span {
         return if (tokens.isIdentLike(u.o.c.view(b).tokens.tags[token])) u.source(b, token) else null;
     }
 

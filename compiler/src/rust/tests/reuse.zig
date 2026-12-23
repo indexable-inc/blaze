@@ -311,7 +311,7 @@ test "rust.reuse a definition that uses a refused item says so once in every che
 }
 
 /// Each piece in the forms that an edit can give it. An empty one removes it.
-const pieces = [_][]const S{
+pub const pieces = [_][]const S{
     &.{ "trait Shape { const SIDES: i32; fn area(&self) -> i32; fn twice(&self) -> i32 { self.area() + self.area() } }", "trait Shape { const SIDES: i32; fn area(&self) -> i32; fn twice(&self) -> i32 { self.area() } }", "trait Shape { const SIDES: i32 = 1; fn area(&self) -> i32; fn twice(&self) -> i32 { Self::SIDES } }", "trait Shape { const SIDES: i32; fn area(&self) -> i32; fn twice(&self) -> bool { true } }" },
     &.{ "struct Square { side: i32 }", "struct Square { side: i32, more: i32 }", "struct Square { side: u32 }", "struct Square { more: bool, side: i32 }" },
     &.{ "struct Wide<T> { of: T }", "struct Wide<T: Shape> { of: T }", "struct Wide<T> { of: T, n: [i32; SIZE] }" },
@@ -357,12 +357,12 @@ const pieces = [_][]const S{
 const Edit = enum { form, remove, move, comment };
 
 /// A program as an order of the pieces and the form of each.
-const State = struct {
+pub const State = struct {
     order: [pieces.len]u8,
     form: [pieces.len]u8 = @splat(0),
     said: [pieces.len]u8 = @splat(0),
 
-    fn source(s: *const State, a: A) !S {
+    pub fn source(s: *const State, a: A) !S {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(a, program[0..std.mem.indexOf(u8, program, "trait Shape").?]);
         for (s.order) |i| {
@@ -372,7 +372,7 @@ const State = struct {
         return out.items;
     }
     const gone = 255;
-    fn edit(s: *State, random: std.Random) Edit {
+    pub fn edit(s: *State, random: std.Random) Edit {
         const i = random.uintLessThan(usize, pieces.len);
         const kind: Edit = switch (random.uintLessThan(u8, 10)) {
             0...5 => .form,
