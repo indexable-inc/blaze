@@ -112,7 +112,7 @@ fn digit_value(b: u8, radix: u8) -> Option<u8> {
 /// when one is not a digit. The SWAR form of simdjson and fast_float: one mask test for all
 /// eight, then three multiplies that fold pairs, quads and the two halves.
 #[inline(always)]
-fn eight_digits(chunk: &[u8; 8]) -> Option<u64> {
+pub fn eight_digits(chunk: &[u8; 8]) -> Option<u64> {
     let w = u64::from_le_bytes(*chunk);
     // A byte below '0' borrows into its high bit; one above '9' carries into it.
     let below = w.wrapping_sub(0x3030_3030_3030_3030);
@@ -279,12 +279,7 @@ fn parse_float<F: Float>(text: &str) -> Result<(F, &str), ParseError> {
     match scan_float::<F>(text)? {
         Scanned::Special(x, rest) => Ok((x, rest)),
         Scanned::Number(number, end) => {
-            let value = if end <= CORE_FLOAT_BYTES {
-                F::core_parse(&text[..end])
-            } else {
-                crate::float::parse::value::<F>(&number)
-            };
-            match value {
+            match crate::float::parse::value::<F>(&number) {
                 Some(x) => Ok((x, &text[end..])),
                 None => Err(ParseError { at: 0, expected: F::IN_RANGE }),
             }
@@ -292,15 +287,13 @@ fn parse_float<F: Float>(text: &str) -> Result<(F, &str), ParseError> {
     }
 }
 
-/// A float through the exact conversion: the oracle.
+/// The whole text by the exact conversion alone.
 #[cfg(test)]
-pub(crate) fn parse_float_exact<F: Float>(text: &str) -> Result<(F, &str), ParseError> {
-    match scan_float::<F>(text)? {
-        Scanned::Special(x, rest) => Ok((x, rest)),
-        Scanned::Number(number, end) => match crate::float::parse::value::<F>(&number) {
-            Some(x) => Ok((x, &text[end..])),
-            None => Err(ParseError { at: 0, expected: F::IN_RANGE }),
-        },
+pub(crate) fn parse_float_exact<F: Float>(text: &str) -> Option<F> {
+    match scan_float::<F>(text).ok()? {
+        Scanned::Special(x, "") => Some(x),
+        Scanned::Number(number, end) if end == text.len() => crate::float::parse::exact::<F>(&number),
+        Scanned::Special(_, _) | Scanned::Number(_, _) => None,
     }
 }
 
@@ -367,36 +360,9 @@ fn scan_float<F: Float>(text: &str) -> Result<Scanned<'_, F>, ParseError> {
     Ok(Scanned::Number(Number { negative, int, frac, exp }, i))
 }
 
-/// Keep short tokens on the fast path. For longer tokens a large explicit
-/// exponent can cancel a long run of zeros, so retain the full point offset.
-const CORE_FLOAT_BYTES: usize = 768;
-
-/// Whether `text` is a plain decimal in this crate's float grammar as far as `core` could
-/// read it differently: a digit first (after one `-`), a digit last, and a digit after every
-/// `.` (`core` also reads `+1`, `.5`, `5.`, `1.e5`, `infinity` and any case of `nan`).
-#[inline]
-fn plain_float(bytes: &[u8]) -> bool {
-    let first = usize::from(bytes.first() == Some(&b'-'));
-    let digit_at = |i: usize| matches!(bytes.get(i), Some(byte) if byte.is_ascii_digit());
-    digit_at(first)
-        && matches!(bytes.last(), Some(byte) if byte.is_ascii_digit())
-        && match bytes.iter().position(|&b| b == b'.') {
-            Some(point) => digit_at(point + 1),
-            None => true,
-        }
-}
-
-/// The whole text as a float: a plain decimal goes to `core` straight, with no scan of ours;
-/// anything else (a special, an error, a value past the range) is the scanner's to judge,
-/// so the error is this crate's. Both give the correctly rounded value, so the answer does
-/// not depend on which ran.
+/// The whole text as a float.
 #[inline]
 fn parse_whole_float<F: Float>(text: &str) -> Result<F, ParseError> {
-    if text.len() <= CORE_FLOAT_BYTES && plain_float(text.as_bytes()) {
-        if let Some(x) = F::core_parse(text) {
-            return Ok(x);
-        }
-    }
     let (x, rest) = parse_float::<F>(text)?;
     match rest.is_empty() {
         true => Ok(x),

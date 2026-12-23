@@ -5,7 +5,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_data::{Build, Int, Map, Sink, Tell, Value};
+use blaze_data::{Build, Map, Sink, Tell, Value};
 
 use crate::doc::{Document, Item, Kind, NONE};
 
@@ -29,7 +29,7 @@ impl Tell for Item<'_, '_, '_> {
                 Kind::Table => to.start_map(item.len())?,
                 Kind::Array => to.start_list(item.len())?,
                 Kind::String => to.text(item.string_payload())?,
-                Kind::Integer => to.int(Int::from_i64(item.integer_payload()))?,
+                Kind::Integer => to.int(item.integer_payload())?,
                 Kind::Float => to.float(f64::from_bits(node.payload))?,
                 Kind::Bool => to.bool(node.payload != 0)?,
                 Kind::Datetime => match item.as_datetime() {
