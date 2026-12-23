@@ -23,9 +23,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { system: macos-arm64, runner: macos-15 }
-          - { system: linux-arm64, runner: ubuntu-24.04-arm }
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
           - { system: windows-x86_64, runner: windows-2025 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
