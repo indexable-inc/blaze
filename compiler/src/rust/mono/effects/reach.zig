@@ -42,6 +42,10 @@ pub const Node = enum(u32) { _ };
 pub const Called = struct { term: T, env: T };
 /// What a function does by itself, and what it calls and ends.
 pub const Function = struct { yes: Row, perhaps: Row, calls: []const Node };
+/// What the body of one function does. `bits` are what `Rows` has no word for: loops, shared state and suspension.
+const Own = struct { rows: Rows = .{}, bits: row.Row = 0 };
+/// `world`: what it does to the outside, kept from run to run. `signature`: its row, over unwind edges too.
+const Question = enum { world, signature };
 
 /// What an earlier run said of a function, by a name that means the same in each run. `world/keep.zig` is one.
 pub const Memo = struct {
@@ -84,14 +88,13 @@ pub const Signature = struct {
 pub fn signatureOf(backing: A, q: *Database.Worker, ts: ty.Types, cache: *types.solve.Cache, term: T, bounds: ?Def, filter: ?flow.Filter) anyerror!Signature {
     var arena: std.heap.ArenaAllocator = .init(backing);
     defer arena.deinit();
-    var extra: row.Row = 0;
     var ask: Effects = .{
         .a = arena.allocator(),
         .q = q,
         .ts = ts,
         .cache = cache,
         .keep = null,
-        .signature = &extra,
+        .question = .signature,
         .filter = filter,
     };
     // A recursive call runs the entire closure, even when the root only asks about one expression.
@@ -100,8 +103,11 @@ pub fn signatureOf(backing: A, q: *Database.Worker, ts: ty.Types, cache: *types.
     else
         try ask.node(term, if (bounds) |d| try ask.given(d) else T.no_args);
     const found = (try ask.finish(backing))[@backingInt(root)];
+    const bits = try ask.a.alloc(row.Row, ask.owns.items.len);
+    for (bits, ask.owns.items) |*to, own| to.* = own.bits;
+    const extra = try settle(row.Row, ask.a, ask.starts.items, ask.edges.items, bits, row.cycle);
 
-    return .from(found, extra);
+    return .from(found, extra[@backingInt(root)]);
 }
 
 pub fn instanceRow(queue: anytype, def: Def, args: T) !row.Row {
@@ -120,9 +126,8 @@ pub const Effects = struct {
     ts: ty.Types,
     cache: *types.solve.Cache,
     keep: ?Memo,
-    /// For a single signature, also follow unwind edges and collect Blaze's
-    /// effects outside the world schema. World records do not cache these.
-    signature: ?*row.Row = null,
+    /// World records do not cache what a signature adds.
+    question: Question = .world,
     filter: ?flow.Filter = null,
     /// Of those that no other run can name, or all where nothing is kept.
     numbers: Map(Key, Node) = .empty,
@@ -130,6 +135,9 @@ pub const Effects = struct {
     /// By number. Null for one that only an earlier run called so far.
     keys: std.ArrayList(?Key) = .empty,
     names: std.ArrayList(?u128) = .empty,
+    /// Of those that `follow` has seen. The edges of number `i` go from `starts[i]` to `starts[i + 1]`.
+    owns: std.ArrayList(Own) = .empty,
+    starts: std.ArrayList(usize) = .empty,
     edges: std.ArrayList(u32) = .empty,
     /// Whether a function without arguments says no when no checks for debugging are on.
     asks: Map(Def, bool) = .empty,
@@ -334,23 +342,20 @@ pub const Effects = struct {
         };
     }
 
-    /// Follows every function that has a number. By number.
-    pub fn finish(e: *Effects, backing: A) ![]const Rows {
+    /// Lists what every function that has a number does by itself and calls.
+    fn follow(e: *Effects, backing: A) !void {
         var arena: std.heap.ArenaAllocator = .init(backing);
         defer arena.deinit();
-        var yes: std.ArrayList(Row) = .empty;
-        var perhaps: std.ArrayList(Row) = .empty;
-        var starts: std.ArrayList(usize) = .empty;
-        var i: usize = 0;
-        while (i < e.keys.items.len) : (i += 1) {
+        if (e.starts.items.len == 0) try e.starts.append(e.a, 0);
+        while (e.owns.items.len < e.keys.items.len) {
+            const i = e.owns.items.len;
             _ = arena.reset(.retain_capacity);
-            try starts.append(e.a, e.edges.items.len);
-            var own: Rows = .{};
+            var own: Own = .{};
             const name = if (i < limit) e.names.items[i] else null;
             if (if (name) |x| try e.keep.?.take(e.keep.?.context, x, e) else null) |f| {
-                own = .{ .yes = f.yes, .perhaps = f.perhaps };
+                own.rows = .{ .yes = f.yes, .perhaps = f.perhaps };
                 for (f.calls) |n| try e.edges.append(e.a, @backingInt(n));
-            } else if (i >= limit) own.perhaps = all else {
+            } else if (i >= limit) own.rows.perhaps = all else {
                 var table = types.infer.Table.codegen(arena.allocator(), e.ts);
                 defer table.deinit();
                 const key = e.keys.items[i] orelse blk: {
@@ -358,34 +363,38 @@ pub const Effects = struct {
                     break :blk Key{ .term = x.term, .env = x.env };
                 };
                 if (e.q.reads) |r| r.open();
-                var one: One = .{ .e = e, .a = arena.allocator(), .solver = .init(e.q, &table, e.cache, key.env), .env = key.env, .rows = &own };
+                var one: One = .{ .e = e, .a = arena.allocator(), .solver = .init(e.q, &table, e.cache, key.env), .env = key.env, .own = &own };
                 if (i == 0) one.filter = e.filter;
                 const failed = one.named(key.term);
                 const from: @import("../../types/reads.zig").Ref = if (e.q.reads) |r| r.close() else .none;
                 // A signature consumes every reachable body directly, outside world records.
-                if (e.signature != null) if (e.q.reads) |r| r.touch(from);
+                if (e.question == .signature) if (e.q.reads) |r| r.touch(from);
                 failed catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => own.perhaps = all,
+                    else => own.rows.perhaps = all,
                 };
                 if (name) |x| {
-                    const calls: []const Node = @ptrCast(e.edges.items[starts.items[i]..]);
-                    try e.keep.?.put(e.keep.?.context, x, from, e.names.items, .{ .term = key.term, .env = key.env }, &.{ .yes = own.yes, .perhaps = own.perhaps, .calls = calls });
+                    const calls: []const Node = @ptrCast(e.edges.items[e.starts.items[i]..]);
+                    try e.keep.?.put(e.keep.?.context, x, from, e.names.items, .{ .term = key.term, .env = key.env }, &.{ .yes = own.rows.yes, .perhaps = own.rows.perhaps, .calls = calls });
                 }
             }
-            try yes.append(e.a, own.yes);
-            try perhaps.append(e.a, own.perhaps);
+            try e.owns.append(e.a, own);
+            try e.starts.append(e.a, e.edges.items.len);
         }
-        try starts.append(e.a, e.edges.items.len);
-        if (e.signature) |bits| {
-            const empty = try arena.allocator().alloc(row.Row, i);
-            @memset(empty, 0);
-            const cycles = try settle(row.Row, arena.allocator(), starts.items, e.edges.items, empty, row.cycle);
-            bits.* |= cycles[0];
+    }
+
+    /// Follows every function that has a number. By number.
+    pub fn finish(e: *Effects, backing: A) ![]const Rows {
+        try e.follow(backing);
+        const out = try e.a.alloc(Rows, e.owns.items.len);
+        const yes = try e.a.alloc(Row, out.len);
+        const perhaps = try e.a.alloc(Row, out.len);
+        for (e.owns.items, yes, perhaps) |own, *x, *y| {
+            x.* = own.rows.yes;
+            y.* = own.rows.perhaps;
         }
-        const out = try e.a.alloc(Rows, i);
-        const can = try settle(Row, e.a, starts.items, e.edges.items, yes.items, 0);
-        const could = try settle(Row, e.a, starts.items, e.edges.items, perhaps.items, 0);
+        const can = try settle(Row, e.a, e.starts.items, e.edges.items, yes, 0);
+        const could = try settle(Row, e.a, e.starts.items, e.edges.items, perhaps, 0);
         for (out, can, could) |*to, x, y| to.* = .{ .yes = x, .perhaps = y & ~x };
         return out;
     }
@@ -397,17 +406,17 @@ const One = struct {
     a: A,
     solver: Solver,
     env: T,
-    rows: *Rows,
+    own: *Own,
     filter: ?flow.Filter = null,
 
     fn unknown(o: *One) void {
-        o.rows.perhaps = all;
+        o.own.rows.perhaps = all;
     }
 
     fn known(o: *One, symbol: []const u8) void {
         const x = symbols.of(symbol) orelse return o.unknown();
-        o.rows.yes |= x.yes.bits.mask;
-        o.rows.perhaps |= x.perhaps.bits.mask;
+        o.own.rows.yes |= x.yes.bits.mask;
+        o.own.rows.perhaps |= x.perhaps.bits.mask;
     }
 
     fn edge(o: *One, def: Def, args: T) !void {
@@ -428,11 +437,11 @@ const One = struct {
 
     /// An explicit row bounds a call across a boundary with no visible implementation.
     fn written(o: *One, d: Def, foreign: bool) !bool {
-        const bits = o.e.signature orelse return false;
+        if (o.e.question == .world) return false;
         const q = o.e.q;
         const range = q.node(d).item_fn.effects;
         if (range.start == range.end) return false;
-        bits.* |= (try mono.declaration(q, d, foreign)).allowed;
+        o.own.bits |= (try mono.declaration(q, d, foreign)).allowed;
         return true;
     }
 
@@ -452,8 +461,8 @@ const One = struct {
         const said = (try mono.declaration(q, f.def, false)).seeds;
         if (said != 0) {
             // What a panic does on its way and how an allocator works are not the caller's business.
-            if (said & row.bit(.panic) != 0) o.rows.yes |= bit(.panics);
-            if (said & row.bit(.alloc) != 0) o.rows.yes |= bit(.allocates);
+            if (said & row.bit(.panic) != 0) o.own.rows.yes |= bit(.panics);
+            if (said & row.bit(.alloc) != 0) o.own.rows.yes |= bit(.allocates);
             return;
         }
         const parent = q.parent(f.def) orelse return o.unknown();
@@ -560,7 +569,7 @@ const One = struct {
         args: T,
 
         pub fn seed(c: Calls, effect: row.Effect) void {
-            c.one.e.signature.?.* |= row.bit(effect);
+            c.one.own.bits |= row.bit(effect);
         }
 
         pub fn call(c: Calls, op: g.Operand) !void {
@@ -601,7 +610,7 @@ const One = struct {
     /// Lists what `body` calls and ends for `args`.
     fn scan(o: *One, body: *const g.Body, args: T) !void {
         const calls: Calls = .{ .one = o, .args = args };
-        if (o.e.signature != null) return flow.scanFiltered(o.a, body, calls, o.filter);
+        if (o.e.question == .signature) return flow.scanFiltered(o.a, body, calls, o.filter);
         const ts = o.e.ts;
         const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };
         for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
@@ -609,7 +618,7 @@ const One = struct {
             .drop => |x| try calls.drop(body, x),
             .assert => |x| switch (x.message) {
                 .bounds, .div_by_zero, .rem_by_zero, .resumed => if (!try certain.holds(n, x)) {
-                    o.rows.yes |= bit(.panics);
+                    o.own.rows.yes |= bit(.panics);
                 },
                 // Only some builds have them.
                 .overflow, .overflow_neg, .misaligned, .null_pointer, .invalid_enum => {},
@@ -642,7 +651,7 @@ const One = struct {
         switch (rule) {
             .code_run => {
                 // Even calls eliminated by the library count toward the caller's contract.
-                o.rows.yes |= bit(.panics);
+                o.own.rows.yes |= bit(.panics);
                 const ts = o.e.ts;
                 const given = ts.items(args);
                 if ((given.len != 4 and given.len != 5) or given[0].sort != .ty or given[1].sort != .ty) return o.unknown();
@@ -655,10 +664,10 @@ const One = struct {
             },
             .bits, .vector, .binary, .unchecked, .checked, .fact, .value_fact, .field_offset, .table_fact, .check, .read, .write, .transmute, .use, .skip, .box_write, .mask, .type_id, .reflection, .type_name, .code_of, .float_to_int, .int_to_int, .discriminant, .metadata, .raw_ptr, .element, .copy, .swap, .assume, .unreachable_, .caller_location, .vendor, .distance, .raw_equal, .three_way, .va_arg => {},
             .barrier, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => {
-                if (o.e.signature) |bits| bits.* |= row.bit(.state);
+                o.own.bits |= row.bit(.state);
             },
-            .valid => o.rows.yes |= bit(.panics),
-            .abort => o.rows.yes |= bit(.abort),
+            .valid => o.own.rows.yes |= bit(.panics),
+            .abort => o.own.rows.yes |= bit(.abort),
             // Only a constant asks the evaluator for memory; a program that runs never does.
             .heap => {},
             // What the C library computes is a number.

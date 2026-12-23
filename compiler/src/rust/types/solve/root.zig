@@ -1377,18 +1377,22 @@ pub fn Solver(comptime Q: type) type {
             const ts = s.ts;
             const tr = s.q.parent(method) orelse return error.NotTraitMethod;
             const trait_args = try query.front(s.q, ts, tr, args);
-            const flags = ts.flags(trait_args);
-            // As in `rigid`, a bound hides every impl.
-            if (flags.has_param or flags.has_alias or flags.has_placeholder)
-                if (try bounds.search(s, try s.traitGoal(tr, trait_args), ts.items(trait_args)[0].term())) |bound| switch (bound.status) {
-                    .yes => return null,
-                    .no => {},
-                    .ambiguous => return error.AmbiguousImpl,
-                    .overflow => return error.SolverOverflow,
-                };
+            if (try s.bounded(tr, trait_args)) return null;
             const inst = try s.selectImpl(tr, trait_args) orelse return null;
             const from = try s.given(tr, trait_args, inst, method, args) orelse return .{ .def = method, .args = args };
             return .{ .def = from.def, .args = try concat(ts, ts.items(from.args), ts.items(args)[ts.items(trait_args).len..]) };
+        }
+        /// Whether a bound in scope says that open `args` have the trait. As in `rigid`, it hides every impl.
+        pub fn bounded(s: *Self, tr: Def, args: Term) anyerror!bool {
+            const flags = s.ts.flags(args);
+            if (!(flags.has_param or flags.has_alias or flags.has_placeholder)) return false;
+            const found = try bounds.search(s, try s.traitGoal(tr, args), s.ts.items(args)[0].term()) orelse return false;
+            return switch (found.status) {
+                .yes => true,
+                .no => false,
+                .ambiguous => error.AmbiguousImpl,
+                .overflow => error.SolverOverflow,
+            };
         }
         pub fn selectImpl(s: *Self, tr: Def, args: Term) anyerror!?Instance {
             return s.selection(tr, args, .kept);
