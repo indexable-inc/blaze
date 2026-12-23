@@ -371,12 +371,10 @@ impl<K, V> Leaf<K, V> {
 /// held is forgotten: it is the free one.
 #[inline]
 fn push_front<T>(slots: &mut [MaybeUninit<T>], value: T) {
-    let Some((_, others)) = slots.split_last() else { return };
-    let count = others.len();
+    assert!(!slots.is_empty());
+    let count = slots.len() - 1;
     shift(slots, 0, 1, count);
-    if let Some(first) = slots.first_mut() {
-        OutRef::from_uninit(first).write(value);
-    }
+    OutRef::from_uninit(&mut slots[0]).write(value);
 }
 
 /// Takes the first of `slots` and moves each of the others one slot back. The last is free after it.
