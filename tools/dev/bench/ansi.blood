@@ -1,0 +1,14 @@
+namespace app
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let commands: [u8] = "\x1b[0m\x1b[1;31m\x1b[39m\x1b[38;2;235;123;60m\x1b[0m\x1b[2K\x1b[3A\x1b[12;34H\x1b[?25l\x1b[?25h\x1b]0;build output\x07\x1b]8;;https://example.com\x1b\\\x1b]8;;\x1b\\\x1b[32m\x1b[0m\x1b[K"
+    let sum: u64 = 0u64
+    for i in 0u64..2000000u64 {
+        let at: u64 = (i % 2u64) * 4u64
+        while at < commands.len() {
+            at = ansi.sequence_end(commands, at)
+            sum += at
+        }
+    }
+    std.sys.Stdio.write_out("$sum\n")?
+}

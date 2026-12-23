@@ -40,7 +40,7 @@ A blaze extension is not a rustc run: code that opts into one need not build und
    bans `macro_rules!` and procedural macros from `blaze-2026.11` onward.
 3. **Build scripts are run by blaze.** `RUSTC` is answered by blaze while they run
    (`crates/blaze-build-script`), so their probes are answered by blaze, from the recorded
-   toolchain answers in `pins/answers/rustc.json` (read by `crates/blaze-pins`).
+   toolchain answers in `tools/pins/answers/rustc.json` (read by `crates/blaze-pins`).
 4. **The cold build is entirely blaze's**: no first build by cargo and rustc.
 5. **Tests and doctests are built by blaze**; no rustdoc runs.
 6. **No wrapper and no fallback**: there is no `blaze-rustc`, and no build is handed to cargo.

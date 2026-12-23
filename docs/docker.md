@@ -4,8 +4,8 @@ summary: "Running blaze in Docker: minimal seccomp profile for io_uring, Landloc
 ---
 # Running blaze in Docker
 
-blaze can build standalone Rust executables inside multi-stage Docker builds with a persistent
-incremental BuildKit cache and a minimal runtime image containing only your binary.
+To run blaze in a container, pass the seccomp profile below. To ship a service, build it in one stage and copy only
+the executable into the last ([example](#multi-stage-buildkit-build)).
 
 ## Minimal seccomp profile
 
@@ -25,7 +25,8 @@ Docker's default seccomp profile blocks three syscall families that blaze relies
 
 Rather than disabling seccomp completely (`--security-opt seccomp=unconfined`) or running
 `--privileged`, pass the minimal profile at `examples/docker/seccomp-blaze.json`. It starts from
-Docker's default allowlist for Linux x86-64 and ARM64 and adds only those 13 syscalls:
+Docker's default allowlist for Linux x86-64 and ARM64 and adds only those 13 syscalls. The image must have
+blaze in it: `debian:bookworm-slim` below stands for yours.
 
 ```sh
 docker run --rm \
@@ -52,32 +53,24 @@ fall back to `--security-opt seccomp=unconfined` where a managed runner requires
 
 ## Multi-stage BuildKit build
 
-`examples/docker/Dockerfile` shows a reproducible multi-stage build:
+`examples/docker/Dockerfile` builds one service in stages. It uses the standalone export of the
+[older compiler](release.md#what-an-archive-holds), so it needs Linux ARM64. The compiler for x86-64 has no
+`--aot-experimental`: there, use `blaze build --bin NAME -o /out/app`, which writes a standalone executable by default.
 
-1. **Builder stage (`debian:bookworm-slim`)** — Debian 12 provides glibc 2.36 (above blaze's
-   glibc 2.34 floor), `ca-certificates` for fetching crates, and `gcc` + `libc6-dev` for linking.
+1. **Install stage (`debian:bookworm-slim`)**: Debian 12 has glibc 2.36, above blaze's floor of 2.34. The stage adds
+   `ca-certificates` to fetch crates and `gcc` with `libc6-dev`, and installs a pinned release with `BLAZE_HOME=/opt/blaze`.
    Alpine and other musl images are not supported ([install.md](install.md#what-you-need)).
-2. **Separate install prefix (`/opt/blaze`) from cache mount (`/root/.blaze`)** — Installing a
-   pinned release with `BLAZE_HOME=/opt/blaze` keeps `blaze`, sibling binaries, and the bundled
-   pinned toolchain shelf (`/opt/blaze/toolchain`) in the builder image layer so that mounting
-   `--mount=type=cache,id=blaze-home,target=/root/.blaze` never shadows them.
-3. **Persistent incremental cache (`BLAZE_HOME=/root/.blaze`)** — Each `blaze build` seeds the
-   content-addressed toolchain files into `/root/.blaze/toolchain` (idempotent, no overwrites) and
-   reuses the content-addressed store under `/root/.blaze` across `docker build` invocations.
-   Editing one Rust function reuses unchanged records from the cache mount.
-4. **Standalone executable export (`blaze build --aot-experimental -o /out/app`)** — Default
-   `blaze build` (`--jit`) emits a slot-based JIT launcher that reads records from `BLAZE_HOME`.
-   For a minimal container that ships neither blaze nor its store, pass `--aot-experimental` (and
-   optionally `--opt-all` to optimize all functions with Optimizer instead of hot/PGO paths only) and
-   `-o /out/app` (`crates/blaze-cli-spec/src/blaze_app.rs`).
-5. **Minimal runtime stage (`gcr.io/distroless/cc-debian12:nonroot`)** — Copies only `/out/app`
-   into a non-root distroless image with glibc and `libgcc_s` (no shell, no blaze, no toolchain).
-   Bare `FROM scratch` is only suitable for fully static binaries without a glibc link dependency.
+2. **Build stage**: mounts a BuildKit cache at `/opt/blaze/store`, one for each architecture and release, so an edit to one
+   function reuses the unchanged records of the last `docker build`. It runs
+   `blaze build --aot-experimental -p PACKAGE --bin BIN -o /out/app`. Add `--opt-all` to optimize every function and not
+   only the hot ones.
+3. **Runtime stage (`gcr.io/distroless/cc-debian12:nonroot`)**: holds only `/out/app`, glibc and `libgcc_s`. It has no
+   shell, no blaze and no toolchain. `FROM scratch` works only for a static binary that needs no glibc.
 
 ```sh
 docker buildx build \
   -f examples/docker/Dockerfile \
-  --build-arg BLAZE_VERSION=0.2 \
+  --build-arg BLAZE_VERSION=0.20261222.2 \
   --build-arg APP_PACKAGE=server \
   --build-arg APP_BIN=server \
   -t my-service:latest .
@@ -85,11 +78,8 @@ docker buildx build \
 
 ## Platform notes
 
-- **Linux ARM64 (`aarch64-unknown-linux-gnu`)** is the primary Linux target for standalone
-  `--aot-experimental` export (`crates/blaze-cli/src/build/mod.rs`).
-- **Linux x86-64 (`x86_64-unknown-linux-gnu`)** is supported by the installer and default `check` /
-  `run` / `test` commands; check [usage.md](usage.md#what-works-and-what-doesnt-yet) for current
-  platform status.
+- **Linux ARM64 and x86-64** both run `check`, `run`, `test` and `build`
+  ([what works](usage.md#what-works-and-what-doesnt-yet)). Only ARM64 has the older compiler.
 - **Disk space**: reserve at least 3 GiB of free space for the BuildKit cache volume on a first cold
   build so the toolchain shelf, fetched crates, and compiled records have room.
 

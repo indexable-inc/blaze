@@ -48,6 +48,7 @@ pub const machine: S = switch (builtin.os.tag) {
         .aarch64, .x86_64 => @tagName(builtin.cpu.arch) ++ "-unknown-linux-gnu",
         else => "aarch64-apple-darwin",
     },
+    .windows => if (builtin.cpu.arch == .x86_64) "x86_64-pc-windows-msvc" else "aarch64-apple-darwin",
     else => "aarch64-apple-darwin",
 };
 pub const Options = struct {

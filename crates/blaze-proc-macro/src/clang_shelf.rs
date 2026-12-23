@@ -3,7 +3,7 @@
 //!
 //! One home (rule 30) for everything that ensures the host's pinned clang shelf exists:
 //! - [`resolve_shelf_paths`] / [`resolve_shelf_paths_in_table`]: pure path resolution from
-//!   `pins/clang.json` (`<home>/.blaze/toolchain/clang/<sha256>`, download URL, archive top dir).
+//!   `tools/pins/clang.json` (`<home>/.blaze/toolchain/clang/<sha256>`, download URL, archive top dir).
 //! - [`ensure_clang_shelf`] / [`ensure_clang_shelf_at_root`]: idempotent fast-path hit when
 //!   the shelf already exists with every required member; crisp actionable refusal under
 //!   [`ShelfMode::Offline`] naming `blaze warm-toolchain` and the exact expected shelf path
@@ -134,7 +134,7 @@ impl EnsureOutcome {
 /// digest involved (rule 19, zero silent fallbacks).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ClangShelfError {
-    /// `pins/clang.json` has no valid row or sysroot for `host`.
+    /// `tools/pins/clang.json` has no valid row or sysroot for `host`.
     Pin { host: std::string::String, detail: std::string::String },
     /// The shelf is absent and `--offline` forbids network access.
     Offline { shelf_dir: std::string::String, host: std::string::String, digest: std::string::String },
@@ -153,7 +153,7 @@ pub enum ClangShelfError {
         expected_sha256: std::string::String,
         got_sha256: std::string::String,
     },
-    /// An extracted program binary failed `pins/clang.json` `shelf_programs` SHA-256 verification;
+    /// An extracted program binary failed `tools/pins/clang.json` `shelf_programs` SHA-256 verification;
     /// staging directory was removed and nothing was published.
     MemberPin { member: std::string::String, detail: std::string::String },
     /// Unpacking the verified archive into its staging directory failed; staging was removed.
@@ -209,7 +209,7 @@ impl fmt::Display for ClangShelfError {
 impl core::error::Error for ClangShelfError {}
 
 /// Resolves the expected clang shelf root, digest directory, archive URL, and pin metadata for
-/// `host` under `home` from the compiled-in `pins/clang.json`. Pure (no filesystem or network IO).
+/// `host` under `home` from the compiled-in `tools/pins/clang.json`. Pure (no filesystem or network IO).
 pub fn resolve_shelf_paths<'t>(home: &str, host: &'t str) -> Result<ShelfPaths<'t>, ClangShelfError> {
     resolve_shelf_paths_in_table(CLANG_JSON, home, host)
 }
@@ -512,7 +512,7 @@ fn detect_tar_flavor(tar_bin: &str) -> Result<TarFlavor, OwnedStr> {
 /// Default unpacker invoking the host's `tar -xJf` under [`UNPACK_DEADLINE`].
 ///
 /// Only ever called AFTER the archive's exact byte size and whole-archive SHA-256 have already
-/// been verified against `pins/clang.json`, and its extracted binaries are verified individually
+/// been verified against `tools/pins/clang.json`, and its extracted binaries are verified individually
 /// against `shelf_programs` SHA-256 rows before atomic publish.
 pub struct TarXzUnpacker;
 
@@ -1384,7 +1384,7 @@ fn symlink_pairs(pairs: &[(OwnedStr, OwnedStr)]) -> OwnedStr {
 pub const SYSROOT_ARCHIVE_STAMP: &str = ".blaze-archive.sha256";
 pub(crate) const SYSROOT_TREE_STAMP: &str = ".blaze-tree.sha256";
 
-/// Upper bound on downloaded cross-sysroot archive size when `pins/clang.json` omits `size`.
+/// Upper bound on downloaded cross-sysroot archive size when `tools/pins/clang.json` omits `size`.
 const MAX_SYSROOT_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Resolved paths and pin metadata for one auto-fetchable cross-compilation sysroot.
@@ -1425,7 +1425,7 @@ pub struct EnsureCrossSysrootOpts<'a> {
 }
 
 /// Resolves the pinned cross-sysroot paths and archive pin metadata for `target` under `home`
-/// from the compiled-in `pins/clang.json`. Returns `Err(ClangShelfError::Pin)` when `target`
+/// from the compiled-in `tools/pins/clang.json`. Returns `Err(ClangShelfError::Pin)` when `target`
 /// has no pinned `url` or `sha256` in `cross_sysroots`.
 pub fn resolve_cross_sysroot_paths<'t>(
     home: &str,

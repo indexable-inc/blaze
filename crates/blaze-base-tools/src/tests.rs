@@ -82,7 +82,7 @@ const AT: StepAt<'static> = StepAt { package: "tikv-jemalloc-sys", step: "sh con
 
 /// The checked-in file reads; every platform is there and still PENDING; each set is the
 /// spec's table (with its linker's name); the Apple row's answers file is exact. Prints
-/// "pins/base-tools.json: 3 platforms PENDING; aarch64-apple-darwin 62 programs".
+/// "tools/pins/base-tools.json: 3 platforms PENDING; aarch64-apple-darwin 62 programs".
 #[test]
 fn the_checked_in_file_is_the_spec_table_and_pending() {
     let alloc = alloc();
@@ -119,10 +119,10 @@ fn a_pending_set_is_the_named_refusal() {
     let apple = guard(with alloc = alloc { BaseSet::checked_in(Platform::Aarch64AppleDarwin) }, alloc);
     let error = *apple.as_ref().expect_err("the set is not built");
     assert_eq!(error, BaseSetError::NotBuilt { platform: Platform::Aarch64AppleDarwin });
-    assert_eq!(error.to_string(), "the base tool set for aarch64-apple-darwin is not built yet: pins/base-tools.json");
+    assert_eq!(error.to_string(), "the base tool set for aarch64-apple-darwin is not built yet: tools/pins/base-tools.json");
     let linux = guard(with alloc = alloc { BaseSet::checked_in(Platform::Aarch64UnknownLinuxGnu) }, alloc);
     let linux = linux.as_ref().expect_err("not built");
-    assert_eq!(linux.to_string(), "the base tool set for aarch64-unknown-linux-gnu is not built yet: pins/base-tools.json");
+    assert_eq!(linux.to_string(), "the base tool set for aarch64-unknown-linux-gnu is not built yet: tools/pins/base-tools.json");
 
     let pending = fake(&Fake { digest: "PENDING", size: "\"PENDING\"", ..FAKE_A });
     let file = PinsFile::parse(&pending, alloc).unwrap_or_else(|e| panic!("{e}"));
@@ -180,7 +180,7 @@ fn a_program_not_in_the_set_says_command_not_found() {
     assert_eq!(missing, NotInSet { name: "cmake", at: AT, platform: Platform::Aarch64AppleDarwin });
     assert_eq!(
         missing.to_string(),
-        "sh: cmake: command not found (package `tikv-jemalloc-sys`, step `sh configure`: the base tool set for aarch64-apple-darwin has no `cmake`, pins/base-tools.json; D192)"
+        "sh: cmake: command not found (package `tikv-jemalloc-sys`, step `sh configure`: the base tool set for aarch64-apple-darwin has no `cmake`, tools/pins/base-tools.json; D192)"
     );
     assert!(missing.to_string().starts_with("sh: cmake: command not found"));
     assert!(tools.program("/bin/sh", AT).is_err(), "a path is not a program of the set");
@@ -437,7 +437,7 @@ fn the_reader_refuses_what_is_not_the_schema() {
     assert_eq!(refused(&slash), Err((PinsWhy::BadName, "bin/cat".to_owned())));
     // The error names the file and the line.
     let error = PinsFile::parse(&twice, alloc).expect_err("refused");
-    assert!(error.to_string().starts_with("pins/base-tools.json:1:"), "{error}");
+    assert!(error.to_string().starts_with("tools/pins/base-tools.json:1:"), "{error}");
     // The control: the base text reads.
     assert_eq!(refused(&base), Ok(()));
 }

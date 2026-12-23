@@ -1,14 +1,17 @@
 ---
 name: blazepkgs
-description: Find or run a pinned Rust tool with blaze pkgs or blaze run NAME, add or update pkgs/NAME/package.bl, or review a Blazepkgs pull request.
+description: Find or run a pinned Rust tool with blaze pkgs or blaze run NAME, add or update pkgs/NAME/package.bl, review a Blazepkgs pull request, or change how blaze run chooses a program.
 ---
 
 # Blazepkgs
 
-- [Guide and schema](../../../docs/blazepkgs.md). Use `blaze pkgs` then `blaze pkgs NAME` to inspect the native compiler’s built-in snapshot. Inspect the repository, pin, package directory and binary before running.
-- `blaze run NAME -- ARGS...` selects a catalog entry only. Use `blaze run ./abc` for a local directory or `blaze run .` inside it. Workspace member by name → `blaze run -p abc`. Keep the default sandbox. Report denied access or an unverified run.
-- Write one named `Package { source: "...", summary: "...", .. }` literal in `pkgs/NAME/package.bl`. Treat it as data. With `..`, omitting `bin` selects `NAME`.
-- Verify the public upstream owner, commit, manifest and binary source. Compare pins on updates. Get consent before adding a volunteer to the sibling `maintainers` file, one numeric GitHub ID per line.
-- From the Blaze checkout root run `zig run compiler/catalog.zig`. To preview an unpublished entry use `blaze run github:OWNER/REPO@COMMIT --bin BIN -- --version` (append `/PATH` to the commit for a subdirectory), or rebuild the native compiler.
-- Record the sandboxed smoke command, platform, result and exact pin in the PR evidence. Keep source and ownership review separate from metadata checks.
-- `pkg:maintainer` requires a change to just one `package.bl` and the author's ID in that package's `maintainers` on the base commit. Both `pkg:only` and `pkg:maintainer` are for triage. Neither authorizes access or a merge.
+[Guide and schema](../../../docs/blazepkgs.md).
+
+- Before you run a tool, inspect its repository, pin, package directory and binary: `blaze pkgs` lists the snapshot built into the native compiler, `blaze pkgs NAME` shows one entry.
+- `blaze run NAME -- ARGS...` takes a catalog entry only. For a local directory use `blaze run ./abc`, or `blaze run .` inside it. For a workspace member by name use `blaze run -p abc`. A fetched tool needs explicit [grants](../../../docs/blazepkgs.md#grant-access) before `--`. Give the narrowest path you are allowed to. When access is denied, report it: never widen a grant or save one without permission.
+- Write one named `Package { source: "...", summary: "...", .. }` literal in `pkgs/NAME/package.bl`. It is data, not code. With `..` and no `bin`, the binary is `NAME`.
+- Verify the public upstream owner, commit, manifest and binary source. On an update compare the pins. Get consent before you add a volunteer to the sibling `maintainers` file, one numeric GitHub ID per line.
+- Validate from the checkout root with `zig run compiler/catalog.zig`. To try an unpublished entry use `blaze run github:OWNER/REPO@COMMIT --bin BIN -- --version` (append `/PATH` to the commit for a subdirectory), or rebuild the native compiler.
+- Put the sandboxed smoke command, platform, result and exact pin in the PR. Review source and ownership separately from metadata.
+- `pkg:maintainer` needs a change to just one `package.bl` and the author's ID in that package's `maintainers` on the base commit. `pkg:only` and `pkg:maintainer` are for triage. Neither allows access or a merge.
+- After a change to how a command chooses a program, test it end to end: give the competing inputs the same name and different outputs, then check which one ran.

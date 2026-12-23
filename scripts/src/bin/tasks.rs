@@ -1,4 +1,4 @@
-//! tasks: pure-Blaze Kahn DAG task-queue CLI for `agents/tasks.json` (and optional remote
+//! tasks: pure-Blaze Kahn DAG task-queue CLI for `.agents/tasks.json` (and optional remote
 //! Git-attested task coordinator endpoint).
 //!
 //! Replaces the deleted Python `tools/tasks.py` under Rule 101 (`no-python-dogfood-blaze`) and
@@ -52,7 +52,7 @@ const SCRIPT: &str = "tasks";
 const REMOTE_TIMEOUT_SECS: u64 = 20;
 const REMOTE_CURL_MAX_TIME_ARG: &str = "15";
 
-const DOC: &str = r#"scripts/src/bin/tasks.rs: pure-Blaze Kahn DAG task-queue CLI for agents/tasks.json.
+const DOC: &str = r#"scripts/src/bin/tasks.rs: pure-Blaze Kahn DAG task-queue CLI for .agents/tasks.json.
 
     blaze run -q -p scripts --bin tasks -- '{"command": "check"}'
     blaze run -q -p scripts --bin tasks -- '{"command": "ready", "include_staged_deps": false}'
@@ -231,7 +231,7 @@ mod dag {
         }
     }
 
-    /// One task node in `agents/tasks.json`. Zero stored allocators.
+    /// One task node in `.agents/tasks.json`. Zero stored allocators.
     pub(super) struct Task {
         pub(super) id: String,
         pub(super) title: String,
@@ -284,7 +284,7 @@ mod dag {
         }
     }
 
-    /// Parsed and validated representation of `agents/tasks.json`.
+    /// Parsed and validated representation of `.agents/tasks.json`.
     pub(super) struct TaskFile {
         pub(super) version: u64,
         pub(super) tasks: Vec<Task>,
@@ -1015,7 +1015,7 @@ mod dag {
         });
     }
 
-    /// Serializes a task into a canonical [`Value`] with exact field order matching `agents/tasks.json`.
+    /// Serializes a task into a canonical [`Value`] with exact field order matching `.agents/tasks.json`.
     fn task_to_value(task: &Task) -> Value {
         let mut obj = json::map();
         obj.put("id", json::text(task.id.as_str()));
@@ -2197,7 +2197,7 @@ fn resolve_tasks_path(root: &str, file: Option<&str>) -> PathBuf {
     if let Some(explicit) = file {
         return PathBuf::from(explicit);
     }
-    Path::new(root).join("agents").join("tasks.json")
+    Path::new(root).join(".agents").join("tasks.json")
 }
 
 /// Atomic file write: sibling temp file + `sync_all` + `rename` (cleans up temp on error).
@@ -3546,18 +3546,18 @@ mod tests {
 
     #[test]
     fn repo_live_tasks_json_is_valid_and_canonical() {
-        let live = blaze_script::repo_root().join("agents").join("tasks.json");
+        let live = blaze_script::repo_root().join(".agents").join("tasks.json");
         let raw = match std::fs::read_to_string(&live) {
             Ok(raw) => raw,
             Err(error) => panic!("cannot read {}: {error}", live.display()),
         };
         let frame = make_frame();
         with alloc = Alloc::of(&frame) {
-            let mut parsed = dag::parse_task_file(&raw, "agents/tasks.json")
-                .unwrap_or_else(|e| panic!("live agents/tasks.json invalid: {}", e.message.as_str()));
+            let mut parsed = dag::parse_task_file(&raw, ".agents/tasks.json")
+                .unwrap_or_else(|e| panic!("live .agents/tasks.json invalid: {}", e.message.as_str()));
             dag::canonicalize(&mut parsed);
             let canon = dag::task_file_to_json(&parsed);
-            assert_eq!(raw, canon.as_str(), "agents/tasks.json must be stored in canonical sorted JSON");
+            assert_eq!(raw, canon.as_str(), ".agents/tasks.json must be stored in canonical sorted JSON");
         }
     }
 }
