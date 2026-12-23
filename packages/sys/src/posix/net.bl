@@ -1869,9 +1869,7 @@ pub unsafe fn recvmmsg(
     unsafe { crate::linux::sock::recvmmsg(socket, messages, flags, timeout) }
 }
 
-/// The comparison with the `libc` crate's definitions: every type's size, alignment and
-/// field offsets, every constant's value, the C declarations' signatures, and the typed
-/// calls on real sockets. Deleted with the `libc` dev-dependency (D180).
+/// Check socket header layouts, constants, signatures and calls on real sockets.
 #[cfg(test)]
 mod tests {
     use core::ffi::c_int;

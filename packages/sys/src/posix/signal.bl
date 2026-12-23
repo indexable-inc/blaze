@@ -1619,8 +1619,6 @@ pub const fn sigrtmin() -> c_int {
     34
 }
 
-/// Every type, constant and declaration of this file compared with the `libc` crate's, once,
-/// and a few calls made both ways. Deleted with the `libc` dev-dependency (D180).
 // signal.h and pthread.h. Only tests call glibc. Its action and mask differ from
 // the kernel's. macOS and both alternate stacks have the layouts checked above.
 #[cfg(test)]

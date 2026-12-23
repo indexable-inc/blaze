@@ -52,7 +52,7 @@
 )]
 #![deny(blaze::std_use)]
 
-// Tests compare against std and libc (files, threads, processes, clocks) and print what they
+// Tests compare against std and the platform C library (files, threads, processes, clocks) and print what they
 // saw; the crate itself sees `core` only.
 #[cfg(test)]
 #[macro_use]
