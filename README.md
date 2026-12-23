@@ -1,6 +1,6 @@
 # Blaze
 
-A programming system for machines that write code.
+A Rust-compatible programming system for machines that write code.
 
 ```
 type Blaze(language, compiler, tests, code)
