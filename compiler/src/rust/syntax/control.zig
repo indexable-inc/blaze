@@ -26,7 +26,7 @@ pub fn atom(p: *P, restricted: bool) E!t.Index {
             const pat = try patterns.pat(p);
             _ = try p.expect(.eq);
             // A logical operator introduces the next condition in a chain.
-            const value = try expr.rhs(p, restricted, 5);
+            const value = try expr.rhs(p, restricted, expr.comparison_prec);
             return p.add(at, .{ .expr_let = .{ .pat = pat, .value = value } });
         },
         .kw_return => {

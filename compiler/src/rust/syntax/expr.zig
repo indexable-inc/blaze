@@ -44,6 +44,10 @@ const ops = blk: {
     a[@backingInt(Tag.kw_as)] = .{ .prec = 12 };
     break :blk a;
 };
+const range_prec = ops[@backingInt(Tag.dot_dot)].prec;
+pub const comparison_prec = ops[@backingInt(Tag.eq_eq)].prec;
+const cast_prec = ops[@backingInt(Tag.kw_as)].prec;
+
 fn parse(p: *P, r: bool, m: u8, stmt: bool) E!I {
     try p.enter();
     defer p.leave();
@@ -58,7 +62,7 @@ fn parse(p: *P, r: bool, m: u8, stmt: bool) E!I {
     while (true) {
         const o = ops[@backingInt(p.tag())];
         if (o.prec == 0 or o.prec < m) return lhs;
-        if (last == 5 and o.prec == 5) return p.fail("chained comparison");
+        if (last == comparison_prec and o.prec == comparison_prec) return p.fail("chained comparison");
         last = o.prec;
         const tok = p.bump();
         switch (o.prec) {
@@ -66,8 +70,8 @@ fn parse(p: *P, r: bool, m: u8, stmt: bool) E!I {
                 const value = try rhs(p, r, 1);
                 lhs = if (o.op) |op| try p.add(at, .{ .expr_assign_op = .{ .op = op, .op_token = tok, .lhs = lhs, .rhs = value } }) else try p.add(at, .{ .expr_assign = .{ .lhs = lhs, .rhs = value } });
             },
-            2 => return range(p, at, lhs, tok, r),
-            12 => lhs = try p.add(at, .{ .expr_cast = .{ .value = lhs, .ty = try @import("types.zig").cast(p) } }),
+            range_prec => return range(p, at, lhs, tok, r),
+            cast_prec => lhs = try p.add(at, .{ .expr_cast = .{ .value = lhs, .ty = try @import("types.zig").cast(p) } }),
             else => lhs = try p.add(at, .{ .expr_binary = .{ .op = o.op.?, .op_token = tok, .lhs = lhs, .rhs = try rhs(p, r, o.prec + 1) } }),
         }
     }
@@ -83,7 +87,7 @@ pub fn starts(p: *P, r: bool) bool {
 }
 fn range(p: *P, at: t.Token, start: I, tok: t.Token, r: bool) E!I {
     const closed = p.tokens.tags[@backingInt(tok)] == .dot_dot_eq;
-    const end = if (starts(p, r)) try rhs(p, r, 3) else I.none;
+    const end = if (starts(p, r)) try rhs(p, r, range_prec + 1) else I.none;
     if (closed and end == .none) return p.fail("missing inclusive range end");
     return p.add(at, .{ .expr_range = .{ .start = start, .end = end, .kind = if (closed) .closed else .half_open } });
 }
@@ -104,12 +108,12 @@ fn prefix(p: *P, r: bool) E!I {
             if (raw) _ = p.bump();
             const mutable = p.eat(.kw_mut);
             if (raw and !mutable) _ = try p.expect(.kw_const);
-            return p.add(at, .{ .expr_borrow = .{ .raw = if (!raw) .not else if (mutable) .raw_mut else .raw_const, .mutability = if (mutable) .mut else .not, .value = try rhs(p, r, 13) } });
+            return p.add(at, .{ .expr_borrow = .{ .raw = if (!raw) .not else if (mutable) .raw_mut else .raw_const, .mutability = if (mutable) .mut else .not, .value = try rhs(p, r, cast_prec + 1) } });
         },
         .minus, .bang, .star => {
             const op: t.Unary = if (p.tag() == .minus) .neg else if (p.tag() == .star) .deref else .not;
             _ = p.bump();
-            return p.add(at, .{ .expr_unary = .{ .op = op, .value = try rhs(p, r, 13) } });
+            return p.add(at, .{ .expr_unary = .{ .op = op, .value = try rhs(p, r, cast_prec + 1) } });
         },
         .dot_dot, .dot_dot_eq => return range(p, at, .none, p.bump(), r),
         .l_paren, .l_bracket => return sequence(p),
