@@ -339,7 +339,7 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked
     q.whole(d);
     const h = try a.create(hir.Body);
     h.* = try lower(a, home, d, home.symbols);
-    return .{ .h = h.*, .t = try checkCached(a, ts, q, h, home.options.edition, solved) };
+    return .{ .h = h.*, .t = try checkCached(a, ts, q, h, solved) };
 }
 
 fn text(q: *Worker, ts: ty.Types, t: ty.Term) A.Error!Str {

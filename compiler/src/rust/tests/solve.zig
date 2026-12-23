@@ -186,9 +186,9 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     } else return error.MissingItem;
     const body = try rust.body.lower(a, home, owner, symbols);
     var answers: rust.types.solve.Cache = .{};
-    const out = try rust.body.checkCached(a, ts, &q, &body, in.edition, &answers);
+    const out = try rust.body.checkCached(a, ts, &q, &body, &answers);
     // An answer that another body left in the cache owes what it owed there.
-    if (what == .flow) try std.testing.expectEqualDeep(out.outlives, (try rust.body.checkCached(a, ts, &q, &body, in.edition, &answers)).outlives);
+    if (what == .flow) try std.testing.expectEqualDeep(out.outlives, (try rust.body.checkCached(a, ts, &q, &body, &answers)).outlives);
     // Each definition of a closure has its answer in the body.
     if (out.faults.len == 0) for (db.definitions) |d| if (d.crate == @backingInt(home.options.id) and q.kind(d) == .closure) try q.answer(d);
     const accepted = out.faults.len == 0 and what == .flow and blk: {
@@ -547,6 +547,45 @@ test "rust.body a binding has a known size" {
         .{ "fn f<X:P>(){let y:X::A;}", .unsatisfied_bound },
         .{ "fn f(){let y:[u8];}", .unsatisfied_bound },
         .{ "fn f(x:&dyn D){match *x{y=>{}}}", .unsatisfied_bound },
+        // What a closure takes and gives, and what an expression makes or overwrites.
+        .{ "fn f<X>(x:X){let c=|y:X|y; let s=S(1,2u8); let g:fn(u8,X)->S<X>=S;}", null },
+        .{ "fn f<X:?Sized>(x:&mut S<X>){x.0=1; let c=|y:&X|{};}", null },
+        .{ "fn f(){let c=|y:[u8]|{};}", .unsatisfied_bound },
+        .{ "fn f<X:?Sized>(){let c=|y:X|{};}", .unsatisfied_bound },
+        .{ "fn f(){let g:fn(u8,[u8])->S<[u8]>=S;}", .unsatisfied_bound },
+        .{ "fn f<X:?Sized>(x:&mut X,y:&X){*x=*y;}", .unsatisfied_bound },
+    };
+    var table: Table = .{ .after = decl };
+    inline for (cases) |case| table.row(case[0], case[1]);
+    try table.end();
+}
+
+test "rust.body a receiver is known, an intrinsic has no address, and an assigned pattern looks through nothing" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} struct U; enum O{N,S(u8)} trait Tr{fn foo(&self);fn bar(&self);} impl dyn Tr{fn foo(&self){} fn baz(&self){}}
+        \\ trait M{fn null(&self)->bool{loop{}}} impl<T> M for *const T{} impl<T> M for &T{} fn any<T>()->T{loop{}}
+        \\ #[rustc_intrinsic] fn size<T>()->usize; #[rustc_intrinsic] fn align<T>()->usize;
+    ;
+    // Every verdict is rustc's.
+    const cases = [_]struct { []const u8, ?typed.Code }{
+        .{ "fn f(p:*const u8){let q=p as *const _; let _:*const u8=q; q.null();}", null },
+        .{ "fn f(p:*const u8){(p as *const _).null();}", .type_annotations_needed },
+        .{ "fn f(p:*const u8){let q=p as *const _; q.null(); let _:*const u8=q;}", .type_annotations_needed },
+        .{ "fn f(){let x=&any(); x.null(); let _:&u8=x;}", .type_annotations_needed },
+        .{ "fn f(){let x=&any(); x[1]; let _:&[u8;2]=x;}", .type_annotations_needed },
+        .{ "fn f(x:bool){let g=size::<u8>; g(); let h=if x{g}else{size::<u8>};}", null },
+        .{ "fn f(){let g:fn()->usize=size::<u8>;}", .mismatched_types },
+        .{ "fn f(x:bool){let g=if x{size::<u8>}else{align::<u8>};}", .mismatched_types },
+        .{ "fn f(){let g=size::<u8> as fn()->usize;}", .invalid_cast },
+        .{ "fn f(){let g=size::<u8> as usize;}", .invalid_cast },
+        .{ "fn f(mut x:u8,mut y:u8){(x,y)=(1,2); U=U;}", null },
+        .{ "fn f(mut x:&u8,mut y:&u8){let (a,b)=&(1,2); (x,(y,_))=(a,(b,1));}", null },
+        .{ "fn f(mut x:&u8,mut y:&u8){(x,y)=&(1,2);}", .mismatched_types },
+        .{ "fn f(mut x:&u8){((x,_),_)=(&(1,2),3);}", .mismatched_types },
+        .{ "fn f(o:O){O::N=o;}", .refutable },
+        .{ "fn f(x:&dyn Tr){x.bar();x.baz();}", null },
+        .{ "fn f(x:&dyn Tr){x.foo();}", .ambiguous_method },
+        .{ "fn f(x:&dyn Tr){<dyn Tr>::foo(x);}", .ambiguous_method },
     };
     var table: Table = .{ .after = decl };
     inline for (cases) |case| table.row(case[0], case[1]);
@@ -689,10 +728,48 @@ test "rust.body a path on an open type finds the traits in scope" {
     try of.end();
     // The value of either member is the other one.
     var each: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait P{type X;} trait Q{type Y;} fn b<T:P>(){}" };
-    each.row("fn f<T:P<X=<T as Q>::Y>+Q<Y=<T as P>::X>>(){b::<T::X>();}", error.MethodPredicateOverflow);
+    each.row("fn f<T:P<X=<T as Q>::Y>+Q<Y=<T as P>::X>>(){b::<T::X>();}", .endless_goal);
     each.row("fn f<T:P<X=<T as Q>::Y>+Q<Y=u8>>(x:T::X)->u8{x}", null);
     try each.end();
+    // Each value names another one.
+    var grows: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait P<'a>{type X;} trait M<T>{} fn b<T:P<'static>>(x:T::X){}" };
+    grows.row("fn f<T:for<'a> P<'a,X=for<'b> fn(<T as P<'b>>::X)>>(x:<T as P<'static>>::X){b::<T>(x);}", .endless_goal);
+    try grows.end();
     try table.end();
+}
+
+test "rust.body a closure is no part of its own signature or captures" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A>:FnMut<A>{}" ++
+        " enum O<T>{S(T),N} struct A<T:Fn()>{x:O<T>,b:u8} fn g<F:FnOnce(O<F>)>(_:F){} fn h<F:FnOnce(O<G>),G:FnOnce(u8)>(_:F,_:G){} fn u(x:&u8){}" };
+    table.row("fn f(){g(|_|{});}", .closure_in_itself);
+    table.row("fn f(){h(|_|{},|_|{});}", null);
+    table.row("fn f(){let mut p=A{x:O::N,b:4}; let q=||u(&p.b); p.x=O::S(q);}", null);
+    table.row("fn f(){let mut p=A{x:O::N,b:4}; let r=&p; let q=||{let s=r;}; p.x=O::S(q);}", .mismatched_types);
+    table.row("fn f(){let r=5; let q=||u(&r); let p=A{x:O::S(q),b:4};}", null);
+    try table.end();
+}
+
+test "rust.body a goal that waits for itself has no end" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} struct Z; fn any<T>()->T{loop{}} fn ask<L:Tr<R>,R>(l:L,r:R){}" ++
+        " trait Tr<R>:Sized{type P:Tr<R,P=Self>;} trait In<L:Tr<R>,R>:Tr<R,P=<L::P as Tr<R>>::P>{} impl<L,R> In<L,R> for R where L:Tr<R>,R:Tr<R,P=<L::P as Tr<R>>::P>{} impl<L,R> Tr<R> for L where L:Tr<R>,R:In<L,R>{type P=R;}" };
+    table.row("fn f<X:Tr<Z,P=X>>(x:X){ask::<X,Z>(x,Z)}", null);
+    table.row("fn f(){ask::<_,Z>(1u8,Z)}", .endless_goal);
+    try table.end();
+}
+
+test "rust.body dereferencing ends at the recursion limit" {
+    const after = " #[lang=\"sized\"] trait Sized{} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target; fn deref(&self)->&Self::Target;} struct W<T>(T); impl<T> Deref for W<T>{type Target=W<W<T>>; fn deref(&self)->&W<W<T>>{loop{}}} struct Z; impl Z{fn m(&self){}}";
+    var table: Table = .{ .after = after };
+    table.row("fn f(w:W<u8>){w.none();}", .endless_deref);
+    table.row("fn f(w:W<u8>){w.none;}", .endless_deref);
+    table.row("fn f(w:W<u8>){w();}", .endless_deref);
+    table.row("fn f(w:&W<u8>)->&Z{w}", .endless_deref);
+    try table.end();
+    // As many steps as the limit are allowed.
+    var four: Table = .{ .before = "#![recursion_limit=\"4\"]", .after = after };
+    four.row("fn f(z:&&&&Z){z.m();}", null);
+    four.row("fn f(z:&&&&&Z){z.m();}", .endless_deref);
+    try four.end();
 }
 
 test "rust.body inference learns from every goal that has one answer" {
@@ -1772,6 +1849,11 @@ test "rust.body what follows an expression that never ends need not be const" {
         .{ "const fn f(b:bool)->u8{loop{if b{break} continue; g();} 1}", null },
         .{ "const fn f(b:u8)->u8{match b{1=>return 1,_=>loop{}} g()}", null },
         .{ "const fn f(b:u8)->u8{match b{1=>return 1,_=>{}} g()}", true },
+        // A closure is not const unless it says so.
+        .{ "const fn f()->u8{(||5u8)()}", true },
+        .{ "const fn f()->u8{let g=||5u8;g()}", true },
+        .{ "const fn f(){let g=||5u8;}", null },
+        .{ "fn f()->u8{(||5u8)()}", null },
     };
     for (cases) |case| if (case[1]) |_| t.row(case[0], .not_const) else t.row(case[0], null);
     try t.end();
@@ -2499,5 +2581,5 @@ test "rust.types.solve a refutation that runs out takes steps in proportion to t
 
 test "rust.body a bound without variables that rests on itself is not taken apart" {
     const decl = " #[lang=\"sized\"] trait Sized{} trait T<R>:Sized{type P:T<R,P=Self>;} trait I<L:T<R>,R>:T<R,P=<L::P as T<R>>::P>{} impl<L,R> I<L,R> for R where L:T<R>,R:T<R,P=<L::P as T<R>>::P>{} impl<L,R> T<R> for L where L:T<R>,R:I<L,R>{type P=R;} fn t<L:T<R>,R>(r:L)-><L::P as T<R>>::P{loop{}}";
-    try std.testing.expectEqual(.circular_bound, try check("fn f(){let s:u16=t::<_,u16>(1u8);}" ++ decl));
+    try std.testing.expectEqual(.endless_goal, try check("fn f(){let s:u16=t::<_,u16>(1u8);}" ++ decl));
 }

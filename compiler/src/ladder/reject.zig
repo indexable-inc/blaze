@@ -33,7 +33,7 @@ const Case = struct {
     name: S,
     edition: Edition,
     cfgs: []const S,
-    program: bool = true,
+    program: bool,
     wants: []const Want,
 };
 

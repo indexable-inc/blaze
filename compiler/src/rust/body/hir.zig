@@ -158,7 +158,8 @@ pub const Arm = struct { pat: Pat, guard: Opt(Expr), body: Expr };
 pub const FieldInit = struct { name: ids.Symbol, value: Expr };
 
 pub const Stmt = union(enum) {
-    let: struct { pat: Pat, ty: Opt(TyNode), init: Opt(Expr), else_: Opt(Expr) },
+    /// `assigned` for `(a, b) = ..`, whose pattern looks through no reference.
+    let: struct { pat: Pat, ty: Opt(TyNode), init: Opt(Expr), else_: Opt(Expr), assigned: bool = false },
     /// With `;`. A block-like expression without one must be `()`.
     expr: struct { value: Expr, semi: bool },
     item: Def,

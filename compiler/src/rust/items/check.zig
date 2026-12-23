@@ -232,7 +232,12 @@ fn checkImpl(q: anytype, d: Def) Error!void {
             continue;
         };
         if (q.kind(member) != q.kind(decl)) return q.fail(member, if (q.kind(member) == .assoc_fn) "E0324" else "E0323");
-        if (q.kind(member) == .assoc_fn) try methods.check(q, member, decl, args, &projections);
+        switch (q.kind(member)) {
+            .assoc_fn => try methods.check(q, member, decl, args, &projections),
+            .assoc_type => try methods.checkType(q, member, decl, args, &projections),
+            .assoc_const => try methods.checkConst(q, member, decl, args, &projections),
+            else => {},
+        }
     }
     for (trait.items) |decl| _ = members.remove(Member.key(q, decl));
     var rest = members.valueIterator();
@@ -290,10 +295,13 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
             const sized = @import("sizes.zig").check(q, d);
             try unused.data(q, d);
             try sized;
+            if (q.kind(d) == .enum_) try @import("discriminants.zig").check(q, d, try q.adt(d));
         },
         .type_alias => try unused.alias(q, d),
+        // A block without functions names a convention as well.
+        .foreign_mod => _ = try @import("signature.zig").convention(q, d, true, q.node(d).item_foreign_mod.abi),
         else => {},
     }
     try @import("wf.zig").check(q, d);
-    if (@import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err)) |r| return q.report(d, r.state, r.text);
+    @import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err);
 }

@@ -34,7 +34,7 @@ test "rust.body source patterns bind borrowed payloads, records and slice prefix
         if (q.kind(d) != .fn_) continue;
         errdefer std.debug.print("pattern fixture function {d}\n", .{checked});
         const b = try @import("../../body/lower/mod.zig").lower(a, &names, d, symbols);
-        const result = try @import("../../body/check/mod.zig").check(a, ts, &q, &b, .rust2024);
+        const result = try @import("../../body/check/mod.zig").check(a, ts, &q, &b);
         try t.expectEqual(0, result.faults.len);
         checked += 1;
     }

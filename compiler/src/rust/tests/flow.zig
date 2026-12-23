@@ -1045,6 +1045,53 @@ test "rust.flow a closure that indexes a captured slice reads its length from th
 }
 
 // Every row was run through rustc, with `Copy` for `C` and impls of `Clone`.
+test "rust.flow a reference to a field of a packed type needs an alignment that the packing keeps" {
+    const st = " #[repr(packed)] struct P<T:C,const N:usize>{a:u8,b:u32,c:[u8;4],d:T,e:[u8;N],g:(),h:[u32;0],i:&'static u32} #[repr(packed(2))] struct Q{a:u16,b:u32,c:(u8,u16)} struct In{p:Q} #[repr(packed)] struct Sl{s:[u8]} #[repr(packed)] struct Wi{s:[u16]}";
+    // Every verdict is rustc's.
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T:C,const N:usize>(p:&P<T,N>){&p.a; &p.c; &p.g; &*p.i; &p;}" ++ st, 0 },
+        .{ "fn f<T:C,const N:usize>(p:&P<T,N>){&p.b;}" ++ st, 793 },
+        .{ "fn f<T:C,const N:usize>(p:&P<T,N>){&p.d;}" ++ st, 793 },
+        .{ "fn f<T:C,const N:usize>(p:&P<T,N>){&p.e;}" ++ st, 793 },
+        .{ "fn f<T:C,const N:usize>(p:&P<T,N>){&p.h;}" ++ st, 793 },
+        .{ "fn f(q:&Q){&q.a; &q.c;}" ++ st, 0 },
+        .{ "fn f(q:&mut Q){&mut q.b;}" ++ st, 793 },
+        .{ "fn f(q:&In){&q.p.b;}" ++ st, 793 },
+        .{ "fn f(q:&In){&q.p; &q.p.a;}" ++ st, 0 },
+        .{ "fn f(q:&Sl){&q.s;}" ++ st, 0 },
+        .{ "fn f(q:&Wi){&q.s;}" ++ st, 793 },
+        .{ "fn f(q:&Q)->*const u32{&raw const q.b}" ++ st, 0 },
+        .{ "fn f(q:&Q){let Q{b,..}=q;}" ++ st, 793 },
+        .{ "fn f(q:&mut Q){let Q{b,..}=*q; q.b=b; match q.b{1=>{},_=>{}}}" ++ st, 0 },
+        .{ "fn f(q:Q){let c=||{let x=q.b;};}" ++ st, 0 },
+        .{ "fn f(q:Q){let c=||{let x=&q.b;};}" ++ st, 793 },
+    });
+}
+
+test "rust.flow a transmute has two types of one size whatever the parameters are" {
+    const st = " #[rustc_intrinsic] unsafe fn transmute<A,B>(a:A)->B; struct W<T>(T); struct Dy<T:?S>(u8,T); enum O<T>{N,S(T)} trait Tr{type A;}";
+    // Every verdict is rustc's.
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(x:T)->T{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<T>(x:T)->W<T>{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f<T>(x:*const T)->usize{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<T:?S>(x:*const T)->usize{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f<T:?S>(x:*const T)->*const W<u8>{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f<T:?S>(x:&T)->*const T{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<'a,T:?S>(x:&'a T)->&'a Dy<T>{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<T>(x:O<&T>)->usize{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<'a,T:?S>(x:O<&'a T>)->&'a T{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<T:Tr>(x:T::A)->T::A{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<T:Tr>(x:&T::A)->usize{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f<const N:usize>(x:[u8;N])->[i8;N]{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f(x:u32)->[u8;4]{unsafe{transmute(x)}}" ++ st, 0 },
+        .{ "fn f(x:u32)->u64{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f<T>(x:T)->u8{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f<T>(x:(T,T))->[T;2]{unsafe{transmute(x)}}" ++ st, 512 },
+        .{ "fn f(x:fn())->usize{unsafe{transmute(x)}}" ++ st, 0 },
+    });
+}
+
 test "rust.flow a copy needs the lifetimes that its impl of Copy asks for" {
     const st = " struct Y<'a>(&'a i32); impl C for Y<'static>{}";
     const nr = " struct N<'a,K>(&'a K); impl<'a,K:'a> C for N<'a,K>{}";
@@ -2743,7 +2790,7 @@ fn loweredAs(name: []const u8, edition: @import("../ids.zig").Edition, part: flo
         if (q.kind(child) == .assoc_fn) break child;
     } else return error.MissingMethod else item;
     const h = try rust.body.lower(a, names, owner, symbols);
-    const checked = try rust.body.check(a, ts, &q, &h, edition);
+    const checked = try rust.body.check(a, ts, &q, &h);
     if (checked.faults.len != 0) {
         std.debug.print("the body check refused it: {t}\n", .{checked.faults[0].code});
         return error.BodyFault;

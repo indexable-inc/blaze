@@ -434,6 +434,30 @@ fn objectBindings(q: anytype, d: Def, tr: paths.TraitRef, regions: u32, listed: 
     }
 }
 
+/// An object type says the value of each associated type that a caller could name: no impl is there to ask.
+fn objectValues(q: anytype, d: Def, tr: paths.TraitRef, said: []const ty.Arg) Error!void {
+    if (q.kind(tr.def) != .trait) return;
+    const fold = @import("../types/fold.zig");
+    next: for (try q.valueless(tr.def)) |open| {
+        const want = q.types.get(try erased(q, d, fold.substErase(q.types, open, tr.args))).alias;
+        for (said) |x| switch (q.types.get(x.term())) {
+            .exists_projection => |v| if (v.def == want.def) {
+                const args = q.types.items(try erased(q, d, fold.erase(q.types, v.args)));
+                if (std.mem.eql(ty.Arg, args, q.types.items(want.args)[1..])) continue :next;
+            },
+            else => {},
+        };
+        return q.fail(d, "E0191");
+    }
+}
+
+fn erased(q: anytype, d: Def, t: anyerror!Term) Error!Term {
+    return t catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => q.fail(d, "object supertrait substitution"),
+    };
+}
+
 fn unbound(q: anytype, t: Term, regions: u32) !Term {
     const args = try q.a.alloc(ty.Arg, regions);
     @memset(args, .of(.region, .re_static));
@@ -507,6 +531,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
         try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_auto = .{ .trait = tr } })));
     }
     if (out.items.len == 0) return q.fail(d, "E0224");
+    if (principal) |tr| try objectValues(q, d, tr, out.items);
     // A lifetime the trait asks of every implementor wins over the enclosing type's.
     const bound = if (explicit == null) if (principal) |tr| try objectDefault(q, d, tr, regions) else null else null;
     // The object's own binder encloses its lifetime too. A body infers what it leaves out.
