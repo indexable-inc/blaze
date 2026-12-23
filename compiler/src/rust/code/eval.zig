@@ -570,6 +570,32 @@ pub const Frame = struct {
     pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
         if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
     }
+    fn assignArray(self: *Frame, dst: Slot, elem: ty.Ty, operands: graph.Range) anyerror!void {
+        const arr = try self.array(dst.t);
+        if (!try interchangeable(self.ts, elem, arr.elem)) return error.InvalidArrayElement;
+        const fields = try range(graph.Operand, self.body.operands, operands);
+        if (fields.len != arr.len) return error.InvalidArrayLength;
+        try self.charge(arr.shape.size);
+        if (self.ts.tag(arr.elem) != .prim) {
+            const types = try self.a.alloc(ty.Ty, fields.len);
+            defer self.a.free(types);
+            const offsets = try self.a.alloc(u64, fields.len);
+            defer self.a.free(offsets);
+            for (types, offsets, 0..) |*t, *off, i| {
+                t.* = arr.elem;
+                off.* = i * arr.stride;
+            }
+            return records.evalFields(self, dst, operands, types, offsets);
+        }
+        // A later operand may read the first destination element.
+        try self.elements.resize(self.a, fields.len);
+        for (fields, self.elements.items) |op, *bits| {
+            const val = try self.operand(op);
+            if (!try interchangeable(self.ts, val.t, arr.elem)) return error.InvalidArrayElement;
+            bits.* = val.bits;
+        }
+        for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(self.mem, dst, i), bits);
+    }
     pub fn assign(self: *Frame, dst: Slot, rv: graph.Rvalue) anyerror!void {
         switch (rv) {
             .use => |op| switch (op) {
@@ -722,35 +748,11 @@ pub const Frame = struct {
             },
             .thread_local => |def| try self.loaded.threadAddressEval(self, dst, def),
             .discriminant => |src| try self.write(dst, try enums.evalDiscriminant(self, try self.place(src))),
-            .aggregate => |ag| {
-                if (ag.kind == .tuple) return records.evalTuple(self, dst, ag.fields);
-                if (ag.kind == .adt or ag.kind == .closure or ag.kind == .coroutine) return records.evalAggregate(self, dst, ag);
-                if (ag.kind == .raw_ptr) return slices.evalRaw(self, dst, ag);
-                if (ag.kind != .array) return error.GapAggregate;
-                const arr = try self.array(dst.t);
-                if (!try interchangeable(self.ts, ag.kind.array, arr.elem)) return error.InvalidArrayElement;
-                const fields = try range(graph.Operand, self.body.operands, ag.fields);
-                if (fields.len != arr.len) return error.InvalidArrayLength;
-                try self.charge(arr.shape.size);
-                if (self.ts.tag(arr.elem) != .prim) {
-                    const types = try self.a.alloc(ty.Ty, fields.len);
-                    defer self.a.free(types);
-                    const offsets = try self.a.alloc(u64, fields.len);
-                    defer self.a.free(offsets);
-                    for (types, offsets, 0..) |*t, *off, i| {
-                        t.* = arr.elem;
-                        off.* = i * arr.stride;
-                    }
-                    return records.evalFields(self, dst, ag.fields, types, offsets);
-                }
-                // A later operand may read the first destination element.
-                try self.elements.resize(self.a, fields.len);
-                for (fields, self.elements.items) |op, *bits| {
-                    const val = try self.operand(op);
-                    if (!try interchangeable(self.ts, val.t, arr.elem)) return error.InvalidArrayElement;
-                    bits.* = val.bits;
-                }
-                for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(self.mem, dst, i), bits);
+            .aggregate => |ag| switch (ag.kind) {
+                .tuple => try records.evalTuple(self, dst, ag.fields),
+                .adt, .closure, .coroutine => try records.evalAggregate(self, dst, ag),
+                .raw_ptr => try slices.evalRaw(self, dst, ag),
+                .array => |elem| try self.assignArray(dst, elem, ag.fields),
             },
             .runtime_check => |kind| {
                 if (dst.t != ty.Ty.bool) return error.InvalidCheckType;
