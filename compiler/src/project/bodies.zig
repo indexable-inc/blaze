@@ -1086,7 +1086,7 @@ test "rust.portable losing law evidence leaves the checked body reusable" {
         const d = for (own.children(own.table.root)) |child| {
             if (q.kind(child) == .fn_) break child;
         } else return error.MissingItem;
-        if (step == 2) p.db.records[d.crate][@backingInt(Part.contracts)] = null;
+        if (step == 2) b.records[d.crate][@backingInt(Part.contracts)] = null;
         const evidence = (try law(&q, d)) orelse return error.MissingEvidence;
         try t.expectEqualStrings("identity(7)", evidence.broken);
         const at = p.db.position(d);
