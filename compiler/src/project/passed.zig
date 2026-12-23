@@ -132,6 +132,8 @@ pub fn ready(a: A, io: Io, programs: []const S) !bool {
 
 /// Null where every test runs and nobody keeps what passed.
 pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.Environ.Map, rerun: bool, package: S) !?Plan {
+    // `outside` cannot name that system's version, and no footprint was tried against its functions: every test runs.
+    if (builtin.os.tag == .windows) return null;
     const filter = try Filter.of(a, args) orelse return null;
     // One thread for all tests has one copy of each thread-local for all of them.
     // With a backtrace the text of an error has the names and places of functions.
@@ -170,10 +172,8 @@ fn outside(a: A, io: Io, env: *const std.process.Environ.Map) ![16]u8 {
     h.update(@import("sources").version);
     h.update(std.mem.asBytes(&(try Io.Dir.cwd().statFile(io, own, .{})).size));
     h.update(std.mem.asBytes(&(try Io.Dir.cwd().statFile(io, own, .{})).mtime.nanoseconds));
-    if (builtin.os.tag != .windows) {
-        const u = std.posix.uname();
-        inline for (.{ "sysname", "release", "version", "machine" }) |name| h.update(std.mem.sliceTo(&@field(u, name), 0));
-    }
+    const u = std.posix.uname();
+    inline for (.{ "sysname", "release", "version", "machine" }) |name| h.update(std.mem.sliceTo(&@field(u, name), 0));
     const cpu = @import("builtin").cpu;
     h.update(cpu.model.name);
     h.update(std.mem.asBytes(&@as(u64, std.Thread.getCpuCount() catch 0)));
@@ -203,7 +203,8 @@ pub fn tell(a: A, io: Io, program: S, selection: ?Plan, folder: S, retries: *con
     const r = if (selection) |p| p.record else try read(a, io, program);
     if (!std.meta.eql(r.program, try stamp(io, program))) return error.MissingTestFootprint;
     var out: std.ArrayList(u8) = .empty;
-    for (r.tests) |t| if (t.fixed) try out.print(a, "{s}\n", .{t.path});
+    // The std of Windows gives a test no world of its own.
+    if (builtin.os.tag != .windows) for (r.tests) |t| if (t.fixed) try out.print(a, "{s}\n", .{t.path});
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ folder, "fixed" }), .data = out.items });
     out.clearRetainingCapacity();
     // A wait on shared memory (e.g. a static OnceLock) can otherwise need
@@ -313,23 +314,41 @@ pub fn learn(a: A, io: Io, program: S, p: *const Plan, folder: S) !void {
     try write(a, io, program, r);
 }
 
+test "rust.reuse a test program has a plan of what to leave out, but on Windows every test runs" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "program", .data = "x" });
+    const file = try tmp.dir.realPathFileAlloc(t.io, "program", a);
+    try note(a, t.io, file, &.{});
+    const env: std.process.Environ.Map = .init(a);
+    const all = builtin.os.tag == .windows or try std.Thread.getCpuCount() == 1;
+    try t.expectEqual(all, try plan(a, t.io, file, &.{}, &env, false, ".") == null);
+}
+
 // Serialize identical harnesses. A fresh directory beside the executable keeps
 // temp_dir stable, including across filtered runs and changes in test order.
 pub fn lock(a: A, io: Io, file: S) !Io.File {
     return Io.Dir.cwd().createFile(io, try std.mem.concat(a, u8, &.{ file, ".lock" }), .{ .truncate = false, .lock = .exclusive });
 }
 
+/// Windows gives a folder the rights of the one that it is in.
+const private: Io.File.Permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
+
 pub fn room(a: A, io: Io, file: S) !S {
     const cwd = Io.Dir.cwd();
     const folder = try std.mem.concat(a, u8, &.{ file, ".world" });
-    cwd.createDir(io, folder, .fromMode(0o700)) catch |err| {
+    cwd.createDir(io, folder, private) catch |err| {
         if (err != error.PathAlreadyExists) return err;
         // Preserve any interrupted run, never adopt its inputs or temp files.
         var suffix: [16]u8 = undefined;
         io.random(&suffix);
         const stale = try std.fmt.allocPrint(a, "{s}.{s}", .{ folder, std.fmt.bytesToHex(suffix, .lower) });
         try cwd.rename(folder, cwd, stale, io);
-        try cwd.createDir(io, folder, .fromMode(0o700));
+        try cwd.createDir(io, folder, private);
     };
     return folder;
 }
