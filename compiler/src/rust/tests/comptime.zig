@@ -196,3 +196,26 @@ test "rust.ext_types a member loop cannot hide an impl that its scope replaces" 
         try std.testing.expectEqualStrings(case[0], got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len]);
     }
 }
+
+test "rust.ext_comptime where const selects only true instances" {
+    const pre = "#![feature(blaze_comptime)]\n" ++ mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
+        \\struct Key<const B: bool>;
+        \\trait Allowed {}
+        \\const fn allowed<const B: bool>() -> bool { B }
+        \\impl<const B: bool> Allowed for Key<B> where const { allowed::<B>() } {}
+        \\fn require<T: Allowed>() -> i32 { 7 }
+    ;
+    for ([_][]const u8{ "true", "false" }, 0..) |arg, i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{ pre, entry, "{ require::<Key<", arg, ">>() }" });
+        var out: mono.Product = .{};
+        if (rust.compile.singleEdition(a, src, null, &out, .blaze)) |_| {
+            try std.testing.expectEqual(0, i);
+        } else |err| {
+            if (i == 0) return err;
+            try std.testing.expect(std.mem.startsWith(u8, out.fault orelse @errorName(err), "unsatisfied_bound"));
+        }
+    }
+}

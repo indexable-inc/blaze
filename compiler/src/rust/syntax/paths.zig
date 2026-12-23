@@ -307,7 +307,11 @@ pub fn whereClause(p: *P) E!t.List {
         const tag = p.tag();
         if (tag == .eq or tag == .l_brace or tag == .semi or tag == .eof or tag == .slash or atUsing(p)) break;
         const at = p.at();
-        if (p.eat(.lifetime)) {
+        if (tag == .kw_const and p.tokens.editionAt(p.pos).isBlaze()) {
+            _ = p.bump();
+            const value = try @import("stmts.zig").block(p, .plain, .none);
+            try p.push(try p.add(at, .{ .where_const = .{ .value = value } }));
+        } else if (p.eat(.lifetime)) {
             _ = try p.expect(.colon);
             try p.push(try p.add(at, .{ .where_outlives = .{ .lifetime = at, .bounds = try outlives(p) } }));
         } else {

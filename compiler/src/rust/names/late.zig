@@ -745,6 +745,7 @@ pub const Walk = struct {
                 try w.visit(p.ty);
                 try w.many(p.bounds);
             },
+            .where_const => |p| try w.constant(p.value, .condition),
             .where_outlives => |p| {
                 try w.lifetime(p.lifetime);
                 try w.many(p.bounds);
