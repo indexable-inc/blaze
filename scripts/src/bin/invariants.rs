@@ -60,7 +60,7 @@ The claims (docs/plan/design/claims.md): every promise of a doc comment and how 
                                                   `Unverified: why`; none: neither
     `#[blaze::nopanic]` (`noalloc`, `nonblocking`, `pure`)   checked; `trusted = "why"`: unverified
     a `# Safety` section                          obligation (the caller's)
-    a `.spec.proof` theorem of tools/lean/theorems.json  a contract, proved
+    a `.spec.proof` theorem of tools/lean/theorems.json  a contract proved on the checked-in model
 
 A claim's id is `<crate>::<item>#<n>`. Its level: an evidence pointer to a Lean theorem that
 tools/lean/theorems.json names is proved; one to a test takes the test's file's level, as a statement
@@ -503,7 +503,7 @@ fn scan_claims(p: &Patterns, path: &str, text: &str) -> (Vec<Claim>, Vec<String>
 }
 
 /// The theorems of tools/lean/theorems.json by name, and each contract proof (`<path>.spec.proof`) as
-/// a claim, proved.
+/// a claim proved on the Lean model. The gate does not compare that model with current Rust.
 fn theorems(root: &Path) -> (BTreeSet<String>, Vec<Claim>) {
     const FILE: &str = "tools/lean/theorems.json";
     let Some(text) = read_text(&root.join(FILE)) else { fail(SCRIPT, &format!("{FILE} is not readable")) };
