@@ -2,7 +2,7 @@
 
 ## Today
 
-The [profile tables](src/pgo.rs) can rank hot bodies.
+The [profile tables](src/pgo.bl) can rank hot bodies.
 The native compiler still needs to connect those choices to code generation.
 
 ## Which code to compile

@@ -20,7 +20,7 @@ fn embedded(a: A, path: S) !S {
         if (std.mem.cutPrefix(u8, path, "blaze-" ++ name ++ "/src/")) |relative| {
             for (@field(sources, name)) |file| {
                 if (!std.mem.eql(u8, relative, file.name)) continue;
-                if (std.mem.eql(u8, name, "rows") and std.mem.eql(u8, relative, "lib.rs"))
+                if (std.mem.eql(u8, name, "rows") and std.mem.eql(u8, relative, "lib.bl"))
                     return std.mem.concat(a, u8, &.{ file.text, "\npub mod project;\n" });
                 return file.text;
             }
@@ -37,6 +37,7 @@ pub const Fault = struct {
     end: ?u32 = null,
     related: ?u32 = null,
     open_type: bool = false,
+    /// The answer can still be shown, by a borrow that ends with the cell.
     temporary: bool = false,
 };
 
@@ -63,7 +64,11 @@ fn diagnostics(a: A, root: *const names.Crate, lines: report.Lines) ![]const Fau
             .message = text.written(),
             .code = if (report.diagnosticCode(f)) |code| try std.fmt.allocPrint(a, "E{d:0>4}", .{code}) else null,
             .open_type = open,
-            .temporary = f.cause == .flow and f.cause.flow == .temporary,
+            .temporary = switch (f.cause) {
+                .flow => |code| code == .temporary,
+                .typed => |code| code == .unmarked_keep,
+                else => false,
+            },
         };
         if (try locate(root, f.at)) |spot| {
             fault.start = spot.offset;
@@ -182,7 +187,7 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
                 .libraries = try front.preludes(imports),
                 .deps = imports,
                 .name = "blaze_" ++ name,
-                .file = "blaze-" ++ name ++ (if (sampling) "/src/live.rs" else "/src/lib.rs"),
+                .file = "blaze-" ++ name ++ (if (sampling) "/src/live.bl" else "/src/lib.bl"),
                 .read = embedded,
                 .edition = if (sampling) .blaze2027 else .rust2024,
                 .cfg = config,

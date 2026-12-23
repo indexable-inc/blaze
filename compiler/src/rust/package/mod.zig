@@ -14,6 +14,7 @@ const ws = @import("workspace.zig");
 const index = @import("index.zig");
 const solver = @import("solve.zig");
 const project = @import("project.zig");
+const no_script = @import("no_script.zig");
 pub const updateLock = project.updateLock;
 pub const Project = project.Project;
 pub const locateProject = project.locate;
@@ -55,6 +56,7 @@ pub const Cache = struct {
     together: ?*const m.Together = null,
     /// What `error.VersionConflict` or `error.UnknownFeature` is about.
     clash: S = "",
+    script_refusal: ?no_script.Refusal = null,
     note: S = "",
     /// Read Cargo.toml also where a project.bl is around it.
     cargo: bool = false,
@@ -96,6 +98,7 @@ pub const Cache = struct {
         if (c.sources.get(dir)) |p| return p;
         const key = try c.a.dupe(u8, dir);
         const p = try ws.single(c.a, c.io, key);
+        try no_script.check(c, p.dir, p.edition, p.targets);
         try c.sources.put(c.a, key, p);
         return p;
     }
@@ -103,6 +106,7 @@ pub const Cache = struct {
         if (c.sources.get(dir)) |pkg| return pkg;
         const key = try c.a.dupe(u8, dir);
         const p = try published(c.a, try ws.single(c.a, c.io, key));
+        try no_script.check(c, p.dir, p.edition, p.targets);
         try c.sources.put(c.a, key, p);
         return p;
     }
@@ -189,6 +193,7 @@ pub fn chosenDirs(a: A, c: *Cache, dir: S) ![]const S {
 fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
     const w = if (opts.single_package) try ws.readSelected(a, c.io, dir, .single) else try readWorkspace(a, c, dir);
+    for (w.roots) |p| try no_script.check(c, p.dir, p.edition, p.targets);
     const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .together = c.together, .opts = opts, .cutoff = c.until, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
     c.clash = "";
     if (w.profile.len != 0) for (nodes) |*n| {
@@ -215,6 +220,7 @@ pub fn snapshot(a: A, c: *Cache, dir: S, opts: Options) !Graph {
 }
 
 pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
+    c.script_refusal = null;
     c.note = "";
     c.project_root = null;
     c.clash = "";

@@ -143,7 +143,7 @@ fn parameter(q: anytype, d: Def, c: *Context, param: tree.Index, i: usize, has_s
         },
         .param => |p| blk: {
             if (p.ty == .none) return q.fail(d, "inferred closure parameter");
-            if (native and modes.through(p.mode, tr, p.ty, modes.at(q.db.crates[d.crate], q.bufferOf(d)))) {
+            if (native and modes.through(p.mode, tr, p.ty, modes.at(q.fact(d, .shell), q.bufferOf(d)))) {
                 break :blk try lower.reference(q, d, c, p.ty, .none, if (p.mode == .change) .mut else .not);
             }
             break :blk try lower.lower(q, d, c, p.ty);
@@ -286,6 +286,12 @@ pub fn held(q: anytype, d: Def) Error!ty.List {
 /// The record of a closure, or of the coroutine that an `async fn` makes, which is known by that function.
 fn closure(q: anytype, d: Def) Error!Closure {
     return record(q, d, try q.closures(try maker(q, d)));
+}
+
+/// Whether the checked body still has the closure. A text that borrows its holes is lowered without the one it was read with.
+pub fn made(q: anytype, d: Def) Error!bool {
+    for (try q.closures(try maker(q, d))) |x| if (x.def == d) return true;
+    return false;
 }
 
 /// Whose body makes the closure.

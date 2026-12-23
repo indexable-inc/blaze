@@ -1,6 +1,6 @@
 [package]
 name = "blaze-std"
-description = "bstd, blaze's own capability-based standard library (packages/bstd/std.md): one Io over blaze-core's drivers and its simulation, capabilities made only from it or by narrowing, a task context (Cx) with a deadline, cancellation, a span and a frame, and memory from named allocators; and the facade over blaze's piece crates (mem, vec, boxed, rows, soa, text, bits, paths, bytes, map, set, id, sync, cell, sort, digest, record, report, quic, http, test)"
+description = "Standard library facade over Blaze packages and the capability runtime"
 publish = false
 
 version.workspace = true
@@ -10,25 +10,27 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[package.metadata.blaze]
+call-grant = "grant::Grant"
+call-context = "Cx"
+
 [lib]
 name = "bstd"
 doctest = false
 
-[[example]]
-name = "git_prompt"
-required-features = ["git"]
-
 [dependencies]
+blaze-actors.workspace = true
 blaze-alloc_stacks.workspace = true
 blaze-archive.workspace = true
 blaze-assert.workspace = true
-blaze-atomics.workspace = true
 blaze-autodiff.workspace = true
 blaze-automaton.workspace = true
+blaze-block.workspace = true
+blaze-boot.workspace = true
 blaze-budget.workspace = true
 blaze-cell.workspace = true
 blaze-cidr.workspace = true
-blaze-cli.workspace = true
+blaze-cli-output.workspace = true
 blaze-cookie.workspace = true
 blaze-cpu.workspace = true
 blaze-cron.workspace = true
@@ -40,15 +42,18 @@ blaze-dns.workspace = true
 blaze-dotenv.workspace = true
 blaze-enum_int.workspace = true
 blaze-error.workspace = true
+blaze-eval.workspace = true
 blaze-flat.workspace = true
 blaze-frame.workspace = true
-blaze-freeze.workspace = true
+blaze-git-status = { workspace = true, optional = true }
+blaze-glob-dir.workspace = true
 blaze-graphql.workspace = true
 blaze-hw.workspace = true
 blaze-image = { workspace = true, optional = true }
 blaze-iter.workspace = true
 blaze-jwt.workspace = true
 blaze-keyof.workspace = true
+blaze-kv.workspace = true
 blaze-locale.workspace = true
 blaze-logical_table.workspace = true
 blaze-lz4.workspace = true
@@ -62,24 +67,27 @@ blaze-order.workspace = true
 blaze-otp.workspace = true
 blaze-ownership.workspace = true
 blaze-pattern_domain.workspace = true
+blaze-prelude.workspace = true
+blaze-program.workspace = true
 blaze-query.workspace = true
 blaze-rate.workspace = true
-blaze-reach.workspace = true
 blaze-reflect.workspace = true
 blaze-replay_trace.workspace = true
 blaze-router.workspace = true
-blaze-safety.workspace = true
+blaze-runtime.workspace = true
 blaze-secret.workspace = true
 blaze-snappy.workspace = true
 blaze-soa_reflect.workspace = true
 blaze-sse.workspace = true
+blaze-storage.workspace = true
 blaze-strx.workspace = true
 blaze-template.workspace = true
 blaze-terminal.workspace = true
 blaze-test_kit = { workspace = true, optional = true }
 blaze-time.workspace = true
 blaze-uuid.workspace = true
-blaze-video = { workspace = true, optional = true }
+blaze-vfs.workspace = true
+blaze-video-encoder = { workspace = true, optional = true }
 blaze-watch.workspace = true
 blaze-wire.workspace = true
 blaze-ws.workspace = true
@@ -87,19 +95,8 @@ blaze-yaml.workspace = true
 blaze-zip.workspace = true
 
 blaze-core.workspace = true
-blaze-paths.workspace = true
 blaze-machine.workspace = true
-blaze-mem.workspace = true
-# D169's meter: every effect counted by kind where it is stamped, its time where `Io::call`
-# waits for it (io/fast.rs, io.rs).
-blaze-meter.workspace = true
-blaze-rng.workspace = true
-# D177's hermetic run (procs/hermetic): its roots, mounts and checked read list. blaze-roots sits
-# on blaze-own and blaze-blake3 alone, neither of which depends on bstd.
-blaze-roots.workspace = true
-# The facade (lib.rs, "Batteries"): each re-exported under bstd's names, none depending on bstd.
 blaze-algebra = { workspace = true, optional = true }
-blaze-alloc-count = { workspace = true, optional = true }
 blaze-bytes.workspace = true
 blaze-format.workspace = true
 blaze-hash.workspace = true
@@ -107,34 +104,24 @@ blaze-hash.workspace = true
 blaze-hashcons = { workspace = true, optional = true }
 # The sans-IO cores only: its `tokio` feature (the drivers) stays off. Behind `net`.
 blaze-http = { workspace = true, optional = true }
-# HTTP/1.1's request writer and response parser (`requests::Http::over`). Behind `net`.
+# HTTP/1.1's request writer and response parser (`http::h1`). Behind `net`.
 blaze-h1 = { workspace = true, optional = true }
 # `url` and `net::HostPort`: checked addresses, their one home.
 blaze-url.workspace = true
-# blaze's test engine, for `#[bstd::test]`'s DRAWN parameters (D109). Behind `sim-draws`, which a
-# crate turns on in its [dev-dependencies]: a build without tests never compiles it.
-blaze-sim = { workspace = true, optional = true }
 blaze-ids.workspace = true
-# The run spec (`spec`): a strict data model, and JSON with sorted keys.
 blaze-data.workspace = true
 blaze-json.workspace = true
-# The hosted wire's escape (`guest::codec`): deterministic CBOR, the tree's strict format.
 blaze-cbor.workspace = true
-# `sync`'s new primitives and `par`: Vec, VecDeque, Box, Arc with an allocator always named.
 blaze-own.workspace = true
 blaze-pool.workspace = true
 # `id::Table`, `bits::ChunkedBitSet`, `vec::InlineVec` and the rest of the forms (D120). blaze-kit
 # sits on blaze-own, blaze-hash, blaze-int and blaze-leb128 alone, none of which depends on bstd.
 blaze-kit.workspace = true
-# `out::Held` is a `blaze_text::Put`: `Out::line_with` takes a chain of typed writers.
 blaze-text.workspace = true
 blaze-phf.workspace = true
 blaze-radix.workspace = true
-blaze-reclaim.workspace = true
 blaze-regex.workspace = true
 blaze-report.workspace = true
-blaze-sha256.workspace = true
-blaze-spin.workspace = true
 # Pure `#![no_std]` leaf battery crates re-exported under `bstd::*` (zero third-party deps):
 # `bstd::base64`, `bstd::toml`, `bstd::semver`, `bstd::tar`, `bstd::search`, `bstd::bitflags`,
 # `bstd::tab`, `bstd::crypto::ed25519`, `bstd::crypto::pqc`, `bstd::digest::sha512`, `bstd::digest::sha3_256`,
@@ -150,7 +137,6 @@ blaze-bitflags.workspace = true
 blaze-columns.workspace = true
 blaze-deflate.workspace = true
 blaze-ecs = { workspace = true, optional = true }
-blaze-glob.workspace = true
 blaze-h2 = { workspace = true, optional = true }
 blaze-int.workspace = true
 blaze-math.workspace = true
@@ -163,8 +149,6 @@ blaze-tar.workspace = true
 blaze-toml.workspace = true
 blaze-unicode.workspace = true
 blaze-units = { workspace = true, optional = true }
-# bstd::git: sans-IO Starship-class Git prompt and status core driven over bstd::fs.
-blaze-git = { workspace = true, optional = true }
 # bstd::cad: pure `#![no_std]` sans-IO implicit/mesh CAD, PBR, 3D-print DFM, and garment cloth stack.
 blaze-cad = { workspace = true, optional = true }
 blaze-cad-cloth = { workspace = true, optional = true }
@@ -175,22 +159,13 @@ blaze-cad-picture = { workspace = true, optional = true }
 blaze-cad-print = { workspace = true, optional = true }
 blaze-pbr = { workspace = true, optional = true }
 
-# The runtime's own system calls and pure kernel ABI layouts (`blaze-sys`: zero deps, core-only).
-blaze-sys.workspace = true
-
-[target.'cfg(blaze_check)'.dependencies]
-blaze-check.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-blaze-video-toolbox = { path = "../video-toolbox", optional = true }
-
 [features]
 # Keep the full facade for applications and implicit bstd. Compiler hosts use
 # default-features = false to omit batteries only exposed by re-export.
 default = ["batteries"]
 batteries = [
     "dep:blaze-algebra",
-    "dep:blaze-alloc-count",
+    "blaze-runtime/batteries",
     "dep:blaze-arrow-ipc",
     "dep:blaze-ecs",
     "dep:blaze-h2",
@@ -202,17 +177,18 @@ batteries = [
 # rustls, ring, quinn-proto and the rest. blaze-cli builds none of it (it takes `requests`
 # alone, below). `net::Net` itself is
 # blaze-core's effects and needs no feature.
-net = ["requests", "dep:blaze-http", "blaze-http/h3"]
+net = ["requests", "dep:blaze-h1", "dep:blaze-http", "blaze-http/h3"]
 # `bstd::requests` (`Http`) alone: blaze-h1's sans-IO HTTP/1.1 core driven over `Net`, with no
 # TLS stack and none of blaze-http. blaze-cli's shared-cache origin turns on this one.
-requests = ["dep:blaze-h1"]
+requests = ["blaze-runtime/requests", "blaze-prelude/requests"]
 # `#[bstd::test]`'s drawn parameters (D109): `fn t(cx: &Cx, xs: Vec<u32, _>)`, each value drawn
-# from a tape by blaze-sim, shrunk and replayed. Turn it on in [dev-dependencies] only.
-sim-draws = ["dep:blaze-sim"]
+# from a tape by blaze-sim, shrunk and replayed. Turn it on in [dev-dependencies]
+# only.
+sim-draws = ["blaze-runtime/sim-draws"]
 # `bstd::image`: PNG decode and encode (zlib/deflate is always available via `bstd::compress`).
 image = ["dep:blaze-image"]
 # `bstd::git`: fast sans-IO Starship-class Git prompt and status driven over `bstd::fs`.
-git = ["dep:blaze-git"]
+git = ["dep:blaze-git-status"]
 # `bstd::cad`: implicit SDF/CSG CAD, verified meshing, PBR baking/rendering, GLB/STL/SVG/PNG export.
 cad = [
     "dep:blaze-cad",
@@ -228,7 +204,7 @@ cad-print = ["cad", "dep:blaze-cad-print"]
 cad-cloth = ["cad", "dep:blaze-cad-cloth"]
 # `bstd::test::native`: a test's native world, from a test's root of real-OS authority
 # (`blaze_core::testing::os()`); a crate's dev-dependencies turn it on, never its build.
-testing = ["blaze-core/testing", "blaze-own/testing", "dep:blaze-test_kit"]
+testing = ["blaze-runtime/testing", "blaze-core/testing", "blaze-own/testing", "dep:blaze-test_kit"]
 # Explicit Bun-mode bridge for ordinary `std` Rust crates (`edition = "2021"`/`"2024"`):
 # exposes `bstd::bridge::StdHeap` (`impl core::alloc::Allocator` over `std::alloc::Global`)
 # and slice/buffer adapters so `std` projects can adopt audited `bstd::*` batteries
@@ -237,16 +213,17 @@ testing = ["blaze-core/testing", "blaze-own/testing", "dep:blaze-test_kit"]
 std-bridge = ["blaze-own/std"]
 # `bstd::video`: the MP4 muxer, and the HEVC encoder on VideoToolbox on macOS, which links
 # VideoToolbox, CoreMedia, CoreVideo, CoreFoundation.
-video = ["dep:blaze-video", "dep:blaze-video-toolbox"]
+video = ["dep:blaze-video-encoder"]
 
 [dev-dependencies]
+blaze-runtime = { workspace = true, features = ["testing", "sim-draws"] }
 blaze-test_kit.workspace = true
-# newtype.rs and tests/forms.rs exercise these even with defaults disabled.
+# The facade exposes these under cfg(test) even with defaults disabled.
 blaze-algebra.workspace = true
 blaze-units.workspace = true
 blaze-sim.workspace = true
 # `blaze_own::testing::heap()`: a test's root allocator capability (D102).
-blaze-own = { workspace = true, features = ["testing"] }
+blaze-own = { workspace = true, features = ["testing", "std"] }
 # `blaze_core::testing::os()`: a test's root of real-OS authority (`bstd::test::native`).
 blaze-core = { workspace = true, features = ["testing"] }
 

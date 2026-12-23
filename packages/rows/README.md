@@ -41,7 +41,7 @@ for name order. Statistics and cost estimates are out of scope.
 
 ## Channels
 
-`channels()` lists [channels](../channel/README.md) in name order.
+`channels()` lists [channels](/packages/channel/README.md) in name order.
 Each row has `name`, `shape` and `rows`. An empty channel has zero rows.
 Listing an absent directory returns no rows.
 
@@ -86,24 +86,24 @@ can still race the final check and rename. Publication is atomic per file.
 An I/O failure can leave earlier files in a batch published.
 
 The CLI embeds this crate at build time. Run `blaze test .` in
-[`cells/`](cells/src/lib.rs) to exercise the examples against the checkout.
-Keep new modules in the embedding list in [sources.zig](../../compiler/sources.zig).
+[`cells/`](cells/src/lib.bl) to exercise the examples against the checkout.
+Keep new modules in the embedding list in [sources.zig](/compiler/sources.zig).
 
 ## Supplying rows
 
 Implement `Source` and pass it to `Query::new`. In `scan`, run the supplied
 checks and stop when `emit` returns false. A source with only complete rows
-uses `Entry = ()`, `Size = ()` and calls `tests.row` as in `src/project.rs`.
+uses `Entry = ()`, `Size = ()` and calls `tests.row` as in `src/project.bl`.
 For staged access, declare `FIELDS` in row declaration order. Each field maps to
 a same-named entry field by index, the path, the size or the complete row.
-See `src/files.rs` for the stage calls and stable descending size cutoff.
+See `src/files.bl` for the stage calls and stable descending size cutoff.
 `ordered()` identifies an ascending field by index.
 
 A custom `files::Disk` returns immediate names, directory flags and a metadata
 handle for each entry. `stat` receives the entry and must leave symlinks unfollowed.
 Use `Handle = ()` for a fake disk keyed by name.
 Implement `storage::Storage` on a shared disk handle for lines and edits.
-See [tests/text.rs](tests/text.rs) for simulated interruption before rename.
+See [tests/text.bl](tests/text.bl) for simulated interruption before rename.
 
 Quotes are limited to 256 nodes (`rows_node_limit`) and each generated stage
 to 16 KiB (`rows_program_too_long`). Invalid generated code is a compile error

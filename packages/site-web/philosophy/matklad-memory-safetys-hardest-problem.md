@@ -18,7 +18,7 @@ not help. The author adds that bounds checks alone would have stopped most of th
 really use.
 
 Any simpler replacement for lifetimes in the Blaze edition has to refuse this case, so it is a good
-first test. The rule for [narrowed enums](../../../compiler/design/edition.md#selected-language-rules) covers
+first test. The rule for [narrowed enums](/compiler/design/edition.md#selected-language-rules) covers
 it: through a unique reference to one variant, the whole value may not be assigned.
 
 The author doubts how much this case matters in practice. Blaze refuses it anyway, because safe code

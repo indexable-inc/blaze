@@ -2,7 +2,7 @@
 
 ## Today
 
-The [declaration model](src/lib.rs) needs a front end.
+The [declaration model](src/lib.bl) needs a front end.
 Keep Clang outside the compiler so that another front end can produce the
 same declarations and be compared on the same headers.
 
@@ -19,7 +19,7 @@ missing toolchain by name. Never search the host PATH.
 
 Start the helper in confinement with only its protocol channel. Require
 confirmation of confinement before sending a job. Use a virtual filesystem
-backed by [granted roots](../roots/src/lib.rs). Clear the
+backed by [granted roots](/packages/roots/src/lib.bl). Clear the
 environment and disable implicit config files. Report a path outside the
 mounts at the requesting import.
 

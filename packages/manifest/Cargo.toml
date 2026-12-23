@@ -45,9 +45,9 @@ blaze-c = { workspace = true, optional = true }
 [dev-dependencies]
 # `blaze_own::testing::heap()`, the tests' root allocator.
 blaze-own = { workspace = true, features = ["testing"] }
-# `Root`: the root heap a test makes at its top (src/layout/meta_tests.rs), its handles borrowed.
+# `Root`: the root heap a test makes at its top (src/layout/meta_tests.bl), its handles borrowed.
 blaze-mem.workspace = true
-# `tests/layout.rs` and `native::tests`: exercise `native` + JSON fixture decoding under `blaze test`.
+# `tests/layout.bl` and `native::tests`: exercise `native` + JSON fixture decoding under `blaze test`.
 blaze-manifest = { workspace = true, features = ["native"] }
 blaze-data.workspace = true
 blaze-json.workspace = true

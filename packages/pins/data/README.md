@@ -25,8 +25,8 @@ The startup producer table mixes the linker build ID with build configuration.
 | `answers/clang.json` | What the pinned clang answers to the compiler probes a wasm build script makes (cc's family detection, `-?`, each `is_flag_supported`), each row keyed by the clang archive, the program, the arguments, the clang-read environment and the probe files' digests | By hand from the probe refusal and pinned clang output | `blaze_pins::{CLANG_ANSWERS_JSON, CLANG_ANSWERS_PATH}` (blaze-build-script `c_tasks_probe`; its digest is in every wasm script's base key) |
 | `library.rev` | The commit of the old development branch that this tree last took from | By hand | Nothing |
 
-The `const` checks in `packages/pins/src/lib.rs` hold the files to one another: `toolchain`
+The `const` checks in `packages/pins/src/lib.bl` hold the files to one another: `toolchain`
 equals `rust.txt`'s release, and `answers/rustc.json`'s `version` and commit hash equal `rust.txt`'s.
 A bump that moves one file and not the others does not compile.
 
-Moving the pin: [packages/site-web/guides/toolchain.md, "Moving the pin"](../../site-web/guides/toolchain.md#moving-the-pin).
+Moving the pin: [packages/site-web/guides/toolchain.md, "Moving the pin"](/packages/site-web/guides/toolchain.md#moving-the-pin).

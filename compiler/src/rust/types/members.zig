@@ -124,6 +124,7 @@ pub fn variant(ts: ty.Types, q: anytype, t: T, which: enum { blaze_variant_of, b
 /// What a domain ranges over, in declaration order: the fields of a struct, a
 /// tuple or a variant's view, or the variants of an enum.
 pub const Members = struct {
+    names: ids.Symbol = .empty,
     container: T,
     kind: union(enum) {
         tuple: ty.List,
@@ -141,7 +142,7 @@ pub const Members = struct {
         const view = try variant(ts, q, container, .blaze_variant_of);
         const owner = if (view) |v| v.base else container;
         switch (ts.get(owner)) {
-            .tuple => |t| return .{ .container = container, .kind = .{ .tuple = t.elems } },
+            .tuple => |t| return .{ .container = container, .names = t.names, .kind = .{ .tuple = t.elems } },
             .adt => |x| {
                 const adt = try q.adt(x.def);
                 if (variants)
@@ -164,7 +165,13 @@ pub const Members = struct {
     pub fn name(f: Members, q: anytype, i: u32) !ids.Symbol {
         if (comptime !@hasField(std.meta.Child(@TypeOf(q)), "db")) return error.MemberFacts;
         switch (f.kind) {
-            .tuple => {},
+            .tuple => {
+                if (f.names != .empty) {
+                    var names = std.mem.splitScalar(u8, q.text(f.names)[1..], ',');
+                    for (0..i) |_| _ = names.next();
+                    return q.symbol(names.next().?);
+                }
+            },
             .fields => |s| {
                 const label = q.name(s.defs[i]);
                 if (label != .empty) return label;
@@ -247,14 +254,21 @@ pub const Failure = struct { name: ids.Symbol, ty: T, goal: T };
 /// Replay on a diagnostic probe because a cached rejection has no field index.
 pub fn checkFields(s: anytype, goal: T, failed: ?*?Failure) anyerror!solver.Result {
     if (comptime !@hasField(@TypeOf(s.q.*), "db")) return error.MemberFacts;
-    const p = s.ts.get(goal).each_field;
+    // Diagnostic replay can start with the original inference variable even
+    // though search already resolved it to the caller's container.
+    const resolved = try s.table.resolve(goal);
+    const p = s.ts.get(resolved).each_field;
     var base = s.ts.items(p.args)[0].term();
+    // Even a known shape like Pair<T> can carry the exact premise. Expanding
+    // it first would demand a separate bound on T from a forwarding caller.
+    if (s.ts.flags(base).has_param) {
+        for (s.ts.items(s.env)) |fact| if (fact.term() == resolved) return solver.yes;
+    }
     const normal = try s.normalize(&base);
     if (normal.status != .yes) return normal;
     if (s.ts.tag(base) == .infer) return solver.ambiguous;
     const visible = try reflectable(s.ts, s.q, base, null) orelse {
-        for (s.ts.items(s.env)) |fact| if (fact.term() == goal) return solver.yes;
-        return if (s.ts.flags(goal).has_infer) solver.ambiguous else solver.no(goal);
+        return if (s.table.intercrate or s.ts.flags(resolved).has_infer) solver.ambiguous else solver.no(resolved);
     };
     if (!visible) return solver.no(goal);
     const fields = try Members.ofContainer(s.ts, s.q, base, false) orelse return solver.no(goal);

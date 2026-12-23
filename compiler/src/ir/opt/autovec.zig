@@ -844,9 +844,10 @@ pub fn elementMap(a: Allocator, f: *F) !bool {
     if (k.acc != none) return false;
     if (!normalizeAddresses(f, k)) return false;
     _ = Packet.match(f, k) orelse return false;
-    const mask = f.param_noalias_mask;
-    f.* = try build(a, f, k);
-    f.param_noalias_mask = mask;
+    var out = try build(a, f, k);
+    out.profile_count = f.profile_count;
+    out.param_noalias_mask = f.param_noalias_mask;
+    f.* = out;
     return true;
 }
 
@@ -873,6 +874,7 @@ pub fn unroll(a: Allocator, f: *F, scratch: Allocator) !bool {
     };
     defer tmp.deinit(scratch);
     var out = try @import("../verify_packet.zig").cloneFunction(a, &tmp);
+    out.profile_count = f.profile_count;
     out.param_noalias_mask = f.param_noalias_mask;
     f.deinit(a);
     f.* = out;

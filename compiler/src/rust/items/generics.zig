@@ -433,7 +433,7 @@ fn Uses(comptime Q: type) type {
 
         fn expansion(self: *Self, n: tree.Index, pos: Position) void {
             const q = self.worker;
-            const out = q.db.crates[self.owner.crate].output(.{ .buffer = q.bufferOf(self.owner), .node = n }) orelse return;
+            const out = q.fact(self.owner, .shell).output(.{ .buffer = q.bufferOf(self.owner), .node = n }) orelse return;
             const saved = .{ q.expansion, self.text, self.t };
             defer q.expansion, self.text, self.t = saved;
             q.expansion = .{ .owner = self.owner, .depth = q.stack.items.len, .buffer = out.buffer };
@@ -504,7 +504,7 @@ fn Uses(comptime Q: type) type {
                 .param_type => |x| self.list(x.bounds, pos),
                 .param_const => |x| self.walk(x.ty, pos),
                 .where_bound => |x| {
-                    self.walk(x.ty, pos);
+                    self.walk(if (self.t.fieldBinder(x)) |field| field.container else x.ty, pos);
                     self.list(x.bounds, pos);
                 },
                 .where_outlives => |x| {
@@ -515,7 +515,7 @@ fn Uses(comptime Q: type) type {
                 .bound_trait => |x| self.walk(x.path, pos),
                 .bound_use => |x| self.list(x.args, pos),
                 .lifetime => self.mark(self.t.token(n), pos),
-                .param => |x| self.walk(x.ty, pos),
+                inline .field, .param => |x| self.walk(x.ty, pos),
                 inline .param_self, .ty_ref => |x| {
                     if (x.lifetime.unwrap()) |tok| self.mark(tok, pos) else if (pos.counting()) {
                         self.elided +|= 1;
@@ -529,7 +529,7 @@ fn Uses(comptime Q: type) type {
                     self.walk(x.elem, pos);
                     if (pos == .anonymous and self.t.tag(x.len) == .expr_infer) self.addHole(x.len, .usize);
                 },
-                inline .ty_union, .ty_tuple => |x| self.list(x.elems, pos),
+                inline .ty_record, .ty_union, .ty_tuple => |x| self.list(x.elems, pos),
                 .ty_dyn => |x| self.list(x.bounds, pos),
                 .ty_impl => |x| switch (pos) {
                     .result, .storage => self.list(x.bounds, pos),

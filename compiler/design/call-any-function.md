@@ -1,47 +1,72 @@
 # A program is functions that anyone can call
 
-Not built. The parts that exist: grants as parameters of `main` ([grant.rs](../../packages/bstd/src/grant.rs)),
-samples of any value ([session](../../packages/session/session-layers.md)).
+## Local library calls
 
-```blaze
-data Cleaned { files: u64, bytes: u64 }
-
-fn clean(target: Dir<ReadWrite>, older: Duration) -> Cleaned { .. }
-```
-
-```blaze
-clean(dir("target"), older: 3.days).bytes      // from the REPL or from other code
-```
+A public function at a library root needs no attribute. Give the directory
+or a name under `packages/`, followed by a dot and the function name.
 
 ```sh
-blaze run clean --target target --older 3d     # from a shell script. Nobody wrote a parser.
+blaze run ./packages/live-game/rules.replay --frames 3 --seed 42 --script a.d
+blaze run report.demo --caps plain --width 100 --bg dark
+blaze eval --session game 'call ./packages/live-game/rules.replay 3 42 a.d'
 ```
 
-## Rules
+The session form is also a REPL cell. Use quotes around a word with spaces.
+A call runs as a separate confined program. The existing program entry remains
+available with `blaze run DIR`.
 
-1. Every function of a package can be started. `main` is only the name of the one that starts when none is named.
-   It is for what a system starts and no code calls: a server, an app, a boot image.
-2. The signature says all that goes in. A capability is a parameter of a capability type (`Dir`, `Net`, `Clock`).
-   Everything else is plain data with its real type: `Duration` and not a string, a struct with default fields
-   and not a builder or a list of flags.
-3. The result is a value. A function never prints its result, and never formats it. The reader's view does that.
-   `print` stays for notes on the way, and a session records it apart from the value.
-4. Text becomes arguments in one place. The shell's wrapper reads flags or one literal by the types of the
-   parameters, through reflection, for every function alike. Our programs contain no flag parser.
-5. Missing capability: if the session holds exactly one that fits, it is filled in and the reply says so. If several
-   fit, they are offered. If none fits, the reply names the grant. Plain data is never guessed.
-6. What runs on (a server, a watch) returns a handle. The session lists it, reads its events and stops it.
+[The compiler](/compiler/src/cli/call.zig) looks up the signature and reflects the
+parameter names, types and record fields. It builds a small start with a path
+dependency on the library. Argument values travel in argv and do not change
+the generated source. The [shared reader](/compiler/src/cli/arguments.rs) checks
+for text readers before decoding data. Implement `FromStr` to give a type
+its own spelling, for example `3d` for an interval. Borrowed text can use
+`&str`. A whole-type reader takes precedence over reading fields.
 
-`fn main()` with no parameters stays legal. It says that the program reaches nothing outside, and the compiler
-holds it to that. Rust editions keep Rust's `main`.
+For `fn total(pair: Pair, scale: u32)` where `Pair` has public fields
+`x: u32` and `y: u32 = 4`, these calls have the same arguments.
+
+```sh
+blaze run numbers.total --x 2 --scale 3
+blaze run numbers.total --pair.x 2 --pair.y 4 --scale 3
+blaze run numbers.total '{x: 2, y: 4}' 3
+```
+
+Only declared field defaults fill missing data. A missing reader names the
+type and directs the caller to use code. Unknown functions suggest names.
+The [shell view](/packages/view/src/call.bl) shows a Debug value or
+the type of an opaque result. A value exits with 0, a returned Err with 1,
+and argument or grant refusal with 2.
+
+## Grants
+
+A runtime dependency identifies its capability trait and context by the
+`call-grant` and `call-context` paths in `[package.metadata.blaze]`.
+The compiler asks the trait solver about each concrete parameter.
+The [launcher](/packages/runtime/src/rt/launch.bl) uses the same
+manifest and checked grant construction as the program entry. User types
+can implement the same trait.
+
+For a function taking a read-only directory named `source`, start a session
+with `blaze repl --grant fs=ro:inputs` and enter `call analysis.count`.
+One matching scope is reported and supplied. With several choices, select
+one with `call analysis.count --grant source=inputs`. A session checks the
+selection against the offers. Missing required grants name the grant.
+The equivalent shell call is `blaze run analysis.count --grant fs=ro:inputs`.
+Place grants before data. A network permission alone supplies no endpoint.
 
 ## Open
 
-- What a shell sees as exit code: 0 for a value, 1 for an `Err`, 2 for arguments that do not fit.
-- A parameter whose type has no text form (a closure, a borrow of a live value) can only be given from code.
-  `blaze run` has to say so for the function, before it reads any argument.
-
-## Order
-
-1. `blaze run PACKAGE.FUNCTION` with arguments read by type. 2. The same call from a session with capabilities filled.
-3. Move the programs in `packages/` that parse flags, and delete the parsers.
+- Extend lookup beyond local library exports to nested items, binaries and
+  remote packages. Generic, asynchronous and unsafe functions need a concrete
+  safe entry. The generated start needs names it can access for every type.
+- Support nested record literals and structural reading across dependencies.
+  A general primitive for this is construction from reflected fields, including
+  defaults, for example `construct::<Pair>([("x", 2)])`.
+- Keep the live result in a session slot for later expressions and sampling.
+  Calls currently return rendered output. Separate notes from values and use
+  the reader's sample budget even for types without Debug.
+- Support long-running calls with handles for events and cancellation.
+- Migrate the remaining flag parsers. The report demo uses explicit terminal
+  settings and fixed fixtures. Scripted replay uses fixed rules because the
+  interactive host needs to launch the compiler for live edits.

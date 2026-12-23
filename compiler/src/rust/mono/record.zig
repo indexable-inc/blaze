@@ -361,7 +361,7 @@ pub const Ahead = struct {
 
 /// Whether a crate above `base` has language items. It then answers for `base` too.
 fn hasLangs(db: *const DB, base: *const DB) bool {
-    for (db.crates[base.crates.len..]) |crate| if (crate.langItems().len != 0) return true;
+    for (db.crates.unkept[base.offsets.len..]) |crate| if (crate.langItems().len != 0) return true;
     return false;
 }
 

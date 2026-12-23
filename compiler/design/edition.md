@@ -4,7 +4,7 @@
 
 See `compiler/src/rust/extensions.md`.
 
-The edition is the language part of [the goal](../../packages/site-web/philosophy/philosophy.md#the-goal). It drops what a program
+The edition is the language part of [the goal](/packages/site-web/philosophy/philosophy.md#the-goal). It drops what a program
 only repeats, and it keeps ownership, effects and ranges as facts that the checker and the optimizer
 can use. The cost is spelling that models have not read: they know Rust, so each change here must save
 more tokens than its wrong guesses cost.
@@ -130,6 +130,11 @@ can use a provider in scope.
   (`E is not io::Error` is written as the union of the remaining members).
 
 ## What the edition removes
+
+- **Build scripts.** A `blaze-2027` package cannot contain `build.rs` or `build.bl`.
+  Parse included files in a `const fn`, select target facts with `cfg` or `if const`,
+  read `env!("BLAZE_COMPILER_ABI")` for compiler identity and mark imports with
+  `#[link]`. Rust dependencies keep their sandboxed scripts.
 
 Replace lossy casts with named conversions, ambient access with capabilities,
 global state with owned values and explicit suspension syntax with an inferred

@@ -1,6 +1,6 @@
 # Contributing
 
-How we work is in [AGENTS.md](../AGENTS.md). To start:
+How we work is in [AGENTS.md](/AGENTS.md). To start:
 
 ```
 git clone https://github.com/indexable-inc/blaze

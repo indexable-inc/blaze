@@ -12,7 +12,7 @@ import BlazeModel.blaze_core.world.disk.File.sync
 import BlazeModel.blaze_core.world.disk.File.cut
 
 /-!
-`blaze_core::world::disk` (packages/core/src/world/disk.rs): what the disk world's per-file
+`blaze_core::world::disk` (packages/core/src/world/disk.bl): what the disk world's per-file
 functions do to a file's bytes, proved over their generated models.
 
 - Bytes helpers: `starts_with_spec`, `copy_spec`, `extend_spec`, `kept_spec`,

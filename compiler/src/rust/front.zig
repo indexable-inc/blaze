@@ -124,8 +124,69 @@ pub const ScriptFacts = struct {
 /// What a crate is built from, as a digest.
 pub const Key = [16]u8;
 
+/// A host and a dynamically loaded library can compare this without running a
+/// compiler probe. Include the target ABI even when the compiler cross-compiles.
+fn compilerAbi(triple: Str) [16]u8 {
+    const sources = @import("sources");
+    var h = std.crypto.hash.Blake3.init(.{});
+    for ([_]Str{ &sources.names, &sources.library, &sources.checked, &sources.graphs, &sources.code, &sources.native, library_digest, sources.version, "\x00", triple }) |part| h.update(part);
+    var id: [8]u8 = undefined;
+    h.final(&id);
+    return std.fmt.bytesToHex(id, .lower);
+}
+
+test "rust.front compiler ABI is constant, reserved and part of reuse" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = struct {
+        fn read(_: A, _: Str) !Str {
+            return
+            \\#[rustc_builtin_macro(env)] macro_rules! value {()=>{}}
+            \\#[rustc_builtin_macro(compile_error)] macro_rules! report {()=>{}}
+            \\report!(value!("BLAZE_COMPILER_ABI"));
+            ;
+        }
+    };
+    var units = [_]Unit{.{
+        .package = .{ .name = "sample", .version = "1.0.0" },
+        .target = .{ .kind = .lib, .name = "sample", .path = "lib.rs" },
+        .crate_name = "sample",
+        .root = "lib.rs",
+        .edition = .rust2024,
+        .features = &.{},
+        .cfgs = &.{},
+        .env = &.{.{ .name = "BLAZE_COMPILER_ABI", .value = "spoof" }},
+        .run_env = &.{},
+        .dependencies = &.{},
+        .build_script = null,
+        .host = false,
+        .harness = false,
+    }};
+    var first: ?Key = null;
+    for ([_]Str{ "aarch64-apple-darwin", "x86_64-apple-darwin" }) |triple| {
+        units[0].triple = triple;
+        var plan = try Plan.init(a, &units, &.{0});
+        const key = (try plan.keys(a))[0];
+        if (first) |prior| try t.expect(!std.mem.eql(u8, &prior, &key));
+        first = key;
+        var s = try Names.init(a, &.{});
+        defer s.lane.deinit();
+        const crate = (try plan.next(&s, fixture.read)).?;
+        try t.expectEqual(1, crate.faults().len);
+        try t.expectEqualStrings(&compilerAbi(triple), crate.faults()[0].text);
+    }
+}
+
 /// The names of a crate, and the features that it uses without asking for them. `o` has a lane.
-fn checked(a: A, o: names.Options) !Crate {
+fn checked(a: A, options: names.Options, triple: Str) !Crate {
+    var o = options;
+    const env = try a.alloc(@import("names/builtin.zig").Env, o.env.len + 1);
+    // env! reads the first match. A script cannot override the compiler.
+    env[0] = .{ .key = "BLAZE_COMPILER_ABI", .value = try a.dupe(u8, &compilerAbi(triple)) };
+    @memcpy(env[1..], o.env);
+    o.env = env;
     var c = try names.build(a, o);
     // What stands on no library is one itself: `core`, or a test's file with lang items of its own.
     if (o.libraries.len == 0) return c;
@@ -194,11 +255,15 @@ pub fn Front(comptime Above: type) type {
         }
 
         pub fn add(s: *Self, options: names.Options) !*const Crate {
+            return s.addFor(options, s.triple);
+        }
+
+        fn addFor(s: *Self, options: names.Options, triple: Str) !*const Crate {
             if (options.symbols != s.symbols or @backingInt(options.id) != s.crates.items.len) return error.InvalidCrateOrder;
             const c = try s.a.create(Crate);
             var o = options;
             o.lane = &s.lane;
-            c.* = try checked(s.a, o);
+            c.* = try checked(s.a, o, triple);
             try s.crates.append(s.a, c);
             return c;
         }
@@ -366,7 +431,7 @@ pub const Plan = struct {
         while (p.cursor < p.units.len and !p.needed[p.cursor]) p.cursor += 1;
         if (p.cursor == p.units.len) return null;
         const c = p.built[p.cursor] orelse blk: {
-            const c = try s.add(try p.options(s, p.cursor, s.crates.items.len, read));
+            const c = try s.addFor(try p.options(s, p.cursor, s.crates.items.len, read), p.units[p.cursor].triple);
             p.built[p.cursor] = c;
             break :blk c;
         };
@@ -385,6 +450,7 @@ pub const Plan = struct {
             }
             var h = std.crypto.hash.Blake3.init(.{});
             h.update(&.{@intFromBool(u.harness)});
+            h.update(&compilerAbi(u.triple));
             const put = struct {
                 fn text(to: *std.crypto.hash.Blake3, s: Str) void {
                     number(to, s.len);
@@ -437,7 +503,7 @@ pub const Plan = struct {
         o.cfg = .{ .flags = try texts(a, o.cfg.flags), .values = values, .features = try texts(a, o.cfg.features) };
         o.lane = &s.lane;
         const c = try a.create(Crate);
-        c.* = try checked(a, o);
+        c.* = try checked(a, o, p.units[index].triple);
         // It is the plan's.
         c.options.expander = null;
         c.options.lane = null;
@@ -503,7 +569,7 @@ pub const Plan = struct {
                 o.lane = lane;
                 o.queue = &x.queue;
                 const c = try x.session.a.create(Crate);
-                c.* = try checked(x.session.a, o);
+                c.* = try checked(x.session.a, o, x.plan.units[unit].triple);
                 x.plan.built[unit] = c;
                 x.plan.ns[unit] = now() - start;
                 x.session.crates.items[id] = c;

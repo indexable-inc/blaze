@@ -12,6 +12,11 @@ only for machine behaviour no file can verify.
     holds: <file> has `<exact text>`
     <why, and what to do>
 
+## A shared Zig cache lock can stall a Mac build
+about: compiler
+seen: 2026-12-23
+If a sample of the idle Zig process shows `flock` on a shared cache file, retry in compiler with `export ZIG_GLOBAL_CACHE_DIR=$PWD/.zig-cache/local-global`. Leave the other builds and their locks alone.
+
 ## Zig 0.17.1 on this Mac must use the default backend
 about: compiler
 holds: compiler/build.zig
@@ -30,9 +35,9 @@ Exempt crates are listed under `std-allow-rust`, which only shrinks.
 ## Our std is Rust's source with compiler/library.patch
 about: library, std, compiler/library.patch, compiler/src/store/pins.zig
 holds: compiler/src/store/pins.zig has `library_digest`
-The full tree is in `~/.blaze/library/<library_digest>/library`, not in the checkout. See [how to rebuild the patch](src/store/pins.zig).
+Copy `~/.blaze/library/<library_digest>/library` to edit. In compiler run `zig build release -- write-library DIR` or during a merge `zig build release -- merge-library`. Resolve named files with git add in the printed directory and repeat.
 `zig build release -- library library.patch OUT` reports stale digests and checksums, and `zig build quick`
-fails on a stale digest. See [the pin](../packages/site-web/guides/toolchain.md#moving-the-pin).
+fails on a stale digest. See [the pin](/packages/site-web/guides/toolchain.md#moving-the-pin).
 
 ## Our std can hand a test its randomness, clock and environment
 about: compiler/library.patch, compiler/src/rust/mono/footprint.zig
@@ -41,7 +46,7 @@ holds: compiler/library.patch has `src/sys/world.rs`
 
 ## LIR passes that emit blocks out of order must patch forward operands
 about: packages/lir/src/simplify
-holds: packages/lir/src/simplify/dce.rs has `copy_remapped_with_fixups`
+holds: packages/lir/src/simplify/dce.bl has `copy_remapped_with_fixups`
 `val_map[old]` can still be empty. Use that function; never leave a zero operand.
 
 ## Replace a macOS binary by deleting it first
@@ -117,7 +122,7 @@ holds: Cargo.toml has `"packages/harness/harness"`
 seen: 2026-12-23
 One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
 `crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
-What was `blaze-std` is `packages/bstd`. It is being split into packages. See [the package plan](../packages/bstd/packages.md).
+`packages/bstd` only re-exports `packages/runtime` (`Io`, tasks, capabilities, simulation) and other packages, and goes away. See [the package plan](/packages/bstd/packages.md).
 
 ## A `zig build` with no CPU time for minutes hangs and does not wait
 about: compiler

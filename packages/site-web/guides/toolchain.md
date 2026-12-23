@@ -17,8 +17,8 @@ removed. Keep testing with the project's own Rust toolchain in CI.
 
 ## Moving the pin
 
-Update the Rust source URL and checksum in [the patch](../../../compiler/library.patch).
-Reapply Blaze's additions to the new source and [rebuild the patch](../../../compiler/src/store/pins.zig).
+Update the Rust source URL and checksum in [the patch](/compiler/library.patch).
+Reapply Blaze's additions to the new source and [rebuild the patch](/compiler/src/store/pins.zig).
 From `compiler/`, run `zig build release -- library library.patch zig-out/native`.
 If the archive checksum changes, review the inputs, update `library.sha256`
-in [the pins](../../../compiler/src/store/pins.zig) and rerun the command.
+in [the pins](/compiler/src/store/pins.zig) and rerun the command.

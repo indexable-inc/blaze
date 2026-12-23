@@ -33,7 +33,7 @@ blaze-own = { workspace = true, features = ["testing"] }
 
 [[example]]
 name = "tailor_astra"
-path = "examples/tailor_astra.rs"
+path = "examples/tailor_astra.bl"
 
 [lints]
 workspace = true

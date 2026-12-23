@@ -9,7 +9,7 @@ sessions, and make mistakes that look right. Rust, its libraries and its tools w
 other limits: human typing speed, C linkers, and promises made years ago. Blaze asks what the
 whole stack looks like without those limits, then builds it so that existing Rust still runs.
 
-This page says how to decide. [AGENTS.md](../../../AGENTS.md) has the working rules, and the
+This page says how to decide. [AGENTS.md](/AGENTS.md) has the working rules, and the
 design pages in `compiler/design/` say what is built and what is only planned. The
 [articles behind it](README.md) say where these ideas came from and who disagrees.
 
@@ -30,7 +30,7 @@ Three parts carry the rest, and each pays once for something that every program 
   a layout that nobody asked for must not bind it.
 - **The optimizer** turns plain composition into the code an expert would write by hand. Where a
   library knows more than the compiler, the library brings the rewrite, as a query over files does
-  with its [filters](../../../compiler/src/rust/flow/quoted-code.md).
+  with its [filters](/compiler/src/rust/flow/quoted-code.md).
 
 **Design the three as one.** The normal way to write something must also be the way that compiles
 best. So a language feature is designed with the optimization that it makes possible, and an
@@ -81,21 +81,23 @@ design because rustc, LLVM or POSIX has it.
 
 ## 2. Rust always works, and Blaze is its own language
 
-A crate's edition picks the language it is written in. There are two kinds, with opposite duties.
+The ending of a file says its language: `.rs` is Rust, `.bl` is Blaze. They have opposite duties.
 
 - **A Rust edition is frozen.** On 2015, 2018, 2021 or 2024, if rustc accepts a crate, blaze must
   give it the same behavior. A difference is a bug in blaze.
-- **A Blaze edition is the best language we know how to design.** It owes nothing to Rust's syntax,
+- **Blaze is the best language we know how to design.** It owes nothing to Rust's syntax,
   defaults or habits. Keep what Rust got right because it is right, never because it is Rust's.
   Valid Rust may be an error there, or mean something else.
-- **A Blaze edition is not frozen either.** When a better design turns up, change the edition and
-  move our code in the same commit. A new edition name is for code that we cannot move ourselves.
+- **There is one Blaze, and it is not frozen.** When a better design turns up, change the language,
+  and bring the rewrite that moves all code to it, in the same commit. A project names a release,
+  not an edition. [One Blaze, without editions](/compiler/design/one-blaze.md) has the rules. The
+  names `blaze-2026.11` and `blaze-2027` stay only until our packages have moved.
 - **The two mix freely.** Either kind of crate can depend on the other, with one type system
   underneath. That boundary is the one thing a Blaze edition must keep.
 - **Do not split a feature without a reason.** One that cannot change valid Rust may work in every
   edition. One that is only good as a default, or needs syntax Rust has taken, belongs to Blaze.
 
-In [`blaze-2027`](../../../compiler/design/look-change-keep.md), `add(mut cart, move item)` lets
+In [`blaze-2027`](/compiler/design/look-change-keep.md), `add(mut cart, move item)` lets
 `add` change the cart and keep the item. A Rust caller writes `add(&mut cart, item)`.
 Both calls have the same effect. A crate on `blaze-2026.11` keeps the Rust spelling.
 
@@ -110,7 +112,7 @@ the code, then by the tokens it takes. Do not judge it by the number of characte
 - **A signature tells the truth.** If a function allocates, reads a file or checks the clock, it
   takes that power as an argument. If it can panic or block, its signature says so, written or shown on request.
 - The compiler may infer types and effects in both public and private functions.
-  Show what it inferred in the editor and with [`blaze sig PATH`](../../../compiler/design/look-change-keep.md#7-blaze-sig).
+  Show what it inferred in the editor and with [`blaze sig PATH`](/compiler/design/look-change-keep.md#7-blaze-sig).
   The command should show the effects and the full Rust signature, including references,
   lifetimes and bounds.
 - **Types carry the facts.** Prefer `ByteLen` to `u64`, a named choice to a `bool`, and
@@ -122,7 +124,7 @@ the code, then by the tokens it takes. Do not judge it by the number of characte
   library can do it, leave the compiler alone.
 - **The standard library gets no privilege.** Whatever it needs that a user's library cannot do is a
   primitive we have not found yet. `println!` needs text whose holes are typed, and code as an argument.
-  With [those two](../../../compiler/design/without-macros.md) it is an ordinary function, and so is everyone's `sql(..)`.
+  With [those two](/compiler/design/without-macros.md) it is an ordinary function, and so is everyone's `sql(..)`.
 - **A ban is right when what replaces it is better.** If we keep an exception to our own ban, either
   the ban is wrong or a primitive is missing. Find out which before you add the exception.
 
@@ -194,7 +196,7 @@ seen before.
 
 Blaze does a thing properly or refuses, naming what it cannot do and where. A check that skipped
 function bodies must not print that the check passed. The same holds for documents: mark a plan as
-a plan, and prefer facts a machine can check, such as those in [`compiler/know.md`](../../../compiler/know.md).
+a plan, and prefer facts a machine can check, such as those in [`compiler/know.md`](/compiler/know.md).
 
 *Rules out:* stubs, fallbacks, swallowed errors, and "done" for code no real command has run.
 
@@ -255,7 +257,7 @@ The compiler already holds the answers, so let the model ask it.
 
 *Rules out:* a tool that prints text for a model to parse, an error that knows the fix and does not
 give it, and a private format that only our tools can read. The plan is in
-[a project is a database](../../session/code-is-data.md).
+[a project is a database](/packages/session/code-is-data.md).
 
 ## When these conflict
 

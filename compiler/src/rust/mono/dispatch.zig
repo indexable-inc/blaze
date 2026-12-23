@@ -46,7 +46,7 @@ fn defined(q: *Worker, d: Def) !?Symbol {
 
 /// The symbol that `#[export_name]` gives a definition, or `#[no_mangle]` leaves it.
 pub fn exported(q: *Worker, d: Def) ?ids.Symbol {
-    return q.db.crates[d.crate].metadata.items[d.index].export_name orelse if (has(q, d, .no_mangle)) q.name(d) else null;
+    return q.fact(d, .shell).metadata.items[d.index].export_name orelse if (has(q, d, .no_mangle)) q.name(d) else null;
 }
 
 /// `#[track_caller]`, on the function or on the trait method it implements.
@@ -63,7 +63,7 @@ pub fn tracked(q: *Worker, d: Def) !bool {
 
 /// Where a function reports its caller when it is called through a pointer: its own first token after the attributes.
 pub fn definitionSite(q: *Worker, d: Def) code.constants.Site {
-    const place = q.db.crates[d.crate].column(d, .place);
+    const place = q.column(d, .place);
     return .{ .crate = d.crate, .origin = .{ .place = place, .token = q.src(d, place).tree.token(place.node) } };
 }
 
@@ -146,10 +146,10 @@ pub const Dispatch = struct {
         if (self.indexed) return;
         const q = queue.q;
         // Of several weak definitions the first counts, and a linker meets the program's own code before the library's.
-        var n = q.db.crates.len;
+        var n = q.db.offsets.len;
         while (n != 0) {
             n -= 1;
-            const crate = q.db.crates[n];
+            const crate = q.db.crates.unkept[n];
             if (!queue.holds(crate)) continue;
             const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
@@ -645,7 +645,7 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
     const q = queue.q;
     const name = linkName(q, d) catch |err| {
         // `#[link_name = env!("X")]`, where X comes from a build script.
-        if (err != error.GapForeignName or q.db.crates[d.crate].metadata.items[d.index].link_name != null or !@import("../items/wf.zig").waits(q, d)) return err;
+        if (err != error.GapForeignName or q.fact(d, .shell).metadata.items[d.index].link_name != null or !@import("../items/wf.zig").waits(q, d)) return err;
         queue.out.step = .items;
         return error.GapUnexpandedMacro;
     };
@@ -656,12 +656,12 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
 
 /// As the source has it.
 pub fn symbolName(q: *Worker, d: ids.Def) []const u8 {
-    return q.text(q.db.crates[d.crate].metadata.items[d.index].link_name orelse q.name(d));
+    return q.text(q.fact(d, .shell).metadata.items[d.index].link_name orelse q.name(d));
 }
 
 pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {
     // An attribute without a string has no name to give.
-    if (q.db.crates[d.crate].metadata.items[d.index].link_name == null and has(q, d, .link_name)) return error.GapForeignName;
+    if (q.fact(d, .shell).metadata.items[d.index].link_name == null and has(q, d, .link_name)) return error.GapForeignName;
     const text = symbolName(q, d);
     if (text.len == 0 or text[0] == 1 or std.mem.findScalar(u8, text, 0) != null) return error.GapForeignName;
     return text;
@@ -671,7 +671,7 @@ pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {
 fn attributeText(a: std.mem.Allocator, q: *Worker, d: ids.Def, key: []const u8) !?[]const u8 {
     var result: ?[]const u8 = null;
     for (q.attrs(d)) |place| {
-        const home = q.db.crates[d.crate];
+        const home = q.fact(d, .shell);
         const tree = &q.src(d, place).tree;
         if (tree.tag(place.node) != .attr) continue;
         const attr = tree.as(.attr, place.node);

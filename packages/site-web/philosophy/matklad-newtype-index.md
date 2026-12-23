@@ -18,8 +18,8 @@ author uses indexes before measuring. The risk is using an index with the wrong 
 distinct type prevents.
 
 Blaze lists `usize` for every index as one of the things [Rust's std got
-wrong](../../bstd/std.md#what-rusts-std-got-wrong-and-what-bstd-does), and builds typed 32-bit
-ids and columns (`packages/kit`, [`packages/own`](../../own/src/soa.rs)).
+wrong](/packages/runtime/std.md#what-rusts-std-got-wrong-and-what-bstd-does), and builds typed 32-bit
+ids and columns (`packages/kit`, [`packages/own`](/packages/own/src/soa.bl)).
 
 Zig lets anyone turn an integer into any index. Blaze also wants a checked index to carry its proof,
 so that later uses need no bounds check.

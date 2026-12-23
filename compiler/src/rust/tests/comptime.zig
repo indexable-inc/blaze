@@ -163,6 +163,23 @@ fn source(a: std.mem.Allocator, items: []const u8, main: []const u8) ![]const u8
     return std.mem.concat(a, u8, &.{ header, items, "\n", entry, "{ ", main, " }" });
 }
 
+test "rust.ext_comptime finite binders require Blaze and suggest the missing premise" {
+    const items = "fn need<T>() where for<K: Field<T>> K::Type: Weigh {} fn pass<T>() { need::<T>(); }";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try source(a, items, "pass::<P>(); 0");
+    var out: mono.Product = .{};
+    if (rust.compile.singleEdition(a, src, null, &out, .blaze)) |_| return error.TestUnexpectedResult else |_| {
+        try std.testing.expect(std.mem.indexOf(u8, out.fault orelse "", "add `where each T: Weigh`") != null);
+    }
+    var other: mono.Product = .{};
+    const gated = try std.mem.concat(a, u8, &.{ "#![feature(blaze_comptime)]\n", src });
+    if (rust.compile.singleEdition(a, gated, null, &other, .rust2024)) |_| return error.TestUnexpectedResult else |_| {
+        try std.testing.expectEqualStrings("gap", other.fault orelse "");
+    }
+}
+
 // Reduced Debug writes the last three formatted values, in order.
 const print_fields =
     \\struct Output(&'static str, &'static str, &'static str);
@@ -195,6 +212,10 @@ test "rust.ext_comptime each field implements Debug" {
     const start = "let mut out = Output(\"\", \"\", \"\"); ";
     const finish = " check(out)";
     for ([_]Case{
+        .{ 103, "fn score<T>(v: G<T>) -> i32 where for<K: Field<G<T>>> K::Type: Weigh { let mut n = 0; inline for f in fields_of(v) { n |= v.[f].weigh(); } n }", "score(G { x: true, y: 3 })" },
+        .{ 0, "fn check<T>() where each T: Weigh {} fn pass<T>() where for<K: Field<G<T>>> K::Type: Weigh { check::<G<T>>(); }", "pass::<bool>(); 0" },
+        .{ 0, "fn check<T>() where for<K: Field<T>> K::Type: Weigh {}", "check::<U>(); 0" },
+        .{ 0, "trait Mark {} impl Mark for bool {} impl<T: Mark> Mark for G<T> {} impl Mark for i32 {} fn check<T>() where for<K: Field<T>> K::Type: Mark {}", "check::<G<G<bool>>>(); 0" },
         .{ 1, print_fields, start ++ "forward((3i32, true, 7u8), &mut out);" ++ finish },
         .{ 1, print_fields, start ++ "forward(((3i32, true), 7u8), &mut out);" ++ finish },
         .{ 1, print_fields, start ++ "forward(p(), &mut out); forward((), &mut out); forward((7u8,), &mut out);" ++ finish },
@@ -218,6 +239,8 @@ test "rust.ext_comptime each field implements Debug" {
 
 test "rust.ext_comptime field bounds reject the first failing field at the call" {
     for ([_]Refused{
+        .{ "unsatisfied_bound", "fn check<T>() where for<K: Field<T>> K::Type: Weigh {}", "check::<Shape>(); 0", "" },
+        .{ "unsatisfied_bound", "struct Bad { pub first: G<Mute>, pub second: Mute } fn check<T>() where for<K: Field<T>> K::Type: Weigh {}", "check::<Bad>(); 0", "first" },
         .{ "unsatisfied_bound", print_fields, "forward(M { loud: 3, mute: Mute(0) }, &mut Output(\"\", \"\", \"\")); 0", "mute" },
         .{ "unsatisfied_bound", print_fields, "print(&(3i32, Mute(0)), &mut Output(\"\", \"\", \"\")); 0", "1" },
         .{ "unsatisfied_bound", print_fields, "forward(Hidden { a: 3 }, &mut Output(\"\", \"\", \"\")); 0", "" },
@@ -300,6 +323,48 @@ test "rust.ext_comptime refuses by name and names the field" {
         std.debug.print("{s}\n  expected {s} '{s}', got {s} '{s}'\n", .{ case[2], case[0], case[3], got, out.member });
     }
     try std.testing.expectEqual(0, failed);
+}
+
+// Checks the generic function itself: no instance of it exists.
+test "rust.ext_comptime a borrow of a member holds the whole value" {
+    const help =
+        \\ fn keep<V>(v: &V) -> &i32 { loop {} } fn look<V>(v: &V) {} fn change<V>(v: &mut V) {} fn take<V>(v: V) {}
+        \\
+    ;
+    var rows: @import("programs.zig").Rows = .{};
+    for ([_]struct { bool, []const u8 }{
+        .{ true, "fn f<T: Struct>(x: &T) { inline for m in fields::<T>() { let item = &x.[m]; look(item); } }" },
+        // No bound says yet that a member lives as long as the value, so the loop is refused although nothing is wrong.
+        .{ false, "fn f<'a, T: Struct>(x: &'a T, y: &'a i32) -> &'a i32 { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } held }" },
+        .{ true, "fn f<T: Struct>(mut x: T) { inline for m in fields::<T>() { look(&x.[m]); change(&mut x); } }" },
+        // It outlives the value.
+        .{ false, "fn f<'a, T: Struct>(x: T, y: &'a i32) -> &'a i32 { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } held }" },
+        .{ false, "fn f<'a, 'b, T: Struct>(x: &'b T, y: &'a i32) -> &'a i32 { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } held }" },
+        .{ false, "fn f<T: Struct>(x: T, y: &i32) { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } take(x); look(held); }" },
+        // The value changes while it is held.
+        .{ false, "fn f<T: Struct>(mut x: T) { inline for m in fields::<T>() { let item = &x.[m]; change(&mut x); look(item); } }" },
+        .{ false, "fn f<T: Struct>(mut x: T, y: &i32) { let mut held = y; inline for m in fields::<T>() { look(held); held = keep(&x.[m]); change(&mut x); } }" },
+        // A member is not moved out of a borrow, or used after the value went.
+        .{ false, "fn f<T: Struct>(x: &T) { inline for m in fields::<T>() { take(x.[m]); } }" },
+        .{ false, "fn f<T: Struct>(x: T) { take(x); inline for m in fields::<T>() { look(&x.[m]); } }" },
+        // The payload of the active variant follows the same rules.
+        .{ true, "fn f<E: Enum>(x: &E) { inline for arm in x { let p = arm.payload; inline for m in p { look(m); } } }" },
+        .{ false, "fn f<'a, E: Enum>(x: &'a E, y: &'a i32) -> &'a i32 { let mut held = y; inline for arm in x { let p = arm.payload; inline for m in p { held = keep(m); } } held }" },
+        .{ false, "fn f<'a, 'b, E: Enum>(x: &'b E, y: &'a i32) -> &'a i32 { let mut held = y; inline for arm in x { let p = arm.payload; inline for m in p { held = keep(m); } } held }" },
+        .{ false, "fn f<'a, 'b, E: Enum>(x: &'b E, y: &'a i32) -> &'a i32 { let mut held = y; inline for arm in x { let p = arm.payload; inline for m in p { held = keep(m.value); } } held }" },
+        .{ false, "fn f<E: Enum>(mut x: E) { inline for arm in &x { let p = arm.payload; inline for m in p { change(&mut x); look(m); } } }" },
+        .{ false, "fn f<E: Enum>(mut x: E, y: &i32) { let mut held = y; inline for arm in &x { let p = arm.payload; inline for m in p { held = keep(m); } } change(&mut x); look(held); }" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const at = comptime std.mem.findScalarLast(u8, header[0..std.mem.find(u8, header, "#[lang").?], ']').? + 1;
+        const text = try std.mem.concat(arena.allocator(), u8, &.{ header[0..at], case[1], help, header[at..] });
+        const got = @import("solve.zig").acceptsIn(.blaze, text);
+        if (got) |yes| {
+            if (yes != case[0]) rows.wrong(case[1], if (case[0]) "accepted" else "refused", if (yes) "accepted" else "refused", "");
+        } else |err| rows.wrong(case[1], if (case[0]) "accepted" else "refused", @errorName(err), "");
+    }
+    try rows.end();
 }
 
 test "rust.ext_comptime Rust 2024 inline domains need no imports" {
@@ -492,4 +557,67 @@ test "rust.contracts disabled checks still type check the conditions in paramete
             try std.testing.expect(std.mem.startsWith(u8, out.fault orelse @errorName(err), "mismatched_types"));
         }
     }
+}
+
+const descriptions =
+    \\struct Id(u128);
+    \\#[rustc_intrinsic] const fn type_id<T:PointeeSized>() -> Id;
+    \\#[lang="blaze_type_desc"]
+    \\enum TypeDesc { Existing(Id), Record(&'static [Column]), Error(&'static str) }
+    \\struct Column { name: &'static str, ty: TypeDesc }
+    \\impl TypeDesc {
+    \\    const fn of<T>() -> Self { Self::Existing(type_id::<T>()) }
+    \\}
+    \\
+;
+
+test "rust.ext_comptime line descriptions give the same record as a written type in another crate" {
+    const schema = header ++ descriptions ++
+        \\const fn line(s: &'static [u8]) -> Column {
+        \\    let (name, ty) = match s {
+        \\        [n, b':', b' ', b'i', b'3', b'2'] => (*n, TypeDesc::of::<i32>()),
+        \\        [n, b':', b' ', b'b', b'o', b'o', b'l'] => (*n, TypeDesc::of::<bool>()),
+        \\        _ => (0u8, TypeDesc::Error("expected name: type")),
+        \\    };
+        \\    Column { name: match name { b'x' => "x", b'y' => "y", _ => "" }, ty }
+        \\}
+        \\const ROW: TypeDesc = TypeDesc::Record(&[line(b"y: bool"), line(b"x: i32")]);
+        \\pub type Row = const { ROW };
+        \\pub fn score(row: Row) -> i32 {
+        \\    let mut total = 0;
+        \\    inline for f in all(&row) { total += row.[f].weigh(); }
+        \\    total
+        \\}
+    ;
+    const caller =
+        \\#![feature(no_core)] #![no_core] #![no_main]
+        \\extern crate dep;
+        \\fn make() -> { x: i32, y: bool } { { y: true, x: 3 } }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+        \\    let row: dep::Row = make();
+        \\    let { y, x } = row;
+        \\    if y { dep::score({ x, y }) } else { row.x }
+        \\}
+    ;
+    try @import("programs.zig").expectAcross(schema, caller, .{ .blaze, .blaze }, 103);
+}
+
+test "rust.ext_comptime an existing type keeps its methods through a description" {
+    const user =
+        \\struct Point(i32);
+        \\impl Point { fn read(self) -> i32 { self.0 } }
+        \\fn make() -> const { TypeDesc::of::<Point>() } { Point(42) }
+        \\fn f() -> i32 { make().read() }
+    ;
+    try @import("programs.zig").expectProgramIn(.blaze, header ++ descriptions, user, 42);
+}
+
+test "rust.ext_comptime a type description waits for the type argument of the alias" {
+    const user =
+        \\#[lang="blaze_described"] trait Described<const D: TypeDesc> { type Output; }
+        \\type Selected<T> = const { TypeDesc::of::<T>() };
+        \\fn take(x: Selected<i32>, yes: Selected<bool>) -> i32 { if yes { x } else { 0 } }
+        \\fn f() -> i32 { take(37, true) }
+    ;
+    try @import("programs.zig").expectProgramIn(.blaze, "#![feature(adt_const_params,generic_const_exprs)]" ++ header ++ descriptions, user, 37);
 }
