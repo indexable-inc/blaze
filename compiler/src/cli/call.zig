@@ -273,7 +273,7 @@ fn generate(w: *W, name: S, params: []const Param, grants: bool, count: usize, r
         for (p.fields) |f| try w.print("\"{s}\",", .{f.name});
         try w.writeAll("] }),");
     }
-    try w.print("], {d})?;\n", .{count});
+    try w.print("], arguments::words({d}))?;\n", .{count});
     for (params, 0..) |p, i| {
         if (p.kind != .data) continue;
         try w.print("let {s}p{d} = ", .{ if (p.change) "mut " else "", i });

@@ -4,6 +4,7 @@ extern crate alloc;
 
 mod sample;
 pub mod report;
+pub mod arguments;
 pub use sample::*;
 mod describe;
 pub use describe::sample_list;
