@@ -173,9 +173,9 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, out: 
     const config: cfg.Set = .{ .flags = flags.items, .values = values.items };
     const first = front.crates.items.len;
     var deps: []const names.Dependency = &.{};
-    if (cli) {
-        inline for (.{ "channel", "rows", "session" }) |name| {
-            const sampling = comptime std.mem.eql(u8, name, "session");
+    inline for (.{ "channel", "rows", "session" }) |name| {
+        const sampling = comptime std.mem.eql(u8, name, "session");
+        if (cli or sampling) {
             const imports: []const names.Dependency = if (sampling) &.{} else deps;
             const dep = try front.add(.{
                 .id = @fromBackingInt(@as(u32, @intCast(front.crates.items.len))),

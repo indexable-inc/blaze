@@ -291,28 +291,14 @@ test "live faults map the generated result binding or identify a compiler line" 
     try t.expect(bug.offset == null and bug.generated.?.line == 1);
 }
 
-// Report is host-owned. It grants exactly capacity writable bytes for this
-// call. End formatting on the first short write, even inside a collection.
 const common =
-    \\#[repr(C)]
-    \\pub struct __BlazeReport { ptr: *mut u8, capacity: usize, len: usize }
-    \\impl std::fmt::Write for __BlazeReport {
-    \\    fn write_str(self: &mut Self, s: &str) -> std::fmt::Result {
-    \\        let mut n = s.len().min(self.capacity - self.len);
-    \\        while !s.is_char_boundary(n) { n -= 1; }
-    \\        if n != 0 {
-    \\            unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr.add(self.len), n); }
-    \\            self.len += n;
-    \\        }
-    \\        if n == s.len() { Ok(()) } else { Err(std::fmt::Error) }
-    \\    }
-    \\}
+    \\use blaze_session::report::Report as __BlazeReport;
     \\fn __blaze_begin() {}
 ;
 const prelude = common ++ "\n" ++
     \\fn __blaze_show<T: std::fmt::Debug>(report: *mut __BlazeReport, value: &T) {
     \\    use std::fmt::Write;
-    \\    let _ = write!(unsafe { &mut *report }, "{:?}", value);
+    \\    let _ = unsafe { &mut *report }.write_fmt(core::format_args!("{:?}", value));
     \\}
     \\fn __blaze_end() {}
     \\pub unsafe extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
@@ -327,38 +313,21 @@ const prelude = common ++ "\n" ++
 // a prefix whose remaining locals have already been dropped.
 const cli_prelude = common ++ "\n" ++
     \\use blaze_rows::prelude::*;
-    \\use blaze_session::{Ask, Describe, Sample, Step};
+    \\use blaze_session::{Ask, Describe, Step};
     \\fn __blaze_show<T: Describe>(report: *mut __BlazeReport, value: &T) {
     \\    let out = unsafe { &mut *report };
-    \\    let sample = Describe::describe(value, __blaze_ask());
-    \\    if sample.report(mut *out).is_err() { out.len = out.capacity + 1; }
+    \\    out.show(value, __blaze_ask());
     \\}
     \\fn __blaze_end(mut complete: bool) -> Result<(), blaze_rows::Error> {
     \\    complete = true;
     \\    Ok(())
     \\}
     \\pub unsafe extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
-    \\    use std::fmt::Write;
     \\    let mut complete = false;
-    \\    let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __blaze_body(slots, report, &mut complete))) {
-    \\        Ok(Ok(())) => if complete { __blaze_success() } else { 1 },
-    \\        Ok(Err(e)) => {
-    \\            let out = unsafe { &mut *report };
-    \\            if write!(out, "{:?}", e).is_err() { out.len = out.capacity + 1; }
-    \\            2
-    \\        },
-    \\        Err(payload) => {
-    \\            let out = unsafe { &mut *report };
-    \\            out.len = 0;
-    \\            let message = if let Some(text) = payload.downcast_ref::<&str>() { *text }
-    \\                else if let Some(text) = payload.downcast_ref::<String>() { text.as_str() }
-    \\                else { "" };
-    \\            if out.write_str(message).is_err() { out.len = out.capacity + 1; }
-    \\            1
-    \\        },
-    \\    };
+    \\    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __blaze_body(slots, report, mut complete)));
     \\    let out = unsafe { &mut *report };
-    \\    if out.len <= out.capacity && std::__blaze_effects::finish(out).is_err() { out.len = out.capacity + 1; }
+    \\    let code = out.finish(move result, complete, __blaze_success());
+    \\    if out.complete() && std::__blaze_effects::finish(out).is_err() { out.failed(); }
     \\    code
     \\}
 ;

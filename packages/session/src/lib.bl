@@ -9,6 +9,7 @@ mod wire;
 pub use wire::{Wire, WireError, decode, encode};
 mod event;
 mod sample;
+pub mod report;
 
 pub use event::*;
 pub use sample::*;
