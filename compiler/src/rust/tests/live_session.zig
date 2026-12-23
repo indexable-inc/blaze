@@ -56,7 +56,9 @@ const Trial = struct {
         const entry: Entry = @ptrCast(@alignCast(std.c.dlsym(handle, "cell") orelse return error.MissingCellEntry));
         const first = s.slots.items.len;
         s.shown = null;
-        for (next.new_slots) |slot| {
+        const Wire = struct { id: u32, size: usize, alignment: usize };
+        const wire = try a.alloc(Wire, next.new_slots.len);
+        for (try next.slotsFor(Wire, wire)) |slot| {
             try t.expectEqual(s.slots.items.len, slot.id);
             try t.expect(std.math.isPowerOfTwo(slot.alignment) and slot.alignment <= 16);
             const bytes = try a.alignedAlloc(u8, .@"16", @max(slot.size, 1));

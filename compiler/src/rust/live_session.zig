@@ -39,6 +39,15 @@ pub const Ready = struct {
     shown: ?u32,
     type_name: ?S,
     size: ?usize,
+
+    /// The client owns the wire type. Copy fields, since Zig structs do not
+    /// promise field order or a shared representation.
+    pub fn slotsFor(r: Ready, comptime WireSlot: type, buffer: []WireSlot) ![]const WireSlot {
+        if (r.new_slots.len > buffer.len) return error.TooManyCellSlots;
+        const dest = buffer[0..r.new_slots.len];
+        for (dest, r.new_slots) |*to, from| to.* = .{ .id = from.id, .size = from.size, .alignment = from.alignment };
+        return dest;
+    }
 };
 pub const Proposal = union(enum) { ready: Ready, faults: []const Fault };
 
@@ -111,7 +120,15 @@ pub const Session = struct {
             const src = source.generateWithTransient(temp, cells, prelude, transient) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 const faults = try a.alloc(Fault, 1);
-                faults[0] = .{ .cell = number, .message = @errorName(err) };
+                const why: S = if (err == error.InvalidCellSyntax)
+                    "Write complete statements and optionally a final expression."
+                else if (err == error.ReservedCellName)
+                    "Choose a name outside the reserved __blaze_ prefix and __BlazeReport."
+                else if (err == error.UnsupportedCellHeader)
+                    "Remove the file header or inner attributes from this cell."
+                else
+                    @errorName(err);
+                faults[0] = .{ .cell = number, .message = why };
                 s.refused = memory;
                 return .{ .faults = faults };
             };
