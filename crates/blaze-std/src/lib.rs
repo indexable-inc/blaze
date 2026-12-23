@@ -264,7 +264,7 @@ pub mod flat;
 pub mod fmt;
 pub mod assert;
 pub use assert::assert;
-pub use blaze_text::Text;
+pub use blaze_text::{Parts, Text};
 pub use out::{eprint, panic, print, todo, unreachable};
 /// Query-planned columnar SoA DataFrame engine with projection/predicate pushdown and filter fusion.
 pub mod frame;

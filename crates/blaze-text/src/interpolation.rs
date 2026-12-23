@@ -1,5 +1,5 @@
 //! A marker closure identifies the template even when two texts borrow the same types.
-use crate::{Put, Show, Writes};
+use crate::{Parts, Put, Show, Writes, template::{Field, Layout, layout}};
 
 #[rustc_intrinsic]
 const fn blaze_text_template<F>() -> &'static str;
@@ -10,6 +10,7 @@ const fn blaze_text_template<F>() -> &'static str;
 pub trait Text {
     type Holes;
     const TEMPLATE: &'static str;
+    const PARTS: Parts = Parts::new(Self::TEMPLATE);
     fn holes(&self) -> &Self::Holes;
     fn template(&self) -> &str {
         Self::TEMPLATE
@@ -33,72 +34,6 @@ impl Text for &str {
     fn template(&self) -> &str {
         self
     }
-}
-
-#[derive(Clone, Copy)]
-struct Field {
-    before: &'static str,
-    align: u8,
-    width: usize,
-    debug: bool,
-}
-
-const EMPTY: Field = Field { before: "", align: 0, width: 0, debug: false };
-
-// Rendering has the same arity limit as bstd::fmt::FmtArgs. Text itself has none.
-struct Layout {
-    fields: [Field; 8],
-    tail: &'static str,
-}
-
-const fn layout(mut text: &'static str, count: usize) -> Layout {
-    let mut fields = [EMPTY; 8];
-    let mut index = 0;
-    let mut i = 0;
-    while i < text.len() {
-        let bytes = text.as_bytes();
-        let byte = bytes[i];
-        if byte != b'{' && byte != b'}' {
-            i += 1;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i + 1] == byte {
-            i += 2;
-            continue;
-        }
-        if byte == b'}' || index >= count {
-            panic!("text and holes disagree");
-        }
-        let mut field = EMPTY;
-        field.before = text.split_at(i).0;
-        i += 1;
-        if i < bytes.len() && bytes[i] == b':' {
-            i += 1;
-            if i < bytes.len() && (bytes[i] == b'<' || bytes[i] == b'>' || bytes[i] == b'^') {
-                field.align = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
-                    field.width = field.width * 10 + (bytes[i] - b'0') as usize;
-                    i += 1;
-                }
-            }
-            if i < bytes.len() && bytes[i] == b'?' {
-                field.debug = true;
-                i += 1;
-            }
-        }
-        if i >= bytes.len() || bytes[i] != b'}' {
-            panic!("use plain, debug or explicit alignment and a literal width for output");
-        }
-        fields[index] = field;
-        index += 1;
-        text = text.split_at(i + 1).1;
-        i = 0;
-    }
-    if index != count {
-        panic!("text and holes disagree");
-    }
-    Layout { fields, tail: text }
 }
 
 fn fixed<P: Put + ?Sized>(out: &mut P, mut text: &str) {
@@ -156,13 +91,13 @@ where (F, H): Render {
 }
 
 impl<M: FnOnce() -> &'static str> Render for (M, ()) {
-    const LAYOUT: Layout = layout(Self::TEMPLATE, 0);
+    const LAYOUT: Layout = layout(Self::PARTS, 0);
     #[inline]
     fn render<P: Put + ?Sized>(&self, _: &mut P) {}
 }
 
 impl<M: FnOnce() -> &'static str, A: Show> Render for (M, (A,)) {
-    const LAYOUT: Layout = layout(Self::TEMPLATE, 1);
+    const LAYOUT: Layout = layout(Self::PARTS, 1);
     #[inline]
     fn render<P: Put + ?Sized>(&self, out: &mut P) {
         Self::LAYOUT.fields[0].write(out, &self.1.0);
@@ -170,7 +105,7 @@ impl<M: FnOnce() -> &'static str, A: Show> Render for (M, (A,)) {
 }
 
 impl<M: FnOnce() -> &'static str, A: Show, B: Show> Render for (M, (A, B)) {
-    const LAYOUT: Layout = layout(Self::TEMPLATE, 2);
+    const LAYOUT: Layout = layout(Self::PARTS, 2);
     #[inline]
     fn render<P: Put + ?Sized>(&self, out: &mut P) {
         Self::LAYOUT.fields[0].write(out, &self.1.0);
@@ -179,7 +114,7 @@ impl<M: FnOnce() -> &'static str, A: Show, B: Show> Render for (M, (A, B)) {
 }
 
 impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show> Render for (M, (A, B, C)) {
-    const LAYOUT: Layout = layout(Self::TEMPLATE, 3);
+    const LAYOUT: Layout = layout(Self::PARTS, 3);
     #[inline]
     fn render<P: Put + ?Sized>(&self, out: &mut P) {
         Self::LAYOUT.fields[0].write(out, &self.1.0);
@@ -189,7 +124,7 @@ impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show> Render for (M, (A, 
 }
 
 impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show> Render for (M, (A, B, C, D)) {
-    const LAYOUT: Layout = layout(Self::TEMPLATE, 4);
+    const LAYOUT: Layout = layout(Self::PARTS, 4);
     #[inline]
     fn render<P: Put + ?Sized>(&self, out: &mut P) {
         Self::LAYOUT.fields[0].write(out, &self.1.0);
@@ -200,7 +135,7 @@ impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show> Render for
 }
 
 impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show> Render for (M, (A, B, C, D, E)) {
-    const LAYOUT: Layout = layout(Self::TEMPLATE, 5);
+    const LAYOUT: Layout = layout(Self::PARTS, 5);
     #[inline]
     fn render<P: Put + ?Sized>(&self, out: &mut P) {
         Self::LAYOUT.fields[0].write(out, &self.1.0);
@@ -212,7 +147,7 @@ impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show> R
 }
 
 impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F: Show> Render for (M, (A, B, C, D, E, F)) {
-    const LAYOUT: Layout = layout(Self::TEMPLATE, 6);
+    const LAYOUT: Layout = layout(Self::PARTS, 6);
     #[inline]
     fn render<P: Put + ?Sized>(&self, out: &mut P) {
         Self::LAYOUT.fields[0].write(out, &self.1.0);
@@ -225,7 +160,7 @@ impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F
 }
 
 impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F: Show, G: Show> Render for (M, (A, B, C, D, E, F, G)) {
-    const LAYOUT: Layout = layout(Self::TEMPLATE, 7);
+    const LAYOUT: Layout = layout(Self::PARTS, 7);
     #[inline]
     fn render<P: Put + ?Sized>(&self, out: &mut P) {
         Self::LAYOUT.fields[0].write(out, &self.1.0);
@@ -239,7 +174,7 @@ impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F
 }
 
 impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F: Show, G: Show, H: Show> Render for (M, (A, B, C, D, E, F, G, H)) {
-    const LAYOUT: Layout = layout(Self::TEMPLATE, 8);
+    const LAYOUT: Layout = layout(Self::PARTS, 8);
     #[inline]
     fn render<P: Put + ?Sized>(&self, out: &mut P) {
         Self::LAYOUT.fields[0].write(out, &self.1.0);

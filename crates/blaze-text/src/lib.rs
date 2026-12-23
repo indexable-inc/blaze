@@ -172,7 +172,10 @@ pub mod parse;
 pub mod put;
 pub mod show;
 mod interpolation;
+#[path = "../template/src/lib.rs"]
+mod template;
 pub use interpolation::Text;
+pub use template::Parts;
 mod simd;
 mod write;
 
