@@ -62,7 +62,8 @@ const Module = struct {
     block: bool = false,
     /// `#![no_implicit_prelude]`, which also holds for the modules inside.
     bare: bool = false,
-    /// Of a body that `splice.zig` reads into a crate that is done: its names are in the solver's tables.
+    /// Of a body that `splice.zig` reads into a crate that is done: its names are in the solver's tables, so an import
+    /// that waits for one hears of it. Also a module, type or trait in the body, which a macro can fill later.
     late: bool = false,
     keys: List(Key) = .empty,
     globs: List(u32) = .empty,
@@ -260,7 +261,6 @@ pub const Table = struct {
         const m = try t.ensureModule(def);
         m.parent = parent;
         m.block = true;
-        m.late = t.settled != null;
     }
 
     pub fn withoutPrelude(t: *const Table, def: Def) bool {
@@ -291,7 +291,7 @@ pub const Table = struct {
 
     fn ensureModule(t: *Table, def: Def) !*Module {
         const entry = try t.modules.getOrPut(t.a, def);
-        if (!entry.found_existing) entry.value_ptr.* = .{};
+        if (!entry.found_existing) entry.value_ptr.* = .{ .late = t.settled != null };
         return entry.value_ptr;
     }
 

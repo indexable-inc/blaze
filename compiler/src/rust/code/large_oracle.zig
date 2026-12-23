@@ -148,7 +148,7 @@ test "rust.code large records pass by value and return through memory" {
         var module: ssa.Module = .{};
         const id = try module.addFunction(a, try lower.lowerWith(a, ts, &callee, .{ .records = &table }));
         var instances: lower.calls.Instances = .{};
-        try instances.put(a, item, .{ .id = id, .signature = caller.signature });
+        try instances.put(a, item, .{ .id = id, .signature = try .ofSig(ts, caller.signature) });
         const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller.body, .{ .records = &table, .instances = &instances }));
         var code = try native.publish(a, &module);
         defer code.deinit();

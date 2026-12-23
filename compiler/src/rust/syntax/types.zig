@@ -301,8 +301,8 @@ test "rust.syntax type forms and parameter boundaries" {
         const tokens = try @import("source.zig").lex(arena.allocator(), syms, case[0], .rust2024);
         var result = try @import("parse.zig").parse(a, &tokens, .whole_ty, 0);
         defer result.tree.deinit(a);
-        if (result.tree.errors.items.len != 0) {
-            std.debug.print("{s} at {d}: {s}\n", .{ case[0], result.end, result.tree.errors.items[0].message });
+        if (result.tree.faults().len != 0) {
+            std.debug.print("{s} at {d}: {s}\n", .{ case[0], result.end, result.tree.faults()[0].message });
             return error.TestUnexpectedResult;
         }
         try std.testing.expectEqual(case[1], result.tree.tag(result.node));
@@ -329,7 +329,7 @@ test "rust.syntax 2015 anonymous parameters retain type and receiver syntax" {
     const tokens = try @import("source.zig").lex(arena.allocator(), syms, "fn f(&'a mut self, T, &U, (V, W), fn(x: Z), (x, y): (A, B));", .rust2015);
     var result = try @import("parse.zig").parse(a, &tokens, .item, 0);
     defer result.tree.deinit(a);
-    try std.testing.expectEqual(0, result.tree.errors.items.len);
+    try std.testing.expectEqual(0, result.tree.faults().len);
     const tree = &result.tree;
     const params = tree.list(tree.as(.item_fn, result.node).params);
     try std.testing.expectEqual(6, params.len);
@@ -367,9 +367,9 @@ test "rust.ext_types union boundaries" {
         tokens.extensions = case[2];
         const result = try @import("parse.zig").parse(a, &tokens, case[1], 0);
         if (case[3]) |expected| {
-            try std.testing.expectEqual(0, result.tree.errors.items.len);
+            try std.testing.expectEqual(0, result.tree.faults().len);
             try std.testing.expectEqual(expected, result.tree.tag(result.node));
             if (expected == .ty_union) try std.testing.expectEqual(3, result.tree.as(.ty_union, result.node).elems.len);
-        } else try std.testing.expect(result.tree.errors.items.len != 0);
+        } else try std.testing.expect(result.tree.faults().len != 0);
     }
 }

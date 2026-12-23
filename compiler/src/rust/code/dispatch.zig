@@ -32,8 +32,7 @@ pub fn emit(c: *lower.Context, d: Drop, opts: calls.Options) !void {
         const instances = opts.instances orelse return error.GapInstance;
         const instance = instances.get(glue.item) orelse return error.GapInstance;
         if (instance.location() or instance.symbol() != null) return error.InvalidDropSignature;
-        if (c.ts.tag(instance.signature) != .sig) return error.InvalidSignature;
-        const sig = c.ts.get(instance.signature).sig;
+        const sig = instance.signature.get(c.ts);
         const types = c.ts.items(sig.tys);
         if (sig.abi != .empty or sig.flags.variadic or types.len != 2 or types[0].sort != .ty or types[1].sort != .ty or types[1].term() != ty.Ty.unit) return error.InvalidDropSignature;
         try checkReceiver(c.ts, s.t, types[0].term());
@@ -157,7 +156,7 @@ test "rust.code drop glue observes fields and mutates the original pointee" {
     var instances: calls.Instances = .{};
     var module: ssa.Module = .{};
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &glue, .{ .records = &records }));
-    try instances.put(a, item, .{ .id = id, .signature = sig });
+    try instances.put(a, item, .{ .id = id, .signature = try .ofSig(ts, sig) });
     try std.testing.expectError(error.GapDropGlue, lower.lowerWith(a, ts, &caller, .{ .records = &records, .drops = &table }));
     try table.put(a, .{ .t = record }, .{ .item = item });
     const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .instances = &instances, .records = &records, .drops = &table }));
@@ -188,8 +187,8 @@ pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminat
     const item = shims.get(block) orelse return error.GapAssert;
     const instances = opts.instances orelse return error.GapInstance;
     const instance = instances.get(item) orelse return error.GapInstance;
-    if (c.ts.tag(item) != .fn_def or c.ts.tag(instance.signature) != .sig) return error.InvalidAssertSignature;
-    const sig = c.ts.get(instance.signature).sig;
+    if (c.ts.tag(item) != .fn_def) return error.InvalidAssertSignature;
+    const sig = instance.signature.get(c.ts);
     const types = c.ts.items(sig.tys);
     const args: []const g.Operand = switch (check.message) {
         .bounds => |x| &.{ x.len, x.index },
@@ -242,7 +241,7 @@ test "rust.code assert shims and diverging calls have no return edge" {
     var module: ssa.Module = .{};
     const id = try module.addFunction(a, try lower.lower(a, ts, &shim));
     var instances: calls.Instances = .{};
-    try instances.put(a, item, .{ .id = id, .signature = sig });
+    try instances.put(a, item, .{ .id = id, .signature = try .ofSig(ts, sig) });
     var assertions: Assertions = .{};
     try assertions.put(a, .entry, item);
     const opts: calls.Options = .{ .assertions = &assertions, .instances = &instances };

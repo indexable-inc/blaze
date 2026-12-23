@@ -158,7 +158,7 @@ pub fn excerptAt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fal
 fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place) !Example {
     const i = @backingInt(p.buffer);
     const src = &c.sources()[i];
-    if (src.from != .file or src.tokens.starts == null or src.tree.errors.items.len != 0) return .{};
+    if (src.from != .file or src.tokens.starts == null or src.tree.faults().len != 0) return .{};
     const text = c.texts.getPtr(p.buffer).?;
     if (indexes[i] == null) indexes[i] = try positions(a, src, text);
     const pos = indexes[i].?;
@@ -496,9 +496,9 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
         const root = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = Source.read, .edition = .rust2021, .cfg = .{ .flags = &.{"overflow_checks"} } });
         try t.expectEqual(0, root.faults().len);
         var db = try session.queries(1);
-        var passing: @import("../fast/passing.zig") = .init(t.allocator);
-        defer passing.deinit();
-        db.passing = .{ .until = .{ .readers = .{ .a = passing.allocator(), .judged = &.{depth.opens()}, .programs = 1 } } };
+        var waiting: @TypeOf(db.passing.?).Memory = .init(t.allocator);
+        defer waiting.deinit();
+        db.passing = .{ .until = .{ .readers = .{ .memory = &waiting, .judged = &.{depth.opens()}, .programs = 1 } } };
         var worker = db.worker(a, 0);
         defer rust.body.stored.release(&worker);
         try worker.buildIndex();
@@ -514,6 +514,12 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
             if (worker.kind(d) == .fn_) asked += (try worker.closures(d)).len;
         }
         try t.expectEqual(1, asked);
+        if (depth == .graph) {
+            // The check left the graphs, and an instance is made of those alone: here the memory of the bodies is not even mapped any more.
+            const part = waiting.parts.getPtr(.graph);
+            part.deinit();
+            part.* = .init(t.allocator);
+        }
         var out: rust.mono.Product = .{};
         var coverage: rust.mono.Coverage = .{ .root = root.options.id };
         try rust.mono.fromDatabase(a, &db, root, null, &out, .{ .backing = t.allocator, .coverage = &coverage });

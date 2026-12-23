@@ -84,6 +84,27 @@ pub const Constness = enum(u32) { not, const_, maybe };
 pub const PatternKind = enum(u32) { half_open, closed, alternatives, non_null };
 
 pub const SigFlags = packed struct(u32) { is_unsafe: bool = false, variadic: bool = false, _: u30 = 0 };
+pub const SigParts = @FieldType(Kind, "sig");
+
+/// What a function in a program takes and returns. The list of types alone says it for one that is safe, has no `...` and
+/// follows Rust's own convention; only another has a `Sig`. A program has a million functions, nearly all of the first kind.
+pub const FnShape = struct {
+    term: Term,
+
+    pub fn of(ts: Types, sig: SigParts) Error!FnShape {
+        const plain = sig.abi == .empty and sig.flags == SigFlags{};
+        return .{ .term = if (plain) sig.tys else try ts.make(.{ .sig = sig }) };
+    }
+    pub fn ofSig(ts: Types, sig: Sig) Error!FnShape {
+        return .of(ts, ts.get(sig).sig);
+    }
+    pub fn get(shape: FnShape, ts: Types) SigParts {
+        return if (ts.tag(shape.term) == .list) .{ .tys = shape.term, .flags = .{}, .abi = .empty } else ts.get(shape.term).sig;
+    }
+    pub fn items(shape: FnShape, ts: Types) []const Arg {
+        return ts.items(shape.get(ts).tys);
+    }
+};
 
 /// Binders bind regions only, counted by `regions`. `bound_region.depth` 0 is the
 /// innermost binder. Named generics are parameters, never bound variables.
@@ -167,9 +188,9 @@ pub fn isRegion(tag: Tag) bool {
     };
 }
 
-/// The first word of a term is its flags with the tag in the low byte.
+/// The first word of a term is its flags, with the tag in the low 6 bits and a `Length` after it.
 pub const Flags = packed struct(u32) {
-    _: u8 = 0,
+    _: u9 = 0,
     has_infer: bool = false,
     has_param: bool = false,
     has_alias: bool = false,
@@ -181,13 +202,13 @@ pub const Flags = packed struct(u32) {
     /// A lifetime that comparing two terms cannot see: erased, or inside a closure.
     has_hidden: bool = false,
     /// One more than the largest depth that escapes the term.
-    outer: u15 = 0,
+    outer: u14 = 0,
 
     pub inline fn of(first: u32) Flags {
-        return @bitCast(first & ~@as(u32, 0xff));
+        return @bitCast(first & ~@as(u32, (1 << @bitSizeOf(@FieldType(Flags, "_"))) - 1));
     }
     fn join(a: Flags, b: Flags) Flags {
-        const facts = 0x1ff00;
+        const facts = 0x3fe00;
         var out: Flags = @bitCast(@as(u32, @bitCast(a)) | (@as(u32, @bitCast(b)) & facts));
         out.outer = @max(a.outer, b.outer);
         return out;
@@ -207,12 +228,12 @@ pub fn primOf(t: Term) ?Prim {
 
 const known: []const []const u32 = blk: {
     var out: [first_other + 5][]const u32 = undefined;
-    for (0..first_other) |i| out[i] = &.{ head(.prim, .{}), i };
-    out[first_other] = &.{ head(.tuple, .{}), first_other + 2 };
-    out[first_other + 1] = &.{head(.err, .{ .has_err = true })};
-    out[first_other + 2] = &.{head(.list, .{})};
-    out[first_other + 3] = &.{head(.re_static, .{ .has_region = true })};
-    out[first_other + 4] = &.{head(.re_erased, .{ .has_hidden = true })};
+    for (0..first_other) |i| out[i] = &.{ head(.prim, .{}, 2), i };
+    out[first_other] = &.{ head(.tuple, .{}, 2), first_other + 2 };
+    out[first_other + 1] = &.{head(.err, .{ .has_err = true }, 1)};
+    out[first_other + 2] = &.{head(.list, .{}, 1)};
+    out[first_other + 3] = &.{head(.re_static, .{ .has_region = true }, 1)};
+    out[first_other + 4] = &.{head(.re_erased, .{ .has_hidden = true }, 1)};
     const final = out;
     break :blk &final;
 };
@@ -273,14 +294,22 @@ pub inline fn named(word: u32) Term {
     return @fromBackingInt(word & id_bits);
 }
 
-fn head(tag: Tag, flags: Flags) u32 {
-    return @as(u32, @bitCast(flags)) | @backingInt(tag);
+/// How many words a term has, its head too. 0 in a list of more items than fit, whose length lies before it.
+const Length = u3;
+const tag_bits = 6;
+
+fn head(tag: Tag, flags: Flags, len: usize) u32 {
+    const said: Length = std.math.cast(Length, len) orelse 0;
+    return @as(u32, @bitCast(flags)) | @as(u32, said) << tag_bits | @backingInt(tag);
 }
 pub inline fn tagOf(first: u32) Tag {
-    return @fromBackingInt(@intCast(first & 0xff));
+    return @fromBackingInt(@intCast(first & (1 << tag_bits) - 1));
+}
+inline fn lengthOf(first: u32) u32 {
+    return @as(Length, @truncate(first >> tag_bits));
 }
 
-pub const Shared = Interner(u32, layer_shift, known, .shared);
+pub const Shared = Interner(u32, layer_shift, known, .shared, .{ .first = lengthOf });
 
 pub const Global = struct {
     /// Points into this value. Whoever maps an image calls `mount`.
@@ -364,7 +393,7 @@ fn refusal(err: Shared.Error) Error {
         error.NoNumbers => error.GapTermSpace,
     };
 }
-const Words = Interner(u32, layer_shift, &.{}, .single);
+const Words = Interner(u32, layer_shift, &.{}, .single, .{ .first = lengthOf });
 
 /// The view a pass holds. Copy it freely; it is two pointers.
 pub const Types = struct {
@@ -454,13 +483,13 @@ pub const Types = struct {
         }
         var buf: [33]u32 = undefined;
         if (args.len < buf.len) {
-            buf[0] = head(.list, f);
+            buf[0] = head(.list, f, args.len + 1);
             @memcpy(buf[1..][0..args.len], @as([]const u32, @ptrCast(args)));
             return self.store(f, layer, buf[0 .. args.len + 1]);
         }
         const long = try self.allocator().alloc(u32, args.len + 1);
         defer self.allocator().free(long);
-        long[0] = head(.list, f);
+        long[0] = head(.list, f, args.len + 1);
         @memcpy(long[1..], @as([]const u32, @ptrCast(args)));
         return self.store(f, layer, long);
     }
@@ -487,7 +516,7 @@ pub const Types = struct {
                 }
                 // Every binder kind counts its regions in a field of this name.
                 if (@hasField(P, "regions")) f.outer -|= 1;
-                w[0] = head(k, f);
+                w[0] = head(k, f, w.len);
                 return self.store(f, layer, &w);
             },
         }
@@ -524,7 +553,7 @@ pub const Types = struct {
         while (left != 0) : (left &= left - 1)
             layer = @max(layer, @as(u32, self.global.layerOfDef(@bitCast(w[@ctz(left)]))) << layer_shift);
         if (layout.binds) f.outer -|= 1;
-        w[0] = head(kind, f);
+        w[0] = head(kind, f, w.len);
         return self.store(f, layer, w);
     }
 

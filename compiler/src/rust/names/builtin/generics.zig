@@ -71,11 +71,11 @@ pub fn write(c: *const Crate, p: Place, g: tree.Index, out: *Bytes, bound: Str, 
     const t = c.ast(p.buffer);
     const params = t.list(t.as(.generics, g).params);
     if (params.len == 0) return;
-    const e: Emit = .{ .a = c.a, .v = c.view(p.buffer), .out = out };
+    const e: Emit = .{ .a = c.work, .v = c.view(p.buffer), .out = out };
     var emitted = false;
     for (params) |n| {
         if (!c.active(.{ .buffer = p.buffer, .node = n })) continue;
-        try out.append(c.a, if (emitted) ',' else '<');
+        try out.append(c.work, if (emitted) ',' else '<');
         emitted = true;
         const start = @backingInt(t.token(n));
         if (t.tag(n) != .param_type or (bound.len == 0 and packed_bound == null)) {
@@ -84,18 +84,18 @@ pub fn write(c: *const Crate, p: Place, g: tree.Index, out: *Bytes, bound: Str, 
         }
         const x = t.as(.param_type, n);
         try e.token(start);
-        try out.append(c.a, ':');
-        try out.appendSlice(c.a, bound);
+        try out.append(c.work, ':');
+        try out.appendSlice(c.work, bound);
         if (packed_bound) |other| {
-            if (bound.len != 0) try out.append(c.a, '+');
-            try out.appendSlice(c.a, other);
+            if (bound.len != 0) try out.append(c.work, '+');
+            try out.appendSlice(c.work, other);
         }
         if (x.bounds.len != 0) {
-            try out.append(c.a, '+');
+            try out.append(c.work, '+');
             try e.parameter(@backingInt(t.token(t.list(x.bounds)[0])));
         }
     }
-    if (emitted) try out.append(c.a, '>');
+    if (emitted) try out.append(c.work, '>');
 }
 
 /// Whether it has a type parameter.
@@ -111,11 +111,11 @@ pub fn args(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
     const t = c.ast(p.buffer);
     const params = t.list(t.as(.generics, g).params);
     if (params.len == 0) return;
-    const e: Emit = .{ .a = c.a, .v = c.view(p.buffer), .out = out };
+    const e: Emit = .{ .a = c.work, .v = c.view(p.buffer), .out = out };
     var emitted = false;
     for (params) |n| {
         if (!c.active(.{ .buffer = p.buffer, .node = n })) continue;
-        try out.append(c.a, if (emitted) ',' else '<');
+        try out.append(c.work, if (emitted) ',' else '<');
         emitted = true;
         const name = switch (t.get(n)) {
             inline .param_lifetime, .param_type, .param_const => |x| x.name,
@@ -123,7 +123,7 @@ pub fn args(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
         };
         try e.token(@backingInt(name));
     }
-    if (emitted) try out.append(c.a, '>');
+    if (emitted) try out.append(c.work, '>');
 }
 
 pub fn predicates(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
@@ -131,7 +131,7 @@ pub fn predicates(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
     const t = c.ast(p.buffer);
     const terms = t.list(t.as(.generics, g).where_);
     if (terms.len == 0) return;
-    const e: Emit = .{ .a = c.a, .v = c.view(p.buffer), .out = out };
+    const e: Emit = .{ .a = c.work, .v = c.view(p.buffer), .out = out };
     const start = @backingInt(t.token(terms[0]));
     var i = @backingInt(t.token(terms[terms.len - 1]));
     var angles: usize = 0;
@@ -152,7 +152,7 @@ pub fn predicates(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
             else => {},
         }
     }
-    try out.appendSlice(c.a, " where ");
+    try out.appendSlice(c.work, " where ");
     try e.range(start, i);
 }
 
@@ -170,7 +170,7 @@ pub fn projected(c: *const Crate, d: Def, p: Place, g: tree.Index, out: *Bytes, 
         .t = t,
         .bound = bound,
         .packed_bound = packed_bound,
-        .e = .{ .a = c.a, .v = c.view(p.buffer), .out = out },
+        .e = .{ .a = c.work, .v = c.view(p.buffer), .out = out },
         .has_where = generics.where_.len != 0,
     };
     try visit.node(p.node);
@@ -253,7 +253,7 @@ const Projections = struct {
         } else {
             var path = try @import("../../syntax/parse.zig").parse(e.a, &e.v.tokens, .path, start);
             defer path.tree.deinit(e.a);
-            if (path.tree.errors.items.len != 0) return error.DeriveProjectionPath;
+            if (path.tree.faults().len != 0) return error.DeriveProjectionPath;
             try e.range(start, path.end);
             if (path.remainder) |rest| {
                 if (rest != .gt) return error.DeriveProjectionDelimiter;
@@ -282,7 +282,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     const syms = try a.create(tt.Symbols);
     try syms.init(a);
     defer syms.deinit();
-    const c = try @import("../crate.zig").build(a, .{
+    var c = try @import("../crate.zig").build(a, .{
         .symbols = syms,
         .id = @fromBackingInt(0),
         .name = "sample",
@@ -294,6 +294,8 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     const p = c.column(d.def, .place);
     const g = c.ast(p.buffer).as(.item_struct, p.node).generics;
     var out: Bytes = .empty;
+    // A finished crate has no memory for work, and these run before that.
+    c.work = a;
     try write(&c, p, g, &out, "M", "P");
     try out.appendSlice(a, " M for S");
     try args(&c, p, g, &out);
@@ -343,7 +345,7 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
         if (@backingInt(a.args.end) == i + 3 and std.mem.eql(u8, v.word(i + 1), "transparent")) transparent = true;
     }
     if (!transparent) return error.PointeeRepresentation;
-    const a = c.a;
+    const a = c.work;
     var out: Bytes = .empty;
     const name = c.text(c.column(d, .name));
     try out.print(a, "#[automatically_derived] impl<__T:?__Sized> __Validated for r#{s}<__T>{{}}", .{name});
@@ -360,7 +362,7 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
         o.joint = result.origin(@intCast(i)).joint;
         if (result.tokens.tags[i] != .ident) continue;
         for (keys, defs) |key, def| if (s == key) {
-            try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
+            try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(i) }, def);
             break;
         };
     }

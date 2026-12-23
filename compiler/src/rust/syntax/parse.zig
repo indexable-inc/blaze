@@ -26,15 +26,16 @@ fn run(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32, full: bool
         // The tree and payload columns grow independently. Reserve once for
         // ordinary files, cap speculative space for opaque macro inputs.
         const size: usize = @min(tokens.tags.len, 1 << 20);
-        try p.tree.rows.ensureTotalCapacity(a, size);
-        try p.tree.payloads.ensureTotalCapacity(a, size);
+        const g = try p.tree.more(a);
+        try g.rows.ensureTotalCapacity(a, size);
+        try g.payloads.ensureTotalCapacity(a, size);
         try p.tree.lists.ensureTotalCapacity(a, size);
     }
     _ = try p.tree.add(a, p.at(), .{ .invalid = .{} });
     const node = p.read(entry) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Syntax => blk: {
-            try p.tree.errors.append(a, .{ .token = p.at(), .message = p.message });
+            try (try p.tree.more(a)).errors.append(a, .{ .token = p.at(), .message = p.message });
             break :blk t.Index.none;
         },
     };
@@ -66,8 +67,9 @@ pub const Parser = struct {
                     else => .module,
                 });
                 const root = try p.add(start, .{ .root = .{ .attrs = inner, .items = list } });
-                p.tree.rows.set(0, p.tree.rows.get(@backingInt(root)));
-                p.tree.rows.len -= 1;
+                const rows = &p.tree.grown.?.rows;
+                rows.set(0, rows.get(@backingInt(root)));
+                rows.len -= 1;
                 break :blk t.Index.none;
             },
             .item => return items.item(p, try attrs.attrs(p, false)),
@@ -211,7 +213,8 @@ pub const Parser = struct {
         return k == .kw_true or k == .kw_false or (@backingInt(k) >= @backingInt(Tag.int_lit) and @backingInt(k) <= @backingInt(Tag.raw_c_str_lit));
     }
     pub fn add(p: *Parser, start: t.Token, node: t.Node) Error!t.Index {
-        if (p.tree.rows.len >= std.math.maxInt(u32) or p.tree.payloads.items.len > std.math.maxInt(u32) - 32) return p.fail("syntax tree too large");
+        const g = try p.tree.more(p.a);
+        if (g.rows.len >= std.math.maxInt(u32) or g.payloads.items.len > std.math.maxInt(u32) - 32) return p.fail("syntax tree too large");
         return p.tree.add(p.a, start, node);
     }
     pub fn mark(p: *const Parser) usize {
@@ -269,22 +272,22 @@ test "rust.syntax lazy ranges reparse independently and enforce statement bounda
     const outline = try parse(a, &input, .file, 0);
     const tree = &outline.tree;
     const expect = std.testing.expectEqual;
-    try expect(0, tree.errors.items.len);
+    try expect(0, tree.faults().len);
     const list = tree.list(tree.as(.root, .none).items);
     try expect(2, list.len);
     const range = tree.as(.lazy_body, tree.as(.item_fn, list[0]).body).body;
     const body = try parse(a, &input, .block, @backingInt(range.start));
-    try expect(0, body.tree.errors.items.len);
+    try expect(0, body.tree.faults().len);
     try expect(@backingInt(range.end), body.end);
     const statements = body.tree.list(body.tree.as(.block, body.node).stmts);
     try expect(4, statements.len);
     for (statements, [_]t.Tag{ .expr_method, .expr_try, .block, .expr_unary }) |statement, kind| {
         try expect(kind, body.tree.tag(body.tree.as(.stmt_expr, statement).value));
     }
-    try expect(1, (try parseFull(a, &input)).tree.errors.items.len);
+    try expect(1, (try parseFull(a, &input)).tree.faults().len);
     for ([_][]const u8{ "fn f(){ [ }", "fn f(){ (" }) |src| {
         const broken = try lex(a, s, src, .rust2021);
-        try expect(1, (try parse(a, &broken, .file, 0)).tree.errors.items.len);
+        try expect(1, (try parse(a, &broken, .file, 0)).tree.faults().len);
     }
 }
 
@@ -344,8 +347,8 @@ test "rust.syntax editions and unstable item and expression forms" {
     for (samples) |sample| {
         const tokens = try @import("source.zig").lex(a, s, sample[1], sample[0]);
         const result = try parseFull(a, &tokens);
-        if (result.tree.errors.items.len != 0) {
-            std.debug.print("{s} at {d} in {s}\n", .{ result.tree.errors.items[0].message, result.end, sample[1] });
+        if (result.tree.faults().len != 0) {
+            std.debug.print("{s} at {d} in {s}\n", .{ result.tree.faults()[0].message, result.end, sample[1] });
             return error.UnexpectedFault;
         }
         errdefer std.debug.print("printing {s}\n", .{sample[1]});
@@ -382,7 +385,7 @@ test "rust.syntax a trait, an impl and an extern block refuse items of other kin
         const bar = std.mem.findScalar(u8, sample[0], '|');
         const text = if (bar) |i| try std.mem.concat(a, u8, &.{ sample[0][0..i], sample[0][i + 1 ..] }) else sample[0];
         const tokens = try @import("source.zig").lex(a, s, text, .rust2021);
-        const found = (try parse(a, &tokens, sample[1], 0)).tree.errors.items;
+        const found = (try parse(a, &tokens, sample[1], 0)).tree.faults();
         try std.testing.expectEqual(@as(usize, if (bar == null) 0 else 1), found.len);
         if (bar) |i| try std.testing.expectEqual(i, tokens.starts.?.at(@backingInt(found[0].token)));
     }

@@ -131,7 +131,7 @@ const Parser = struct {
         if (p.i >= p.end or p.word("_")) return error.ExpectedAsmExpression;
         var parsed = try syntax.parse(p.a, &p.v.tokens, if (mode == .label) .block else .expr, p.i);
         defer parsed.tree.deinit(p.a);
-        if (parsed.end <= p.i or parsed.end > p.end or parsed.tree.errors.items.len != 0)
+        if (parsed.end <= p.i or parsed.end > p.end or parsed.tree.faults().len != 0)
             return error.InvalidAsmExpression;
         if (mode == .sym and parsed.tree.tag(parsed.node) != .expr_path) return error.ExpectedAsmPath;
         const r: Range = .{ .start = p.i, .end = parsed.end, .constant = mode == .@"const" };

@@ -274,7 +274,7 @@ test "rust.code by-value array parameters and indirect returns share no writable
         var module: ssa.Module = .{};
         const id = try module.addFunction(a, try lower.lower(a, ts, &callee));
         var instances: lower.calls.Instances = .{};
-        try instances.put(a, item, .{ .id = id, .signature = sig });
+        try instances.put(a, item, .{ .id = id, .signature = try .ofSig(ts, sig) });
         const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .instances = &instances }));
         var code = try native.publish(a, &module);
         defer code.deinit();

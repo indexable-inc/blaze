@@ -214,6 +214,50 @@ pub const Index = struct {
         return keys;
     }
 
+    /// Takes out what is `gone`, and puts in the impls and traits among `added`. Gives the keys that say something else
+    /// now, or null where one of these has no place.
+    pub fn renew(self: *Index, q: anytype, gone: []const Def, added: []const Def) query.Error!?[]const Key {
+        var keys: std.ArrayList(Key) = .empty;
+        const indexed = struct {
+            fn any(w: @TypeOf(q), list: []const Def) bool {
+                return for (list) |d| {
+                    if (w.kind(d) == .impl or w.kind(d) == .trait) break true;
+                } else false;
+            }
+        }.any;
+        if (indexed(q, gone)) {
+            var without: std.AutoHashMapUnmanaged(Def, void) = .empty;
+            defer without.deinit(q.a);
+            for (gone) |d| try without.put(q.a, d, {});
+            const defs = try q.a.dupe(Def, self.defs);
+            var it = self.ranges.iterator();
+            while (it.next()) |e| {
+                const range = e.value_ptr;
+                var kept: u32 = 0;
+                for (range.start..range.start + range.len) |i| if (!without.contains(defs[i])) {
+                    defs[range.start + kept] = defs[i];
+                    self.shapes[range.start + kept].store(self.shapes[i].load(.monotonic), .monotonic);
+                    kept += 1;
+                };
+                if (kept == range.len) continue;
+                range.len = kept;
+                try keys.append(q.a, e.key_ptr.*);
+            }
+            self.defs = defs;
+        }
+        if (indexed(q, added)) {
+            const under = try q.a.create(Index);
+            under.* = self.*;
+            var top: Index = .{ .base = under };
+            try top.build(q, added);
+            if (top.unplaced.items.len != under.unplaced.items.len) return null;
+            var it = top.ranges.keyIterator();
+            while (it.next()) |key| try keys.append(q.a, key.*);
+            self.* = top;
+        }
+        return keys.items;
+    }
+
     fn bucket(self: *const Index, k: Key) Bucket {
         const range = self.ranges.get(k) orelse return if (self.base) |base| base.bucket(k) else .{};
         return .{ .defs = self.defs[range.start..][0..range.len], .shapes = self.shapes[range.start..][0..range.len] };

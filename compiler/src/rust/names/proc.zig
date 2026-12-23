@@ -597,9 +597,7 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         // What a macro replaced is not left to a walk over the body around it.
         if (std.mem.startsWith(u8, case[0], "fn f() { #[m::wrap]")) {
             var gone: u32 = 0;
-            for (c.inactive.buffers.items) |words| for (words.items) |bits| {
-                gone += @popCount(bits);
-            };
+            for (c.inactive.settled.?.words) |bits| gone += @popCount(bits);
             try t.expectEqual(1, gone);
         }
         try t.expectEqual(case[2].len, fake.inputs.items.len);

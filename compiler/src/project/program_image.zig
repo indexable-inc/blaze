@@ -36,8 +36,13 @@ pub const Root = struct {
     written: splice.Written,
 };
 pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 4);
-/// So many bodies that differ from the image cost more than a new one.
-const most = 32;
+/// So many bodies that differ from an image of `bodies` cost more than a new one: each edit asks for all of them again,
+/// and a new one asks for all bodies once. A small image is soon made, but not for each of a few edits.
+fn most(bodies: usize) usize {
+    return @max(32, bodies / 4);
+}
+/// How many new methods the index has room for before it copies all.
+const methods_ahead = 32;
 
 pub const Program = struct {
     /// The key of the record of this check.
@@ -127,16 +132,26 @@ pub const Program = struct {
         var gone: std.ArrayList(session.Def) = .empty;
         var around: std.ArrayList(session.Def) = .empty;
         var found: usize = 0;
-        if (texts.count() != 0) for (own) |c| {
+        const built = try a.dupe(?*const names.Crate, plan.built);
+        const units = try a.alloc(usize, own.len);
+        var at: usize = 0;
+        for (built, plan.needed, 0..) |*to, needed, i| if (needed and to.* == null) {
+            if (at == own.len) return error.InvalidCrateOrder;
+            to.* = own[at];
+            units[at] = i;
+            at += 1;
+        };
+        if (at != own.len) return error.InvalidCrateOrder;
+        if (texts.count() != 0) for (own, units) |c, unit| {
             const crate = @constCast(c);
             var all: std.ArrayList(splice.File) = .empty;
             var it = crate.texts.iterator();
             while (it.next()) |e| if (texts.get(e.value_ptr.file)) |src| try all.append(a, .{ .buffer = e.key_ptr.*, .src = src });
             if (all.items.len != 0) {
-                const out = try splice.into(a, &scratch, crate, own, root.written, all.items);
+                const out = try splice.into(a, &scratch, crate, own, root.written, try plan.answering(a, built, unit), all.items);
                 found += all.items.len;
                 try edited.appendSlice(a, out.functions);
-                if (edited.items.len > most) return error.NotSpliced;
+                if (edited.items.len > most(root.base.bodies)) return error.NotSpliced;
                 for (out.gone) |d| db.definitions[db.offsets[d.crate] + d.index] = .none;
                 for (out.added) |d| {
                     if (d.index >= db.room(d.crate)) return error.NotSpliced;
@@ -145,32 +160,40 @@ pub const Program = struct {
                 try added.appendSlice(a, out.added);
                 try gone.appendSlice(a, out.gone);
                 try around.appendSlice(a, out.around);
-                for (out.nested) |d| _ = try db.places.getOrPutValue(a, .{ .crate = d.crate, .place = c.row(d).place }, d);
+                for (out.nested) |d| if (c.row(d).kind != .constructor) {
+                    _ = try db.places.getOrPutValue(a, .{ .crate = d.crate, .place = c.row(d).place }, d);
+                };
             }
         };
         if (texts.count() != 0 and found == 0) return error.NotSpliced;
         var methods: std.ArrayList(@import("../rust/items/index.zig").New) = .empty;
+        var new: std.AutoHashMapUnmanaged(session.Def, void) = .empty;
+        for (added.items) |d| try new.put(a, d, {});
         for (added.items) |d| {
             const row = db.crates[d.crate].row(d);
-            if (row.kind == .assoc_fn) try methods.append(a, .{ .impl = row.parent, .item = d, .name = row.name });
+            if (row.kind == .assoc_fn and !new.contains(row.parent)) try methods.append(a, .{ .impl = row.parent, .item = d, .name = row.name });
         }
-        const sought = try db.index.extend(a, methods.items) orelse return error.NotSpliced;
+        const named = try db.index.extend(a, methods.items) orelse return error.NotSpliced;
+        const sought = try std.mem.concat(a, std.meta.Elem(@TypeOf(named)), &.{ named, try renewed(a, backing, db, gone.items, added.items) });
         // Nothing fails from here on but for memory.
         for (root.files) |file| if (!texts.contains(file.path)) {
             const row = compared.files.get(file.path).?;
             try p.witness.files.put(p.witness.a, file.path, if (row.kind == .missing) null else row.is);
         };
         for (witness.files.keys(), witness.files.values()) |file, is| try p.witness.files.put(p.witness.a, file, is);
-        var at: usize = 0;
-        for (plan.built, plan.needed) |*built, needed| if (needed and built.* == null) {
-            if (at == own.len) return error.InvalidCrateOrder;
-            built.* = own[at];
-            at += 1;
-        };
-        if (at != own.len) return error.InvalidCrateOrder;
+        @memcpy(plan.built, built);
         try front.crates.appendSlice(front.a, own);
         front.global = root.global;
         p.own.edit = .{ .base = &root.base, .edited = edited.items, .added = added.items, .gone = gone.items, .around = around.items, .sought = sought };
+    }
+
+    /// What the index says else now, for impls and traits in bodies. An impl whose header has a fault says so in a new crate.
+    fn renewed(a: A, backing: A, db: *session.Database, gone: []const session.Def, added: []const session.Def) ![]const @import("../rust/items/index.zig").Key {
+        var q = db.worker(a, 0);
+        q.query_scratch = backing;
+        defer @import("../rust/body/mod.zig").stored.release(&q);
+        const keys = db.index.renew(&q, gone, added) catch |err| return if (err == error.OutOfMemory) err else error.NotSpliced;
+        return if (q.faults.items.len != 0) error.NotSpliced else keys orelse error.NotSpliced;
     }
 
     /// Whether the next check gets more from a new image. Not while those below it are about to change.
@@ -198,7 +221,7 @@ pub const Program = struct {
         fresh.indexed = true;
         // So that a new method does not copy all.
         fresh.index.ranges = try db.index.ranges.clone(a);
-        try fresh.index.ranges.ensureUnusedCapacity(a, 2 * most);
+        try fresh.index.ranges.ensureUnusedCapacity(a, 2 * methods_ahead);
         // An edited closure stands elsewhere, and growing copies all.
         try fresh.places.ensureUnusedCapacity(a, 1024);
         const list = try a.alloc(File, p.witness.files.count());
@@ -374,7 +397,7 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
         .{ .lib = same ++ " pub fn new()->i32 {part::inner()}", .edited = 1 },
         .{ .lib = head ++ "One(1)" ++ tail ++ "struct In; 3}", .edited = null },
         .{ .lib = head ++ "One(1)" ++ tail ++ "3", .edited = null },
-        .{ .edited = null },
+        .{ .edited = 1 },
     };
     var steps: [rows.len]Step = undefined;
     for (&steps, rows) |*to, x| to.* = .{ .lib = x.lib, .part = x.part, .main = x.main, .edited = x.edited };
@@ -551,10 +574,111 @@ test "rust.reuse a body with items of its own is edited in the image of a progra
         .{ .lib = head ++ "pub fn before()->i32 {use part::nothing; 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
         .{ .lib = head ++ "pub fn before()->i32 {5.more()}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {use part::deep::More; 1}", .part = part, .edited = 2, .faults = true },
         .{ .lib = head ++ "pub fn before()->i32 {const N:i32=1; const N:i32=1; N}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
-        // A new function has them too. Types and impls are read as in a new crate.
+        // A new function has them too.
         .{ .lib = same ++ "\nfn extra()->i32 {static X:i32=1; before()}", .part = part, .edited = 1, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {3}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = null, .faults = false },
-        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {4}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = null, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {3}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {4}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {const N:i32=5; before(); true}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
+        // An item that is left out only has to parse.
+        .{ .lib = same ++ "\n#[cfg(any())] mod off { use super::*; fn one()->i32 {1} }", .part = part, .edited = null, .faults = false },
+        .{ .lib = same ++ "\n#[cfg(any())] mod off { fn one()->i32 {true} fn two() {} }", .part = part, .edited = 0, .faults = false },
+        .{ .lib = same ++ "\n#[cfg(any())] mod off { fn one()->i32 {1 +; } }", .part = part, .edited = null, .faults = true },
+    });
+}
+
+test "rust.reuse types, traits and impls in an edited body count everywhere" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head = "macro_rules! pick {($n:expr)=>{{ mod util { pub(super) enum Out<A> {One(A),Off} pub(super) type Mask=u8; } use util::Mask; let m:Mask=1; let f=|x:i32| if m==1 {util::Out::One(x)} else {util::Out::Off}; match f($n) {util::Out::One(x)=>x, util::Out::Off=>0} }}} mod part; pub struct Out; pub struct Two;\n";
+    const part = "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub trait All { fn all(&self)->i32 {1} } impl<T:Of> All for T {} pub fn needs<T:Of>(_:T)->i32 {1} pub fn far()->i32 {needs(1)}";
+    const tail = "\npub fn asks()->i32 {part::needs(1)}\npub fn last()->i32 {3}\npub fn hides()->impl part::Of {4}\npub fn user()->i32 {part::All::all(&hides())}";
+    const body = "pub fn first()->i32 {";
+    // What stands in the first and the last function.
+    const at = struct {
+        fn at(comptime first: S, comptime asks: S, comptime last: S) S {
+            return head ++ body ++ first ++ "}\npub fn asks()->i32 {" ++ asks ++ "}\npub fn last()->i32 {" ++ last ++ "}\npub fn hides()->impl part::Of {4}\npub fn user()->i32 {part::All::all(&hides())}";
+        }
+    }.at;
+    const of_out = "impl part::Of for Out {fn of(&self)->i32 {1}} ";
+    const of_two = "impl part::Of for Two {fn of(&self)->i32 {1}} ";
+    const base = at(of_out ++ "pick!(1)", "part::needs(Out)", "3");
+    try compareSteps(24, &.{
+        .{ .lib = head ++ body ++ "1}" ++ tail, .part = part, .edited = null, .faults = false },
+        .{ .lib = base, .part = part, .edited = null, .faults = false },
+        // Those of a macro, also with others in it.
+        .{ .lib = at(of_out ++ "pick!(2)", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = false },
+        .{ .lib = at(of_out ++ "pick!(pick!(2))", "part::needs(Out)", "pick!(3)"), .part = part, .edited = 2, .faults = false },
+        // The impl is gone: a function that nobody edited is at fault. Then it is back elsewhere.
+        .{ .lib = at("pick!(1)", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
+        .{ .lib = at("pick!(1)", "part::needs(Out)", of_out ++ "3"), .part = part, .edited = 2, .faults = false },
+        // One more, of which the later is at fault, whichever is edited.
+        .{ .lib = at(of_out ++ "1", "part::needs(Out)", of_out ++ "3"), .part = part, .edited = 2, .faults = true },
+        .{ .lib = at(of_out ++ "pick!(1)", "part::needs(Out)", of_out ++ "3"), .part = part, .edited = 1, .faults = true },
+        .{ .lib = at(of_out ++ of_out ++ "1", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
+        .{ .lib = at(of_out ++ of_two ++ "1", "part::needs(Two)", "3"), .part = part, .edited = 2, .faults = false },
+        // For a type of the crate below and for all types, which overlaps with one outside.
+        .{ .lib = at(of_out ++ "impl part::Of for i64 {fn of(&self)->i32 {1}} 1", "part::needs(1i64)", "3"), .part = part, .edited = 2, .faults = false },
+        .{ .lib = at(of_out ++ "impl<T> part::Of for T {fn of(&self)->i32 {1}} 1", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
+        // Members without a trait, of an outer type too, and twice.
+        .{ .lib = at(of_out ++ "impl Out {pub fn own(&self)->i32 {1}} 1", "Out.own()", "Out.own()"), .part = part, .edited = 3, .faults = false },
+        .{ .lib = at(of_out ++ "impl Out {pub fn own(&self)->i32 {1}} 1", "Out.own()", "impl Out {fn own(&self)->i32 {1}} 1"), .part = part, .edited = 3, .faults = true },
+        .{ .lib = at(of_out ++ "struct Own<T>(T); impl<T:part::Of> Own<T> {const N:i32=1; fn own(self)->i32 {self.0.of()+Self::N}} use part::Of; Own(1).own()", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = false },
+        // A trait whose member has the name of another's, and one that an outer type has only here.
+        .{ .lib = at(of_out ++ "trait More {type O; fn of(&self)->Self::O;} impl More for u8 {type O=i32; fn of(&self)->i32 {2}} 1u8.of()", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = false },
+        .{ .lib = at(of_out ++ "trait More {fn more(&self)->i32 {1}} impl More for u8 {} 1u8.more()", "1u8.more()", "3"), .part = part, .edited = 2, .faults = true },
+        // Faults in them, about the attribute, the type, the header and what is missing.
+        .{ .lib = at(of_out ++ "#[repr(u8)] struct Own; 1", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
+        .{ .lib = at(of_out ++ "struct Own(Missing); 1", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
+        .{ .lib = at(of_out ++ "struct Own(Own); enum Of {A=1,B=1} 1", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
+        .{ .lib = at(of_out ++ "struct Own; impl part::Of for Own {} 1", "part::needs(Out)", "3"), .part = part, .edited = 1, .faults = true },
+        .{ .lib = at(of_out ++ "impl part::Of for Missing {fn of(&self)->i32 {1}} 1", "part::needs(Out)", "3"), .part = part, .edited = null, .faults = true },
+        // The type behind another function, which nobody edited that asks for it.
+        .{ .lib = comptime blk: {
+            @setEvalBranchQuota(20_000);
+            break :blk std.fmt.comptimePrint("{s}{s}1}}\npub fn asks()->i32 {{1}}\npub fn last()->i32 {{3}}\npub fn hides()->impl part::Of {{struct Own; impl part::Of for Own {{fn of(&self)->i32 {{1}}}} Own}}\npub fn user()->i32 {{part::All::all(&hides())}}", .{ head, body });
+        }, .part = part, .edited = 3, .faults = false },
+        // A method in one of them is edited by itself, and a new function has types but no impls.
+        .{ .lib = at("struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1", "1", "3"), .part = part, .edited = 2, .faults = false },
+        .{ .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {pick!(1)}", .part = part, .edited = 3, .faults = false },
+        .{ .lib = comptime at("1", "1", "3") ++ "\nfn extra()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {1}} 1}", .part = part, .edited = null, .faults = false },
+    });
+}
+
+test "rust.reuse an item that its attributes left out is read again once it counts, and moves those after it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head = "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} mod part;\n";
+    const off = "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {true}\n";
+    const own = "pub fn after()->i32 {1}\npub fn placed()->[i32;8] {[1;at!() as usize]}";
+    const part = "";
+    try compareSteps(4, &.{
+        .{ .lib = head, .part = part, .edited = null, .faults = false },
+        .{ .lib = head ++ "\n\n" ++ off ++ own, .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ off ++ "\n" ++ own, .part = part, .edited = null, .faults = false },
+        // The line of a fault after an edited one, and the line that a constant asks for.
+        .{ .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {\n\ntrue}\n}\n#[cfg(any())] fn gone()->i32 {true}\n\npub fn after()->i32 {true}\npub fn placed()->[i32;8] {[1;at!() as usize]}", .part = part, .edited = 2, .faults = true },
+        .{ .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {\ntrue}\n\n" ++ own, .part = part, .edited = 1, .faults = true },
+        // The same lines, so that only the attribute differs: another, none, and one on what had none.
+        .{ .lib = head ++ "#[cfg(all())] mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {true}\n\n" ++ own, .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ "mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {true}\n\n" ++ own, .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n}\nfn gone()->i32 {true}\n\n" ++ own, .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ off ++ "\n#[cfg(any())] " ++ own ++ "\nfn use_it()->i32 {after()}", .part = part, .edited = null, .faults = true },
+        // A brace that moves takes an item in or out.
+        .{ .lib = head ++ "#[cfg(any())] mod off {\n}\nfn hidden()->i32 {true}\n#[cfg(any())] fn gone()->i32 {true}\n\n" ++ own, .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ off ++ "\n#[cfg(any())] mod more { pub fn after()->i32 {1}\n}pub fn placed()->[i32;8] {[after();at!() as usize]}", .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n\n#[cfg(any())] fn gone()->i32 {true}\n" ++ own ++ "}", .part = part, .edited = null, .faults = false },
+    });
+}
+
+test "rust.reuse an edited body needs the features that it uses" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head = "mod part; pub fn before()->i32 {";
+    const old = " let box x = 1;";
+    try compareSteps(4, &.{
+        .{ .lib = head ++ "1}", .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ "2}", .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ "3} fn new() {" ++ old ++ "}", .part = "", .edited = 2, .faults = true },
+        .{ .lib = head ++ old ++ "3}", .part = "", .edited = 1, .faults = true },
+        .{ .lib = head ++ " super let y=1; #[cfg(any())] {" ++ old ++ "} 3}", .part = "", .edited = 1, .faults = true },
+        .{ .lib = head ++ " #[cfg(any())] {" ++ old ++ "} 3}", .part = "", .edited = 1, .faults = false },
     });
 }
 
@@ -638,6 +762,29 @@ test "rust.reuse permanent: 18 jobs wait for each other's answers in the image o
         errdefer std.debug.print("check {d}: {?t}\n{s}\n", .{ i, said.refused, said.text });
         try t.expect(!said.faults);
         try t.expectEqual(if (i < 2) null else @as(?usize, 24), said.edited);
+    }
+}
+
+test "rust.reuse an image serves until a quarter of its bodies are edited" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
+    // The library's image, the program's, and then so many edited functions of 200. The new image has the last ones.
+    for ([_]usize{ 1, 0, 48, 60, 61, 20 }, [_]?usize{ null, null, 48, null, 1, 40 }) |edited, expected| {
+        var lib: std.ArrayList(u8) = .empty;
+        for (0..200) |i| try lib.print(a, "pub fn f{d}()->i32 {{{d}}}\n", .{ i, @intFromBool(i < edited) });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.items });
+        const said = try rig.check(a, true);
+        errdefer std.debug.print("{d} edited: {?t}\n{s}\n", .{ edited, said.refused, said.text });
+        try t.expect(!said.faults);
+        try t.expectEqual(expected, said.edited);
     }
 }
 

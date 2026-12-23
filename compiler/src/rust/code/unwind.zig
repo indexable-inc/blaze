@@ -130,7 +130,7 @@ pub fn onward(c: *Context, runtime: Runtime) !void {
 pub fn finish(c: *Context, end: End, opts: Options) !void {
     const item = opts.unwinding.ends.get(end) orelse return error.GapUnwindRuntime;
     const instance = (opts.instances orelse return error.GapInstance).get(item) orelse return error.GapInstance;
-    const sig = c.ts.get(instance.signature).sig;
+    const sig = instance.signature.get(c.ts);
     const types = c.ts.items(sig.tys);
     if (instance.location() or sig.abi != .empty or types.len != 1 or types[0].term() != ty.Ty.never) return error.InvalidUnwindRuntime;
     _ = try c.b.invoke(try instance.callee(c.b), .{ .params = &.{}, .result = .void }, &.{});

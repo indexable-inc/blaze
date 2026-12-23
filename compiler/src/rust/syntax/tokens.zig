@@ -26,8 +26,8 @@ pub const Tokens = struct {
     /// A raw identifier drops `r#` and keeps the tag `raw_ident`.
     text: Words,
     origin: Origins = .file,
-    /// For a source file, the byte offset of each token.
-    starts: ?Near = null,
+    /// Only of a source file, which few buffers are: the byte offset of each token.
+    starts: ?*const Near = null,
     edition: ids.Edition,
     /// Rust macro matchers must leave extension syntax for later arms.
     extensions: bool = true,
