@@ -225,13 +225,14 @@ pub fn build(lib: *const Library, a: A, backing: A, io: std.Io, source: S, produ
             try values.append(a, .{ .key = flag[0..i], .value = std.mem.trim(u8, flag[i + 1 ..], "\"") });
         } else try flags.append(a, flag);
     }
+    if (cli) try flags.append(a, "live_rows");
     const config: cfg.Set = .{ .flags = flags.items, .values = values.items };
     const first = front.crates.items.len;
     var deps: []const names.Dependency = &.{};
     inline for (.{ "channel", "rows", "session" }) |name| {
         const sampling = comptime std.mem.eql(u8, name, "session");
         if (cli or sampling) {
-            const imports: []const names.Dependency = if (sampling) &.{} else deps;
+            const imports = deps;
             const dep = try front.add(.{
                 .id = @fromBackingInt(@as(u32, @intCast(front.crates.items.len))),
                 .symbols = front.symbols,

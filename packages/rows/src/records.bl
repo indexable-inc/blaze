@@ -18,7 +18,7 @@ impl<'a, T> crate::Source for Records<'a, T> {
     }
 
     fn scan(
-        move self,
+        self,
         tests: &impl crate::query::Checks<Self>,
         _: &core::cell::Cell<Option<()>>,
         move mut emit: impl FnMut(Self::Row) -> bool,

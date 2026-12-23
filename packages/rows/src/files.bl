@@ -91,6 +91,7 @@ pub type Entry<H = ()>(
 )
 
 pub trait Disk {
+    const READ_ONLY_SCAN: bool = false;
     type Handle;
     fn list(self, path: &Path) -> Result<Vec<Entry<Self::Handle>>, Error>;
     fn stat(self, entry: &Entry<Self::Handle>) -> Result<u64, Error>;
@@ -100,6 +101,7 @@ pub trait Disk {
 pub type RealDisk()
 
 impl Disk for RealDisk {
+    const READ_ONLY_SCAN: bool = true;
     type Handle = fs::DirEntry;
     fn list(self, path: &Path) -> Result<Vec<Entry<Self::Handle>>, Error> {
         if !fs::symlink_metadata(path)?.is_dir() {
@@ -158,6 +160,7 @@ type Pending<H> {
 }
 
 impl<D: Disk> Source for Files<D> {
+    fn previewable(self) -> bool { D::READ_ONLY_SCAN }
     type Row = File;
     type Entry = Entry<D::Handle>;
     type Size = Size;
@@ -180,12 +183,12 @@ impl<D: Disk> Source for Files<D> {
     }
 
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         cutoff: &Cell<Option<Size>>,
         move mut emit: impl FnMut(File) -> bool,
     ) -> Result<(), Error> {
-        let mut pending = Vec::from([Pending::List(self.root)]);
+        let mut pending = Vec::from([Pending::List(self.root.clone())]);
         while let Some(step) = pending.last_mut() {
             match move step {
                 Pending::List(dir) => {

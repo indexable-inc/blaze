@@ -107,10 +107,12 @@ test "rust.body a destructor is not called by name" {
     }
 }
 
-const modeItems =
+const modeLang =
     \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for i32{}
-    \\ struct Row(i32);
+    \\
 ;
+const modeItems = modeLang ++ "type Row(i32) ";
+const olderItems = modeLang ++ "struct Row(i32); ";
 
 test "rust.body modes each argument spelling meets the resolved formal" {
     const check = @import("../solve.zig").checkIn;
@@ -119,7 +121,7 @@ test "rust.body modes each argument spelling meets the resolved formal" {
         \\ fn take<T>(move x:T){} fn change(mut x:Row){} fn look(x:Row){}
         \\ fn make<T>()->T{loop{}}
         \\ fn lend(x:&mut Row)->&mut Row{x}
-        \\ struct Handler; impl Handler{fn see(self,x:Row){} fn write(self,mut x:Row){} fn eat(self,move x:Row){}}
+        \\ type Handler() impl Handler{fn see(self,x:Row){} fn write(self,mut x:Row){} fn eat(self,move x:Row){}}
     ;
     for ([_]struct { []const u8, ?typed.Code }{
         .{ "see(x)", null },
@@ -148,10 +150,10 @@ test "rust.body modes each argument spelling meets the resolved formal" {
         .{ "let a=[x]; take(a[0])", .unmarked_keep },
         .{ "take(|n:i32|n)", null },
         .{ "change(mut x); look(x)", null },
-        .{ "Handler.see(x)", null },
-        .{ "Handler.write(x)", .unmarked_change },
-        .{ "Handler.eat(x)", .unmarked_keep },
-        .{ "Handler.eat(move x)", null },
+        .{ "Handler().see(x)", null },
+        .{ "Handler().write(x)", .unmarked_change },
+        .{ "Handler().eat(x)", .unmarked_keep },
+        .{ "Handler().eat(move x)", null },
         .{ "let f=|y:&mut Row|{}; f(mut x)", null },
         .{ "let f=|y:Row|{}; f(x)", .unmarked_keep },
         .{ "let f:fn(&mut Row)=write; f(mut x)", null },
@@ -164,10 +166,12 @@ test "rust.body modes each argument spelling meets the resolved formal" {
 }
 
 test "rust.body modes calls keep the rules of the calling edition" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
     const check = @import("../solve.zig").checkIn;
     const defs =
         \\ fn see(x:&Row){} fn write(x:&mut Row){} fn sized<T>(x:&T){} fn any<T:?Sized>(x:&T){}
-        \\ fn slice(x:&[i32]){} fn text(x:&str){} struct Buffer; struct String;
+        \\ fn slice(x:&[i32]){} fn text(x:&str){} struct Buffer(); struct String();
         \\ #[lang="unsize"] trait Unsize<T:?Sized>{}
         \\ #[lang="deref"] trait Deref{#[lang="deref_target"] type Target:?Sized;fn deref(self:&Self)->&Self::Target;}
         \\ impl Deref for Buffer{type Target=[i32];fn deref(self:&Self)->&[i32]{loop{}}}
@@ -186,15 +190,15 @@ test "rust.body modes calls keep the rules of the calling edition" {
         .{ "fn f(x:&str){any(x)}", null, null },
         .{ "fn f(x:&[i32]){sized(x)}", null, .unsatisfied_bound },
         .{ "fn f(){let x=[1,2]; slice(x)}", null, .mismatched_types },
-        .{ "fn f(){let x=Buffer; slice(x)}", null, .mismatched_types },
-        .{ "fn f(){let x=String; text(x)}", null, .mismatched_types },
-        .{ "fn f(){let x=String; text(&x)}", null, null },
+        .{ "fn f(){let x=Buffer(); slice(x)}", null, .mismatched_types },
+        .{ "fn f(){let x=String(); text(x)}", null, .mismatched_types },
+        .{ "fn f(){let x=String(); text(&x)}", null, null },
     }) |row| {
         var buf: [2048]u8 = undefined;
-        const source = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ row[0], modeItems, defs });
+        const source = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ row[0], olderItems, defs });
         for ([_]@import("../../ids.zig").Edition{ .blaze2027, .rust2024, .blaze }) |ed| {
             errdefer std.debug.print("{t} {s}\n", .{ ed, row[0] });
-            try std.testing.expectEqual(if (ed == .blaze2027) row[1] else row[2], try check(ed, source));
+            try std.testing.expectEqual(if (ed == .blaze2027) row[1] else row[2], try check(ed, try @import("../../syntax/spelled.zig").spelled(arena.allocator(), ed, source)));
         }
     }
 }
@@ -203,7 +207,7 @@ test "rust.body modes two phase change and reborrowing preserve the original pla
     const run = @import("../programs.zig").expectSourceIn;
     try run(.blaze2027,
         \\ #[lang="copy"] trait Copy{} impl Copy for i32{} #[lang="drop"] trait Drop{}
-        \\ struct Row(i32); impl Row{fn len(self)->i32{self.0}}
+        \\ type Row(i32) impl Row{fn len(self)->i32{self.0}}
         \\ fn push(mut v:Row,n:i32){v.0=if n<100{n+1}else{0};}
         \\ fn add(v:&mut Row){push(mut v,v.len()); push(mut v,v.len());}
         \\ fn look(x:Row)->i32{x.0} fn again(x:Row)->i32{look(x)}
@@ -218,16 +222,16 @@ test "rust.body modes calls through a callable bound borrow the declared input" 
         \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang="fn_once_output"] type Output;fn call_once(self,a:A)->Self::Output;}
     ;
     try std.testing.expectEqual(null, try check(.blaze2027, source ++ modeItems));
-    inline for (.{ .rust2024, .blaze }) |ed| try std.testing.expectEqual(.mismatched_types, try check(ed, source ++ modeItems));
+    inline for (.{ .rust2024, .blaze }) |ed| try std.testing.expectEqual(.mismatched_types, try check(ed, source ++ olderItems));
 }
 
 test "rust.body modes for selects the shared or mutable iterator from its mark" {
     const check = @import("../solve.zig").checkIn;
     const defs =
-        \\ enum Option<T>{#[lang="None"] None,#[lang="Some"] Some(T)}
+        \\ type Option<T>{#[lang="None"] None | #[lang="Some"] Some(T)}
         \\ trait Iterator{type Item; #[lang="next"] fn next(mut self)->Option<Self::Item>;}
         \\ trait IntoIterator{type Item; type IntoIter:Iterator<Item=Self::Item>; #[lang="into_iter"] fn into_iter(move self)->Self::IntoIter;}
-        \\ struct Iter<T>(T);
+        \\ type Iter<T>(T)
         \\ impl<T> Iterator for Iter<T>{type Item=T;fn next(mut self)->Option<T>{loop{}}}
         \\ impl IntoIterator for &Row{type Item=i32;type IntoIter=Iter<i32>;fn into_iter(move self)->Iter<i32>{loop{}}}
         \\ impl IntoIterator for &mut Row{type Item=bool;type IntoIter=Iter<bool>;fn into_iter(move self)->Iter<bool>{loop{}}}

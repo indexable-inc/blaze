@@ -390,6 +390,12 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
                 return c.fault(at, .invalid_attribute, "unknown given trait recipe");
             return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         }
+        if (c.options.edition.isBlaze() and path.global == .no and word == known("blaze") and segments.len == 2 and eq(v.word(@backingInt(t.token(segments[1]))), "intercept")) {
+            // `builtin/derive.zig` reads the argument and writes the impl.
+            if (attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .item_trait)
+                return c.fault(at, .invalid_attribute, "expected #[blaze::intercept(Wrapper)] on a trait");
+            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+        }
         if (c.options.edition == .blaze2027 and word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "no")) {
             if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or
                 (t.tag(place.node) != .item_struct and t.tag(place.node) != .item_enum))

@@ -18,6 +18,12 @@ pub fn parse(a: A, tokens: *const toks.Tokens, entry: en.Entry, start: u32) A.Er
 pub fn parseFull(a: A, tokens: *const toks.Tokens) A.Error!en.Parsed {
     return run(a, tokens, .file, 0, true, null, null);
 }
+/// Read a file that may still declare data as Blaze did before 2027. For a tool that must take every version of a file.
+pub fn parseOlder(a: A, tokens: *const toks.Tokens) A.Error!en.Parsed {
+    var changes: RecordChanges = .{ .typed = false };
+    defer changes.edits.deinit(a);
+    return run(a, tokens, .file, 0, true, &changes, null);
+}
 pub const RecordChanges = struct {
     typed: bool,
     edits: std.ArrayList(struct { token: u32, original: []const u8, text: []const u8 }) = .empty,

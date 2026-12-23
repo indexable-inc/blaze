@@ -36,6 +36,13 @@ pub type Row<'a>(
 
 pub type Answer<'a>(&'a [u8], Vec<&'a str>)
 
+pub type Package<'a>(
+    pub name: &'a str,
+    pub path: &'a str,
+)
+
+pub type Packages<'a>(&'a [u8])
+
 fn invalid() -> Error {
     io::ErrorKind::InvalidData.into()
 }
@@ -132,7 +139,11 @@ impl<'a, R: io::Read> Project<'a, R> {
         Ok(Query::new(Commands(move answer.source)))
     }
 
-    fn receive(move self, operation: &str, target: &str) -> Rows<'a> {
+    pub fn packages(move self) -> Result<Query<Packages<'a>>, Error> {
+        Ok(Query::new(Packages(self.payload("packages", "")?)))
+    }
+
+    fn payload(move self, operation: &str, target: &str) -> Result<&'a [u8], Error> {
         let Self { mut input, storage } = move self;
         let mut size = [0; 4];
         input.read_exact(&mut size)?;
@@ -142,6 +153,11 @@ impl<'a, R: io::Read> Project<'a, R> {
         if field(&mut rest)? != operation || field(&mut rest)? != target {
             return Err(invalid());
         }
+        Ok(rest)
+    }
+
+    fn receive(move self, operation: &str, target: &str) -> Rows<'a> {
+        let mut rest = self.payload(operation, target)?;
         let mut sources = Vec::new();
         for _ in 0..word(&mut rest)? {
             sources.push(field(&mut rest)?);
@@ -150,7 +166,40 @@ impl<'a, R: io::Read> Project<'a, R> {
     }
 }
 
+impl<'a> Source for Packages<'a> {
+    fn previewable(self) -> bool { true }
+    type Row = Package<'a>;
+    type Entry = ();
+    type Size = ();
+    fn size(_: &Self::Row) {}
+    fn explain(self) -> String {
+        "project.packages".into()
+    }
+    fn scan(
+        self,
+        tests: &impl Checks<Self>,
+        _: &Cell<Option<()>>,
+        move mut emit: impl FnMut(Self::Row) -> bool,
+    ) -> Result<(), Error> {
+        let mut bytes = self.0;
+        while !bytes.is_empty() {
+            let row = Package { name: field(&mut bytes)?, path: field(&mut bytes)? };
+            if tests.row(&row) && !emit(move row) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Render for Package<'_> {
+    fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
+        write!(out, "{}  {}", self.name, self.path)
+    }
+}
+
 impl<'a> Source for Answer<'a> {
+    fn previewable(self) -> bool { true }
     type Row = Row<'a>;
 
     type Entry = ();
@@ -162,7 +211,7 @@ impl<'a> Source for Answer<'a> {
     }
 
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
         move mut emit: impl FnMut(Self::Row) -> bool,
@@ -189,6 +238,7 @@ pub type Command<'a>(
 pub type Commands<'a>(Answer<'a>)
 
 impl<'a> Source for Commands<'a> {
+    fn previewable(self) -> bool { true }
     type Row = Command<'a>;
     type Entry = ();
     type Size = ();
@@ -199,14 +249,14 @@ impl<'a> Source for Commands<'a> {
     }
 
     fn scan(
-        move self,
+        self,
         tests: &impl Checks<Self>,
         _: &Cell<Option<()>>,
         move mut emit: impl FnMut(Self::Row) -> bool,
     ) -> Result<(), Error> {
-        let Commands(Answer(mut bytes, sources)) = move self;
+        let mut bytes = self.0.0;
         while !bytes.is_empty() {
-            let row = decode(&mut bytes, &sources)?;
+            let row = decode(&mut bytes, &self.0.1)?;
             let command = Command {
                 name: row.crate_name,
                 help: row.message,
@@ -275,8 +325,15 @@ pub type Plan<'a>(
 )
 
 pub type Written(
-    summary: Summary,
-    overlaps: usize,
+    pub summary: Summary,
+    pub overlaps: usize,
+)
+
+pub type Preview<'a>(
+    pub edit: &'a Edit<RealDisk>,
+    pub left: &'a [Row<'a>],
+    pub overlaps: usize,
+    pub next: Option<&'a str>,
 )
 
 impl Render for Written {
@@ -294,6 +351,9 @@ fn show_overlaps(n: usize, out: &mut dyn Write) -> Result<(), Error> {
 }
 
 impl Plan<'_> {
+    pub fn preview(self) -> Preview<'_> {
+        Preview { edit: &self.edit, left: &self.left, overlaps: self.overlaps, next: self.next }
+    }
     pub fn write(move self) -> Result<Written, Error> {
         if let Some(first) = move self.next {
             return Err(Error::other(String::from("fix adds an error: ") + first));

@@ -11,7 +11,7 @@ const S = []const u8;
 pub const capacity = 1 << 20;
 
 const command_capacity = 16 << 20;
-const Call = union(enum) { commands, check, build: ?S, @"test": ?S, sig: S };
+const Call = union(enum) { commands, check, packages, build: ?S, @"test": ?S, sig: S };
 pub const Request = struct {
     call: Call,
     chain: S,
@@ -30,7 +30,7 @@ pub const Request = struct {
 
     fn target(self: Request) S {
         return switch (self.call) {
-            .check, .commands => "",
+            .check, .commands, .packages => "",
             .build, .@"test" => |s| s orelse "",
             .sig => |s| s,
         };
@@ -42,7 +42,7 @@ pub const Request = struct {
 
     fn withInput(self: Request, a: A, input: S, storage: S) !S {
         const arg = switch (self.call) {
-            .commands, .check, .sig => self.argument,
+            .commands, .check, .packages, .sig => self.argument,
             .build, .@"test" => if (self.argument.len == 0) "None" else try std.mem.concat(a, u8, &.{ "Some(", self.argument, ")" }),
         };
         const finish: S = switch (self.result) {
@@ -54,13 +54,21 @@ pub const Request = struct {
         return std.fmt.allocPrint(a, "let project = blaze_rows::project::Project::new({s}, &mut {s});\nproject.{s}({s})?{s}{s}", .{ input, storage, @tagName(self.call), arg, self.chain, finish });
     }
 
+    /// A live cell shows rows from the query itself. A count or a plan is its own answer.
+    pub fn keepsQuery(self: Request) bool {
+        return self.result == .rows and self.terminal == .collect;
+    }
+
     pub fn liveExpression(self: Request, a: A, path: S) !S {
         // Bytes in the caller's home path must never become source.
         var file: Io.Writer.Allocating = .init(a);
         try file.writer.writeAll("std::fs::File::open(std::str::from_utf8(b\"");
         for (path) |byte| try file.writer.print("\\x{x:0>2}", .{byte});
         try file.writer.writeAll("\").map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?)?");
-        const body = try self.withInput(a, file.written(), "answer_storage");
+        // Live cells retain the query. Description checks its effects before scanning.
+        var live = self;
+        if (self.keepsQuery()) live.result = .preview;
+        const body = try live.withInput(a, file.written(), "answer_storage");
         return std.fmt.allocPrint(a, "let mut answer_storage = [0u8; {d}];\n{s}", .{ capacity, body });
     }
 
@@ -68,6 +76,7 @@ pub const Request = struct {
         // The planner needs the source type alone. Never run a build or test to explain it.
         if (self.terminal == .explain) return .{ .status = 0, .input = try encode(self, .{ .a = a }) };
         const result: commands.Command.Result = switch (self.call) {
+            .packages => return .{ .status = 0, .input = try packages(a, io, self) },
             .commands => try commands.Command.execute(.{ .commands = .{ .filter = try commandFilter(a, self.chain), .collect = @import("call.zig").collect } }, io, w, .{ .a = a }),
             .sig => |path| blk: {
                 var rows: Rows = .{ .a = a };
@@ -135,7 +144,7 @@ fn parseProject(a: A, text: S) !?Request {
     if (arg) |s| if (s.len == 0 or s[0] == '-' or std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidProjectArgument;
     const close: usize = if (arg == null) 4 else 5;
     if (tags[close] != .r_paren) return error.InvalidProjectArgument;
-    const call: Call = if (eq(name, "commands") and arg == null) .commands else if (eq(name, "check") and arg == null) .check else if (eq(name, "build")) .{ .build = arg } else if (eq(name, "test")) .{ .@"test" = arg } else if (eq(name, "sig")) .{ .sig = arg orelse return error.ExpectedSignaturePath } else return error.UnsupportedProjectCall;
+    const call: Call = if (eq(name, "commands") and arg == null) .commands else if (eq(name, "check") and arg == null) .check else if (eq(name, "packages") and arg == null) .packages else if (eq(name, "build")) .{ .build = arg } else if (eq(name, "test")) .{ .@"test" = arg } else if (eq(name, "sig")) .{ .sig = arg orelse return error.ExpectedSignaturePath } else return error.UnsupportedProjectCall;
     const starts = lexed.tokens.items(.start);
     var i = close + 1;
     var request: Request = .{ .call = call, .argument = if (arg != null) lexed.slice(text, 4) else "", .chain = text[starts[i]..] };
@@ -171,13 +180,43 @@ test "project query terminals preserve the chain without collecting twice" {
     try std.testing.expectError(error.UnsupportedProjectQuery, parse(a, "project.check().explain().write()"));
 }
 
+fn header(w: *Io.Writer, request: Request) !void {
+    try w.writeInt(u32, 0, .little);
+    try field(w, @tagName(request.call));
+    try field(w, request.target());
+}
+
+fn packages(a: A, io: Io, request: Request) !S {
+    const workspace = @import("../rust/package/workspace.zig");
+    const graph = @import("../rust/package/mod.zig");
+    var cache: graph.Cache = .{ .a = a, .io = io, .index_dir = "", .src_dir = "", .until = null };
+    if (try graph.locateProject(a, &cache, ".")) |location| {
+        const project = try graph.Project.open(a, &cache, location.root);
+        return packageRows(a, request, location.root, project.members);
+    }
+    const ws = try workspace.readSelected(a, io, ".", .all);
+    return packageRows(a, request, ws.dir, ws.roots);
+}
+
+fn packageRows(a: A, request: Request, root: S, members: anytype) !S {
+    const workspace = @import("../rust/package/workspace.zig");
+    var bytes = Io.Writer.Allocating.init(a);
+    const w = &bytes.writer;
+    try header(w, request);
+    for (members) |pkg| {
+        if (!workspace.within(root, pkg.dir)) return error.ProjectCommandFailed;
+        try field(w, pkg.name);
+        try field(w, if (pkg.dir.len == root.len) "." else pkg.dir[root.len + 1 ..]);
+        if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
+    }
+    return frame(&bytes);
+}
+
 pub fn encode(request: Request, rows: Rows) !S {
     const limit: usize = if (request.call == .commands) command_capacity else capacity;
     var bytes = Io.Writer.Allocating.init(rows.a);
     const w = &bytes.writer;
-    try w.writeInt(u32, 0, .little);
-    try field(w, @tagName(request.call));
-    try field(w, request.target());
+    try header(w, request);
     // Several alternatives, or several errors, can share a stale check.
     try word(w, rows.sources.count());
     for (rows.sources.values()) |source| {
@@ -213,6 +252,10 @@ pub fn encode(request: Request, rows: Rows) !S {
         }
         if (bytes.written().len - 4 > limit) return error.ProjectAnswerTooLarge;
     }
+    return frame(&bytes);
+}
+
+fn frame(bytes: *Io.Writer.Allocating) S {
     const data = bytes.written();
     std.mem.writeInt(u32, data[0..4], @intCast(data.len - 4), .little);
     return data;

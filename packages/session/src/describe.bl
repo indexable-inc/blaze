@@ -2,15 +2,15 @@
 use crate::{Ask, Describe, Field, Sample, Step};
 
 impl Ask {
-    fn tail(self) -> Ask {
+    pub(crate) fn tail(self) -> Ask {
         Ask { path: self.path.iter().skip(1).cloned().collect(), skip: self.skip, items: self.items, text: self.text, depth: self.depth }
     }
 
-    fn child(self) -> Ask {
+    pub(crate) fn child(self) -> Ask {
         Ask { path: Vec::new(), skip: 0, depth: self.depth.saturating_sub(1), items: self.items, text: self.text }
     }
 
-    fn stop(self, ty: &str) -> Option<Sample> {
+    pub(crate) fn stop(self, ty: &str) -> Option<Sample> {
         if self.path.is_empty() && self.depth == 0 {
             return Some(Sample::Deeper { ty: ty.to_string() });
         }
@@ -137,7 +137,7 @@ pub fn sample_list(ask: Ask, ty: &str, move len: Option<u64>,
 }
 
 fn indexed<T: Describe>(values: &[T], ask: Ask) -> Sample {
-    sample_list(ask, core::any::type_name::<[T]>(), Some(values.len() as u64), |i, child| {
+    sample_list(ask, "list", Some(values.len() as u64), |i, child| {
         Some(values.get(usize::try_from(i).ok()?)?.describe(child))
     })
 }
@@ -189,7 +189,7 @@ trait Enumeration {
 
 impl<T> Enumeration for T {
     default fn enumeration(self, ask: Ask) -> Sample {
-        let name = core::any::type_name::<T>();
+        let name = label::<T>();
         // A sealed struct has no Struct witness. Read only its field count.
         let hidden = const {
             let id = core::mem::type_info::of::<T>();
@@ -222,7 +222,7 @@ fn member<T: core::marker::PointeeSized>(mut out: Vec<Field>, ask: Ask, name: &s
 
 impl<T: core::reflect::Struct> Structure for T {
     fn structure(self, ask: Ask) -> Sample {
-        let name = core::any::type_name::<T>();
+        let name = label::<T>();
         if let Some(stop) = ask.stop(name) { return stop; }
         let mut out = Vec::new();
         inline for f in fields::<T>() {
@@ -236,7 +236,7 @@ impl<T: core::reflect::Struct> Structure for T {
 
 impl<T: core::reflect::Enum> Enumeration for T {
     fn enumeration(self, ask: Ask) -> Sample {
-        let name = core::any::type_name::<T>();
+        let name = label::<T>();
         if let Some(stop) = ask.stop(name) { return stop; }
         inline for v in &self {
             let payload = v.payload;
@@ -262,13 +262,13 @@ impl<T: Describe> Describe for core::cell::RefCell<T> {
     fn describe(self, ask: Ask) -> Sample {
         match self.try_borrow() {
             Ok(value) => (*value).describe(ask),
-            Err(_) => opaque(ask, core::any::type_name::<Self>()),
+            Err(_) => opaque(ask, label::<Self>()),
         }
     }
 }
 
 impl<T> Describe for core::cell::Cell<T> {
-    fn describe(self, ask: Ask) -> Sample { opaque(ask, core::any::type_name::<Self>()) }
+    fn describe(self, ask: Ask) -> Sample { opaque(ask, label::<Self>()) }
 }
 
 fn entry<K: Describe, V: Describe>(key: &K, value: &V, ask: Ask) -> Sample {
@@ -294,6 +294,31 @@ pub(crate) fn entries<'a, K: Describe + 'a, V: Describe + 'a>(
 
 impl<K: Describe, V: Describe> Describe for alloc::collections::BTreeMap<K, V> {
     fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
+        entries(ask, label::<Self>(), self.len(), self.iter())
+    }
+}
+
+pub(crate) fn label<T: ?Sized>() -> &'static str {
+    let name = core::any::type_name::<T>();
+    let base = name.split_once('<').map_or(name, |pair| pair.0);
+    base.rsplit_once("::").map_or(base, |pair| pair.1)
+}
+
+/// A continuation borrows the saved result. Its offsets are relative to this page.
+pub type Page<'a, T>(&'a T, u64)
+
+pub fn page<T>(value: &T, skip: u64) -> Page<'_, T> {
+    Page(value, skip)
+}
+
+impl<T: Describe> Describe for Page<'_, T> {
+    fn describe(self, ask: Ask) -> Sample {
+        let mut next = ask.clone();
+        next.skip = next.skip.saturating_add(self.1);
+        let mut sample = self.0.describe(next);
+        if let Sample::List { len: Some(len), .. } = &mut sample {
+            *len = len.saturating_sub(self.1);
+        }
+        sample
     }
 }

@@ -1314,7 +1314,7 @@ test "rust.names 2027 condition bindings, trait modes and result sources" {
         .{ .source = run ++ "fn f() { loop { run(break); } }", .fault = .syntax },
         .{ .source = run ++ "fn f(v: bool) { run(v?); }", .fault = .syntax },
         .{ .source = run ++ "fn f() { run((|| return true)()); }" },
-        .{ .source = "struct S(u8); fn f(x: S) { if x is S(n) && n > 0 && n < 9 { n; } while x is S(m) && m > 0 { m; } match x { _ if x is S(k) && k > 0 => k, _ => 0 }; }" },
+        .{ .source = "type S(u8) fn f(x: S) { if x is S(n) && n > 0 && n < 9 { n; } while x is S(m) && m > 0 { m; } match x { _ if x is S(k) && k > 0 => k, _ => 0 }; }" },
         .{ .source = "fn f(x: u8) { let b = x is n; n; }", .fault = .unresolved_path, .missing = "n" },
         .{ .source = "fn f(x: u8) { if x is n {} else { n; } }", .fault = .unresolved_path, .missing = "n" },
         .{ .source = "fn f(x: u8) { if x is n || true { n; } }", .fault = .unresolved_path, .missing = "n" },
