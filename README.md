@@ -51,7 +51,7 @@ blaze test
 blaze run
 ```
 
-Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` skips a passing test until its code or inputs change. It remembers what the test read, including missing files, and gives each self-contained test its own clock, random seed, environment and empty temporary directory.
+Blaze caches work for each Rust item, such as a function or a type. After an edit, it checks again only what the change can affect. `blaze test` skips a passing test until its code or inputs change. It remembers what the test read, including missing files, and gives each self-contained test its own clock, random seed, environment and empty temporary directory. Threads that such a test starts run in the same order each time.
 
 `blaze build -o app` writes a native executable that runs without Blaze.
 
@@ -70,7 +70,8 @@ What we want from Blaze. A tick means that a check or a test in this repository 
 - [x] A passing test that depends only on its code and fixed inputs runs again only when one of them changes
 - [x] Changes to file contents, directory entries and missing files rerun the tests that read them
 - [x] Tests can write in their private temporary directory. Writes elsewhere make the test run every time
-- [x] Tests that use file times, inode numbers, the network, threads or other programs run every time. `blaze test --why` explains why
+- [x] Tests that use file times, inode numbers, the network, native thread APIs or other programs run every time. `blaze test --why` explains why
+- [x] Tests that leave a thread running aren’t saved. If a thread spins without yielding or must block while holding a process-wide I/O lock, Blaze retries the test with the system scheduler and runs it every time
 - [x] `blaze test --rerun` runs everything, and a failure there clears the earlier pass
 - [ ] A lazily set value doesn’t make a test run again only because a test that runs every time shares it
 - [x] Self-contained tests get repeatable random numbers, a private environment and a clock that advances through sleep without waiting
