@@ -157,6 +157,12 @@ use crate::{
     path::Path,
 };
 
+impl From<crate::io::Missing> for Broke {
+    fn from(error: crate::io::Missing) -> Self {
+        Self::Harness(error.to_string())
+    }
+}
+
 /// Seeded plans a control runs looking for one its plant breaks.
 const CONTROL_SEEDS: u32 = 256;
 

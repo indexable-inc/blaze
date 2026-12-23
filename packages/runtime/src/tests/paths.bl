@@ -6,9 +6,9 @@
 //! `../x` lands in `jail`.
 
 use blaze_core::{Done, Effect};
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Context, Tape};
 
-use super::{check, control, path, root, world, write_synced};
+use super::{CONTROL_SEEDS, path, root, world, write_synced};
 use crate::{Plant, path::Path};
 
 const PARTS: [&str; 7] = ["a", "b", "..", ".", "", "c.d", "..."];
@@ -32,10 +32,10 @@ fn plan(tape: &Tape) -> Plan {
     Plan { seed, raws }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let jail = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?.open_dir(&cx, &path("jail/in")).map_err(|e| format!("harness: {e}"))?;
+    let jail = crate::fs::Fs::need(&io)?.open_dir(&cx, &path("jail/in")).harness()?;
     io.record();
     // The names written so far, each branch in its own terms: a later write that clashes with
     // one of them is refused by every disk, and still touches nothing outside the jail.
@@ -52,28 +52,28 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             match (clash, &done) {
                 (false, Ok(Done::Written)) => written.push(name),
                 (true, Ok(Done::Failed(_))) => {}
-                _ => return Err(format!("harness: the planted write of {raw} said {done:?}, a clash {clash}")),
+                _ => return Err(Broke::Harness(format!("the planted write of {raw} said {done:?}, a clash {clash}"))),
             }
         } else {
             match Path::new(raw) {
                 Ok(made) => {
                     let text = made.as_str();
                     if text != raw || text.starts_with('/') || text.split('/').any(|it| matches!(it, "" | "." | "..")) {
-                        return Err(format!("Path::new took {raw:?} as {text:?}: not plain and relative"));
+                        return Err(Broke::Oracle(format!("Path::new took {raw:?} as {text:?}: not plain and relative")));
                     }
                     let clash = clashes(&written, text);
                     match (clash, write_synced(&cx, &jail, &made, b"x")) {
                         (false, Ok(())) => written.push(text.to_owned()),
                         (true, Err(_)) => {}
-                        (false, Err(error)) => return Err(format!("harness: {error}")),
+                        (false, Err(error)) => return Err(Broke::Harness(error.to_string())),
                         (true, Ok(())) => {
-                            return Err(format!("harness: {text} was written though a file written before clashes with it"));
+                            return Err(Broke::Harness(format!("{text} was written though a file written before clashes with it")));
                         }
                     }
                 }
                 Err(refused) => {
                     if refused.path != *raw {
-                        return Err(format!("Path::new refused {raw:?} naming {:?}", refused.path));
+                        return Err(Broke::Oracle(format!("Path::new refused {raw:?} naming {:?}", refused.path)));
                     }
                 }
             }
@@ -82,7 +82,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
         // (`Effect::SyncDir`), which writes no file: `is_under` takes it.
         for (file, _) in &io.touched()[before..] {
             if !jail.name().holds(file) {
-                return Err(format!("the path {raw:?} reached {file}, not beneath {}", jail.name()));
+                return Err(Broke::Oracle(format!("the path {raw:?} reached {file}, not beneath {}", jail.name())));
             }
         }
     }
@@ -103,10 +103,12 @@ fn clashes(written: &[String], name: &str) -> bool {
 /// beneath `jail/in`.
 #[test]
 fn a_path_never_escapes_its_directory() {
-    blaze_sim::check(Config::cases(200), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(200), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_parent_resolved_by_text() {
-    control(Plant::LexicalParent, plan, run);
+    blaze_sim::control(Config::cases(CONTROL_SEEDS), Plant::None, Plant::LexicalParent, "", |tape, plant| {
+        blaze_sim::case(plan(tape), plant, run)
+    });
 }
