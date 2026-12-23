@@ -328,7 +328,11 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     const output = try types.fold.erase(ts, try declared(ts, q, d));
     var children: std.ArrayList(g.Body) = .empty;
     return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates.inReuseKey()[d.crate].options.edition, checks, &children, .whole)) {
-        .fault => |f| .{ .fault = f },
+        .fault => |f| fault: {
+            var kept = f;
+            if (f.providers.len != 0) kept.providers = try q.a.dupe(@import("fault.zig").Provider, f.providers);
+            break :fault .{ .fault = kept };
+        },
         .body => |b| family: {
             var out = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
                 .file => .{ .settles = p.of(d, .instance) },

@@ -384,6 +384,19 @@ const ProviderFlow = struct {
         }
         const fault = try a.create(Fault);
         fault.* = s.issue(if (sources.second != Identity.none) .linear_context else if (maker.first == Identity.none) .linear_drop else .provider_gone, block.*, sources);
+        if (maker.first == Identity.none and sources.second != Identity.none) {
+            var listed: IdMap(Identity, void) = .empty;
+            var providers: std.ArrayList(@import("fault.zig").Provider) = .empty;
+            for (calls) |c| {
+                const id = s.read(c.context).identity;
+                for ([_]Identity{ id.first, id.second }) |origin| {
+                    if (origin == Identity.none or (try listed.getOrPut(a, origin)).found_existing) continue;
+                    const l = s.b.locals[@backingInt(c.context.local)];
+                    try providers.append(a, .{ .name = l.name, .origin = l.origin });
+                }
+            }
+            fault.providers = providers.items;
+        }
         drop.with = .{ .rejected = fault };
     }
 };

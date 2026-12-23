@@ -324,6 +324,16 @@ const Lane = struct {
         return f.code == .linear_context or f.code == .provider_gone or f.code == .wrong_provider or f.code == .provider_signature;
     }
 
+    fn candidates(l: *Lane, c: *const Crate, f: flows.Fault) !S {
+        if (f.providers.len == 0) return "";
+        var out: std.Io.Writer.Allocating = .init(l.keep);
+        for (f.providers, 0..) |p, i| {
+            if (i != 0) try out.writer.writeAll(", ");
+            try out.writer.writeAll(try l.provider(c, p.origin, p.name));
+        }
+        return out.written();
+    }
+
     fn provider(l: *Lane, c: *const Crate, origin: ?defs.Origin, name: @FieldType(flows.Fault, "through")) !S {
         const at = origin orelse return "";
         const text = if (name == .empty) "temporary" else l.q.text(name);
@@ -367,6 +377,7 @@ const Lane = struct {
             },
             .flow => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .flow = f.code },
+                .field = try l.candidates(c, f),
                 .copy = f.copy,
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
