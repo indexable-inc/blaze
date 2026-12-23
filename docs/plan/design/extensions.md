@@ -91,6 +91,7 @@ coordinator.
 
 | feature (written) | uses | spec; old | kind | today | better form (proposal) | lane |
 |---|---|---|---|---|---|---|
+| `#[blaze::no(Debug)]` | new | [given traits](given-traits.md) | A, B | opt-out and signature query pending verification | give five traits on demand in 2027 | S |
 | `#[blaze::noalloc]`, `nonblocking`, `nopanic` | 542, 520, 400 / 566, 545, 422 | effects.md; hir-ty-pure effect_attrs.rs | A | ladder catch-all | one effect row: `#[blaze::expect(..)]` lists what a fn does; these three become its absence. Fix: `blaze::negative_effect` writes the inferred list (1462 lines change) | L |
 | `#[blaze::pure]`, `memo`, `cache` | 260, 0, 0 / 311, 19, 9 | effects.md; hir-ty-pure, hir-ty-codegen/fncache.rs | A, D | catch-all; `static` first | `pure` = the empty row plus "reads no global"; `memo` and `cache` merge into one library over `fn_info`/`code_id` (reflection) | L, V |
 | `expect`, `may`, `#![blaze::effects]` | 0, 0, 0 / 58, 5, 7 | effects.md; hir-ty-pure | A | catch-all; gate passes with violation | as it was: `expect` is the one spelling; `may` stays refused by path | L |

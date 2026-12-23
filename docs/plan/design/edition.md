@@ -148,6 +148,7 @@ changes the meaning of existing signatures.
 | 10 | **Look, change or keep.** A function declares `x: T`, `mut x: T` or `move x: T`. | repeated borrow marks and lifetime annotations | [ownership in 2027](look-change-keep.md) | medium |
 | 11 | **Early drop.** A value whose destructor only frees memory (`Vec`, `String`, `Box`, a struct of them, a type marked `#[blaze::drop(early)]`) is dropped after its last use; a guard keeps its scope. `#![blaze::early_drop]`. | `drop(x);` written to end a borrow, blocks opened to end one, memory held to the end of a long function | [early-drop](early-drop.md) | medium |
 | 12 | **Portable SIMD.** The pinned nightly's `core::simd` with no `#![feature]`, `simd::native_lanes!`, and `#[blaze::multiversion]` (`#![blaze::simd]`). Requires no new syntax. | `#![feature(portable_simd)]`, per-architecture `core::arch` code, hand-written feature dispatch | [simd](simd.md) | medium |
+| 13 | **[Traits given by fields](given-traits.md).** Clone, Debug, PartialEq, Eq and Hash follow from the fields in 2027 (pending). | repeated derives | [given traits](given-traits.md) | large |
 
 Gates added since, each off unless a crate asks (the table above lists changes, these are the
 features some of them are written with):
