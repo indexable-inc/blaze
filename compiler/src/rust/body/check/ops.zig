@@ -411,11 +411,14 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             if (assign and !isPlace(c, x.lhs)) return c.fault(x.lhs, .invalid_changed_place, .err, .err);
             const logical = x.op == .and_ or x.op == .or_;
             const lhs = try c.expr(x.lhs, if (logical) .bool else null);
-            const left = try calls.known(c, lhs);
+            const scalar = comparison(x.op) and c.b.editionAt(c.b.expr_origins[@backingInt(e)]) == .blaze2027;
+            const l = try calls.known(c, lhs);
+            const left = if (scalar) try operator.compared(c, x.lhs, l) else l;
             // A raw pointer compares only with its own type, to which the right side then coerces.
             const same = comparison(x.op) and (c.ts.tag(left) == .ptr or omitted(c.b, x.rhs));
             const want: ?T = if (logical) .bool else if (same) left else if (builtin(c.ts, left)) null else try operator.takes(c, x.op, assign, left);
-            const right = try calls.known(c, try c.expr(x.rhs, want));
+            const r = try calls.known(c, try c.expr(x.rhs, want));
+            const right = if (scalar) try operator.compared(c, x.rhs, r) else r;
             // The library's impl for raw pointers compares them with this same operator.
             const raw = comparison(x.op) and c.ts.tag(left) == .ptr and c.ts.tag(right) == .ptr;
             // An operand that ends the function is a `bool` too.
