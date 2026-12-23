@@ -11,6 +11,7 @@ pub const usage = "blaze repl [--session NAME]";
 const help =
     \\Enter one expression, item, or literal binding per cell. Open delimiters continue a cell.
     \\project.check().where(.code == "E0507")
+    \\project.check().fix()  project.fix("job.rs:12", "a")
     \\project.build()  project.test()  project.sig("path")
     \\:help  :sig PATH  :quit
     \\
