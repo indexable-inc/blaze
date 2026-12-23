@@ -16,6 +16,7 @@ const solver = @import("solve.zig");
 const project = @import("project.zig");
 pub const updateLock = project.updateLock;
 pub const visiblePackages = project.visiblePackages;
+pub const locateProject = project.locate;
 const Lock = @import("lock.zig").Lock;
 pub const Unit = @import("units.zig").Unit;
 pub const debug = @import("units.zig").debug;
