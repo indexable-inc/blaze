@@ -1361,5 +1361,13 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     s.finish(.return_, o);
     try s.unify();
     if (env) |v| try v.rewrite(&s);
+    if (facts.linear.ends.count() != 0) for (h.exprs) |expr| {
+        if (expr != .block) continue;
+        const scope = expr.block.with orelse continue;
+        for (scope.values) |value| {
+            const l = s.map.get(value) orelse continue;
+            s.locals.items[@backingInt(l)].given = true;
+        }
+    };
     return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + @intFromBool(s.context != null)), .session = s.session.items, .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = s.asms.items, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
 }

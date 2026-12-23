@@ -91,7 +91,7 @@ pub const Part = struct { place: g.Place, with: ?g.Teardown = null, cleanup: g.B
 /// Empty when no part has a context, so a value still owed is refused.
 pub fn parts(s: anytype, l: g.Local) ![]Part {
     const linear = &s.facts.linear;
-    if (linear.teardown.count() == 0) return &.{};
+    if (linear.ends.count() == 0) return &.{};
     const t = s.locals.items[@backingInt(l)].ty;
     if (!linear.holds(t)) return &.{};
     var out: std.ArrayList(Part) = .empty;
@@ -133,7 +133,7 @@ fn find(s: anytype, l: g.Local, value: Ty) !?g.Teardown {
         if (try candidate(s, value, c, &out)) return .ambiguous;
     }
     return switch (out.items.len) {
-        0 => null,
+        0 => if (s.facts.linear.ends.contains(value)) .{ .choices = &.{} } else null,
         1 => .{ .call = out.items[0] },
         else => .{ .choices = out.items },
     };
@@ -147,6 +147,353 @@ fn candidate(s: anytype, value: Ty, c: g.Local, out: *std.ArrayList(g.EndCall)) 
     const place: g.Place = .of(c);
     try out.append(s.a, .{ .callee = way.callee, .context = if (way.deref) try s.project(place, .deref) else place, .by = way.by, .ty = way.context });
     return false;
+}
+
+const Fault = @import("fault.zig").Fault;
+const Plan = @import("linear.zig").Plan;
+const order = @import("order.zig");
+
+/// At most two witnesses are needed to disprove uniqueness. A missing
+/// witness means the path contributes no known origin.
+const Sources = struct {
+    first: g.Local = .ret,
+    second: g.Local = .ret,
+
+    fn add(s: *Sources, other: Sources) void {
+        for ([_]g.Local{ other.first, other.second }) |x| {
+            if (x == .ret or x == s.first) continue;
+            if (s.first == .ret) s.first = x else if (s.second == .ret) s.second = x;
+        }
+    }
+};
+
+const Fact = struct {
+    identity: Sources = .{},
+    maker: Sources = .{},
+
+    fn merge(f: *Fact, other: Fact) bool {
+        const old = f.*;
+        f.identity.add(other.identity);
+        f.maker.add(other.maker);
+        return !std.meta.eql(old, f.*);
+    }
+};
+
+fn placeOf(op: g.Operand) ?g.Place {
+    return switch (op) {
+        .copy, .move => |p| p,
+        .constant => null,
+    };
+}
+
+const ProviderFlow = struct {
+    b: *const g.Body,
+    plan: *const Plan,
+    row: []Fact,
+
+    fn read(s: ProviderFlow, p: g.Place) Fact {
+        var f = s.row[@backingInt(p.local)];
+        if (p.path.len != 0) {
+            const at = s.plan.locate(p);
+            if (at == .node) f.maker = s.row[s.b.locals.len + at.node].maker;
+        }
+        return f;
+    }
+
+    fn operand(s: ProviderFlow, op: g.Operand) Fact {
+        return s.read(placeOf(op) orelse return .{});
+    }
+
+    /// Copy corresponding subtrees even when the two places have different
+    /// sets of projections. An opaque call gives every part its result origin.
+    fn tree(s: ProviderFlow, dest: u32, src: ?u32, fallback: Sources) void {
+        const base = s.b.locals.len;
+        const maker = if (src) |id| s.row[base + id].maker else fallback;
+        s.row[base + dest].maker = maker;
+        var child = s.plan.nodes[dest].first;
+        while (child != std.math.maxInt(u32)) {
+            const n = s.plan.nodes[child];
+            s.tree(child, if (src) |id| s.plan.child(id, n.step) else null, maker);
+            child = n.next;
+        }
+    }
+
+    fn node(s: ProviderFlow, op: g.Operand) ?u32 {
+        const at = s.plan.locate(placeOf(op) orelse return null);
+        return if (at == .node) at.node else null;
+    }
+
+    fn store(s: ProviderFlow, dest: g.Place, f: Fact, src: ?u32) void {
+        const local = &s.row[@backingInt(dest.local)];
+        if (dest.path.len == 0) local.* = f else local.maker.add(f.maker);
+        const at = s.plan.locate(dest);
+        if (at == .node) s.tree(at.node, src, f.maker);
+    }
+
+    fn take(s: ProviderFlow, op: g.Operand) void {
+        if (op == .move and op.move.path.len == 0) s.row[@backingInt(op.move.local)] = .{};
+    }
+
+    fn assign(s: ProviderFlow, dest: g.Place, v: g.Rvalue) void {
+        const info = s.b.locals[@backingInt(dest.local)];
+        var f: Fact = .{ .identity = .{ .first = dest.local } };
+        switch (v) {
+            .use => |op| {
+                const from = s.operand(op);
+                if (op == .move or info.given or info.name == .empty or s.plan.ts.tag(info.ty) == .ref) {
+                    if (from.identity.first != .ret) f.identity = from.identity;
+                }
+                f.maker = from.maker;
+                s.store(dest, f, s.node(op));
+                if (op == .move and op.move.local != dest.local) s.take(op);
+                return;
+            },
+            .ref => |r| f = s.read(r.place),
+            .cast => |c| f = s.operand(c.value),
+            .repeat => |r| f.maker = s.operand(r.value).maker,
+            .aggregate => |agg| {
+                const fields = s.b.operands[agg.fields.start..][0..agg.fields.len];
+                for (fields) |op| f.maker.add(s.operand(op).maker);
+                s.store(dest, f, null);
+                const at = s.plan.locate(dest);
+                if (at == .node) {
+                    const n = s.plan.nodes[at.node];
+                    const variant = if (agg.kind == .adt) agg.kind.adt.variant else 0;
+                    const parent = if (s.plan.types.nodes.items[n.type].is_enum) s.plan.child(at.node, .{ .variant = true, .index = variant }) else at.node;
+                    if (parent) |id| for (fields, 0..) |op, i| {
+                        const field = s.plan.child(id, .{ .variant = false, .index = @intCast(i) }) orelse continue;
+                        s.tree(field, s.node(op), s.operand(op).maker);
+                    };
+                }
+                for (fields) |op| s.take(op);
+                return;
+            },
+            .raw_ref, .thread_local, .binary, .checked, .unchecked, .unary, .discriminant, .size_of, .align_of, .runtime_check => {},
+        }
+        s.store(dest, f, null);
+    }
+
+    fn fits(s: ProviderFlow, t: Ty, arg: Ty, depth: usize) bool {
+        if (depth == 64) return false;
+        const facts = s.plan.facts;
+        if (facts.teardown.get(.{ .value = t, .binding = arg })) |way| {
+            if (way != null and way.?.context == arg) return true;
+        }
+        const k = s.plan.ts.get(arg);
+        if (k == .ref) {
+            if (facts.teardown.get(.{ .value = t, .binding = k.ref.ty })) |way| {
+                if (way != null and way.?.context == arg) return true;
+            }
+        }
+        const h = s.plan.types;
+        const id = h.find(t) orelse return false;
+        if (facts.unit(t)) return false;
+        for (h.parts(id)) |part| {
+            if (s.fits(h.nodes.items[part.node].t, arg, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    fn issue(s: ProviderFlow, code: @FieldType(Fault, "code"), block: g.BlockInfo, sources: Sources) Fault {
+        var f: Fault = .{ .code = code, .origin = block.origin };
+        if (sources.first != .ret) {
+            const l = s.b.locals[@backingInt(sources.first)];
+            f.related = l.origin;
+            f.through = l.name;
+        }
+        if (sources.second != .ret) {
+            const l = s.b.locals[@backingInt(sources.second)];
+            f.taken = l.origin;
+            f.moved_name = l.name;
+        }
+        return f;
+    }
+
+    fn choose(s: ProviderFlow, a: A, block: *g.BlockInfo, calls: []const g.EndCall) !void {
+        const drop = &block.terminator.drop;
+        const maker = s.read(drop.place).maker;
+        var found: ?g.EndCall = null;
+        var sources = maker;
+        for (calls) |c| {
+            const id = s.read(c.context).identity;
+            if (id.first == .ret) continue;
+            if (maker.first != .ret and maker.first != id.first) continue;
+            sources.add(id);
+            if (found == null or id.first == c.context.local) found = c;
+        }
+        if (sources.second == .ret) {
+            if (found) |c| {
+                drop.with = .{ .call = c };
+                return;
+            }
+            // Initialization diagnoses a moved binding and points to the move.
+            if (maker.first == .ret and calls.len != 0) {
+                drop.with = .{ .call = calls[0] };
+                return;
+            }
+        }
+        const fault = try a.create(Fault);
+        fault.* = s.issue(if (sources.second != .ret) .linear_context else if (maker.first == .ret) .linear_drop else .provider_gone, block.*, sources);
+        drop.with = .{ .rejected = fault };
+    }
+};
+
+fn brand(ts: ty.Types, q: anytype, def: Def) !?usize {
+    if (def == Def.none or (q.kind(def) != .fn_ and q.kind(def) != .assoc_fn)) return null;
+    const list = ts.items(ts.get((try q.signature(def)).sig).sig.tys);
+    const output = ts.get(list[list.len - 1].term());
+    if (output != .adt) return null;
+    var selected: ?usize = null;
+    for (list[0 .. list.len - 1], 0..) |arg, i| {
+        const input = ts.get(arg.term());
+        if (input != .ref) continue;
+        const region = input.ref.region;
+        if (ts.tag(region) != .re_param and ts.tag(region) != .re_bound) continue;
+        for (ts.items(output.adt.args)) |param| {
+            if (param.sort != .region or param.term() != region) continue;
+            if (selected != null) return null;
+            selected = i;
+        }
+    }
+    return selected;
+}
+
+fn isEnd(q: anytype, d: Def) !bool {
+    if (d == Def.none or q.kind(d) != .assoc_fn) return false;
+    const tr = q.lang(.drop_with) orelse return false;
+    const parent = q.parent(d) orelse return false;
+    if (parent == tr) return true;
+    if (q.kind(parent) != .impl) return false;
+    const impl = (try q.impl(parent)).trait orelse return false;
+    return impl.def == tr;
+}
+
+fn callResult(s: ProviderFlow, q: anytype, block: g.BlockInfo, result: *Fact, check: bool) !?Fault {
+    const call = block.terminator.call;
+    const ts = s.plan.ts;
+    const args = s.b.operands[call.args.start..][0..call.args.len];
+    const callee = ts.get(try g.operandType(ts, s.b.locals, s.b.projections, call.callee));
+    const d = if (callee == .fn_def) callee.fn_def.def else Def.none;
+    const t = try g.placeType(ts, s.b.locals, s.b.projections, call.dest);
+    result.identity.first = call.dest.local;
+    if (check and args.len == 2 and try isEnd(q, d)) {
+        const maker = s.operand(args[0]).maker;
+        const actual = s.operand(args[1]).identity;
+        if (maker.second != .ret) return s.issue(.linear_context, block, maker);
+        if (maker.first != .ret and actual.first != .ret and (maker.first != actual.first or actual.second != .ret)) {
+            return s.issue(.wrong_provider, block, .{ .first = maker.first, .second = if (maker.first == actual.first) actual.second else actual.first });
+        }
+    }
+    if (!s.plan.facts.holds(t)) return null;
+    var count: usize = 0;
+    var chosen: Sources = .{};
+    for (args) |op| {
+        const arg = try g.operandType(ts, s.b.locals, s.b.projections, op);
+        const f = s.operand(op);
+        if (s.fits(t, arg, 0)) {
+            count += 1;
+            chosen.add(f.identity);
+        } else if (s.plan.facts.holds(arg)) result.maker.add(f.maker);
+    }
+    if (count > 1) {
+        const i = try brand(ts, q, d) orelse return s.issue(.provider_signature, block, chosen);
+        if (i >= args.len or !s.fits(t, try g.operandType(ts, s.b.locals, s.b.projections, args[i]), 0)) return s.issue(.provider_signature, block, chosen);
+        chosen = s.operand(args[i]).identity;
+    }
+    result.maker.add(chosen);
+    return null;
+}
+
+/// Solve before selecting calls. A loop can contribute a second origin after
+/// the first visit. Unwind edges see moved arguments but no return value.
+pub fn resolve(a: A, ts: ty.Types, q: anytype, b: *g.Body, plan: *const Plan) !?Fault {
+    if (plan.facts.ends.count() == 0 or plan.roots.len == 0) return null;
+    const blocks = try a.dupe(g.BlockInfo, b.blocks);
+    b.blocks = blocks;
+    const rpo = try order.Order.init(a, b);
+    var work = try order.Work.init(a, rpo.blocks.len, .forward);
+    const width = b.locals.len + plan.nodes.len;
+    const rows = try a.alloc(?[]Fact, rpo.blocks.len);
+    @memset(rows, null);
+    const entry = try a.alloc(Fact, width);
+    @memset(entry, .{});
+    rows[0] = entry;
+    for (1..b.args + 1) |i| entry[i].identity.first = @fromBackingInt(@as(u32, @intCast(i)));
+    const row = try a.alloc(Fact, width);
+    const s: ProviderFlow = .{ .b = b, .plan = plan, .row = row };
+    var promised: g.Local = .ret;
+    const output = b.locals[0].ty;
+    if (plan.facts.holds(output)) {
+        for (b.locals[1..][0..b.args], 1..) |info, i| {
+            if (!s.fits(output, info.ty, 0)) continue;
+            if (promised != .ret) {
+                const j = try brand(ts, q, b.owner) orelse return s.issue(.provider_signature, blocks[0], .{ .first = promised, .second = entry[i].identity.first });
+                if (j >= b.args or !s.fits(output, b.locals[j + 1].ty, 0)) return .{ .code = .provider_signature, .origin = b.locals[0].origin };
+                promised = entry[j + 1].identity.first;
+                break;
+            }
+            promised = entry[i].identity.first;
+        }
+    }
+    for ([_]bool{ false, true }) |check| {
+        if (check) {
+            for (rows, 0..) |r, i| if (r != null) work.put(i);
+        } else work.put(0);
+        while (work.pop()) |pos| {
+            const id = rpo.blocks[pos];
+            const block = &blocks[@backingInt(id)];
+            @memcpy(row, rows[pos].?);
+            for (b.statements[block.statements.start..][0..block.statements.len]) |st| switch (st) {
+                .assign => |v| s.assign(v.place, v.value),
+                .storage_dead, .storage_live => |l| row[@backingInt(l)] = .{},
+                .set_discriminant, .assume, .copy_nonoverlapping, .fake_read, .ascribe, .mention => {},
+            };
+            const term = block.terminator;
+            var result: Fact = .{};
+            if (term == .call) {
+                if (try callResult(s, q, block.*, &result, check)) |f| return f;
+                for (b.operands[term.call.args.start..][0..term.call.args.len]) |op| s.take(op);
+            }
+            if (check) {
+                if (term == .drop) if (term.drop.with) |with| switch (with) {
+                    .choices => |calls| try s.choose(a, block, calls),
+                    .call => |c| try s.choose(a, block, &.{c}),
+                    .ambiguous, .rejected => {},
+                };
+                if (term == .return_ and row[0].maker.first != .ret) {
+                    var sources = row[0].maker;
+                    if (sources.second != .ret) return s.issue(.linear_context, block.*, sources);
+                    if (promised != .ret and promised != sources.first) {
+                        sources.second = promised;
+                        return s.issue(.wrong_provider, block.*, sources);
+                    }
+                    if (@backingInt(sources.first) > b.args) return s.issue(.provider_gone, block.*, sources);
+                }
+                continue;
+            }
+            if (term == .drop) s.store(term.drop.place, .{}, null);
+            var next = order.Next.of(b, id);
+            while (next.next()) |to| {
+                if (term == .false_edge and to != term.false_edge.real) continue;
+                const target = rpo.at[@backingInt(to)];
+                const success = term == .call and term.call.target == to;
+                const old = if (success) row[@backingInt(term.call.dest.local)] else Fact{};
+                if (success) s.store(term.call.dest, result, null);
+                if (rows[target]) |known| {
+                    for (known, row) |*into, from| {
+                        if (into.merge(from)) work.put(target);
+                    }
+                } else {
+                    rows[target] = try a.dupe(Fact, row);
+                    work.put(target);
+                }
+                if (success) {
+                    s.store(term.call.dest, old, null);
+                }
+            }
+        }
+    }
+    return null;
 }
 
 /// Contextual drops that no owed value reaches are gone after initialization.

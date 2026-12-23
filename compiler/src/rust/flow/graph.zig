@@ -138,6 +138,7 @@ pub const Unwind = union(enum) { resume_, unreachable_, terminate, cleanup: Bloc
 /// The binding that ends a linear value where its scope does. Only in `built`.
 pub const Teardown = union(enum) {
     ambiguous,
+    rejected: *const @import("fault.zig").Fault,
     choices: []const EndCall,
     /// `callee(move place, context)`, borrowing `context` when `by` says how.
     call: EndCall,
@@ -205,6 +206,7 @@ pub const LocalInfo = struct {
     mutable: bool,
     name: ids.Symbol = .empty,
     origin: Origin,
+    given: bool = false,
     head: enum { ordinary, ends, required } = .ordinary,
 };
 pub const BlockInfo = struct {
