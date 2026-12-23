@@ -5,7 +5,7 @@
 //!   the other reads, in order and once, through a bounded buffer each way. It needs no
 //!   capability: it reaches nothing outside its own two values.
 //! - [`Local`] is the capability to the named local sockets beneath one directory: made from a
-//!   [`crate::fs::Dir`] ([`Local::beneath`]), narrowed to one socket's path by [`Local::only`], which
+//!   [`blaze_file_system::Dir`] ([`Local::beneath`]), narrowed to one socket's path by [`Local::only`], which
 //!   never widens. Its connections and listeners are [`crate::net`]'s, over blaze-core's Unix
 //!   socket effects, so it has a real provider wherever sockets do.
 //!
@@ -27,7 +27,8 @@ use core::fmt;
 
 use blaze_path::Path;
 use blaze_runtime::{cx::Cx, narrow::Allowed};
-use crate::{fs::{Dir, ReadOnly, Rights}, net::{self, Addr, Conn, Listener, Net, NetError, NetKind, NetOp}};
+use crate::{net::{self, Addr, Conn, Listener, Net, NetError, NetKind, NetOp}};
+use blaze_file_system::{Dir, ReadOnly, Rights};
 
 /// The most bytes a local socket's absolute path may hold, its NUL counted: the size of
 /// `sockaddr_un.sun_path` (104 on macOS, 108 on Linux). A path longer cannot be bound or

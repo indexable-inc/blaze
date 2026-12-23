@@ -7,6 +7,7 @@ const equal = std.testing.expectEqual;
 
 const ane = @import("../codegen/ane/mod.zig");
 const ir_ssa = @import("../ir/ssa/mod.zig");
+const opt = @import("../ir/opt.zig");
 
 test "neural backend Rust CLI elementwise package" {
     var tmp = std.testing.tmpDir(.{});

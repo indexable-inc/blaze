@@ -4,7 +4,7 @@
 #![feature(macro_attr)]
 
 use blaze_runtime::Cx;
-use blaze_entry::out::Out;
+use blaze_output::out::Out;
 
 #[blaze_entry::main]
 pub fn main(_cx: &Cx, out: Out, count: u32) {

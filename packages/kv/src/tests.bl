@@ -8,7 +8,7 @@ blaze_sim::trace_failures!();
 
 use blaze_path::Path;
 use blaze_runtime::{cx::Cx, io::Io, mem::TASK_FRAME};
-use blaze_entry::fs::{Content, Dir, FsError, ReadWrite};
+use blaze_file_system::{Content, Dir, FsError, ReadWrite};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Plant {

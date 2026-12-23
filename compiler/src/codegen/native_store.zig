@@ -40,7 +40,23 @@ pub const Inventory = struct {
     a: A,
     functions: []Function = &.{},
 
-    fn collect(inv: *Inventory, results: anytype) A.Error!void {
+    /// Stream borrowed native rows instead of retaining a size report.
+    stream: ?struct { context: *anyopaque, emit: *const fn (*anyopaque, pack.Key, pack.Key, S) void } = null,
+
+    fn collect(inv: *Inventory, p: *const pack.Store, results: anytype) A.Error!void {
+        // A local pack can contain unrelated rows, or omit the current
+        // ones when it reaches its byte limit. Export from the build.
+        if (inv.stream) |sink| {
+            var seen: std.AutoHashMapUnmanaged(pack.Key, void) = .empty;
+            var w: squeeze.Writer = .{ .by = {}, .a = p.a };
+            for (p.keys, results) |maybe, *result| {
+                const key = maybe orelse continue;
+                if ((try seen.getOrPut(p.a, key)).found_existing) continue;
+                w.bytes.clearRetainingCapacity();
+                if (try Store.saveCode(&w, result)) sink.emit(sink.context, p.domain, key, w.bytes.items);
+            }
+            return;
+        }
         inv.functions = try inv.a.alloc(Function, results.len);
         for (results, inv.functions) |*result, *row| {
             // Both backends have already checked every frame.
@@ -106,7 +122,7 @@ pub const Store = struct {
 
     /// After all checks and before addresses are written into the patches.
     pub fn capture(s: *Store, results: anytype) A.Error!void {
-        if (s.inventory) |inv| try inv.collect(results);
+        if (s.inventory) |inv| try inv.collect(&s.pack, results);
         return s.pack.publish(results, saveCode);
     }
 
