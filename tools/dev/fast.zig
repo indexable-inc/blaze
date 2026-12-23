@@ -112,21 +112,9 @@ fn leftovers(d: *Dev) !void {
     }
 }
 
-fn hash(d: *Dev, file: S) ![16]u8 {
-    var sum: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(try d.read(file), &sum, .{});
-    return std.fmt.bytesToHex(sum[0..8].*, .lower);
-}
-
-/// The module with the digests that name store entries. Its tool is native, so it is built once for each of its versions.
+/// Let Zig track transitive imports of the generator, including the Blaze lexer.
 fn digests(d: *Dev) !S {
-    const tool = try d.fmt("{s}/sources-{s}-{s}", .{ dir, &try hash(d, "sources.zig"), &try hash(d, "catalog.zig") });
-    if (!try d.exists(tool)) {
-        const new = try d.fmt("{s}.{d}", .{ tool, std.c.getpid() });
-        try d.run(.{ .argv = &.{ try slot.real(d), "build-exe", "-Osafe", "sources.zig", "--cache-dir", ".zig-cache", try d.fmt("-femit-bin={s}", .{new}) } });
-        try std.Io.Dir.cwd().rename(new, .cwd(), tool, d.io);
-    }
-    try d.run(.{ .argv = &.{ tool, "src", dir ++ "/sources.zig", "0.0.0-dev" } });
+    try d.run(.{ .argv = &.{ try slot.real(d), "run", "-Osafe", "sources.zig", "--cache-dir", ".zig-cache", "--", "src", dir ++ "/sources.zig", "0.0.0-dev" } });
     return "-Msources=" ++ dir ++ "/sources.zig";
 }
 

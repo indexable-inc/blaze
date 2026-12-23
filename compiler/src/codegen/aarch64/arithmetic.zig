@@ -326,6 +326,18 @@ const Pattern = struct {
         if (tag != .lsr and tag != .sub and p.lit(p.l[v], k)) return p.r[v];
         return null;
     }
+    // After the highest one is smeared through the word, the complement
+    // has exactly the leading zeros set. Every stage must use its own input twice.
+    fn leading(p: Pattern, inverse: u32) ?u32 {
+        var v = p.with(inverse, .bit_xor, std.math.maxInt(u64)) orelse return null;
+        for ([_]u64{ 32, 16, 8, 4, 2, 1 }) |shift| {
+            if (p.ops[v] != .bit_or) return null;
+            const x = @min(p.l[v], p.r[v]);
+            if (p.with(@max(p.l[v], p.r[v]), .lsr, shift) != x) return null;
+            v = x;
+        }
+        return v;
+    }
     fn count(p: Pattern, i: u32) ?Unary {
         const product = p.with(i, .lsr, 56) orelse return null;
         const bytes = p.with(product, .mul, 0x0101010101010101) orelse return null;
@@ -340,6 +352,7 @@ const Pattern = struct {
         const x = p.l[sub];
         const half_bits = p.with(p.r[sub], .bit_and, 0x5555555555555555) orelse return null;
         if (p.with(half_bits, .lsr, 1) != x) return null;
+        if (p.leading(x)) |source| return .{ .kind = .clz, .src = source };
         if (p.ops[x] == .bit_and) {
             for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, dec| {
                 const ones = std.math.maxInt(u64);
@@ -362,7 +375,7 @@ const Pattern = struct {
 const Unary = struct { kind: emit.Scalar, src: u32 };
 
 // Present a unary use to register allocation without changing shared SSA.
-pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Function) ![]emit.Scalar {
+pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Function, cssc: bool) ![]emit.Scalar {
     const f = if (lowered.*) |*v| v else original;
     const p = Pattern{ .f = f, .ops = f.insts.items(.op), .l = f.insts.items(.lhs), .r = f.insts.items(.rhs) };
     var kinds: []emit.Scalar = &.{};
@@ -370,9 +383,10 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
         const i: u32 = @intCast(idx);
         const match = switch (op) {
             .lsr => p.count(i),
-            .select => p.absolute(i),
+            .select => if (cssc) p.absolute(i) else null,
             else => null,
         } orelse continue;
+        if (!cssc and match.kind != .clz) continue;
         if (kinds.len == 0) {
             kinds = try scratch.alloc(emit.Scalar, f.insts.len);
             @memset(kinds, .ordinary);
@@ -393,7 +407,7 @@ pub fn prune(scratch: Allocator, f: *const Function, kinds: []emit.Scalar, uses:
         i -= 1;
         if (counts[i] != 0) continue;
         switch (f.insts.items(.op)[i]) {
-            .add, .sub, .bit_xor, .bit_and, .mul, .lsr, .cmp_lt, .cmp_le => {
+            .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .cmp_lt, .cmp_le => {
                 counts[f.insts.items(.lhs)[i]] -= 1;
                 counts[f.insts.items(.rhs)[i]] -= 1;
                 kinds[i] = .dead;

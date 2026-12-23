@@ -650,3 +650,23 @@ test {
     _ = @import("records.zig");
     _ = @import("../../codegen/macho.zig");
 }
+
+test "rust.code literal shift amounts stay immediate across integer widths" {
+    const Integer = @import("lower.zig").Integer;
+    var b = try ssa.SsaBuilder.init(t.allocator, "shift", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const variable = try b.param(0);
+    for ([_]u8{ 1, 7, 8, 16, 31, 32, 63, 64, 128 }) |bits| {
+        for ([_]bool{ false, true }) |signed| {
+            const int = Integer{ .bits = bits, .signed = signed };
+            try t.expectEqual(null, b.constantOf(try int.amount(&b, variable)));
+            for ([_]u64{ 0, bits - 1, bits, @as(u64, bits) + 1, std.math.maxInt(u64) }) |by| {
+                const n = try b.constU64(by);
+                const k = try int.amount(&b, n);
+                try t.expectEqual(by % bits, b.constantOf(k).?);
+                try t.expectEqual(by, b.constantOf(n).?);
+            }
+        }
+    }
+}

@@ -3,6 +3,7 @@ const eq = @import("fast/command.zig").eq;
 const diagnose = @import("fast/command.zig").diagnose;
 const commands = @import("project/commands.zig");
 const older = @import("cli/older.zig");
+const repl_cmd = @import("cli/repl_cmd.zig");
 const eval_cmd = @import("cli/eval_cmd.zig");
 const sig_cmd = @import("cli/sig_cmd.zig");
 const packages = @import("sources").packages;
@@ -123,6 +124,7 @@ const help =
     "blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\n" ++
     pkgs_usage ++ "\n" ++
     run_usage ++ "\n" ++
+    repl_cmd.usage ++ "\n" ++
     eval_cmd.usage ++ "\n" ++
     sig_cmd.usage ++ "\n" ++
     "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]\n" ++
@@ -141,9 +143,16 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     const args = argv[1..];
     const a = init.arena.allocator();
     const io = init.io;
+    const json = for (args) |arg| {
+        if (eq(arg, "--json")) break true;
+    } else false;
+    const ci = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "CI") != null;
+    var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "check")) {
         const o = checkOptions(args) orelse return diagnose("usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
-        return commands.check(io, o.of, if (o.fresh) .fresh else .kept, stderr);
+        const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows, false);
+        try rows.hint(stderr, json, ci);
+        return status;
     }
     if (eq(cmd, "sig")) return sig_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "world")) {
@@ -152,9 +161,12 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     }
     if (eq(cmd, "build")) {
         const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]", .{});
-        return commands.build(io, o, stderr);
+        const status = try commands.buildRows(io, o, stderr, &rows);
+        try rows.hint(stderr, json, ci);
+        return status;
     }
-    if (eq(cmd, "eval")) return eval_cmd.run(a, io, args, stderr);
+    if (eq(cmd, "eval")) return eval_cmd.run(a, io, args, stdout, stderr);
+    if (eq(cmd, "repl")) return repl_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "pkgs")) return pkgs(args, stdout);
     if (eq(cmd, "run")) {
         const end = beforeArguments(args);
@@ -168,7 +180,9 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     if (eq(cmd, "test")) {
         const end = beforeArguments(args);
         const o = try commands.TestOptions.parse(a, args[0..end]) orelse return diagnose("usage: blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]", .{});
-        return commands.runTests(io, o, args[@min(end + 1, args.len)..], stderr);
+        const status = try commands.runTestsRows(io, o, args[@min(end + 1, args.len)..], stderr, &rows);
+        try rows.hint(stderr, json, ci);
+        return status;
     }
     if (eq(cmd, "mono")) return @import("ladder/code.zig").native(a, io, args, stdout, @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "HOME") orelse return error.MissingHome);
     if (eq(cmd, "know")) return @import("know/mod.zig").command(a, io, .cwd(), args, stdout);
@@ -177,7 +191,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     if (eq(cmd, "store")) return @import("cli/store_cmd.zig").cmdStore(init, args, stdout);
     if (eq(cmd, "deploy")) return @import("cli/deploy_cmd.zig").run(init, args, stdout);
     if (eq(cmd, "gpu")) return @import("cli/gpu_cmd.zig").command(init.gpa, io, args, stdout);
-    for ([_]Bytes{ "repl", "mcp", "climb" }) |name| if (eq(cmd, name)) {
+    for ([_]Bytes{ "mcp", "climb" }) |name| if (eq(cmd, name)) {
         try stderr.print("blaze {s}: not supported by the new compiler yet\n", .{cmd});
         return 2;
     };

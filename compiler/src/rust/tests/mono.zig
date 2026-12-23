@@ -301,3 +301,36 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
     try t.expect(coverage.failures.items.len > 1);
     try t.expectEqual(2, out.chain);
 }
+
+test "rust.mono native single operation inlining respects inline attributes and effects" {
+    const t = std.testing;
+    const head = @import("programs.zig").items ++ "#[lang=\"copy\"] trait Copy {} ";
+    for ([_]struct { S, bool }{
+        .{ "#[inline]", true },
+        .{ "#[inline(always)]", true },
+        .{ "#[inline(never)]", false },
+        .{ "", false },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{
+            head, case[0],
+            \\fn flip(x:u64, y:u64) -> u64 { y ^ x }
+            \\static mut N:u64 = 0;
+            \\#[inline(always)] fn store(n:u64) -> u64 { unsafe { N=n; } n }
+            \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { store(flip(32, 5)) as i32 }
+        });
+        var out: Product = .{};
+        try single(a, src, null, &out);
+        const view = try @import("../../ir/opt/inliner.zig").inlineSingle(a, &out.module);
+        const Op = @import("../../ir/ssa/mod.zig").Op;
+        try t.expectEqual(2, std.mem.countScalar(Op, out.module.functions.items[out.entry].insts.items(.op), .call));
+        const ops = view.functions.items[out.entry].insts.items(.op);
+        try t.expectEqual(if (case[1]) @as(usize, 1) else 2, std.mem.countScalar(Op, ops, .call));
+        var image = try @import("../code/native_test.zig").publish(a, &view);
+        defer image.deinit();
+        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+        try t.expectEqual(37, run());
+    }
+}

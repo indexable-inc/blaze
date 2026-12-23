@@ -73,6 +73,15 @@ test "native NEON packed multiply accumulate and add" {
     }
 }
 
+fn portableCount(b: *ssa.SsaBuilder, input: ssa.ValueId) !ssa.ValueId {
+    var v = input;
+    v = try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555_5555_5555_5555)));
+    const pairs = try b.constU64(0x3333_3333_3333_3333);
+    v = try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs));
+    v = try b.bitAnd(try b.add(v, try b.lsr(v, try b.constU64(4))), try b.constU64(0x0f0f_0f0f_0f0f_0f0f));
+    return b.lsr(try b.mul(v, try b.constU64(0x0101_0101_0101_0101)), try b.constU64(56));
+}
+
 const Scalar = enum {
     cnt,
     ctz,
@@ -90,11 +99,7 @@ const Scalar = enum {
                 const mask = try b.constU64(std.math.maxInt(u64));
                 var v = try b.bitAnd(x, mask);
                 if (op == .ctz) v = try b.bitAnd(try b.bitXor(v, mask), try b.sub(v, try b.constU64(1)));
-                v = try b.sub(v, try b.bitAnd(try b.lsr(v, try b.constU64(1)), try b.constU64(0x5555_5555_5555_5555)));
-                const pairs = try b.constU64(0x3333_3333_3333_3333);
-                v = try b.add(try b.bitAnd(v, pairs), try b.bitAnd(try b.lsr(v, try b.constU64(2)), pairs));
-                v = try b.bitAnd(try b.add(v, try b.lsr(v, try b.constU64(4))), try b.constU64(0x0f0f_0f0f_0f0f_0f0f));
-                return b.lsr(try b.mul(v, try b.constU64(0x0101_0101_0101_0101)), try b.constU64(56));
+                return portableCount(b, v);
             },
             .abs => {
                 const zero = try b.constU64(0);
@@ -325,5 +330,39 @@ test "rust.code aarch64 independent integer and FP argument banks spill in sourc
         const y_val: f64 = @floatFromInt(i);
         const expected = (if (i % 2 == 0) 7.25 + y_val else 7.25 - y_val) + 3.5;
         try std.testing.expectEqual(expected, run(7.25, 0, 3.5, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, y_val, i % 2));
+    }
+}
+test "AArch64 leading zero count requires a complete smear and preserves shared users" {
+    const a = std.testing.allocator;
+    for ([_]u6{ 32, 31 }) |last| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "leading", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const shared = try b.bitOr(try b.lsr(x, try b.constU64(1)), x);
+        var v = shared;
+        for ([_]u6{ 2, 4, 8, 16, last }) |by| v = try b.bitOr(v, try b.lsr(v, try b.constU64(by)));
+        const zeros = try portableCount(&b, try b.bitXor(try b.constU64(std.math.maxInt(u64)), v));
+        try b.ret(try b.bitXor(shared, zeros));
+        _ = try module.addFunction(a, try b.finish());
+        for ([_]aarch64.CpuFeatures{ .{}, .native() }) |cpu| {
+            var image = try compileModule(a, &module, .native, cpu);
+            defer image.deinit(a);
+            var count: usize = 0;
+            for (image.words.items[0..image.code_words]) |w| {
+                if (w & 0xffff_fc00 == enc.clz(0, 0)) count += 1;
+            }
+            try std.testing.expectEqual(@as(usize, @intFromBool(last == 32)), count);
+            if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) continue;
+            for (0..65) |bit| {
+                const input: u64 = if (bit == 64) 0 else @as(u64, 1) << @intCast(bit);
+                var smeared = input;
+                for ([_]u6{ 1, 2, 4, 8, 16, last }) |by| smeared |= smeared >> by;
+                const expected: u64 = if (last == 32) @clz(input) else @popCount(~smeared);
+                try std.testing.expectEqual(expected ^ (input | (input >> 1)), try jit.runJitRaw(image.words.items, input, 0, 0));
+            }
+        }
     }
 }

@@ -1,8 +1,0 @@
-{
-  "repo": "BurntSushi/ripgrep",
-  "commit": "4649aa9700619f94cf9c66876e9549d83420e16c",
-  "path": "",
-  "bin": "rg",
-  "summary": "Search files recursively with regular expressions and respect ignore files.",
-  "maintainers": []
-}
