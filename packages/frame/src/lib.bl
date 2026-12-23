@@ -405,8 +405,8 @@ impl ColumnData {
 
     /// Vectorized gather by row index slice (single pass over contiguous column slab).
     #[must_use]
-    pub fn gather_in(&self, indices: &[usize]) -> Self using alloc: Alloc<'_> {
-        match self {
+    pub fn gather_in(&self, indices: &[usize]) -> Result<Self, FrameError> using alloc: Alloc<'_> {
+        Ok(match self {
             Self::Int64(v) => Self::Int64(gather_values(v.as_slice(), indices, 0)),
             Self::Float64(v) => Self::Float64(gather_values(v.as_slice(), indices, 0.0)),
             Self::Bool(v) => Self::Bool(gather_values(v.as_slice(), indices, false)),
@@ -426,7 +426,7 @@ impl ColumnData {
                 Self::Str { offsets: out_offs, data: out_data }
             }
             Self::Null(_) => Self::Null(indices.len()),
-        }
+        })
     }
 
     /// Take prefix `0..limit.min(self.len())` into a new columnar buffer.
@@ -632,17 +632,21 @@ impl DataFrame {
     }
 
     /// Vectorized gather across all columns by row index slice.
-    pub fn gather_rows_in(&self, indices: &[usize]) -> Self using alloc: Alloc<'_> {
+    pub fn gather_rows_in(&self, indices: &[usize]) -> Result<Self, FrameError> using alloc: Alloc<'_> {
         let mut columns = Vec::with_capacity(self.columns.len());
-        for c in self.columns.iter() {
-            columns.push(
-                Column {
-                    name: String::from_str(c.name.as_str()),
-                    data: c.data.gather_in(indices),
-                },
-            );
+        if let Err(error) = self.gather_into(&mut columns, indices) {
+            columns.drop_with_alloc_elems(alloc);
+            return Err(error);
         }
-        Self { columns, row_count: indices.len() }
+        Ok(Self { columns, row_count: indices.len() })
+    }
+
+    fn gather_into(&self, out: &mut Vec<Column>, indices: &[usize]) -> Result<(), FrameError> using alloc: Alloc<'_> {
+        for c in self.columns.iter() {
+            let data = c.data.gather_in(indices)?;
+            out.push(Column::new_in(c.name.as_str(), data));
+        }
+        Ok(())
     }
 
     /// Compact `blaze-tab` representation of this DataFrame.
@@ -2640,7 +2644,7 @@ fn exec_node(
             let out = child.gather_rows_in(keep.as_slice());
             keep.free();
             child.free();
-            Ok(out)
+            out
         }
         PlanOp::Project { input, cols } => {
             let child = exec_node(plan, *input, tables, stats)?;
@@ -2698,7 +2702,7 @@ fn exec_node(
             let out = child.gather_rows_in(perm.as_slice());
             perm.free();
             child.free();
-            Ok(out)
+            out
         }
         PlanOp::HashJoin { left, right, left_key, right_key, build_side } => {
             let lhs = exec_node(plan, *left, tables, stats)?;
@@ -2826,25 +2830,14 @@ fn exec_hash_join(
     pairs.free();
 
     let mut columns = Vec::with_capacity(lhs.col_count() + rhs.col_count());
-    for c in lhs.columns() {
-        columns.push(
-            Column {
-                name: String::from_str(c.name.as_str()),
-                data: c.data.gather_in(left_matches.as_slice()),
-            },
-        );
-    }
-    for c in rhs.columns() {
-        columns.push(
-            Column {
-                name: String::from_str(c.name.as_str()),
-                data: c.data.gather_in(right_matches.as_slice()),
-            },
-        );
-    }
+    let result = lhs.gather_into(&mut columns, left_matches.as_slice())
+        .and_then(|()| rhs.gather_into(&mut columns, right_matches.as_slice()));
     left_matches.free();
     right_matches.free();
-
+    if let Err(error) = result {
+        columns.drop_with_alloc_elems(alloc);
+        return Err(error);
+    }
     Ok(DataFrame { columns, row_count: out_rows })
 }
 
@@ -2929,12 +2922,16 @@ fn exec_group_agg(
             row_group.free();
             return Err(FrameError::new_in("group_agg key column out of bounds"));
         };
-        out_cols.push(
-            Column {
-                name: String::from_str(col.name.as_str()),
-                data: col.data.gather_in(group_rep.as_slice()),
-            },
-        );
+        let data = match col.data.gather_in(group_rep.as_slice()) {
+            Ok(data) => data,
+            Err(error) => {
+                out_cols.drop_with_alloc_elems(alloc);
+                group_rep.free();
+                row_group.free();
+                return Err(error);
+            }
+        };
+        out_cols.push(Column::new_in(col.name.as_str(), data));
     }
 
     // Compute each aggregate in a single columnar pass.
