@@ -19,6 +19,8 @@ const base = closure[0..std.mem.indexOf(u8, closure, "#[unsafe(no_mangle)]").?] 
     \\pub enum Result<T,E> { #[lang="Ok"] Ok(T), #[lang="Err"] Err(E) }
     \\pub use Result::*;
     \\#[lang="iterator"] pub trait Iterator { type Item; #[lang="next"] fn next(&mut self) -> Option<Self::Item>; }
+    \\#[lang="panic_const_add_overflow"] fn add_overflow()->!{loop{}}
+    \\#[lang="panic_const_sub_overflow"] fn sub_overflow()->!{loop{}}
     \\pub fn sum(a:i32,b:i32)->i32 { a+b }
     \\pub fn tick(n:&mut i32)->i32 { *n = *n+1; *n }
     \\
