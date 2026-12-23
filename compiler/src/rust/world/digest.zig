@@ -13,6 +13,7 @@ pub const Pair = struct { head: Digest, body: Digest };
 pub const UsesOf = struct { head: []const S = &.{}, body: []const S = &.{} };
 
 const Two = struct {
+    label: ?u32 = null,
     head: Hash = .init(.{}),
     body: Hash = .init(.{}),
 
@@ -28,6 +29,16 @@ const Two = struct {
         return h.finalResult()[0..16].*;
     }
 };
+
+/// Duplicate candidates only. Keep the ordinary digest for invalidation.
+pub fn content(o: *const outline.Outline, own: u32, used: UsesOf) ?Pair {
+    const x = o.definitions[own];
+    if (x.kind == .mod or x.kind == .use or !o.isSource(x.place.buffer)) return null;
+    if (x.kind == .@"fn" and x.extent.body == x.extent.end) return null;
+    var two: Two = .{ .label = @backingInt(x.extent.name.unwrap() orelse return null) };
+    run(o, &two, own, x.place.buffer, x.extent.first, x.extent.end, x.extent.body);
+    return .{ .head = Two.end(&two.head, used.head), .body = Two.end(&two.body, used.body) };
+}
 
 /// By definition.
 pub fn all(a: A, o: *const outline.Outline, uses: []const UsesOf) ![]const Pair {
@@ -67,6 +78,9 @@ fn run(o: *const outline.Outline, two: *Two, own: u32, b: ids.Buffer, first: u32
         }
         const h = if (i >= body) &two.body else &two.head;
         const tag = v.tokens.tags[i];
+        if (two.label) |label| {
+            if (i == label or tag == .doc_outer or tag == .doc_inner) continue;
+        }
         switch (tag) {
             .open_none, .close_none, .eof => {},
             .raw_ident => Two.add(h, 'r', v.word(i)),

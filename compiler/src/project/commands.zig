@@ -619,10 +619,61 @@ const Words = struct {
     }
 };
 
+pub const Rename = struct { id: S, label: S };
+
+/// One selected crate, one checked fix. The rows writer still owns the
+/// stale-source check, the grant and the transaction across files.
+pub fn renameRows(io: Io, request: Rename, w: *Io.Writer, rows: *Rows) !u8 {
+    var arena = std.heap.ArenaAllocator.init(scratchBacking());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lease = try acquire(io);
+    defer lease.release();
+    const options: WorldOptions = .{ .dir = "." };
+    var asking: Records = .{ .o = &options };
+    const l = try load(a, io, null, ".", checked, lease.pool, w, .{ .from = .verdicts, .depth = .flow, .goal = .main, .records = &asking });
+    defer if (l.library) |lib| done(lib, w, false);
+    if (l.report.status() != 0) {
+        try report.flat(a, w, l.dir, l.report);
+        return l.report.status();
+    }
+    if (asking.asked.len != 1) {
+        try w.writeAll("rename needs one package. Run it in the package directory.\n");
+        return 2;
+    }
+    const records = try asking.asked[0].made;
+    if (try records.outline.broken()) |why| {
+        try w.print("cannot rename with incomplete records: {s}\n", .{why});
+        return 2;
+    }
+    const edits = switch (try records.rename(a, request.id, request.label)) {
+        .refusal => |why| {
+            try w.print("cannot rename {s}: {s}\n", .{ request.id, why });
+            return 1;
+        },
+        .edits => |edits| edits,
+    };
+    const result = try @import("recheck.zig").trial(a, records.outline.c, edits, l.db);
+    if (result.status() != 0) {
+        try w.writeAll("the renamed crate did not pass its check\n");
+        try report.flat(a, w, l.dir, result);
+        return result.status();
+    }
+    try rows.add(.{ .code = "rename", .message = request.id, .fixes = &.{.{
+        .name = request.label,
+        .edits = edits,
+        .kind = .sure,
+        .outcome = .checks,
+        .scope = "current crate",
+    }} });
+    return 0;
+}
+
 pub const WorldOptions = struct {
     dir: S,
     bin: ?S = null,
     graphs: bool = false,
+    duplicates: bool = false,
     /// Follow references to bodies outside the selected crate.
     reached: bool = false,
     /// Beside the default ones.
@@ -637,7 +688,7 @@ pub const WorldOptions = struct {
         var o: WorldOptions = .{ .dir = "" };
         var features: std.ArrayList(S) = .empty;
         var words: Words = .{ .args = args };
-        const Flag = enum { @"--graphs", @"--reached", @"--tests", @"--both", @"--all-features", @"--bin", @"--features" };
+        const Flag = enum { @"--graphs", @"--duplicates", @"--reached", @"--tests", @"--both", @"--all-features", @"--bin", @"--features" };
         while (words.next()) |arg| {
             const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (o.dir.len != 0 or arg.len == 0 or arg[0] == '-') return null;
@@ -646,6 +697,7 @@ pub const WorldOptions = struct {
             };
             switch (flag) {
                 .@"--graphs" => o.graphs = true,
+                .@"--duplicates" => o.duplicates = true,
                 .@"--reached" => o.reached = true,
                 .@"--tests" => o.tests = true,
                 .@"--both" => o.both = true,
@@ -658,6 +710,7 @@ pub const WorldOptions = struct {
             }
         }
         o.features = features.items;
+        if (o.duplicates and (o.graphs or o.both)) return null;
         return if (o.dir.len == 0 or (o.reached and !o.graphs) or (o.both and (o.graphs or o.tests))) null else o;
     }
 };
@@ -668,6 +721,8 @@ test "project.commands what blaze world is asked" {
     defer arena.deinit();
     const a = arena.allocator();
     const o = (try WorldOptions.parse(a, &.{ "x", "--features", "a,b", "--reached", "--graphs", "--bin", "p", "--features", "c" })).?;
+    try t.expect((try WorldOptions.parse(a, &.{ ".", "--duplicates" })).?.duplicates);
+    try t.expectEqual(null, try WorldOptions.parse(a, &.{ ".", "--duplicates", "--graphs" }));
     try t.expectEqualDeep(WorldOptions{ .dir = "x", .bin = "p", .graphs = true, .reached = true, .features = &.{ "a", "b", "c" } }, o);
     try t.expectEqualDeep(WorldOptions{ .dir = "x", .both = true }, (try WorldOptions.parse(a, &.{ "--both", "x" })).?);
     try t.expectEqualDeep(WorldOptions{ .dir = "x", .all_features = true, .tests = true }, (try WorldOptions.parse(a, &.{ "--all-features", "--tests", "x" })).?);
@@ -713,6 +768,8 @@ fn worldPlan(a: A, io: Io, o: WorldOptions, workers: *pool.WorkPool, library: *?
         row.claim.rank = rank;
         row.claim.dependents = row.dependents;
     }
+
+    var copies: rust_world.Copies = .{};
     for (asking.units, 0..) |i, n| {
         const unit = l.package.plan.units[i];
         if (o.graphs) {
@@ -724,8 +781,13 @@ fn worldPlan(a: A, io: Io, o: WorldOptions, workers: *pool.WorkPool, library: *?
             try w.print("blaze world is wrong here: {s}\n", .{what});
             return 2;
         }
+        if (o.duplicates) {
+            try copies.collect(a, unit.package.name, &records);
+            continue;
+        }
         try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple(), .program = if (unit.target.kind == .bin and !o.tests) unit.target.name else null, .tests = if (o.tests) try testsOf(a, unit.target) else null }, out);
     }
+    if (o.duplicates) try copies.write(out);
     try report.flat(a, w, l.dir, l.report);
     return l.report.status();
 }

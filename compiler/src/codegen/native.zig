@@ -102,8 +102,8 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
     var previous: ?[]const Inventory.Function = null;
     for ([_]Case{
         .{ .hits = 0 },
-        .{ .hits = 1, .first = false, .name = "other" },
-        .{ .hits = 0, .value = 8 },
+        .{ .hits = 2, .first = false, .name = "other" },
+        .{ .hits = 1, .value = 8 },
         .{ .hits = 1, .cold = true },
         .{ .hits = 1 },
         // Once the caller itself is a leaf, changing just its callee
@@ -171,6 +171,15 @@ test "rust.mono native files reject damage and other targets and keep only the e
         const second = try compile(a, t.io, home, target, &m, &hits);
         try t.expectEqual(20, hits);
         try t.expectEqualSlices(u8, try first.link(a, 0, "m"), try second.link(a, 0, "m"));
+        // Retarget a call without moving the caller. Compare patched bytes on every backend.
+        const caller = &m.functions.items[0];
+        const site = std.mem.findScalar(ssa.Op, caller.insts.items(.op), .call).?;
+        caller.insts.items(.aux)[site] = 3;
+        const moved = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(20, hits);
+        const fresh = try emit(a, target, &m, .build);
+        try t.expectEqualSlices(u8, try fresh.link(a, 0, "m"), try moved.link(a, 0, "m"));
+        caller.insts.items(.aux)[site] = 1;
         const store = try saved.Store.open(a, t.io, home, options, target, target.features(), &m);
         const file = store.pack.paths[0];
         const dir = std.Io.Dir.cwd();

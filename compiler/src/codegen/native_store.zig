@@ -74,14 +74,13 @@ pub const Store = struct {
 
     /// Called by disjoint jobs after inlining, vectorization and publication
     /// of the exact callee masks seen by this allocation. Numbers in the SSA
-    /// are relocation targets. The merge resolves their addresses anew.
+    /// for direct calls are rebound before the merge resolves addresses.
     fn keyOf(s: *const Store, f: *const ssa.Function, masks: ?[]const u32) ?pack.Key {
         if (f.machine != null) return null;
         var h = Hash.init(.{});
         var body = f.*;
-        body.name = "";
         if (builtin.is_test and s.pack.options.omit_instructions) body.insts = .{};
-        add(&h, body);
+        @import("../ir/ssa/digest.zig").nativeBody(&h, body);
         if (masks) |table| {
             for (f.insts.items(.op), f.insts.items(.aux)) |op, id| if (op == .call) {
                 if (id >= table.len) return null;
@@ -99,6 +98,7 @@ pub const Store = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.OutOfStep => return false,
         };
+        if (!x.rebind(f)) return false;
         result.restore(x);
         return true;
     }
