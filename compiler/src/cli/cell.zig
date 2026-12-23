@@ -251,11 +251,13 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
 // A top-level string prints its contents, including newlines. Nested
 // strings keep their Debug escaping so the enclosing value stays legible.
 fn display(a: A, shown: S) !S {
-    if (shown.len < 2 or shown[0] != '"' or shown[shown.len - 1] != '"') return shown;
-    return @import("../rust/syntax/lexer.zig").unescapeStringLit(a, shown, .str_lit) catch |err| {
+    const literal = std.mem.cutSuffix(u8, shown, "\n") orelse return shown;
+    if (literal.len < 2 or literal[0] != '"' or literal[literal.len - 1] != '"') return shown;
+    const value = @import("../rust/syntax/lexer.zig").unescapeStringLit(a, literal, .str_lit) catch |err| {
         if (err == error.OutOfMemory) return err;
         return shown;
     };
+    return std.mem.concat(a, u8, &.{ value, "\n" });
 }
 
 const Native = struct {
@@ -272,7 +274,7 @@ const Native = struct {
             var log: Io.Writer.Allocating = .init(a);
             if (failed) {
                 const why: S = switch (reply.status) {
-                    .cpu => "time limit reached",
+                    .cpu => try std.fmt.allocPrint(a, "time limit reached, stopped after {d} s. Set --limit SECONDS to change it", .{cell.seconds}),
                     .output_limit => "output exceeds the 64 MiB limit",
                     .panic_cell => "panic or early return",
                     .memory => "memory limit reached",
@@ -282,7 +284,7 @@ const Native = struct {
             }
             try hidden(a, &log.writer, expr, if (failed) try live.compiler.previous(a) else "", options.env, failed);
             const shown = try display(a, reply.shown);
-            const output = try std.mem.concat(a, u8, &.{ reply.output, shown, if (reply.shown.len == 0) "" else "\n" });
+            const output = try std.mem.concat(a, u8, &.{ reply.output, shown });
             return .{ .status = if (failed) 1 else project_status, .output = output, .diagnostics_text = log.written() };
         }
         return execute(a, io, cell, options, expr, project_status, start);

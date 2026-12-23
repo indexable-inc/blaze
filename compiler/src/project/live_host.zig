@@ -319,7 +319,14 @@ fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, guarded
     var b: [1]u8 = undefined;
     if (!try wire.read(control[0], &b)) {
         close(ack[1]);
-        return reply(failure(try wait(pid)), "", shared.output[0..shared.count]);
+        const code = try wait(pid);
+        const status = failure(code);
+        if (status == .crash and c.W.IFEXITED(code)) {
+            var message: [32]u8 = undefined;
+            const text = try std.fmt.bufPrint(&message, "exit status {d}\n", .{c.W.EXITSTATUS(code)});
+            if (text.len <= cap.output - shared.count) return reply(status, text, shared.output[0..shared.count]);
+        }
+        return reply(status, "", shared.output[0..shared.count]);
     }
     if (guarded) {
         // No mutation becomes visible until the requester is still there

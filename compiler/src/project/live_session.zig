@@ -250,13 +250,13 @@ const common =
     \\        if n == s.len() { Ok(()) } else { Err(std::fmt::Error) }
     \\    }
     \\}
+    \\fn __blaze_begin() {}
+;
+const prelude = common ++ "\n" ++
     \\fn __blaze_show<T: std::fmt::Debug>(report: *mut __BlazeReport, value: &T) {
     \\    use std::fmt::Write;
     \\    let _ = write!(unsafe { &mut *report }, "{:?}", value);
     \\}
-    \\fn __blaze_begin() {}
-;
-const prelude = common ++ "\n" ++
     \\fn __blaze_end() {}
     \\pub unsafe extern "C" fn cell(slots: *const *mut u8, report: *mut __BlazeReport) -> u32 {
     \\    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || __blaze_body(slots, report))) {
@@ -270,6 +270,11 @@ const prelude = common ++ "\n" ++
 // a prefix whose remaining locals have already been dropped.
 const cli_prelude = common ++ "\n" ++
     \\use blaze_rows::prelude::*;
+    \\fn __blaze_show<T: std::fmt::Debug>(report: *mut __BlazeReport, value: &T) {
+    \\    use std::fmt::Write;
+    \\    let out = unsafe { &mut *report };
+    \\    if writeln!(out, "{:?}", value).is_err() { out.len = out.capacity + 1; }
+    \\}
     \\fn __blaze_end(mut complete: bool) -> Result<(), blaze_rows::Error> {
     \\    complete = true;
     \\    Ok(())
