@@ -9,7 +9,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_data::{Map, Step, Value};
-use blaze_own::{Alloc, DropWith, Erased, Int as _, LinearGuard, String, cap, replace_linear};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String, cap, replace_linear};
 
 use crate::{Limits, append_path_step, is_bare_key, is_bare_value};
 
@@ -180,10 +180,9 @@ enum WriteFrame<'v, 'a, A: Allocator> {
         next: usize,
     },
     Table {
-        items: &'v [Value<A>],
+        rows: core::iter::Enumerate<core::slice::Iter<'v, Value<A>>>,
         cols: Columns<'v, 'a, A>,
-        // detect_table bounds both cursors, including their one-past positions.
-        row: u32,
+        row: usize,
         col: u16,
         in_row: bool,
     },
@@ -309,7 +308,9 @@ fn render<'a, A: Allocator>(
                             write_key(col, out);
                         }
                         out.push_str("];");
-                        stack.push(WriteFrame::Table { items, cols, row: 0, col: 0, in_row: false });
+                        stack.push(WriteFrame::Table {
+                            rows: items.iter().enumerate(), cols, row: 0, col: 0, in_row: false,
+                        });
                         depth += 1;
                     } else {
                         out.push('[');
@@ -389,10 +390,11 @@ fn render<'a, A: Allocator>(
                     out.push('}');
                 }
             }
-            WriteFrame::Table { items, cols, row, col, in_row } => {
+            WriteFrame::Table { rows, cols, row, col, in_row } => {
                 if !*in_row {
-                    let row_idx = row.widen_to::<usize>();
-                    if let Some(map) = (*items).get(row_idx).and_then(Value::as_map) {
+                    let next = rows.next().and_then(|(i, item)| item.as_map().map(|map| (i, map)));
+                    if let Some((row_idx, map)) = next {
+                        *row = row_idx;
                         // Charge comparisons to present keys. Looking up every absent
                         // header in every row can rescan long common prefixes.
                         for (key, value) in map.iter() {
@@ -434,7 +436,6 @@ fn render<'a, A: Allocator>(
                     } else {
                         out.push(']');
                         *in_row = false;
-                        *row += 1;
                         depth = depth.saturating_sub(1);
                     }
                 }
@@ -540,9 +541,10 @@ fn detect_table<'v, 'a, A: Allocator>(
 }
 
 pub(super) fn meets_coverage(total_present: usize, total_cells: usize, min_coverage_pct: u8) -> bool {
-    let present = total_present.widen_to::<u128>();
-    let cells = total_cells.widen_to::<u128>();
-    present * 100 >= cells * u128::from(min_coverage_pct.min(100))
+    // Compare both words of each cross product, even for usize::MAX cells.
+    let (present, present_hi) = total_present.carrying_mul(100, 0);
+    let (required, required_hi) = total_cells.carrying_mul(usize::from(min_coverage_pct.min(100)), 0);
+    (present_hi, present) >= (required_hi, required)
 }
 
 fn format_write_path<'v, 'a, A: Allocator>(
@@ -568,9 +570,9 @@ fn format_write_path<'v, 'a, A: Allocator>(
             }
             WriteFrame::Table { cols, row, col, in_row, .. } => {
                 if *in_row {
-                    append_path_step(&mut out, Step::Index(row.widen_to::<usize>()));
-                    if *col > 0 {
-                        if let Some(&(col_name, _)) = cols.cells.as_slice().get(usize::from(*col) - 1) {
+                    append_path_step(&mut out, Step::Index(*row));
+                    if let Some(previous) = col.checked_sub(1) {
+                        if let Some(&(col_name, _)) = cols.cells.as_slice().get(usize::from(previous)) {
                             append_path_step(&mut out, Step::Key(col_name));
                         }
                     }
@@ -634,7 +636,7 @@ fn write_quoted(text: &str, out: &mut impl Output) {
     out.push('"');
     let bytes = text.as_bytes();
     let mut run = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
+    for ((i, &b), end) in bytes.iter().enumerate().zip(1usize..) {
         let short = match b {
             b'"' => "\\\"",
             b'\\' => "\\\\",
@@ -656,7 +658,7 @@ fn write_quoted(text: &str, out: &mut impl Output) {
             true => blaze_own::text::format_into(out, core::format_args!("\\u{{{b:x}}}")),
             false => out.push_str(short),
         }
-        run = i + 1;
+        run = end;
     }
     if let Some(tail) = text.get(run..) {
         out.push_str(tail);
