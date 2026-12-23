@@ -191,6 +191,7 @@ pub const Product = struct {
     arguments: ?*[]const ?u128 = null,
     /// Of a harness or a program it starts, for `footprint.zig`.
     test_child: bool = false,
+    explain: ?*@import("../../ir/explain.zig").Explanation = null,
     spans: []const footprint.Span = &.{},
     threads: []const footprint.Span = &.{},
     /// Code of the program itself or of C runs before or after `main`.
@@ -2141,6 +2142,7 @@ pub const Queue = struct {
                 while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
             }
             held = try natives.place(self);
+            if (self.out.explain) |log| try natives.describe(log);
             while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         }
         try @import("effects/mod.zig").check(self);
@@ -2155,8 +2157,8 @@ pub const Queue = struct {
                 break;
             };
         }
-        if (self.root) |root| if (root.harness != Def.none or self.out.test_child) {
-            self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables);
+        if (self.root) |root| if (root.harness != Def.none or self.out.test_child or self.out.explain != null) {
+            self.out.spans, self.out.threads = try self.pool.spans(self.a, &self.dispatch.vtables, self.out.explain != null);
             self.out.begins = self.sections.natives.items.len != 0 or for (self.sections.starts) |s| {
                 for (root.options.libraries) |l| {
                     if (@backingInt(l.options.id) == s.def.crate) break;
