@@ -2637,6 +2637,191 @@ test "rust.check run builds a program and confines it" {
     try t.expectEqual(1, (try tmp.dir.readFileAlloc(t.io, "secret", a, .limited(8))).len);
 }
 
+test "rust.check a confined program changes what an open file is only where it may write" {
+    confined.supported() catch return error.SkipZigTest;
+    // Its program knows POSIX only.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    const as_it_was: Io.File.Permissions = .fromMode(0o644);
+    for ([_]S{ "read", "input", "output" }) |name| try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "s", .flags = .{ .permissions = as_it_was } });
+    // The status is the number of the first line that went wrong. The first five must work, and the rest must not. What is
+    // open for reading was granted, and the other two are open because the caller made them its input and output.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\#![no_main]
+        \\unsafe extern "C" {
+        \\    fn creat(p: *const u8, mode: u32) -> i32;
+        \\    fn open(p: *const u8, flags: i32) -> i32;
+        \\    fn fchmod(fd: i32, mode: u32) -> i32;
+        \\    fn fchown(fd: i32, user: u32, group: u32) -> i32;
+        \\    fn futimens(fd: i32, times: *const u8) -> i32;
+        \\    fn geteuid() -> u32;
+        \\    fn getegid() -> u32;
+        \\}
+        \\#[repr(C)] struct Args { program: *const u8, own: *const u8, read: *const u8, directory: *const u8, set: *const u8 }
+        \\#[unsafe(no_mangle)] extern "C" fn main(_: i32, args: *const Args) -> i32 {
+        \\    unsafe {
+        \\        let file = creat((*args).own, 420);
+        \\        if fchmod(file, 448) != 0 { return 1; }
+        \\        let own = open((*args).own, 0);
+        \\        if fchmod(own, 384) != 0 { return 2; }
+        \\        if futimens(own, 0 as *const u8) != 0 { return 3; }
+        \\        if fchown(own, geteuid(), getegid()) != 0 { return 4; }
+        \\        let read = open((*args).read, 0);
+        \\        if read < 0 { return 5; }
+        \\        if fchmod(read, 511) == 0 { return 6; }
+        \\        if futimens(read, 0 as *const u8) == 0 { return 7; }
+        \\        if fchown(read, geteuid(), getegid()) == 0 { return 8; }
+        \\        if fchmod(0, 511) == 0 { return 9; }
+        \\        if fchmod(1, 511) == 0 { return 10; }
+        \\        if fchmod(open((*args).directory, 0), 511) == 0 { return 11; }
+        \\        let set = creat((*args).set, 448);
+        \\        if set < 0 { return 12; }
+        \\        fchmod(set, 2496);
+        \\        42
+        \\    }
+        \\}
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const read = try tmp.dir.realPathFileAlloc(t.io, "read", a);
+    const inside = try std.fs.path.join(a, &.{ root, "inside" });
+    const set = try std.fs.path.join(a, &.{ root, "set" });
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(0, try build(t.io, .{ .dir = root }, &out.writer));
+    const app = try std.fs.path.join(a, &.{ root, "target", "blaze", "app" });
+    const input = try tmp.dir.openFile(t.io, "input", .{});
+    defer input.close(t.io);
+    const output = try tmp.dir.openFile(t.io, "output", .{ .mode = .read_write });
+    defer output.close(t.io);
+    // As `run` and as `test` start it.
+    for ([_]?[]const S{ null, &.{} }) |programs| {
+        try t.expectEqual(42, try confined.run(a, t.io, .{ .package = root, .test_of = programs, .read = &.{read}, .input_file = input, .output = output }, app, &.{ inside, read, "/usr/lib", set }));
+        for ([_]S{ "read", "input", "output" }) |name| try t.expectEqual(as_it_was.toMode() & 0o777, (try tmp.dir.statFile(t.io, name, .{})).permissions.toMode() & 0o777);
+        try t.expectEqual(0o600, (try tmp.dir.statFile(t.io, "app/inside", .{})).permissions.toMode() & 0o7777);
+        // Linux refuses the right to run as another user, and macOS leaves it out.
+        try t.expectEqual(0, (try tmp.dir.statFile(t.io, "app/set", .{})).permissions.toMode() & 0o6000);
+        for ([_]S{ "app/inside", "app/set" }) |name| try tmp.dir.deleteFile(t.io, name);
+    }
+}
+
+test "rust.check a confined program changes a file by its path only where it may write" {
+    confined.supported() catch return error.SkipZigTest;
+    // Its program knows POSIX only.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[profile.dev]\noverflow-checks=false\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "outside", .data = "s", .flags = .{ .permissions = .fromMode(0o644) } });
+    // The status is the number of the step that went wrong.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\#![no_main]
+        \\#[cfg(target_os = "macos")] const NOFOLLOW: i32 = 0x20;
+        \\#[cfg(not(target_os = "macos"))] const NOFOLLOW: i32 = 0x100;
+        \\#[cfg(target_os = "macos")] const HERE: i32 = -2;
+        \\#[cfg(not(target_os = "macos"))] const HERE: i32 = -100;
+        \\unsafe extern "C" {
+        \\    fn creat(p: *const u8, mode: u32) -> i32;
+        \\    fn write(fd: i32, bytes: *const u8, len: usize) -> isize;
+        \\    fn close(fd: i32) -> i32;
+        \\    fn chmod(p: *const u8, mode: u32) -> i32;
+        \\    fn fchmodat(dir: i32, p: *const u8, mode: u32, flags: i32) -> i32;
+        \\    fn chown(p: *const u8, user: u32, group: u32) -> i32;
+        \\    fn utimensat(dir: i32, p: *const u8, times: *const u8, flags: i32) -> i32;
+        \\    fn symlink(to: *const u8, p: *const u8) -> i32;
+        \\    fn link(from: *const u8, p: *const u8) -> i32;
+        \\    fn unlink(p: *const u8) -> i32;
+        \\    fn rename(from: *const u8, to: *const u8) -> i32;
+        \\    fn execve(p: *const u8, args: *const *const u8, env: *const *const u8) -> i32;
+        \\    fn geteuid() -> u32;
+        \\    fn getegid() -> u32;
+        \\    fn pthread_create(id: *mut usize, how: *const u8, f: extern "C" fn(*const Args) -> *const u8, x: *const Args) -> i32;
+        \\}
+        \\#[repr(C)] struct Args { program: *const u8, own: *const u8, outside: *const u8, link: *const u8, other: *const u8, set: *const u8 }
+        \\// The name is now an own file and now a link to the other one.
+        \\extern "C" fn swap(args: *const Args) -> *const u8 {
+        \\    unsafe {
+        \\        let a = &*args;
+        \\        loop {
+        \\            close(creat(a.other, 420));
+        \\            rename(a.other, a.link);
+        \\            symlink(a.outside, a.other);
+        \\            rename(a.other, a.link);
+        \\        }
+        \\    }
+        \\}
+        \\#[unsafe(no_mangle)] extern "C" fn main(_: i32, args: *const Args) -> i32 {
+        \\    unsafe {
+        \\        let a = &*args;
+        \\        let null = 0 as *const u8;
+        \\        let script = b"#!/bin/sh\nexit 7\n\0";
+        \\        let file = creat(a.own, 384);
+        \\        if write(file, script as *const u8, 17) != 17 { return 1; }
+        \\        close(file);
+        \\        if chmod(a.own, 493) != 0 { return 2; }
+        \\        if fchmodat(HERE, a.own, 448, NOFOLLOW) != 0 { return 3; }
+        \\        if chown(a.own, geteuid(), getegid()) != 0 { return 4; }
+        \\        if utimensat(HERE, a.own, null, 0) != 0 { return 5; }
+        \\        // A file that can be started is no permission to start it.
+        \\        let none = [null];
+        \\        let list = &none as *const [*const u8; 1] as *const *const u8;
+        \\        if execve(a.own, list, list) != -1 { return 6; }
+        \\        if chmod(a.outside, 511) == 0 { return 7; }
+        \\        if chown(a.outside, geteuid(), getegid()) == 0 { return 8; }
+        \\        if utimensat(HERE, a.outside, null, 0) == 0 { return 9; }
+        \\        if symlink(a.outside, a.link) != 0 { return 10; }
+        \\        if chmod(a.link, 511) == 0 { return 11; }
+        \\        unlink(a.link);
+        \\        if link(a.outside, a.link) == 0 && chmod(a.link, 511) == 0 { return 12; }
+        \\        unlink(a.link);
+        \\        close(creat(a.set, 2541));
+        \\        close(creat(a.set, 448));
+        \\        chmod(a.set, 2541);
+        \\        let mut id = 0usize;
+        \\        if pthread_create(&mut id, null, swap, args) != 0 { return 14; }
+        \\        let mut changed = 0;
+        \\        let mut i = 0;
+        \\        while i < 3000 { if chmod(a.link, 511) == 0 { changed += 1; } i += 1; }
+        \\        if changed == 0 { return 15; }
+        \\        42
+        \\    }
+        \\}
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const outside = try tmp.dir.realPathFileAlloc(t.io, "outside", a);
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(0, try build(t.io, .{ .dir = root }, &out.writer));
+    const app = try std.fs.path.join(a, &.{ root, "target", "blaze", "app" });
+    var inside: [4]S = undefined;
+    for (&inside, [_]S{ "own", "link", "other", "set" }) |*to, name| to.* = try std.fs.path.join(a, &.{ root, name });
+    const before = (try tmp.dir.statFile(t.io, "outside", .{}));
+    // As `run` and as `test` start it.
+    for ([_]?[]const S{ null, &.{} }) |programs| {
+        try t.expectEqual(42, try confined.run(a, t.io, .{ .package = root, .test_of = programs, .read = &.{outside} }, app, &.{ inside[0], outside, inside[1], inside[2], inside[3] }));
+        const after = (try tmp.dir.statFile(t.io, "outside", .{}));
+        try t.expectEqual(before.permissions.toMode(), after.permissions.toMode());
+        try t.expectEqual(before.mtime, after.mtime);
+        try t.expectEqual(0o700, (try tmp.dir.statFile(t.io, "app/own", .{})).permissions.toMode() & 0o7777);
+        // Linux refuses the right to run as another user, and macOS leaves it out.
+        try t.expectEqual(0, (try tmp.dir.statFile(t.io, "app/set", .{})).permissions.toMode() & 0o6000);
+        for (inside) |made| Io.Dir.cwd().deleteFile(t.io, made) catch |err| if (err != error.FileNotFound) return err;
+    }
+}
+
 test "rust.check build writes a program for every target from any machine" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

@@ -122,16 +122,13 @@ What the main commands do (`blaze --help` lists all):
 Confinement needs macOS, or Linux 6.2 with Landlock. Other systems are refused by name. Tests have no
 network.
 
-On Linux, a write grant permits writing content. Landlock cannot confine permission changes
-to a directory, so `blaze run` and `blaze test` deny path-based `chmod`, including Rust's
-`std::fs::set_permissions`, with `EPERM`. For a new script, request its mode at creation.
-The process umask still applies.
-
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .write(true).create_new(true).mode(0o700).open(path)?;
-
-This fails if the file already exists. An executable mode does not authorize starting a process.
+A write grant is the right to change all that lies below its directory: what a file holds, its mode, owner, times and
+`user.*` attributes. The same rule holds for `blaze run`, `blaze test`, build scripts and macros. On Linux Landlock covers
+only the bytes and names, so Blaze itself makes the other changes (`rust/host/linux_answers.zig`): it opens the file,
+judges the path that the kernel gives for what it opened, and changes that file. A file elsewhere keeps its mode, whether the
+program names it by a path, a link or an open file. No program can give a file to another user, or make one setuid or
+setgid, with one exception on Linux: `openat2` can create a setuid file where the program may write. A script made
+executable still does not start: that is a separate right, which only the package's own programs have, in tests.
 
 `ladder/` runs the stages over many crates and scores them. Its run rung calls the same function as
 `blaze run`.
