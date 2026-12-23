@@ -113,6 +113,11 @@ that you copied into the workspace, such as `vendor/x`, can declare too if it is
 declaration of a package that is not of the caller's workspace has no effect: its script would need the word of the caller, and
 there is no way to give it yet.
 
+A script, a macro crate and what they use are *compiled* from more: files elsewhere in the workspace that their sources name, if
+their package is a member (`package/reach.zig` says which files those can be). `foreseen.zig` looks for them before the
+key is made, so they are named by their content too. It finds plain texts only. The compiler refuses any other with its place, since the
+key would not have it. A script may not read such a file while it runs: declare it for that.
+
 ## Programs that a script starts
 
 `tool_broker.zig`. A script finds only our shims by name (`rustc`, `pkg-config`, `cc`, `c++`, `clang`, `gcc`, `ar`,

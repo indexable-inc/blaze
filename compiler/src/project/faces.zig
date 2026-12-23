@@ -62,7 +62,7 @@ pub const Faces = struct {
             plan.scoring = ready.plan.scoring;
             var front = if (f.library) |*l| try l.program(scratch, general) else try session.Session.init(scratch, &.{});
             defer front.lane.deinit();
-            _ = try files.build(&plan, &front, .{ .io = f.io, .roots = ready.sources }, o.pool);
+            _ = try files.build(&plan, &front, ready.reader(f.io), o.pool);
             for (asked, 0..) |i, n| {
                 const c = plan.built[i].?;
                 if (try_alone and !macros.complete(c)) continue;

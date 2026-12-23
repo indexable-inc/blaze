@@ -183,7 +183,7 @@ test "rust.session threads build the same crates in the plan's order" {
             .{ "/s/left/two.rs", "use crate::one::One; fn f(x: One) {}" },
             .{ "/s/top/lib.rs", "#![no_std] pub fn top(x: Shared) { left::left(x) }" },
         });
-        pub fn enter(_: @This()) void {}
+        pub fn enter(_: @This(), _: usize) void {}
         pub fn leave(_: @This()) void {}
         fn read(_: A, file: Str) !Str {
             return text.get(file) orelse error.FileNotFound;

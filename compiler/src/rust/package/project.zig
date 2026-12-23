@@ -170,6 +170,8 @@ pub const Provider = struct {
     opts: m.Options = .own,
     github_dirs: std.StringHashMapUnmanaged(S) = .empty,
     vendor: Vendor,
+    /// The canonical directory of the project, whose members may name files in it.
+    workspace: S,
 
     /// "PACKAGE -> PACKAGE" and the first place that names it.
     named: std.StringHashMapUnmanaged(references.Place) = .empty,
@@ -178,7 +180,7 @@ pub const Provider = struct {
 
     fn init(a: A, c: *graph.Cache, root: S) !Provider {
         const project = try Project.open(a, c, root);
-        var p: Provider = .{ .a = a, .c = c, .project = project, .visible = try visiblePackages(a, project, &c.clash), .vendor = try Vendor.init(a, c, root) };
+        var p: Provider = .{ .a = a, .c = c, .project = project, .visible = try visiblePackages(a, project, &c.clash), .vendor = try Vendor.init(a, c, root), .workspace = try std.Io.Dir.cwd().realPathFileAlloc(c.io, root, a) };
         for (project.file.older) |x| if (project.find(x.package)) |member| try p.older.put(a, member.dir, x.edition);
         for (project.members) |member| {
             try p.by_dir.put(a, member.dir, member);
@@ -275,7 +277,7 @@ pub const Provider = struct {
         const sides = [2]cfg.Side{ if (kind == .build) .host else .target, .host };
         for (results[0..if (two) 2 else 1], triples[0..if (two) 2 else 1], sides[0..if (two) 2 else 1]) |*result, triple, side| {
             const flags = try std.mem.concat(a, S, &.{ try cfg.flags(triple, side), enabled, if (kind == .dev) &.{"test"} else &.{} });
-            result.* = try references.of(a, p.c.io, member.dir, files, flags);
+            result.* = try references.of(a, p.c.io, .{ .dirs = &.{try std.Io.Dir.cwd().realPathFileAlloc(p.c.io, member.dir, a)}, .workspace = p.workspace }, member.dir, files, flags);
         }
         for (results, triples, 0..) |result, triple, i| for (result.names.keys(), result.names.values()) |name, place| {
             const other = two and results[1 - i].names.contains(name);
@@ -347,6 +349,7 @@ pub const Provider = struct {
             .targets = targets,
             .deps = deps.items,
             .features = features.items,
+            .workspace = p.workspace,
         };
         const said = p.project.file;
         const Field = @import("toml.zig").Field;
@@ -650,4 +653,33 @@ test "rust.package project locks a vendored Cargo crate only on request" {
     const cargo = try graph.plan(a, &cache, try path.join(a, &.{ root, "vendor/rusty" }), .own);
     try t.expectEqualStrings("rusty", cargo[0].crate_name);
     try t.expect(cache.project_root == null);
+}
+
+test "rust.package only a project's own packages may name its files, and none that was fetched" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    const commit: S = &@as([40]u8, @splat('a'));
+    for ([_][2]S{ .{ "vendor/rusty-1.2.3", "1.2.3" }, .{ try std.mem.concat(a, u8, &.{ "vendor/rusty-", commit }), try std.mem.concat(a, u8, &.{ "github:owner/rusty@", commit }) } }) |from| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
+        try tmp.dir.createDirPath(io, try path.join(a, &.{ from[0], "src" }));
+        for ([_][2]S{
+            .{ try path.join(a, &.{ from[0], "Cargo.toml" }), "[package]\nname='rusty'\nversion='1.2.3'\nedition='2021'\n" },
+            .{ try path.join(a, &.{ from[0], "src/lib.rs" }), "pub fn run() {}" },
+            .{ "main.bl", "fn main() { rusty::run(); }" },
+            .{ "project.bl", try std.mem.concat(a, u8, &.{ "uses: (rusty: \"", from[1], "\")" }) },
+        }) |f| try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+        errdefer std.debug.print("{s}: {s}\n", .{ from[1], cache.clash });
+        try updateLock(a, &cache, root);
+        const planned = try graph.plan(a, &cache, root, .own);
+        try t.expectEqual(2, planned.len);
+        try t.expectEqualStrings("rusty", planned[0].package.name);
+        try t.expectEqual(null, planned[0].package.workspace);
+        try t.expectEqualStrings(root, planned[1].package.workspace.?);
+    }
 }

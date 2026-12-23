@@ -11,12 +11,15 @@ A package of the caller's own workspace may name any file of that workspace: `in
 `#[path]`, a module that is a link. The path stands in the source, so it is the declaration and needs no second one. A
 flag would have to be repeated by everybody who builds, and would be forgotten.
 
-- Refused, with the reason: a file outside the workspace, a link that leads there, and a hidden name such as `.env` or `.git`.
-- A package from a registry or from git stays inside its own folder. Nobody of the workspace wrote its paths.
-- A build script opens files while it runs, so its source does not say which. It declares them: `build-reads`.
+- Refused, with the reason: a file outside the workspace, a link that leads there, and a hidden name such as `.env` or
+  `.git` at any depth. In its own folder a package may name what it likes.
+- A package from a registry stays inside its own folder, because nobody of the workspace wrote its paths. One from git stays
+  inside the repository that it was fetched with, because all files there come from its author and its packages share them.
+- A build script, a macro crate and what they use name such a file as one plain text. They are kept by the content of all that
+  they are compiled from, and that is needed before anything is expanded.
+- A build script opens files while it runs, so its source does not say which. It declares them: `build-reads`. A `#[path]` in
+  it gives it the source of a module and nothing to read while it runs.
 - In `.bl` no path goes up. A file is named from the workspace, `asset("terrain/height.png")`, and is a typed value.
-
-`--source-root` goes when this works.
 
 ## Answers of build scripts
 

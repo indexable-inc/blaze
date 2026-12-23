@@ -53,9 +53,10 @@ pub const Ready = struct {
     plan: session.Plan,
     /// See `Package`.
     roots: []const usize,
-    /// Where the sources may lie.
+    /// Where the sources of all may lie.
     sources: []const S,
-    shared_source: ?files.SharedSource = null,
+    /// By unit, what its own sources may name. Empty where the caller gave the directories.
+    reaches: []const files.Reach,
     graph_ns: u64,
     graph_instructions: u64,
     inputs: u64,
@@ -88,14 +89,7 @@ pub const Ready = struct {
         const instructions = meter.spent();
         var roots: std.ArrayList(S) = .empty;
         try roots.appendSlice(a, o.roots);
-        if (o.roots.len == 0) {
-            try roots.append(a, o.dir);
-            for (units) |u| {
-                const last = roots.items[roots.items.len - 1];
-                if (std.mem.eql(u8, last, u.package.dir)) continue;
-                try roots.append(a, try std.Io.Dir.cwd().realPathFileAlloc(cache.io, u.package.dir, a));
-            }
-        }
+        const reaches: []const files.Reach = if (o.roots.len == 0) try files.reaches(a, cache.io, units) else &.{};
         if (scripts) |from| switch (from) {
             .stored => |r| {
                 _ = try r.outputs(a, &plan);
@@ -109,7 +103,11 @@ pub const Ready = struct {
         const keys = try plan.keys(a);
         var whole = std.hash.Wyhash.init(0);
         for (main) |i| whole.update(&keys[i]);
-        return .{ .plan = plan, .roots = main, .sources = roots.items, .graph_ns = planned, .graph_instructions = instructions, .inputs = whole.final(), .keys = keys };
+        return .{ .plan = plan, .roots = main, .sources = roots.items, .reaches = reaches, .graph_ns = planned, .graph_instructions = instructions, .inputs = whole.final(), .keys = keys };
+    }
+
+    pub fn reader(ready: Ready, io: std.Io) files.Reader {
+        return .{ .io = io, .roots = ready.sources, .units = ready.reaches };
     }
 
     /// The part for one system: see `session.Plan.half`.
@@ -130,18 +128,15 @@ pub const Ready = struct {
         var front = if (lib) |l| try l.program(a, o.backing) else try session.Session.init(a, &.{});
         if (lib == null) front.lane = .init(o.backing);
         errdefer front.lane.deinit();
-        if (ready.shared_source != null) {
-            std.debug.assert(o.kept == null and o.program == null);
-            std.debug.assert(o.held == null and witness == null);
-        }
-        const reader: files.Reader = .{ .io = io, .roots = ready.sources, .shared_source = ready.shared_source, .witness = witness };
-        if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, reader, o.pool.?);
+        var from = ready.reader(io);
+        from.witness = witness;
+        if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, from, o.pool.?);
         // Only what a check reads is edited after it.
         plan.again = o.program != null;
         // A verdict can need the exact source for line and column queries even without a settled record.
         plan.shown = if (o.kept != null or plan.again or witness != null) .kept else .read;
-        const mapped = if (o.program) |p| try p.put(a, o.backing, o.kept.?.library, &plan, &front, reader, o.pool.?.threadCount()) else false;
-        if (mapped) {} else if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
+        const mapped = if (o.program) |p| try p.put(a, o.backing, o.kept.?.library, &plan, &front, from, o.pool.?.threadCount()) else false;
+        if (mapped) {} else if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, from, held) else _ = try files.build(&plan, &front, from, o.pool);
         return .{ .plan = plan, .front = front, .roots = ready.roots, .graph_ns = ready.graph_ns, .graph_instructions = ready.graph_instructions, .inputs = ready.inputs, .keys = ready.keys };
     }
 };
@@ -406,4 +401,96 @@ pub fn lock(a: A, io: std.Io, dir: S, w: *std.Io.Writer) !void {
         cache.download = .{ .allocator = general, .log = w, .env = &env };
         try graph.updateLock(a, &cache, dir);
     };
+}
+
+test "rust.check a source names files of its own workspace alone, and only a member's does" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const links = @import("builtin").os.tag != .windows;
+    const package = "[package]\nname='{s}'\nversion='1.0.0'\nedition='2021'\n";
+    // Published, though it lies in the workspace, left out of the workspace, and one from elsewhere that says it is a member.
+    const guests = [_]S{ "ws/src/guest-1.0.0", "ws/apart", "away" };
+    for ([_]S{ "ws/app/src", "ws/assets/.cache", "ws/.git", "ws/deep/er", "ws-other", "ws/src/guest-1.0.0/src", "ws/apart/src", "away/src" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    for ([_][2]S{
+        .{ "ws/Cargo.toml", "[workspace]\nmembers=['app']\nexclude=['apart']\n" },
+        .{ "ws/app/Cargo.toml", try std.fmt.allocPrint(a, package ++ "[dependencies]\nguest={{path='../src/guest-1.0.0'}}\napart={{path='../apart'}}\naway={{path='../../away'}}\n", .{"app"}) },
+        .{ "ws/src/guest-1.0.0/Cargo.toml", try std.fmt.allocPrint(a, package, .{"guest"}) },
+        .{ "ws/apart/Cargo.toml", try std.fmt.allocPrint(a, package, .{"apart"}) },
+        .{ "away/Cargo.toml", try std.fmt.allocPrint(a, package ++ "workspace='../ws'\n", .{"away"}) },
+        .{ "ws/assets/a.txt", "text" },
+        .{ "ws/assets/part.rs", "pub mod inner; pub fn part() {}" },
+        .{ "ws/assets/inner.rs", "" },
+        .{ "ws/assets/item.rs", "pub fn item() {}" },
+        .{ "ws/assets/.env", "TOKEN=1" },
+        .{ "ws/assets/.cache/a.txt", "" },
+        .{ "ws/.git/config", "" },
+        .{ "ws/.env", "TOKEN=1" },
+        .{ "ws/app/.own", "" },
+        .{ "ws-other/a.txt", "" },
+        .{ "away/secret.txt", "" },
+    }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    if (links) for ([_]struct { S, S, bool }{
+        .{ "../../assets/item.rs", "ws/app/src/linked.rs", false },
+        .{ "../../assets/.env", "ws/app/src/hides.txt", false },
+        .{ "../../../away/secret.txt", "ws/app/src/leaves.txt", false },
+        .{ "../../away", "ws/assets/out", true },
+        // With `..` behind it, the path as text stays in the workspace, and the system ends beside `away`.
+        .{ "../../away/src", "ws/assets/turn", true },
+        .{ "../../assets", "ws/src/guest-1.0.0/assets", true },
+    }) |link| try tmp.dir.symLink(t.io, link[0], link[1], .{ .is_directory = link[2] });
+    const macros = "#[rustc_builtin_macro] macro_rules! include_str { () => {} } #[rustc_builtin_macro] macro_rules! include_bytes { () => {} } #[rustc_builtin_macro] macro_rules! include { () => {} }\n";
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var cache: graph.Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = try path.join(a, &.{ root, "ws", "src" }), .index_dir = root };
+    const outside = "outside the workspace";
+    const own = "outside this package";
+    // The package, its source, why it is refused, and whether it needs links.
+    const Case = struct { S, S, ?S, bool };
+    for ([_]Case{
+        .{ "ws/app", "fn f() { include_str!(\"../../assets/a.txt\"); include_bytes!(\"../../assets/a.txt\"); }", null, false },
+        .{ "ws/app", "include!(\"../../assets/item.rs\"); fn f() { item() }", null, false },
+        .{ "ws/app", "#[path = \"../../assets/part.rs\"] mod part; fn f() { part::part() }", null, false },
+        .{ "ws/app", "mod linked; fn f() { linked::item() }", null, true },
+        .{ "ws/app", "fn f() { include_str!(\"../.own\"); }", null, false },
+        .{ "ws/app", "fn f() { include_str!(\"../../src/guest-1.0.0/Cargo.toml\"); }", null, false },
+        .{ "ws/app", "fn f() { include_str!(\"../../../away/secret.txt\"); }", outside, false },
+        .{ "ws/app", "#[path = \"../../../away/src/lib.rs\"] mod away;", outside, false },
+        .{ "ws/app", "include!(\"../../../away/src/lib.rs\");", outside, false },
+        // The name of the workspace is only the start of this one.
+        .{ "ws/app", "fn f() { include_str!(\"../../../ws-other/a.txt\"); }", outside, false },
+        .{ "ws/app", "fn f() { include_str!(\"../../assets/out/secret.txt\"); }", outside, true },
+        .{ "ws/app", "fn f() { include_str!(\"../../assets/turn/../secret.txt\"); }", outside, true },
+        .{ "ws/app", "fn f() { include_str!(\"leaves.txt\"); }", outside, true },
+        .{ "ws/app", "fn f() { include_str!(\"../../.env\"); }", "hidden", false },
+        .{ "ws/app", "fn f() { include_str!(\"../../.git/config\"); }", "hidden", false },
+        .{ "ws/app", "fn f() { include_str!(\"../../assets/.env\"); }", "hidden", false },
+        .{ "ws/app", "fn f() { include_str!(\"../../assets/.cache/a.txt\"); }", "hidden", false },
+        .{ "ws/app", "fn f() { include_str!(\"hides.txt\"); }", "hidden", true },
+        .{ guests[0], "fn f() { include_str!(\"../../../assets/a.txt\"); }", own, false },
+        .{ guests[0], "fn f() { include_str!(\"../../../app/Cargo.toml\"); }", own, false },
+        .{ guests[0], "fn f() { include_str!(\"../assets/a.txt\"); }", own, true },
+        .{ guests[0], "#[path = \"../../../assets/item.rs\"] mod item;", own, false },
+        .{ guests[0], "fn f() { include_str!(\"../Cargo.toml\"); }", null, false },
+        .{ guests[1], "fn f() { include_str!(\"../../assets/a.txt\"); }", own, false },
+        .{ guests[2], "fn f() { include_str!(\"../../ws/assets/a.txt\"); }", own, false },
+    }) |case| {
+        if (case[3] and !links) continue;
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[1] });
+        for (guests ++ .{"ws/app"}) |dir| try tmp.dir.writeFile(t.io, .{ .sub_path = try std.mem.concat(a, u8, &.{ dir, "/src/lib.rs" }), .data = if (std.mem.eql(u8, dir, case[0])) try std.mem.concat(a, u8, &.{ macros, case[1] }) else "" });
+        const o: Options = .{ .dir = try path.join(a, &.{ root, "ws", "app" }), .backing = t.allocator, .goal = .targets };
+        var p = try (try Ready.of(a, &cache, null, o)).open(a, null, t.io, o, null);
+        defer p.release();
+        var refused: usize = 0;
+        for (p.plan.built) |built| for (if (built) |c| c.faults() else &.{}) |f| {
+            errdefer std.debug.print("{t}: {s}\n", .{ f.code, f.text });
+            try t.expect(f.code != .missing_file);
+            if (f.code != .refused_file) continue;
+            refused += 1;
+            try t.expect(std.mem.find(u8, f.text, case[2] orelse return error.Refused) != null);
+        };
+        try t.expectEqual(@as(usize, @intFromBool(case[2] != null)), refused);
+    }
 }
