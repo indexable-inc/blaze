@@ -210,7 +210,7 @@ pub(crate) enum NativeSysrootId {
 }
 
 /// Target C library sysroot model selected strictly from `(host, target)`:
-/// - host builds (`target == host`) follow `pins/clang.json` (`host_sysroot(host)`),
+/// - host builds (`target == host`) follow `tools/pins/clang.json` (`host_sysroot(host)`),
 /// - cross-target builds (`target != host`) ALWAYS require `Sysroot::Pinned` for `target`
 ///   so a cross-compiled build script can never silently compile against the host's `/usr`
 ///   headers or macOS SDK (Rule 3, Rule 21).
@@ -231,7 +231,7 @@ fn target_sysroot_kind<'h, 't>(
 }
 
 /// Resolves the pinned cross-sysroot SHA-256 for `target`, auto-fetching Blaze's pinned
-/// sysroot archive first when `env.target_sysroot_env` is unset and `pins/clang.json` pins a URL.
+/// sysroot archive first when `env.target_sysroot_env` is unset and `tools/pins/clang.json` pins a URL.
 fn cross_pinned_sysroot_sha256(env: &FetchEnv<'_>, target: &str) -> Option<[u8; 32]> {
     let scratch = match Frame::new(bstd::mem::Tag::Other) {
         Ok(frame) => frame,

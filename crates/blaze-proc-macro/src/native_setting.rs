@@ -10,7 +10,7 @@
 //! never looks anywhere else (rule 3).
 //!
 //! - The shelf is `<home>/.blaze/toolchain/clang/<sha256 hex>`, the hex being the host's row of
-//!   the clang pin table ([`CLANG_JSON`], `pins/clang.json`); its folder name is the
+//!   the clang pin table ([`CLANG_JSON`], `tools/pins/clang.json`); its folder name is the
 //!   compiler's digest in a native run's key, so the resolved folder must keep that name.
 //! - The SDK is the folder the command was given (its own argument, or the edge's reading of the
 //!   machine), resolved once; its `SDKSettings.json` must give a `Version`, which the run key
@@ -92,7 +92,7 @@ pub struct OwnedNativeSetting<'a> {
     sdk_extra_reads_nul: Guarded<'a, CapString>,
     /// The SDK's `Version` (macOS) or marker/tree SHA-256 hex (Linux host).
     pub sdk_version: GuardedString<'a>,
-    /// Which sysroot model `pins/clang.json` selected for the host.
+    /// Which sysroot model `tools/pins/clang.json` selected for the host.
     pub sysroot: Sysroot,
     /// The resolved work folder, made if absent.
     pub work: GuardedString<'a>,
@@ -149,7 +149,7 @@ impl OwnedNativeSetting<'_> {
     }
 }
 
-/// Which sysroot model `pins/clang.json` selects for `host` (e.g. `MacosSdk` vs `LinuxHost`).
+/// Which sysroot model `tools/pins/clang.json` selects for `host` (e.g. `MacosSdk` vs `LinuxHost`).
 pub fn host_sysroot<'t>(host: &'t str) -> Result<Sysroot, PinError<'t>> {
     toolchain::sysroot(CLANG_JSON, host)
 }
@@ -1246,7 +1246,7 @@ fn hash_pinned_tree(
 }
 
 /// Validates a pinned cross-sysroot directory at `path` for `target` against its marker file
-/// (from `pins/clang.json`'s `cross_sysroots`) and computes its deterministic 32-byte content
+/// (from `tools/pins/clang.json`'s `cross_sysroots`) and computes its deterministic 32-byte content
 /// SHA-256. Returns `None` when `path` or `<path>/<marker>` does not exist.
 pub fn probe_pinned_sysroot_sha256(path: &str, marker: &str, alloc: Alloc<'_>) -> Option<[u8; 32]> {
     match pinned_digest(path, marker, alloc) {
@@ -1335,7 +1335,7 @@ fn pinned_tree_digest(path: &str, marker: &str, exclude: Option<&str>, alloc: Al
 
 /// Resolves and verifies a [`Sysroot::Pinned`] directory for `target` via
 /// `BLAZE_SYSROOT_<TRIPLE>` (if set) or `<home>/.blaze/sysroots/<target>`, checking the marker
-/// from `pins/clang.json` and the archive and installed tree for managed roots.
+/// from `tools/pins/clang.json` and the archive and installed tree for managed roots.
 /// Unmanaged SDKs (including those at the default path) and targets without an archive pin use their live
 /// content digest. Returns `(canonical_path, content_sha256, source)`.
 pub fn resolve_verified_pinned_sysroot<'t, 'a>(

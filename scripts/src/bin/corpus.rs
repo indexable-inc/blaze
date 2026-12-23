@@ -26,7 +26,7 @@ Typed JSON fields (rule 42, unknown fields refused) / equivalent CLI flags:
     source          "harness" | "top" | "local-cache" | "list" (default "harness", or "list" if list set)
     limit           optional max crate count (default 500 for "top"/"local-cache", all for "harness"/"list")
     list            optional path to crate list file (JSON or `<name> <version>` lines; overrides `<root>/top-N.txt` cache)
-    harness_path    path to harness corpus.json (default "harness/corpus.json"; CLI: --harness)
+    harness_path    path to harness corpus.json (default "tools/harness/corpus.json"; CLI: --harness)
     local_cache     read-only registry/cache under CARGO_HOME or $HOME/.cargo (CLI: --local-cache)
     kind            "check" | "build" | "test" for single-stage runs (default "check", --kind)
     order           "curriculum" (default, small leaves first) | "downloads" | "fastest" (--order)
@@ -171,7 +171,7 @@ const MAX_COPY_DEPTH: usize = 64;
 const MAX_FIRST_ERROR_CHARS: usize = 240;
 const MAX_SIGNATURE_CHARS: usize = 140;
 
-const DEFAULT_HARNESS_PATH: &str = "harness/corpus.json";
+const DEFAULT_HARNESS_PATH: &str = "tools/harness/corpus.json";
 
 #[expect(
     blaze::tmp_path,
@@ -1691,7 +1691,7 @@ fn seed_tmpfs_blaze_home(toolchain_source: &Path, isolated_home: &Path) -> Resul
     Ok(())
 }
 
-/// Loads crates from `harness/corpus.json`.
+/// Loads crates from `tools/harness/corpus.json`.
 fn load_harness_crates(path: &Path, limit: Option<usize>) -> Result<Vec<CrateSpec>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;

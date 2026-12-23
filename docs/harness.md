@@ -19,7 +19,7 @@ tests, which CI still runs through cargo; a gap ([CI](#ci)).
 The repository's scripts live in `scripts/` (run via `blaze run -q -p scripts --bin <name> -- '<json>'`).
 Each script takes one typed JSON input (AGENTS.md, scripts-take-typed-input) parsed by
 `crates/blaze-script`; the fields are in each script's docstring. Those that ask rustc for the
-host need the pinned nightly (`pins/toolchain`).
+host need the pinned nightly (`tools/pins/toolchain`).
 
 ## What each one checks
 
@@ -27,8 +27,8 @@ host need the pinned nightly (`pins/toolchain`).
 
 | Script | What it checks |
 |---|---|
-| `answers.py --write` | Not a check: writes what the pinned rustc answers to the questions blaze answers in its place (`-vV`, `--print cfg`, cargo's probe of file names, `target-spec-json`) into `pins/answers/rustc.json`, after a toolchain bump, on each CI host ([no-rustc.md](no-rustc.md), step B) |
-| `scripts/src/bin/toolchain_pins.rs` | That the sha256 and size of each file of blaze's own Rust (`pins/rust.txt`) are what the release's manifest at static.rust-lang.org says, for every host blaze ships for; `'{"write": true}'` regenerates them when blaze moves to another release. Needs the network |
+| `answers.py --write` | Not a check: writes what the pinned rustc answers to the questions blaze answers in its place (`-vV`, `--print cfg`, cargo's probe of file names, `target-spec-json`) into `tools/pins/answers/rustc.json`, after a toolchain bump, on each CI host ([no-rustc.md](no-rustc.md), step B) |
+| `scripts/src/bin/toolchain_pins.rs` | That the sha256 and size of each file of blaze's own Rust (`tools/pins/rust.txt`) are what the release's manifest at static.rust-lang.org says, for every host blaze ships for; `'{"write": true}'` regenerates them when blaze moves to another release. Needs the network |
 | `nightly_features.py '{"dry_run": true}'` | Not a check: keeps the GitHub issue tree of the pinned nightly's unstable features (#967), so every `#![feature(..)]` blaze has to accept is tracked. Each language feature of rustc_feature's `unstable.rs` at library/UPSTREAM's commit is an issue labelled `nightly-feature` under a group of at most 100 sub-issues; the library features (the `#[unstable]` and `#[rustc_const_unstable]` attributes of the sysroot crates in library/) are one issue, #969, for what blaze has to do for all of them (`'{"library": true}'` makes one each). A rerun creates only what is missing (by a hidden marker in each body), links what is not under its group, and comments on and closes the issue of a feature stabilized or removed since. `'{}'` makes the changes, paced under GitHub's limits. Needs `gh` |
 
 ### Reading the workspace as cargo does
@@ -84,7 +84,7 @@ For a CI failure, the last line of the harness step lists which scripts failed.
 | `ci.yml` | `main` and manual runs | the native compiler's full test suite on four systems |
 | `archive.yml` | `main`, when what a release ships changes | builds each system's archive and uses it as a new user does |
 | `install.yml` | pull requests that change an installer | installs the published release in each way |
-| `ecosystem.yml` | daily, on release tags, and when `ci/` changes | `dev ecosystem`: open-source projects from `ci/ecosystem.json`, built and run by the released Rust compiler |
+| `ecosystem.yml` | daily, on release tags, and when `tools/ci/` changes | `dev ecosystem`: open-source projects from `tools/ci/ecosystem.json`, built and run by the released Rust compiler |
 | `release.yaml`, `site.yaml`, `lean.yaml` | switched off in the repository settings | the older Rust compiler's release, the site, the Lean proofs |
 
 A pull request merges after one quick job. The slow tests run on `main` after the merge.
@@ -117,7 +117,7 @@ Zig's version for CI. No workflow runs the checks in `tools/gate.txt`; run those
 What is known to be wrong is written down, says why, and does not fail the run. Once it comes
 out right, it fails the run until it is taken off the list:
 
-- `harness/known-failures.toml`: Rust unit tests that are known to fail, by crate and full name,
+- `tools/harness/known-failures.toml`: Rust unit tests that are known to fail, by crate and full name,
   each with a one-line cause (legacy Python runners `failures.py` and `unittests.py` were removed;
   tests run directly with `blaze test`).
 
