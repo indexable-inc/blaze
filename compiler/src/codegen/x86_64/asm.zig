@@ -643,6 +643,51 @@ fn flow(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     return false;
 }
 
+fn regMem(o: *Output, store: u8, load: u8, dst: Operand, src: Operand) Error!void {
+    const size = try shared(dst, src);
+    if (src == .mem) return modrm(o, "", load, size, dst, src);
+    return modrm(o, "", store, size, src, dst);
+}
+
+fn move(o: *Output, dst: Operand, src: Operand, kind: enum { mov, movabs }) Error!void {
+    // `movabs` with an address of eight bytes is another instruction.
+    try need(kind == .mov or src == .imm);
+    if (isReg(dst, .control) or isReg(src, .control) or isReg(dst, .debug) or isReg(src, .debug)) {
+        const to = dst.reg.class != .gp;
+        const special = (if (to) dst else src).reg;
+        const r = if (to) src else dst;
+        try need(isGp(r) and r.reg.size == 8);
+        const op = [_]u8{ 0x0f, @as(u8, 0x20) + @as(u8, @intFromBool(special.class == .debug)) + @as(u8, if (to) 2 else 0) };
+        try emit(o, .{ .op = &op, .reg = special.n, .rm = r });
+        return;
+    }
+    if (isReg(dst, .segment) or isReg(src, .segment)) {
+        const to = isReg(dst, .segment);
+        const r = if (to) src else dst;
+        try need(r == .mem or isGp(r));
+        // Into a segment register, the width of the source says nothing.
+        const size: u8 = if (r == .reg and r.reg.size == 8 and !to) 8 else 4;
+        try emit(o, .{ .op = if (to) "\x8e" else "\x8c", .size = size, .reg = (if (to) dst else src).reg.n, .rm = r });
+        return;
+    }
+    if (src == .imm) {
+        const size = sizeOf(dst);
+        try need(size != 0 and size <= 8);
+        const value = if (size == 8 and kind == .mov) try signed(src.imm, size) else src.imm;
+        try fits(value, size);
+        const small = size == 8 and std.math.cast(i32, value) != null and kind == .mov;
+        if (isGp(dst) and !small) {
+            const r = dst.reg;
+            try emit(o, .{ .op = if (size == 1) "\xb0" else "\xb8", .size = if (size == 1) 4 else size, .bytes = .{ r, null }, .short = r.n, .imm = .{ .value = value, .size = size } });
+            return;
+        }
+        if (size == 8 and std.math.cast(i32, value) == null) return error.ImmediateRange;
+        try extended(o, "", 0xc7, 0, size, dst, .{ .value = value, .size = @min(size, 4) });
+        return;
+    }
+    return regMem(o, 0x89, 0x8b, dst, src);
+}
+
 fn integer(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     for ([_][]const u8{ "add", "or", "adc", "sbb", "and", "sub", "xor", "cmp" }, 0..) |x, i| if (eql(u8, name, x)) {
         try need(v.len == 2);
@@ -661,49 +706,12 @@ fn integer(o: *Output, name: []const u8, v: []const Operand) Error!bool {
             } else if (isGp(v[0]) and v[0].reg.n == 0 and !v[0].reg.high) {
                 try emit(o, .{ .op = &.{base + 4 + @as(u8, @intFromBool(size != 1))}, .size = if (size == 1) 4 else size, .imm = .{ .value = value, .size = wide } });
             } else try extended(o, "", 0x81, n, size, v[0], .{ .value = value, .size = wide });
-        } else if (v[1] == .mem) try modrm(o, "", base + 3, try shared(v[0], v[1]), v[0], v[1]) else try modrm(o, "", base + 1, try shared(v[0], v[1]), v[1], v[0]);
+        } else try regMem(o, base + 1, base + 3, v[0], v[1]);
         return true;
     };
     if (eql(u8, name, "mov") or eql(u8, name, "movabs")) {
         try need(v.len == 2);
-        // `movabs` with an address of eight bytes is another instruction.
-        try need(name.len == 3 or v[1] == .imm);
-        if (isReg(v[0], .control) or isReg(v[1], .control) or isReg(v[0], .debug) or isReg(v[1], .debug)) {
-            const to = v[0].reg.class != .gp;
-            const special = v[if (to) 0 else 1].reg;
-            const r = v[if (to) 1 else 0];
-            try need(isGp(r) and r.reg.size == 8);
-            const op = [_]u8{ 0x0f, @as(u8, 0x20) + @as(u8, @intFromBool(special.class == .debug)) + @as(u8, if (to) 2 else 0) };
-            try emit(o, .{ .op = &op, .reg = special.n, .rm = r });
-            return true;
-        }
-        if (isReg(v[0], .segment) or isReg(v[1], .segment)) {
-            const to = isReg(v[0], .segment);
-            const r = v[if (to) 1 else 0];
-            try need(r == .mem or isGp(r));
-            // Into a segment register, the width of the source says nothing.
-            const size: u8 = if (r == .reg and r.reg.size == 8 and !to) 8 else 4;
-            try emit(o, .{ .op = if (to) "\x8e" else "\x8c", .size = size, .reg = v[if (to) 0 else 1].reg.n, .rm = r });
-            return true;
-        }
-        if (v[1] == .imm) {
-            const size = sizeOf(v[0]);
-            try need(size != 0 and size <= 8);
-            const value = if (size == 8 and name.len == 3) try signed(v[1].imm, size) else v[1].imm;
-            try fits(value, size);
-            if (isGp(v[0])) {
-                const r = v[0].reg;
-                const small = size == 8 and std.math.cast(i32, value) != null and name.len == 3;
-                if (!small) {
-                    try emit(o, .{ .op = if (size == 1) "\xb0" else "\xb8", .size = if (size == 1) 4 else size, .bytes = .{ r, null }, .short = r.n, .imm = .{ .value = value, .size = size } });
-                    return true;
-                }
-            }
-            if (size == 8 and std.math.cast(i32, value) == null) return error.ImmediateRange;
-            try extended(o, "", 0xc7, 0, size, v[0], .{ .value = value, .size = @min(size, 4) });
-            return true;
-        }
-        if (v[1] == .mem) try modrm(o, "", 0x8b, try shared(v[0], v[1]), v[0], v[1]) else try modrm(o, "", 0x89, try shared(v[0], v[1]), v[1], v[0]);
+        try move(o, v[0], v[1], if (name.len == 3) .mov else .movabs);
         return true;
     }
     if (eql(u8, name, "test")) {
@@ -716,10 +724,7 @@ fn integer(o: *Output, name: []const u8, v: []const Operand) Error!bool {
             if (isGp(v[0]) and v[0].reg.n == 0 and !v[0].reg.high) {
                 try emit(o, .{ .op = if (size == 1) "\xa8" else "\xa9", .size = if (size == 1) 4 else size, .imm = imm });
             } else try extended(o, "", 0xf7, 0, size, v[0], imm);
-        } else {
-            const swap = v[1] == .mem;
-            try modrm(o, "", 0x85, try shared(v[0], v[1]), v[if (swap) 0 else 1], v[if (swap) 1 else 0]);
-        }
+        } else try regMem(o, 0x85, 0x85, v[0], v[1]);
         return true;
     }
     if (eql(u8, name, "xchg")) {
