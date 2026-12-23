@@ -475,21 +475,23 @@ test "eval tries two imports together, never runs trials and keeps the original 
     defer arena.deinit();
     const a = arena.allocator();
     // Use the real diagnostic and trial paths with a self-contained crate.
-    // A cell finds a name that only one item has. The older form asks for its import.
     const Driver = struct {
         executions: usize = 0,
         searches: usize = 0,
         checks: usize = 0,
+        edition: @import("../rust/ids.zig").Edition = generated_source.edition,
         fn read(_: A, _: S) anyerror!S {
             return error.FileNotFound;
         }
         fn check(self: *@This(), alloc: A, _: Io, _: *commands.RunOptions, expr: S, _: bool, w: *Io.Writer, rows: *Rows) !u8 {
             self.checks += 1;
             var front: @import("../rust/session.zig").Session = try .init(alloc, &.{});
-            // Only what stands after the first line is the person's.
-            var padding: [prefix.len]u8 = undefined;
-            for (prefix, &padding) |c, *x| x.* = if (c == '\n') c else ' ';
-            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.bl", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = .blaze });
+            // The generated lines stay apart from the cell's: a report never repairs what the author did not write.
+            var padding: [prefix.len]u8 = prefix[0..prefix.len].*;
+            for (&padding) |*byte| if (byte.* != '\n') {
+                byte.* = ' ';
+            };
+            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.bl", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = self.edition });
             var db = try front.queries(1);
             const report = try @import("../rust/check.zig").program(alloc, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
             try @import("../project/report.zig").diagnose(alloc, w, ".", "cell", report, rows, &db);
@@ -512,7 +514,15 @@ test "eval tries two imports together, never runs trials and keeps the original 
     try t.expectEqual(0, driver.searches);
     try t.expectEqual(1, driver.executions);
     const lib = "mod m { pub fn x() -> bool {true} pub fn y() -> bool {false} } ";
-    const result = try driver.submit(a, &state, lib ++ "fn f() -> bool { x() && y() }");
+    const two = lib ++ "fn f() -> bool { x() && y() }";
+    // The edition of a cell finds a name that only one item has, so nothing is left to repair.
+    const found = try driver.submit(a, &state, two);
+    try t.expectEqual(0, found.did.len);
+    try t.expectEqual(0, driver.searches);
+    try t.expectEqual(2, driver.executions);
+    try t.expectEqual(2, driver.checks);
+    driver = .{ .edition = .blaze, .executions = 1, .checks = 1 };
+    const result = try driver.submit(a, &state, two);
     try t.expectEqual(2, result.did.len);
     try t.expectEqual(2, driver.executions);
     try t.expectEqual(3, driver.checks);
@@ -522,9 +532,13 @@ test "eval tries two imports together, never runs trials and keeps the original 
     try t.expect(failed.status != 0);
     try t.expect(std.mem.indexOf(u8, failed.diagnostics_text, "tried: use crate::m::x  then") != null);
     try t.expectEqual(2, driver.executions);
-    const choice = try driver.submit(a, &state, lib ++ "mod n {pub fn x() -> u8 {1}} fn f() -> bool { x() }");
-    try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "blaze eval '") != null);
-    try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "b  use crate::n::x  then") != null);
+    // No edition chooses between two items for the author.
+    for ([_]@import("../rust/ids.zig").Edition{ .blaze, generated_source.edition }) |edition| {
+        driver.edition = edition;
+        const choice = try driver.submit(a, &state, lib ++ "mod n {pub fn x() -> u8 {1}} fn f() -> bool { x() }");
+        try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "blaze eval '") != null);
+        try t.expect(std.mem.indexOf(u8, choice.diagnostics_text, "b  use crate::n::x  then") != null);
+    }
     try t.expectEqual(2, driver.executions);
 }
 

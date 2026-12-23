@@ -562,7 +562,7 @@ test "rust.items a program needs a main that the runtime can call" {
 }
 
 test "rust.items modes from requires a borrowed source and an elided result" {
-    const defs = lang ++ "struct Parser{text:&str,n:u8} ";
+    const defs = lang ++ "type Parser(text:&str,n:u8) ";
     inline for (.{
         .{ "fn f(a:Parser)->&str from a.other{loop{}}", "invalid `from a.other`. Name a field of this parameter." },
         .{ "fn f(a:Parser)->&str from a.n{loop{}}", "invalid `from a.n`. Name a field that holds the type's only lifetime." },
@@ -570,9 +570,9 @@ test "rust.items modes from requires a borrowed source and an elided result" {
         .{ "fn f(a:Parser)->&'static str from a{loop{}}", "remove from or leave a lifetime out of the result" },
         .{ "fn f(a:Parser)->bool from a{loop{}}", "remove from or leave a lifetime out of the result" },
         .{ "fn f(a:u8)->&str{loop{}}", "E0106" },
-        .{ "struct Holder(Parser);", "missing lifetime in field, write `Parser<'_>`" },
-        .{ "struct Holder(Parser<'_>);", null },
-        .{ "struct P<T>{x:&T} impl<T> P<T>{}", null },
+        .{ "type Holder(Parser)", "missing lifetime in field, write `Parser<'_>`" },
+        .{ "type Holder(Parser<'_>)", null },
+        .{ "type P<T>(x:&T) impl<T> P<T>{}", null },
         .{ "fn f<'x>(move a:Parser<'x>)->&'x str{loop{}}", null },
         .{ "trait Tr{} fn f(a:str,b:[u8],c:dyn Tr){}", null },
     }) |row| try expectItems(.blaze2027, defs ++ row[0], row[1]);
