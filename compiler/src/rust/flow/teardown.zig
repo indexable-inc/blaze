@@ -1,5 +1,5 @@
-//! `#[blaze::drop_with]`: a linear value ended by a binding in scope.
-//! The builder names the binding at each potential drop. Initialization keeps
+//! End::With and drop_with share the same provider choices. The builder
+//! records candidates, then value flow selects the maker. Initialization keeps
 //! only the drops where the value can still be owed, so a value that ended
 //! by hand never counts as a use of its context.
 const std = @import("std");
@@ -469,12 +469,12 @@ fn seedParameters(s: ProviderFlow, q: anytype) !void {
 
 fn isEnd(q: anytype, d: Def) !bool {
     if (d == Def.none or q.kind(d) != .assoc_fn) return false;
-    const tr = q.lang(.drop_with) orelse return false;
     const parent = q.parent(d) orelse return false;
-    if (parent == tr) return true;
-    if (q.kind(parent) != .impl) return false;
-    const impl = (try q.impl(parent)).trait orelse return false;
-    return impl.def == tr;
+    const tr = if (q.kind(parent) == .impl)
+        ((try q.impl(parent)).trait orelse return false).def
+    else
+        parent;
+    return tr == q.lang(.drop_with) or tr == q.lang(.end);
 }
 
 fn callResult(s: ProviderFlow, q: anytype, block: g.BlockInfo, result: *Fact, check: bool) !?Fault {

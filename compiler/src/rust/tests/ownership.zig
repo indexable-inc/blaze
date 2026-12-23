@@ -1011,13 +1011,15 @@ test "rust.ownership End takes a provider on both success and failure" {
         \\    fn end(move self,move p:*mut i32)->Result<(),i32>{record(p,self.0);Err(self.0)}
         \\    fn abandon(move self,move p:*mut i32){record(p,sum(self.0,5));}
         \\}
-        \\fn work(move p:*mut i32)->Result<(),i32>{
-        \\    let pair=(Ticket(1),Ticket(2));
+        \\fn make(move p:*mut i32,move n:i32)->Ticket{Ticket(n)}
+        \\fn work(move p:*mut i32,move other:*mut i32)->Result<(),i32>{
+        \\    let pair=(make(p,1),make(p,2));
         \\    Ok(())
         \\}
         \\fn f()->i32{
         \\    let mut n=0;
-        \\    match move work(&raw mut n){Ok(())=>0,Err(e)=>{record(&raw mut n,e);n}}
+        \\    let mut scratch=0;
+        \\    match move work(&raw mut n,&raw mut scratch){Ok(())=>0,Err(e)=>{record(&raw mut n,e);n}}
         \\}
     ++ entry;
     try programs.expectAcross(library, source, .{ .rust2024, .blaze2027 }, 171);
