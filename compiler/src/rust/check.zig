@@ -320,6 +320,17 @@ const Lane = struct {
         return fixes;
     }
 
+    fn providerFault(f: flows.Fault) bool {
+        return f.code == .linear_context or f.code == .provider_gone or f.code == .wrong_provider or f.code == .provider_signature;
+    }
+
+    fn provider(l: *Lane, c: *const Crate, origin: ?defs.Origin, name: @FieldType(flows.Fault, "through")) !S {
+        const at = origin orelse return "";
+        const text = if (name == .empty) "temporary" else l.q.text(name);
+        const spot = try c.find(at.place, @backingInt(at.token)) orelse return text;
+        return std.fmt.allocPrint(l.keep, "`{s}` on line {d}", .{ text, spot.line() });
+    }
+
     fn body(l: *Lane, d: Def) !void {
         const c = l.q.db.crates.forReport(d.crate);
         l.q.current = d.owner();
@@ -359,7 +370,8 @@ const Lane = struct {
                 .copy = f.copy,
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
-                .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else "",
+                .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else if (providerFault(f)) try l.provider(c, f.related, f.through) else "",
+                .right = if (providerFault(f)) try l.provider(c, f.taken, f.moved_name) else "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
                 .operation = f.operation,
