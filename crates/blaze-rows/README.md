@@ -39,6 +39,56 @@ sort it bounds the heap to n rows. With `-.size`, a file that cannot win needs
 no output path or row unless a check requires it. Listings are buffered separately
 for name order. Statistics and cost estimates are out of scope.
 
+## Channels
+
+`channels()` lists [channels](../blaze-channel/README.md) in name order.
+Each row has `name`, `shape` and `rows`. An empty channel has zero rows.
+Listing an absent directory returns no rows.
+
+```rust
+let jobs = channel("jobs")?;
+jobs.send("build")?;
+let messages = jobs.rows().run()?;
+channels().where(.rows > 0).sort(.rows).show()?;
+```
+
+## Search and change files
+
+```rust
+walk("src").where(.name.ends_with(".rs")).lines().where(.text.contains("TODO")).take(5)
+walk("src").lines().sort(.number).take(1)
+walk("src").lines().count()
+read("Cargo.toml")
+edit("Cargo.toml").replace("0.1.0", "0.2.0")
+walk("src").where(.name.ends_with(".rs")).edit().replace_all("TODO", "DONE")
+```
+
+File checks run before opening regular files. Recursive walks skip `.git` and
+include ignored and untracked files. A line has `path`, one-based `number` and
+`text` without LF or CRLF. Output cuts after 200 characters with `…`.
+The scan validates one file at a time and counts non-UTF-8 files in `skipped`.
+`count()?` returns the row count in `rows`, `run()?` returns the collected lines
+in `rows`. Showing and counting stream. Sorting retains matching rows, bounded
+by an immediate `take(n)`. Without sorting, take stops opening files.
+
+`read(path)?` returns UTF-8 text. `write(path, text)` replaces the whole file
+immediately. An edit shows a preview of up to four differing line positions per
+file. Chain literal replacements in order. Each `replace` requires exactly one
+occurrence, including overlapping candidates. `replace_all` counts non-overlapping
+matches. A batch retains snapshots of files matching the first replacement.
+Later replacements operate on those files. Only changed files are listed or written.
+
+Append `.write()` to apply. Grant the containing directory with
+`--grant fs=rw:PATH`. Each cell creates a fresh plan. Within a plan, a failed
+replacement prevents every write. Blaze checks a batch for stale inputs up front,
+then rechecks each file before renaming its completed sibling over it. A writer
+can still race the final check and rename. Publication is atomic per file.
+An I/O failure can leave earlier files in a batch published.
+
+The CLI embeds this crate at build time. Run `blaze test .` in
+[`cells/`](cells/src/lib.rs) to exercise the examples against the checkout.
+Keep new modules in the embedding list in [sources.zig](../../compiler/sources.zig).
+
 ## Supplying rows
 
 Implement `Source` and pass it to `Query::new`. In `scan`, run the supplied
@@ -52,6 +102,8 @@ See `src/files.rs` for the stage calls and stable descending size cutoff.
 A custom `files::Disk` returns immediate names, directory flags and a metadata
 handle for each entry. `stat` receives the entry and must leave symlinks unfollowed.
 Use `Handle = ()` for a fake disk keyed by name.
+Implement `storage::Storage` on a shared disk handle for lines and edits.
+See [tests/text.rs](tests/text.rs) for simulated interruption before rename.
 
 Quotes are limited to 256 nodes (`rows_node_limit`) and each generated stage
 to 16 KiB (`rows_program_too_long`). Invalid generated code is a compile error

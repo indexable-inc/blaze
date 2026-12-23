@@ -7,6 +7,7 @@ const STAR: u8 = b'*';
 const ROCK: u8 = b'@';
 const REWARD: i64 = 5;
 
+#[blaze::module]
 pub fn step(world: &mut World, input: Input) / {alloc, panic} {
     simulate(mut world, input);
 }

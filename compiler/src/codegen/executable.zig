@@ -142,3 +142,19 @@ pub fn publish(a: A, io: Io, path: S, bytes: []const u8) !void {
     errdefer cwd.deleteFile(io, tmp_path) catch {};
     try cwd.rename(tmp_path, cwd, path, io);
 }
+
+/// A cell owns its runtime and exports only its C entry. Give every image a
+/// fresh path so that the loader can keep older versions of its functions.
+pub fn writeCell(image: *const Image, a: A, io: Io, path: S, entry: ssa.FnId) !void {
+    const code = switch (image.*) {
+        .aarch64_macos => |*c| c,
+        .aarch64_linux, .x86_64_linux, .x86_64_windows => return error.GapModuleTarget,
+    };
+    const bytes = try @import("macho.zig").emitLibrary(a, code, .{
+        .functions = &.{.{ .name = "cell", .id = entry }},
+        .slots = &.{},
+        .lifetime = .process,
+    }, path);
+    defer a.free(bytes);
+    try publish(a, io, path, bytes);
+}

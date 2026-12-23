@@ -18,7 +18,7 @@ impl Game {
         })
     }
 
-    pub fn status(&self) -> String {
+    pub fn status(self) -> String {
         let mut line = format!("gen {}", self.generation);
         if self.paused {
             line.push_str(" paused after panic");
@@ -30,7 +30,7 @@ impl Game {
         line
     }
 
-    pub fn frame(&mut self, world: &mut World, input: Input) -> bool {
+    pub fn frame(mut self, world: &mut World, input: Input) -> bool {
         match self.code.refresh() {
             Refresh::Same => {}
             Refresh::New => {

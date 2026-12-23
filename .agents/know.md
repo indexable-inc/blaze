@@ -197,3 +197,25 @@ x86-64 build. AArch64 and LLVM are right. Compare with `(max - add) / factor` be
 about: compiler/src/rust/names compiler/src/rust/items
 holds: compiler/src/rust/items/mod.zig has `.nothing = &.{`
 The build stops with "outlives a question: name it once in `keeps`". `.nothing` is for a field that no answer depends on.
+
+## Values that must be finished work in the native compiler
+about: compiler, docs/plan/design/linear.md, drop, close, transaction
+holds: compiler/src/rust/effect.zig has `drop_with`
+`#[blaze::linear]`: the value cannot be dropped, each path hands it on. `#[blaze::drop_with]`: ending it needs something
+handed in. So closing a file or a transaction can return an error. Forms, tests and limits: compiler/src/rust/extensions.md.
+docs/plan/design/linear.md describes the older compiler.
+
+## crates/ holds three things: bstd, the older compiler, and apps
+about: crates, library, apps, scripts
+holds: Cargo.toml has `"crates/harness/harness"`
+holds: library/DIGEST
+seen: 2026-12-23
+bstd reaches about 80 crates and the older compiler about 100 more. The rest are apps (harness, shell, UI, CAD) and tools.
+All are in one workspace. `library/` is read by the older compiler alone.
+The plan is to delete the older compiler with `library/` and `scripts/`, and to keep bstd.
+
+## A `zig build` with no CPU time for minutes hangs and does not wait
+about: compiler
+seen: 2026-12-23
+`zig build-exe --name configurer` stood still for 16 minutes with 0.1 s of CPU time, all threads in a lock.
+Compare elapsed and CPU time with `ps -o etime,time`. Stop your own process and start it again.

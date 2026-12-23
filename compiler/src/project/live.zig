@@ -94,17 +94,23 @@ const Trial = struct {
     }
 
     /// What was built from `text` as the source of `package`, or what the compiler said.
-    fn build(t: *Trial, package: S, text: S, output: ?S) !union(enum) { made: commands.Made, refused: S } {
+    fn build(t: *Trial, package: S, text: S, output: ?S) !Got {
+        return t.buildFor(.aarch64_macos, package, text, output);
+    }
+
+    fn buildFor(t: *Trial, target: Target, package: S, text: S, output: ?S) !Got {
         const io = std.testing.io;
         try t.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(t.a, "{s}/src/{s}.rs", .{ package, if (std.mem.eql(u8, package, "host")) "main" else "lib" }), .data = text });
         var said: std.Io.Writer.Allocating = .init(t.a);
         const dir = try std.fs.path.join(t.a, &.{ t.dir, package });
-        const made = try commands.make(t.a, io, dir, &t.lib, .{ .dir = dir, .output = output, .target = .aarch64_macos }, t.lease.pool, &said.writer);
+        const made = try commands.make(t.a, io, dir, &t.lib, .{ .dir = dir, .output = output, .target = target }, t.lease.pool, &said.writer);
         return if (made.status == 0) .{ .made = made } else .{ .refused = said.written() };
     }
 };
 
-fn expectBuilt(x: anytype) !commands.Made {
+const Got = union(enum) { made: commands.Made, refused: S };
+
+fn expectBuilt(x: Got) !commands.Made {
     if (x == .refused) std.debug.print("{s}", .{x.refused});
     try std.testing.expect(x == .made);
     return x.made;

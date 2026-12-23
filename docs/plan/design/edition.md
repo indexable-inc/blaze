@@ -149,9 +149,12 @@ changes the meaning of existing signatures.
 | 11 | **Early drop.** A value whose destructor only frees memory (`Vec`, `String`, `Box`, a struct of them, a type marked `#[blaze::drop(early)]`) is dropped after its last use; a guard keeps its scope. `#![blaze::early_drop]`. | `drop(x);` written to end a borrow, blocks opened to end one, memory held to the end of a long function | [early-drop](early-drop.md) | medium |
 | 12 | **Portable SIMD.** The pinned nightly's `core::simd` with no `#![feature]`, `simd::native_lanes!`, and `#[blaze::multiversion]` (`#![blaze::simd]`). Requires no new syntax. | `#![feature(portable_simd)]`, per-architecture `core::arch` code, hand-written feature dispatch | [simd](simd.md) | medium |
 | 13 | **Callbacks.** In `blaze-2027`, `f: fn(A) -> B` accepts captures and compiles per callback. Add `move` for at most one call. | a type parameter and its callable bound | [parameters](look-change-keep.md#1-parameters) | small |
+| 14 | **A lock in the head of a `match` ends with the head.** In `match`, `if let`, `while let` and `for`, a temporary with a destructor ends when the head has its value. If an arm borrows from it, the error says to name it with `let`. | deadlocks from a lock held longer than it looks | here | small |
+| 15 | **A panic ends the task.** Nothing catches it further up. | half-changed data, poisoned locks | [panics](panic-ends-the-task.md) | large |
+| 16 | **Open and sealed.** In `blaze-2027` items are public by default. Only the defining module and its descendants can build a sealed type or change its fields directly. | `pub` on declarations and fields | [open and sealed](open-and-sealed.md) | medium |
 
-Gates added since, each off unless a crate asks (the table above lists changes, these are the
-features some of them are written with):
+These gates let a crate opt in. In `blaze-2027`, implied bounds and anonymous parameters
+are always on.
 
 | gate | what | spec |
 |---|---|---|
@@ -159,7 +162,7 @@ features some of them are written with):
 | `#![feature(blaze_const_exprs)]` | const generic arguments and array lengths that are expressions over generic parameters, unified by value or by a normal form | [ownership](ownership.md) |
 | `#[blaze::holds]` | a type that holds its type arguments where no field shows it, so a handle over a linear value is linear (part of change 7) | [linear](linear.md), rule 7 |
 | `#![feature(blaze_implied_bounds)]` | the bounds a struct, enum, union or trait declares hold in every function, impl and trait whose header names it, unwritten | [implied bounds](implied-bounds.md) |
-| `#![feature(blaze_anon_params)]` | a `_` type argument in a parameter or impl header introduces a parameter bounded by its position (`fn len<T>(p: &Pool<T, _>)`) and enables implied bounds | [implied bounds](implied-bounds.md) |
+| `#![feature(blaze_anon_params)]` | enables implied bounds and lets each `_` in a function input or impl header introduce a fresh type or const parameter | [implied bounds](implied-bounds.md) |
 
 ### Selected language rules
 

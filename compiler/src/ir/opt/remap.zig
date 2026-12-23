@@ -7,63 +7,19 @@ inline fn value(map: []const ssa.ValueId, id: ssa.ValueId) ssa.ValueId {
 }
 
 pub fn operands(inst: *ssa.Inst, map: []const ssa.ValueId) void {
-    switch (inst.op) {
-        .phi, .call, .syscall => {},
-        .call_indirect => inst.aux = value(map, inst.aux),
-        .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
-        .add,
-        .sub,
-        .mul,
-        .umulh,
-        .adds_c,
-        .subs_b,
-        .udiv,
-        .sdiv,
-        .urem,
-        .bit_and,
-        .bit_or,
-        .bit_xor,
-        .shl,
-        .lsr,
-        .asr,
-        .cmp_eq,
-        .cmp_ne,
-        .cmp_lt,
-        .cmp_le,
-        .cmp_ult,
-        .cmp_ule,
-        .fadd,
-        .fsub,
-        .fmul,
-        .fdiv,
-        .fcmp_eq,
-        .fcmp_ne,
-        .fcmp_lt,
-        .fcmp_le,
-        .store8,
-        .store16,
-        .store32,
-        .store64,
-        .gep,
-        .sfi_store8,
-        .sfi_store64,
-        .atomic_store,
-        .atomic_rmw_add,
-        .atomic_rmw_sub,
-        .atomic_rmw_xchg,
-        .atomic_rmw_and,
-        .atomic_rmw_or,
-        .atomic_rmw_xor,
-        => {
+    switch (inst.op.operands()) {
+        .none, .arguments => {},
+        .indirect => inst.aux = value(map, inst.aux),
+        .pair => {
             inst.lhs = value(map, inst.lhs);
             inst.rhs = value(map, inst.rhs);
         },
-        .select, .atomic_cas, .memchr => {
+        .triple => {
             inst.lhs = value(map, inst.lhs);
             inst.rhs = value(map, inst.rhs);
             inst.aux = value(map, inst.aux);
         },
-        .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+        .lhs => {
             inst.lhs = value(map, inst.lhs);
         },
     }
@@ -101,3 +57,19 @@ pub const Edges = struct {
         return null;
     }
 };
+
+test "SSA remap separates value IDs from overlapping offsets and targets" {
+    const Case = struct { op: ssa.Op, result: [3]u32 };
+    for ([_]Case{
+        .{ .op = .phi, .result = .{ 0, 1, 2 } },
+        .{ .op = .call, .result = .{ 0, 1, 2 } },
+        .{ .op = .call_indirect, .result = .{ 0, 1, 5 } },
+        .{ .op = .branch, .result = .{ 3, 1, 2 } },
+        .{ .op = .store64, .result = .{ 3, 4, 2 } },
+        .{ .op = .select, .result = .{ 3, 4, 5 } },
+    }) |case| {
+        var inst: ssa.Inst = .{ .op = case.op, .ty = .u64, .lhs = 0, .rhs = 1, .aux = 2 };
+        operands(&inst, &.{ 3, 4, 5 });
+        try @import("std").testing.expectEqual(case.result, [3]u32{ inst.lhs, inst.rhs, inst.aux });
+    }
+}

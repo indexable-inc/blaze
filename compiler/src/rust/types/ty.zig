@@ -495,6 +495,10 @@ pub const Types = struct {
         return self.store(f, layer, long);
     }
 
+    pub fn traitGoal(self: Types, tr: Def, args: List) Error!Term {
+        return self.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+    }
+
     pub fn make(self: Types, kind: Kind) Error!Term {
         switch (kind) {
             .list => |args| return self.list(args),

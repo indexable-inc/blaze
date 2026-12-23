@@ -16,7 +16,7 @@ saves people effort that agents do not feel, and it limits what a type system ca
 should let an agent query the program as a database instead of moving a cursor around it.
 
 Blaze agrees on guarantees and on queries: [errors are records](../plan/design/structured-output.md)
-and context comes from [an index](../plan/design/ctx.md), not from opening files.
+and context comes from an index, not from opening files.
 
 Blaze lets a `pub` function [leave out types](../plan/design/edition.md#omitted-types) and effects,
 which this article argues against. The reply is that a repeated fact goes stale and costs reading,

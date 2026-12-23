@@ -449,7 +449,10 @@ const One = struct {
         }
         if (q.langOf(f.def) == .drop_glue) return o.end(f.args);
         if (try intrinsics.find(q, f.def)) |rule| return o.intrinsic(rule, f.def, f.args);
-        const said = (try mono.declaration(q, f.def, false)).seeds;
+        const contract = try mono.declaration(q, f.def, false);
+        // Only a promise about everything is taken here: this reader has no mask per effect.
+        if (contract.trusted | row.cycle == row.all) return;
+        const said = contract.seeds;
         if (said != 0) {
             // What a panic does on its way and how an allocator works are not the caller's business.
             if (said & row.bit(.panic) != 0) o.rows.yes |= bit(.panics);

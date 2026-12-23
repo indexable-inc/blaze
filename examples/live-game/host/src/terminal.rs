@@ -39,13 +39,13 @@ impl Terminal {
         let fd = keyboard.as_raw_fd();
         let mut saved = Settings::uninit();
         // SAFETY: saved is writable termios storage and keyboard owns fd.
-        if unsafe { tcgetattr(fd, &mut saved) } != 0 {
+        if unsafe(ffi) { tcgetattr(fd, &mut saved) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let mut raw = saved;
         let guard = Self { keyboard, saved };
         // SAFETY: tcgetattr initialized the settings copied into raw.
-        unsafe {
+        unsafe(ffi) {
             cfmakeraw(&mut raw);
             if tcsetattr(fd, TCSANOW, &raw) != 0 {
                 return Err(io::Error::last_os_error());
@@ -55,8 +55,8 @@ impl Terminal {
         Ok(guard)
     }
 
-    pub fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
-        match (&self.keyboard).read(bytes) {
+    pub fn read(self, bytes: &mut [u8]) -> io::Result<usize> {
+        match (&self.keyboard).read(mut bytes) {
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
                 Ok(0)
             }
@@ -73,10 +73,10 @@ fn screen(sequence: &[u8]) -> io::Result<()> {
 }
 
 impl Drop for Terminal {
-    fn drop(&mut self) {
+    fn drop(mut self) {
         // SAFETY: saved came from this still-open terminal. Restore input
         // first, even when stdout failed. Never panic during unwinding.
-        while unsafe { tcsetattr(self.keyboard.as_raw_fd(), TCSANOW, &self.saved) } != 0 {
+        while unsafe(ffi) { tcsetattr(self.keyboard.as_raw_fd(), TCSANOW, &self.saved) } != 0 {
             if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break;
             }

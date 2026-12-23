@@ -4,8 +4,7 @@ summary: "The remote cache, an option that is off unless chosen: what crates/bla
 ---
 # The remote cache: an option, off unless chosen
 
-All of this belongs to the older Rust compiler. The native one has no `--origin`, so it hands `blaze check --origin ...`
-to the older one, and `store publish` needs `blaze --old store publish`.
+This describes the Rust compiler in the source tree. Releases have no `--origin` or `store publish`.
 
 A new checkout is served by the machine's own content-deduplicated store: every checkout on the
 machine reads and writes the one store under the home ([gc.md](gc.md)). Publishing records to an
@@ -36,7 +35,7 @@ The toolchain's records (std, core, alloc) for one toolchain and target, laid ou
 `published::lay_out` under `public/<toolchain>/<target>/` and read in at most three waves
 ([published.md](plan/design/published.md)).
 
-- **Publish.** `blaze --old store publish <folder> --signer <key file>` (`store/publish_command.rs`), only
+- **Publish.** `blaze store publish <folder> --signer <key file>` (`store/publish_command.rs`), only
   in a blaze built with blaze-cli's `publish` feature, which is off by default. A developer's blaze
   refuses it by name and writes every record `LOCAL`; an `http://` or `https://` origin is refused
   for everyone.

@@ -66,7 +66,7 @@ fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
         if (x == .param and y != .dynamic and !try @import("join.zig").proves(c, .unsize, a, b)) return false;
         const tr = c.q.lang(.unsize) orelse return error.MissingUnsize;
         const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
-        const pred = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+        const pred = try c.ts.traitGoal(tr, args);
         // `&Class<T>` can still deref to `&Class<T::Parent>`.
         if (structural and try @import("join.zig").refutes(c, .unsize, a, b)) return false;
         try c.pending.append(c.a, .{ .at = e, .pred = pred });
@@ -264,7 +264,7 @@ pub fn coerceFrom(c: anytype, e: E, from: T, to: T, fresh_borrow: bool) anyerror
     if (x == .adt and y == .adt and x.adt.def == y.adt.def) {
         if (c.q.lang(.coerce_unsized)) |tr| {
             const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
-            const pred = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+            const pred = try c.ts.traitGoal(tr, args);
             try c.pending.append(c.a, .{ .at = e, .pred = pred });
             try c.adjust(e, .unsize, b);
             return b;

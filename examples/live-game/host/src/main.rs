@@ -100,7 +100,7 @@ fn play(game: &mut Game, world: &mut World) -> io::Result<()> {
             status = line;
         }
         out.flush()?;
-        drop(out);
+        drop(move out);
 
         // Drop elapsed time during builds instead of replaying missed frames.
         deadline = (deadline + Duration::from_millis(100)).max(Instant::now());
