@@ -2097,8 +2097,8 @@ test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build"
     try tmp.dir.createDirPath(t.io, "app/dep/src");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nalias={package='old-dep',path='dep'}\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/Cargo.toml", .data = "[package]\nname='old-dep'\nversion='1.0.0'\nedition='2015'\n" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/src/lib.rs", .data = "extern \"C\" { fn getpid() -> i32; } extern \"C\" fn pid() -> i32 { unsafe { getpid() } } pub extern \"C\" fn value() -> i32 { pid() }" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "#![no_main]\n#[unsafe(no_mangle)] extern \"C\" fn main() -> i32 { let _ = alias::value(); 0 }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/dep/src/lib.rs", .data = "extern \"C\" { fn exit(code: i32) -> !; } extern \"C\" fn finish() { unsafe { exit(0) } } pub extern \"C\" fn value() { finish() }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "#![no_main]\n#[unsafe(no_mangle)] extern \"C\" fn main() -> i32 { alias::value(); 1 }" });
     const dir = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     var out: Io.Writer.Allocating = .init(a);
     errdefer std.debug.print("{s}", .{out.written()});
