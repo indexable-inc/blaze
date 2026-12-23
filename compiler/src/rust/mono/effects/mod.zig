@@ -18,6 +18,7 @@ const Sink = struct {
     types: @import("../../types/ty.zig").Types,
     drops: *const ends.Table,
     non_null: ?Def,
+    wrappers: [2]?Def,
     pool: *const code.constants.Pool,
     vtables: *const @import("../../code/virtual.zig").Registry,
     edges: std.ArrayList(u32) = .empty,
@@ -31,7 +32,7 @@ const Sink = struct {
     /// The functions behind the assertions of the body at hand.
     hooks: ?*const ends.Assertions = null,
     fn of(queue: anytype) Sink {
-        return .{ .q = queue.q, .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .pool = &queue.pool, .vtables = &queue.dispatch.vtables, .records = &queue.records, .jobs = @intCast(queue.jobs.items.len) };
+        return .{ .q = queue.q, .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .wrappers = .{ queue.q.lang(.maybe_uninit), queue.q.lang(.manually_drop) }, .pool = &queue.pool, .vtables = &queue.dispatch.vtables, .records = &queue.records, .jobs = @intCast(queue.jobs.items.len) };
     }
     fn body(self: *Sink, queue: anytype, i: usize) !void {
         const work = queue.workOf(i);
@@ -64,6 +65,9 @@ const Sink = struct {
     }
     pub fn isNonNull(self: *const Sink, d: Def) bool {
         return self.non_null == d;
+    }
+    pub fn isWrapper(self: *const Sink, d: Def) bool {
+        return self.wrappers[0] == d or self.wrappers[1] == d;
     }
     pub fn whole(_: *const Sink, t: @import("../../types/ty.zig").Ty) error{OutOfMemory}!?@import("../../types/ty.zig").Ty {
         return t;
@@ -239,11 +243,6 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
         if (@import("symbols.zig").of(rule.symbol)) |known| return .{ .allowed = symbolRow(known), .trusted = 0 };
     const contract = try items.contract(q, d, foreign);
     var out: Declaration = .{ .allowed = contract.allowed, .trusted = contract.trusted };
-    // Without a row of its own, a function of the C library does what is known of its name, as `reach.zig` has it.
-    if (foreign and q.node(d) == .item_fn and q.node(d).item_fn.effects.start == q.node(d).item_fn.effects.end)
-        if (@import("symbols.zig").of(try @import("../dispatch.zig").linkName(q, d))) |known| {
-            out.allowed &= symbolRow(known);
-        };
     const has = @import("../../items/data.zig").hasAttribute;
     const panics = has(q, d, .panic_handler) or if (q.langOf(d)) |lang| switch (lang) {
         .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_const_async_fn_resumed, .panic_const_async_fn_resumed_panic, .panic_const_gen_fn_none_panic, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl, .begin_panic => true,
@@ -254,6 +253,12 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
         (has(q, d, .rustc_std_internal_symbol) and std.mem.eql(u8, q.text(q.name(d)), "__rust_alloc_error_handler"));
     if (panics) out.seeds |= row.bit(.panic);
     if (allocates) out.seeds |= row.bit(.alloc);
+    // Without a row of its own, a function of the C library does what is known of its name, as `reach.zig` has it, and
+    // what its declaration says: the handler for no memory ends the program, and counts as an allocation.
+    if (foreign and q.node(d) == .item_fn and q.node(d).item_fn.effects.start == q.node(d).item_fn.effects.end)
+        if (@import("symbols.zig").of(try @import("../dispatch.zig").linkName(q, d))) |known| {
+            out.allowed &= symbolRow(known) | out.seeds;
+        };
     // What a panic does on its way, such as printing under a lock, and how an allocator works are not the caller's
     // business. `caps` sees both.
     if (panics or allocates or has(q, d, .rustc_deallocator)) out.trusted |= ~out.seeds;

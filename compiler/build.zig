@@ -84,8 +84,10 @@ fn buildBlaze(b: *std.Build) void {
         const shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
         tools.dependOn(&b.addInstallArtifact(ladder, .{}).step);
         _ = usable.addCopyFile(worker.getEmittedBin(), worker.out_filename);
+        const fixture = b.step("host-fixture", "Install the command shim and macro library for dev host");
         for ([_]*std.Build.Step.Compile{ worker, shim }) |tool| {
             const put = b.addInstallArtifact(tool, .{});
+            if (tool == shim) fixture.dependOn(&put.step);
             tools.dependOn(&put.step);
             user_step.dependOn(&put.step);
         }
@@ -97,6 +99,7 @@ fn buildBlaze(b: *std.Build) void {
         if (mac) quick_macros.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/macro_parents.c") });
         for ([_]*std.Build.Step.Compile{ quick_shim, quick_macros }) |part| _ = usable.addCopyFile(part.getEmittedBin(), part.out_filename);
         const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
+        fixture.dependOn(&beside.step);
         tools.dependOn(&beside.step);
         user_step.dependOn(&beside.step);
         // A changed bridge needs a new library but no script again, so a score brings its own.

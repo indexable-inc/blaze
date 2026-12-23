@@ -224,6 +224,64 @@ test "rust.code vector shuffles, casts and lane access" {
     try std.testing.expectEqual(0, failed);
 }
 
+fn castLaneMask(bits: u7) u64 {
+    return @as(u64, std.math.maxInt(u64)) >> @intCast(64 - @as(u8, bits));
+}
+
+/// Lane `i` of the source of a cast: every lane differs, and half of them have the sign bit.
+fn castLane(i: usize, bits: u7) u64 {
+    return (0x9d3f_71c5_e80b_a647 *% (2 * @as(u64, i) + 1) +% i) & castLaneMask(bits);
+}
+
+test "rust.code casts give every integer lane its own value, for each width, sign and count" {
+    const dispatch = @import("../programs.zig");
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[rustc_intrinsic] const unsafe fn simd_cast<T,U>(x:T)->U;
+        \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {}
+        \\
+    ;
+    const Int = struct { name: []const u8, bits: u7, signed: bool };
+    const ints = [_]Int{
+        .{ .name = "u8", .bits = 8, .signed = false },   .{ .name = "i8", .bits = 8, .signed = true },
+        .{ .name = "u16", .bits = 16, .signed = false }, .{ .name = "i16", .bits = 16, .signed = true },
+        .{ .name = "u32", .bits = 32, .signed = false }, .{ .name = "i32", .bits = 32, .signed = true },
+        .{ .name = "u64", .bits = 64, .signed = false }, .{ .name = "i64", .bits = 64, .signed = true },
+    };
+    var failed: usize = 0;
+    for (ints) |from| for (ints) |to| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: std.Io.Writer.Allocating = .init(a);
+        const w = &out.writer;
+        try w.writeAll(prelude);
+        // The answer names the first wrong lane: 100 times the count, and the lane.
+        for (1..17) |count| {
+            try w.print("fn c{d}(x:S<{s},{d}>)->i32{{let v:S<{s},{d}> =unsafe{{simd_cast(x)}}; ", .{ count, from.name, count, to.name, count });
+            for (0..count) |i| {
+                const unused: u6 = @intCast(64 - @as(u8, from.bits));
+                const x = castLane(i, from.bits);
+                const whole: u64 = if (from.signed) @bitCast(@as(i64, @bitCast(x << unused)) >> unused) else x;
+                try w.print("if v.0[{d}] as u64&{d}!={d} {{return {d};}} ", .{ i, castLaneMask(to.bits), whole & castLaneMask(to.bits), 100 * count + i });
+            }
+            try w.writeAll("0}\n");
+        }
+        try w.writeAll("fn f()->i32{");
+        for (1..17) |count| {
+            try w.print("let r=c{d}(S([", .{count});
+            for (0..count) |i| try w.print("{d}u64 as {s},", .{ castLane(i, from.bits), from.name });
+            try w.writeAll("])); if r!=0 {return r;} ");
+        }
+        try w.writeAll("0} ");
+        dispatch.expectSource(out.written(), 0) catch |err| {
+            std.debug.print("cast {s} to {s}: {t}\n", .{ from.name, to.name, err });
+            failed += 1;
+        };
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
 test "rust.code vector square roots, fused sums and rounding at the edges" {
     const dispatch = @import("../programs.zig");
     const prelude =

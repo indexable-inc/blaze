@@ -166,6 +166,7 @@ test "rust.code copies and fills of every short length, at every distance, touch
         \\#[rustc_intrinsic] unsafe fn write_bytes<T>(d:*mut T,v:u8,n:usize);
         \\#[rustc_intrinsic] unsafe fn copy<T>(s:*const T,d:*mut T,n:usize);
         \\#[rustc_intrinsic] unsafe fn copy_nonoverlapping<T>(s:*const T,d:*mut T,n:usize);
+        \\#[lang="panic_const_div_by_zero"] fn by_zero()->!{loop{}}
         \\#[repr(C)] pub struct Job { dst:*mut u8, src:*const u8, n:usize, v:u8 }
         \\#[unsafe(no_mangle)] pub extern "C" fn main(kind:i32, p:*mut Job) -> i32 { unsafe {
         \\  let d=(*p).dst; let s=(*p).src; let n=(*p).n; let v=(*p).v;
