@@ -115,6 +115,7 @@ const Conversion = struct {
     }
 
     fn outside(c: *Conversion, p: m.Package, d: m.Dep) !void {
+        if (d.git != null) return error.UnsupportedGitDependency;
         const req = try sv.Req.parse(d.req);
         var version: ?S = null;
         var ids = c.lock.registry.keyIterator();
