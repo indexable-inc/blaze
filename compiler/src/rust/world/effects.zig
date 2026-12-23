@@ -17,6 +17,7 @@ const mono = @import("../mono/effects/mod.zig");
 const settle = @import("../mono/effects/graph.zig").settle;
 const row = @import("../effect.zig");
 const symbols = @import("symbols.zig");
+const Certain = @import("certain.zig").Certain;
 const hasBody = @import("../check.zig").hasBody;
 const Database = @import("../session.zig").Database;
 const Map = @import("../map.zig").Map;
@@ -130,24 +131,58 @@ pub const Effects = struct {
                         else => {},
                     }
                     const to = @backingInt(x.place.local);
-                    no[to] = no[to] and switch (x.value) {
-                        .runtime_check => true,
-                        .use => |y| e.isNo(y, before),
-                        else => false,
-                    };
+                    no[to] = no[to] and (e.isNone(x.value, before) or try e.again(scratch, body, n, x.place.local, before));
                 },
                 .set_discriminant, .storage_live, .storage_dead, .assume, .copy_nonoverlapping, .fake_read, .ascribe, .mention => {},
             };
             switch (block.terminator) {
                 .call => |x| {
                     const to = @backingInt(x.dest.local);
-                    no[to] = no[to] and if (direct(e.ts, x.callee)) |t| try e.check(scratch, e.ts.get(t).fn_def.def) else false;
+                    no[to] = no[to] and (try e.asked(scratch, x.callee) or if (x.target) |next| try e.again(scratch, body, @backingInt(next), x.dest.local, before) else false);
                 },
                 .yield => |x| no[@backingInt(x.resume_arg.local)] = false,
                 else => {},
             }
         }
         return no;
+    }
+
+    fn isNone(e: *Effects, x: g.Rvalue, before: ?[]const bool) bool {
+        return switch (x) {
+            .runtime_check => true,
+            .use => |y| e.isNo(y, before),
+            else => false,
+        };
+    }
+
+    fn asked(e: *Effects, scratch: A, callee: g.Operand) !bool {
+        return if (direct(e.ts, callee)) |t| e.check(scratch, e.ts.get(t).fn_def.def) else false;
+    }
+
+    /// `a && check()`: block `n` ends with a look at `local`, and only a yes goes on to a block that does nothing but give
+    /// it a no. So the answer is no whatever `a` said.
+    fn again(e: *Effects, scratch: A, body: *const g.Body, n: u32, local: g.Local, before: ?[]const bool) !bool {
+        const end = body.blocks[n].terminator;
+        if (end != .switch_int) return false;
+        const seen = switch (end.switch_int.value) {
+            .constant => return false,
+            .copy, .move => |x| x,
+        };
+        if (seen.local != local or seen.path.len != 0) return false;
+        const to = for (body.targets[end.switch_int.targets.start..][0..end.switch_int.targets.len]) |x| {
+            if (x.value == 1) break x.block;
+        } else end.switch_int.otherwise orelse return false;
+        const next = &body.blocks[@backingInt(to)];
+        for (body.statements[next.statements.start..][0..next.statements.len]) |*s| switch (s.*) {
+            .storage_live, .storage_dead => {},
+            .assign => |x| return x.place.local == local and x.place.path.len == 0 and e.isNone(x.value, before),
+            else => return false,
+        };
+        const call = switch (next.terminator) {
+            .call => |x| x,
+            else => return false,
+        };
+        return call.dest.local == local and call.dest.path.len == 0 and try e.asked(scratch, call.callee);
     }
 
     fn isNo(e: *Effects, x: g.Operand, off: ?[]const bool) bool {
@@ -337,6 +372,7 @@ const One = struct {
     /// Lists what `body` calls and ends for `args`.
     fn scan(o: *One, body: *const g.Body, args: T) !void {
         const ts = o.e.ts;
+        const certain: Certain = .{ .q = o.e.q, .ts = ts, .body = body };
         for ((try o.e.unchecked(o.a, body)).blocks) |n| switch (body.blocks[n].terminator) {
             inline .call, .tail_call => |x| {
                 const callee = direct(ts, x.callee) orelse {
@@ -350,7 +386,9 @@ const One = struct {
                 try o.ended(t, if (x.shell) .shell else .whole);
             },
             .assert => |x| switch (x.message) {
-                .bounds, .div_by_zero, .rem_by_zero, .resumed => o.rows.yes |= bit(.panics),
+                .bounds, .div_by_zero, .rem_by_zero, .resumed => if (!try certain.holds(n, x)) {
+                    o.rows.yes |= bit(.panics);
+                },
                 // Only some builds have them.
                 .overflow, .overflow_neg, .misaligned, .null_pointer, .invalid_enum => {},
             },

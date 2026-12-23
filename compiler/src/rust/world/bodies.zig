@@ -13,6 +13,7 @@ const hasBody = @import("../check.zig").hasBody;
 const outline = @import("outline.zig");
 const Uses = @import("uses.zig").Uses;
 const effects = @import("effects.zig");
+const Certain = @import("certain.zig").Certain;
 const lifetimes = @import("lifetimes.zig");
 const symbols = @import("symbols.zig");
 const glue = @import("../mono/glue.zig");
@@ -323,7 +324,7 @@ pub const Bodies = struct {
                         try b.calls.append(b.a, .{ .owner = owner, .at = b.position(owner, at.place.buffer, end), .node = node, .why = try std.fmt.allocPrint(b.a, "the end of {s}", .{try b.typeText(t)}) });
                     }
                 },
-                .assert => |x| if (env != null) try b.say(owner, .panics, .{ .place = block.origin.place, .token = b.operation(block.origin) }, switch (x.message) {
+                .assert => |x| if (env != null and !try (Certain{ .q = b.q, .ts = b.ts, .body = body }).holds(n, x)) try b.say(owner, .panics, .{ .place = block.origin.place, .token = b.operation(block.origin) }, switch (x.message) {
                     .bounds => "index out of bounds",
                     .overflow => |op| try std.fmt.allocPrint(b.a, "overflow of {t}, where checked", .{op}),
                     .overflow_neg => "overflow of neg, where checked",
