@@ -364,3 +364,33 @@ test "native MFunc schedules a bit field across an add only with a live source" 
         try t.expectEqual(mir.Op.expand, m.get(0).op);
     }
 }
+
+test "DSE split overwrite emits the same words as writing fresh storage" {
+    const a = std.testing.allocator;
+    var reference: std.ArrayList(u32) = .empty;
+    defer reference.deinit(a);
+    for ([_]bool{ false, true }) |fill| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "fresh", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const x = try b.param(1);
+        if (fill) try b.store64(p, try b.constU64(0), 0);
+        try b.store32(p, x, 0);
+        try b.store32(p, x, 4);
+        try b.ret(x);
+        const id = try module.addFunction(a, try b.finish());
+        const f = &module.functions.items[id];
+        const changed = @import("../../ir/opt/dse.zig").run(f, .{ .words = &.{}, .bit_len = 0 }, &.{});
+        try std.testing.expectEqual(fill, changed);
+        var out = try compileModule(a, &module, .native, .native());
+        defer out.deinit(a);
+        if (fill) {
+            try std.testing.expectEqualSlices(u32, reference.items, out.words.items);
+        } else {
+            try reference.appendSlice(a, out.words.items);
+        }
+    }
+}
