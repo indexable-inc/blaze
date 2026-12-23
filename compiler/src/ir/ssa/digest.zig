@@ -50,14 +50,20 @@ pub fn add(h: anytype, x: anytype) void {
             if (s.layout == .@"packed") return add(h, @as(s.backing_integer.?, @bitCast(x)));
             // Room to grow says nothing.
             if (@hasField(V, "items") and @hasField(V, "capacity")) return add(h, x.items);
-            if (V == @FieldType(ssa.Function, "insts")) {
-                const columns = x.slice();
-                add(h, x.len);
-                inline for (comptime std.enums.values(std.meta.FieldEnum(ssa.Inst))) |field| add(h, @as([]const @FieldType(ssa.Inst, @tagName(field)), columns.items(field)));
-                return;
-            }
+            if (V == Instructions) return instructions(h, x);
             inline for (comptime std.meta.fieldNames(V)) |name| add(h, @field(x, name));
         },
         else => @compileError("no digest of " ++ @typeName(V)),
+    }
+}
+
+const Instructions = @FieldType(ssa.Function, "insts");
+
+fn instructions(h: anytype, x: Instructions) void {
+    const columns = x.slice();
+    add(h, x.len);
+    inline for (comptime std.enums.values(std.meta.FieldEnum(ssa.Inst))) |field| {
+        const T = @FieldType(ssa.Inst, @tagName(field));
+        add(h, @as([]const T, columns.items(field)));
     }
 }
