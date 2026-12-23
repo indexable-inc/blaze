@@ -786,8 +786,9 @@ fn spawnLinux(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *
     const at: ?[*:0]const u8 = if (home) |p| try a.dupeSentinel(u8, p, 0) else null;
     // The child knows its number, and then writes it over this one.
     const unknown = std.math.maxInt(u32);
-    const program = try a.dupe(Filter, try filter(a, unknown, may.net, starts));
-    const asks = try rules.asking(a, program);
+    const whole = try filter(a, unknown, may.net, starts);
+    const asks = try rules.asking(a, whole);
+    const program = try rules.refusing(a, whole);
     // The child allocates nothing.
     const environ = try env.createPosixBlock(a, .{});
 
@@ -878,8 +879,8 @@ fn become(report: linux.fd_t, hand: linux.fd_t, input: c_int, output: c_int, err
         if (f.code == Filter.equal and f.value == unknown) f.value = pid;
     }
     const Program = extern struct { len: u16, filter: [*]const Filter };
-    // The first only asks, and lets this process hand the listener on. The stricter answer of the two counts. Who holds
-    // the listener could answer its own questions: it closes with the start of the program.
+    // The first only asks, and lets this process hand the listener on. The second only refuses.
+    // Who holds the listener could answer its own questions: it closes with the start of the program.
     const new_listener = 1 << 3;
     const listener = r.check(.filter, linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, new_listener, &Program{ .len = @intCast(asks.len), .filter = asks.ptr }));
     _ = r.check(.filter, answers.sendFile(hand, @intCast(listener)));
@@ -899,6 +900,7 @@ test "rust.check the filter of a confined program answers each call" {
     const ask = Filter.ask.value;
     const unknown = Filter.refuse(.NOTTY).value;
     const asks = try rules.asking(arena.allocator(), program);
+    const rest = try rules.refusing(arena.allocator(), program);
     for ([_]struct { linux.SYS, [2]u64, u32 }{
         .{ .read, .{ 0, 0 }, allow },
         .{ .socket, .{ 2, 1 }, refused },
@@ -947,6 +949,8 @@ test "rust.check the filter of a confined program answers each call" {
         };
         // What the first filter hands on is what the whole one asks.
         try t.expectEqual(if (row[2] == ask) ask else allow, try rules.judge(asks, data));
+        // Where two filters ask, the kernel takes the one without a listener.
+        try t.expectEqual(if (row[2] == ask) allow else row[2], try rules.judge(rest, data));
     }
     const host = try filter(arena.allocator(), 77, false, .host);
     var query: [16]u32 = @splat(0);

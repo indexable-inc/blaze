@@ -144,6 +144,15 @@ pub fn asking(a: A, program: []const Filter) ![]const Filter {
     };
     return out;
 }
+/// The rest of `program` for the second filter. Where both ask, the kernel takes the newer one, which nobody listens to,
+/// and the call fails. So only the first one asks, and an answer to ask counts more than one to allow.
+pub fn refusing(a: A, program: []const Filter) ![]Filter {
+    const out = try a.dupe(Filter, program);
+    for (out) |*f| if (f.code == Filter.end and f.value == Filter.ask.value) {
+        f.* = .allow;
+    };
+    return out;
+}
 /// What the kernel answers to a call with these words of `seccomp_data`.
 pub fn judge(program: []const Filter, data: [16]u32) error{InvalidFilter}!u32 {
     var word: u32 = 0;
