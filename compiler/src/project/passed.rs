@@ -236,3 +236,47 @@ use std::sync::{Barrier, Condvar, Mutex, mpsc};
     thread::park_timeout(Duration::from_secs(3600));
     assert_eq!(start.elapsed().as_secs(), 0);
 }
+fn print_race(name: &str) {
+    assert_eq!(SystemTime::now(), UNIX_EPOCH + START);
+    let order = Mutex::new(String::new());
+    let turns = AtomicU32::new(0);
+    thread::scope(|s| {
+        for id in ['a', 'b', 'c', 'd'] {
+            let order = &order;
+            let turns = &turns;
+            s.spawn(move || for _ in 0..8 {
+                turns.fetch_add(1, Ordering::Relaxed);
+                println!("{name} {id}{}", DuringPrint(turns));
+                thread::yield_now();
+                order.lock().unwrap().push(id);
+                eprintln!("{name} {id}");
+            });
+        }
+    });
+    assert!(!fs::exists(format!("race-{name}-{}", order.into_inner().unwrap())).unwrap());
+}
+#[test] fn t_print_one() { print_race("one"); }
+#[test] fn t_print_two() { print_race("two"); }
+#[test] fn t_print_three() { print_race("three"); }
+
+// Both capture and stdout hold their guards across user formatting.
+struct DuringPrint<'a>(&'a AtomicU32);
+impl std::fmt::Display for DuringPrint<'_> {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let turn = self.0.load(Ordering::Relaxed);
+        thread::yield_now();
+        assert_eq!(self.0.load(Ordering::Relaxed), turn);
+        Ok(())
+    }
+}
+
+#[test] fn t_downgrade() {
+    let lock = std::sync::RwLock::new(7);
+    thread::scope(|s| {
+        let writer = lock.write().unwrap();
+        let reader = s.spawn(|| *lock.read().unwrap());
+        thread::sleep(Duration::from_secs(1));
+        let guard = std::sync::RwLockWriteGuard::downgrade(writer);
+        assert_eq!(reader.join().unwrap(), *guard);
+    });
+}

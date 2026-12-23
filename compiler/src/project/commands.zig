@@ -1749,12 +1749,40 @@ const Trial = struct {
         try std.testing.expectEqual(0, made.status);
         return made;
     }
-    fn winner(t: *Trial, made: Made) !S {
+    fn outcomes(t: *Trial, made: Made, prefix: S, count: usize) !S {
         const p = (try passed.plan(t.a, std.testing.io, made.programs[0], &.{}, &try confined.environment(t.a), false, made.dir)).?;
+        var orders: std.ArrayList(S) = .empty;
         for (p.record.passed) |pass| for (pass.inputs) |q| {
-            if (std.mem.startsWith(u8, q.given, "winner-")) return q.given;
+            if (std.mem.startsWith(u8, q.given, prefix)) try orders.append(t.a, q.given);
         };
-        return error.MissingWinner;
+        try std.testing.expectEqual(count, orders.items.len);
+        std.mem.sort(S, orders.items, {}, struct {
+            fn less(_: void, x: S, y: S) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+        return std.mem.join(t.a, " ", orders.items);
+    }
+    fn printing(t: *Trial, made: Made) !void {
+        const io = std.testing.io;
+        const file = made.programs[0];
+        const captured = try t.outcomes(made, "race-", 3);
+        // The CLI disables learning with harness flags. Read these runs' file
+        // questions too, to compare each world's order independently of output.
+        for (0..18) |i| {
+            const folder = try passed.room(t.a, io, file);
+            defer Io.Dir.cwd().deleteTree(io, folder) catch unreachable;
+            const p = (try passed.plan(t.a, io, file, &.{"t_print_"}, &try confined.environment(t.a), true, made.dir)).?;
+            try passed.tell(t.a, io, file, p, folder, &.{});
+            const args: []const S = switch (i) {
+                0 => &.{ "t_print_", "--test-threads=1" },
+                1 => &.{ "t_print_", "--test-threads=1", "--nocapture" },
+                else => &.{ "t_print_", "--test-threads=3", "--nocapture" },
+            };
+            try std.testing.expectEqual(0, try confined.run(t.a, io, .{ .package = made.dir, .test_of = made.started, .told = folder, .quiet = true }, file, args));
+            try passed.learn(t.a, io, file, &p, folder);
+            try std.testing.expectEqualStrings(captured, try t.outcomes(made, "race-", 3));
+        }
     }
     fn deadlock(t: *Trial, made: Made) !void {
         const io = std.testing.io;
@@ -1816,7 +1844,7 @@ test "rust.check tests run again only when something they can reach changed, and
     const Step = struct { edits: []const [2]S, runs: S, fails: S = "" };
     for ([_]Step{
         .{ .edits = &.{}, .runs = "g_one g_two t_add t_caller t_canonical t_dir t_file t_missing t_temp t_clock t_const t_count t_dyn t_env_set t_env_view t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word " ++
-            "t_barrier t_channel t_condvar t_counter t_deadlines t_join t_order t_timeout t_notify_timeout t_park_token t_spin" },
+            "t_barrier t_channel t_condvar t_counter t_deadlines t_join t_order t_timeout t_notify_timeout t_park_token t_spin t_downgrade t_print_one t_print_two t_print_three" },
         .{ .edits = &.{
             .{ "a + b", "a - b" },                     .{ "\"word\" }", "\"ward\" }" }, .{ "[1, 2, 3, 4]", "[1, 2, 3, 5]" }, .{ "\"cd\"", "\"ce\"" },
             .{ "self.0 * self.0", "self.0 + self.0" }, .{ ".max()", ".min()" },         .{ "K: i32 = 7", "K: i32 = 8" },     .{ "x > 2", "x > 3" },
@@ -1842,12 +1870,13 @@ test "rust.check tests run again only when something they can reach changed, and
         // One that failed runs until it passes, and one that passed does not.
         try trial.runs(made, &.{ always, step.fails });
         const first = try dir.readFileAlloc(t.io, "app/one", a, .limited(4096));
-        const winner = try trial.winner(made);
+        const winner = try trial.outcomes(made, "winner-", 1);
         // All of them say the same.
         try t.expectEqual(status, try runMade(a, t.io, made, .{ .rerun = true, .quiet = true }, &.{}, &out.writer));
         try trial.runs(made, &.{ always, step.fails });
-        try t.expectEqualStrings(winner, try trial.winner(made));
+        try t.expectEqualStrings(winner, try trial.outcomes(made, "winner-", 1));
         if (number != 0) continue;
+        try trial.printing(made);
         try trial.deadlock(made);
         try t.expectEqualStrings(first, try dir.readFileAlloc(t.io, "app/one", a, .limited(4096)));
         const second = try dir.readFileAlloc(t.io, "app/two", a, .limited(4096));
