@@ -290,7 +290,7 @@ pub const Reuse = struct {
     fn world(r: *const Reuse, key: Key) A.Error!Key {
         const db = r.db;
         var h = std.crypto.hash.Blake3.init(.{});
-        h.update(&.{version});
+        h.update(&.{ version, @intFromBool(db.obligations) });
         h.update(&key);
         for (std.enums.values(@import("types/query.zig").LangItem)) |item| h.update(std.mem.asBytes(&if (db.langs.get(item)) |d| r.facts.name(d) else @as(u128, 0)));
         for (db.crates[r.facts.crates..]) |c| {

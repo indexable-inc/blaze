@@ -377,6 +377,19 @@ test "rust.world an edit makes again what reads it, and nothing else" {
         try t.expectEqual(case[2], again.made);
         try t.expectEqualStrings(first.text, (try Run.of(a, src, again.left)).text);
     }
+    // A body that is at fault itself is read again each time, and no other one.
+    const wrong = try std.mem.concat(a, u8, &.{ src, "nothing!{}\nfn lost() -> Absent { loop {} }\n" });
+    const before: Run = try .of(a, wrong, &.{});
+    try t.expectEqual([3]usize{ 0, 1, 0 }, (try Run.of(a, wrong, before.left)).made);
+    const now = try std.mem.replaceOwned(u8, a, wrong, "let b = a; b", "let b = 1; b");
+    const again: Run = try .of(a, now, before.left);
+    try t.expectEqualStrings((try Run.of(a, now, null)).text, again.text);
+    try t.expectEqual([3]usize{ 1, 2, 0 }, again.made);
+    // What a type owes is an answer like any other.
+    const owing = try std.mem.concat(a, u8, &.{ src, "#[blaze::linear] struct Owed(i32);\nfn end(o: Owed) -> i32 { let Owed(n) = o; n }\nfn pass(o: Owed) -> i32 { end(o) }\n" });
+    const due: Run = try .of(a, owing, &.{});
+    try t.expectEqual([3]usize{ 0, 0, 0 }, (try Run.of(a, owing, due.left)).made);
+    try t.expectEqual([3]usize{ 1, 1, 0 }, (try Run.of(a, try std.mem.replaceOwned(u8, a, owing, "let b = a; b", "let b = 1; b"), due.left)).made);
 }
 
 // `BLAZE_SECONDS` and `BLAZE_SEED` make it longer or another one.

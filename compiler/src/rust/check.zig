@@ -467,12 +467,11 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     } else if (all.items.len == 0 and (past == null or past.?.also == null)) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean };
     const refused = try a.alloc(std.atomic.Value(bool), db.crates.len);
     @memset(refused, .init(false));
-    // What is missing in a crate that is not open could be the reason for anything, and linear types ask in an order of
-    // their own.
+    // What is missing in a crate that is not open could be the reason for anything.
     const all_open = for (states) |state| {
         if (!state.open) break false;
     } else true;
-    const keeping = past != null and !db.obligations and (all_open or past.?.also != null);
+    const keeping = past != null and (all_open or past.?.also != null);
     db.replays = keeping or edit != null;
     defer db.replays = false;
     const lanes = try a.alloc(Lane, team.size());

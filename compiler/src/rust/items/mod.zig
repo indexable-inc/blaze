@@ -240,8 +240,7 @@ pub fn Database(comptime Names: type) type {
             const Q = @This();
             const keeps_worker: Keeps = .{
                 // `Queue` in `mono/mod.zig` names those of `evaluator`.
-                .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent" },
-                .unkept = &.{"holding"},
+                .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent", "holding" },
                 .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_scratch", "cycles", "reads", "trail", "heard", "why" },
             };
             comptime {

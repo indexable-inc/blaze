@@ -91,6 +91,14 @@ const program = prelude ++
     \\
 ;
 
+// The graph has tuples that the source does not name, and an array of them can lie in no other body.
+test "rust.reuse checked arithmetic owes nothing beside a linear type" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r: Run = try .of(arena.allocator(), program ++ "#[blaze::linear] struct Token(i32); fn less(n: usize) -> usize { n - 1 }\n", null);
+    try std.testing.expect(std.mem.indexOf(u8, r.report, "GapLinearType") == null);
+}
+
 test "rust.reuse an edit checks the bodies that read what it changed" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -352,6 +360,10 @@ pub const pieces = [_][]const S{
     &.{ "impl Assoc for Square { type Out = i32; fn out(&self) -> i32 { self.side } }", "impl Assoc for Square { type Out = bool; fn out(&self) -> bool { true } }", "impl Assoc for Square { type Out = Square; fn out(&self) -> Self::Out { Square { side: 2 } } }" },
     &.{ "fn uses(s: &Square) -> i32 { s.out() }", "fn uses<T: Assoc<Out = i32>>(t: &T) -> i32 { t.out() }", "fn uses<T: Assoc>(t: &T) -> T::Out { t.out() }" },
     &.{ "fn calls(s: &Square) -> i32 { uses(s) }", "fn calls(s: &Square) -> i32 { let v = uses(s); v }", "" },
+    &.{ "struct Token(i32);", "#[blaze::linear] struct Token(i32);", "#[blaze::must_handle] struct Token(i32);", "#[blaze::linear] struct Token(Square);" },
+    &.{ "struct Holds { t: Token, n: i32 }", "struct Holds { t: Wide<Token>, n: i32 }", "struct Holds { t: i32, n: i32 }", "#[blaze::linear] struct Holds { t: i32, n: i32 }" },
+    &.{ "fn end(t: Token) -> i32 { let Token(n) = t; 1 }", "#[blaze::consumes] fn end(t: Token) -> i32 { 1 }", "fn end(t: Token) -> i32 { 1 }" },
+    &.{ "fn given(h: Holds) -> i32 { h.n }", "fn given(h: Holds) -> i32 { let Holds { t, n } = h; end(t); n }", "fn given(h: (Holds, i32)) -> i32 { h.1 }", "fn given(h: Holds) -> Holds { h }" },
 };
 
 const Edit = enum { form, remove, move, comment };
