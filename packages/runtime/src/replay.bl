@@ -1,0 +1,209 @@
+//! Local answer streams. A provider is present only while recording. Moving a
+//! recording to another task moves its storage, with no serialization or file.
+//! The stream covers only calls through this wrapper. A returned error from
+//! the provider is an answer too. A mismatch poisons the rest of the run.
+
+use core::{any::Any, fmt::Debug};
+use blaze_own::{Box, SharedAlloc, Vec};
+use crate::own::{AnySecret, none};
+
+type Heap = SharedAlloc<'static>;
+
+/// A call to a method returning Result<R, E>. Inspect with Event::values.
+struct Answer<Q, R> {
+    question: Q,
+    result: R,
+}
+
+trait Erased: Send + Sync {
+    fn question(&self) -> &dyn Debug;
+    fn values(&self) -> &dyn Any;
+}
+
+impl<Q: Debug + Send + Sync + 'static, R: Send + Sync + 'static> Erased for Answer<Q, R> {
+    fn question(&self) -> &dyn Debug { &self.question }
+    fn values(&self) -> &dyn Any { self }
+}
+
+pub struct Event {
+    pub method: &'static str,
+    data: Box<dyn Erased, Heap>,
+}
+
+impl Event {
+    pub fn question(&self) -> &dyn Debug { self.data.question() }
+
+    /// R is the complete result, including the provider's error type.
+    pub fn values<Q: 'static, R: 'static>(&self) -> Option<(&Q, &R)> {
+        let row = self.data.values().downcast_ref::<Answer<Q, R>>()?;
+        Some((&row.question, &row.result))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Different { at: usize },
+    Storage { at: usize },
+}
+
+/// Both questions at the first difference. None denotes the end of a run.
+#[derive(Debug)]
+pub struct Difference<'a> {
+    pub at: usize,
+    pub recorded: Option<(&'static str, &'a dyn Debug)>,
+    pub asked: Option<(&'static str, &'a dyn Debug)>,
+}
+
+pub struct Recording {
+    events: Vec<Event, Heap>,
+    failed: Option<Stop>,
+    asked: Option<Event>,
+    incomplete: bool,
+}
+
+impl Recording {
+    pub fn events(&self) -> &[Event] { self.events.as_slice() }
+    pub fn at(&self, n: usize) -> Option<&Event> { self.events().get(n) }
+    pub fn stopped(&self) -> Option<Stop> { self.failed }
+
+    pub fn difference(&self) -> Option<Difference<'_>> {
+        let Stop::Different { at } = self.failed? else { return None };
+        Some(Difference {
+            at,
+            recorded: self.at(at).map(|e| (e.method, e.question())),
+            asked: self.asked.as_ref().map(|e| (e.method, e.question())),
+        })
+    }
+
+    /// Reuse the same recording even after a divergent edit. An incomplete
+    /// capture cannot be used as a shorter, apparently successful run.
+    pub fn play<T, V>(mut self, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
+        if !self.incomplete {
+            self.failed = None;
+            self.asked = None;
+        }
+        let mut boundary = Boundary { provider: None, recording: self, next: 0 };
+        let value = body(&mut boundary);
+        let mut recording = boundary.recording;
+        if recording.failed.is_none() && boundary.next != recording.events.len() {
+            recording.failed = Some(Stop::Different { at: boundary.next });
+        }
+        Run { value: recording.failed.map_or(Ok(value), Err), recording }
+    }
+}
+
+pub struct Run<V> {
+    pub value: Result<V, Stop>,
+    pub recording: Recording,
+}
+
+/// Use #[blaze::intercept(Boundary)] on the provider trait. Each method
+/// returns Result<R, E> where E can report Stop. Owned Copy values keep
+/// subsequent provider mutations from changing earlier answers.
+pub struct Boundary<T> {
+    provider: Option<T>,
+    recording: Recording,
+    next: usize,
+}
+
+pub fn record<T, V>(alloc: Heap, provider: T, body: impl FnOnce(&mut Boundary<T>) -> V) -> Run<V> {
+    let recording = Recording {
+        events: Vec::new_in(alloc),
+        failed: None,
+        asked: None,
+        incomplete: false,
+    };
+    let mut boundary = Boundary { provider: Some(provider), recording, next: 0 };
+    let value = body(&mut boundary);
+    let recording = boundary.recording;
+    Run { value: recording.failed.map_or(Ok(value), Err), recording }
+}
+
+impl<T> Boundary<T> {
+    pub fn intercept<Q, R, E>(
+        &mut self,
+        method: &'static str,
+        question: Q,
+        ask: impl FnOnce(&mut T, Q) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        Q: Copy + Eq + Debug + Send + Sync + 'static,
+        R: Copy + Send + Sync + 'static,
+        E: Copy + Send + Sync + From<Stop> + 'static,
+    {
+        let () = const { assert!(none::<Q, AnySecret>()) };
+        let () = const { assert!(none::<Result<R, E>, AnySecret>()) };
+        let log = &mut self.recording;
+        if let Some(stop) = log.failed { return Err(stop.into()) }
+        let alloc = *log.events.allocator();
+        let at = self.next;
+        if let Some(provider) = self.provider.as_mut() {
+            let result = ask(provider, question);
+            if let Ok(row) = Box::try_new_in(Answer { question, result }, alloc) {
+                if log.events.try_push(Event { method, data: row }).is_ok() {
+                    self.next += 1;
+                    return result;
+                }
+            }
+            log.incomplete = true;
+            log.failed = Some(Stop::Storage { at });
+            return Err(Stop::Storage { at }.into());
+        }
+        if let Some(event) = log.at(at) {
+            if event.method == method {
+                if let Some((expected, answer)) = event.values::<Q, Result<R, E>>() {
+                    if *expected == question {
+                        self.next += 1;
+                        return *answer;
+                    }
+                }
+            }
+        }
+        let stop = match Box::try_new_in(Answer { question, result: () }, alloc) {
+            Ok(row) => {
+                log.asked = Some(Event { method, data: row });
+                Stop::Different { at }
+            }
+            Err(_) => Stop::Storage { at },
+        };
+        log.failed = Some(stop);
+        Err(stop.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Boundary, Stop, record};
+
+    struct Source(u32);
+
+    fn draw(source: &mut Boundary<Source>, limit: u32) -> Result<u32, Stop> {
+        source.intercept("Source::draw", (limit,), |s, (n,)| {
+            s.0 = s.0.wrapping_add(1);
+            Ok(s.0.min(n))
+        })
+    }
+
+    #[test]
+    fn answers_survive_a_divergent_edit() {
+        let run = record(blaze_own::testing::heap().shared(), Source(5), |s| {
+            (draw(s, 9), draw(s, 9))
+        });
+        assert_eq!(run.value, Ok((Ok(6), Ok(7))));
+        let changed = run.recording.play(|s| {
+            assert_eq!(draw(s, 9), Ok(6));
+            assert_eq!(draw(s, 8), Err(Stop::Different { at: 1 }));
+            assert_eq!(draw(s, 9), Err(Stop::Different { at: 1 }));
+        });
+        let diff = changed.recording.difference().unwrap();
+        assert_eq!(diff.at, 1);
+        assert_eq!(format!("{:?}", diff.recorded.unwrap().1), "(9,)");
+        assert_eq!(format!("{:?}", diff.asked.unwrap().1), "(8,)");
+        let short = changed.recording.play(|s| draw(s, 9));
+        assert_eq!(short.value, Err(Stop::Different { at: 1 }));
+        let again = short.recording.play(|s| (draw(s, 9), draw(s, 9)));
+        assert_eq!(again.value, run.value);
+        let extra = again.recording.play(|s| (draw(s, 9), draw(s, 9), draw(s, 9)));
+        assert_eq!(extra.value, Err(Stop::Different { at: 2 }));
+    }
+}
