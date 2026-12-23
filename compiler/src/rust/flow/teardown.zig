@@ -11,7 +11,6 @@ const ty = @import("../types/ty.zig");
 const Ty = ty.Ty;
 const Def = ids.Def;
 const A = std.mem.Allocator;
-const Shapes = @import("check/shapes.zig").Shapes;
 
 /// How one binding type provides the context of one value type.
 const Way = struct { callee: Ty, context: Ty, by: ?g.BorrowKind, deref: bool };
@@ -27,8 +26,6 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
     var out: Ways = .empty;
     const tr = q.lang(.drop_with) orelse return out;
     var method: ?Def = null;
-    // Only `local` and `place` read the body.
-    var shapes: Shapes = .{ .a = a, .ts = ts, .b = undefined };
     var it = behavior.iterator();
     while (it.next()) |entry| {
         const value = entry.key_ptr.*;
@@ -65,16 +62,6 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                 // An erased context matches `&'static C`, which no binding is known to hold.
                 const wanted = ts.get(ts.items(header.args)[1].term());
                 if (wanted == .ref and ts.tag(wanted.ref.region) == .re_static) continue;
-                // The body's types carry no regions, so nothing here could
-                // compare a loan of the value with one of its context.
-                const inner = if (ts.tag(way.context) == .ref) ts.get(way.context).ref.ty else way.context;
-                if (try shapes.holds(value) or try shapes.holds(inner)) return error.GapTeardownBrand;
-                for (try q.predicates(chosen.def)) |p| if (ts.tag(p) == .outlives_region) return error.GapTeardownBrand;
-                for (ts.items(header.args), 0..) |arg, i| {
-                    var t = arg.term();
-                    if (i == 1 and ts.tag(t) == .ref) t = ts.get(t).ref.ty;
-                    if (ts.flags(t).has_region) return error.GapTeardownBrand;
-                }
                 if (behavior.get(value) != .move) return error.GapTeardownGlue;
                 if (method == null) {
                     const items = (try q.trait(tr)).items;

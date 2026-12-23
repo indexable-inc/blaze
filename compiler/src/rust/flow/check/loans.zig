@@ -633,18 +633,13 @@ fn Analysis(comptime Q: type) type {
                     if (v.target) |to| try s.edge(to);
                 },
                 .drop => |v| {
-                    if (v.with) |w| {
-                        try s.touch(v.place, .move);
-                        // Neither side holds a loan: `teardown.zig` refuses the rest.
-                        if (w == .call) try s.touch(w.call.context, if (w.call.by) |kind| (if (kind == .mutable) .exclusive else .shared) else .read);
-                    } else {
-                        const at = try s.path(v.place);
-                        const derefs_any = s.derefs(v.place);
-                        if (derefs_any) try s.event(v.place, .use);
-                        const ev = try s.append(v.place, .drop, at);
-                        ev.owned = !derefs_any;
-                        ev.replaced = v.place.path.len != 0 or s.assigned(v.place, v.target);
-                    }
+                    std.debug.assert(v.with == null);
+                    const at = try s.path(v.place);
+                    const derefs_any = s.derefs(v.place);
+                    if (derefs_any) try s.event(v.place, .use);
+                    const ev = try s.append(v.place, .drop, at);
+                    ev.owned = !derefs_any;
+                    ev.replaced = v.place.path.len != 0 or s.assigned(v.place, v.target);
                     try s.edge(v.target);
                     try s.unwind(v.unwind);
                 },
@@ -762,10 +757,24 @@ fn Analysis(comptime Q: type) type {
         /// The constraint that let `from` into `to`.
         fn blame(s: *S, code: @FieldType(Fault, "code"), from: Node, to: Node) !void {
             if (s.fault != null or s.c.vague and code != .thread_borrow) return;
-            if (try s.proven(from, to)) |link| s.fault = .{ .code = code, .origin = s.places.items[link] };
+            var end_names: IdMap(Origin, ids.Symbol) = .empty;
+            if (code == .lifetime and s.b.owing < s.b.locals.len) {
+                for (s.b.blocks) |block| {
+                    if (block.terminator != .call) continue;
+                    const c = block.terminator.call;
+                    if (@backingInt(c.dest.local) < s.b.owing) continue;
+                    const value = s.b.operands[c.args.start].move;
+                    try end_names.put(s.a, block.origin, s.b.locals[@backingInt(value.local)].name);
+                }
+            }
+            if (try s.proven(from, to, &end_names)) |link| {
+                const origin = s.places.items[link];
+                s.fault = .{ .code = code, .origin = origin, .through = end_names.get(origin) orelse .empty };
+            }
         }
-        /// The last link of a way from one node to another that needs no guess.
-        fn proven(s: *S, from: Node, to: Node) !?u32 {
+        /// Prefer the implicit call on the path over the final link back
+        /// into a signature. Its origin names the value being ended.
+        fn proven(s: *S, from: Node, to: Node, end_names: *const IdMap(Origin, ids.Symbol)) !?u32 {
             if (s.came.len == 0) {
                 s.came = try s.a.alloc(u32, s.sized);
                 @memset(s.came, none);
@@ -784,7 +793,8 @@ fn Analysis(comptime Q: type) type {
                 while (next != none) : (next = s.flows.items[next].next) {
                     const m = s.flows.items[next].to;
                     if (m == from or s.came[m] != none or s.flows.items[next].guess) continue;
-                    s.came[m] = next;
+                    const prior = s.came[n];
+                    s.came[m] = if (prior != none and end_names.contains(s.places.items[prior])) prior else next;
                     try s.walk.append(s.a, m);
                 }
             }
@@ -1805,6 +1815,9 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .at = b.blocks[0].origin,
     };
     s.c.table.erased = true;
+    // The synthetic call has no body-check debts to force this pass.
+    // Even without a visible region its impl can require `A: 'static`.
+    if (b.owing < b.locals.len) return s.run();
     // Without a region nothing can fail.
     if (facts.paid == null) for (b.locals) |l| {
         if (!try s.c.quiet(l.ty)) break;

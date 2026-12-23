@@ -134,8 +134,8 @@ uses `(opaque "why")` for statements, loops, matches, assignments, `return`,
   linear field finds its own context. An array, an enum, a struct with a `Drop`
   and a struct marked linear without a `drop_with` impl do not: they stay
   `linear_drop`.
-- A teardown is refused when the value or its context holds a loan
-  (`GapTeardownBrand`) or when the value also has drop glue (`GapTeardownGlue`).
+- A teardown borrows and checks lifetimes like a written call to the trait method.
+  A value with its own drop glue is still refused (`GapTeardownGlue`).
 
 ## Limits of loops over members
 
