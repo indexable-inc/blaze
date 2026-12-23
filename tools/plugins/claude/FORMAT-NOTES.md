@@ -12,10 +12,10 @@ reader can check the plugin against them. Pages: [plugins](https://code.claude.c
 [tools reference](https://code.claude.com/docs/en/tools-reference),
 [skills](https://code.claude.com/docs/en/skills).
 
-## The plugin root is `plugins/`, not `plugins/claude/`
+## The plugin root is `tools/plugins/`, not `tools/plugins/claude/`
 
 The hooks run `blaze agents hook claude` from `PATH` (crates/blaze-cargo/src/cli/agents.rs), so
-the plugin carries no script of its own; the root stays `plugins/` so the marketplace entry and
+the plugin carries no script of its own; the root stays `tools/plugins/` so the marketplace entry and
 the manifest keep their paths:
 
 > Every other marketplace plugin: Claude Code copies the plugin into
@@ -23,10 +23,10 @@ the manifest keep their paths:
 > plugin directory aren't copied, so when a script inside a copied plugin reads a path above the
 > plugin root, such as `../shared`, it doesn't find them (loading)
 
-So the manifest is `plugins/.claude-plugin/plugin.json`, and it points at the hook file and the
-commands under `plugins/claude/`.
+So the manifest is `tools/plugins/.claude-plugin/plugin.json`, and it points at the hook file and the
+commands under `tools/plugins/claude/`.
 
-## Manifest: `plugins/.claude-plugin/plugin.json`
+## Manifest: `tools/plugins/.claude-plugin/plugin.json`
 
 > Save the manifest at `.claude-plugin/plugin.json` under the plugin root. Put every other plugin
 > file at the plugin root, not inside `.claude-plugin/`. That includes `skills/`, `commands/`,
@@ -48,7 +48,7 @@ commands under `plugins/claude/`.
 The name `blaze` is not reserved: the reserved ones start with `claude-`, `anthropic-`, ... or
 "Has `claude`, `anthropic`, or `anthropics` as a whole word" (plugins-reference, `name`).
 
-## Hooks: `plugins/claude/hooks/hooks.json`
+## Hooks: `tools/plugins/claude/hooks/hooks.json`
 
 > A hooks file wraps the event map in a top-level `"hooks"` key, the shape `hooks/hooks.json`
 > uses. A file that contains only the event map, without that wrapper, fails to load.
@@ -156,7 +156,7 @@ hook says "still running in the daemon" itself (the daemon answers the request a
 and leaves the check running, and the 10 s margin to the 30 s timeout covers starting blaze and
 the daemon, so Claude Code never cancels the hook and discards what it would have said.
 
-## Commands: `plugins/claude/commands/*.md`
+## Commands: `tools/plugins/claude/commands/*.md`
 
 > Save a command at `commands/<file>.md` and it becomes `/<plugin>:<file>`. ... Command files
 > take the same frontmatter as skills. (components)

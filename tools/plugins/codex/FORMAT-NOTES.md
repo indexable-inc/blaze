@@ -77,7 +77,7 @@ The core's 8,000-character budget per kind stays under it.
 > timeout is in seconds. If timeout is omitted, Codex uses 600 seconds for most hooks.
 
 The handler sets 30, over the adapter's 20 s deadline, for the reasons in
-plugins/claude/FORMAT-NOTES.md ("The timeout").
+tools/plugins/claude/FORMAT-NOTES.md ("The timeout").
 
 > Commands run with the session cwd as their working directory.
 
