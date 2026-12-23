@@ -30,6 +30,10 @@ const Machine = struct {
             return error.UnknownFunction;
         }
         const f = &s.m.functions.items[@intCast(id & ~@as(u64, code))];
+        // Multiword calls pass the caller's result slot before the parameters.
+        // Only a normal return writes it, never an unwind.
+        const parts = f.ret_type.parts();
+        const params = args[@intFromBool(parts != 0)..];
         const v = try s.a.alloc(u64, f.insts.len);
         var from: ssa.BlockId = 0;
         var at: ssa.BlockId = 0;
@@ -53,7 +57,7 @@ const Machine = struct {
                 switch (x.op) {
                     .block, .nop, .phi => {},
                     .const_u64 => v[i] = x.constVal(),
-                    .param => v[i] = args[x.aux],
+                    .param => v[i] = params[x.aux],
                     .fn_ptr => v[i] = code | @as(u64, x.aux),
                     .extern_addr => v[i] = foreign | @as(u64, x.lhs),
                     .copy, .reinterpret => v[i] = l,
@@ -94,7 +98,14 @@ const Machine = struct {
                     .caught => v[i] = s.object,
                     .jump => next = x.aux,
                     .branch => next = if (l != 0) x.rhs else x.aux,
-                    .ret => return l,
+                    .ret => {
+                        if (parts == 0) return l;
+                        for (0..parts) |word| {
+                            const offset: u32 = @intCast(word * @sizeOf(u64));
+                            at8(u64, args[0], offset).* = at8(u64, l, offset).*;
+                        }
+                        return args[0];
+                    },
                     .trap => return error.Trapped,
                     else => {
                         std.debug.print("unknown instruction {t}\n", .{x.op});
