@@ -66,13 +66,14 @@ pub const Effects = struct {
         return slot.value_ptr.*;
     }
 
-    /// The function that ends a `t`. Null when nothing is owed.
-    pub fn ending(e: *Effects, scratch: A, t: T, env: T, end: glue.End) !?u32 {
+    /// How a `t` ends. A type parameter does not say what its destructor does.
+    pub const Ending = union(enum) { nothing, unknown, node: u32 };
+    pub fn ending(e: *Effects, scratch: A, t: T, env: T, end: glue.End) !Ending {
         var table = types.infer.Table.codegen(scratch, e.ts);
         defer table.deinit();
         var solver = Solver.init(e.q, &table, e.cache, env);
-        if (!try types.select.needsDrop(&solver, t)) return null;
-        return try e.node(try glue.item(e.ts, e.q, t, end), env);
+        const owed = types.select.needsDrop(&solver, t) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unknown;
+        return if (owed) .{ .node = try e.node(try glue.item(e.ts, e.q, t, end), env) } else .nothing;
     }
 
     /// What is known of the type parameters of `d`.
@@ -216,6 +217,14 @@ const One = struct {
         return o.function(o.e.ts.get(try o.instance(t, T.no_args)).fn_def);
     }
 
+    fn ended(o: *One, t: T, how: glue.End) !void {
+        switch (try o.e.ending(o.a, t, o.env, how)) {
+            .nothing => {},
+            .unknown => o.unknown(),
+            .node => |n| try o.e.edges.append(o.e.a, n),
+        }
+    }
+
     fn function(o: *One, f: Item) anyerror!void {
         const q = o.e.q;
         if (f.def.isMade()) return o.unknown();
@@ -271,7 +280,7 @@ const One = struct {
                     try o.edge(x.def, x.args);
                     // This call has the closure, and one that only borrows it leaves it to be ended here.
                     if (lang == .fn_once and (try q.callable(x.def)).kind != .fn_once)
-                        if (try o.e.ending(o.a, self, o.env, .whole)) |n| try o.e.edges.append(o.e.a, n);
+                        try o.ended(self, .whole);
                 },
                 else => o.unknown(),
             },
@@ -338,7 +347,7 @@ const One = struct {
             },
             .drop => |x| {
                 const t = try o.instance(try g.placeType(ts, body.locals, body.projections, x.place), args);
-                if (try o.e.ending(o.a, t, o.env, if (x.shell) .shell else .whole)) |to| try o.e.edges.append(o.e.a, to);
+                try o.ended(t, if (x.shell) .shell else .whole);
             },
             .assert => |x| switch (x.message) {
                 .bounds, .div_by_zero, .rem_by_zero, .resumed => o.rows.yes |= bit(.panics),

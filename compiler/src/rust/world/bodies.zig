@@ -94,6 +94,7 @@ pub const Bodies = struct {
             // Each body that needs what is missing says so.
             else => {},
         };
+        try @import("associated.zig").all(&q, uses);
         for (c.rows.items(.kind), 0..) |kind, i| {
             const d = try Def.init(c.options.id, @intCast(i));
             switch (kind) {
@@ -313,9 +314,14 @@ pub const Bodies = struct {
                     const end = if (v.tokens.tags[token] == .l_brace) v.mate(token) else token;
                     const at: hir.Origin = .{ .place = block.origin.place, .token = @fromBackingInt(end) };
                     try b.say(owner, .drop, at, what);
-                    if (env) |known| if (try b.effects.ending(scratch, t, known, if (x.shell) glue.End.shell else .whole)) |node| {
+                    if (env) |known| {
+                        const node: ?u32 = switch (try b.effects.ending(scratch, t, known, if (x.shell) glue.End.shell else .whole)) {
+                            .nothing => continue,
+                            .unknown => null,
+                            .node => |i| i,
+                        };
                         try b.calls.append(b.a, .{ .owner = owner, .at = b.position(owner, at.place.buffer, end), .node = node, .why = try std.fmt.allocPrint(b.a, "the end of {s}", .{try b.typeText(t)}) });
-                    };
+                    }
                 },
                 .assert => |x| if (env != null) try b.say(owner, .panics, .{ .place = block.origin.place, .token = b.operation(block.origin) }, switch (x.message) {
                     .bounds => "index out of bounds",

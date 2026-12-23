@@ -520,25 +520,37 @@ pub fn Context(comptime Q: type) type {
             for (c.b.locals, c.local_ty) |local, v| {
                 // `items/wf.zig` checks a function's, by `unsized_fn_params`.
                 if (local.kind == .param or local.kind == .self) continue;
-                try c.holds(&s, &proven, local.origin, v);
+                try c.holds(&s, &proven, local.origin, v, .unsatisfied_bound);
             }
-            for (c.b.exprs, c.expr_ty, c.b.expr_origins) |node, made, at| switch (node) {
-                .struct_ => try c.holds(&s, &proven, at, made),
-                .path => if (c.ts.tag(made) == .fn_def) {
+            for (c.b.stmts) |st| if (st == .expr) {
+                const i = @backingInt(st.expr.value);
+                try c.holds(&s, &proven, c.b.expr_origins[i], c.expr_ty[i], .unsatisfied_bound);
+            };
+            for (c.b.exprs, c.expr_ty, c.b.expr_origins, 0..) |node, made, at, i| switch (node) {
+                .struct_ => try c.holds(&s, &proven, at, made, .unsatisfied_bound),
+                .path => if (c.unproven(i)) |f| {
+                    const sig = (try c.q.signature(f.def)).sig;
+                    const tys = c.ts.items(c.ts.field(sig, .sig, .tys));
+                    const output = tys[tys.len - 1].term();
+                    if (!try c.loose(output)) continue;
+                    try c.holds(&s, &proven, at, try calls.normalized(c, try types.fold.substErase(c.ts, output, try c.table.resolve(f.args))), .unsatisfied_bound);
+                } else if (c.ts.tag(made) == .fn_def) {
                     const f = c.ts.get(made).fn_def;
                     if (c.q.kind(f.def) != .constructor) continue;
                     const owner = try @import("associated.zig").constructorOwner(c.q, f.def);
-                    try c.holds(&s, &proven, at, try c.ts.make(.{ .adt = .{ .def = owner, .args = f.args } }));
+                    try c.holds(&s, &proven, at, try c.ts.make(.{ .adt = .{ .def = owner, .args = f.args } }), .unsatisfied_bound);
                 },
-                .assign => |x| try c.holds(&s, &proven, c.b.expr_origins[@backingInt(x.lhs)], c.expr_ty[@backingInt(x.lhs)]),
-                .repeat => |x| try c.holds(&s, &proven, at, c.expr_ty[@backingInt(x.value)]),
+                .assign => |x| try c.holds(&s, &proven, c.b.expr_origins[@backingInt(x.lhs)], c.expr_ty[@backingInt(x.lhs)], .unsatisfied_bound),
+                .repeat => |x| try c.holds(&s, &proven, at, c.expr_ty[@backingInt(x.value)], .unsatisfied_bound),
                 .closure => |x| {
                     const own = try c.lambda.get(x.def);
                     const tys = c.ts.items(c.ts.field(own.signature.sig, .sig, .tys));
-                    for (x.params, tys[0..x.params.len]) |p, input| try c.holds(&s, &proven, c.b.pat_origins[@backingInt(p.pat)], input.term());
-                    try c.holds(&s, &proven, at, tys[tys.len - 1].term());
-                    for (own.captures) |cap| if (cap.mode == .by_value) try c.holds(&s, &proven, at, cap.ty);
+                    for (x.params, tys[0..x.params.len]) |p, input| try c.holds(&s, &proven, c.b.pat_origins[@backingInt(p.pat)], input.term(), .unsatisfied_bound);
+                    try c.holds(&s, &proven, at, tys[tys.len - 1].term(), .unsatisfied_bound);
+                    for (own.captures) |cap| if (cap.mode == .by_value) try c.holds(&s, &proven, at, cap.ty, .unsatisfied_bound);
                 },
+                .method => if (try c.loose(made) and c.unproven(i) != null) try c.holds(&s, &proven, at, made, .unsized_move),
+                .call => |x| if (c.ts.tag(c.expr_ty[@backingInt(x.callee)]) == .fn_ptr) try c.holds(&s, &proven, at, made, .unsized_move),
                 else => {},
             };
             // Nothing written and no value says that this type exists.
@@ -547,18 +559,35 @@ pub fn Context(comptime Q: type) type {
                 _ = try w.visit(try c.table.resolve(l.ty));
             }
         }
-        fn holds(c: *C, s: anytype, proven: *std.AutoHashMapUnmanaged(T, void), at: h.Origin, v: T) !void {
-            switch (c.ts.get(v)) {
-                .prim => |p| if (p != .str) return,
-                .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .arbitrary_int => return,
-                else => {},
-            }
+        /// The function that this names, if it has no body: `items/wf.zig` asks for the size only where one makes the value.
+        fn unproven(c: *C, i: usize) ?@FieldType(t.Resolution, "item") {
+            if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
+            const f = switch (c.resolution[i]) {
+                .item => |f| f,
+                else => return null,
+            };
+            if (c.q.kind(f.def) != .assoc_fn) return null;
+            const node = c.q.node(f.def);
+            return if (node == .item_fn and node.item_fn.body == .none) f else null;
+        }
+        /// Whether a type may lack a known size, by a look at its outside.
+        fn loose(c: *C, v: T) !bool {
+            return switch (c.ts.get(v)) {
+                .prim => |p| p == .str,
+                .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure, .arbitrary_int => false,
+                .tuple => |x| x.elems != T.no_args,
+                .adt => |x| if (comptime @hasField(@TypeOf(c.q.*), "db")) try c.q.unsizedTail(x.def) else true,
+                else => true,
+            };
+        }
+        fn holds(c: *C, s: anytype, proven: *std.AutoHashMapUnmanaged(T, void), at: h.Origin, v: T, code: t.Code) !void {
+            if (!try c.loose(v)) return;
             if ((try proven.getOrPut(c.a, v)).found_existing) return;
             const goal = try s.traitGoal(c.q.lang(.sized).?, try c.ts.list(&.{.of(.ty, v)}));
             const result = try s.prove(goal);
             switch (result.status) {
                 .yes => {},
-                .no => return c.report(at, .unsatisfied_bound, goal, result.failed orelse .err),
+                .no => return c.report(at, code, goal, result.failed orelse .err),
                 .ambiguous => return error.GapBindingSize,
                 .overflow => return c.report(at, .endless_goal, goal, .err),
             }
@@ -571,10 +600,10 @@ pub fn Context(comptime Q: type) type {
             at: h.Origin,
             pub fn visit(w: *Held, v: T) anyerror!T {
                 switch (w.c.ts.get(v)) {
-                    inline .array, .slice => |x| try w.c.holds(w.s, w.proven, w.at, x.elem),
+                    inline .array, .slice => |x| try w.c.holds(w.s, w.proven, w.at, x.elem, .unsatisfied_bound),
                     .tuple => |x| {
                         const parts = w.c.ts.items(x.elems);
-                        if (parts.len != 0) for (parts[0 .. parts.len - 1]) |before| try w.c.holds(w.s, w.proven, w.at, before.term());
+                        if (parts.len != 0) for (parts[0 .. parts.len - 1]) |before| try w.c.holds(w.s, w.proven, w.at, before.term(), .unsatisfied_bound);
                     },
                     else => {},
                 }
