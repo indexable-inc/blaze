@@ -33,6 +33,27 @@ const Lines = struct {
 
 const Edit = struct { start: usize, end: usize, after: usize };
 
+pub fn compare(a: A, path: Text, before: Text, after: Text) A.Error![]const @import("mod.zig").Row {
+    const old = try Lines.init(a, before);
+    const new = try Lines.init(a, after);
+    const edits = try diff(a, old, new, 512);
+    const rows = try a.alloc(@import("mod.zig").Row, edits.len);
+    var i: usize = 0;
+    var j: usize = 0;
+    for (edits, rows) |edit, *row| {
+        const start = j + (edit.start - i);
+        row.* = .{
+            .item = try std.fmt.allocPrint(a, "{s}:{d}", .{ path, edit.start + 1 }),
+            .change = if (edit.start == edit.end) .added else if (start == edit.after) .removed else .body,
+            .before = old.part(edit.start, edit.end),
+            .after = new.part(start, edit.after),
+        };
+        i = edit.end;
+        j = edit.after;
+    }
+    return rows;
+}
+
 const Step = struct {
     x: usize,
     y: usize,

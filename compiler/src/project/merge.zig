@@ -27,11 +27,30 @@ pub fn merge(a: A, path: S, base: S, ours: S, theirs: S) !core.Result {
 }
 
 pub fn diff(a: A, path: S, before: S, after: S) ![]const core.Row {
-    var b = try read(a, path, before) orelse core.Piece{ .text = before };
-    var o = try read(a, path, after) orelse core.Piece{ .text = after };
+    const lines = @import("../merge/lines.zig");
+    var b = try read(a, path, before) orelse return lines.compare(a, path, before, after);
+    var o = try read(a, path, after) orelse return lines.compare(a, path, before, after);
     b.key = path;
     o.key = path;
     return core.diff(a, b, o);
+}
+
+test "compare line spans after an insertion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const rows = try diff(arena.allocator(), "x.txt", "a\nb\nc\n", "z\na\nb\ny\n");
+    try std.testing.expect(rows.len == 2 and rows[0].change == .added and rows[1].change == .body);
+    try std.testing.expectEqualStrings("x.txt:3", rows[1].item);
+    try std.testing.expectEqualStrings("c\n", rows[1].before);
+    try std.testing.expectEqualStrings("y\n", rows[1].after);
+}
+
+test "compare named additions, removals and a move" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const rows = try diff(arena.allocator(), "x.toml", "a=1\nb=2\nc=3\n", "b=2\na=1\nd=4\n");
+    try std.testing.expect(rows.len == 3);
+    try std.testing.expect(rows[0].change == .moved and rows[1].change == .removed and rows[2].change == .added);
 }
 
 test "merge preserves unchanged files including invalid syntax and missing final newline" {
