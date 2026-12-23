@@ -54,6 +54,43 @@ The original fixtures (`a_expect.rs`, `a_nopanic.rs`, `a_noalloc.rs`, `a_nonbloc
 `a_effects_gate.rs`) are archived at `8e7b347210^:crates/blaze-real/extensions` before the
 2026-12-05 removal. For the current AIR walk in `crates/blaze-effects`, see [effect checking](effect-check.md).
 
+## What a caller gives
+
+This is the rule of the native compiler (`compiler/src/rust/mono/effects`) for a row such as `/ {alloc}`.
+
+A row on a generic function limits what the function's own code does. What a value of a type parameter does goes to
+the caller, who chose it:
+
+```rust
+fn map<T, U, F: Fn(&T) -> U>(items: &[T], f: F) -> Vec<U> / {alloc} { .. } // right for every F
+fn a(xs: &[i32]) -> Vec<i32> / {alloc} { map(xs, |x| x + 1) }
+fn b(xs: &[i32]) -> Vec<i32> / {alloc} { map(xs, |x| read(x)) } // refused
+// Forbidden effect io in b -> map -> <closure in b> -> read
+```
+
+There is no syntax for this, and no variable for "the effects of F".
+
+- **Given** is what the generic definition can name only through a type parameter: a call of an `F`, a method that a bound
+  promises, an associated type's method, the drop of a `T`. The definition decides, not the instance: when `f` is `read`,
+  `f()` is given and a `read()` beside it is not.
+- **A call of another function** charges what that function does by itself and what it does with what this one gives it. So
+  `helper(f)` passes on what `f` does, and `helper(|| read())` does not.
+- **A closure is code of the function that wrote it.** This holds too where a given method calls it: in
+  `fn f<I: Iterator>(i: I) { i.for_each(|x| read(x)) }` the row of `f` needs `io`. A given method can do with a type that the
+  function chose for it all that the method's bounds name, and drop it, so all of that is charged.
+- **A pointer or a `dyn` hides who made it.** A call through one can do anything unless its type is `pure fn`. A generic
+  function made into a `pure fn` is held to all that the instance does.
+- **`trusted`** is about the function's own code. What it is given still reaches the caller. What it hides behind a pointer
+  that it makes, it vouches for.
+
+Each instance also has one row of all that it does. That is the row callers see and the one that a record of an earlier
+build holds, so nothing that is given gets lost. The check compares the two only where that whole row goes beyond the written
+one: then `own.zig` walks the definition with its parameters open. So a record needs no second row, and a program whose rows
+hold for every instance pays nothing.
+
+Where the walk cannot tell (a coroutine, a body that does not lower, an impl that is ambiguous while the types are open) the
+instance's whole row counts as the function's own.
+
 ## What is declared, and where it comes from
 
 A function's *allowance* is the set of words it may have. The first of these that is written

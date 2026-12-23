@@ -23,10 +23,16 @@ pub fn item(ts: ty.Types, q: anytype, t: ty.Ty, end: End) !ty.Ty {
 /// `b` starts by dropping what its first argument points to, and ends in block 1. The drop becomes
 /// the calls that it stands for.
 pub fn expand(a: A, ts: ty.Types, solver: anytype, b: *const g.Body, end: End) !g.Body {
+    return expandAs(a, ts, solver, b, end, .closed);
+}
+
+/// `open`: the types can name parameters, and a part whose type is one owes what only the caller knows.
+pub const Form = enum { closed, open };
+pub fn expandAs(a: A, ts: ty.Types, solver: anytype, b: *const g.Body, end: End, form: Form) !g.Body {
     const drop = b.blocks[0].terminator.drop;
     const path = b.projection(drop.place);
     const t = try g.placeType(ts, b.locals, b.projections, drop.place);
-    var s = Glue{ .a = a, .ts = ts, .origin = b.blocks[0].origin, .local = drop.place.local };
+    var s = Glue{ .a = a, .ts = ts, .origin = b.blocks[0].origin, .local = drop.place.local, .form = form };
     try s.targets.appendSlice(a, b.targets);
     try s.locals.appendSlice(a, b.locals);
     try s.blocks.appendSlice(a, b.blocks);
@@ -43,6 +49,14 @@ pub fn expand(a: A, ts: ty.Types, solver: anytype, b: *const g.Body, end: End) !
     out.operands = s.operands.items;
     out.projections = s.projections.items;
     return out;
+}
+
+/// Whether a `t` owes an end. One that a parameter decides owes it.
+pub fn owes(solver: anytype, t: ty.Ty, form: Form) !bool {
+    return types.select.needsDrop(solver, t) catch |err| {
+        const unsaid = err == error.NonConcreteDropType or err == error.UnnormalizedDropType;
+        return if (form == .open and unsaid and solver.ts.flags(t).has_param) true else err;
+    };
 }
 
 const Callee = struct {
@@ -86,6 +100,7 @@ const Glue = struct {
     ts: ty.Types,
     origin: Origin,
     local: g.Local,
+    form: Form,
     /// To the value.
     path: std.ArrayList(g.Projection) = .empty,
     targets: std.ArrayList(g.Target) = .empty,
@@ -116,7 +131,7 @@ const Glue = struct {
 
     /// What ends a part of type `t`, or null when it owes nothing.
     fn part(s: *Glue, solver: anytype, t: ty.Ty) !?Callee {
-        if (!try types.select.needsDrop(solver, t)) return null;
+        if (!try owes(solver, t, s.form)) return null;
         return try s.callee(try item(s.ts, solver.q, t, .whole), t);
     }
 
@@ -141,6 +156,7 @@ const Glue = struct {
             .array => |array| {
                 const last = try s.part(solver, array.elem) orelse return .{};
                 const n = ts.get(array.len);
+                if (s.form == .open and n != .ct_int) return .{ .array = .{ .len = array.len, .end = last } };
                 if (n != .ct_int or n.ct_int.w2 | n.ct_int.w3 != 0) return error.GapDropArrayLength;
                 return if (n.ct_int.w0 | n.ct_int.w1 == 0) .{} else .{ .array = .{ .len = array.len, .end = last } };
             },

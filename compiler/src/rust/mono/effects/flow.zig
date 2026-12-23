@@ -86,6 +86,7 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !
         .assert => |c| {
             if (global(c.cond)) sink.seed(.state);
             sink.seed(.panic);
+            try sink.asserted(c.message);
         },
         .yield => |y| {
             if (global(y.value)) sink.seed(.state);
