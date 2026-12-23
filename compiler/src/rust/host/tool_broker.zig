@@ -552,6 +552,19 @@ test "rust.host a script starts programs below its OUT_DIR, which have its confi
     try testing.expectEqualStrings("become 1\n", (try f.child("become"))[1].stdout);
 }
 
+test "rust.host only a script with tools reads the random devices" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init("hostile");
+    defer f.arena.deinit();
+    const refused = " 1\nwrite 1\nboth 1\n";
+    const read = " 0\nwrite 1\nboth 1\n";
+    const others = "/dev/zero" ++ refused ++ "/dev/ptmx" ++ refused;
+    try testing.expectEqualStrings("getentropy 0\n/dev/urandom" ++ read ++ "/dev/random" ++ read ++ others, (try f.script("devices"))[1].stdout);
+    f.runner.program.?.tools = null;
+    try testing.expectEqualStrings("getentropy 0\n/dev/urandom" ++ refused ++ "/dev/random" ++ refused ++ others, (try f.script("devices"))[1].stdout);
+}
+
 test "rust.host neither a script nor its tool reaches past its grants" {
     var f: Fixture = undefined;
     try f.init("hostile");

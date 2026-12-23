@@ -107,6 +107,11 @@ is native code of its own either way, so it gains nothing:
 - a run without shims has no such grant. Proc macros never have shims.
 Each of these is a case of the test "a script starts programs below its OUT_DIR". macOS only, as are the shims.
 
+Random bytes: the output of a script may hold them, so two runs of one script may differ. `getentropy` answers in every
+profile. A script with the shims may also read `/dev/urandom` and `/dev/random`, by exact name and never to write, because
+libsodium aborts without them. No other device but `/dev/null`. The test "only a script with tools reads the random
+devices" holds each of these.
+
 The base set (`src/base/`, D192, `docs/plan/design/base-tools.md`): `sh`, `make`, `m4`, `sed`, `awk`, `grep`, `cp`, `patch` and
 the others in `base/names.zig` are one program of ours, the shim itself. They run in the script's own sandbox and ask
 the driver nothing:

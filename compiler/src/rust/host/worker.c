@@ -118,6 +118,8 @@ static int guest(int argc, char **argv, const struct bounds *b) {
         // profile. A program with the rights of another user is none of the script's.
         "(allow process-exec (subpath (param \"OUT\")))"
         "(deny process-exec (require-all (subpath (param \"OUT\")) (require-any (file-mode #o4000) (file-mode #o2000))))"
+        // libsodium's own tests open them. getentropy, which no profile refuses, gives the same bytes without a file.
+        "(allow file-read* (literal \"/dev/urandom\") (literal \"/dev/random\"))"
         "(allow file-read* (subpath (param \"PRIVATE\")))"
         "(allow file-write* (require-all (subpath (param \"ASK\")) (vnode-type REGULAR-FILE)))");
     // Zig looks its own path up, which reads the attributes of every parent.

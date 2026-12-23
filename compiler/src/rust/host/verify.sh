@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from compiler/. No inputs from the corpus.
+# Run from compiler/. No inputs from the corpus. An argument is the part of a test's name to run instead of all.
 set -eu
 export PATH="$(git rev-parse --show-toplevel)/tools/bin:$HOME/.local/zig:$PATH"
 root=$(mktemp -d)
@@ -76,7 +76,7 @@ export BLAZE_HOST_LIBC="$HOME/.local/zig/lib/libc"
 export BLAZE_HOST_SDK="$(xcrun --show-sdk-path)"
 python3 -I src/rust/host/startup.py "$root"
 zig build check -j2
-BLAZE_TEST_JOBS=2 zig build test -j2 -Dfilter=rust.host
+BLAZE_TEST_JOBS=2 zig build test -j2 -Dfilter="${1:-rust.host}"
 env -i "$root/worker" 5,67108864,5000000000,900000000000,268435456 "$root/client.dylib" "$root/src" "$root/macros" "$root/dependency" >/dev/null
 zig run -j2 -O ReleaseFast src/rust/host/bench.zig
 cd src/rust/host
