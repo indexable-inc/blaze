@@ -18,6 +18,7 @@ runs:
           echo "$HOME/.blaze/bin" >> "$GITHUB_PATH"
         fi
     - name: Release the checked out tag
+      id: release
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
@@ -28,3 +29,12 @@ runs:
         test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
         read -ra machines <<< "$TARGETS"
         blaze release "${machines[@]}"
+        roots=("$BLAZE_RELEASE_DIR"/root-*)
+        test "${#roots[@]}" = 1 && test -f "${roots[0]}" || exit 1
+        echo "root=${roots[0]##*/root-}" >> "$GITHUB_OUTPUT"
+        digest=$(sha256sum < "${roots[0]}")
+        echo "digest=sha256:${digest%% *}" >> "$GITHUB_OUTPUT"
+    - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+      with:
+        subject-name: ${{ steps.release.outputs.root }}
+        subject-digest: ${{ steps.release.outputs.digest }}

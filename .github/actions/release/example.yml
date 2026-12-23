@@ -1,6 +1,6 @@
 name: Release
 on: workflow_dispatch
-permissions: {contents: write}
+permissions: {contents: write, id-token: write, attestations: write}
 concurrency: blaze-release
 jobs:
   release:
