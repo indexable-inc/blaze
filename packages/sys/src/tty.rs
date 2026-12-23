@@ -721,19 +721,23 @@ mod tests {
 /// Prepare in the parent. Resolving ioctl here keeps dyld out of the forked child.
 #[cfg(target_os = "macos")]
 pub struct TerminalSession {
-    ioctl: unsafe extern "C" fn(i32, core::ffi::c_ulong, ...) -> i32,
     capacity: usize,
 }
 
 #[cfg(target_os = "macos")]
 impl TerminalSession {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
     pub fn prepare() -> Result<Self, Errno> {
         use crate::posix::thread::{getpid, proc_fd_list_capacity};
-        Ok(Self { ioctl: crate::macos::cold::ioctl(), capacity: proc_fd_list_capacity(getpid())? })
+        let _ = crate::macos::cold::ioctl();
+        Ok(Self { capacity: proc_fd_list_capacity(getpid())? })
     }
 
     /// Number of proc_fdinfo records needed, with libproc's slack for concurrent opens.
-    pub fn capacity(&self) -> usize {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn capacity(&self) -> usize {
         self.capacity
     }
 
@@ -748,7 +752,7 @@ impl TerminalSession {
         // Darwin sys/ttycom.h, _IO('t', 97).
         const TIOCSCTTY: core::ffi::c_ulong = 0x2000_7461;
         // SAFETY: TIOCSCTTY ignores the argument, and ioctl was resolved in prepare.
-        if unsafe { (self.ioctl)(0, TIOCSCTTY, core::ptr::null_mut::<core::ffi::c_void>()) } != 0 {
+        if unsafe { crate::macos::cold::ioctl_ptr(0, TIOCSCTTY, core::ptr::null_mut()) } != 0 {
             return Err(signal::errno());
         }
         let count = thread::proc_list_fds(pid, scratch)?;
