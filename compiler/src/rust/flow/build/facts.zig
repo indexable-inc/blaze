@@ -48,6 +48,7 @@ pub const Facts = struct {
     paid: ?*@import("../check/constrain.zig").Paid = null,
     /// Prove also what mentions no lifetime.
     thorough: bool = false,
+    session: bool = false,
     needs: ?*@import("../check/constrain.zig").Needs = null,
     part: Part = .whole,
     mutable: []const bool = &.{},

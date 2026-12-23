@@ -110,6 +110,8 @@ const Graph = struct {
 
     fn count(s: *Graph) void {
         @memset(s.reads, 0);
+        // A future cell can read a flag that this one only sets.
+        for (s.b.session) |slot| s.read(slot.local);
         // Which statement an operand or an index belongs to is not known here, so each counts.
         for (s.b.operands) |op| s.read(op);
         for (s.b.projections) |step| s.read(step);

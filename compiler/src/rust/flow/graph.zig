@@ -226,6 +226,10 @@ pub const Frame = struct {
     entry: enum { resume_, drop },
 };
 
+/// Bindings (and storage borrowed for their lifetime), then their drop flags.
+/// A flag belongs to a place, so a later cell can split a value into fields.
+pub const SessionLocal = struct { local: Local, flag_of: ?Place = null };
+
 pub const Body = struct {
     phase: Phase,
     owner: Def,
@@ -233,6 +237,7 @@ pub const Body = struct {
     /// The last argument is a tuple that callers pass spread out (`extern "rust-call"`).
     spread: bool = false,
     locals: []const LocalInfo,
+    session: []const SessionLocal = &.{},
     blocks: []const BlockInfo,
     statements: []const Statement,
     /// Empty in a stored body: only the checks of flow read them.
@@ -272,6 +277,7 @@ pub const Head = struct {
     owing: u32,
     /// Down to the last argument: the signature.
     locals: []const LocalInfo,
+    session: []const SessionLocal = &.{},
     asms: []const Asm,
     frame: ?Frame,
     keeps: @import("../types/query.zig").Keeps,

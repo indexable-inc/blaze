@@ -59,6 +59,7 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
         try s.locals.appendSlice(a, b.locals);
         try s.collect();
         try s.solve();
+        if (b.session.len != 0) out.session = try s.sessionFlags();
         try s.assignFlags();
     }
     for (b.blocks, 0..) |block, i| try s.lowerBlock(block, i);
@@ -564,6 +565,22 @@ fn Pass(comptime Q: type) type {
                     .split = w.split & ~e.touched | e.split,
                 };
             }
+        }
+
+        /// Later statements can turn a known state into a conditional drop. Remember
+        /// each path from the first cell that distinguishes it, parent before child.
+        fn sessionFlags(s: *S) ![]const g.SessionLocal {
+            var result: std.ArrayList(g.SessionLocal) = .empty;
+            try result.appendSlice(s.a, s.b.session);
+            for (s.b.session) |slot| {
+                const id = s.roots[@backingInt(slot.local)];
+                if (id == none) continue;
+                const root = s.nodes.items[id];
+                for (s.order[root.bit..root.end]) |part| {
+                    try result.append(s.a, .{ .local = try s.flag(part), .flag_of = s.nodes.items[part].place });
+                }
+            }
+            return result.items;
         }
 
         fn assignFlags(s: *S) !void {

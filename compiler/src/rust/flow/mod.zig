@@ -150,6 +150,13 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
     var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output, part);
     facts.paid = paid;
     facts.thorough = thorough;
+    if (h.params.len == 2 and std.mem.eql(u8, q.text(q.name(h.owner)), "cell")) {
+        const slots = h.pats[@backingInt(h.params[0])];
+        const report = h.pats[@backingInt(h.params[1])];
+        facts.session = slots == .bind and report == .bind and
+            std.mem.eql(u8, q.text(h.locals[@backingInt(slots.bind.local)].name), "__blaze_slots") and
+            std.mem.eql(u8, q.text(h.locals[@backingInt(report.bind.local)].name), "__blaze_report");
+    }
     const b = if (task) |record| try future.constructor(a, ts, h, record, output) else try @import("build/mod.zig").withFacts(a, ts, h, t, output, overflow, facts);
     const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &b)) {
         .fault => |f| return .{ .fault = f },
