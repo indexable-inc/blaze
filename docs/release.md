@@ -4,7 +4,8 @@ summary: "Releases: the two workflows, what an archive holds, the R2 layout and 
 ---
 # Releases
 
-There are no channels: the newest release that installs everywhere is the one that everybody gets. Two workflows:
+The installer follows the newest release that installs everywhere. The Homebrew tap follows
+the reviewed formula. Two workflows publish and test the release archives.
 
 | workflow | does |
 |---|---|
@@ -14,6 +15,28 @@ There are no channels: the newest release that installs everywhere is the one th
     gh workflow run release.yaml -f version=0.20261222.0
 
 A version is `0.YYYYMMDD.N`. A version once published never changes; a bad one gets a successor.
+
+## Updating the Homebrew tap
+
+After `latest` succeeds, download the run's `homebrew` artifact. Review its
+`blaze.rb` as a change to [Formula/blaze.rb](../Formula/blaze.rb) and land it by PR.
+The install workflow tests the proposed tap on Apple silicon. The tap updates when the
+PR merges. Never stamp the tap from a failed or prerelease build.
+
+To reproduce the change from the promoted manifest, run this from the checkout root.
+
+```sh
+(
+  set -eu
+  base=https://blaze-releases.ix.dev
+  version=$(curl -fsS "$base/channels/stable")
+  sums=$(mktemp)
+  trap 'rm -f "$sums"' EXIT
+  curl -fsS "$base/v$version/SHA256SUMS" > "$sums"
+  (cd compiler && zig build release -- formula "$version" "$sums" ../Formula/blaze.rb)
+  git diff -- Formula/blaze.rb
+)
+```
 
 ## What an archive holds
 
