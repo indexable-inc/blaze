@@ -966,6 +966,13 @@ pub fn Context(comptime Q: type) type {
                 },
                 .struct_ => |x| return record(c, e, x, expected),
                 .path => |p| {
+                    if (p.default_of.unwrap()) |callee| {
+                        const target = c.resolution[@backingInt(callee)];
+                        if (target != .item) return T.err;
+                        const d = p.base.res.def;
+                        _ = c.q.bodySource(d);
+                        return @import("associated.zig").resolved(c, e, d, target.item.args);
+                    }
                     if (h.reflection(c.b.exprs[i])) |r| return comptime_check.domainType(c, e, r);
                     return if (p.base == .expected) omitted.value(c, e, p.rest, expected) else calls.path(c, e, p);
                 },

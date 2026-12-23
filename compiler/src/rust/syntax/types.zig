@@ -67,7 +67,8 @@ fn primary(p: *P, plus: bool) E!t.Index {
                 const name = try p.name();
                 _ = try p.expect(.colon);
                 const field = try ty(p);
-                try p.push(try p.add(name, .{ .field = .{ .attrs = .{}, .vis = .none, .name = p.opt(name), .flags = .{}, .ty = field, .default = .none } }));
+                const default: t.Index = if (p.eat(.eq)) try expr.expr(p) else .none;
+                try p.push(try p.add(name, .{ .field = .{ .attrs = .{}, .vis = .none, .name = p.opt(name), .flags = .{}, .ty = field, .default = default } }));
                 if (!p.eat(.comma)) break;
             }
             _ = try p.expect(.r_brace);

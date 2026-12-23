@@ -713,3 +713,18 @@ test "rust.code x86 archive refuses overflow before writing any byte of a field"
         try t.expectEqualSlices(u8, &unchanged, &code);
     }
 }
+
+test "rust.ext_named direct record arguments fill declaration constants" {
+    try expectSourceIn(.blaze,
+        \\const BASE: i32 = 21;
+        \\fn choose(opts: { value: i32 = BASE, enable: bool = false }) -> i32 {
+        \\    if opts.enable { opts.value } else { 0 }
+        \\}
+        \\fn f() -> i32 {
+        \\    let _ = choose();
+        \\    let _ = choose({ .. });
+        \\    let _ = choose({ value: 3, enable: true });
+        \\    choose({ enable: true })
+        \\}
+    , 21);
+}

@@ -741,6 +741,9 @@ fn Builder(comptime Names: type) type {
             const mode = b.callMode(i, callee);
             if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
                 const late = @import("../../names/late.zig");
+                if (b.source().tokens.editionAt(@backingInt(b.tree().token(i))).isBlaze()) if (late.functionTarget(b.names, b.placeOf(x.callee))) |target| {
+                    if (try b.recordArguments(i, x.args, callee, target, mode)) |args| return args;
+                };
                 if (late.codeTarget(b.names, b.placeOf(x.callee))) |target| {
                     const nodes = try b.active(x.args);
                     const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len));
@@ -753,6 +756,87 @@ fn Builder(comptime Names: type) type {
             }
             return b.sequence(E, x.args, mode);
         }
+        // Only a resolved declaration can supply defaults. In particular,
+        // a function pointer with the same signature has no defaults.
+        fn recordArguments(b: *B, i: I, list: t.List, callee: E, target: ids.Def, mode: t.Mode) Error!?h.Range(E) {
+            const home = b.names.home(target);
+            const site = home.column(target, .place);
+            const tr = home.ast(site.buffer);
+            if (tr.tag(site.node) != .item_fn) return null;
+            const f = tr.as(.item_fn, site.node);
+            if (f.flags.is_extern or f.flags.variadic or f.params.len == 0) return null;
+            if (list.len >= f.params.len) {
+                for (b.tree().list(list)) |arg| {
+                    if (b.tree().tag(arg) == .expr_struct) break;
+                } else return null;
+            }
+            const all = try defs.active(b.a, home, site.buffer, tr.list(f.params));
+            const params = all[0 .. all.len - tr.hidden(f, all)];
+            const nodes = try b.active(list);
+            if (nodes.len > params.len) return null;
+            var found = false;
+            for (params, 0..) |param, pos| {
+                const fields = recordFields(tr, param);
+                if (pos >= nodes.len) {
+                    if (fields.len == 0) return null;
+                    for (fields) |field| if (tr.as(.field, field).default == .none) return null;
+                    found = true;
+                } else if (fields.len != 0 and b.tree().tag(nodes[pos]) == .expr_struct) found = true;
+            }
+            if (!found) return null;
+            const start = try reserve(u32, b.a, &b.words, @intCast(params.len));
+            for (params, 0..) |param, pos| {
+                const arg = if (pos < nodes.len) nodes[pos] else I.none;
+                const fields = recordFields(tr, param);
+                const value = if (f.flags.code_params and @import("../../names/late.zig").quotes(b.names, target, pos))
+                    try b.codeClosure(arg, target)
+                else if (fields.len != 0 and (arg == .none or (b.tree().tag(arg) == .expr_struct and b.tree().as(.expr_struct, arg).path == .none)))
+                    try b.filledRecord(i, arg, callee, home, site, fields)
+                else
+                    try b.passed(arg, mode, false);
+                b.words.items[start + pos] = @backingInt(value);
+            }
+            return .{ .start = start, .len = @intCast(params.len) };
+        }
+        fn recordFields(tr: *const t.Tree, param: I) []const I {
+            if (tr.tag(param) != .param) return &.{};
+            const ty = tr.as(.param, param).ty;
+            if (ty == .none or tr.tag(ty) != .ty_record) return &.{};
+            return tr.list(tr.as(.ty_record, ty).elems);
+        }
+        fn filledRecord(b: *B, call_site: I, arg: I, callee: E, home: anytype, site: Place, fields: []const I) Error!E {
+            const at = if (arg == .none) call_site else arg;
+            const given: []const I = if (arg == .none) &.{} else blk: {
+                const x = b.tree().as(.expr_struct, arg);
+                if (x.base != .none) return error.ExpressionSyntax;
+                break :blk try b.active(x.fields);
+            };
+            const entries = try b.a.alloc(Member, given.len + fields.len);
+            defer b.a.free(entries);
+            for (given, 0..) |node, j| {
+                const member = b.tree().as(.expr_struct_field, node);
+                const child_id = try b.expr(member.value);
+                entries[j] = .{ .name = b.symbols.get(b.text(member.name)), .child = @backingInt(child_id), .written = j };
+            }
+            var len = given.len;
+            const tr = home.ast(site.buffer);
+            defaults: for (fields) |field| {
+                const default = tr.as(.field, field).default;
+                if (default == .none) continue;
+                const field_label = home.symbol(site, tr.token(field));
+                for (given) |node| if (b.text(b.tree().as(.expr_struct_field, node).name) == field_label) continue :defaults;
+                const def = home.owners.get(.{ .buffer = site.buffer, .node = default }) orelse return error.MissingDefinition;
+                const p = try b.a.create(h.Path);
+                p.* = .{ .base = .{ .res = .{ .def = def } }, .args = &.{}, .rest = &.{}, .default_of = .of(callee) };
+                const child_id = try b.push(at, .{ .path = p });
+                entries[len] = .{ .name = b.symbols.get(field_label), .child = @backingInt(child_id), .written = len };
+                len += 1;
+            }
+            const value = try b.push(at, .{ .tuple = try b.layoutTuple(E, entries[0..len]) });
+            if (b.modes(call_site)) try b.passes.append(b.a, .{ .expr = value, .kind = .argument });
+            return value;
+        }
+
         /// `f(v, 0)` where the callee's crate says that the 0 is `f::<0>(v)`.
         fn legacyCall(b: *B, i: I, x: @FieldType(t.Node, "expr_call")) Error!?E {
             var buf: [16]u8 = undefined;

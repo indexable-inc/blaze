@@ -255,7 +255,13 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
             defer q.a.free(fields);
             for (tr.list(x.elems), fields, 0..) |child, *field, i| {
                 const name = q.source(d).tokens.text.at(@backingInt(tr.token(child)));
-                field.* = .{ .name = q.text(name), .value = try lower(q, d, c, tr.as(.field, child).ty), .index = i };
+                const member = tr.as(.field, child);
+                const value = try lower(q, d, c, member.ty);
+                if (member.default != .none) {
+                    if (!c.input and q.kind(d) != .type_alias) return q.fail(d, "record defaults require a parameter or type alias");
+                    try q.expectConst(d, member.default, value);
+                }
+                field.* = .{ .name = q.text(name), .value = value, .index = i };
             }
             return recordType(q, d, fields, "");
         },
