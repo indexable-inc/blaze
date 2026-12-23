@@ -1,5 +1,6 @@
 //! The pinned standard library, which every package and every one-file program is built on.
 const std = @import("std");
+const Arena = @import("../fast/arena.zig");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
 const graph = @import("../rust/package/mod.zig");
@@ -37,9 +38,9 @@ pub const Library = struct {
     /// What the program of this process has between the library and itself.
     dependencies: ?Dependencies = null,
     /// Of crates that are not in an image.
-    memory: ?*std.heap.ArenaAllocator = null,
+    memory: ?*Arena = null,
     /// Of crates above it that are not in an image either.
-    strays: std.ArrayList(*std.heap.ArenaAllocator) = .empty,
+    strays: std.ArrayList(*Arena) = .empty,
     /// Set by `index`.
     db: ?*session.Database = null,
     graph_ns: u64 = 0,
@@ -126,7 +127,7 @@ pub const Library = struct {
         };
         const lower = names orelse {
             // Until the image is mapped, which has the same.
-            const memory = try backing.create(std.heap.ArenaAllocator);
+            const memory = try backing.create(Arena);
             memory.* = .init(backing);
             const made = made: {
                 errdefer {

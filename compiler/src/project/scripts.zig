@@ -2,6 +2,7 @@
 //! once, confined, and every later command reads what it left. What published packages need is kept with their sources
 //! in the corpus, all else in ~/.blaze/store/host.
 const std = @import("std");
+const Arena = @import("../fast/arena.zig");
 const host = @import("../rust/host/mod.zig");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
@@ -319,7 +320,7 @@ pub const Live = struct {
     base: S,
     workers: ?*pool.WorkPool,
     library: ?*const library.Library = null,
-    of_library: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
+    of_library: Arena = .init(std.heap.smp_allocator),
     /// Of the library's own scripts. None while those run.
     outputs: []const ?host.Output = &.{},
     /// Whether the library has `outputs`, so that a source can be checked.
@@ -444,7 +445,7 @@ pub const Live = struct {
             // A macro crate that has no program is a named gap of the crate that calls it.
             if (i != index and to.* != null and (units[index].target.kind != .proc_macro or l.compiles_macros)) try l.macros(units, i, crates, outputs);
         }
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var arena: Arena = .init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
         if (l.library == null) l.library = try l.load(.{}, l.outputs);
@@ -593,7 +594,7 @@ pub const Live = struct {
         l.outputs = try l.libraryScriptsFor(.{});
         l.probes = true;
         l.library = null;
-        _ = l.of_library.reset(.free_all);
+        l.of_library.reset(0);
     }
 
     /// Runs those that a crate for `target` reads, so that its scripts can probe that library. They are programs of

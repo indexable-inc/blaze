@@ -438,7 +438,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     };
     for (lanes, 0..) |*l, i| {
         // Lanes allocate at the same time, so each has an arena of its own in the session's.
-        const keep = try a.create(std.heap.ArenaAllocator);
+        const keep = try a.create(@import("../fast/arena.zig"));
         keep.* = .init(a);
         l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing), .tables = .init(backing), .depth = depth };
         l.q.query_scratch = backing;

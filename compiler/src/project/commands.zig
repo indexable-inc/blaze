@@ -1,5 +1,6 @@
 //! `blaze check`, `blaze build` and `blaze run` for a package or a single source file on disk.
 const std = @import("std");
+const Arena = @import("../fast/arena.zig");
 const general = @import("../fast/general.zig").general;
 const builtin = @import("builtin");
 const project = @import("package.zig");
@@ -212,7 +213,7 @@ fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
 
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
 pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
@@ -278,7 +279,7 @@ pub const BuildOptions = struct {
 
 /// Writes the package's programs, once every body is checked. Statuses are those of `check`.
 pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
@@ -292,7 +293,7 @@ pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
 
 /// Builds one program and runs it. After that the status is the program's own.
 pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
@@ -316,7 +317,7 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
 
 /// Builds the package's tests and runs them, one program after the other. The status is the first that is not 0.
 pub fn runTests(io: Io, given: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
     var o = given;
