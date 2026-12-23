@@ -21,6 +21,14 @@ pub fn main(init: std.process.Init) !u8 {
     var errors: [4096]u8 = undefined;
     var err = std.Io.File.Writer.initStreaming(.stderr(), init.io, &errors);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and eq(args[1], "__host")) {
+        if (@import("builtin").os.tag == .windows) {
+            std.debug.print("blaze: live sessions require fork on macOS or Linux\n", .{});
+            return error.GapLiveHost;
+        }
+        try @import("project/live_host.zig").start();
+        return 0;
+    }
     const rc = execute(init, args[1..], &out.interface, &err.interface) catch |e| blk: {
         if (e != error.Diagnosed) try err.interface.print("blaze: {t}\n", .{e});
         break :blk @as(u8, 1);
@@ -132,6 +140,7 @@ fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
 /// One line a command, so that two branches can each add one.
 const help =
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
+    "blaze lock [DIR]\n" ++
     build_usage ++ "\n" ++
     "  --opt build (default) favors compile time. speed inlines more calls. size omits local names from backtraces.\n" ++
     pkgs_usage ++ "\n" ++
@@ -162,6 +171,12 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     } else false;
     const ci = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "CI") != null;
     var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
+    if (eq(cmd, "lock")) {
+        if (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))) return diagnose("usage: blaze lock [DIR]", .{});
+        const dir = try std.Io.Dir.cwd().realPathFileAlloc(io, if (args.len == 0) "." else args[0], a);
+        try @import("project/package.zig").lock(a, io, dir, stderr);
+        return 0;
+    }
     if (eq(cmd, "check")) {
         const o = checkOptions(args) orelse return diagnose("usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
         const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows, false);

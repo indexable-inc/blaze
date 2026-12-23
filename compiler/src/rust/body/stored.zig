@@ -149,7 +149,7 @@ pub const Checked = union(enum) {
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
-    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, wrapper: Wrapper = .none };
+    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none, wrapper: Wrapper = .none };
     pub const Refused = struct {
         err: anyerror,
         /// The first fault that a query reported during the check.
@@ -346,7 +346,7 @@ fn unsaid(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved, err: anyerror
 
 fn spelled(q: *Worker, ts: ty.Types, faults: []const typed.Fault) A.Error![]const Checked.Fault {
     const out = try q.a.alloc(Checked.Fault, faults.len);
-    for (out, faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member, .wrapper = if (f.code == .mismatched_types) Wrapper.of(q, ts, f.a, f.b) else .none };
+    for (out, faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = if (f.code == .sealed_field) q.text(f.name) else try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member, .implied_by = f.implied_by, .wrapper = if (f.code == .mismatched_types) Wrapper.of(q, ts, f.a, f.b) else .none };
     return out;
 }
 

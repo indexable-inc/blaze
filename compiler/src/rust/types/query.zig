@@ -77,7 +77,28 @@ pub const Generics = struct {
     /// Regions that callers cannot name; they are bound by the signature.
     late_regions: u32,
 
-    pub const Param = struct { name: ids.Symbol, def: Def, sort: ty.Sort, synthetic: bool = false, default: ?ty.Arg = null };
+    pub const Param = struct {
+        name: ids.Symbol,
+        def: Def,
+        sort: ty.Sort,
+        synthetic: bool = false,
+        default: ?ty.Arg = null,
+        /// A header placeholder has no definition of its own.
+        hole: ?@import("../names/defs.zig").Place = null,
+        const_ty: ?ty.Ty = null,
+
+        pub fn constType(p: Param, q: anytype) Error!ty.Ty {
+            return p.const_ty orelse q.typeOf(p.def);
+        }
+
+        pub fn term(p: Param, types: ty.Types, index: u32) Error!ty.Term {
+            return types.make(switch (p.sort) {
+                .ty => .{ .param = .{ .index = index, .name = p.name } },
+                .const_ => .{ .ct_param = .{ .index = index, .name = p.name } },
+                .region => .{ .re_param = .{ .index = index, .name = p.name } },
+            });
+        }
+    };
 
     pub fn count(self: *const Generics) u32 {
         return self.start + @as(u32, @intCast(self.own.len));
@@ -181,6 +202,7 @@ pub const Coroutine = struct {
 };
 
 pub const Adt = struct {
+    sealed: bool = false,
     kind: enum { struct_, union_, enum_ },
     /// A struct or union has exactly one.
     variants: []const Variant,

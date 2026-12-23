@@ -36,6 +36,10 @@ const State = struct {
 };
 
 pub fn emit(a: A, nodes: []const m.Node, opts: m.Options) ![]const Unit {
+    return emitDiagnosed(a, nodes, opts, null);
+}
+
+pub fn emitDiagnosed(a: A, nodes: []const m.Node, opts: m.Options, why: ?*S) ![]const Unit {
     const state = try a.alloc(State, nodes.len);
     @memset(state, .{});
     var plan: Plan = .{ .a = a, .opts = opts, .state = state };
@@ -55,7 +59,16 @@ pub fn emit(a: A, nodes: []const m.Node, opts: m.Options) ![]const Unit {
                 if (n.pkg.deps[e.dep].kind == .dev) continue;
                 switch (state[e.node].mark) {
                     .done => continue,
-                    .active => return error.PackageCycle,
+                    .active => {
+                        if (why) |message| {
+                            const start_at = std.mem.findScalar(usize, stack.items, e.node) orelse return error.InvalidPackageEdge;
+                            var names: std.ArrayList(S) = .empty;
+                            for (stack.items[start_at..]) |id| try names.append(a, nodes[id].pkg.name);
+                            try names.append(a, nodes[e.node].pkg.name);
+                            message.* = try std.mem.join(a, " -> ", names.items);
+                        }
+                        return error.PackageCycle;
+                    },
                     .unseen => try stack.append(a, e.node),
                 }
                 continue;
@@ -115,7 +128,7 @@ pub fn program(a: A, dir: S, name: S, triple: S) !S {
 /// With a program's name after it: what tells a test where that program is, as it is compiled and as it runs.
 pub const program_env = "CARGO_BIN_EXE_";
 
-fn normalized(a: A, name: S) !S {
+pub fn normalized(a: A, name: S) !S {
     if (std.mem.findScalar(u8, name, '-') == null) return name;
     return std.mem.replaceOwned(u8, a, name, "-", "_");
 }

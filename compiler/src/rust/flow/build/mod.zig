@@ -486,8 +486,12 @@ const Builder = struct {
             if (s.drops(l)) break true;
         } else false;
         std.mem.rotate(g.Local, s.active.items[mark..], bindings - mark);
+        try s.endReordered(mark, mark + kept, drop, o);
+    }
+    /// Once survivors are below the temporaries, unwind must follow the same order.
+    pub fn endReordered(s: *Builder, mark: usize, survivors: usize, drop: bool, o: O) !void {
         if (drop) try s.rechain(mark, o);
-        try s.end(mark + kept, o);
+        try s.end(survivors, o);
     }
     pub fn local(s: *Builder, t: T, mut: bool, name: ids.Symbol, o: O) !g.Local {
         _ = try s.copyable(t, 0);
@@ -1004,7 +1008,7 @@ const Builder = struct {
                             continue;
                         }
                         if (l.else_.unwrap()) |other| {
-                            try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at);
+                            try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at, l.short_head);
                         } else {
                             // No value has the type, which still has to be well formed. It need not have a size, and a local's must.
                             if (l.init == .none and !s.simple(l.pat) and s.annotations.patterns.contains(l.pat)) {
