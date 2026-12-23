@@ -391,3 +391,61 @@ test "rust.ext_effects a written lifetime chooses a provider before erasure" {
     }, false);
     try audit.expect(.{ .drop_with = 1 });
 }
+
+test "rust.ext_effects nested slots return once to their own heaps on every exit" {
+    const unwind = @import("unwinding.zig");
+    // Each heap has one slot. Log its number on allocation and again on free.
+    // A wrong heap or a duplicate release writes 9 instead.
+    const fixture =
+        \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx:C); }
+        \\struct Heap(*mut i32,i32,bool);
+        \\#[blaze::linear] struct Slot(i32,bool);
+        \\struct Inner(Slot);
+        \\struct Outer(Inner,Slot);
+        \\fn alloc(h:&mut Heap,bomb:bool)->Slot {
+        \\    log(h.0,if h.2 {9} else {h.1}); h.2=true; Slot(h.1,bomb)
+        \\}
+        \\impl With<&mut Heap> for Slot {
+        \\    fn end(self,h:&mut Heap) {
+        \\        let Slot(id,bomb)=self;
+        \\        log(h.0,if h.2 && h.1==id {id} else {9}); h.2=false;
+        \\        if bomb {raise()}
+        \\    }
+        \\}
+        \\enum Route { #[lang="Continue"] Value(i32), #[lang="Break"] Stop(i32) }
+        \\#[lang="branch"] fn split(x:i32)->Route { if x==0 { Route::Stop(x) } else { Route::Value(x) } }
+        \\#[lang="from_residual"] fn failure(x:i32)->i32 { x }
+        \\fn step(at:i32,n:i32){if at==n {raise()}}
+        \\fn work(p:*mut i32,take:bool,at:i32,x:i32)->i32 {
+        \\    let mut a=Heap(p,1,false); let mut b=Heap(p,2,false);
+        \\    loop {
+        \\        step(at,1);
+        \\        let first=Inner(alloc(&mut a,at==6));
+        \\        step(at,2);
+        \\        let pair=Outer(first,alloc(&mut b,at==7));
+        \\        step(at,3);
+        \\        let y=x?;
+        \\        step(at,4);
+        \\        if take { let moved=pair.0; }
+        \\        step(at,5);
+        \\        break;
+        \\    }
+        \\    1
+        \\}
+    ;
+    for ([_]bool{ false, true }) |take| {
+        for (0..8) |at| {
+            for (0..2) |x| {
+                var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+                defer arena.deinit();
+                const a = arena.allocator();
+                const program = try std.fmt.allocPrint(a, "{s}fn run(p:*mut i32){{work(p,{},{d},{d});}}", .{ fixture, take, at, x });
+                const digits: i32 = if (at == 1) 0 else if (at == 2) 11 else 1212;
+                const caught = at != 0 and (at <= 3 or x != 0 or at >= 6);
+                errdefer std.debug.print("take={} at={d} x={d}\n", .{ take, at, x });
+                try unwind.run(a, program, digits + @as(i32, if (caught) 1000000 else 0), false);
+                if (!unwind.no_runtime) try audit.expect(.{ .drop_with = 1 });
+            }
+        }
+    }
+}
