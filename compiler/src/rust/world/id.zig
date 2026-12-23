@@ -62,6 +62,25 @@ pub const Ids = struct {
         }
         const home = holder(c, parent);
         const above = try s.get(home);
+        // Fields are parts of an item. Keep their refs distinct from associated items.
+        if (c.column(d, .kind) == .field) {
+            const sym = c.column(d, .name);
+            const label = if (sym != .empty) c.text(sym) else blk: {
+                var index: usize = 0;
+                for (c.children(parent)) |child| {
+                    if (child == d) break :blk try std.fmt.allocPrint(s.a, "{d}", .{index});
+                    if (c.column(child, .kind) == .field) index += 1;
+                }
+                return error.NotAnItem;
+            };
+            const owner = if (c.column(parent, .kind) == .variant)
+                try std.fmt.allocPrint(s.a, "{s}::{s}", .{ above, c.text(c.column(parent, .name)) })
+            else
+                above;
+            const name = try std.fmt.allocPrint(s.a, "{s}::<field {s}>", .{ owner, label });
+            try s.known.put(s.a, d, name);
+            return name;
+        }
         // Asked once per parent, so all of them cost one pass.
         var list: std.ArrayList(Named) = .empty;
         defer list.deinit(s.a);

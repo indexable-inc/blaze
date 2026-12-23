@@ -94,7 +94,7 @@ const Records = struct {
         var out: std.ArrayList(u8) = .empty;
         for ((try r.item(id)).get("refs").?.array.items) |x| {
             const row = x.array.items;
-            try out.print(a, "{s}{s}={s}", .{ if (out.items.len == 0) "" else " ", r.src[@intCast(row[0].integer)..@intCast(row[1].integer)], if (row.len == 3) row[2].string else "?" });
+            try out.print(a, "{s}{s}={s}", .{ if (out.items.len == 0) "" else " ", r.src[@intCast(row[0].integer)..@intCast(row[1].integer)], if (std.mem.eql(u8, row[2].string, "unresolved")) "?" else row[2].string });
         }
         return out.items;
     }
@@ -723,4 +723,317 @@ test "rust.world reached bodies distinguish two versions of the same crate" {
         errdefer std.debug.print("{s}\n", .{line});
         try std.testing.expect(std.mem.indexOf(u8, line, expected) != null);
     }
+}
+
+// For each copied package in BLAZE_WORLD_SAMPLE, save blaze world DIR >DIR/world.jsonl.
+// Count source spellings once, including macro input and inactive code in loaded files.
+// A missing receiver type alone cannot distinguish bounds, projections or closures.
+// Attribute those only when recorded, never from a variable's spelling.
+const Cause = enum {
+    resolved,
+    bound,
+    closure,
+    macro,
+    associated,
+    deref,
+    impl_trait,
+    cfg,
+    unread,
+    other,
+
+    fn reason(s: S) Cause {
+        if (std.mem.eql(u8, s, "macro tokens") or std.mem.eql(u8, s, "several meanings")) return .macro;
+        if (std.mem.eql(u8, s, "cfg off")) return .cfg;
+        return .other;
+    }
+
+    // Body-level attribution: one failure can block every projection in a body.
+    fn blocked(why: S) Cause {
+        if (std.mem.eql(u8, why, "AmbiguousCallBound")) return .bound;
+        if (std.mem.eql(u8, why, "UnnormalizedClosureExpectation")) return .closure;
+        if (std.mem.eql(u8, why, "MissingProjectionParent")) return .associated;
+        if (std.mem.eql(u8, why, "AmbiguousDerefTarget") or std.mem.eql(u8, why, "endless_deref")) return .deref;
+        if (std.mem.eql(u8, why, "OpaqueReturnDepth")) return .impl_trait;
+        return .unread;
+    }
+};
+
+test "rust.world sample dot accesses" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const path = std.testing.environ.getPosix("BLAZE_WORLD_SAMPLE") orelse return error.SkipZigTest;
+    const io = std.testing.io;
+    const root = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer root.close(io);
+    var it = root.iterate();
+    var counts: [std.enums.values(Cause).len][2]usize = @splat(.{ 0, 0 });
+    var crates: usize = 0;
+    var labels: [2]usize = @splat(0);
+    var missing: usize = 0;
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const dir = try root.openDir(io, entry.name, .{});
+        defer dir.close(io);
+        const data = try dir.readFileAlloc(io, "world.jsonl", a, .limited(128 << 20));
+        var lines = std.mem.tokenizeScalar(u8, data, '\n');
+        var rows: std.ArrayList(std.json.Value) = .empty;
+        while (lines.next()) |line| try rows.append(a, try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}));
+        const header_row = rows.items[0].object;
+        const unread = rows.items[rows.items.len - 1].object.get("unread").?.array.items;
+        var blocked: std.StringHashMapUnmanaged(Cause) = .empty;
+        for (unread) |u| {
+            const why = u.object.get("why").?.string;
+            if (std.mem.startsWith(u8, why, "body: ")) try blocked.put(a, u.object.get("id").?.string, Cause.blocked(why[6..]));
+        }
+        const symbols = try a.create(rust.names.Symbols);
+        try symbols.init(a);
+        defer symbols.deinit();
+        for (header_row.get("files").?.array.items) |file| {
+            const name = file.object.get("path").?.string;
+            const src = try dir.readFileAlloc(io, name, a, .limited(16 << 20));
+            const tokens = try @import("../syntax/source.zig").lex(a, symbols, src, .fromString(header_row.get("edition").?.string));
+            const marks = try a.alloc(Cause, src.len);
+            @memset(marks, .other);
+            const Label = struct { checked: bool = false, refs: u16 = 0, end: u32 = 0, short: bool = false };
+            const sites = try a.alloc(Label, src.len);
+            @memset(sites, .{});
+            for (rows.items[1 .. rows.items.len - 1]) |row| {
+                const f = row.object.get("file").?;
+                if (f == .null or !std.mem.eql(u8, f.string, name)) continue;
+                if (std.mem.eql(u8, row.object.get("kind").?.string, "fn")) {
+                    const span = row.object.get("span").?.array.items;
+                    const checked = !blocked.contains(row.object.get("id").?.string);
+                    for (sites[@intCast(span[0].integer)..@intCast(span[1].integer)]) |*site| site.checked = checked;
+                }
+                if (blocked.get(row.object.get("id").?.string)) |cause| {
+                    const span = row.object.get("span").?.array.items;
+                    @memset(marks[@intCast(span[0].integer)..@intCast(span[1].integer)], cause);
+                }
+                for (row.object.get("refs").?.array.items) |ref| {
+                    const x = ref.array.items;
+                    const mark = &marks[@intCast(x[0].integer)];
+                    if (std.mem.indexOf(u8, x[2].string, "::<field ") != null) {
+                        const site = &sites[@intCast(x[0].integer)];
+                        site.refs +|= 1;
+                        site.end = @intCast(x[1].integer);
+                        site.short = x.len == 4 and std.mem.eql(u8, x[3].string, "shorthand");
+                    }
+                    if (!std.mem.eql(u8, x[2].string, "unresolved")) mark.* = .resolved else if (mark.* == .other) mark.* = Cause.reason(x[3].string);
+                }
+            }
+            for (unread) |u| {
+                const f = u.object.get("file") orelse continue;
+                if (!std.mem.eql(u8, f.string, name) or Cause.reason(u.object.get("why").?.string) != .cfg) continue;
+                const span = u.object.get("span").?.array.items;
+                @memset(marks[@intCast(span[0].integer)..@intCast(span[1].integer)], .cfg);
+            }
+            const tree = (try rust.syntax.parseFull(a, &tokens)).tree;
+            const parsed = try a.alloc(bool, tokens.tags.len);
+            @memset(parsed, false);
+            for (0..tree.len()) |i| switch (tree.get(@fromBackingInt(@as(u32, @intCast(i))))) {
+                inline .expr_method, .expr_field => |x| parsed[@backingInt(x.name)] = true,
+                inline .expr_struct_field, .pat_field => |x, tag| {
+                    const token = @backingInt(x.name);
+                    const start = tokens.starts.?.at(token);
+                    const site = sites[start];
+                    if (!site.checked or marks[start] == .cfg) continue;
+                    const size = symbols.get(tokens.text.at(token)).len + @as(usize, if (tokens.tags[token] == .raw_ident) 2 else 0);
+                    if (site.refs != 1 or site.end != start + size or site.short != (x.shorthand == .yes)) {
+                        std.debug.print("{s}/{s} byte {d} {t} {d} field refs ({t})\n", .{ entry.name, name, start, tag, site.refs, marks[start] });
+                        missing += 1;
+                    } else labels[@intFromBool(tag == .pat_field)] += 1;
+                },
+                else => {},
+            };
+            for (tokens.tags, 0..) |tag, i| {
+                if (i == 0 or tokens.tags[i - 1] != .dot or (tag != .ident and tag != .raw_ident and tag != .int_lit)) continue;
+                const cause = marks[tokens.starts.?.at(@intCast(i))];
+                const method = tokens.tags[i + 1] == .l_paren or tokens.tags[i + 1] == .colon_colon;
+                counts[@backingInt(if (!parsed[i] and cause == .other) Cause.macro else cause)][@intFromBool(!method)] += 1;
+            }
+        }
+        crates += 1;
+    }
+    std.debug.print("{d} crates: methods fields\n", .{crates});
+    for (std.enums.values(Cause), counts) |cause, pair| std.debug.print("{t} {d} {d}\n", .{ cause, pair[0], pair[1] });
+    std.debug.print("checked functions: {d} literal labels, {d} pattern labels, {d} mismatches\n", .{ labels[0], labels[1], missing });
+    try std.testing.expectEqual(0, missing);
+    try std.testing.expect(crates >= 12);
+}
+
+test "rust.world checked fields and trait methods ignore same-name decoys" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try Records.of(a,
+        \\struct A { value: i32 }
+        \\struct B { value: i32 }
+        \\impl B { fn read(&self) -> i32 { self.value } }
+        \\trait Read { fn read(&self) -> i32; }
+        \\fn bound<T: Read>(x: &T) -> i32 { x.read() }
+        \\fn opaque(x: &impl Read) -> i32 { x.read() }
+        \\trait Has { type Output: Read; }
+        \\fn projection<T: Has>(x: &T::Output) -> i32 { x.read() }
+        \\fn chain(x: &&A) -> i32 { x.value }
+        \\fn closure() { let _f = |x: &A| x.value; }
+        \\macro_rules! access { ($x:expr) => { $x.value } }
+        \\fn expanded(x: &A) -> i32 { access!(x) }
+    );
+    for ([_]S{ "crate::bound", "crate::opaque", "crate::projection" }) |owner| {
+        var found = false;
+        for ((try r.item(owner)).get("refs").?.array.items) |ref| {
+            const row = ref.array.items;
+            if (!std.mem.eql(u8, r.cut(ref), "read")) continue;
+            try std.testing.expectEqualStrings("crate::Read::read", row[2].string);
+            // A fourth element is only ever the reason that there is no target.
+            try std.testing.expectEqual(3, row.len);
+            found = true;
+        }
+        try std.testing.expect(found);
+    }
+    for ([_]S{ "crate::A", "crate::chain", "crate::closure", "crate::access" }) |owner| {
+        const refs = try r.refs(a, owner);
+        try std.testing.expect(std.mem.indexOf(u8, refs, "value=crate::A::<field value>") != null);
+    }
+}
+
+test "rust.world numbered projections distinguish tuple structs from tuples" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try Records.of(a,
+        \\struct Pair(i32, i32);
+        \\struct Decoy(i32, i32);
+        \\fn named(p: &Pair) -> i32 { p.1 }
+        \\fn plain(p: &(i32, i32)) -> i32 { p.1 }
+    );
+    try std.testing.expect(std.mem.endsWith(u8, try r.refs(a, "crate::named"), "1=crate::Pair::<field 1>"));
+    const refs = (try r.item("crate::plain")).get("refs").?.array.items;
+    const last = refs[refs.len - 1].array.items;
+    try std.testing.expectEqualStrings("unresolved", last[2].string);
+    try std.testing.expectEqualStrings("tuple element has no declaration", last[3].string);
+}
+
+/// Include the spelling so a shifted span fails even if the target is right.
+fn fieldRefs(r: Records, a: std.mem.Allocator, owner: S, want: S) !void {
+    var got: std.ArrayList(u8) = .empty;
+    for ((try r.item(owner)).get("refs").?.array.items) |ref| {
+        const row = ref.array.items;
+        const id = row[2].string;
+        const end = std.mem.indexOf(u8, id, "::<field ") orelse continue;
+        if (got.items.len != 0) try got.append(a, ' ');
+        try got.print(a, "{s}={s}.{s}", .{ r.cut(ref), id["crate::".len..end], id[end + "::<field ".len .. id.len - 1] });
+        if (row.len == 4) {
+            try std.testing.expectEqualStrings("shorthand", row[3].string);
+            try got.append(a, '*');
+        } else try std.testing.expectEqual(3, row.len);
+    }
+    try std.testing.expectEqualStrings(want, got.items);
+}
+
+test "rust.world record labels follow checked constructors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try Records.of(a,
+        \\struct P<T> { x: T, y: i32 }
+        \\type A = P<i32>;
+        \\struct Other { x: A }
+        \\impl Other { fn make(x: A) -> Self { let Self { x } = Self { x }; Self { x } } }
+        \\fn update(p: A) -> A { A { x: 1, ..p } }
+        \\fn generic<T>(P { x, .. }: P<T>) -> T { x }
+        \\fn nested(mut o: Other) { let Other { x: P { ref mut x, y: _ } } = o; }
+        \\fn closure() { let f = |A { y, x }: A| P { y, x }; }
+        \\enum E { One { x: i32 }, Two { x: i32 } }
+        \\fn pick(e: E) -> E { match e { E::One { x } => E::Two { x }, E::Two { x: v } => E::One { x: v } } }
+        \\fn branch(mut p: A) { if let A { ref mut x, y: 0 } = p {} }
+        \\union U { x: i32, y: u32 }
+        \\unsafe fn union_field(x: i32) { let U { x } = U { x }; }
+        \\struct Pair(i32, i32);
+        \\fn pair(Pair { 0: a, .. }: Pair) -> Pair { Pair { 1: a, 0: 2 } }
+        \\struct Raw { r#type: i32 }
+        \\fn raw(Raw { r#type }: Raw) -> Raw { Raw { r#type } }
+        \\fn assign(p: A) -> i32 { let x; P { x, .. } = p; x }
+        \\fn active(x: i32) -> A { P { #[cfg(no)] absent: 0, y: 1, x } }
+    );
+    try fieldRefs(r, a, "crate::<impl Other>::make", "x=Other.x* x=Other.x* x=Other.x*");
+    try fieldRefs(r, a, "crate::update", "x=P.x");
+    try fieldRefs(r, a, "crate::generic", "x=P.x*");
+    try fieldRefs(r, a, "crate::nested", "x=Other.x x=P.x* y=P.y");
+    try fieldRefs(r, a, "crate::closure", "y=P.y* x=P.x* y=P.y* x=P.x*");
+    try fieldRefs(r, a, "crate::E", "x=E::One.x x=E::Two.x");
+    try fieldRefs(r, a, "crate::pick", "x=E::One.x* x=E::Two.x* x=E::Two.x x=E::One.x");
+    try fieldRefs(r, a, "crate::branch", "x=P.x* y=P.y");
+    try fieldRefs(r, a, "crate::union_field", "x=U.x* x=U.x*");
+    try fieldRefs(r, a, "crate::pair", "0=Pair.0 1=Pair.1 0=Pair.0");
+    try fieldRefs(r, a, "crate::Raw", "r#type=Raw.type");
+    try fieldRefs(r, a, "crate::raw", "r#type=Raw.type* r#type=Raw.type*");
+    try fieldRefs(r, a, "crate::assign", "x=P.x*");
+    try fieldRefs(r, a, "crate::active", "y=P.y x=P.x*");
+}
+
+test "rust.world record labels from associated types and macros" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try Records.of(a,
+        \\struct P { x: i32 }
+        \\trait Has { type Out; fn new() -> Self::Out; }
+        \\impl Has for P { type Out = P; fn new() -> Self::Out { let Self::Out { x } = Self::Out { x: 1 }; Self::Out { x } } }
+        \\type Projected = <P as Has>::Out;
+        \\fn unpack(Projected { x }: Projected) -> i32 { x }
+        \\macro_rules! matches { ($e:expr, $p:pat) => { match $e { $p => true, _ => false } } }
+        \\fn test(p: P) -> bool { matches!(p, P { x: 0 }) }
+        \\macro_rules! make { ($v:expr) => { P { x: $v } } }
+        \\fn made() -> P { make!(1) }
+        \\macro_rules! pass { ($label:ident) => { P { $label: 1 } } }
+        \\fn passed() -> P { pass!(r#x) }
+        \\macro_rules! both { ($s:ident) => { $s { x: 0 } } }
+        \\struct Q { x: i32 }
+        \\fn conflict() { let a = both!(P); let b = both!(Q); }
+    );
+    try fieldRefs(r, a, "crate::<impl Has for P>::new", "x=P.x* x=P.x x=P.x*");
+    try fieldRefs(r, a, "crate::unpack", "x=P.x*");
+    try fieldRefs(r, a, "crate::test", "x=P.x");
+    try fieldRefs(r, a, "crate::make", "x=P.x");
+    try fieldRefs(r, a, "crate::made", "");
+    try fieldRefs(r, a, "crate::passed", "r#x=P.x");
+    try fieldRefs(r, a, "crate::pass", "");
+    try fieldRefs(r, a, "crate::both", "");
+    try std.testing.expect(std.mem.indexOf(u8, try r.refs(a, "crate::both"), "x=?") != null);
+}
+
+test "rust.world record labels need a checked body" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try Records.of(a,
+        \\struct P { x: i32 }
+        \\fn wrong() -> P { P { x: false } }
+        \\fn absent(p: P) { let P { unknown } = p; }
+        \\fn broken(p: Missing) -> i32 { p.x }
+    );
+    for ([_]S{ "crate::wrong", "crate::absent", "crate::broken" }) |owner| {
+        for ((try r.item(owner)).get("refs").?.array.items) |ref| {
+            try std.testing.expect(!std.mem.eql(u8, r.cut(ref), "x"));
+            try std.testing.expect(!std.mem.eql(u8, r.cut(ref), "unknown"));
+        }
+    }
+}
+
+test "rust.world record labels survive reuse and field reordering" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = header ++
+        \\enum E { A { x: i32, y: i32 } }
+        \\fn f(E::A { x, y }: E) -> E { E::A { y, x } }
+    ;
+    const first = try Run.of(a, src, &.{});
+    try std.testing.expectEqual(4, std.mem.count(u8, first.text, "\"shorthand\""));
+    try std.testing.expectEqualStrings(first.text, (try Run.of(a, src, first.left)).text);
+    const moved = try std.mem.replaceOwned(u8, a, src, "x: i32, y: i32", "y: i32, x: i32");
+    try std.testing.expectEqualStrings((try Run.of(a, moved, null)).text, (try Run.of(a, moved, first.left)).text);
 }
