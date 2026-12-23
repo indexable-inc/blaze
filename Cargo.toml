@@ -344,7 +344,6 @@ blaze-actors = { path = "packages/actors" }
 blaze-algebra = { path = "packages/algebra" }
 blaze-alloc-count = { path = "packages/alloc-count" }
 blaze-alloc_stacks = { path = "packages/alloc_stacks" }
-blaze-archive = { path = "packages/archive" }
 blaze-arrow-ipc = { path = "packages/arrow-ipc" }
 blaze-assert = { path = "packages/assert" }
 blaze-atomics = { path = "packages/atomics" }

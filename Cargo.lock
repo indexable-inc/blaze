@@ -244,15 +244,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-archive"
-version = "0.0.0"
-dependencies = [
- "blaze-enum_int",
- "blaze-ids",
- "blaze-own",
-]
-
-[[package]]
 name = "blaze-arrow-ipc"
 version = "0.0.0"
 dependencies = [
