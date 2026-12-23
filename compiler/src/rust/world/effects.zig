@@ -2,8 +2,8 @@
 //! flow graphs that code generation reads, with the caller's own type parameters where it has some, and settled once.
 //! A callee that nobody can name gives "unknown", never "does not".
 //!
-//! Not counted: cleanup after a panic, the text that a panic prints, overflow checks (they are facts of the item that has
-//! the operation), and what a constant does while the compiler evaluates it.
+//! Not counted: cleanup after a panic, the text that a panic prints, overflow checks of Rust's editions (they are
+//! facts of the item that has the operation), and what a constant does while the compiler evaluates it.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
@@ -14,6 +14,7 @@ const glue = @import("../mono/glue.zig");
 const intrinsics = @import("../mono/intrinsics.zig");
 const dispatch = @import("../mono/dispatch.zig");
 const mono = @import("../mono/effects/mod.zig");
+const written = @import("../body/written.zig");
 const settle = @import("../mono/effects/graph.zig").settle;
 const row = @import("../effect.zig");
 const symbols = @import("../mono/effects/symbols.zig");
@@ -517,8 +518,12 @@ const One = struct {
                 .bounds, .div_by_zero, .rem_by_zero, .resumed => if (!try certain.holds(n, x)) {
                     o.rows.yes |= bit(.panics);
                 },
+                // Only some builds have them in Rust's editions.
+                .overflow, .overflow_neg => if (!body.owner.isMade() and written.stops(o.e.q, body.owner) and !try certain.holds(n, x)) {
+                    o.rows.yes |= bit(.panics);
+                },
                 // Only some builds have them.
-                .overflow, .overflow_neg, .misaligned, .null_pointer, .invalid_enum => {},
+                .misaligned, .null_pointer, .invalid_enum => {},
             },
             .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .yield, .false_edge, .false_unwind => {},
         };

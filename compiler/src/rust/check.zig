@@ -53,6 +53,8 @@ pub const Fault = struct {
     right: S = "",
     through: S = "",
     look_param: bool = false,
+    /// The arithmetic that `flow` is about.
+    operation: ?@import("flow/fault.zig").Operation = null,
     /// The program is wrong, whatever blaze does not support yet.
     certain: bool = false,
 };
@@ -303,6 +305,7 @@ const Lane = struct {
                 .codes = try flowCodes(l.keep, f.code),
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
+                .operation = f.operation,
                 .reason = @tagName(f.code),
                 .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
             }),

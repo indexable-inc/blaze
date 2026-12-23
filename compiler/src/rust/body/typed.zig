@@ -258,7 +258,7 @@ pub const Code = enum(u16) {
     named_destructor = 40,
     // blaze edition rules have no rustc number.
     wildcard_enum_arm = 60001,
-    // 60002 to 60004 are flow faults.
+    // 60002 to 60004 and 60017 are flow faults.
     write_the_type = 60005,
     no_such_member = 60006,
     /// A `with` scope names an impl that a goal inside it does not use.

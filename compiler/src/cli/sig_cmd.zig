@@ -197,6 +197,8 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         \\    pub fn word(mut self) -> &str from self.text { self.text }
         \\}
         \\fn total(items: [u32], mut n: u32, move x: u32) -> u32 { x }
+        \\fn double(x: u32) -> u32 { x + x }
+        \\fn next(x: u32) -> u32 { x % 8 + 1 }
     , &.{
         .{ .path = "parser::Parser::word", .expected =
         \\src/parser.rs:3
@@ -219,6 +221,19 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         \\src/parser.rs:5
         \\blaze  fn total(items: [u32], mut n: u32, move x: u32) -> u32 / {}
         \\rust   fn total<'a, 'b>(items: &'a [u32], n: &'b mut u32, x: u32) -> u32
+        \\
+        },
+        // A sum that may not fit stops the program. One that is proved to fit has no effect.
+        .{ .path = "double", .expected =
+        \\src/parser.rs:6
+        \\blaze  fn double(x: u32) -> u32 / {panic}
+        \\rust   fn double(x: u32) -> u32
+        \\
+        },
+        .{ .path = "next", .expected =
+        \\src/parser.rs:7
+        \\blaze  fn next(x: u32) -> u32 / {}
+        \\rust   fn next(x: u32) -> u32
         \\
         },
     });

@@ -27,7 +27,7 @@ The rules below describe the proposed language and its compatibility requirement
 
 | Every edition | Blaze edition only |
 |---|---|
-| `using` and `with`, effect rows, `linear` | overflow in `+ - *` traps in release builds too |
+| `using` and `with`, effect rows, `linear` | overflow in `+ - * << >>` and unary `-` panics in release builds too |
 | `T is PAT`, contracts, `proof fn`, `ghost` | `unwrap`, `expect` and narrowing `as` are errors |
 | `comptime fn`, `reflect`, error unions | `macro_rules!`, proc macros, `async` and glob imports are errors |
 | named impls, `T via W` | the scope's impl is chosen without writing `via` |

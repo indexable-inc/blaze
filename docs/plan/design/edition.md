@@ -252,7 +252,7 @@ The table includes both edition defaults and proposed removals.
 | removed | instead |
 |---|---|
 | lossy `as` casts (truncating, sign-changing, float to int, pointer to int) | `From`, `TryFrom`, the named methods (`wrapping_`, `cast_signed`), `ptr::addr` |
-| integer arithmetic whose overflow is the profile's (`+ - * << >>`, unary `-`) where blaze can't show it fits | `checked_*`, `wrapping_*`, `saturating_*`, `overflowing_*`, or a check that bounds it ([explicit-overflow](explicit-overflow.md)) |
+| overflow that wraps in some builds (`+ - * << >>`, unary `-`) | a panic in every build, unless blaze shows that it fits; `checked_*`, `wrapping_*`, `saturating_*` or `overflowing_*` where the function must not panic ([explicit-overflow](explicit-overflow.md)) |
 | `async` and `await` | the inferred may-suspend effect |
 | the ambient file, clock, network, environment, process and thread APIs | capabilities of [bstd](std.md) |
 | the global allocator | an allocator the code was handed |

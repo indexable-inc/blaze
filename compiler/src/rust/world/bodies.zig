@@ -14,6 +14,7 @@ const outline = @import("outline.zig");
 const Uses = @import("uses.zig").Uses;
 const reuse = @import("../reuse.zig");
 const effects = @import("effects.zig");
+const editions = @import("../body/written.zig");
 const Certain = @import("certain.zig").Certain;
 const lifetimes = @import("lifetimes.zig");
 const symbols = @import("../mono/effects/symbols.zig");
@@ -461,8 +462,8 @@ pub const Bodies = struct {
                 },
                 .assert => |x| if (env != null and !try (Certain{ .q = b.q, .ts = b.ts, .body = body }).holds(n, x)) try b.say(owner, .panics, .{ .place = block.origin.place, .token = b.operation(block.origin) }, switch (x.message) {
                     .bounds => "index out of bounds",
-                    .overflow => |op| try std.fmt.allocPrint(b.a, "overflow of {t}, where checked", .{op}),
-                    .overflow_neg => "overflow of neg, where checked",
+                    .overflow => |op| try std.fmt.allocPrint(b.a, "overflow of {t}{s}", .{ op, if (editions.stops(b.q, body.owner)) "" else ", where checked" }),
+                    .overflow_neg => if (editions.stops(b.q, body.owner)) "overflow of neg" else "overflow of neg, where checked",
                     .div_by_zero => "division by zero",
                     .rem_by_zero => "remainder by zero",
                     .misaligned => "misaligned pointer",

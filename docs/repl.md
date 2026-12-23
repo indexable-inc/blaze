@@ -12,7 +12,8 @@ let n = 84
 half(n)
 ```
 
-The last cell prints `42`. Cells follow `blaze-2027`, so `x + x` is an error there: it may overflow.
+The last cell prints `42`. Cells follow `blaze-2027`, so `n + n` gives the right number or stops the cell
+with a panic; it never wraps.
 Open braces, parentheses and brackets continue a cell
 on the next line. Use Up and Down to recall lines, Left and Right to edit,
 Ctrl-C to cancel input and Ctrl-D on an empty line to leave. Piped input uses
