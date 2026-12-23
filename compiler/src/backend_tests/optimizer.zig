@@ -667,3 +667,23 @@ fn optimizeChoice(a: std.mem.Allocator) !void {
 test "SSA construction, validation and optimization propagate every allocation failure" {
     try testing.checkAllAllocationFailures(testing.allocator, optimizeChoice, .{});
 }
+
+fn emitArm(a: std.mem.Allocator, module: *const Module) !void {
+    var image = try aarch64.compileModule(a, module, .native, .{});
+    defer image.deinit(a);
+    try testing.expect(image.code_words > 0);
+    try testing.expectEqual(module.functions.items.len, image.unwind.entries.len);
+}
+
+test "native code and unwind tables propagate every allocation failure" {
+    const a = testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    {
+        var f = try buildChoice(a);
+        errdefer f.deinit(a);
+        module.personality = try module.addFunction(a, f);
+    }
+    try opt.validateModule(a, &module);
+    try testing.checkAllAllocationFailures(a, emitArm, .{&module});
+}

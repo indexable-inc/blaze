@@ -406,11 +406,13 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
     if (module.personality) |id| if (functions.len != 0) {
         if (id >= out.fn_byte_offsets.items.len) return error.InvalidFunctionReference;
         var bytes: std.ArrayListUnmanaged(u8) = .empty;
-        out.unwind = unwind_tables.write(scratch, &bytes, @intCast(out.words.items.len * 4), .arm, out.fn_byte_offsets.items[id], functions) catch |err| return switch (err) {
+        var unwind = unwind_tables.write(scratch, &bytes, @intCast(out.words.items.len * 4), .arm, out.fn_byte_offsets.items[id], functions) catch |err| return switch (err) {
             error.InvalidLanding => error.WrongAllocation,
             else => |e| e,
         };
-        out.unwind.entries = try allocator.dupe(unwind_tables.Tables.Entry, out.unwind.entries);
+        // Error cleanup may only free entries owned by the output allocator.
+        unwind.entries = try allocator.dupe(unwind_tables.Tables.Entry, unwind.entries);
+        out.unwind = unwind;
         const at = out.words.items.len;
         try out.words.resize(allocator, at + bytes.items.len / 4);
         @memcpy(std.mem.sliceAsBytes(out.words.items[at..]), bytes.items);
