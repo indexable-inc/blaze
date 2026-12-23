@@ -801,7 +801,7 @@ impl crate::ShapeBuilder for Render {
             if i > 0 {
                 out.push_str(", ");
             }
-            blaze_own::format_into!(&mut out, "{name}: {ty}");
+            blaze_own::format_into(&mut out, core::format_args!("{name}: {ty}"));
         }
         out.push_str("}");
         out

@@ -2015,7 +2015,7 @@ fn string_stays_utf8_and_frees() -> Result<(), Broke> {
         let boxed = text.into_boxed_str();
         let formatted = format_in!(&alloc, "{}-{:03}", &*boxed, 7);
         let mut buf = crate::String::with_capacity_in(16, &alloc);
-        format_into!(&mut buf, "{}!", formatted);
+        crate::format_into(&mut buf, core::format_args!("{}!", formatted));
         if &*buf != "aé-007!" || buf.capacity() != 16 {
             return Err(Broke::Oracle(format!("format_in and format_into gave {buf:?}")));
         }

@@ -150,16 +150,6 @@ macro_rules! format_in {
     };
 }
 
-/// `format!` appended to the caller's buffer, in place of a new string: `format_into!(&mut
-/// buf, "{name}-{n}")` writes into `buf` (a [`String<A>`](crate::String) or any `fmt::Write`),
-/// so a loop that formats reuses one buffer and allocates only when it grows.
-#[macro_export]
-macro_rules! format_into {
-    ($out:expr, $($arg:tt)*) => {
-        $crate::text::format_into($out, ::core::format_args!($($arg)*))
-    };
-}
-
 // Box, Rc and Arc compare, format and hash the value behind Deref, never the
 // address or the allocator. Each module defines its own access to the value.
 macro_rules! impl_owner_traits {

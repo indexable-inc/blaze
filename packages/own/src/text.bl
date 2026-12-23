@@ -1,6 +1,6 @@
 //! [`String`]: growable UTF-8 text in an allocator the caller names, over this crate's
 //! [`Vec<u8, A>`](crate::Vec); [`format_in!`] is `format!` into an allocator and
-//! [`format_into!`] `format!` appended to the caller's buffer.
+//! [`format_into`] `format!` appended to the caller's buffer.
 //!
 //! Moved here from `blaze_mem::text`, which re-exports it (so `blaze_mem::String` is this
 //! type); blaze-mem keeps `OsString` and `PathBuf`, which need std's `OsStr`.
@@ -193,7 +193,7 @@ pub fn format<A: Allocator>(alloc: A, args: fmt::Arguments<'_>) -> String<A> {
     out
 }
 
-/// What [`format_into!`] calls: `args` appended to `out`, the caller's buffer, which keeps its
+/// Append `args` to `out`, the caller's buffer, which keeps its
 /// allocator and its capacity across calls. Panics as `format!` does when a formatting trait
 /// implementation returns an error into a buffer that cannot fail.
 #[track_caller]
