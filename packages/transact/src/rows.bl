@@ -3,39 +3,38 @@
 //! another overlay. The projection must give one row per identity.
 
 type Project<R,K,V> = pure fn(&R) -> (K, Option<V>);
-#[derive(Clone, Copy, Debug)]
-pub struct Rows<'a, R, K, V, I, A, const M: usize> {
+#[derive(Clone, Copy)]
+pub struct Rows<'a, R, K, V, I, A> {
     base: &'a [R],
     project: Project<R,K,V>,
-    edits: [Option<(K, Option<V>)>; M],
+    edits: crate::Map<'a,K,Option<V>>,
     types: core::marker::PhantomData<(I,A)>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Refusal<K> {
-    OverlayFull,
+    Allocation(own::AllocFailure),
     Missing(K),
     Taken(K),
 }
 
-impl<'a, R, K: Eq + Copy, V: Copy, I, A, const M: usize> Rows<'a,R,K,V,I,A,M> {
-    pub fn new(base: &'a [R], move project: Project<R,K,V>) -> Self {
-        Self { base, project, edits: [None; M], types: core::marker::PhantomData }
+impl<'a, R, K: Ord + Copy, V: Copy, I, A> Rows<'a,R,K,V,I,A> {
+    pub fn new(arena: own::Arena<'a>, base: &'a [R], move project: Project<R,K,V>) -> Self {
+        Self { base, project, edits: crate::Map::new(arena), types: core::marker::PhantomData }
     }
 
     /// Queries see the overlay first, never a shadowed or deleted row.
     pub fn visible(self) -> impl Iterator<Item = (K,V)> + '_ {
-        let edits = self.edits.iter().flatten().filter_map(|(k,v)| v.map(|value| (*k, value)));
+        let edits = self.edits.iter().filter_map(|(k,v)| v.map(|value| (k, value)));
         edits.chain(self.base.iter().filter_map(move |row| {
             let (key, value) = (self.project)(row);
-            if self.edits.iter().flatten().any(|(k,_)| *k == key) { return None; }
+            if self.edits.contains(key) { return None; }
             value.map(|v| (key,v))
         }))
     }
 }
 
-impl<'a, R: Copy, K: Copy + Ord + core::fmt::Debug, V: Copy + Eq, I: Copy, A: Copy + Eq,
-    const M: usize> crate::State for Rows<'a,R,K,V,I,A,M>
+impl<'a, R: Copy, K: Copy + Ord + core::fmt::Debug, V: Copy + Eq, I: Copy, A: Copy + Eq> crate::State for Rows<'a,R,K,V,I,A>
 {
     type Key = K;
     type Value = V;
@@ -46,7 +45,7 @@ impl<'a, R: Copy, K: Copy + Ord + core::fmt::Debug, V: Copy + Eq, I: Copy, A: Co
     type Mail = ();
 
     fn get(self, move key: K) -> Option<V> {
-        if let Some((_, v)) = self.edits.iter().flatten().find(|(k,_)| *k == key) { return *v; }
+        if let Some(v) = self.edits.get(key) { return v; }
         for row in self.base {
             let (k, v) = (self.project)(row);
             if k == key { return v; }
@@ -57,12 +56,6 @@ impl<'a, R: Copy, K: Copy + Ord + core::fmt::Debug, V: Copy + Eq, I: Copy, A: Co
     fn query(self, move q: Self::Query) -> A { (q.0)(self, q.1) }
 
     fn put(mut self, move key: K, move value: Option<V>) -> Result<(), Self::Error> {
-        for slot in &mut self.edits {
-            if slot.is_none_or(|(k,_)| k == key) {
-                *slot = Some((key, value));
-                return Ok(());
-            }
-        }
-        Err(Refusal::OverlayFull)
+        self.edits.insert(key, value).map_err(Refusal::Allocation)
     }
 }

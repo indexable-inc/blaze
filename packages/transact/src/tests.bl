@@ -303,12 +303,12 @@ fn nested_branches_reuse_unchanged_answers() {
 #[derive(Clone, Copy, Debug)]
 struct Item { id: u64, package: Option<u16> }
 
-type Snapshot<'a> = crate::rows::Rows<'a, Item, u64, u16, (u64,u16), bool, 2>;
+type Snapshot<'a> = crate::rows::Rows<'a, Item, u64, u16, (u64,u16), bool>;
 
 pure fn item(row: &Item) -> (u64, Option<u16>) { (row.id, row.package) }
 
-pure fn rename(tx: &mut crate::Tx<'_,Snapshot<'static>>, move (id, owner): (u64,u16))
-    -> Result<(), crate::Error<Snapshot<'static>>>
+pure fn rename<'a>(tx: &mut crate::Tx<'_,Snapshot<'a>>, move (id, owner): (u64,u16))
+    -> Result<(), crate::Error<Snapshot<'a>>>
 {
     tx.put(id, None)?;
     tx.put(id, Some(owner))
@@ -316,11 +316,30 @@ pure fn rename(tx: &mut crate::Tx<'_,Snapshot<'static>>, move (id, owner): (u64,
 
 #[test]
 fn overlay_exposes_a_single_final_row_to_the_store() {
-    let base = Snapshot::new(&[Item { id: 2, package: Some(4) }], item);
     let arena = own::testing::TestArena::new(own::testing::TestArenaOpts { .. });
+    let base = Snapshot::new(arena.arena(), &[Item { id: 2, package: Some(4) }], item);
     let main = crate::Name::new(1, base, arena.arena());
     let p = main.preview(rename, (2, 9)).unwrap();
     assert!(p.changes().eq([(2, Some(9))]));
     assert!(p.read().visible().eq([(2, 9)]));
     assert!(base.visible().eq([(2, 4)]));
+}
+
+pure fn repeat_write(tx: &mut Work<'_>, move (key, count, value): Input) -> Result<(), Error> {
+    for _ in 0..count { tx.put(key, Some(value))?; }
+    Ok(())
+}
+
+#[test]
+fn repeated_writes_have_one_change_and_no_trace_limit() {
+    own::testing::with_arena(|arena| {
+        let mut name = Name::new(1, empty(), arena);
+        let p = name.preview(repeat_write, (1, 256, 9)).unwrap();
+        assert!(p.changes().eq([(1, Some(9))]));
+        assert_eq!(p.reads().count(), 256);
+        for i in 0..128 { name.land(set, (0, 0, i)).unwrap(); }
+        let i = name.commit(p).unwrap();
+        assert_eq!(i, 128);
+        assert!(!name.log().get(i).unwrap().retried());
+    });
 }
