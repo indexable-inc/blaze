@@ -1,3 +1,4 @@
+const Trace = @import("../explain.zig").Trace;
 const spec = @import("specialize.zig");
 const ssa = @import("../ssa/mod.zig");
 const cfg = @import("cfg.zig");
@@ -41,57 +42,72 @@ pub fn optimizeFuncDev(allocator: Allocator, func: *Function) !OptStats {
 fn optimizeStandalone(comptime level: OptLevel, allocator: Allocator, func: *Function) !OptStats {
     var slab = try l1.L1ScratchSlab.init(allocator);
     defer slab.deinit(allocator);
-    var total = try optimizeFuncWithSlab(level, allocator, func, &slab, null, true);
+    var total = try optimizeFuncWithSlab(level, allocator, func, &slab, null, true, null);
     total.recordSlab(slab.stats);
     return total;
 }
 
-fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *Function, slab: anytype, module: ?*const Module, layout: bool) !OptStats {
+fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *Function, slab: anytype, module: ?*const Module, layout: bool, trace: ?*Trace) !OptStats {
     if (level == .dev) return optimizePass(.dev, allocator, func, slab.allocator(), module, layout);
     var total: OptStats = .{};
     if (func.insts.len == 0 or func.blocks.items.len == 0) return total;
     total.strength_reduced += try @import("loop_egraph.zig").run(slab.allocator(), func, module);
+    if (trace) |t| try t.record(func, "loop_egraph");
     slab.reset();
     _ = @import("autovec.zig").run(func);
+    if (trace) |t| try t.record(func, "autovec");
     if (func.insts.len > 32768) {
         total = try optimizePass(.dev, allocator, func, slab.allocator(), module, false);
+        if (trace) |t| try t.record(func, "scalar");
         slab.reset();
     }
 
     // Reuse the worker slab between phases. Only repeat GVN and DCE when
     // rewrites exposed new copies, arithmetic or dead stores.
     mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
+    if (trace) |t| try t.record(func, "scalar");
     slab.reset();
     @import("fast_math.zig").selectDiamonds(func);
+    if (trace) |t| try t.record(func, "fast_math");
     const cfg_changed = try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator());
+    if (trace) |t| try t.record(func, "cfg");
     slab.reset();
     // Seven shift/OR pairs plus a block and terminator need at least
     // 16 ops. Smaller bodies can only benefit from stack forwarding.
     const candidate = func.insts.len >= 16 or (func.param_noalias_mask != 0 and func.blocks.items.len > 1) or std.mem.findScalar(ssa.Op, func.insts.items(.op), .stack_alloc) != null;
     const promoted = candidate and try sroa.runSroaWithScratch(allocator, func, slab.allocator());
+    if (trace) |t| try t.record(func, "sroa");
     slab.reset();
     if (cfg_changed or promoted) {
         mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
+        if (trace) |t| try t.record(func, "scalar");
         slab.reset();
         // Forwarded loads and pruned phis can make a second branch constant.
         // Remove its dead edge before computing natural loops.
         _ = try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator());
+        if (trace) |t| try t.record(func, "cfg");
         slab.reset();
     }
     var changed = false;
     if (func.blocks.items.len >= 4) {
         changed = try @import("autovec.zig").unroll(allocator, func, slab.allocator());
+        if (trace) |t| try t.record(func, "autovec");
         slab.reset();
         const simplified = try @import("scev.zig").run(allocator, func, slab.allocator());
+        if (trace) |t| try t.record(func, "scev");
         slab.reset();
         changed = changed or simplified;
     }
     const reduced = try @import("fast_math.zig").run(allocator, func, slab.allocator());
+    if (trace) |t| try t.record(func, "fast_math");
     total.strength_reduced += reduced;
     slab.reset();
-    if (try licm.runLicmWithScratch(allocator, func, slab.allocator()) or changed or reduced != 0) {
+    const moved = try licm.runLicmWithScratch(allocator, func, slab.allocator());
+    if (trace) |t| try t.record(func, "licm");
+    if (moved or changed or reduced != 0) {
         slab.reset();
         mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
+        if (trace) |t| try t.record(func, "scalar");
     }
     return total;
 }
@@ -227,19 +243,23 @@ pub fn prefetch(f: *const Function) void {
 }
 
 pub fn finish(allocator: Allocator, module: *Module, i: usize, core: *chase.CoreScratch) !void {
-    _ = try optimizeFuncWithSlab(.release, allocator, &module.functions.items[i], core, module, true);
+    _ = try optimizeFuncWithSlab(.release, allocator, &module.functions.items[i], core, module, true, null);
     core.reset();
 }
 
 // Size builds borrow input columns. Publish only the final copy
 // before the worker resets its scratch space.
-fn compactCopy(output: Allocator, f: *Function, scratch: Allocator) !void {
+fn compactCopy(output: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !void {
     const clone = @import("../verify_packet.zig").cloneFunction;
     var copy = try clone(scratch, f);
     _ = try optimizePass(.release, scratch, &copy, scratch, null, false);
+    if (trace) |t| try t.record(&copy, "scalar");
     const changed = try cfg.simplifyCfgWithScratch(scratch, &copy, scratch);
+    if (trace) |t| try t.record(&copy, "cfg");
     if (copy.blocks.items.len > 1) try cfg.joinAdjacent(scratch, &copy);
+    if (trace) |t| try t.record(&copy, "cfg");
     if (changed) _ = try optimizePass(.dev, scratch, &copy, scratch, null, false);
+    if (trace) |t| try t.record(&copy, "scalar");
     f.* = try clone(output, &copy);
 }
 
@@ -277,13 +297,13 @@ pub fn runBatch(
                     }) return;
                 }
                 if (mode == .compact) {
-                    compactCopy(self.output.allocator(), f, core.allocator()) catch |err| {
+                    compactCopy(self.output.allocator(), f, core.allocator(), Trace.get(self.mod, i)) catch |err| {
                         self.errors[id] = err;
                     };
                     return;
                 }
                 var meter = Meter{ .core = core, .stats = &self.stats[id] };
-                const stats = optimizeFuncWithSlab(if (mode == .dev) .dev else .release, self.output.allocator(), f, &meter, self.mod, self.layout_enabled) catch |err| {
+                const stats = optimizeFuncWithSlab(if (mode == .dev) .dev else .release, self.output.allocator(), f, &meter, self.mod, self.layout_enabled, Trace.get(self.mod, i)) catch |err| {
                     self.errors[id] = err;
                     return;
                 };
@@ -369,6 +389,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         if (round != 0) {
             const before = module.functions.items.len;
             const inlined = try inlineSmallFunctionsTracked(allocator, module, 155, changes[0..before], round == 1, if (lease) |owned| owned.pool else null);
+            try Trace.capture(module, "inline");
             // New bodies join the same parallel cleanup batch.
             if (inlined == 0 and module.functions.items.len == before) break;
         }

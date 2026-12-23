@@ -14,30 +14,51 @@ pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, in
     return build(a, io, home, target, input, hits, .{ .name = "module" });
 }
 
+const explain = @import("../../ir/explain.zig");
+pub const extra_symbols = @import("../../ir/opt/specialize.zig").max_clones;
+pub const Explanation = explain.Explanation;
 pub fn build(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options) !Image {
+    return buildExplained(a, io, home, target, input, hits, options, null);
+}
+pub fn buildExplained(a: A, io: std.Io, home: ?[]const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, options: saved.Options, ex: ?*Explanation) !Image {
     defer @import("../../codegen/regalloc_check.zig").reportTime();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     var reuse: ?Session = if (home) |dir| .{ .io = io, .home = dir, .target = @tagName(target), .cpu = target.features(), .options = options } else null;
-    const module = try optimizeCached(scratch, a, input, options.goal, if (reuse) |*s| s else null);
+    var source = input.*;
+    if (ex) |log| {
+        source.traces = try scratch.alloc(explain.Trace, log.symbols.len);
+        for (source.traces.?, log.symbols) |*t, name| t.* = .{ .enabled = std.mem.find(u8, name, log.filter) != null };
+    }
+    defer if (source.traces) |ts| {
+        for (ts) |*t| t.arena.deinit();
+    };
+    try explain.Trace.capture(&source, "input");
+    const module = try optimizeCached(scratch, a, if (ex != null) &source else input, options.goal, if (reuse) |*s| s else null);
     const cpu = target.features();
     var cache: ?saved.Store = if (home) |dir| try .open(scratch, io, dir, options, target, cpu, &module) else null;
     const store = if (cache) |*s| s else null;
     defer hits.* = if (store) |s| s.pack.hits else 0;
     const x86 = @import("../../codegen/x86_64.zig");
-    return switch (target) {
+    const image: Image = switch (target) {
         .aarch64_macos => .{ .aarch64_macos = try arm.compileStored(a, &module, .native, cpu, store) },
         .aarch64_linux => .{ .aarch64_linux = try arm.compileStored(a, &module, .linux, cpu, store) },
         .x86_64_linux => .{ .x86_64_linux = try x86.compileStored(a, &module, .native, store) },
         .x86_64_windows => .{ .x86_64_windows = try x86.compileStored(a, &module, .native_windows, store) },
     };
+    if (ex) |log| {
+        try explain.Trace.capture(&module, "native");
+        try explain.write(a, log, &module, @tagName(options.goal), target.triple());
+    }
+    return image;
 }
 
 // Function columns are shared with the kept Rust product. Publish a private
 // copy only when the checked loop actually became a vector map.
 pub fn prepare(a: A, temp: A, input: *const ssa.Module) !ssa.Module {
     const view = try inlineSingle(a, input);
+    try explain.Trace.capture(&view, "inline");
     const clone = @import("../../ir/verify_packet.zig").cloneFunction;
     const autovec = @import("../../ir/opt/autovec.zig");
     const opt = @import("../../ir/opt/driver.zig");
@@ -54,6 +75,7 @@ pub fn prepare(a: A, temp: A, input: *const ssa.Module) !ssa.Module {
         _ = try opt.optimizeFuncDev(scratch, &candidate);
         f.* = try clone(a, &candidate);
     }
+    try explain.Trace.capture(&view, "vector");
     return view;
 }
 
@@ -168,6 +190,7 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*
         // Substituting tiny marked leaves often removes a whole call sequence.
         .size => try inlineSingle(a, input),
     };
+    try explain.Trace.capture(&view, "inline");
     const driver = @import("../../ir/opt/driver.zig");
     if (goal == .speed) {
         const clone = @import("../../ir/verify_packet.zig").cloneFunction;
@@ -303,5 +326,32 @@ test "rust.mono reuse optimized callers across private edits but track callee he
             };
             try t.expectEqual(hits, session.hits);
         }
+    }
+}
+
+test "explain preserves executable bytes for every goal and selects symbols" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "step", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const c = try b.add(try b.constU64(3), try b.constU64(5));
+    try b.ret(try b.mul(x, c));
+    _ = try m.addFunction(a, try b.finish());
+    var hits: usize = 0;
+    for ([_]Goal{ .build, .size, .speed }) |goal| {
+        const opts: saved.Options = .{ .goal = goal, .name = "step" };
+        const plain = try build(a, t.io, null, .aarch64_macos, &m, &hits, opts);
+        var log = Explanation{ .symbols = &.{"step"}, .filter = "tep" };
+        const traced = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
+        try t.expectEqualSlices(u8, try plain.link(a, 0, "step"), try traced.link(a, 0, "step"));
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+        try t.expectEqualStrings("step", row.object.get("function").?.string);
+        log.filter = "absent";
+        _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
+        try t.expectEqual(0, log.bytes.len);
     }
 }

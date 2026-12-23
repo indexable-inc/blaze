@@ -1,0 +1,41 @@
+# Optimisation explanation, version 1
+
+Run `blaze build main.rs --opt speed --explain proof.jsonl --explain-only scale`.
+Use a new path. Omit the last option for every symbol in one program.
+The filter is a case-sensitive substring, including on stripped builds.
+Each UTF-8 line is an independent object for a checker. Treat every field as a claim.
+An absent line proves nothing. Check the executable's target, entry points,
+reachable functions, addresses and code independently.
+
+* `version` is 1. `id` is a module index. `function` is its symbol.
+  `goal` is build, speed or size. `target` is the triple. `params` is an
+  array of type names. `result` and `convention` are names.
+  `calls` contains {id,function,signature} for direct calls and function
+  pointers. A signature contains params, result, convention and variadic.
+* `before` and `after` are arrays of blocks in layout order.
+  `terms` contains intervening graphs in time order, including effects
+  so a checker can reconstruct the context of intermediate values.
+  A block has its zero-based block number in `block`, predecessor numbers
+  in `preds`, arrays `phis` and `instructions`, and one `terminator`.
+  Machine bodies have no blocks. Check control flow, dominance, types,
+  effects, edge multiplicity and order independently.
+* Instructions (including phis and terminators) are [id,op,type,operands,fields].
+  Names and field meanings follow [ops](ssa/ops.zig) and [Inst](ssa/mod.zig).
+  IDs in before are SSA indices, including a gap per block header. Intermediate
+  indices add the sum of preceding graph lengths including headers.
+  After uses -1 minus the index. Operands are IDs in field order, or
+  [predecessor,value] pairs for phi. Calls list arguments, preceded by
+  the function pointer for indirect calls. Fields are the raw unsigned
+  32-bit lhs,rhs,aux in local indices (4294967295 means absent).
+  Offsets into phi and call arrays are redundant. Constant bits are
+  lhs + rhs times 2^32. Direct function IDs and parameter indices are aux.
+* `equal` contains ordered [left,right,reason] obligations. Check each
+  using only established equalities, wherever both sides are defined.
+  ["same"] requires congruence including all semantic fields.
+  ["unknown",pass] discharges nothing. Either endpoint can be null for
+  additions and deletions. Positional matches across an unknown change
+  are candidates only. Reject any proof depending on an unknown.
+* `roots.before` and `roots.after` each list [block,events] in block order.
+  Each event is [instruction ID,operands] for every side effect and
+  terminator in order. Recompute both lists and check corresponding events
+  and their operands, even if no equality mentions them.
