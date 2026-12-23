@@ -78,8 +78,7 @@ pub fn recordFix(a: A, tokens: *const @import("syntax/tokens.zig").Tokens, file:
     for (changes.edits.items, edits, 0..) |change, *edit, i| {
         const start = starts.at(change.token);
         if (i != 0 and edits[i - 1].start >= start) return &.{};
-        const insert = change.text.len == 1 and change.text[0] == ':';
-        const original: S = if (insert) "" else if (change.text.len == 0) ".." else if (change.text[0] == '(') "{" else "}";
+        const original = change.original;
         edit.* = .{
             .file = file,
             .start = start,
