@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/bfind-expr", "crates/bfind-extract", "crates/bfind-gpu"]
+
 [package]
 name = "bfind"
 description = "Fast Google-style unified filesystem and content search CLI: parallel getattrlistbulk/getdents64 traversal, NEON/SSE2 SIMD prefiltering, identifier-aware BM25F + path/directory/proximity/recency/frecency/Navboost/graph-authority ranking over blaze-search, cross-script normalization, multi-branch RRF, MMR/stem/project diversification, and automatic overflow spill files"

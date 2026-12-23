@@ -5,7 +5,7 @@ use blaze_format_core::derive_record::usize_to_u64;
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, SharedAlloc};
 
-use blaze_format_core::test_writer::{TestBytes, TestHeap};
+use crate::test_writer::{TestBytes, TestHeap};
 use crate::{
     AlignedIn, FormatError, HEADER_LEN, Part, Persist, Record, Rel, SchemaHash, Slice, SpanRef,
     Str, WriteBuffer, Writer, WriterIn, WriterOpts, buffer_id, header, must_err, must_ok, must_some,

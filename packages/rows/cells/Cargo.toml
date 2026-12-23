@@ -4,5 +4,6 @@ version = "0.1.0"
 edition = "blaze-2027"
 
 [dependencies]
-blaze-rows = { path = "../rows" }
+blaze-rows = { path = ".." }
 
+[workspace]

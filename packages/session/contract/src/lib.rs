@@ -9,7 +9,7 @@ fn page() -> blaze_session::Ask {
 #[test]
 fn read_events() {
     let alloc = blaze_own::testing::heap().alloc();
-    for line in include_str!("../../session/samples/events.jsonl").lines() {
+    for line in include_str!("../../samples/events.jsonl").lines() {
         let event = blaze_session::decode::<blaze_session::Event>(line.as_bytes(), alloc).unwrap();
         assert_eq!(blaze_session::encode(event, alloc).unwrap(), line);
     }

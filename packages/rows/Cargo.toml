@@ -5,5 +5,7 @@ edition = "2024"
 publish = false
 
 # Built by the new compiler only: the older one has no `blaze_code_of`.
+[workspace]
+
 [dependencies]
 blaze-channel = { path = "../channel" }

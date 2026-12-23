@@ -2342,7 +2342,7 @@ mod tests {
         usize_to_u64,
     };
     use crate::declared::{Fields, Reflected, assert_declared};
-    use blaze_format_core::test_writer::TestHeap;
+    use crate::test_writer::TestHeap;
     use crate::{Part, Record, SchemaHash, Slice, Writer, WriterOpts, must_ok, open, schema_of};
 
     fn heap() -> Alloc<'static> {

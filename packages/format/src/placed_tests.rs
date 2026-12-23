@@ -2,7 +2,7 @@
 
 use blaze_sim::Config;
 
-use blaze_format_core::test_writer::TestHeap;
+use crate::test_writer::TestHeap;
 use crate::{Placed, Record, SchemaHash, Slice, Writer, WriterOpts};
 
 /// A writer on the test's heap (D170 C1: a test names its allocator too).

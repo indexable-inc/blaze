@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "blaze-2027"
 publish = false
 
+[workspace]
+
 [dependencies]
-blaze-session = { path = "../session" }
-blaze-own = { path = "../own", features = ["testing"] }
+blaze-session = { path = ".." }
+blaze-own = { path = "../../own", features = ["testing"] }

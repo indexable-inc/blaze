@@ -11,3 +11,4 @@ publish = false
 proc-macro = true
 path = "src/lib.rs"
 
+[workspace]
