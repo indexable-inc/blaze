@@ -14,10 +14,8 @@ use blaze_ids::b3;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::{String, Vec}};
 
 use crate::{Key, KeyError, Kv, KvError};
-use blaze_runtime::{
-    cx::Cx,
-    fs::{Dir, Durable, ReadWrite, Rights},
-};
+use blaze_runtime::cx::Cx;
+use blaze_file_system::{Dir, Durable, ReadWrite, Rights};
 pub use blaze_reflect::fn_code_hash;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -755,7 +753,10 @@ mod tests {
     use blaze_own::testing::heap;
 
     use super::*;
-    use blaze_runtime::{io::Io, mem::TASK_FRAME, path::Path};
+    use blaze_path::Path;
+    use blaze_file_system::test::disk;
+    use blaze_file_system::Fs;
+    use blaze_runtime::{io::Io, mem::TASK_FRAME};
 
     const ID: CacheIdentity = CacheIdentity {
         code_hash: [1; 32],
@@ -763,9 +764,9 @@ mod tests {
         val_schema_hash: [3; 32],
     };
 
-    fn open(io: &Io) -> (Cx, Cache<ReadWrite>) {
+    fn open(io: &Io) -> (Cx, Cache<ReadWrite>) using fs: &Fs {
         let cx = io.cx(Duration::from_secs(3600), TASK_FRAME).expect("root frame");
-        let dir = blaze_runtime::fs::Fs::need(&io).expect("filesystem").open_dir(&cx, &Path::new("store").expect("path")).expect("store");
+        let dir = fs.open_dir(&cx, &Path::new("store").expect("path")).expect("store");
         (cx, Cache::beneath(&dir))
     }
 
@@ -798,7 +799,8 @@ mod tests {
     #[cfg(blaze)]
     #[test]
     fn memo_uses_the_function_item_for_identity() {
-        let (cx, mut cache) = open(&Io::sim(11));
+        let (io, fs) = disk(11, None);
+        let (cx, mut cache) = with fs = &fs { open(&io) };
         with alloc = heap().alloc() {
             assert_eq!(cache.memo(&cx, &42, plus_one).expect("first"), 43);
             assert_eq!(cache.memo(&cx, &42, plus_one).expect("hit"), 43);
@@ -810,7 +812,8 @@ mod tests {
     #[cfg(blaze)]
     #[test]
     fn fallible_zero_sized_closure_uses_its_own_identity() {
-        let (cx, mut cache) = open(&Io::sim(12));
+        let (io, fs) = disk(12, None);
+        let (cx, mut cache) = with fs = &fs { open(&io) };
         let compute = |key: &u32| key.checked_add(1).ok_or(7u8);
         with alloc = heap().alloc() {
             let policy = CachePolicy::forever();
@@ -838,7 +841,8 @@ mod tests {
 
     #[test]
     fn impossible_expiries_never_turn_into_forever() {
-        let (cx, mut cache) = open(&Io::sim(12));
+        let (io, fs) = disk(12, None);
+        let (cx, mut cache) = with fs = &fs { open(&io) };
         with alloc = heap().alloc() {
             for (stored_at_s, seconds) in [(0, 0), (u64::MAX, 1)] {
                 assert_eq!(
@@ -852,7 +856,8 @@ mod tests {
 
     #[test]
     fn expiry_boundary_refresh_and_stats() {
-        let (cx, mut cache) = open(&Io::sim(13));
+        let (io, fs) = disk(13, None);
+        let (cx, mut cache) = with fs = &fs { open(&io) };
         let ttl = CachePolicy::ttl(60);
         let forever = CachePolicy::forever();
         let refresh = forever.with_refresh(true);
@@ -881,7 +886,8 @@ mod tests {
 
     #[test]
     fn each_identity_component_is_checked_in_both_key_and_value() {
-        let (cx, mut cache) = open(&Io::sim(17));
+        let (io, fs) = disk(17, None);
+        let (cx, mut cache) = with fs = &fs { open(&io) };
         let policy = CachePolicy::forever();
         let alloc = heap().alloc();
         with alloc = alloc {
@@ -905,7 +911,8 @@ mod tests {
 
     #[test]
     fn every_truncation_trailing_bytes_bad_magic_and_payload_damage_are_misses() {
-        let (cx, mut cache) = open(&Io::sim(19));
+        let (io, fs) = disk(19, None);
+        let (cx, mut cache) = with fs = &fs { open(&io) };
         let policy = CachePolicy::forever();
         let alloc = heap().alloc();
         with alloc = alloc {
@@ -935,7 +942,8 @@ mod tests {
 
     #[test]
     fn memo_hit_skips_compute_and_failed_refresh_preserves_the_entry() {
-        let (cx, mut cache) = open(&Io::sim(23));
+        let (io, fs) = disk(23, None);
+        let (cx, mut cache) = with fs = &fs { open(&io) };
         let alloc = heap().alloc();
         with alloc = alloc {
             let mut call = |policy, result: Result<u32, u8>| {
@@ -967,12 +975,12 @@ mod tests {
         let ordered = synced.with_durability(Durable::Barrier);
         with alloc = heap().alloc() {
             for seed in 0..64 {
-                let io = Io::sim(seed);
-                let (cx, mut cache) = open(&io);
+                let (io, fs) = disk(seed, None);
+                let (cx, mut cache) = with fs = &fs { open(&io) };
                 cache.put_bytes(&cx, ID, b"k", b"safe", 1, synced).expect("synced put");
                 cache.put_bytes(&cx, ID, b"k", b"next", 2, ordered).expect("ordered put");
                 assert!(io.crash());
-                let (cx, mut cache) = open(&io);
+                let (cx, mut cache) = with fs = &fs { open(&io) };
                 let observed = read(&mut cache, &cx, ID, 3, synced);
                 assert!(observed == CacheLookup::Hit(*b"safe") || observed == CacheLookup::Hit(*b"next"), "seed {seed}");
             }
@@ -987,11 +995,11 @@ mod tests {
         let alloc = heap().alloc();
         with alloc = alloc {
             for seed in 0..64 {
-                let io = Io::sim(seed);
-                let (cx, mut cache) = open(&io);
+                let (io, fs) = disk(seed, None);
+                let (cx, mut cache) = with fs = &fs { open(&io) };
                 cache.put_bytes(&cx, ID, b"k", b"safe", 1, synced).expect("synced put");
                 assert!(io.crash());
-                let (cx, mut cache) = open(&io);
+                let (cx, mut cache) = with fs = &fs { open(&io) };
                 assert_eq!(read(&mut cache, &cx, ID, 2, synced), CacheLookup::Hit(*b"safe"));
                 let k = key(ID);
                 let mut prior = cx.bytes();
@@ -1001,7 +1009,7 @@ mod tests {
                 let mut replacement = cx.bytes();
                 assert_eq!(cache.kv().get(&cx, &k, &mut replacement).expect("replacement"), Some(HEADER_LEN + 4));
                 assert!(io.crash());
-                let (cx, mut cache) = open(&io);
+                let (cx, mut cache) = with fs = &fs { open(&io) };
                 let mut disk = cx.bytes();
                 assert!(cache.kv().get(&cx, &k, &mut disk).expect("after crash").is_some());
                 let observed = read(&mut cache, &cx, ID, 3, synced);

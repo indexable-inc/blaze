@@ -1,4 +1,4 @@
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]` Copy-on-Write block
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]` Copy-on-Write block
 //! filesystem (`BlockFs<D: BlockDriver>`) over any 4 KiB [`blaze_storage::BlockDriver`].
 //!
 //! Implements [`crate::ReadOnlyFileSystem`] and [`crate::FileSystem`] directly, so
@@ -23,7 +23,7 @@
 //!   `(name_bytes -> InodeId)` entries giving O(log N) binary-search lookup and single-commit
 //!   atomic POSIX `rename`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -728,27 +728,29 @@ fn decode_dir_stream(stream: &[u8]) -> Result<Vec<(String, InodeId)>, FsError> {
 // Bitmap & Integer Helpers (Zero `as` Casts)
 // ============================================================================
 
-fn map_storage_err(err: StorageError) -> FsError {
-    match err {
-        StorageError::OutOfSpace => FsError::OutOfSpace,
-        StorageError::OutOfBounds => FsError::Corrupt("block address out of volume bounds"),
-        StorageError::BatchFull => FsError::Io(String::from("block driver volatile batch full")),
-        StorageError::CorruptPage { .. } => FsError::Corrupt("storage corrupt page"),
-        StorageError::TornWrite { .. } => FsError::Corrupt("storage torn write"),
-        StorageError::NoValidSuperblock => FsError::Corrupt("no valid superblock"),
-        StorageError::KeyNotFound => FsError::NotFound,
-        StorageError::TableFull => FsError::OutOfSpace,
-        StorageError::PayloadTooLarge { .. } => FsError::FileTooLarge,
-        StorageError::InvalidKeyLen { .. } => FsError::Corrupt("invalid storage key length"),
-        StorageError::InvalidSlot { slot, .. } => {
-            FsError::Io(alloc::format!("invalid storage DMA slot {slot}"))
+impl From<StorageError> for FsError {
+    fn from(err: StorageError) -> Self {
+        match err {
+            StorageError::OutOfSpace => FsError::OutOfSpace,
+            StorageError::OutOfBounds => FsError::Corrupt("block address out of volume bounds"),
+            StorageError::BatchFull => FsError::Io(String::from("block driver volatile batch full")),
+            StorageError::CorruptPage { .. } => FsError::Corrupt("storage corrupt page"),
+            StorageError::TornWrite { .. } => FsError::Corrupt("storage torn write"),
+            StorageError::NoValidSuperblock => FsError::Corrupt("no valid superblock"),
+            StorageError::KeyNotFound => FsError::NotFound,
+            StorageError::TableFull => FsError::OutOfSpace,
+            StorageError::PayloadTooLarge { .. } => FsError::FileTooLarge,
+            StorageError::InvalidKeyLen { .. } => FsError::Corrupt("invalid storage key length"),
+            StorageError::InvalidSlot { slot, .. } => {
+                FsError::Io(alloc::format!("invalid storage DMA slot {slot}"))
+            }
+            StorageError::UnexpectedPageKind { .. } => FsError::Corrupt("unexpected storage page kind"),
+            StorageError::ReadOnly => FsError::ReadOnly,
+            StorageError::IoError { lba, op, errno } => FsError::Io(alloc::format!(
+                "block driver {op:?} failed at LBA {} (errno={errno})",
+                lba.as_u64()
+            )),
         }
-        StorageError::UnexpectedPageKind { .. } => FsError::Corrupt("unexpected storage page kind"),
-        StorageError::ReadOnly => FsError::ReadOnly,
-        StorageError::IoError { lba, op, errno } => FsError::Io(alloc::format!(
-            "block driver {op:?} failed at LBA {} (errno={errno})",
-            lba.as_u64()
-        )),
     }
 }
 
@@ -882,7 +884,7 @@ impl FsTx {
             return Ok(blk);
         }
         let mut blk = Block4K::ZERO;
-        driver.read_block(lba, &mut blk).map_err(map_storage_err)?;
+        driver.read_block(lba, &mut blk)?;
         let _ = verify_block(lba, kind, &blk)?;
         Ok(blk)
     }
@@ -1629,14 +1631,13 @@ impl<D: BlockDriver> BlockFs<D> {
         }
         let mut slots = [root_dir_blk, leaf0_blk, inode_root_blk, bm_blk];
         let done = driver
-            .execute_batch(vol.submit_batch(&batch), &mut slots)
-            .map_err(map_storage_err)?;
+            .execute_batch(vol.submit_batch(&batch), &mut slots)?;
         if done.completed != 4 {
             return Err(FsError::Io(String::from("short metadata write batch during format")));
         }
 
         // Phase 2: mandatory pre-superblock sync barrier.
-        driver.execute_sync(vol.sync()).map_err(map_storage_err)?;
+        driver.execute_sync(vol.sync())?;
 
         // Phase 3 & 4: zero competing slot A (prevents stale higher-txg takeover on reused media),
         // write fresh superblock slot B (`txg = 1`), and sync.
@@ -1648,12 +1649,11 @@ impl<D: BlockDriver> BlockFs<D> {
         }
         let mut sb_slots = [Block4K::ZERO, sb_blk];
         let sb_done = driver
-            .execute_batch(vol.submit_batch(&sb_batch), &mut sb_slots)
-            .map_err(map_storage_err)?;
+            .execute_batch(vol.submit_batch(&sb_batch), &mut sb_slots)?;
         if sb_done.completed != 2 {
             return Err(FsError::Io(String::from("short superblock write batch during format")));
         }
-        driver.execute_sync(vol.sync()).map_err(map_storage_err)?;
+        driver.execute_sync(vol.sync())?;
 
         Ok(Self {
             driver,
@@ -1744,8 +1744,7 @@ impl<D: BlockDriver> BlockFs<D> {
 
         let mut bm_blk = Block4K::ZERO;
         driver
-            .read_block(superblock.free_bitmap_pba, &mut bm_blk)
-            .map_err(map_storage_err)?;
+            .read_block(superblock.free_bitmap_pba, &mut bm_blk)?;
         let bm_payload = verify_block(superblock.free_bitmap_pba, BlockKind::FreeBitmap, &bm_blk)?;
         let used_bitmap = decode_u64_table::<BITMAP_WORDS>(bm_payload)?;
         if bitmap_count_ones(&used_bitmap) != superblock.used_blocks {
@@ -1761,8 +1760,7 @@ impl<D: BlockDriver> BlockFs<D> {
 
         let mut ir_blk = Block4K::ZERO;
         driver
-            .read_block(superblock.inode_table_root_pba, &mut ir_blk)
-            .map_err(map_storage_err)?;
+            .read_block(superblock.inode_table_root_pba, &mut ir_blk)?;
         let ir_payload =
             verify_block(superblock.inode_table_root_pba, BlockKind::InodeRoot, &ir_blk)?;
         let inode_root = decode_u64_table::<INODE_ROOT_LEAVES>(ir_payload)?;
@@ -1776,7 +1774,7 @@ impl<D: BlockDriver> BlockFs<D> {
             return Err(FsError::Corrupt("root inode leaf missing from free bitmap"));
         }
         let mut leaf_blk = Block4K::ZERO;
-        driver.read_block(Lba(root_leaf_pba), &mut leaf_blk).map_err(map_storage_err)?;
+        driver.read_block(Lba(root_leaf_pba), &mut leaf_blk)?;
         let leaf_payload = verify_block(Lba(root_leaf_pba), BlockKind::InodeLeaf, &leaf_blk)?;
         let leaf = decode_inode_leaf(leaf_payload)?;
         let root_inode = leaf[1];
@@ -1852,8 +1850,7 @@ impl<D: BlockDriver> BlockFs<D> {
 
         let mut ir_blk = Block4K::ZERO;
         self.driver
-            .read_block(self.superblock.inode_table_root_pba, &mut ir_blk)
-            .map_err(map_storage_err)?;
+            .read_block(self.superblock.inode_table_root_pba, &mut ir_blk)?;
         let ir_payload =
             verify_block(self.superblock.inode_table_root_pba, BlockKind::InodeRoot, &ir_blk)?;
         let disk_inode_root = decode_u64_table::<INODE_ROOT_LEAVES>(ir_payload)?;
@@ -1864,8 +1861,7 @@ impl<D: BlockDriver> BlockFs<D> {
 
         let mut bm_blk = Block4K::ZERO;
         self.driver
-            .read_block(self.superblock.free_bitmap_pba, &mut bm_blk)
-            .map_err(map_storage_err)?;
+            .read_block(self.superblock.free_bitmap_pba, &mut bm_blk)?;
         let bm_payload =
             verify_block(self.superblock.free_bitmap_pba, BlockKind::FreeBitmap, &bm_blk)?;
         let disk_bitmap = decode_u64_table::<BITMAP_WORDS>(bm_payload)?;
@@ -1883,7 +1879,7 @@ impl<D: BlockDriver> BlockFs<D> {
             let lba = Lba(leaf_pba);
             mark(&mut reachable, lba)?;
             let mut blk = Block4K::ZERO;
-            self.driver.read_block(lba, &mut blk).map_err(map_storage_err)?;
+            self.driver.read_block(lba, &mut blk)?;
             let payload = verify_block(lba, BlockKind::InodeLeaf, &blk)?;
             verified_blocks += 1;
             let leaf = decode_inode_leaf(payload)?;
@@ -1938,7 +1934,7 @@ impl<D: BlockDriver> BlockFs<D> {
                     let lba = Lba(pba);
                     mark(&mut reachable, lba)?;
                     let mut blk = Block4K::ZERO;
-                    self.driver.read_block(lba, &mut blk).map_err(map_storage_err)?;
+                    self.driver.read_block(lba, &mut blk)?;
                     let _ = verify_block(lba, data_kind, &blk)?;
                     verified_blocks += 1;
                 }
@@ -1947,7 +1943,7 @@ impl<D: BlockDriver> BlockFs<D> {
                 let ind_lba = Lba(inode.indirect);
                 mark(&mut reachable, ind_lba)?;
                 let mut blk = Block4K::ZERO;
-                self.driver.read_block(ind_lba, &mut blk).map_err(map_storage_err)?;
+                self.driver.read_block(ind_lba, &mut blk)?;
                 let payload = verify_block(ind_lba, BlockKind::Indirect, &blk)?;
                 verified_blocks += 1;
                 let ptrs = decode_u64_table::<INDIRECT_PTRS>(payload)?;
@@ -1959,7 +1955,7 @@ impl<D: BlockDriver> BlockFs<D> {
                         let lba = Lba(pba);
                         mark(&mut reachable, lba)?;
                         let mut dblk = Block4K::ZERO;
-                        self.driver.read_block(lba, &mut dblk).map_err(map_storage_err)?;
+                        self.driver.read_block(lba, &mut dblk)?;
                         let _ = verify_block(lba, data_kind, &dblk)?;
                         verified_blocks += 1;
                     }
@@ -1969,7 +1965,7 @@ impl<D: BlockDriver> BlockFs<D> {
                 let dbl_lba = Lba(inode.double_indirect);
                 mark(&mut reachable, dbl_lba)?;
                 let mut blk = Block4K::ZERO;
-                self.driver.read_block(dbl_lba, &mut blk).map_err(map_storage_err)?;
+                self.driver.read_block(dbl_lba, &mut blk)?;
                 let payload = verify_block(dbl_lba, BlockKind::DoubleIndirect, &blk)?;
                 verified_blocks += 1;
                 let outer_ptrs = decode_u64_table::<INDIRECT_PTRS>(payload)?;
@@ -1981,7 +1977,7 @@ impl<D: BlockDriver> BlockFs<D> {
                     let inner_lba = Lba(inner_pba);
                     mark(&mut reachable, inner_lba)?;
                     let mut iblk = Block4K::ZERO;
-                    self.driver.read_block(inner_lba, &mut iblk).map_err(map_storage_err)?;
+                    self.driver.read_block(inner_lba, &mut iblk)?;
                     let ipayload = verify_block(inner_lba, BlockKind::Indirect, &iblk)?;
                     verified_blocks += 1;
                     let inner_ptrs = decode_u64_table::<INDIRECT_PTRS>(ipayload)?;
@@ -1996,7 +1992,7 @@ impl<D: BlockDriver> BlockFs<D> {
                             let lba = Lba(pba);
                             mark(&mut reachable, lba)?;
                             let mut dblk = Block4K::ZERO;
-                            self.driver.read_block(lba, &mut dblk).map_err(map_storage_err)?;
+                            self.driver.read_block(lba, &mut dblk)?;
                             let _ = verify_block(lba, data_kind, &dblk)?;
                             verified_blocks += 1;
                         }
@@ -2057,7 +2053,7 @@ impl<D: BlockDriver> BlockFs<D> {
         if lba.as_u64() < FIRST_DATA_LBA || lba.as_u64() >= self.superblock.total_blocks {
             return Err(FsError::Corrupt("block LBA out of volume bounds"));
         }
-        self.driver.read_block(lba, dst).map_err(map_storage_err)?;
+        self.driver.read_block(lba, dst)?;
         let _ = verify_block(lba, kind, dst)?;
         Ok(())
     }
@@ -2214,8 +2210,7 @@ impl<D: BlockDriver> BlockFs<D> {
             let slice = slots.get_mut(..chunk_len).unwrap_or(&mut []);
             let done = self
                 .driver
-                .execute_batch(vol.submit_batch(&batch), slice)
-                .map_err(map_storage_err)?;
+                .execute_batch(vol.submit_batch(&batch), slice)?;
             if done.completed != expected_u16 {
                 return Err(FsError::Io(String::from("short data/metadata write batch")));
             }
@@ -2225,7 +2220,7 @@ impl<D: BlockDriver> BlockFs<D> {
         // Phase 2: Mandatory pre-superblock durability barrier (`sync()`).
         match self.plant {
             BlockFsPlant::None => {
-                self.driver.execute_sync(vol.sync()).map_err(map_storage_err)?;
+                self.driver.execute_sync(vol.sync())?;
             }
             BlockFsPlant::SkipPreSuperblockSync => {
                 // Planted bug for Rule-43 negative control: skips barrier before superblock flip.
@@ -2253,14 +2248,14 @@ impl<D: BlockDriver> BlockFs<D> {
             }
             Err(err) => {
                 self.poisoned = true;
-                return Err(map_storage_err(err));
+                return Err(err.into());
             }
         }
 
         // Phase 4: Post-superblock durability barrier (`sync()`).
         if let Err(err) = self.driver.execute_sync(vol.sync()) {
             self.poisoned = true;
-            return Err(map_storage_err(err));
+            return Err(err.into());
         }
 
         // Commit point is now durable on platter: promote in-memory committed state.
@@ -2725,7 +2720,7 @@ impl<D: BlockDriver> FileSystem for BlockFs<D> {
     fn sync(&mut self) -> Result<(), FsError> {
         self.ensure_writable()?;
         let vol = BlockVol::<DEFAULT_VOLUME_BLOCKS>::grant_for_host();
-        self.driver.execute_sync(vol.sync()).map_err(map_storage_err)
+        self.driver.execute_sync(vol.sync()).map_err(FsError::from)
     }
 }
 

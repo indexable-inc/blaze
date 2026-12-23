@@ -1,3 +1,4 @@
+#![blaze::limit(block)]
 //! Per-world simulated host data.
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
@@ -23,13 +24,14 @@ pub struct SimHost {
     /// The machine's trust anchors.
     pub roots: Vec<Anchor>,
     pub locale: Locale,
-    /// What a name resolves to: the simulation's name service ([`crate::resolver`]).
+    /// What a name resolves to: the simulation's name service ([`blaze_net::resolver`]).
     pub names: Vec<(String, IpAddr)>,
 }
 
 impl SimHost {
     /// Return this world's script of type `T`. On first use, the provider supplies its
     /// default answers. Use a distinct type per provider to keep their recordings separate.
+    #[blaze::may(block)]
     pub fn script<T: Default + Send + 'static>(&mut self) -> &mut T {
         // Only this method inserts entries, always under the concrete type of the value.
         let slot = self.scripts.entry(TypeId::of::<T>()).or_insert_with(|| Box::new(T::default()));
@@ -37,7 +39,6 @@ impl SimHost {
     }
 
     /// A host with no recordings. Each provider supplies its defaults on first use.
-    #[blaze::nonblocking]
     pub fn new() -> SimHost {
         SimHost {
             // alloc: none, nothing written yet.
@@ -54,7 +55,6 @@ impl SimHost {
 }
 
 impl Default for SimHost {
-    #[blaze::nonblocking]
     fn default() -> SimHost {
         SimHost::new()
     }

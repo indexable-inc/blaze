@@ -5,6 +5,7 @@ const check = @import("../check.zig");
 const world = @import("../world/mod.zig");
 const reuse = @import("../reuse.zig");
 const edits = @import("reuse.zig");
+const rustSession = @import("../session.zig").Session;
 const header = rust.mono.fixture[0..std.mem.indexOf(u8, rust.mono.fixture, "fn leaf").?];
 const S = []const u8;
 
@@ -13,12 +14,18 @@ threadlocal var text: S = "";
 const beside = "#![feature(no_core)] #![no_core] pub struct Beside;";
 
 fn read(_: std.mem.Allocator, file: S) !S {
+    if (std.mem.eql(u8, file, "leaf.rs") or std.mem.eql(u8, file, "renamed.rs")) return leaf_text;
+    if (std.mem.eql(u8, file, "bridge.rs")) return bridge_text;
     return if (std.mem.eql(u8, file, "beside.rs")) beside else text;
 }
 
 /// One `blaze world`, with what it leaves for the next.
 const Run = struct {
+    report: S,
+    asked: [3]usize,
     text: S,
+    named_edits: usize,
+    copies: S,
     left: []align(16) const u8,
     /// Bodies' heads, bodies and functions that were read.
     made: [3]usize,
@@ -31,32 +38,102 @@ const Run = struct {
         return inEdition(a, src, before, .rust2024);
     }
     fn inEdition(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition) !Run {
+        return query(a, src, before, edition, null);
+    }
+
+    fn query(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, request: ?world.fact.Request) !Run {
+        return visitQuery(a, src, before, edition, request, null);
+    }
+    fn inspect(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, comptime visitor: anytype) !Run {
+        return visitQuery(a, src, before, edition, null, visitor);
+    }
+    fn visitQuery(a: std.mem.Allocator, src: S, before: ?[]align(16) const u8, edition: rust.ids.Edition, request: ?world.fact.Request, comptime visitor: anytype) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
         text = src;
-        var s = try @import("../session.zig").Session.init(mem, &.{});
+        var s = try rustSession.init(mem, &.{});
         const other = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "beside", .file = "beside.rs", .read = read, .edition = .rust2024 });
         const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "entry", .file = "entry.rs", .read = read, .edition = edition, .cfg = .{ .flags = &.{"test"} } });
+        return finish(a, mem, &s, &.{ .{ .crate = other }, .{ .crate = c } }, before, edition, @splat(7), request, visitor);
+    }
+    fn finish(a: std.mem.Allocator, mem: std.mem.Allocator, s: *rustSession, roots: []const check.Root, before: ?[]align(16) const u8, edition: rust.ids.Edition, key: reuse.Key, request: ?world.fact.Request, comptime visitor: anytype) !Run {
+        const c = roots[roots.len - 1].crate;
         // What a harness would run.
         const tests = try mem.alloc(rust.ids.Def, c.builtins.tests.items.len);
         for (tests, c.builtins.tests.items) |*to, x| to.* = c.owners.get(x.place).?;
         @constCast(c).tests = tests;
         var db = try s.queries(1);
-        var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read };
-        var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
+        var asked: world.Asked = .{ .a = mem, .backing = std.testing.allocator, .c = c, .dir = "", .read = read, .request = request };
+        var past: reuse.Past = .{ .key = key, .bytes = before orelse &.{}, .also = .{ .of = &asked, .run = run } };
         // As the command does.
-        _ = try check.program(mem, std.testing.allocator, &db, &.{ .{ .crate = other }, .{ .crate = c } }, .{}, if (before == null) null else &past, .flow, null);
+        const found = try check.program(mem, std.testing.allocator, &db, roots, .{}, if (before == null) null else &past, .flow, null);
+        var diagnostics: std.ArrayList(u8) = .empty;
+        try diagnostics.print(a, "{d} {d}/{d} {any}\n", .{ found.status(), found.checked, found.bodies, found.clean });
+        for (found.faults) |f| {
+            try diagnostics.print(a, "{any} {any} {any} {s} {s} {s} {s} {s}", .{ f.cause, f.codes, f.certain, f.reason, f.left, f.right, f.field, f.through });
+            for ([_]?check.Site{ f.at, f.related, f.implied_by }) |site| {
+                try diagnostics.append(a, '|');
+                if (site) |x| if (try x.crate.find(x.place, x.token)) |spot| {
+                    try diagnostics.print(a, "{s}:{d}+{d}", .{ spot.file, spot.offset, spot.len });
+                };
+            }
+            try diagnostics.append(a, '\n');
+        }
         if (before == null) try asked.run(&db, null);
         const w = try asked.made;
+        if (comptime @TypeOf(visitor) != @TypeOf(null)) try visitor(mem, &w);
         try std.testing.expectEqual(null, try w.outline.broken());
         var to: std.Io.Writer.Allocating = .init(a);
-        try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = edition.name(), .target = "none" }, &to.writer);
+        if (request != null) try w.writeFacts(&to.writer) else try w.write(mem, .{ .name = "entry", .version = "1.0.0", .edition = edition.name(), .target = "none" }, &to.writer);
         const left = try a.alignedAlloc(u8, .@"16", (past.left orelse past.bytes).len);
         @memcpy(left, past.left orelse past.bytes);
-        return .{ .text = to.written(), .left = left, .made = w.made orelse @splat(0) };
+        var named_edits: usize = 0;
+        for (w.facts) |fact| if (fact.name == .named_arguments) {
+            if (try w.nameArguments(mem, fact.owner)) |fix| named_edits += fix.edits.len;
+        };
+        var copies: world.Copies = .{};
+        try copies.collect(mem, "entry", &w);
+        var groups: std.Io.Writer.Allocating = .init(a);
+        try copies.write(&groups.writer);
+        return .{ .report = diagnostics.items, .asked = past.counts.asked, .text = to.written(), .named_edits = named_edits, .copies = groups.written(), .left = left, .made = w.made orelse @splat(0) };
     }
 };
+
+test "rust.world typed facts survive moving a definition and invalidate on type change" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: world.fact.Request = .{ .definition = "crate::f", .kind = .type };
+    const body = "fn f(x: u32) -> u32 { let y = x; y }";
+    const cold = try Run.query(a, header ++ body, &.{}, .rust2024, r);
+    try std.testing.expect(std.mem.indexOf(u8, cold.text, "u32") != null);
+    const warm = try Run.query(a, header ++ body, cold.left, .rust2024, r);
+    try std.testing.expectEqualStrings(cold.text, warm.text);
+    try std.testing.expectEqual(0, warm.made[1]);
+    const moved = try Run.query(a, header ++ "fn g() {} " ++ body, warm.left, .rust2024, r);
+    try std.testing.expectEqualStrings(cold.text, moved.text);
+    const fresh = try Run.query(a, header ++ "fn g() {} " ++ body, null, .rust2024, r);
+    try std.testing.expectEqualStrings(fresh.text, moved.text);
+    const changed = try Run.query(a, header ++ "fn f(x: u64) -> u64 { x }", moved.left, .rust2024, r);
+    try std.testing.expect(std.mem.indexOf(u8, changed.text, "u64") != null);
+}
+
+test "rust.world private rename covers calls and doc links and refuses capture" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = header ++ "fn old() -> i32 { 1 }\n/// See [`old`] and [`crate::old`].\nfn taken() -> i32 { old() }";
+    _ = try Run.inspect(arena.allocator(), source, null, .rust2024, struct {
+        fn visit(a: std.mem.Allocator, w: *const world.World) !void {
+            const plan = try w.rename(a, "crate::old", "fresh");
+            try std.testing.expect(plan == .edits);
+            try std.testing.expectEqual(4, plan.edits.len);
+            for (plan.edits) |e| try std.testing.expectEqualStrings("old", e.original[e.start..e.end]);
+            try std.testing.expect((try w.rename(a, "crate::old", "taken")) == .refusal);
+            try std.testing.expect((try w.rename(a, "crate::old", "a b")) == .refusal);
+        }
+    }.visit);
+}
 
 const Records = struct {
     lines: []const std.json.Value,
@@ -1036,4 +1113,317 @@ test "rust.world record labels survive reuse and field reordering" {
     try std.testing.expectEqualStrings(first.text, (try Run.of(a, src, first.left)).text);
     const moved = try std.mem.replaceOwned(u8, a, src, "x: i32, y: i32", "y: i32, x: i32");
     try std.testing.expectEqualStrings((try Run.of(a, moved, null)).text, (try Run.of(a, moved, first.left)).text);
+}
+
+threadlocal var leaf_text: S = "";
+threadlocal var bridge_text: S = "";
+
+const Live = struct {
+    front: rustSession,
+    source: S = "",
+    key: rust.session.Key = @splat(0),
+};
+
+const Project = struct {
+    const Change = enum { body, signature, implementation, visibility, attribute, feature, target, rename, comment, move, extra, effect, dependency, expansion, undo };
+    const Part = enum { generic, errors, record, unrelated, macros };
+    flags: std.EnumSet(Change) = .{},
+    parts: std.EnumSet(Part) = .full,
+
+    fn unit(name: S, file: S) rust.package.Unit {
+        return .{ .package = .{ .name = name, .version = "1.0.0" }, .target = .{ .kind = .lib, .name = name, .path = file }, .crate_name = name, .root = file, .edition = .rust2024, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = false, .harness = false };
+    }
+
+    fn run(p: Project, a: std.mem.Allocator, before: ?[]align(16) const u8, live: ?*Live) !Run {
+        const f = p.flags;
+        const generic = p.parts.contains(.generic);
+        const extra = if (p.parts.contains(.unrelated) and f.contains(.extra)) "pub fn spare() {}" else "";
+        leaf_text = try std.mem.concat(a, u8, &.{
+            header,
+            "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); }",
+            if (f.contains(.move)) extra else "",
+            if (f.contains(.comment)) "// changed\n" else "",
+            if (p.parts.contains(.macros)) "#[rustc_builtin_macro] macro_rules! stringify {()=>{}} fn label()->&'static str { " else "",
+            if (p.parts.contains(.macros)) (if (f.contains(.expansion)) "stringify!(changed) }" else "stringify!(original) }") else "",
+            "#[cfg(feature=\"wide\")] pub const N:i32=5; #[cfg(not(feature=\"wide\"))] pub const N:i32=7;",
+            if (generic) "pub trait Get { fn get(&self)->i32 { N } } pub struct Item; impl Get for Item {" else "",
+            if (generic and f.contains(.implementation)) "fn get(&self)->i32 { 2 }" else "",
+            if (generic) "} fn via<T:Get>(x:&T)->i32 { x.get() }" else "",
+            if (f.contains(.attribute)) "#[inline(always)]" else "",
+            if (f.contains(.visibility)) "" else "pub ",
+            if (f.contains(.signature)) "fn value()->bool { true }" else if (f.contains(.body)) "fn value()->i32 { 4 }" else if (generic) "fn value()->i32 { via(&Item) }" else "fn value()->i32 { N }",
+            if (f.contains(.move)) "" else extra,
+        });
+        bridge_text = "pub use leaf::value; pub fn middle()->i32 { value() }";
+        // The inferred error edit from rust.reuse, and the field reorder from world.
+        text = try std.mem.concat(a, u8, &.{
+            "fn top()->i32 { bridge::middle() } fn indirect()->i32 { bridge::value() }",
+            "#[cfg(target_arch=\"aarch64\")] fn arch()->i32 { top() }",
+            if (p.parts.contains(.record)) (if (f.contains(.move)) "struct P { y:i32,x:i32 }" else "struct P { x:i32,y:i32 }") else "",
+            if (p.parts.contains(.record)) "fn make(x:i32,y:i32)->P { P { x,y } }" else "",
+            if (p.parts.contains(.errors)) "enum Result<T,E> { #[lang=\"Ok\"] Ok(T), #[lang=\"Err\"] Err(E) } use Result::*; struct Low; struct High; fn first()->Result<i32,_> { " else "",
+            if (p.parts.contains(.errors)) (if (f.contains(.effect)) "Err(High)" else "Err(Low)") else "",
+            if (p.parts.contains(.errors)) "} fn second()->Result<i32,_> { first() } fn third()->Result<i32,_> { second() }" else "",
+        });
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var local: Live = undefined;
+        if (live == null) local = .{ .front = try rustSession.init(arena.allocator(), &.{}) };
+        const state = live orelse &local;
+        const s = &state.front;
+        const mem = s.a;
+        // A definition number can now mean another type. Keep the symbol
+        // table and unchanged dependency crates, never the old term table.
+        s.global = null;
+        const manifest = try rust.package.manifest.parse(mem, if (f.contains(.dependency))
+            "[package]\nname=\"entry\"\n[dependencies]\nother={package=\"bridge\",path=\"bridge\"}\n"
+        else
+            "[package]\nname=\"entry\"\n[dependencies]\nbridge={path=\"bridge\"}\n");
+        var units = [_]rust.package.Unit{
+            unit("leaf", if (f.contains(.rename)) "renamed.rs" else "leaf.rs"),
+            unit("bridge", "bridge.rs"),
+            unit("entry", "entry.rs"),
+        };
+        units[0].features = if (f.contains(.feature)) &.{"wide"} else &.{};
+        units[1].dependencies = &.{.{ .extern_name = "leaf", .unit = 0 }};
+        units[2].dependencies = &.{.{ .extern_name = manifest.dependencies.items[0].name, .unit = 1 }};
+        units[2].edition = .blaze;
+        units[2].cfgs = if (f.contains(.target)) &.{"target_arch=\"aarch64\""} else &.{"target_arch=\"x86_64\""};
+        for (&units) |*u| u.triple = if (f.contains(.target)) "aarch64-unknown-linux-gnu" else "x86_64-unknown-linux-gnu";
+        var plan = try rust.session.Plan.init(mem, &units, &.{2});
+        const keys = try plan.keys(mem);
+        if (std.mem.eql(u8, state.source, leaf_text) and std.mem.eql(u8, &state.key, &keys[1])) {
+            s.crates.shrinkRetainingCapacity(2);
+            for (s.crates.items, 0..) |c, i| plan.built[i] = c;
+        } else {
+            s.crates.clearRetainingCapacity();
+            state.source = try mem.dupe(u8, leaf_text);
+            state.key = keys[1];
+            leaf_text = state.source;
+        }
+        var roots: [3]check.Root = undefined;
+        for (&roots) |*root| root.* = .{ .crate = (try plan.next(s, read)).? };
+        return Run.finish(a, mem, s, &roots, before, .blaze, keys[1] ++ keys[2], null, null);
+    }
+};
+
+const Simulation = struct {
+    const Change = Project.Change;
+    const Difference = enum { diagnostics, records, reopened_diagnostics, reopened_records, session_diagnostics, session_records };
+    checks: [3]usize = @splat(0),
+    records: [3]usize = @splat(0),
+
+    // The session lives for one bounded tape. The warm check gets only bytes.
+    fn play(sim: *Simulation, initial: Project, tape: []const ?Change, verbose: bool) !?Difference {
+        var held = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer held.deinit();
+        var bytes: []align(16) const u8 = &.{};
+        var p = initial;
+        var undo = p;
+        var session_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer session_arena.deinit();
+        var live: Live = .{ .front = try rustSession.init(session_arena.allocator(), &.{}) };
+        var prior: []align(16) const u8 = &.{};
+        for (0..tape.len + 1) |i| {
+            if (i != 0) {
+                const change = tape[i - 1] orelse continue;
+                const last = p;
+                if (change == .undo) p = undo else p.flags.toggle(change);
+                undo = last;
+            }
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const fresh = try p.run(a, null, null);
+            const warm = try p.run(a, bytes, null);
+            const reopened = try p.run(a, warm.left, null);
+            const current = try p.run(session_arena.allocator(), prior, &live);
+            prior = current.left;
+            for ([_]Run{ warm, reopened, current }, 0..) |got, j| {
+                const diagnostic = !std.mem.eql(u8, fresh.report, got.report);
+                if (diagnostic or !std.mem.eql(u8, fresh.text, got.text)) {
+                    if (verbose) std.debug.print("edit {d}\n{s}\n{s}\n{s}\nfresh\n{s}\nkept\n{s}\n", .{ i, leaf_text, bridge_text, text, if (diagnostic) fresh.report else fresh.text, if (diagnostic) got.report else got.text });
+                    if (j == 2) return if (diagnostic) .session_diagnostics else .session_records;
+                    if (diagnostic) return if (j == 0) .diagnostics else .reopened_diagnostics;
+                    return if (j == 0) .records else .reopened_records;
+                }
+            }
+            for (&sim.checks, reopened.asked) |*n, k| n.* += k;
+            for (&sim.records, reopened.made) |*n, k| n.* += k;
+            _ = held.reset(.retain_capacity);
+            const next = try held.allocator().alignedAlloc(u8, .@"16", warm.left.len);
+            @memcpy(next, warm.left);
+            bytes = next;
+        }
+        return null;
+    }
+
+    fn reduce(initial: Project, tape: []?Change, difference: Difference) !void {
+        var scratch: Simulation = .{};
+        var p = initial;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (tape) |*slot| {
+                const saved = slot.* orelse continue;
+                slot.* = null;
+                if (try scratch.play(p, tape, false) != difference) slot.* = saved else changed = true;
+            }
+            for (std.enums.values(Project.Part)) |part| {
+                if (!p.parts.contains(part)) continue;
+                p.parts.remove(part);
+                if (try scratch.play(p, tape, false) != difference) p.parts.insert(part) else changed = true;
+            }
+        }
+        std.debug.print("{t} initial {any} parts {any} edits {any}\n", .{ difference, p.flags, p.parts, tape });
+        _ = try scratch.play(p, tape, true);
+    }
+};
+
+test "rust.world cache reselects a default method when the override disappears" {
+    var sim: Simulation = .{};
+    const overriding: Project = .{ .parts = .initOne(.generic), .flags = .initOne(.implementation) };
+    try std.testing.expectEqual(null, try sim.play(overriding, &.{ .implementation, .undo }, true));
+}
+
+test "rust.world cache simulation" {
+    const trial = try edits.EditRun.init();
+    std.debug.print("cache BLAZE_SEED={d} BLAZE_EDIT_FUEL={d}\n", .{ trial.seed, trial.count });
+    var generator = std.Random.DefaultPrng.init(trial.seed);
+    const random = generator.random();
+    var sim: Simulation = .{};
+    var remaining = trial.count;
+    while (remaining != 0) {
+        var initial: Project = .{};
+        if (random.boolean()) initial.flags.insert(.feature);
+        if (random.boolean()) initial.flags.insert(.extra);
+        var buf: [16]?Project.Change = undefined;
+        const tape = buf[0..@min(buf.len, remaining)];
+        for (tape) |*slot| slot.* = random.enumValue(Project.Change);
+        if (try sim.play(initial, tape, false)) |difference| {
+            try Simulation.reduce(initial, tape, difference);
+            return error.TestUnexpectedResult;
+        }
+        remaining -= tape.len;
+    }
+    std.debug.print("unchanged replay answer/rule/body {any} world head/body/function {any}\n", .{ sim.checks, sim.records });
+}
+
+test "rust.world ambiguous literals ask once at the function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .inEdition(a, "fn point(x:i32,y:i32){} fn flag(on:bool){} fn other(x:u8,y:i32){} fn run(){point(1,2);point(3,4);flag(true);other(1,2);}", .blaze);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.facts(a, "crate::point"), "named_arguments @point"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.facts(a, "crate::flag"), "named_arguments @flag"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, try r.facts(a, "crate::other"), "named_arguments"));
+}
+
+test "rust.world naming parameters edits every call or none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = header ++ "fn point(x:i32,y:i32){} fn run(){point(1,2);point(3,4);}";
+    try std.testing.expectEqual(4, (try Run.inEdition(a, src, null, .blaze)).named_edits);
+    try std.testing.expectEqual(0, (try Run.inEdition(a, src ++ "fn other(){let f = point;}", null, .blaze)).named_edits);
+}
+
+test "rust.world typed facts retain numeric ranges and a separate reason at each call" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = header ++
+        \\fn add(a: i32, b: i32) -> i32 { a + b }
+        \\fn small(a: u32) -> u32 { a % 8 + 1 }
+        \\fn run(a: i32) -> i32 { add(add(a, 1), 2) }
+    ;
+    const checks = try Run.query(a, src, &.{}, .blaze2027, .{ .kind = .check });
+    try t.expect(std.mem.indexOf(u8, checks.text, "\"gone\"") != null);
+    try t.expect(std.mem.indexOf(u8, checks.text, "\"stays\"") != null);
+    const ranges = try Run.query(a, src, checks.left, .blaze2027, .{ .kind = .range, .definition = "crate::small" });
+    try t.expect(std.mem.indexOf(u8, ranges.text, "\"max\":7") != null);
+    const wanted: world.fact.Request = .{ .definition = "crate::run" };
+    const first = try Run.query(a, src, ranges.left, .blaze2027, wanted);
+    const again = try Run.query(a, src, first.left, .blaze2027, wanted);
+    try t.expectEqualStrings(first.text, again.text);
+    try t.expectEqual(2, std.mem.count(u8, again.text, "\"target\":{"));
+    try t.expectEqual(4, std.mem.count(u8, again.text, "\"argument\":{"));
+    try t.expectEqual(2, std.mem.count(u8, again.text, "\"because\":[{"));
+}
+
+test "rust.world claims name the premise and leave each unsafe site open" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .inEdition(a,
+        \\#[blaze::requires(x < 100)]
+        \\#[blaze::ensures(|out| *out > x)]
+        \\fn next(x: u32) -> u32 { x + 1 }
+        \\fn same(x: u32) -> u32 { x }
+        \\unsafe fn raw() -> i32 { unsafe { 1 } }
+        \\fn run() -> i32 { 0 }
+    , .blaze2027);
+    const t = std.testing;
+    const claims = (try r.item("crate::next")).get("claims").?.array.items;
+    try t.expectEqual(7, claims.len);
+    try t.expectEqualStrings("requires", claims[0].object.get("kind").?.string);
+    try t.expectEqualStrings("open", claims[0].object.get("state").?.string);
+    try t.expectEqualStrings("proven", claims[1].object.get("state").?.string);
+    try t.expectEqual(0, claims[1].object.get("assumes").?.array.items[0].integer);
+    const scalar = (try r.item("crate::same")).get("claims").?.array.items;
+    try t.expectEqual(5, scalar.len);
+    for (scalar) |c| try t.expectEqualStrings("proven", c.object.get("state").?.string);
+    var sites: usize = 0;
+    for ((try r.item("crate::raw")).get("claims").?.array.items) |c| {
+        if (!std.mem.eql(u8, c.object.get("kind").?.string, "sound")) continue;
+        try t.expectEqualStrings("open", c.object.get("state").?.string);
+        sites += 1;
+    }
+    try t.expectEqual(2, sites);
+}
+
+test "rust.world editing only the helper invalidates a law" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = header ++ "#[blaze::law] fn valid(x: u8) -> bool { ok(x) } fn ok(x:u8)->bool { x != 7 } fn run()->i32 { 0 }";
+    const first = try Run.inEdition(a, src, &.{}, .blaze2027);
+    try std.testing.expect(std.mem.indexOf(u8, first.text, "valid(7)") != null);
+    const changed = try std.mem.replaceOwned(u8, a, src, "x != 7", "x != 9");
+    const again = try Run.inEdition(a, changed, first.left, .blaze2027);
+    try std.testing.expect(std.mem.indexOf(u8, again.text, "valid(9)") != null);
+    try std.testing.expectEqualStrings((try Run.inEdition(a, changed, null, .blaze2027)).text, again.text);
+}
+
+test "rust.world a broken default law belongs to the implementation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const r: Records = try .inEdition(arena.allocator(),
+        \\trait Check: Sized {
+        \\    fn valid(x: Self) -> bool;
+        \\    #[blaze::law]
+        \\    fn accepts(x: Self) -> bool { Self::valid(x) }
+        \\}
+        \\impl Check for u8 { fn valid(x: u8) -> bool { x != 7 } }
+    , .blaze2027);
+    for (r.lines) |line| {
+        const kind = line.object.get("kind") orelse continue;
+        if (!std.mem.eql(u8, kind.string, "impl")) continue;
+        const law = line.object.get("claims").?.array.items[0].object;
+        try std.testing.expectEqualStrings("crate::Check::accepts", law.get("declaration").?.string);
+        try std.testing.expectEqualStrings("accepts(7)", law.get("call").?.string);
+        return;
+    }
+    try std.testing.expect(false);
+}
+
+test "rust.world duplicate candidates ignore labels and docs but keep constants" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const run = try Run.of(arena.allocator(), header ++
+        "fn left() -> i32 { 3 }\n/// Another label\nfn right() -> i32 { 3 }\nfn different() -> i32 { 4 }", null);
+    try std.testing.expect(std.mem.indexOf(u8, run.copies, "crate::left") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run.copies, "crate::right") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run.copies, "crate::different") == null);
 }

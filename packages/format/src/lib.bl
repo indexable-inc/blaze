@@ -6,21 +6,19 @@
 //! Spans are never in a record that is hashed: they sit in a side table ([`Spans`]), and a
 //! record names one by [`SpanRef`].
 //!
-//! # `core` only, and the `std` feature
+//! # `core` only
 //!
 //! The crate is `#![no_std]`. Use [`cursor::Put`] with `(&mut cap::Vec<u8>, Alloc<'_>)`.
 //! [`Persist`] takes its writer explicitly. [`Spans`] owns the allocator used to grow and
-//! free its capability vector. The default `std` feature keeps the deprecated global heap
-//! forms available until their callers migrate (D170), including `Put` for `std`'s `Vec<u8>`.
-// Tests use std's collections and printing; the crate itself sees `std` only under its feature.
+//! free its capability vector. The deprecated global heap forms
+//! stay until their callers migrate (D170), including `Put` for `std`'s `Vec<u8>`.
+// Tests use std's collections and printing.
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(not(test), forbid(unsafe_code))]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
-#[cfg(all(feature = "std", not(test)))]
+#[cfg(not(test))]
 extern crate std;
 
 pub mod cursor;
@@ -37,7 +35,7 @@ use blaze_own::{Erased, cap};
 
 use blaze_format_core::{
     FormatError, Part, Persist, Record, RelSpan, SchemaHash, Slice, SpanRef,
-    WriteBuffer, Writer, WriterIn, declared, field, open_as, schema_of,
+    WriteBuffer, Writer, WriterIn, declared, Verified, open_as, schema_of,
 };
 
 /// A [`Spans`] buffer's root.
@@ -91,6 +89,7 @@ pub struct Spans<A: Allocator> {
 }
 
 impl<A: Allocator> Drop for Spans<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // Keep the vector paired with the allocator that grew it through teardown.
         let erased = Erased::new(&self.alloc);
@@ -168,10 +167,11 @@ impl SpansRef<'_> {
 pub const SPANS_SCHEMA: SchemaHash =
     schema_of(&[Part::Str("Spans"), Part::U64(1), Part::Schema(SpansRoot::SCHEMA)]);
 
-/// A [`Spans`] buffer read in place: with no `std` feature too.
+/// A [`Spans`] buffer read in place.
 pub fn read_spans(buffer: &[u8]) -> Result<SpansRef<'_>, FormatError> {
     let root = open_as::<SpansRoot>(buffer, SPANS_SCHEMA)?;
-    let spans = field!(root, SpansRoot, spans).items().as_slice();
+    let spans = Verified::<SpansRoot>::field::<_, { SpansRoot::SPANS }>(root, |record| &record.spans)
+        .items().as_slice();
     Ok(SpansRef { anchor: root.anchor, spans })
 }
 
@@ -217,9 +217,6 @@ impl<A: Allocator + Send + Sync + 'static> Persist for Spans<A> {
 mod own_tests;
 #[cfg(test)]
 mod placed_tests;
-#[cfg(test)]
-#[path = "../../format-core/src/test_writer.bl"]
-mod test_writer;
 #[cfg(test)]
 mod tests;
 

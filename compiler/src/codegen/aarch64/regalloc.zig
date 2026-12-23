@@ -1,6 +1,7 @@
 const std = @import("std");
 const ssa = @import("../../ir/ssa/mod.zig");
 const types = @import("types.zig");
+const enc = @import("enc.zig");
 
 const Arm = @import("../regalloc.zig").For(struct {
     pub const CodegenMode = types.CodegenMode;
@@ -15,6 +16,45 @@ const Arm = @import("../regalloc.zig").For(struct {
     }
     pub fn validAlignment(_: u32) bool {
         return true;
+    }
+    pub fn canFoldConst(func: *const ssa.Function, c: ssa.ValueId, user: u32, is_rhs: bool) bool {
+        const val = func.constValueAt(c);
+        if (val == 0) return true;
+        const ops = func.insts.items(.op);
+        return switch (ops[user]) {
+            .add, .sub, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => is_rhs and val <= 4095,
+            .shl, .lsr, .asr => is_rhs,
+            .bit_and, .bit_or => is_rhs and enc.encodeLogicalImm64(val) != null,
+            .bit_xor => is_rhs and (val == std.math.maxInt(u64) or enc.encodeLogicalImm64(val) != null),
+            .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt => enc.encodeFpImm8(val, func.insts.items(.ty)[user] == .f32) != null,
+            .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => enc.encodeFpImm8(val, func.insts.items(.ty)[func.insts.items(.lhs)[user]] == .f32) != null,
+            .select => blk: {
+                const r = func.insts.items(.rhs)[user];
+                const a = func.insts.items(.aux)[user];
+                if (c != r and c != a) break :blk false;
+                const other = if (c == r) a else r;
+                break :blk (val == 1 or val == std.math.maxInt(u64)) and ops[other] == .const_u64 and func.constValueAt(other) == 0;
+            },
+            else => false,
+        };
+    }
+
+    /// Instruction count of `emitImm64(rd, val, .native)` so register allocation
+    /// keeps expensive 3-4 word constants (e.g. 64-bit magic divisors) hoisted
+    /// ahead of 1-word small constants.
+    pub fn constMaterializeCost(val: u64) u32 {
+        if (val == 0 or val == std.math.maxInt(u64)) return 1;
+        const shift: u6 = @intCast(@ctz(val) & 0x30);
+        if (val >> shift <= 0xffff) return 1;
+        const inv_shift: u6 = @intCast(@ctz(~val) & 0x30);
+        if (~val >> inv_shift <= 0xffff) return 1;
+        if (enc.encodeLogicalImm64(val) != null) return 1;
+        if (val & 0xffff != 0 and val >> 32 != 0 and enc.encodeLogicalImm64(val - 1) != null) return 2;
+        var chunks: u32 = 0;
+        inline for (0..4) |hw| {
+            if (@as(u16, @truncate(val >> (@as(u6, @intCast(hw)) * 16))) != 0) chunks += 1;
+        }
+        return chunks;
     }
 
     /// The system's code behind the address of a thread-local returns in x0 and keeps x1 to x15.
@@ -40,3 +80,4 @@ pub const tryForward = Arm.tryForward;
 pub const Allocation = Arm.Allocation;
 pub const Clobbers = Arm.Clobbers;
 pub const vectorSlots = @import("../regalloc.zig").neonSlots;
+pub const vectorSlotsFor = @import("../regalloc.zig").neonSlotsFor;

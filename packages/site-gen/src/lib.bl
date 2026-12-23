@@ -2,14 +2,12 @@
 //!
 //! Replaces all legacy TypeScript (`packages/site-web/gen/*.ts`, `site/client/*.ts`), external Flecs C/WASM
 //! (`site/content/*.flecs`, `site/flecs/`, `site/renderer/`), and hand-written `.css`/`.html`
-//! files with one `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` Blaze core built
+//! files with one `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` Blaze core built
 //! directly on [`blaze_ecs::World`] (`Parent` hierarchy, prefabs, typed relations, `using alloc`).
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::std_use)]
 
 pub mod css;
@@ -118,6 +116,7 @@ impl fmt::Write for RenderBuffer<'_> {
 }
 
 impl Drop for RenderBuffer<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         if let Ok((text, alloc)) = &mut self.state {
             replace_linear(text, String::new()).drop_with(*alloc);
@@ -140,7 +139,7 @@ impl<'a> DropWith<Alloc<'a>> for GeneratedFile {
     }
 }
 
-/// Optional external inputs read by the thin `blaze_runtime::fs` edge driver and passed into the pure core.
+/// Optional external inputs read by the thin `blaze_file_system` edge driver and passed into the pure core.
 #[derive(Clone, Copy, Default)]
 pub struct BuildInputs<'a> {
     pub yc_svg: &'a str,

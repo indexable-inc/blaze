@@ -1,0 +1,12 @@
+//! twin of flat_reference.bl: the reference removed, so it compiles.
+
+use std::{alloc::Global, num::NonZeroUsize};
+
+pub struct Job {
+    pub size: u64,
+}
+
+pub fn run() {
+    let jobs = blaze_runtime::sync::chan::bounded::<Job, _>("jobs", NonZeroUsize::MIN, Global);
+    let _ = jobs;
+}

@@ -1,4 +1,4 @@
-//! Inspect types at compile time. Use soa_reflect to store struct fields in columns.
+//! Inspect types at compile time.
 //!
 //! Compile-time reflection for functions, enums and structural values.
 //!
@@ -28,10 +28,6 @@
 
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items, adt_const_params, unsized_const_params))]
-#![feature(allocator_ext, custom_inner_attributes, intrinsics, register_tool, rustc_attrs)]
-#![register_tool(blaze)]
-#![allow(internal_features, reason = "compiler-backed reflection intrinsics")]
 #![deny(unsafe_code)]
 
 #![deny(blaze::std_use)]

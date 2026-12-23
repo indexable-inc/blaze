@@ -1,12 +1,9 @@
-//! Checked discriminant conversions and little-endian wire encoding for `blaze_archive`.
+//! Checked discriminant conversions and little-endian wire encoding.
 
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(custom_inner_attributes, register_tool)]
-#![register_tool(blaze)]
 #![forbid(unsafe_code)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![blaze::wire_codec_impl]
 
 use core::fmt;

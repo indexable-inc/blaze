@@ -77,7 +77,9 @@ fn dead(words: []const u32, t: u5, fp: bool) bool {
             // MOVZ/MOVN have no inputs.
         } else if (w & 0xff000000 == 0x8b000000 or w & 0xff000000 == 0xcb000000) {
             if (rn(w) == t or rm(w) == t) return false;
-        } else if (w & 0xff800000 == 0x91000000 or w & 0xff800000 == 0xd1000000 or w & 0xffc00000 == 0xf9400000) {
+        } else if (w & 0xff800000 == 0x91000000 or w & 0xff800000 == 0xd1000000 or w & 0xffc00000 == 0xf9400000 or
+            w & 0xffc00000 == 0xd3400000 or w & 0xffc00000 == 0x93400000)
+        {
             if (rn(w) == t) return false;
         } else return false;
         if (rd(w) == t) return true;
@@ -136,14 +138,131 @@ fn pairAcrossMove(a: u32, copy: u32, b: u32) ?u32 {
     const forwarded = if (rd(b) == dst) (b & ~@as(u32, 31)) | rm(copy) else b;
     return pair(a, forwarded);
 }
+fn narrow32(a: u32, b: u32, tail: []const u32, last_use: bool) ?u32 {
+    // `and xD, xT, #0xffffffff` (N=1, immr=0, imms=31 => 0x9240_7C00).
+    if (b & 0xffff_fc00 != 0x9240_7c00) return null;
+    const t = rd(a);
+    const d = rd(b);
+    if (t == 31 or d == 31 or rn(b) != t) return null;
+    const is_alu_reg = a & 0xBFE0_0000 == 0x8B00_0000 and (a >> 10 & 63) < 32;
+    const is_alu_imm = a & 0xBF80_0000 == 0x9100_0000 and rn(a) != 31;
+    const is_mul = a & 0xFFE0_0000 == 0x9B00_0000;
+    if (!is_alu_reg and !is_alu_imm and !is_mul) return null;
+    if (d != t and !last_use and !dead(tail, t, false)) return null;
+    return (a & 0x7FFF_FFE0) | d;
+}
+fn subCompare(a: u32, b: u32) ?u32 {
+    const r = rd(a);
+    if (r == 31) return null;
+    if (a & 0xFFE0_0000 == 0xCB00_0000 and r != rn(a) and r != rm(a) and b == (a | 0x2000_001F))
+        return a | 0x2000_0000;
+    if (a & 0xFF80_0000 == 0xD100_0000 and rn(a) != 31 and r != rn(a) and b == (a | 0x2000_001F))
+        return a | 0x2000_0000;
+    return null;
+}
+fn addOverflow(a: u32, b: u32, c: u32) ?[2]u32 {
+    const r = rd(a);
+    if (r == 31) return null;
+    const adds: u32 = blk: {
+        if (a & 0xFFE0_FC00 == 0x8B00_0000) {
+            const x = rn(a);
+            const y = rm(a);
+            const match_x = r != x and x != 31 and b == enc.cmpReg(r, x);
+            const match_y = r != y and y != 31 and b == enc.cmpReg(r, y);
+            if (!match_x and !match_y) return null;
+            break :blk a | 0x2000_0000;
+        }
+        if (a & 0xFF80_0000 == 0x9100_0000 and rn(a) != 31) {
+            const x = rn(a);
+            const match_x = r != x and b == enc.cmpReg(r, x);
+            const match_imm = b == (0xF100_001F | (a & 0x007F_FC00) | (@as(u32, r) << 5));
+            if (!match_x and !match_imm) return null;
+            break :blk a | 0x2000_0000;
+        }
+        return null;
+    };
+    if (c & 0xFF00_000E == 0x5400_0002) return .{ adds, c ^ 1 };
+    if (c & 0xFFE0_0800 == 0x9A80_0000 and (c >> 12 & 14) == 2) return .{ adds, c ^ (1 << 12) };
+    return null;
+}
 fn flagsDead(words: []const u32) bool {
-    for (words[0..@min(words.len, 12)]) |w| {
-        if (w == enc.RET or w & 0xff800000 == 0xf1000000 or w & 0xff200000 == 0xeb000000) return true;
+    for (words[0..@min(words.len, 32)]) |w| {
+        if (w == enc.RET or w & 0xFFE0_001F == 0xD420_0000 or
+            w & 0xBF80_0000 == 0xB100_0000 or w & 0xBF20_0000 == 0xAB00_0000) return true;
         if (move(w) or w & 0xff800000 == 0xf2800000 or w & 0xff800000 == 0xd2800000 or Access.decode(w) != null or
-            w & 0xff800000 == 0x91000000 or w & 0xff000000 == 0x8b000000) continue;
+            w & 0xBF80_0000 == 0x9100_0000 or w & 0xBF00_0000 == 0x8B00_0000 or w & 0xFF00_0000 == 0x9B00_0000 or
+            w & 0xFF00_0000 == 0xAA00_0000 or w & 0xFF80_0000 == 0xB200_0000 or w & 0xFF80_0000 == 0x9200_0000 or
+            w & 0xFFC0_0000 == 0xD340_0000 or w & 0xFFC0_0000 == 0x9340_0000) continue;
         return false;
     }
     return false;
+}
+
+/// Non-flag-modifying pure integer ALU op that neither reads nor writes `reg`.
+fn preservesFlagsAndReg(w: u32, reg: u5) bool {
+    if (rd(w) == reg or rd(w) == 31) return false;
+    // ADD/SUB immediate (non-flag-setting): 0x91... / 0xD1...
+    if (w & 0xBF80_0000 == 0x9100_0000) return rn(w) != reg;
+    // ADD/SUB shifted register (non-flag-setting): 0x8B... / 0xCB...
+    if (w & 0xBF20_0000 == 0x8B00_0000) return rn(w) != reg and rm(w) != reg;
+    // MOVZ/MOVK
+    if (w & 0xFF80_0000 == 0xD280_0000 or w & 0xFF80_0000 == 0xF280_0000) return true;
+    return false;
+}
+
+/// Fold `cset xR, cond; <0..4 flag-preserving ALU ops>; (cmp xR, #0; csel xD, xT, xF, ne/eq)+`
+/// into `<0..4 ALU ops>; (csel xD, xT, xF, cond/!cond)+` when xR and NZCV are dead afterwards.
+const CsetSelect = struct {
+    consumed: usize,
+    out_len: usize,
+    words: [6]u32,
+};
+fn csetSelect(w: []const u32, entries: anytype, i: usize) ?CsetSelect {
+    // cset xR, cond == csinc xR, xzr, xzr, invert(cond): 0x9A9F_07E0 | (inv << 12) | rd
+    const a = w[0];
+    if (a & 0xFFFF_0FE0 != 0x9A9F_07E0) return null;
+    const r = rd(a);
+    if (r == 31) return null;
+    const inv_bits: u4 = @truncate(a >> 12);
+    if (inv_bits >= 14) return null;
+    const cond_bits: u4 = inv_bits ^ 1;
+
+    var res: CsetSelect = .{ .consumed = 0, .out_len = 0, .words = undefined };
+    var k: usize = 1;
+    while (k < w.len and k <= 5 and k - 1 < 4) : (k += 1) {
+        if (entries[i + k].incoming != 0) return null;
+        if (w[k] == enc.cmpImm(r, 0)) break;
+        if (!preservesFlagsAndReg(w[k], r)) return null;
+        res.words[res.out_len] = w[k];
+        res.out_len += 1;
+    }
+    var n_sel: usize = 0;
+    var overwritten = false;
+    while (k + 1 < w.len and n_sel < 2) {
+        if (entries[i + k].incoming != 0 or entries[i + k + 1].incoming != 0) break;
+        if (w[k] != enc.cmpImm(r, 0)) break;
+        const sel = w[k + 1];
+        // csel xD, xT, xF, eq(0)/ne(1): 0x9A80_0000, cond in bits 15..12
+        if (sel & 0xFFE0_0C00 != 0x9A80_0000) break;
+        const sel_cc: u4 = @truncate(sel >> 12);
+        if (sel_cc != 0 and sel_cc != 1) break;
+        if (rn(sel) == r or rm(sel) == r) break;
+        const new_cc: u4 = if (sel_cc == 1) cond_bits else inv_bits;
+        res.words[res.out_len] = (sel & ~@as(u32, 0xF000)) | (@as(u32, new_cc) << 12);
+        res.out_len += 1;
+        k += 2;
+        n_sel += 1;
+        if (rd(sel) == r) {
+            overwritten = true;
+            break;
+        }
+    }
+    if (n_sel == 0) return null;
+    const tail = w[k..];
+    if (!overwritten and !dead(tail, r, false)) return null;
+    if (!flagsDead(tail)) return null;
+    res.consumed = k;
+    return res;
 }
 fn diamond(w: []const u32) ?u32 {
     if (w[0] & 0xfffffff0 != 0x54000060 or w[2] != enc.b(2) or rd(w[1]) != rd(w[3])) return null;
@@ -241,6 +360,20 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
             i += 1;
             continue;
         }
+        if (w.len >= 3 and a & 0xFFFF_0FE0 == 0x9A9F_07E0) {
+            if (csetSelect(w, entries, i)) |cs| {
+                for (0..cs.out_len) |j| {
+                    words[out + j] = cs.words[j];
+                }
+                for (0..cs.consumed) |j| {
+                    map[i + j] = out;
+                    if (j > 0) entries[i + j].inside = true;
+                }
+                out += @intCast(cs.out_len);
+                i += cs.consumed;
+                continue;
+            }
+        }
         if (w.len >= 4 and entries[i + 1].incoming == 0 and entries[i + 2].incoming == 0 and entries[i + 3].incoming == 1) {
             if (diamond(w)) |sel| {
                 @memset(map[i..][0..4], out);
@@ -253,7 +386,47 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
         }
         if (w.len >= 2 and entries[i + 1].incoming == 0) {
             const b = w[1];
-            if (pair(a, b) orelse arithmetic(a, b, w[2..], entries[i].last_use, rounding)) |fused| {
+            if (w.len >= 3 and entries[i + 2].incoming == 0) {
+                if (addOverflow(a, b, w[2])) |seq| {
+                    const is_branch = w[2] >> 24 == 0x54;
+                    const safe = flagsDead(w[3..]) and (!is_branch or blk: {
+                        const dest: usize = @intCast(Branch.conditional.target(w[2], i + 2));
+                        const taken = if (dest < i) words[map[dest]..out] else words[dest..];
+                        break :blk flagsDead(taken);
+                    });
+                    if (safe) {
+                        words[out] = seq[0];
+                        words[out + 1] = seq[1];
+                        map[i + 1] = out + 1;
+                        map[i + 2] = out + 1;
+                        entries[i + 1].inside = true;
+                        entries[i + 2].inside = true;
+                        out += 2;
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            if (pair(a, b) orelse subCompare(a, b) orelse narrow32(a, b, w[2..], entries[i].last_use)) |fused| {
+                map[i + 1] = out;
+                words[out] = fused;
+                out += 1;
+                i += 2;
+                continue;
+            }
+            if (arithmetic(a, b, w[2..], entries[i].last_use, rounding)) |fused| {
+                if (w.len >= 3 and entries[i + 2].incoming == 0) {
+                    if (narrow32(fused, w[2], w[3..], entries[i + 1].last_use)) |w32| {
+                        map[i + 1] = out;
+                        map[i + 2] = out;
+                        entries[i + 1].inside = true;
+                        entries[i + 2].inside = true;
+                        words[out] = w32;
+                        out += 1;
+                        i += 3;
+                        continue;
+                    }
+                }
                 map[i + 1] = out;
                 words[out] = fused;
                 out += 1;

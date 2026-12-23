@@ -32,6 +32,18 @@ pub fn destructor(q: anytype, def: Def) ?Def {
     return impls.next();
 }
 
+/// Whether the type has a body of its own that ends it: a `Drop`, or an `End` that is not the one every `Drop` gives.
+pub fn ends(q: anytype, def: Def) !bool {
+    if (destructor(q, def) != null) return true;
+    if (!q.db.indexed) return false;
+    var impls = q.implsOf(def.owner(), q.lang(.end) orelse return false, .{ .def = def });
+    while (impls.next()) |i| {
+        const self = q.types.get((try q.impl(i)).self);
+        if (self == .adt and self.adt.def == def) return true;
+    }
+    return false;
+}
+
 /// A destructor receives a borrow. Only an explicit promise to consume
 /// its fields transfers their teardown to it. DropWith keeps precedence.
 pub fn consumesFields(q: anytype, def: Def) !bool {

@@ -218,7 +218,7 @@ pub struct TenantAttestation {
     pub schema_digest: ContentId,
     /// `#![forbid(unsafe_code)]` verified across the tenant crate closure (zero `unsafe`).
     pub forbid_unsafe: bool,
-    /// `#![blaze::sans_io]` verified across the tenant crate closure.
+    /// `#![blaze::limit(io)]` verified across the tenant crate closure.
     pub sans_io: bool,
     /// Bitmask of reachable OS syscalls (`0` == `SyscallSet::EMPTY`).
     pub syscall_mask: u64,
@@ -313,7 +313,7 @@ pub enum TenantViolation {
     UnsafeNotForbidden,
     /// LIR contains forbidden raw-memory/provenance or inline-asm instruction.
     ForbiddenUnsafeOp { inst: u32, op: Op },
-    /// Tenant is not `#![blaze::sans_io]` or reaches syscalls / extern FFI.
+    /// Tenant is not `#![blaze::limit(io)]` or reaches syscalls / extern FFI.
     NotSansIo { sans_io: bool, syscall_mask: u64, extern_ffi_imports: u32 },
     /// Tenant is not verified `#![deny(blaze::implicit_allocator)]`.
     GlobalAllocAllowed,

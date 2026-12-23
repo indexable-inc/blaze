@@ -4,8 +4,6 @@
 //! The portable configuration parser lives in `blaze-shell-config`.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
-#![feature(register_tool)]
-#![register_tool(blaze)]
 
 pub mod agent_hub;
 pub mod agent_probe;

@@ -17,7 +17,7 @@
 //!   little-endian at its own width (`usize` and `isize` as 64 bits), so the hash of a value is
 //!   the same on every target, which `Hasher`'s defaults (native order, native `usize`) are not.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 use core::hash::Hasher;

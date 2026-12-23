@@ -14,7 +14,7 @@
 //!
 //! The heads come from blaze-cbor's writers; the walk here is blaze-cbor's [`blaze_cbor::write_into`] with one
 //! change, the numeric reduction, which blaze-cbor does not offer (listed as its gap).
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

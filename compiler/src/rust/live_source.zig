@@ -12,19 +12,25 @@ const limit = 64 << 20;
 pub const edition = @import("edition.zig").cell;
 pub const main_file = "src/main.bl";
 
-pub fn manifest(comptime name: S) S {
-    return "[package]\nname = \"" ++ name ++ "\"\nversion = \"0.1.0\"\nedition = \"" ++ edition.name() ++ "\"\n";
-}
+/// The project.bl of a program that the compiler writes. The packages beside its code need no line.
+pub const project = "// The compiler wrote this project for one cell or call.\n";
 
 /// Parse a whole template even if its branch is disabled on the test host.
 pub fn expectTemplate(a: A, path: S, text: S) !void {
+    return expectParsed(a, edition, path, text);
+}
+
+pub fn expectParsed(a: A, in: @import("ids.zig").Edition, path: S, text: S) !void {
     const symbols = try a.create(Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const tokens = try lex(a, symbols, text, edition);
+    const tokens = try lex(a, symbols, text, in);
     const tree = try @import("syntax/parse.zig").parseFull(a, &tokens);
     for (tree.tree.faults()) |fault| std.debug.print("{s}: {s}\n", .{ path, fault.message });
-    try std.testing.expect(tree.node != .none and tree.tree.faults().len == 0);
+    // Whole files store their root at index zero. Only fragments return a node.
+    try std.testing.expect(tree.tree.faults().len == 0);
+    try std.testing.expect(tree.tree.tag(.none) == .root);
+    try std.testing.expectEqual(tokens.tags.len - 1, tree.end);
 }
 
 pub const Start = struct {

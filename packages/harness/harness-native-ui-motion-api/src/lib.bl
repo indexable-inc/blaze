@@ -1,7 +1,5 @@
 //! Visibility and transition components shared by native views and motion systems. Component names stay stable across the host and module images.
 #![no_std]
-#![feature(register_tool)]
-#![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
 use harness_native_flecs::prelude::*;

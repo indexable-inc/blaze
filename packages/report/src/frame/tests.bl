@@ -1157,7 +1157,7 @@ fn edition_gate_remedies_render_in_every_view() {
     let sources = [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: src.as_bytes(), first_line: 0 }];
     let cases: &[(&str, &[&str])] = &[
         ("blaze-edition-forget", &["#[blaze::linear]", "ticket.finish();", "ManuallyDrop::new(value)"]),
-        ("blaze-edition-proc-macro", &["#![feature(blaze_comptime)]", "#[blaze::reflect]", "inline for", "fields_of::<Header>", "header.[field]"]),
+        ("blaze-edition-proc-macro", &["#[blaze::reflect]", "inline for", "fields_of::<Header>", "header.[field]"]),
         ("blaze-edition-macro-rules", &[".{ name:", "#[blaze::reflect]", "comptime fn port(name: &str)"]),
         ("blaze-edition-deref-impl", &[".as_slice()", ".as_str()", "wrapper.inner"]),
         ("blaze-edition-manual-future", &["machine Transfer", "request.do"]),

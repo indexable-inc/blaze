@@ -1,0 +1,10 @@
+// The twin: write if granted, else read (accepted).
+
+use blaze_runtime::Cx;
+use blaze_grant::{grant::OneOf};
+use blaze_file_system::{Dir, ReadOnly, ReadWrite};
+
+#[blaze_entry::main]
+pub fn main(_cx: &Cx, store: OneOf<(Dir<ReadWrite>, Dir<ReadOnly>)>) {
+    let _ = store;
+}

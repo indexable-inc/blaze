@@ -6,7 +6,7 @@
 //! strict bounds, and returns [`LoadedStl`] with [`LoadedStl::as_soup`] ready for
 //! [`blaze_cad_mesh::weld`] and [`blaze_cad_mesh::check`].
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::geom::{P3, narrow, plus_zeros};
 use blaze_cad_mesh::ids::{MaterialRole, PartId};

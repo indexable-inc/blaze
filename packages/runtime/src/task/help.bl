@@ -16,7 +16,7 @@
 //!   already run inline (`Queued::run_here`). It never steals from a worker's deque: a task
 //!   spawned on a worker may rest on running on one (`PerWorker`, a pinned visit), and a thief
 //!   outside the pool has no worker's slot. It never takes a reserved (`must_overlap`) task:
-//!   those are in a mailbox, and the claim refuses a joiner besides (task/claim.bl).
+//!   those are in a mailbox, and the claim refuses a joiner besides (/packages/work-queue/src/claim.bl).
 //! - *Exactly once.* A helper starts a task by the same compare-and-swap as a joiner
 //!   ([`take`]); a worker that pops the same pointer later loses the claim and only releases
 //!   its reference.
@@ -30,7 +30,7 @@
 //! - *Failure.* A helped task's error or panic is caught in its own body and kept in its own
 //!   scope's tally (`Scope::pool_job`): it fails that task, never the helper.
 //!
-//! **A seat** (task/seat.bl). A joiner outside the pool takes one of the pool's seats for its
+//! **A seat** (/packages/work-queue/src/seat.bl). A joiner outside the pool takes one of the pool's seats for its
 //! join's length ([`Pool::adopt`]) and with it also steals from the workers' deques of its
 //! class ([`Pool::steal_seated`]), as a worker does; it gives the seat back before it parks.
 //! With no seat free it helps from the injection queues only.
@@ -40,7 +40,7 @@
 //! hands each outcome to a callback as it ends, with its index in the same value ([`Joined`]):
 //! the caller merges by index (or by a key in the result), never by arrival, so its output is
 //! the same bytes under any schedule (rule 25; parallel.md point 8). Each task ends into the
-//! batch's ring (task/ring.bl), so the join reads only what ended, never the open tasks. The
+//! batch's ring (/packages/work-queue/src/ring.bl), so the join reads only what ended, never the open tasks. The
 //! loop is [`drive`]: it delivers what the ring holds, helps as above, and parks only when the
 //! scope's count of ended tasks has not moved since before that read and nothing can be run
 //! here. One wake serves every task that ended before it.
@@ -48,7 +48,7 @@
 //! **No wake is lost** because the count of ended tasks is read BEFORE the ring: a task that
 //! ends after the read moves the count, so the park's condition is already false; one that
 //! ended before it is in the ring (the runner writes its slot, stores `DONE`, then counts, then
-//! unparks: task/ring.bl `end_task`). The control [`HelpPlant::CountAfterSweep`] reads it after,
+//! unparks: /packages/work-queue/src/ring.bl `end_task`). The control [`HelpPlant::CountAfterSweep`] reads it after,
 //! and the model finds the joiner asleep with a result ready; task/ring.bl's model plants the
 //! runner's wake before its slot.
 //!
@@ -73,11 +73,11 @@ use blaze_core::wait::Clock;
 use blaze_int::Int as _;
 use blaze_own::Vec;
 
+use blaze_work_queue::{claim::Claim, ring::EndRing};
 use super::{
     Held, Live, Pending, Scope, SupervisorScope, Task, TaskError,
-    claim::Claim,
     outlast,
-    ring::{self, EndRing},
+    ring,
     threads::{self, Header, Pool, Ran, Seat, Tally},
 };
 use crate::cx::{Cx, Here};
@@ -496,7 +496,7 @@ impl<'s, 'p, T: Send, A: Allocator> Batch<'s, 'p, T, A> {
         &mut self,
         name: &'static str,
         scratch: usize,
-        task: impl FnOnce(&Cx) -> Result<T, E> + Send,
+        task: impl FnOnce(&Cx) -> Result<T, E> + Send + 's,
     ) -> Result<u32, BatchError> {
         let live: &'s Live = self.live;
         let index = self.next;
@@ -511,7 +511,7 @@ impl<'s, 'p, T: Send, A: Allocator> Batch<'s, 'p, T, A> {
         if self.open.try_reserve(1).is_err() || self.inline.try_reserve(1).is_err() {
             return Err(BatchError::NoRoom { scope: live.cx.name(), task: name, held: index });
         }
-        // The job this spawn makes takes the ring (task/ring.bl "Which tasks").
+        // The job this spawn makes takes the ring (/packages/work-queue/src/ring.bl "Which tasks").
         let outer = ring::install(self.ring.end());
         let task = live.may_overlap(name, scratch, task);
         let in_ring = ring::restore(outer);
@@ -620,7 +620,7 @@ impl<T, A: Allocator, F: FnMut(Joined<T>)> Joining for Run<'_, '_, T, A, F> {
             self.deliver(index);
             delivered += 1;
         }
-        // A slot is taken only once its task is done (task/ring.bl `EndRing::next`).
+        // A slot is taken only once its task is done (/packages/work-queue/src/ring.bl `EndRing::next`).
         // SAFETY (in the closure): the job's handle is in `open` until delivered, so it lives.
         #[expect(unsafe_code, reason = "reading a live job's DONE: the SAFETY above")]
         let done = |header| unsafe { threads::done_of(header) };
@@ -797,10 +797,8 @@ mod model {
     use blaze_own::{Arc, Vec, testing::TestHeap};
 
     use super::{Depth, HelpPlant, Helped, Joining, drive, take};
-    use crate::{
-        rt::catch_unwind,
-        task::claim::{Claim, ClaimPlant, Start},
-    };
+    use crate::rt::catch_unwind;
+    use blaze_work_queue::claim::{Claim, ClaimPlant, Start};
 
     const TASKS: usize = 2;
 

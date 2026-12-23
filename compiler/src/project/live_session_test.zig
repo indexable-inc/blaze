@@ -151,7 +151,7 @@ test "rust.live Vec contents and a result survive a cell without replay" {
     try s.run("v.push(7);", null);
     try s.run("[r3, v.len() as i32]", list(&.{ number("91"), number("2") }));
     try s.limited("123456", null, 3, false);
-    try s.run("drop(v);", null);
+    try s.run("drop(move v);", null);
 }
 
 test "rust.live show a temporary borrow without keeping a dangling slot" {
@@ -163,7 +163,7 @@ test "rust.live show a temporary borrow without keeping a dangling slot" {
     try s.run("let x = String::from(\"kept\");", null);
     try s.run("&x", .{ .Text = .{ .start = "kept", .len = 4 } });
     try s.run("r4.len()", number("4"));
-    try s.run("drop(x);", null);
+    try s.run("drop(move x);", null);
 }
 
 test "rust.live an already inferred integer cannot be widened by another cell" {
@@ -186,7 +186,7 @@ test "rust.live a move survives and a refused or abandoned cell leaves no bindin
     }
     try s.refused("hidden.len()", null, 3);
     try s.run("moved.len()", number("4"));
-    try s.run("drop(moved);", null);
+    try s.run("drop(move moved);", null);
 }
 
 test "rust.live a loan points at the old binding through shadowing and a loop mutates the new one" {
@@ -222,29 +222,29 @@ test "rust.live redefined function leaves a closure and pointer calling the orig
 test "rust.live drop each owned String once on overwrite and after a move" {
     var s = try Trial.init();
     defer s.deinit();
-    try s.run("struct Counted<'a>(String, &'a std::cell::Cell<usize>);", null);
+    try s.run("type Counted<'a>(String, &'a std::cell::Cell<usize>)", null);
     try s.run("impl Drop for Counted<'_> { fn drop(mut self) { self.1.set(self.1.get() + self.0.len()); } }", null);
     try s.run("let total = std::cell::Cell::new(0usize);", null);
     try s.run("let mut x = Counted(String::from(\"a\"), &total);", null);
-    try s.run("if total.get() == 7 { drop(x); };", null);
+    try s.run("if total.get() == 7 { drop(move x); };", null);
     try s.run("total.get()", number("0"));
     try s.run("x = Counted(String::from(\"bc\"), &total);", null);
     try s.run("total.get()", number("1"));
     try s.run("let y = move x;", null);
     try s.run("x = Counted(String::from(\"defg\"), &total);", null);
     try s.run("total.get()", number("1"));
-    try s.run("drop(y);", null);
+    try s.run("drop(move y);", null);
     try s.run("total.get()", number("3"));
-    try s.run("if total.get() == 3 { drop(x); };", null);
+    try s.run("if total.get() == 3 { drop(move x); };", null);
     try s.run("total.get()", number("7"));
-    try s.run("x = Counted(String::from(\"z\"), &total); drop(x);", null);
+    try s.run("x = Counted(String::from(\"z\"), &total); drop(move x);", null);
     try s.run("total.get()", number("8"));
 }
 
 test "rust.live replacing a local impl keeps the first closure's method" {
     var s = try Trial.init();
     defer s.deinit();
-    try s.run("struct Score(i32); impl Score { fn value(self) -> i32 { self.0 } }", null);
+    try s.run("type Score(i32) impl Score { fn value(self) -> i32 { self.0 } }", null);
     try s.run("let prior = || Score(6).value();", null);
     try s.run("impl Score { fn value(self) -> i32 { 2 * self.0 } }", null);
     try s.run("[prior(), Score(6).value()]", list(&.{ number("6"), number("12") }));

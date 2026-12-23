@@ -60,7 +60,7 @@
 //! Sans-IO: no clock, no thread, no allocation after `new_in`. Its tests passed before the
 //! linear claim (green b13ac2dcb9, 2026-11-17); the ported tests are not yet run.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{alloc::Allocator, fmt};
 
@@ -645,7 +645,7 @@ mod tests {
         (0..tape.int_in(0..=48u64, "steps")).map(|_| Step { second: tape.coin("the second goes"), pick: 0 }).collect()
     }
 
-    fn woken(w: Woken<'_, TestHeap>) -> std::vec::Vec<TaskId> {
+    fn woken(#[blaze::consumes] w: Woken<'_, TestHeap>) -> std::vec::Vec<TaskId> {
         let mut out = std::vec::Vec::new();
         w.for_each(|task| out.push(task));
         out
@@ -734,7 +734,15 @@ mod tests {
         let t = table(plant);
         let Ok(Claimed::Mine(claim)) = t.claim(K, TaskId(0)) else { panic!("set-up claim") };
         let at = claim.at();
-        let (published, waited) = threads::two(schedule, || woken(claim.publish(7)), || t.wait(at, TaskId(1)));
+        let mut pending = Some(claim);
+        let (published, waited) = threads::two(schedule, || {
+            let claim = crate::some(blaze_own::take_option(&mut pending));
+            woken(claim.publish(7))
+        }, || t.wait(at, TaskId(1)));
+        // A schedule can finish before the publisher starts. End its claim outside the run.
+        if let Some(claim) = pending {
+            let _ = woken(claim.publish(7));
+        }
         let woken = match published {
             Ended::Done(woken) => Some(woken),
             Ended::Running | Ended::Asleep => None,

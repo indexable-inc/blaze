@@ -1,12 +1,12 @@
 //! [`String`]: growable UTF-8 text in an allocator the caller names, over this crate's
 //! [`Vec<u8, A>`](crate::Vec); [`format_in!`] is `format!` into an allocator and
-//! [`format_into!`] `format!` appended to the caller's buffer.
+//! [`format_into`] `format!` appended to the caller's buffer.
 //!
 //! Moved here from `blaze_mem::text`, which re-exports it (so `blaze_mem::String` is this
 //! type); blaze-mem keeps `OsString` and `PathBuf`, which need std's `OsStr`.
 //!
 //! Like every owner here it has no default allocator. It compares, orders and hashes as `str`
-//! does, and borrows as it, so it is a map key looked up by `&str`. With the `std` feature it is
+//! does, and borrows as it, so it is a map key looked up by `&str`. It is
 //! also `AsRef<OsStr>` and `AsRef<Path>` (impls only this crate may write, by the orphan rule),
 //! so it is passed where std takes a path or an argument.
 
@@ -103,7 +103,37 @@ impl<A: Allocator> String<A> {
         self.bytes.try_reserve(additional)
     }
 
-    utf8_buffer_methods!();
+    /// Borrow the initialized bytes as text.
+    #[inline(always)]
+    pub fn as_str(&self) -> &str {
+        // SAFETY: every mutation preserves valid UTF-8.
+        unsafe { str::from_utf8_unchecked(self.as_bytes()) }
+    }
+
+    /// Borrow the text exclusively without exposing mutable bytes.
+    #[inline(always)]
+    pub fn as_mut_str(&mut self) -> &mut str {
+        // SAFETY: the bytes are valid UTF-8 and safe str methods preserve it.
+        unsafe { str::from_utf8_unchecked_mut(self.bytes.as_mut_slice()) }
+    }
+
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] { self.bytes.as_slice() }
+
+    /// Length in bytes.
+    #[inline(always)]
+    pub fn len(&self) -> usize { self.bytes.len() }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool { self.bytes.is_empty() }
+
+    /// Allocated capacity in bytes.
+    #[inline(always)]
+    pub fn capacity(&self) -> usize { self.bytes.capacity() }
+
+    /// Empty the string while keeping its allocation.
+    #[inline]
+    pub fn clear(&mut self) { self.bytes.clear(); }
 
     /// Room for at least `additional` more bytes.
     #[inline]
@@ -193,7 +223,7 @@ pub fn format<A: Allocator>(alloc: A, args: fmt::Arguments<'_>) -> String<A> {
     out
 }
 
-/// What [`format_into!`] calls: `args` appended to `out`, the caller's buffer, which keeps its
+/// Append `args` to `out`, the caller's buffer, which keeps its
 /// allocator and its capacity across calls. Panics as `format!` does when a formatting trait
 /// implementation returns an error into a buffer that cannot fail.
 #[track_caller]
@@ -269,12 +299,10 @@ impl<A: Allocator> PartialEq<String<A>> for &str {
     }
 }
 
-// A bridge for callers still on std (the `std` feature; shipped crates turning it on:
-// blaze-mem, blaze-std-convert, blaze-ctx, blaze-zir, blaze-ladder, blaze-launcher,
-// blaze-proc-macro, blaze-shell): a `String` handed to `std::fs`/`std::process` as a path. Only
+// A bridge for callers still on std (shipped: blaze-mem, blaze-std-convert, blaze-ctx, blaze-zir,
+// blaze-ladder, blaze-launcher, blaze-proc-macro, blaze-shell): a `String` handed to `std::fs`/`std::process` as a path. Only
 // this crate may write them (the orphan rule); they go when blaze-mem's `PathBuf<A>`/`OsStr`
 // views carry those calls.
-#[cfg(feature = "std")]
 mod std_paths {
     use core::alloc::Allocator;
 

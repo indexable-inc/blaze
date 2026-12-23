@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! `Win32::Security` and `Win32::Security::Authorization`: tokens, SIDs, ACLs and security
 //! descriptors, what the private-directory check and the home lookup read; and userenv's
 //! `GetUserProfileDirectoryW`.
@@ -159,6 +160,7 @@ pub struct SECURITY_DESCRIPTOR {
 }
 
 impl Default for SECURITY_DESCRIPTOR {
+    #[blaze::may(panic, alloc)]
     fn default() -> Self {
         SECURITY_DESCRIPTOR {
             Revision: 0,
@@ -329,8 +331,6 @@ unsafe extern "system" {
 
 /// `ProcessPrng` over `out`: random bytes from the system's generator. The call is documented
 /// never to fail; a false one is the thread's last error, not ignored.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn process_prng(out: &mut [u8]) -> Result<(), super::WinError> {
     if out.is_empty() {
         return Ok(());
@@ -342,14 +342,11 @@ pub fn process_prng(out: &mut [u8]) -> Result<(), super::WinError> {
 }
 
 /// Fill from the system-preferred CNG provider, mapping NTSTATUS to WinError.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn bcrypt_gen_random(out: &mut [u8]) -> Result<(), super::WinError> {
     // SAFETY: bcrypt.h declares a handle, writable buffer and two ULONGs.
     #[link(name = "bcrypt", kind = "raw-dylib")]
     unsafe extern "system" {
-        #[blaze::noalloc(trusted = "system CNG provider")]
-        #[blaze::nopanic(trusted = "system CNG provider")]
+        #[blaze::limit(panic, alloc, trusted = "system CNG provider")]
         fn BCryptGenRandom(algorithm: *mut c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
     }
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;

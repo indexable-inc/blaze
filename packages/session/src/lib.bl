@@ -1,6 +1,5 @@
 //! What a session says, as data. It never writes for a reader: that is `blaze-view`.
 //! packages/session/session-layers.md
-#![feature(specialization, type_info, blaze_comptime, sized_hierarchy, allocator_api)]
 extern crate alloc;
 mod describe;
 mod owned;
@@ -17,8 +16,11 @@ pub use sample::*;
 
 mod request;
 mod client;
-pub use request::Request;
+pub use request::{FunctionRef, Request};
 pub use client::{ByteStream, Session, ClientError};
+
+/// Local code sessions share one immutable index across agents.
+pub use session_store as code;
 
 #[cfg(test)]
 mod fixtures;

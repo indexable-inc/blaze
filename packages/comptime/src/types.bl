@@ -7,7 +7,7 @@
 //! or file-relative spans (Rule 21), and is validated against invalid Rust identifiers, duplicate
 //! field names, and direct or indirect recursive value-embedding cycles before registration.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 
@@ -2094,9 +2094,9 @@ impl ComptimeTypeArena {
         synthesize_borrowed_except(self, target, lifetime, owned_keys)
     }
 
-    /// Evaluates `Archived<T>` (`Type::archived`): rewrites `String -> RelStr`,
-    /// `Vec<U> -> RelSlice<Archived<U>>`, `Box<U> -> RelPtr<Archived<U>>`, and multi-byte numeric
-    /// primitives to `Le*`, pinning `#[repr(wire)]` layout.
+    /// Evaluates `Archived<T>` (`Type::archived`): rewrites `String -> Text`,
+    /// `Vec<U> -> Slice<Archived<U>>`, `Box<U> -> Rel<Archived<U>>`, and floating-point
+    /// primitives to their unsigned bits, pinning `#[repr(wire)]` layout.
     pub fn archived(&mut self, target: ComptimeType) -> Result<ComptimeType, TypeSynthesisError>
     using alloc: Alloc<'_>
     {
@@ -2195,10 +2195,10 @@ impl ComptimeTypeArena {
                 } else if is_option_ctor(ctor_key) && args_len == 1 {
                     let inner = self.generic_args_of(args_start, args_len)[0];
                     self.option_layout(inner, depth, visits)?
-                } else if ctor_key == TypeKey::of_named("blaze_archive::RelPtr") {
-                    (4, 1)
-                } else if ctor_key == TypeKey::of_named("blaze_archive::RelSlice") {
-                    (8, 1)
+                } else if ctor_key == TypeKey::of_named("blaze_format_core::Rel") {
+                    (4, 4)
+                } else if ctor_key == TypeKey::of_named("blaze_format_core::Slice") {
+                    (8, 4)
                 } else {
                     (8, 8)
                 }
@@ -2217,21 +2217,8 @@ impl ComptimeTypeArena {
                 }
                 if is_string_type(key) {
                     (24, 8)
-                } else if key == TypeKey::of_named("blaze_archive::LeU16")
-                    || key == TypeKey::of_named("blaze_archive::LeI16")
-                {
-                    (2, 1)
-                } else if key == TypeKey::of_named("blaze_archive::LeU32")
-                    || key == TypeKey::of_named("blaze_archive::LeI32")
-                    || key == TypeKey::of_named("blaze_archive::LeF32")
-                {
-                    (4, 1)
-                } else if key == TypeKey::of_named("blaze_archive::LeU64")
-                    || key == TypeKey::of_named("blaze_archive::LeI64")
-                    || key == TypeKey::of_named("blaze_archive::LeF64")
-                    || key == TypeKey::of_named("blaze_archive::RelStr")
-                {
-                    (8, 1)
+                } else if key == TypeKey::of_named("blaze_format_core::Text") {
+                    (8, 4)
                 } else {
                     (8, 8)
                 }
@@ -3134,8 +3121,8 @@ impl Type {
         synthesize_borrowed_except(arena, target, lifetime, owned_keys)
     }
 
-    /// Evaluates `Archived<T>`: rewrites `String -> RelStr`, `Vec<U> -> RelSlice<Archived<U>>`,
-    /// `Box<U> -> RelPtr<Archived<U>>`, and `u16/u32/u64/i32/i64/f32/f64 -> Le*`, pinning
+    /// Evaluates `Archived<T>`: rewrites `String -> Text`, `Vec<U> -> Slice<Archived<U>>`,
+    /// `Box<U> -> Rel<Archived<U>>`, and floats to unsigned bits, pinning
     /// `#[repr(wire)]` layout.
     #[inline]
     pub fn archived(
@@ -3247,8 +3234,8 @@ fn is_option_ctor(key: TypeKey) -> bool {
 fn is_indirect_generic_ctor(key: TypeKey) -> bool {
     is_box_ctor(key)
         || is_vec_ctor(key)
-        || key == TypeKey::of_named("blaze_archive::RelPtr")
-        || key == TypeKey::of_named("blaze_archive::RelSlice")
+        || key == TypeKey::of_named("blaze_format_core::Rel")
+        || key == TypeKey::of_named("blaze_format_core::Slice")
 }
 
 /// Evaluates `Borrowed<'a, T>`: rewrites `String -> &'a str`, `Vec<U> -> &'a [U]`,
@@ -3469,8 +3456,8 @@ pub fn synthesize_borrowed_except(
     synthesize_from_snapshot(arena, borrowed_except_fn_key(valid_lt), target, repr, mapped.as_slice())
 }
 
-/// Evaluates `Archived<T>`: rewrites `String -> RelStr`, `Vec<U> -> RelSlice<Archived<U>>`,
-/// `Box<U> -> RelPtr<Archived<U>>`, and `u16/u32/u64/i16/i32/i64/f32/f64 -> Le*`, recursively
+/// Evaluates `Archived<T>`: rewrites `String -> Text`, `Vec<U> -> Slice<Archived<U>>`,
+/// `Box<U> -> Rel<Archived<U>>`, and floats to unsigned bits, recursively
 /// archiving nested structs, refusing non-wire-safe primitives (`usize`/`isize`/etc.), and
 /// pinning `#[repr(wire)]` layout.
 pub fn synthesize_archived(
@@ -3542,15 +3529,11 @@ fn archive_type_bounded(
     };
     match kind {
         TypeExprKind::Primitive(p) => match p {
-            PrimType::U16 => arena.named(TypeKey::of_named("blaze_archive::LeU16"), "LeU16"),
-            PrimType::U32 => arena.named(TypeKey::of_named("blaze_archive::LeU32"), "LeU32"),
-            PrimType::U64 => arena.named(TypeKey::of_named("blaze_archive::LeU64"), "LeU64"),
-            PrimType::I16 => arena.named(TypeKey::of_named("blaze_archive::LeI16"), "LeI16"),
-            PrimType::I32 => arena.named(TypeKey::of_named("blaze_archive::LeI32"), "LeI32"),
-            PrimType::I64 => arena.named(TypeKey::of_named("blaze_archive::LeI64"), "LeI64"),
-            PrimType::F32 => arena.named(TypeKey::of_named("blaze_archive::LeF32"), "LeF32"),
-            PrimType::F64 => arena.named(TypeKey::of_named("blaze_archive::LeF64"), "LeF64"),
-            PrimType::Bool | PrimType::I8 | PrimType::U8 | PrimType::Unit => Ok(ty),
+            PrimType::F32 => arena.prim(PrimType::U32),
+            PrimType::F64 => arena.prim(PrimType::U64),
+            PrimType::U16 | PrimType::U32 | PrimType::U64
+            | PrimType::I16 | PrimType::I32 | PrimType::I64
+            | PrimType::Bool | PrimType::I8 | PrimType::U8 | PrimType::Unit => Ok(ty),
             PrimType::I128
             | PrimType::U128
             | PrimType::Isize
@@ -3563,7 +3546,7 @@ fn archive_type_bounded(
         },
         TypeExprKind::Named { key, .. } => {
             if is_string_type(key) {
-                arena.named(TypeKey::of_named("blaze_archive::RelStr"), "RelStr")
+                arena.named(TypeKey::of_named("blaze_format_core::Text"), "Text")
             } else if arena.fields_of(ty).is_some() {
                 synthesize_archived_bounded(arena, ty, depth, in_progress, visits)
             } else {
@@ -3573,8 +3556,8 @@ fn archive_type_bounded(
         TypeExprKind::VecOf(inner) => {
             let archived_inner = archive_type_bounded(arena, inner, depth + 1, in_progress, visits)?;
             arena.generic_app(
-                TypeKey::of_named("blaze_archive::RelSlice"),
-                "RelSlice",
+                TypeKey::of_named("blaze_format_core::Slice"),
+                "Slice",
                 &[archived_inner],
             )
         }
@@ -3598,8 +3581,8 @@ fn archive_type_bounded(
                     let archived_inner =
                         archive_type_bounded(arena, inner, depth + 1, in_progress, visits)?;
                     return arena.generic_app(
-                        TypeKey::of_named("blaze_archive::RelSlice"),
-                        "RelSlice",
+                        TypeKey::of_named("blaze_format_core::Slice"),
+                        "Slice",
                         &[archived_inner],
                     );
                 }
@@ -3607,8 +3590,8 @@ fn archive_type_bounded(
                     let archived_inner =
                         archive_type_bounded(arena, inner, depth + 1, in_progress, visits)?;
                     return arena.generic_app(
-                        TypeKey::of_named("blaze_archive::RelPtr"),
-                        "RelPtr",
+                        TypeKey::of_named("blaze_format_core::Rel"),
+                        "Rel",
                         &[archived_inner],
                     );
                 }
@@ -4673,25 +4656,18 @@ mod tests {
                     if hint.kept() == "host"
             ));
 
-            // 3. `Archived<Packet>` pins `#[repr(wire)]` and rewrites String -> RelStr,
-            //    Vec<u32> -> RelSlice<LeU32>, Box<u64> -> RelPtr<LeU64>, numeric prims -> Le*.
+            // 3. `Archived<Packet>` pins `#[repr(wire)]` and rewrites String -> Text,
+            //    Vec<u32> -> Slice<u32>, Box<u64> -> Rel<u64>, floats -> unsigned bits.
             let archived_ty = Type::archived(&mut arena, packet_ty).unwrap();
             let a_entry = *arena.get_synthesized_by_ty(archived_ty).unwrap();
             assert_eq!(a_entry.repr, StructRepr::Wire);
 
-            let rel_str = arena.named(TypeKey::of_named("blaze_archive::RelStr"), "RelStr").unwrap();
-            let le_u16 = arena.named(TypeKey::of_named("blaze_archive::LeU16"), "LeU16").unwrap();
-            let le_u32 = arena.named(TypeKey::of_named("blaze_archive::LeU32"), "LeU32").unwrap();
-            let le_u64 = arena.named(TypeKey::of_named("blaze_archive::LeU64"), "LeU64").unwrap();
-            let le_i32 = arena.named(TypeKey::of_named("blaze_archive::LeI32"), "LeI32").unwrap();
-            let le_i64 = arena.named(TypeKey::of_named("blaze_archive::LeI64"), "LeI64").unwrap();
-            let le_f32 = arena.named(TypeKey::of_named("blaze_archive::LeF32"), "LeF32").unwrap();
-            let le_f64 = arena.named(TypeKey::of_named("blaze_archive::LeF64"), "LeF64").unwrap();
+            let rel_str = arena.named(TypeKey::of_named("blaze_format_core::Text"), "Text").unwrap();
             let rel_slice_u32 = arena
-                .generic_app(TypeKey::of_named("blaze_archive::RelSlice"), "RelSlice", &[le_u32])
+                .generic_app(TypeKey::of_named("blaze_format_core::Slice"), "Slice", &[u32_ty])
                 .unwrap();
             let rel_ptr_u64 = arena
-                .generic_app(TypeKey::of_named("blaze_archive::RelPtr"), "RelPtr", &[le_u64])
+                .generic_app(TypeKey::of_named("blaze_format_core::Rel"), "Rel", &[u64_ty])
                 .unwrap();
             let opt_rel_str = Type::option_of(&mut arena, rel_str).unwrap();
 
@@ -4701,11 +4677,11 @@ mod tests {
             assert_eq!(a_fields[2].ty, rel_slice_u32);
             assert_eq!(a_fields[3].ty, rel_ptr_u64);
             assert_eq!(a_fields[4].ty, opt_rel_str);
-            assert_eq!(a_fields[5].ty, le_u16);
-            assert_eq!(a_fields[6].ty, le_i32);
-            assert_eq!(a_fields[7].ty, le_i64);
-            assert_eq!(a_fields[8].ty, le_f32);
-            assert_eq!(a_fields[9].ty, le_f64);
+            assert_eq!(a_fields[5].ty, u16_ty);
+            assert_eq!(a_fields[6].ty, i32_ty);
+            assert_eq!(a_fields[7].ty, i64_ty);
+            assert_eq!(a_fields[8].ty, u32_ty);
+            assert_eq!(a_fields[9].ty, u64_ty);
             assert_eq!(a_fields[10].ty, bool_ty);
 
             // 4. `Box<String>` in `Borrowed<'a, T>` collapses cleanly to `&str` (never `&&str`),
@@ -4738,7 +4714,7 @@ mod tests {
             ));
 
             // 5. Recursive `Node { val: u32, next: Option<Box<Node>> }` archives cleanly via
-            //    `Option<RelPtr<...>>` without hitting `DepthLimitExceeded`.
+            //    `Option<Rel<...>>` without hitting `DepthLimitExceeded`.
             let node_key = TypeKey::of_named("net::Node");
             let node_ref = arena.named(node_key, "Node").unwrap();
             let box_node = Type::box_of(&mut arena, node_ref).unwrap();
@@ -4757,7 +4733,7 @@ mod tests {
             let archived_node = Type::archived(&mut arena, node_ty).expect("recursive Node");
             let an_entry = *arena.get_synthesized_by_ty(archived_node).unwrap();
             assert_eq!(an_entry.repr, StructRepr::Wire);
-            assert_eq!(arena.synthesized_fields(&an_entry)[0].ty, le_u32);
+            assert_eq!(arena.synthesized_fields(&an_entry)[0].ty, u32_ty);
 
             arena.drop_with(alloc);
         }

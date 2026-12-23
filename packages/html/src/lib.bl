@@ -1,4 +1,4 @@
-//! `blaze-html`: `#![no_std]` `#![blaze::sans_io]` `#![forbid(unsafe_code)]` HTML5 tokenizer,
+//! `blaze-html`: `#![no_std]` `#![blaze::limit(io)]` `#![forbid(unsafe_code)]` HTML5 tokenizer,
 //! flat arena-indexed DOM, and layout-ready visual document renderer.
 //!
 //! Designed for both standalone `.html` documents and embedded HTML inside Markdown (`README.md`,
@@ -13,18 +13,16 @@
 //! so that nested spans and table cells are released too.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec};
 
 // A failed push returns the still-owned element, outside the guarded vector.
-fn push_owned<'a, T: DropWith<Alloc<'a>>>(out: &mut Vec<T>, #[blaze::consumes] value: T) -> Result<(), AllocFailure>
+fn push_owned<'a, T: DropWith<Alloc<'a>>>(out: &mut Vec<T>, #[blaze::consumes] move value: T) -> Result<(), AllocFailure>
 using alloc: Alloc<'a> {
-    out.try_push(value).map_err(|refused| {
+    out.try_push(move value).map_err(|refused| {
         refused.value.drop_with(alloc);
         refused.why
     })

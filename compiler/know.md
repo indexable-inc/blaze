@@ -29,8 +29,9 @@ seen: 2026-12-21
 Any stderr triggers it. Trust the exit code and "Build Summary".
 
 ## New internal crates may not use Rust's std
-holds: Cargo.toml has `std-allow-rust = [`
-Exempt crates are listed under `std-allow-rust`, which only shrinks.
+about: packages, std
+holds: packages/AGENTS.md has `## Write or adopt, never depend`
+Use our packages, or `core` alone.
 
 ## Our std is Rust's source with compiler/library.patch
 about: library, std, compiler/library.patch, compiler/src/store/pins.zig
@@ -56,16 +57,6 @@ Overwriting in place gets every running copy killed for a bad signature. `rm`, t
 ## /tmp is a symlink on macOS
 seen: 2026-11-30
 Store paths open with `O_NOFOLLOW`. Pass `/private/tmp/...`.
-
-## rustc_lexer is overwritten on every toolchain bump
-about: packages/rustc_lexer
-holds: Cargo.toml has `std-vendored-upstream`
-Edits there are lost unless the bump script changes too.
-
-## The homes checker requires a Cargo.toml even for Zig modules
-about: compiler/tools/dev/homes.txt compiler
-holds: compiler/tools/dev/homes.zig has `Cargo.toml`
-For a compiler intrinsic list its consuming crate and put the Zig module path in the last column.
 
 ## Every done extension links to a named Zig test
 about: compiler/src/rust/extensions.md
@@ -105,7 +96,7 @@ about: compiler/src/rust/names compiler/src/rust/items
 holds: compiler/src/rust/items/mod.zig has `.nothing = &.{`
 The build stops with "outlives a question: name it once in `keeps`". `.nothing` is for a field that no answer depends on.
 
-## Native Blaze refuses user macros only in blaze-2027 because blaze-2026.11 tests still use broke! and plants!
+## Native Blaze refuses user macros only in blaze-2027 because blaze-2026.11 tests still use plants!
 about: compiler/src/rust/names, compiler/src/rust/edition.zig, macros
 holds: compiler/src/rust/edition.zig has `.no_user_macros => ed == .blaze2027`
 
@@ -118,11 +109,11 @@ handed in. Neither reports an error of a cleanup that runs by itself: only a cal
 
 ## packages/ holds every package, and the older compiler is gone
 about: packages, crates, catalog, library, apps, scripts, examples
-holds: Cargo.toml has `"packages/harness/harness"`
+holds: project.bl has `name: "blaze"`
 seen: 2026-12-23
 One folder each: libraries, apps (harness, shell, UI, CAD) and, with only a `package.bl`, tools pinned at a commit elsewhere.
 `crates/`, `catalog/`, `examples/`, `library/`, `apps/` and `scripts/` are gone. A folder has no `blaze-` prefix, the crate in it still has.
-`packages/runtime` owns `Io`, tasks, capabilities and simulation. Name each package you use directly.
+`packages/runtime` owns `Io` and tasks. `packages/grant` defines capabilities a program can request and `packages/entry` starts it. `packages/sim-test` runs simulation tests. Name each package you use directly.
 
 ## A `zig build` with no CPU time for minutes can be waiting for another build's cache lock
 about: compiler
@@ -149,6 +140,11 @@ zsh execs it without forking, so it inherits the shell's birth time. A 1.2 ms ch
 about: compiler, linear, drop
 holds: compiler/src/rust/tests/linear.zig has `#[blaze::consumes]`
 Add `Drop` only if abandoning the value on an error exit is valid. Never panic in `Drop`.
+
+## Count package macro definitions separately from parser input and documentation
+about: packages, macros, compiler/design/without-macros.md
+holds: compiler/design/without-macros.md has `### Missing general operations`
+The package inventory gives a source query, caller dependencies and examples of the missing language operations.
 
 ## The x86 archive tests check Linux and Windows relocation bytes on a Mac
 about: compiler/src/codegen/object.zig, compiler/src/rust/mono/natives.zig, compiler/tools/release/main.zig

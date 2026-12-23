@@ -36,11 +36,9 @@
 use blaze_core::FileName;
 
 use super::{BlockError, BlockKind, BlockOp, BlockSize, Blocks, Device, DeviceFacts, DeviceFactsOpts, Durable, Lba};
-use blaze_runtime::{
-    cx::Cx,
-    fs::{Dir, File, ReadWrite, Unsynced},
-    path::Path,
-};
+use blaze_path::Path;
+use blaze_runtime::cx::Cx;
+use blaze_file_system::{Dir, File, ReadWrite, Unsynced};
 
 /// A file standing in for a block device. Linear, as its file is: finished with
 /// [`OverFile::close`] or [`OverFile::close_unsynced`].
@@ -76,9 +74,9 @@ impl OverFile {
     pub fn create(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, size: Blocks) -> Result<OverFile, BlockError> {
         let file = dir.create(cx, path).map_err(|error| BlockError::of_fs(BlockOp::Open, error))?;
         let made = facts(size).and_then(|facts| {
-            file.preallocate(cx, facts.bytes()).map_err(BlockKind::Fs)?;
-            file.flush(cx).map_err(BlockKind::Fs)?;
-            dir.sync_names(cx).map_err(BlockKind::Fs)?;
+            file.preallocate(cx, facts.bytes())?;
+            file.flush(cx)?;
+            dir.sync_names(cx)?;
             Ok(facts)
         });
         OverFile::made(file, made)

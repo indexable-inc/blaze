@@ -26,7 +26,7 @@
 //! total, the delta depth, the cache, inflate's ratio), nothing is held but the rows and the
 //! cache, and an offset delta's base must be an entry's exact start.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{alloc::Allocator, fmt};
 
@@ -250,6 +250,7 @@ pub struct PlantedIndex<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> {
 }
 
 impl<A: Allocator + Clone, P: Planted<GitFetchPlant>> Drop for PlantedIndex<'_, A, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.alloc.handle() {
             while let Some(slot) = self.slots.pop() {

@@ -22,7 +22,7 @@
 //!   of atomics ([`Racy`], the [`Shared`] form): a live counter's total, torn across slots and
 //!   named so.
 //!
-//! Each slot is padded to its own cache line ([`super::threads::LINE`]).
+//! Each slot is padded to its own cache line ([`blaze_work_queue::LINE`]).
 
 use core::alloc::Allocator;
 use core::{
@@ -37,9 +37,10 @@ use core::{
 
 use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
 
+use blaze_work_queue::CachePadded;
 use super::{
     TaskError, TaskWhy, outlast, said,
-    threads::{self, Full, Padded, Ran, Tally},
+    threads::{self, Full, Ran, Tally},
 };
 use blaze_int::idx;
 use crate::{
@@ -92,7 +93,7 @@ struct Slot<T> {
 
 /// One slot per worker of the pool (the module's doc).
 pub struct PerWorker<T, A: Allocator + Clone, S = Exclusive> {
-    slots: Vec<Padded<Slot<T>>, A>,
+    slots: Vec<CachePadded<Slot<T>>, A>,
     form: PhantomData<S>,
     plant: FoldPlant,
 }
@@ -221,7 +222,7 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
     fn made(workers: u32, alloc: A, mut make: impl FnMut(u32) -> T) -> PerWorker<T, A, S> {
         let mut slots = Vec::with_capacity_in(idx(workers), alloc);
         for at in 0..workers {
-            slots.push(Padded(Slot { value: UnsafeCell::new(make(at)), entered: AtomicBool::new(false) }));
+            slots.push(CachePadded(Slot { value: UnsafeCell::new(make(at)), entered: AtomicBool::new(false) }));
         }
         PerWorker { slots, form: PhantomData, plant: FoldPlant::None }
     }
@@ -345,7 +346,7 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
             };
             // SAFETY: the visit borrows `self` and `visit`, and this call waits for every
             // visit to end (`outlast` below) before it returns.
-            let (queued, job) = unsafe { threads::job("runtime.per_worker.fold", &tally, super::claim::Start::Open, body) };
+            let (queued, job) = unsafe { threads::job("runtime.per_worker.fold", &tally, blaze_work_queue::claim::Start::Open, body) };
             if let Err(Full(job)) = pool.spawn_on(at, job) {
                 pool.run_now(cx.here(), job);
             }

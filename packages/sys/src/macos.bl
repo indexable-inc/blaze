@@ -134,20 +134,29 @@ pub(crate) mod ffi {
         pub(crate) ext: [u64; 4],
     }
 
+    // SAFETY: Direct test calls using Darwin unistd.h and sys/sysctl.h.
+    #[cfg(test)]
+    unsafe extern "C" {
+        pub(crate) fn geteuid() -> u32;
+        pub(crate) fn getpid() -> i32;
+        pub(crate) fn getpgrp() -> i32;
+        pub(crate) fn sysctlbyname(name: *const c_char, old: *mut c_void, len: *mut usize, new: *mut c_void, size: usize) -> c_int;
+    }
+
     // SAFETY: Darwin LP64 prototypes. KeventQos is the 72-byte kevent_qos_s
     // and os_unfair_lock_s is a single aligned 32-bit word.
     unsafe extern "C" {
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
+        #[blaze::limit(alloc, trusted = "libSystem C syscall")]
+        #[blaze::limit(panic, trusted = "libSystem C syscall")]
         pub(crate) fn __ulock_wait2(operation: u32, address: *mut c_void, value: u64, timeout_ns: u64, value2: u64) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
+        #[blaze::limit(alloc, trusted = "libSystem C syscall")]
+        #[blaze::limit(panic, trusted = "libSystem C syscall")]
         pub(crate) fn __ulock_wait(operation: u32, address: *mut c_void, value: u64, timeout_us: u32) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
+        #[blaze::limit(alloc, trusted = "libSystem C syscall")]
+        #[blaze::limit(panic, trusted = "libSystem C syscall")]
         pub(crate) fn __ulock_wake(operation: u32, address: *mut c_void, wake_value: u64) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
+        #[blaze::limit(alloc, trusted = "libSystem C syscall")]
+        #[blaze::limit(panic, trusted = "libSystem C syscall")]
         pub(crate) fn kevent_qos(
             kq: c_int,
             changes: *const KeventQos,
@@ -158,8 +167,8 @@ pub(crate) mod ffi {
             data_available: *mut usize,
             flags: c_uint,
         ) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
+        #[blaze::limit(alloc, trusted = "libSystem C syscall")]
+        #[blaze::limit(panic, trusted = "libSystem C syscall")]
         pub(crate) fn kevent_id(
             id: u64,
             changes: *const KeventQos,
@@ -170,55 +179,55 @@ pub(crate) mod ffi {
             data_available: *mut usize,
             flags: c_uint,
         ) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
+        #[blaze::limit(alloc, trusted = "libSystem C syscall")]
+        #[blaze::limit(panic, trusted = "libSystem C syscall")]
         pub(crate) fn memorystatus_control(command: u32, pid: i32, flags: u32, buffer: *mut c_void, size: usize) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem C lock")]
-        #[blaze::nopanic(trusted = "libSystem C lock")]
+        #[blaze::limit(alloc, trusted = "libSystem C lock")]
+        #[blaze::limit(panic, trusted = "libSystem C lock")]
         pub(crate) fn os_unfair_lock_lock_with_options(lock: *mut u32, options: u32);
-        #[blaze::noalloc(trusted = "libSystem C lock")]
-        #[blaze::nopanic(trusted = "libSystem C lock")]
+        #[blaze::limit(alloc, trusted = "libSystem C lock")]
+        #[blaze::limit(panic, trusted = "libSystem C lock")]
         pub(crate) fn os_unfair_lock_lock(lock: *mut u32);
-        #[blaze::noalloc(trusted = "libSystem C trylock")]
-        #[blaze::nopanic(trusted = "libSystem C trylock")]
-        #[blaze::nonblocking(trusted = "libSystem C trylock never blocks")]
+        #[blaze::limit(alloc, trusted = "libSystem C trylock")]
+        #[blaze::limit(panic, trusted = "libSystem C trylock")]
+        #[blaze::limit(block, trusted = "libSystem C trylock never blocks")]
         pub(crate) fn os_unfair_lock_trylock(lock: *mut u32) -> bool;
-        #[blaze::noalloc(trusted = "libSystem C unlock")]
-        #[blaze::nopanic(trusted = "libSystem C unlock")]
-        #[blaze::nonblocking(trusted = "libSystem C unlock never blocks")]
+        #[blaze::limit(alloc, trusted = "libSystem C unlock")]
+        #[blaze::limit(panic, trusted = "libSystem C unlock")]
+        #[blaze::limit(block, trusted = "libSystem C unlock never blocks")]
         pub(crate) fn os_unfair_lock_unlock(lock: *mut u32);
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
+        #[blaze::limit(alloc, trusted = "libSystem C syscall")]
+        #[blaze::limit(panic, trusted = "libSystem C syscall")]
         pub(crate) fn clonefile(from: *const c_char, to: *const c_char, flags: u32) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
+        #[blaze::limit(alloc, trusted = "libSystem C syscall")]
+        #[blaze::limit(panic, trusted = "libSystem C syscall")]
         pub(crate) fn fclonefileat(from: c_int, to_dir: c_int, to: *const c_char, flags: u32) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
+        #[blaze::limit(alloc, trusted = "libSystem C syscall")]
+        #[blaze::limit(panic, trusted = "libSystem C syscall")]
         pub(crate) fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, flags: u32) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
+        #[blaze::limit(alloc, trusted = "libSystem C syscall")]
+        #[blaze::limit(panic, trusted = "libSystem C syscall")]
         pub(crate) fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem commpage clock read")]
-        #[blaze::nopanic(trusted = "libSystem commpage clock read")]
-        #[blaze::nonblocking(trusted = "libSystem commpage clock read never blocks")]
+        #[blaze::limit(alloc, trusted = "libSystem commpage clock read")]
+        #[blaze::limit(panic, trusted = "libSystem commpage clock read")]
+        #[blaze::limit(block, trusted = "libSystem commpage clock read never blocks")]
         pub(crate) fn mach_absolute_time() -> u64;
-        #[blaze::noalloc(trusted = "libSystem commpage clock read")]
-        #[blaze::nopanic(trusted = "libSystem commpage clock read")]
-        #[blaze::nonblocking(trusted = "libSystem commpage clock read never blocks")]
+        #[blaze::limit(alloc, trusted = "libSystem commpage clock read")]
+        #[blaze::limit(panic, trusted = "libSystem commpage clock read")]
+        #[blaze::limit(block, trusted = "libSystem commpage clock read never blocks")]
         pub(crate) fn mach_continuous_time() -> u64;
-        #[blaze::noalloc(trusted = "libSystem C syscall")]
-        #[blaze::nopanic(trusted = "libSystem C syscall")]
+        #[blaze::limit(alloc, trusted = "libSystem C syscall")]
+        #[blaze::limit(panic, trusted = "libSystem C syscall")]
         pub(crate) fn getentropy(into: *mut c_void, len: usize) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem thread-local errno pointer")]
-        #[blaze::nopanic(trusted = "libSystem thread-local errno pointer")]
-        #[blaze::nonblocking(trusted = "libSystem thread-local errno pointer never blocks")]
+        #[blaze::limit(alloc, trusted = "libSystem thread-local errno pointer")]
+        #[blaze::limit(panic, trusted = "libSystem thread-local errno pointer")]
+        #[blaze::limit(block, trusted = "libSystem thread-local errno pointer never blocks")]
         pub(crate) fn __error() -> *mut c_int;
-        #[blaze::noalloc(trusted = "libSystem C dyld lookup")]
-        #[blaze::nopanic(trusted = "libSystem C dyld lookup")]
+        #[blaze::limit(alloc, trusted = "libSystem C dyld lookup")]
+        #[blaze::limit(panic, trusted = "libSystem C dyld lookup")]
         pub(crate) fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
-        #[blaze::noalloc(trusted = "libSystem C dyld lookup")]
-        #[blaze::nopanic(trusted = "libSystem C dyld lookup")]
+        #[blaze::limit(alloc, trusted = "libSystem C dyld lookup")]
+        #[blaze::limit(panic, trusted = "libSystem C dyld lookup")]
         pub(crate) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 }
@@ -231,7 +240,7 @@ pub(crate) mod ffi {
 /// each) and 0.18 ms per start, though the program called none of them; finding the same 71 by
 /// `dlsym` cost 2.6 M. So each call of this table is defined here, under its C name
 /// (`#[unsafe(no_mangle)]`): the static linker resolves every reference in the program to it
-/// (blaze's own `libc::` calls and Rust std's alike: std's file, thread and socket calls are
+/// (blaze's own C calls and Rust std's alike: std's file, thread and socket calls are
 /// most of the table), so the executable imports none of them. Its first call finds libSystem's
 /// symbol directly via `dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY | RTLD_NOLOAD)` + `dlsym`
 /// (never this definition, and works identically in JIT-mapped memory where `dyld`'s `RTLD_NEXT`
@@ -260,8 +269,8 @@ pub mod cold {
     /// Resolve once before installing a handler that issues terminal requests.
     /// Keep the ellipsis at the actual call site so Darwin arm64 passes the
     /// optional argument on the stack with the type required by the request.
-    #[blaze::noalloc(trusted = "libSystem lookup uses no Rust allocator")]
-    #[blaze::nopanic(trusted = "ioctl is always present in libSystem")]
+    #[blaze::limit(alloc, trusted = "libSystem lookup uses no Rust allocator")]
+    #[blaze::limit(panic, trusted = "ioctl is always present in libSystem")]
     pub fn ioctl() -> unsafe extern "C" fn(c_int, core::ffi::c_ulong, ...) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: libSystem remains loaded and sys/ioctl.h declares exactly this ABI.
@@ -271,8 +280,8 @@ pub mod cold {
     /// # Safety
     /// The request must accept this pointer or ignore it. Meet its buffer and
     /// lifetime requirements and allow dyld to run on first use.
-    #[blaze::noalloc(trusted = "libSystem ioctl passes the caller's buffer to the kernel")]
-    #[blaze::nopanic(trusted = "libSystem ioctl reports errors through errno")]
+    #[blaze::limit(alloc, trusted = "libSystem ioctl passes the caller's buffer to the kernel")]
+    #[blaze::limit(panic, trusted = "libSystem ioctl reports errors through errno")]
     pub(crate) unsafe fn ioctl_ptr(fd: c_int, request: core::ffi::c_ulong, arg: *mut c_void) -> c_int {
         // SAFETY: the caller supplies the request's argument at the variadic ABI.
         unsafe { ioctl()(fd, request, arg) }
@@ -280,16 +289,16 @@ pub mod cold {
 
     // Keep these bindings private. Exporting the C names would interpose on
     // unrelated async-signal-safe callers that cannot do first-use dyld work.
-    #[blaze::noalloc(trusted = "libSystem lookup uses no Rust allocator")]
-    #[blaze::nopanic(trusted = "fork is always present in libSystem")]
+    #[blaze::limit(alloc, trusted = "libSystem lookup uses no Rust allocator")]
+    #[blaze::limit(panic, trusted = "fork is always present in libSystem")]
     pub(crate) fn fork() -> unsafe extern "C" fn() -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: Darwin unistd.h declares pid_t fork(void), pid_t is int.
         unsafe { core::mem::transmute(resolve(&SLOT, names::FORK)) }
     }
 
-    #[blaze::noalloc(trusted = "libSystem lookup uses no Rust allocator")]
-    #[blaze::nopanic(trusted = "getppid is always present in libSystem")]
+    #[blaze::limit(alloc, trusted = "libSystem lookup uses no Rust allocator")]
+    #[blaze::limit(panic, trusted = "getppid is always present in libSystem")]
     pub(crate) fn getppid() -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: Darwin unistd.h declares pid_t getppid(void), pid_t is int.
@@ -299,8 +308,8 @@ pub mod cold {
     }
 
     /// Resolve before suspending another thread, which may hold the dyld lock.
-    #[blaze::noalloc(trusted = "libSystem lookup uses no Rust allocator")]
-    #[blaze::nopanic(trusted = "mach_vm_read_overwrite is always present in libSystem")]
+    #[blaze::limit(alloc, trusted = "libSystem lookup uses no Rust allocator")]
+    #[blaze::limit(panic, trusted = "mach_vm_read_overwrite is always present in libSystem")]
     pub(crate) fn mach_vm_read_overwrite() -> unsafe extern "C" fn(u32, u64, u64, u64, *mut u64) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: libSystem remains loaded and mach/mach_vm.h declares this ABI.
@@ -310,8 +319,8 @@ pub mod cold {
     /// # Safety
     /// Provide exclusive output storage for `bytes` at `dest` and one u64 at
     /// `copied`. Resolve before suspending any thread that may hold the dyld lock.
-    #[blaze::noalloc(trusted = "mach_vm_read_overwrite copies into caller-owned memory")]
-    #[blaze::nopanic(trusted = "mach_vm_read_overwrite returns a Mach status code")]
+    #[blaze::limit(alloc, trusted = "mach_vm_read_overwrite copies into caller-owned memory")]
+    #[blaze::limit(panic, trusted = "mach_vm_read_overwrite returns a Mach status code")]
     pub(crate) unsafe fn read_vm(task: u32, at: u64, bytes: u64, dest: u64, copied: *mut u64) -> c_int {
         // SAFETY: the caller guarantees writable storage for both outputs.
         unsafe { mach_vm_read_overwrite()(task, at, bytes, dest, copied) }
@@ -370,8 +379,8 @@ pub mod cold {
     /// # Safety
     /// `call` must be libSystem's dlclose. Give up one owned reference to
     /// libSystem or a system framework with no Rust finalizers.
-    #[blaze::noalloc(trusted = "dyld releases a system image reference without the Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem dlclose reports failure by status")]
+    #[blaze::limit(alloc, trusted = "dyld releases a system image reference without the Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem dlclose reports failure by status")]
     pub(crate) unsafe fn close_image(call: unsafe extern "C" fn(*mut c_void) -> c_int, handle: *mut c_void) -> c_int {
         // SAFETY: the caller checked the symbol and owns the reference.
         unsafe { call(handle) }
@@ -650,8 +659,8 @@ pub mod cold {
     /// Supply a live NUL-terminated path and, with O_CREAT, a mode promoted to int.
     /// First use requires a context where dyld may run.
     #[unsafe(no_mangle)]
-    #[blaze::noalloc(trusted = "libSystem openat does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem openat is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem openat does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem openat is verified present and never Rust-panics")]
     pub unsafe extern "C" fn openat(dir: c_int, path: *const c_char, flags: c_int, mut rest: ...) -> c_int {
         /// `O_CREAT` (fcntl.h).
         const O_CREAT: c_int = 0x200;
@@ -674,8 +683,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "_NSGetArgc"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn _NSGetArgc() -> *mut c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::_NSGETARGC);
@@ -692,8 +701,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "_NSGetArgv"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn _NSGetArgv() -> *mut *mut *mut c_char {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::_NSGETARGV);
@@ -710,8 +719,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "_NSGetEnviron"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn _NSGetEnviron() -> *mut *mut *mut c_char {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::_NSGETENVIRON);
@@ -728,8 +737,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "accept"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn accept(fd: c_int, addr: *mut c_void, len: *mut u32) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::ACCEPT);
@@ -746,8 +755,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "acl_free"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn acl_free(obj_p: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::ACL_FREE);
@@ -764,8 +773,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "acl_get_entry"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry_p: *mut *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::ACL_GET_ENTRY);
@@ -782,8 +791,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "acl_get_fd_np"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::ACL_GET_FD_NP);
@@ -800,8 +809,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "acl_get_file"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn acl_get_file(path: *const c_char, kind: c_int) -> *mut c_void {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::ACL_GET_FILE);
@@ -818,8 +827,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "chmod"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn chmod(path: *const c_char, mode: u16) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::CHMOD);
@@ -836,8 +845,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "clock_gettime"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn clock_gettime(clock: c_uint, at: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::CLOCK_GETTIME);
@@ -854,8 +863,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "confstr"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn confstr(name: c_int, into: *mut c_char, len: usize) -> usize {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::CONFSTR);
@@ -872,8 +881,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "dispatch_time"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn dispatch_time(when: u64, delta: i64) -> u64 {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::DISPATCH_TIME);
@@ -890,8 +899,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "exit"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn exit(status: c_int) -> ! {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::EXIT);
@@ -908,8 +917,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fflush"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn fflush(stream: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::FFLUSH);
@@ -926,8 +935,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fchmod"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn fchmod(fd: c_int, mode: u16) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::FCHMOD);
@@ -944,8 +953,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fdopendir$INODE64"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn fdopendir(fd: c_int) -> *mut c_void {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::FDOPENDIR);
@@ -962,8 +971,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "flock"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn flock(fd: c_int, operation: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::FLOCK);
@@ -980,8 +989,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "ftruncate"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn ftruncate(fd: c_int, len: i64) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::FTRUNCATE);
@@ -998,8 +1007,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getenv"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::GETENV);
@@ -1011,14 +1020,14 @@ pub mod cold {
     }
 
     /// unistd.h.
-    #[blaze::nonblocking(trusted = "getpid is a non-blocking process id query")]
+    #[blaze::limit(block, trusted = "getpid is a non-blocking process id query")]
     ///
     /// # Safety
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getpid"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn getpid() -> i32 {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::GETPID);
@@ -1035,8 +1044,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "isatty"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn isatty(fd: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::ISATTY);
@@ -1053,8 +1062,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getrlimit"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn getrlimit(resource: c_int, limit: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::GETRLIMIT);
@@ -1072,8 +1081,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getrusage"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn getrusage(who: c_int, usage: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::GETRUSAGE);
@@ -1092,8 +1101,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "thread_selfcounts"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn thread_selfcounts(kind: c_int, into: *mut c_void, len: usize) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::THREAD_SELFCOUNTS);
@@ -1110,8 +1119,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "kevent"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn kevent(kq: c_int, changes: *const c_void, nchanges: c_int, events: *mut c_void, nevents: c_int, timeout: *const c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::KEVENT);
@@ -1128,8 +1137,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "kqueue"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn kqueue() -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::KQUEUE);
@@ -1146,8 +1155,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "linkat"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn linkat(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::LINKAT);
@@ -1164,8 +1173,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "lstat$INODE64"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn lstat(path: *const c_char, stat: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::LSTAT);
@@ -1182,8 +1191,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "mach_absolute_time"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn mach_absolute_time() -> u64 {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::MACH_ABSOLUTE_TIME);
@@ -1200,8 +1209,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "mach_timebase_info"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn mach_timebase_info(info: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::MACH_TIMEBASE_INFO);
@@ -1218,8 +1227,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "mkdir"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn mkdir(path: *const c_char, mode: u16) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::MKDIR);
@@ -1236,8 +1245,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "mkdirat"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn mkdirat(dir: c_int, path: *const c_char, mode: u16) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::MKDIRAT);
@@ -1254,8 +1263,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pread"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn pread(fd: c_int, into: *mut c_void, len: usize, at: i64) -> isize {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PREAD);
@@ -1273,8 +1282,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "proc_listpgrppids"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn proc_listpgrppids(pgrpid: i32, buffer: *mut c_void, buffersize: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PROC_LISTPGRPPIDS);
@@ -1291,8 +1300,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "proc_pid_rusage"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn proc_pid_rusage(pid: c_int, flavor: c_int, info: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PROC_PID_RUSAGE);
@@ -1309,8 +1318,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_attr_destroy"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn pthread_attr_destroy(attr: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PTHREAD_ATTR_DESTROY);
@@ -1327,8 +1336,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_attr_init"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn pthread_attr_init(attr: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PTHREAD_ATTR_INIT);
@@ -1345,8 +1354,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_attr_setstacksize"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn pthread_attr_setstacksize(attr: *mut c_void, size: usize) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PTHREAD_ATTR_SETSTACKSIZE);
@@ -1363,8 +1372,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_create"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn pthread_create(thread: *mut *mut c_void, attr: *const c_void, start: extern "C" fn(*mut c_void) -> *mut c_void, arg: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PTHREAD_CREATE);
@@ -1381,8 +1390,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_detach"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn pthread_detach(thread: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PTHREAD_DETACH);
@@ -1399,8 +1408,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_join"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn pthread_join(thread: *mut c_void, value: *mut *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PTHREAD_JOIN);
@@ -1417,8 +1426,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pwrite"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn pwrite(fd: c_int, from: *const c_void, len: usize, at: i64) -> isize {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PWRITE);
@@ -1435,8 +1444,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "readlink"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn readlink(path: *const c_char, into: *mut c_char, len: usize) -> isize {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::READLINK);
@@ -1453,8 +1462,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "rename"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::RENAME);
@@ -1471,8 +1480,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "rmdir"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::RMDIR);
@@ -1489,8 +1498,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "sched_yield"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn sched_yield() -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::SCHED_YIELD);
@@ -1507,8 +1516,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "send"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn send(fd: c_int, from: *const c_void, len: usize, flags: c_int) -> isize {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::SEND);
@@ -1525,8 +1534,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "stat$INODE64"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn stat(path: *const c_char, stat: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::STAT);
@@ -1543,8 +1552,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "unlink"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::UNLINK);
@@ -1561,8 +1570,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "unlinkat"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn unlinkat(dir: c_int, path: *const c_char, flags: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::UNLINKAT);
@@ -1579,8 +1588,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "dispatch_queue_create"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn dispatch_queue_create(label: *const c_char, attributes: *const c_void) -> *mut c_void {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::DISPATCH_QUEUE_CREATE);
@@ -1597,8 +1606,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "dispatch_sync_f"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn dispatch_sync_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void)) {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::DISPATCH_SYNC_F);
@@ -1615,8 +1624,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "dispatch_release"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn dispatch_release(object: *mut c_void) {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::DISPATCH_RELEASE);
@@ -1633,8 +1642,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fchmodat"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn fchmodat(dir: c_int, path: *const c_char, mode: u16, flags: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::FCHMODAT);
@@ -1651,8 +1660,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fclonefileat"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn fclonefileat(from: c_int, to_dir: c_int, to: *const c_char, flags: u32) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::FCLONEFILEAT);
@@ -1669,8 +1678,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fstatat$INODE64"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn fstatat(dir: c_int, path: *const c_char, stat: *mut c_void, flags: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::FSTATAT);
@@ -1687,8 +1696,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fsync"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn fsync(fd: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::FSYNC);
@@ -1705,8 +1714,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getattrlistbulk"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn getattrlistbulk(dir: c_int, attrs: *mut c_void, buffer: *mut c_void, size: usize, options: u64) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::GETATTRLISTBULK);
@@ -1723,8 +1732,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "geteuid"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn geteuid() -> u32 {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::GETEUID);
@@ -1741,8 +1750,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getiopolicy_np"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn getiopolicy_np(iotype: c_int, scope: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::GETIOPOLICY_NP);
@@ -1759,8 +1768,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "setiopolicy_np"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::SETIOPOLICY_NP);
@@ -1777,8 +1786,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getsockopt"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mut c_void, len: *mut u32) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::GETSOCKOPT);
@@ -1795,8 +1804,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "setsockopt"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::SETSOCKOPT);
@@ -1813,8 +1822,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "kill"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn kill(pid: i32, signal: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::KILL);
@@ -1831,8 +1840,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "lseek"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn lseek(fd: c_int, at: i64, whence: c_int) -> i64 {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::LSEEK);
@@ -1849,8 +1858,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "madvise"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn madvise(at: *mut c_void, len: usize, advice: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::MADVISE);
@@ -1867,8 +1876,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "mincore"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn mincore(at: *const c_void, len: usize, held: *mut c_char) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::MINCORE);
@@ -1885,8 +1894,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "os_sync_wait_on_address"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn os_sync_wait_on_address(addr: *mut c_void, value: u64, size: usize, flags: u32) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::OS_SYNC_WAIT_ON_ADDRESS);
@@ -1903,8 +1912,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "os_sync_wait_on_address_with_deadline"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn os_sync_wait_on_address_with_deadline(addr: *mut c_void, value: u64, size: usize, flags: u32, clockid: u32, deadline: u64) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::OS_SYNC_WAIT_ON_ADDRESS_WITH_DEADLINE);
@@ -1921,8 +1930,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "os_sync_wake_by_address_all"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn os_sync_wake_by_address_all(addr: *mut c_void, size: usize, flags: u32) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::OS_SYNC_WAKE_BY_ADDRESS_ALL);
@@ -1939,8 +1948,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "os_sync_wake_by_address_any"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn os_sync_wake_by_address_any(addr: *mut c_void, size: usize, flags: u32) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::OS_SYNC_WAKE_BY_ADDRESS_ANY);
@@ -1957,8 +1966,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "preadv"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn preadv(fd: c_int, iov: *const c_void, count: c_int, at: i64) -> isize {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PREADV);
@@ -1975,8 +1984,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pwritev"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn pwritev(fd: c_int, iov: *const c_void, count: c_int, at: i64) -> isize {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PWRITEV);
@@ -1993,8 +2002,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "renameatx_np"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn renameatx_np(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_uint) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::RENAMEATX_NP);
@@ -2011,8 +2020,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "read"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn read(fd: c_int, into: *mut c_void, len: usize) -> isize {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::READ);
@@ -2029,8 +2038,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "recv"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn recv(fd: c_int, into: *mut c_void, len: usize, flags: c_int) -> isize {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::RECV);
@@ -2047,8 +2056,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "statfs$INODE64"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn statfs(path: *const c_char, stat: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::STATFS);
@@ -2065,8 +2074,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "sysctlbyname"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn sysctlbyname(name: *const c_char, old: *mut c_void, old_len: *mut usize, new: *mut c_void, new_len: usize) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::SYSCTLBYNAME);
@@ -2083,8 +2092,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "utimensat"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn utimensat(dir: c_int, path: *const c_char, times: *const c_void, flags: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::UTIMENSAT);
@@ -2101,8 +2110,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "wait4"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn wait4(pid: i32, status: *mut c_int, options: c_int, usage: *mut c_void) -> i32 {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::WAIT4);
@@ -2119,8 +2128,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "waitid"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn waitid(idtype: c_uint, id: u32, info: *mut c_void, options: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::WAITID);
@@ -2137,8 +2146,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_set_qos_class_self_np"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn pthread_set_qos_class_self_np(class: c_uint, relative: c_int) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PTHREAD_SET_QOS_CLASS_SELF_NP);
@@ -2155,8 +2164,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_setname_np"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn pthread_setname_np(name: *const c_char) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PTHREAD_SETNAME_NP);
@@ -2173,8 +2182,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "setprogname"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn setprogname(progname: *const c_char) {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::SETPROGNAME);
@@ -2191,8 +2200,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getprogname"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn getprogname() -> *const c_char {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::GETPROGNAME);
@@ -2209,8 +2218,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "proc_name"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::PROC_NAME);
@@ -2227,8 +2236,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getsid"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn getsid(pid: i32) -> i32 {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::GETSID);
@@ -2245,8 +2254,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "unsetenv"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::UNSETENV);
@@ -2263,8 +2272,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "readdir$INODE64"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn readdir(dir: *mut c_void) -> *mut c_void {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::READDIR);
@@ -2281,8 +2290,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "closedir"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn closedir(dir: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::CLOSEDIR);
@@ -2299,8 +2308,8 @@ pub mod cold {
     /// Meet the header's contract and allow dyld to run on first use.
     #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "dirfd"))]
     #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    #[blaze::limit(alloc, trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::limit(panic, trusted = "libSystem C symbol is verified present and never Rust-panics")]
     pub unsafe extern "C" fn dirfd(dir: *mut c_void) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         let found = resolve(&SLOT, names::DIRFD);
@@ -2318,8 +2327,7 @@ pub mod cold {
 ///
 /// Requires a `'static` NUL-terminated string because macOS `getprogname` retains the pointer
 /// passed to `setprogname`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn set_process_name(name: &'static CStr) {
     let ptr = name.as_ptr();
     // SAFETY: `name` is a valid `'static` NUL-terminated C string, so it outlives the process for
@@ -2333,18 +2341,16 @@ pub fn set_process_name(name: &'static CStr) {
 }
 
 /// Whether `fd` is a terminal: `isatty`, through the table of calls found at first use. Used by
-/// `blaze_runtime::out::Out::is_terminal`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+/// `blaze_output::out::Out::is_terminal`.
+#[blaze::limit(panic, alloc)]
 pub fn is_terminal(fd: crate::Fd) -> bool {
     // SAFETY: `isatty` reads only the descriptor's number.
     unsafe { cold::isatty(fd.raw()) == 1 }
 }
 
 /// `ioctl(TIOCGWINSZ)`: the terminal `fd`'s size in cells; [`Errno::NoTty`] when `fd` is not a
-/// terminal. Used by `blaze_runtime::out::Out::size`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+/// terminal. Used by `blaze_output::out::Out::size`.
+#[blaze::limit(panic, alloc)]
 pub fn window_size(fd: crate::Fd) -> Result<crate::WindowSize, crate::Errno> {
     /// `TIOCGWINSZ` (sys/ttycom.h): `_IOR('t', 104, struct winsize)`.
     const TIOCGWINSZ: core::ffi::c_ulong = 0x4008_7468;
@@ -2374,8 +2380,7 @@ pub struct ThreadCounts {
 /// system time since it began, one system call (186), no lock. A private call
 /// ([`COLD_PRIVATE`]); `ENOTSUP` where the hardware has no counters. Used by blaze-meter's
 /// `Meter::now`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn thread_counts() -> Result<ThreadCounts, crate::Errno> {
     /// `THSC_TIME_CPI`.
     const TIME_CPI: c_int = 3;
@@ -2391,8 +2396,7 @@ pub fn thread_counts() -> Result<ThreadCounts, crate::Errno> {
 
 /// `mach_timebase_info`: Mach absolute time is `numer / denom` nanoseconds a unit (125 / 3 on
 /// Apple silicon, 1 / 1 on Intel). Abort if Mach cannot supply a valid ratio; callers cache it for life.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn timebase() -> (u32, u32) {
     let mut info = [0u32; 2];
     // SAFETY: exclusive storage for both uint32_t terms, read only on success.
@@ -2405,21 +2409,19 @@ pub fn timebase() -> (u32, u32) {
 }
 
 /// Mach ticks since boot including time asleep.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn continuous_ticks() -> u64 {
     // SAFETY: the commpage clock takes no arguments and retains no state.
     unsafe { ffi::mach_continuous_time() }
 }
 
 /// Wall time from libSystem, with no timezone output.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn gettimeofday() -> Result<Timeval, crate::Errno> {
     // SAFETY: Darwin sys/time.h takes a timeval pointer and an optional timezone.
     unsafe extern "C" {
-        #[blaze::noalloc(trusted = "libSystem wall clock")]
-        #[blaze::nopanic(trusted = "libSystem wall clock")]
+        #[blaze::limit(alloc, trusted = "libSystem wall clock")]
+        #[blaze::limit(panic, trusted = "libSystem wall clock")]
         fn gettimeofday(tv: *mut Timeval, tz: *mut c_void) -> c_int;
     }
     let mut tv = Timeval::default();
@@ -2486,8 +2488,7 @@ impl RusageInfoV4 {
 
     /// This process's own user + system CPU time, in Mach absolute time units.
     #[inline]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn self_cpu_ticks(&self) -> u64 {
         let [user, system, ..] = self.words;
         user.saturating_add(system)
@@ -2495,8 +2496,7 @@ impl RusageInfoV4 {
 
     /// Reaped children's user + system CPU time, in Mach absolute time units.
     #[inline]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn child_cpu_ticks(&self) -> u64 {
         let [_, _, _, _, _, _, _, _, _, _, child_user, child_system, ..] = self.words;
         child_user.saturating_add(child_system)
@@ -2504,16 +2504,14 @@ impl RusageInfoV4 {
 
     /// Combined user + system CPU time (self + reaped children), in Mach absolute time units.
     #[inline]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn total_cpu_ticks(&self) -> u64 {
         self.self_cpu_ticks().saturating_add(self.child_cpu_ticks())
     }
 
     /// Physical footprint (`ri_phys_footprint`), in bytes.
     #[inline]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn footprint(&self) -> u64 {
         let [_, _, _, _, _, _, _, footprint, ..] = self.words;
         footprint
@@ -2523,8 +2521,7 @@ impl RusageInfoV4 {
 /// `getrusage(RUSAGE_SELF)` and `proc_pid_rusage(getpid(), RUSAGE_INFO_V4)`: what the whole
 /// process used since it began, every thread's, the meter's totals to reconcile its stretches
 /// against (blaze-meter `Process::now`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn process_usage() -> Result<(Rusage, RusageInfoV4), crate::Errno> {
     /// `RUSAGE_SELF` and `RUSAGE_INFO_V4`.
     const SELF: c_int = 0;
@@ -2548,8 +2545,7 @@ pub fn process_usage() -> Result<(Rusage, RusageInfoV4), crate::Errno> {
 
 /// `sched_yield`: the CPU given to another runnable thread, if one waits; back at once
 /// otherwise. A spin's back-off before it parks (blaze-core's locks, blaze-spin).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn sched_yield() -> Result<(), crate::Errno> {
     // SAFETY: `int sched_yield(void)`: no arguments, no memory.
     let said = unsafe { cold::sched_yield() };
@@ -2572,8 +2568,7 @@ const ACL_FIRST_ENTRY: c_int = 0;
 /// covers benign Apple extended attributes like `com.apple.quarantine` / `com.apple.provenance`
 /// that are xattrs, not ACLs — or an empty `acl_t`), `Ok(true)` when at least one extended ACL
 /// entry is present, and `Err(errno)` on any other OS error (rule 3, rule 87).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn has_extended_acl(path: &CStr) -> Result<bool, crate::Errno> {
     // SAFETY: `path` is a live NUL-terminated C string; `acl_get_file` allocates an `acl_t` on
     // success which we always release with `acl_free` before returning.
@@ -2583,8 +2578,7 @@ pub fn has_extended_acl(path: &CStr) -> Result<bool, crate::Errno> {
 /// File-descriptor twin of [`has_extended_acl`] (`acl_get_fd_np(..., ACL_TYPE_EXTENDED)`).
 ///
 /// Because `fd` is already open, `ENOENT` unambiguously means no extended ACL is attached.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn has_extended_acl_fd(fd: crate::Fd) -> Result<bool, crate::Errno> {
     // SAFETY: `fd` is passed to `acl_get_fd_np`; on success `acl` is freed below with `acl_free`.
     unsafe { check_and_free_acl(cold::acl_get_fd_np(fd.raw(), ACL_TYPE_EXTENDED)) }
@@ -2593,8 +2587,7 @@ pub fn has_extended_acl_fd(fd: crate::Fd) -> Result<bool, crate::Errno> {
 /// # Safety
 ///
 /// Pass the immediate result of an extended ACL lookup, transferring ownership on success.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 unsafe fn check_and_free_acl(acl: *mut c_void) -> Result<bool, crate::Errno> {
     if acl.is_null() {
         let errno = crate::posix::signal::errno();
@@ -2622,8 +2615,7 @@ unsafe fn check_and_free_acl(acl: *mut c_void) -> Result<bool, crate::Errno> {
 /// (`ENOENT`: the `hw.optional.arm.FEAT_*` a chip predates are absent, not 0). Any other
 /// refusal, and a value of another size, are errors: [`crate::Errno::Inval`] for the size.
 /// Used by [`crate::cpu::CpuFeatures::detect`].
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn sysctl_u32(name: &CStr) -> Result<Option<u32>, crate::Errno> {
     let mut value = 0u32;
     let mut len = size_of::<u32>();
@@ -2651,295 +2643,253 @@ pub const UNBUILT: &[&str] = &[
 ];
 
 /// `open_beneath` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn open_beneath() -> crate::Unbuilt {
     crate::Unbuilt { operation: "open_beneath", target: "macOS" }
 }
 
 /// `openat` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn openat() -> crate::Unbuilt {
     crate::Unbuilt { operation: "openat", target: "macOS" }
 }
 
 /// `close` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn close() -> crate::Unbuilt {
     crate::Unbuilt { operation: "close", target: "macOS" }
 }
 
 /// `read` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn read() -> crate::Unbuilt {
     crate::Unbuilt { operation: "read", target: "macOS" }
 }
 
 /// `pread` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn pread() -> crate::Unbuilt {
     crate::Unbuilt { operation: "pread", target: "macOS" }
 }
 
 /// `write` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn write() -> crate::Unbuilt {
     crate::Unbuilt { operation: "write", target: "macOS" }
 }
 
 /// `pwrite` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn pwrite() -> crate::Unbuilt {
     crate::Unbuilt { operation: "pwrite", target: "macOS" }
 }
 
 /// `sync_barrier` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn sync_barrier() -> crate::Unbuilt {
     crate::Unbuilt { operation: "sync_barrier", target: "macOS" }
 }
 
 /// `sync_full` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn sync_full() -> crate::Unbuilt {
     crate::Unbuilt { operation: "sync_full", target: "macOS" }
 }
 
 /// `ftruncate` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn ftruncate() -> crate::Unbuilt {
     crate::Unbuilt { operation: "ftruncate", target: "macOS" }
 }
 
 /// `rename` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn rename() -> crate::Unbuilt {
     crate::Unbuilt { operation: "rename", target: "macOS" }
 }
 
 /// `unlink` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn unlink() -> crate::Unbuilt {
     crate::Unbuilt { operation: "unlink", target: "macOS" }
 }
 
 /// `mkdir` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn mkdir() -> crate::Unbuilt {
     crate::Unbuilt { operation: "mkdir", target: "macOS" }
 }
 
 /// `stat` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn stat() -> crate::Unbuilt {
     crate::Unbuilt { operation: "stat", target: "macOS" }
 }
 
 /// `list` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn list() -> crate::Unbuilt {
     crate::Unbuilt { operation: "list", target: "macOS" }
 }
 
 /// `clone_file` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn clone_file() -> crate::Unbuilt {
     crate::Unbuilt { operation: "clone_file", target: "macOS" }
 }
 
 /// `copy_file` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn copy_file() -> crate::Unbuilt {
     crate::Unbuilt { operation: "copy_file", target: "macOS" }
 }
 
 /// `map` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn map() -> crate::Unbuilt {
     crate::Unbuilt { operation: "map", target: "macOS" }
 }
 
 /// `unmap` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn unmap() -> crate::Unbuilt {
     crate::Unbuilt { operation: "unmap", target: "macOS" }
 }
 
 /// `advise` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn advise() -> crate::Unbuilt {
     crate::Unbuilt { operation: "advise", target: "macOS" }
 }
 
 /// `protect` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn protect() -> crate::Unbuilt {
     crate::Unbuilt { operation: "protect", target: "macOS" }
 }
 
 /// `park` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn park() -> crate::Unbuilt {
     crate::Unbuilt { operation: "park", target: "macOS" }
 }
 
 /// `unpark` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn unpark() -> crate::Unbuilt {
     crate::Unbuilt { operation: "unpark", target: "macOS" }
 }
 
 /// `poll` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn poll() -> crate::Unbuilt {
     crate::Unbuilt { operation: "poll", target: "macOS" }
 }
 
 /// `kevent` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn kevent() -> crate::Unbuilt {
     crate::Unbuilt { operation: "kevent", target: "macOS" }
 }
 
 /// `workloop` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn workloop() -> crate::Unbuilt {
     crate::Unbuilt { operation: "workloop", target: "macOS" }
 }
 
 /// `child_exit` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn child_exit() -> crate::Unbuilt {
     crate::Unbuilt { operation: "child_exit", target: "macOS" }
 }
 
 /// `clock` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn clock() -> crate::Unbuilt {
     crate::Unbuilt { operation: "clock", target: "macOS" }
 }
 
 /// `sleep_until` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn sleep_until() -> crate::Unbuilt {
     crate::Unbuilt { operation: "sleep_until", target: "macOS" }
 }
 
 /// `spawn` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn spawn() -> crate::Unbuilt {
     crate::Unbuilt { operation: "spawn", target: "macOS" }
 }
 
 /// `exit` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn exit() -> crate::Unbuilt {
     crate::Unbuilt { operation: "exit", target: "macOS" }
 }
 
 /// `random` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn random() -> crate::Unbuilt {
     crate::Unbuilt { operation: "random", target: "macOS" }
 }
 
 /// `socket` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn socket() -> crate::Unbuilt {
     crate::Unbuilt { operation: "socket", target: "macOS" }
 }
 
 /// `connect` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn connect() -> crate::Unbuilt {
     crate::Unbuilt { operation: "connect", target: "macOS" }
 }
 
 /// `bind` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn bind() -> crate::Unbuilt {
     crate::Unbuilt { operation: "bind", target: "macOS" }
 }
 
 /// `listen` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn listen() -> crate::Unbuilt {
     crate::Unbuilt { operation: "listen", target: "macOS" }
 }
 
 /// `accept` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn accept() -> crate::Unbuilt {
     crate::Unbuilt { operation: "accept", target: "macOS" }
 }
 
 /// `send` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn send() -> crate::Unbuilt {
     crate::Unbuilt { operation: "send", target: "macOS" }
 }
 
 /// `receive` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn receive() -> crate::Unbuilt {
     crate::Unbuilt { operation: "receive", target: "macOS" }
 }
 
 /// `shutdown` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn shutdown() -> crate::Unbuilt {
     crate::Unbuilt { operation: "shutdown", target: "macOS" }
 }
 
 /// `pipe` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn pipe() -> crate::Unbuilt {
     crate::Unbuilt { operation: "pipe", target: "macOS" }
 }
 
 /// `footprint_limit` is specified but unbuilt on macOS.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn footprint_limit() -> crate::Unbuilt {
     crate::Unbuilt { operation: "footprint_limit", target: "macOS" }
 }
@@ -2987,7 +2937,7 @@ mod tests {
 
     /// The program's references reach the table, not libSystem: the first definition of
     /// `geteuid` in the process is this file's, it is not libSystem's, and a call through it (and
-    /// through `libc::`, which links to it) answers as libSystem's own does.
+    /// through the C declaration, which links to it) answers as libSystem's own does.
     #[test]
     fn the_programs_calls_reach_the_table() {
         let ours: unsafe extern "C" fn() -> u32 = cold::geteuid;
@@ -3006,8 +2956,8 @@ mod tests {
         // kill with signal 0 probes our own pid without delivering a signal.
         unsafe {
             assert_eq!(cold::geteuid(), system());
-            assert_eq!(libc::geteuid(), system());
-            assert_eq!(cold::kill(libc::getpid(), 0), 0);
+            assert_eq!(ffi::geteuid(), system());
+            assert_eq!(cold::kill(ffi::getpid(), 0), 0);
         }
     }
 
@@ -3029,8 +2979,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("blaze-sys-cold-{}", std::process::id()));
         ok(std::fs::create_dir_all(&dir));
         let path = ok(std::ffi::CString::new(dir.join("made").into_os_string().into_encoded_bytes()));
+        // Darwin sys/fcntl.h and sys/filio.h.
+        const AT_FDCWD: c_int = -2;
+        const O_CREAT: c_int = 0x200;
+        const O_WRONLY: c_int = 1;
+        const O_EXCL: c_int = 0x800;
+        const O_NONBLOCK: c_int = 4;
+        const F_GETFD: c_int = 1;
+        const F_GETFL: c_int = 3;
+        const FD_CLOEXEC: c_int = 1;
+        const FIOCLEX: u64 = 0x2000_6601;
+        const FIONBIO: u64 = 0x8004_667e;
         // SAFETY: live NUL-terminated path and promoted int mode for O_CREAT.
-        let fd = unsafe { cold::openat(libc::AT_FDCWD, path.as_ptr(), libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL, 0o640i32) };
+        let fd = unsafe { cold::openat(AT_FDCWD, path.as_ptr(), O_CREAT | O_WRONLY | O_EXCL, 0o640i32) };
         assert!(fd >= 0, "openat created the file");
         // SAFETY: openat returned a fresh nonnegative descriptor, transferred exactly once.
         let owner = unsafe { crate::posix::io::OwnedFd::from_raw(fd) };
@@ -3046,11 +3007,11 @@ mod tests {
         // SAFETY: owner keeps fd open. FIOCLEX and both fcntl queries take no
         // argument. FIONBIO reads one aligned, live int.
         unsafe {
-            assert_eq!(cold::ioctl()(fd, libc::FIOCLEX), 0);
-            assert_eq!(libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+            assert_eq!(cold::ioctl()(fd, FIOCLEX), 0);
+            assert_eq!(ffi::fcntl(fd, F_GETFD) & FD_CLOEXEC, FD_CLOEXEC);
             let mut on: c_int = 1;
-            assert_eq!(cold::ioctl()(fd, libc::FIONBIO, &raw mut on), 0);
-            assert_ne!(libc::fcntl(fd, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+            assert_eq!(cold::ioctl()(fd, FIONBIO, &raw mut on), 0);
+            assert_ne!(ffi::fcntl(fd, F_GETFL) & O_NONBLOCK, 0);
         }
         drop(owner);
         ok(std::fs::remove_dir_all(&dir));
@@ -3075,7 +3036,7 @@ mod tests {
     }
 
     /// The meter's calls (rule macos-private-apis: the private one's symbol exists, and it
-    /// answers): `thread_selfcounts` past this file's definition, and the layouts are libc's.
+    /// answers): `thread_selfcounts` past this file's definition, and the layouts match sys/resource.h.
     #[test]
     fn the_meters_calls_exist_and_answer() {
         let found = cold::lookup(c"thread_selfcounts");
@@ -3092,15 +3053,15 @@ mod tests {
         assert!(numer > 0 && denom > 0);
         let (usage, info) = ok(process_usage());
         assert!(usage.minflt > 0 && info.words[RusageInfoV4::INSTRUCTIONS] >= after.instructions);
-        assert_eq!(size_of::<Rusage>(), size_of::<libc::rusage>());
-        assert_eq!(core::mem::offset_of!(Rusage, minflt), core::mem::offset_of!(libc::rusage, ru_minflt));
-        assert_eq!(size_of::<RusageInfoV4>(), size_of::<libc::rusage_info_v4>());
+        assert_eq!(size_of::<Rusage>(), 144);
+        assert_eq!(core::mem::offset_of!(Rusage, minflt), 64);
+        assert_eq!(size_of::<RusageInfoV4>(), 296);
         let word = |at: usize| 16 + 8 * at;
-        assert_eq!(word(RusageInfoV4::INSTRUCTIONS), core::mem::offset_of!(libc::rusage_info_v4, ri_instructions));
-        assert_eq!(word(RusageInfoV4::CYCLES), core::mem::offset_of!(libc::rusage_info_v4, ri_cycles));
-        assert_eq!(word(RusageInfoV4::FOOTPRINT), core::mem::offset_of!(libc::rusage_info_v4, ri_phys_footprint));
-        assert_eq!(word(RusageInfoV4::MOST_FOOTPRINT), core::mem::offset_of!(libc::rusage_info_v4, ri_lifetime_max_phys_footprint));
-        assert_eq!(word(RusageInfoV4::PAGEINS), core::mem::offset_of!(libc::rusage_info_v4, ri_pageins));
+        assert_eq!(word(RusageInfoV4::INSTRUCTIONS), 248);
+        assert_eq!(word(RusageInfoV4::CYCLES), 256);
+        assert_eq!(word(RusageInfoV4::FOOTPRINT), 72);
+        assert_eq!(word(RusageInfoV4::MOST_FOOTPRINT), 240);
+        assert_eq!(word(RusageInfoV4::PAGEINS), 48);
     }
 
     #[test]
@@ -3112,69 +3073,69 @@ mod tests {
     }
 
     #[test]
-    fn the_errno_table_is_libcs_on_macos() {
+    fn the_errno_table_matches_darwin_errno_h() {
         use crate::Errno;
-        let libcs: &[(Errno, c_int)] = &[
-            (Errno::Again, libc::EAGAIN),
-            (Errno::Deadlk, libc::EDEADLK),
-            (Errno::NameTooLong, libc::ENAMETOOLONG),
-            (Errno::NoLck, libc::ENOLCK),
-            (Errno::NoSys, libc::ENOSYS),
-            (Errno::NotEmpty, libc::ENOTEMPTY),
-            (Errno::Loop, libc::ELOOP),
-            (Errno::Overflow, libc::EOVERFLOW),
-            (Errno::NotSock, libc::ENOTSOCK),
-            (Errno::MsgSize, libc::EMSGSIZE),
-            (Errno::ProtoNoSupport, libc::EPROTONOSUPPORT),
-            (Errno::OpNotSupp, libc::EOPNOTSUPP),
-            (Errno::AfNoSupport, libc::EAFNOSUPPORT),
-            (Errno::AddrInUse, libc::EADDRINUSE),
-            (Errno::AddrNotAvail, libc::EADDRNOTAVAIL),
-            (Errno::NetDown, libc::ENETDOWN),
-            (Errno::NetUnreach, libc::ENETUNREACH),
-            (Errno::ConnAborted, libc::ECONNABORTED),
-            (Errno::ConnReset, libc::ECONNRESET),
-            (Errno::NoBufs, libc::ENOBUFS),
-            (Errno::IsConn, libc::EISCONN),
-            (Errno::NotConn, libc::ENOTCONN),
-            (Errno::TimedOut, libc::ETIMEDOUT),
-            (Errno::ConnRefused, libc::ECONNREFUSED),
-            (Errno::HostUnreach, libc::EHOSTUNREACH),
-            (Errno::Already, libc::EALREADY),
-            (Errno::InProgress, libc::EINPROGRESS),
-            (Errno::Stale, libc::ESTALE),
-            (Errno::DQuot, libc::EDQUOT),
-            (Errno::Canceled, libc::ECANCELED),
-            (Errno::Perm, libc::EPERM),
-            (Errno::NoEnt, libc::ENOENT),
-            (Errno::Intr, libc::EINTR),
-            (Errno::BadF, libc::EBADF),
-            (Errno::Exist, libc::EEXIST),
-            (Errno::XDev, libc::EXDEV),
-            (Errno::Inval, libc::EINVAL),
-            (Errno::NoSpc, libc::ENOSPC),
-            (Errno::Pipe, libc::EPIPE),
+        let table: &[(Errno, c_int)] = &[
+            (Errno::Again, crate::header_errno::EAGAIN),
+            (Errno::Deadlk, crate::header_errno::EDEADLK),
+            (Errno::NameTooLong, crate::header_errno::ENAMETOOLONG),
+            (Errno::NoLck, crate::header_errno::ENOLCK),
+            (Errno::NoSys, crate::header_errno::ENOSYS),
+            (Errno::NotEmpty, crate::header_errno::ENOTEMPTY),
+            (Errno::Loop, crate::header_errno::ELOOP),
+            (Errno::Overflow, crate::header_errno::EOVERFLOW),
+            (Errno::NotSock, crate::header_errno::ENOTSOCK),
+            (Errno::MsgSize, crate::header_errno::EMSGSIZE),
+            (Errno::ProtoNoSupport, crate::header_errno::EPROTONOSUPPORT),
+            (Errno::OpNotSupp, crate::header_errno::EOPNOTSUPP),
+            (Errno::AfNoSupport, crate::header_errno::EAFNOSUPPORT),
+            (Errno::AddrInUse, crate::header_errno::EADDRINUSE),
+            (Errno::AddrNotAvail, crate::header_errno::EADDRNOTAVAIL),
+            (Errno::NetDown, crate::header_errno::ENETDOWN),
+            (Errno::NetUnreach, crate::header_errno::ENETUNREACH),
+            (Errno::ConnAborted, crate::header_errno::ECONNABORTED),
+            (Errno::ConnReset, crate::header_errno::ECONNRESET),
+            (Errno::NoBufs, crate::header_errno::ENOBUFS),
+            (Errno::IsConn, crate::header_errno::EISCONN),
+            (Errno::NotConn, crate::header_errno::ENOTCONN),
+            (Errno::TimedOut, crate::header_errno::ETIMEDOUT),
+            (Errno::ConnRefused, crate::header_errno::ECONNREFUSED),
+            (Errno::HostUnreach, crate::header_errno::EHOSTUNREACH),
+            (Errno::Already, crate::header_errno::EALREADY),
+            (Errno::InProgress, crate::header_errno::EINPROGRESS),
+            (Errno::Stale, crate::header_errno::ESTALE),
+            (Errno::DQuot, crate::header_errno::EDQUOT),
+            (Errno::Canceled, crate::header_errno::ECANCELED),
+            (Errno::Perm, crate::header_errno::EPERM),
+            (Errno::NoEnt, crate::header_errno::ENOENT),
+            (Errno::Intr, crate::header_errno::EINTR),
+            (Errno::BadF, crate::header_errno::EBADF),
+            (Errno::Exist, crate::header_errno::EEXIST),
+            (Errno::XDev, crate::header_errno::EXDEV),
+            (Errno::Inval, crate::header_errno::EINVAL),
+            (Errno::NoSpc, crate::header_errno::ENOSPC),
+            (Errno::Pipe, crate::header_errno::EPIPE),
         ];
-        for &(errno, libcs) in libcs {
-            assert_eq!(c_int::from(errno.raw()), libcs, "{}", errno.name());
+        for &(errno, expected) in table {
+            assert_eq!(c_int::from(errno.raw()), expected, "{}", errno.name());
             assert_eq!(Errno::from_raw(errno.raw()), errno);
         }
     }
 
-    /// `sched_yield` answers; `sysctl_u32` reads what libc's `sysctlbyname` reads, says `None`
+    /// `sched_yield` answers; `sysctl_u32` reads what libSystem's `sysctlbyname` reads, says `None`
     /// for a name this macOS lacks, and refuses a value wider than 32 bits.
     #[test]
-    fn sched_yield_and_sysctl_answer_as_libc() {
+    fn sched_yield_and_sysctl_answer_as_libsystem() {
         assert_eq!(sched_yield(), Ok(()));
-        let mut libcs = 0u32;
+        let mut expected = 0u32;
         let mut len = size_of::<u32>();
         // SAFETY: NUL-terminated key, disjoint u32 and length outputs, and initial
         // length equal to the full size of the writable integer.
         let said = unsafe {
-            libc::sysctlbyname(c"hw.ncpu".as_ptr(), (&raw mut libcs).cast(), &raw mut len, core::ptr::null_mut(), 0)
+            ffi::sysctlbyname(c"hw.ncpu".as_ptr(), (&raw mut expected).cast(), &raw mut len, core::ptr::null_mut(), 0)
         };
         assert_eq!(said, 0);
-        assert_eq!(sysctl_u32(c"hw.ncpu"), Ok(Some(libcs)));
+        assert_eq!(sysctl_u32(c"hw.ncpu"), Ok(Some(expected)));
         assert_eq!(sysctl_u32(c"hw.optional.arm.FEAT_NO_SUCH_FEATURE"), Ok(None));
         // 64 bits into 32: the kernel's `ENOMEM` for the short buffer, or `Inval` for the size.
         assert!(sysctl_u32(c"hw.memsize").is_err(), "hw.memsize is 64 bits");
@@ -3187,7 +3148,7 @@ mod tests {
         // SAFETY: getpid and getprogname take no arguments. proc_name has exclusive
         // access to this 64-byte output and its size fits u32.
         let (len, prog) = unsafe {
-            let pid = libc::getpid();
+            let pid = ffi::getpid();
             let len = cold::proc_name(pid, buf.as_mut_ptr().cast(), ok(u32::try_from(buf.len())));
             let prog = cold::getprogname();
             (len, prog)

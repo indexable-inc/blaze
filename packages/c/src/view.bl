@@ -14,43 +14,43 @@ use crate::{NONE, at, narrow};
 
 /// A column of the record: where a check or a difference is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Table {
-    Names,
-    Headers,
-    Namespaces,
-    Types,
-    TypeLists,
-    Records,
-    Fields,
-    Units,
-    Bases,
-    Enums,
-    Consts,
-    Fns,
-    NameLists,
-    Vars,
-    Typedefs,
-    Macros,
-    Strings,
-    Unexpressed,
-    Abi,
+pub type Table {
+    Names |
+    Headers |
+    Namespaces |
+    Types |
+    TypeLists |
+    Records |
+    Fields |
+    Units |
+    Bases |
+    Enums |
+    Consts |
+    Fns |
+    NameLists |
+    Vars |
+    Typedefs |
+    Macros |
+    Strings |
+    Unexpressed |
+    Abi
 }
 
 /// Why bytes are not a declaration record.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum ViewError {
-    Format(FormatError),
-    NameUtf8 { row: usize, error: core::str::Utf8Error },
-    TypeResolution { table: Table, row: usize, error: crate::ModelError },
+pub type ViewError {
+    Format(FormatError) |
+    NameUtf8( row: usize, error: core::str::Utf8Error ) |
+    TypeResolution( table: Table, row: usize, error: crate::ModelError ) |
     /// Row `row` of `table` is not a row of a record [`crate::canon::encode`] writes.
-    Invalid { table: Table, row: u32, what: &'static str },
+    Invalid( table: Table, row: u32, what: &'static str )
 }
 
 /// A checked declaration record. Row accessors return empty slices for
 /// out-of-range spans supplied by callers. [`DeclsView::open`] rejects those
 /// spans in the record itself before handing out a view.
 #[derive(Clone, Copy)]
-pub struct DeclsView<'b> {
+pub type DeclsView<'b>(
     pub name_bytes: &'b [u8],
     pub name_ends: &'b [u32],
     pub headers: &'b [HeaderRow],
@@ -71,7 +71,7 @@ pub struct DeclsView<'b> {
     pub strings: &'b [u8],
     pub unexpressed: &'b [UnexpressedRow],
     pub abi: AbiRow,
-}
+)
 
 fn rows<T>(column: &[T], start: u32, len: u32) -> Option<&[T]> {
     let start = at(start);
@@ -110,48 +110,48 @@ impl<'b> DeclsView<'b> {
 
     /// A name in this record. An invalid index yields the empty string, which
     /// cannot be a C identifier. Use `opt_name` to distinguish missing names.
-    pub fn name(&self, name: u32) -> &'b str {
+    pub fn name(self, name: u32) -> &'b str {
         self.opt_name(name).unwrap_or("")
     }
 
     /// The spelling, or `None` for [`NONE`], foreign indices or malformed text.
-    pub fn opt_name(&self, name: u32) -> Option<&'b str> {
+    pub fn opt_name(self, name: u32) -> Option<&'b str> {
         if name == NONE {
             return None;
         }
         crate::model::name_text(self.name_bytes, self.name_ends, name)
     }
 
-    pub fn fields_of(&self, record: &RecordRow) -> &'b [FieldRow] {
+    pub fn fields_of(self, record: &RecordRow) -> &'b [FieldRow] {
         rows(self.fields, record.fields_start, record.fields_len).unwrap_or(&[])
     }
 
-    pub fn units_of(&self, record: &RecordRow) -> &'b [UnitRow] {
+    pub fn units_of(self, record: &RecordRow) -> &'b [UnitRow] {
         rows(self.units, record.units_start, record.units_len).unwrap_or(&[])
     }
 
-    pub fn bases_of(&self, record: &RecordRow) -> &'b [BaseRow] {
+    pub fn bases_of(self, record: &RecordRow) -> &'b [BaseRow] {
         rows(self.bases, record.bases_start, record.bases_len).unwrap_or(&[])
     }
 
-    pub fn consts_of(&self, decl: &EnumRow) -> &'b [ConstRow] {
+    pub fn consts_of(self, decl: &EnumRow) -> &'b [ConstRow] {
         rows(self.consts, decl.consts_start, decl.consts_len).unwrap_or(&[])
     }
 
     /// A function type's parameter types.
-    pub fn params_of(&self, ty: &TypeRow) -> &'b [u32] {
+    pub fn params_of(self, ty: &TypeRow) -> &'b [u32] {
         rows(self.type_lists, ty.b, ty.c).unwrap_or(&[])
     }
 
-    pub fn param_names(&self, f: &FnRow) -> &'b [u32] {
+    pub fn param_names(self, f: &FnRow) -> &'b [u32] {
         rows(self.name_lists, f.params_start, f.params_len).unwrap_or(&[])
     }
 
-    pub fn string_of(&self, m: &MacroRow) -> &'b [u8] {
+    pub fn string_of(self, m: &MacroRow) -> &'b [u8] {
         rows(self.strings, m.str_start, m.str_len).unwrap_or(&[])
     }
 
-    fn check(&self) -> Result<(), ViewError> {
+    fn check(self) -> Result<(), ViewError> {
         let bad = |table, row: usize, what| ViewError::Invalid { table, row: narrow(row).unwrap_or(NONE), what };
         let pointer = crate::Scalar { size: self.abi.pointer_size, align: self.abi.pointer_align };
         if !pointer.is_valid() || self.abi.little_endian > 1 || self.abi.char_signed > 1 {
@@ -249,17 +249,21 @@ impl<'b> DeclsView<'b> {
                 return Err(bad(Table::Records, k, "invalid size, alignment or packing"));
             }
             for (j, unit) in units.iter().enumerate() {
+                let index = at(row.units_start).checked_add(j)
+                    .ok_or_else(|| bad(Table::Records, k, "column index overflow"))?;
                 if u64::from(unit.offset) + u64::from(unit.size) > row.size {
-                    return Err(bad(Table::Units, at(row.units_start) + j, "a storage unit past the record"));
+                    return Err(bad(Table::Units, index, "a storage unit past the record"));
                 }
             }
             for (j, field) in fields.iter().enumerate() {
+                let index = at(row.fields_start).checked_add(j)
+                    .ok_or_else(|| bad(Table::Records, k, "column index overflow"))?;
                 let unit_ok = match field.bitfield {
                     0 => {
                         let field_ty = TypeRow::resolved(self.types, self.typedefs, crate::TypeId(field.ty))
                             .map_err(|error| ViewError::TypeResolution {
                                 table: Table::Fields,
-                                row: at(row.fields_start) + j,
+                                row: index,
                                 error,
                             })?;
                         field.unit == NONE && field.width == 0
@@ -271,12 +275,14 @@ impl<'b> DeclsView<'b> {
                     _ => false,
                 };
                 if !opt_name(field.name) || !ty(field.ty) || !unit_ok {
-                    return Err(bad(Table::Fields, at(row.fields_start) + j, "invalid name, type or field layout"));
+                    return Err(bad(Table::Fields, index, "invalid name, type or field layout"));
                 }
             }
             for (j, base) in bases.iter().enumerate() {
+                let index = at(row.bases_start).checked_add(j)
+                    .ok_or_else(|| bad(Table::Records, k, "column index overflow"))?;
                 if at(base.record) >= self.records.len() || base.flags > 1 {
-                    return Err(bad(Table::Bases, at(row.bases_start) + j, "a base out of range"));
+                    return Err(bad(Table::Bases, index, "a base out of range"));
                 }
             }
         }

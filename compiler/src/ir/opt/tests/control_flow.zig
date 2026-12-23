@@ -78,9 +78,12 @@ test "hot RPO preserves phi edges before panic, exit and unreachable blocks" {
     try b.ret(try b.readVar(0, join));
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, &m));
+    const facts = try @import("../effects.zig").infer(a, &m);
+    defer a.free(facts);
+    m.functions.items[0].attrs.cold = false;
+    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, facts));
     try opt.validateFunc(a, &f, &m);
-    for (0..9) |i| try std.testing.expectEqual(i == 6 or i == 7, f.isColdBlock(@intCast(i), &m));
+    for (0..9) |i| try std.testing.expectEqual(i == 6 or i == 7, f.isColdBlock(@intCast(i), facts));
     try std.testing.expectEqual(99, f.insts.get(f.blocks.items[8].inst_start + 1).constVal());
     const phi = f.blocks.items[5].inst_start + 1;
     try std.testing.expectEqual(Op.phi, f.insts.items(.op)[phi]);
@@ -410,7 +413,7 @@ test "loop egraph bounds hot self loops at 64 instructions" {
         try std.testing.expectEqual(size, blk.inst_end - blk.inst_start);
         slab.reset();
         const start = std.Io.Clock.Timestamp.now(std.testing.io, .boot);
-        const edits = try @import("../loop_egraph.zig").run(slab.allocator(), &f, null);
+        const edits = try @import("../loop_egraph.zig").run(slab.allocator(), &f, &.{});
         const ns = start.durationTo(.now(std.testing.io, .boot)).raw.toNanoseconds();
         if (loop.expect_edits) std.debug.print("loop egraph 64 instructions {d} ns\n", .{ns});
         try std.testing.expectEqual(loop.expect_edits, edits != 0);
@@ -447,7 +450,7 @@ test "loop egraph skips outer loops and preserves an intermediate used after exi
     defer f.deinit(a);
     var slab = try @import("../../../l1_frontier.zig").L1ScratchSlab.init(a);
     defer slab.deinit(a);
-    try std.testing.expectEqual(1, try @import("../loop_egraph.zig").run(slab.allocator(), &f, null));
+    try std.testing.expectEqual(1, try @import("../loop_egraph.zig").run(slab.allocator(), &f, &.{}));
     try opt.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     // finish() renumbers builder values when it emits block markers.
@@ -605,13 +608,16 @@ test "hot layout keeps a shared return ahead of a cold call and its cleanup loop
     try b.ret(try b.readVar(0, join));
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, &m));
+    const facts = try @import("../effects.zig").infer(a, &m);
+    defer a.free(facts);
+    m.functions.items[0].attrs.cold = false;
+    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, facts));
     try opt.validateFunc(a, &f, &m);
     try std.testing.expectEqual(@as(BlockId, 1), f.terminator(0).rhs);
     try std.testing.expectEqual(Op.ret, f.terminator(1).op);
-    try std.testing.expect(f.isColdBlock(2, &m));
+    try std.testing.expect(f.isColdBlock(2, facts));
     try std.testing.expectEqual(@as(BlockId, 1), f.terminator(3).aux);
-    try std.testing.expect(!try opt.orderHotColdBlocks(a, &f, &m));
+    try std.testing.expect(!try opt.orderHotColdBlocks(a, &f, facts));
 }
 
 test "hot layout puts the path into a trap after normal return" {
@@ -633,7 +639,7 @@ test "hot layout puts the path into a trap after normal return" {
     try b.ret(x);
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, null));
+    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, &.{}));
     try opt.validateFunc(a, &f, null);
     try std.testing.expectEqual(Op.ret, f.terminator(1).op);
     const guard = f.terminator(f.terminator(0).aux);
@@ -681,4 +687,38 @@ test "ir.effects an unused result cannot separate a call from its unwind termina
     try opt.validateModule(a, &m);
     const call = std.mem.findScalar(Op, caller.insts.items(.op), .call) orelse return error.MissingCall;
     try std.testing.expect(caller.unwinds(call));
+}
+
+test "hot layout keeps loop body contiguous after header before post-loop exit and is idempotent" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "loop_layout", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const exit = try b.createBlock();
+    const body = try b.createBlock();
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+    b.switchToBlock(exit);
+    try b.ret(i);
+    b.switchToBlock(body);
+    try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+    try b.jump(head);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expect(try opt.orderHotColdBlocks(a, &f, &.{}));
+    try opt.validateFunc(a, &f, null);
+    // Block 1 is header, block 2 must be the loop body (jumping back to 1), block 3 is exit (.ret).
+    try t.expectEqual(Op.branch, f.terminator(1).op);
+    try t.expectEqual(@as(BlockId, 2), f.terminator(1).rhs);
+    try t.expectEqual(Op.jump, f.terminator(2).op);
+    try t.expectEqual(@as(BlockId, 1), f.terminator(2).aux);
+    try t.expectEqual(Op.ret, f.terminator(3).op);
+    try t.expect(!try opt.orderHotColdBlocks(a, &f, &.{}));
 }

@@ -1,9 +1,8 @@
 //! C in blaze, step 1 (packages/c/c.md, decision D174): everything of a header import
 //! that needs no C compiler.
 //!
-//! `blaze::c::import! { mod rocksdb; header "rocksdb/c.h"; include "vendor/rocksdb/include"; }`
-//! is a built-in macro whose expansion is ordinary Rust declarations. This crate is that macro's
-//! whole core, sans-IO:
+//! The import function takes a typed request and a declaration provider.
+//! The legacy macro grammar is one way to construct the request.
 //!
 //! | module | what |
 //! |---|---|
@@ -15,7 +14,7 @@
 //! | [`key`] | the request key (from text, before the work), the read list and the import key |
 //! | [`front`] | the seam: [`CFrontEnd`], a machine that asks for file texts by effect and yields declarations |
 //! | `front::aro` (feature `aro`) | C preprocessing and parsing into a syntax tree |
-//! | [`import`] | the import machine over a front end, and [`import::import`], what the expansion side calls |
+//! | [`import`] | the import machine over a front end, and [`import::import`], the function returning typed declarations |
 //! | [`render`] | a record to Rust text, with each declaration it could not render as a [`Finding`] |
 //! | [`differ`] | the first difference between two records of one request, for the differential test |
 //!
@@ -31,9 +30,6 @@
 //! answers it.
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]
@@ -64,8 +60,8 @@ mod tests;
 
 #[cfg(test)]
 #[track_caller]
-pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
-    match result {
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(move result: Result<T, E>, msg: &str) -> T {
+    match move result {
         Ok(value) => value,
         Err(error) => panic!("{msg}: {error:?}"),
     }
@@ -73,8 +69,8 @@ pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -
 
 #[cfg(test)]
 #[track_caller]
-pub(crate) fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
-    match result {
+pub(crate) fn must_err<T: core::fmt::Debug, E>(move result: Result<T, E>, msg: &str) -> E {
+    match move result {
         Err(error) => error,
         Ok(value) => panic!("{msg}: unexpected success {value:?}"),
     }
@@ -82,8 +78,8 @@ pub(crate) fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) 
 
 #[cfg(test)]
 #[track_caller]
-pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
-    match value {
+pub(crate) fn must_some<T>(move value: Option<T>, msg: &str) -> T {
+    match move value {
         Some(value) => value,
         None => panic!("{msg}"),
     }
@@ -103,7 +99,7 @@ pub use grammar::{
     Pattern, Request, Tok, TokKind, parse,
 };
 pub use import::{
-    Expansion, Files, Import, ImportEffect, ImportError, ImportEvent, ImportOpts, ImportState, Imported, import,
+    Files, Import, ImportEffect, ImportError, ImportEvent, ImportOpts, ImportState, Imported, import,
 };
 pub use key::{
     CAbi, CDataModel, CDialect, CSafetyMode, CTarget, Endian, ImportKey, KeyInputs, Read, ReadList, ReadsError, ReadsOpenError, ReadsView,
@@ -134,13 +130,13 @@ pub(crate) fn narrow(value: usize) -> Option<u32> {
 
 /// Keep scratch live across fallible steps and release it on every exit.
 fn scoped<'a, T: DropWith<Alloc<'a>>>(
-    #[blaze::consumes] value: T,
+    #[blaze::consumes] move value: T,
 ) -> LinearGuard<T, impl FnOnce(T)> using alloc: Alloc<'a> {
-    LinearGuard::new(value, move |value| value.drop_with(alloc))
+    LinearGuard::new(move value, move |value| value.drop_with(alloc))
 }
 
 /// Compact adjacent equal keys in a sorted column of copyable rows.
-fn dedup<T: Copy, K: Eq>(rows: &mut Vec<T>, key: impl Fn(T) -> K) {
+fn dedup<T: Copy, K: Eq>(rows: &mut Vec<T>, move key: impl Fn(T) -> K) {
     let mut last = None;
     rows.retain_mut(|row| {
         let current = key(*row);
@@ -152,60 +148,60 @@ fn dedup<T: Copy, K: Eq>(rows: &mut Vec<T>, key: impl Fn(T) -> K) {
 
 /// A declaration or read-list record. The format writer grows this buffer directly,
 /// so returning the completed record never copies its bytes.
-pub struct RecordBytes<'a> {
+pub type RecordBytes<'a>(
     bytes: Vec<u8>,
     alloc: Alloc<'a>,
-}
+)
 
 impl RecordBytes<'_> {
-    pub fn as_slice(&self) -> &[u8] {
+    pub fn as_slice(self) -> &[u8] {
         self.bytes.as_slice()
     }
 }
 
 impl Drop for RecordBytes<'_> {
-    fn drop(&mut self) {
+    #[blaze::consumes]
+    fn drop(mut self) {
         with alloc = self.alloc { self.bytes.clear_and_free() }
     }
 }
 
 /// The writer's trait methods have no capability parameter.
-pub struct RecordIn<'a>(Alloc<'a>);
+pub type RecordIn<'a>(Alloc<'a>)
 
 impl<'a> WriterIn for RecordIn<'a> {
     type Buffer = RecordBytes<'a>;
 
-    fn buffer(self, capacity: usize) -> Self::Buffer {
-        with alloc = self.0 {
-            RecordBytes { bytes: Vec::with_capacity(capacity), alloc: self.0 }
-        }
+    fn buffer(move self, capacity: usize) -> RecordBytes<'a> {
+        let bytes = with alloc = self.0 { Vec::with_capacity(capacity) };
+        RecordBytes { bytes, alloc: self.0 }
     }
 }
 
 impl<'a> WriteBuffer for RecordBytes<'a> {
     type In = RecordIn<'a>;
 
-    fn len(&self) -> usize {
+    fn len(self) -> usize {
         self.bytes.len()
     }
 
-    fn clear(&mut self) {
+    fn clear(mut self) {
         self.bytes.clear();
     }
 
-    fn reserve(&mut self, additional: usize) {
+    fn reserve(mut self, additional: usize) {
         with alloc = self.alloc { self.bytes.reserve(additional) }
     }
 
-    fn extend_from_slice(&mut self, bytes: &[u8]) {
+    fn extend_from_slice(mut self, bytes: &[u8]) {
         with alloc = self.alloc { self.bytes.extend_from_slice(bytes) }
     }
 
-    fn resize(&mut self, len: usize, fill: u8) {
+    fn resize(mut self, len: usize, fill: u8) {
         with alloc = self.alloc { self.bytes.resize(len, fill) }
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    fn as_mut_slice(mut self) -> &mut [u8] {
         self.bytes.as_mut_slice()
     }
 }

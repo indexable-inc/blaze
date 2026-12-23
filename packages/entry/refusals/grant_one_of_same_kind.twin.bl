@@ -1,0 +1,11 @@
+// The twin: the repeated alternative gone.
+
+use blaze_runtime::Cx;
+use blaze_net::Net;
+use blaze_grant::{grant::OneOf, };
+use blaze_file_system::{Dir, ReadOnly};
+
+#[blaze_entry::main]
+pub fn main(_cx: &Cx, store: OneOf<(Dir<ReadOnly>, Net)>) {
+    let _ = store;
+}

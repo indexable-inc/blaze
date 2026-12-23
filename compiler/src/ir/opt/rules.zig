@@ -45,16 +45,46 @@ const table = .{
     .{ "(urem x A)", "(bit_and x A-1)", "pow2(A)" },
 
     .{ "(bit_and (bit_and x A) B)", "(bit_and x A&B)" },
+    .{ "(add (add x A) B)", "(add x A+B)" },
+    .{ "(sub (sub x A) B)", "(sub x A+B)" },
+    .{ "(sub (sub A x) B)", "(sub A-B x)" },
+    .{ "(sub (add x A) B)", "(add x A-B)" },
+    .{ "(add (sub x A) B)", "(sub x A-B)" },
+    .{ "(add (sub A x) B)", "(sub A+B x)" },
+    // Ring cancellation for wrapping addition and subtraction.
+    .{ "(add (sub x y) y)", "x" },
+    .{ "(add y (sub x y))", "x" },
+    .{ "(sub (add x y) y)", "x" },
+    .{ "(sub (add y x) y)", "x" },
+    .{ "(add (sub x y) (add y z))", "(add x z)" },
+    .{ "(add (sub x y) (add z y))", "(add x z)" },
     .{ "(shl (shl x A) B)", "(shl x A+B)", "A+B<W" },
     .{ "(lsr (lsr x A) B)", "(lsr x A+B)", "A+B<W" },
     .{ "(shl (shl x A) B)", "0", "A,B<W<=A+B" },
     .{ "(lsr (lsr x A) B)", "0", "A,B<W<=A+B" },
+    // Hardware shifts wrap the count modulo the word width.
+    .{ "(shl x (bit_and y A))", "(shl x y)", "A=W-1" },
+    .{ "(lsr x (bit_and y A))", "(lsr x y)", "A=W-1" },
+    .{ "(asr x (bit_and y A))", "(asr x y)", "A=W-1" },
     // Opposite rotations.
     .{ "(bit_or (shl (bit_or (shl x A) (lsr x B)) B) (lsr (bit_or (shl x A) (lsr x B)) A))", "x", "A+B=W" },
+    // Reassembling complementary shifted halves restores x.
+    .{ "(bit_or (lsr (shl x A) A) (shl (lsr x B) B))", "x", "A+B=W" },
+    .{ "(bit_or (shl (lsr x B) B) (lsr (shl x A) A))", "x", "A+B=W" },
+    // Shifting out low bits that were already zeroed by a narrower round-trip shift.
+    .{ "(lsr (shl (lsr x A) A) B)", "(lsr x B)", "A<=B<W" },
+    .{ "(shl (lsr (shl x A) A) A)", "(shl x A)", "A<W" },
 
     // A test of the top bit is a signed comparison with zero.
     .{ "(cmp_ne (bit_and x sign) 0)", "(cmp_lt x 0)" },
     .{ "(cmp_eq (bit_and x sign) 0)", "(cmp_le 0 x)" },
+    // Arithmetic right shift by W-1 yields 0 or all-ones (sign extension).
+    .{ "(cmp_eq (asr x A) ones)", "(cmp_lt x 0)", "A=W-1" },
+    .{ "(cmp_eq (asr x A) 0)", "(cmp_le 0 x)", "A=W-1" },
+    .{ "(cmp_lt (asr x A) ones)", "0", "A=W-1" },
+    .{ "(cmp_lt 0 (asr x A))", "0", "A=W-1" },
+    .{ "(cmp_ult x sign)", "(cmp_le 0 x)" },
+    .{ "(cmp_ult smax x)", "(cmp_lt x 0)" },
     // Every set bit of x & A also occurs in A.
     .{ "(cmp_ult (bit_and x A) B)", "1", "A<B" },
     .{ "(cmp_ule (bit_and x A) B)", "1", "A<=B" },
@@ -88,6 +118,8 @@ const table = .{
     .{ "(select A x y)", "x", "A!=0" },
     .{ "(select x y y)", "y" },
     .{ "(select f 1 0)", "f" },
+    .{ "(select (cmp_lt x 0) (cmp_le 0 x) 0)", "0" },
+    .{ "(select (cmp_le 0 x) (cmp_lt x 0) 0)", "0" },
     .{ "(gep x 0 A)", "x" },
     .{ "(address (gep x A B) C)", "(address x A*B+C)", "A*B+C<2^(W/2)" },
     .{ "(low8 x)", "(bit_and x 0xff)" },
@@ -96,8 +128,8 @@ const table = .{
     .{ "(low64 x)", "x" },
 };
 
-const Leaf = enum { x, y, f, A, B, C, @"0", @"1", ones, sign, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A&B", @"A*B+C" };
-const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A<B", @"A<=B", @"A!=0", @"A*B+C<2^(W/2)" };
+const Leaf = enum { x, y, z, f, A, B, C, @"0", @"1", ones, sign, smax, @"0xff", @"0xffff", @"0xffffffff", log2A, @"A-1", @"A+1", @"A+B", @"A-B", @"A&B", @"A*B+C" };
+const Guard = enum { always, @"pow2(A)", @"A+1<W", @"A+B<W", @"A,B<W<=A+B", @"A+B=W", @"A=W-1", @"A<W", @"A<=B<W", @"A<B", @"A<=B", @"A!=0", @"A*B+C<2^(W/2)" };
 
 pub const Head = union(enum) {
     op: Op,
@@ -177,6 +209,7 @@ fn constant(comptime T: type, comptime leaf: Leaf, a: T, b: T, c: T) T {
         .@"1" => 1,
         .ones => std.math.maxInt(T),
         .sign => @as(T, 1) << @bitSizeOf(T) - 1,
+        .smax => (@as(T, 1) << @bitSizeOf(T) - 1) - 1,
         .@"0xff", .@"0xffff", .@"0xffffffff" => @truncate(comptime std.fmt.parseInt(u64, @tagName(leaf), 0) catch unreachable),
         .A => a,
         .B => b,
@@ -184,10 +217,11 @@ fn constant(comptime T: type, comptime leaf: Leaf, a: T, b: T, c: T) T {
         .log2A => @ctz(a),
         .@"A-1" => a - 1,
         .@"A+1" => a + 1,
-        .@"A+B" => a + b,
+        .@"A+B" => a +% b,
+        .@"A-B" => a -% b,
         .@"A&B" => a & b,
         .@"A*B+C" => a * b + c,
-        .x, .y, .f => comptime unreachable,
+        .x, .y, .z, .f => comptime unreachable,
     };
 }
 
@@ -200,6 +234,9 @@ fn allowed(comptime T: type, when: Guard, a: T, b: T, c: T) bool {
         .@"A+B<W" => a < w and b < w and a + b < w,
         .@"A,B<W<=A+B" => a < w and b < w and a + b >= w,
         .@"A+B=W" => a < w and b < w and a + b == w,
+        .@"A=W-1" => a == w - 1,
+        .@"A<W" => a < w,
+        .@"A<=B<W" => a <= b and b < w,
         .@"A<B" => a < b,
         .@"A<=B" => a <= b,
         .@"A!=0" => a != 0,
@@ -281,6 +318,7 @@ pub const Facts = struct {
         if (depth == 0 or id >= f.ops.len or f.tys[id] != .u64) return full;
         const l = f.lhs[id];
         const r = f.rhs[id];
+        if (f.ops[id] == .urem and f.is_const.get(r) and f.values[r] != 0) return f.values[r] - 1;
         return switch (f.ops[id]) {
             .bit_and => if (f.is_const.get(r)) f.values[r] else full,
             .mul => f.upper(l, depth - 1) *| f.upper(r, depth - 1),
@@ -291,6 +329,10 @@ pub const Facts = struct {
             },
             else => full,
         };
+    }
+
+    pub fn below(f: *const Facts, id: Id, limit: u64) bool {
+        return f.upper(id, 3) < limit;
     }
 
     pub fn fitsMask(f: *const Facts, id: Id, mask: u64) bool {
@@ -304,6 +346,7 @@ const Match = struct {
     facts: *const Facts,
     x: Id = NONE,
     y: Id = NONE,
+    z: Id = NONE,
     a: ?Known = null,
     b: ?Known = null,
     c: ?Known = null,
@@ -318,7 +361,7 @@ const Match = struct {
             .A => &m.a,
             .B => &m.b,
             .C => &m.c,
-            .@"0", .@"1", .ones, .sign => return k.value == comptime constant(u64, leaf, 0, 0, 0),
+            .@"0", .@"1", .ones, .sign, .smax => return k.value == comptime constant(u64, leaf, 0, 0, 0),
             else => comptime unreachable,
         };
         if (slot.* == null) slot.* = k;
@@ -330,6 +373,7 @@ const Match = struct {
             .leaf => |leaf| return switch (leaf) {
                 .x => bind(&m.x, id),
                 .y => bind(&m.y, id),
+                .z => bind(&m.z, id),
                 .f => id < m.facts.is_bool.bit_len and m.facts.is_bool.get(id) and bind(&m.x, id),
                 else => m.facts.is_const.get(id) and m.know(leaf, .{ .value = m.facts.values[id], .id = id }),
             },
@@ -370,6 +414,7 @@ const Match = struct {
         switch (leaf) {
             .x, .f => return .{ .value = m.x },
             .y => return .{ .value = m.y },
+            .z => return .{ .value = m.z },
             else => {},
         }
         const v = constant(u64, leaf, known(m.a), known(m.b), known(m.c));
@@ -385,22 +430,40 @@ const Match = struct {
 
 /// The first rule whose left side matches `op a b`.
 pub fn apply(facts: *const Facts, op: Op, a: Id, b: Id) ?Replacement {
+    return applyWith(facts, op, a, b, {});
+}
+
+pub fn applyWith(facts: *const Facts, op: Op, a: Id, b: Id, proof: anytype) ?Replacement {
     switch (op) {
-        inline else => |root| return rewrite(facts, .{ .op = root }, .{ a, b, NONE }),
+        inline else => |root| return rewriteWith(facts, .{ .op = root }, .{ a, b, NONE }, proof),
     }
 }
 
 /// The first rule whose left side matches this head over these arguments.
 pub fn rewrite(facts: *const Facts, comptime head: Head, args: [3]u32) ?Replacement {
+    return rewriteWith(facts, head, args, {});
+}
+
+pub fn rewriteWith(facts: *const Facts, comptime head: Head, args: [3]u32, proof: anytype) ?Replacement {
     @setEvalBranchQuota(20_000);
-    inline for (rules) |rule| {
+    inline for (rules, table) |rule, line| {
         if (comptime !std.meta.eql(rule.lhs.node.head, head)) continue;
         var m = Match{ .facts = facts };
         if (m.arguments(rule.lhs.node, args) and allowed(u64, rule.when, Match.known(m.a), Match.known(m.b), Match.known(m.c))) {
+            if (@TypeOf(proof) != void) proof.* = .{
+                .text = comptime ".{ \"" ++ line[0] ++ "\", \"" ++ line[1] ++ "\"" ++ (if (line.len == 3) ", \"" ++ line[2] ++ "\"" else "") ++ " },",
+                .x = m.x,
+                .y = m.y,
+                .flag = comptime uses(rule.lhs, .f),
+                .a = if (m.a) |k| k.value else null,
+                .b = if (m.b) |k| k.value else null,
+                .c = if (m.c) |k| k.value else null,
+            };
             switch (rule.rhs) {
                 .leaf => |leaf| return switch (leaf) {
                     .x, .f => .{ .value = m.x },
                     .y => .{ .value = m.y },
+                    .z => .{ .value = m.z },
                     else => .{ .constant = constant(u64, leaf, Match.known(m.a), Match.known(m.b), Match.known(m.c)) },
                 },
                 .node => |to| return switch (to.head) {
@@ -462,15 +525,16 @@ fn agrees(comptime T: type, comptime rule: Rule, words: *const [256]T) bool {
         fn low(comptime bits: u16, x: V) V {
             return @as(@Vector(256, @Int(.unsigned, @min(w, bits))), @truncate(x));
         }
-        fn eval(comptime t: Term, x: V, y: V, a: T, b: T, c: T) V {
+        fn eval(comptime t: Term, x: V, y: V, z: V, a: T, b: T, c: T) V {
             if (t == .leaf) return switch (t.leaf) {
                 .x => x,
                 .f => x & @as(V, @splat(1)),
                 .y => y,
+                .z => z,
                 else => @splat(constant(T, t.leaf, a, b, c)),
             };
             var args: [3]V = undefined;
-            inline for (t.node.args, 0..) |arg, i| args[i] = eval(arg, x, y, a, b, c);
+            inline for (t.node.args, 0..) |arg, i| args[i] = eval(arg, x, y, z, a, b, c);
             return switch (t.node.head) {
                 .op => |op| switch (op) {
                     .select => @select(T, args[0] != @as(V, @splat(0)), args[1], args[2]),
@@ -489,17 +553,23 @@ fn agrees(comptime T: type, comptime rule: Rule, words: *const [256]T) bool {
     const one = [_]T{0};
     const halves = fields(T);
     const ys: []const T = if (comptime uses(rule.lhs, .y)) words else &one;
+    const zs: []const T = if (comptime uses(rule.lhs, .z)) words else &one;
     const as: []const T = if (comptime isField(rule.lhs, .A)) &halves else if (comptime uses(rule.lhs, .A)) words else &one;
     const bs: []const T = if (comptime isField(rule.lhs, .B)) &halves else if (comptime uses(rule.lhs, .B)) words else &one;
     const cs: []const T = if (comptime uses(rule.lhs, .C)) &halves else &one;
     // Five is coprime to the four kinds of sample, so every kind stays.
     const stride = if (T != u8 and comptime uses(rule.lhs, .C)) 5 else 1;
+    const z_stride = if (comptime uses(rule.lhs, .z)) 8 else 1;
     for (as, 0..) |a, i| for (bs) |b| for (cs) |c| {
         if (i % stride != 0 or !allowed(T, rule.when, a, b, c)) continue;
-        for (ys) |y| {
-            const l = Side.eval(rule.lhs, words.*, @splat(y), a, b, c);
-            const r = Side.eval(rule.rhs, words.*, @splat(y), a, b, c);
-            if (!@reduce(.And, l == r)) return false;
+        for (ys, 0..) |y, yi| {
+            if (yi % z_stride != 0) continue;
+            for (zs, 0..) |z, zi| {
+                if (zi % z_stride != 0) continue;
+                const l = Side.eval(rule.lhs, words.*, @splat(y), @splat(z), a, b, c);
+                const r = Side.eval(rule.rhs, words.*, @splat(y), @splat(z), a, b, c);
+                if (!@reduce(.And, l == r)) return false;
+            }
         }
     };
     return true;

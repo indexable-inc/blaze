@@ -135,11 +135,30 @@ const Reader = struct {
             };
             self.identify(part, node, mode, first, last);
             try self.bodies(part, pos, first, last, depth + 1);
+            if (part.children.len == 0 and part.end == null) try self.statements(part, pos, node);
             pos = end;
         }
         parent.children = parts;
         parent.begin = begin - offset;
         parent.end = pos - offset;
+    }
+
+    fn statements(self: Reader, p: *Piece, offset: usize, node: Node) Error!void {
+        const tree = self.tree;
+        const block = if (tree.nodeTag(node) == .fn_decl)
+            tree.nodeData(node).node_and_node[1]
+        else if (tree.nodeTag(node) == .test_decl)
+            tree.nodeData(node).opt_token_and_node[1]
+        else
+            return;
+        var buf: [2]Node = undefined;
+        const stmts = tree.blockStatements(&buf, block) orelse return;
+        const cuts = try self.a.alloc(usize, stmts.len + 3);
+        cuts[0] = 0;
+        for (stmts, 1..) |stmt, i| cuts[i] = tree.tokenStart(tree.firstToken(stmt)) - offset;
+        cuts[stmts.len + 1] = tree.tokenStart(tree.lastToken(block)) - offset;
+        cuts[stmts.len + 2] = p.text.len;
+        p.statements = cuts;
     }
 
     fn bodies(self: Reader, p: *Piece, offset: usize, first: Token, last: Token, depth: usize) Error!void {

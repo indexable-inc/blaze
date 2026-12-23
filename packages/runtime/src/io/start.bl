@@ -4,6 +4,7 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{fmt, num::NonZero, time::Duration};
 
+use blaze_build_id::BuildId;
 use blaze_own::{OsStr, SharedAlloc};
 
 /// When the process began against the driver's clock, read once as the world is made
@@ -33,46 +34,10 @@ pub struct HostFacts {
     pub exe: Option<Arc<str>>,
 }
 
-/// This program's identity: the id its linker wrote into the running image from the image's
-/// content, Mach-O's `LC_UUID` on macOS (16 bytes) and the GNU build-id note on Linux (20 with
-/// `--build-id=sha1`). Keys that start from it make a rebuilt program share nothing with the one
-/// before it, with nothing bumped by hand (rules 21, 52). A native world reads it in place from
-/// the image's mapped header (`rt::image`, no file opened); a simulated one holds what its test
-/// set ([`HostFacts::simulated`]'s is fixed).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BuildId {
-    bytes: [u8; 32],
-    len: u8,
-}
-
-impl BuildId {
-    /// `bytes` as an id: `None` when empty or longer than 32 bytes.
-    #[blaze::nonblocking]
-    pub fn of(bytes: &[u8]) -> Option<BuildId> {
-        let mut out = [0; 32];
-        if bytes.is_empty() {
-            return None;
-        }
-        out.get_mut(..bytes.len())?.copy_from_slice(bytes);
-        Some(BuildId { bytes: out, len: u8::try_from(bytes.len()).ok()? })
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
-    }
-}
-
-impl core::fmt::Debug for BuildId {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "BuildId({})", blaze_hex::Hex(self.as_bytes()))
-    }
-}
-
 impl HostFacts {
     /// The simulation's machine unless a test says otherwise: process 1 on a four-core host
     /// named `sim`.
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::limit(block, io, suspend, positions, state)]
     pub fn simulated() -> HostFacts {
         HostFacts {
             pid: 1,
@@ -126,19 +91,17 @@ impl ArgList {
     }
 
     /// The process's own, borrowed from its start block.
-    pub(crate) fn process(block: &'static crate::rt::block::Block) -> ArgList {
+    pub fn process(block: &'static crate::rt::block::Block) -> ArgList {
         ArgList::process_after(block, 0)
     }
 
     /// The process's own less the `skip` arguments after its name, which the launcher took.
-    pub(crate) fn process_after(block: &'static crate::rt::block::Block, skip: usize) -> ArgList {
+    pub fn process_after(block: &'static crate::rt::block::Block, skip: usize) -> ArgList {
         ArgList(ArgSource::Process { args: &block.args, skip })
     }
 
     /// The argument at `at`, counting the program's name as zero.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn get(&self, at: usize) -> Option<&str> {
         match &self.0 {
             ArgSource::Process { args, skip } => match at {
@@ -151,9 +114,7 @@ impl ArgList {
     }
 
     /// The number of arguments visible after the launcher took its options.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn len(&self) -> usize {
         match &self.0 {
             ArgSource::Process { args, skip } => args.len().saturating_sub(*skip),
@@ -211,13 +172,12 @@ impl Vars {
     }
 
     /// The process's own, borrowed from its start block.
-    pub(crate) fn process(block: &'static crate::rt::block::Block) -> Vars {
+    pub fn process(block: &'static crate::rt::block::Block) -> Vars {
         Vars(VarSource::Process(&block.env))
     }
 
     /// The first value of `name`, as the C library's `getenv` finds it.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn get(&self, name: &str) -> Option<&str> {
         match &self.0 {
             VarSource::Process(entries) => {
@@ -253,8 +213,7 @@ impl Vars {
     /// a native world's is read from the start block whatever its bytes (a value that is not
     /// UTF-8 is found here, where [`Vars::get`] reads it as unset); a given world's is its text.
     /// A scan, no allocation.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn get_os(&self, name: &[u8]) -> Option<&OsStr> {
         match &self.0 {
             VarSource::Process(entries) => {
@@ -289,8 +248,7 @@ impl Vars {
     /// Each variable as the host spells it, in the world's order: a native world's every
     /// `NAME=value` entry of the start block (an entry with no `=` is no variable and is
     /// skipped), a given world's text.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn each_os(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
         let (process, given, owned) = match &self.0 {
             VarSource::Process(entries) => (Some(entries.iter().filter_map(|entry| OsStr::from_bytes(entry.to_bytes()).split_once(b'='))), None, None),
@@ -301,8 +259,7 @@ impl Vars {
     }
 
     /// Each variable, in the world's order.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     pub fn each(&self) -> impl Iterator<Item = (&str, &str)> {
         let (process, given, owned) = match &self.0 {
             VarSource::Process(entries) => (Some(entries.iter().filter_map(|entry| split(entry.to_bytes()))), None, None),
@@ -321,9 +278,7 @@ impl fmt::Debug for Vars {
 }
 
 /// `NAME=value` as its two halves, when there is a `=` and both are UTF-8.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, io, suspend, positions, state)]
 fn split(entry: &[u8]) -> Option<(&str, &str)> {
     let at = entry.iter().position(|byte| *byte == b'=')?;
     Some((core::str::from_utf8(&entry[..at]).ok()?, core::str::from_utf8(&entry[at + 1..]).ok()?))
@@ -331,9 +286,7 @@ fn split(entry: &[u8]) -> Option<(&str, &str)> {
 
 /// Process environment variable name equality: exact on POSIX, ASCII case-insensitive on Windows
 /// (where `GetEnvironmentStringsW` exposes mixed-case keys such as `Path` and `UserProfile`).
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::limit(alloc, block, io, suspend, positions, state)]
 fn process_var_eq(a: &[u8], b: &[u8]) -> bool {
     if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
 }

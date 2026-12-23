@@ -282,7 +282,7 @@ pub fn Database(comptime Names: type) type {
             const Q = @This();
             const keeps_worker: Keeps = .{
                 // `Queue` in `mono/mod.zig` names those of `evaluator`.
-                .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent", "holding" },
+                .recorded = &.{ "memo", "checker", "evaluator", "effect_limits", "lent", "holding" },
                 .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_memory", "cycles", "reads", "trail", "heard", "why" },
             };
             comptime {
@@ -312,7 +312,7 @@ pub fn Database(comptime Names: type) type {
             cycles: u32 = 0,
             holding: @import("holding.zig").Holding = .{},
             /// Of modules, for `effects.zig`.
-            sans_io: IdMap(Def, bool) = .empty,
+            effect_limits: IdMap(Def, @import("../effect.zig").Row) = .empty,
             memo: ?*Memo = null,
             /// What the running questions read of the program's own crates, for a check that keeps it.
             reads: ?*Reads = null,
@@ -455,6 +455,8 @@ pub fn Database(comptime Names: type) type {
                 return error.Reported;
             }
             pub fn failed(q: *Q, d: Def, err: anyerror) Error {
+                // Memory pressure is not a verdict that another query can reuse.
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 // Its own fault says why already.
                 if (err == error.Reported) return error.Reported;
                 return q.report(d, .of(err), @errorName(err));
@@ -893,7 +895,7 @@ pub fn Database(comptime Names: type) type {
                         const flags = q.types.flags(declared);
                         if (!flags.has_param and !flags.has_region and !flags.has_alias) return declared;
                     },
-                    .argument => {},
+                    .argument, .record_default => {},
                     .block => return q.fail(d, "a block is no constant"),
                 }
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");

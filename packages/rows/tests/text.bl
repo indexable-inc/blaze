@@ -7,13 +7,13 @@ use std::io::{ErrorKind, Result};
 use std::path::Path;
 
 #[derive(Default)]
-struct Table {
+type Table(
     files: RefCell<Vec<(String, Vec<u8>)>>,
     reads: RefCell<Vec<String>>,
     renamed: RefCell<Vec<String>>,
     crash: Cell<bool>,
     fail_second: Cell<bool>,
-}
+)
 
 impl Table {
     fn put(self, name: &str, bytes: &[u8]) {
@@ -23,7 +23,8 @@ impl Table {
     }
 
     fn bytes(self, name: &str) -> Result<Vec<u8>> {
-        for (path, bytes) in self.files.borrow().iter() {
+        let files = self.files.borrow();
+        for (path, bytes) in files.iter() {
             if path == name {
                 return Ok(bytes.clone());
             }

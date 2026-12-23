@@ -14,7 +14,7 @@
 //!   RSA-PSS SHA-256/384/512).
 //! - Post-handshake: `NewSessionTicket` and `KeyUpdate` (RFC 8446 §4.6.3).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

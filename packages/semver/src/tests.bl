@@ -25,7 +25,7 @@ fn joined(values: &[impl fmt::Display], separator: &str) -> Text {
         if i != 0 {
             out.push_str(separator);
         }
-        format_into!(&mut out, "{value}");
+        format_into(&mut out, core::format_args!("{value}"));
     }
     out
 }
@@ -191,7 +191,6 @@ fn the_specs_order() {
     );
 }
 
-#[cfg(feature = "data")]
 #[test]
 fn versions_and_requirements_are_their_text_as_values() {
     use blaze_data::{Cursor, FromValue, Shape, ToValue, Value};
@@ -397,7 +396,7 @@ fn precedence(tape: &Tape, plant: impl Planted<SemverPlant>) -> Result<(), Broke
         });
         let mut text = format_in!(heap(), "{}.{}.{}", nums[0], nums[1], nums[2]);
         if !pre.is_empty() {
-            format_into!(&mut text, "-{}", joined(&pre, "."));
+            format_into(&mut text, core::format_args!("-{}", joined(&pre, ".")));
         }
         (nums, pre, text)
     };

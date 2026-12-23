@@ -61,6 +61,18 @@ pub const Inst = struct {
     rhs: u32 = NONE,
     aux: u32 = NONE,
 
+    /// Direct ValueIds only. The return of a void function has no value.
+    pub inline fn directOperands(self: Inst) Operands {
+        const mask: u3 = switch (self.op.operands()) {
+            .none, .arguments => 0,
+            .lhs => if (self.op == .ret and self.lhs == NONE) 0 else 1,
+            .pair => 3,
+            .triple => 7,
+            .indirect => 4,
+        };
+        return .{ .inst = self, .mask = mask };
+    }
+
     pub inline fn constVal(self: Inst) u64 {
         return (@as(u64, self.rhs) << 32) | @as(u64, self.lhs);
     }
@@ -86,6 +98,64 @@ pub const Inst = struct {
     }
 };
 
+pub const Operand = struct {
+    value: ValueId,
+    block: ?BlockId = null,
+    kind: enum { lhs, rhs, aux, argument, incoming },
+    index: u32 = 0,
+
+    pub inline fn setDirect(self: Operand, inst: *Inst, value: ValueId) void {
+        switch (self.kind) {
+            .lhs => inst.lhs = value,
+            .rhs => inst.rhs = value,
+            .aux => inst.aux = value,
+            .argument, .incoming => unreachable,
+        }
+    }
+
+    pub inline fn set(self: Operand, f: *Function, i: usize, value: ValueId) void {
+        switch (self.kind) {
+            .lhs => f.insts.items(.lhs)[i] = value,
+            .rhs => f.insts.items(.rhs)[i] = value,
+            .aux => f.insts.items(.aux)[i] = value,
+            .argument => f.call_args.items[self.index] = value,
+            .incoming => f.phi_incomings.items[self.index].value = value,
+        }
+    }
+};
+
+/// Direct values precede call arguments. A phi uses its values at the
+/// incoming predecessors. Side table ranges must already be checked.
+pub const Operands = struct {
+    inst: Inst,
+    mask: u3,
+    side: ?*const Function = null,
+    cursor: u32 = 0,
+
+    pub inline fn next(self: *Operands) ?Operand {
+        const x = self.inst;
+        if (self.mask != 0) {
+            const field = @ctz(self.mask);
+            self.mask &= self.mask - 1;
+            return switch (field) {
+                0 => .{ .kind = .lhs, .value = x.lhs },
+                1 => .{ .kind = .rhs, .value = x.rhs },
+                2 => .{ .kind = .aux, .value = x.aux },
+                3 => unreachable,
+            };
+        }
+        const f = self.side orelse return null;
+        if (self.cursor == x.rhs) return null;
+        const index = x.lhs + self.cursor;
+        self.cursor += 1;
+        if (x.op == .phi) {
+            const inc = f.phi_incomings.items[index];
+            return .{ .kind = .incoming, .index = index, .value = inc.value, .block = inc.block };
+        }
+        return .{ .kind = .argument, .index = index, .value = f.call_args.items[index] };
+    }
+};
+
 pub const PhiIncoming = struct {
     block: BlockId,
     value: ValueId,
@@ -98,7 +168,7 @@ pub const BlockInfo = struct {
     preds_len: u32 = 0,
 };
 
-pub const Attributes = packed struct(u8) {
+pub const Attributes = packed struct(u16) {
     cold: bool = false,
     noreturn_: bool = false,
     inlining: enum(u2) { auto, hint, always, never } = .auto,
@@ -106,9 +176,49 @@ pub const Attributes = packed struct(u8) {
     readonly: bool = false,
     nounwind: bool = false,
     removable: bool = false,
+    writes_only_arg0: bool = false,
+    _: u7 = 0,
+
+    pub const CallOrder = enum { barrier, repeat_only, free };
+
+    /// A dominating equal call proves return for this input only. Moving
+    /// before a guard or dropping the first call requires totality.
+    pub fn callOrder(facts: []const Attributes, f: *const Function, i: usize) CallOrder {
+        std.debug.assert(f.insts.items(.op)[i] == .call);
+        const target = f.insts.items(.aux)[i];
+        if (target >= facts.len or f.insts.items(.ty)[i].isPair() or f.unwinds(i)) return .barrier;
+        const proof = facts[target];
+        if (!proof.pure or !proof.nounwind or proof.noreturn_) return .barrier;
+        return if (proof.removable) .free else .repeat_only;
+    }
+
+    pub fn movable(facts: []const Attributes, f: *const Function, i: usize) bool {
+        return callOrder(facts, f, i) == .free;
+    }
 };
 
 pub const MAX_PARAMS: usize = 32;
+
+/// A reference is non-null even when empty. Alignment zero means that
+/// only separation is known. Neither fact licenses a speculative load.
+/// The unused rhs of param and scoped copy travels with the definition
+/// through renumbering, hashing and serialization. NONE is unannotated.
+pub const Borrow = packed struct(u32) {
+    input: u5,
+    exclusive: bool = false,
+    frozen: bool = false,
+    alignment: u8 = 0,
+    bytes: u8 = 0,
+    tag: u9 = marker,
+
+    const marker = 0x10b;
+
+    pub fn decode(inst: Inst) ?Borrow {
+        if (inst.op != .param and inst.op != .copy) return null;
+        const proof: Borrow = @bitCast(inst.rhs);
+        return if (proof.tag == marker) proof else null;
+    }
+};
 
 pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false, convention: convention.Choice = .system };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
@@ -125,6 +235,8 @@ pub const Machine = struct {
     frame: u32,
     /// The compiler chose the instruction, for a vendor intrinsic. Only its registers change.
     vendor: bool = false,
+    /// Proven by the target instruction form. Other vendor calls can access memory or clocks.
+    register_only: bool = false,
 
     pub const Field = struct {
         at: u32,
@@ -199,6 +311,45 @@ pub const Function = struct {
         return self.insts.items(.ty)[self.insts.items(.aux)[i]].convention();
     }
 
+    pub fn borrow(self: *const Function, id: ValueId) ?Borrow {
+        const inst = self.insts.get(id);
+        if (inst.op != .param) return Borrow.decode(inst);
+        if (inst.aux >= MAX_PARAMS) return null;
+        var proof = Borrow.decode(inst) orelse Borrow{ .input = @intCast(inst.aux) };
+        proof.exclusive = self.param_noalias_mask & (@as(u32, 1) << proof.input) != 0;
+        return if (proof.exclusive or proof.alignment != 0) proof else null;
+    }
+
+    /// Distinct inputs separate only in the same activation. Two shared
+    /// inputs may overlap. A scoped borrow can point into a caller slot.
+    pub fn separate(self: *const Function, a: ValueId, b: ValueId) bool {
+        const x = self.insts.get(a);
+        const y = self.insts.get(b);
+        if (x.op != y.op) return false;
+        if (x.op == .param) {
+            if (x.aux == y.aux or x.aux >= MAX_PARAMS or y.aux >= MAX_PARAMS) return false;
+            const pair = (@as(u32, 1) << @intCast(x.aux)) | (@as(u32, 1) << @intCast(y.aux));
+            return self.param_noalias_mask & pair != 0;
+        }
+        if (x.op != .copy or x.aux != y.aux or x.aux == NONE) return false;
+        const left = Borrow.decode(x) orelse return false;
+        const right = Borrow.decode(y) orelse return false;
+        return left.input != right.input and (left.exclusive or right.exclusive);
+    }
+
+    /// Whole-body rebuilds with the same ABI must transfer every input.
+    pub fn inheritInputs(self: *Function, source: *const Function) void {
+        std.debug.assert(self.param_count == source.param_count);
+        self.param_noalias_mask = source.param_noalias_mask;
+        var words: [MAX_PARAMS]u32 = @splat(NONE);
+        for (source.insts.items(.op), source.insts.items(.aux), source.insts.items(.rhs)) |op, index, rhs| {
+            if (op == .param) words[index] = rhs;
+        }
+        for (self.insts.items(.op), self.insts.items(.aux), self.insts.items(.rhs)) |op, index, *rhs| {
+            if (op == .param) rhs.* = words[index];
+        }
+    }
+
     // Bit i certifies that pointer parameter i is exclusive for the call.
     param_noalias_mask: u32 = 0,
     /// Applied after restoring the front-end product. Zero means no samples.
@@ -207,6 +358,8 @@ pub const Function = struct {
     /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.
     machine: ?*const Machine = null,
     attrs: Attributes = .{},
+    /// Set by closed-program resolution. Missing metadata forbids elision.
+    heap: enum { ordinary, allocate, release } = .ordinary,
     param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
     ret_type: IrType = .u64,
@@ -249,21 +402,13 @@ pub const Function = struct {
         return i + 1 < ops.len and ops[i + 1] == .unwind;
     }
 
-    pub fn isColdBlock(self: *const Function, blk_id: BlockId, module_opt: ?*const Module) bool {
+    pub fn isColdBlock(self: *const Function, blk_id: BlockId, callees: CalleeFacts) bool {
         const blk = self.blocks.items[blk_id];
         const ops = self.insts.items(.op);
         const auxs = self.insts.items(.aux);
         for (blk.inst_start..blk.inst_end) |i| {
             if (ops[i] == .syscall and auxs[i] == 1) return true;
-            if (ops[i] == .call) {
-                const module = module_opt orelse continue;
-                if (auxs[i] < module.callee_attrs.len) {
-                    if (module.callee_attrs[auxs[i]].cold) return true;
-                    continue;
-                }
-                const funcs = module.functions.items;
-                if (auxs[i] < funcs.len and funcs[auxs[i]].attrs.cold) return true;
-            }
+            if (ops[i] == .call and auxs[i] < callees.len and callees[auxs[i]].cold) return true;
         }
         return false;
     }
@@ -275,6 +420,19 @@ pub const Function = struct {
     pub fn predsOf(self: *const Function, blk: BlockId) []const BlockId {
         const info = self.blocks.items[blk];
         return self.block_preds.items[info.preds_start .. info.preds_start + info.preds_len];
+    }
+
+    pub inline fn operands(self: *const Function, i: usize) Operands {
+        const inst = self.insts.get(i);
+        var inputs = inst.directOperands();
+        switch (inst.op.operands()) {
+            .arguments, .indirect => inputs.side = self,
+            .none => if (inst.op == .phi) {
+                inputs.side = self;
+            },
+            .lhs, .pair, .triple => {},
+        }
+        return inputs;
     }
 
     // Both side tables use lhs for the first entry and rhs for the count.
@@ -451,9 +609,11 @@ pub const Threads = struct {
     }
 };
 
+/// Indexed by direct call target. Missing entries give no guarantees.
+pub const CalleeFacts = []const Attributes;
+
 pub const Module = struct {
-    /// Immutable during a parallel optimization batch. Workers replace whole functions.
-    callee_attrs: []const Attributes = &.{},
+    traces: ?[]@import("../explain.zig").Trace = null,
     threads: Threads = .{},
     functions: std.ArrayListUnmanaged(Function) = .empty,
     /// Set if a panic unwinds: the function that the system's unwinder asks what a frame with landing pads
@@ -657,3 +817,43 @@ pub const Module = struct {
 
 /// GPU archive profiles depend on the entire SSA implementation.
 pub const source_bytes = @embedFile("mod.zig") ++ @embedFile("ops.zig") ++ @embedFile("builder.zig") ++ @embedFile("graph.zig");
+/// A piece of the module's data that belongs together. Whoever has an address in it can read all of it.
+pub fn DataSpan(comptime Label: type, comptime empty: Label) type {
+    return struct {
+        const Span = @This();
+        at: u32,
+        len: u32,
+        global: bool,
+        kind: Kind,
+        /// The static that it is.
+        def: Label = empty,
+        alignment: u32 = 1,
+        thread_writable: bool = false,
+
+        pub const Kind = enum {
+            data,
+            /// The program can write to it, so tests can see each other through it: see `footprint.Test`.
+            shared,
+            /// Each thread has its own, and so each test.
+            thread,
+            /// What `Location::caller` gives. Every line above moves it.
+            location,
+        };
+
+        pub fn less(_: void, x: Span, y: Span) bool {
+            if (x.global != y.global) return y.global;
+            if (x.at != y.at) return x.at < y.at;
+            // The one that says the most is the last, which `Graph.span` finds.
+            if (x.len != y.len) return x.len < y.len;
+            return @backingInt(order(x.kind)) < @backingInt(order(y.kind));
+        }
+        fn order(k: Kind) enum(u2) { location, data, thread, shared } {
+            return switch (k) {
+                .location => .location,
+                .data => .data,
+                .thread => .thread,
+                .shared => .shared,
+            };
+        }
+    };
+}

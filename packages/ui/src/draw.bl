@@ -87,7 +87,11 @@ fn check_gpu_values(values: &[f32]) -> Result<(), UiError> {
     }
 }
 
-pub(crate) fn checked_viewport(width: f32, height: f32, dpr: f32, time: f32) -> Result<ViewportUniform, UiError> {
+/// Logical frame dimensions, device pixel ratio and animation time.
+pub type ViewportInput = (width: f32, height: f32, dpr: f32, time: f32);
+
+pub(crate) fn checked_viewport(input: ViewportInput) -> Result<ViewportUniform, UiError> {
+    let (width:, height:, dpr:, time:) = input;
     if !time.is_finite() {
         return Err(UiError::CapacityExceeded);
     }
@@ -99,7 +103,8 @@ pub(crate) fn checked_viewport(width: f32, height: f32, dpr: f32, time: f32) -> 
     Ok(ViewportUniform { size, dpr, time })
 }
 
-fn slot_slice<T>(slab: &mut [T], start: u32, cap: u32, len: u32) -> Option<&mut [T]> {
+fn slot_slice<T>(slab: &mut [T], slot: (start: u32, cap: u32, len: u32)) -> Option<&mut [T]> {
+    let (start:, cap:, len:) = slot;
     if len > cap {
         return None;
     }
@@ -110,11 +115,11 @@ fn slot_slice<T>(slab: &mut [T], start: u32, cap: u32, len: u32) -> Option<&mut 
 // new length must be explicitly culled or they remain visible on the GPU.
 fn patch_instances<T: Copy + PartialEq>(
     dst: &mut [T],
-    start: u32,
-    old_len: u32,
+    slot: (start: u32, old_len: u32),
     new: &[T],
     culled: T,
 ) -> Option<GpuPatch> {
+    let (start:, old_len:) = slot;
     let span = new.len().max(blaze_int::idx(old_len));
     let mut lo = span;
     let mut hi = 0;
@@ -146,6 +151,7 @@ impl<A: Allocator + Copy> ClipStack<A> {
 }
 
 impl<A: Allocator + Copy> Drop for ClipStack<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {
@@ -176,6 +182,7 @@ pub struct DrawList<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for DrawList<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.clip_stack.alloc);
         with alloc = storage.handle() {
@@ -252,8 +259,8 @@ impl<A: Allocator + Copy> DrawList<A> {
     }
 
     /// Reset buffers for a full-rebuild frame and seed clip slot `0` with the full viewport rect.
-    pub fn begin_frame(&mut self, width: f32, height: f32, dpr: f32, time: f32) -> Result<(), UiError> {
-        let viewport = checked_viewport(width, height, dpr, time)?;
+    pub fn begin_frame(&mut self, input: ViewportInput) -> Result<(), UiError> {
+        let viewport = checked_viewport(input)?;
         let storage = Erased::new(self.clip_stack.alloc);
         with alloc = storage.handle() {
             self.clips.try_reserve(1usize.saturating_sub(self.clips.len()))?;
@@ -282,8 +289,8 @@ impl<A: Allocator + Copy> DrawList<A> {
     }
 
     /// Begin an incremental patch frame preserving existing GPU buffers and clearing patch lists.
-    pub fn begin_incremental_frame(&mut self, width: f32, height: f32, dpr: f32, time: f32) -> Result<(), UiError> {
-        self.viewport = checked_viewport(width, height, dpr, time)?;
+    pub fn begin_incremental_frame(&mut self, input: ViewportInput) -> Result<(), UiError> {
+        self.viewport = checked_viewport(input)?;
         self.rect_patches.clear();
         self.glyph_patches.clear();
         self.ov_rect_patches.clear();
@@ -304,7 +311,8 @@ impl<A: Allocator + Copy> DrawList<A> {
     }
 
     /// Append off-screen hardware-culled slack instances so future in-place edits avoid rebuilds.
-    pub fn reserve_slack(&mut self, layer: u8, rect_slack: u32, glyph_slack: u32) -> Result<(), UiError> {
+    pub fn reserve_slack(&mut self, layer: u8, slack: (rects: u32, glyphs: u32)) -> Result<(), UiError> {
+        let (rects: rect_slack, glyphs: glyph_slack) = slack;
         let (rects, glyphs) = if layer > 0 {
             (&mut self.overlay_rects, &mut self.overlay_glyphs)
         } else {
@@ -363,10 +371,10 @@ impl<A: Allocator + Copy> DrawList<A> {
         };
 
         // Validate both ranges and reserve journal space before either slab changes.
-        let Some(r_dst) = slot_slice(rects.as_mut_slice(), slot.rect_start, slot.rect_cap, slot.rect_len) else {
+        let Some(r_dst) = slot_slice(rects.as_mut_slice(), (start: slot.rect_start, cap: slot.rect_cap, len: slot.rect_len)) else {
             return Ok(false);
         };
-        let Some(g_dst) = slot_slice(glyphs.as_mut_slice(), slot.glyph_start, slot.glyph_cap, slot.glyph_len) else {
+        let Some(g_dst) = slot_slice(glyphs.as_mut_slice(), (start: slot.glyph_start, cap: slot.glyph_cap, len: slot.glyph_len)) else {
             return Ok(false);
         };
         let storage = Erased::new(self.clip_stack.alloc);
@@ -376,10 +384,10 @@ impl<A: Allocator + Copy> DrawList<A> {
         if slot.glyph_len.max(new_g_len) > 0 {
             with alloc = storage.handle() { g_patches.try_reserve(1) }?;
         }
-        if let Some(patch) = patch_instances(r_dst, slot.rect_start, slot.rect_len, new_rects, culled_rect_inst()) {
+        if let Some(patch) = patch_instances(r_dst, (start: slot.rect_start, old_len: slot.rect_len), new_rects, culled_rect_inst()) {
             with alloc = storage.handle() { r_patches.try_push(patch) }.map_err(|r| UiError::Alloc(r.why))?;
         }
-        if let Some(patch) = patch_instances(g_dst, slot.glyph_start, slot.glyph_len, new_glyphs, culled_glyph_inst()) {
+        if let Some(patch) = patch_instances(g_dst, (start: slot.glyph_start, old_len: slot.glyph_len), new_glyphs, culled_glyph_inst()) {
             with alloc = storage.handle() { g_patches.try_push(patch) }.map_err(|r| UiError::Alloc(r.why))?;
         }
 
@@ -770,11 +778,11 @@ mod tests {
     #[test]
     fn invalid_uploads_preserve_previous_frame_and_slot() {
         let mut draw = DrawList::new_in(blaze_own::testing::heap().alloc());
-        assert_eq!(draw.begin_frame(100.0, 100.0, 1.0, 0.0), Ok(()));
-        assert_eq!(draw.reserve_slack(0, 1, 1), Ok(()));
+        assert_eq!(draw.begin_frame((width: 100.0, height: 100.0, dpr: 1.0, time: 0.0)), Ok(()));
+        assert_eq!(draw.reserve_slack(0, (rects: 1, glyphs: 1)), Ok(()));
         let before = draw.viewport;
-        assert!(draw.begin_frame(f32::INFINITY, 1.0, 1.0, 0.0).is_err());
-        assert!(draw.begin_incremental_frame(1.0, 1.0, 1.0, f32::NAN).is_err());
+        assert!(draw.begin_frame((width: f32::INFINITY, height: 1.0, dpr: 1.0, time: 0.0)).is_err());
+        assert!(draw.begin_incremental_frame((width: 1.0, height: 1.0, dpr: 1.0, time: f32::NAN)).is_err());
         assert_eq!(draw.viewport, before);
         assert!(draw.full_upload);
         let mut slot = GpuSlot { rect_cap: 1, glyph_cap: 1, ..GpuSlot::default() };
@@ -788,8 +796,8 @@ mod tests {
     #[test]
     fn malformed_glyph_range_does_not_partially_patch_rects() {
         let mut draw = DrawList::new_in(blaze_own::testing::heap().alloc());
-        assert_eq!(draw.begin_frame(100.0, 100.0, 1.0, 0.0), Ok(()));
-        assert_eq!(draw.reserve_slack(0, 1, 0), Ok(()));
+        assert_eq!(draw.begin_frame((width: 100.0, height: 100.0, dpr: 1.0, time: 0.0)), Ok(()));
+        assert_eq!(draw.reserve_slack(0, (rects: 1, glyphs: 0)), Ok(()));
         let mut slot = GpuSlot { rect_cap: 1, glyph_cap: 1, ..GpuSlot::default() };
         let inst = RectInst::default();
         assert_eq!(draw.patch_slot(&mut slot, &[inst], &[]), Ok(false));
@@ -805,7 +813,7 @@ mod tests {
     #[test]
     fn clipping_uses_local_advances_at_large_origins() {
         let mut draw = DrawList::new_in(blaze_own::testing::heap().alloc());
-        assert_eq!(draw.begin_frame(100.0, 100.0, 1.0, 0.0), Ok(()));
+        assert_eq!(draw.begin_frame((width: 100.0, height: 100.0, dpr: 1.0, time: 0.0)), Ok(()));
         assert_eq!(draw.text_max_width(1.0e10, 0.0, "->abc", 10.0, Rgba::WHITE, 18.0), Ok(18.0));
         assert_eq!(draw.glyphs.len(), 2); // Ligature and ellipsis.
         assert_eq!(draw.measure_text("abc", 1.0), 3.0);

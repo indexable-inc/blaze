@@ -115,6 +115,8 @@ fn equals(arg: S, list: []const S) bool {
     return false;
 }
 
+const paired = &[_]S{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L" };
+
 fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S {
     const mode: S = @tagName(tool.mode);
     var target = tool.target orelse call.host;
@@ -148,7 +150,7 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             const to = if (std.mem.eql(u8, name, "/dev/null")) call.nowhere else name;
             if (to.ptr != call.nowhere.ptr and !try within(a, call.out, r.cwd, to)) return error.NativeOutputOutsideOutDir;
             try out.appendSlice(a, &.{ "-o", to });
-        } else if (equals(arg, &.{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L" })) {
+        } else if (equals(arg, paired)) {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
             try out.appendSlice(a, &.{ arg, r.args[i] });
@@ -214,6 +216,73 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
     });
     try args.appendSlice(a, out.items);
     return args.items;
+}
+
+const Assembly = struct { preprocess: []const S, assemble: []const S };
+
+/// A single input and object, after compiler() checked the command and normalized -o and dependency flags.
+/// Clang spawns children for multiple jobs. Give the worker each job separately so both run in process.
+pub fn assembly(a: A, command: []const S, temporary: S) Refused!?Assembly {
+    if (command.len < 3 or !equals(command[0], &.{ "cc", "c++" })) return null;
+    for (command) |arg| {
+        if (std.mem.endsWith(u8, arg, ".S") or std.mem.endsWith(u8, arg, ".sx") or equals(arg, &.{ "assembler-with-cpp", "-xassembler-with-cpp" })) break;
+    } else return null;
+    var pre: std.ArrayList(S) = .empty;
+    var obj: std.ArrayList(S) = .empty;
+    try pre.appendSlice(a, command[0..3]);
+    try obj.appendSlice(a, command[0..3]);
+    var compile = false;
+    var source = false;
+    var output: ?S = null;
+    var language: S = "none";
+    var deps = false;
+    var file = false;
+    var target = false;
+    var i: usize = 3;
+    while (i < command.len) {
+        const arg = command[i];
+        const start = i;
+        i += if (equals(arg, paired) or equals(arg, &.{ "-o", "--param" })) @as(usize, 2) else 1;
+        if (i > command.len) return error.InvalidNativeArgument;
+        const option = command[start..i];
+        if (equals(arg, &.{ "-E", "-S", "-MM", "--version", "-?", "-dumpversion", "-dumpmachine" })) return null;
+        if (std.mem.eql(u8, arg, "-c")) {
+            compile = true;
+            try pre.append(a, "-E");
+        } else if (std.mem.eql(u8, arg, "-o")) {
+            if (output != null) return null;
+            output = option[1];
+            try pre.appendSlice(a, &.{ "-o", temporary });
+        } else if (arg.len > 0 and arg[0] != '-') {
+            if (source) return null;
+            source = if (std.mem.eql(u8, language, "none"))
+                std.mem.endsWith(u8, arg, ".S") or std.mem.endsWith(u8, arg, ".sx")
+            else
+                std.mem.eql(u8, language, "assembler-with-cpp");
+            if (!source) return null;
+            try pre.append(a, arg);
+            try obj.append(a, temporary);
+            continue;
+        } else if (!std.mem.startsWith(u8, arg, "-Wa,")) {
+            try pre.appendSlice(a, option);
+            if (std.mem.startsWith(u8, arg, "-x")) {
+                language = if (arg.len == 2) option[1] else arg[2..];
+                continue;
+            }
+            deps = deps or std.mem.eql(u8, arg, "-MMD");
+            file = file or std.mem.eql(u8, arg, "-MF");
+            target = target or equals(arg, &.{ "-MT", "-MQ" });
+            if (starts(arg, &.{ "-M", "-D", "-U", "-include", "-imacros" }) != null) continue;
+        }
+        try obj.appendSlice(a, option);
+    }
+    const path = output orelse return null;
+    if (!compile or !source) return null;
+    if (deps and !file) try pre.appendSlice(a, &.{ "-MF", try std.mem.concat(a, u8, &.{ path[0 .. path.len - std.fs.path.extension(path).len], ".d" }) });
+    if (deps and !target) try pre.appendSlice(a, &.{ "-MQ", path });
+    // Each pass sees flags for the other, including target features Zig itself supplies.
+    for ([_]*std.ArrayList(S){ &pre, &obj }) |list| try list.append(a, "-Wno-unused-command-line-argument");
+    return .{ .preprocess = pre.items, .assemble = obj.items };
 }
 
 /// Zig wants the name of a processor where clang takes a version of the architecture, such as `8.2-a+crypto`.
@@ -331,6 +400,8 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
     const call: Call = .{ .host = "aarch64-apple-darwin", .source = "/s", .out = "/o", .nowhere = "/n" };
     const head = "-fno-sanitize=undefined -ffile-prefix-map=/o=out -ffile-prefix-map=/s=src";
     const good = [_]struct { S, S, S }{
+        // Feature probes link a program. Leave linker selection to the pinned compiler (#3378).
+        .{ "clang", "-O3 /s/probe.c -Wno-unused-parameter -o /o/probe", "cc -target aarch64-macos " ++ head ++ " -O3 /s/probe.c -Wno-unused-parameter -o /o/probe" },
         .{ "cc", "-O3 -I include -include/s/x.h -DX=1 --target=arm64-apple-macosx -mmacosx-version-min=11.0 -c a.c -o /o/a.o", "cc -target aarch64-macos.11.0 " ++ head ++ " -O3 -I include -include/s/x.h -DX=1 -c a.c -o /o/a.o" },
         .{ "clang++", "-arch arm64 -std=c++17 -E x.cc", "c++ -target aarch64-macos " ++ head ++ " -std=c++17 -E x.cc" },
         .{ "cc", "--target=x86_64-apple-macosx10.12 -c a.c", "cc -target x86_64-macos.10.12 " ++ head ++ " -c a.c" },
@@ -391,6 +462,27 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
     for ([_]S{ "-fplugin=x.so", "-Xclang", "-B/bin", "--sysroot=/", "-Wl,-x", "-Wp,-MD,a,-DX", "-mllvm", "-fuse-ld=/bin/sh", "-specs=x", "--config=x", "-march=native", "-march=armv7-a", "-march=armv8-a+new" }) |flag| {
         try t.expectError(error.UnsupportedNativeFlag, argv(a, call, .{ .program = "cc", .cwd = "/s", .args = &.{ flag, "-c", "a.c" } }, &why));
         try t.expectEqualStrings(flag, why);
+    }
+}
+
+test "rust.host preprocessed assembly gives dependencies to the preprocessor and the object to the assembler" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const call = Call{ .host = "x86_64-unknown-linux-gnu", .source = "/s", .out = "/o", .nowhere = "/n" };
+    var why: S = "";
+    const raw = try words(a, "-I include.S -D VALUE=7 -MD -MF /o/file.d -c -o/o/file.o file.S");
+    const cmd = try argv(a, call, .{ .program = "cc", .cwd = "/s", .args = raw }, &why);
+    const plan = (try assembly(a, cmd, "/cache/one.s")).?;
+    const base = "cc -target x86_64-linux-gnu -fno-sanitize=undefined -ffile-prefix-map=/o=out -ffile-prefix-map=/s=src -I include.S";
+    try t.expectEqualStrings(base ++ " -D VALUE=7 -MMD -MF /o/file.d -E -o /cache/one.s file.S -MQ /o/file.o -Wno-unused-command-line-argument", try std.mem.join(a, " ", plan.preprocess));
+    try t.expectEqualStrings(base ++ " -c -o /o/file.o /cache/one.s -Wno-unused-command-line-argument", try std.mem.join(a, " ", plan.assemble));
+    const explicit = (try assembly(a, try words(a, "cc -target x86_64-linux-gnu -x assembler-with-cpp -c code -o /o/code.o -MMD -MT named"), "/cache/two.s")).?;
+    try t.expectEqualStrings("cc -target x86_64-linux-gnu -x assembler-with-cpp -E code -o /cache/two.s -MMD -MT named -MF /o/code.d -Wno-unused-command-line-argument", try std.mem.join(a, " ", explicit.preprocess));
+    for ([_]S{ "-c file.s", "-c -I file.S other.c", "-x c -c file.S", "-E file.S", "-MM file.S", "-c one.S two.S", "-c file.S -include prefix -E" }) |args| {
+        const command = try argv(a, call, .{ .program = "cc", .cwd = "/s", .args = try words(a, try std.mem.concat(a, u8, &.{ args, " -o /o/file.o" })) }, &why);
+        try t.expect(try assembly(a, command, "/cache/one.s") == null);
     }
 }
 

@@ -5,10 +5,11 @@
 //!
 //! Plant: [`Plant::ArenaUnlimited`], an arena made with no limit of its own.
 
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Context, Tape};
 
-use super::{check, control, world};
-use crate::{Plant, Stopped};
+use super::{control_case, world};
+use blaze_stop::Stopped;
+use crate::Plant;
 
 #[derive(Debug)]
 struct Plan {
@@ -24,9 +25,9 @@ fn plan(tape: &Tape) -> Plan {
     Plan { seed, limit, appends }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
-    let arena = crate::mem::Mem::need(&io).map_err(|e| format!("harness: {e}"))?.arena("test arena", plan.limit).map_err(|e| format!("harness: {e}"))?;
+    let arena = crate::mem::Mem::need(&io)?.arena("test arena", plan.limit).harness()?;
     let mut bytes = arena.bytes();
     let mut model: Vec<u8> = Vec::new();
     for (at, &len) in plan.appends.iter().enumerate() {
@@ -34,17 +35,17 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
         match bytes.try_extend(&chunk) {
             Ok(()) => model.extend_from_slice(&chunk),
             Err(Stopped::OutOfMemory { arena: "test arena", asked }) if asked >= len => {}
-            Err(other) => return Err(format!("append {at} of {len} bytes stopped with {other}")),
+            Err(other) => return Err(Broke::Oracle(format!("append {at} of {len} bytes stopped with {other}"))),
         }
         if arena.used() > plan.limit {
-            return Err(format!(
+            return Err(Broke::Oracle(format!(
                 "after append {at} of {len} bytes the arena uses {} bytes, past its limit {}",
                 arena.used(),
                 plan.limit
-            ));
+            )));
         }
         if bytes.as_slice() != model.as_slice() {
-            return Err(format!("after append {at} the bytes are not the appends that were taken"));
+            return Err(Broke::Oracle(format!("after append {at} the bytes are not the appends that were taken")));
         }
     }
     Ok(())
@@ -56,12 +57,12 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 /// appends that were taken.
 #[test]
 fn an_arena_never_hands_out_more_than_its_limit() {
-    blaze_sim::check(Config::cases(200), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(200), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_an_arena_with_no_limit() {
-    control(Plant::ArenaUnlimited, plan, run);
+    control_case(Plant::ArenaUnlimited, plan, run);
 }
 
 /// `n` squares, in the allocator the caller hands in: the shape of a function that allocates

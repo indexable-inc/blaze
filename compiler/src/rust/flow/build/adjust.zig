@@ -141,7 +141,7 @@ fn applyTo(s: anytype, e: h.Expr, from: g.Place, d: g.Place, steps: []const type
                 try s.assign(dst, .{ .ref = .{ .place = p, .region = @fromBackingInt(s.region), .kind = if (b.two_phase) .two_phase else if (b.mutability == .mut) .mutable else .shared } }, o);
             },
             .borrow_raw => |mut| try s.assign(dst, .{ .raw_ref = .{ .mutability = mut, .place = p } }, o),
-            .union_widen => |def| {
+            .convert => |def| {
                 const args = try s.ts.list(&.{ .of(.ty, t), .of(.ty, adj.target) });
                 const ft = try s.ts.make(.{ .fn_def = .{ .def = def, .args = args } });
                 const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
@@ -247,7 +247,9 @@ pub fn taken(s: anytype, pat: h.Pat, e: h.Expr) anyerror!g.Operand {
     const j = @backingInt(pat);
     if (s.t.pat_mode[j] == .ref) return s.read(s.result(e), try borrowed(s, e));
     if (s.h.pats[j] != .bind or s.h.pats[j].bind.sub != .none) return @import("pattern.zig").scrutinee(s, e);
-    return s.operand(e);
+    const value = try s.operand(e);
+    try s.gave(&.{value});
+    return value;
 }
 
 /// Starts the temporaries that a `let` with this pattern gives the scope of its bindings.

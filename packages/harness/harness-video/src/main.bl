@@ -41,13 +41,15 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear}
 #[cfg(target_os = "macos")]
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes, show_with};
 #[cfg(target_os = "macos")]
-use blaze_runtime::clock::Clock as HostClock;
+use blaze_clock::Clock as HostClock;
 #[cfg(target_os = "macos")]
-use blaze_runtime::entry::{Exit, Os, Status};
+use blaze_entry::entry::Os;
 #[cfg(target_os = "macos")]
-use blaze_runtime::fs::{Content, Dir, Fs, FsError, HomeError, ReadWrite, RemoveAllOpts, TempDirError, Unsynced, WalkError, WalkLimits};
+use blaze_runtime::rt::{Exit, Status};
 #[cfg(target_os = "macos")]
-use blaze_runtime::path::PathError;
+use blaze_file_system::{Content, Dir, Fs, FsError, HomeError, ReadWrite, RemoveAllOpts, TempDirError, Unsynced, WalkError, WalkLimits};
+#[cfg(target_os = "macos")]
+use blaze_path::PathError;
 #[cfg(target_os = "macos")]
 use blaze_image::{Color, Depth, Image, ImageError};
 #[cfg(target_os = "macos")]
@@ -55,7 +57,7 @@ use blaze_runtime::io::Missing;
 #[cfg(target_os = "macos")]
 use blaze_runtime::mem::Heap;
 #[cfg(target_os = "macos")]
-use blaze_runtime::out::{Out, OutError};
+use blaze_output::out::{Out, OutError};
 #[cfg(target_os = "macos")]
 use blaze_runtime::cx::Cx;
 use blaze_runtime::io::Io;
@@ -634,7 +636,7 @@ enum WriteWhy {
     NoName,
     /// A file directly in `/`: the runtime's `Fs` opens no second tree at the root itself.
     AtRoot,
-    /// A part of the path the runtime's `Path` refuses (`.`, `..`, an empty part).
+    /// A part of the path `blaze_path::Path` refuses (`.`, `..`, an empty part).
     Path(PathError),
     /// The absolute directory could not be opened as a second tree.
     Home(HomeError),
@@ -662,16 +664,16 @@ impl Show for WriteWhy {
 #[cfg(target_os = "macos")]
 struct Place {
     dir: Dir<ReadWrite>,
-    leaf: blaze_runtime::path::Path,
+    leaf: blaze_path::Path,
 }
 
 #[cfg(target_os = "macos")]
-fn place(cx: &Cx, fs: &Fs, raw: &str) -> Result<Place, WriteWhy> {
+fn place(os: &'static Os, cx: &Cx, fs: &Fs, raw: &str) -> Result<Place, WriteWhy> {
     let (folder, name) = raw.rsplit_once('/').unwrap_or(("", raw));
     if name.is_empty() {
         return Err(WriteWhy::NoName);
     }
-    let leaf = blaze_runtime::path::Path::new(name).map_err(WriteWhy::Path)?;
+    let leaf = blaze_path::Path::new(name).map_err(WriteWhy::Path)?;
     let dir = if raw.starts_with('/') {
         // `/a/b/out.png`: the tree over `/a`, folder `b`; `/a/out.png`: the tree over `/`, folder `a`.
         let (parent, base) = folder.rsplit_once('/').ok_or(WriteWhy::AtRoot)?;
@@ -679,11 +681,11 @@ fn place(cx: &Cx, fs: &Fs, raw: &str) -> Result<Place, WriteWhy> {
             return Err(WriteWhy::AtRoot);
         }
         let parent = if parent.is_empty() { "/" } else { parent };
-        fs.home(cx, parent, &blaze_runtime::path::Path::new(base).map_err(WriteWhy::Path)?).map_err(WriteWhy::Home)?
+        fs.home(os, cx, parent, &blaze_path::Path::new(base).map_err(WriteWhy::Path)?).map_err(WriteWhy::Home)?
     } else if folder.is_empty() {
         fs.root()
     } else {
-        fs.open_dir(cx, &blaze_runtime::path::Path::new(folder).map_err(WriteWhy::Path)?).map_err(WriteWhy::Fs)?
+        fs.open_dir(cx, &blaze_path::Path::new(folder).map_err(WriteWhy::Path)?).map_err(WriteWhy::Fs)?
     };
     Ok(Place { dir, leaf })
 }
@@ -691,9 +693,9 @@ fn place(cx: &Cx, fs: &Fs, raw: &str) -> Result<Place, WriteWhy> {
 /// `bytes` as the whole file at `raw` (a path from the command line), unsynced, as a derived output: a crash may leave
 /// the old file or a prefix, and the command is run again.
 #[cfg(target_os = "macos")]
-fn write_file(cx: &Cx, fs: &Fs, raw: &str, bytes: &[u8], alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
+fn write_file(os: &'static Os, cx: &Cx, fs: &Fs, raw: &str, bytes: &[u8], alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
     let fail = |why| VideoError::Write { path: diagnostic(alloc, |o| o.str(raw)), why };
-    let Place { dir, leaf } = place(cx, fs, raw).map_err(fail)?;
+    let Place { dir, leaf } = place(os, cx, fs, raw).map_err(fail)?;
     dir.publish_unsynced(cx, &leaf, Content::bytes(bytes), Unsynced::No).map_err(|e| fail(WriteWhy::Fs(e)))?;
     Ok(())
 }
@@ -702,6 +704,7 @@ fn write_file(cx: &Cx, fs: &Fs, raw: &str, bytes: &[u8], alloc: Alloc<'static>) 
 /// the writer has closed it, then replace the destination in one rename on the same volume.
 #[cfg(target_os = "macos")]
 fn publish_movie<'a>(
+    os: &'static Os,
     cx: &Cx,
     fs: &Fs,
     out: &'a str,
@@ -709,7 +712,7 @@ fn publish_movie<'a>(
     encode: impl FnOnce(&str) -> Result<f32, VideoError<'a>>,
 ) -> Result<f32, VideoError<'a>> {
     let fail = |why| VideoError::Write { path: diagnostic(alloc, |o| o.str(out)), why };
-    let Place { dir, leaf } = place(cx, fs, out).map_err(fail)?;
+    let Place { dir, leaf } = place(os, cx, fs, out).map_err(fail)?;
     let prefix = out.strip_suffix(leaf.as_str()).ok_or_else(|| fail(WriteWhy::NoName))?;
     let temp = dir.temp_dir(cx, "harness-video", Unsynced::No).map_err(|e| fail(WriteWhy::Stage(e)))?;
     let staged = temp.path().join(&leaf);
@@ -731,7 +734,7 @@ fn publish_movie<'a>(
 
 /// `px` (RGBA8, `w x h`) as a PNG at `path`, encoded by the runtime in `alloc`.
 #[cfg(target_os = "macos")]
-fn write_png(cx: &Cx, fs: &Fs, path: Text, px: &[u8], (w, h): (u32, u32), alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
+fn write_png(os: &'static Os, cx: &Cx, fs: &Fs, path: Text, px: &[u8], (w, h): (u32, u32), alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
     // Image takes ownership of a stored-allocator vector.
     let mut pixels = blaze_own::Vec::new_in(alloc);
     if let Err(why) = pixels.try_extend_from_slice(px) {
@@ -743,7 +746,7 @@ fn write_png(cx: &Cx, fs: &Fs, path: Text, px: &[u8], (w, h): (u32, u32), alloc:
         Ok(bytes) => bytes,
         Err(why) => return Err(VideoError::Png { path, why }),
     };
-    write_file(cx, fs, path.value.as_str(), bytes.as_slice(), alloc)
+    write_file(os, cx, fs, path.value.as_str(), bytes.as_slice(), alloc)
 }
 
 /// What stops the command before or after its own work: a capability its entry did not grant, or standard error refusing
@@ -776,17 +779,18 @@ impl core::fmt::Display for Entry {
 fn main() -> Exit {
     // Setup, final writer drain and NSError formatting also create autoreleased
     // objects, outside the inner per-frame pools.
-    blaze_runtime::entry::run_with_heap(Os::process(), |cx, io, heap| objc2::rc::autoreleasepool(|_| run(cx, io, heap)))
+    let os = Os::process();
+    blaze_runtime::rt::run_with_heap(os, |cx, io, heap| objc2::rc::autoreleasepool(|_| run(os, cx, io, heap)))
 }
 
 /// The grants out of `io` (the arguments, standard error, the file tree and the clock) and the heap, then the command;
 /// its failure said on standard error, `harness-video: ` first.
 #[cfg(target_os = "macos")]
-fn run(cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
-    let args = blaze_runtime::args::Args::need(&io).map_err(Entry::Missing)?;
-    let err = blaze_runtime::out::Out::need_err(&io).map_err(Entry::Missing)?;
-    let fs = blaze_runtime::fs::Fs::need(&io).map_err(Entry::Missing)?;
-    let clock = blaze_runtime::clock::Clock::need(&io).map_err(Entry::Missing)?;
+fn run(os: &'static Os, cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
+    let args = blaze_args::Args::need(&io).map_err(Entry::Missing)?;
+    let err = blaze_output::out::Out::need_err(&io).map_err(Entry::Missing)?;
+    let fs = blaze_file_system::Fs::need(&io).map_err(Entry::Missing)?;
+    let clock = blaze_clock::Clock::need(&io).map_err(Entry::Missing)?;
     // Nothing below holds the whole world.
     drop(io);
     let alloc = heap.alloc();
@@ -794,7 +798,7 @@ fn run(cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
     for word in args.each().skip(1) {
         words.push(word);
     }
-    match video(cx, words.values.as_slice(), Grants { err: &err, fs: &fs, clock }, alloc) {
+    match video(cx, words.values.as_slice(), Grants { os, err: &err, fs: &fs, clock }, alloc) {
         Ok(()) => Ok(Status::OK),
         Err(e) => {
             err.line(cx, show_with(|o| _ = o.str("harness-video: ").show(&e))).map_err(Entry::Said)?;
@@ -806,6 +810,8 @@ fn run(cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
 /// What [`video`] is granted by `main` beside its heap.
 #[cfg(target_os = "macos")]
 struct Grants<'g> {
+    // Opening absolute output paths requires the process root.
+    os: &'static Os,
     /// Progress and the closing line.
     err: &'g Out,
     /// The files it writes.
@@ -817,7 +823,7 @@ struct Grants<'g> {
 /// The command: what `args` asks for, made from the scene; progress and the closing line on `err`.
 #[cfg(target_os = "macos")]
 fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static>) -> Result<(), VideoError<'a>> {
-    let Grants { err, fs, clock } = grants;
+    let Grants { os, err, fs, clock } = grants;
     let say = |line: &dyn Fn(&mut dyn Put)| err.line(cx, show_with(line)).map_err(VideoError::Said);
     let (scene, want) = parse(args)?;
     let mut stage = Stage::load(scene, alloc)?;
@@ -829,7 +835,7 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
             let sound = stage.sound(SR)?.ok_or(VideoError::NoSoundtrack { scene })?;
             let wav = with alloc = alloc { harness_native_blaze::sound::wav_in(SR, &sound) };
             let wav = LinearGuard::new(wav.map_err(VideoError::Wav)?, |v| v.drop_with(alloc));
-            write_file(cx, fs, path, wav.as_slice(), alloc)?;
+            write_file(os, cx, fs, path, wav.as_slice(), alloc)?;
             say(&|o| _ = o.str("harness-video: wrote ").str(path).str(" (").float(v.seconds).str(" s at ").int(SR).str(" Hz)"))?;
             return Ok(());
         }
@@ -894,7 +900,7 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
                 opaque(&mut px);
                 match want {
                     Frames::Video(out) => return Err(VideoError::MissingEncoder { out }),
-                    Frames::Still(path, _) => write_png(cx, fs, diagnostic(alloc, |o| o.str(path)), &px, (pw, ph), alloc)?,
+                    Frames::Still(path, _) => write_png(os, cx, fs, diagnostic(alloc, |o| o.str(path)), &px, (pw, ph), alloc)?,
                     Frames::Sheet(dir, _) => {
                         // Keep sub-millisecond samples distinct and avoid saturating long timelines.
                         let ms = f64::from(i) * 1000.0 / f64::from(v.fps);
@@ -908,7 +914,7 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
                             }
                             o.str(".png")
                         });
-                        write_png(cx, fs, path, &px, (pw, ph), alloc)?;
+                        write_png(os, cx, fs, path, &px, (pw, ph), alloc)?;
                     }
                 }
                 Ok(())
@@ -923,7 +929,7 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
         }
     };
     let peak = match want {
-        Frames::Video(out) => publish_movie(cx, fs, out, alloc, |staged| render(Some((out, staged, clock))))?,
+        Frames::Video(out) => publish_movie(os, cx, fs, out, alloc, |staged| render(Some((out, staged, clock))))?,
         Frames::Still(_, _) | Frames::Sheet(_, _) => render(None)?,
     };
     say(&|o| {

@@ -1,9 +1,9 @@
 //! The harness-native binary: the app in src/lib.bl, on what this `main` is granted (D104): the process's heap and its
 //! environment, read once into the app's config.
-#![feature(macro_attr)]
 #[cfg(target_vendor = "apple")]
-#[blaze_runtime::main]
-fn main(cx: &blaze_runtime::cx::Cx, heap: blaze_runtime::mem::Heap, env: blaze_runtime::env::Env) -> Result<(), harness_native::config::ConfigError> {
+#[cfg(target_vendor = "apple")]
+#[blaze_entry::main]
+fn main(cx: &blaze_runtime::cx::Cx, heap: blaze_runtime::mem::Heap, env: blaze_env::Env) -> Result<(), harness_native::config::ConfigError> {
     let _ = cx;
     let (alloc, shared) = (heap.alloc(), heap.shared());
     let config = harness_native::config::Config::read(&env, shared)?;

@@ -11,15 +11,13 @@ use blaze_core::{Completion, Done, Driver, Effect, FileName, LockMode, Tag};
 
 use super::{LendPlant, LentDriver};
 use crate::io::Io;
-use crate::path::Path;
 
 fn name(text: &str) -> FileName {
     FileName::new(text).expect("a name")
 }
 
 fn lent(io: &Io, plant: LendPlant) -> LentDriver {
-    let root = crate::fs::Fs::need(&io).expect("files").root();
-    root.lend(&Path::new("store").expect("a path")).planted(plant)
+    LentDriver::new(io.clone(), name("store")).planted(plant)
 }
 
 /// Polls `driver` until it has handed back `want` completions or ten polls passed.

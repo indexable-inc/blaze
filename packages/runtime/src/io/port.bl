@@ -3,7 +3,7 @@
 use alloc::{string::String, sync::Arc};
 use core::fmt;
 use blaze_name::Authority;
-use crate::Stopped;
+use blaze_stop::Stopped;
 
 /// The bytes a world holds for each of its two streams before writing them: every write to a
 /// pipe or a file but a flush's is exactly this long. Eight KiB: std's `BufWriter`'s size, and
@@ -123,9 +123,9 @@ impl fmt::Display for OutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let stream = self.stream.name();
         match &self.why {
-            OutWhy::Stopped(stopped) => write!(f, "blaze_runtime::out write to {stream}: {stopped}"),
-            OutWhy::Host(said) => write!(f, "blaze_runtime::out write to {stream}: the host refused: {said}"),
-            OutWhy::Sink(said) => write!(f, "blaze_runtime::out write to {stream}: {said}"),
+            OutWhy::Stopped(stopped) => write!(f, "blaze_output::out write to {stream}: {stopped}"),
+            OutWhy::Host(said) => write!(f, "blaze_output::out write to {stream}: the host refused: {said}"),
+            OutWhy::Sink(said) => write!(f, "blaze_output::out write to {stream}: {said}"),
         }
     }
 }

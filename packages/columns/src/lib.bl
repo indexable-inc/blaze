@@ -12,10 +12,7 @@
 //! string); only its validity says it is null.
 
 #![no_std]
-#![cfg_attr(blaze, feature(blaze_comptime))]
-#![feature(allocator_api, register_tool, custom_inner_attributes, portable_simd)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
@@ -37,6 +34,10 @@ use core::{
 use blaze_int::Int;
 use blaze_own::{AllocFailure, String, Vec};
 
+mod dict;
+pub use dict::Dict;
+#[cfg(test)]
+mod dict_tests;
 pub mod elias_fano;
 pub use elias_fano::{EliasFanoError, EliasFanoView};
 /// Lightweight encodings read in place (packages/columns/columns.md).
@@ -679,6 +680,11 @@ pub struct Column<A: Allocator> {
 }
 
 impl<A: Allocator + Clone> Column<A> {
+    /// Adopt an already filled numeric buffer without copying it.
+    pub fn from_native<T: Native>(values: Vec<T, A>) -> Column<A> {
+        Column { values: T::wrap(values), valid: None, offsets: None }
+    }
+
     /// A column of `values`, none null.
     pub fn values<T: Native>(values: impl IntoIterator<Item = T>, alloc: A) -> Column<A> {
         let values = values.into_iter();
@@ -686,7 +692,7 @@ impl<A: Allocator + Clone> Column<A> {
         for value in values {
             out.push(value);
         }
-        Column { values: T::wrap(out), valid: None, offsets: None }
+        Column::from_native(out)
     }
 
     /// A column of `values`, null where `None`.

@@ -1,0 +1,64 @@
+use blaze_runtime::{Plant, test::{root, world}};
+use crate::{NetKind, local::Local};
+
+#[test]
+fn a_resolver_looks_names_up_and_cannot_connect() {
+    let io = world(7, Plant::None);
+    let cx = root(&io);
+    io.script(|host| host.names.push(("api.example".to_owned(), std::net::IpAddr::from([10, 1, 2, 3]))));
+    let resolver = crate::Net::need(&io).expect("a net").resolver();
+    let name = crate::HostPort::parse("api.example:443").expect("a host and port");
+    assert_eq!(resolver.lookup(&cx, &name).expect("an address").to_string(), "10.1.2.3:443");
+    let literal = crate::HostPort::parse("[::1]:80").expect("a host and port");
+    assert_eq!(resolver.lookup(&cx, &literal).expect("an address").to_string(), "[::1]:80");
+    let unknown = crate::HostPort::parse("nowhere.example:1").expect("a host and port");
+    assert_eq!(resolver.lookup(&cx, &unknown).expect_err("no such name").kind, NetKind::NoSuchName);
+    // A resolver from a Net that connects to one host resolves only it.
+    let narrowed = crate::Net::need(&io).expect("a net").connect_only(&crate::Addr::Tcp(literal)).resolver();
+    assert_eq!(narrowed.lookup(&cx, &name).expect_err("not its host").kind, NetKind::NotAllowed);
+}
+
+#[test]
+fn local_sockets_beneath_a_directory_connect_and_a_read_only_one_does_not_listen() {
+    let io = world(7, Plant::None);
+    let cx = root(&io);
+    let path = |raw: &str| blaze_path::Path::new(raw).expect("a relative path");
+    let dir = blaze_file_system::Fs::need(&io).expect("a file tree").open_dir(&cx, &path("run")).expect("a directory");
+    let net = crate::Net::need(&io).expect("network");
+    let local = Local::beneath(&net, &dir).expect("same world");
+    let reader = Local::beneath(&net, &dir.read_only()).expect("same world");
+    let refused = match reader.listen(&cx, &path("daemon.sock")) {
+        Ok(listener) => {
+            let _ = listener.close(&cx);
+            None
+        }
+        Err(error) => Some(error.kind),
+    };
+    assert_eq!(refused, Some(NetKind::NotAllowed));
+    // Each of the three is linear: every one made is finished, and what they did is checked
+    // after.
+    let mut listener = match local.listen(&cx, &path("daemon.sock")) {
+        Ok(listener) => listener,
+        Err(error) => panic!("a listen: {error}"),
+    };
+    let mut got = cx.bytes();
+    let said = match reader.connect(&cx, &path("daemon.sock")) {
+        Ok(client) => {
+            let said = match listener.accept(&cx) {
+                Ok(server) => {
+                    let sent = client.send_all(&cx, b"hello");
+                    let received = server.recv(&cx, 16, &mut got);
+                    let finished = server.finish(&cx);
+                    sent.is_ok() && received.is_ok() && finished.is_ok()
+                }
+                Err(_) => false,
+            };
+            client.finish(&cx).is_ok() && said
+        }
+        Err(_) => false,
+    };
+    let closed = listener.close(&cx);
+    assert!(said, "the connection through the socket");
+    assert_eq!(got.as_slice(), b"hello");
+    closed.expect("the listener closes");
+}

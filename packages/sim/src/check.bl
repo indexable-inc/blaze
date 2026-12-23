@@ -44,24 +44,156 @@ mod board_tests;
 #[cfg(test)]
 mod tests;
 
+// Use the test driver's unwind boundary so an infallible draw can stop the
+// case before running any code that would observe a fabricated answer.
+struct Changed(crate::tape::Difference);
+
+pub(crate) fn changed(diff: crate::tape::Difference) -> ! {
+    panic::resume_unwind(Box::new(Changed(diff)))
+}
+
+pub(crate) fn playing<V>(body: impl FnOnce() -> V) -> Result<V, crate::tape::Difference> {
+    match panic::catch_unwind(AssertUnwindSafe(body)) {
+        Ok(value) => Ok(value),
+        Err(payload) => match payload.downcast::<Changed>() {
+            Ok(changed) => Err(changed.0),
+            Err(other) => panic::resume_unwind(other),
+        },
+    }
+}
+
+/// Keep a test's typed cause available for inspection until the runner prints it.
+#[derive(Debug)]
+pub struct Report<E> {
+    pub cause: E,
+    path: String,
+}
+
+impl<E> From<E> for Report<E> {
+    fn from(cause: E) -> Self {
+        Self { cause, path: String::new() }
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for Report<E> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}{}", self.cause, self.path)
+    }
+}
+
+/// A failed operation in the setup of either kind of simulation.
+#[derive(Debug)]
+pub struct Harness(String);
+
+impl From<Harness> for Broke {
+    fn from(error: Harness) -> Self {
+        Self::Harness(error.0)
+    }
+}
+
+impl<E> From<Harness> for Broken<E> {
+    fn from(error: Harness) -> Self {
+        Self::Harness(error.0)
+    }
+}
+
+/// Turn a failed operation into a harness failure. Pass an inexpensive
+/// value or `format_args!` so success never formats the context.
+pub trait Context<T> {
+    fn context(self, value: impl fmt::Display) -> Result<T, Harness>;
+    fn harness(self) -> Result<T, Harness>;
+}
+
+impl<T, E: fmt::Display> Context<T> for Result<T, E> {
+    fn context(self, value: impl fmt::Display) -> Result<T, Harness> {
+        self.map_err(|cause| Harness(format!("{value}: {cause}")))
+    }
+
+    fn harness(self) -> Result<T, Harness> {
+        self.map_err(|cause| Harness(cause.to_string()))
+    }
+}
+
+/// Install once in a test crate. The compiler calls this only on the
+/// failure arm of `?`. Other residuals keep their original representation.
+#[macro_export]
+macro_rules! trace_failures {
+    () => {
+        #[track_caller]
+        #[rustc_diagnostic_item = "blaze_trace_residual"]
+        fn trace_residual<R>(value: R, function: &'static str) -> R {
+            $crate::check::propagate(value, function, ::core::panic::Location::caller())
+        }
+    };
+}
+
+#[doc(hidden)]
+pub fn propagate<R>(mut value: R, function: &str, at: &Location<'_>) -> R {
+    value.record(function, at);
+    value
+}
+
+trait RecordFrame {
+    fn record(&mut self, function: &str, at: &Location<'_>);
+}
+
+impl<R> RecordFrame for R {
+    default fn record(&mut self, _: &str, _: &Location<'_>) {}
+}
+
+fn frame(text: &mut String, function: &str, at: &Location<'_>) {
+    use core::fmt::Write;
+    // Writing static strings and integers into a String cannot fail.
+    write!(text, "\n  at {function} ({at})").expect("String accepts every frame");
+}
+
+impl<T, E> RecordFrame for Result<T, Report<E>> {
+    fn record(&mut self, function: &str, at: &Location<'_>) {
+        if let Err(report) = self {
+            frame(&mut report.path, function, at);
+        }
+    }
+}
+
+impl<T, E> RecordFrame for Result<T, Broken<E>> {
+    fn record(&mut self, function: &str, at: &Location<'_>) {
+        if let Err(Broken::Harness(text)) = self {
+            frame(text, function, at);
+        }
+    }
+}
+
+impl<T> RecordFrame for Result<T, Broke> {
+    fn record(&mut self, function: &str, at: &Location<'_>) {
+        if let Err(Broke::Harness(text) | Broke::Oracle(text)) = self {
+            frame(text, function, at);
+        }
+    }
+}
+
+/// Keep the drawn plan in a failing report without turning a harness
+/// fault into evidence that the oracle caught a planted bug.
+pub fn case<P: fmt::Debug, F>(plan: P, plant: F, run: impl FnOnce(&P, F) -> Result<(), Broke>) -> Result<(), Broke> {
+    run(&plan, plant).map_err(|failure| match failure {
+        Broke::Oracle(why) => Broke::Oracle(format!("{why}\nplan {plan:?}")),
+        Broke::Harness(why) => Broke::Harness(format!("{why}\nplan {plan:?}")),
+    })
+}
+
 /// What a case's body returns.
 pub trait Outcome {
     fn ended(self) -> Ended;
 }
 
 impl Outcome for () {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn ended(self) -> Ended {
         Ended::Passed
     }
 }
 
 impl Outcome for Result<(), Broke> {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn ended(self) -> Ended {
         match self {
             Ok(()) => Ended::Passed,
@@ -74,8 +206,8 @@ impl Outcome for Result<(), Broke> {
 impl<E: fmt::Display> Outcome for Result<(), Broken<E>> {
     /// The typed oracle's finding as the search records a failure: its origin is the oracle, its
     /// text the error's `Display` (a control judges the typed value itself, control.bl).
-    #[blaze::pure(trusted = "error Display impls format values without external state or blocking")]
-    #[blaze::nonblocking(trusted = "error Display impls do not block")]
+    #[blaze::limit(block, io, suspend, positions, state, trusted = "error Display impls format values without external state or blocking")]
+    #[blaze::limit(block, trusted = "error Display impls do not block")]
     fn ended(self) -> Ended {
         match self {
             Ok(()) => Ended::Passed,
@@ -88,9 +220,7 @@ impl<E: fmt::Display> Outcome for Result<(), Broken<E>> {
 }
 
 impl Outcome for Result<(), String> {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     fn ended(self) -> Ended {
         match self {
             Ok(()) => Ended::Passed,
@@ -224,8 +354,8 @@ impl Inside {
 }
 
 impl Drop for Inside {
-    #[blaze::noalloc(trusted = "const-init Cell<usize> thread-local never allocates")]
-    #[blaze::nonblocking(trusted = "const-init Cell<usize> thread-local never blocks")]
+    #[blaze::limit(alloc, trusted = "const-init Cell<usize> thread-local never allocates")]
+    #[blaze::limit(block, trusted = "const-init Cell<usize> thread-local never blocks")]
     #[expect(
         blaze::std_use,
         reason = "the depth is the thread's, so the process-wide hook can tell a panic inside a search from one outside"
@@ -700,8 +830,7 @@ impl OnBoard {
 }
 
 impl Drop for OnBoard {
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block)]
     fn drop(&mut self) {
         on_board::BUSY.store(false, Ordering::Release);
     }
@@ -1084,8 +1213,8 @@ pub(crate) fn place(at: &Location<'_>, test: Option<&str>) -> String {
 }
 
 /// What a verdict says to a person. `test` is the test's name when known.
-#[blaze::pure(trusted = "formatting Verdict and Location into String never blocks, suspends, or mutates ambient state")]
-#[blaze::nonblocking(trusted = "formatting Verdict and Location into String never blocks")]
+#[blaze::limit(block, io, suspend, positions, state, trusted = "formatting Verdict and Location into String never blocks, suspends, or mutates ambient state")]
+#[blaze::limit(block, trusted = "formatting Verdict and Location into String never blocks")]
 pub fn report(verdict: &Verdict, at: &Location<'_>, test: Option<&str>) -> String {
     let place = place(at, test);
     match verdict {
@@ -1176,6 +1305,7 @@ fn report_failed(failed: &Failed, place: &str, at: &Location<'_>) -> String {
     failed_tape(&mut out, failed, tape);
     failed_not_calm(&mut out, &failed.least);
     failed_notes(&mut out, &failed.least);
+    out.push_str("With the Failed value, call failed.least.play(body)\n");
     failed_replay(&mut out, tape, failed.seed);
     tape_text.drop_with(alloc);
     if let Err(error) = crate::kept::keep_lines(&mut out, failed, &values, place, at) {

@@ -16,6 +16,8 @@ pub const Part = @import("build/facts.zig").Part;
 pub const Destructors = @import("build/facts.zig").Destructors;
 pub const Fault = @import("fault.zig").Fault;
 const safe = @import("range/mod.zig");
+pub const contracts = @import("contracts.zig");
+pub const allowance = safe.allowance;
 const future = @import("build/future.zig");
 /// Answers of the trait solver. One thread keeps it for all of its bodies.
 pub const Cache = @import("../types/mod.zig").solve.Cache;
@@ -31,9 +33,16 @@ pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cach
     return family(a, ts, q, cache, h, t, output, edition, overflow, null, .whole);
 }
 pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part) !Result {
+    return observed(a, ts, q, cache, h, t, declared, edition, checks, children, part, null);
+}
+
+pub const Observations = safe.Observations;
+pub const proves = safe.proves;
+
+pub fn observed(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, observations: ?*Observations) !Result {
     if (t.faults.len != 0) return error.GapFaultedBody;
     var paid: Paid = .empty;
-    const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid, false);
+    const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid, false, observations);
     if (out == .fault) {
         var f = out.fault;
         if (edition == .blaze2027 and part == .whole) try recordCopy(a, ts, q, cache, h.owner, &f);
@@ -62,7 +71,7 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
         if (thorough) return error.GapOutlives;
         // A goal without lifetimes was taken as proved, and an impl that proves it can still ask for one.
         thorough = true;
-        switch (try members(a, ts, q, cache, h, t, declared, edition, checks, null, part, &paid, true)) {
+        switch (try members(a, ts, q, cache, h, t, declared, edition, checks, null, part, &paid, true, null)) {
             .fault => |f| return namedMove(ts, h, t, f),
             .body => {},
         }
@@ -145,7 +154,7 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
     };
     return out.items;
 }
-fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid, thorough: bool) !Result {
+fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid, thorough: bool, observations: ?*Observations) !Result {
     // Evaluation never runs a closure, so what a constant checks is no concern of the closures in it.
     const overflow = checks or @import("../body/written.zig").overflows(q, h.owner);
     const task = taskOf(h, t);
@@ -156,7 +165,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
     facts.thorough = thorough;
     facts.session = q.db.session_body != ids.Def.none and q.db.session_body == h.owner;
     const b = if (task) |record| try future.constructor(a, ts, h, record, output) else try @import("build/mod.zig").withFacts(a, ts, h, t, output, overflow, facts);
-    const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &b)) {
+    const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &b, observations)) {
         .fault => |f| return .{ .fault = f },
         .body => |x| x,
     };
@@ -179,7 +188,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
         const c = &inner[i];
         c.out = child: {
             const result = if (c.record.coroutine == null) ty.Ty.unit else walk.erased(c.record.return_ty) catch |err| break :child err;
-            break :child closure(a, ts, q, h, t, c.*, result, edition, @import("../body/written.zig").overflows(q, c.record.def), facts);
+            break :child closure(a, ts, q, h, t, c.*, result, edition, @import("../body/written.zig").overflows(q, c.record.def), facts, observations);
         };
         _ = c.out catch |err| if (err == error.OutOfMemory) return err;
     }
@@ -193,7 +202,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
 }
 /// A closure is one body, and a coroutine the two of its machine.
 const Made = union(enum) { bodies: []const g.Body, fault: Fault };
-fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, c: anytype, output: ty.Ty, edition: ids.Edition, checks: bool, around: @import("build/facts.zig").Facts) anyerror!Made {
+fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, c: anytype, output: ty.Ty, edition: ids.Edition, checks: bool, around: @import("build/facts.zig").Facts, observations: ?*Observations) anyerror!Made {
     var facts = around;
     const made = switch (ts.tag(c.ty)) {
         .closure => try @import("build/closure.zig").child(a, ts, h, t, c.expr, checks, facts),
@@ -206,7 +215,7 @@ fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t
         },
         else => try future.body(a, ts, q, h, t, c.record, c.ty, output, c.value, c.binds, c.params, checks, &facts),
     };
-    const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &made)) {
+    const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &made, observations)) {
         .fault => |f| return .{ .fault = f },
         .body => |x| x,
     };

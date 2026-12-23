@@ -1,0 +1,30 @@
+//! A program receives the grants it requests through `#[blaze_entry::main]`.
+
+use core::time::Duration;
+
+use blaze_runtime::Cx;
+use blaze_clock::Clock;
+use blaze_entry::{entry::{Error, Exit, Status}};
+
+/// A `main` whose roots are a context and the one grant it uses, a clock (D104: a whole `Io`
+/// cannot be asked for).
+mod program {
+    use super::{Clock, Cx, Duration, Error};
+
+    #[blaze_entry::main]
+    pub fn main(cx: &Cx, clock: Clock) -> Result<(), Error> {
+        let before = clock.now();
+        clock.sleep(cx, Duration::from_millis(1))?;
+        match clock.now().since(before) {
+            Some(_) => Ok(()),
+            None => Err(Error::new("the clock went back")),
+        }
+    }
+}
+
+/// The process's `main` that `#[blaze_entry::main]` made runs the function on the native world and
+/// ends as it returned.
+#[test]
+fn main_is_handed_its_roots_by_type() {
+    assert_eq!(program::main(), Exit(Status::OK));
+}

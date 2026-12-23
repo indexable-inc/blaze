@@ -1,0 +1,151 @@
+#[test]
+fn two_roots_share_a_nested_file_across_crashes() {
+    let io = blaze_runtime::io::Io::sim(17);
+    let cx = io.cx(core::time::Duration::from_secs(60), 8 << 20).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &super::path("data").unwrap()).unwrap();
+    let folder = super::path("images").unwrap();
+    let (file, top) = super::with_store(&cx, &parent, &folder, |store| {
+        let file = store.put(b"shared")?;
+        assert_eq!(file, store.put(b"shared")?);
+        let sub = store.tree(&[super::Entry { name: "one", child: file }])?;
+        let top = store.tree(&[
+            super::Entry { name: "dir", child: sub },
+            super::Entry { name: "two", child: file },
+        ])?;
+        assert!(store.tree(&[super::Entry { name: "a/b", child: file }]).is_err());
+        assert!(store.tree(&[
+            super::Entry { name: "a", child: file },
+            super::Entry { name: "a", child: sub },
+        ]).is_err());
+        store.pin("current", top)?;
+        store.pin("saved", file)?;
+        store.put(b"unused")?;
+        Ok((file, top))
+    }).unwrap();
+    assert!(io.crash());
+    super::with_store(&cx, &parent, &folder, |store| {
+        assert_eq!(store.root("current")?, Some(top));
+        let mut bytes = cx.bytes();
+        let stored = store.get(&top, &mut bytes)?;
+        let super::Value::Tree(tree) = stored else { return Err(super::Error::Corrupt) };
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree.entry(0, &mut [0; 16])?.name, "dir");
+        assert_eq!(tree.child("two")?, Some(file));
+        assert_eq!(tree.child("missing")?, None);
+        assert_eq!(store.collect()?, 1);
+        store.unpin("current")?;
+        assert_eq!(store.collect()?, 2);
+        assert!(store.pin("current", top).is_err());
+        Ok(())
+    }).unwrap();
+    assert!(io.crash());
+    super::with_store(&cx, &parent, &folder, |store| {
+        assert_eq!(store.root("current")?, None);
+        assert_eq!(store.root("saved")?, Some(file));
+        let mut buf = cx.bytes();
+        let stored = store.get(&file, &mut buf)?;
+        let super::Value::File(data) = stored else { return Err(super::Error::Corrupt) };
+        assert_eq!(data, b"shared");
+        store.unpin("saved")?;
+        assert_eq!(store.collect()?, 1);
+        assert_eq!(store.collect()?, 0);
+        Ok(())
+    }).unwrap();
+}
+
+// Mirror Dir::publish_new_synced and Dir::publish_synced at the Effect
+// boundary. every_cut includes partial temporary files, lost directory
+// updates and a crash after publication but before acknowledgement.
+#[test]
+fn every_write_leaves_a_whole_object_and_a_whole_root() {
+    let mut sim = blaze_core::sim::Sim::new(7, blaze_core::sim::Faults::default());
+    let name = |s: &str| blaze_core::FileName::new(s).unwrap();
+    let data = b"\x00payload";
+    let old = blaze_blake3::hash(b"\x00old");
+    let new = blaze_blake3::hash(data);
+    sim.change(&name("root"), &old);
+    let sweep = blaze_core::sim::every_cut(
+        &mut sim,
+        blaze_core::sim::Sweep { cap: 65536, recovery_seed: 9 },
+        |steps| {
+            assert!(matches!(steps.step("create temporary", blaze_core::Effect::Truncate {
+                file: name("tmp"), len: 0, tag: blaze_core::Tag(10),
+            })?, blaze_core::Done::Truncated));
+            assert!(matches!(steps.step("write value", blaze_core::Effect::Append {
+                file: name("tmp"), bytes: data.to_vec(), tag: blaze_core::Tag(1),
+            })?, blaze_core::Done::Appended));
+            assert!(matches!(steps.step("flush value", blaze_core::Effect::SyncExisting {
+                file: name("tmp"), tag: blaze_core::Tag(2),
+            })?, blaze_core::Done::Synced));
+            assert!(matches!(steps.step("link", blaze_core::Effect::Link {
+                from: name("tmp"), to: name("object"), tag: blaze_core::Tag(3),
+            })?, blaze_core::Done::Linked));
+            assert!(matches!(steps.step("unlink temporary", blaze_core::Effect::Remove {
+                file: name("tmp"), tag: blaze_core::Tag(4),
+            })?, blaze_core::Done::Removed));
+            assert!(matches!(steps.step("sync object name", blaze_core::Effect::SyncDir {
+                dir: blaze_core::DirName::Root, tag: blaze_core::Tag(5),
+            })?, blaze_core::Done::Synced));
+            assert!(matches!(steps.step("create next root", blaze_core::Effect::Truncate {
+                file: name("next"), len: 0, tag: blaze_core::Tag(11),
+            })?, blaze_core::Done::Truncated));
+            assert!(matches!(steps.step("write root", blaze_core::Effect::Append {
+                file: name("next"), bytes: new.to_vec(), tag: blaze_core::Tag(6),
+            })?, blaze_core::Done::Appended));
+            assert!(matches!(steps.step("flush root", blaze_core::Effect::SyncExisting {
+                file: name("next"), tag: blaze_core::Tag(7),
+            })?, blaze_core::Done::Synced));
+            assert!(matches!(steps.step("replace root", blaze_core::Effect::Rename {
+                from: name("next"), to: name("root"), tag: blaze_core::Tag(8),
+            })?, blaze_core::Done::Renamed));
+            Ok(())
+        },
+        |fresh, point| {
+            let present = fresh.exists(&name("object"));
+            let root = fresh.contents(&name("root"));
+            if present && fresh.contents(&name("object")).as_slice() != data {
+                return Err("partial object");
+            }
+            if root.as_slice() != old && root.as_slice() != new {
+                return Err("partial root");
+            }
+            if !present && (point.after >= 6 || root.as_slice() == new) {
+                return Err("lost object");
+            }
+            if point.after >= 10 && root.as_slice() != new {
+                return Err("lost root");
+            }
+            Ok(())
+        },
+    ).unwrap();
+    assert_eq!(sweep.moments, 11);
+    assert!(sweep.failures().is_empty());
+}
+
+#[test]
+fn forget_rewrites_shared_history_and_backup_then_survives_restart() {
+    let io = blaze_runtime::io::Io::sim(97);
+    let cx = io.cx(core::time::Duration::MAX, 8 << 20).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &super::path("data").unwrap()).unwrap();
+    let folder = super::path("copies").unwrap();
+    let (secret, safe) = super::with_store(&cx, &parent, &folder, |store| {
+        let secret = store.put(b"private")?;
+        let safe = store.put(b"removed")?;
+        let old = store.tree(&[super::Entry { name: "data", child: secret }])?;
+        let head = store.tree(&[super::Entry { name: "parent", child: old }])?;
+        store.pin("main", head)?;
+        store.pin("backup", old)?;
+        store.pin("cache", secret)?;
+        let proof = store.forget(secret, b"removed")?;
+        assert_eq!(proof.rewritten, 3);
+        assert_eq!(proof.removed, 3);
+        Ok((secret, safe))
+    }).unwrap();
+    assert!(io.crash());
+    super::with_store(&cx, &parent, &folder, |store| {
+        assert_eq!(store.root("cache")?, Some(safe));
+        assert_eq!(store.forget(secret, b"removed")?.rewritten, 0);
+        assert!(store.get(&secret, &mut cx.bytes()).is_err());
+        Ok(())
+    }).unwrap();
+}

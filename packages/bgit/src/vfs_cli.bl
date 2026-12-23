@@ -1623,7 +1623,7 @@ fn transaction_preserves_base_index_and_excludes_other_writers() {
 
     let root = std::env::temp_dir().join(format!("bgit-tx-index-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    defer { fs::remove_dir_all(&root).unwrap(); }
+    let _removed = crate::removed::Removed(root.clone());
     let erased = Erased::new(Global);
     let run = |args: &[&str]| crate::run_bgit_in_process(args, &root, false, erased.handle());
     fs::write(root.join("input"), b"content").unwrap();

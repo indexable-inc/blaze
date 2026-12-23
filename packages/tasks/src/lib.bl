@@ -1,16 +1,20 @@
-//! Hosted tasks for applications that own detached futures and Unix streams.
+//! Hosted tasks and Unix streams. Enter with [runtime::Runtime::enter].
+//! [scope::all] collects results in spawn order and [scope::first] drains
+//! siblings after a winner. [scope::wait] reports cancellation before polling.
 //!
-//! Enter with [runtime::Runtime::block_on]. Workers and [task::spawn_blocking]
-//! inherit that runtime. Dropping a [task::JoinHandle] detaches its task. Use
-//! [task::JoinHandle::abort_on_drop] for a pump that must stop with its owner.
-//! Cancellation takes effect between polls. A running blocking closure needs
-//! its own stop condition and can outlive the runtime.
+//! [task::call] starts a closure owned by the runtime. Dropping its result
+//! handle leaves the runtime responsible for draining it. [task::race] and
+//! [task::JoinHandle::abort_on_drop] limit work to a shorter lifetime.
+//! A blocking host job already running needs its own stop condition.
 //!
-//! This adapter uses std threads, allocation and the monotonic host clock.
-//! Drive protocol state directly with injected readers and writers in simulations.
-//! [Turn::select] drops its losing operation. Pin an incomplete frame read
-//! outside the loop and select on a borrow so header bytes survive other events.
+//! Readiness adapters use std allocation and the host clock. [Turn::select]
+//! drops its losing operation. To retain progress on a partial frame, give
+//! the read its own task and select on a borrow of its handle.
 #![forbid(unsafe_code)]
+
+#[path = "future.rs"]
+mod future;
+pub mod scope;
 
 #[cfg(test)]
 mod tests {
@@ -47,10 +51,10 @@ pub struct Turn {
 
 impl Turn {
     /// Drops the losing future. Pass a pinned borrow to retain partial progress.
-    pub async fn select<A: Future, B: Future>(&mut self, a: A, b: B) -> Winner<A::Output, B::Output> {
-        let mut a = core::pin::pin!(a);
-        let mut b = core::pin::pin!(b);
-        poll_fn(|cx| {
+    pub fn select<A: Future, B: Future>(&mut self, a: A, b: B) -> impl Future<Output = Winner<A::Output, B::Output>> {
+        let mut a = Box::pin(a);
+        let mut b = Box::pin(b);
+        poll_fn(move |cx| {
             if self.second {
                 if let Poll::Ready(value) = b.as_mut().poll(cx) {
                     self.second = false;
@@ -67,23 +71,7 @@ impl Turn {
                 }
             }
             Poll::Pending
-        }).await
-    }
-}
-
-/// Drive both operations, dropping the other immediately on error.
-pub async fn try_join<A, B, E>(
-    a: impl Future<Output = Result<A, E>>,
-    b: impl Future<Output = Result<B, E>>,
-) -> Result<(A, B), E> {
-    let mut a = core::pin::pin!(a);
-    let mut b = core::pin::pin!(b);
-    match Turn::default().select(a.as_mut(), b.as_mut()).await {
-        First(x) => Ok((x?, b.await?)),
-        Second(y) => {
-            let y = y?;
-            Ok((a.await?, y))
-        }
+        })
     }
 }
 

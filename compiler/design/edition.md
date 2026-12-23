@@ -6,8 +6,8 @@ See `compiler/src/rust/extensions.md`.
 
 The edition is the language part of [the goal](/packages/site-web/philosophy/philosophy.md#the-goal). It drops what a program
 only repeats, and it keeps ownership, effects and ranges as facts that the checker and the optimizer
-can use. The cost is spelling that models have not read: they know Rust, so each change here must save
-more tokens than its wrong guesses cost.
+can use. That today's models have read much Rust is no reason to keep a form. A wrong guess is an error with a fix
+that rewrites it, so it costs one edit once.
 
 ## Design criteria
 

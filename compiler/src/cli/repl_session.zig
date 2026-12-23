@@ -89,7 +89,7 @@ pub fn advice(err: anyerror) ?S {
         error.InvalidProjectCall, error.UnsupportedProjectCall => "the calls are project.check(), project.build(\"BINARY\"), project.test(\"FILTER\") and project.sig(\"PATH\"), alone in their cell",
         error.InvalidProjectArgument => "a call of project takes at most one string literal, which does not start with -",
         error.ExpectedSignaturePath => "write project.sig(\"PATH\")",
-        error.ExpectedProjectQuery, error.UnsupportedProjectQuery => "only .where(...), .sort(...) and .take(...) can follow a call of project",
+        error.ExpectedProjectQuery, error.UnsupportedProjectQuery => "use .where(...), .sort(...) or .take(...) after a project call, optionally ending in .count() or .explain()",
         error.SessionTooLarge, error.CellTooLarge => "the session and the cell may have 64 MiB together",
         error.CellOutputTooLarge => "the cell printed more than 64 MiB",
         else => null,
@@ -112,8 +112,8 @@ test "repl snapshots exclude effects and mixed cells" {
     try t.expect(try declaration(a, "fn f() {} f();") == null);
     try t.expectError(error.InvalidSession, restore(a, try append(a, "", "let x = 1; run();")));
     try t.expectError(error.CannotReplayLet, declaration(a, "let r = { run(); 1 };"));
-    for ([_]S{ "use std::fmt;", "#[derive(Clone)]\nstruct P { x: i32 }", "impl P { fn x(self) -> i32 { self.x } }" }) |kept| try t.expectEqualStrings(kept, (try declaration(a, kept)).?);
-    for ([_]S{ "use std::fmt; f()", "#[allow(unused)] { 1 }", "#[derive(Clone)] struct P; f()" }) |ran| try t.expectEqual(null, try declaration(a, ran));
+    for ([_]S{ "use std::fmt;", "#[derive(Clone)]\ntype P(x: i32)", "impl P { fn x(self) -> i32 { self.x } }" }) |kept| try t.expectEqualStrings(kept, (try declaration(a, kept)).?);
+    for ([_]S{ "use std::fmt; f()", "#[allow(unused)] { 1 }", "#[derive(Clone)] type P() f()" }) |ran| try t.expectEqual(null, try declaration(a, ran));
     try t.expectError(error.BrokenReplItem, declaration(a, "impl P { fn x(&self) -> i32 { self.x } }"));
     try t.expectError(error.BrokenReplItem, declaration(a, "fn f( {}"));
     try t.expectError(error.InvalidSession, restore(a, "4\nf();"));

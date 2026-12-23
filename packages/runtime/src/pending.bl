@@ -1,6 +1,6 @@
 //! An op in flight (packages/runtime/std.md, "Tasks and waiting"): [`Pending`], what
-//! [`crate::fs::File::read_into`], [`crate::fs::File::write_from`],
-//! [`crate::net::Conn::read_into`] and [`crate::net::Conn::write_from`] return. The op is
+//! [`blaze_file_system::File::read_into`], [`blaze_file_system::File::write_from`],
+//! [`blaze_net::Conn::read_into`] and [`blaze_net::Conn::write_from`] return. The op is
 //! handed to the driver when the call returns; [`Pending::wait`] waits for its outcome and
 //! [`Pending::cancel`] gives it up, waiting for its end until a deadline its caller names. Both consume it, and both end only once the driver is done
 //! with the op, so nothing it does (a write landing, bytes read) happens after they return.
@@ -27,12 +27,13 @@ use core::{fmt, marker::PhantomData};
 use blaze_core::{Done, Effect, Tag, wait::Deadline};
 use blaze_own::Vec;
 
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::Cx,
     io::{Ends, Io},
     trace::RecordKind,
-    unfinished::Unfinished,
 };
 
 /// How a [`Pending`] turns its driver completion into its caller's outcome, inline with zero
@@ -86,7 +87,7 @@ impl Drop for Settle {
 /// `effect` handed to the driver now, its outcome made inline by `finish` once it ends
 /// (zero heap allocation).
 #[track_caller]
-pub(crate) fn start<'buf, C: Complete<'buf>>(
+pub fn start<'buf, C: Complete<'buf>>(
     io: &Io,
     span: &'static str,
     into: &'buf mut [u8],
@@ -107,7 +108,7 @@ pub(crate) fn start<'buf, C: Complete<'buf>>(
 /// to the driver, and waiting for it or cancelling it gives `finish`'s outcome at once
 /// (zero heap allocation).
 #[track_caller]
-pub(crate) fn refused<'buf, C: Complete<'buf>>(io: &Io, span: &'static str, finish: C) -> Pending<'buf, C> {
+pub fn refused<'buf, C: Complete<'buf>>(io: &Io, span: &'static str, finish: C) -> Pending<'buf, C> {
     Pending {
         into: &mut [],
         from: PhantomData,
@@ -126,7 +127,7 @@ impl<'buf, C: Complete<'buf>> Pending<'buf, C> {
         let Pending { into, from: _, finish, mut settle, unfinished } = self;
         unfinished.finished();
         let done = match settle.tag {
-            Some(tag) => cx.wait(&settle.io, tag, Ends::Once),
+            Some(tag) => settle.io.wait(cx, tag, Ends::Once),
             // Refused before it started: its outcome is made already and reads no completion.
             None => Err(Stopped::Cancelled { span: settle.span }),
         };
@@ -333,17 +334,13 @@ impl<'f, 'buf, C: Complete<'buf>> WaitSet<'f, 'buf, C> {
     }
 
     /// How many operations remain in this set.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn len(&self) -> usize {
         self.slots.len()
     }
 
     /// Whether no operations remain in this set.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }

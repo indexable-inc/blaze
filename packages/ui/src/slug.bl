@@ -1,4 +1,4 @@
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` port of `den`'s Slug
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]` port of `den`'s Slug
 //! GPU quadratic Bézier outline font engine + zero-copy `BZG1` font table unpacker.
 //!
 //! Algorithm: Eric Lengyel, "GPU-Centered Font Rendering Directly from Glyph Outlines",
@@ -208,6 +208,7 @@ pub struct PathBuilder<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for PathBuilder<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         let cx = storage.handle();
@@ -305,6 +306,7 @@ pub struct Outline<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for Outline<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {
@@ -557,6 +559,7 @@ pub struct SlugFontTable<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for SlugFontTable<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {

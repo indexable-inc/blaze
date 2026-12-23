@@ -10,8 +10,6 @@
 //! - A [`Fingerprint`] is the 128 bits of a result kept for early cutoff.
 
 // `min_specialization`: implementing `blaze_hash::PlainKey`, a specialization trait, needs it.
-#![feature(allocator_api, allocator_ext, min_specialization, portable_simd, register_tool)]
-#![register_tool(blaze)]
 #![deny(unsafe_code)]
 
 use core::{alloc::Allocator, fmt, hash, marker::PhantomData, num::NonZeroUsize};
@@ -39,7 +37,6 @@ pub mod crc32c;
 /// [`ContentId::of_array`] and [`ContentId::of_each`]: many IDs into the caller's slots.
 mod each;
 pub mod extent;
-#[cfg(feature = "rng")]
 pub mod fuse;
 pub mod git_oid;
 /// [`key::KeyWriter`] and [`key::KeyPart`]: the one way new code feeds a key digest.
@@ -47,20 +44,15 @@ pub mod key;
 pub mod keyed;
 pub mod lthash;
 pub use lthash::{LtHash16, LtHashMap, LtHashSet};
-#[cfg(feature = "radix")]
 mod many;
-#[cfg(feature = "radix")]
 pub use many::ManyScratch;
 pub mod names;
 pub mod producer;
-#[cfg(feature = "radix")]
 pub use blaze_radix as radix;
-#[cfg(feature = "rng")]
 pub use blaze_rng as rng;
 mod std_hash;
 // blaze-data's forms of the IDs (`ToValue`, `FromValue`): one byte string each, the IDs' only
 // persisted form.
-#[cfg(feature = "data")]
 mod data;
 
 /// Borrow a fixed-width prefix and its remainder without copying or advancing on short input.
@@ -115,7 +107,6 @@ impl ContentId {
     ///
     /// Requires exactly one output slot per input. A mismatch leaves both buffers
     /// untouched. A warm call with sufficient scratch allocates nothing.
-    #[cfg(feature = "radix")]
     pub fn of_many_into<A: Allocator + Clone>(
         domain: &'static str,
         inputs: &[&[u8]],
@@ -235,7 +226,7 @@ fn home(name: &str) -> usize {
 }
 
 /// [`b3::context_key`]`(domain)`, memoized while there is space in its probe window.
-#[blaze::pure(
+#[blaze::limit(block, io, suspend, positions, state,
     trusted = "DOMAIN_KEYS memoizes b3::context_key of the domain's text: a slot once set never changes, and a lookup compares the text, so the key is the text's whatever the table holds"
 )]
 fn context_key(domain: &'static str) -> ContextKey {
@@ -327,26 +318,18 @@ impl Hasher {
 // meter's own wrapping u64 arithmetic, and skip the walk without a meter.
 #[inline]
 fn hashed_many(inputs: &[&[u8]]) {
-    #[cfg(feature = "meter")]
     {
         let bytes = inputs.iter().fold(0u64, |n, input| n.wrapping_add(input.len().widen_to::<u64>()));
         blaze_meter::add(blaze_meter::Count::Hashed, bytes);
         blaze_meter::add(blaze_meter::Count::Digests, inputs.len().widen_to::<u64>());
     }
-    #[cfg(not(feature = "meter"))]
-    let _ = inputs;
 }
 
 /// The thread's meter (D169): `bytes` fed to BLAKE3 and `digests` made. Two thread-local adds.
 #[inline(always)]
 fn hashed(bytes: usize, digests: usize) {
-    #[cfg(feature = "meter")]
-    {
-        blaze_meter::add(blaze_meter::Count::Hashed, bytes.widen_to::<u64>());
-        blaze_meter::add(blaze_meter::Count::Digests, digests.widen_to::<u64>());
-    }
-    #[cfg(not(feature = "meter"))]
-    let _ = (bytes, digests);
+    blaze_meter::add(blaze_meter::Count::Hashed, bytes.widen_to::<u64>());
+    blaze_meter::add(blaze_meter::Count::Digests, digests.widen_to::<u64>());
 }
 
 /// 128 bits that stand for a result's value: a rerun that produces the same fingerprint stops

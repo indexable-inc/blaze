@@ -25,7 +25,6 @@
 //! reached them (`git log --diff-filter=D -- crates/blaze-resolve` finds the commit; the tree
 //! before it holds them).
 
-#![feature(allocator_api)]
 // The lock reader regression walks the host workspace in test builds.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -39,7 +38,6 @@ pub mod lock;
 mod lock_ban_tests;
 pub mod names;
 // The root manifest's pinned native inputs and their pin files.
-#[cfg(feature = "native")]
 pub mod native;
 // cargo's `build.rustflags` rule: the `--cfg`s a unit's cfg takes.
 pub mod rustflags;

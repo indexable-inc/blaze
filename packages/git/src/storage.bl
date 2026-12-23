@@ -5,7 +5,7 @@
 //! client, `infect`/`disinfect`) talks ONLY to [`ObjectStore`] and [`RefStore`], so the engine can
 //! run over `.bgit` mmap slabs, legacy `.git`, in-memory `MemStore`, `Sim`, or any custom backend.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::{alloc::Allocator, cmp::Ordering};
 
@@ -289,7 +289,7 @@ pub fn encode_tree<'a>(
 ) -> Result<(), GitError> {
     out.clear();
     with alloc = alloc {
-        write_tree(entries, |bytes| out.try_extend_from_slice(bytes)
+        write_tree(entries, crate::valid_git_entry, |bytes| out.try_extend_from_slice(bytes)
             .map_err(|why| GitError::allocation(GitFile::Worktree, out.len(), why)))?;
     }
     Ok(())
@@ -299,13 +299,24 @@ pub fn encode_tree_into(entries: &[TreeBuildEntry<'_>], out: &mut CapVec<u8>) ->
     using alloc: Alloc<'_>
 {
     out.clear();
-    write_tree(entries, |bytes| {
+    write_tree(entries, crate::valid_git_entry, |bytes| {
         with alloc = alloc { out.try_extend_from_slice(bytes) }
             .map_err(|why| GitError::allocation(GitFile::Worktree, out.len(), why))
     })
 }
 
-fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8]) -> Result<(), GitError>) -> Result<(), GitError>
+/// Encode an object without imposing the checkout host's path restrictions.
+pub fn encode_raw_tree(entries: &[TreeBuildEntry<'_>], out: &mut CapVec<u8>) -> Result<(), GitError>
+    using alloc: Alloc<'_>
+{
+    out.clear();
+    write_tree(entries, crate::object_entry, |bytes| {
+        with alloc = alloc { out.try_extend_from_slice(bytes) }
+            .map_err(|why| GitError::allocation(GitFile::Worktree, out.len(), why))
+    })
+}
+
+fn write_tree(entries: &[TreeBuildEntry<'_>], valid: impl Fn(&[u8], u32) -> bool, mut write: impl FnMut(&[u8]) -> Result<(), GitError>) -> Result<(), GitError>
     using alloc: Alloc<'_>
 {
     if entries.len() > crate::index32(crate::Limits::SHIPPED.most_worktree_entries) {
@@ -318,20 +329,21 @@ fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8]) -> Re
         file: GitFile::Worktree, at: crate::offset(i), kind: ErrorKind::Malformed,
     };
     for (i, entry) in entries.iter().enumerate() {
-        if !crate::valid_git_entry(entry.name, entry.mode) || entry.oid == ZERO_OID
+        if !valid(entry.name, entry.mode) || entry.oid == ZERO_OID
             || !matches!(entry.mode, 0o040000 | 0o100644 | 0o100755 | 0o120000 | 0o160000)
         {
             return Err(bad(i));
         }
         // Six mode digits (five for directories), space, name, NUL, raw OID.
         let overhead = if entry.mode == 0o040000 { 27 } else { 28 };
-        remaining = remaining.checked_sub(entry.name.len() + overhead).ok_or(GitError {
+        remaining = remaining.checked_sub(overhead).and_then(|n| n.checked_sub(entry.name.len())).ok_or(GitError {
             file: GitFile::Worktree, at: crate::offset(i), kind: ErrorKind::BudgetExceeded,
         })?;
         order.push((i, entry));
     }
     // A file and a directory of the same name need not be adjacent in Git tree order.
-    order.sort_unstable_by(|a, b| a.1.name.cmp(b.1.name));
+    let allocation = |why| GitError::allocation(GitFile::Worktree, entries.len(), why);
+    blaze_sort::sort_stable_by_in(alloc, &mut order, |a, b| a.1.name < b.1.name).map_err(allocation)?;
     for pair in order.windows(2) {
         if let [a, b] = pair {
             if a.1.name == b.1.name {
@@ -339,9 +351,9 @@ fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8]) -> Re
             }
         }
     }
-    order.sort_unstable_by(|&(_, ea), &(_, eb)| {
-        git_tree_name_cmp(ea.name, ea.mode == 0o040000, eb.name, eb.mode == 0o040000)
-    });
+    blaze_sort::sort_stable_by_in(alloc, &mut order, |&(_, ea), &(_, eb)| {
+        git_tree_name_cmp(ea.name, ea.mode == 0o040000, eb.name, eb.mode == 0o040000).is_lt()
+    }).map_err(allocation)?;
     for &(idx, e) in order.iter() {
         write(match e.mode {
             0o040000 => b"40000",

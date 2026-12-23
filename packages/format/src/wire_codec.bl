@@ -27,7 +27,7 @@
 //! or scratch buffers and verify the BLAKE3 integrity digest ONCE on decode; on any failure,
 //! output buffers are cleared so unverified bytes are never returned.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![blaze::wire_codec_impl]
 #![forbid(unsafe_code)]
@@ -2342,7 +2342,7 @@ mod tests {
         usize_to_u64,
     };
     use blaze_format_core::declared::{Fields, Reflected, assert_declared};
-    use crate::test_writer::TestHeap;
+    use blaze_format_core::test_writer::TestHeap;
     use crate::{Part, Record, SchemaHash, Slice, Writer, WriterOpts, must_ok, open, schema_of};
 
     fn heap() -> Alloc<'static> {

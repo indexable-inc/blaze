@@ -37,8 +37,6 @@ pub const Project = struct {
         const name = try path.join(a, &.{ root, "project.bl" });
         const bytes = try cwd().readFileAlloc(c.io, name, a, .limited(4 << 20));
         const text = try file.parse(a, bytes, &c.clash);
-        const edition = editions.manifest(text.edition) orelse return error.InvalidEdition;
-        if (!edition.isBlaze()) return error.InvalidEdition;
         return .{ .file = text, .members = try discover.members(a, c.io, root, text.name, &c.clash) };
     }
 
@@ -75,13 +73,46 @@ pub fn locate(a: A, c: *graph.Cache, dir: S) !?Location {
     while (true) {
         if (try exists(c.io, try path.join(a, &.{ here, "project.bl" }))) return .{ .root = here, .dir = abs };
         // As in `discover.members`: what the project does not have is not of it.
-        if (eq(path.basename(here), "vendor") or try discover.workspace(a, c.io, here)) return null;
+        if (!discover.searched(path.basename(here)) or try discover.workspace(a, c.io, here)) return null;
         here = path.dirname(here) orelse return null;
     }
 }
 
+/// The ending of a file says the language. `older` in project.bl is for code that has not moved yet.
+fn editionOf(older: ?m.Edition, source: S) m.Edition {
+    return older orelse if (std.mem.endsWith(u8, source, ".rs")) .rust2024 else .blaze2027;
+}
+
+pub const Written = struct {
+    dir: S,
+    older: ?m.Edition = null,
+
+    pub fn edition(w: Written, source: S) m.Edition {
+        return editionOf(w.older, source);
+    }
+};
+
+/// The packages that lie in `dir` or below it, for a tool that reads their files. Null when `dir` is of no project.
+pub fn packagesIn(a: A, c: *graph.Cache, dir: S) !?[]const Written {
+    const l = try locate(a, c, dir) orelse return null;
+    const project = try Project.open(a, c, l.root);
+    var out: std.ArrayList(Written) = .empty;
+    for (project.members) |member| if (@import("workspace.zig").within(l.dir, member.dir)) {
+        const older = for (project.file.older) |x| {
+            if (member.called(x.package)) break x.edition;
+        } else null;
+        try out.append(a, .{ .dir = member.dir, .older = older });
+    };
+    return out.items;
+}
+
 const Candidate = union(enum) { member: Member, outside: file.Use };
 const Visible = std.StringArrayHashMapUnmanaged(Candidate);
+
+pub fn reserved(name: S) bool {
+    for ([_]S{ "std", "core", "alloc", "proc_macro", "test" }) |taken| if (eq(name, taken)) return true;
+    return false;
+}
 
 /// First segments available to every member, including its own library.
 fn visiblePackages(a: A, project: Project, why: *S) !Visible {
@@ -95,22 +126,44 @@ fn visiblePackages(a: A, project: Project, why: *S) !Visible {
         }
         try out.put(a, key, .{ .outside = use });
     }
-    next: for (project.members) |member| if (member.lib != null) {
+    for (project.members) |member| if (member.lib != null) {
         // Rust's own crates and those from outside keep their names. The whole name still works.
         const key = try units.normalized(a, member.short);
-        for ([_]S{ "std", "core", "alloc", "proc_macro", "test" }) |taken| if (eq(key, taken)) continue :next;
+        if (reserved(key)) continue;
         const slot = try out.getOrPut(a, key);
         if (!slot.found_existing) slot.value_ptr.* = .{ .member = member };
     };
     return out;
 }
 
-const Provider = struct {
+/// The package in `dir` of a project, for a program outside it that has a path to it. Null when no project has it.
+pub fn fromOutside(c: *graph.Cache, dir: S) anyerror!?m.Package {
+    const l = try locate(c.a, c, dir) orelse return null;
+    const slot = try c.projects.getOrPut(c.a, l.root);
+    if (!slot.found_existing) {
+        const p = try c.a.create(Provider);
+        p.* = Provider.init(c.a, c, l.root) catch |err| {
+            _ = c.projects.remove(l.root);
+            return err;
+        };
+        slot.value_ptr.* = p;
+        var opts = c.options;
+        // These are of the package that the command is about.
+        opts.features = &.{};
+        opts.all_features = false;
+        try p.start(&.{}, opts);
+    }
+    const p = slot.value_ptr.*;
+    return try p.package(p.by_dir.get(l.dir) orelse return null, false);
+}
+
+pub const Provider = struct {
     a: A,
     c: *graph.Cache,
     project: Project,
     visible: Visible,
     by_dir: std.StringHashMapUnmanaged(Member) = .empty,
+    older: std.StringHashMapUnmanaged(m.Edition) = .empty,
     facts: std.StringHashMapUnmanaged(facts.Package) = .empty,
     /// By folder: the features that this build turns on. Every program of a project gets the same package.
     on: std.StringHashMapUnmanaged(Names) = .empty,
@@ -118,11 +171,15 @@ const Provider = struct {
     github_dirs: std.StringHashMapUnmanaged(S) = .empty,
     vendor: Vendor,
 
+    /// "PACKAGE -> PACKAGE" and the first place that names it.
+    named: std.StringHashMapUnmanaged(references.Place) = .empty,
+
     const Names = std.StringArrayHashMapUnmanaged(void);
 
     fn init(a: A, c: *graph.Cache, root: S) !Provider {
         const project = try Project.open(a, c, root);
         var p: Provider = .{ .a = a, .c = c, .project = project, .visible = try visiblePackages(a, project, &c.clash), .vendor = try Vendor.init(a, c, root) };
+        for (project.file.older) |x| if (project.find(x.package)) |member| try p.older.put(a, member.dir, x.edition);
         for (project.members) |member| {
             try p.by_dir.put(a, member.dir, member);
             if (member.facts) if (try facts.read(a, c.io, member.dir, &c.clash)) |known| {
@@ -187,12 +244,8 @@ const Provider = struct {
         }
     }
 
-    fn edition(p: *const Provider, member: Member, source: S) !m.Edition {
-        const name = p.factsOf(member).edition orelse if (std.mem.endsWith(u8, source, ".rs")) "2024" else p.project.file.edition;
-        return editions.manifest(name) orelse {
-            p.c.clash = try std.fmt.allocPrint(p.a, "{s} has the unknown edition {s}", .{ member.dir, name });
-            return error.InvalidEdition;
-        };
+    fn edition(p: *const Provider, member: Member, source: S) m.Edition {
+        return editionOf(p.older.get(member.dir), source);
     }
 
     fn dependency(p: *Provider, name: S, candidate: Candidate) !m.Dep {
@@ -203,6 +256,9 @@ const Provider = struct {
                 if (std.mem.startsWith(u8, use.version, "github:")) {
                     const dir = try p.vendor.github(use.name, use.version);
                     try p.github_dirs.put(p.a, dir, use.version);
+                    dep.path = dir;
+                } else if (std.mem.cutPrefix(u8, use.version, "path:")) |dir| {
+                    dep.package = (try p.c.local(dir)).name;
                     dep.path = dir;
                 } else dep.req = try std.mem.concat(p.a, u8, &.{ "=", use.version });
                 return dep;
@@ -221,12 +277,13 @@ const Provider = struct {
             const flags = try std.mem.concat(a, S, &.{ try cfg.flags(triple, side), enabled, if (kind == .dev) &.{"test"} else &.{} });
             result.* = try references.of(a, p.c.io, member.dir, files, flags);
         }
-        for (results, triples, 0..) |result, triple, i| for (result.names.keys()) |name| {
+        for (results, triples, 0..) |result, triple, i| for (result.names.keys(), result.names.values()) |name, place| {
             const other = two and results[1 - i].names.contains(name);
             if (other and i == 1) continue;
             const candidate = p.visible.get(name) orelse continue;
             if (candidate == .member and eq(candidate.member.dir, member.dir)) continue;
             var dep = try p.dependency(name, candidate);
+            if (candidate == .member) _ = try p.named.getOrPutValue(a, try std.fmt.allocPrint(a, "{s} -> {s}", .{ member.name, candidate.member.name }), place);
             dep.kind = kind;
             if (two and !other) dep.target = triple;
             for (before) |x| {
@@ -247,7 +304,7 @@ const Provider = struct {
             .tests = root and p.opts.testing,
         }));
         if (targets.len == 0) return error.MissingLibraryTarget;
-        const package_edition = try p.edition(member, member.lib orelse member.main orelse targets[targets.len - 1].path);
+        const package_edition = p.edition(member, member.lib orelse member.main orelse targets[targets.len - 1].path);
         try @import("no_script.zig").check(p.c, member.dir, package_edition, targets);
         var features: std.ArrayList(m.Feature) = .empty;
         var enabled: std.ArrayList(S) = .empty;
@@ -262,7 +319,7 @@ const Provider = struct {
         var tested: std.ArrayList(S) = .empty;
         var deps: std.ArrayList(m.Dep) = .empty;
         for (targets) |*t| {
-            t.edition = try p.edition(member, t.path);
+            t.edition = p.edition(member, t.path);
             if (t.kind == .build) {
                 _ = try p.depend(member, &deps, &.{t.path}, enabled.items, .build, &.{});
                 continue;
@@ -281,16 +338,44 @@ const Provider = struct {
         var out: m.Package = .{
             .dir = member.dir,
             .name = member.name,
-            .alias = if (eq(member.short, member.name)) null else member.short,
+            .alias = if (eq(member.short, member.name) or !p.isShort(member)) null else member.short,
             .version = "0.0.0",
             .resolver = 3,
             .edition = package_edition,
+            .limit = known.limit,
             .targets = targets,
             .deps = deps.items,
             .features = features.items,
         };
-        out.env = try @import("build_inputs.zig").environment(a, out, .{ .path = &.{}, .fields = if (known.summary) |text| try a.dupe(@import("toml.zig").Field, &.{.{ .key = "description", .value = text, .quoted = true }}) else &.{} });
+        const said = p.project.file;
+        const Field = @import("toml.zig").Field;
+        out.env = try @import("build_inputs.zig").environment(a, out, .{ .path = &.{}, .fields = try a.dupe(Field, &.{
+            .{ .key = "description", .value = known.summary orelse "", .quoted = true },
+            .{ .key = "license", .value = said.license, .quoted = true },
+            .{ .key = "repository", .value = said.repository, .quoted = true },
+            .{ .key = "authors", .array = said.authors },
+        }) });
         return out;
+    }
+
+    /// Whether the short name of `member` means it, and not a crate from outside.
+    fn isShort(p: *Provider, member: Member) bool {
+        const found = p.visible.get(units.normalized(p.a, member.short) catch return false) orelse return false;
+        return found == .member and eq(found.member.dir, member.dir);
+    }
+
+    /// The cycle "a -> b -> a", then where each names the next.
+    fn places(p: *Provider, cycle: S) !S {
+        var out: std.Io.Writer.Allocating = .init(p.a);
+        const w = &out.writer;
+        w.writeAll(cycle) catch return error.OutOfMemory;
+        var names = std.mem.splitSequence(u8, cycle, " -> ");
+        var from = names.first();
+        while (names.next()) |to| : (from = to) {
+            const at = p.named.get(try std.fmt.allocPrint(p.a, "{s} -> {s}", .{ from, to })) orelse continue;
+            w.print("\n{s} uses {s} at {f}", .{ from, to, at }) catch return error.OutOfMemory;
+        }
+        return out.written();
     }
 
     pub fn local(p: *Provider, dir: S) !m.Package {
@@ -308,19 +393,30 @@ const Provider = struct {
 
 pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![]const units.Unit {
     c.project_root = l.root;
+    c.options = opts;
     if (try exists(c.io, try path.join(a, &.{ l.root, "Cargo.toml" }))) c.note = "note: project.bl takes precedence over Cargo.toml at the project root";
     var provider: Provider = try .init(a, c, l.root);
     for (provider.project.file.uses) |use| {
-        if (std.mem.startsWith(u8, use.version, "github:")) continue;
+        if (std.mem.startsWith(u8, use.version, "github:") or std.mem.startsWith(u8, use.version, "path:")) continue;
         _ = @import("semver.zig").Version.parse(use.version) catch {
             const newest = try provider.vendor.newest(use.name, use.version);
             c.clash = try std.fmt.allocPrint(a, "{s} needs an exact version, got {s}{s}{s}", .{ use.name, use.version, if (newest != null) ", try " else "", newest orelse "" });
             return error.ExpectedExactVersion;
         };
     }
+    if (eq(l.dir, l.root)) {
+        const older = provider.project.file.older;
+        for (older) |x| if (provider.project.find(x.package) == null) {
+            c.clash = try std.fmt.allocPrint(a, "older names {s}, and no package has that name: take it out of project.bl", .{x.package});
+            return error.UnknownProjectPackage;
+        };
+        if (older.len != 0) c.note = try std.fmt.allocPrint(a, "{s}{s}note: {d} of {d} packages are not today's Blaze yet: `older` in project.bl.", .{ c.note, if (c.note.len == 0) "" else "\n", older.len, provider.project.members.len });
+    }
     const chosen = try l.selected(a, provider.project.members);
     var external: std.ArrayList(m.Package) = .empty;
     const result = try resolve(&provider, l, chosen, opts, write, &external);
+    // What the package there pins, its own project checks.
+    if (generated(provider.project) != null) return result;
     const sync = @import("project_lock.zig").sync;
     if (!write) {
         // Most projects have identical pins with and without the test harness.
@@ -343,13 +439,19 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
     return result;
 }
 
+/// The first package that a project which the compiler wrote names where it lies.
+fn generated(p: Project) ?S {
+    for (p.file.uses) |use| if (std.mem.cutPrefix(u8, use.version, "path:")) |dir| return dir;
+    return null;
+}
+
 fn resolve(provider: *Provider, l: Location, chosen: []const Member, opts: m.Options, write: bool, external: *std.ArrayList(m.Package)) ![]const units.Unit {
     const a = provider.a;
     const c = provider.c;
     try provider.start(chosen, opts);
     const roots = try a.alloc(m.Package, chosen.len);
     for (chosen, roots) |member, *root| root.* = try provider.package(member, true);
-    const lock = if (write) try graph.readLock(a, c.io, l.root) else try @import("project_lock.zig").preferences(a, c.io, l.root);
+    const lock = if (write) try graph.readLock(a, c.io, l.root) else try @import("project_lock.zig").preferences(a, c.io, if (generated(provider.project)) |dir| try graph.workspaceDir(a, c, dir) else l.root);
     const nodes = graph.resolve(a, provider, .{ .roots = roots, .opts = opts, .clash = &c.clash, .lock = lock }) catch |err| {
         if (!write and (err == error.MissingIndex or err == error.MissingRegistrySource or err == error.VersionConflict))
             c.clash = try std.fmt.allocPrint(a, "{s}run blaze lock {s}", .{ if (c.clash.len == 0) "" else try std.mem.concat(a, u8, &.{ c.clash, "\n" }), l.root });
@@ -364,7 +466,10 @@ fn resolve(provider: *Provider, l: Location, chosen: []const Member, opts: m.Opt
             if (dep.path == null and !eq(dep.req[1..], nodes[edge.node].pkg.version)) return error.PathVersionMismatch;
         }
     }
-    const result = try units.emitDiagnosed(a, nodes, opts, &c.clash);
+    const result = units.emitDiagnosed(a, nodes, opts, &c.clash) catch |err| {
+        if (err == error.PackageCycle) c.clash = try provider.places(c.clash);
+        return err;
+    };
     for (nodes) |node| {
         var pkg = node.pkg;
         if (provider.by_dir.contains(pkg.dir)) continue;
@@ -391,10 +496,10 @@ test "rust.package project reaches two of three members and prints a cycle" {
     var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
     for ([_]S{ "app", "modules/math-core/src", "unused" }) |dir| try tmp.dir.createDirPath(io, dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data =
-        \\Project { uses: { absent: "1.0.0" }, packages: { "math-core": { features: ["wide"] } }, .. }
+        \\uses: (absent: "1.0.0"), packages: ("math-core": (features: ["wide"]))
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "unreadable as a Cargo manifest" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/package.bl", .data = "Package { features: { wide: [\"deep\"], deep: [] }, .. }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/package.bl", .data = "features: (wide: [\"deep\"], deep: [])" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/main.bl", .data = "use math_core::add; fn main() { add(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/src/lib.bl", .data = "pub fn add() {}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "unused/lib.bl", .data = "use absent::broken;" });
@@ -414,7 +519,9 @@ test "rust.package project reaches two of three members and prints a cycle" {
     try tmp.dir.writeFile(io, .{ .sub_path = "modules/math-core/src/lib.bl", .data = "pub fn add() { app::run(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app/lib.bl", .data = "pub fn run() {}" });
     try t.expectError(error.PackageCycle, graph.plan(a, &cache, app, .own));
-    try t.expectEqualStrings("app -> math-core -> app", cache.clash);
+    try t.expect(std.mem.startsWith(u8, cache.clash, "app -> math-core -> app\napp uses math-core at "));
+    try t.expect(std.mem.find(u8, cache.clash, "/app/main.bl:1\n") != null);
+    try t.expect(std.mem.endsWith(u8, cache.clash, "/modules/math-core/src/lib.bl:1"));
 }
 
 test "rust.package project reads folders of Rust packages with names, features, tests, scripts and macros" {
@@ -428,10 +535,10 @@ test "rust.package project reads folders of Rust packages with names, features, 
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
     for ([_][2]S{
-        .{ "project.bl", "Project { name: \"top\", packages: { json: { features: [\"fast\"] } }, .. }" },
-        .{ "packages/json/package.bl", "Package { edition: \"blaze-2026.11\", features: { fast: [\"core/wide\"], slow: [], \"for-tests\": [] }, test: [\"for-tests\"], .. }" },
+        .{ "project.bl", "name: \"top\", license: \"MIT\", packages: (json: (features: [\"fast\"])), older: (\"2026.11\": [\"json\"])" },
+        .{ "packages/json/package.bl", "features: (fast: [\"core/wide\"], slow: [], \"for-tests\": []), test: [\"for-tests\"]" },
         .{ "packages/json/src/lib.bl", "#[cfg(feature = \"slow\")] use slow::x; pub use top_core::y; #[cfg(test)] mod tests { use bench::z; }" },
-        .{ "packages/core/package.bl", "Package { features: { wide: [] }, .. }" },
+        .{ "packages/core/package.bl", "features: (wide: [])" },
         .{ "packages/core/src/lib.bl", "pub fn y() { core::mem::drop(1); }" },
         .{ "packages/slow/src/lib.rs", "" },
         .{ "packages/bench/src/lib.bl", "use json::y; use derive::Row;" },
@@ -475,7 +582,7 @@ test "rust.package project reads folders of Rust packages with names, features, 
     }.check;
     const run = try path.join(a, &.{ root, "packages", "run" });
     try check(try graph.plan(a, &cache, run, .own), &.{
-        .{ .crate = "top_core", .kind = .lib, .edition = .rust2024, .features = &.{"wide"} },
+        .{ .crate = "top_core", .kind = .lib, .edition = .blaze2027, .features = &.{"wide"} },
         .{ .crate = "top_json", .kind = .lib, .edition = .blaze, .features = &.{"fast"}, .uses = &.{"top_core"} },
         .{ .crate = "top_run", .kind = .lib, .edition = .rust2024, .uses = &.{"top_json"} },
         .{ .crate = "run", .kind = .bin, .edition = .rust2024, .uses = &.{ "run", "top_run", "top_json" } },
@@ -489,7 +596,7 @@ test "rust.package project reads folders of Rust packages with names, features, 
         .{ .crate = "top_slow", .kind = .lib, .edition = .rust2024 },
         .{ .crate = "build_script_build", .kind = .build, .edition = .rust2024, .uses = &.{"slow"} },
         .{ .crate = "top_derive", .kind = .proc_macro, .edition = .rust2024 },
-        .{ .crate = "top_core", .kind = .lib, .edition = .rust2024, .features = &.{"wide"} },
+        .{ .crate = "top_core", .kind = .lib, .edition = .blaze2027, .features = &.{"wide"} },
         .{ .crate = "top_json", .kind = .lib, .edition = .blaze, .features = &.{ "fast", "for-tests" }, .uses = &.{"top_core"} },
         .{ .crate = "top_bench", .kind = .lib, .edition = .blaze2027, .uses = &.{ "json", "derive" } },
         .{ .crate = "top_json", .kind = .lib, .edition = .blaze, .features = &.{"fast"}, .uses = &.{ "top_core", "bench" }, .harness = true },
@@ -516,12 +623,12 @@ test "rust.package project locks a vendored Cargo crate only on request" {
     try tmp.dir.writeFile(io, .{ .sub_path = lib, .data = "pub fn run() {}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "main.bl", .data = "fn main() { rusty::run(); }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data =
-        \\Project { uses: { rusty: "^1" }, .. }
+        \\uses: (rusty: "^1")
     });
     try t.expectError(error.ExpectedExactVersion, graph.plan(a, &cache, root, .own));
     try t.expect(std.mem.find(u8, cache.clash, "1.2.3") != null);
     try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data =
-        \\Project { uses: { rusty: { version: "1.2.3", features: ["fast"], default_features: false } }, .. }
+        \\uses: (rusty: (version: "1.2.3", features: ["fast"], default_features: false))
     });
     try t.expectError(error.MissingProjectLock, graph.plan(a, &cache, root, .own));
     try updateLock(a, &cache, root);

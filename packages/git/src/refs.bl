@@ -1,7 +1,7 @@
 //! Parsing of Git references, `HEAD`, `packed-refs`, `.git/config`, `logs/refs/stash`,
 //! worktree pointers (`gitdir:` / `commondir`), and in-progress operation state (`git_state`).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_git_fetch::Oid;
 use blaze_memchr::{memchr, memchr_iter};

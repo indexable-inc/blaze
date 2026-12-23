@@ -129,7 +129,7 @@ pub const Key = [16]u8;
 fn compilerAbi(triple: Str) [16]u8 {
     const sources = @import("sources");
     var h = std.crypto.hash.Blake3.init(.{});
-    for ([_]Str{ &sources.names, &sources.library, &sources.checked, &sources.graphs, &sources.code, &sources.native, library_digest, sources.version, "\x00", triple }) |part| h.update(part);
+    for ([_]Str{ &sources.names, &sources.library, &sources.checked, &sources.contracts, &sources.graphs, &sources.code, &sources.native, library_digest, sources.version, "\x00", triple }) |part| h.update(part);
     var id: [8]u8 = undefined;
     h.final(&id);
     return std.fmt.bytesToHex(id, .lower);
@@ -461,6 +461,7 @@ pub const Plan = struct {
                 }
             };
             for ([_]Str{ u.package.dir, u.root, u.crate_name, u.edition.name(), @tagName(u.target.kind) }) |s| put.text(&h, s);
+            put.number(&h, u.package.limit.bits);
             for ([_][]const Str{ u.features, u.cfgs }) |list| {
                 put.number(&h, list.len);
                 for (list) |s| put.text(&h, s);
@@ -652,6 +653,7 @@ pub const Plan = struct {
             .printed = p.printed,
             .read = read,
             .edition = u.edition,
+            .limit = u.package.limit,
             .name = u.crate_name,
             .proc_macro_target = u.target.kind == .proc_macro,
         };
@@ -690,6 +692,7 @@ pub const Plan = struct {
             .printed = p.printed,
             .read = read,
             .edition = u.edition,
+            .limit = u.package.limit,
             .program = u.target.kind != .lib and u.target.kind != .proc_macro and !u.harness,
             .cfg = try cfg.Set.fromFlags(a, u.cfgs, u.features),
             .deps = deps.items,

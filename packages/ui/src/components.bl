@@ -236,6 +236,7 @@ pub struct ShapedText<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for ShapedText<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {
@@ -352,6 +353,7 @@ pub struct CanvasBatch<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for CanvasBatch<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {

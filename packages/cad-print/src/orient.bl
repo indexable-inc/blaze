@@ -2,7 +2,7 @@
 //! area-weighted principal face normals, minimizing overhangs, floating islands, unsupported
 //! ceilings, Z height, and AMS swaps while maximizing bed contact area and COM stability.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::MeshView;
 use blaze_int::idx;

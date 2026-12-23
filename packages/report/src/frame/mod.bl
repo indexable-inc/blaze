@@ -1097,9 +1097,8 @@ const fn edition_fix_box(rule: &str) -> Option<FixBox<'static>> {
         file_hint: "",
         command: "",
         code_lines: &[
-            "#![feature(blaze_comptime)]",
             "#[blaze::reflect]",
-            "struct Header { id: u32 }",
+            "type Header(id: u32)",
             "fn visit(header: &Header) {",
             "    inline for field in core::reflect::fields_of::<Header>() {",
             "        let _ = &header.[field];",

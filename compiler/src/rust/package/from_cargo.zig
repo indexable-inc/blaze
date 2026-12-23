@@ -3,6 +3,7 @@ const std = @import("std");
 const m = @import("model.zig");
 const graph = @import("mod.zig");
 const workspace = @import("workspace.zig");
+const publication = @import("project_lock.zig").publication;
 const targets = @import("targets.zig");
 const sv = @import("semver.zig");
 const Unit = @import("units.zig").Unit;
@@ -26,7 +27,7 @@ fn sorted(a: A, names: []const S) ![]const S {
 }
 
 const Use = struct { version: S, features: Names = .empty, defaults: bool = false };
-const Facts = struct { edition: ?S = null, features: []const m.Feature = &.{}, default: []const S = &.{}, on: Names = .empty, tests: Names = .empty };
+const Facts = struct { call_grant: ?S = null, call_context: ?S = null, manifest: S = "", edition: ?m.Edition = null, features: []const m.Feature = &.{}, default: []const S = &.{}, on: Names = .empty, tests: Names = .empty };
 
 const Conversion = struct {
     a: A,
@@ -148,8 +149,12 @@ const Conversion = struct {
         const file = for (p.targets) |t| {
             if (t.kind != .build) break t.path;
         } else "";
-        const said: m.Edition = if (std.mem.endsWith(u8, file, ".bl")) .blaze2027 else .rust2024;
-        if (p.edition != said) facts.edition = if (p.edition == .blaze) "blaze-2026.11" else p.edition.name();
+        const said: m.Edition = if (std.mem.endsWith(u8, file, ".rs")) .rust2024 else .blaze2027;
+        if (p.edition != said) facts.edition = p.edition;
+        facts.manifest = try std.Io.Dir.cwd().readFileAlloc(c.io, try path.join(a, &.{ p.dir, "Cargo.toml" }), a, .limited(16 << 20));
+        const manifest = try @import("manifest.zig").parse(a, facts.manifest);
+        facts.call_grant = manifest.call_grant;
+        facts.call_context = manifest.call_context;
         var features: std.ArrayList(m.Feature) = .empty;
         for (p.features) |feature| {
             var values: std.ArrayList(S) = .empty;
@@ -200,6 +205,21 @@ const Conversion = struct {
         }
     }
 
+    /// What most packages say.
+    fn common(c: *Conversion, name: S) !S {
+        var votes: std.StringArrayHashMapUnmanaged(usize) = .empty;
+        for (c.packages) |p| for (p.env) |env| if (eq(env.name, name) and env.value.len != 0) {
+            (try votes.getOrPutValue(c.a, env.value, 0)).value_ptr.* += 1;
+        };
+        var most: usize = 0;
+        var out: S = "";
+        for (votes.keys(), votes.values()) |value, count| if (count > most) {
+            most = count;
+            out = value;
+        };
+        return out;
+    }
+
     fn list(w: *std.Io.Writer, items: []const S) !void {
         try w.writeByte('[');
         for (items, 0..) |item, i| try w.print("{s}\"{s}\"", .{ if (i == 0) "" else ", ", item });
@@ -216,69 +236,115 @@ const Conversion = struct {
     }
 
     fn project(c: *Conversion, w: *std.Io.Writer) !void {
-        try w.writeAll("Project {\n");
-        if (c.name.len != 0) try w.print("    name: \"{s}\",\n", .{c.name});
+        if (c.name.len != 0) try w.print("name: \"{s}\",\n", .{c.name});
+        const license = try c.common("CARGO_PKG_LICENSE");
+        if (license.len != 0) try w.print("license: \"{s}\",\n", .{license});
+        const authors = try c.common("CARGO_PKG_AUTHORS");
+        if (authors.len != 0) {
+            var each = std.mem.splitScalar(u8, authors, ':');
+            try w.writeAll("authors: [");
+            while (each.next()) |author| try w.print("{s}\"{s}\"", .{ if (author.ptr == authors.ptr) "" else ", ", author });
+            try w.writeAll("],\n");
+        }
+        const repository = try c.common("CARGO_PKG_REPOSITORY");
+        if (repository.len != 0) try w.print("repository: \"{s}\",\n", .{repository});
         if (c.uses.count() != 0) {
-            try w.writeAll("    uses: {\n");
+            try w.writeAll("uses: (\n");
             for (try sorted(c.a, c.uses.keys())) |name| {
                 const use = c.uses.get(name).?;
-                try w.writeAll("        ");
+                try w.writeAll("    ");
                 try key(w, name);
                 if (use.features.count() == 0 and use.defaults) {
                     try w.print("\"{s}\",\n", .{use.version});
                     continue;
                 }
-                try w.print("{{ version: \"{s}\"", .{use.version});
+                try w.print("(version: \"{s}\"", .{use.version});
                 if (use.features.count() != 0) {
                     try w.writeAll(", features: ");
                     try list(w, try sorted(c.a, use.features.keys()));
                 }
-                try w.print("{s} }},\n", .{if (use.defaults) "" else ", default_features: false"});
+                try w.print("{s}),\n", .{if (use.defaults) "" else ", default_features: false"});
             }
-            try w.writeAll("    },\n");
+            try w.writeAll("),\n");
         }
         var any = false;
         for (c.packages) |p| {
             const facts = c.facts.get(p.dir).?;
             if (facts.on.count() == 0) continue;
-            if (!any) try w.writeAll("    packages: {\n");
+            if (!any) try w.writeAll("packages: (\n");
             any = true;
-            try w.writeAll("        ");
+            try w.writeAll("    ");
             try key(w, short(p));
-            try w.writeAll("{ features: ");
+            try w.writeAll("(features: ");
             try list(w, try sorted(c.a, facts.on.keys()));
-            try w.writeAll(" },\n");
+            try w.writeAll("),\n");
         }
-        if (any) try w.writeAll("    },\n");
-        try w.writeAll("    ..\n}\n");
+        if (any) try w.writeAll("),\n");
+        any = false;
+        for (std.enums.values(m.Edition)) |edition| {
+            var first = true;
+            for (c.packages) |p| if (c.facts.get(p.dir).?.edition == edition) {
+                if (!any) try w.writeAll("older: (\n");
+                any = true;
+                if (first) try w.print("    \"{s}\": [\n", .{if (edition == .blaze) @import("project_file.zig").older_blaze else edition.name()});
+                first = false;
+                try w.print("        \"{s}\",\n", .{short(p)});
+            };
+            if (!first) try w.writeAll("    ],\n");
+        }
+        if (any) try w.writeAll("),\n");
+    }
+
+    /// The lines of comment right above the feature `name`.
+    fn comments(w: *std.Io.Writer, manifest: S, name: S) !void {
+        const table = std.mem.find(u8, manifest, "[features]") orelse return;
+        var lines = std.mem.splitScalar(u8, manifest[table..], '\n');
+        _ = lines.first();
+        var above: ?usize = null;
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            const start = @intFromPtr(raw.ptr) - @intFromPtr(manifest.ptr);
+            if (std.mem.startsWith(u8, line, "#")) {
+                above = above orelse start;
+                continue;
+            }
+            const from = above orelse start;
+            above = null;
+            if (std.mem.startsWith(u8, line, "[")) return;
+            const equals = std.mem.findScalar(u8, line, '=') orelse continue;
+            if (!eq(std.mem.trim(u8, line[0..equals], " \t\"'"), name)) continue;
+            var said = std.mem.tokenizeAny(u8, manifest[from..start], "\r\n");
+            while (said.next()) |text| try w.print("    // {s}\n", .{std.mem.trimStart(u8, std.mem.trim(u8, text, " \t"), "# ")});
+            return;
+        }
     }
 
     /// Whether the package has something to say.
     fn describe(c: *Conversion, facts: Facts, w: *std.Io.Writer) !bool {
-        if (facts.edition == null and facts.features.len == 0) return false;
-        try w.writeAll("Package {\n");
-        if (facts.edition) |edition| try w.print("    edition: \"{s}\",\n", .{edition});
+        if (facts.features.len == 0 and facts.call_grant == null) return false;
         if (facts.features.len != 0) {
-            try w.writeAll("    features: {\n");
+            try w.writeAll("features: (\n");
             for (facts.features) |feature| {
-                try w.writeAll("        ");
+                try comments(w, facts.manifest, feature.name);
+                try w.writeAll("    ");
                 try key(w, feature.name);
                 try list(w, feature.values);
                 try w.writeAll(",\n");
             }
-            try w.writeAll("    },\n");
+            try w.writeAll("),\n");
         }
         if (facts.default.len != 0) {
-            try w.writeAll("    default: ");
+            try w.writeAll("default: ");
             try list(w, facts.default);
             try w.writeAll(",\n");
         }
         if (facts.tests.count() != 0) {
-            try w.writeAll("    test: ");
+            try w.writeAll("test: ");
             try list(w, try sorted(c.a, facts.tests.keys()));
             try w.writeAll(",\n");
         }
-        try w.writeAll("    ..\n}\n");
+        if (facts.call_grant) |name| try w.print("call_grant: \"{s}\",\n", .{name});
+        if (facts.call_context) |name| try w.print("call_context: \"{s}\",\n", .{name});
         return true;
     }
 };
@@ -328,13 +394,22 @@ pub fn convert(a: A, io: std.Io, root: S, more: []const S, w: *std.Io.Writer) !v
         }
         for (facts.on.keys()) |name| _ = facts.tests.orderedRemove(name);
         var text: std.Io.Writer.Allocating = .init(a);
-        if (try c.describe(facts.*, &text.writer)) try cwd.writeFile(io, .{ .sub_path = try path.join(a, &.{ dir, "package.bl" }), .data = text.written() });
+        if (try c.describe(facts.*, &text.writer)) {
+            const manifest = try path.join(a, &.{ dir, "package.bl" });
+            try publication.write(io, cwd, manifest, &.{text.written()}, .{ .sync = .file });
+        }
     }
     var text: std.Io.Writer.Allocating = .init(a);
     try c.project(&text.writer);
-    try cwd.writeFile(io, .{ .sub_path = at, .data = text.written() });
+    try publishProject(io, at, text.written());
     for (c.notes.items) |line| try w.print("{s}\n", .{if (std.mem.startsWith(u8, line, root)) line[root.len + 1 ..] else line});
     try w.print("wrote {s} for {d} packages. Next: blaze lock, then blaze from-cargo --compare, then delete the manifests.\n", .{ at, c.packages.len });
+}
+
+/// A failed conversion must be retryable. A concurrent conversion or edit
+/// can create the project after the initial existence check.
+pub fn publishProject(io: std.Io, at: S, bytes: S) !void {
+    try publication.write(io, .cwd(), at, &.{bytes}, .{ .mode = .immutable, .sync = .file });
 }
 
 const Differences = struct {
@@ -461,7 +536,7 @@ test "rust.package a converted workspace plans what its Cargo manifests plan" {
     defer tmp.cleanup();
     for ([_][2]S{
         .{ "Cargo.toml", "[workspace]\nmembers = ['packages/*']\n[workspace.dependencies]\nours-json = { path = 'packages/json', features = ['fast'] }\nours-check = { path = 'packages/check' }\n" },
-        .{ "packages/json/Cargo.toml", "[package]\nname = 'ours-json'\nversion = '1.0.0'\nedition = '2021'\n[features]\ndefault = ['base']\nbase = []\nfast = ['dep:ours-check', 'ours-check/deep']\ntesting = []\n[dependencies]\nours-check = { workspace = true, optional = true }\n[dev-dependencies]\nours-app = { path = '../app' }\n" },
+        .{ "packages/json/Cargo.toml", "[package]\nname = 'ours-json'\nversion = '1.0.0'\nedition = '2021'\n[features]\ndefault = ['base']\n# What each needs.\nbase = []\nfast = ['dep:ours-check', 'ours-check/deep']\ntesting = []\n[dependencies]\nours-check = { workspace = true, optional = true }\n[dev-dependencies]\nours-app = { path = '../app' }\n" },
         .{ "packages/json/src/lib.bl", "#[cfg(feature = \"fast\")] pub use ours_check::Check; #[cfg(test)] use ours_app::x;" },
         .{ "packages/check/Cargo.toml", "[package]\nname = 'ours-check'\nversion = '1.0.0'\nedition = '2024'\n[features]\ndeep = []\n[lib]\nproc-macro = true\n" },
         .{ "packages/check/src/lib.bl", "#[proc_macro_derive(Check)] pub fn check(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }" },
@@ -479,27 +554,29 @@ test "rust.package a converted workspace plans what its Cargo manifests plan" {
     // Nothing for the user to do by hand.
     try t.expectEqual(1, std.mem.count(u8, out.written(), "\n"));
     try t.expectEqualStrings(
-        \\Project {
-        \\    name: "ours",
-        \\    packages: {
-        \\        json: { features: ["fast"] },
-        \\    },
-        \\    ..
-        \\}
+        \\name: "ours",
+        \\packages: (
+        \\    json: (features: ["fast"]),
+        \\),
+        \\older: (
+        \\    "2021": [
+        \\        "json",
+        \\    ],
+        \\    "2024": [
+        \\        "check",
+        \\    ],
+        \\),
         \\
     , try tmp.dir.readFileAlloc(io, "project.bl", a, .limited(4096)));
     try t.expectEqualStrings(
-        \\Package {
-        \\    edition: "2021",
-        \\    features: {
-        \\        base: [],
-        \\        fast: ["check/deep"],
-        \\        testing: [],
-        \\    },
-        \\    default: ["base"],
-        \\    test: ["testing"],
-        \\    ..
-        \\}
+        \\features: (
+        \\    // What each needs.
+        \\    base: [],
+        \\    fast: ["check/deep"],
+        \\    testing: [],
+        \\),
+        \\default: ["base"],
+        \\test: ["testing"],
         \\
     , try tmp.dir.readFileAlloc(io, "packages/json/package.bl", a, .limited(4096)));
     try t.expectError(error.PathAlreadyExists, convert(a, io, root, &.{}, &out.writer));

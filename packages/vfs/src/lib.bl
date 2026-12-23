@@ -6,7 +6,7 @@
 //! (`&dyn FileSystem` / `<F: FileSystem>`) runs identically across:
 //! - Any raw [`blaze_storage::BlockDriver`] via [`crate::block_fs::BlockFs`],
 //! - Time-traveling read-only block snapshots via [`crate::block_fs::BlockFs::open_read_only`],
-//! - The host OS filesystem via [`OsFs`] (capability-rooted over [`blaze_runtime::fs::Dir`]),
+//! - The host OS filesystem via [`OsFs`] (capability-rooted over [`blaze_file_system::Dir`]),
 //! - Composable VFS combinators: [`ReadOnlyFs`], [`SubtreeFs`], [`OverlayFs`], and [`MemFs`].
 //!
 //! Every path is validated upfront into a proof-carrying [`VfsPath`] (normalized relative path
@@ -18,47 +18,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(
-    allocator_ext,
-    atomic_internals,
-    auto_traits,
-    coerce_unsized,
-    const_cmp,
-    const_trait_impl,
-    contracts,
-    core_intrinsics,
-    custom_inner_attributes,
-    default_field_values,
-    fn_static,
-    freeze,
-    generic_atomic,
-    intrinsics,
-    macro_attr,
-    marker_trait_attr,
-    negative_impls,
-    portable_simd,
-    register_tool,
-    rustc_attrs,
-    specialization,
-    thread_local,
-    type_info,
-    unsize
-)]
-#![allow(
-    internal_features,
-    reason = "`core_intrinsics` for the one reflection intrinsic `own::raw` asks directly \
-              (`type_id_vtable`, of an unsized type); `atomic_internals` for the bound of \
-              `Atomic<T>` (`AtomicPrimitive`), which `own`'s one `Owns` impl for every atomic \
-              has to name; `rustc_attrs` for `#[rustc_comptime]` on `own`'s walk, which calls \
-              reflection's compile-time-only functions and so is compile-time-only itself"
-)]
-#![allow(
-    incomplete_features,
-    reason = "`contracts`: nightly's `#[core::contracts::ensures]`, the one contract form both \
-              builders read"
-)]
-#![register_tool(blaze)]
 
 extern crate alloc;
 
@@ -74,12 +33,12 @@ use core::fmt;
 use blaze_int::Int as _;
 
 use blaze_runtime::cx::Cx;
-use blaze_runtime::fs::{
+use blaze_file_system::{
     Content, Dir, EntryKind, FsError as DirFsError, FsKind, ReadWrite, RemoveAllOpts, Unsynced,
     WalkError, WalkLimits,
 };
 use blaze_runtime::mem::Bytes;
-use blaze_runtime::path::Path as RelPath;
+use blaze_path::Path as RelPath;
 
 /// Maximum UTF-8 byte length of any validated [`VfsPath`].
 pub const MAX_PATH_LEN: usize = 4096;
@@ -881,13 +840,13 @@ impl<F: ReadOnlyFileSystem> FileSystem for ReadOnlyFs<F> {
 }
 
 // ============================================================================
-// OsFs: Capability-Rooted Host OS Filesystem Over `blaze_runtime::fs::Dir`
+// OsFs: Capability-Rooted Host OS Filesystem Over `blaze_file_system::Dir`
 // ============================================================================
 
-/// Capability-rooted host OS filesystem backed by [`blaze_runtime::fs::Dir`] and [`blaze_runtime::cx::Cx`].
+/// Capability-rooted host OS filesystem backed by [`blaze_file_system::Dir`] and [`blaze_runtime::cx::Cx`].
 ///
 /// Every path is validated via [`VfsPath`] and resolved strictly beneath `dir` through
-/// `blaze_runtime::fs`'s driver effects (zero ambient `std::fs::` calls, works identically on macOS,
+/// `blaze_file_system`'s driver effects (zero ambient `std::fs::` calls, works identically on macOS,
 /// Linux, Windows, and `Io::sim`).
 pub struct OsFs {
     dir: Dir<ReadWrite>,

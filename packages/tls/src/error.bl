@@ -3,7 +3,7 @@
 //! Every failure names the exact layer, protocol field, or verification step that failed
 //! so callers never receive an opaque generic error.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

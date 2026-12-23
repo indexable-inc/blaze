@@ -21,7 +21,7 @@ pub fn channels() -> Query<Channels> {
     Query::new(Channels(disk()))
 }
 
-pub struct Channels(Disk);
+pub type Channels(Disk)
 
 impl crate::ListingRow for ChannelInfo {
     fn measure(self) -> String {
@@ -67,10 +67,10 @@ impl<T: Codec, S: Storage> ChannelQuery<T, S> for Channel<T, S> {
     }
 }
 
-pub struct Stream<'a, T, S> {
+pub type Stream<'a, T, S>(
     channel: &'a Channel<T, S>,
     follow: bool,
-}
+)
 
 fn wait(ms: &mut u64) {
     std::thread::sleep(Duration::from_millis(*ms));
@@ -115,10 +115,10 @@ impl<T: Codec, S: Storage> Source for Stream<'_, T, S> {
 mod tests {
     use super::*;
 
-    struct Build {
+    type Build(
         target: String,
         failed: bool,
-    }
+    )
 
     impl Codec for Build {
         fn shape() -> String {
@@ -129,7 +129,7 @@ mod tests {
             self.failed.encode(mut out);
         }
         fn decode(input: &mut &[u8]) -> Option<Self> {
-            Some(Self { target: String::decode(mut input)?, failed: bool::decode(input)? })
+            Some(Self { target: String::decode(mut input)?, failed: bool::decode(mut input)? })
         }
     }
 
@@ -174,12 +174,12 @@ mod tests {
         assert_eq!(c.rows().run().unwrap(), vec![row]);
         let ty = row_type("(Build{target:String,failed:bool},Option<Build{target:String,failed:bool}>,)").unwrap();
         assert_eq!(ty.ty, "(Build,Option<Build>,)");
-        assert_eq!(ty.declarations, ["struct Build{target:String,failed:bool}"]);
+        assert_eq!(ty.declarations, ["type Build(target:String,failed:bool)"]);
         std::fs::remove_dir_all(move path).unwrap();
     }
 
     // Make the first poll miss even though a row is ready on the next poll.
-    struct Delayed<'a>(Disk, &'a Cell<bool>);
+    type Delayed<'a>(Disk, &'a Cell<bool>)
     impl Storage for Delayed<'_> {
         fn get(self, key: &str) -> Result<Option<Vec<u8>>, Error> {
             if self.1.replace(false) { return Ok(None); }
@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(c.rows().where(.failed).take(1).run().unwrap().len(), 1);
         let miss = Cell::new(false);
         let delayed = Delayed(Disk::new(path.clone(), false), &miss);
-        let d = Channel::<Build, _>::open(delayed, "builds").unwrap();
+        let d = Channel::<Build, _>::open(move delayed, "builds").unwrap();
         miss.set(true);
         assert_eq!(d.watch().take(1).count().unwrap(), 1);
         std::fs::remove_dir_all(move path).unwrap();

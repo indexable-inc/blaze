@@ -1,7 +1,7 @@
 //! Per-actor Plan-9 namespaces (`MountTable`), live virtual filesystems (`SyntheticFs`), and
 //! transactional speculative sandboxes (`WorldFork`) over [`crate::FileSystem`].
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`:
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`:
 //! - [`SyntheticFs`]: live virtual read-only [`ReadOnlyFileSystem`] backed by static byte buffers
 //!   or dynamic generator closures (e.g. exposing `/proc/stats`, `/db/tables.tab`, or actor
 //!   metrics as ordinary files readable by any [`ReadOnlyFileSystem`] consumer or [`MountTable`]).
@@ -15,7 +15,7 @@
 //!   [`WorldFork::commit`], or rolls back in O(1) via [`WorldFork::abort`] returning the exact
 //!   [`WorldDiff`] audit trail.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use alloc::boxed::Box;
@@ -28,7 +28,7 @@ use blaze_int::Int as _;
 
 use crate::block_fs::BlockFs;
 use blaze_digest::Blake3;
-use blaze_storage::{BlockDriver, SnapId, StorageError, TimeTravelError, TimeTravelVolume};
+use blaze_storage::{BlockDriver, SnapId, TimeTravelError, TimeTravelVolume};
 use crate::{
     DirEntry, FileKind, FileMeta, FileSystem, FsError, MemFs, OverlayFs, ReadOnlyFileSystem,
     ReadOnlyFs, VfsPath, VfsPathBuf,
@@ -98,55 +98,32 @@ fn path_depth(path: VfsPath<'_>) -> usize {
     path.segments().count()
 }
 
-/// Lossless mapping from [`StorageError`] to [`FsError`] (zero `Debug` dependency in `no_std`).
-fn map_storage_err(err: StorageError) -> FsError {
-    match err {
-        StorageError::OutOfSpace | StorageError::TableFull => FsError::OutOfSpace,
-        StorageError::OutOfBounds => FsError::Corrupt("block address out of volume bounds"),
-        StorageError::BatchFull => FsError::Io(String::from("block driver volatile batch full")),
-        StorageError::CorruptPage { .. } => FsError::Corrupt("storage corrupt page"),
-        StorageError::TornWrite { .. } => FsError::Corrupt("storage torn write"),
-        StorageError::NoValidSuperblock => FsError::Corrupt("no valid superblock"),
-        StorageError::KeyNotFound => FsError::NotFound,
-        StorageError::PayloadTooLarge { .. } => FsError::FileTooLarge,
-        StorageError::InvalidKeyLen { .. } => FsError::Corrupt("invalid storage key length"),
-        StorageError::InvalidSlot { slot, .. } => {
-            FsError::Io(alloc::format!("invalid storage DMA slot {slot}"))
-        }
-        StorageError::UnexpectedPageKind { .. } => FsError::Corrupt("unexpected storage page kind"),
-        StorageError::ReadOnly => FsError::ReadOnly,
-        StorageError::IoError { lba, op: _, errno } => FsError::Io(alloc::format!(
-            "block driver I/O failed at LBA {} (errno={errno})",
-            lba.as_u64()
-        )),
-    }
-}
-
-/// Lossless mapping from [`TimeTravelError`] to [`FsError`].
-fn map_time_travel_err(err: TimeTravelError) -> FsError {
-    match err {
-        TimeTravelError::Storage(storage_err) => map_storage_err(storage_err),
-        TimeTravelError::OutOfSpace
-        | TimeTravelError::SnapshotTableFull { .. }
-        | TimeTravelError::DeltaBufferFull => FsError::OutOfSpace,
-        TimeTravelError::OutOfBounds { .. }
-        | TimeTravelError::NoValidSuperblock
-        | TimeTravelError::TornSuperblock { .. }
-        | TimeTravelError::CorruptBlock { .. }
-        | TimeTravelError::CorruptDelta { .. } => {
-            FsError::Corrupt("time-travel volume metadata or block integrity error")
-        }
-        TimeTravelError::SnapshotNotFound { .. }
-        | TimeTravelError::SnapshotAtTimeNotFound { .. } => FsError::NotFound,
-        TimeTravelError::LabelTooLong { .. } => {
-            FsError::InvalidOperation("time-travel snapshot label exceeds maximum length")
-        }
-        TimeTravelError::ReadOnly | TimeTravelError::RetentionLocked { .. } => FsError::ReadOnly,
-        TimeTravelError::InvalidArg { .. } => {
-            FsError::InvalidOperation("invalid time-travel volume argument")
-        }
-        TimeTravelError::SimulatedCrash => {
-            FsError::Io(String::from("simulated power-loss crash during checkpoint"))
+impl From<TimeTravelError> for FsError {
+    fn from(err: TimeTravelError) -> Self {
+        match err {
+            TimeTravelError::Storage(storage_err) => Self::from(storage_err),
+            TimeTravelError::OutOfSpace
+            | TimeTravelError::SnapshotTableFull { .. }
+            | TimeTravelError::DeltaBufferFull => FsError::OutOfSpace,
+            TimeTravelError::OutOfBounds { .. }
+            | TimeTravelError::NoValidSuperblock
+            | TimeTravelError::TornSuperblock { .. }
+            | TimeTravelError::CorruptBlock { .. }
+            | TimeTravelError::CorruptDelta { .. } => {
+                FsError::Corrupt("time-travel volume metadata or block integrity error")
+            }
+            TimeTravelError::SnapshotNotFound { .. }
+            | TimeTravelError::SnapshotAtTimeNotFound { .. } => FsError::NotFound,
+            TimeTravelError::LabelTooLong { .. } => {
+                FsError::InvalidOperation("time-travel snapshot label exceeds maximum length")
+            }
+            TimeTravelError::ReadOnly | TimeTravelError::RetentionLocked { .. } => FsError::ReadOnly,
+            TimeTravelError::InvalidArg { .. } => {
+                FsError::InvalidOperation("invalid time-travel volume argument")
+            }
+            TimeTravelError::SimulatedCrash => {
+                FsError::Io(String::from("simulated power-loss crash during checkpoint"))
+            }
         }
     }
 }
@@ -1300,8 +1277,7 @@ impl<'a, D: BlockDriver> WorldFork<&'a mut BlockFs<TimeTravelVolume<D>>> {
     ) -> Result<Self, FsError> {
         let anchor = fs
             .driver_mut()?
-            .checkpoint(label, now_ns, extra_lock_ns)
-            .map_err(map_time_travel_err)?;
+            .checkpoint(label, now_ns, extra_lock_ns)?;
         Ok(Self::begin_with_anchor(fs, anchor))
     }
 }

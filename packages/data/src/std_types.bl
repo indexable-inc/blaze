@@ -1,13 +1,12 @@
-//! [`ToValue`] and [`FromValue`] for std's `String`, `Vec` and `PathBuf`, behind the `std`
-//! feature, for callers (tools, scripts) that still hold std types. The same strict rules as
+//! [`ToValue`] and [`FromValue`] for std's `String`, `Vec` and `PathBuf`, for callers (tools, scripts) that still hold std types. The same strict rules as
 //! the crate's own impls: a string is text only, a vector is a list only.
 //!
 //! A path is text when it is UTF-8. On unix a path that is not is its bytes, and a bytes value
 //! reads back as that path; nothing is replaced or dropped. Paths are unix-only here: Windows is
 //! out of scope, and its paths have no byte form to fall back on.
 
-#![blaze::sans_io]
-#![expect(blaze::std_use, reason = "the `std` feature alone: impls for std's `String`, `Vec` and `PathBuf`")]
+#![blaze::limit(io)]
+#![expect(blaze::std_use, reason = "impls for std's `String`, `Vec` and `PathBuf`")]
 
 extern crate std;
 

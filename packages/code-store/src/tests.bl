@@ -1,0 +1,319 @@
+const EMPTY: super::Row = super::Row { id: 0, value: None };
+
+fn tx(changes: &[super::Change], text: super::Digest) -> super::Transaction<'_> {
+    super::Transaction { read: None, changes, author: text, message: text }
+}
+
+#[test]
+fn rename_move_and_check_the_new_caller() {
+    let def = super::Value::Definition { name: [1; 32], owner: [2; 32], place: 1, syntax: [3; 32], mode: 0o100644 };
+    let rows = [
+        super::Row { id: 4, value: Some(def) },
+        super::Row { id: 7, value: Some(def) },
+    ];
+    let state = super::Snapshot { head: Some([9; 32]), read: Some([8; 32]), rows: &rows, concurrent: 1 };
+    let changes = [
+        super::Change { id: 7, edit: super::Edit::Rename([5; 32]) },
+        super::Change { id: 7, edit: super::Edit::Move { owner: [6; 32], place: 8 } },
+    ];
+    let mut transaction = tx(&changes, [0; 32]);
+    transaction.read = state.read;
+    let edges = [
+        super::Edge { dependency: 4, caller: 10 },
+        super::Edge { dependency: 10, caller: 4 },
+        super::Edge { dependency: 7, caller: 4 },
+    ];
+    let mut delta = [EMPTY; 1];
+    let mut ids = [0; 3];
+    let p = state.propose(&transaction, &edges, &mut delta, &mut ids, &mut [0; 2]).unwrap();
+    assert_eq!(p.check, &[4, 10]);
+    assert_eq!(p.delta[0].value, Some(super::Value::Definition {
+        name: [5; 32], owner: [6; 32], place: 8, syntax: [3; 32], mode: 0o100644,
+    }));
+    assert!(p.verdict(super::Verdict::Reject).is_none());
+    assert!(p.verdict(super::Verdict::Open).unwrap().open);
+}
+
+fn path(s: &str) -> blaze_path::Path {
+    blaze_path::Path::new(s).unwrap()
+}
+
+#[test]
+fn two_hundred_writers_read_the_same_empty_branch() {
+    let io = blaze_runtime::io::Io::sim(73);
+    let cx = io.cx(core::time::Duration::MAX, 32 << 20).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
+    let mut model = [None; 128];
+    let mut head = None;
+    for agent in 0u8..200 {
+        let slot = io.with_sim(|sim| usize::try_from(sim.rng().below(128)).unwrap()).unwrap();
+        let id = u128::try_from(slot).unwrap();
+        blaze_store::with_store(&cx, &parent, &path("code"), |store| {
+            let mut buf = [EMPTY; 128];
+            let opened = super::disk::open(&cx, store, head, None, &mut buf)?;
+            let super::disk::Open::Ready(state) = opened else {
+                return Err(blaze_store::Error::Corrupt);
+            };
+            assert_eq!(state.rows.len(), model.iter().filter(|v| v.is_some()).count());
+            for row in state.rows {
+                assert_eq!(model[usize::try_from(row.id).unwrap()], row.value);
+            }
+            let text = store.put(&[agent])?;
+            let file = super::Value::File { path: store.put(&id.to_be_bytes())?, bytes: text, mode: 0o100644 };
+            let changes = [super::Change { id, edit: super::Edit::Put(file) }];
+            let transaction = tx(&changes, text);
+            let mut delta = [EMPTY];
+            let mut ids = [0];
+            let proposal = state.propose(&transaction, &[], &mut delta, &mut ids, &mut [0; 128]);
+            if model[slot].is_some() {
+                assert!(matches!(proposal, Err(super::Error::Conflict(key)) if key == id));
+            } else {
+                let p = proposal.unwrap();
+                let request = p.verdict(super::Verdict::Passed).unwrap();
+                let landing = super::disk::land(&cx, store, "main", &request)?;
+                let super::Landing::Published(next) = landing else {
+                    return Err(blaze_store::Error::Corrupt);
+                };
+                assert_eq!(super::disk::land(&cx, store, "main", &request)?, super::Landing::Retry(Some(next)));
+                model[slot] = Some(file);
+                head = Some(next);
+            }
+            Ok(())
+        }).unwrap();
+    }
+}
+
+fn put_pair(cx: &blaze_runtime::Cx, store: &blaze_store::Store<'_>) -> Result<(), blaze_store::Error> {
+    let text = store.put(b"contents")?;
+    let changes = [
+        super::Change { id: 1, edit: super::Edit::Put(super::Value::File { path: store.put(b"a")?, bytes: text, mode: 0o100644 }) },
+        super::Change { id: 2, edit: super::Edit::Put(super::Value::File { path: store.put(b"b")?, bytes: text, mode: 0o100644 }) },
+    ];
+    let state = super::Snapshot { head: None, read: None, rows: &[], concurrent: 0 };
+    let transaction = tx(&changes, text);
+    let mut delta = [EMPTY; 2];
+    let mut ids = [];
+    let p = state.propose(&transaction, &[], &mut delta, &mut ids, &mut []).unwrap();
+    let request = p.verdict(super::Verdict::Passed).unwrap();
+    assert!(matches!(super::disk::land(cx, store, "main", &request)?, super::Landing::Published(_)));
+    Ok(())
+}
+
+#[test]
+fn exhaust_each_write_then_cut_power_and_reopen() {
+    for room in 0..65536 {
+        let io = blaze_runtime::io::Io::sim(91);
+        let cx = io.cx(core::time::Duration::MAX, 8 << 20).unwrap();
+        let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
+        io.with_sim(|sim| sim.fill(path("data/code").name().clone(), room)).unwrap();
+        let landed = blaze_store::with_store(&cx, &parent, &path("code"), |store| put_pair(&cx, store)).is_ok();
+        assert!(io.crash());
+        blaze_store::with_store(&cx, &parent, &path("code"), |store| {
+            let head = store.root("main")?;
+            assert!(!landed || head.is_some());
+            let mut buf = [EMPTY; 2];
+            let opened = super::disk::open(&cx, store, head, head, &mut buf)?;
+            let super::disk::Open::Ready(state) = opened else {
+                return Err(blaze_store::Error::Corrupt);
+            };
+            assert_eq!(state.rows.len(), if head.is_some() { 2 } else { 0 });
+            if let Some(id) = head {
+                assert_eq!(state.rows[0].id, 1);
+                assert_eq!(state.rows[1].id, 2);
+                let mut name = [0; 64];
+                let file = path("data/code/objects").join(&path(blaze_hex::encode_array_str(&id, &mut name)));
+                io.with_sim(|sim| sim.rot(file.name(), 0, &[255])).unwrap();
+                assert!(matches!(super::disk::record(&cx, store, id), Err(blaze_store::Error::Corrupt)));
+            }
+            Ok(())
+        }).unwrap();
+        if landed {
+            assert!(room > 0);
+            return;
+        }
+    }
+    panic!("no successful publication in the sweep");
+}
+
+#[test]
+fn reader_keeps_the_previous_pair_across_a_publication() {
+    let io = blaze_runtime::io::Io::sim(19);
+    let cx = io.cx(core::time::Duration::MAX, 8 << 20).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
+    let folder = path("code");
+    let old = blaze_store::with_store(&cx, &parent, &folder, |store| {
+        put_pair(&cx, store)?;
+        let old = store.root("main")?.ok_or(blaze_store::Error::Corrupt)?;
+        assert_eq!(super::disk::branch(store, "fork", old)?, super::Landing::Published(old));
+        Ok(old)
+    }).unwrap();
+    let mut reader = [EMPTY; 2];
+    let mut writer = [EMPTY; 2];
+    let (opened, text) = blaze_store::with_store(&cx, &parent, &folder, |store| {
+        let opened = super::disk::open(&cx, store, Some(old), Some(old), &mut reader)?;
+        let text = store.put(b"delete")?;
+        Ok((opened, text))
+    }).unwrap();
+    let super::disk::Open::Ready(before) = opened else { panic!("published root must reopen") };
+    let changes = [
+        super::Change { id: 1, edit: super::Edit::Remove },
+        super::Change { id: 2, edit: super::Edit::Remove },
+    ];
+    let mut transaction = tx(&changes, text);
+    transaction.read = Some(old);
+    let mut ids = [];
+    let p = before.propose(&transaction, &[], &mut writer, &mut ids, &mut []).unwrap();
+    let request = p.verdict(super::Verdict::Passed).unwrap();
+    blaze_store::with_store(&cx, &parent, &folder, |store| {
+        let landing = super::disk::land(&cx, store, "main", &request)?;
+        let super::Landing::Published(next) = landing else {
+            return Err(blaze_store::Error::Corrupt);
+        };
+        assert_eq!(store.root("fork")?, Some(old));
+        let past = super::disk::index(&cx, store, Some(old))?;
+        let present = super::disk::index(&cx, store, Some(next))?;
+        assert_eq!(past.get(&cx, store, 1)?, before.rows[0].value);
+        assert_eq!(past.get(&cx, store, 3)?, None);
+        assert_eq!(present.get(&cx, store, 1)?, None);
+        let mut buf = [EMPTY; 2];
+        let opened = super::disk::open(&cx, store, Some(next), Some(old), &mut buf)?;
+        let super::disk::Open::Ready(after) = opened else {
+            return Err(blaze_store::Error::Corrupt);
+        };
+        assert!(after.rows.iter().all(|r| r.value.is_none()));
+        assert!(before.rows.iter().all(|r| r.value.is_some()));
+        assert_eq!(after.prepare(&transaction, &mut [EMPTY; 2]), Err(super::Error::Conflict(1)));
+        let mut copies = 0;
+        for row in before.rows {
+            let super::Value::File { path, .. } = row.value.unwrap() else {
+                return Err(blaze_store::Error::Corrupt);
+            };
+            let mut ordered = [EMPTY];
+            let file = before.file(path, &mut ordered).unwrap();
+            super::disk::render(&cx, store, file, |_, _, _| Err(blaze_store::Error::Corrupt), |bytes| {
+                assert_eq!(bytes, b"contents");
+                copies += 1;
+                Ok(())
+            })?;
+        }
+        assert_eq!(copies, 2);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn a_file_orders_equal_positions_by_identity_and_skips_tombstones() {
+    let path = [1; 32];
+    let item = |id, place| super::Row {
+        id, value: Some(super::Value::Definition {
+            name: [2; 32], owner: path, place, syntax: [3; 32], mode: 0o100644,
+        }),
+    };
+    let rows = [item(8, 1), EMPTY, item(5, 1), item(9, 0)];
+    let state = super::Snapshot { head: None, read: None, rows: &rows, concurrent: 0 };
+    let mut scratch = [EMPTY; 3];
+    assert_eq!(state.file(path, &mut scratch).unwrap(), &[rows[3], rows[2], rows[0]]);
+    let changes = [
+        super::Change { id: 5, edit: super::Edit::Remove },
+        super::Change { id: 8, edit: super::Edit::Remove },
+        super::Change { id: 9, edit: super::Edit::Remove },
+        super::Change { id: 5, edit: super::Edit::Put(super::Value::File {
+            path, bytes: [4; 32], mode: 0o100644,
+        }) },
+    ];
+    let next = state.prepare(&tx(&changes, [0; 32]), &mut scratch).unwrap();
+    let raw = super::Snapshot { head: None, read: None, rows: next, concurrent: 0 };
+    assert_eq!(raw.file(path, &mut [EMPTY]).unwrap(), &[next[0]]);
+}
+
+#[test]
+fn measure_import_reopen_branch_and_two_publications() {
+    let io = blaze_runtime::io::Io::sim(31);
+    let cx = io.cx(core::time::Duration::MAX, 8 << 20).unwrap();
+    let clock = blaze_clock::Clock::need(&io).unwrap();
+    let dir = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
+    let paths = [path("a"), path("b")];
+    for file in &paths {
+        blaze_file_system::write_atomic(&cx, &dir, file, b"abc").unwrap();
+    }
+    let report = super::measure::run(&cx, &clock, &dir, &paths, &dir, &path("fresh"), 2).unwrap();
+    assert_eq!(report.files, 2);
+    assert_eq!(report.source_bytes, 6);
+    assert_eq!(report.copies_693, 4158);
+    assert!(report.stored_bytes > 0);
+    assert_eq!(report.transactions, 2);
+}
+
+#[test]
+fn inverse_keeps_unrelated_edits_and_checkpoint_expires_only_its_hold() {
+    let io = blaze_runtime::io::Io::sim(21);
+    let cx = io.cx(core::time::Duration::MAX, 16 << 20).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
+    blaze_store::with_store(&cx, &parent, &path("history"), |store| {
+        put_pair(&cx, store)?;
+        let first = store.root("main")?.ok_or(blaze_store::Error::Corrupt)?;
+        let text = store.put(b"agent")?;
+        let hold = super::disk::Hold { state: first, requester: text, reason: text, until: 9 };
+        let pin = super::disk::keep(store, "review", hold)?;
+        assert!(matches!(pin, super::Landing::Published(_)));
+        let mut buf = [EMPTY; 3];
+        let mut pending = [super::rename(0, text); 3];
+        let inverse = super::disk::undo(&cx, store, first, mut pending)?;
+        assert_eq!(inverse.len(), 2);
+        let value = super::disk::intern(store, b"other", None, 0, b"later", 0)?;
+        let edits = [super::Change { id: 3, edit: super::Edit::Put(value) }];
+        let state = super::Snapshot { head: Some(first), read: Some(first), rows: &[], concurrent: 0 };
+        let transaction = super::Transaction { read: Some(first), changes: &edits, author: text, message: text };
+        let mut ids = [];
+        let proposal = state.propose(&transaction, &[], mut buf, mut ids, &mut []).unwrap();
+        let request = proposal.verdict(super::Verdict::Open).unwrap();
+        let landed = super::disk::land(&cx, store, "main", &request)?;
+        let super::Landing::Published(second) = landed else { return Err(blaze_store::Error::Corrupt); };
+        let opened = super::disk::open(&cx, store, Some(second), Some(first), mut buf)?;
+        let super::disk::Open::Ready(now) = opened else { return Err(blaze_store::Error::Corrupt); };
+        let undo = super::Transaction { read: Some(first), changes: inverse, author: text, message: text };
+        let mut delta = [EMPTY; 2];
+        let reverted = now.prepare(&undo, mut delta).unwrap();
+        assert!(reverted.iter().all(|r| r.id != 3 && r.value.is_none()));
+        let cause = super::disk::why(&cx, store, Some(second), 1)?;
+        assert_eq!(cause.unwrap().0, first);
+        assert_eq!(super::disk::first_failure(&cx, store, Some(second), |at, _| Ok(at != first))?, Some(first));
+        let landed = super::disk::checkpoint(&cx, store, "main", second, text, text, mut buf)?;
+        assert!(matches!(landed, super::Landing::Published(_)));
+        assert!(!super::disk::expire(&cx, store, "review", 8)?);
+        store.collect()?;
+        assert!(super::disk::record(&cx, store, first).is_ok());
+        assert!(super::disk::expire(&cx, store, "review", 9)?);
+        store.collect()?;
+        assert!(super::disk::record(&cx, store, first).is_err());
+        let current = super::disk::index(&cx, store, store.root("main")?)?;
+        assert_eq!(current.get(&cx, store, 3)?, Some(value));
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn history_length_does_not_add_index_reads() {
+    let fixed = core::num::NonZeroU64::new(64).unwrap();
+    for (changes, pages) in [(100, 8), (10_000, 15), (1_000_000, 21)] {
+        let growing = core::num::NonZeroU64::new(changes).unwrap();
+        assert_eq!(super::measure::simulate(changes, fixed).index_pages, 7);
+        assert_eq!(super::measure::simulate(changes, growing).index_pages, pages);
+    }
+}
+
+#[test]
+fn question_recheck_stops_at_cycles_and_keeps_branches_apart() {
+    let edges = [
+        super::Edge { dependency: 2, caller: 3 },
+        super::Edge { dependency: 1, caller: 2 },
+        super::Edge { dependency: 3, caller: 1 },
+        super::Edge { dependency: 1, caller: 2 },
+    ];
+    let main = super::Calls { head: [1; 32], edges: &edges };
+    let branch = super::Calls { head: [2; 32], edges: &edges[..1] };
+    let mut scratch = [0; 3];
+    assert_eq!(main.recheck(1, mut scratch).unwrap(), &[1, 2, 3]);
+    assert_eq!(branch.recheck(1, mut scratch).unwrap(), &[1]);
+    assert_eq!(main.recheck(1, &mut [0; 2]), Err(super::Error::Scratch));
+}

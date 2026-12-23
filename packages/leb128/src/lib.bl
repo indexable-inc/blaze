@@ -1,6 +1,6 @@
 //! LEB128, the one implementation: what DWARF, `.eh_frame`, LSDAs, Mach-O's dyld opcodes and
 //! export tries, the wasm binary format and blaze's own cold columns write numbers as. Moved
-//! out of blaze-format (`leb`) so a leaf crate (blaze-code, blaze-export, blaze-column-codec, the git
+//! out of blaze-format (`leb`) so a leaf crate (blaze-code, blaze-export, the git
 //! crates) can take it without blaze-format; `compiler/tools/dev/homes.txt` names this crate the home.
 //!
 //! A value is 7 bits a byte, least significant first, the top bit of every byte but the last
@@ -26,9 +26,7 @@
 //! nothing written when it is too short), or return the bytes ([`encode_u64`], [`encode_i64`]).
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]

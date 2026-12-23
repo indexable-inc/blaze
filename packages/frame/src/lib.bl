@@ -1,9 +1,7 @@
 //! Query-planned columnar DataFrame engine (`blaze_frame`).
 //!
-//! Pure `#![no_std]`, zero `unsafe`, zero external crates, zero stored allocators:
-//! - Flat SoA columnar storage ([`DataFrame`], [`Column`], [`ColumnData`]: `Int64`, `Float64`,
-//!   `Bool`, contiguous UTF-8 byte slab `Str`, zero-byte `Null`) using capability-threaded
-//!   containers ([`Vec`], [`String`], [`Alloc`], [`DropWith`]).
+//! Scalar columns use blaze_columns buffers and validity. Untyped nulls store just a count.
+//! Plans and names use capability-threaded containers.
 //! - Typed relational [`LogicalPlan`] over flat arena-indexed [`PlanOp`] and [`ExprNode`] nodes
 //!   with explicit predicate purity ([`Purity::Pure`] vs [`Purity::Opaque`] barriers).
 //! - Real 4-pass relational query optimizer ([`optimize_plan`]):
@@ -23,9 +21,6 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(custom_inner_attributes, register_tool)]
-#![register_tool(blaze)]
 
 use blaze_int::Int;
 use core::cmp::Ordering;
@@ -294,210 +289,115 @@ impl fmt::Display for FrameError {
 // Columnar SoA Storage: ColumnData, Column, DataFrame
 // ---------------------------------------------------------------------------
 
-/// Contiguous columnar storage for one [`Column`] (zero per-row object heap allocations).
-/// Structurally linear through its [`Vec`] payloads (unmarked so matching `Null` proves empty).
-pub enum ColumnData {
-    Int64(Vec<i64>),
-    Float64(Vec<f64>),
-    Bool(Vec<bool>),
-    /// Flat UTF-8 byte slab with `len + 1` monotonically non-decreasing `u32` offsets.
-    Str {
-        offsets: Vec<u32>,
-        data: Vec<u8>,
-    },
-    /// All-null column storing only its logical row length (0 bytes allocated).
-    Null(usize),
+/// A query holds an ordinary scalar column or an untyped SQL null literal.
+#[derive(Clone)]
+pub struct ColumnData<'a> {
+    values: Option<blaze_columns::Column<Alloc<'a>>>,
+    rows: usize,
 }
 
-fn gather_values<T: Copy>(
-    values: &[T],
-    indices: &[usize],
-    missing: T,
-) -> Vec<T> using alloc: Alloc<'_> {
-    let mut out = Vec::with_capacity(indices.len());
-    for &idx in indices {
-        out.push(values.get(idx).copied().unwrap_or(missing));
+impl<'a> ColumnData<'a> {
+    fn null(rows: usize) -> Self {
+        Self { values: None, rows }
     }
-    out
-}
 
-impl ColumnData {
-    #[must_use]
-    pub fn len(&self) -> usize {
-        match self {
-            Self::Int64(v) => v.len(),
-            Self::Float64(v) => v.len(),
-            Self::Bool(v) => v.len(),
-            Self::Str { offsets, .. } => offsets.len().saturating_sub(1),
-            Self::Null(n) => *n,
+    fn scalar(values: blaze_columns::Column<Alloc<'a>>) -> Self {
+        Self { rows: values.len(), values: Some(values) }
+    }
+
+    /// Take a column without copying. Reject types with no lossless frame scalar.
+    pub fn from_column(values: blaze_columns::Column<Alloc<'a>>) -> Result<Self, FrameError>
+    using alloc: Alloc<'_> {
+        match values.ty() {
+            blaze_columns::Type::One(blaze_columns::Scalar::U64) | blaze_columns::Type::List(_) =>
+                Err(FrameError::new_in("frame requires scalar values representable as i64, float, text or bool")),
+            blaze_columns::Type::One(blaze_columns::Scalar::I32 | blaze_columns::Scalar::I64
+                | blaze_columns::Scalar::U16 | blaze_columns::Scalar::U32 | blaze_columns::Scalar::F64
+                | blaze_columns::Scalar::Text | blaze_columns::Scalar::Dict | blaze_columns::Scalar::Bool) =>
+                Ok(Self::scalar(values)),
         }
     }
 
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    pub fn column(&self) -> Option<&blaze_columns::Column<Alloc<'a>>> {
+        self.values.as_ref()
     }
 
-    #[must_use]
-    pub fn from_i64_slice(vals: &[i64]) -> Self using alloc: Alloc<'_> {
-        Self::Int64(Vec::from_slice(vals))
-    }
+    pub fn len(&self) -> usize { self.rows }
+    pub fn is_empty(&self) -> bool { self.rows == 0 }
 
-    #[must_use]
-    pub fn from_f64_slice(vals: &[f64]) -> Self using alloc: Alloc<'_> {
-        Self::Float64(Vec::from_slice(vals))
-    }
-
-    #[must_use]
-    pub fn from_bool_slice(vals: &[bool]) -> Self using alloc: Alloc<'_> {
-        Self::Bool(Vec::from_slice(vals))
-    }
-
-    #[must_use]
-    pub fn from_str_slice(vals: &[&str]) -> Self using alloc: Alloc<'_> {
-        let total_bytes = vals.iter().fold(0usize, |total, s| total.saturating_add(s.len()));
-        let mut offsets = Vec::with_capacity(vals.len() + 1);
-        let mut data = Vec::with_capacity(total_bytes);
-        offsets.push(0u32);
-        for &s in vals {
-            for &b in s.as_bytes() {
-                data.push(b);
-            }
-            let end = u32::try_from(data.len()).unwrap_or(u32::MAX);
-            offsets.push(end);
-        }
-        Self::Str { offsets, data }
-    }
-
-    fn str_bytes<'a>(offsets: &[u32], data: &'a [u8], row: usize) -> Option<&'a [u8]> {
-        let start = usize::try_from(*offsets.get(row)?).ok()?;
-        let end = usize::try_from(*offsets.get(row.checked_add(1)?)?).ok()?;
-        data.get(start..end)
-    }
-
-    #[must_use]
     pub fn get(&self, row: usize) -> Option<ScalarRef<'_>> {
-        match self {
-            Self::Int64(v) => v.as_slice().get(row).copied().map(ScalarRef::Int64),
-            Self::Float64(v) => v.as_slice().get(row).copied().map(ScalarRef::Float64),
-            Self::Bool(v) => v.as_slice().get(row).copied().map(ScalarRef::Bool),
-            Self::Str { offsets, data } => {
-                let slice = Self::str_bytes(offsets.as_slice(), data.as_slice(), row)?;
-                let s = core::str::from_utf8(slice).ok()?;
-                Some(ScalarRef::Str(s))
-            }
-            Self::Null(n) => (row < *n).then_some(ScalarRef::Null),
+        if row >= self.rows { return None; }
+        let Some(values) = self.column() else { return Some(ScalarRef::Null) };
+        if values.is_null(row) { return Some(ScalarRef::Null); }
+        match values.buffer() {
+            blaze_columns::Values::Bool(v) => v.get(row).copied().map(ScalarRef::Bool),
+            blaze_columns::Values::F64(v) => v.get(row).copied().map(ScalarRef::Float64),
+            blaze_columns::Values::Text(_) | blaze_columns::Values::Dict { .. } =>
+                values.text(row).map(ScalarRef::Str),
+            blaze_columns::Values::I32(_) | blaze_columns::Values::I64(_) | blaze_columns::Values::U16(_)
+            | blaze_columns::Values::U32(_) | blaze_columns::Values::U64(_) =>
+                i64::try_from(values.int(row)?).ok().map(ScalarRef::Int64),
         }
     }
 
-    #[must_use]
-    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        match self {
-            Self::Int64(v) => Self::from_i64_slice(v.as_slice()),
-            Self::Float64(v) => Self::from_f64_slice(v.as_slice()),
-            Self::Bool(v) => Self::from_bool_slice(v.as_slice()),
-            Self::Str { offsets, data } => {
-                Self::Str { offsets: offsets.clone_in(), data: data.clone_in() }
-            }
-            Self::Null(n) => Self::Null(*n),
-        }
+    fn select(&self, rows: impl ExactSizeIterator<Item = usize>) -> Result<Self, FrameError>
+    using alloc: Alloc<'a> {
+        let Some(values) = self.column() else { return Ok(Self::null(rows.len())) };
+        let selected = match values.buffer() {
+            blaze_columns::Values::Bool(v) => gather(v, values.validity(), rows),
+            blaze_columns::Values::F64(v) => gather(v, values.validity(), rows),
+            blaze_columns::Values::I32(v) => gather(v, values.validity(), rows),
+            blaze_columns::Values::I64(v) => gather(v, values.validity(), rows),
+            blaze_columns::Values::U16(v) => gather(v, values.validity(), rows),
+            blaze_columns::Values::U32(v) => gather(v, values.validity(), rows),
+            blaze_columns::Values::U64(v) => gather(v, values.validity(), rows),
+            blaze_columns::Values::Text(_) | blaze_columns::Values::Dict { .. } =>
+                blaze_columns::Column::opt_texts_of(rows.map(|row| values.text(row)), alloc)
+                    .map_err(|_| FrameError::new_in("selected text exceeds column or allocation limits"))?,
+        };
+        Ok(Self::scalar(selected))
     }
 
-    /// Vectorized gather by row index slice (single pass over contiguous column slab).
-    #[must_use]
-    pub fn gather_in(&self, indices: &[usize]) -> Self using alloc: Alloc<'_> {
-        match self {
-            Self::Int64(v) => Self::Int64(gather_values(v.as_slice(), indices, 0)),
-            Self::Float64(v) => Self::Float64(gather_values(v.as_slice(), indices, 0.0)),
-            Self::Bool(v) => Self::Bool(gather_values(v.as_slice(), indices, false)),
-            Self::Str { offsets, data } => {
-                let mut out_offs = Vec::with_capacity(indices.len() + 1);
-                let mut out_data = Vec::new();
-                out_offs.push(0u32);
-                for &idx in indices {
-                    if let Some(seg) = Self::str_bytes(offsets.as_slice(), data.as_slice(), idx) {
-                        for &b in seg {
-                            out_data.push(b);
-                        }
-                    }
-                    let end = u32::try_from(out_data.len()).unwrap_or(u32::MAX);
-                    out_offs.push(end);
-                }
-                Self::Str { offsets: out_offs, data: out_data }
-            }
-            Self::Null(_) => Self::Null(indices.len()),
-        }
-    }
-
-    /// Take prefix `0..limit.min(self.len())` into a new columnar buffer.
-    #[must_use]
-    pub fn slice_prefix_in(&self, limit: usize) -> Self using alloc: Alloc<'_> {
-        let take = limit.min(self.len());
-        match self {
-            Self::Int64(v) => Self::from_i64_slice(&v.as_slice()[..take]),
-            Self::Float64(v) => Self::from_f64_slice(&v.as_slice()[..take]),
-            Self::Bool(v) => Self::from_bool_slice(&v.as_slice()[..take]),
-            Self::Str { offsets, data } => {
-                let Some(&end) = offsets.as_slice().get(take) else {
-                    // An empty offset vector lacks even the zero-row sentinel.
-                    return Self::from_str_slice(&[]);
-                };
-                let out_offs = Vec::from_slice(&offsets.as_slice()[..=take]);
-                let byte_end = usize::try_from(end).unwrap_or(0).min(data.len());
-                let out_data = Vec::from_slice(&data.as_slice()[..byte_end]);
-                Self::Str { offsets: out_offs, data: out_data }
-            }
-            Self::Null(_) => Self::Null(take),
-        }
-    }
-
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        match self {
-            Self::Int64(v) => v.free(),
-            Self::Float64(v) => v.free(),
-            Self::Bool(v) => v.free(),
-            Self::Str { offsets, data } => {
-                offsets.free();
-                data.free();
-            }
-            Self::Null(_) => {}
-        }
+    pub fn gather_in(&self, indices: &[usize]) -> Result<Self, FrameError> using alloc: Alloc<'a> {
+        self.select(indices.iter().copied())
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for ColumnData {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        with alloc = cx { self.free() }
-    }
+fn gather<'a, T: blaze_columns::Native>(
+    values: &[T], valid: Option<&[bool]>, rows: impl Iterator<Item = usize>,
+) -> blaze_columns::Column<Alloc<'a>> using alloc: Alloc<'a> {
+    blaze_columns::Column::options(rows.map(|row| {
+        if let Some(mask) = valid {
+            if !*mask.get(row)? { return None; }
+        }
+        values.get(row).copied()
+    }), alloc)
 }
 
 /// Named columnar series inside a [`DataFrame`].
 #[blaze::linear]
-pub struct Column {
+pub struct Column<'a> {
     pub name: String,
-    pub data: ColumnData,
+    pub data: ColumnData<'a>,
 }
 
-impl Column {
-    pub fn new_in(name: &str, data: ColumnData) -> Self using alloc: Alloc<'_> {
+impl<'a> Column<'a> {
+    pub fn new_in(name: &str, data: ColumnData<'a>) -> Self using alloc: Alloc<'a> {
         Self { name: String::from_str(name), data }
     }
 
-    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        Self { name: String::from_str(self.name.as_str()), data: self.data.clone_in() }
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'a> {
+        Self { name: String::from_str(self.name.as_str()), data: self.data.clone() }
     }
 
     #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
+    pub fn free(self) using alloc: Alloc<'a> {
         self.name.free();
-        self.data.free();
+        drop(self.data);
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for Column {
+impl<'a> DropWith<Alloc<'a>> for Column<'a> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, cx: Alloc<'a>) {
@@ -505,14 +405,14 @@ impl<'a> DropWith<Alloc<'a>> for Column {
     }
 }
 
-/// Columnar SoA DataFrame with zero row-object heap allocations and zero stored allocators.
+/// Columnar SoA DataFrame with zero row-object heap allocations and shared column storage.
 #[blaze::linear]
-pub struct DataFrame {
-    columns: Vec<Column>,
+pub struct DataFrame<'a> {
+    columns: Vec<Column<'a>>,
     row_count: usize,
 }
 
-impl DataFrame {
+impl<'a> DataFrame<'a> {
     #[must_use]
     pub const fn new() -> Self {
         Self { columns: Vec::new(), row_count: 0 }
@@ -534,7 +434,7 @@ impl DataFrame {
     }
 
     #[must_use]
-    pub fn columns(&self) -> &[Column] {
+    pub fn columns(&self) -> &[Column<'a>] {
         self.columns.as_slice()
     }
 
@@ -544,7 +444,7 @@ impl DataFrame {
     }
 
     #[must_use]
-    pub fn column(&self, idx: usize) -> Option<&Column> {
+    pub fn column(&self, idx: usize) -> Option<&Column<'a>> {
         self.columns.as_slice().get(idx)
     }
 
@@ -554,7 +454,7 @@ impl DataFrame {
     }
 
     /// Append a typed column, enforcing uniform row length across all columns.
-    pub fn add_column(&mut self, col: Column) -> Result<(), FrameError> using alloc: Alloc<'_> {
+    pub fn add_column(&mut self, col: Column<'a>) -> Result<(), FrameError> using alloc: Alloc<'a> {
         let len = col.data.len();
         if self.columns.is_empty() {
             self.row_count = len;
@@ -570,8 +470,8 @@ impl DataFrame {
         &mut self,
         name: &str,
         vals: &[i64],
-    ) -> Result<(), FrameError> using alloc: Alloc<'_> {
-        let col = Column::new_in(name, ColumnData::from_i64_slice(vals));
+    ) -> Result<(), FrameError> using alloc: Alloc<'a> {
+        let col = Column::new_in(name, ColumnData::scalar(blaze_columns::Column::values(vals.iter().copied(), alloc)));
         self.add_column(col)
     }
 
@@ -579,8 +479,8 @@ impl DataFrame {
         &mut self,
         name: &str,
         vals: &[f64],
-    ) -> Result<(), FrameError> using alloc: Alloc<'_> {
-        let col = Column::new_in(name, ColumnData::from_f64_slice(vals));
+    ) -> Result<(), FrameError> using alloc: Alloc<'a> {
+        let col = Column::new_in(name, ColumnData::scalar(blaze_columns::Column::values(vals.iter().copied(), alloc)));
         self.add_column(col)
     }
 
@@ -588,8 +488,8 @@ impl DataFrame {
         &mut self,
         name: &str,
         vals: &[bool],
-    ) -> Result<(), FrameError> using alloc: Alloc<'_> {
-        let col = Column::new_in(name, ColumnData::from_bool_slice(vals));
+    ) -> Result<(), FrameError> using alloc: Alloc<'a> {
+        let col = Column::new_in(name, ColumnData::scalar(blaze_columns::Column::values(vals.iter().copied(), alloc)));
         self.add_column(col)
     }
 
@@ -597,8 +497,10 @@ impl DataFrame {
         &mut self,
         name: &str,
         vals: &[&str],
-    ) -> Result<(), FrameError> using alloc: Alloc<'_> {
-        let col = Column::new_in(name, ColumnData::from_str_slice(vals));
+    ) -> Result<(), FrameError> using alloc: Alloc<'a> {
+        let text = blaze_columns::Column::texts_of(vals.iter().copied(), alloc)
+            .map_err(|_| FrameError::new_in("text exceeds column or allocation limits"))?;
+        let col = Column::new_in(name, ColumnData::scalar(text));
         self.add_column(col)
     }
 
@@ -606,24 +508,24 @@ impl DataFrame {
         &mut self,
         name: &str,
         len: usize,
-    ) -> Result<(), FrameError> using alloc: Alloc<'_> {
-        let col = Column::new_in(name, ColumnData::Null(len));
+    ) -> Result<(), FrameError> using alloc: Alloc<'a> {
+        let col = Column::new_in(name, ColumnData::null(len));
         self.add_column(col)
     }
 
     /// Build a zero-row DataFrame preserving schema column names.
-    pub fn empty_with_schema(names: &[String]) -> Self using alloc: Alloc<'_> {
+    pub fn empty_with_schema(names: &[String]) -> Self using alloc: Alloc<'a> {
         let mut columns = Vec::with_capacity(names.len());
         for name in names {
             columns.push(
-                Column { name: String::from_str(name.as_str()), data: ColumnData::Null(0) },
+                Column { name: String::from_str(name.as_str()), data: ColumnData::null(0) },
             );
         }
         Self { columns, row_count: 0 }
     }
 
     /// Deep-clone this DataFrame into `alloc`.
-    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'a> {
         let mut columns = Vec::with_capacity(self.columns.len());
         for c in self.columns.iter() {
             columns.push(c.clone_in());
@@ -632,21 +534,25 @@ impl DataFrame {
     }
 
     /// Vectorized gather across all columns by row index slice.
-    pub fn gather_rows_in(&self, indices: &[usize]) -> Self using alloc: Alloc<'_> {
+    pub fn gather_rows_in(&self, indices: &[usize]) -> Result<Self, FrameError> using alloc: Alloc<'a> {
         let mut columns = Vec::with_capacity(self.columns.len());
-        for c in self.columns.iter() {
-            columns.push(
-                Column {
-                    name: String::from_str(c.name.as_str()),
-                    data: c.data.gather_in(indices),
-                },
-            );
+        if let Err(error) = self.gather_into(&mut columns, indices) {
+            columns.drop_with_alloc_elems(alloc);
+            return Err(error);
         }
-        Self { columns, row_count: indices.len() }
+        Ok(Self { columns, row_count: indices.len() })
+    }
+
+    fn gather_into(&self, out: &mut Vec<Column<'a>>, indices: &[usize]) -> Result<(), FrameError> using alloc: Alloc<'a> {
+        for c in self.columns.iter() {
+            let data = c.data.gather_in(indices)?;
+            out.push(Column::new_in(c.name.as_str(), data));
+        }
+        Ok(())
     }
 
     /// Compact `blaze-tab` representation of this DataFrame.
-    pub fn render_tab_in(&self) -> String using alloc: Alloc<'_> {
+    pub fn render_tab_in(&self) -> String using alloc: Alloc<'a> {
         let mut out = String::from_str("[[");
         for (i, c) in self.columns.iter().enumerate() {
             if i > 0 {
@@ -677,12 +583,12 @@ impl DataFrame {
     }
 
     #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
+    pub fn free(self) using alloc: Alloc<'a> {
         self.columns.drop_with_alloc_elems(alloc);
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for DataFrame {
+impl<'a> DropWith<Alloc<'a>> for DataFrame<'a> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, cx: Alloc<'a>) {
@@ -1030,7 +936,7 @@ impl LogicalPlan {
 
     // --- Plan operator builders ---
 
-    pub fn scan(&mut self, table: &str, df: &DataFrame) -> PlanId using alloc: Alloc<'_> {
+    pub fn scan(&mut self, table: &str, df: &DataFrame<'_>) -> PlanId using alloc: Alloc<'_> {
         let mut schema = Vec::with_capacity(df.col_count());
         for c in df.columns() {
             schema.push(String::from_str(c.name.as_str()));
@@ -2530,19 +2436,19 @@ pub struct ExecStats {
 
 /// Output of [`execute`] or [`execute_unoptimized`].
 #[blaze::linear]
-pub struct ExecResult {
-    pub frame: DataFrame,
+pub struct ExecResult<'a> {
+    pub frame: DataFrame<'a>,
     pub stats: ExecStats,
 }
 
-impl ExecResult {
+impl<'a> ExecResult<'a> {
     #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
+    pub fn free(self) using alloc: Alloc<'a> {
         self.frame.free();
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for ExecResult {
+impl<'a> DropWith<Alloc<'a>> for ExecResult<'a> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, cx: Alloc<'a>) {
@@ -2551,10 +2457,10 @@ impl<'a> DropWith<Alloc<'a>> for ExecResult {
 }
 
 /// Execute an [`OptimizedPlan`] over named source [`DataFrame`]s.
-pub fn execute(
+pub fn execute<'a>(
     optimized: &OptimizedPlan,
-    tables: &[(&str, &DataFrame)],
-) -> Result<ExecResult, FrameError> using alloc: Alloc<'_> {
+    tables: &[(&str, &DataFrame<'a>)],
+) -> Result<ExecResult<'a>, FrameError> using alloc: Alloc<'a> {
     let mut stats = ExecStats {
         fused_passes: optimized.opt_stats.fused_passes,
         predicates_pushed: optimized.opt_stats.predicates_pushed,
@@ -2570,10 +2476,10 @@ pub fn execute(
 }
 
 /// Execute an unoptimized [`LogicalPlan`] directly (useful for Rule 23 causal before/after proofs).
-pub fn execute_unoptimized(
+pub fn execute_unoptimized<'a>(
     logical: &LogicalPlan,
-    tables: &[(&str, &DataFrame)],
-) -> Result<ExecResult, FrameError> using alloc: Alloc<'_> {
+    tables: &[(&str, &DataFrame<'a>)],
+) -> Result<ExecResult<'a>, FrameError> using alloc: Alloc<'a> {
     let mut stats = ExecStats::default();
     let Some(root) = logical.root() else {
         return Ok(ExecResult { frame: DataFrame::new(), stats });
@@ -2582,12 +2488,12 @@ pub fn execute_unoptimized(
     Ok(ExecResult { frame, stats })
 }
 
-fn exec_node(
+fn exec_node<'a>(
     plan: &LogicalPlan,
     id: PlanId,
-    tables: &[(&str, &DataFrame)],
+    tables: &[(&str, &DataFrame<'a>)],
     stats: &mut ExecStats,
-) -> Result<DataFrame, FrameError> using alloc: Alloc<'_> {
+) -> Result<DataFrame<'a>, FrameError> using alloc: Alloc<'a> {
     let Some(node) = plan.node(id) else {
         return Err(FrameError::new_in("invalid PlanId in query execution"));
     };
@@ -2640,7 +2546,7 @@ fn exec_node(
             let out = child.gather_rows_in(keep.as_slice());
             keep.free();
             child.free();
-            Ok(out)
+            out
         }
         PlanOp::Project { input, cols } => {
             let child = exec_node(plan, *input, tables, stats)?;
@@ -2662,12 +2568,15 @@ fn exec_node(
             let take = (*n).min(child.row_count());
             let mut out_cols = Vec::with_capacity(child.col_count());
             for c in child.columns() {
-                out_cols.push(
-                    Column {
-                        name: String::from_str(c.name.as_str()),
-                        data: c.data.slice_prefix_in(take),
-                    },
-                );
+                let data = match c.data.select(0..take) {
+                    Ok(data) => data,
+                    Err(error) => {
+                        out_cols.drop_with_alloc_elems(alloc);
+                        child.free();
+                        return Err(error);
+                    }
+                };
+                out_cols.push(Column::new_in(c.name.as_str(), data));
             }
             child.free();
             Ok(DataFrame { columns: out_cols, row_count: take })
@@ -2698,7 +2607,7 @@ fn exec_node(
             let out = child.gather_rows_in(perm.as_slice());
             perm.free();
             child.free();
-            Ok(out)
+            out
         }
         PlanOp::HashJoin { left, right, left_key, right_key, build_side } => {
             let lhs = exec_node(plan, *left, tables, stats)?;
@@ -2739,13 +2648,13 @@ fn hash_heads(rows: usize) -> Result<Vec<usize>, FrameError> using alloc: Alloc<
 }
 
 /// Vectorized open-addressed hash join building on `build_side` and probing with the opposite side.
-fn exec_hash_join(
-    lhs: &DataFrame,
-    rhs: &DataFrame,
+fn exec_hash_join<'a>(
+    lhs: &DataFrame<'a>,
+    rhs: &DataFrame<'a>,
     left_key: usize,
     right_key: usize,
     build_side: JoinBuildSide,
-) -> Result<DataFrame, FrameError> using alloc: Alloc<'_> {
+) -> Result<DataFrame<'a>, FrameError> using alloc: Alloc<'a> {
     let Some(l_col) = lhs.column(left_key) else {
         return Err(FrameError::new_in("hash join left_key out of bounds"));
     };
@@ -2826,34 +2735,23 @@ fn exec_hash_join(
     pairs.free();
 
     let mut columns = Vec::with_capacity(lhs.col_count() + rhs.col_count());
-    for c in lhs.columns() {
-        columns.push(
-            Column {
-                name: String::from_str(c.name.as_str()),
-                data: c.data.gather_in(left_matches.as_slice()),
-            },
-        );
-    }
-    for c in rhs.columns() {
-        columns.push(
-            Column {
-                name: String::from_str(c.name.as_str()),
-                data: c.data.gather_in(right_matches.as_slice()),
-            },
-        );
-    }
+    let result = lhs.gather_into(&mut columns, left_matches.as_slice())
+        .and_then(|()| rhs.gather_into(&mut columns, right_matches.as_slice()));
     left_matches.free();
     right_matches.free();
-
+    if let Err(error) = result {
+        columns.drop_with_alloc_elems(alloc);
+        return Err(error);
+    }
     Ok(DataFrame { columns, row_count: out_rows })
 }
 
 /// Columnar hash-grouped aggregation (`Count`, `Sum`, `Min`, `Max`, `Mean`).
-fn exec_group_agg(
-    input: &DataFrame,
+fn exec_group_agg<'a>(
+    input: &DataFrame<'a>,
     keys: &[usize],
     aggs: &[AggSpec],
-) -> Result<DataFrame, FrameError> using alloc: Alloc<'_> {
+) -> Result<DataFrame<'a>, FrameError> using alloc: Alloc<'a> {
     for &k in keys {
         if k >= input.col_count() {
             return Err(FrameError::new_in("group_agg key column out of bounds"));
@@ -2929,12 +2827,16 @@ fn exec_group_agg(
             row_group.free();
             return Err(FrameError::new_in("group_agg key column out of bounds"));
         };
-        out_cols.push(
-            Column {
-                name: String::from_str(col.name.as_str()),
-                data: col.data.gather_in(group_rep.as_slice()),
-            },
-        );
+        let data = match col.data.gather_in(group_rep.as_slice()) {
+            Ok(data) => data,
+            Err(error) => {
+                out_cols.drop_with_alloc_elems(alloc);
+                group_rep.free();
+                row_group.free();
+                return Err(error);
+            }
+        };
+        out_cols.push(Column::new_in(col.name.as_str(), data));
     }
 
     // Compute each aggregate in a single columnar pass.
@@ -2947,27 +2849,27 @@ fn exec_group_agg(
         };
         let data = match spec.op {
             AggOp::Count => {
-                let mut counts = Vec::with_capacity(num_groups);
+                let mut counts = blaze_own::Vec::with_capacity_in(num_groups, alloc);
                 counts.resize(num_groups, 0i64);
                 for (row, &g) in row_group.iter().enumerate() {
                     if !matches!(src.data.get(row).unwrap_or(ScalarRef::Null), ScalarRef::Null) {
                         counts.as_mut_slice()[g] += 1;
                     }
                 }
-                ColumnData::Int64(counts)
+                ColumnData::scalar(blaze_columns::Column::from_native(counts))
             }
             AggOp::Sum => {
-                let mut sums = Vec::with_capacity(num_groups);
+                let mut sums = blaze_own::Vec::with_capacity_in(num_groups, alloc);
                 sums.resize(num_groups, 0.0_f64);
                 for (row, &g) in row_group.iter().enumerate() {
                     if let Some(v) = src.data.get(row).and_then(ScalarRef::as_f64) {
                         sums.as_mut_slice()[g] += v;
                     }
                 }
-                ColumnData::Float64(sums)
+                ColumnData::scalar(blaze_columns::Column::from_native(sums))
             }
             AggOp::Mean => {
-                let mut sums = Vec::with_capacity(num_groups);
+                let mut sums = blaze_own::Vec::with_capacity_in(num_groups, alloc);
                 sums.resize(num_groups, 0.0_f64);
                 let mut counts = Vec::with_capacity(num_groups);
                 counts.resize(num_groups, 0u64);
@@ -2983,11 +2885,11 @@ fn exec_group_agg(
                     }
                 }
                 counts.free();
-                ColumnData::Float64(sums)
+                ColumnData::scalar(blaze_columns::Column::from_native(sums))
             }
             AggOp::Min | AggOp::Max => {
                 let is_min = spec.op == AggOp::Min;
-                let mut best = Vec::with_capacity(num_groups);
+                let mut best = blaze_own::Vec::with_capacity_in(num_groups, alloc);
                 best.resize(num_groups, f64::NAN);
                 let mut has = Vec::with_capacity(num_groups);
                 has.resize(num_groups, false);
@@ -3003,7 +2905,7 @@ fn exec_group_agg(
                     }
                 }
                 has.free();
-                ColumnData::Float64(best)
+                ColumnData::scalar(blaze_columns::Column::from_native(best))
             }
         };
         out_cols.push(Column { name: String::from_str(spec.alias.as_str()), data });
@@ -3018,7 +2920,7 @@ fn exec_group_agg(
 fn eval_expr_row<'a>(
     plan: &'a LogicalPlan,
     id: ExprId,
-    df: &'a DataFrame,
+    df: &'a DataFrame<'_>,
     row: usize,
 ) -> Option<ScalarRef<'a>> {
     match plan.expr(id)? {
@@ -3251,7 +3153,27 @@ mod tests {
 
     use super::*;
 
-    fn build_wide_left_frame(rows: usize) -> DataFrame using alloc: Alloc<'_> {
+    #[test]
+    fn selection_keeps_nulls_and_empty_text_distinct() {
+        let erased = Erased::new(&TestHeap);
+        let heap = erased.handle();
+        with alloc = heap {
+            let values = blaze_columns::Column::opt_texts(&[Some(""), None, Some("abc")], heap);
+            let data = ColumnData::from_column(values).expect("text column");
+            let mut frame = DataFrame::new();
+            frame.add_column(Column::new_in("name", data)).expect("add");
+            let selected = frame.gather_rows_in(&[2, 1, 0, 1]).expect("gather");
+            assert_eq!(selected.get(0, 0), Some(ScalarRef::Str("abc")));
+            assert_eq!(selected.get(0, 1), Some(ScalarRef::Null));
+            assert_eq!(selected.get(0, 2), Some(ScalarRef::Str("")));
+            assert_eq!(selected.get(0, 3), Some(ScalarRef::Null));
+            assert_eq!(selected.get(0, 4), None);
+            selected.free();
+            frame.free();
+        }
+    }
+
+    fn build_wide_left_frame<'a>(rows: usize) -> DataFrame<'a> using alloc: Alloc<'a> {
         let mut df = DataFrame::new();
         let mut ids = Vec::with_capacity(rows);
         let mut scores = Vec::with_capacity(rows);
@@ -3291,7 +3213,7 @@ mod tests {
         df
     }
 
-    fn build_right_dim_frame() -> DataFrame using alloc: Alloc<'_> {
+    fn build_right_dim_frame<'a>() -> DataFrame<'a> using alloc: Alloc<'a> {
         let mut df = DataFrame::new();
         df.add_i64_col("rid", &[0, 1, 2, 3, 4, 5, 6, 7]).expect("rid");
         df.add_str_col(

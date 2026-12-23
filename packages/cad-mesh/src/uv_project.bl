@@ -9,7 +9,7 @@
 //! textures never stretch across 90° corners, and tangents use Gram-Schmidt orthonormalization
 //! in `f64` with explicit glTF 2.0 handedness (`w = ±1.0`).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_math::atan2;
 use blaze_own::planted::{NoPlant, Planted};

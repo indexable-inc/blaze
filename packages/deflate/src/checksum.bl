@@ -5,7 +5,7 @@
 //! Neither is a check of trust: both catch a corrupted transfer, never a forged one. What a
 //! fetched byte is trusted by is its digest (blaze-sha256, blaze-blake3).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 /// Adler-32's modulus: the largest prime below 2^16.
 const ADLER_MOD: u32 = 65_521;

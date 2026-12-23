@@ -1,5 +1,5 @@
 //! Core Flecs 4.2 ECS [`World`] — zero `<A: Allocator>`, 100% `using alloc: Alloc<'_>`,
-//! `#[blaze::linear]`, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`.
+//! `#[blaze::linear]`, `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::limit(io)]`.
 //!
 //! Includes full Flecs 4.2 primitive parity:
 //! - Non-fragmenting `Parent` + `ParentDepth` hierarchy storage (1 table for 1,000+ nested nodes)

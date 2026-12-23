@@ -19,6 +19,7 @@ binary records and checked cursors	packages/format-core	blaze_format_core
 blake3	packages/blake3	blaze_blake3::hash
 blaze home and checkout paths	packages/paths	blaze_paths
 bzip2 (decode)	packages/bzip2	blaze_bzip2::Decoder
+capability grants at startup	packages/grant	blaze_grant::grant::Grant
 capability trace recording and replay	packages/replay_trace	blaze_replay_trace
 cbor	packages/cbor	blaze_cbor
 checked values and wire reads	packages/safety	blaze_safety
@@ -27,7 +28,7 @@ closure code as text	packages/rows	compiler/src/rust/mono/quote.zig
 code that is loaded and replaced	packages/live	blaze_live::Code
 codemod (syntax-aware rust rewrites)	packages/codemod	blaze_codemod
 collection failure and leak checks	packages/collection-check	blaze_collection_check
-column dictionaries and delta coding	packages/column-codec	blaze_column_codec
+column buffers, dictionaries and random access encodings	packages/columns	blaze_columns
 compile-time reflection	packages/reflect	blaze_reflect
 cpu LIR optimization and verified rewrites	packages/lir	blaze_lir::simplify
 cpu instruction set capabilities	packages/cpu	blaze_cpu
@@ -55,12 +56,11 @@ json string escaping	packages/text	blaze_text::escape::json
 json web tokens	packages/jwt	blaze_jwt
 key encoding (KeyPart, KeyWriter)	packages/ids	blaze_ids::key
 leb128	packages/leb128	blaze_leb128
-logical tables and branded row ids	packages/logical_table	blaze_logical_table
 lz4	packages/lz4	blaze_lz4
 lz77 match finding	packages/lz77	blaze_lz77
 markdown	packages/markdown	blaze_markdown
 memchr	packages/memchr	blaze_memchr::memchr
-memo (claimed, published, shared)	packages/runtime	blaze_runtime::sync::Memo
+memo (claimed, published, shared)	packages/memo-map	blaze_memo_map::Memo
 memoization and incremental dependency graphs	packages/memo	blaze_memo
 module lifetimes and stable backing	packages/module_region	blaze_module_region
 nested byte budgets	packages/budget	blaze_budget
@@ -73,7 +73,6 @@ pools and links	packages/pool	blaze_pool::Pool
 portable PGO profiles	packages/portable-pgo	blaze_portable_pgo
 radix sort	packages/radix	blaze_radix::Radix
 ragged rows (CSR)	packages/own	blaze_own::cap::Lists
-reflected struct of arrays	packages/soa_reflect	blaze_soa_reflect
 row queries	packages/rows	blaze_rows
 secrets and constant-time equality	packages/secret	blaze_secret
 semver	packages/semver	blaze_semver::Version
@@ -87,6 +86,7 @@ stack and size class allocators	packages/alloc_stacks	blaze_alloc_stacks
 static sorted key search	packages/static-search	blaze_static_search
 string transformations	packages/strx	blaze_strx
 tar	packages/tar	blaze_tar
+task context and I/O driver	packages/runtime	blaze_runtime::Io
 text formatting (Show, Writes, debug)	packages/text	blaze_text
 text size and ranges	packages/text-size	blaze_text_size::TextRange
 timer wheel	packages/timer-wheel	blaze_timer_wheel

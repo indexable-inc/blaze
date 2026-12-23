@@ -128,6 +128,13 @@ fn inBounds(f: *const F, loop: Loop, index: u32, len: u32) bool {
     const other = if (x.lhs == loop.iv) x.rhs else if (x.rhs == loop.iv) x.lhs else return false;
     const offset = literal(f, other) orelse return false;
     const start = literal(f, loop.init) orelse return false;
+    // The last executed index can fall short of the bound by a whole
+    // stride. Compare before truncating so a wrapped address never wins.
+    if (loop.stride > 0) if (loop.trips(f)) |n| {
+        if (n == 0) return true;
+        const last = start + @as(i128, n - 1) * loop.stride;
+        if (literal(f, len)) |limit| return last + offset < limit;
+    };
     const bound = f.insts.get(loop.bound);
     if (bound.op != .bit_and or bound.ty != .u64 or !proves(f, loop, len)) return false;
     const mask = literal(f, bound.lhs) orelse literal(f, bound.rhs) orelse return false;
@@ -141,11 +148,15 @@ fn inBounds(f: *const F, loop: Loop, index: u32, len: u32) bool {
 }
 
 fn checkedTarget(f: *const F, loop: Loop, branch: ssa.Inst) ?u32 {
+    const root = @import("root");
+    if (@hasDecl(root, "keep_bounds") and root.keep_bounds) return null;
     if (branch.op != .branch or branch.aux == branch.rhs) return null;
     const test_op = f.insts.get(branch.lhs);
-    // i < bound implies i < MAX, so the unit increment cannot wrap.
-    if (loop.predicate == .cmp_ult and loop.stride == 1 and
-        test_op.op == .cmp_ult and test_op.lhs == loop.next and test_op.rhs == loop.iv) return branch.aux;
+    // Exact unsigned trips include the final update in the no-wrap proof.
+    if (test_op.op == .cmp_ult and test_op.lhs == loop.next and test_op.rhs == loop.iv and loop.stride > 0) {
+        if (loop.predicate == .cmp_ult and loop.stride == 1) return branch.aux;
+        if ((loop.predicate == .cmp_ult or loop.predicate == .cmp_ule or loop.predicate == .cmp_ne) and loop.trips(f) != null) return branch.aux;
+    }
     if (test_op.op == .cmp_ult and inBounds(f, loop, test_op.lhs, test_op.rhs)) return branch.rhs;
     if (test_op.op == .cmp_ule and inBounds(f, loop, test_op.rhs, test_op.lhs)) return branch.aux;
     return null;
@@ -153,8 +164,10 @@ fn checkedTarget(f: *const F, loop: Loop, branch: ssa.Inst) ?u32 {
 
 const Scale = struct {
     header: u32,
+    block: u32,
     loop: Loop,
     id: u32,
+    k: u64,
     base: u64,
     delta: u64,
 };
@@ -172,30 +185,70 @@ fn scaled(f: *const F, h: u32, loop: Loop, block: u32) ?Scale {
         // Keep address-mode scales and shifts. Only replace costly multiplies.
         if (@popCount(k) <= 1) continue;
         const stride: u64 = @bitCast(@as(i64, @intCast(loop.stride)));
-        return .{ .header = h, .loop = loop, .id = @intCast(i), .base = init *% k, .delta = stride *% k };
+        return .{ .header = h, .block = block, .loop = loop, .id = @intCast(i), .k = k, .base = init *% k, .delta = stride *% k };
     }
     return null;
 }
 
+/// If `id` is `mul(add(iv, off), k)` with constant `off >= 1`, returns `off`.
+fn shiftedMulOffset(f: *const F, iv: u32, k: u64, id: usize) ?u64 {
+    if (f.insts.items(.op)[id] != .mul) return null;
+    const x = f.insts.get(id);
+    if (x.ty != .u64) return null;
+    const arg = if (literal(f, x.rhs) == k) x.lhs else if (literal(f, x.lhs) == k) x.rhs else return null;
+    if (arg >= f.insts.len or f.insts.items(.op)[arg] != .add) return null;
+    const a = f.insts.get(arg);
+    if (a.ty != .u64) return null;
+    const off_id = if (a.lhs == iv) a.rhs else if (a.rhs == iv) a.lhs else return null;
+    const off = literal(f, off_id) orelse return null;
+    return if (off != 0) off else null;
+}
+
 /// k*(i+s) = k*i + k*s in Z/2^64. Insert the scaled offset phi
-/// before the header's original phis. Virtual IDs are resolved once.
+/// before the header's original phis, and also strength-reduce unrolled lane
+/// multiplies `k*(i+j)` in the same block into `add`s off the recurrence.
 fn materialize(a: A, f: *F, scratch: A, plan: Scale) !void {
     var edits: @import("rewrite.zig") = .{ .a = scratch, .base = f.insts.len };
     defer edits.deinit();
     const blocks = f.blocks.items;
+    const binfo = blocks[plan.block];
+    var has_shifted = false;
+    for (binfo.inst_start + 1..binfo.inst_end - 1) |i| {
+        if (i != plan.id and shiftedMulOffset(f, plan.loop.iv, plan.k, i) != null) {
+            has_shifted = true;
+            break;
+        }
+    }
     const initial = try edits.emit(ssa.Inst.makeConst(.u64, plan.base));
     const delta = try edits.emit(ssa.Inst.makeConst(.u64, plan.delta));
+    const step_k = if (has_shifted) try edits.emit(ssa.Inst.makeConst(.u64, plan.k)) else ssa.NONE;
     try edits.stage(blocks[plan.loop.pre].inst_end - 1, .insert);
     const phi = try edits.emit(.{ .op = .phi, .ty = .u64, .lhs = @intCast(f.phi_incomings.items.len), .rhs = 2, .aux = plan.header });
     try edits.stage(blocks[plan.header].inst_start + 1, .insert);
+    if (has_shifted) {
+        var prev_off: u64 = 0;
+        var prev_val: u32 = phi;
+        for (binfo.inst_start + 1..binfo.inst_end - 1) |i| {
+            if (i == plan.id) continue;
+            const off = shiftedMulOffset(f, plan.loop.iv, plan.k, i) orelse continue;
+            const val = if (off == prev_off + 1)
+                try edits.binary(.add, prev_val, step_k)
+            else
+                try edits.immediate(.add, phi, off *% plan.k);
+            try edits.stage(@intCast(i), .replace);
+            prev_off = off;
+            prev_val = val;
+        }
+    }
     const next = try edits.binary(.add, phi, delta);
     try edits.stage(blocks[plan.loop.latch].inst_end - 1, .insert);
     edits.move = .{ .old = plan.id, .to = phi };
     try f.phi_incomings.ensureUnusedCapacity(a, 2);
-    try edits.prepare(a, f);
+    const prepared = try edits.prepare(a, f);
+    defer prepared.deinit();
     f.phi_incomings.appendAssumeCapacity(.{ .block = plan.loop.pre, .value = initial });
     f.phi_incomings.appendAssumeCapacity(.{ .block = plan.loop.latch, .value = next });
-    edits.apply(f);
+    _ = prepared.apply();
 }
 
 pub fn run(a: A, f: *F, scratch: A) !bool {
@@ -237,7 +290,8 @@ pub fn run(a: A, f: *F, scratch: A) !bool {
                 const branch = f.terminator(block);
                 if (branch.op != .branch) continue;
                 const target = checkedTarget(f, loop, branch) orelse {
-                    if (tree[branch.rhs].parent != h or tree[branch.aux].parent != h) early_exit = true;
+                    if (tree[branch.rhs].parent != h and f.terminator(branch.rhs).op != .trap) early_exit = true;
+                    if (tree[branch.aux].parent != h and f.terminator(branch.aux).op != .trap) early_exit = true;
                     continue;
                 };
                 // Equal targets trigger CFG rebuilding even when the failure
@@ -268,7 +322,7 @@ test "SCEV exact trip counts reject wrap and skipped sentinels" {
 
 test "SCEV eliminates only implied checks and recurs a scaled offset" {
     const a = std.testing.allocator;
-    for ([_]u64{ 8, 9, 10 }) |len| {
+    for ([_]u64{ 8, 9, 10, 11 }) |len| {
         var b = try ssa.SsaBuilder.init(a, "scale", &.{.ptr}, .u64);
         defer b.deinit();
         const entry = try b.createBlock();
@@ -288,7 +342,8 @@ test "SCEV eliminates only implied checks and recurs a scaled offset" {
         const i = try b.readVar(0, header);
         try b.branch(try b.cmp(.cmp_ult, i, limit), body, exit);
         b.switchToBlock(body);
-        try b.branch(try b.cmp(.cmp_ule, length, i), failed, latch);
+        const index = if (len < 10) i else try b.add(i, try b.constU64(2));
+        try b.branch(try b.cmp(.cmp_ule, length, index), failed, latch);
         b.switchToBlock(latch);
         try b.store64(ptr, try b.mul(i, try b.constU64(19)), 0);
         try b.writeVar(0, latch, try b.add(i, try b.constU64(1)));
@@ -304,14 +359,15 @@ test "SCEV eliminates only implied checks and recurs a scaled offset" {
         const expected = try execute(&f, 0, 0, &before);
         const loop = analyze(&f, header) orelse return error.ExpectedLoop;
         try std.testing.expectEqual(@as(?u64, 8), loop.trips(&f));
-        try std.testing.expectEqual(len >= 9, try run(a, &f, a));
+        const safe = len == 9 or len == 11;
+        try std.testing.expectEqual(safe, try run(a, &f, a));
         var after: [64]u64 = @splat(0);
         try std.testing.expectEqual(expected, try execute(&f, 0, 0, &after));
         try std.testing.expectEqualSlices(u64, &before, &after);
         try @import("validate.zig").validateFunc(a, &f, null);
-        try std.testing.expectEqual(@as(usize, if (len >= 9) 5 else 6), f.blocks.items.len);
+        try std.testing.expectEqual(@as(usize, if (safe) 5 else 6), f.blocks.items.len);
         const ops = f.insts.items(.op);
-        try std.testing.expectEqual(len < 9, std.mem.findScalar(ssa.Op, ops, .mul) != null);
+        try std.testing.expectEqual(!safe, std.mem.findScalar(ssa.Op, ops, .mul) != null);
     }
 }
 

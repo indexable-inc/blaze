@@ -64,12 +64,37 @@ fn branch(b: anytype, i: I, value: E, other: I) Error!h.Node {
         .{ .pat = try b.pushPat(i, .wild), .body = try b.expr(other) }
     else blk: {
         const residual = try temp(b, i, false);
-        const converted = try call(b, i, .from_residual, residual.value);
+        const converted = try traced(b, i, try call(b, i, .from_residual, residual.value));
         const ret = try b.push(i, if (b.scope.residual) |target| .{ .break_ = .{ .label = target, .value = .of(converted) } } else .{ .return_ = .of(converted) });
         break :blk .{ .pat = residual.pat_id, .body = ret };
     };
     const arms = try twoArms(b, try variant(b, i, .Continue, success.pat_id), success.value, try variant(b, i, .Break, failure.pat), failure.body);
     return .{ .match = .{ .value = input, .arms = arms, .source = .question } };
+}
+
+/// A crate can attach a frame to its result after conversion. A tracked
+/// hook receives the question mark's location through the ordinary call ABI.
+/// The destination can carry a trace even when the source cannot.
+fn traced(b: anytype, i: I, value: E) Error!E {
+    if (comptime @TypeOf(b.names.*) != @import("../../names/crate.zig").Crate) return value;
+    if (b.trace_residual == null) {
+        b.trace_residual = ids.Def.none;
+        for (b.names.diagnosticItems()) |item| {
+            if (std.mem.eql(u8, b.names.text(item.name), "blaze_trace_residual")) {
+                b.trace_residual = item.def;
+                break;
+            }
+        }
+    }
+    const hook = b.trace_residual.?;
+    if (hook == ids.Def.none) return value;
+    const path = try b.pathStore(.{ .base = .{ .res = .{ .def = hook } }, .args = &.{}, .rest = &.{} });
+    const callee = try b.push(i, .{ .path = path });
+    const name = try b.push(i, .{ .lit = .{ .str = b.function_name } });
+    const start = try reserve(u32, b.a, &b.words, 2);
+    b.words.items[start] = @backingInt(value);
+    b.words.items[start + 1] = @backingInt(name);
+    return b.push(i, .{ .call = .{ .callee = callee, .args = .{ .start = start, .len = 2 } } });
 }
 pub fn tryBlock(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
     const outer = b.scope.residual;

@@ -1,0 +1,10 @@
+// The twin: the same `main` with a capability there.
+
+use blaze_runtime::Cx;
+use blaze_clock::Clock;
+use blaze_output::out::Out;
+
+#[blaze_entry::main]
+pub fn main(_cx: &Cx, out: Out, count: Clock) {
+    let _ = (out, count);
+}

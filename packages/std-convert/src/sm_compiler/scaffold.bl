@@ -24,7 +24,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
         cand.line,
         cand.reason()
     ));
-    out.push_str("// Core state machine is `#![blaze::sans_io]`: owns zero sockets, files, or clocks.\n\n");
+    out.push_str("// Core state machine is `#![blaze::limit(io)]`: owns zero sockets, files, or clocks.\n\n");
 
     // The generated sibling module cannot see private aliases, source
     // lifetimes or generic parameters. Let the caller supply those types.
@@ -135,7 +135,7 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
         }
         format_into(&mut out, format_args!("    pub {core_field}: {name}Core{core},\n"));
         for (index, (fname, fty)) in cand.io_fields.iter().enumerate() {
-            format_into(&mut out, format_args!("    // Migrate `{}` to its `runtime` handle (`blaze_runtime::net::Conn`, `blaze_runtime::clock::Instant`, `blaze_runtime::fs::File`).\n", comment_text(fty)));
+            format_into(&mut out, format_args!("    // Migrate `{}` to its `runtime` handle (`blaze_net::Conn`, `blaze_clock::Instant`, `blaze_file_system::File`).\n", comment_text(fty)));
             format_into(&mut out, format_args!("    pub {fname}: H{index},\n"));
         }
         out.push_str("}\n");

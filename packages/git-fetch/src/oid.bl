@@ -1,11 +1,10 @@
 //! Git's object id: the SHA-1 of an object's kind, length and bytes. A name, never a proof
 //! (see blaze-sha1's crate doc).
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 pub use blaze_ids::git_oid::Oid;
 
-#[cfg(feature = "fetch")]
 use blaze_sha1::Sha1;
 
 /// An object's kind.
@@ -28,7 +27,6 @@ impl Kind {
     }
 
     /// The kind of a pack entry's type number, if it is one of the four.
-    #[cfg(feature = "fetch")]
     pub(crate) const fn of_pack(number: u8) -> Option<Kind> {
         match number {
             1 => Some(Kind::Commit),
@@ -41,7 +39,6 @@ impl Kind {
 }
 
 /// The id of an object of `kind` holding `bytes`.
-#[cfg(feature = "fetch")]
 pub fn oid_of(kind: Kind, bytes: &[u8]) -> Oid {
     let mut h = Sha1::new();
     h.update(kind.name().as_bytes());

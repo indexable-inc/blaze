@@ -18,17 +18,14 @@
 //! decoded. A randomised block (bzip2 0.9.0 and earlier) is refused, not supported.
 //!
 //! Proven by the tests: the decoder agrees with bzip2 1.0.8 on the streams it wrote (`vectors/`),
-//! and with the test encoder ([`testing`], behind the `testing` feature) on random inputs. The
+//! and with the test encoder ([`testing`]) on random inputs. The
 //! decoder and that encoder were written together from the format, so agreement between them
 //! alone would not show agreement with the reference; the reference vectors do, for what they
 //! cover.
 
 #![no_std]
-#![cfg_attr(test, feature(allocator_api))]
-// `#![blaze::sans_io]` names blaze's tool; inert under rustc.
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
+// `#![blaze::limit(io)]` names blaze's tool; inert under rustc.
+#![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]
@@ -40,7 +37,6 @@ mod decode;
 mod error;
 mod huffman;
 mod plant;
-#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
 #[cfg(test)]

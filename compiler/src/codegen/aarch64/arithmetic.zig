@@ -108,8 +108,6 @@ pub fn flags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *co
         else => false,
     };
     if (floating and mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-    const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
-    const rhs = locs[rhss[i]];
     const cond: Cond = switch (op) {
         .cmp_eq, .fcmp_eq => .eq,
         .cmp_ne, .fcmp_ne => .ne,
@@ -120,13 +118,16 @@ pub fn flags(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *co
         .fcmp_lt => .mi,
         else => unreachable,
     };
+    const rhs = locs[rhss[i]];
     if (floating) {
         const single = func.insts.items(.ty)[lhss[i]] == .f32;
-        const rb = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR1);
-        try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), single));
-        try code.append(allocator, enc.precision(enc.fmovGprToD(1, rb), single));
-        try code.append(allocator, enc.precision(enc.fcmpD(0, 1), single));
-    } else if (rhs.tag == .remat and func.constValueAt(rhs.val) <= 4095) {
+        const left = try floatOperand(allocator, code, func, mode, locs[lhss[i]], single, SCR0, 0);
+        const right = try floatOperand(allocator, code, func, mode, rhs, single, SCR1, 1);
+        try code.append(allocator, enc.precision(enc.fcmpD(left, right), single));
+        return cond;
+    }
+    const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
+    if (rhs.tag == .remat and func.constValueAt(rhs.val) <= 4095) {
         try code.append(allocator, enc.cmpImm(ra, @intCast(func.constValueAt(rhs.val))));
     } else {
         const rb = try emitLoadFromLoc(allocator, code, func, mode, rhs, SCR1);
@@ -152,13 +153,24 @@ pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
 
 const mir = @import("../mfunc.zig");
 
-fn floatHome(loc: Loc) ?u5 {
+pub fn floatHome(loc: Loc) ?u5 {
     const fp = @import("../regalloc_check.zig").FP;
     return if (loc.tag == .reg and loc.val >= fp) @intCast(loc.val - fp) else null;
 }
 
 fn floatOperand(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, mode: CodegenMode, loc: Loc, single: bool, scratch: u5, temp: u5) CodegenError!u5 {
     if (floatHome(loc)) |r| return r;
+    if (mode == .native and loc.tag == .remat) {
+        const val = f.constValueAt(loc.val);
+        if (val == 0) {
+            try code.append(a, enc.precision(enc.fmovGprToD(temp, XZR), single));
+            return temp;
+        }
+        if (enc.encodeFpImm8(val, single)) |imm8| {
+            try code.append(a, enc.precision(enc.fmovDImm(temp, imm8), single));
+            return temp;
+        }
+    }
     const gp = try emitLoadFromLoc(a, code, f, mode, loc, scratch);
     try code.append(a, enc.precision(enc.fmovGprToD(temp, gp), single));
     return temp;
@@ -206,35 +218,68 @@ pub fn convert(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     const dst = locs[i];
     const single = func.insts.items(.ty)[i] == .f32;
     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-    const ra = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
-    const rd = dstRegOr(dst, SCR0);
+    const src_loc = locs[lhss[i]];
     switch (op) {
         .reinterpret => {
-            if (single or func.insts.items(.ty)[lhss[i]] == .f32) {
-                try code.append(allocator, enc.andImm(rd, ra, comptime enc.LogicalImm64.lowMask(0xffffffff).?));
-            } else if (rd != ra) try code.append(allocator, enc.movReg(rd, ra));
+            const src_single = func.insts.items(.ty)[lhss[i]] == .f32;
+            if (floatHome(dst)) |vd| {
+                if (floatHome(src_loc)) |vr| {
+                    if (vd != vr) try code.append(allocator, enc.precision(enc.fmovDReg(vd, vr), single));
+                } else {
+                    _ = try floatOperand(allocator, code, func, mode, src_loc, single, SCR0, vd);
+                }
+                return;
+            }
+            const rd = dstRegOr(dst, SCR0);
+            if (floatHome(src_loc)) |vr| {
+                try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, vr), src_single));
+            } else {
+                const ra = try emitLoadFromLoc(allocator, code, func, mode, src_loc, SCR0);
+                if (single or src_single) {
+                    try code.append(allocator, enc.andImm(rd, ra, comptime enc.LogicalImm64.lowMask(0xffffffff).?));
+                } else if (rd != ra) try code.append(allocator, enc.movReg(rd, ra));
+            }
+            if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
         },
         .float_resize => {
             const from = try precisionOf(func.insts.items(.ty)[lhss[i]]);
             const to = try precisionOf(func.insts.items(.ty)[i]);
-            try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), from != .double));
-            try code.append(allocator, enc.fcvt(0, to, 0, from));
+            const src = if (floatHome(src_loc)) |vr| vr else blk: {
+                const ra = try emitLoadFromLoc(allocator, code, func, mode, src_loc, SCR0);
+                try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), from != .double));
+                break :blk 0;
+            };
+            const target = floatHome(dst) orelse 0;
+            try code.append(allocator, enc.fcvt(target, to, src, from));
+            if (target != 0) return;
+            const rd = dstRegOr(dst, SCR0);
             // A narrow result clears the rest of its register, so 32 bits carry a half.
             try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), to != .double));
+            if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
         },
         .u64_to_f64, .i64_to_f64 => {
-            const word = if (op == .u64_to_f64) enc.ucvtfD(0, ra) else enc.scvtfD(0, ra);
+            const ra = try emitLoadFromLoc(allocator, code, func, mode, src_loc, SCR0);
+            const target = floatHome(dst) orelse 0;
+            const word = if (op == .u64_to_f64) enc.ucvtfD(target, ra) else enc.scvtfD(target, ra);
             // Clear only the FP precision bit. The integer stays 64-bit.
             try code.append(allocator, if (single) word & ~@as(u32, 1 << 22) else word);
+            if (target != 0) return;
+            const rd = dstRegOr(dst, SCR0);
             try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), single));
+            if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
         },
         .f64_to_u64, .f64_to_i64 => {
-            try code.append(allocator, enc.fmovGprToD(0, ra));
-            try code.append(allocator, if (op == .f64_to_u64) enc.fcvtzuD(rd, 0) else enc.fcvtzsD(rd, 0));
+            const src = if (floatHome(src_loc)) |vr| vr else blk: {
+                const ra = try emitLoadFromLoc(allocator, code, func, mode, src_loc, SCR0);
+                try code.append(allocator, enc.fmovGprToD(0, ra));
+                break :blk 0;
+            };
+            const rd = dstRegOr(dst, SCR0);
+            try code.append(allocator, if (op == .f64_to_u64) enc.fcvtzuD(rd, src) else enc.fcvtzsD(rd, src));
+            if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
         },
         else => unreachable,
     }
-    if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
 }
 
 pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, cpu: types.CpuFeatures, locs: []const Loc, i: u32, fused: ?u32, byte_only: bool) CodegenError!void {
@@ -315,8 +360,20 @@ fn leading(p: Pattern, comptime Word: type, inverse: u32) ?u32 {
     var shift: u64 = @bitSizeOf(Word) / 2;
     while (shift != 0) : (shift >>= 1) {
         if (p.ops[v] != .bit_or) return null;
-        const x = @min(p.l[v], p.r[v]);
-        if (p.with(@max(p.l[v], p.r[v]), .lsr, shift) != x) return null;
+        const a = p.l[v];
+        const b = p.r[v];
+        const x: u32, const base: u32 = if (p.with(b, .lsr, shift)) |s|
+            .{ a, s }
+        else if (p.with(a, .lsr, shift)) |s|
+            .{ b, s }
+        else
+            return null;
+        if (base != x) {
+            // `(base | c) >> shift == base >> shift` when `c >> shift == 0`.
+            if (p.ops[x] != .bit_or) return null;
+            const other = if (p.l[x] == base) p.r[x] else if (p.r[x] == base) p.l[x] else return null;
+            if (p.ops[other] != .const_u64 or (p.f.constValueAt(other) >> @intCast(shift)) != 0) return null;
+        }
         v = x;
     }
     // Without the input mask, upper bits can enter the low word during smearing.
@@ -346,10 +403,37 @@ fn absolute(p: Pattern, i: u32) ?Unary {
 
 const Unary = struct { kind: emit.Scalar, src: u32 };
 
+fn u32Bounded(p: Pattern, v: u32, depth: u8) bool {
+    if (p.narrow(u32, v) != null) return true;
+    if (depth == 0) return false;
+    return switch (p.ops[v]) {
+        .load8, .load16, .load32 => true,
+        .const_u64 => p.f.constValueAt(v) <= 0xffff_ffff,
+        .bit_and => (p.ops[p.r[v]] == .const_u64 and p.f.constValueAt(p.r[v]) <= 0xffff_ffff) or
+            (p.ops[p.l[v]] == .const_u64 and p.f.constValueAt(p.l[v]) <= 0xffff_ffff) or
+            u32Bounded(p, p.l[v], depth - 1) or u32Bounded(p, p.r[v], depth - 1),
+        .lsr => p.ops[p.r[v]] == .const_u64 and (p.f.constValueAt(p.r[v]) >= 32 or u32Bounded(p, p.l[v], depth - 1)),
+        .add => blk: {
+            // Common pattern: (word << 16) + word where word <= 65535 (e.g. crc = word * 65537).
+            const a = p.l[v];
+            const b = p.r[v];
+            const a_hi = p.ops[a] == .shl and p.ops[p.r[a]] == .const_u64 and p.f.constValueAt(p.r[a]) <= 16 and
+                p.ops[p.l[a]] == .bit_and and p.ops[p.r[p.l[a]]] == .const_u64 and p.f.constValueAt(p.r[p.l[a]]) <= 0xffff;
+            const b_hi = p.ops[b] == .shl and p.ops[p.r[b]] == .const_u64 and p.f.constValueAt(p.r[b]) <= 16 and
+                p.ops[p.l[b]] == .bit_and and p.ops[p.r[p.l[b]]] == .const_u64 and p.f.constValueAt(p.r[p.l[b]]) <= 0xffff;
+            const a_lo = p.ops[a] == .bit_and and p.ops[p.r[a]] == .const_u64 and p.f.constValueAt(p.r[a]) <= 0xffff;
+            const b_lo = p.ops[b] == .bit_and and p.ops[p.r[b]] == .const_u64 and p.f.constValueAt(p.r[b]) <= 0xffff;
+            break :blk (a_hi and b_lo) or (b_hi and a_lo);
+        },
+        else => false,
+    };
+}
+
 // A final low-word mask discards high bits of the left shift only.
 // The logical right shift must start from a zero-extended word.
 fn rotateWord(p: Pattern, i: u32) ?Unary {
-    const join = p.narrow(u32, i) orelse return null;
+    const outer = p.narrow(u32, i);
+    const join = outer orelse i;
     if (p.ops[join] != .bit_or) return null;
     const reversed = p.ops[p.r[join]] == .lsr;
     const right = if (reversed) p.r[join] else p.l[join];
@@ -357,15 +441,42 @@ fn rotateWord(p: Pattern, i: u32) ?Unary {
     const k = p.f.constValueAt(p.r[right]);
     if (k == 0 or k >= 32) return null;
     const left_arm = if (reversed) p.l[join] else p.r[join];
-    const left = p.narrow(u32, left_arm) orelse left_arm;
+    const left_masked = p.narrow(u32, left_arm);
+    if (outer == null and left_masked == null) return null;
+    const left = left_masked orelse left_arm;
     if (p.ops[left] != .shl or !p.lit(p.r[left], 32 - k)) return null;
     const word = p.l[right];
-    const src = p.narrow(u32, word) orelse switch (p.ops[word]) {
-        .load8, .load16, .load32 => word,
-        else => return null,
-    };
+    const src = p.narrow(u32, word) orelse if (u32Bounded(p, word, 2)) word else return null;
     if (p.l[left] != word and p.l[left] != src) return null;
     return .{ .kind = .{ .ror32 = @intCast(k) }, .src = src };
+}
+
+fn reverse(p: Pattern, i: u32) ?Unary {
+    if (p.reverseBits(i, u64)) |src| return .{ .kind = .rbit, .src = src };
+    if (p.reverseBits(i, u32)) |src| return .{ .kind = .rbit32, .src = src };
+    return null;
+}
+
+fn usedOutside(f: *const Function, v: u32, skip: u32) bool {
+    const ops = f.insts.items(.op);
+    const lhss = f.insts.items(.lhs);
+    const rhss = f.insts.items(.rhs);
+    const auxs = f.insts.items(.aux);
+    for (ops, 0..) |op, idx| {
+        const u: u32 = @intCast(idx);
+        if (u == skip) continue;
+        switch (op.operands()) {
+            .none => if (op == .phi) for (f.phiArgsOf(u)) |inc| if (inc.value == v) return true,
+            .lhs => if (lhss[u] == v) return true,
+            .pair => if (lhss[u] == v or rhss[u] == v) return true,
+            .triple => if (lhss[u] == v or rhss[u] == v or auxs[u] == v) return true,
+            .arguments, .indirect => {
+                if (op == .call_indirect and auxs[u] == v) return true;
+                for (f.callArgsOf(u)) |arg| if (arg == v) return true;
+            },
+        }
+    }
+    return false;
 }
 
 // Present a unary use to register allocation without changing shared SSA.
@@ -375,13 +486,26 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
     var kinds: []emit.Scalar = &.{};
     for (p.ops, 0..) |op, idx| {
         const i: u32 = @intCast(idx);
+        if (op == .bit_and) if (p.narrow(u32, i)) |inner| {
+            if (kinds.len != 0 and (kinds[inner] == .rbit32 or kinds[inner] == .ror32)) {
+                if (!usedOutside(&lowered.*.?, inner, i)) {
+                    const src = lowered.*.?.insts.items(.lhs)[inner];
+                    lowered.*.?.insts.set(inner, f.insts.get(inner));
+                    kinds[i] = kinds[inner];
+                    kinds[inner] = .ordinary;
+                    lowered.*.?.insts.set(i, .{ .op = .copy, .ty = f.insts.items(.ty)[i], .lhs = src });
+                }
+                continue;
+            }
+        };
         const match = switch (op) {
-            .bit_and => rotateWord(p, i),
+            .bit_and => rotateWord(p, i) orelse (if (p.reverseBits(i, u32)) |src| Unary{ .kind = .rbit32, .src = src } else null),
+            .bit_or => reverse(p, i) orelse rotateWord(p, i),
             .lsr => count(p, i, u64) orelse count(p, i, u32),
             .select => if (cssc) absolute(p, i) else null,
             else => null,
         } orelse continue;
-        if (!cssc and match.kind != .clz and match.kind != .clz32 and match.kind != .ror32) continue;
+        if (!cssc and match.kind != .clz and match.kind != .clz32 and match.kind != .ror32 and match.kind != .rbit and match.kind != .rbit32) continue;
         if (kinds.len == 0) {
             kinds = try scratch.alloc(emit.Scalar, f.insts.len);
             @memset(kinds, .ordinary);

@@ -13,12 +13,8 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(allocator_api, portable_simd, register_tool, custom_inner_attributes, default_field_values)]
-#![register_tool(blaze)]
 
-#[cfg(any(test, feature = "testing"))]
 extern crate alloc;
-#[cfg(any(test, feature = "testing"))]
 extern crate std;
 
 pub mod assembly;
@@ -52,7 +48,6 @@ pub mod builtin;
 pub mod coherence;
 pub mod structural;
 
-#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
 #[cfg(test)]

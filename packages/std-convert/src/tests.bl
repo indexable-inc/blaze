@@ -35,8 +35,8 @@ pub fn load_and_write(prefix: &str, unused_later: u32) -> Result<String, String>
     let sm = &machines[0];
     assert_eq!(sm.fn_name, "load_and_write");
     assert_eq!(sm.machine_name, "LoadAndWriteMachine");
-    assert!(sm.runtime_driver_code.contains("fs: &blaze_runtime::fs::Dir<blaze_runtime::fs::ReadWrite>"));
-    assert!(sm.runtime_driver_code.contains("blaze_runtime::fs::write_atomic(cx, fs, &p, data.as_bytes())"));
+    assert!(sm.runtime_driver_code.contains("fs: &blaze_file_system::Dir<blaze_file_system::ReadWrite>"));
+    assert!(sm.runtime_driver_code.contains("blaze_file_system::write_atomic(cx, fs, &p, data.as_bytes())"));
     assert!(!sm.runtime_driver_code.contains("publish_unsynced"));
     assert_eq!(sm.state_count, 5, "Start + 3 suspend waits + Done");
 
@@ -354,7 +354,7 @@ fn byte_reader_lifts_into_a_capability_vector() {
 #[test]
 fn manifest_additions_converge_on_the_first_pass() {
     let src = "[package]\nname = 'sample'\n";
-    let dependencies = BTreeMap::from([("blaze-runtime".to_owned(), ["requests".to_owned()].into())]);
+    let dependencies = BTreeMap::from([("blaze-entry".to_owned(), ["requests".to_owned()].into())]);
     let convert = |text: &str| {
         rewrite_manifest(text, &[], &[], &dependencies, None, heap())
     };
@@ -410,7 +410,7 @@ rsa = "0.9"
         &["serde_json".to_owned(), "toml".to_owned()],
         &[],
         &BTreeMap::from([
-            ("blaze-runtime".to_owned(), ["requests".to_owned()].into()),
+            ("blaze-entry".to_owned(), ["requests".to_owned()].into()),
             ("blaze-json".to_owned(), Default::default()),
             ("blaze-toml".to_owned(), Default::default()),
         ]),
@@ -421,7 +421,7 @@ rsa = "0.9"
     assert!(!updated.contains("\ntoml ="), "toml removed:\n{updated}");
     assert!(updated.contains("blaze-toml = { workspace = true }"), "blaze-toml added:\n{updated}");
     assert!(updated.contains("rsa = \"0.9\""), "kept dep preserved:\n{updated}");
-    assert!(updated.contains("blaze-runtime = { workspace = true"), "runtime added:\n{updated}");
+    assert!(updated.contains("blaze-entry = { workspace = true"), "entry added:\n{updated}");
     assert!(updated.contains("features = [\"requests\"]"), "feature added:\n{updated}");
 
     let rs = r#"
@@ -564,11 +564,11 @@ pub fn record_metric(label: &str) -> u64 {
     assert!(!rem_std, "all std imports should have been split into core + Blaze packages:\n{rewritten}");
     assert!(rewritten.contains("use core::mem::swap;"), "core leaf split:\n{rewritten}");
     assert!(
-        rewritten.contains("use blaze_hash::HashMap;") && rewritten.contains("use blaze_runtime::clock::Instant;"),
+        rewritten.contains("use blaze_hash::HashMap;") && rewritten.contains("use blaze_clock::Instant;"),
         "imports split by package:\n{rewritten}"
     );
     assert!(rewritten.contains("alloc: blaze_own::Alloc<'_>"), "alloc param threaded:\n{rewritten}");
-    assert!(rewritten.contains("clock: &blaze_runtime::clock::Clock"), "clock capability threaded:\n{rewritten}");
+    assert!(rewritten.contains("clock: &blaze_clock::Clock"), "clock capability threaded:\n{rewritten}");
     assert!(rewritten.contains("clock.now()"), "Instant::now rewritten to clock.now():\n{rewritten}");
     assert!(rewritten.contains("clock.now().since_start().saturating_sub(now.since_start())"), "{rewritten}");
     assert!(rewritten.contains("blaze_own::format_in!(alloc,"), "format! rewritten to format_in!:\n{rewritten}");
@@ -601,8 +601,8 @@ pub fn sync_item(key: &str) -> Result<String, String> {
     assert!(sm.sans_io_code.contains("blaze_own::String<blaze_own::Alloc<'a>>"), "uses blaze_own String:\n{}", sm.sans_io_code);
     assert!(sm.sans_io_code.contains("blaze_own::format_in!(alloc,"), "uses format_in!:\n{}", sm.sans_io_code);
     assert!(sm.runtime_driver_code.contains("alloc: blaze_own::Alloc<'a>"), "driver threads explicit Alloc:\n{}", sm.runtime_driver_code);
-    assert!(sm.runtime_driver_code.contains("fs: &blaze_runtime::fs::Dir<blaze_runtime::fs::ReadOnly>"), "driver narrows Dir<ReadOnly>:\n{}", sm.runtime_driver_code);
-    assert!(sm.runtime_driver_code.contains("env: &blaze_runtime::env::Env"), "driver takes Env capability:\n{}", sm.runtime_driver_code);
+    assert!(sm.runtime_driver_code.contains("fs: &blaze_file_system::Dir<blaze_file_system::ReadOnly>"), "driver narrows Dir<ReadOnly>:\n{}", sm.runtime_driver_code);
+    assert!(sm.runtime_driver_code.contains("env: &blaze_env::Env"), "driver takes Env capability:\n{}", sm.runtime_driver_code);
 
     for (lbl, code) in [
         ("runtime_sans_io", &sm.sans_io_code),
@@ -888,7 +888,7 @@ fn smoke_root_boundary() {
     // 4. Transitive caller `timed_build` gets BOTH `alloc` (from `build_labels`) and `clock` (from `Instant::now()`),
     //    rewrites its tuple return type, and forwards `alloc` to `build_labels(n, alloc)`.
     assert!(
-        lib_rs.contains("pub fn timed_build<'a>(n: u32, alloc: blaze_own::Alloc<'a>, clock: &blaze_runtime::clock::Clock) -> (u64, blaze_own::cap::Vec<blaze_own::String<blaze_own::Alloc<'a>>>)"),
+        lib_rs.contains("pub fn timed_build<'a>(n: u32, alloc: blaze_own::Alloc<'a>, clock: &blaze_clock::Clock) -> (u64, blaze_own::cap::Vec<blaze_own::String<blaze_own::Alloc<'a>>>)"),
         "timed_build signature:\n{lib_rs}"
     );
     assert!(lib_rs.contains("build_labels(n, alloc)"), "transitive call forwarded:\n{lib_rs}");
@@ -897,9 +897,9 @@ fn smoke_root_boundary() {
     assert!(lib_rs.contains("blaze_int::Cast::<u128, u64>::truncate("), "{lib_rs}");
     assert!(!lib_rs.contains(" as "), "{lib_rs}");
 
-    // 5. `env::var("APP_TAG")` rewritten to `env.get(&blaze_runtime::var!("APP_TAG"))` + threads `env: &blaze_runtime::env::Env`.
-    assert!(lib_rs.contains("env.get(&blaze_runtime::var!(\"APP_TAG\"))"), "env.get rewritten:\n{lib_rs}");
-    assert!(lib_rs.contains("env: &blaze_runtime::env::Env"), "env param threaded:\n{lib_rs}");
+    // 5. `env::var("APP_TAG")` rewritten to `env.get(&blaze_env::var!("APP_TAG"))` + threads `env: &blaze_env::Env`.
+    assert!(lib_rs.contains("env.get(&blaze_env::var!(\"APP_TAG\"))"), "env.get rewritten:\n{lib_rs}");
+    assert!(lib_rs.contains("env: &blaze_env::Env"), "env param threaded:\n{lib_rs}");
 
     // 6. Root `#[test]` boundary passes `blaze_own::Alloc::global()` instead of adding a parameter.
     assert!(
@@ -1442,8 +1442,8 @@ fn save(root: &std::path::Path) {
         ("derive", 3, "#[blaze::reflect]"),
         ("derive", 4, "#[blaze::reflect]"),
         ("legacy-vector", 5, "blaze_own::cap::Vec"),
-        ("safe-join", 7, "blaze_runtime::path::RelPath"),
-        ("atomic-write", 8, "blaze_runtime::fs::write_atomic"),
+        ("safe-join", 7, "blaze_path::RelPath"),
+        ("atomic-write", 8, "blaze_file_system::write_atomic"),
     ];
     assert_eq!(krate.advisories.len(), expected.len(), "{:?}", krate.advisories);
     assert_eq!(rows.len(), expected.len(), "{json}");
@@ -1528,8 +1528,8 @@ fn other(handle: Handle) {
     foreign::PathBuf::from("base").join("part");
     foreign::fs::write("file", b"");
     let writer = std::fs::write;
-    blaze_runtime::fs::write_atomic(cx, dir, path, data);
-    blaze_runtime::path::RelPath::parse("part")?.join_under(root);
+    blaze_file_system::write_atomic(cx, dir, path, data);
+    blaze_path::RelPath::parse("part")?.join_under(root);
 }
 "##;
     let analysis = analyze_idioms(src);

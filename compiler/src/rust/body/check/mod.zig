@@ -49,8 +49,9 @@ pub fn checkWithChoices(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache:
 
 pub const Left = union(enum) { errors: []const T, faults: []const t.Fault };
 /// The errors that leave the body of a function, or what is wrong with it.
-pub fn leaving(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache) !Left {
+pub fn leaving(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.solve.Cache, choices: *Choices) !Left {
     var c = try initContext(a, ts, q, b, cache);
+    c.choices = choices;
     var found: Leaving = .{};
     c.leaving = &found;
     const errors: []const T = if (c.run()) |_| found.types(&c) catch |err| blk: {
@@ -157,6 +158,7 @@ pub fn Context(comptime Q: type) type {
         q: Q,
         b: *const h.Body,
         choices: ?*Choices = null,
+        argument_of: ?E = null,
         table: types.infer.Table,
         cache: *types.solve.Cache,
         env: ?T = null,
@@ -313,9 +315,15 @@ pub fn Context(comptime Q: type) type {
             // A hint from a declared type has to show its parts.
             c.output = try calls.normalized(c, c.output);
             if (c.leaving) |l| c.output = try l.open(c, c.output);
+            for (c.b.input_bounds) |bound| _ = try c.expr(bound.limit, .usize);
+            if (c.b.output_limit.unwrap()) |limit| _ = try c.expr(limit, .usize);
             const before = if (c.choices) |choices| choices.widen.count() else 0;
             for (if (c.leaving == null) c.b.contracts else &.{}) |clause| {
                 const e = clause.condition;
+                if (clause.law) {
+                    if (c.output != @import("../../types/ty.zig").Term.bool) return c.fault(e, .mismatched_types, c.output, .bool);
+                    continue;
+                }
                 if (!clause.ensures) {
                     _ = try c.expr(e, .bool);
                     continue;
@@ -350,11 +358,12 @@ pub fn Context(comptime Q: type) type {
                 try calls.solve(c, false);
                 return @import("ending.zig").collect(c);
             }
-            for (c.b.contracts) |clause| if (clause.ensures) {
+            for (c.b.contracts) |clause| if (clause.ensures and !clause.law) {
                 const e = clause.condition;
                 const def = c.b.exprs[@backingInt(e)].closure.def;
                 const predicate = try c.lambda.get(def);
                 if (predicate.kind != .fn_) return c.fault(e, .closure_kind, .err, .err);
+                if (clause.native) continue;
                 // The contract language item requires Copy + 'static. Erased
                 // lifetimes cannot establish that a captured borrow is static.
                 for (predicate.captures) |cap| {
@@ -844,6 +853,17 @@ pub fn Context(comptime Q: type) type {
                 const parent = c.stack[depth];
                 const node = c.b.exprs[@backingInt(parent)];
                 if (node == .return_) return node.return_.unwrap() == child;
+                if (node == .break_) {
+                    // A break feeds its target, even across nested loops. Only
+                    // widen if that target itself supplies the return value.
+                    if (node.break_.value.unwrap() != child) return false;
+                    child = node.break_.label;
+                    while (depth > 0) {
+                        depth -= 1;
+                        if (c.stack[depth] == child) break;
+                    } else return false;
+                    continue;
+                }
                 if (node == .block) {
                     if (node.block.tail.unwrap() != child) return false;
                 } else if (node == .if_) {
@@ -905,7 +925,28 @@ pub fn Context(comptime Q: type) type {
             // A declared type, such as a constant's, can name a projection.
             if (c.ts.tag(value) == .alias) value = try calls.known(c, value);
             c.expr_ty[@backingInt(e)] = value;
+            // Keep the future as the call's destination. The conversion consumes
+            // it before any coercion of the expression's public result.
+            if (c.ts.tag(value) == .alias and c.ts.field(value, .alias, .kind) == .opaque_)
+                return c.waitForCall(e, value);
             return value;
+        }
+
+        fn waitForCall(c: *C, e: E, value: T) anyerror!T {
+            const i = @backingInt(e);
+            const node = c.b.exprs[i];
+            if (node != .call and node != .method) return value;
+            if (c.b.editionAt(c.b.expr_origins[i]) != .blaze2027) return value;
+            const resolution = c.resolution[i];
+            if (resolution != .item) return value;
+            const def = resolution.item.def;
+            const kind = c.q.kind(def);
+            if (kind != .fn_ and kind != .assoc_fn) return value;
+            if (!(try c.q.signature(def)).is_async) return value;
+            const wait = c.q.lang(.wait_future) orelse return error.MissingLangItem;
+            const output = try calls.normalized(c, try @import("opaque.zig").futureOutput(c, value));
+            try c.adjust(e, .{ .convert = wait }, output);
+            return output;
         }
         /// What the parts of an expression coerce to. No value has an unsized type, so the parts take
         /// a type of their own and the whole coerces, as in `Box::new(f()?)` for a `Box<dyn Error>`.
@@ -945,6 +986,16 @@ pub fn Context(comptime Q: type) type {
             while (it.next()) |goal| if (c.textBound(root, goal)) return true;
             return false;
         }
+        // Only a known struct changes the meaning of a record. An open variable
+        // can itself be inferred as a structural record. Never search by labels.
+        fn constructor(c: *C, e: E, expected: ?T) !void {
+            const choices = c.choices orelse return;
+            const origin = c.b.expr_origins[@backingInt(e)];
+            if (c.b.editionAt(origin) != .blaze2027) return;
+            const target = c.ts.get(try calls.known(c, expected orelse return));
+            if (target != .adt or c.q.kind(target.adt.def) != .struct_) return;
+            if (!(try choices.constructors.getOrPut(c.a, origin.place)).found_existing) return error.RelowerBody;
+        }
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
             if (c.choices) |choices| if (expected) |want| if (choices.pending.get(e)) |site| {
                 if (c.expectsText(want)) {
@@ -964,8 +1015,21 @@ pub fn Context(comptime Q: type) type {
                     if (v == ty.Term.err and c.failures.items.len == 0) return error.LocalBeforeBinding;
                     return v;
                 },
+                .tuple => |x| {
+                    if (x.labels != .empty or x.len == 0) try c.constructor(e, expected);
+                    return ops.infer(c, e, expected);
+                },
                 .struct_ => |x| return record(c, e, x, expected),
                 .path => |p| {
+                    if (p.parameter_default) {
+                        const target = c.resolution[@backingInt(c.argument_of orelse return error.MissingDefinition)];
+                        if (target != .item) return T.err;
+                        const d = p.base.res.def;
+                        _ = c.q.bodySource(d);
+                        const owner = c.q.parent(d) orelse return error.MissingDefinition;
+                        const args = if (c.q.kind(owner) == .type_alias) T.no_args else target.item.args;
+                        return @import("associated.zig").resolved(c, e, d, args);
+                    }
                     if (h.reflection(c.b.exprs[i])) |r| return comptime_check.domainType(c, e, r);
                     return if (p.base == .expected) omitted.value(c, e, p.rest, expected) else calls.path(c, e, p);
                 },
@@ -984,15 +1048,27 @@ pub fn Context(comptime Q: type) type {
                 },
                 .block => |x| {
                     const sized = try c.demand(expected);
+                    if (x.record_update and x.stmts.len == 0) {
+                        try c.constructor(e, sized);
+                        const want = sized orelse return c.fault(e, .type_annotations_needed, .err, .err);
+                        const shape = c.ts.get(try calls.known(c, want));
+                        if (shape != .tuple or shape.tuple.names == .empty) return c.fault(e, .type_annotations_needed, want, .err);
+                        const choices = c.choices orelse return error.ExpressionSyntax;
+                        const slot = try choices.update_fields.getOrPut(c.a, c.b.expr_origins[i].place);
+                        if (slot.found_existing) return error.ExpressionSyntax;
+                        slot.value_ptr.* = shape.tuple.names;
+                        return error.RelowerBody;
+                    }
                     const target = if (x.labelled) sized orelse try c.fresh(.general) else sized;
                     if (x.labelled) try c.loops.append(c.a, .{ .label = e, .ty = target.? });
                     defer if (x.labelled) {
                         _ = c.loops.pop();
                     };
                     var diverges = false;
-                    for (c.b.list(x.stmts)) |stmt| switch (stmt) {
+                    for (c.b.list(x.stmts), 0..) |stmt, pos| switch (stmt) {
                         .let => |l| {
-                            const hint = if (l.ty.unwrap()) |id| try c.written(id, .{ .pat = l.pat }) else null;
+                            if (l.limit.unwrap()) |limit| _ = try c.expr(limit, .usize);
+                            const hint = if (l.ty.unwrap()) |id| try c.written(id, .{ .pat = l.pat }) else if (x.record_update and pos + 1 == x.stmts.len) sized else null;
                             var value = if (l.init.unwrap()) |init| try c.expr(init, hint) else hint orelse try c.fresh(.general);
                             // What the source says of `x` in `let x: u8 = true;` still holds.
                             if (value == T.err) value = hint orelse value;
@@ -1232,6 +1308,47 @@ pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !?union(enum) { value: 
 
 const omitted = @import("expected.zig");
 
+fn fieldFault(c: anytype, e: E, code: t.Code, result: T, owner: ids.Def, name: ids.Symbol, replacement: ids.Symbol) anyerror {
+    return c.add(.{
+        .origin = c.b.expr_origins[@backingInt(e)],
+        .code = code,
+        .a = try c.table.resolve(result),
+        .record_owner = c.q.name(owner),
+        .name = name,
+        .member = true,
+        .replacement = replacement,
+    });
+}
+
+fn correction(c: anytype, fs: []const ids.Def, given: []const h.FieldInit, name: ids.Symbol) !ids.Symbol {
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "row") and !@hasDecl(@TypeOf(c.q.*), "visible")) return .empty;
+    var candidate: ids.Symbol = .empty;
+    for (fs) |field| {
+        const other = c.q.name(field);
+        if (other == .empty or !@import("../stored.zig").nearName(c.q.text(name), c.q.text(other))) continue;
+        if (!try @import("../visibility.zig").visible(c.q, field, c.b.owner)) continue;
+        for (given) |f| {
+            if (f.name == other) break;
+        } else {
+            if (candidate != .empty) return .empty;
+            candidate = other;
+        }
+    }
+    return candidate;
+}
+
+fn fieldValue(c: anytype, e: E, want: T, owner: ids.Def, name: ids.Symbol) anyerror!void {
+    const mark = c.failures.items.len;
+    defer for (c.failures.items[mark..]) |*f| {
+        if (f.code != .mismatched_types or f.member) continue;
+        if (!std.meta.eql(f.origin, c.b.expr_origins[@backingInt(e)])) continue;
+        f.record_owner = c.q.name(owner);
+        f.name = name;
+        f.member = true;
+    };
+    _ = try c.expr(e, want);
+}
+
 fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordFacts;
     const path = x.path;
@@ -1302,17 +1419,20 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     if (adt.kind == .union_ and x.fields.len != 1) return error.UnionFieldCount;
     const seen = try fill(c.a, bool, fs.len, false);
     for (c.b.list(x.fields), x.fields.start..) |f, label| {
-        const index = try fieldIndex(c, variant.def, fs, f.name) orelse return c.fault(f.value, .not_a_struct_field, result, .err);
-        if (seen[index]) return c.fault(f.value, .duplicate_field, result, .err);
+        const index = try fieldIndex(c, variant.def, fs, f.name) orelse
+            return fieldFault(c, e, .not_a_struct_field, result, d, f.name, try correction(c, fs, c.b.list(x.fields), f.name));
+        if (seen[index]) return fieldFault(c, f.value, .duplicate_field, result, d, f.name, .empty);
         seen[index] = true;
-        _ = try c.expr(f.value, try fieldType(c, fs[index], args));
+        try fieldValue(c, f.value, try fieldType(c, fs[index], args), d, f.name);
         c.label_indices[label] = index;
     }
     switch (x.base) {
-        .none => if (adt.kind != .union_ and x.fields.len != fs.len) return c.fault(e, .missing_field, result, .err),
-        .rest => {
-            if (adt.kind != .struct_) return error.VariantDefaultFields;
-            for (fs, seen) |f, explicit| if (!explicit and try omitted.default(c.q, f) == null) return c.fault(e, .missing_field, result, .err);
+        .none, .rest => {
+            if (x.base == .rest and adt.kind != .struct_) return error.VariantDefaultFields;
+            if (adt.kind != .union_ and x.fields.len != fs.len) for (fs, seen) |f, explicit| {
+                if (explicit or (x.base == .rest and try omitted.default(c.q, f) != null)) continue;
+                return fieldFault(c, e, .missing_field, result, d, c.q.name(f), .empty);
+            };
         },
         .value => |base| if (!try c.q.enables(c.b.owner, "type_changing_struct_update")) {
             _ = try c.expr(base, result);

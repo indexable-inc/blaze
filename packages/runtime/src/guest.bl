@@ -10,7 +10,7 @@
 //!
 //! The program trusts its host: the table's entries and its exchange are the host's promise
 //! for the run (the contract of `blaze_hosted_start`). The host does not trust the program
-//! ([`crate::hosting`] checks every range and handle).
+//! (`blaze_entry::hosting` checks every range and handle).
 
 use alloc::{string::String, vec::Vec};
 use core::{
@@ -26,8 +26,7 @@ use blaze_wire::{self as wire, HostTable, Refusal};
 use crate::{
     io::ArgList,
     cx::{Cx, Placed},
-    entry::{MAIN_BUDGET, Outcome, Status},
-    grant::Grant,
+    rt::{MAIN_BUDGET, Outcome, Status},
     io::{Escape, Io, Limits, Offers},
     mem::TASK_FRAME,
     io::Stream,
@@ -121,7 +120,7 @@ pub(crate) struct Run {
     pub(crate) table: HostTable,
     limits: Limits,
     /// The program's heap, taken by [`start`], the hosted program's entry, from runtime's
-    /// (`entry::process_heap`, D120): the escape's encodings are made in it, and a `heap: Heap`
+    /// (`rt::process_heap`, D120): the escape's encodings are made in it, and a `heap: Heap`
     /// parameter of `main` is handed it ([`heap`]).
     heap: crate::mem::Heap,
     /// Made in place at the first use ([`Run::later`]); initialised exactly when `made`.
@@ -184,9 +183,9 @@ impl Run {
     ///
     /// When it is inside none: a hosted world's `Io` used on another thread than its run's,
     /// or after the run ended.
-    #[blaze::nopanic(trusted = "hosted Cx is only valid inside its blaze_hosted_start run")]
-    #[blaze::noalloc(trusted = "reads the thread-local current run pointer without allocating")]
-    #[blaze::nonblocking(trusted = "reads the thread-local current run pointer without blocking")]
+    #[blaze::limit(panic, trusted = "hosted Cx is only valid inside its blaze_hosted_start run")]
+    #[blaze::limit(alloc, trusted = "reads the thread-local current run pointer without allocating")]
+    #[blaze::limit(block, trusted = "reads the thread-local current run pointer without blocking")]
     pub(crate) fn current<'a>() -> &'a Run {
         let run = CURRENT.get();
         if run.is_null() {
@@ -519,7 +518,7 @@ fn broken(error: WireError) -> ! {
 /// `[kind, fields..]`, deterministic CBOR (blaze-cbor), the same on both sides. The kinds of
 /// this version are the effects a program reaches through the escape today; any other is
 /// refused on the program's side with a typed failure naming it, before it crosses.
-pub(crate) mod codec {
+pub mod codec {
     use alloc::{string::String, vec::Vec};
     use core::time::Duration;
 
@@ -861,7 +860,7 @@ const MAIN_UNBOUNDED: bool = MAIN_BUDGET.as_secs() == Duration::MAX.as_secs() &&
 pub fn start(table: *const HostTable, run: fn(&Cx, Io) -> Status) -> i32 {
     // The hosted program's entry: its heap is taken from runtime's entry (D120), as the native
     // start's is.
-    let this = match checked(table, crate::entry::process_heap()) {
+    let this = match checked(table, crate::rt::process_heap(blaze_own::Heap::process())) {
         Ok(this) => this,
         Err(_) => return i32::from(Status::FAILED.0),
     };
@@ -875,25 +874,14 @@ pub fn start(table: *const HostTable, run: fn(&Cx, Io) -> Status) -> i32 {
     i32::from(run(&cx, io).0)
 }
 
-/// The heap of the run the calling thread is inside: what [`start`] was handed, for a
-/// `heap: Heap` parameter of a hosted `main` (`Grant::hosted`).
+/// The current hosted run’s heap for a hosted world. A shared world has no guest heap.
+/// The entry first asks the host to grant the named parameter.
 ///
 /// # Panics
 ///
 /// Outside a run, as every reach of a hosted world does ([`Run::current`]).
-pub(crate) fn heap() -> crate::mem::Heap {
-    Run::current().heap
-}
-
-/// The grant `name` of type `T`, asked of the host: `None` when it refuses, and the program's
-/// start then ends as [`Status::REFUSED`].
-pub fn grant<T: Grant>(io: &Io, name: &'static str) -> Option<T> {
-    // A match, not `.ok()?`: on the hosted hello's path, every helper is one more function
-    // the new compiler must build (ladder README, "What the hosted hello executes").
-    match io.guest_grant(T::KIND.name(), name) {
-        Ok(()) => T::hosted(io, name),
-        Err(_) => None,
-    }
+pub fn heap(io: &Io) -> Option<crate::mem::Heap> {
+    if io.is_guest() { Some(Run::current().heap) } else { None }
 }
 
 /// What `main` returned, as its status; what a failure says goes to the host's standard

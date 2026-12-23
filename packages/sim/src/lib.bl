@@ -8,8 +8,7 @@
 //! - [`search`](mod@search): the sans-IO engine. It proposes the cases of a run (a given tape, a
 //!   given seed, or seeds `first..first + cases`), and on the first failure shrinks it and runs
 //!   the least tape once more, to a [`Verdict`]. [`Broke`] is what a case says broke it: an
-//!   oracle's finding or the harness's own fault, written from parts by [`broke!`] (no
-//!   `format!`: `broke!(oracle: "len ", a, " against ", b)`).
+//!   oracle's finding or the harness's own fault, written by [`Broke::oracle_parts`].
 //! - [`shrink`]: the shrinker's passes over a failing tape, and the order "simpler" means.
 //! - [`check`](mod@check): the driver, the one place that reads the environment, catches a panic and
 //!   prints; a test is `blaze_sim::check(Config::cases(200), |tape| ..)`.
@@ -36,9 +35,7 @@
 
 #![forbid(unsafe_code)]
 // `variant_count`: `controls` checks that a plant enum's `ALL` lists every variant but `NONE`.
-#![feature(allocator_ext, register_tool, custom_inner_attributes, variant_count)]
-// `#![blaze::sans_io]` in each sans-IO module; inert under rustc.
-#![register_tool(blaze)]
+// `#![blaze::limit(io)]` in each sans-IO module; inert under rustc.
 #![blaze::trust(
     unsafe,
     reason = "std's `thread_local!`, which the driver's panic hook keeps its depth and the caught panic in, expands to an `unsafe` block; the crate writes none (`forbid(unsafe_code)`)"
@@ -67,9 +64,9 @@ fn root_alloc() -> blaze_own::Alloc<'static> {
 }
 
 /// Borrow a capability vector with its concrete usize length index.
-#[blaze::nopanic(trusted = "RawParts::ptr_non_null for usize uses the vector's valid pointer and initialized length")]
-#[blaze::noalloc(trusted = "RawParts::ptr_non_null for usize borrows existing storage without growth")]
-#[blaze::nonblocking(trusted = "RawParts::ptr_non_null for usize reads only the vector header")]
+#[blaze::limit(panic, trusted = "RawParts::ptr_non_null for usize uses the vector's valid pointer and initialized length")]
+#[blaze::limit(alloc, trusted = "RawParts::ptr_non_null for usize borrows existing storage without growth")]
+#[blaze::limit(block, trusted = "RawParts::ptr_non_null for usize reads only the vector header")]
 fn cap_slice<T>(values: &blaze_own::cap::Vec<T>) -> &[T] {
     values.as_slice()
 }
@@ -98,9 +95,7 @@ pub mod kind;
 pub mod limits;
 pub mod observe;
 pub mod scaling;
-#[macro_use]
 pub mod search;
-// Declared after `#[macro_use] pub mod search;` so `formal::tests` can invoke `broke!` by textual scope.
 pub mod formal;
 pub mod shape;
 pub mod shrink;
@@ -112,7 +107,7 @@ pub mod unified;
 #[cfg(test)]
 mod tests;
 
-pub use check::{Outcome, check, check_given, search};
+pub use check::{Context, Harness, Outcome, Report, case, check, check_given, search};
 /// Run a property in a plain `#[test]` using the same configuration and caller location as `check`.
 /// Name the test `kind_simulation` inside a module named after the property for tier selection.
 pub use check::check as check_prop;
@@ -128,7 +123,7 @@ pub use storage::{
     STORAGE_SECTOR_BYTES, StorageFault, StorageFaultKind, StorageFaultPoint, StorageFaultState,
     StorageFaultSwarm, StorageFaultTarget, TearGranularity,
 };
-pub use differ::{Answer, Approved, Differ, Pair, Side, differ, differ_all};
+pub use differ::{Answer, Approved, Differ, Pair, Side, cache_edits, differ, differ_all};
 pub use any_in::AnyIn;
 pub use draw::Any;
 pub use error_fault::{

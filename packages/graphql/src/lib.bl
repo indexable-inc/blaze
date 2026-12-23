@@ -2,7 +2,7 @@
 //! built directly on [`blaze_reflect::Type::struct_from`] and [`ComptimeTypeArena`]
 //! (Rule 30: zero duplicate type system).
 //!
-//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero stored allocators,
+//! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, zero stored allocators,
 //! zero external crates:
 //!
 //! 1. [`parse_schema`]: parses GraphQL SDL (`type`, `input`, `enum`, `scalar`, `schema`, field
@@ -23,11 +23,8 @@
 
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]
-#![cfg_attr(blaze, feature(blaze_comptime, blaze_const_exprs, blaze_verify, lang_items))]
-#![feature(custom_inner_attributes, register_tool)]
-#![register_tool(blaze)]
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
 use core::fmt;

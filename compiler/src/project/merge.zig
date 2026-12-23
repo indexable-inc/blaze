@@ -5,7 +5,7 @@ const core = @import("../merge/mod.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
 
-fn read(a: A, path: S, text: S) !?core.Piece {
+pub fn read(a: A, path: S, text: S) !?core.Piece {
     const ext = std.fs.path.extension(path);
     if (std.mem.eql(u8, ext, ".rs") or std.mem.eql(u8, ext, ".bl")) return @import("merge_rust.zig").read(a, path, text);
     if (std.mem.eql(u8, ext, ".zig")) return @import("merge_zig.zig").read(a, path, text);
@@ -23,7 +23,11 @@ pub fn merge(a: A, path: S, base: S, ours: S, theirs: S) !core.Result {
         root.* = try read(a, path, text) orelse return core.mergeLines(a, base, ours, theirs);
         root.key = path;
     }
-    return core.merge(a, roots[0], roots[1], roots[2]);
+    const result = try core.merge(a, roots[0], roots[1], roots[2]);
+    if (result.conflicts.len != 0) return result;
+    const parsed = try read(a, path, result.text) orelse return core.mergeLines(a, base, ours, theirs);
+    if (!try core.covers(a, roots[0], roots[1], roots[2], parsed, 0)) return core.mergeLines(a, base, ours, theirs);
+    return result;
 }
 
 pub fn diff(a: A, path: S, before: S, after: S) ![]const core.Row {
@@ -79,4 +83,53 @@ test "same insertion before a surviving key is emitted once" {
     defer arena.deinit();
     const result = try merge(arena.allocator(), "x.toml", "x=0\n", "y=1\nx=0\n", "y=1\nx=2\n");
     try std.testing.expectEqualStrings("y=1\nx=2\n", result.text);
+}
+
+test "merge follows moves and isolates a conflict by name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const x = "fn x() { a(); b(); }\n";
+    const y = "fn y() {}\n";
+    const z = "fn x() { c(); b(); }\n";
+    const moved = try merge(a, "m.bl", x ++ y, y ++ x, z ++ y);
+    try std.testing.expectEqualStrings(y ++ z, moved.text);
+    const statements = try merge(a, "m.bl", x, z, "fn x() { a(); d(); }\n");
+    try std.testing.expectEqualStrings("fn x() { c(); d(); }\n", statements.text);
+    const conflict = try merge(a, "m.bl", x ++ y, z ++ y, "fn x() { d(); b(); }\n" ++ y);
+    try std.testing.expect(std.mem.startsWith(u8, conflict.text, "<<<<<<< ours m.bl.x\n" ++ z));
+    try std.testing.expect(std.mem.endsWith(u8, conflict.text, ">>>>>>> theirs m.bl.x\n" ++ y));
+}
+
+test "random independent edits preserve every chosen line exactly once" {
+    var rng = std.Random.DefaultPrng.init(0xdef1);
+    for (0..128) |_| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var inputs = [_]std.ArrayList(u8){ .empty, .empty, .empty, .empty };
+        for (0..16) |i| {
+            const old = try std.fmt.allocPrint(a, "/// original {d}\nconst v{d} = 0;\n", .{ i, i });
+            const edit = try std.fmt.allocPrint(a, "/// edited {d}\nconst v{d} = {d};\n", .{ i, i, rng.next() });
+            const extra = try std.fmt.allocPrint(a, "// added {d}\nconst n{d} = 2;\n", .{ i, i });
+            const bits = rng.next();
+            const left = bits & 1 != 0;
+            const both = bits & 2 != 0;
+            const changed = if (bits & 4 != 0) edit else "";
+            try inputs[0].appendSlice(a, old);
+            try inputs[1].appendSlice(a, if (left or both) changed else old);
+            try inputs[2].appendSlice(a, if (!left or both) changed else old);
+            try inputs[3].appendSlice(a, changed);
+            // An unchanged anchor fixes the gap even after a deletion.
+            if (bits & 8 != 0) {
+                try inputs[if (left) @as(usize, 1) else 2].appendSlice(a, extra);
+                try inputs[3].appendSlice(a, extra);
+            }
+            const anchor = try std.fmt.allocPrint(a, "const anchor{d} = 3;\n", .{i});
+            for (&inputs) |*input| try input.appendSlice(a, anchor);
+        }
+        const result = try merge(a, "m.zig", inputs[0].items, inputs[1].items, inputs[2].items);
+        try std.testing.expect(!result.used_lines);
+        try std.testing.expectEqualStrings(inputs[3].items, result.text);
+    }
 }

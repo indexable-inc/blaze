@@ -9,9 +9,9 @@
 //! | work on parts of one slice or table at once | `par` |
 //! | build a table, then share it read-only | [`Building`] then [`Frozen`] |
 //! | readers that never block a writer who replaces the whole value | [`Swap`] |
-//! | compute a key once while others asking for it wait | [`Flight`], [`ShardedFlight`] |
+//! | compute a key once while others asking for it wait | [`Flight`], [`blaze_memo_map::ShardedFlight`] |
 //! | make one value once while others asking for it wait | [`Once`] |
-//! | cache a pure function's value per key, shared by threads, never waiting | [`Memo`] (its compute [`Immutable`]) |
+//! | cache a pure function's value per key, shared by threads, never waiting | [`blaze_memo_map::Memo`] (its compute [`blaze_memo_map::Immutable`]) |
 //! | hand values from one task to another | [`Chan`] (bounded only) |
 //! | count, flag, publish once, number events | [`Counter`], [`Flag`], [`PublishOnce`], [`Seq`] |
 //! | publish a replaceable scalar | [`PublishedUsize`], [`PublishedU64`], [`PublishedBool`] |
@@ -37,7 +37,7 @@
 //! not take one: prefer [`Swap`], whose readers never wait.
 //!
 //! Nothing here starts a thread or sleeps: runtime has no bare thread spawn (work starts as a
-//! task of a [`crate::Scope`]) and no sleep but [`crate::Clock::sleep`], which takes a `Cx`.
+//! task of a [`crate::Scope`]) and no sleep but [`blaze_clock::Clock::sleep`], which takes a `Cx`.
 //! runtime has no thread-local storage either.
 //!
 //! `PublishOnce`, `LocalOnce` and `LocalLazy` are values to own and pass: runtime puts none of
@@ -57,7 +57,6 @@ pub mod flight;
 pub use blaze_freeze as freeze;
 pub mod home;
 pub mod ranks;
-pub mod sharded_flight;
 #[expect(unsafe_code, reason = "`Swap`'s published pointer and its reclamation, with their SAFETY")]
 pub mod swap;
 // A value made once by its first asker while the others wait through their `Cx`.
@@ -67,15 +66,10 @@ mod once_tests;
 // A value one owner fills once while readers read it in place or wait through their `Cx`
 // (D179's PUBLISHED).
 mod published;
-// A value per key computed by a pure function outside every lock, the first publish kept,
-// read lock-free in place.
-#[expect(unsafe_code, reason = "`Memo`'s published entry and table pointers and its `Send`/`Sync`/`Immutable` impls, with their SAFETY")]
-mod memo;
 
 pub use blaze_atomics::{
     Counter, Flag, MonotonicCounter, PublishOnce, PublishedBool, PublishedU64, PublishedUsize, Seq,
 };
-pub use memo::{Agree, AssumedPure, Immutable, MEMO_SHARDS, Memo, MemoError, MemoOpts, MemoTryError};
 pub use barrier::{Arrived, Barrier, BarrierError, BarrierOpts};
 pub use chan::{Chan, Closed, RecvError, SendError};
 pub use flight::{Flight, FlightError};
@@ -84,7 +78,6 @@ pub use home::{LocalLazy, LocalLock, LocalOnce};
 pub use ranks::{Order, Rank, RankedGuard, RankedLock, Unranked};
 pub use once::{Once, OnceError};
 pub use published::{Published, PublishedError, Publisher};
-pub use sharded_flight::{ClaimResult, FlightGuard, ShardedFlight};
 pub use swap::Swap;
 
 pub use crate::own::{LocalShared, Released, Shared};
@@ -101,7 +94,8 @@ pub use blaze_core::lock::{LockGuard, ReadGuard, Signal, WriteGuard};
 /// this only where a writer changes a small part of a large value in place, and say why.
 pub use blaze_core::lock::ReadLock as RwLock;
 
-use crate::{Stopped, cx::Cx};
+use blaze_stop::Stopped;
+use crate::cx::Cx;
 
 /// The generic atomic, under a longer name. Prefer the named ones ([`Counter`], [`Flag`],
 /// [`PublishOnce`], [`Seq`]): each chooses its memory ordering inside and says why in one line,
@@ -127,18 +121,13 @@ pub struct Lock<T>(blaze_core::lock::Lock<T>);
 
 impl<T> Lock<T> {
     /// A lock named `name` over `value`.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     pub const fn new(name: &'static str, value: T) -> Lock<T> {
         Lock(blaze_core::lock::Lock::new(name, value))
     }
 
     /// The lock's name: the span its waits open.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn name(&self) -> &'static str {
         self.0.name()
     }
@@ -168,15 +157,13 @@ impl<T> Lock<T> {
     }
 
     /// The value, through the only reference to the lock: no wait.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block)]
     pub fn get_mut(&mut self) -> &mut T {
         self.0.get_mut()
     }
 
     /// The value, the lock consumed.
-    #[blaze::nonblocking]
+    #[blaze::limit(block)]
     pub fn into_inner(self) -> T {
         self.0.into_inner()
     }
@@ -304,54 +291,6 @@ pub(crate) fn wait_ready<T, R>(
 }
 
 pub use blaze_spin::SpinWait;
-
-/// Isolates `T` onto its own 128-byte cache-line pair across Apple Silicon (128B L1 lines),
-/// EPYC Zen 4/5, and Graviton 5 (adjacent-line spatial prefetchers), eliminating cross-core
-/// false sharing at 128 cores with a single portable type.
-#[repr(align(128))]
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct CachePadded<T>(T);
-
-impl<T> CachePadded<T> {
-    #[inline]
-    pub const fn new(value: T) -> Self {
-        Self(value)
-    }
-
-    #[inline]
-    pub fn into_inner(self) -> T {
-        self.0
-    }
-}
-
-impl<T> core::ops::Deref for CachePadded<T> {
-    type Target = T;
-    #[inline]
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
-impl<T> core::ops::DerefMut for CachePadded<T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.0
-    }
-}
-
-impl<T> AsRef<T> for CachePadded<T> {
-    #[inline]
-    fn as_ref(&self) -> &T {
-        &self.0
-    }
-}
-
-impl<T> AsMut<T> for CachePadded<T> {
-    #[inline]
-    fn as_mut(&mut self) -> &mut T {
-        &mut self.0
-    }
-}
 
 /// Reclamation at task ends: a value unlinked from a shared table is dropped once every thread
 /// that was in a task when it was unlinked has left that task (`blaze_reclaim`). Its epoch and

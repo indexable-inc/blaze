@@ -130,7 +130,7 @@ pub fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .dep = dep }, source));
 }
 
-const In = struct { standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
+const In = struct { sampled_bound: bool = false, trait_failure: ?[]const u8 = null, proven_law: bool = false, expected_failure: ?[]const u8 = null, standard: bool = false, dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false, program: bool = false, implied_by: ?[]const u8 = null };
 
 pub fn withStd(comptime macros: []const u8, source: []const u8) !?typed.Code {
     const lib = "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*; " ++ macros;
@@ -176,6 +176,15 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         // A dependency's impl without a type reaches the body, which decides whether it matters.
         for (db.index.unplaced.items) |d| if (d.crate == @backingInt(home.options.id)) return err;
     };
+    if (in.trait_failure) |call| {
+        for (home.children(home.table.root)) |d| {
+            if (q.kind(d) != .impl) continue;
+            const results = try @import("../flow/contracts.zig").obligations(a, a, ts, &q, d);
+            try std.testing.expectEqual(1, results.len);
+            try std.testing.expectEqualStrings(call, results[0].finding.call);
+            break;
+        } else return error.MissingItem;
+    }
     if (what == .coherence) {
         q.deepest = 0;
         defer deepest = q.deepest;
@@ -201,6 +210,25 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     const checked = try rust.body.stored.run(a, ts, &q, owner, &answers);
     const body = checked.h;
     const out = checked.t;
+    if (in.sampled_bound) {
+        const answer = try rust.flow.contracts.ask(&q, owner);
+        try std.testing.expectEqual(1, answer.findings.len);
+        const f = answer.findings[0];
+        try std.testing.expectEqual(.tested, f.state());
+        try std.testing.expectEqual(256, f.tried);
+        try std.testing.expect(!answer.proved(0));
+        try std.testing.expectEqual(0, answer.bounds.len);
+    }
+    if (in.proven_law) {
+        const findings = (try rust.flow.contracts.ask(&q, owner)).findings;
+        try std.testing.expectEqual(1, findings.len);
+        try std.testing.expect(findings[0].law and findings[0].evidence().?.permitsRewrite());
+    }
+    if (in.expected_failure) |call| {
+        const findings = (try rust.flow.contracts.ask(&q, owner)).findings;
+        try std.testing.expectEqual(1, findings.len);
+        try std.testing.expectEqualStrings(call, findings[0].call);
+    }
     if (in.implied_by) |name| {
         try std.testing.expect(out.faults.len != 0);
         const source_def = out.faults[0].implied_by;
@@ -3013,12 +3041,12 @@ test "rust.names the writer's edition and resolved crate decide which macros may
     };
 }
 
-test "rust.names blaze-2027 refuses the same macros from blaze_runtime and other dependencies" {
+test "rust.names blaze-2027 refuses the same macros from startup, simulation and other dependencies" {
     const t = std.testing;
     const Fake = @import("../names/proc.zig").Fake;
     const S = []const u8;
     const names = [_]S{ "main", "test", "path", "var", "__bstd_test_assert_eq", "__bstd_test_assert_ne", "id", "newtype", "format_in", "extra" };
-    for ([_]S{ "blaze_runtime", "other" }) |provider| {
+    for ([_]S{ "blaze_entry", "blaze_sim_test", "other" }) |provider| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -3033,6 +3061,8 @@ test "rust.names blaze-2027 refuses the same macros from blaze_runtime and other
         const dep = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = provider, .file = definitions.items, .read = Fake.read, .edition = .rust2024 });
         try t.expectEqual(0, dep.faults().len);
         for (names) |name| {
+            if (std.mem.eql(u8, provider, "blaze_entry") and std.mem.eql(u8, name, "test")) continue;
+            if (std.mem.eql(u8, provider, "blaze_sim_test") and std.mem.eql(u8, name, "main")) continue;
             var call: std.ArrayList(u8) = .empty;
             if (std.mem.eql(u8, name, "main") or std.mem.eql(u8, name, "test")) {
                 try call.print(a, "#![feature(macro_attr)] #[{s}::{s}] fn f() {{}}", .{ provider, name });
@@ -3055,4 +3085,95 @@ test "rust.names blaze-2027 refuses the same macros from blaze_runtime and other
             }
         }
     }
+}
+
+test "rust.flow Blaze calls a Rust async function or method for its output" {
+    const library =
+        \\#[lang="sized"] pub trait Sized {}
+        \\#[lang="copy"] pub trait Copy {}
+        \\#[lang="future_trait"] pub trait Future { #[lang="future_output"] type Output; }
+        \\#[lang="wait_future"] pub fn drive<F:Future<Output=T>,T>(f:F)->T { loop {} }
+        \\pub async fn number()->u32 { 41 }
+        \\pub struct Source;
+        \\impl Source { pub async fn read(&self)->u32 { 42 } }
+    ;
+    for ([_][]const u8{ "fn f()->u32 { dep::number() }", "fn f()->u32 { dep::Source.read() }" }) |source| {
+        const result = try told(run(.flow, .{ .edition = .blaze2027, .dep = library }, source));
+        try std.testing.expect(result.accepted);
+    }
+}
+
+test "rust.calls labels must name the corresponding parameter" {
+    var cases: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "fn take(value: u8, r#for: u8) {} #[lang=\"sized\"] trait Sized {}" };
+    cases.row("fn f(){take(1, for: 2)}", null);
+    cases.row("fn f(){take(1, value: 2)}", error.DuplicateRecordField);
+    cases.row("fn f(){take(1, unknown: 2)}", error.UnknownParameter);
+    try cases.end();
+}
+
+test "rust.contracts a sampled scalar bound keeps the guard and exports no caller fact" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .sampled_bound = true },
+        \\#[blaze::ensures(|out| *out < 3)]
+        \\fn f(x: u32) -> u32 { if x == 0 { 1 } else { 2 } }
+    ));
+}
+
+test "rust.contracts search respects requirements and distinguishes a sample from a proof" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "f(42)" },
+        \\#[blaze::requires(x > 41)]
+        \\#[blaze::ensures(|out| *out < 42)]
+        \\fn f(x: u32) -> u32 { x }
+    ));
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "" },
+        \\#[blaze::ensures(|out| *out != 1000000 || x == 1000000)]
+        \\fn f(x: u32) -> u32 { x }
+    ));
+}
+
+test "rust.contracts reflect the fields of a user record" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "same(Pair { left: true, right: false })" },
+        \\#[blaze::ensures(|out| *out)]
+        \\fn same(pair: Pair) -> bool { pair.left == pair.right }
+        \\struct Pair { pub left: bool, pub right: bool }
+    ));
+}
+
+test "rust.contracts search can interpret a user predicate" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "identity(7)" },
+        \\#[blaze::ensures(|out| allowed(*out))]
+        \\fn identity(x: u8) -> u8 { x }
+        \\fn allowed(n: u8) -> bool { n != 7 }
+    ));
+}
+
+test "rust.laws shrink a false Boolean function" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .expected_failure = "identity(7)" },
+        \\#[blaze::law]
+        \\fn identity(x: u8) -> bool { x != 7 }
+    ));
+}
+
+test "rust.laws prove regrouping through user functions on large domains" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .proven_law = true },
+        \\#[blaze::law]
+        \\fn order(a: u64, b: u64, c: u64) -> bool { merge(a, merge(b, c)) == merge(merge(c, a), b) }
+        \\fn merge(x: u64, y: u64) -> u64 { x | y }
+    ));
+    _ = try told(run(.body, .{ .edition = .blaze2027, .proven_law = true },
+        \\#[blaze::law]
+        \\fn order(a: i32, b: i32, c: i32) -> bool { pick(a, pick(b, c)) == pick(pick(c, a), b) }
+        \\fn pick(x: i32, y: i32) -> i32 { if x < y { x } else { y } }
+    ));
+}
+
+test "rust.laws check a default trait predicate against the selected implementation" {
+    _ = try told(run(.body, .{ .edition = .blaze2027, .trait_failure = "accepts(7)" },
+        \\trait Check: Sized {
+        \\    fn valid(x: Self) -> bool;
+        \\    #[blaze::law]
+        \\    fn accepts(x: Self) -> bool { Self::valid(x) }
+        \\}
+        \\impl Check for u8 { fn valid(x: u8) -> bool { x != 7 } }
+        \\#[lang="sized"] trait Sized {}
+    ));
 }
