@@ -56,7 +56,7 @@ pub fn main(init: std.process.Init) !void {
         const bench = for (benches) |prefix| {
             if (std.mem.startsWith(u8, path, prefix)) break true;
         } else false;
-        if (bench or std.mem.find(u8, text, "\ntest \"") == null) continue;
+        if (bench or !named(text)) continue;
         const suite = for (suites, 0..) |suite, i| {
             if (std.mem.startsWith(u8, path, suite.holds)) break i;
         } else unreachable;
@@ -73,6 +73,15 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
     if (misplaced) std.process.exit(1);
+}
+
+/// True when the file has a test with a name, which is a string or what it documents.
+fn named(text: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |row| {
+        if (std.mem.startsWith(u8, row, "test ") and !std.mem.startsWith(u8, row, "test {")) return true;
+    }
+    return false;
 }
 
 fn line(a: std.mem.Allocator, path: []const u8) ![]const u8 {
