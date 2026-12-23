@@ -70,8 +70,21 @@ fn from_hex(value: &[u8]) -> Result<u8, InvalidFormat> {
     if value.is_empty() || value.len() > 4 {
         return Err(InvalidFormat);
     }
-    let color = zig_parse_unsigned(value, 16, u64::from(u16::MAX)).ok_or(InvalidFormat)?;
-    let divisor: u64 = match value.len() {
+    let mut color = 0u32;
+    for &digit in value {
+        let Some(digit) = blaze_hex::nibble(digit) else {
+            // Zig takes a `_` between digits.
+            let color = zig_parse_unsigned(value, 16, u64::from(u16::MAX)).ok_or(InvalidFormat)?;
+            return scaled(u32::try_from(color).map_err(|_| InvalidFormat)?, value.len());
+        };
+        color = color << 4 | u32::from(digit);
+    }
+    scaled(color, value.len())
+}
+
+/// `color` of `digits` hex digits, on the scale of a byte.
+fn scaled(color: u32, digits: usize) -> Result<u8, InvalidFormat> {
+    let divisor = match digits {
         1 => 0xF,
         2 => 0xFF,
         3 => 0xFFF,
@@ -157,15 +170,44 @@ pub(crate) fn zig_parse_int(buf: &[u8], min: i64, max: i64) -> Option<i64> {
 /// (`"medium spring green"` and `"MediumSpringGreen"` are both names; `"Forest Green"` is one
 /// because rgb.txt lists `forest green`).
 pub fn x11(name: &[u8]) -> Option<Rgb> {
-    let Ok(i) = X11.binary_search_by(|(n, ..)| cmp_lower(n, name)) else { return None };
-    let &(_, r, g, b) = X11.get(i)?;
+    let mut lower = [0u8; LONGEST_NAME];
+    let key = lower.get_mut(..name.len())?;
+    for (to, from) in key.iter_mut().zip(name) {
+        *to = from.to_ascii_lowercase();
+    }
+    let key: &[u8] = key;
+    // Names that begin with one letter are neighbours.
+    let letter = usize::from(key.first()?.wrapping_sub(b'a'));
+    let (from, to) = (*BY_LETTER.get(letter)?, *BY_LETTER.get(letter + 1)?);
+    let named = X11.get(usize::from(from)..usize::from(to))?;
+    let at = named.binary_search_by(|(name, ..)| (*name).cmp(key)).ok()?;
+    let &(_, r, g, b) = named.get(at)?;
     Some(Rgb { r, g, b })
 }
 
-/// `table` (already lower case) against `key` lowered.
-fn cmp_lower(table: &[u8], key: &[u8]) -> core::cmp::Ordering {
-    table.iter().copied().cmp(key.iter().map(u8::to_ascii_lowercase))
-}
+/// `light goldenrod yellow`, and a little room.
+const LONGEST_NAME: usize = 24;
+
+/// Where the names of each letter begin in `X11`, and at the end where the last ones stop.
+static BY_LETTER: [u16; 27] = {
+    let mut starts = [0u16; 27];
+    let mut letter = b'a';
+    let mut slots: &mut [u16] = &mut starts;
+    while let Some((slot, rest)) = slots.split_first_mut() {
+        let mut names: &[(&[u8], u8, u8, u8)] = &X11;
+        while let [(name, ..), more @ ..] = names {
+            if let [first, ..] = *name {
+                if *first < letter {
+                    *slot += 1;
+                }
+            }
+            names = more;
+        }
+        letter += 1;
+        slots = rest;
+    }
+    starts
+};
 
 /// The 16 named colours' defaults (color.zig:387 `Name.default`).
 pub const BASE16: [Rgb; 16] = [

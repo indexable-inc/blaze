@@ -55,6 +55,22 @@ pub const Observations = struct {
     removed: std.ArrayList(Removed) = .empty,
     want_ranges: bool,
     ranges: std.ArrayList(Interval) = .empty,
+    clauses: []Clause = &.{},
+};
+
+/// A condition on the result, as `build` wrote it: from the end of `from`, through `blocks`, to `yes` or `no`.
+pub const Clause = struct {
+    const Span = struct { start: u32, end: u32 = 0 };
+    index: u32,
+    from: g.Block,
+    yes: g.Block = .entry,
+    no: g.Block = .entry,
+    blocks: Span,
+    statements: Span,
+    /// Those before it. What it writes is its own.
+    locals: u32,
+    /// Every return satisfies it, and nothing is lost if it is not evaluated.
+    proved: bool = false,
 };
 
 const State = struct { cells: []Id, facts: terms.Facts };
@@ -95,6 +111,8 @@ fn Walk(comptime Q: type) type {
         observe: ?*Observations = null,
         output: A,
         changed: bool = false,
+        /// Where a value that keeps growing may stop, see `stop`.
+        stops: std.ArrayList(N) = .empty,
         slots: IdMap(ids.Def, []const @import("../contracts.zig").Slot) = .empty,
         missing_input: bool = false,
         /// `tmp = &mut x` whose only use steps the range in `x`.
@@ -309,8 +327,23 @@ fn Walk(comptime Q: type) type {
         fn operandNode(w: *W, op: g.Operand) !void {
             switch (op) {
                 .copy, .move => |p| _ = try w.node(p, true),
-                .constant => {},
+                .constant => |k| if (w.integer(k.ty) and w.stops.items.len < 64) {
+                    const v = w.t.get(try w.constant(k));
+                    if (v.lo != v.hi) return;
+                    for ([_]N{ v.lo - 1, v.lo, v.lo + 1 }) |n| if (std.mem.indexOfScalar(N, w.stops.items, n) == null) try w.stops.append(w.a, n);
+                },
             }
+        }
+
+        /// The next number that the body mentions, or a neighbor of it, from `n` on in the direction of `end`.
+        /// `while more && i < 16` leaves `i` at 16 or below, however the loop ends.
+        fn stop(w: *W, n: N, end: N) N {
+            var best = end;
+            for (w.stops.items) |s| {
+                if (end >= n and s >= n) best = @min(best, s);
+                if (end < n and s <= n) best = @max(best, s);
+            }
+            return best;
         }
 
         fn unknown(w: *W, n: u32) !Id {
@@ -660,7 +693,16 @@ fn Walk(comptime Q: type) type {
 
         fn postconditions(w: *W, d: ids.Def, dest: g.Place) ![]const Bound {
             if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return &.{};
-            if (d.crate != w.b.owner.crate or d == w.b.owner or d.isMade() or w.q.kind(d) != .fn_) return &.{};
+            if (d.crate != w.b.owner.crate or d == w.b.owner or d.isMade()) return &.{};
+            switch (w.q.kind(d)) {
+                .fn_ => {},
+                // A method of a trait may be another one at the call.
+                .assoc_fn => {
+                    const parent = w.q.parent(d) orelse return &.{};
+                    if (w.q.kind(parent) != .impl or (try w.q.impl(parent)).trait != null) return &.{};
+                },
+                else => return &.{},
+            }
             const attrs = w.q.attrs(d);
             const clauses = &w.q.db.crates.inReuseKey()[d.crate].builtins.attributes.contracts;
             if (clauses.count() == 0) return &.{};
@@ -674,14 +716,14 @@ fn Walk(comptime Q: type) type {
             return (try @import("../contracts.zig").ask(w.q, d)).bounds;
         }
 
-        fn returned(w: *W, bounds: []const Bound, inputs: []const ?Id, to: u32) !void {
+        fn returned(w: *W, bounds: []const Bound, inputs: []const ?Id, lengths: []const ?Id, to: u32) !void {
             const r = w.typeRange(w.nodes.items[to].ty);
             var lo = r.lo;
             var hi = r.hi;
             for (bounds) |bound| {
                 if (bound.input) |i| {
                     if (i >= inputs.len) continue;
-                    const before = inputs[i] orelse continue;
+                    const before = (if (bound.length) lengths[i] else inputs[i]) orelse continue;
                     const after = w.get(to);
                     if (bound.op == .ge or bound.op == .gt or bound.op == .eq)
                         try w.t.apart(&w.now.facts, before, after, if (bound.op == .gt) -1 else 0);
@@ -772,20 +814,24 @@ fn Walk(comptime Q: type) type {
                     result = try w.length(try w.value(args[0]));
                     pure = true;
                 }
-                if (result == null and f.args.len == 0) bounds = try w.postconditions(f.def, c.dest);
+                // A bound names integers and lengths only, so it holds for all arguments of the types.
+                if (result == null) bounds = try w.postconditions(f.def, c.dest);
                 if (w.slots.count() != 0) output_limit = try w.callBounds(f.def, args);
             }
             // Save values, never their places. The destination may itself be an argument.
             var inputs: [8]?Id = @splat(null);
+            var lengths: [8]?Id = @splat(null);
             for (bounds) |bound| if (bound.input) |i| {
-                if (i < inputs.len and i < args.len and try w.typeOf(args[i]) == T.usize)
+                if (i < inputs.len and i < args.len and !bound.length and w.integer(try w.typeOf(args[i])))
                     inputs[i] = try w.value(args[i]);
+                if (i < lengths.len and i < args.len and bound.length)
+                    lengths[i] = try w.length(try w.value(args[i]));
             };
             if (!pure) try w.escape();
             const to = try w.overwrite(c.dest) orelse return;
             const id = result orelse {
                 if (output_limit) |len| if (w.nodes.items[to].ty == T.usize) try w.t.apart(&w.now.facts, w.get(to), len, -1);
-                if (bounds.len != 0) try w.returned(bounds, &inputs, to);
+                if (bounds.len != 0) try w.returned(bounds, &inputs, &lengths, to);
                 return;
             };
             w.set(to, id);
@@ -823,6 +869,7 @@ fn Walk(comptime Q: type) type {
                 return;
             }
             const late = w.visits[i] > 3;
+            const last = w.visits[i] > 11;
             const count = old.cells.len;
             for (0..count) |c| {
                 const have = old.cells[c];
@@ -862,6 +909,14 @@ fn Walk(comptime Q: type) type {
                     w.t.ask();
                     if (!w.t.mentions(other, i)) try w.relate(old, phi, have, from, come, other);
                 };
+                // The first way through `while i < n` compares a constant with `n`, which leaves a bound and no order.
+                for (from.facts.bounds.items) |e| {
+                    if (tried == 24) break;
+                    if (e.t == have or e.t == come) continue;
+                    tried += 1;
+                    w.t.ask();
+                    if (!w.t.mentions(e.t, i)) try w.relate(old, phi, have, from, come, e.t);
+                }
                 var j: usize = 0;
                 const gaps = old.facts.gaps.items.len;
                 while (j < gaps) : (j += 1) {
@@ -883,8 +938,9 @@ fn Walk(comptime Q: type) type {
                 const r = w.t.range(&from.facts, id, terms.Terms.deep);
                 var next = b;
                 const own = w.t.get(b.t);
-                if (r.lo < b.lo) next.lo = if (!late) r.lo else if (r.lo >= 0 and own.lo <= 0) 0 else own.lo;
-                if (r.hi > b.hi) next.hi = if (!late) r.hi else own.hi;
+                const floor = if (r.lo >= 0 and own.lo <= 0) 0 else own.lo;
+                if (r.lo < b.lo) next.lo = if (!late) r.lo else if (!last) w.stop(r.lo, floor) else floor;
+                if (r.hi > b.hi) next.hi = if (!late) r.hi else if (!last) w.stop(r.hi, own.hi) else own.hi;
                 if (next.lo != b.lo or next.hi != b.hi) w.changed = true;
                 if (next.lo <= own.lo and next.hi >= own.hi) continue;
                 old.facts.bounds.items[n] = next;
@@ -933,6 +989,43 @@ fn Walk(comptime Q: type) type {
             var out: State = .{ .cells = w.now.cells, .facts = try w.now.facts.clone(w.a) };
             w.t.ask();
             if (try w.t.assume(&out.facts, c.id, c.value, c.same)) try w.enter(to, &out);
+        }
+
+        /// Whether the assertion at the end of a block does, once the walk is stable. Null where neither is proved.
+        fn holds(w: *W, i: u32) !?bool {
+            if (w.entry[i] == null) return true;
+            const x = w.b.blocks[i].terminator.assert;
+            try w.walk(i);
+            const v = try w.value(x.cond);
+            w.t.ask();
+            return (w.t.decide(&w.now.facts, v) orelse return null) == x.expected;
+        }
+
+        /// Whether no way leads to the failure of a condition. One that could stop the program in another way, or
+        /// that does more than read, is not proved: it would be missed.
+        fn settles(w: *W, c: Clause) !bool {
+            if (w.entry[@backingInt(c.no)] != null) return false;
+            for (w.b.statements[c.statements.start..c.statements.end]) |st| switch (st) {
+                .assign => |x| if (@backingInt(x.place.local) < c.locals or w.follows(x.place)) return false,
+                .storage_live, .storage_dead, .fake_read, .ascribe, .mention => {},
+                .set_discriminant, .assume, .copy_nonoverlapping => return false,
+            };
+            for (c.blocks.start..c.blocks.end + 1) |k| {
+                const i: u32 = if (k == c.blocks.end) @backingInt(c.from) else @intCast(k);
+                if (i == @backingInt(c.yes) or w.entry[i] == null) continue;
+                switch (w.b.blocks[i].terminator) {
+                    .goto, .switch_int, .false_edge, .false_unwind => {},
+                    .assert => if (try w.holds(i) != true) return false,
+                    .call => |x| if (!w.langIs((w.callee(x.callee) orelse return false).def, .slice_len_fn)) return false,
+                    else => return false,
+                }
+            }
+            return true;
+        }
+
+        fn follows(w: *W, p: g.Place) bool {
+            for (w.b.projection(p)) |step| if (step == .deref) return true;
+            return false;
         }
 
         fn walk(w: *W, i: u32) !void {
@@ -1087,7 +1180,8 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
     const W = Walk(@TypeOf(q));
     var w: W = .{ .output = gpa, .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a } };
     try w.measuredCalls();
-    if (w.slots.count() == 0) {
+    const clauses: []Clause = if (observations) |out| out.clauses else &.{};
+    if (w.slots.count() == 0 and clauses.len == 0) {
         for (b.blocks) |block| {
             if (block.terminator == .assert) break;
         } else return .{ .body = b.* };
@@ -1116,6 +1210,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         if (!w.changed) break;
     }
     w.observe = null;
+    for (clauses) |*c| c.proved = try w.settles(c.*);
     const out = try gpa.dupe(g.BlockInfo, b.blocks);
     const statements = try gpa.dupe(g.Statement, b.statements);
     for (blocks) |i| {
@@ -1126,13 +1221,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
                 return .{ .fault = .{ .code = .index_may_be_outside, .origin = b.blocks[i].origin } };
         }
         if (x != .assert) continue;
-        const holds: ?bool = if (w.entry[i] == null) true else blk: {
-            try w.walk(i);
-            const v = try w.value(x.assert.cond);
-            w.t.ask();
-            const known = w.t.decide(&w.now.facts, v) orelse break :blk null;
-            break :blk known == x.assert.expected;
-        };
+        const holds = try w.holds(i);
         if (holds == true) {
             const root = @import("root");
             if (@hasDecl(root, "keep_bounds") and root.keep_bounds and x.assert.message == .bounds) continue;

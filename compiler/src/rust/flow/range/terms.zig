@@ -432,6 +432,11 @@ pub const Terms = struct {
         const a: Id = @fromBackingInt(t.a);
         const b: Id = @fromBackingInt(t.b);
         const yes = (value != 0) == same;
+        // Two orders can exclude each other where no range is empty.
+        if (t.kind == .lt or t.kind == .le or t.kind == .eq) {
+            if (s.decide(f, id)) |known| if (known != yes) return false;
+            s.ask();
+        }
         switch (t.kind) {
             .not => return s.assume(f, a, 0, yes),
             .both => {
