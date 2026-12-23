@@ -21,6 +21,7 @@ pub const Error = A.Error || error{
     PartialPointer,
     OverlappingCopy,
     ReadOnly,
+    WriteThroughShared,
     InvalidHeapLayout,
     NotOnTheHeap,
     NotMadeGlobal,
@@ -30,10 +31,12 @@ pub const Pointer = struct {
     /// Zero denotes an integer address without provenance, including null.
     id: u32 = 0,
     offset: u64 = 0,
+    /// It comes from a shared reference to a value without interior mutability, so nothing may write through it.
+    shared: bool = false,
 
     /// Any address: only an access asks whether it is inside the allocation.
     pub fn wrapping(p: Pointer, delta: i64) Pointer {
-        return .{ .id = p.id, .offset = p.offset +% @as(u64, @bitCast(delta)) };
+        return .{ .id = p.id, .offset = p.offset +% @as(u64, @bitCast(delta)), .shared = p.shared };
     }
 };
 
@@ -55,10 +58,10 @@ const Allocation = struct {
 // Reading a pointer assembled from permuted bytes must still fail.
 const plain: u32 = 0;
 const uninitialized = std.math.maxInt(u32);
-const max_id = (uninitialized >> 3) - 1;
+const max_id = (uninitialized >> 4) - 1;
 
-fn pointerTag(id: u32, index: usize) u32 {
-    return if (id == 0) plain else (id << 3) | @as(u32, @intCast(index));
+fn pointerTag(p: Pointer, index: usize) u32 {
+    return if (p.id == 0) plain else (p.id << 4) | (@as(u32, @intFromBool(p.shared)) << 3) | @as(u32, @intCast(index));
 }
 
 fn checkAlignment(alignment: u32) Error!void {
@@ -192,12 +195,17 @@ pub const Memory = struct {
         self.allocations.items[p.id - 1].frozen = true;
     }
 
+    /// Whether some pointer may still write there.
+    pub fn writable(self: *const Memory, p: Pointer) bool {
+        return !p.shared and p.id != 0 and p.id <= self.allocations.items.len and !self.allocations.items[p.id - 1].frozen;
+    }
+
     /// Both ends of an in-bounds offset may point one byte past the allocation.
     pub fn offset(self: *const Memory, p: Pointer, delta: i64) Error!Pointer {
         const info = try self.allocation(p);
         const end = @as(i128, p.offset) + delta;
         if (p.offset > info.size or end < 0 or end > info.size) return error.OutOfBounds;
-        return .{ .id = p.id, .offset = @intCast(end) };
+        return .{ .id = p.id, .offset = @intCast(end), .shared = p.shared };
     }
 
     fn access(self: *const Memory, p: Pointer, size: u64, alignment: u32, writing: bool) Error!usize {
@@ -205,7 +213,10 @@ pub const Memory = struct {
         const info = try self.allocation(p);
         if (p.offset > info.size or size > info.size - p.offset) return error.OutOfBounds;
         if (info.alignment < alignment or p.offset % alignment != 0) return error.Misaligned;
-        if (writing and info.frozen and size != 0) return error.ReadOnly;
+        if (writing and size != 0) {
+            if (info.frozen) return error.ReadOnly;
+            if (p.shared) return error.WriteThroughShared;
+        }
         if (size != 0) if (info.closed) |why| return why;
         return info.start + @as(usize, @intCast(p.offset));
     }
@@ -262,18 +273,20 @@ pub const Memory = struct {
         // A raw pointer can be dangling. Only dereferencing checks liveness.
         if (value.id > self.allocations.items.len) return error.UnknownAllocation;
         std.mem.writeInt(u64, self.bytes.items[pos..][0..8], value.offset, .little);
-        for (self.tags.items[pos..][0..8], 0..) |*tag, i| tag.* = pointerTag(value.id, i);
+        for (self.tags.items[pos..][0..8], 0..) |*tag, i| tag.* = pointerTag(value, i);
     }
 
     pub fn readPointer(self: *const Memory, p: Pointer, alignment: u32) Error!Pointer {
         const pos = try self.access(p, 8, alignment, false);
-        const id = self.tags.items[pos] >> 3;
+        const first = self.tags.items[pos];
+        const made: Pointer = .{ .id = first >> 4, .shared = first & 8 != 0 };
         for (self.tags.items[pos..][0..8], 0..) |tag, i| {
             if (tag == uninitialized) return error.Uninitialized;
-            if (tag != pointerTag(id, i)) return error.PartialPointer;
+            if (tag != pointerTag(made, i)) return error.PartialPointer;
         }
         return .{
-            .id = id,
+            .id = made.id,
+            .shared = made.shared,
             .offset = std.mem.readInt(u64, self.bytes.items[pos..][0..8], .little),
         };
     }

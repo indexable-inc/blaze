@@ -187,3 +187,33 @@ test "rust.mono a constant keeps memory it asked for only when it makes it globa
     }
     try rows.end();
 }
+
+test "rust.mono nothing writes through a pointer that comes from a shared reference" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    const more = "#[lang = \"freeze\"] unsafe auto trait Freeze {} #[lang = \"unsafe_cell\"] struct Cell<T: ?Sized>(T); impl<T: ?Sized> !Freeze for Cell<T> {} unsafe impl<T: PointeeSized> Freeze for *const T {} unsafe impl<T: PointeeSized> Freeze for *mut T {} unsafe impl<T: PointeeSized> Freeze for &T {} unsafe impl<T: PointeeSized> Freeze for &mut T {} " ++
+        "impl Copy for i32 {} impl<T: PointeeSized> Copy for *mut T {} impl<T: PointeeSized> Copy for *const T {} impl<T: PointeeSized> Copy for &T {} struct S(i32); impl S { const fn p(&self) -> *mut i32 { &self.0 as *const i32 as *mut i32 } } ";
+    for ([_]struct { bool, S }{
+        .{ false, "let mut x = 0i32; let p = &x as *const i32 as *mut i32; *p = 1;" },
+        .{ true, "let mut x = 0i32; let p = &raw const x as *mut i32; *p = 1;" },
+        .{ false, "let mut x = 0i32; let p = &raw const *&x as *mut i32; *p = 1;" },
+        .{ false, "let mut x = 0i32; let r = &mut x; let p = &*r as *const i32 as *mut i32; *p = 1;" },
+        .{ false, "let mut x = 0i32; let r = &mut *(&x as *const i32 as *mut i32); *r = 1;" },
+        .{ false, "let mut x = S(1); *x.p() = 2;" },
+        .{ false, "let mut x = 0i32; let a = [&x as *const i32 as *mut i32; 2]; let b = a; *b[1] = 1;" },
+        .{ false, "let mut x = [0i32; 2]; let p = &x as *const [i32; 2] as *mut [i32; 2]; (*p)[1] = 1;" },
+        .{ true, "let mut x = 0i32; let m = &raw mut x; let r = &x; *m = 1;" },
+        .{ true, "let x = Cell(0i32); let p = &x as *const Cell<i32> as *mut i32; *p = 1;" },
+        .{ true, "let x = (0i32, Cell(1i32)); let p = &x as *const (i32, Cell<i32>) as *mut i32; *p = 1;" },
+        .{ false, "let x = (0i32, Cell(1i32)); let p = &x.0 as *const i32 as *mut i32; *p = 1;" },
+        .{ true, "let mut x = (); let p = &x as *const () as *mut (); *p = ();" },
+    }) |case| {
+        const a = arena.allocator();
+        const source = try std.fmt.allocPrint(a, "const A: () = unsafe {{ {s} }};", .{case[1]});
+        rows.check(expectCodes(a, more, source, if (case[0]) &.{} else &.{80}));
+        _ = arena.reset(.retain_capacity);
+    }
+    try rows.end();
+}

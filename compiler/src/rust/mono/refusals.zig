@@ -43,6 +43,7 @@ pub const Program = error{
     UnrelatedPointers,
     VariadicExhausted,
     VariadicTypeMismatch,
+    WriteThroughShared,
 };
 
 /// We broke a rule of our own, or ran into a limit that rustc does not have. It says nothing about the program.
@@ -233,6 +234,7 @@ pub fn said(err: Program) Said {
         error.OverlappingCopy => "a copy onto itself that must not overlap",
         error.PartialPointer => "a read of parts of a pointer",
         error.PointerAsInteger => "a pointer read as a number",
+        error.WriteThroughShared => "a write through a pointer that comes from a shared reference",
         error.ReadOnly => "a write to memory that is read-only",
         error.ThreadLocalInConstant => "a use of a thread local",
         error.UncheckedOverflow => "an unchecked operation that overflows",

@@ -60,10 +60,13 @@ pub const limit: u64 = 2_000_000;
 pub const Known = struct {
     a: A,
     shapes: IdMap(ty.Ty, Shape) = .empty,
+    /// What `Source.frozen` said.
+    frozen: IdMap(ty.Ty, bool) = .empty,
     bodies: std.AutoHashMapUnmanaged(*const graph.Body, *Locals) = .empty,
 
     pub fn deinit(self: *Known) void {
         self.shapes.deinit(self.a);
+        self.frozen.deinit(self.a);
         var it = self.bodies.valueIterator();
         while (it.next()) |about| about.*.destroy(self.a);
         self.bodies.deinit(self.a);
@@ -176,6 +179,8 @@ pub const Source = struct {
     tracked: *const fn (*anyopaque, ids.Def) anyerror!bool,
     /// The library's record of a place.
     located: *const fn (*anyopaque, constants.Site) anyerror!constants.ImageId,
+    /// Whether a type has no interior mutability.
+    frozen: *const fn (*anyopaque, ty.Ty) anyerror!bool,
     context: *anyopaque,
     load: *const fn (*anyopaque, ty.Ty) anyerror!*const graph.Body,
 };
@@ -276,6 +281,15 @@ pub const Frame = struct {
         return rec;
     }
 
+    /// Without a source no type is known, and every pointer may write.
+    fn frozen(self: *Frame, t: ty.Ty) !bool {
+        const source = self.source orelse return false;
+        if (self.ts.tag(t) == .prim) return true;
+        if (self.known.frozen.get(t)) |known| return known;
+        const answer = try source.frozen(source.context, t);
+        try self.known.frozen.put(self.known.a, t, answer);
+        return answer;
+    }
     pub fn shape(self: *Frame, whole: ty.Ty) !Shape {
         if (Int.primitive(whole)) |int| return .{ .size = int.bytes, .alignment = int.bytes };
         if (self.known.shapes.get(whole)) |known| return known;
@@ -639,9 +653,10 @@ pub const Frame = struct {
                 };
                 try self.write(dst, bits);
             },
-            inline .ref, .raw_ref => |r| {
-                const src = try self.place(r.place);
+            inline .ref, .raw_ref => |r, tag| {
+                var src = try self.place(r.place);
                 if (try self.pointee(dst.t) != src.t) return error.InvalidReference;
+                if (tag == .ref and r.kind == .shared and self.mem.writable(src.address)) src.address.shared = try self.frozen(src.t);
                 try self.mem.writePointer(dst.address, dst.by(8), src.address);
                 // A thin field inside a wide place takes no metadata with it.
                 switch (try slices.meta(self.ts, self.table, dst.t)) {
