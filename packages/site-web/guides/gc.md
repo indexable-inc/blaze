@@ -6,7 +6,7 @@ entries regardless of age, use `blaze clean --dry-run` before `blaze clean`.
 The preview reserves nothing. Active leases and files that change can affect the result.
 
 Blaze can rebuild the removed entries. Project outputs, compiler downloads and
-images stay in place. See the [collection policy](../compiler/src/store/gc.zig).
+images stay in place. See the [collection policy](../../../compiler/src/store/gc.zig).
 
 ## The budget
 
