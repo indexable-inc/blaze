@@ -77,7 +77,7 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 
 const pkgs_usage = "blaze pkgs [NAME]";
 const opt_usage = " [--opt build|speed|size]";
-const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [--target TRIPLE] [-o PATH]";
+const build_usage = "blaze build [DIR | FILE.rs] [--bin NAME | --module NAME]" ++ opt_usage ++ " [--target TRIPLE] [-o PATH]";
 const test_usage = "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME]" ++ opt_usage ++ " [-- ARGS]";
 const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME]" ++ opt_usage ++ " [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH|env=NAME ... | --use-grants] [-- ARGS]";
 

@@ -1,0 +1,10 @@
+[package]
+name = "rules"
+version = "0.1.0"
+edition = "blaze-2027"
+publish = false
+
+[workspace]
+
+[dependencies]
+state = { path = "../state" }

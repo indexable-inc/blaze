@@ -224,6 +224,17 @@ pub const Dispatch = struct {
             .kind = if (has(q, f.def, .rustc_std_internal_symbol)) .internal else .exported,
         };
         errdefer queue.outside = true;
+        if (queue.out.loads != null and wanted.kind != .exported and @import("module.zig").isGiven(q.text(wanted.name))) {
+            const library = if (self.providers.get(wanted)) |own| own.def != Def.none and for ([_]?Def{ q.lang(.global_alloc_ty), q.lang(.start) }) |known| {
+                if (known != null and known.?.crate == own.def.crate) break true;
+            } else false else true;
+            if (!library) {
+                queue.out.fault = try std.fmt.allocPrint(queue.a, "a module allocates and panics as the program does, so it cannot define `{s}` itself", .{q.text(wanted.name)});
+                return error.ModuleRuntime;
+            }
+            queue.outside = true;
+            return key;
+        }
         const provider = self.providers.get(wanted) orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
             .hook => open(queue, key) orelse error.GapRuntimeHook,
             .internal => if (std.mem.eql(u8, q.text(wanted.name), "__rust_no_alloc_shim_is_unstable_v2")) {
