@@ -1,4 +1,4 @@
-//! A bzip2 ENCODER for tests only (the `testing` feature, and this crate's own tests): it makes
+//! A bzip2 ENCODER for tests only: it makes
 //! valid streams from any bytes, so the decoder can be round-tripped over random inputs, and
 //! streams with one planted fault ([`Fault`]), so each of the decoder's refusals is reached.
 //!

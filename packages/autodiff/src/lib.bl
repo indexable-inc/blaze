@@ -5,7 +5,7 @@
 //! # Architecture & Relationship to `packages/gpu-emit/src/diff.bl`
 //! - `packages/gpu-emit/src/diff.bl` differentiates shaped `f32` tensor/kernel `ComputeGraph`s
 //!   (`MatMul`, `Softmax`, `FusedFlashAttention`, `Reduce`) for GPU MSL/WGSL shader emission.
-//! - `bstd::autodiff` operates on scalar whole-function [`PureIr`] SSA graphs (`F32`/`F64`/`I64`/`Bool`)
+//! - `blaze_autodiff` operates on scalar whole-function [`PureIr`] SSA graphs (`F32`/`F64`/`I64`/`Bool`)
 //!   with a versioned `PureIrV1` schema and canonical `BZPI01` binary interchange
 //!   ([`encode_pure_ir_v1`] / [`decode_pure_ir_v1`]). [`eval_pure_ir`] evaluates these graphs directly.
 //! - Every [`PureTransform`] output is verified by [`verify_pure_ir`] inside

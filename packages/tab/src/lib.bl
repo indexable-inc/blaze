@@ -1,3 +1,5 @@
+//! Serialize tabular data for reading back. Use terminal for display tables.
+//!
 //! Blaze Tabular Data (`blaze-tab`): an LLM-first, human-readable tabular structured data format
 //! over [`blaze_data::Value`], inspired by Nushell's NUON and intentionally improving upon it.
 //!

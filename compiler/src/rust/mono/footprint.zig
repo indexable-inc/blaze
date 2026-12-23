@@ -423,6 +423,8 @@ const Graph = struct {
                     out.outside = "it calls the system";
                     continue;
                 },
+                .vector,
+                .v128,
                 .const_u64,
                 .param,
                 .add,
@@ -690,6 +692,7 @@ fn together(a: A, work: A, tests: []Test, groups: []u32, through: []const S) !vo
 
 /// By test of `root`, which is built with a harness. `begins`: some code runs before `main`, and what it does is in no test. `spans` and `threads` are those of `Pool.spans`.
 pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owners: []const Def, spans: []const Span, threads: []const Span, begins: bool) ![]const Test {
+    var timer = @import("../../accel/platform.zig").Timer.start();
     std.debug.assert(root.tests.len == root.cases.len);
     var arena = std.heap.ArenaAllocator.init(@import("../../fast/general.zig").general);
     defer arena.deinit();
@@ -755,6 +758,7 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     var shared: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     const does = try work.alloc(Does, out.len);
     @memset(does, .{});
+    timer.lap("footprint index");
     for (out, root.tests, root.cases, 1..) |*to, d, case, round| {
         const f = by.get(d).?;
         to.* = .{ .path = try a.dupe(u8, case.path), .key = @splat(0), .outside = null };
@@ -794,6 +798,7 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
         seen[i] = last;
         try order.append(work, @intCast(i));
     };
+    timer.lap("footprint walks");
     if (order.items.len == 0) return error.MissingMain;
     if (shared.count() != 0) try g.rest(seen, last, &order);
     for (order.items) |at| if (shared.get(at)) |i| {
@@ -816,5 +821,6 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
         if (x.sets and !out[i].fixed and y.traces) t.outside = try std.fmt.allocPrint(a, "it asks for a backtrace, and {s} changes the environment", .{out[i].path});
     };
     try together(a, work, out, groups, through);
+    timer.report("footprint groups");
     return out;
 }

@@ -1,5 +1,6 @@
 //! From a branch to main.
 const std = @import("std");
+const builtin = @import("builtin");
 const r = @import("run.zig");
 const git = @import("git.zig");
 const Dev = r.Dev;
@@ -8,8 +9,10 @@ const S = []const u8;
 pub const usage =
     \\dev land TITLE BODY.md        land the branch on main: merge main in, `zig build quick`, push, pull request, squash merge
     \\  From a clean checkout. It runs no compiler test: CI runs them all on main afterwards, on every system. It stops
-    \\  at the first failure and leaves the branch with main merged in. When main moves meanwhile, it starts over, 3 times
-    \\  at most. It says when main fails its tests, since the next change may be the one that fixes them.
+    \\  at the first failure and leaves the branch with main merged in. Landings on one machine take turns, so that what was
+    \\  checked is what main becomes. When main moves from elsewhere it starts over, 3 times at most. It says when main
+    \\  fails its tests, since the next change may be the one that fixes them.
+    \\  manual-review on a PR or any issue it closes stops the merge. Only a human clears it.
     \\  LAND=merge keeps the commits, for a branch whose author goes on working on it.
     \\
 ;
@@ -41,14 +44,26 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     // Git shell-quotes %P. The other three paths are Git's temporary files.
     var merged = false;
     var url: S = "";
-    for (0..3) |_| {
+    var checked: S = "";
+    var turn: ?std.Io.File = null;
+    defer if (turn) |file| file.close(d.io);
+    // The first round has no turn yet: a cold check would keep everyone waiting. The rounds that merge have it.
+    for (0..4) |_| {
         try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
         // Squashed at the end, so a merge gives the same result and keeps resolved conflicts resolved.
         try git.run(d, &.{ "merge", "-q", "--no-edit", "origin/main" });
-        try quick(d);
-        try twice(d, &.{ "git", "push", "-q", "-u", "origin", branch });
-        url = try request(d, branch, title, body);
-        const step: r.Step = .{ .argv = &.{ "gh", "pr", "merge", url, try d.fmt("--{t}", .{how}), "--admin", "--subject", title } };
+        if (!r.eql(checked, try git.text(d, &.{ "rev-parse", "HEAD" }))) {
+            try quick(d);
+            checked = try git.text(d, &.{ "rev-parse", "HEAD" });
+            try twice(d, &.{ "git", "push", "-q", "-u", "origin", branch });
+            url = try request(d, branch, title, body);
+        }
+        if (turn == null) {
+            turn = try takeTurn(d);
+            continue;
+        }
+        if (!try canLand(d, url)) return .fail;
+        const step: r.Step = .{ .argv = &.{ "gh", "pr", "merge", url, try d.fmt("--{t}", .{how}), "--admin", "--match-head-commit", checked, "--subject", title } };
         merged = try d.runFor(step, &.{ 0, 1 }) == 0;
         if (merged) break;
         try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
@@ -69,11 +84,25 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     return .ok;
 }
 
+/// GitHub merges onto whatever main is by then. Two branches that each compile can break each other, so no other landing
+/// may come between the last check and the merge. Held until this process ends, however it ends.
+fn takeTurn(d: *Dev) !std.Io.File {
+    const name = if (builtin.os.tag == .windows) try d.path(&.{ d.home, ".blaze-land.lock" }) else "/tmp/blaze-land.lock";
+    const cwd = std.Io.Dir.cwd();
+    return cwd.createFile(d.io, name, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
+        if (err != error.WouldBlock) return err;
+        try d.note("land: waiting for another landing\n", .{});
+        // The system keeps the queue. Whoever asks again and again instead can lose to every newcomer.
+        return cwd.createFile(d.io, name, .{ .truncate = false, .lock = .exclusive });
+    };
+}
+
 /// What a change must pass before it is on main.
 fn quick(d: *Dev) !void {
-    if (try git.is(d, &.{ "diff", "--quiet", "origin/main", "HEAD", "--", "compiler" })) return;
+    // The rules also cover the packages and every page.
+    if (try git.is(d, &.{ "diff", "--quiet", "origin/main", "HEAD", "--", "compiler" })) return d.run(.{ .argv = try d.self(&.{"rules"}) });
     // Merged branches are often unformatted. That is not a reason to run the checks twice.
-    d.run(.{ .argv = try d.self(&.{ "zig", "fmt", "compiler" }), .log = if (@import("builtin").os.tag == .windows) "NUL" else "/dev/null" }) catch |err| {
+    d.run(.{ .argv = try d.self(&.{ "zig", "fmt", "compiler" }), .log = if (builtin.os.tag == .windows) "NUL" else "/dev/null" }) catch |err| {
         if (err == error.StepFailed) try d.note("land: a file does not parse\n", .{});
         return err;
     };
@@ -93,9 +122,68 @@ fn request(d: *Dev, branch: S, title: S, body: S) !S {
         return made;
     }
     try d.say("{s}\n", .{open});
+    // Editing the body could remove a closing reference to a held issue.
+    if (!try canLand(d, open)) return error.StepFailed;
     // Prints the address again.
     _ = try d.text(.{ .argv = &.{ "gh", "pr", "edit", open, "--title", title, "--body", body } });
     return open;
+}
+
+const Page = struct { hasNextPage: bool };
+const Labels = struct {
+    nodes: []const struct { name: S },
+    pageInfo: Page,
+
+    fn held(labels: Labels) bool {
+        for (labels.nodes) |label| if (std.ascii.eqlIgnoreCase(label.name, "manual-review")) return true;
+        return labels.pageInfo.hasNextPage;
+    }
+};
+const Review = struct {
+    labels: Labels,
+    closingIssuesReferences: struct {
+        pageInfo: Page,
+        nodes: []const struct { url: S, labels: Labels },
+    },
+};
+
+fn hold(a: std.mem.Allocator, url: S, json: S) !?S {
+    const Result = struct { data: struct { resource: Review } };
+    const result = try std.json.parseFromSliceLeaky(Result, a, json, .{});
+    const pr = result.data.resource;
+    if (pr.labels.held() or pr.closingIssuesReferences.pageInfo.hasNextPage) return url;
+    for (pr.closingIssuesReferences.nodes) |issue| if (issue.labels.held()) return issue.url;
+    return null;
+}
+
+fn canLand(d: *Dev, url: S) !bool {
+    const query = "query($url:URI!){resource(url:$url){... on PullRequest{" ++
+        "labels(first:100){nodes{name} pageInfo{hasNextPage}} " ++
+        "closingIssuesReferences(first:50){pageInfo{hasNextPage} nodes{url labels(first:100){nodes{name} pageInfo{hasNextPage}}}}}}}";
+    const json = try d.text(.{ .argv = &.{ "gh", "api", "graphql", "-f", "query=" ++ query, "-f", try d.fmt("url={s}", .{url}) } });
+    if (try hold(d.a, url, json)) |link| {
+        try d.note("land: manual-review or incomplete label data on {s}. Leave it for a human maintainer.\n", .{link});
+        return false;
+    }
+    return true;
+}
+
+test "land stops for manual review on the PR, a closing issue or an incomplete answer" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = "{\"data\":{\"resource\":{\"labels\":";
+    const between = ",\"closingIssuesReferences\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"url\":\"issue\",\"labels\":";
+    const after = "}]}}}}";
+    const clear = "{\"nodes\":[],\"pageInfo\":{\"hasNextPage\":false}}";
+    const held = "{\"nodes\":[{\"name\":\"Manual-Review\"}],\"pageInfo\":{\"hasNextPage\":false}}";
+    const partial = "{\"nodes\":[],\"pageInfo\":{\"hasNextPage\":true}}";
+    try t.expect(try hold(a, "pr", before ++ clear ++ between ++ clear ++ after) == null);
+    try t.expectEqualStrings("pr", (try hold(a, "pr", before ++ held ++ between ++ clear ++ after)).?);
+    try t.expectEqualStrings("issue", (try hold(a, "pr", before ++ clear ++ between ++ held ++ after)).?);
+    try t.expectEqualStrings("issue", (try hold(a, "pr", before ++ clear ++ between ++ partial ++ after)).?);
+    try t.expectError(error.MissingField, hold(a, "pr", "{}"));
 }
 
 /// Nobody waits for the tests on main, so each landing says when they fail. A run that a newer commit overtook in the

@@ -95,6 +95,7 @@ pub struct StyleSet<'a> {
 }
 
 impl Drop for StyleSet<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.entries, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.free, Vec::new()).drop_with(self.alloc);
@@ -292,6 +293,7 @@ pub struct ExtTable<'a> {
 }
 
 impl Drop for ExtTable<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.entries, Vec::new()).drop_with(self.alloc);
         replace_linear(&mut self.free, Vec::new()).drop_with(self.alloc);
@@ -467,6 +469,7 @@ pub struct LinkTable<'a> {
 }
 
 impl Drop for LinkTable<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.links, Vec::new()).drop_with_each(self.alloc, self.alloc);
         replace_linear(&mut self.free, Vec::new()).drop_with(self.alloc);
@@ -533,7 +536,8 @@ impl<'a> LinkTable<'a> {
             move |link| link.drop_with(alloc),
         );
         if let Some(v) = id {
-            link.explicit = Some(with alloc = alloc { Vec::try_from_slice(v)? });
+            let explicit = Some(with alloc = alloc { Vec::try_from_slice(v)? });
+            replace_linear(&mut link.explicit, explicit).drop_with(alloc);
         }
         let index = match self.free.pop() {
             Some(i) => {
@@ -890,6 +894,7 @@ struct TrackedPins<'a> {
 }
 
 impl Drop for TrackedPins<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.items, Vec::new()).drop_with(self.alloc);
     }

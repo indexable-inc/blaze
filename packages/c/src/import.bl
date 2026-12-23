@@ -140,6 +140,7 @@ pub struct Import<'a, F> {
 }
 
 impl<F> Drop for Import<'_, F> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.probe, String::new()).drop_with(self.alloc);
         replace_linear(&mut self.opened, String::new()).drop_with(self.alloc);

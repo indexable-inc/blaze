@@ -1,6 +1,6 @@
 //! Checked identifier interpolation and `comptime for f in T::FIELDS { ... }` expansion for
 //! `impl` blocks (Rule 30: single canonical home shared across `blaze-zir`, `blaze-typeck`,
-//! and `bstd::reflect`).
+//! and `blaze_reflect`).
 //!
 //! Validates every interpolated identifier (`{f.name}`, `set_{f.name}`, `with_{f.name}_opt`,
 //! `get_{f.snake}`, ...) against Rust's identifier rules via [`crate::types::validate_ident`] and

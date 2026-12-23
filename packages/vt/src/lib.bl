@@ -1,4 +1,4 @@
-//! `bstd::vt`: a terminal emulator core, sans-IO (packages/vt/vt.md).
+//! `blaze_vt`: a terminal emulator core, sans-IO (packages/vt/vt.md).
 //!
 //! Bytes from a PTY go in; a screen, the replies the program asked for and the effects the host
 //! acts on come out as data. Nothing here reads a PTY, a clock or a file. Match Ghostty unless a test documents the difference.
@@ -30,7 +30,7 @@
 #![forbid(unsafe_code)]
 
 // The tests' reference model, expected texts and blaze-sim's `Broken::Harness(String)` use
-// Rust's `alloc`, so the tests name no Rust `std` path (bstd's test surface is not built: S5b).
+// Rust's `alloc`, so the tests name no Rust `std` path (the runtime's test surface is not built: S5b).
 #[cfg(test)]
 extern crate alloc;
 

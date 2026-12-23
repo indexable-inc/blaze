@@ -11,7 +11,7 @@
 
 use blaze_own::{Alloc, AllocFailure, HostPath};
 use blaze_text::{Put, Show, Writes};
-use bstd::safety::IntNarrowExt;
+use blaze_safety::IntNarrowExt;
 
 use crate::OwnedVec;
 use crate::config::{Colors, Config, Layer, Name, PathBytes, Sources, expand, join_in};

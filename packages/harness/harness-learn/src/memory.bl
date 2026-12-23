@@ -463,7 +463,7 @@ mod tests {
     use blaze_data::decode_lossy;
     use blaze_json::{KeyOrder, Limits, Style, WriteOptions};
     use blaze_own::testing::TestHeap;
-    use bstd::test::expect_ok;
+    use blaze_assert::test_asserts::expect_ok;
 
     const H: TestHeap = TestHeap;
 

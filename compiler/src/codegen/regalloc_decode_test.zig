@@ -145,7 +145,9 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
         // Transformations of another word, and lane words: the test of operations has them.
         if (comptime named(name, outside) or named(name, .{ "precision", "neonBinary", "umovHalf", "relink" }) or starts(name, .{"sfi"})) continue;
         const params = @typeInfo(F).@"fn".param_types;
-        for ([_][4]u5{ .{ 1, 2, 3, 4 }, .{ 30, 17, 9, 0 } }) |regs| for ([_]bool{ false, true }) |flag| {
+        const widths = [_]ssa.IrType.AtomicWidth{ .byte, .half, .word, .double };
+        const count = if (params.len != 0 and params[0] == ssa.IrType.AtomicWidth) widths.len else 1;
+        for (widths[0..count]) |width| for ([_][4]u5{ .{ 1, 2, 3, 4 }, .{ 30, 17, 9, 0 } }) |regs| for ([_]bool{ false, true }) |flag| {
             var args: std.meta.ArgsTuple(F) = undefined;
             var given: [4]u8 = undefined;
             var n: usize = 0;
@@ -160,6 +162,7 @@ test "every aarch64 encoder is decoded with the registers that it was given" {
                 },
                 bool => args[k] = flag,
                 arm.Cond => args[k] = .cc,
+                ssa.IrType.AtomicWidth => args[k] = width,
                 arm_enc.Precision => args[k] = if (flag) .double else .half,
                 arm_enc.BitRange => args[k] = arm_enc.BitRange.init(3, 9).?,
                 arm_enc.LogicalImm64 => args[k] = arm_enc.LogicalImm64.lowMask(255).?,
@@ -201,7 +204,13 @@ const Inputs = struct {
             }),
             .result => |op| blk: {
                 var from = Inputs{ .a = in.a, .b = in.b, .m = in.m, .ty = in.ty, .params = in.params };
-                break :blk (try apply(&from, op)) orelse return error.NoSuchOperation;
+                const v = (try apply(&from, op)) orelse return error.NoSuchOperation;
+                const actual = in.b.insts.items(.ty)[in.b.resolve(v)];
+                const want: ssa.IrType = if (k < 3) .u64 else in.ty;
+                // Exercise mixed producers without inventing an untyped FP operation.
+                if (actual.isFloat() != want.isFloat()) break :blk try in.b.reinterpret(v, want);
+                if (actual.isFloat() and actual != want) break :blk try in.b.convertFloat(v, want, false);
+                break :blk v;
             },
         };
     }
@@ -251,9 +260,9 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         .extern_addr => try b.externAddr(try m.internExternSym(a, "symbol")),
         .thread_addr => try b.threadAddr(0),
         .global_addr => try b.globalAddr(try m.addGlobal(a, "global", 8)),
-        .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .smulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, ty, try in.x(), try in.y()),
+        .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .smulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, if (op.isCompare()) .i1 else ty, try in.x(), try in.y()),
         .fadd, .fsub, .fmul, .fdiv => if (!ty.isFloat()) return null else try b.binop(op, ty, try in.x(), try in.y()),
-        .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (!ty.isFloat()) return null else try b.binop(op, .u64, try in.x(), try in.y()),
+        .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => if (!ty.isFloat()) return null else try b.cmp(op, try in.x(), try in.y()),
         .fneg => if (!ty.isFloat()) return null else try b.fneg(try in.x()),
         .fsqrt => if (!ty.isFloat()) return null else try b.fsqrt(try in.x()),
         .float_resize => if (!ty.isFloat()) return null else try b.convertFloat(try in.x(), if (ty == .f32) .f64 else .f32, true),
@@ -289,6 +298,7 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         },
         .fn_ptr => try b.fnPtr(0),
         .call_indirect => try b.callIndirect(try in.p(2), .u64, &.{ try in.p(0), try in.p(1), try in.p(2) }),
+        .vector, .v128 => return null,
         .syscall => blk: {
             // Old caches carried SMULH in the reserved syscall namespace.
             const id = try b.syscall(0, &.{ try in.p(0), try in.p(1) });
@@ -342,7 +352,7 @@ const types = [_]ssa.IrType{ .u8, .u16, .u32, .u64, .f32, .f64 };
 
 /// These have no x86-64 code to check.
 fn neonOnly(op: ssa.VectorOp) bool {
-    return @backingInt(op) < @backingInt(ssa.VectorOp.vload128);
+    return op != .sum and @backingInt(op) < @backingInt(ssa.VectorOp.vload128);
 }
 
 /// Both sides of every bound of an immediate field, and the shapes that have a shorter form.

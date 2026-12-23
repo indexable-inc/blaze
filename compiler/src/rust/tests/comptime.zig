@@ -2,7 +2,8 @@ const std = @import("std");
 const rust = @import("../mod.zig");
 const mono = rust.mono;
 
-const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
+const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "#[lang=\"freeze\"]").?] ++
+    \\#[lang="freeze"] pub unsafe auto trait Frozen {}
     \\#[lang="drop"] trait D { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
     \\#[lang="phantom_data"] struct Owns<T>;
     \\#[lang="add"] trait Add<R = Self> { type Output; fn add(self, r: R) -> Self::Output; }
@@ -74,7 +75,6 @@ const active_fields =
 const Case = struct { i32, []const u8, []const u8 };
 /// Result, items, body of `main`.
 const accepted = [_]Case{
-    .{ 103, "fn borrowed<T: Struct>(x: &T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields::<T>() { let item = &x.[f]; n += item.weigh(); } n }", "borrowed(&p())" },
     .{ 100, "fn bytes(s: &'static str) -> &'static [u8] { unsafe(ptr) { &*(s as *const str as *const [u8]) } } fn named<E: Enum>(x: &E) -> i32 { inline for arm in x { let fields = arm.payload; inline for f in fields { if let [b's',b'o',b'l',b'i',b'd'] = bytes(f.name) { return f.weigh(); } } } 0 }", "named(&Shape::Box { w: 3, solid: true })" },
     .{ 229, active_fields, "score(&Shape::Dot) + score(&Shape::Line(5)) + score(&Shape::Box { w: 8, solid: true })" },
     // Fields of different types, each with its own impl.
@@ -220,6 +220,7 @@ test "rust.ext_comptime each field implements Debug" {
         .{ 1, print_fields, start ++ "forward(((3i32, true), 7u8), &mut out);" ++ finish },
         .{ 1, print_fields, start ++ "forward(p(), &mut out); forward((), &mut out); forward((7u8,), &mut out);" ++ finish },
         .{ 1, print_fields, start ++ "forward(Shown { a: 3 }, &mut out); forward((true, 7u8), &mut out);" ++ finish },
+        .{ 103, "#[rustc_intrinsic] const fn wrapping_add<T>(x:T,y:T)->T; fn borrowed<T: Struct>(x: &T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields::<T>() { let item = &x.[f]; n = wrapping_add(n, item.weigh()); } n }", "borrowed(&p())" },
         .{ 103, "fn score<T: Struct>(v: T) -> i32 where each T: Weigh { let mut n = 0; inline for f in fields_of(v) { n |= v.[f].weigh(); } n }", "score(p())" },
         .{ 103, "fn score<T: Struct>(v: &T) -> i32 where each T: Weigh + Sized { let mut n = 0; inline for f in fields_of(v) { n |= v.[f].weigh(); } n }", "score(&p())" },
         .{ 3, "fn sized<V: Sized>(_: &V) -> i32 { 1 } fn count<T: Struct>(v: T) -> i32 { let mut n = 0; inline for f in fields_of(v) { n = n << 1 | sized(&v.[f]); } n }", "count((3i32, false))" },
@@ -323,6 +324,48 @@ test "rust.ext_comptime refuses by name and names the field" {
         std.debug.print("{s}\n  expected {s} '{s}', got {s} '{s}'\n", .{ case[2], case[0], case[3], got, out.member });
     }
     try std.testing.expectEqual(0, failed);
+}
+
+// Checks the generic function itself: no instance of it exists.
+test "rust.ext_comptime a borrow of a member holds the whole value" {
+    const help =
+        \\ fn keep<V>(v: &V) -> &i32 { loop {} } fn look<V>(v: &V) {} fn change<V>(v: &mut V) {} fn take<V>(v: V) {}
+        \\
+    ;
+    var rows: @import("programs.zig").Rows = .{};
+    for ([_]struct { bool, []const u8 }{
+        .{ true, "fn f<T: Struct>(x: &T) { inline for m in fields::<T>() { let item = &x.[m]; look(item); } }" },
+        // No bound says yet that a member lives as long as the value, so the loop is refused although nothing is wrong.
+        .{ false, "fn f<'a, T: Struct>(x: &'a T, y: &'a i32) -> &'a i32 { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } held }" },
+        .{ true, "fn f<T: Struct>(mut x: T) { inline for m in fields::<T>() { look(&x.[m]); change(&mut x); } }" },
+        // It outlives the value.
+        .{ false, "fn f<'a, T: Struct>(x: T, y: &'a i32) -> &'a i32 { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } held }" },
+        .{ false, "fn f<'a, 'b, T: Struct>(x: &'b T, y: &'a i32) -> &'a i32 { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } held }" },
+        .{ false, "fn f<T: Struct>(x: T, y: &i32) { let mut held = y; inline for m in fields::<T>() { held = keep(&x.[m]); } take(x); look(held); }" },
+        // The value changes while it is held.
+        .{ false, "fn f<T: Struct>(mut x: T) { inline for m in fields::<T>() { let item = &x.[m]; change(&mut x); look(item); } }" },
+        .{ false, "fn f<T: Struct>(mut x: T, y: &i32) { let mut held = y; inline for m in fields::<T>() { look(held); held = keep(&x.[m]); change(&mut x); } }" },
+        // A member is not moved out of a borrow, or used after the value went.
+        .{ false, "fn f<T: Struct>(x: &T) { inline for m in fields::<T>() { take(x.[m]); } }" },
+        .{ false, "fn f<T: Struct>(x: T) { take(x); inline for m in fields::<T>() { look(&x.[m]); } }" },
+        // The payload of the active variant follows the same rules.
+        .{ true, "fn f<E: Enum>(x: &E) { inline for arm in x { let p = arm.payload; inline for m in p { look(m); } } }" },
+        .{ false, "fn f<'a, E: Enum>(x: &'a E, y: &'a i32) -> &'a i32 { let mut held = y; inline for arm in x { let p = arm.payload; inline for m in p { held = keep(m); } } held }" },
+        .{ false, "fn f<'a, 'b, E: Enum>(x: &'b E, y: &'a i32) -> &'a i32 { let mut held = y; inline for arm in x { let p = arm.payload; inline for m in p { held = keep(m); } } held }" },
+        .{ false, "fn f<'a, 'b, E: Enum>(x: &'b E, y: &'a i32) -> &'a i32 { let mut held = y; inline for arm in x { let p = arm.payload; inline for m in p { held = keep(m.value); } } held }" },
+        .{ false, "fn f<E: Enum>(mut x: E) { inline for arm in &x { let p = arm.payload; inline for m in p { change(&mut x); look(m); } } }" },
+        .{ false, "fn f<E: Enum>(mut x: E, y: &i32) { let mut held = y; inline for arm in &x { let p = arm.payload; inline for m in p { held = keep(m); } } change(&mut x); look(held); }" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const at = comptime std.mem.findScalarLast(u8, header[0..std.mem.find(u8, header, "#[lang").?], ']').? + 1;
+        const text = try std.mem.concat(arena.allocator(), u8, &.{ header[0..at], case[1], help, header[at..] });
+        const got = @import("solve.zig").acceptsIn(.blaze, text);
+        if (got) |yes| {
+            if (yes != case[0]) rows.wrong(case[1], if (case[0]) "accepted" else "refused", if (yes) "accepted" else "refused", "");
+        } else |err| rows.wrong(case[1], if (case[0]) "accepted" else "refused", @errorName(err), "");
+    }
+    try rows.end();
 }
 
 test "rust.ext_comptime Rust 2024 inline domains need no imports" {
@@ -541,20 +584,21 @@ test "rust.ext_comptime line descriptions give the same record as a written type
         \\}
         \\const ROW: TypeDesc = TypeDesc::Record(&[line(b"y: bool"), line(b"x: i32")]);
         \\pub type Row = const { ROW };
+        \\#[rustc_intrinsic] const fn wrapping_add<T>(x:T,y:T)->T;
         \\pub fn score(row: Row) -> i32 {
         \\    let mut total = 0;
-        \\    inline for f in all(&row) { total += row.[f].weigh(); }
+        \\    inline for f in all(&row) { total = wrapping_add(total, row.[f].weigh()); }
         \\    total
         \\}
     ;
     const caller =
         \\#![feature(no_core)] #![no_core] #![no_main]
         \\extern crate dep;
-        \\fn make() -> { x: i32, y: bool } { { y: true, x: 3 } }
+        \\fn make() -> (x: i32, y: bool) { (y: true, x: 3) }
         \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
         \\    let row: dep::Row = make();
-        \\    let { y, x } = row;
-        \\    if y { dep::score({ x, y }) } else { row.x }
+        \\    let (y:, x:) = row;
+        \\    if y { dep::score((x:, y:)) } else { row.x }
         \\}
     ;
     try @import("programs.zig").expectAcross(schema, caller, .{ .blaze, .blaze }, 103);
@@ -578,4 +622,17 @@ test "rust.ext_comptime a type description waits for the type argument of the al
         \\fn f() -> i32 { take(37, true) }
     ;
     try @import("programs.zig").expectProgramIn(.blaze, "#![feature(adt_const_params,generic_const_exprs)]" ++ header ++ descriptions, user, 37);
+}
+
+test "rust.contracts native clauses see parameters and a borrowed result" {
+    const solve = @import("solve.zig");
+    try std.testing.expectEqual(null, try solve.checkIn(.blaze2027,
+        \\#[blaze::requires(x)]
+        \\#[blaze::ensures(|out| *out && x)]
+        \\fn f(x: bool) -> bool { x }
+    ));
+    try std.testing.expectEqual(.mismatched_types, try solve.checkIn(.blaze2027,
+        \\#[blaze::requires(x)]
+        \\fn f(x: u8) -> u8 { x }
+    ));
 }

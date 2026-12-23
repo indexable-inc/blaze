@@ -9,7 +9,7 @@
 //! [`Cx`] is the one typer: [`infer`] runs it over a statement, and [`crate::render`] runs it
 //! again over the same statement to resolve names and to learn the storage of a `sum`'s argument.
 
-#![blaze::limit(io)]
+#![blaze::sans_io]
 
 use alloc::vec::Vec;
 use core::alloc::Allocator;
@@ -246,7 +246,10 @@ pub(crate) enum Form {
 }
 
 impl Form {
-    #[blaze::limit(panic, alloc, block, suspend, positions, state)]
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     fn is_list(self) -> bool {
         matches!(self, Form::List)
     }
@@ -662,7 +665,8 @@ fn err<'s, T>(kind: TypeErrorKind<'s>, span: Span) -> Result<T, TypeError<'s>> {
 }
 
 /// Types `statement` against `schema`.
-#[blaze::limit(alloc, block)]
+#[blaze::noalloc]
+#[blaze::nonblocking]
 pub fn infer<'s, A: Allocator + Copy>(
     schema: &Schema<'s>,
     statement: &Statement<'s, A>,
@@ -672,21 +676,15 @@ pub fn infer<'s, A: Allocator + Copy>(
 }
 
 /// A bug to plant in inference, for a test's control.
-#[cfg(feature = "plant")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plant {
     /// A `left join`'s right side keeps its columns non-null.
     LeftJoinKeepsNonNull,
 }
 
-/// Without the `plant` feature there is no bug to plant: `Option<Plant>` is always `None`.
-#[cfg(not(feature = "plant"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Plant {}
-
 /// [`infer`] with `plant` planted.
-#[cfg(feature = "plant")]
-#[blaze::limit(alloc, block)]
+#[blaze::noalloc]
+#[blaze::nonblocking]
 pub fn infer_planted<'s, A: Allocator + Copy>(
     schema: &Schema<'s>,
     statement: &Statement<'s, A>,
@@ -698,17 +696,7 @@ pub fn infer_planted<'s, A: Allocator + Copy>(
 
 /// Whether a `left join` makes its right side nullable: always, but with the planted bug.
 fn left_join_nullable(plant: Option<Plant>) -> bool {
-    #[cfg(feature = "plant")]
-    {
-        plant != Some(Plant::LeftJoinKeepsNonNull)
-    }
-    #[cfg(not(feature = "plant"))]
-    {
-        match plant {
-            None => true,
-            Some(never) => match never {},
-        }
-    }
+    plant != Some(Plant::LeftJoinKeepsNonNull)
 }
 
 fn run<'s, A: Allocator + Copy>(
@@ -933,7 +921,10 @@ fn is_plain(ty: &Ty<'_>) -> bool {
     ty.rust == ty.storage.plain()
 }
 
-#[blaze::limit(panic, alloc, block, suspend, positions, state)]
+#[blaze::pure]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
 pub(crate) fn chain_text(op: ChainOp) -> &'static str {
     match op {
         ChainOp::Or => keyword::OR,
@@ -947,7 +938,10 @@ pub(crate) fn chain_text(op: ChainOp) -> &'static str {
     }
 }
 
-#[blaze::limit(panic, alloc, block, suspend, positions, state)]
+#[blaze::pure]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
 pub(crate) fn compare_text(op: CompareOp) -> &'static str {
     match op {
         CompareOp::Eq => "=",
@@ -1211,7 +1205,8 @@ pub(crate) struct Cx<'s, A: Allocator + Copy> {
 }
 
 impl<'s, A: Allocator + Copy> Cx<'s, A> {
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn new(schema: &Schema<'s>, plant: Option<Plant>, alloc: A) -> Self {
         let mut columns = Vec::new_in(alloc);
         for _ in schema.tables {
@@ -1254,7 +1249,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     }
 
     /// The table `name` names.
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn table(&self, name: &Name<'s>) -> Result<&'s Table<'s>, TypeError<'s>> {
         match self.tables.lookup(name) {
             Some(Some(i)) => self.schema.tables.get(i).copied().ok_or(TypeError {
@@ -1311,7 +1307,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     }
 
     /// The entry `table_ref` makes, its columns as nullable as the table's.
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     fn table_entry(&self, table_ref: &TableRef<'s>) -> Result<Entry<'s>, TypeError<'s>> {
         let table = self.table(&table_ref.table)?;
         Ok(match table_ref.alias {
@@ -1321,7 +1318,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     }
 
     /// Puts the tables of `from` in scope, typing each join's `on` as it comes.
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn enter_from<X: Allocator>(
         &mut self,
         from: &ast::From<'s, X>,
@@ -1342,20 +1340,24 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     }
 
     /// Puts the one table of an `insert`, `update` or `delete` in scope.
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn enter_table(&mut self, name: &Name<'s>) -> Result<&'s Table<'s>, TypeError<'s>> {
         let table = self.table(name)?;
         self.push_entry(Entry { name: *name, alias: false, table, nullable: false })?;
         Ok(table)
     }
 
-    #[blaze::limit(panic, alloc, block)]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn entry(&self, index: usize) -> Option<&Entry<'s>> {
         self.scope.get(index)
     }
 
     /// The index in scope of the table `name` names.
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn find_entry(&self, name: &Name<'s>) -> Result<usize, TypeError<'s>> {
         match self.entries.get(name.text, !name.quoted) {
             Some(index) => Ok(index),
@@ -1364,7 +1366,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     }
 
     /// Resolves `table.column` or `column` in scope.
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn resolve(
         &self,
         table: Option<&Name<'s>>,
@@ -1449,7 +1452,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     }
 
     /// Types `e`, leaving a bare parameter or `null` for its position to type.
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn synth<X: Allocator>(
         &mut self,
         e: &Expr<'s, X>,
@@ -1466,7 +1470,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     }
 
     /// Types `e`, which must have a type of its own here.
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn typed<X: Allocator>(
         &mut self,
         e: &Expr<'s, X>,
@@ -2108,7 +2113,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     }
 
     /// The storage of `e`, which has a type of its own; for rendering a `sum`.
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn storage_of<X: Allocator>(
         &mut self,
         e: &Expr<'s, X>,
@@ -2254,7 +2260,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         Ok(Returns::Rows(out))
     }
 
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn select<X: Allocator>(
         &mut self,
         select: &ast::Select<'s, X>,
@@ -2428,7 +2435,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         }
     }
 
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn insert<X: Allocator>(
         &mut self,
         insert: &ast::Insert<'s, X>,
@@ -2487,7 +2495,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         self.returning(&insert.returning)
     }
 
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn update<X: Allocator>(
         &mut self,
         update: &ast::Update<'s, X>,
@@ -2520,7 +2529,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         self.returning(&update.returning)
     }
 
-    #[blaze::limit(alloc, block)]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn delete<X: Allocator>(
         &mut self,
         delete: &ast::Delete<'s, X>,

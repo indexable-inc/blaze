@@ -1,7 +1,7 @@
 //! blaze's one home for system calls (`packages/sys/sys.md`).
 //!
 //! `#![no_std]`, no dependency but `core`, and the only crate of blaze that may make a system
-//! call. blaze-core's drivers and waits are written on it; bstd never calls it (bstd speaks
+//! call. blaze-core's drivers and waits are written on it; the runtime never calls it (the runtime speaks
 //! effects, and a driver turns an effect into the calls here).
 //!
 //! The API is typed per operation, never a `syscall(n, a, b, c)` passthrough: a function takes
@@ -192,7 +192,7 @@ pub mod facts;
 #[cfg(target_os = "macos")]
 pub mod seatbelt;
 
-/// bstd's sampler's memory and frame-pointer walk (D178): every `unsafe` of the sampler.
+/// the runtime's sampler's memory and frame-pointer walk (D178): every `unsafe` of the sampler.
 pub mod sample;
 
 /// The calling thread's return addresses by its frame-pointer chain, the sampler's walk into
@@ -200,7 +200,7 @@ pub mod sample;
 #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub mod backtrace;
 
-/// The Mach thread calls of bstd's sampler (D178).
+/// The Mach thread calls of the runtime's sampler (D178).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod macos_sample;
 

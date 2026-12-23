@@ -1,3 +1,5 @@
+//! Arrange panes by recursively splitting space. Use terminal-list for rows inside a pane.
+//!
 //! Pure `#![no_std]`, zero-unsafe, sans-IO binary-space-partitioning (BSP) tiling window manager
 //! built on `blaze-own` explicit allocators (`Alloc<'a>`, `cap::Vec`).
 //!
@@ -356,6 +358,7 @@ pub struct TileManager<'a> {
 }
 
 impl Drop for TileManager<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.tabs, Vec::new()).drop_with_alloc_elems(self.alloc);
     }

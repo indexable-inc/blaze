@@ -105,6 +105,63 @@ test "MAP_JIT ADRP + ADD loads a string beyond 1.5 MiB of rodata" {
     try testing.expectEqual(@as(u64, 'Z'), try arena.call0(id));
 }
 
+test "native mixed vector reductions retain independent result widths" {
+    const a = testing.allocator;
+    var mod: Module = .{};
+    defer mod.deinit(a);
+    var b = try fixture.builder("mixed_sums", &.{ .ptr, .ptr });
+    defer b.deinit();
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    for ([_]ssa.VectorOp{ .sum, .vsum_u8x16, .vsum_u32x4, .vpopcnt128 }, 0..) |op, i| {
+        try b.store64(dst, try b.vector(op, src, ssa.NONE, ssa.NONE), @intCast(8 * i));
+    }
+    try b.ret(try b.load64(dst, 0));
+    _ = try mod.addFunction(a, try b.finish());
+    const host = @import("builtin");
+    const x86 = @import("../codegen/x86_64.zig");
+    var image = try x86.compileModule(a, &mod, if (host.os.tag == .windows) .native_windows else .native);
+    defer image.deinit(a);
+    var arena = if (host.cpu.arch == .x86_64) try jit.JitArena.load(a, &image) else try fixture.load(&mod);
+    defer arena.deinit();
+    for ([_][4]u32{ @splat(0xffff_ffff), .{ 0x1234_5678, 0x8000_0000, 11, 0x00ff_aa55 } }) |words| {
+        var actual: [4]u64 = undefined;
+        var expected: [4]u64 = @splat(0);
+        for (std.mem.asBytes(&words)) |byte| expected[1] += byte;
+        expected[0] = expected[1] & 255;
+        for (words) |word| {
+            expected[2] += word;
+            expected[3] += @popCount(word);
+        }
+        try testing.expectEqual(expected[0], try arena.call2(0, @intFromPtr(&words), @intFromPtr(&actual)));
+        try testing.expectEqual(expected, actual);
+    }
+}
+
+test "MAP_JIT typed vector load survives overwriting both source lanes" {
+    var mod: Module = .{};
+    defer mod.deinit(testing.allocator);
+    var b = try fixture.builder("snapshot", &.{ .ptr, .ptr });
+    defer b.deinit();
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    const x = try b.load128(.u64x2, src);
+    const zero = try b.constU64(0);
+    try b.store64(src, zero, 0);
+    try b.store64(src, zero, 8);
+    const sum = try b.binary128(.vadd_u64x2, x, x);
+    _ = try b.vector(.vstore128, sum, dst, ssa.NONE);
+    try b.ret(try b.load64(dst, 8));
+    _ = try mod.addFunction(testing.allocator, try b.finish());
+    var arena = try fixture.load(&mod);
+    defer arena.deinit();
+    var input = [2]u64{ std.math.maxInt(u64), 21 };
+    var output: [2]u64 = @splat(0);
+    try testing.expectEqual(@as(u64, 42), try arena.call2(0, @intFromPtr(&input), @intFromPtr(&output)));
+    try testing.expectEqual([2]u64{ 0, 0 }, input);
+    try testing.expectEqual([2]u64{ std.math.maxInt(u64) - 1, 42 }, output);
+}
+
 test "MAP_JIT signed and unsigned high products, carry and borrow on runtime operands" {
     var mod: Module = .{};
     defer mod.deinit(testing.allocator);

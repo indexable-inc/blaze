@@ -4,7 +4,7 @@
 //! [`CompiledShaderBlob`] records (covering WGSL, Metal / MSL, SPIR-V 1.6, and PTX 8.4/8.7)
 //! tagged with their stable [`ShaderId`], [`ShaderContentHash`], Rule-74 [`AirGpuSafetyCert`],
 //! and uniform-buffer [`UniformSchemaHash`] (agreeing bit-for-bit with
-//! `HotTypeSchema::schema_hash` / `bstd::reflect::type_schema_hash_u128::<U>()`).
+//! `HotTypeSchema::schema_hash` / `blaze_reflect::type_schema_hash_u128::<U>()`).
 //!
 //! [`diff_shader_blobs`] and [`diff_shader_and_const_blobs`] compute minimal, deterministically
 //! sorted [`ShaderDelta`] plans so `blaze run --hot` swaps ONLY edited shaders whose uniform
@@ -207,7 +207,7 @@ impl fmt::Debug for ShaderContentHash {
 }
 
 /// Deterministic 128-bit structural schema hash of a shader's uniform buffer layout (agrees
-/// bit-for-bit with `HotTypeSchema::schema_hash` / `bstd::reflect::type_schema_hash_u128::<U>()`).
+/// bit-for-bit with `HotTypeSchema::schema_hash` / `blaze_reflect::type_schema_hash_u128::<U>()`).
 #[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
 #[derive(PartialOrd, Ord, Default)]
 #[repr(transparent)]

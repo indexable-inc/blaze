@@ -1,4 +1,6 @@
-//! Layout-free logical [`Table<T>`] and branded [`RowId<T>`] (`bstd::cap::Table` / `bstd::table::Table`).
+//! Project layout-free rows. Use typed-table for slices and db for persistent SQL.
+//!
+//! Layout-free logical [`Table<T>`] and branded [`RowId<T>`] (`blaze_logical_table::Table` / `blaze_terminal::table::Table`).
 //!
 //! # Why `Table<T>` Exists Beside `Vec<T>` and `Soa<T>`
 //! Blaze cleanly separates **logical data structure** from **physical memory layout**:
@@ -6,7 +8,7 @@
 //! | type | layout contract | reach for it when |
 //! |---|---|---|
 //! | [`Table<T>`] | **layout-free** (`#[blaze::layout_free]`): `blaze-whole-opt` may materialize each site as AoS, SoA, hybrid hot/cold split, or bit-packed columns from PGO telemetry | default for in-memory entity/record collections that index by [`RowId<T>`] and scan rows or projected fields |
-//! | `bstd::soa::Soa<T>` | **forced SoA** stores `bstd::soa::SoaRow` fields in one slab of contiguous columns with packed booleans | explicit SIMD/GPU/cache-line columnar hot loops |
+//! | `blaze_soa_reflect::Soa<T>` | **forced SoA** stores `blaze_soa_reflect::SoaRow` fields in one slab of contiguous columns with packed booleans | explicit SIMD/GPU/cache-line columnar hot loops |
 //! | [`blaze_own::cap::Vec<T>`] | **forced AoS**: guaranteed contiguous `&[T]` / `&mut [T]` slice | FFI, wire/disk buffers (`#[repr(wire)]` / `#[repr(C)]`), or APIs requiring `&[T]` |
 //!
 //! Because [`Table<T>`] intentionally omits a raw `&[T]` slice escape hatch and accesses fields
@@ -49,7 +51,7 @@ use blaze_reflect::type_schema_hash;
 // 1. Branded 4-byte `RowId<T>`
 // ---------------------------------------------------------------------------
 
-/// Four-byte row index branded by the row type of a [`Table<T>`] or `bstd::soa::Soa<T>`.
+/// Four-byte row index branded by the row type of a [`Table<T>`] or `blaze_soa_reflect::Soa<T>`.
 ///
 /// Remains `Copy`, `Eq`, `Ord`, `Hash`, and `Debug` regardless of whether `T` implements those
 /// traits, and statically prevents indexing a `Table<U>` with a `RowId<T>`.

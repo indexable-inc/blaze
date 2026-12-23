@@ -1,4 +1,19 @@
+//! Hash keys and store maps or sets. Use swiss for raw probes and hashcons for content identity.
+//!
 //! What blaze hashes in memory with: one choice per kind of key, so no crate picks its own.
+//!
+//! Choose the table by how the keys are used.
+//!
+//! | Need | Table |
+//! |---|---|
+//! | General lookup | [`Map`] or [`Set`] with the hasher chosen below |
+//! | Insertion order or lookup by position | [`OrderMap`] or [`OrderSet`] |
+//! | Values stored once by content | `blaze_hashcons::ContentMap` for one owner or `blaze_ids::Sharded` for shared dense ids. A map keyed by interned ids compares four-byte integers on a hit |
+//! | Sorted keys after construction | `blaze_own::cap::FlatMap` or `blaze_own::cap::FlatSet` |
+//! | Sorted ranges with frequent changes | `blaze_own::BTreeMap` or `blaze_own::BTreeSet` |
+//! | Dense ids | `blaze_typed_table::TableMap` or `blaze_typed_table::TableSet` |
+//! | Dense ids with generations | `blaze_mem::Slab` and `blaze_mem::Handle` |
+//! | Shared updates from multiple threads | `blaze_core::SharedMap`, `blaze_core::SharedByHash` or `blaze_core::SharedSet` |
 //!
 //! **A table names its hasher (decision D125)**, in its type and as a value when it is made, as
 //! it names its allocator, and it has one constructor, `new`, taking one options struct whose
@@ -26,7 +41,7 @@
 //! | Keys | Hasher | Its value | Open to |
 //! |---|---|---|---|
 //! | Ordinary keys: ids, names blaze made, tuples, paths of the tree | [`FixedState`] | `FixedState` (zero-sized) | HashDoS: its seed is fixed and public, so whoever picks the keys can pick many that share a hash, and each insert then walks them all |
-//! | Keys an outsider picks: a source's names and literals, file names, a request's headers | [`SipKey`] | the key from the randomness grant (bstd's `Io::sip_key`), handed in by the table's maker; no `Default`, so no table of it is made without one | nothing known while the key stays secret (a keyed PRF) |
+//! | Keys an outsider picks: a source's names and literals, file names, a request's headers | [`SipKey`] | the key from the randomness grant (the runtime's `Io::sip_key`), handed in by the table's maker; no `Default`, so no table of it is made without one | nothing known while the key stays secret (a keyed PRF) |
 //! | Keys that are hashes already: a content ID, a store key, a fingerprint | [`BuildKeyHasher`] | `BuildKeyHasher::default()` (zero-sized) | anything, if the key is not really a hash: it takes the key's first word as its hash |
 //! | Keys that hold a digest beside other fields: an engine cell (kind, subject, cell) | [`DigestState`] over a [`DigestKey`] | `DigestState` (zero-sized) | whoever writes the digested inputs, at a cost of trying inputs per key; the build's own inputs only (`digest`'s documentation) |
 //!
@@ -188,7 +203,6 @@ mod plain;
 mod raw;
 #[cfg(test)]
 mod raw_tests;
-#[cfg(feature = "shared")]
 #[expect(
     clippy::disallowed_types,
     reason = "the generic shared map's own home (D64): the ban keeps other crates on blaze-core's alias"
@@ -212,7 +226,6 @@ pub use hash_set::{Set, SetOpts};
 /// The shared tables' options (`shared::MapOpts`, `shared::SetOpts`), named apart from the
 /// single-owner ones:
 /// `blaze_core::SharedMap::new(SharedMapOpts { name, hasher, alloc, capacity: None })`.
-#[cfg(feature = "shared")]
 pub use shared::{MapOpts as SharedMapOpts, SetOpts as SharedSetOpts};
 /// Why a `try_reserve` was refused: blaze-own's, the one allocation failure of the tree.
 pub use blaze_own::AllocFailure;
@@ -276,19 +289,16 @@ pub type KeyedSet<K, A> = Set<K, SipKey, A>;
 /// names (one that lives as long as the table, as a shared table is long-lived: see the crate's
 /// documentation), its shards locked by `L` (decision D64). Code names blaze-core's
 /// instantiation, `blaze_core::SharedMap`, made by `SharedMap::new_in(name, alloc)`; the root
-/// `.clippy.toml` bans naming this one elsewhere. Behind the `shared` feature, which the crates
-/// that share a table turn on (the root manifest's entry).
+/// `.clippy.toml` bans naming this one elsewhere.
 ///
 /// D125: goes at the sweep with blaze-core's instantiation; write the hasher in the type, and
 /// make it by `new(SharedMapOpts { name, hasher: FixedState, alloc, capacity: None })`.
-#[cfg(feature = "shared")]
 #[expect(clippy::disallowed_types, reason = "the generic alias blaze-core instantiates (D64)")]
 pub type SharedMap<K, V, A, L> = shared::Map<K, V, FixedState, A, L>;
 
 /// A set of ordinary keys shared between threads, as [`SharedMap`]: `blaze_core::SharedSet`.
 ///
 /// D125: goes at the sweep, as [`SharedMap`].
-#[cfg(feature = "shared")]
 #[expect(clippy::disallowed_types, reason = "the generic alias blaze-core instantiates (D64)")]
 pub type SharedSet<K, A, L> = shared::Set<K, FixedState, A, L>;
 
@@ -296,7 +306,6 @@ pub type SharedSet<K, A, L> = shared::Set<K, FixedState, A, L>;
 /// `blaze_core::SharedByHash`.
 ///
 /// D125: goes at the sweep, as [`SharedMap`], with `BuildKeyHasher::default()` as its hasher.
-#[cfg(feature = "shared")]
 #[expect(clippy::disallowed_types, reason = "the generic alias blaze-core instantiates (D64)")]
 pub type SharedByHash<K, V, A, L> = shared::Map<K, V, BuildKeyHasher, A, L>;
 

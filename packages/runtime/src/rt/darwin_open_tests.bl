@@ -9,7 +9,7 @@ use super::{
 #[test]
 fn darwin_lock_publish_read_rejects_symlinks() {
     let tid = blaze_sys::posix::thread::thread_id();
-    let dir = std::path::PathBuf::from(std::format!(".bstd-darwin-lock-{tid}"));
+    let dir = std::path::PathBuf::from(std::format!(".runtime-darwin-lock-{tid}"));
     std::fs::create_dir(&dir).expect("create fresh root");
     let root = NativeRootDir::open(&dir, blaze_own::testing::heap().shared()).expect("pin root");
     let lock = open_and_try_lock_beneath(&root, "refs/head.lock").expect("open lock").expect("uncontended");

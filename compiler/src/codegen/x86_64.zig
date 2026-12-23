@@ -92,6 +92,56 @@ fn memoryOp(c: *Lower, x: ssa.Inst) CodegenError!void {
 }
 
 const scalar = @import("x86_64/scalar.zig");
+const mir = @import("mfunc.zig");
+const selection = @import("selection.zig");
+
+fn arithmetic(f: *const ssa.Function, i: u32) ?mir.Inst {
+    if (selection.alu(f.insts.items(.op)[i])) |op| {
+        return .{ .op = op, .lhs = .of(f.insts.items(.lhs)[i]), .rhs = .of(f.insts.items(.rhs)[i]) };
+    }
+    return selection.float(f, i);
+}
+
+fn selectScalar(a: Allocator, f: *const ssa.Function) !mir.MFunc {
+    var m = try mir.MFunc.init(a, f.blocks.items);
+    m.begin(0, @intCast(f.insts.len));
+    for (f.blocks.items) |block| {
+        var i = block.inst_start + 1;
+        while (i < block.inst_end) : (i += 1) {
+            if (arithmetic(f, i)) |row| m.set(i, row);
+        }
+    }
+    return m;
+}
+
+fn emitAlu(c: *Lower, row: mir.Inst) CodegenError!void {
+    const lhs = row.lhs.id();
+    const rhs = row.rhs.id();
+    try c.read(lhs, .rax);
+    // Native group-1 arithmetic sign extends its immediate. Keep SFI's
+    // existing register-only encoding and explicit stack addresses.
+    const imm = if (!c.strict and c.loc[lhs].tag != .stack_obj and c.f.insts.items(.op)[rhs] == .const_u64)
+        std.math.cast(i32, @as(i64, @bitCast(c.f.constValueAt(rhs))))
+    else
+        null;
+    switch (row.op) {
+        inline .add, .sub, .and_, .orr, .eor => |op| {
+            const prefix = comptime switch (op) {
+                .add => "add",
+                .sub => "sub",
+                .and_ => "and",
+                .orr => "or",
+                .eor => "xor",
+                else => unreachable,
+            };
+            if (imm) |v| return @field(enc, prefix ++ "Imm64")(c.b, c.a, .rax, v);
+            try c.read(rhs, .r10);
+            try @field(enc, prefix ++ "Reg64")(c.b, c.a, .rax, .r10);
+        },
+        else => unreachable,
+    }
+}
+
 const floats = @import("x86_64/enc_sse.zig");
 const ops = @import("x86_64/ops.zig");
 
@@ -115,7 +165,7 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
     switch (x.op) {
         .const_u64 => return enc.movImmAuto(b, a, .rax, c.f.constValueAt(i)),
         .copy => return c.read(x.lhs, .rax),
-        .add, .sub, .mul, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .select, .gep => {},
+        .mul, .shl, .lsr, .asr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .select, .gep => {},
         .udiv, .sdiv, .urem, .umulh, .smulh => if (c.strict) return error.UnsupportedOp,
         else => return error.UnsupportedOp,
     }
@@ -162,12 +212,8 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
     try c.read(x.rhs, .r10);
     try scalar.signed(c, x);
     switch (x.op) {
-        .add => try enc.addReg64(b, a, .rax, .r10),
-        .sub => try enc.subReg64(b, a, .rax, .r10),
         .mul => try enc.imulReg64(b, a, .rax, .r10),
-        .bit_and => try enc.andReg64(b, a, .rax, .r10),
-        .bit_or => try enc.orReg64(b, a, .rax, .r10),
-        .bit_xor => try enc.xorReg64(b, a, .rax, .r10),
+
         .gep => {
             if (x.aux != 1) {
                 try enc.movImm32(b, a, .r11, x.aux);
@@ -238,7 +284,7 @@ const Bytes = std.ArrayListUnmanaged(u8);
 const Relocation = image.Relocation;
 const patch = image.patch;
 
-fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, result: *image.FunctionCode) CodegenError!u32 {
+fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, result: *image.FunctionCode, trace: ?*@import("../ir/explain.zig").Trace) CodegenError!u32 {
     if (f.machine) |m| {
         if (mode.isSfi()) return error.UnsupportedOp;
         try result.bytes.appendSlice(a, m.code);
@@ -253,17 +299,19 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
     }
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
+    var homes = try @import("regalloc.zig").vectorHomes(scratch.allocator(), f);
     var c = Lower{
         .a = a,
         .tmp = scratch.allocator(),
         .b = &result.bytes,
-        .f = f,
+        .f = if (homes) |*h| h else f,
         .mode = mode,
         .strict = mode.isSfi(),
         .refs = &result.refs,
         .landings = &result.landings,
     };
-    try c.run();
+    if (trace) |t| if (homes != null) try t.lower(c.f);
+    try c.run(trace);
     if (!c.strict) result.unwinding = c.unwinding();
     return @intCast(c.frame);
 }
@@ -374,7 +422,7 @@ const Lower = struct {
                 const aux = c.f.insts.items(.aux)[i];
                 if (aux != ssa.SMULH and ssa.Neon.decode(aux) == null) c.has_syscall = true;
             },
-            .global_addr, .extern_addr, .thread_addr => if (c.strict) return error.UnconfinedMemForbiddenInSfi,
+            .global_addr, .extern_addr, .thread_addr, .vector => if (c.strict) return error.UnconfinedMemForbiddenInSfi,
             else => {},
         };
         return if (c.target() == .win64) c.allocate(Win) else c.allocate(Config);
@@ -513,7 +561,8 @@ const Lower = struct {
         try c.hop(to);
     }
 
-    fn run(c: *Lower) !void {
+    fn run(c: *Lower, trace: ?*@import("../ir/explain.zig").Trace) !void {
+        const machine: mir.MFunc = if (c.strict) .{} else try selectScalar(c.tmp, c.f);
         try c.plan();
         const b = c.b;
         const a = c.a;
@@ -566,7 +615,13 @@ const Lower = struct {
                     fused = try floats.compare(c, x);
                     if (fused != null) continue;
                 }
-                switch (x.op) {
+                const selected = if (c.strict) arithmetic(c.f, @intCast(i)) orelse mir.Inst{ .op = .expand } else machine.get(@intCast(i));
+                if (selected.op == .fp) {
+                    if (c.strict) return error.UnsupportedOp;
+                    try floats.arithmetic(c, selected);
+                } else if (selected.op != .expand) {
+                    try emitAlu(c, selected);
+                } else switch (x.op) {
                     .block, .param, .nop, .argument_area, .stack_alloc, .phi => continue,
                     .jump => try c.edge(id, x.aux),
                     .unwind => {
@@ -625,7 +680,7 @@ const Lower = struct {
                         try c.finish();
                     },
                     .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => try memoryOp(c, x),
-                    .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => if (c.strict) return error.UnsupportedOp else try floats.emit(c, x),
+                    .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => if (c.strict) return error.UnsupportedOp else try floats.emit(c, x),
                     .adds_c, .subs_b, .atomic_fence => if (c.strict) return error.UnsupportedOp else try ops.emit(c, x),
                     .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .memchr => if (c.strict) return error.UnconfinedMemForbiddenInSfi else try ops.emit(c, x),
                     .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
@@ -647,13 +702,14 @@ const Lower = struct {
                         try b.appendNTimes(a, 0x90, image.thread_site); // NOP
                         try c.refs.append(a, .{ .global = .{ .word_idx = at, .target = .{ .thread = x.lhs }, .rd = 0 } });
                     },
-                    .call, .call_indirect, .syscall => {
+                    .v128 => return error.UnsupportedOp,
+                    .call, .call_indirect, .syscall, .vector => {
                         const all = c.f.callArgsOf(i);
                         const pair = x.ty.isPair();
                         if (pair and (x.op == .syscall or x.ty.parts() != 2 or all.len == 0 or !c.f.pairSlot(all[0], x.ty))) return error.UnsupportedOp;
                         const args = all[@intFromBool(pair)..];
-                        if (x.op == .syscall) {
-                            if (x.aux == ssa.SMULH) {
+                        if (x.op == .syscall or x.op == .vector) {
+                            if (x.op == .syscall and x.aux == ssa.SMULH) {
                                 if (args.len != 2) return error.UnsupportedOp;
                                 try c.read(args[0], .rax);
                                 try c.read(args[1], .r10);
@@ -666,6 +722,7 @@ const Lower = struct {
                                 if (x.ty != .void) try c.emitMove(c.loc[i], register(.rax));
                                 continue;
                             }
+                            if (x.op == .vector) return error.UnsupportedOp;
                         }
                         if (x.op == .call_indirect) try c.read(x.aux, .r11);
                         const called = c.callRow(i);
@@ -680,7 +737,7 @@ const Lower = struct {
                         } else {
                             try enc.callRel32(b, a, 0);
                             const at = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange;
-                            try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux } });
+                            try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux, .site = @intCast(i) } });
                         }
                         if (c.f.unwinds(i)) {
                             try c.landings.append(a, .of(c.f, i, std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange));
@@ -724,7 +781,7 @@ const Lower = struct {
             .frame = @intCast(c.frame),
             .alignment = c.alignment,
             .landings = c.landings.items,
-        });
+        }, trace);
     }
 };
 
@@ -753,6 +810,49 @@ test "x86 vector slots lower inline on both native ABIs" {
         const code = c.functionBytes(id);
         for ([_][]const u8{ "\xf3\x0f\x7f", "\x66\x0f\xf4", "\x66\x0f\xd4", "\x66\x0f\xfe", "\x66\x0f\x58", "\xc4\xe2\xf1\xa8\xc3" }) |opcode| {
             try std.testing.expect(std.mem.count(u8, code, opcode) > 0);
+        }
+    }
+}
+
+test "x86 MFunc keeps scalar banks across blocks and sign extends only representable immediates" {
+    const t = std.testing;
+    const a = t.allocator;
+    var m = ssa.Module{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "immediate", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.add(x, try b.constU64(127));
+    const z = try b.sub(y, try b.constU64(128));
+    try b.ret(try b.bitXor(z, try b.constU64(0x80000000)));
+    const integer = try m.addFunction(a, try b.finish());
+
+    var fp = try ssa.SsaBuilder.init(a, "root", &.{.f64}, .f64);
+    defer fp.deinit();
+    fp.switchToBlock(try fp.createBlock());
+    const exit = try fp.createBlock();
+    const root = try fp.fsqrt(try fp.param(0));
+    try fp.jump(exit);
+    fp.switchToBlock(exit);
+    try fp.ret(try fp.fneg(try fp.fadd(root, root)));
+    const double = try m.addFunction(a, try fp.finish());
+    inline for ([_]CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try compileModule(a, &m, mode);
+        defer code.deinit(a);
+        const bytes = code.functionBytes(integer);
+        try t.expect(std.mem.find(u8, bytes, "\x48\x83\xc0\x7f") != null);
+        try t.expect(std.mem.find(u8, bytes, "\x48\x81\xe8\x80\x00\x00\x00") != null);
+        try t.expect(std.mem.find(u8, bytes, "\x48\x81\xf0\x00\x00\x00\x80") == null);
+        try t.expect(std.mem.find(u8, code.functionBytes(double), "\xf2\x0f\x51\xc0") != null);
+        if (comptime @import("builtin").cpu.arch == .x86_64) {
+            var arena = try @import("jit.zig").JitArena.load(a, &code);
+            defer arena.deinit();
+            const abi: std.lang.CallingConvention = if (mode == .native) .{ .x86_64_sysv = .{} } else .{ .x86_64_win = .{} };
+            const run = try arena.getFn(*const fn (u64) callconv(abi) u64, integer);
+            const neg = try arena.getFn(*const fn (f64) callconv(abi) f64, double);
+            for ([_]u64{ 0, 1, std.math.maxInt(u64) }) |v| try t.expectEqual((v -% 1) ^ 0x80000000, run(v));
+            try t.expectEqual(@as(f64, -6), neg(9));
         }
     }
 }

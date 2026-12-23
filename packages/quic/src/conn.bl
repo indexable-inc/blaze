@@ -207,6 +207,7 @@ struct CryptoSend<'a> {
 }
 
 impl Drop for CryptoSend<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.retransmit, VecDeque::new()).drop_with(self.buf.grant());
     }
@@ -455,6 +456,7 @@ struct SendStreamState<'a> {
 }
 
 impl Drop for SendStreamState<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.retransmit, VecDeque::new()).drop_with(self.buf.grant());
     }
@@ -1061,6 +1063,7 @@ pub struct Connection<'a> {
 }
 
 impl Drop for Connection<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let grant = self.alloc.local();
         let control = (

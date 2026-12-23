@@ -1,3 +1,5 @@
+//! Scan and skip source bytes in parallel. Use rustc_lexer for Rust token kinds.
+//!
 //! The first stage of the compiler at the speed of the vector unit.
 //!
 //! Byte classification, exact tokenization, structural scanning, and UTF-8 validation:

@@ -1,4 +1,4 @@
-//! `bstd::sh`: blaze's own structured shell language core.
+//! `blaze_sh`: blaze's own structured shell language core.
 //!
 //! - Structured values ([`Value`]: tables, records, lists, sizes, durations, dates, closures)
 //!   flow through pipelines instead of raw text bytes.

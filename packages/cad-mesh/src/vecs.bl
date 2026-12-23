@@ -28,6 +28,7 @@ pub(crate) struct V<'a, T> {
 }
 
 impl<T> Drop for V<'_, T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.data, cap::Vec::new()).drop_with(self.alloc);
     }

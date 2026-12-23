@@ -168,7 +168,7 @@
       #line(length: 100%, stroke: 0.35pt + hairline)
       #v(5pt)
       #text(size: 7.0pt, fill: ink-soft)[
-        *Scope:* Blaze & `bstd` libraries \
+        *Scope:* Blaze & its packages \
         #v(3pt)
         *Mechanism:* Compile-time reflection, declarative layouts, bounded-fuel NbE \
         #v(3pt)

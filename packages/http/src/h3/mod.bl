@@ -70,6 +70,8 @@
 // marked module and `driver` is the driver.
 
 mod config;
+mod drain;
+pub use drain::drain;
 pub mod driver;
 mod endpoint;
 mod frame;

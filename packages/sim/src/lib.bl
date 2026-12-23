@@ -36,8 +36,9 @@
 
 #![forbid(unsafe_code)]
 // `variant_count`: `controls` checks that a plant enum's `ALL` lists every variant but `NONE`.
-#![feature(allocator_ext, register_tool, custom_inner_attributes, variant_count)]
-// `#![blaze::limit(io)]` in each sans-IO module; inert under rustc.
+#![allow(incomplete_features)]
+#![feature(specialization, allocator_ext, register_tool, custom_inner_attributes, variant_count)]
+// `#![blaze::sans_io]` in each sans-IO module; inert under rustc.
 #![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
@@ -67,9 +68,9 @@ fn root_alloc() -> blaze_own::Alloc<'static> {
 }
 
 /// Borrow a capability vector with its concrete usize length index.
-#[blaze::limit(panic, trusted = "RawParts::ptr_non_null for usize uses the vector's valid pointer and initialized length")]
-#[blaze::limit(alloc, trusted = "RawParts::ptr_non_null for usize borrows existing storage without growth")]
-#[blaze::limit(block, trusted = "RawParts::ptr_non_null for usize reads only the vector header")]
+#[blaze::nopanic(trusted = "RawParts::ptr_non_null for usize uses the vector's valid pointer and initialized length")]
+#[blaze::noalloc(trusted = "RawParts::ptr_non_null for usize borrows existing storage without growth")]
+#[blaze::nonblocking(trusted = "RawParts::ptr_non_null for usize reads only the vector header")]
 fn cap_slice<T>(values: &blaze_own::cap::Vec<T>) -> &[T] {
     values.as_slice()
 }
@@ -112,7 +113,7 @@ pub mod unified;
 #[cfg(test)]
 mod tests;
 
-pub use check::{Outcome, check, check_given, search};
+pub use check::{Context, Harness, Outcome, Report, case, check, check_given, search};
 /// Run a property in a plain `#[test]` using the same configuration and caller location as `check`.
 /// Name the test `kind_simulation` inside a module named after the property for tier selection.
 pub use check::check as check_prop;

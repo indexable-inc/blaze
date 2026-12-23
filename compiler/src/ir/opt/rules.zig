@@ -87,6 +87,7 @@ const table = .{
     .{ "(select 0 x y)", "y" },
     .{ "(select A x y)", "x", "A!=0" },
     .{ "(select x y y)", "y" },
+    .{ "(select f 1 0)", "f" },
     .{ "(gep x 0 A)", "x" },
     .{ "(address (gep x A B) C)", "(address x A*B+C)", "A*B+C<2^(W/2)" },
     .{ "(low8 x)", "(bit_and x 0xff)" },
@@ -270,6 +271,36 @@ pub const Facts = struct {
     is_const: l1.DenseBitset,
     is_bool: l1.DenseBitset,
     values: []const u64,
+
+    /// Limit the walk on shared expressions. Saturation can lose precision
+    /// but never wraps an upper bound into a smaller value.
+    fn upper(f: *const Facts, id: Id, depth: u8) u64 {
+        const full = std.math.maxInt(u64);
+        if (f.is_const.get(id)) return f.values[id];
+        if (id < f.is_bool.bit_len and f.is_bool.get(id)) return 1;
+        if (depth == 0 or id >= f.ops.len or f.tys[id] != .u64) return full;
+        const l = f.lhs[id];
+        const r = f.rhs[id];
+        if (f.ops[id] == .urem and f.is_const.get(r) and f.values[r] != 0) return f.values[r] - 1;
+        return switch (f.ops[id]) {
+            .bit_and => if (f.is_const.get(r)) f.values[r] else full,
+            .mul => f.upper(l, depth - 1) *| f.upper(r, depth - 1),
+            .add => f.upper(l, depth - 1) +| f.upper(r, depth - 1),
+            .bit_or, .bit_xor => blk: {
+                const bits = f.upper(l, depth - 1) | f.upper(r, depth - 1);
+                break :blk if (bits == 0) 0 else @as(u64, full) >> @intCast(@clz(bits));
+            },
+            else => full,
+        };
+    }
+
+    pub fn below(f: *const Facts, id: Id, limit: u64) bool {
+        return f.upper(id, 3) < limit;
+    }
+
+    pub fn fitsMask(f: *const Facts, id: Id, mask: u64) bool {
+        return mask & (mask +% 1) == 0 and f.upper(id, 3) <= mask;
+    }
 };
 
 const Known = struct { value: u64, id: Id = NONE };
@@ -304,7 +335,7 @@ const Match = struct {
             .leaf => |leaf| return switch (leaf) {
                 .x => bind(&m.x, id),
                 .y => bind(&m.y, id),
-                .f => m.facts.is_bool.get(id) and bind(&m.x, id),
+                .f => id < m.facts.is_bool.bit_len and m.facts.is_bool.get(id) and bind(&m.x, id),
                 else => m.facts.is_const.get(id) and m.know(leaf, .{ .value = m.facts.values[id], .id = id }),
             },
             .node => |node| {
@@ -359,18 +390,35 @@ const Match = struct {
 
 /// The first rule whose left side matches `op a b`.
 pub fn apply(facts: *const Facts, op: Op, a: Id, b: Id) ?Replacement {
+    return applyWith(facts, op, a, b, {});
+}
+
+pub fn applyWith(facts: *const Facts, op: Op, a: Id, b: Id, proof: anytype) ?Replacement {
     switch (op) {
-        inline else => |root| return rewrite(facts, .{ .op = root }, .{ a, b, NONE }),
+        inline else => |root| return rewriteWith(facts, .{ .op = root }, .{ a, b, NONE }, proof),
     }
 }
 
 /// The first rule whose left side matches this head over these arguments.
 pub fn rewrite(facts: *const Facts, comptime head: Head, args: [3]u32) ?Replacement {
+    return rewriteWith(facts, head, args, {});
+}
+
+pub fn rewriteWith(facts: *const Facts, comptime head: Head, args: [3]u32, proof: anytype) ?Replacement {
     @setEvalBranchQuota(20_000);
-    inline for (rules) |rule| {
+    inline for (rules, table) |rule, line| {
         if (comptime !std.meta.eql(rule.lhs.node.head, head)) continue;
         var m = Match{ .facts = facts };
         if (m.arguments(rule.lhs.node, args) and allowed(u64, rule.when, Match.known(m.a), Match.known(m.b), Match.known(m.c))) {
+            if (@TypeOf(proof) != void) proof.* = .{
+                .text = comptime ".{ \"" ++ line[0] ++ "\", \"" ++ line[1] ++ "\"" ++ (if (line.len == 3) ", \"" ++ line[2] ++ "\"" else "") ++ " },",
+                .x = m.x,
+                .y = m.y,
+                .flag = comptime uses(rule.lhs, .f),
+                .a = if (m.a) |k| k.value else null,
+                .b = if (m.b) |k| k.value else null,
+                .c = if (m.c) |k| k.value else null,
+            };
             switch (rule.rhs) {
                 .leaf => |leaf| return switch (leaf) {
                     .x, .f => .{ .value = m.x },

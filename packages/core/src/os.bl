@@ -6,8 +6,7 @@
 //! anything the process may. So making one takes an [`Os`], the root of all real-OS
 //! authority, in the pattern of `blaze_own::Heap` (D102): the field is private, so no code
 //! makes an `Os`; the one value is [`OS`], and only two functions hand out a reference to it:
-//! [`Os::process`], which the program's entry calls, and [`testing::os`], a test's entry (the
-//! `testing` feature). Every function that touches the real system takes `&Os` from its
+//! [`Os::process`], which the program's entry calls, and [`testing::os`], a test's entry. Every function that touches the real system takes `&Os` from its
 //! caller, up to the entry.
 //!
 //! The proof that no code makes a native driver without the root is the type: `Os` has a
@@ -31,8 +30,8 @@ pub struct Os {
 static OS: Os = Os { _only_here: () };
 
 impl Os {
-    /// The process's root, for the program's entry only: `bstd::rt::run`, `rt::launch` and
-    /// `guest::start`'s caller in bstd, a plain binary's `fn main`. A library never calls it.
+    /// The process's root, for the program's entry only: `blaze_runtime::rt::run_with`, `blaze_entry::entry::launch_with` and
+    /// `guest::start`'s caller in the runtime, a plain binary's `fn main`. A library never calls it.
     /// It takes `&Os` from its caller.
     #[inline]
     pub const fn process() -> &'static Os {
@@ -82,10 +81,8 @@ pub fn system_wall_ns_in(_os: &Os) -> u64 {
 }
 
 /// A test's root of real-OS authority: the process's [`Os`], for a test, which is its own
-/// entry. The one way to it for tests; a crate turns it on in its dev-dependencies
-/// (`blaze-core = { workspace = true, features = ["testing"] }`). A use outside test code is a
+/// entry. The one way to it for tests. A use outside test code is a
 /// bug: the reach ratchet counts it as it counts [`Os::process`].
-#[cfg(any(test, feature = "testing"))]
 pub mod testing {
     /// The root, for a test.
     pub fn os() -> &'static super::Os {

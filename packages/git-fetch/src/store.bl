@@ -560,6 +560,7 @@ pub struct ObjectDb<'i, A: Allocator> {
 }
 
 impl<A: Allocator> Drop for ObjectDb<'_, A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let storage = Erased::new(&self.alloc);
         let handle = storage.handle();

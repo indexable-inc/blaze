@@ -1,4 +1,4 @@
-//! The terminal state machine the harness runs on: blaze's own terminal core (`packages/vt`, `bstd::vt`, a
+//! The terminal state machine the harness runs on: blaze's own terminal core (`packages/vt`, `blaze_vt`, a
 //! sans-IO port of Ghostty's) behind the few calls the daemon and the native app make. A core: no IO, every buffer in
 //! the allocator handed in, the theme and the appearance handed in (nothing read from the config or the system here).
 //!
@@ -148,6 +148,7 @@ impl Row<'_> {
 }
 
 impl Drop for Row<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.cells, cap::Vec::new()).drop_with_alloc_elems(self.alloc);
     }
@@ -170,6 +171,7 @@ impl<'a> Rows<'a> {
 }
 
 impl Drop for Rows<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.rows, cap::Vec::new()).drop_with(self.alloc);
     }

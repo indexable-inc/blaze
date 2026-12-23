@@ -686,7 +686,7 @@ pub fn draw(
         d.panel(rect_panel([pt(x), pt(y), pt(w), pt(ch)], theme.bg));
         let [font, ..] = grid.faces;
         let mut cx = x;
-        for t in bstd::unicode::graphemes(m) {
+        for t in blaze_unicode::graphemes(m) {
             let span = cw.saturating_mul(i32::try_from(columns(t)).unwrap_or(i32::MAX));
             let glyphs = grid.shaped(fonts, font, &[t]);
             jobs.push(Job::Centred {
@@ -1171,7 +1171,7 @@ pub fn wide_char(s: &str) -> bool {
     columns(s) == 2
 }
 
-pub use bstd::unicode::str_width as columns;
+pub use blaze_unicode::str_width as columns;
 
 /// Copy an inclusive selection, including history, and return to the live screen.
 ///

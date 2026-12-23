@@ -24,6 +24,8 @@ const State = struct {
     live: bool = false,
 };
 const Header = struct { inst: ssa.Inst, next: u32 };
+const Escape = @import("terminal_slot.zig");
+const Write = struct { before: u32, addr: u32, value: u32, width: u8 };
 
 pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, scratch: Allocator) !bool {
     const blocks = func.blocks.items;
@@ -34,6 +36,15 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
     const rhs = func.insts.items(.rhs);
     const tys = func.insts.items(.ty);
     const aux = func.insts.items(.aux);
+    var escapes_buf: [Escape.max_escapes]Escape = undefined;
+    const escape_count = try Escape.findAll(func, tracked, scratch, &escapes_buf);
+    const escapes = escapes_buf[0..escape_count];
+    // Memory SSA must still treat escaped slots as escaped after promotion.
+    for (escapes) |e| tracked.set(e.addr);
+    defer for (escapes) |e| tracked.clear(e.addr);
+    if (tracked.popCount() == 0) return false;
+    var writes_buf: [Escape.max_escapes]Write = undefined;
+    var write_count: usize = 0;
 
     // Index only fields actually read, even for very large sparse frames.
     var slots: std.array_hash_map.Auto(Field, Slot) = .empty;
@@ -124,6 +135,11 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
         fuel -= cost;
         @memset(state, .{});
         var count: usize = 0;
+        const late_escape: ?Escape = blk: {
+            for (escapes) |e| if (e.addr == addr) break :blk e;
+            break :blk null;
+        };
+        const late = late_escape != null;
         var id = slot.first;
         while (id != NONE) : (id = accesses[id].next) {
             const block = accesses[id].block;
@@ -133,6 +149,14 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
             } else if (s.last == NONE and !s.live) {
                 s.live = true;
                 queue[count] = block;
+                count += 1;
+            }
+        }
+        if (late_escape) |e| {
+            // The escaping block reads the value reaching e.before.
+            if (state[e.block].last == NONE and !state[e.block].live) {
+                state[e.block].live = true;
+                queue[count] = e.block;
                 count += 1;
             }
         }
@@ -175,6 +199,12 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
             }
             if (before == added) break;
         }
+        if (late_escape) |e| {
+            const val = if (state[e.block].last != NONE) state[e.block].last else state[e.block].incoming;
+            std.debug.assert(val != NONE);
+            writes_buf[write_count] = .{ .before = e.before, .addr = addr, .value = val, .width = e.width };
+            write_count += 1;
+        }
         for (tree.rpo_order) |block| {
             if (state[block].phi == NONE) continue;
             const start = func.phi_incomings.items.len;
@@ -206,6 +236,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
             const s = &state[accesses[id].block];
             if (ops[id].isStore()) {
                 s.incoming = rhs[id];
+                if (late) replacement[id] = rhs[id];
             } else {
                 std.debug.assert(s.incoming != NONE);
                 replacement[id] = s.incoming;
@@ -215,26 +246,41 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
     }
     if (!changed) return false;
 
-    try commit(allocator, scratch, func, heads, headers.items, replacement, masks);
+    try commit(allocator, scratch, func, heads, headers.items, replacement, masks, writes_buf[0..write_count]);
     return true;
 }
 
-fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: []const u32, headers: []const Header, replacement: []const u32, masks: [3]u32) !void {
+fn storeOp(width: u8) ssa.Op {
+    return switch (width) {
+        1 => .store8,
+        2 => .store16,
+        4 => .store32,
+        8 => .store64,
+        else => unreachable,
+    };
+}
+
+fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: []const u32, headers: []const Header, replacement: []const u32, masks: [3]u32, writes: []const Write) !void {
     const blocks = func.blocks.items;
     const n = func.insts.len;
-    const map = try scratch.alloc(u32, if (headers.len == 0) 0 else n + headers.len);
+    const extra = headers.len + writes.len;
+    const map = try scratch.alloc(u32, if (extra == 0) 0 else n + extra);
     defer scratch.free(map);
-    if (headers.len != 0) try func.insts.ensureTotalCapacity(allocator, map.len);
+    if (extra != 0) try func.insts.ensureTotalCapacity(allocator, map.len);
     // Preserve load IDs for cyclic loop phis and cross-field dependencies.
     const tys = func.insts.items(.ty);
     for (replacement, 0..) |value, i| {
         if (value == NONE) continue;
+        if (func.insts.items(.op)[i].isStore()) {
+            func.insts.set(i, .{ .op = .nop, .ty = .void });
+            continue;
+        }
         const width = func.insts.items(.op)[i].accessWidth();
         const from = if (value < n) tys[value] else headers[value - n].inst.ty;
         const op: ssa.Op = if (width == 8) .copy else if (from == .f32) .reinterpret else .bit_and;
         func.insts.set(i, .{ .op = op, .ty = tys[i], .lhs = value, .rhs = if (op == .bit_and) masks[@ctz(width)] else NONE });
     }
-    if (headers.len == 0) return;
+    if (extra == 0) return;
     var cursor: u32 = 0;
     for (blocks, heads) |blk, head| {
         map[blk.inst_start] = cursor;
@@ -244,7 +290,10 @@ fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: 
             map[n + idx] = cursor;
             cursor += 1;
         }
-        for (map[blk.inst_start + 1 .. blk.inst_end]) |*dst| {
+        for (map[blk.inst_start + 1 .. blk.inst_end], blk.inst_start + 1..) |*dst, at| {
+            for (writes) |w| if (w.before == at) {
+                cursor += 1;
+            };
             dst.* = cursor;
             cursor += 1;
         }
@@ -254,21 +303,21 @@ fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: 
     var i = n;
     while (i != 0) {
         i -= 1;
-        var inst = func.insts.get(i);
-        remap.operands(&inst, map);
-        func.insts.set(map[i], inst);
+        func.insts.set(map[i], func.insts.get(i));
     }
     for (headers, 0..) |phi, idx| func.insts.set(map[n + idx], phi.inst);
+    for (writes, 0..) |w, wi| {
+        var offset: u32 = 1;
+        for (writes[wi + 1 ..]) |later| if (later.before == w.before) {
+            offset += 1;
+        };
+        func.insts.set(map[w.before] - offset, .{ .op = storeOp(w.width), .ty = .void, .lhs = w.addr, .rhs = w.value, .aux = 0 });
+    }
     for (blocks) |*blk| {
         blk.inst_start = map[blk.inst_start];
         blk.inst_end = map[blk.inst_end - 1] + 1;
     }
-    for (func.phi_incomings.items) |*inc| {
-        if (inc.value != NONE) inc.value = map[inc.value];
-    }
-    for (func.call_args.items) |*arg| {
-        if (arg.* != NONE) arg.* = map[arg.*];
-    }
+    remap.values(func, map);
 }
 
 test "mem2reg truncates narrow fields at reads and isolates straddling writes" {
@@ -358,4 +407,132 @@ test "mem2reg preserves f32 payload bits and rejects mixed store types" {
             try t.expectEqual(ssa.IrType.f32, phi.ty);
         }
     }
+}
+
+test "mem2reg materializes a loop word only at a proven terminal escape" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Case = enum { publish, direct, cast, alias, partial, missing, reenter, read_after, derived };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var b = try ssa.SsaBuilder.init(a, "accumulate", &.{ .u64, .ptr }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        const tail = try b.createBlock();
+        b.switchToBlock(entry);
+        const limit = try b.param(0);
+        const dest = try b.param(1);
+        const word = try b.stackAlloc(8, 8);
+        const seed = try b.constU64(7);
+        if (case != .missing) try b.store64(word, seed, 0);
+        if (case == .alias) try b.store64(dest, word, 0);
+        if (case == .derived) try b.store64(dest, try b.gep(word, limit, 1), 0);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const current = try b.load64(word, 0);
+        try b.branch(try b.cmp(.cmp_ult, current, limit), body, exit);
+        b.switchToBlock(body);
+        if (case == .partial) try b.store8(word, seed, 1);
+        try b.store64(word, try b.add(current, seed), 0);
+        try b.jump(head);
+        b.switchToBlock(exit);
+        if (case == .publish) {
+            try b.store64(dest, word, 0);
+        } else {
+            const arg = if (case == .cast or case == .reenter or case == .read_after) try b.reinterpret(word, .u64) else word;
+            _ = try b.call(0, .void, &.{arg});
+        }
+        try b.jump(tail);
+        b.switchToBlock(tail);
+        if (case == .reenter) {
+            try b.jump(head);
+        } else {
+            try b.ret(if (case == .read_after) try b.load64(word, 0) else limit);
+        }
+        var f = try b.finish();
+        defer f.deinit(a);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        _ = try @import("sroa.zig").runSroa(a, &f);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        if (case != .publish and case != .direct and case != .cast) {
+            try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) != null);
+            continue;
+        }
+        try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
+        const at = f.blocks.items[exit].inst_start + 1;
+        const write = f.insts.get(at);
+        try t.expectEqual(ssa.Op.store64, write.op);
+        try t.expectEqual(ssa.Op.stack_alloc, ops[write.lhs]);
+        try t.expectEqual(ssa.Op.phi, ops[write.rhs]);
+        if (case == .cast) {
+            try t.expectEqual(ssa.Op.reinterpret, ops[at + 1]);
+            try t.expectEqual(write.lhs, f.insts.items(.lhs)[at + 1]);
+            try t.expectEqual(at + 1, f.callArgsOf(at + 2)[0]);
+        } else {
+            try t.expectEqual(write.lhs, if (case == .publish) f.insts.items(.rhs)[at + 1] else f.callArgsOf(at + 1)[0]);
+        }
+        try t.expect(std.mem.findScalar(ssa.Op, ops[0..at], .store64) == null);
+        for (f.phiArgsOf(write.rhs)) |inc| {
+            if (inc.block == entry) {
+                try t.expectEqual(7, f.constValueAt(inc.value));
+            } else {
+                try t.expectEqual(body, inc.block);
+                try t.expectEqual(ssa.Op.add, ops[inc.value]);
+            }
+        }
+    }
+}
+
+test "mem2reg promotes multiple loop accumulators escaping before unwinding calls" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "multi_escape", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    const normal = try b.createBlock();
+    const pad = try b.createBlock();
+    b.switchToBlock(entry);
+    const limit = try b.param(0);
+    const s1 = try b.stackAlloc(8, 8);
+    const s2 = try b.stackAlloc(8, 8);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    const two = try b.constU64(2);
+    try b.store64(s1, zero, 0);
+    try b.store64(s2, zero, 0);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const v1 = try b.load64(s1, 0);
+    try b.branch(try b.cmp(.cmp_ult, v1, limit), body, exit);
+    b.switchToBlock(body);
+    try b.store64(s1, try b.add(v1, one), 0);
+    try b.store64(s2, try b.add(try b.load64(s2, 0), two), 0);
+    try b.jump(head);
+    b.switchToBlock(exit);
+    _ = try b.call(0, .void, &.{ s1, s2 });
+    try b.unwind(normal, pad);
+    b.switchToBlock(normal);
+    try b.ret(limit);
+    b.switchToBlock(pad);
+    _ = try b.caught(.cleanup);
+    try b.trap();
+    var f = try b.finish();
+    defer f.deinit(a);
+    try @import("validate.zig").validateFunc(a, &f, null);
+    try t.expect(try @import("sroa.zig").runSroa(a, &f));
+    try @import("validate.zig").validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
+    try t.expectEqual(@as(usize, 2), std.mem.countScalar(ssa.Op, ops, .phi));
+    const exit_blk = f.blocks.items[exit];
+    try t.expectEqual(ssa.Op.store64, ops[exit_blk.inst_start + 1]);
+    try t.expectEqual(ssa.Op.store64, ops[exit_blk.inst_start + 2]);
+    try t.expectEqual(ssa.Op.call, ops[exit_blk.inst_start + 3]);
 }

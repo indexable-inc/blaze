@@ -44,6 +44,7 @@ pub struct Cover<'a> {
 }
 
 impl Drop for Cover<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.cubes, CompactVec::new()).drop_in_bump();
         replace_linear(&mut self.lits, CompactVec::new()).drop_in_bump();

@@ -225,6 +225,31 @@ fn constructor(c: *Context) !bool {
     return found;
 }
 
+fn reference(c: *Context, t: ty.Ty, input: u5, frozen: bool) ssa.Borrow {
+    const ref = c.ts.get(t).ref;
+    const elem = switch (c.ts.get(ref.ty)) {
+        .array => |array| array.elem,
+        .slice => |slice| slice.elem,
+        else => ref.ty,
+    };
+    var proof = ssa.Borrow{ .input = input, .alignment = 1 };
+    const info = if (c.ts.tag(elem) == .prim) @import("../layout/mod.zig").known(c.ts.get(elem).prim) else blk: {
+        const table = c.records orelse return proof;
+        const record = table.get(elem) orelse return proof;
+        if (record.refused != null) return proof;
+        break :blk record.info;
+    };
+    proof.alignment = @intCast(@min(info.alignment, 128));
+    proof.frozen = ref.mutability == .not and (frozen or c.ts.tag(elem) == .prim);
+    // A slice may be empty. Only a statically covered prefix is stable.
+    if (elem == ref.ty and info.metadata == .none) proof.bytes = @intCast(@min(info.size, 255));
+    if (c.ts.tag(ref.ty) == .array) {
+        const n = arrays.length(c.ts, c.ts.get(ref.ty).array.len) catch return proof;
+        proof.bytes = @intCast(@min(n *| info.size, 255));
+    }
+    return proof;
+}
+
 pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
     const direct = plan.indirect and plan.c == null and try constructor(c);
     var args: [limit]V = undefined;
@@ -271,6 +296,12 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
         for (0..n) |j| {
             defer index += 1;
             var v = try wordAt(c.b, plan, &args, index);
+            if (j == 0 and plan.offset(index) == null and c.ts.tag(local.ty) == .ref) {
+                // Rust validity requires a non-null, aligned data word. A raw
+                // pointer or slice length never receives this certificate.
+                const frozen = i <= ssa.MAX_PARAMS and opts.frozen_inputs & (@as(u32, 1) << @intCast(i - 1)) != 0;
+                c.b.insts.items(.rhs)[v] = @bitCast(reference(c, local.ty, @intCast(index - first), frozen));
+            }
             if (try values.inMemory(c.ts, c.records, local.ty)) {
                 try values.put(c, dest, .{ .memory = v });
                 continue;
