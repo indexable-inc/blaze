@@ -70,6 +70,13 @@ fn last_sender_wakes_parked_consumer() {
     let count = Arc::new(Count(AtomicUsize::new(0)));
     let waker = Waker::from(count.clone());
     let (tx, mut rx) = mpsc::channel::<u8>(1);
+    {
+        let mut cancelled = pin!(rx.recv());
+        assert!(cancelled.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+    }
+    assert_eq!(tx.try_send(42), Ok(()));
+    assert_eq!(count.0.load(Ordering::Relaxed), 0);
+    assert_eq!(poll(pin!(rx.recv())), Poll::Ready(Some(42)));
     let mut read = pin!(rx.recv());
     assert!(read.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
     drop(tx.clone());
