@@ -2503,7 +2503,7 @@ impl<H: Send + 'static> LockRuntime<H> {
 }
 
 /// Exclusive advisory file lock acquired off the driver's polling thread on native Unix hosts so
-/// stalled FUSE/NFS `openat2`/`flock` calls never freeze driver polling, always honor
+/// stalled FUSE/NFS `openat`/`flock` calls never freeze driver polling, always honor
 /// `Cx::cancelled()` and `Cx::deadline()`, and NEVER close/drop a lock fd synchronously on the
 /// caller thread even under worker-cap overflow or `thread::spawn` failure.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2635,15 +2635,11 @@ impl LockStep {
             LockStep::OpenRoot => "openat (open native root dir)",
             LockStep::StatRoot => "fstat (open native root dir)",
             LockStep::MakeParent => "mkdirat (lock parent)",
-            LockStep::OpenParent if linux => "openat2 (lock parent)",
             LockStep::OpenParent => "openat (lock parent)",
-            LockStep::OpenLockFile if linux => "openat2 (lock file)",
             LockStep::OpenLockFile => "openat (lock file)",
             LockStep::Unlock => "flock (unlock)",
             LockStep::LockExclusive => "flock (exclusive)",
-            LockStep::OpenReadParent if linux => "openat2 (read parent)",
             LockStep::OpenReadParent => "openat (read parent)",
-            LockStep::OpenReadFile if linux => "openat2 (locked read)",
             LockStep::OpenReadFile => "openat (locked read)",
             LockStep::StatRead => "fstat (locked read)",
             LockStep::ReadAt => "pread (locked read)",
@@ -2651,7 +2647,6 @@ impl LockStep {
             LockStep::SyncFile => "F_FULLFSYNC (locked publish)",
             LockStep::SyncDir if linux => "fsync dir (locked publish)",
             LockStep::SyncDir => "F_FULLFSYNC dir (locked publish)",
-            LockStep::OpenTemp if linux => "openat2 (locked publish temp)",
             LockStep::OpenTemp => "openat (locked publish temp)",
             LockStep::UnlinkTemp => "unlinkat (locked publish temp)",
             LockStep::WriteTemp => "write (locked publish)",
@@ -2837,36 +2832,21 @@ fn with_component_cstr<R>(
     f(blaze_sys::Path::new(cstr))
 }
 
-#[cfg(target_os = "linux")]
-fn open_dir_beneath_no_symlink(
-    parent: blaze_sys::Fd,
-    part: &str,
-) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
-    use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, mkdirat, openat2};
-    let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
-    let how = OpenHow::new(OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC, 0, resolve);
-    with_component_cstr(part, |cpath| match retry_intr(|| openat2(parent, cpath, &how)) {
-        Ok(fd) => Ok(fd),
-        Err(blaze_sys::Errno::NoEnt) => {
-            match retry_intr(|| mkdirat(parent, cpath, 0o755)) {
-                Ok(()) | Err(blaze_sys::Errno::Exist) => {}
-                Err(errno) => return Err(lock_err_errno(LockStep::MakeParent, errno)),
-            }
-            retry_intr(|| openat2(parent, cpath, &how)).map_err(|e| lock_err_errno(LockStep::OpenParent, e))
-        }
-        Err(errno) => Err(lock_err_errno(LockStep::OpenParent,errno)),
-    })
-}
-
+/// For one name of `with_component_cstr`, which holds no `/` and no `..`. So on Linux nothing but a link at that name
+/// can lead away, and `openat2` would add nothing: `blaze run` refuses it, as its filter cannot see what it asks for.
 /// Darwin rejects O_NOFOLLOW | O_NOFOLLOW_ANY with EINVAL. O_NOFOLLOW_ANY
 /// alone rejects symlinks in every component, including the final one.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn locked_open_flags() -> blaze_sys::posix::io::OpenFlags {
     use blaze_sys::posix::io::OpenFlags;
-    OpenFlags::NO_FOLLOW_ANY | OpenFlags::CLOSE_ON_EXEC
+    #[cfg(target_os = "linux")]
+    let link = OpenFlags::NO_FOLLOW;
+    #[cfg(target_os = "macos")]
+    let link = OpenFlags::NO_FOLLOW_ANY;
+    link | OpenFlags::CLOSE_ON_EXEC
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_dir_beneath_no_symlink(
     parent: blaze_sys::Fd,
     part: &str,
@@ -2886,21 +2866,7 @@ fn open_dir_beneath_no_symlink(
     })
 }
 
-#[cfg(target_os = "linux")]
-fn open_leaf_beneath_no_symlink(
-    parent: blaze_sys::Fd,
-    leaf: &str,
-) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
-    use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
-    let flags = OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
-    let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
-    let how = OpenHow::new(flags, 0o600, resolve);
-    with_component_cstr(leaf, |cpath| {
-        retry_intr(|| openat2(parent, cpath, &how)).map_err(|e| lock_err_errno(LockStep::OpenLockFile, e))
-    })
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_leaf_beneath_no_symlink(
     parent: blaze_sys::Fd,
     leaf: &str,
@@ -3084,23 +3050,7 @@ fn combine_io_and_cleanup(primary: LockFault, cleanup: Result<(), LockFault>) ->
     LockIoError { fault: primary, cleanup: cleanup.err() }
 }
 
-#[cfg(target_os = "linux")]
-fn open_existing_dir_beneath_no_symlink(
-    parent: blaze_sys::Fd,
-    part: &str,
-) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
-    use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
-    let flags = OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
-    let how = OpenHow::new(flags, 0, resolve);
-    with_component_cstr(part, |cpath| match retry_intr(|| openat2(parent, cpath, &how)) {
-        Ok(fd) => Ok(Some(fd)),
-        Err(blaze_sys::Errno::NoEnt) => Ok(None),
-        Err(errno) => Err(lock_err_errno(LockStep::OpenReadParent, errno)),
-    })
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_existing_dir_beneath_no_symlink(
     parent: blaze_sys::Fd,
     part: &str,
@@ -3114,23 +3064,7 @@ fn open_existing_dir_beneath_no_symlink(
     })
 }
 
-#[cfg(target_os = "linux")]
-fn open_existing_file_beneath_no_symlink(
-    parent: blaze_sys::Fd,
-    leaf: &str,
-) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
-    use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
-    let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
-    let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
-    let how = OpenHow::new(flags, 0, resolve);
-    with_component_cstr(leaf, |cpath| match retry_intr(|| openat2(parent, cpath, &how)) {
-        Ok(fd) => Ok(Some(fd)),
-        Err(blaze_sys::Errno::NoEnt) => Ok(None),
-        Err(errno) => Err(lock_err_errno(LockStep::OpenReadFile, errno)),
-    })
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_existing_file_beneath_no_symlink(
     parent: blaze_sys::Fd,
     leaf: &str,
@@ -3150,21 +3084,9 @@ fn create_exclusive_file_beneath_no_symlink(
     leaf: &str,
 ) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
     with_component_cstr(leaf, |path| {
-        #[cfg(target_os = "linux")]
-        let opened = {
-            use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, openat2};
-            let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::CLOSE_ON_EXEC;
-            let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
-            let how = OpenHow::new(flags, 0o600, resolve);
-            retry_intr(|| openat2(parent, path, &how))
-        };
-        #[cfg(target_os = "macos")]
-        let opened = {
-            use blaze_sys::posix::io::{OpenFlags, openat};
-            let flags = locked_open_flags() | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE;
-            retry_intr(|| openat(parent, path, flags, 0o600))
-        };
-        match opened {
+        use blaze_sys::posix::io::{OpenFlags, openat};
+        let flags = locked_open_flags() | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE;
+        match retry_intr(|| openat(parent, path, flags, 0o600)) {
             Ok(fd) => Ok(Some(fd)),
             // A single leaf beneath an open parent can only encounter a
             // symlink at the candidate itself. Leave that name untouched.
@@ -3658,8 +3580,8 @@ impl Drop for TempFileGuard<'_> {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
-mod darwin_open_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod locked_open_tests;
 
 #[cfg(test)]
 mod tests {
