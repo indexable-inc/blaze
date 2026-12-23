@@ -350,7 +350,8 @@ const isolated_profile =
 /// Without both rules, sysctl shows the arguments and the environment of each process of this person. `deny default` does
 /// not cover that: either right is enough for it.
 const no_environments = "\n(deny process-info-pidinfo)\n(allow process-info-pidinfo (target self))\n(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))";
-/// After every rule that allows writing: a program that others run with this person's rights is no change of a file.
+/// After every rule that allows writing. The system then leaves both bits out of a mode, and says nothing: a program that
+/// others run with this person's rights is no change of a file.
 const no_foreign_rights = "\n(deny file-write-setugid)";
 const profile = isolated_profile ++ "\n(allow file-read* (subpath \"/dev\"))\n(allow file-write* (literal \"/dev/tty\"))";
 

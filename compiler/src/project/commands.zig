@@ -2651,7 +2651,7 @@ test "rust.check a confined program changes what an open file is only where it m
         \\    fn geteuid() -> u32;
         \\    fn getegid() -> u32;
         \\}
-        \\#[repr(C)] struct Args { program: *const u8, own: *const u8, read: *const u8, directory: *const u8 }
+        \\#[repr(C)] struct Args { program: *const u8, own: *const u8, read: *const u8, directory: *const u8, set: *const u8 }
         \\#[unsafe(no_mangle)] extern "C" fn main(_: i32, args: *const Args) -> i32 {
         \\    unsafe {
         \\        let file = creat((*args).own, 420);
@@ -2668,8 +2668,9 @@ test "rust.check a confined program changes what an open file is only where it m
         \\        if fchmod(0, 511) == 0 { return 9; }
         \\        if fchmod(1, 511) == 0 { return 10; }
         \\        if fchmod(open((*args).directory, 0), 511) == 0 { return 11; }
-        \\        if fchmod(file, 2496) == 0 { return 12; }
-        \\        if fchmod(file, 1472) == 0 { return 13; }
+        \\        let set = creat((*args).set, 448);
+        \\        if set < 0 { return 12; }
+        \\        fchmod(set, 2496);
         \\        42
         \\    }
         \\}
@@ -2677,6 +2678,7 @@ test "rust.check a confined program changes what an open file is only where it m
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     const read = try tmp.dir.realPathFileAlloc(t.io, "read", a);
     const inside = try std.fs.path.join(a, &.{ root, "inside" });
+    const set = try std.fs.path.join(a, &.{ root, "set" });
     var out = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(0, try build(t.io, .{ .dir = root }, &out.writer));
@@ -2687,10 +2689,12 @@ test "rust.check a confined program changes what an open file is only where it m
     defer output.close(t.io);
     // As `run` and as `test` start it.
     for ([_]?[]const S{ null, &.{} }) |programs| {
-        try t.expectEqual(42, try confined.run(a, t.io, .{ .package = root, .test_of = programs, .read = &.{read}, .input_file = input, .output = output }, app, &.{ inside, read, "/usr/lib" }));
+        try t.expectEqual(42, try confined.run(a, t.io, .{ .package = root, .test_of = programs, .read = &.{read}, .input_file = input, .output = output }, app, &.{ inside, read, "/usr/lib", set }));
         for ([_]S{ "read", "input", "output" }) |name| try t.expectEqual(as_it_was.toMode() & 0o777, (try tmp.dir.statFile(t.io, name, .{})).permissions.toMode() & 0o777);
         try t.expectEqual(0o600, (try tmp.dir.statFile(t.io, "app/inside", .{})).permissions.toMode() & 0o7777);
-        try tmp.dir.deleteFile(t.io, "app/inside");
+        // Linux refuses the right to run as another user, and macOS leaves it out.
+        try t.expectEqual(0, (try tmp.dir.statFile(t.io, "app/set", .{})).permissions.toMode() & 0o6000);
+        for ([_]S{ "app/inside", "app/set" }) |name| try tmp.dir.deleteFile(t.io, name);
     }
 }
 
