@@ -9,7 +9,7 @@ A package may have its own `AGENTS.md`. Read it as well.
 - Keep a pure state machine behind thin input and output. Where data can be lost, simulate crashes and every order of events.
 - A session answers with data. [Text is made by a view, one for each reader](session/session-layers.md).
 - Give each concept one home and one unique name that a model would guess. Check [homes](/compiler/tools/dev/homes.txt) first.
-- New code is `blaze-2027`: omit `use`, qualify ambiguous names. Frozen Rust editions match rustc. Break things only in the [Blaze edition](/compiler/design/edition.md), and move all our callers together.
+- New code is `blaze-2027`, the last Blaze edition ([then there is one Blaze](/compiler/design/one-blaze.md)): omit `use`, qualify ambiguous names. Frozen Rust editions match rustc. Break things only in the [Blaze edition](/compiler/design/edition.md), and move all our callers together.
 
 ## Errors and limits
 

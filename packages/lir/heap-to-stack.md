@@ -2,7 +2,7 @@
 
 ## Today
 
-The [LIR promotion pass](src/simplify/escape.rs)
+The [LIR promotion pass](src/simplify/escape.bl)
 handles local escape. The remaining question is when a whole program
 can afford the frame and omit allocator calls.
 

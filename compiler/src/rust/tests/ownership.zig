@@ -799,7 +799,7 @@ test "rust.ownership text keeps typed holes and a constant template without allo
         \\    if print(f"{x}") != 4 { return 2; }
         \\    let id = Id(32);
         \\    let answer = sql(f"id={id} and n={x | 1:>4}");
-        \\    sum(answer, id.0 - 32)
+        \\    sum(answer, id.0 ^ 32)
         \\}
         \\
     ++ entry;
@@ -949,7 +949,7 @@ test "rust.ownership a returned value widens through Try on either exit" {
         \\    if fail { return read(true); }
         \\    read(false)
         \\}
-        \\fn f()->i32 { score(get(true)) + score(get(false)) }
+        \\fn f()->i32 { sum(score(get(true)), score(get(false))) }
     ++ entry;
     try programs.expectAcross(library, source, .{ .rust2024, .blaze2027 }, 37);
 }
@@ -1207,7 +1207,7 @@ test "rust.ownership given operations use written field methods on the active va
         \\    if after.same(before) { return -1; }
         \\    if after.same(Event::Empty) { return -2; }
         \\    if !after.same(Event::Data(Pair { first: Number(11), second: Number(26) })) { return -3; }
-        \\    match after { Event::Empty => 0, Event::Data(p) => p.first.0 + p.second.0 }
+        \\    match after { Event::Empty => 0, Event::Data(p) => sum(p.first.0, p.second.0) }
         \\}
     ++ entry, .{ .rust2024, .blaze2027 }, 37);
 }

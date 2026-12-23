@@ -464,9 +464,8 @@ pub fn Context(comptime Q: type) type {
         // numeric variables must see constraints from later uses in the parent.
         pub fn anonymous(c: *C, d: ids.Def, expected: ?T) anyerror!T {
             if (c.nesting >= 64) return error.NestedConstDepth;
-            c.q.whole(d);
             const b = try c.a.create(h.Body);
-            b.* = try @import("../lower/mod.zig").lower(c.a, c.q.db.crates[d.crate], d, c.q.db.symbols);
+            b.* = try @import("../lower/mod.zig").lower(c.a, c.q.bodySource(d), d, c.q.db.symbols);
             const child = try c.a.create(C);
             child.* = try initContext(c.a, c.ts, c.q, b, c.cache);
             child.failures = c.failures;
@@ -923,8 +922,7 @@ pub fn Context(comptime Q: type) type {
             const args = c.ts.items(pred.is_trait.args);
             if (args.len == 0 or c.table.root(args[0].term()) != root) return false;
             const d = pred.is_trait.trait;
-            c.q.whole(d);
-            for (c.q.db.crates[d.crate].diagnosticItems()) |item| {
+            for (c.q.fact(d, .shell).diagnosticItems()) |item| {
                 if (item.def != d) continue;
                 const name = c.q.text(item.name);
                 if (std.mem.eql(u8, name, "blaze_text") or std.mem.eql(u8, name, "blaze_show")) return true;

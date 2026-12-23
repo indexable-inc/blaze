@@ -186,7 +186,9 @@ pub const Plan = struct {
             .constant => |c| p.types.find(c.ty) != null,
             .move => |place| switch (p.locate(place)) {
                 .node => |id| p.first(state, p.nodes[id].lo, p.nodes[id].hi) != null,
-                .free, .behind => false,
+                // Out of a field that answered for it, so now this body does.
+                .free => place.path.len != 0 and if (p.typeAt(place)) |t| p.types.find(t) != null else false,
+                .behind => false,
             },
         };
     }
@@ -208,6 +210,12 @@ pub const Plan = struct {
         return p.ending(slot);
     }
 
+    fn taken(p: *const Plan, v: anytype, i: usize) bool {
+        if (v.kind != .adt) return false;
+        const x = v.kind.adt;
+        return p.types.takers.contains(.{ .owner = x.def, .variant = x.variant, .index = x.active_field orelse @intCast(i) });
+    }
+
     /// What the operands owe moves to `dest`, which is judged after they left it.
     pub fn assign(p: *const Plan, state: anytype, dest: g.Place, value: g.Rvalue) ?Code {
         if (p.roots.len == 0) return null;
@@ -217,8 +225,8 @@ pub const Plan = struct {
                 const variant: u32 = if (v.kind == .adt) v.kind.adt.variant else 0;
                 if (dest.local == .ret and dest.path.len == 0 and v.kind == .adt and p.facts.failure == variant) p.abandon(state);
                 var live = false;
-                for (fields, p.fields[0..fields.len]) |op, *owes| {
-                    owes.* = p.owed(state, op);
+                for (fields, p.fields[0..fields.len], 0..) |op, *owes, i| {
+                    owes.* = p.owed(state, op) and !p.taken(v, i);
                     live = live or owes.*;
                 }
                 for (fields) |op| if (op == .move) p.move(state, op.move);

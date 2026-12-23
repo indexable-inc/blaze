@@ -7,45 +7,7 @@ const Bits = @import("../../l1_frontier.zig").DenseBitset;
 const Id = ssa.ValueId;
 const Function = ssa.Function;
 
-const Base = enum { slot, parameter, unknown };
-
-const Access = struct {
-    ptr: Id,
-    offset: u32,
-    width: u8,
-    base: Base,
-
-    fn init(f: *const Function, ptr: Id, offset: u32, width: u8) Access {
-        const base: Base = switch (f.insts.items(.op)[ptr]) {
-            .stack_alloc => if (@as(u64, offset) + width <= f.insts.items(.lhs)[ptr]) .slot else .unknown,
-            .param => .parameter,
-            else => .unknown,
-        };
-        return .{ .ptr = ptr, .offset = offset, .width = width, .base = base };
-    }
-
-    fn end(self: Access) u64 {
-        return @as(u64, self.offset) + self.width;
-    }
-
-    fn overlaps(a: Access, b: Access, f: *const Function) bool {
-        if (a.ptr == b.ptr) return a.offset < b.end() and b.offset < a.end();
-        // An incoming pointer cannot denote storage in this activation.
-
-        if (a.base == .unknown or b.base == .unknown) return true;
-        if (a.base != .parameter or b.base != .parameter) return false;
-        if (f.param_noalias_mask == 0) return true;
-        const i = f.insts.items(.aux)[a.ptr];
-        const j = f.insts.items(.aux)[b.ptr];
-        if (i == j or i >= 32 or j >= 32) return true;
-        const pair = (@as(u32, 1) << @intCast(i)) | (@as(u32, 1) << @intCast(j));
-        return f.param_noalias_mask & pair == 0;
-    }
-
-    fn covers(a: Access, b: Access) bool {
-        return a.ptr == b.ptr and a.offset <= b.offset and a.end() >= b.end();
-    }
-};
+const Access = @import("memory_ssa.zig").Access;
 
 const Write = struct {
     addr: Access,

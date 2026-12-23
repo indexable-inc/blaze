@@ -644,7 +644,7 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
         const build = @import("../crate.zig").build;
         const apart = edition == .blaze2027;
         const macros = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "core", .file = "macros.rs", .read = fixture.read, .edition = .rust2024 });
-        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = if (apart) "items.rs" else "lib.rs", .read = fixture.read, .edition = edition, .libraries = if (apart) &.{&macros} else &.{} });
+        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "sample", .file = if (apart) "items.rs" else "lib.rs", .read = fixture.read, .edition = edition, .deps = if (apart) &.{.{ .name = "core", .crate = &macros }} else &.{}, .libraries = if (apart) &.{&macros} else &.{} });
         for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
         try t.expectEqual(0, c.faults().len);
         const expected = if (edition == .blaze2027) ids.Edition.blaze else edition;

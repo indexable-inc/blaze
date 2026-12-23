@@ -89,7 +89,9 @@ test "neural backend poly dedup measures emitted AArch64 bytes and redirects cal
     var sizes: [5]usize = undefined;
     const offsets = before.fn_byte_offsets.items;
     for (&sizes, 0..) |*s, i| s.* = (if (i + 1 < sizes.len) offsets[i + 1] else before.code_words * 4) - offsets[i];
+    for (module.functions.items[0..3], [_]u64{ 5, 0, 7 }) |*f, count| f.profile_count = count;
     const report = try poly.deduplicateModule(allocator, &module, .{ .code_sizes = &sizes });
+    try equal(@as(u64, 12), module.functions.items[0].profile_count);
     defer report.deinit(allocator);
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1, 2 }, report.aliases);
     try equal(@as(usize, 2), report.folded);
@@ -180,10 +182,21 @@ test "neural backend poly dedup pins observable function identities" {
         _ = try m.addFunction(allocator, try b.finish());
     }
     try std.testing.expectError(error.InvalidFunctionReference, poly.deduplicateModule(allocator, &m, .{ .roots = &.{6} }));
+    m.functions.items[0].profile_count = std.math.maxInt(u64);
+    m.functions.items[1].profile_count = 1;
     const folded = try poly.deduplicateModule(allocator, &m, .{ .roots = &.{4} });
+    try equal(@as(u64, std.math.maxInt(u64)), m.functions.items[0].profile_count);
     defer folded.deinit(allocator);
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1, 2, 3 }, folded.aliases);
     const addr = &m.functions.items[3];
     const idx = std.mem.indexOfScalar(ir_ssa.Op, addr.insts.items(.op), .fn_ptr) orelse return error.MissingAddress;
     try equal(@as(u32, 1), addr.insts.items(.aux)[idx]);
+}
+
+test "poly dedup body identity is stable while samples accumulate" {
+    const poly = @import("../ir/opt/poly_dedup.zig");
+    const f: ir_ssa.Function = .{ .name = "body", .profile_count = 1 };
+    var hot = f;
+    hot.profile_count = 1 + (@as(u64, 1) << 40);
+    try std.testing.expect(std.mem.eql(u8, &poly.valId(&f), &poly.valId(&hot)));
 }

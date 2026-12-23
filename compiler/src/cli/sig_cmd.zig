@@ -27,7 +27,7 @@ const Options = struct {
                 i += 1;
                 if (i == args.len or o.member != null or args[i].len == 0 or args[i][0] == '-') return null;
                 o.member = args[i];
-            } else if (arg.len == 0 or arg[0] == '-') return null else if (std.mem.endsWith(u8, arg, ".rs")) {
+            } else if (arg.len == 0 or arg[0] == '-') return null else if (@import("../rust/paths.zig").isSource(arg)) {
                 if (!std.mem.eql(u8, o.dir, ".")) return null;
                 o.dir = arg;
             } else if (o.path.len == 0) o.path = arg else return null;
@@ -87,7 +87,7 @@ const Request = struct {
             if (r.rows) |rows| {
                 const signature = if (rec.effects == null) rec.source orelse rec.rust else rec.rust;
                 const message = if (rec.traits) |traits| try std.fmt.allocPrint(a, "{s}\ntraits {s}", .{ signature, traits }) else signature;
-                try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = message });
+                try rows.add(.{ .crate = q.db.crates.unkept[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = message });
             }
         }
         if (r.rows != null) return 0;
@@ -388,6 +388,7 @@ test "rust.sig selects a workspace binary alongside its library and reads a stan
 test "rust.sig 2027 explains written, blanket and field impls and asks for the same rhs" {
     try packageGoldens("blaze-2027",
         \\#![no_core]
+        \\#[lang="sized"] trait Sized {}
         \\#[blaze::given(format)] trait Show {}
         \\#[blaze::given(compare)] trait Compare<R> {}
         \\#[blaze::given(hash_fields)] trait Key {}
@@ -401,7 +402,7 @@ test "rust.sig 2027 explains written, blanket and field impls and asks for the s
         \\#[lang="sized"] trait Sized {}
     , "", &.{
         .{ .path = "Secret", .expected =
-        \\src/lib.rs:6
+        \\src/lib.rs:7
         \\rust   pub struct Secret(pub u8);
         \\layout size 1, align 1
         \\traits Show (impl), Compare (impl), Key (impl), Label (fields), no(Show)

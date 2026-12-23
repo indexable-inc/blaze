@@ -20,15 +20,7 @@ harness-native-blaze.workspace = true
 harness-native-kip.workspace = true
 harness-native-shaders.workspace = true
 harness-native-ui-timeline-api.workspace = true
-# 0.26, the tree-sitter of the root's row (astlog's): tree-sitter `links = "tree-sitter"`, so one version is in the lock.
-tree-sitter-highlight.workspace = true
-tree-sitter-bash.workspace = true
-tree-sitter-rust.workspace = true
-tree-sitter-typescript.workspace = true
-tree-sitter-javascript.workspace = true
-tree-sitter-python.workspace = true
-tree-sitter-json.workspace = true
-tree-sitter.workspace = true
+blaze-highlight = { path = "../../highlight" }
 harness-native-ui-node-api.workspace = true
 harness-native-ui-input-api.workspace = true
 harness-native-ui-layout-api.workspace = true
@@ -39,7 +31,7 @@ harness-native-ui-inline.workspace = true
 harness-native-ui-motion-api.workspace = true
 harness-native-ui-draw-api.workspace = true
 harness-native-ui-draw.workspace = true
-png.workspace = true
+blaze-image = { path = "../../image" }
 # den's typesetter: HarfRust shapes, read-fonts reads, ICU4X breaks, blaze-bidi orders UTF-16 runs.
 harfrust.workspace = true
 read-fonts.workspace = true

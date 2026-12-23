@@ -171,17 +171,28 @@ const Set = struct {
         }
     }
 
-    fn fieldBounds(s: *Set, q: anytype, d: Def, b: @FieldType(tree.Node, "where_bound"), field: ?tree.Index) Error!void {
-        if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return q.gap(d, "field bound outside a function");
+    fn fieldBounds(s: *Set, q: anytype, d: Def, b: @FieldType(tree.Node, "where_bound"), field: tree.Tree.FieldBinder) Error!void {
+        if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn and q.kind(d) != .impl) return q.gap(d, "field bound outside a function or impl");
         const t = &q.source(d).tree;
         var cx: Context = .{ .named = true };
-        const container = if (field) |path| blk: {
-            const tr = try paths.traitRef(q, d, &cx, path, .unit);
-            if (q.lang(.blaze_field) != tr.def) return q.gap(d, "non-lifetime binder");
-            const args = q.types.items(tr.args);
-            if (args.len != 2 or args[1].sort != .ty) return q.gap(d, "non-lifetime binder");
-            break :blk args[1].term();
-        } else try lower.lower(q, d, &cx, b.ty);
+        // Resolve the written domain before erasing the binder name. The
+        // predicate keeps only the container and the trait's free arguments.
+        if (field.written) |bind| {
+            const r = try paths.resolved(q, d, bind.path, "unresolved binder domain");
+            if (r.unresolved != 0 or r.res != .def or q.lang(.blaze_field) != r.res.def)
+                return q.gap(d, "non-finite binder domain");
+            // The field protocol supplies one projected type. Its spelling
+            // belongs to the declaration, even when the domain is imported.
+            const name = q.source(d).tokens.text.at(@backingInt(bind.projection));
+            var found = false;
+            for (q.children(r.res.def)) |item| {
+                if (q.kind(item) != .assoc_type) continue;
+                if (found or q.name(item) != name) return q.fail(d, "invalid field projection");
+                found = true;
+            }
+            if (!found) return q.fail(d, "missing field projection");
+        }
+        const container = try lower.lower(q, d, &cx, field.container);
         var one: Set = .{};
         defer one.sizedness.deinit(q.a);
         defer one.preds.deinit(q.a);
@@ -222,8 +233,7 @@ const Set = struct {
         if (g == .none) return;
         for (t.list(t.as(.generics, g).where_)) |n| switch (t.get(n)) {
             .where_bound => |b| {
-                const field = t.fieldBinder(b);
-                if (b.each == .yes or field != null) {
+                if (t.fieldBinder(b)) |field| {
                     if (which == .all) try s.fieldBounds(q, d, b, field);
                     continue;
                 }
@@ -293,8 +303,8 @@ pub fn predicates(q: anytype, d: Def) Error!@import("../types/cache.zig").Predic
             _ = try header.visit(tr.args);
         } else _ = try header.visit(block.self);
     } else {
-        // Inferring errors needs this environment, so visit only the written signature.
-        const sig = try query.outline(q, d);
+        // The body that says the errors of `Result<T, _>` is checked under these bounds.
+        const sig = try q.outline(d);
         _ = try header.visit(sig.sig);
         if (sig.is_async) _ = try header.visit(try @import("signature.zig").outlined(q, d));
     }

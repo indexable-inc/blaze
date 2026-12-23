@@ -12,7 +12,7 @@ repository.workspace = true
 
 [[bin]]
 name = "astlog"
-path = "src/main.rs"
+path = "src/main.bl"
 
 [dependencies]
 astlog-core.workspace = true

@@ -2,7 +2,7 @@
 
 ## Today
 
-See [the runtime](src/lib.rs).
+See [the runtime](src/lib.bl).
 
 As [packages](/packages/bstd/packages.md) replace bstd, keep these guarantees across
 package boundaries. A call should say which resources it needs and when

@@ -340,10 +340,10 @@ fn inherited(a: A, ts: ty.Types, q: anytype, d: ids.Def) !hazard.Set {
         .anon_const => try inherited(a, ts, q, root),
         else => return .{},
     };
-    q.whole(root);
+
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
-    const b = @import("../lower/mod.zig").lower(arena.allocator(), q.db.crates[root.crate], root, q.db.symbols) catch |err| return switch (err) {
+    const b = @import("../lower/mod.zig").lower(arena.allocator(), q.bodySource(root), root, q.db.symbols) catch |err| return switch (err) {
         // The const is in the signature of a function that has no body.
         error.MissingBody => .{},
         else => err,
@@ -643,7 +643,7 @@ fn privacy(c: anytype, t: *const typed.Typed) !?Fault {
             .field => |x| blk: {
                 const base = ts.get(adjusted(t, x.value));
                 // What `inline for` knows about a member, as in `v.name`. No declaration gives it, so nothing hides it.
-                if (r == .builtin and (base == .param or (base == .ref and ts.tag(base.ref.ty) == .param))) continue;
+                if (base != .adt and r == .builtin) continue;
                 if (base == .tuple) continue;
                 if (base != .adt or r != .field) return error.FieldVisibility;
                 const adt = try q.adt(base.adt.def);

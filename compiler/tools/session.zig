@@ -167,3 +167,56 @@ test "a late session reader sees the same events including marker-like output" {
     try t.expect((try owner.wait(io)).success());
     try t.expect((try reader.wait(io)).success());
 }
+
+test "a Blaze build runs a Rust dependency script and refuses a new root script" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "helper");
+    try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data = "Project { name: \"app\", .. }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.bl", .data = "fn main() { helper::run(); }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "helper/lib.rs", .data = "#[cfg(generated)] pub fn run() {}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "helper/build.rs", .data = "fn main() { println!(\"cargo:rustc-cfg=generated\"); }" });
+    const args = &[_]S{ exe, "build", root };
+    const built = try std.process.run(a, io, .{ .argv = args });
+    errdefer std.debug.print("{s}{s}", .{ built.stderr, built.stdout });
+    try t.expectEqual(0, built.term.exited);
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.rs", .data = "fn main() { panic!(\"script ran\"); }" });
+    const refused = try std.process.run(a, io, .{ .argv = args });
+    const text = try std.mem.concat(a, u8, &.{ refused.stderr, refused.stdout });
+    errdefer std.debug.print("{s}", .{text});
+    try t.expectEqual(1, refused.term.exited);
+    try t.expect(std.mem.find(u8, text, "build.rs is a build script") != null);
+    try t.expect(std.mem.find(u8, text, "script ran") == null);
+}
+
+test "a Blaze constant parses package data again after an edit of equal length" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "project.bl", .data = "Project { name: \"records\", .. }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib.bl", .data =
+        \\const fn columns(row: &[u8]) -> usize {
+        \\    let mut i = 0;
+        \\    let mut n = 1;
+        \\    while i < row.len() {
+        \\        if row[i] == b',' { n += 1; }
+        \\        i += 1;
+        \\    }
+        \\    n
+        \\}
+        \\pub const ROW: [u8; columns(include_bytes!("row.csv"))] = [0; 2];
+    });
+    for ([_]S{ "1,234", "1,2,3", "1,234" }, [_]u8{ 0, 1, 0 }) |data, expected| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "row.csv", .data = data });
+        const result = try std.process.run(a, io, .{ .argv = &.{ exe, "check", root } });
+        errdefer std.debug.print("{s}{s}", .{ result.stderr, result.stdout });
+        try t.expectEqual(expected, result.term.exited);
+    }
+}

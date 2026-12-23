@@ -2,7 +2,7 @@
 
 ## Today
 
-[Child frames](src/bound.rs) take fixed shares. A spawned task
+[Child frames](src/bound.bl) take fixed shares. A spawned task
 should take a share of its spawner's frame too, so siblings together cannot reserve
 more than the parent. Raise a parent's bound explicitly if its children cannot fit.
 

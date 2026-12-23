@@ -207,6 +207,16 @@ pub fn Printer(comptime Queue: type) type {
                     try w.writeByte(']');
                 },
                 .tuple => |x| {
+                    if (x.names != .empty) {
+                        var names = std.mem.splitScalar(u8, q.text(x.names)[1..], ',');
+                        try w.writeByte('{');
+                        for (p.ts.items(x.elems), 0..) |elem, i| {
+                            if (i != 0) try w.writeAll(", ");
+                            try w.print("{s}: ", .{names.next().?});
+                            try p.term(elem.term());
+                        }
+                        return w.writeByte('}');
+                    }
                     try w.writeByte('(');
                     try p.list(p.ts.items(x.elems));
                     try w.writeAll(if (p.ts.items(x.elems).len == 1) ",)" else ")");

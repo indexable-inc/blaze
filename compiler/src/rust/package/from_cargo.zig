@@ -462,9 +462,9 @@ test "rust.package a converted workspace plans what its Cargo manifests plan" {
     for ([_][2]S{
         .{ "Cargo.toml", "[workspace]\nmembers = ['packages/*']\n[workspace.dependencies]\nours-json = { path = 'packages/json', features = ['fast'] }\nours-check = { path = 'packages/check' }\n" },
         .{ "packages/json/Cargo.toml", "[package]\nname = 'ours-json'\nversion = '1.0.0'\nedition = '2021'\n[features]\ndefault = ['base']\nbase = []\nfast = ['dep:ours-check', 'ours-check/deep']\ntesting = []\n[dependencies]\nours-check = { workspace = true, optional = true }\n[dev-dependencies]\nours-app = { path = '../app' }\n" },
-        .{ "packages/json/src/lib.rs", "#[cfg(feature = \"fast\")] pub use ours_check::Check; #[cfg(test)] use ours_app::x;" },
+        .{ "packages/json/src/lib.bl", "#[cfg(feature = \"fast\")] pub use ours_check::Check; #[cfg(test)] use ours_app::x;" },
         .{ "packages/check/Cargo.toml", "[package]\nname = 'ours-check'\nversion = '1.0.0'\nedition = '2024'\n[features]\ndeep = []\n[lib]\nproc-macro = true\n" },
-        .{ "packages/check/src/lib.rs", "#[proc_macro_derive(Check)] pub fn check(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }" },
+        .{ "packages/check/src/lib.bl", "#[proc_macro_derive(Check)] pub fn check(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }" },
         .{ "packages/app/Cargo.toml", "[package]\nname = 'ours-app'\nversion = '1.0.0'\nedition = '2024'\n[dependencies]\nours-json.workspace = true\n[dev-dependencies]\nours-json = { path = '../json', features = ['testing'] }\n[[bin]]\nname = 'ours-app'\npath = 'src/bin/ours-app.rs'\n" },
         .{ "packages/app/src/lib.rs", "pub use ours_json::Check as x;" },
         .{ "packages/app/src/bin/ours-app.rs", "fn main() { ours_app::run(); }" },
