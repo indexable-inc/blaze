@@ -19,6 +19,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { os: macos-15, triple: aarch64-apple-darwin, target: aarch64-macos }
+          - { os: ubuntu-24.04-arm, triple: aarch64-unknown-linux-gnu, target: aarch64-linux-gnu.2.34 }
+          - { os: ubuntu-24.04, triple: x86_64-unknown-linux-gnu, target: x86_64-linux-gnu.2.34 }
           - { os: windows-2025, triple: x86_64-pc-windows-msvc, target: x86_64-windows-gnu }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
