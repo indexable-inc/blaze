@@ -132,3 +132,26 @@ to 266 and `::need(` sites from 184 to 170. The latter include tests that
 exercise explicit refusal. A task returning a string as data, such as the
 scope test that compares the joined failure with the task's exact message,
 still needs that payload.
+
+## Applying a rule
+
+`rewriteErrors` in [recheck.zig](/compiler/src/project/recheck.zig) takes
+a checked crate, its database and an `ErrorRule`. Supply the adapter name
+and the two setup method names from the target API. The evidence function
+gets the method call's syntax node and database. Return `keep` unless the
+resolved operation and its use satisfy a row above. For example, for
+`read().map_err(E::from)?`, compare the selected conversion with the one
+that direct propagation would select, including its destination. A method
+called `from` on a user's type can do arbitrary work.
+
+The rule removes the adapter for the first three rows, substitutes a setup
+method for the next two, and leaves the question mark in place. It skips
+comments inside the adapter, expanded source and unavailable source bytes.
+One in-memory trial checks the combined edits. The result is a single fix
+with original bytes for stale-source checks. No files are written by the trial.
+
+The session still needs to supply the evidence function and expose the fix
+to upgrade. It needs both conversion selections, observable uses of error
+text and categories, and proof that a context expression can run on success.
+Changing capability parameters also requires coordinated edits to callers.
+Recheck affected callers before writing a package change.
