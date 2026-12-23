@@ -226,7 +226,7 @@ pub fn run(gpa: A, io: Io, home: S, ranks: Ranks, programs: Programs, top: usize
     };
     defer guard.close(io);
     const user = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
-    var builder = try host.images.Builder.install(keep, io, store_dir, try .beside(keep, io, user));
+    var builder = try host.images.Builder.install(keep, io, store_dir, try scripts.tools(keep, io, user, null, w) orelse return error.MissingScriptTools);
     builder.store.native = try host_program.Compiler.digest(keep);
     // What this very program cannot compile over its library stays refused.
     var h = std.crypto.hash.Blake3.init(.{});

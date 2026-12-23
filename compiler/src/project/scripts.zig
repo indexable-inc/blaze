@@ -44,8 +44,8 @@ fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]bool {
 }
 
 /// The tools beside this program, or those that `published` uses. Null when neither has them.
-fn tools(a: A, io: Io, home: S, published: ?host.images.Store, w: *Io.Writer) !?host.images.Parts {
-    const parts = try host.images.Parts.beside(a, io, try host.images.Parts.compiler(a, home));
+pub fn tools(a: A, io: Io, home: S, published: ?host.images.Store, w: *Io.Writer) !?host.images.Parts {
+    const parts = try host.images.Parts.beside(a, io, home);
     for ([_]S{ parts.worker, parts.library, parts.shim, parts.parents }) |file| {
         if (!try files.hasFile(io, file)) break;
     } else {
