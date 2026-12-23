@@ -4,7 +4,7 @@
 #   curl -fsSL https://ix.dev/blaze | sh
 #   curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary
 #
-#   --version V    this release, such as 0.20261202.0 (or BLAZE_VERSION)
+#   --version V    this release, such as 0.20261222.0 (or BLAZE_VERSION)
 #   --channel C    stable (the default) or canary, the newest release (or BLAZE_CHANNEL)
 #   --minimal      only the programs: no PATH line, completions or manual (or BLAZE_MINIMAL=1)
 #

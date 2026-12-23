@@ -218,13 +218,16 @@ pub const Key = struct {
 const Question = struct { term: T, args: T };
 /// Each question has one place, and the last one there stays.
 const Lately = struct {
+    const Of = struct { term: T, form: T };
     asked: [1 << 16]Question = @splat(.{ .term = .err, .args = .err }),
     answers: [1 << 16]T = undefined,
-    /// While reads are recorded.
+    closed: [1 << 16]Of = @splat(.{ .term = .err, .form = .err }),
+    /// What `answers` and `closed` were made from.
     from: [1 << 16]reads.Ref = undefined,
+    closed_from: [1 << 16]reads.Ref = undefined,
 
-    fn at(key: Question) u16 {
-        return @truncate((@import("../map.zig").Context(Question){}).hash(key));
+    fn at(key: anytype) u16 {
+        return @truncate((@import("../map.zig").Context(@TypeOf(key)){}).hash(key));
     }
 };
 const Narrow = struct { key: Key, in_const: bool };
@@ -242,7 +245,6 @@ const Origins = struct {
     demanded: reads.Origins(T) = .{},
     made: reads.Origins(T) = .{},
     hidden: reads.Origins(T) = .{},
-    represented: reads.Origins(T) = .{},
     quieted: reads.Origins(Def) = .{},
     /// Of `Bodies.fixed`, by the address of the questions.
     fixed: reads.Origins(usize) = .{},
@@ -263,7 +265,7 @@ const Pages = struct {
 
 pub const Queue = struct {
     const keeps: reads.Keeps = .{
-        .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "represented", "solve_cache", "validity" },
+        .recorded = &.{ "answers", "bodies", "called", "dispatch", "drops", "hidden", "ids", "lately", "layout", "made", "narrow", "pool", "proof_cache", "quieted", "records", "solve_cache", "validity" },
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
         .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "routines", "sections", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
@@ -310,9 +312,8 @@ pub const Queue = struct {
     hidden: IdMap(T, T) = .empty,
     type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
-    /// What `represent` answered for types without parameters, and lately for others: the instances with one
-    /// list of arguments ask the same again and again.
-    represented: IdMap(T, T) = .empty,
+    /// What `represent` answered lately. A program has more types than are worth a table: the instances with one list
+    /// of arguments ask the same again and again, and others seldom.
     lately: ?*Lately = null,
     /// Whether no panic leaves a function, whatever its arguments.
     quieted: IdMap(Def, bool) = .empty,
@@ -671,7 +672,7 @@ pub const Queue = struct {
         if (thread) return self.pool.threadLocal(d, t, try self.initial(body, t, depth, mutable), writes);
         const shape = try self.layout.get(t);
         try self.pool.begin(d, shape.size, shape.alignment, writes);
-        self.pool.images.items[@backingInt(self.pool.statics.get(d).?)].reserved = self.sections.reserved.get(d);
+        if (self.sections.reserved.get(d)) |room| try self.pool.rooms.put(self.a, self.pool.statics.get(d).?, room);
         try self.pool.end(d, self.initial(body, t, depth, mutable));
     }
 
@@ -733,27 +734,32 @@ pub const Queue = struct {
     /// The type a value has in code. A function item keeps the name the program gives it, wherever it
     /// stands, so that one type has one form. `demand` finds what runs under that name.
     pub fn represent(self: *Queue, term: T, args: T) anyerror!T {
-        if (!self.ts.flags(term).has_param) {
-            const r = self.q.reads;
-            if (self.represented.get(term)) |known| {
-                self.origins.represented.met(r, term);
-                return known;
-            }
-            if (r) |x| x.open();
-            defer self.origins.represented.close(r, term);
-            const t = try self.settled(try witness.represent(self.ts, try self.concrete(term, T.no_args)));
-            try self.represented.put(self.a, term, t);
-            return t;
-        }
         const lately = self.lately orelse lately: {
             const made = try self.a.create(Lately);
             made.* = .{};
             self.lately = made;
             break :lately made;
         };
+        const r = self.q.reads;
+        if (!self.ts.flags(term).has_param) {
+            const place = Lately.at(term);
+            const kept = &lately.closed[place];
+            if (kept.term == term and term != T.err) {
+                if (r) |x| x.touch(lately.closed_from[place]);
+                return kept.form;
+            }
+            if (r) |x| x.open();
+            const made = self.form(term);
+            const from = if (r) |x| x.close() else reads.Ref.faulty;
+            // Whoever asked depends on it, also when it failed.
+            if (r) |x| x.touch(from);
+            const t = try made;
+            kept.* = .{ .term = term, .form = t };
+            lately.closed_from[place] = from;
+            return t;
+        }
         const key: Question = .{ .term = term, .args = args };
         const at = Lately.at(key);
-        const r = self.q.reads;
         if (lately.asked[at].term == term and lately.asked[at].args == args) {
             if (r) |x| x.touch(lately.from[at]);
             return lately.answers[at];
@@ -764,8 +770,13 @@ pub const Queue = struct {
         const t = try self.represent(closed, T.no_args);
         lately.asked[at] = key;
         lately.answers[at] = t;
-        if (r != null) lately.from[at] = self.origins.represented.of(closed);
+        // The answer above went to its place last.
+        lately.from[at] = lately.closed_from[Lately.at(closed)];
         return t;
+    }
+
+    fn form(self: *Queue, closed: T) anyerror!T {
+        return self.settled(try witness.represent(self.ts, try self.concrete(closed, T.no_args)));
     }
 
     /// Follows the parts `witness.represent` follows.
@@ -1668,13 +1679,13 @@ pub const Queue = struct {
                 prices[count] = if (ready.len == 1 and self.jobs.items[i].work.linked == null and !std.meta.isError(prepared)) 0 else meter.lap();
                 prepared catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
-                    try coverage.spent.append(self.a, .{ .def = d, .instructions = prices[count] });
+                    try coverage.spend(self.a, d, prices[count]);
                     try coverage.failed(self, d, err);
                     continue;
                 };
                 if (self.jobs.items[i].work.linked != null) {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
-                    try coverage.spent.append(self.a, .{ .def = d, .instructions = prices[count] });
+                    try coverage.spend(self.a, d, prices[count]);
                     try coverage.done.append(self.a, d);
                     continue;
                 }
@@ -1695,7 +1706,7 @@ pub const Queue = struct {
             for (batch.ids, prices[0..count]) |idx, price| {
                 const job = self.jobs.items[idx];
                 if (coverage.digests) |all| try all.code.append(all.a, job.work.digest);
-                try coverage.spent.append(self.a, .{ .def = self.ts.get(job.key).fn_def.def, .instructions = price });
+                try coverage.spend(self.a, self.ts.get(job.key).fn_def.def, price);
                 if (job.work.failure) |err| {
                     const d = self.ts.get(self.jobs.items[job.how().bounds orelse idx].key).fn_def.def;
                     self.q.why = if (err == error.Reported) try self.refusal(job, arena.allocator()) else null;
@@ -1783,8 +1794,16 @@ pub const Coverage = struct {
     texts: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Gets the digest of each instance's code, in the order in which they are demanded, and then that of the data.
     digests: ?*Digests = null,
-    /// What each instance took, failed or not.
-    spent: std.ArrayList(struct { def: Def, instructions: u64 }) = .empty,
+    /// What the instances of each function took, failed or not.
+    spent: IdMap(Def, Spent) = .empty,
+
+    pub const Spent = struct { instructions: u64 = 0, instances: u32 = 0 };
+
+    fn spend(c: *Coverage, a: A, d: Def, instructions: u64) !void {
+        const slot = try c.spent.getOrPutValue(a, d, .{});
+        slot.value_ptr.instructions += instructions;
+        slot.value_ptr.instances += 1;
+    }
 
     /// `reason: blocked by STEP: ...`, the same pointer for the same text.
     pub fn text(c: *Coverage, a: A, f: Failure) ![]const u8 {

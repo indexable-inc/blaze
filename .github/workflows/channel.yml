@@ -1,6 +1,6 @@
 # Points a release channel at a version, after installing that version the way users do on a
 # clean machine of every system it was built for, and running a program with it.
-#   gh workflow run channel.yml -f channel=stable -f version=0.20261202.0
+#   gh workflow run channel.yml -f channel=stable -f version=0.20261222.0
 name: channel
 
 on:
@@ -10,7 +10,7 @@ on:
         type: choice
         options: [stable, canary]
       version:
-        description: A published version, such as 0.20261202.0
+        description: A published version, such as 0.20261222.0
         required: true
 
 permissions: {}

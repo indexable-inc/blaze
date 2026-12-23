@@ -30,7 +30,7 @@ pub fn evaluate(f: *eval.Frame, op: Op, dest: eval.Slot, args: []const g.Operand
     // Another constant made it, and there it stays.
     if (f.loaded.sources.get(p.id)) |id| {
         const image = f.loaded.pool.?.image(id);
-        if (image.function == null and image.vtable == null and !image.static) return;
+        if (image.is != .function and image.is != .vtable and !image.static) return;
     }
     try f.mem.unheap(p, size, alignment);
 }

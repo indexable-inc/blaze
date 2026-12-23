@@ -171,7 +171,7 @@ pub const Code = enum(u16) {
     endless_goal = 275,
     /// `*` leads from the type through more types than `recursion_limit` allows.
     endless_deref = 55,
-    /// A call gives a value whose size nobody knows.
+    /// A call gives, or takes, a value whose size nobody knows: `*x` for a `Box<dyn A>`.
     unsized_move = 161,
     projection_mismatch = 271,
     type_annotations_needed = 282,

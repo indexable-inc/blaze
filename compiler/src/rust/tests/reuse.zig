@@ -157,6 +157,13 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
         \\const I: u8 = H.a + 250;
         \\const J: u8 = has::<Two>();
         \\const K: u8 = has::<Two>() + 1;
+        \\trait Kind { type Of; }
+        \\struct Tag;
+        \\impl Kind for Tag { type Of = u8; }
+        \\const fn one<T: Kind>() -> u8 { let _x: T::Of; 1 }
+        \\const fn other<U, T: Kind>() -> u8 { let _x: T::Of; 2 }
+        \\const O: u8 = one::<Tag>();
+        \\const P: u8 = other::<u8, Tag>();
         \\static X: Link = Link { to: &Y, n: more(4) };
         \\static Y: Link = Link { to: &X, n: less(4) };
         \\
@@ -178,6 +185,8 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
         .{ "a: u8, b: u8", "b: u8, a: u8", "H I J K" },
         .{ "N: u8 = 2", "N: u8 = 254", "impl.N J K" },
         .{ "n: less(4)", "n: less(0)", "X Y" },
+        // Both name the same type, by different terms, so the second takes the form that the first made.
+        .{ "type Of = u8", "type Of = u16", "O P" },
     }) |case| {
         errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, constants, case[0]));
