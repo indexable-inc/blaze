@@ -71,3 +71,32 @@ propagate cancellation and drain siblings before leaving the scope. Refuse
 a split if speculative work can change cleanup, cancellation points, visible
 task identities, ready sets or seeded choices. Compare serial and split traces
 with reversed completion, failures on both sides and cancellation at each wait.
+
+## Asking today
+
+Set `mono.Product.order` before compiling. Explicit roots take function numbers
+in request order. The product arena owns the answer and its line map.
+
+```zig
+var query: mono.OrderQuery = .{
+    .function = 0, .file = "entry.rs", .left = 9, .right = 10,
+};
+var product: mono.Product = .{ .order = &query, .audit_caps = true };
+try rust.compile.single(a, source, null, &product);
+```
+
+Read `query.answer`. For each edge in `.ordered`, index `query.lines` with
+`before` and `after`. A value edge names a producer. A possible alias, row,
+capability or opaque call means the compiler keeps order conservatively.
+An independent pair is free of these edges in this trace only.
+
+The query traces one root-crate body before loop rewrites. Stored flow drops
+statement origins, so only terminators such as calls retain their source lines.
+A missing body, folded line or unavailable location returns `.missing_line`.
+A branch or join between lines returns `.control_flow`. More than 1024
+instructions in the interval returns `.limit`. Use `opt.whyOrdered` with an
+SSA module and its dense line map for generated functions.
+
+The optimizer uses the direct call proof shared with this query. Source rows
+and capability masks currently refine the explanation only. There is no
+automatic task split or new placement policy.
