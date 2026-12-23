@@ -2,13 +2,13 @@
 
 use blaze_runtime::io::{Io, Missing};
 
-/// The simulation offers no spawner: `crate::procs::Spawner::need` is `Missing { capability: "spawner" }`,
+/// The simulation offers no spawner: `crate::Spawner::need` is `Missing { capability: "spawner" }`,
 /// never a spawner that would start a real process from a simulated world. Prints
 /// "spawner: the simulation's is missing".
 #[test]
 fn the_simulation_has_no_spawner() {
     let io = Io::sim(7);
-    let missing = crate::procs::Spawner::need(&io).err().expect("no spawner in the simulation");
+    let missing = crate::Spawner::need(&io).err().expect("no spawner in the simulation");
     assert_eq!(missing, Missing { capability: "spawner" });
     std::println!("spawner: the simulation's is missing");
 }
@@ -51,7 +51,7 @@ fn host_run_error_displays_os_errno_when_present() {
     };
     let mut buf = StackBuf::new();
     write!(buf, "{without_os}").expect("fits");
-    assert_eq!(buf.as_str(), "blaze_entry::procs run child, Start: the host refused: starting it");
+    assert_eq!(buf.as_str(), "blaze_process run child, Start: the host refused: starting it");
 
     let with_os = RunError {
         step: RunStep::Start,
@@ -62,7 +62,7 @@ fn host_run_error_displays_os_errno_when_present() {
     write!(buf2, "{with_os}").expect("fits");
     let rendered = buf2.as_str();
     assert!(
-        rendered.starts_with("blaze_entry::procs run child, Start: the host refused: starting it: ") && rendered.contains("24"),
+        rendered.starts_with("blaze_process run child, Start: the host refused: starting it: ") && rendered.contains("24"),
         "expected OS errno in rendered error, got: {rendered}"
     );
 }

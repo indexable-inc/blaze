@@ -1,11 +1,11 @@
 //! The collector of `Spawner::output` on a scripted child (its sans-IO core: known answers, a
 //! refusal, a planted bug its oracle catches) and the spec's checks. The native driver needs a
-//! real child, which the simulation does not offer (`crate::procs::Spawner::need` is missing there).
+//! real child, which the simulation does not offer (`crate::Spawner::need` is missing there).
 
 use blaze_own::{HostPath, OsStr, RootedPath, planted::Planted};
 
 use super::{Collect, CollectPlant, Collector, Got, OutStream, OutputFault, OutputOpts, OutputSpec, Part, PartFault, Step};
-use crate::procs::{Exit, Input};
+use crate::{Exit, Input};
 
 /// A scripted child: the chunk sizes each stream has written (all already in its pipe), and
 /// how many looks pass before it has ended. A pipe closes once its chunks are read and the

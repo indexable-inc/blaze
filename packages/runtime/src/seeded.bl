@@ -1,0 +1,114 @@
+//! Run a program on simulated worlds with reproducible faults and restarts.
+
+use alloc::{format, string::String, string::ToString};
+use core::{fmt, panic::AssertUnwindSafe};
+
+use blaze_core::sim::{
+    Sim,
+    seeds::{self, Ended, Failed, Given, Name, Passed, Seeds, World},
+};
+
+use crate::{cx::Cx, io::Io, mem::TASK_FRAME, rt::catch_unwind, task::said};
+use crate::io::Exit;
+use crate::rt::BUDGET;
+
+/// How a test's program ended, by what it returned.
+pub trait Outcome {
+    /// `None` when all is well, else the error it gave up with, as it says itself.
+    fn gave_up(self) -> Option<String>;
+}
+
+impl Outcome for () {
+    fn gave_up(self) -> Option<String> {
+        None
+    }
+}
+
+impl<T, E: fmt::Display> Outcome for Result<T, E> {
+    fn gave_up(self) -> Option<String> {
+        // alloc: an error's message.
+        self.err().map(|error| error.to_string())
+    }
+}
+
+/// A simulated world and the program a test runs in it.
+struct Program<'p, P> {
+    io: Io,
+    program: &'p P,
+}
+
+impl<P, R> World for Program<'_, P>
+where
+    P: Fn(&Cx, Io) -> R,
+    R: Outcome,
+{
+    fn run(&mut self) -> Ended {
+        let cx = match self.io.cx(BUDGET, TASK_FRAME) {
+            Ok(cx) => cx,
+            // alloc: a failure's message.
+            Err(stopped) => return Ended::Panicked(format!("blaze_runtime::test: a start's root context: {stopped}")),
+        };
+        // clone: the program's own handle to its world, as `main` is handed one.
+        let io = self.io.clone();
+        let ran = catch_unwind(AssertUnwindSafe(|| (self.program)(&cx, io)));
+        drop(cx);
+        match ran {
+            Ok(outcome) => match outcome.gave_up() {
+                None => Ended::Well,
+                Some(error) => Ended::GaveUp(error),
+            },
+            Err(payload) => match payload.downcast::<Exit>() {
+                Ok(_) if self.with_sim(|sim| sim.is_off()) => Ended::PowerLost,
+                Ok(exit) => match exit.status {
+                    0 => Ended::Well,
+                    // alloc: an error's message.
+                    status => Ended::GaveUp(format!("the process exited with status {status}")),
+                },
+                Err(payload) => Ended::Panicked(said(&*payload)),
+            },
+        }
+    }
+
+    fn crash(&mut self) {
+        self.io.crash();
+    }
+
+    fn with_sim<T>(&mut self, f: impl FnOnce(&mut Sim) -> T) -> T {
+        match self.io.with_sim(f) {
+            Some(value) => value,
+            None => panic!("blaze_runtime::test requires a simulated world"),
+        }
+    }
+}
+
+/// The name the test harness lists a test by: its module's path without the crate's name,
+/// then its own.
+pub fn listed(module: &str, test: &str) -> String {
+    match module.split_once("::") {
+        // alloc: a failure's name of the test.
+        Some((_, path)) => format!("{path}::{test}"),
+        None => test.to_string(),
+    }
+}
+
+/// `program`, a library under test that itself takes a whole `Io` (a store over
+/// `OnDir { io, dir }`), under `seeds`, or under the seed or the count `given` in their place,
+/// as a value. `package` is the test's package and `module` and `test` its path
+/// (`module_path!()` and the function's name), for what a failure says and the line that
+/// replays it.
+pub fn seeded<P, R>(
+    package: &str,
+    module: &str,
+    test: &str,
+    seeds: Seeds,
+    given: Given,
+    program: P,
+) -> Result<Passed, Failed>
+where
+    P: Fn(&Cx, Io) -> R,
+    R: Outcome,
+{
+    let listed = listed(module, test);
+    let name = Name { package, test: &listed };
+    seeds::run(seeds, given, name, |seed| Program { io: Io::sim(seed), program: &program })
+}
