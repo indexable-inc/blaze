@@ -643,7 +643,7 @@ test "sroa gives up on a vector of which only half is known and leaves nothing b
         var f = try b.finish();
         defer f.deinit(a);
         try t.expect(try runSroa(a, &f));
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try t.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .load8));
         try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .load128));

@@ -243,6 +243,48 @@ test "a tag made from a tested pointer asks the test once" {
     try t.expect(std.mem.countScalar(ssa.Op, ops, .select) + std.mem.countScalar(ssa.Op, ops, .branch) <= 1);
 }
 
+test "`?` after a tested index asks the test once" {
+    const t = std.testing;
+    // `Some(self.keys.get(at)?)`: an option of a reference, then a result of it, then whether to go on. Without the word
+    // of the front end the pointer may be null, and then there are two questions.
+    for ([_]bool{ true, false }) |reference| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "try", &.{ .u64, .u64, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const back = try b.createBlock();
+        const on = try b.createBlock();
+        b.switchToBlock(entry);
+        const at = try b.param(1);
+        const len = try b.param(2);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        const address = try b.add(try b.param(0), try b.shl(at, try b.constU64(3)));
+        const place = if (reference) try b.know(address, .{ .nonzero = true }) else address;
+        const got = try b.select(.u64, try b.cmp(.cmp_ult, at, len), place, zero);
+        const some = try b.select(.u64, try b.cmp(.cmp_ule, len, at), got, one);
+        const kept = try b.select(.u64, some, got, zero);
+        const leaves = try b.select(.u64, try b.cmp(.cmp_eq, kept, zero), try b.add(kept, one), zero);
+        try b.branch(leaves, back, on);
+        b.switchToBlock(back);
+        try b.ret(zero);
+        b.switchToBlock(on);
+        try b.ret(try b.add(kept, one));
+        var f = try b.finish();
+        _ = try @import("../pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        var tests: usize = 0;
+        var choices: usize = 0;
+        for (f.insts.items(.op)) |op| {
+            tests += @intFromBool(op.isCompare());
+            choices += @intFromBool(op == .select or op == .branch);
+        }
+        if (reference) try t.expectEqual(1, tests);
+        try t.expectEqual(@as(usize, if (reference) 1 else 2), choices);
+    }
+}
+
 test "a pointer that is its own answer is not selected again, and one of two that may differ is" {
     const t = std.testing;
     // `NonNull::new(p).ok_or(..)?`: `p != 0 ? p : 0`, whichever way it is asked.
