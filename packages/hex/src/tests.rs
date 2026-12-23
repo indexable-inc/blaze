@@ -303,3 +303,25 @@ fn the_oracle_catches_swapped_nibbles() {
         Ok(())
     });
 }
+
+#[test]
+fn pair_validation_reports_the_first_invalid_byte_in_both_modes() {
+    for a in 0u8..=255 {
+        for b in 0u8..=255 {
+            for lower in [false, true] {
+                let digit = |x| match x {
+                    b'0'..=b'9' => Some(x - b'0'),
+                    b'a'..=b'f' => Some(x - b'a' + 10),
+                    b'A'..=b'F' if !lower => Some(x - b'A' + 10),
+                    _ => None,
+                };
+                let expected = match (digit(a), digit(b)) {
+                    (None, _) => Err(DecodeError::NotADigit { at: 0, byte: a }),
+                    (_, None) => Err(DecodeError::NotADigit { at: 1, byte: b }),
+                    (Some(hi), Some(lo)) => Ok([(hi << 4) | lo]),
+                };
+                assert_eq!(decode_array_with::<1>(lower, &[a, b]), expected);
+            }
+        }
+    }
+}
