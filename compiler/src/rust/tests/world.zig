@@ -20,6 +20,7 @@ fn read(_: std.mem.Allocator, file: S) !S {
 const Run = struct {
     text: S,
     named_edits: usize,
+    copies: S,
     left: []align(16) const u8,
     /// Bodies' heads, bodies and functions that were read.
     made: [3]usize,
@@ -59,7 +60,11 @@ const Run = struct {
         for (w.facts) |fact| if (fact.name == .named_arguments) {
             if (try w.nameArguments(mem, fact.owner)) |fix| named_edits += fix.edits.len;
         };
-        return .{ .text = to.written(), .named_edits = named_edits, .left = left, .made = w.made orelse @splat(0) };
+        var copies: world.Copies = .{};
+        try copies.collect(mem, "entry", &w);
+        var groups: std.Io.Writer.Allocating = .init(a);
+        try copies.write(&groups.writer);
+        return .{ .text = to.written(), .named_edits = named_edits, .copies = groups.written(), .left = left, .made = w.made orelse @splat(0) };
     }
 };
 
@@ -1060,4 +1065,14 @@ test "rust.world naming parameters edits every call or none" {
     const src = header ++ "fn point(x:i32,y:i32){} fn run(){point(1,2);point(3,4);}";
     try std.testing.expectEqual(4, (try Run.inEdition(a, src, null, .blaze)).named_edits);
     try std.testing.expectEqual(0, (try Run.inEdition(a, src ++ "fn other(){let f = point;}", null, .blaze)).named_edits);
+}
+
+test "rust.world duplicate candidates ignore labels and docs but keep constants" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const run = try Run.of(arena.allocator(), header ++
+        "fn left() -> i32 { 3 }\n/// Another label\nfn right() -> i32 { 3 }\nfn different() -> i32 { 4 }", null);
+    try std.testing.expect(std.mem.indexOf(u8, run.copies, "crate::left") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run.copies, "crate::right") != null);
+    try std.testing.expect(std.mem.indexOf(u8, run.copies, "crate::different") == null);
 }

@@ -402,7 +402,7 @@ fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []cons
         return status;
     }
     if (eq(cmd, "world")) {
-        const o = try commands.WorldOptions.parse(a, args) orelse return usageError(stderr, "usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached]]", .{});
+        const o = try commands.WorldOptions.parse(a, args) orelse return usageError(stderr, "usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached] | --duplicates]", .{});
         return commands.world(io, o, stdout, stderr);
     }
     if (eq(cmd, "test")) {

@@ -74,3 +74,10 @@ Count an artifact hit separately from function hits. Exercise private and
 public renames (50 callers), binder rename, file and package moves, plain
 comment and leading blank line. Expected native misses are zero when all
 observed inputs agree.
+
+`blaze world . --duplicates` lists candidate groups across workspace roots,
+one JSON array of package and item pairs per line. The query compares head
+and body tokens and used names, skipping declaration labels and doc comments.
+It excludes generated items without source, modules, imports and bodyless
+functions. Local spelling still matters. Matching rows can differ in inferred
+types or context. Check the command status for incomplete coverage.

@@ -18,6 +18,34 @@ const S = []const u8;
 
 pub const version = 1;
 
+/// Index all selected crates together, in world order. A match is evidence
+/// for review, never permission to merge two declarations.
+pub const Copies = struct {
+    const Item = struct { package: S, id: S };
+    groups: std.AutoArrayHashMapUnmanaged(digest.Pair, std.ArrayList(Item)) = .empty,
+
+    pub fn collect(c: *Copies, a: A, package: S, w: *const World) !void {
+        for (w.used, 0..) |used, i| {
+            const key = digest.content(w.outline, @intCast(i), used) orelse continue;
+            const slot = try c.groups.getOrPut(a, key);
+            if (!slot.found_existing) slot.value_ptr.* = .empty;
+            try slot.value_ptr.append(a, .{ .package = package, .id = w.outline.definitions[i].id });
+        }
+    }
+
+    pub fn write(c: *const Copies, to: *Writer) !void {
+        for (c.groups.values()) |group| {
+            if (group.items.len < 2) continue;
+            try to.writeByte('[');
+            for (group.items, 0..) |item, i| {
+                if (i != 0) try to.writeByte(',');
+                try list(to, &.{ item.package, item.id });
+            }
+            try to.writeAll("]\n");
+        }
+    }
+};
+
 /// `program` is the name of one, `tests` of the one that runs those of this crate.
 pub const Header = struct { name: S, version: S, edition: S, target: S, program: ?S = null, tests: ?S = null };
 
