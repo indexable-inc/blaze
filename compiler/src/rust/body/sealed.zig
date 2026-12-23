@@ -11,7 +11,7 @@ pub const Use = enum { read, value, write };
 pub fn outside(c: anytype, owner: Def) !bool {
     if (owner.crate != c.b.owner.crate) return true;
     const scope = c.q.parent(owner) orelse return error.FieldVisibility;
-    return !try @import("visibility.zig").within(c.q, scope, c.b.owner);
+    return !try @import("../names/defs.zig").within(c.q, scope, c.b.owner);
 }
 
 pub fn blaze(c: anytype) bool {
