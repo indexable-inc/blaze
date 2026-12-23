@@ -1310,7 +1310,7 @@ test "rust.world claims name the premise and leave each unsafe site open" {
         \\#[blaze::ensures(|out| *out > x)]
         \\fn next(x: u32) -> u32 { x + 1 }
         \\fn same(x: u32) -> u32 { x }
-        \\unsafe fn raw() -> i32 { unsafe { 1 } }
+        \\unsafe(contract) fn raw() -> i32 { unsafe(contract) { 1 } }
         \\fn run() -> i32 { 0 }
     , .blaze2027);
     const t = std.testing;

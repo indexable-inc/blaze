@@ -717,6 +717,8 @@ test "rust.code x86 archive refuses overflow before writing any byte of a field"
 
 test "rust.calls labels check a function and a method without changing the receiver or order" {
     try expectSourceIn(.blaze2027,
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[lang="panic_const_add_overflow"] fn overflow() -> ! { loop {} }
         \\type Score(value: i32)
         \\impl Score { fn add(self, r#for: i32) -> i32 { self.value + r#for } }
         \\fn points(base: i32, bonus: i32) -> i32 { base + bonus }
@@ -851,8 +853,20 @@ test "rust.ext_named evaluate arguments in source order and fill omitted paramet
     , 4);
 }
 
-test "rust.ext_named macros build products and choices in Blaze 2027" {
-    try expectSourceIn(.blaze2027,
+test "rust.ext_named products and choices run in Blaze 2027, and no macro builds them" {
+    const declared = "pub type Number(pub value: i32) pub type State { Empty | Full(Number) }";
+    const uses =
+        \\fn f() -> i32 {
+        \\    match State::Full(Number(value: 37)) {
+        \\        State::Empty => 0,
+        \\        State::Full(n) => n.value,
+        \\    }
+        \\}
+    ;
+    try expectSourceIn(.blaze2027, declared ++ uses, 37);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const made =
         \\macro_rules! make {
         \\    ($p:ident, $e:ident, $t:ty) => {
         \\        pub type $p(pub value: $t)
@@ -860,13 +874,11 @@ test "rust.ext_named macros build products and choices in Blaze 2027" {
         \\    }
         \\}
         \\make!(Number, State, i32);
-        \\fn f() -> i32 {
-        \\    match State::Full(Number(value: 37)) {
-        \\        State::Empty => 0,
-        \\        State::Full(n) => n.value,
-        \\    }
-        \\}
-    , 37);
+    ;
+    var product: mono.Product = .{};
+    const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
+    try std.testing.expectError(error.NameFault, compile.singleEdition(arena.allocator(), items ++ made ++ uses ++ main, null, &product, .blaze2027));
+    try std.testing.expectEqualStrings("compile_error", product.fault.?);
 }
 
 test "rust.mono overlapping task loans carry no atomic reference count" {

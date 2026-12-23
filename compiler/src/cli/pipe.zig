@@ -198,7 +198,7 @@ test "session compiles one entry twice and exports the first image after the sec
     defer arena.deinit();
     const a = arena.allocator();
     try tmp.dir.createDirPath(t.io, "src");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "project.bl", .data = "Project { name: \"example\" }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "project.bl", .data = "name: \"example\"" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() {}" });
     var hash: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash("pub fn start() {}", &hash, .{});

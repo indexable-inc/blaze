@@ -303,10 +303,10 @@ test "rust.ownership stored closure, trait object and callback" {
         \\}
     ;
     runPair(&rows, .{ .expected = 37, .blaze = stored, .ordinary = stored });
-    // Nobody can name the callee, so `blaze-2026.11` asks for every effect to be written.
+    // A call through an object is `given`, which `blaze-2026.11` asks to be written. Who made the object answers for the rest, here nothing.
     inline for (.{
         .{ rust.ids.Edition.blaze2027, "self", "dyn Shape", "x", "" },
-        .{ rust.ids.Edition.blaze, "&self", "&dyn Shape", "&x", " / {panic, alloc, block, diverge, io, suspend, positions, unbounded, state}" },
+        .{ rust.ids.Edition.blaze, "&self", "&dyn Shape", "&x", " / {given}" },
         .{ rust.ids.Edition.rust2024, "&self", "&dyn Shape", "&x", "" },
     }) |x| rows.check(inEdition(base ++ coercions, imports ++
         "trait Shape { fn size(" ++ x[1] ++ ") -> i32; } struct Square(i32); impl Shape for Square { fn size(" ++ x[1] ++ ") -> i32 { self.0 } } " ++
