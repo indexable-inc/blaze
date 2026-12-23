@@ -269,8 +269,15 @@ pub struct Plan<'a> {
 }
 
 pub struct Written {
-    summary: Summary,
-    overlaps: usize,
+    pub summary: Summary,
+    pub overlaps: usize,
+}
+
+pub struct Preview<'a> {
+    pub edit: &'a Edit<RealDisk>,
+    pub left: &'a [Row<'a>],
+    pub overlaps: usize,
+    pub next: Option<&'a str>,
 }
 
 impl Render for Written {
@@ -288,6 +295,9 @@ fn show_overlaps(n: usize, out: &mut dyn Write) -> Result<(), Error> {
 }
 
 impl Plan<'_> {
+    pub fn preview(self) -> Preview<'_> {
+        Preview { edit: &self.edit, left: &self.left, overlaps: self.overlaps, next: self.next }
+    }
     pub fn write(move self) -> Result<Written, Error> {
         if let Some(first) = move self.next {
             return Err(Error::other(String::from("fix adds an error: ") + first));
