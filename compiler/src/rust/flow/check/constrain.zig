@@ -1984,10 +1984,10 @@ pub fn Constraints(comptime Q: type) type {
         }
         /// The source gives the place this type.
         fn ascribe(s: *S, p: g.Place, t: T, w: Way) !void {
-            const wanted = try s.declared(t, .fresh);
             // The caller of a closure owes that what goes in is well formed, so here it only has to be possible:
             // `&'a &'b u8` asks nothing, a bound by `'static` does.
             const param = p.path.len == 0 and @backingInt(p.local) != 0 and @backingInt(p.local) <= s.b.args;
+            const wanted = try if (param) s.declared(t, .fresh) else s.said(t);
             try if (param) s.allows(wanted) else s.formed(wanted, 0);
             try s.relate(try s.place(p), wanted, w, 0);
         }
@@ -2072,7 +2072,7 @@ pub fn Constraints(comptime Q: type) type {
         /// The arguments of `def` have the lifetimes that the source gives them, in types that are well formed.
         fn follow(s: *S, r: g.WrittenRange, def: Def, args: T) !void {
             for (s.b.written[r.start..][0..r.len]) |w| {
-                const wanted = try s.declared(w.ty, .fresh);
+                const wanted = try if (w.is == .signature) s.declared(w.ty, .fresh) else s.said(w.ty);
                 // A closure takes its signature to be well formed, and nothing asks the body around it.
                 if (w.is != .signature) try s.formed(wanted, 0);
                 switch (w.is) {
@@ -2746,15 +2746,34 @@ pub fn Constraints(comptime Q: type) type {
             for (try s.all(t)) |p| try s.both(p.node, try s.universal());
         }
         fn declared(s: *S, t: T, erased: Erased) !T {
-            var inner = try fold.open(s.ts, try fold.subst(s.ts, t, s.generic), s.late);
-            // What the body left out in more than one place.
-            if (s.ts.flags(inner).outer != 0) {
-                const left = try s.a.alloc(Arg, try @import("../../types/holes.zig").count(s.ts, inner));
-                for (left) |*arg| arg.* = .of(.region, try s.fresh());
-                inner = try fold.open(s.ts, inner, try s.ts.list(left));
-            }
-            return s.land(inner, erased);
+            return s.land(try s.unbound(t), erased);
         }
+        fn unbound(s: *S, t: T) !T {
+            const inner = try fold.open(s.ts, try fold.subst(s.ts, t, s.generic), s.late);
+            if (s.ts.flags(inner).outer == 0) return inner;
+            // What the body left out in more than one place.
+            const left = try s.a.alloc(Arg, try @import("../../types/holes.zig").count(s.ts, inner));
+            for (left) |*arg| arg.* = .of(.region, try s.fresh());
+            return fold.open(s.ts, inner, try s.ts.list(left));
+        }
+        /// As `declared`, for a type that the body writes. What a projection is made of has to be well formed too, and
+        /// its value does not show it.
+        fn said(s: *S, t: T) !T {
+            const inner = try s.unbound(t);
+            var w: Projected = .{ .s = s };
+            _ = try w.visit(inner);
+            return s.land(inner, .fresh);
+        }
+        const Projected = struct {
+            s: *S,
+            pub fn visit(w: *Projected, t: T) anyerror!T {
+                const s = w.s;
+                if (!s.ts.flags(t).has_alias) return t;
+                const k = s.ts.get(t);
+                if (k == .alias and k.alias.kind == .projection and s.ts.flags(t).outer == 0) try s.formed(try s.land(k.alias.args, .fresh), 0);
+                return fold.mapChildren(s.ts, t, w);
+            }
+        };
 
         /// New nodes for the locals and borrows of `b`.
         fn enter(s: *S) !void {
