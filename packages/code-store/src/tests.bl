@@ -291,3 +291,13 @@ fn inverse_keeps_unrelated_edits_and_checkpoint_expires_only_its_hold() {
         Ok(())
     }).unwrap();
 }
+
+#[test]
+fn history_length_does_not_add_index_reads() {
+    let fixed = core::num::NonZeroU64::new(64).unwrap();
+    for (changes, pages) in [(100, 8), (10_000, 15), (1_000_000, 21)] {
+        let growing = core::num::NonZeroU64::new(changes).unwrap();
+        assert_eq!(super::measure::simulate(changes, fixed).index_pages, 7);
+        assert_eq!(super::measure::simulate(changes, growing).index_pages, pages);
+    }
+}

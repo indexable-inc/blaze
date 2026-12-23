@@ -113,3 +113,22 @@ pub fn run(
         stored_bytes, open, branch, transactions, elapsed,
     })
 }
+
+/// Model sequential identities, wrapping at capacity. For the lookup of
+/// identity zero, just the left spine matters. A new high bit creates
+/// exactly one new split above it. Rewrites reuse the same split points.
+/// Counts exclude decoding the row and its numeric fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reads {
+    pub changes: u64,
+    pub index_pages: u32,
+}
+
+pub fn simulate(changes: u64, capacity: core::num::NonZeroU64) -> Reads {
+    let mut pages = 0u32;
+    for step in 0..changes {
+        if step >= capacity.get() { break; }
+        if step == 0 || step.is_power_of_two() { pages += 1; }
+    }
+    Reads { changes, index_pages: pages }
+}
