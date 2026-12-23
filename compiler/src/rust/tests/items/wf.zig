@@ -28,6 +28,26 @@ test "rust.items a trait whose bound on an associated type needs the trait itsel
 }
 
 // Every row was run through rustc.
+test "rust.items an alias that has no last value is refused" {
+    const more = " trait O{type X;} struct W<T>(T); trait T<X>{} trait P<'a>{type A;} trait Q{type O;} ";
+    inline for (.{
+        .{ "fn f<Y>() where Y:O<X=<Y as M>::Y>+M<Y=<Y as O>::X>{} trait M{type Y;}", "E0275" },
+        .{ "fn f<Y>() where Y:O<X=<Y as O>::X>{}", "E0275" },
+        .{ "fn f<Y>() where Y:O<X=W<<Y as O>::X>>{}", "E0275" },
+        .{ "struct S<Y>(Y) where Y:O<X=W<<Y as O>::X>>;", "E0275" },
+        .{ "impl<Y> A for W<Y> where Y:O<X=W<<Y as O>::X>>{}", "E0275" },
+        .{ "trait R<Y> where Y:O<X=W<<Y as O>::X>>{}", "E0275" },
+        // The type is the same one again, one function deeper.
+        .{ "fn f<X>() where X:for<'a> P<'a,A=for<'b> fn(<X as P<'b>>::A)>,():T<<X as P<'static>>::A>{}", "E0275" },
+        .{ "fn f<X>() where X:for<'a> P<'a,A=for<'b> fn(<X as P<'b>>::A)>{}", null },
+        .{ "fn f<Y>() where Y:O<X=W<<Y as B>::X>>+B<X=u8>,():T<<Y as O>::X>{}", null },
+        .{ "fn f<Y:O>() where ():T<<Y as O>::X>{}", null },
+        .{ "impl<Y:N> N for W<Y>{type N=<W<Y::N> as N>::N;} trait N{type N:N;}", "E0275" },
+        .{ "impl<Y:N> N for W<Y>{type N=W<Y::N>;} trait N{type N:N;}", null },
+    }) |row| try table(&.{.{ row[0] ++ more, row[1] }});
+}
+
+// Every row was run through rustc.
 test "rust.items a lifetime of a binder that its result names is one that its inputs decide" {
     const more = " #[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} #[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} trait N<Y>{type O;} struct V<T>(T); impl<T,Y> N<Y> for V<T>{type O=u8;}" ++
         " type Ty<'a>=impl Sized; #[define_opaque(Ty)] fn de<'a>(s:&'a u8)->Ty<'a>{s} ";
@@ -892,6 +912,74 @@ test "rust.items whether an impl gives an item cannot depend on that item" {
         .{ "impl<T> Gr for St<T>{type A=u8;} impl<T> St<T> where <Self as Gr>::A:Bn{}", null },
         .{ "trait Mt{type A; fn f() where Self::A:Bn;} impl<T> Mt for St<T>{type A=u8; fn f() where Self::A:Bn{}}", null },
         .{ "impl<T:Gr> Gr for St<T> where Self::A:Bn{type A=T::A;}", "E0275" },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+// Every row was run through the pinned rustc.
+test "rust.items a binder that binds nothing in a lifetime bound changes nothing" {
+    const pre = " trait Gq<'a>{} trait Bs:'static{} trait Mb{type B:Bs;} struct Rw<D>(D); ";
+    inline for (.{
+        .{ "impl<D> Bs for Rw<D> where for<'a> D:Gq<'a>+'static{} impl<D> Mb for Rw<D> where for<'a> D:Gq<'a>+'static{type B=Self;}", null },
+        .{ "impl<D> Bs for Rw<D> where for<'a> D:Gq<'a>+'static{} impl<D> Mb for Rw<D> where for<'a> D:Gq<'a>{type B=Self;}", "E0310" },
+        .{ "impl<D> Bs for Rw<D> where for<'a> D:Gq<'a>+'static{} impl<D:'static> Mb for Rw<D> where for<'a> D:Gq<'a>{type B=Self;}", null },
+        .{ "impl<D> Bs for Rw<D> where for<'a> D:Gq<'a>+'a,D:'static{} impl<D> Mb for Rw<D> where for<'a> D:Gq<'a>+'a{type B=Self;}", null },
+        .{ "impl<D> Bs for Rw<D> where for<'a> D:Gq<'a>+'a,D:'static{} impl<D> Mb for Rw<D> where for<'a> D:Gq<'a>{type B=Self;}", "E0310" },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+// Every row was run through the pinned rustc, which says E0309 where this says E0276.
+test "rust.items a method may ask what its written signature needs, and a binder makes a false clause idle" {
+    const pre = " struct Hsx<T,S>(T,S); trait Nox{} trait Itx{type O;} fn need<'n,X:'n>(){} trait Gtx{type I<'a> where Self:'a;} trait Sqx<T>{type I<'a> where Self:'a; fn k<'c>(&'c self)->Self::I<'c>; fn m<'b>(i:Self::I<'b>);} ";
+    inline for (.{
+        .{ "trait Sqy<'p,T>{type I<'a> where Self:'a; fn k<'c>(&'c self)->Self::I<'c>; fn m<'b>(i:Self::I<'b>) where 'p:'b;} impl<'p,T,S> Sqy<'p,T> for Hsx<T,S>{type I<'a>=&'a T where Self:'a; fn k<'c>(&'c self)->Self::I<'c>{loop{}} fn m<'b>(i:Self::I<'b>) where 'p:'b,S:'b{loop{}}}", null },
+        .{ "trait Sqy<'p,T>{type I<'a> where Self:'a; fn k<'c>(&'c self)->Self::I<'c>; fn m<'b>(i:Self::I<'b>) where 'p:'b;} impl<'p,T,S> Sqy<'p,T> for Hsx<T,S>{type I<'a>=&'a T where Self:'a; fn k<'c>(&'c self)->Self::I<'c>{loop{}} fn m<'b>(i:Self::I<'b>) where 'p:'b,S:'p{loop{}}}", "E0276" },
+        .{ "impl Nox for Hsx<u8,u8> where for<'a> [()]:Nox{}", null },
+        .{ "impl Nox for Hsx<u8,u8> where [()]:Nox{}", "E0277" },
+        .{ "fn f() where for<'a> u8:Itx<O=u8>{}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+// Every row was run through the pinned rustc.
+test "rust.items the clauses on an associated type's own parameters are asked of whoever gives them" {
+    try table(&.{
+        .{ "trait Up{} trait Of<T>:Up{} trait Has{type W<CM:Of<Self>>;}", null },
+        .{ "trait Of<T>{} trait Has{type W:Of<Self>;}", "E0277" },
+        .{ "trait Of<T>{} trait Has{fn f<CM:Of<Self>>();}", "E0277" },
+        .{ "trait Of<T>{} trait Has{type W<'a,CM:Of<&'a Self>>;}", null },
+        .{ "trait Of<T>{} trait Has{type W<'a>:Of<&'a Self>;}", "E0309" },
+        .{ "trait Of<T>{} trait Has{type W where str:Of<str>;}", "E0277" },
+        .{ "trait Of<T>{} trait Has{type W<CM:Of<str>>;} impl Has for u8{type W<CM:Of<str>>=u8;}", null },
+    });
+}
+
+// Every row was run through the pinned rustc.
+test "rust.items two impls are apart if a nested goal refutes one" {
+    try table(&.{
+        .{ "struct Optx<T>(T); struct Std; struct It; trait I{type K; type J:I;} struct M<T>(T); impl<T> I for M<T>{type K=It; type J=Self;} impl<T> I for Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut &mut Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut T where T:I<K=It>{type K=It; type J=Self;}", null },
+        .{ "struct Optx<T>(T); struct Std; struct It; trait I{type K; type J:I;} struct M<T>(T); impl<T> I for M<T>{type K=It; type J=Self;} impl<T> I for Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut T where T:I<K=It>{type K=It; type J=Self;}", null },
+        .{ "struct Optx<T>(T); struct Std; struct It; trait I{type K; type J:I;} struct M<T>(T); impl<T> I for M<T>{type K=It; type J=Self;} impl<T> I for Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut &mut M<T>{type K=Std; type J=M<T>;} impl<T> I for &mut T where T:I<K=It>{type K=It; type J=Self;}", "E0119" },
+        .{ "struct Optx<T>(T); struct Std; struct It; trait I{type K; type J:I;} struct M<T>(T); impl<T> I for M<T>{type K=It; type J=Self;} impl<T> I for Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut &mut Optx<T>{type K=Std; type J=M<T>;} impl<T> I for &mut T where T:I<K=Std>{type K=It; type J=Self;}", "E0119" },
+    });
+}
+
+// Every row was run through the pinned rustc.
+test "rust.items an impl repeats the lifetime clauses of an associated type" {
+    const pre = " struct Cu<'t>(&'t u8); struct Db<'d>(&'d u8); struct Ow<T>(T); trait Pl<'t>{} impl<'t> Pl<'t> for Cu<'t>{} impl<'t> Pl<'t> for u8{} trait Mk{} impl Mk for u8{} trait Ls{type X;} impl Ls for u8{type X=u8;} trait Gn{type C<'t> where Self:'t;} trait Gm{type C<'t>:Mk where Self:'t;} trait Gp{type C<'t>:Pl<'t> where Self:'t;} trait Gz{type C<'t>:Ls<X=u8> where Self:'t;} trait Go{type C<'t>:'t where Self:'t;} trait Gd<'d>{type C<'t>:Mk where 'd:'t;} trait Gt{type C<T>:Mk where T:Mk;} trait Gs{type C<'t> where Self:'t; fn g<'t>(&'t self)->Self::C<'t>;} trait Gy{type C<'t>:?Sized where Self:'t;} ";
+    inline for (.{
+        .{ "impl<'s> Gn for &'s u8{type C<'t>=u8;}", "E0477" },
+        .{ "impl<'s> Gm for &'s u8{type C<'t>=u8;}", "E0477" },
+        .{ "impl<'s> Gm for &'s u8{type C<'t>=u8 where Self:'t;}", null },
+        .{ "impl<'s> Gm for &'s u8{type C<'t>=u8 where 's:'t;}", null },
+        .{ "impl<'s> Gp for &'s u8{type C<'t>=Cu<'t>;}", "E0477" },
+        .{ "impl<'s> Gd<'s> for u8{type C<'t>=u8;}", "E0478" },
+        .{ "impl<'s> Gd<'s> for u8{type C<'t>=u8 where 's:'t;}", null },
+        .{ "impl Gm for u8{type C<'t>=u8;}", null },
+        .{ "impl<T> Gm for Ow<T>{type C<'t>=u8;}", "E0309" },
+        .{ "impl<T> Gm for Ow<T>{type C<'t>=u8 where T:'t;}", null },
+        .{ "impl<T:'static> Gm for Ow<T>{type C<'t>=u8;}", null },
+        .{ "impl<T:Ls> Gm for (T,T::X){type C<'t>=u8 where Self:'t;}", null },
+        .{ "impl<T:Ls> Gm for (T,T::X){type C<'t>=u8 where T:'t,T::X:'t;}", null },
+        .{ "trait Hd{type C<'t>=u8 where Self:'t;} impl<'s> Hd for &'s u8{}", null },
     }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
 }
 

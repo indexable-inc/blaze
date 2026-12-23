@@ -72,6 +72,7 @@ fn settle(w: *Walk) anyerror!void {
             try @import("builtin/harness.zig").main(c, w);
             continue;
         }
+        if (c.splice != null) return error.NotSpliced;
         try w.batch();
     }
     for (w.guarded.items) |slot| if (slot) |g| try g.gate.reject(c, g.place);

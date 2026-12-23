@@ -40,4 +40,22 @@ pub const Request = struct { dep: usize, features: []const S };
 pub const Expansion = struct { features: []const S, requests: []const Request };
 pub const Node = struct { pkg: Package, host: bool, root: bool, features: []const S, edges: []const Edge, checks: @import("profile.zig").Checks = .{} };
 pub const Edge = struct { dep: usize, node: usize };
-pub const Options = struct { use_lock: bool = true, host: S = "aarch64-apple-darwin", target: S = "aarch64-apple-darwin", testing: bool = false, features: []const S = &.{}, default_features: bool = true, profile: @import("cfg.zig").Profile = .dev };
+pub const Options = struct {
+    use_lock: bool = true,
+    host: S = "aarch64-apple-darwin",
+    target: S = "aarch64-apple-darwin",
+    testing: bool = false,
+    features: []const S = &.{},
+    all_features: bool = false,
+    default_features: bool = true,
+    profile: @import("cfg.zig").Profile = .dev,
+
+    /// For the packages of Rust's library, which has none of the features that a user names.
+    pub fn library(o: Options) Options {
+        var x = o;
+        x.features = &.{};
+        x.all_features = false;
+        x.default_features = true;
+        return x;
+    }
+};

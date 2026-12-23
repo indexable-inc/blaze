@@ -442,6 +442,21 @@ const Builder = struct {
     }
 };
 
+/// Whether it surely owes nothing. The graph has tuples that the source does not, such as what checked arithmetic gives, and
+/// whether another body has the same one says nothing about this one.
+fn free(ts: ty.Types, h: *const holding.Holding, build: Build, t: Ty) bool {
+    if (build.behavior.get(t) == .copy) return true;
+    if (h.ids.contains(t)) return h.find(t) == null;
+    return switch (ts.get(t)) {
+        .tuple => |x| for (ts.items(x.elems)) |elem| {
+            if (!free(ts, h, build, elem.term())) break false;
+        } else true,
+        .array => |x| free(ts, h, build, x.elem),
+        .adt => false,
+        else => true,
+    };
+}
+
 pub fn plan(a: A, ts: ty.Types, b: *const g.Body, build: Build) !Plan {
     const facts = build.linear;
     const h = facts.types orelse return .{ .destructors = build.destructors };
@@ -449,10 +464,7 @@ pub fn plan(a: A, ts: ty.Types, b: *const g.Body, build: Build) !Plan {
     var s: Builder = .{ .a = a, .b = b, .h = h, .roots = roots };
     for (b.locals, roots, 0..) |local, *root, i| {
         root.* = none;
-        if (h.ids.get(local.ty) == null) switch (ts.tag(local.ty)) {
-            .adt, .tuple, .array => if (build.behavior.get(local.ty) != .copy) return error.GapLinearType,
-            else => {},
-        };
+        if (h.ids.get(local.ty) == null and !free(ts, h, build, local.ty)) return error.GapLinearType;
         if (i == 0) continue;
         const t = h.find(local.ty) orelse continue;
         root.* = @intCast(s.nodes.items.len);

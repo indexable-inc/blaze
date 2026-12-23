@@ -464,14 +464,14 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         for (e.added) |d| own += @intFromBool(hasBody(db.crates[d.crate], d, db.crates[d.crate].column(d, .kind)));
         for (e.gone) |d| own -= @intFromBool(hasBody(db.crates[d.crate], d, db.crates[d.crate].column(d, .kind)));
         total = known + own;
-    } else if (all.items.len == 0) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean };
+    } else if (all.items.len == 0 and (past == null or past.?.also == null)) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean };
     const refused = try a.alloc(std.atomic.Value(bool), db.crates.len);
     @memset(refused, .init(false));
-    // What is missing in a crate that is not open could be the reason for anything, and linear types ask in an order of
-    // their own.
-    const keeping = past != null and !db.obligations and for (states) |state| {
+    // What is missing in a crate that is not open could be the reason for anything.
+    const all_open = for (states) |state| {
         if (!state.open) break false;
     } else true;
+    const keeping = past != null and (all_open or past.?.also != null);
     db.replays = keeping or edit != null;
     defer db.replays = false;
     const lanes = try a.alloc(Lane, team.size());
@@ -509,7 +509,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     const indexed = db.indexed and lanes[0].q.faults.items.len == 0;
     const workers = try a.alloc(*Database.Worker, lanes.len);
     for (workers, lanes) |*w, *l| w.* = &l.q;
-    var kept: ?reuse.Reuse = if (keeping and indexed) try .start(a, backing, db, past.?, team) else null;
+    var kept: ?reuse.Reuse = if (keeping and indexed and all_open) try .start(a, backing, db, past.?, team) else null;
     if (kept) |*k| {
         try k.verify(workers, team);
         past.?.facts = k.facts;
@@ -561,6 +561,24 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             start = end;
         }
     }
+    if (past) |p| if (p.also) |also| {
+        const heard = try a.alloc(usize, lanes.len);
+        for (heard, lanes) |*n, *l| n.* = l.q.faults.items.len;
+        if (kept == null) {
+            lanes[0].q.buildWholeIndex() catch |err| if (err == error.OutOfMemory) return err;
+            if (keeping) {
+                kept = try .start(a, backing, db, p, team);
+                // Each question of the check was asked again.
+                kept.?.old.units = &.{};
+                try kept.?.verify(workers, team);
+                p.facts = kept.?.facts;
+                p.world = kept.?.key;
+            }
+        }
+        try also.run(also.of, db, if (kept) |*k| .{ .reuse = k, .reads = &lanes[0].reads } else null);
+        // The check says nothing about what another one asked.
+        for (heard, lanes) |n, *l| l.q.faults.shrinkRetainingCapacity(n);
+    };
     if (kept) |*k| {
         const all_reads = try a.alloc(*const reads.Reads, lanes.len);
         for (all_reads, lanes) |*to, *l| {
@@ -570,6 +588,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         }
         past.?.left = try k.save(a, all_reads, workers, team);
         past.?.bodies = shared.defs;
+        past.?.lanes = all_reads;
         past.?.counts.compared = k.compared;
     }
     // A body that two lanes read gives its reason to both.

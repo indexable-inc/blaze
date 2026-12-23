@@ -463,7 +463,6 @@ pub const Gap = error{
     UnsupportedProbeLintLevel,
     UnsupportedProbeTarget,
     UnsupportedProfilePackage,
-    UnsupportedRegistry,
     UnsupportedResolver,
     UnsupportedSupertrait,
     UnsupportedTargetPredicate,

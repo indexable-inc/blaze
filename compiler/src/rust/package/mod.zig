@@ -47,7 +47,7 @@ pub const Cache = struct {
     missing: std.StringHashMapUnmanaged(void) = .empty,
     last_missing: ?S = null,
     together: ?*const m.Together = null,
-    /// What `error.VersionConflict` is about.
+    /// What `error.VersionConflict` or `error.UnknownFeature` is about.
     clash: S = "",
     sources: std.StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
@@ -289,6 +289,9 @@ test "rust.package backtrack a compatible selection and split build features" {
     var clash: S = "";
     try t.expectError(error.VersionConflict, resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .clash = &clash }));
     try t.expectEqualStrings("parent 0.1.0 needs child =1.0.0, which no version chosen for another package is: 1.1.0", clash);
+    root.deps = &.{};
+    try t.expectError(error.UnknownFeature, resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .opts = .{ .features = &.{"absent"} }, .clash = &clash }));
+    try t.expectEqualStrings("parent 0.1.0 has no feature absent", clash);
 }
 
 test "rust.package resolver preference, links and locked yanks" {

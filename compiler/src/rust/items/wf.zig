@@ -384,7 +384,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 if (c.q.kind(decl) != .assoc_type) continue;
                 try c.enter(decl);
                 c.at = decl;
-                for (try c.q.predicates(decl)) |p| try c.clause(p);
+                // What the clauses on its own parameters name is asked of whoever gives those.
+                for (try c.q.predicates(decl)) |p| try c.grounded(p, 0);
                 for (try c.q.itemBounds(decl)) |p| try c.predicate(p);
                 if (c.q.node(decl).item_type.ty == .none) continue;
                 try c.associated(decl, try fold.erase(c.ts, try c.q.identity(decl)), try fold.eraseFree(c.ts, try c.q.typeOf(decl)));
@@ -499,6 +500,11 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 }
             }
             if (c.ts.flags(p).has_param) return;
+            // rustc takes `for<'a> [()]: P` as it is, though nothing in it names `'a`.
+            switch (c.ts.get(p)) {
+                inline .is_trait, .is_projection => |x| if (x.regions != 0) return,
+                else => {},
+            }
             var walk: Binds = .{ .ts = c.ts };
             _ = try walk.visit(p);
             if (walk.found or try c.q.enables(c.owner, "trivial_bounds")) return;

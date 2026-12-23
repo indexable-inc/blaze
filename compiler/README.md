@@ -59,9 +59,12 @@ writes each program to `DIR/target/blaze/NAME`. `codegen/executable.zig` lists t
 Apple silicon, and Linux with glibc on arm64 and x86-64. Any of them can be built on any machine. When
 `main` reaches functions that cannot be compiled yet, it lists them by cause and exits 2. `blaze run`
 builds one program and runs it confined (`project/confined.zig`): it can read and write its package (a
-single file has none, so only itself), starts nothing else, and has no network. That needs macOS, or
+single file has none, so only itself) and a temporary folder of its own, uses the network, and starts nothing else.
+`blaze run github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]` asks GitHub which commit that is each time and fetches a
+commit once. Such a program only reads its package and the folder it is started in, and has no network. `--grant net`,
+`--grant fs=ro:PATH` and `--grant fs=rw:PATH` before `--` give more. Tests have no network. That needs macOS, or
 Linux 6.2 with Landlock. Other systems are refused by name. The ladder's run rung calls the same
-function. `blaze mono` runs every step on one file without std. `test`, `repl`, `eval`, `mcp` and
+function. `blaze mono` runs every step on one file without std. `repl`, `eval`, `mcp` and
 `climb` are refused by name until the new front end can serve them.
 
 `store/` caches results by content. `fast/` holds system calls, the thread pool and in-memory emitters.

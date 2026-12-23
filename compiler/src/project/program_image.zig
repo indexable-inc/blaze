@@ -107,9 +107,9 @@ pub const Program = struct {
         again.witness = &witness;
         for (root.files) |file| {
             const row = compared.files.get(file.path) orelse return error.NotSpliced;
-            const is: ?files.Witness.Identity = if (row.kind == 0) null else row.is;
+            const is: ?files.Witness.Identity = if (row.kind == .missing) null else row.is;
             if (!compared.edited.contains(file.path) and std.meta.eql(is, file.is)) continue;
-            if (row.kind != 2) return error.NotSpliced;
+            if (!row.kind.editable()) return error.NotSpliced;
             // Whoever checks it reads it again and says why it cannot be read.
             const text = again.bytes(a, file.path) catch |err| return if (err == error.OutOfMemory) err else error.NotSpliced;
             try texts.put(a, file.path, text);
@@ -158,7 +158,7 @@ pub const Program = struct {
         // Nothing fails from here on but for memory.
         for (root.files) |file| if (!texts.contains(file.path)) {
             const row = compared.files.get(file.path).?;
-            try p.witness.files.put(p.witness.a, file.path, if (row.kind == 0) null else row.is);
+            try p.witness.files.put(p.witness.a, file.path, if (row.kind == .missing) null else row.is);
         };
         for (witness.files.keys(), witness.files.values()) |file, is| try p.witness.files.put(p.witness.a, file, is);
         var at: usize = 0;
@@ -211,9 +211,10 @@ pub const Program = struct {
 };
 
 /// What stands in the three files of a program, and how many functions are edited, or null for one that is read again.
-const Step = struct { lib: S, part: S, main: S = "fn main() {}", edited: ?usize };
+const Step = struct { lib: S, part: S, main: S = "fn main() {}", edited: ?usize, faults: ?bool = null };
+/// `own` are the bodies that an edited function has inside it at most.
 /// Each step says the same as a check from nothing.
-fn compareSteps(steps: []const Step) !void {
+fn compareSteps(own: usize, steps: []const Step) !void {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -227,11 +228,12 @@ fn compareSteps(steps: []const Step) !void {
             try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
         const whole = try rig.check(a, false);
         const kept_ = try rig.check(a, true);
-        errdefer std.debug.print("step {d}: {?t}, {?d}\n{s}\n", .{ n, kept_.refused, kept_.edited, kept_.text });
+        errdefer std.debug.print("step {d}: {?t}, {?d}, {d} bodies\n{s}\n", .{ n, kept_.refused, kept_.edited, kept_.bodies, kept_.text });
         try t.expect(kept_.refused == null);
         try t.expectEqual(step.edited, kept_.edited);
+        if (step.faults) |yes| try t.expectEqual(yes, whole.faults);
         // The rest is not asked again.
-        if (step.edited) |k| try t.expect(kept_.bodies <= k + 4);
+        if (step.edited) |k| try t.expect(kept_.bodies <= k + own);
         try t.expectEqualStrings(whole.text, kept_.text);
     }
 }
@@ -314,8 +316,8 @@ const Rig = struct {
         };
         // Each can wait for an answer of another.
         try t.expectEqual(rig.lanes, db.memo.waiting.items.len);
-        const at: ?verdicts.At = if (keeping) .{ .home = rig.root, .base = place.key } else null;
-        const report = try verdicts.judge(mem, t.allocator, t.io, db, try p.crates(mem), &p.plan, p.keys, at, if (keeping) &program.own else null, .{ .pool = rig.pool }, .flow, null);
+        const at: ?verdicts.At = if (keeping) .{ .home = rig.root, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null;
+        const report = try verdicts.judge(mem, t.allocator, t.io, db, try p.crates(mem), &p.plan, p.keys, at, if (keeping) &program.own else null, .{ .pool = rig.pool }, .flow, null, null);
         var out: std.Io.Writer.Allocating = .init(a);
         try @import("report.zig").write(mem, &out.writer, rig.root, "app", report);
         const bodies = db.memo.bodies.load(.monotonic);
@@ -376,7 +378,7 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
     };
     var steps: [rows.len]Step = undefined;
     for (&steps, rows) |*to, x| to.* = .{ .lib = x.lib, .part = x.part, .main = x.main, .edited = x.edited };
-    try compareSteps(&steps);
+    try compareSteps(4, &steps);
 }
 
 test "rust.reuse a check says the same when the names of the dependencies cannot be written" {
@@ -448,11 +450,11 @@ test "rust.reuse a check of new functions in the image of a program says the sam
         .{ .lib = lib ++ " fn more()->i32 {1}", .part = part, .main = "use app::*; fn main() {}", .edited = 1 },
         .{ .lib = lib ++ " pub fn more()->i32 {1}", .part = part, .main = "use app::*; fn main() {let _y=more();}", .edited = null },
     };
-    try compareSteps(&steps);
+    try compareSteps(4, &steps);
     // In an impl, with what is around it, called through a pointer and before an impl of a trait.
     const own = "mod part; pub struct One<T>(pub T); impl<T> One<T> { pub const N:i32=1; pub fn get(&self)->i32 {1}";
     const rest = " } pub trait Of { fn of(&self)->i32; fn or(&self)->i32 {1} } impl<T> Of for One<T> { fn of(&self)->i32 {1} } macro_rules! late { ()=>{2} } pub struct Two; impl Two { fn two(self)->i32 {";
-    try compareSteps(&.{
+    try compareSteps(4, &.{
         .{ .lib = own ++ rest ++ "1} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
         .{ .lib = own ++ rest ++ "One(1).get()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = null },
         .{ .lib = own ++ " fn more(self)->T {self.0}" ++ rest ++ "One(1).more()} }", .part = "use super::*; pub fn inner(x:&One<i32>)->i32 {x.get()}", .edited = 2 },
@@ -465,13 +467,94 @@ test "rust.reuse a check of new functions in the image of a program says the sam
     });
     // Before and after items that are not there for this system, and before and after a macro and a call.
     const off = "#[cfg(no)] mod off {} use super::*; pub fn inner()->i32 {last()} macro_rules! own { ()=>{5} } macro_rules! none { ()=>{} } none!{} ";
-    try compareSteps(&.{
+    try compareSteps(4, &.{
         .{ .lib = lib, .part = "", .edited = null },
         .{ .lib = lib, .part = off ++ "#[cfg(no)] mod tests {}", .edited = null },
         .{ .lib = lib, .part = "fn more()->i32 {late!()} " ++ off ++ "#[cfg(no)] mod tests {}\nfn again()->i32 {more()+own!()}", .edited = 2 },
         .{ .lib = lib, .part = off ++ "fn more()->i32 {own!()} #[cfg(no)] mod tests {}", .edited = 1 },
         .{ .lib = lib, .part = "fn more()->i32 {own!()} " ++ off ++ "#[cfg(no)] mod tests {}", .edited = 1 },
         .{ .lib = lib, .part = "#[cfg(no)] mod off {} use super::*; pub fn inner()->i32 {last()} fn more()->i32 {own!()} macro_rules! own { ()=>{5} } macro_rules! none { ()=>{} } fn again()->i32 {own!()} none!{} #[cfg(no)] mod tests {}", .edited = 2 },
+    });
+}
+
+test "rust.reuse a constant that reads its own line is evaluated again when that line moves" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head = "#![feature(lang_items,intrinsics)] mod part; #[lang=\"panic_location\"] pub struct Location<'a> {filename:&'a str,pub line:u32,col:u32} #[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;\n";
+    // Line 2 of the first, and what needs it to be that.
+    const line = "pub const LINE:usize=caller_location().line as usize;";
+    const own = head ++ line ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}";
+    const other = "use app::LINE; const HERE:[i32;LINE]=[1,2]; fn main() {}";
+    try compareSteps(4, &.{
+        .{ .lib = own, .part = "", .edited = null, .faults = false },
+        .{ .lib = own, .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ "// said\n" ++ line ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}", .part = "", .edited = null, .faults = true },
+        .{ .lib = own, .part = "", .edited = null, .faults = false },
+        .{ .lib = "// said\n" ++ own, .part = "", .edited = null, .faults = true },
+        // Only the crate above is wrong then.
+        .{ .lib = head ++ line, .part = "", .main = other, .edited = null, .faults = false },
+        .{ .lib = head ++ "\n" ++ line, .part = "", .main = other, .edited = null, .faults = true },
+        .{ .lib = head ++ line ++ " // said", .part = "", .main = other, .edited = null, .faults = false },
+        .{ .lib = head ++ line ++ " // said\n\n", .part = "pub fn g()->i32 {1}", .main = other, .edited = null, .faults = false },
+        .{ .lib = head ++ "\n" ++ line ++ " // said\n\n", .part = "pub fn g()->i32 {2}", .main = other, .edited = null, .faults = true },
+    });
+}
+
+test "rust.reuse a body is edited too when a line that it names moves" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head = "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} #[rustc_builtin_macro(column)] macro_rules! across {()=>{}} macro_rules! here {()=>{at!()}} mod part;\n";
+    const own = "pub fn before()->i32 {1}\npub fn second()->[i32;3] {[1;here!() as usize]}\npub fn after()->i32 {2}";
+    const part = "pub fn wide()->[i32;29] {[1;across!() as usize]} pub fn next()->i32 {3}";
+    const same = head ++ own;
+    try compareSteps(4, &.{
+        .{ .lib = same, .part = "pub fn wide()->i32 {3}", .edited = null, .faults = false },
+        .{ .lib = same, .part = part, .edited = null, .faults = false },
+        // Nothing moves.
+        .{ .lib = head ++ "pub fn before()->i32 {5}\npub fn second()->[i32;3] {[1;here!() as usize]}\npub fn after()->i32 {\n6}", .part = part, .edited = 2, .faults = false },
+        .{ .lib = same ++ "\n// said", .part = part, .edited = 0, .faults = false },
+        // An edit moves it, and so does what is no token.
+        .{ .lib = head ++ "pub fn before()->i32 {\n5}\npub fn second()->[i32;3] {[1;here!() as usize]}\npub fn after()->i32 {2}", .part = part, .edited = 2, .faults = true },
+        .{ .lib = head ++ "// said\n" ++ own, .part = part, .edited = 1, .faults = true },
+        .{ .lib = head ++ "pub fn second()->[i32;3] {[1;here!() as usize]}", .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ "fn new()->i32 {4}\n" ++ own, .part = part, .edited = 2, .faults = true },
+        .{ .lib = same, .part = "  " ++ part, .edited = 1, .faults = true },
+        // Two moves that say the same in the end.
+        .{ .lib = head ++ "pub fn before()->i32 {1} pub fn second()->[i32;3] {\n[1;here!() as usize]}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
+        // What the record says of an unedited file holds for the next check.
+        .{ .lib = head ++ "\n" ++ own, .part = part, .edited = 1, .faults = true },
+        // Not in a body.
+        .{ .lib = same ++ " pub const C:[i32;4]=[1;here!() as usize];", .part = part, .edited = null },
+        .{ .lib = same, .part = part, .edited = null, .faults = false },
+    });
+}
+
+test "rust.reuse a body with items of its own is edited in the image of a program" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head = "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} macro_rules! say {($n:expr)=>{{use crate::part::Of as _; static HERE:[i32;3]=[$n;at!() as usize]; const N:i32=$n; fn own<T:crate::part::Of>(t:&T)->i32 {t.of()} own(&N); N.of()}}} mod part; pub struct One;\n";
+    const part = "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {1} } pub mod deep { pub trait More { fn more(&self)->i32; } impl More for i32 { fn more(&self)->i32 {2} } pub fn seven()->i32 {7} }";
+    const own = "pub fn before()->i32 {1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}";
+    const same = head ++ own;
+    try compareSteps(16, &.{
+        .{ .lib = head, .part = part, .edited = null, .faults = false },
+        .{ .lib = same, .part = part, .edited = null, .faults = false },
+        // Others in place of them, more, and none.
+        .{ .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {say!(2)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {say!(2); let f=|x:i32| {static A:i32=3; x}; f(say!(1))}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {1}\npub fn said()->i32 {3}\npub fn after()->i32 {const N:i32=2; N}", .part = part, .edited = 2, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {use part::deep::*; 5.more()}\npub fn said()->i32 {use part::deep::seven; fn own()->i32 {use seven as eight; eight()} own()}\npub fn after()->i32 {macro_rules! two {()=>{2}} two!()}", .part = part, .edited = 3, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {{const N:i32=1; N}; {const N:i32=2; {const N:i32=3; N}; N}}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = false },
+        // A line moves: the function says what it did, and its static does not.
+        .{ .lib = head ++ "\n" ++ own, .part = part, .edited = 1, .faults = true },
+        .{ .lib = head ++ "pub fn before()->i32 {\n4}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 2, .faults = true },
+        // Faults in an item, about its type, in what it imports, and of a name that is there twice.
+        .{ .lib = head ++ "pub fn before()->i32 {static X:i32=true; 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
+        .{ .lib = head ++ "pub fn before()->i32 {static X:bool=true; X}\npub fn said()->i32 {say!(true)}\npub fn after()->i32 {2}", .part = part, .edited = 2, .faults = true },
+        .{ .lib = head ++ "pub fn before()->i32 {use part::nothing; 1}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
+        .{ .lib = head ++ "pub fn before()->i32 {5.more()}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {use part::deep::More; 1}", .part = part, .edited = 2, .faults = true },
+        .{ .lib = head ++ "pub fn before()->i32 {const N:i32=1; const N:i32=1; N}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = 1, .faults = true },
+        // A new function has them too. Types and impls are read as in a new crate.
+        .{ .lib = same ++ "\nfn extra()->i32 {static X:i32=1; before()}", .part = part, .edited = 1, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {3}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = null, .faults = false },
+        .{ .lib = head ++ "pub fn before()->i32 {struct Own; impl part::Of for Own {fn of(&self)->i32 {4}} part::Of::of(&Own)}\npub fn said()->i32 {say!(1)}\npub fn after()->i32 {2}", .part = part, .edited = null, .faults = false },
     });
 }
 

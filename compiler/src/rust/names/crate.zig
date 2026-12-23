@@ -177,12 +177,16 @@ pub const Crate = struct {
     direct: Map(ids.Span, Def) = .empty,
     /// The `main` that runs the tests.
     harness: Def = .none,
+    /// What it runs, by path.
+    tests: []const Def = &.{},
     outputs: Map(Place, Place) = .empty,
     /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
     called: defs.Inactive = .empty,
     /// The attributes of an item that a macro replaced and that had derives, with every `cfg_attr` replaced by what it gave.
     replaced: Map(Place, []const Place) = .empty,
     provided: Map(Place, *const Proc) = .empty,
+    /// By file: what `line!()` and `column!()` in it gave.
+    lines: Map(ids.Buffer, List(Line)) = .empty,
     inactive: defs.Inactive = .empty,
     params: Map(Key, Def) = .empty,
     owners: defs.Places = .{},
@@ -213,6 +217,13 @@ pub const Crate = struct {
     /// While the body of a function is replaced in a crate that is done.
     splice: ?*@import("splice.zig").Splice = null,
 
+    /// The token of the file where the call stands, and its number.
+    pub const Line = struct {
+        token: u32,
+        what: What,
+        is: u32,
+        pub const What = enum { line, column };
+    };
     const plain: attrs_mod.Attrs = .{};
     pub const Snapshot = struct { end: usize = 0, parent: ?usize = null };
     const Frame = struct { start: usize, caller: Snapshot };
@@ -229,6 +240,12 @@ pub const Crate = struct {
     }
     fn unread(_: A, _: Str) anyerror!Str {
         return error.NoSource;
+    }
+
+    /// Whether something in the crate follows from where the tokens of this file stand. Not for one from an image,
+    /// where nobody knows it.
+    pub fn placed(c: *const Crate, file: ids.Buffer) bool {
+        return c.lines.contains(file) or c.texts.getPtr(file).?.placed.?.load(.monotonic);
     }
 
     /// Makes what `other` declares readable, and its impls count here.
@@ -873,11 +890,9 @@ pub const Crate = struct {
             try @import("late.zig").resolve(lexical.allocator(), c, try Def.init(c.options.id, @intCast(next)));
             _ = lexical.reset(.retain_capacity);
         }
-        try c.table.finish();
+        try c.endImports();
         var named = c.table.named.keyIterator();
         while (named.next()) |root| if (root.owner() != c.options.id) try c.borrow(c.home(root.*));
-        for (c.table.uses.items) |u| try c.record(u.use.place, c.table.imported(u.use.place).?);
-        try c.issues.appendSlice(c.a, c.table.faults.items);
         c.ranges = try c.a.alloc(Slice, c.rows.len);
         @memset(c.ranges, .{});
         c.edges = try c.a.alloc(Def, c.rows.len - 1);
@@ -888,41 +903,48 @@ pub const Crate = struct {
             r.start = pos;
             pos += r.len;
             r.len = 0;
-            if (c.rows.items(.kind)[i] == .module) {
-                const d = try Def.init(c.options.id, @intCast(i));
-                var traits_list: List(Def) = .empty;
-                for (c.table.names(d)) |key| {
-                    if (key.ns != .types) continue;
-                    const res = c.table.resolve(d, .types, &.{key.name}, .scope) orelse continue;
-                    if (res.res == .def and c.column(res.res.def, .kind) == .trait) try traits_list.append(c.a, res.res.def);
-                }
-                if (i != 0 and c.rows.items(.name)[i] == .empty) {
-                    const inherited = c.traits.get(c.scope(parents[i])).?;
-                    if (traits_list.items.len == 0) {
-                        try c.traits.put(c.a, d, inherited);
-                        continue;
-                    }
-                    var seen: Map(Def, void) = .empty;
-                    defer seen.deinit(c.a);
-                    for (traits_list.items) |item| try seen.put(c.a, item, {});
-                    for (inherited) |item| if (!seen.contains(item)) {
-                        try traits_list.append(c.a, item);
-                    };
-                } else if (c.table.prelude) |prelude| if (!c.table.withoutPrelude(d)) {
-                    for (c.table.names(prelude)) |key| {
-                        if (key.ns != .types) continue;
-                        const res = c.lookup(prelude, .types, key.name) orelse continue;
-                        if (res == .def and c.column(res.def, .kind) == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
-                    }
-                };
-                try c.traits.put(c.a, d, traits_list.items);
-            }
+            if (c.rows.items(.kind)[i] == .module) try c.scoped(try Def.init(c.options.id, @intCast(i)));
         }
         for (parents[1..], 1..) |p, i| {
             const r = &c.ranges[p.index];
             c.edges[r.start + r.len] = try Def.init(c.options.id, @intCast(i));
             r.len += 1;
         }
+    }
+
+    /// Notes the traits that the module or block `d` has in scope, once those around it are noted.
+    pub fn scoped(c: *Crate, d: Def) !void {
+        const own = c.row(d);
+        var traits_list: List(Def) = .empty;
+        for (c.table.names(d)) |key| {
+            if (key.ns != .types) continue;
+            const res = c.table.resolve(d, .types, &.{key.name}, .scope) orelse continue;
+            if (res.res == .def and c.column(res.res.def, .kind) == .trait) try traits_list.append(c.a, res.res.def);
+        }
+        if (d.index != 0 and own.name == .empty) {
+            const inherited = c.traits.get(c.scope(own.parent)).?;
+            if (traits_list.items.len == 0) return c.traits.put(c.a, d, inherited);
+            var seen: Map(Def, void) = .empty;
+            defer seen.deinit(c.a);
+            for (traits_list.items) |item| try seen.put(c.a, item, {});
+            for (inherited) |item| if (!seen.contains(item)) {
+                try traits_list.append(c.a, item);
+            };
+        } else if (c.table.prelude) |prelude| if (!c.table.withoutPrelude(d)) {
+            for (c.table.names(prelude)) |key| {
+                if (key.ns != .types) continue;
+                const res = c.lookup(prelude, .types, key.name) orelse continue;
+                if (res == .def and c.column(res.def, .kind) == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
+            }
+        };
+        try c.traits.put(c.a, d, traits_list.items);
+    }
+
+    /// Ends the solving of imports, and notes on the place of each what it names.
+    pub fn endImports(c: *Crate) !void {
+        try c.table.finish();
+        for (c.table.uses.items) |u| try c.record(u.use.place, c.table.imported(u.use.place).?);
+        try c.issues.appendSlice(c.a, c.table.faults.items);
     }
 };
 

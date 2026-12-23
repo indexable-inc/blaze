@@ -28,6 +28,7 @@ comptime {
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/older.zig");
+    _ = @import("cli/self_cmd.zig");
     _ = @import("cli/store_cmd.zig");
     _ = @import("cli/worker/client.zig");
     _ = @import("cli/worker/image.zig");
@@ -92,6 +93,7 @@ comptime {
     _ = @import("l1_frontier.zig");
     _ = @import("ladder/blockers.zig");
     _ = @import("ladder/bodies.zig");
+    _ = @import("ladder/carry.zig");
     _ = @import("ladder/code.zig");
     _ = @import("ladder/commands.zig");
     _ = @import("ladder/compare.zig");
@@ -321,6 +323,7 @@ comptime {
     _ = @import("rust/tests/items/source.zig");
     _ = @import("rust/tests/items/wf.zig");
     _ = @import("rust/tests/items/written.zig");
+    _ = @import("rust/tests/kept.zig");
     _ = @import("rust/tests/linear.zig");
     _ = @import("rust/tests/mono.zig");
     _ = @import("rust/tests/mono/assembly.zig");
@@ -380,5 +383,4 @@ comptime {
     _ = @import("store/store_tests/cache.zig");
     _ = @import("store/store_tests/lifecycle.zig");
     _ = @import("store/store_tests/system.zig");
-    _ = @import("store/toolchain.zig");
 }
