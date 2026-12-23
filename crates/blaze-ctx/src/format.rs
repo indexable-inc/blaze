@@ -138,7 +138,7 @@ pub fn domain_map_to_value<'a>(
     alloc: Alloc<'a>,
 ) -> Value<Alloc<'a>> {
     let mut root = Map::with_capacity_in(7, alloc);
-    root.field("reality_ptr", "agents/LIVE_REALITY.md".to_value(alloc), alloc);
+    root.field("reality_ptr", ".agents/LIVE_REALITY.md".to_value(alloc), alloc);
     root.field("crates", total_crates.to_value(alloc), alloc);
     root.field("docs", total_docs.to_value(alloc), alloc);
     root.field("notes", total_notes.to_value(alloc), alloc);

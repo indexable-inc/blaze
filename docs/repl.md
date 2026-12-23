@@ -12,7 +12,9 @@ let n = 84
 half(n)
 ```
 
-The last cell prints `42`. Cells follow `blaze-2027`, so `x + x` is an error there: it may overflow.
+The last cell prints `42`. Cells follow `blaze-2027`, where arithmetic that may overflow is an error, so
+`fn double(x: i32) -> i32 { x + x }` is refused.
+
 Open braces, parentheses and brackets continue a cell
 on the next line. Use Up and Down to recall lines, Left and Right to edit,
 Ctrl-C to cancel input and Ctrl-D on an empty line to leave. Piped input uses
@@ -26,18 +28,18 @@ list commands and `:quit` to exit. The exit status follows the last cell.
 ```sh
 blaze eval --session dev 'let n = 21'
 blaze eval --session dev 'n * 2'
-blaze repl --session dev
 ```
 
-Both commands open the same session under `~/.blaze/repl`. Names have 1–64
-ASCII letters, digits, underscores or hyphens. Names are case sensitive and
-shared across directories. Close one writer before opening another.
-Without a name, the REPL forgets its declarations on exit and each
-`blaze eval` stands alone. Use `blaze eval -` to read one expression from stdin.
+The second command prints `42`. `blaze repl --session dev` opens the same session. Without a name, each
+`blaze eval` stands alone and the REPL forgets its declarations on exit. Use `blaze eval -` to read one
+expression from stdin.
 
-Each cell builds on the checked declarations in an ordinary `blaze-2027`
-package. Put one function, struct, enum, trait, impl, type alias, constant
-or simple binding in its own cell. A rejected declaration leaves the session
+Sessions live under `~/.blaze/repl`. Names have 1–64 ASCII letters, digits, underscores or hyphens, are case
+sensitive and are shared across directories. Close one writer before opening another.
+
+Put one function, struct, enum, trait, impl, type alias, constant
+or simple binding in its own cell. Each cell builds on the declarations before it, in an ordinary `blaze-2027`
+package. A rejected declaration leaves the session
 unchanged. Expressions run once. Mutations do not carry over.
 
 Blaze rebuilds `let name = value` from source. It accepts literals, tuples and
@@ -54,8 +56,9 @@ blaze eval 'project.test("parser")'
 blaze eval 'project.sig("parse")'
 ```
 
-Start the cell with one direct `project.` call. Build takes an optional binary
-name and test takes an optional test filter. Arguments are string literals.
+The first prints `[]` when no error has that code. Build takes an optional binary
+name and test takes an optional test filter. Start the cell with one direct `project.` call. Arguments are string literals.
+
 Chain `.where(...)`, `.sort(...)` or `.take(...)` to query the rows. A row has
 `crate_name`, `file`, `line`, `code` and `message`. An unknown line is zero.
 Signature rows use code `sig` and carry the Rust signature in `message`.
@@ -66,12 +69,15 @@ the project command's failure status intact. After more than 20 diagnostics
 or failed harnesses, the command line suggests a query for the most frequent
 code. CI and JSON output omit the hint.
 
-The host checks the query, runs the requested command in the current directory
-and sends up to 1 MiB of rows to the confined cell on stdin. The cell cannot
-request another command over that stream. Ordinary cells have the same
-read access as `blaze eval`, including the current directory. To give a single
+## What a cell may do
+
+An ordinary cell can read the current directory. It cannot write or use the network. To give a single
 evaluation more access use `--grant net`, `--grant fs=ro:PATH` or
 `--grant fs=rw:PATH`. Confined execution requires macOS or Linux with Landlock.
+
+For a `project.` cell the host checks the query, runs the requested command in the current directory
+and sends up to 1 MiB of rows to the confined cell on stdin. The cell cannot
+request another command over that stream.
 REPL input is limited to 1 MiB per cell and captured output to 64 MiB.
 
 See [planned extensions](plan/design/repl.md).

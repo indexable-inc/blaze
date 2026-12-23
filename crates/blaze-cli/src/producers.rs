@@ -28,7 +28,7 @@ const IMAGE_IDENTITY_DOMAIN: &str = "blaze-cli image identity 1";
 const PACK_FILE_ITEMS_CFG_DOMAIN: &str = "blaze-cli pack-file-items cfg 2";
 const LTO_DRIVER_CFG_DOMAIN: &str = "blaze-cli lto-driver cfg 2";
 const SCRIPTS_CFG_DOMAIN: &str = "blaze-cli scripts cfg 2";
-const PINNED_TOOLCHAIN: &str = include_str!("../../../pins/toolchain");
+const PINNED_TOOLCHAIN: &str = include_str!("../../../tools/pins/toolchain");
 
 /// Configuration shared by semantically identical builds, independent of image and revision.
 fn build_cfg_digest() -> [u8; 32] {
@@ -717,13 +717,13 @@ mod tests {
         let root = blaze_core::temp::TempDir::new("blaze-script-answers-")?;
         fs::create_dir_all(root.join("crates/blaze-cli"))?;
         fs::create_dir_all(root.join("crates/blaze-build-script/src"))?;
-        fs::create_dir_all(root.join("pins/answers"))?;
+        fs::create_dir_all(root.join("tools/pins/answers"))?;
         fs::write(root.join("Cargo.toml"),
             "[workspace.dependencies]\nblaze-build-script = { path = \"crates/blaze-build-script\" }\n")?;
         fs::write(root.join("crates/blaze-cli/Cargo.toml"), "[package]\nname = \"blaze-cli\"\n")?;
         fs::write(root.join("crates/blaze-build-script/Cargo.toml"), "[package]\nname = \"blaze-build-script\"\n")?;
         fs::write(root.join("crates/blaze-build-script/src/lib.rs"), "")?;
-        let answers = ["pins/answers/rustc.json", "pins/answers/own_targets.json"];
+        let answers = ["tools/pins/answers/rustc.json", "tools/pins/answers/own_targets.json"];
         for path in answers {
             fs::write(root.join(path), "{}")?;
         }

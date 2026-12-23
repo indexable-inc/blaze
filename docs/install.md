@@ -15,7 +15,7 @@ blaze run
 ```
 
 blaze builds all of it itself: no cargo or rustc runs. Change a function and run `blaze run`
-again: it builds only what the edit changed, from the records the last run kept. What to do next: [usage.md](usage.md).
+again: it builds only what the edit changed. What to do next: [usage.md](usage.md).
 
 ## What you need
 
@@ -23,24 +23,16 @@ again: it builds only what the edit changed, from the records the last run kept.
   is new and can do less: see [Windows](#windows).
 - **On Linux, glibc 2.34 or newer**: RHEL 9, Debian 12, Ubuntu 22.04 and anything newer. Alpine and other musl systems are
   not supported; the installer says so.
-- **A C compiler for linking**: `gcc` (or `cc`) on Linux, Apple's command line tools on macOS
-  (`xcode-select --install`). The installer says so when it is missing.
-- **User namespaces or Landlock.** Pure-Rust proc macros and build scripts are compiled by blaze
-  to native host modules with zero-`unsafe` safe-Rust instrumented `std` (`blaze-comptime-sys`);
-  code requiring `unsafe` or native tools is confined via an explicit allowlist and Linux
-  namespaces ([build-scripts.md](plan/design/build-scripts.md)), or, where a
-  user may not make them (Ubuntu 23.10 on), confined with Landlock (Linux 5.13 on), or blaze's
-  micro-VM.
-  Where neither can be had, as in a container whose default seccomp profile refuses `io_uring`,
-  Landlock, or `blaze test`'s unprivileged namespace/mount syscalls, pass the minimal profile in
-  `examples/docker/seccomp-blaze.json` (see
-  [docker.md](docker.md) for the profile and a multi-stage BuildKit Dockerfile) rather than
-  disabling seccomp completely; where a managed runner forbids custom profiles, fall back to
-  `--security-opt seccomp=unconfined` (`options: --security-opt seccomp=unconfined` for a GitHub
-  Actions `container:` job). The error says so when it can tell it runs in a container.
+- **On Linux, kernel 6.2 or newer with Landlock.** `blaze run`, `blaze test`, build scripts and procedural macros are
+  confined with it, and blaze refuses to run them without it. A container's default seccomp profile can block it. Then pass
+  the minimal profile in `examples/docker/seccomp-blaze.json` ([docker.md](docker.md)) and do not disable seccomp. Where a
+  managed runner forbids custom profiles, fall back to `--security-opt seccomp=unconfined`
+  (`options: --security-opt seccomp=unconfined` for a GitHub Actions `container:` job).
+- **No C compiler for Rust code.** Blaze writes the executable itself. A build script that compiles C uses the Zig that blaze
+  fetches. On macOS it can also need the SDK in Apple's command line tools (`xcode-select --install`). The installer still
+  asks for a C compiler when it finds none.
 
-You do not need Rust or rustup. Blaze compiles your code and the standard library itself.
-The native compiler fetches its pinned standard library source and Zig as needed and caches
+You do not need Rust or rustup. The compiler fetches its pinned standard library source and Zig as needed and caches
 them under `~/.blaze`. A project's `rust-toolchain.toml` does not change those pins.
 
 ## Nix
@@ -56,7 +48,7 @@ If `<nixpkgs>` is unavailable, use `nix-build -I nixpkgs=/path/to/nixpkgs`.
 To add `pkgs.blaze` to an existing package set, import the overlay.
 
 ```nix
-import <nixpkgs> { overlays = [ (import ./overlay.nix) ]; }
+import <nixpkgs> { overlays = [ (import ./nix/overlay.nix) ]; }
 ```
 
 You can also use `pkgs.callPackage ./nix/package.nix { }` directly.
@@ -77,8 +69,7 @@ Every release is installed on clean machines and must pass this before the insta
 | ripgrep 14.1.1: `blaze check`, `build` and `run` | passes | passes |
 | ripgrep 14.1.1: `blaze test`, its own tests | passes | passes |
 
-On Linux, build scripts and procedural macros need Landlock 3, which came with Linux 6.2. On an older kernel blaze runs
-none of them and says so. A build script that starts a tool such as cmake or perl can still fail on every system.
+A build script that starts a tool such as cmake or perl can still fail on every system.
 
 ## Windows
 
@@ -126,7 +117,8 @@ The installer downloads the archive for your machine from `https://blaze-release
 ([release.md](release.md#where-the-bytes-are)), unpacks it while it arrives, and installs nothing
 until it matches the release's checksum. A download that stalls resumes where it stopped. It puts
 `blaze` in `~/.blaze/bin`, adds that folder to `PATH` in your login shell's startup file (zsh,
-bash, fish or nushell), and installs completions and manual pages. Your first build
+bash, fish or nushell), and installs completions and manual pages (not on Linux x86-64, whose release lacks the older
+compiler that writes them). Your first build
 also compiles the parts of the standard library it uses, which takes a few seconds, once.
 
 It asks nothing, and always installs the latest release. `blaze self update`, or running it again, updates blaze. To uninstall, delete `~/.blaze` and the

@@ -347,6 +347,82 @@ test "rust.code a library that a block names is loaded by its own path" {
     }
 }
 
+test "rust.mono byte and word maps vectorize slices and preserve independent prefix checks" {
+    try checkedSliceMap("u8", "0x25");
+    try checkedSliceMap("u32", "0xabcd0125");
+    try checkedSliceMap("u64", "0x12345678abcd0125");
+}
+
+fn checkedSliceMap(element: []const u8, mask: []const u8) !void {
+    const native = @import("../mono/native.zig");
+    const ssa = @import("../../ir/ssa/mod.zig");
+    const executable = @import("../../codegen/executable.zig");
+    const program = items ++
+        \\#[lang="copy"] trait Copy {}
+        \\#[lang="drop"] trait Drop {}
+        \\#[lang="panic_bounds_check"] fn bounds(_:usize,_:usize)->!{loop{}}
+        \\#[lang="panic_const_add_overflow"] fn overflow()->!{loop{}}
+        \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized{}
+        \\#[lang="coerce_unsized"] trait CoerceUnsized<T>{}
+        \\impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a mut U> for &'a mut T{}
+        \\#[rustc_intrinsic] const fn ptr_metadata<P:PointeeSized,M>(p:*const P)->M;
+        \\impl<T> [T] { #[inline] fn len(&self)->usize{ptr_metadata(self as *const [T])} }
+        \\#[rustc_inherit_overflow_checks]
+        \\fn flip(x:&mut [Word], mask:Word){let mut i=0usize;while i<x.len(){x[i]^=mask;i+=1;}}
+        \\fn prefix(x:&mut [Word;49],n:usize){let mut i=0usize;while i<n{x[i]^=1;i+=1;}}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{
+        \\    let mut x=[0 as Word;49];flip(&mut x,MASK);prefix(&mut x,1);
+        \\    let mut i=1usize;while i<49{if x[i]!=MASK{return 0;}i+=1;} if x[0]==(MASK^1){36}else{0}
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var product: mono.Product = .{};
+    const source = try std.mem.concat(a, u8, &.{ program, "type Word=", element, "; const MASK:Word=", mask, ";" });
+    try compile.single(a, source, null, &product);
+    const view = try native.prepare(a, a, &product.module);
+    var maps: usize = 0;
+    var checked: usize = 0;
+    for (view.functions.items, product.module.functions.items) |*f, *original| {
+        if (!@import("../../ir/opt/autovec.zig").mayMapElements(original)) continue;
+        try @import("../../ir/opt/validate.zig").validateFunc(a, f, &view);
+        // Both source loops have a panic edge. Only the slice length proves the index valid.
+        try std.testing.expect(std.mem.findScalar(ssa.Op, original.insts.items(.op), .call) != null);
+        if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call) != null) checked += 1;
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
+            if (op == .syscall and ssa.VectorOp.decode(aux) == .vstore128) {
+                maps += 1;
+                break;
+            }
+        }
+    }
+    try std.testing.expectEqual(1, maps);
+    try std.testing.expectEqual(1, checked);
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const home = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    var hits: usize = 0;
+    const target = executable.Target.host orelse return error.SkipZigTest;
+    var image = try native.compile(a, std.testing.io, home, target, &product.module, &hits);
+    defer image.deinit(a);
+    switch (image) {
+        .aarch64_macos, .aarch64_linux => |m| {
+            const xor = @import("../../codegen/aarch64/enc.zig").eor16B(0, 0, 0);
+            for (m.words.items) |word| {
+                if (word & 0xffe0fc00 == xor) break;
+            } else return error.MissingVectorXor;
+        },
+        .x86_64_linux, .x86_64_windows => {},
+    }
+    var code = switch (image) {
+        inline else => |*compiled| try @import("../../codegen/jit.zig").JitArena.load(a, compiled),
+    };
+    defer code.deinit();
+    const run = try code.getFn(*const fn () callconv(.c) i32, product.entry);
+    try std.testing.expectEqual(36, run());
+}
+
 test "rust.code a program links what it needs of an archive" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;

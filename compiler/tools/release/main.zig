@@ -185,6 +185,8 @@ fn library(a: A, io: Io, patch_file: S, out: S) !void {
 
 /// The checksum of the archive that `library` makes, from a patched library on this disk, without a download.
 fn librarySum(a: A, io: Io, from: S) !void {
+    // The archive says which files are executable, and Windows keeps no such bit.
+    if (@import("builtin").os.tag == .windows) return error.NoExecutableBit;
     var files: Files = .empty;
     var dir = try cwd().openDir(io, from, .{ .iterate = true });
     defer dir.close(io);

@@ -28,8 +28,8 @@ use blaze_pins::{CARGO_V, COMMIT_DATE, COMMIT_HASH, RELEASE, RUSTC_LLVM, RUSTC_V
 use crate::guarded::{GuardedString, GuardedVec, Scratch};
 use crate::probe_ask::{Ask, classify};
 
-// The version answers are the pin's facts (pins/rust.txt and the recorded `rustc -vV` in
-// pins/answers/rustc.json, read at compile time by blaze-pins): what `rustc -V` and `cargo -V`
+// The version answers are the pin's facts (tools/pins/rust.txt and the recorded `rustc -vV` in
+// tools/pins/answers/rustc.json, read at compile time by blaze-pins): what `rustc -V` and `cargo -V`
 // print, the commit and release, and the `LLVM version:` portable-atomic reads. A script that
 // asks the toolchain's cargo for its version (codspeed) is told `CARGO_V`, a fact of the pin,
 // never a program run.

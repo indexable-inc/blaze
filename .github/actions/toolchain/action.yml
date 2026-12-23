@@ -1,5 +1,5 @@
 name: toolchain
-description: Rust (the nightly in pins/toolchain) via rustup
+description: Rust (the nightly in tools/pins/toolchain) via rustup
 inputs:
   components:
     description: rustup components, space separated
@@ -11,14 +11,14 @@ runs:
   using: composite
   steps:
     - uses: ./.github/actions/rustup
-    - name: Rust (the nightly in pins/toolchain)
+    - name: Rust (the nightly in tools/pins/toolchain)
       shell: bash
       env:
         COMPONENTS: ${{ inputs.components }}
         TARGETS: ${{ inputs.targets }}
       run: |
         set -euo pipefail
-        tc=$(cat pins/toolchain)
+        tc=$(cat tools/pins/toolchain)
         read -ra components <<< "$COMPONENTS"
         read -ra targets <<< "$TARGETS"
         args=()

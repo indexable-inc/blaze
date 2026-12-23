@@ -7,6 +7,10 @@ built: [crates/blaze-surface/src/tool_attrs.rs, crates/blaze-typeck/src/borrow_a
 ---
 # Lane linear: `#[blaze::linear]`
 
+This serves the first half of [the goal](../../philosophy.md#the-goal), fewer tokens until correct: a
+forgotten commit or close is a compile error that names the value and the path, not a bug to find by
+running. The cost is that every path must finish the value, and generic code must opt in to hold one.
+
 ## What it is
 
 ```rust
