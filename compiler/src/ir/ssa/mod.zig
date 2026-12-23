@@ -120,10 +120,38 @@ pub const Machine = struct {
     code: []const u8,
     alignment: u32 = 1,
     refs: []Ref,
+    /// Object fields whose values depend on the final address of a segment.
+    fields: []const Field = &.{},
     frame: u32,
     /// The compiler chose the instruction, for a vendor intrinsic. Only its registers change.
     vendor: bool = false,
 
+    pub const Field = struct {
+        at: u32,
+        data: bool,
+        kind: Kind,
+        target: Target,
+        addend: i64,
+        origin: Origin = .{},
+        pub const Origin = struct { member: []const u8 = "", relocation: []const u8 = "" };
+        pub const Target = union(enum) {
+            code: u32,
+            global: u32,
+            absolute: u64,
+            /// An import slot or an address supplied by the module.
+            symbol: u32,
+            thread: struct { number: u32, offset: u32 },
+            tls_index,
+        };
+        pub const Kind = enum { pointer, unsigned32, signed32, pc32, pc64, rva, section, secrel, tpoff32, tpoff64 };
+        pub fn width(f: Field) u32 {
+            return switch (f.kind) {
+                .pointer, .pc64, .tpoff64 => 8,
+                .section => 2,
+                .unsigned32, .signed32, .pc32, .rva, .secrel, .tpoff32 => 4,
+            };
+        }
+    };
     pub const Ref = struct {
         /// The byte where the instruction (aarch64) or its four-byte field (x86-64) starts.
         at: u32,
@@ -249,20 +277,23 @@ pub const Function = struct {
         return self.block_preds.items[info.preds_start .. info.preds_start + info.preds_len];
     }
 
-    pub fn phiArgsOf(self: *const Function, inst_idx: usize) []const PhiIncoming {
-        const lhss = self.insts.items(.lhs);
-        const rhss = self.insts.items(.rhs);
-        const start = lhss[inst_idx];
-        const count = rhss[inst_idx];
-        return self.phi_incomings.items[start .. start + count];
+    // Both side tables use lhs for the first entry and rhs for the count.
+    inline fn argumentSlice(self: *const Function, i: usize, entries: anytype) @TypeOf(entries) {
+        const start = self.insts.items(.lhs)[i];
+        const count = self.insts.items(.rhs)[i];
+        return entries[start .. start + count];
     }
 
-    pub fn callArgsOf(self: *const Function, inst_idx: usize) []const ValueId {
-        const lhss = self.insts.items(.lhs);
-        const rhss = self.insts.items(.rhs);
-        const start = lhss[inst_idx];
-        const count = rhss[inst_idx];
-        return self.call_args.items[start .. start + count];
+    pub fn phiArgsOf(self: *const Function, i: usize) []const PhiIncoming {
+        return self.argumentSlice(i, self.phi_incomings.items);
+    }
+
+    pub fn callArgsOf(self: *const Function, i: usize) []const ValueId {
+        return self.argumentSlice(i, self.call_args.items);
+    }
+
+    pub fn mutableCallArgs(self: *Function, i: usize) []ValueId {
+        return self.argumentSlice(i, self.call_args.items);
     }
 
     pub inline fn constValueAt(self: *const Function, inst_idx: usize) u64 {

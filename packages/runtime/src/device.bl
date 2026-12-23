@@ -2,7 +2,7 @@
 //! [`Camera`], [`Screen`], [`Location`], [`Bluetooth`], [`Usb`], [`Serial`], [`Clipboard`] and
 //! [`Notify`]. Each has a type and its narrowing, so that code cannot reach a device unasked
 //! and a host can say it has none, and nothing more: a device's protocol logic lives outside
-//! bstd as a sans-IO core over the capability.
+//! runtime as a sans-IO core over the capability.
 //!
 //! | capability | narrowed to | why it is authority |
 //! |---|---|---|
@@ -80,8 +80,8 @@ impl fmt::Display for DeviceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (capability, op) = (self.capability, self.op);
         match &self.device {
-            Some(device) => write!(f, "bstd::device {capability} {op:?} of device {device}: {}", self.kind),
-            None => write!(f, "bstd::device {capability} {op:?}: {}", self.kind),
+            Some(device) => write!(f, "blaze_runtime::device {capability} {op:?} of device {device}: {}", self.kind),
+            None => write!(f, "blaze_runtime::device {capability} {op:?}: {}", self.kind),
         }
     }
 }
@@ -331,7 +331,7 @@ impl Bluetooth {
             for it in near.filter(|it| self.devices.allows(&it.name)) {
                 found
                     .try_reserve(1)
-                    .map_err(|_| Stopped::OutOfMemory { arena: "bstd::device scan", asked: size_of::<DeviceName>() })?;
+                    .map_err(|_| Stopped::OutOfMemory { arena: "blaze_runtime::device scan", asked: size_of::<DeviceName>() })?;
                 // clone: the device's name, a refcount.
                 found.push(it.name.clone());
             }

@@ -212,7 +212,7 @@ pub enum JournalError {
 impl core::fmt::Display for JournalError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            JournalError::NoJournal { dir } => write!(f, "bstd::fs changes_since of {dir}: {}", Lost::NoJournal),
+            JournalError::NoJournal { dir } => write!(f, "blaze_runtime::fs changes_since of {dir}: {}", Lost::NoJournal),
             JournalError::Failed(error) => write!(f, "{error}"),
         }
     }

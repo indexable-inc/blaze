@@ -26,13 +26,10 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
         else => {},
     }
     try c.read(x.lhs, .r10);
-    const wide = switch (x.ty) {
-        .u64 => true,
-        .u32, .u16, .u8 => false,
-        .void, .i1, .ptr, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .pair_quad, .floats3, .floats4, .quad_lo, .quad_hi, .arm_result, .variadic_ptr, .sysv_ptr, .win64_ptr => return error.UnsupportedOp,
-    };
-    const word = x.ty == .u16;
-    const byte = x.ty == .u8;
+    const width = x.ty.atomicWidth() orelse return error.UnsupportedOp;
+    const wide = width == .double;
+    const word = width == .half;
+    const byte = width == .byte;
     const rex: u8 = if (wide) 0x49 else 0x41;
     // TSO provides acquire/release on naturally aligned loads/stores.
     if (x.op == .atomic_load or x.op == .atomic_rmw_and or x.op == .atomic_rmw_or or x.op == .atomic_rmw_xor) {

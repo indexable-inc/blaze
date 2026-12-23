@@ -1,4 +1,4 @@
-//! A program that says what it takes (bstd::grant): standard output, and one folder read only.
+//! A program that says what it takes (blaze_runtime::grant): standard output, and one folder read only.
 //! Started with no run spec it is refused, saying the grant and its fix; started with one on
 //! file descriptor 3 (`blaze run` writes it, or `3< spec.json` by hand), it prints the
 //! folder's `hello.txt`.
@@ -6,9 +6,7 @@
 #![feature(macro_attr)]
 #![forbid(unsafe_code)]
 
-extern crate blaze_runtime as bstd;
-
-use bstd::{
+use blaze_runtime::{
     Cx,
     entry::Error,
     fs::{Dir, ReadOnly},
@@ -16,7 +14,7 @@ use bstd::{
     path::Path,
 };
 
-#[bstd::main]
+#[blaze_runtime::main]
 fn main(cx: &Cx, out: Out, data: Dir<ReadOnly>) -> Result<(), Error> {
     let at = Path::new("hello.txt")?;
     let mut held = cx.bytes();

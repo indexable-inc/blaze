@@ -1,6 +1,6 @@
 //! refused: a lock is taken only with a token of a lower rank
 // A lock of rank 10 taken with the token of a rank-20 guard.
-use bstd::sync::{Order, Rank, RankedLock};
+use blaze_runtime::sync::{Order, Rank, RankedLock};
 
 pub enum Store {}
 impl Rank for Store {

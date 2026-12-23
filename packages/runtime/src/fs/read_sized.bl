@@ -41,13 +41,13 @@ impl fmt::Display for SizedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SizedError::Grew { file, len } => {
-                write!(f, "bstd::fs read_sized of {file}: more than the {len} bytes asked; it grew since its length was looked at")
+                write!(f, "blaze_runtime::fs read_sized of {file}: more than the {len} bytes asked; it grew since its length was looked at")
             }
             SizedError::Shrank { file, len, read } => {
-                write!(f, "bstd::fs read_sized of {file}: {read} bytes, not the {len} asked; it shrank since its length was looked at, or is gone")
+                write!(f, "blaze_runtime::fs read_sized of {file}: {read} bytes, not the {len} asked; it shrank since its length was looked at, or is gone")
             }
-            SizedError::TooLong { file, len } => write!(f, "bstd::fs read_sized of {file}: {len} bytes and one more do not fit in an address"),
-            SizedError::Fs(error) => write!(f, "bstd::fs read_sized: {error}"),
+            SizedError::TooLong { file, len } => write!(f, "blaze_runtime::fs read_sized of {file}: {len} bytes and one more do not fit in an address"),
+            SizedError::Fs(error) => write!(f, "blaze_runtime::fs read_sized: {error}"),
         }
     }
 }

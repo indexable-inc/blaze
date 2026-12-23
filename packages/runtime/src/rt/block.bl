@@ -17,7 +17,7 @@
 //! The environment's pointer array is copied here (pointers only), so a later change of the
 //! array is not seen. The one assumption: no code in the process replaced a variable before this
 //! snapshot with a string it later frees (`setenv`/`putenv` from a library's constructor, or
-//! Rust's `set_var`, which is `unsafe` for this reason and which bstd never calls).
+//! Rust's `set_var`, which is `unsafe` for this reason and which runtime never calls).
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::ffi::CStr;
@@ -91,14 +91,14 @@ fn raw() -> Result<(c_int, *const *const c_char, *const *const c_char), String> 
 fn raw() -> Result<(c_int, *const *const c_char, *const *const c_char), String> {
     glibc::get().ok_or_else(|| {
         // alloc: an error's message.
-        String::from("bstd::rt: glibc never called the start block's `.init_array` entry, so the command line is not known")
+        String::from("runtime::rt: glibc never called the start block's `.init_array` entry, so the command line is not known")
     })
 }
 
 #[cfg(not(any(target_os = "macos", windows, all(target_os = "linux", target_env = "gnu"))))]
 fn raw() -> Result<(c_int, *const *const c_char, *const *const c_char), String> {
     // alloc: an error's message.
-    Err(String::from("bstd::rt: this target's start block is not read yet (macOS and Linux with glibc are)"))
+    Err(String::from("runtime::rt: this target's start block is not read yet (macOS and Linux with glibc are)"))
 }
 
 /// Parses a Windows UTF-16 command line (`GetCommandLineW`) using Win32 `CommandLineToArgvW`
@@ -396,17 +396,17 @@ fn decode() -> Result<&'static Block, String> {
             args.reserve(arg_spans.len());
             for &(start, len) in arg_spans.iter() {
                 let bytes = static_bytes.get(start..).and_then(|tail| tail.get(..len))
-                    .ok_or_else(|| String::from("bstd::rt: invalid Windows argument span"))?;
+                    .ok_or_else(|| String::from("runtime::rt: invalid Windows argument span"))?;
                 let text = core::str::from_utf8(bytes)
-                    .map_err(|_| String::from("bstd::rt: invalid UTF-8 in decoded Windows argument"))?;
+                    .map_err(|_| String::from("runtime::rt: invalid UTF-8 in decoded Windows argument"))?;
                 args.push(text);
             }
             env.reserve(env_spans.len());
             for &(start, len) in env_spans.iter() {
                 let bytes = static_bytes.get(start..).and_then(|tail| tail.get(..len))
-                    .ok_or_else(|| String::from("bstd::rt: invalid Windows environment span"))?;
+                    .ok_or_else(|| String::from("runtime::rt: invalid Windows environment span"))?;
                 let entry = CStr::from_bytes_with_nul(bytes)
-                    .map_err(|_| String::from("bstd::rt: invalid NUL in decoded Windows environment entry"))?;
+                    .map_err(|_| String::from("runtime::rt: invalid NUL in decoded Windows environment entry"))?;
                 env.push(entry);
             }
         }
@@ -427,7 +427,7 @@ fn finish(
         };
         // alloc: an error's message.
         return Err(format!(
-            "bstd::entry: argument {at} of the command line is not UTF-8 at byte {offset} ({}): `Args` holds text",
+            "runtime::entry: argument {at} of the command line is not UTF-8 at byte {offset} ({}): `Args` holds text",
             shown.to_string_lossy()
         ));
     }

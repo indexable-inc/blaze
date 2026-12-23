@@ -67,7 +67,7 @@ fn the_terminal_is_sized_written_and_typed_at_and_raw_mode_ends() {
     // No key is scripted now: the wait ends at its deadline, in a span that names it.
     let brief = cx.until(io.need_clock().expect("a clock").after(Duration::from_millis(5)));
     let stopped = term.key(&brief).expect_err("no key comes");
-    assert!(matches!(stopped.kind, Refused::Stopped(Stopped::Deadline { span: "bstd::term key", .. })), "{stopped}");
+    assert!(matches!(stopped.kind, Refused::Stopped(Stopped::Deadline { span: "blaze_runtime::term key", .. })), "{stopped}");
 }
 
 #[test]

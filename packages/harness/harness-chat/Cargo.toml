@@ -14,9 +14,9 @@ repository.workspace = true
 blaze-data.workspace = true
 blaze-json.workspace = true
 blaze-own.workspace = true
-blaze-std.workspace = true
 blaze-text.workspace = true
 harness-proto.workspace = true
 
 [dev-dependencies]
+blaze-assert.workspace = true
 blaze-own = { workspace = true, features = ["testing"] }

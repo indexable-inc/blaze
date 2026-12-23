@@ -17,7 +17,7 @@
 //!   index and borrowing the data from the scope, which costs no count.
 //!
 //! ```text
-//! let jobs = chan::bounded::<Job, _>("bstd.jobs", NonZeroUsize::new(64).unwrap(), cx.frame());
+//! let jobs = chan::bounded::<Job, _>("runtime.jobs", NonZeroUsize::new(64).unwrap(), cx.frame());
 //! scope.must_overlap("produce", TASK_FRAME, |cx| { for job in work { jobs.send(cx, job)?; } jobs.close(); Ok(()) })?;
 //! loop { match jobs.recv(cx) { Ok(job) => run(job), Err(RecvError::Closed { .. }) => break, Err(e) => return Err(e) } }
 //! ```
@@ -536,7 +536,7 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
                 }
                 (Ok(Err(value)), _) => Err(SendError::Closed(Closed { chan, value })),
                 (Err(stopped), Some(value)) => Err(SendError::Stopped { value, stopped }),
-                (Err(stopped), None) => unreachable!("bstd::sync::chan {chan}: a stopped send kept its value ({stopped})"),
+                (Err(stopped), None) => unreachable!("blaze_runtime::sync::chan {chan}: a stopped send kept its value ({stopped})"),
             };
         }
         // Brief bounded spin before parking to catch tight producer/consumer handoffs lock-free.
@@ -555,7 +555,7 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
             if let Err(stopped) = cx.stopped(io) {
                 let value = match held {
                     Some(v) => v,
-                    None => unreachable!("bstd::sync::chan {chan}: a stopped send kept its value ({stopped})"),
+                    None => unreachable!("blaze_runtime::sync::chan {chan}: a stopped send kept its value ({stopped})"),
                 };
                 return Err(SendError::Stopped { value, stopped });
             }
@@ -583,7 +583,7 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
             }
             (Ok(Err(value)), _) => Err(SendError::Closed(Closed { chan, value })),
             (Err(stopped), Some(value)) => Err(SendError::Stopped { value, stopped }),
-            (Err(stopped), None) => unreachable!("bstd::sync::chan {chan}: a stopped send kept its value ({stopped})"),
+            (Err(stopped), None) => unreachable!("blaze_runtime::sync::chan {chan}: a stopped send kept its value ({stopped})"),
         }
     }
 
@@ -698,9 +698,9 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
 impl<T> fmt::Display for SendError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SendError::Closed(Closed { chan, .. }) => write!(f, "bstd::sync::chan {chan}: closed, the value given back"),
-            SendError::Full { chan, .. } => write!(f, "bstd::sync::chan {chan}: full, the value given back"),
-            SendError::Stopped { stopped, .. } => write!(f, "bstd::sync::chan: a send stopped waiting for room: {stopped}"),
+            SendError::Closed(Closed { chan, .. }) => write!(f, "blaze_runtime::sync::chan {chan}: closed, the value given back"),
+            SendError::Full { chan, .. } => write!(f, "blaze_runtime::sync::chan {chan}: full, the value given back"),
+            SendError::Stopped { stopped, .. } => write!(f, "blaze_runtime::sync::chan: a send stopped waiting for room: {stopped}"),
         }
     }
 }
@@ -710,9 +710,9 @@ impl<T: fmt::Debug> core::error::Error for SendError<T> {}
 impl fmt::Display for RecvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RecvError::Closed { chan } => write!(f, "bstd::sync::chan {chan}: closed and empty"),
-            RecvError::Empty { chan } => write!(f, "bstd::sync::chan {chan}: empty"),
-            RecvError::Stopped(stopped) => write!(f, "bstd::sync::chan: a receive stopped waiting: {stopped}"),
+            RecvError::Closed { chan } => write!(f, "blaze_runtime::sync::chan {chan}: closed and empty"),
+            RecvError::Empty { chan } => write!(f, "blaze_runtime::sync::chan {chan}: empty"),
+            RecvError::Stopped(stopped) => write!(f, "blaze_runtime::sync::chan: a receive stopped waiting: {stopped}"),
         }
     }
 }

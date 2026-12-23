@@ -1,7 +1,7 @@
 //! The simulated block device (D182): one device of drawn facts, with a volatile write cache,
 //! a queue whose writes complete in any order, crashes that lose or keep each atomic unit of
-//! what was not flushed, and a latent sector error on read. It is the oracle of bstd's block
-//! conformance suite (`blaze-std/src/block/tests.rs`) and a device the [`bstd::block::Block`]
+//! what was not flushed, and a latent sector error on read. It is the oracle of the runtime's block
+//! conformance suite (`blaze-std/src/block/tests.rs`) and a device the [`blaze_block::Block`]
 //! grant runs over in a simulation.
 //!
 //! The rules it holds, each the weakest a real device keeps (NVMe 2.0 base specification,
@@ -32,7 +32,7 @@
 //! checked by it and not by itself: per atomic unit, the durable bytes and every version
 //! written since. [`History::seen`] judges what a reader sees after a reopen.
 //!
-//! [`bstd::block::Block`]: ../../../blaze_std/block/struct.Block.html
+//! [`blaze_block::Block`]: ../../../blaze_std/block/struct.Block.html
 
 use core::alloc::Allocator;
 use core::fmt;
@@ -51,7 +51,7 @@ pub const MOST_BLOCKS: u64 = 4096;
 /// reordering of a queue of 32 within its cases.
 pub const MOST_QUEUE: u32 = 32;
 
-/// A device's shape: what bstd's `DeviceFacts` say of it, in bytes and counts, so blaze-core
+/// A device's shape: what the runtime's `DeviceFacts` say of it, in bytes and counts, so blaze-core
 /// needs nothing of bstd.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Shape {

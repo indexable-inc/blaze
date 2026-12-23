@@ -338,7 +338,7 @@ enum Mode {
 
 /// A journal's place, read and moved on the stream's queue only.
 ///
-/// **The rule of a place** (stated once here; bstd fs/journal.rs and blaze-cli journal_sweep.rs
+/// **The rule of a place** (stated once here; the runtime fs/journal.rs and blaze-cli journal_sweep.rs
 /// stand on it). A place `P` a journal hands on means: (1) every change beneath the folder whose
 /// event ID is at or before `P` has been told to whoever took `P`, and (2) a journal started
 /// from `P` tells exactly the changes whose IDs are after `P`. (1) holds because `P` is the

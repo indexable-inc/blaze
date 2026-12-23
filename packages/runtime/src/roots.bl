@@ -5,7 +5,7 @@
 //!
 //! **Provider.** The simulation only ([`crate::hosted::SimHost::roots`]): reading the
 //! machine's store needs an effect blaze-core does not have (blaze-http's `roots` reads it
-//! ambiently, which is why bstd leaves that out).
+//! ambiently, which is why runtime leaves that out).
 
 use alloc::{sync::Arc, vec::Vec};
 use core::fmt;

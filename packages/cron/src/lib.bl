@@ -95,23 +95,23 @@ pub enum CronError {
 impl fmt::Display for CronError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            CronError::Empty => f.write_str("bstd::cron: empty cron expression"),
+            CronError::Empty => f.write_str("cron: empty cron expression"),
             CronError::WrongFieldCount { found } => {
-                write!(f, "bstd::cron: expected 5 fields, found {found}")
+                write!(f, "cron: expected 5 fields, found {found}")
             }
-            CronError::InvalidNumber => f.write_str("bstd::cron: invalid numeric or named field value"),
-            CronError::InvalidStep => f.write_str("bstd::cron: invalid or zero step value"),
+            CronError::InvalidNumber => f.write_str("cron: invalid numeric or named field value"),
+            CronError::InvalidStep => f.write_str("cron: invalid or zero step value"),
             CronError::OutOfRange { field, value, min, max } => {
-                write!(f, "bstd::cron: {field} value {value} out of range ({min}..={max})")
+                write!(f, "cron: {field} value {value} out of range ({min}..={max})")
             }
             CronError::ReversedRange { field, start, end } => {
-                write!(f, "bstd::cron: {field} range {start}-{end} is reversed")
+                write!(f, "cron: {field} range {start}-{end} is reversed")
             }
-            CronError::UnknownMacro => f.write_str("bstd::cron: unknown @macro alias"),
+            CronError::UnknownMacro => f.write_str("cron: unknown @macro alias"),
             CronError::NoNextOccurrence => {
-                f.write_str("bstd::cron: no future occurrence exists in the 400-year calendar cycle")
+                f.write_str("cron: no future occurrence exists in the 400-year calendar cycle")
             }
-            CronError::Alloc(failure) => write!(f, "bstd::cron: {failure}"),
+            CronError::Alloc(failure) => write!(f, "cron: {failure}"),
         }
     }
 }

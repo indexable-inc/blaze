@@ -133,7 +133,16 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
         .word => |w| try b.store64(base, try lower.binary(b, .{ .bits = 64 }, w, try b.load64(x, 0), try b.load64(y, 0)), 0),
         .direct => |d| {
             var i: u32 = 0;
-            while (i < op.size) : (i += 16) _ = try b.vector(d, try at(c, x, i), try at(c, y, i), try at(c, base, i));
+            while (i < op.size) : (i += 16) {
+                const lhs = try at(c, x, i);
+                const rhs = try at(c, y, i);
+                const out = try at(c, base, i);
+                if (d.packet()) |t| {
+                    const left = try b.load128(t, lhs);
+                    const right = try b.load128(t, rhs);
+                    _ = try b.vector(.vstore128, try b.binary128(d, left, right), out, ssa.NONE);
+                } else _ = try b.vector(d, lhs, rhs, out);
+            }
         },
         .compare => |k| {
             const flip = if (k.bias) try b.vector(.vsplat64, try repeated(c, try b.constU64(@as(u64, 1) << @intCast(8 * op.lane - 1)), op.lane), ssa.NONE, try temporary(c)) else ssa.NONE;

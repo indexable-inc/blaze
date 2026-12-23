@@ -17,11 +17,12 @@ use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use blaze_core::lock::Lock;
-use bstd::int::Int;
+use blaze_int::Int;
 #[cfg(target_os = "macos")]
-use bstd::safety::FiniteF64;
-use bstd::safety::{Align, PublishedBool, SliceSafeExt};
-use bstd::vec::FixedVec;
+use blaze_safety::FiniteF64;
+use blaze_atomics::PublishedBool;
+use blaze_safety::{Align, SliceSafeExt};
+use blaze_own::FixedVec;
 
 use crate::abi::{GpuAddr, Pod};
 use crate::error::{ErrorMsg, SiliconError};

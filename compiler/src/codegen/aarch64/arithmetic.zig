@@ -152,28 +152,38 @@ pub fn compare(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
 
 const mir = @import("../mfunc.zig");
 
+fn floatHome(loc: Loc) ?u5 {
+    const fp = @import("../regalloc_check.zig").FP;
+    return if (loc.tag == .reg and loc.val >= fp) @intCast(loc.val - fp) else null;
+}
+
+fn floatOperand(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, mode: CodegenMode, loc: Loc, single: bool, scratch: u5, temp: u5) CodegenError!u5 {
+    if (floatHome(loc)) |r| return r;
+    const gp = try emitLoadFromLoc(a, code, f, mode, loc, scratch);
+    try code.append(a, enc.precision(enc.fmovGprToD(temp, gp), single));
+    return temp;
+}
+
 pub fn emitFloat(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, mode: CodegenMode, locs: []const Loc, i: u32, inst: mir.Inst, held: mir.VReg) CodegenError!void {
     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
     const single = inst.fp.bank == .s;
     // A held operand is already in v0, including in the right-hand position
     // of subtraction and division. The other input then goes to v1.
-    const left: u5 = @intFromBool(held != .zero and inst.lhs != held);
-    const right: u5 = 1 - left;
-    const x = if (inst.lhs != held) try emitLoadFromLoc(a, code, f, mode, locs[inst.lhs.id()], SCR0) else null;
-    const y = if (inst.rhs != .zero and inst.rhs != held) try emitLoadFromLoc(a, code, f, mode, locs[inst.rhs.id()], SCR1) else null;
-    if (x) |r| try code.append(a, enc.precision(enc.fmovGprToD(left, r), single));
-    if (y) |r| try code.append(a, enc.precision(enc.fmovGprToD(right, r), single));
+    const temp: u5 = @intFromBool(held != .zero and inst.lhs != held);
+    const left = if (inst.lhs == held) 0 else try floatOperand(a, code, f, mode, locs[inst.lhs.id()], single, SCR0, temp);
+    const right = if (inst.rhs == .zero or inst.rhs == held) 0 else try floatOperand(a, code, f, mode, locs[inst.rhs.id()], single, SCR1, 1 - temp);
+    const dst = locs[i];
+    const target = floatHome(dst) orelse 0;
     const word = switch (inst.fp.op) {
-        .add => enc.faddD(0, left, right),
-        .sub => enc.fsubD(0, left, right),
-        .mul => enc.fmulD(0, left, right),
-        .div => enc.fdivD(0, left, right),
-        .neg => enc.fnegD(0, left),
-        .sqrt => enc.fsqrtD(0, left),
+        .add => enc.faddD(target, left, right),
+        .sub => enc.fsubD(target, left, right),
+        .mul => enc.fmulD(target, left, right),
+        .div => enc.fdivD(target, left, right),
+        .neg => enc.fnegD(target, left),
+        .sqrt => enc.fsqrtD(target, left),
     };
     try code.append(a, enc.precision(word, single));
-    if (inst.fp.forward) return;
-    const dst = locs[i];
+    if (inst.fp.forward or target != 0) return;
     const rd = dstRegOr(dst, SCR0);
     try code.append(a, enc.precision(enc.fmovDToGpr(rd, 0), single));
     if (dst.tag != .reg) try emitStoreToLoc(a, code, dst, rd);

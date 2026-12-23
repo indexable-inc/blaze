@@ -1,4 +1,4 @@
-//! Direct-style `.do` Actor & TCP-Capability API (`bstd::actors`).
+//! Direct-style `.do` Actor & TCP-Capability API (`blaze_actors`).
 //!
 //! Blaze's concurrency model rests on **three minimal, orthogonal PL primitives** — explicitly
 //! forbidding destructive future-cancelling `select!`:

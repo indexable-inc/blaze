@@ -1,4 +1,4 @@
-//! Conformance and multi-worker tests for Kotlin-grade structured concurrency in `bstd::task`:
+//! Conformance and multi-worker tests for Kotlin-grade structured concurrency in `blaze_runtime::task`:
 //! - [`super::SupervisorScope`] (`Cx::supervisor_scope`, `Cx::supervisor_scope_with`)
 //! - [`super::join_all`] (deterministic input-order collection + lowest-index fail-fast)
 //! - [`super::race`] & [`super::race2`] (cooperative cancellation + guaranteed loser cleanup before return)

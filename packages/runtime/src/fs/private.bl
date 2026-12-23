@@ -31,13 +31,13 @@ impl fmt::Display for PrivateError {
             PrivateError::Fs(error) => write!(f, "{error}"),
             PrivateError::NotAlone { at, access: Access::ExtendedAcl } => write!(
                 f,
-                "bstd::fs make_private: {at} {access}, so the folder is not the user's alone; nothing was changed \
+                "blaze_runtime::fs make_private: {at} {access}, so the folder is not the user's alone; nothing was changed \
                  (remove the extended ACL with `chmod -N {at}` and run again)",
                 access = Access::ExtendedAcl,
             ),
             PrivateError::NotAlone { at, access } => write!(
                 f,
-                "bstd::fs make_private: {at} {access}, so the folder is not the user's alone; nothing was changed \
+                "blaze_runtime::fs make_private: {at} {access}, so the folder is not the user's alone; nothing was changed \
                  (make it the user's, or remove it, and run again)"
             ),
         }

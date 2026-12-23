@@ -58,7 +58,7 @@ fn bit_length_wraps_without_losing_the_completed_block() {
     assert_eq!(hash.finish(), expected.finish());
 }
 
-/// The reference: the copy bstd's `ws` and blaze-launch-rt's viewer each carried, the 80-word
+/// The reference: the copy the runtime's `ws` and blaze-launch-rt's viewer each carried, the 80-word
 /// schedule over one padded buffer, written as FIPS 180-4 section 6.1.2 states it.
 fn reference(bytes: &[u8]) -> [u8; DIGEST_LEN] {
     let mut h = INITIAL;

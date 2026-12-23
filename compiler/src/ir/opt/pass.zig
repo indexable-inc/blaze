@@ -143,7 +143,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                     try stores.flush();
                     stores.clear();
                 },
-                .call, .call_indirect, .syscall, .memchr, .sfi_store8, .sfi_store64 => {
+                .call, .call_indirect, .syscall, .vector, .memchr, .sfi_store8, .sfi_store64 => {
                     try stores.flush();
                     stores.invalidate();
                 },
@@ -169,6 +169,11 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                     if (!release) continue;
                     const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] };
                     _ = try scalar.intern(i, key);
+                },
+                .v128 => {
+                    lhss[i] = canonical[lhss[i]];
+                    rhss[i] = canonical[rhss[i]];
+                    if (release) _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] });
                 },
                 .copy => scalar.copy(i),
                 .phi => scalar.phi(i),
@@ -225,13 +230,9 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                     rhss[i] = canonical[rhss[i]];
                     auxs[i] = canonical[auxs[i]];
                 },
-                .call, .call_indirect, .syscall => {
+                .call, .call_indirect, .syscall, .vector => {
                     if (op == .call_indirect) auxs[i] = canonical[auxs[i]];
-                    const start = lhss[i];
-                    const argc = rhss[i];
-                    for (func.call_args.items[start .. start + argc]) |*a| {
-                        a.* = canonical[a.*];
-                    }
+                    for (func.mutableCallArgs(i)) |*a| a.* = canonical[a.*];
                 },
                 .param, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
             }

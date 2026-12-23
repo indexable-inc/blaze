@@ -16,6 +16,6 @@ pub struct Job {
 }
 
 pub fn run() {
-    let jobs = bstd::sync::chan::bounded::<Job, _>("jobs", NonZeroUsize::MIN, Global);
+    let jobs = blaze_runtime::sync::chan::bounded::<Job, _>("jobs", NonZeroUsize::MIN, Global);
     let _ = jobs;
 }

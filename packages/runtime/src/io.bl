@@ -98,7 +98,7 @@ mod sip_key;
 /// (blaze-cas's plain store under the command), fenced to one directory.
 mod lend;
 pub use lend::LentDriver;
-/// Bytes read and written in order over bstd's streams (std's `io::{Read, Write, BufRead}`):
+/// Bytes read and written in order over runtime's streams (std's `io::{Read, Write, BufRead}`):
 /// [`ReadSome`], [`WriteAll`] and a [`BufReader`] over a buffer its caller lends.
 mod read_write;
 pub use read_write::{BufError, BufReader, BufReaderOpts, EmptyBuffer, FileAppend, FileCursor, ReadSome, Unread, Until, WriteAll};
@@ -114,7 +114,7 @@ mod tests;
 pub(crate) use blaze_core::threads::inline::Lent;
 pub(crate) use fast::ReadAllLent;
 
-/// The bounds bstd would otherwise pick for its caller, said once where the [`Io`] is made
+/// The bounds runtime would otherwise pick for its caller, said once where the [`Io`] is made
 /// (packages/runtime/std.md, "The second rule": a bound is an argument, never a default).
 /// A world is made with one ([`SimWorld::limits`], [`NativeWorld::limits`]); there is no
 /// `Default`. [`Limits::USUAL`] is a named value, written at the call like any other.
@@ -242,7 +242,7 @@ impl Backend {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => crate::rt::write_out(stream, parts),
             // alloc: an error's message.
-            Backend::Sim(_) => Err(String::from("bstd: a simulated world's streams are its host's, and it has none")),
+            Backend::Sim(_) => Err(String::from("runtime: a simulated world's streams are its host's, and it has none")),
             // alloc: an error's message.
             Backend::Guest(guest) => guest.write(stream, parts).map_err(|error| error.to_string()),
         }
@@ -457,7 +457,7 @@ impl Escape {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             native_root_dir: None,
         });
-        Escape(Lock::new("bstd.io.world", world))
+        Escape(Lock::new("runtime.io.world", world))
     }
 }
 
@@ -593,7 +593,7 @@ impl fmt::Display for Missing {
         let capability = self.capability;
         write!(
             f,
-            "bstd::Io: the host does not offer `{capability}` (io.{capability}() is None): this \
+            "runtime::Io: the host does not offer `{capability}` (io.{capability}() is None): this \
              program needs it, so it stops here rather than run without it"
         )
     }
@@ -663,7 +663,7 @@ impl SimWorld {
     }
 }
 
-/// The process's world, as its entry hands it over until `bstd::rt` (S4) reads it from the
+/// The process's world, as its entry hands it over until `blaze_runtime::rt` (S4) reads it from the
 /// process's start block: the directory the driver's names are under, its threads, the
 /// environment, the command line, the host's name, and the seed of [`Io::rng`] (blaze-core has
 /// no effect that asks the system for randomness or the host's name yet).
@@ -711,7 +711,7 @@ pub struct OpenError {
 
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::Io::native over {}: the target's driver: {}", self.root, self.why)
+        write!(f, "blaze_runtime::Io::native over {}: the target's driver: {}", self.root, self.why)
     }
 }
 
@@ -739,7 +739,7 @@ impl Io {
 
     /// `world` with `plant` planted: [`Plant::None`] but for the tests' controls.
     pub(crate) fn planted(world: SimWorld, plant: Plant) -> Io {
-        // The world's workers (D171): its `models` simulated workers' cells and bstd's own
+        // The world's workers (D171): its `models` simulated workers' cells and runtime's own
         // fields, each worker's stream drawn from the world's seed.
         let setup = crate::workers::WorkersSetup {
             limits: crate::workers::Limits::BARE,
@@ -748,7 +748,7 @@ impl Io {
         };
         let workers = match crate::workers::Workers::bare(setup) {
             Ok(workers) => workers,
-            Err(error) => panic!("bstd::Io::simulated of seed {}: {error}", world.seed),
+            Err(error) => panic!("blaze_runtime::Io::simulated of seed {}: {error}", world.seed),
         };
         Io::planted_on(world, plant, workers)
     }
@@ -809,7 +809,7 @@ impl Io {
     /// The authority to touch the real system from nowhere: it reaches the process's root
     /// itself. Its one home is [`Io::native_in`], which takes the root (`&blaze_core::Os`);
     /// this form goes in batch B1 (port27/bstd-capabilities.md) with its callers moved to
-    /// `native_in` (an entry's `Os::process()`, a test's `bstd::test::native`).
+    /// `native_in` (an entry's `Os::process()`, a test's `blaze_runtime::test::native`).
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn native(world: NativeWorld<'_>) -> Result<Io, OpenError> {
         Io::native_in(blaze_core::Os::process(), world)
@@ -869,7 +869,7 @@ impl Io {
         );
         Io {
             // alloc: once per world.
-            reach: Reach::Shared { world: Arc::new(Lock::new("bstd.io.world", World::new(start))), env, args, beside, workers },
+            reach: Reach::Shared { world: Arc::new(Lock::new("runtime.io.world", World::new(start))), env, args, beside, workers },
             offers,
             limits,
             plant,
@@ -935,7 +935,7 @@ fn emit(driver: &mut Backend, hosted: &mut Option<Box<SimHost>>, stream: Stream,
     }
 }
 
-/// A buffer's write ([`crate::out::Pending`]): recorded as the span `bstd.out.write` opened
+/// A buffer's write ([`crate::out::Pending`]): recorded as the span `runtime.out.write` opened
 /// inside `parent`, then made. Recorded here, under the lock the write holds, so an append
 /// that writes nothing records nothing and takes the lock once.
 fn written(
@@ -946,7 +946,7 @@ fn written(
     parent: &'static str,
     parts: &[&[u8]],
 ) -> Result<(), String> {
-    trace.push(Record { at: driver.now(), span: "bstd.out.write", kind: RecordKind::Opened { parent } });
+    trace.push(Record { at: driver.now(), span: "runtime.out.write", kind: RecordKind::Opened { parent } });
     emit(driver, hosted, stream, parts)
 }
 
@@ -1107,14 +1107,14 @@ impl Io {
     fn draw_seed(&self) -> u64 {
         let tag = self.submit(|tag| Effect::Random { len: 8, tag });
         let until = Deadline::after(self.now(), self.limits.abandon_wait);
-        match self.settle(tag, until, "bstd.io.rng.seed") {
+        match self.settle(tag, until, "runtime.io.rng.seed") {
             Ok(Done::Random(bytes)) if bytes.len() == 8 => {
                 let mut seed = [0; 8];
                 seed.copy_from_slice(&bytes);
                 u64::from_le_bytes(seed)
             }
-            Ok(done) => panic!("bstd: Io::rng's seed: the driver answered {done:?}, not 8 random bytes"),
-            Err(stopped) => panic!("bstd: Io::rng's seed: the driver did not answer: {stopped}"),
+            Ok(done) => panic!("runtime: Io::rng's seed: the driver answered {done:?}, not 8 random bytes"),
+            Err(stopped) => panic!("runtime: Io::rng's seed: the driver did not answer: {stopped}"),
         }
     }
 
@@ -1254,13 +1254,13 @@ impl Io {
         let mut world = self.world().lock();
         let World { driver, hosted, pending, trace, .. } = &mut *world;
         pending[stream_at(stream)]
-            .flush(&mut |held: &[&[u8]]| written(&mut *driver, &mut *hosted, &mut *trace, stream, "bstd.io.write_out", held))?;
+            .flush(&mut |held: &[&[u8]]| written(&mut *driver, &mut *hosted, &mut *trace, stream, "runtime.io.write_out", held))?;
         emit(driver, hosted, stream, parts)
     }
 
     /// `bytes` appended to `stream`'s buffer ([`crate::out`], "Buffering"), which is written
     /// when full; `end` when they end a call, which writes it when the stream is a terminal.
-    /// Each write is recorded as the span `bstd.out.write` inside `parent`. A hosted run holds
+    /// Each write is recorded as the span `runtime.out.write` inside `parent`. A hosted run holds
     /// no buffer: its bytes go to its host as they come, as one write each.
     pub(crate) fn put_out(&self, stream: Stream, parent: &'static str, bytes: &[u8], end: bool) -> Result<(), String> {
         if let Reach::Hosted = self.reach {
@@ -1540,7 +1540,7 @@ impl Io {
 
     /// Requests the host makes for the program, if it offers that (a wasm worker's `fetch`;
     /// today the simulation's routes alone). A program that has a `Net` makes its own with
-    /// [`Http::over`]. Behind bstd's `net` feature.
+    /// [`Http::over`]. Behind runtime's `requests` feature.
     #[cfg(feature = "requests")]
     pub fn http(&self) -> Option<crate::requests::Http> {
         self.offered(|it| it.http).then(|| crate::requests::Http::host(self.clone()))
@@ -1577,7 +1577,7 @@ impl Io {
             // A simulated host takes every write, so this flush cannot fail: the closure says
             // so in its type.
             let kept: Result<(), core::convert::Infallible> = held.flush(&mut |parts: &[&[u8]]| {
-                trace.push(Record { at: driver.now(), span: "bstd.out.write", kind: RecordKind::Opened { parent: "bstd.io.script" } });
+                trace.push(Record { at: driver.now(), span: "runtime.out.write", kind: RecordKind::Opened { parent: "runtime.io.script" } });
                 host.writes[stream_at(stream)] += 1;
                 let kept = match stream {
                     Stream::Out => &mut host.out,
@@ -1670,7 +1670,7 @@ impl Io {
         if let Reach::Hosted = self.reach {
             crate::guest::exit_to(&crate::guest::Run::current().table, status);
         }
-        let status = match self.flush_streams("bstd.host.exit") {
+        let status = match self.flush_streams("runtime.host.exit") {
             Ok(()) => status,
             Err(error) => {
                 // The stream that refused may be standard error itself: nothing is left to
@@ -2073,7 +2073,7 @@ impl Io {
     /// or after [`Limits::poll_fuel`] polls in a row that bring nothing, the stop says how
     /// many were left.
     pub(crate) fn drain(&self, until: Deadline) -> Result<(), Stopped> {
-        let span = "bstd::rt: the effects in flight at the end of main";
+        let span = "runtime::rt: the effects in flight at the end of main";
         let mut idle = 0;
         while self.world().lock().driver.in_flight() > 0 {
             if until.passed(self.now()) {
@@ -2165,7 +2165,7 @@ impl Io {
             if still_waiting && pw.acquires.load(Ordering::SeqCst) == before {
                 let cap = Deadline::after(blaze_core::wait::Clock::now(clock), Duration::from_millis(2)).min(until);
                 let low = blaze_int::Int::truncate_to::<u32>(before);
-                if blaze_core::wait::wait_shared("bstd.io.world.handoff", &pw.acquires, low, cap, clock).is_err() {
+                if blaze_core::wait::wait_shared("runtime.io.world.handoff", &pw.acquires, low, cap, clock).is_err() {
                     yield_thread();
                 }
             }
