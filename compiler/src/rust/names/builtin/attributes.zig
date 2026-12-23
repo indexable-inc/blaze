@@ -394,22 +394,30 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
         if (t.tag(at.node) != .attr) continue;
         const found = try named(c, scope, at);
         slot.* = if (found) |r| builtin(c, at, r) else null;
-        const imported = macros and c.options.expander != null and awaited(c, scope, at);
+        // Even without a proc-macro host, wait for imports to identify a refused call.
+        const resolve_macros = c.options.expander != null or @import("../../edition.zig").enabled(.no_user_macros, c.view(at.buffer).tokens.editionAt(@backingInt(t.token(at.node))));
+        const imported = macros and resolve_macros and awaited(c, scope, at);
         if (slot.* != null and !last and imported) return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
         const resolved = slot.* orelse {
             const x = t.as(.attr, at.node);
             // Without a prelude nothing resolves a derive, and it stays one.
             if (found == null and try derives(c, scope, at)) derived = true;
             if (!macros or x.inner == .inner or c.proc(at) != null or (!imported and @import("../attrs.zig").own(c, at))) continue;
-            const r = found orelse if (last or c.options.expander == null) continue else return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
+            const r = found orelse if (last or !resolve_macros) continue else return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
             const d = r.res.def;
-            if (c.home(d).table.sorts.get(d) != .both and (c.options.expander == null or !proc.of(c, d, .attribute))) continue;
+            const declarative = c.home(d).table.sorts.get(d) == .both;
+            if (!declarative and (!resolve_macros or !proc.of(c, d, .attribute))) continue;
             // A derive before it that claims the name has it as its helper.
             if (sole(c, at)) |name| switch (try helper(c, scope, item, places[0..n], name)) {
                 .yes => continue,
                 .no => {},
                 .unknown => |by| if (!last) return .{ .wait = .{ .scope = scope, .attr = at, .path = null, .derive = by } },
             };
+            if (try c.macroPathRefused(at, x.path, d, true)) {
+                try c.macros.refused_attrs.put(c.work, at, {});
+                continue;
+            }
+            if (!declarative and c.options.expander == null) continue;
             try c.record(.{ .buffer = at.buffer, .node = x.path }, r);
             if (d.owner() != c.options.id and c.home(d).table.sorts.get(d) == .both) try @import("scope.zig").requireAttribute(c, at);
             if (derived) try c.builtins.attributes.before.put(c.a, at, .{ .scope = scope, .places = try c.a.dupe(Place, places[0..n]) });
@@ -420,6 +428,10 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
                 return .{ .call = null };
             } } };
         };
+        if (try c.macroPathRefused(at, resolved.path.node, resolved.result.res.def, true)) {
+            try c.macros.refused_attrs.put(c.work, at, {});
+            continue;
+        }
         if (resolved.kind == .derive or resolved.kind == .derive_const) {
             derived = true;
             try c.record(resolved.path, resolved.result);

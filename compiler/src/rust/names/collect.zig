@@ -503,6 +503,8 @@ const Walk = struct {
                 try c.table.define(scope, .values, bound, d, vis);
                 // Other crates import and call it by this name. What a call becomes is not known here.
                 if (kind == .fn_) if (m.procedural) |as| {
+                    if (try c.macroRefused(p, c.view(p.buffer), @backingInt(name_token.?), null, false))
+                        c.macros.refused_proc = true;
                     try c.table.sorts.put(c.table.a, d, if (as == .function) .call else .attribute);
                     try c.table.define(scope, .macros, if (as == .derive) as.derive.name else bound, d, vis);
                 };
@@ -522,6 +524,8 @@ const Walk = struct {
                 slot.value_ptr.* = d;
             },
             .macro => {
+                // Keep the binding for recovery, including when it shadows a prelude macro.
+                _ = try c.macroRefused(p, c.view(p.buffer), @backingInt(name_token.?), null, false);
                 if (m.builtin == null) {
                     const attr = node == .item_macro_rules and lexical.hasAttribute(c.view(p.buffer), node.item_macro_rules.body);
                     if (attr) try lexical.requireAttribute(c, p);
@@ -703,6 +707,7 @@ const Walk = struct {
         const p = call.place;
         const x = bang(c, p);
         try c.record(.{ .buffer = p.buffer, .node = x.path }, .{ .res = .{ .def = d } });
+        if (try c.macroPathRefused(p, x.path, d, false)) return true;
         if (c.options.expander != null and proc.of(c, d, .function)) {
             try w.calls.append(c.work, .{ .snapshot = call.snapshot, .ctx = call.ctx, .call = try proc.function(c, d, p, x.args) });
             return true;
@@ -826,6 +831,7 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
             return c.fault(p, .unresolved_macro, c.text(seg[seg.len - 1]));
         };
         try c.record(path, .{ .res = .{ .def = d } });
+        if (try c.macroPathRefused(p, n, d, false)) return;
         break :blk try checked(c, d, p, args, owner) orelse return;
     };
     const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));

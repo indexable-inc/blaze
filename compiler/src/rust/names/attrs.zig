@@ -269,6 +269,7 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict
                 if (path.global == .no and path.segments.len == 1 and helpers.contains(c.symbol(at, t.token(t.list(path.segments)[0])))) continue;
             }
         }
+        if (c.macros.refused_attrs.contains(at)) continue;
         if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at, resolved[i])) {
             .keep => continue,
             .remove => return null,
@@ -471,6 +472,9 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         var i = start + 1;
         while (i < end - 1) : (i += 1) if (tt.ident(tags[i])) try c.builtins.attributes.tools.put(c.a, v.word(i), {});
         return;
+    }
+    if (word == known("macro_use") or word == known("macro_export") or word == known("macro_escape")) {
+        _ = try c.macroRefused(at, v, @backingInt(t.token(segments[0])), null, false);
     }
     // The old spelling of macro_use on a module; it never took arguments.
     if (word == known("macro_escape")) {
