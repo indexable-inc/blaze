@@ -729,6 +729,19 @@ fn pointerCast(c: anytype, a: T, b: T) !bool {
     return x == .fn_ptr or (x == .ptr and try knownThin(c, x.ptr.ty));
 }
 
+// A raw object pointer can also be a plain cast, which pointerCast judges.
+fn pointerCoercion(c: anytype, left: ty.Kind, target: T) !bool {
+    const from = if (left == .ptr) left.ptr.ty else left.ref.ty;
+    if (from == target) return left == .ref;
+    const src = c.ts.get(from);
+    const dst = c.ts.get(target);
+    if (dst == .slice) return src == .array and src.array.elem == dst.slice.elem;
+    if (dst == .dynamic) {
+        if (src != .dynamic or left == .ref) return true;
+    } else if (src != .param or dst != .param) return false;
+    return @import("join.zig").proves(c, .unsize, from, target);
+}
+
 fn validateCast(c: anytype, e: E, value: E) !void {
     const a = c.expr_ty[@backingInt(value)];
     const b = c.expr_ty[@backingInt(e)];
@@ -752,15 +765,8 @@ fn validateCast(c: anytype, e: E, value: E) !void {
         return;
     }
     if ((left == .ptr or left == .ref) and right == .ptr) {
-        const from_ty = if (left == .ptr) left.ptr.ty else left.ref.ty;
         const mut = if (left == .ptr) left.ptr.mutability else left.ref.mutability;
-        const src = c.ts.get(from_ty);
-        const dst = c.ts.get(right.ptr.ty);
-        const widen = (src == .array and dst == .slice and src.array.elem == dst.slice.elem) or
-            // One object as another can also be a plain cast, which `pointerCast` judges.
-            (dst == .dynamic and from_ty != right.ptr.ty and (src != .dynamic or left != .ptr or try @import("join.zig").proves(c, .unsize, from_ty, right.ptr.ty))) or
-            (src == .param and dst == .param and from_ty != right.ptr.ty and try @import("join.zig").proves(c, .unsize, from_ty, right.ptr.ty));
-        if ((widen or (left == .ref and from_ty == right.ptr.ty)) and (mut == .mut or right.ptr.mutability == .not)) {
+        if (try pointerCoercion(c, left, right.ptr.ty) and (mut == .mut or right.ptr.mutability == .not)) {
             // Both types are written back. A cast to an inferred
             // pointer can now select the same coercion as a let.
             _ = try coerce(c, value, a, b);
