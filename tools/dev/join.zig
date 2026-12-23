@@ -30,14 +30,21 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         std.mem.replaceScalar(u8, name, '/', '-');
         const merge = try d.path(&.{ out, try d.fmt("{s}.merge", .{name}) });
         if (try d.runFor(.{ .argv = &.{ "git", "merge", "-q", "--no-edit", branch }, .log = merge }, &.{ 0, 1 }) != 0) {
-            exit = .fail;
             const files = try git.text(d, &.{ "diff", "--name-only", "--diff-filter=U" });
-            // Without a conflict git began no merge, and says why.
-            if (files.len != 0) try git.run(d, &.{ "merge", "--abort" });
-            try d.say("left out {s}: {s}\n", .{ branch, if (files.len != 0) "conflicts" else "not merged" });
-            var lines = r.lines(if (files.len != 0) files else r.tail(try d.read(merge), 3));
-            while (lines.next()) |line| try d.say("    {s}\n", .{line});
-            continue;
+            // Without a merge that it began git says why.
+            const began = try d.runFor(.{ .argv = &.{ "git", "rev-parse", "-q", "--verify", "MERGE_HEAD" }, .log = try d.path(&.{ out, "head" }) }, &.{ 0, 1 }) == 0;
+            // `rerere.autoupdate` stages each conflict that it knows and still fails: the tests below judge the result.
+            if (began and files.len == 0) {
+                try git.run(d, &.{ "commit", "-q", "--no-edit" });
+                try d.say("{s}: its conflicts are resolved as they were before\n", .{branch});
+            } else {
+                exit = .fail;
+                if (began) try git.run(d, &.{ "merge", "--abort" });
+                try d.say("left out {s}: {s}\n", .{ branch, if (files.len != 0) "conflicts" else "not merged" });
+                var lines = r.lines(if (files.len != 0) files else r.tail(try d.read(merge), 3));
+                while (lines.next()) |line| try d.say("    {s}\n", .{line});
+                continue;
+            }
         }
         if (r.eql(before, try git.text(d, &.{ "rev-parse", "HEAD" }))) {
             try d.say("joined {s}: nothing new\n", .{branch});
