@@ -1,6 +1,5 @@
 [package]
 name = "blaze-fmt"
-workspace = "../../apps"
 description = "rustfmt owned by blaze: rustfmt's formatting over rust-analyzer's syntax trees, with no rustc crates"
 publish = false
 

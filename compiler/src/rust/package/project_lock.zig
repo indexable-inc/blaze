@@ -2,7 +2,7 @@
 //! changes that an archive checksum in Cargo.lock would miss.
 const std = @import("std");
 const m = @import("model.zig");
-const hash = @import("../host/cache.zig");
+const hash = @import("../../store/file_hash.zig");
 const publication = @import("../../store/publication.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -32,7 +32,7 @@ fn tree(a: A, io: Io, path: S) ![32]u8 {
         if (entry.kind != .file) return error.UnlistedPackageFile;
         const name = try mem.dupe(u8, entry.path);
         if (std.fs.path.sep != '/') std.mem.replaceScalar(u8, name, std.fs.path.sep, '/');
-        try files.append(mem, .{ .path = name, .digest = try hash.fileHash(io, dir, entry.path) });
+        try files.append(mem, .{ .path = name, .digest = try hash.of(io, dir, entry.path) });
     }
     std.mem.sort(File, files.items, {}, File.less);
     var h = std.crypto.hash.Blake3.init(.{});
