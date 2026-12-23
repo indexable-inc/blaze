@@ -65,27 +65,27 @@ const OBJECT_KEY_DOMAIN: &str = "bstd.graphql.object.v1";
 
 /// Canonical comptime function key for synthesized GraphQL variable structs (`GqlVars`).
 pub fn gql_vars_fn_key() -> TypeKey {
-    TypeKey::of_named("bstd::graphql::GqlVars")
+    TypeKey::of_named("blaze_graphql::GqlVars")
 }
 
 /// Canonical comptime function key for synthesized top-level GraphQL response structs (`GqlResult`).
 pub fn gql_result_fn_key() -> TypeKey {
-    TypeKey::of_named("bstd::graphql::GqlResult")
+    TypeKey::of_named("blaze_graphql::GqlResult")
 }
 
 /// Canonical comptime function key for synthesized nested GraphQL selection-set structs.
 pub fn gql_selection_fn_key() -> TypeKey {
-    TypeKey::of_named("bstd::graphql::GqlSelection")
+    TypeKey::of_named("blaze_graphql::GqlSelection")
 }
 
 /// Canonical comptime function key for synthesized GraphQL `input` object structs.
 pub fn gql_input_fn_key() -> TypeKey {
-    TypeKey::of_named("bstd::graphql::GqlInput")
+    TypeKey::of_named("blaze_graphql::GqlInput")
 }
 
-/// Canonical [`TypeKey`] for `bstd::text::String` inside [`ComptimeTypeArena`].
+/// Canonical [`TypeKey`] for `blaze_own::String` inside [`ComptimeTypeArena`].
 pub fn gql_string_type_key() -> TypeKey {
-    TypeKey::of_named("bstd::text::String")
+    TypeKey::of_named("blaze_own::String")
 }
 
 /// Contiguous `(start, len)` index range into a flat pool vector.

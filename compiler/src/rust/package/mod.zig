@@ -21,6 +21,7 @@ pub const locateProject = project.locate;
 const Lock = @import("lock.zig").Lock;
 pub const Unit = @import("units.zig").Unit;
 pub const debug = @import("units.zig").debug;
+pub const manifest = @import("manifest.zig");
 pub const from_cargo = @import("from_cargo.zig");
 pub const fetch = @import("fetch.zig").batch;
 test {
@@ -61,6 +62,9 @@ pub const Cache = struct {
     /// Read Cargo.toml also where a project.bl is around it.
     cargo: bool = false,
     project_root: ?S = null,
+    /// Projects that a package outside them has a path into, by root.
+    projects: std.StringHashMapUnmanaged(*project.Provider) = .empty,
+    options: m.Options = .own,
     home: ?S = null,
     download: ?struct { allocator: A, log: *std.Io.Writer, env: *const std.process.Environ.Map } = null,
     sources: std.StringHashMapUnmanaged(m.Package) = .empty,
@@ -97,7 +101,10 @@ pub const Cache = struct {
     pub fn local(c: *Cache, dir: S) !m.Package {
         if (c.sources.get(dir)) |p| return p;
         const key = try c.a.dupe(u8, dir);
-        const p = try ws.single(c.a, c.io, key);
+        const p = ws.single(c.a, c.io, key) catch |err| blk: {
+            if (err == error.FileNotFound) if (try project.fromOutside(c, key)) |found| break :blk found;
+            return err;
+        };
         try no_script.check(c, p.dir, p.edition, p.targets);
         try c.sources.put(c.a, key, p);
         return p;
@@ -181,6 +188,22 @@ pub fn workspaceDir(a: A, c: *Cache, dir: S) !S {
     return (try readWorkspace(a, c, dir)).dir;
 }
 
+/// What a tool asks about the package in `dir`, from Cargo.toml or from the project.
+pub const About = struct { name: S, call_grant: ?S = null, call_context: ?S = null };
+pub fn about(a: A, c: *Cache, dir: S) !About {
+    if (try project.locate(a, c, dir)) |location| {
+        const it = try Project.open(a, c, location.root);
+        for (it.members) |member| if (std.mem.eql(u8, member.dir, location.dir)) {
+            const facts = try @import("package_file.zig").read(a, c.io, member.dir, &c.clash) orelse return .{ .name = member.name };
+            return .{ .name = member.name, .call_grant = facts.call_grant, .call_context = facts.call_context };
+        };
+        return error.FileNotFound;
+    }
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(c.io, try std.fs.path.join(a, &.{ dir, "Cargo.toml" }), a, .limited(16 << 20));
+    const read = try @import("manifest.zig").parse(a, bytes);
+    return .{ .name = read.package.name, .call_grant = read.call_grant, .call_context = read.call_context };
+}
+
 /// Where the packages lie that a command in `dir` is about: itself, or the members of a workspace, in its order.
 pub fn chosenDirs(a: A, c: *Cache, dir: S) ![]const S {
     if (try project.locate(a, c, dir)) |location| return location.dirs(a, c);
@@ -192,6 +215,7 @@ pub fn chosenDirs(a: A, c: *Cache, dir: S) ![]const S {
 
 fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
+    c.options = opts;
     const w = if (opts.single_package) try ws.readSelected(a, c.io, dir, .single) else try readWorkspace(a, c, dir);
     for (w.roots) |p| try no_script.check(c, p.dir, p.edition, p.targets);
     const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .clash = &c.clash, .together = c.together, .opts = opts, .cutoff = c.until, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });

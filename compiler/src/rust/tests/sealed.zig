@@ -18,6 +18,7 @@ const lang = @import("programs.zig").items ++
 
 const Pair = struct {
     field: ?S = null,
+    record: ?S = null,
     dep: S,
     from: Edition = .blaze2027,
     to: Edition = .blaze2027,
@@ -43,12 +44,28 @@ const Pair = struct {
             if (f.cause != .typed or f.cause.typed != code) continue;
             try t.expect(f.certain);
             if (pair.field) |field| try t.expectEqualStrings(field, f.field);
+            if (pair.record) |name| try t.expect(std.mem.indexOf(u8, f.record_hint, name) != null);
             if (method) |name| try t.expect(std.mem.indexOf(u8, f.left, name) != null);
             return;
         }
         return error.MissingDiagnostic;
     }
 };
+
+test "rust.ext_named field errors identify the expected struct across crates" {
+    var pair: Pair = .{
+        .dep = "pub struct Window { pub width: usize, pub height: usize }",
+        .record = "Window",
+        .field = "widht",
+    };
+    try pair.check("fn f() -> dep::Window { (widht: 1, height: 2) }", .not_a_struct_field, null);
+    pair.field = "width";
+    try pair.check("fn f() -> dep::Window { (height: 2) }", .missing_field, null);
+    try pair.check("fn f() -> dep::Window { (width: false, height: 2) }", .mismatched_types, null);
+    pair.from = .rust2021;
+    pair.dep = "pub struct Window { width: usize, pub height: usize }";
+    try pair.check("fn f() -> dep::Window { (width: 1, height: 2) }", .private_member, null);
+}
 
 const open =
     \\mod inner {
@@ -202,10 +219,8 @@ test "rust.sealed duplication excludes resources even when their fields can dupl
     const pair: Pair = .{ .dep =
         \\#[blaze::given(duplicate)] trait Duplicate { fn dup(self) -> Self; }
         \\impl Duplicate for usize { fn dup(self) -> Self { self } }
-        \\impl Duplicate for usize { fn dup(self) -> Self { *self } }
         \\impl Copy for *const usize {}
         \\impl Duplicate for *const usize { fn dup(self) -> Self { self } }
-        \\impl Duplicate for *const usize { fn dup(self) -> Self { *self } }
         \\struct Value(usize);
         \\struct Address(*const usize);
         \\#[blaze::linear] struct Ticket(usize);

@@ -41,8 +41,8 @@ use blaze_git::{
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
 use blaze_own::{Alloc, String as OwnString};
-use bstd::cli::{Matches, ParseOutcome, format_help_with_path_in, parse_in};
-use bstd::int::Int;
+use blaze_cli::{Matches, ParseOutcome, format_help_with_path_in, parse_in};
+use blaze_int::Int;
 
 use crate::{
     disk::{BgitDiskStore, disinfect_repo_on_disk, infect_repo_on_disk, open_or_infect},
@@ -58,9 +58,9 @@ use crate::{
     },
 };
 
-/// Exposes `bgit`'s declarative `bstd::cli` command tree so embedders like `blaze-shell`
+/// Exposes `bgit`'s declarative `blaze_cli` command tree so embedders like `blaze-shell`
 /// derive completions, live inline signatures, and help previews from one source of truth.
-pub use bstd::cli::CommandSpec as CliCommandSpec;
+pub use blaze_cli::CommandSpec as CliCommandSpec;
 
 /// Returns the root declarative CLI specification for `bgit`.
 pub const fn cli_spec() -> &'static CliCommandSpec<'static> {
@@ -157,7 +157,7 @@ pub(crate) struct IoStreams<'w> {
 /// Check repository bytes before native path parsing can fold separators or dots.
 pub(crate) fn valid_path(path: &[u8]) -> bool {
     let Ok(text) = core::str::from_utf8(path) else { return false };
-    let Ok(rel) = bstd::path::RelPath::parse(text) else { return false };
+    let Ok(rel) = blaze_path::RelPath::parse(text) else { return false };
     rel.segments().all(|part| {
         !part.eq_ignore_ascii_case(".git") && !part.eq_ignore_ascii_case(".bgit")
     })
@@ -333,12 +333,12 @@ pub fn run_bgit_to_writers<'a>(
         Ok(o) => o,
         Err(parse_err) => {
             let opts = if use_color {
-                bstd::cli::ErrorRenderOpts::RICH
+                blaze_cli_output::ErrorRenderOpts::RICH
             } else {
-                bstd::cli::ErrorRenderOpts::PLAIN
+                blaze_cli_output::ErrorRenderOpts::PLAIN
             };
             let mut rendered = OwnString::new_in(alloc);
-            if bstd::cli::format_error_into(&cli::BGIT_CLI, args, &parse_err, opts, &mut rendered).is_err()
+            if blaze_cli_output::format_error_into(&cli::BGIT_CLI, args, &parse_err, opts, &mut rendered).is_err()
                 || io.err.write_all(rendered.as_bytes()).is_err()
             {
                 return 2;
@@ -421,7 +421,7 @@ pub fn try_run_git_via_bgit<'a>(
 }
 
 /// Forwards Git porcelain commands to in-process `libbgit` ONLY when the enclosing repo already
-/// has `.bgit/VERSION` AND every argument is accepted by `bgit`'s `bstd::cli` spec (never
+/// has `.bgit/VERSION` AND every argument is accepted by `bgit`'s `blaze_cli` spec (never
 /// implicitly infecting un-infected `.git` repos and never intercepting interactive/exotic flags
 /// such as `-p`, `-i`, or `git commit` without `-m`/`--amend`).
 fn try_git_bgit_passthrough<'a>(
@@ -507,6 +507,18 @@ pub fn query_log_entries<'a>(
     };
     let entries = collect_log_entries(&store, rev, limit, alloc)?;
     Ok(Some(entries))
+}
+
+/// Show the working tree and index status for the granted directory.
+pub fn status(
+    dir: blaze_entry::fs::Dir<blaze_entry::fs::ReadOnly>,
+    heap: blaze_runtime::mem::Heap,
+) -> io::Result<blaze_git::PromptStatus<'static>> {
+    let start = match dir.name().name() {
+        Some(name) => Path::new(name.as_str()),
+        None => Path::new("."),
+    };
+    status_driver::run_status(start, StatusOpts::FULL, heap.alloc()).map(|(status, _)| status)
 }
 
 /// Structured status of the repo containing `cwd`, through the watcher-backed snapshot: the
@@ -994,7 +1006,7 @@ fn parse_commit_author_line(commit_text: &str) -> (String, String, i64) {
 }
 
 pub(crate) fn print_help<'a>(
-    spec: &bstd::cli::CommandSpec<'_>,
+    spec: &blaze_cli::CommandSpec<'_>,
     path: &[&str],
     color: bool,
     alloc: Alloc<'a>,

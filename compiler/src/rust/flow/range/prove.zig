@@ -83,6 +83,8 @@ fn Walk(comptime Q: type) type {
         now: State = undefined,
         point: u32 = 0,
         changed: bool = false,
+        slots: IdMap(ids.Def, []const @import("../contracts.zig").Slot) = .empty,
+        missing_input: bool = false,
         /// `tmp = &mut x` whose only use steps the range in `x`.
         steppers: IdMap(g.Local, u32) = .empty,
         /// How each node hangs below its parent.
@@ -155,6 +157,29 @@ fn Walk(comptime Q: type) type {
         fn stepCall(w: *W, op: g.Operand) bool {
             const f = w.callee(op) orelse return false;
             return w.langIs(f.def, .next) and f.args.len != 0 and w.rangeOver(f.args[0].term());
+        }
+
+        /// Check only direct functions with measured signatures. A method on a
+        /// trait may dispatch elsewhere, and a pointer has erased the signature.
+        fn measuredCalls(w: *W) !void {
+            if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return;
+            for (w.b.blocks) |block| {
+                if (block.terminator != .call) continue;
+                const f = w.callee(block.terminator.call.callee) orelse continue;
+                const d = f.def;
+                if (d.isMade() or d.crate != w.b.owner.crate or w.q.kind(d) != .fn_ or w.slots.contains(d)) continue;
+                const item = w.q.node(d);
+                if (item != .item_fn or item.item_fn.body == .none) continue;
+                const tree = &w.q.src(d, w.q.column(d, .place)).tree;
+                if (tree.measure(item.item_fn.ret) == null) {
+                    for (tree.list(item.item_fn.params)) |param| {
+                        if (tree.tag(param) == .param and tree.measure(tree.as(.param, param).ty) != null) break;
+                    } else continue;
+                }
+                w.q.read(d, .body);
+                const answer = try @import("../contracts.zig").ask(w.q, d);
+                try w.slots.put(w.a, d, answer.slots);
+            }
         }
 
         fn prepare(w: *W) !void {
@@ -454,7 +479,8 @@ fn Walk(comptime Q: type) type {
                 .shl => .shl,
                 .bit_and => .bit_and,
                 .bit_or => .bit_or,
-                .bit_xor, .offset, .cmp, .eq, .ne, .lt, .le, .gt, .ge => return null,
+                .bit_xor => .bit_xor,
+                .offset, .cmp, .eq, .ne, .lt, .le, .gt, .ge => return null,
             };
             return try w.t.op(kind, x, y, r.lo, r.hi);
         }
@@ -562,10 +588,7 @@ fn Walk(comptime Q: type) type {
                         .neg => if (w.integer(t)) {
                             result = try w.arithmetic(.sub, try w.t.int(0), in, t);
                         },
-                        .ptr_metadata => {
-                            const k = w.t.get(in);
-                            result = if (k.kind == .fat) @fromBackingInt(k.a) else try w.t.make(.{ .kind = .len, .a = @backingInt(in), .lo = 0, .hi = primRange(.usize).?.hi });
-                        },
+                        .ptr_metadata => result = try w.length(in),
                     }
                 },
                 .discriminant => |of| {
@@ -615,9 +638,86 @@ fn Walk(comptime Q: type) type {
             return if (n.whole and w.ts.tag(w.nodes.items[n.id].ty) == .ref) w.get(n.id) else null;
         }
 
+        const Bound = @import("../../body/contracts.zig").Bound;
+
+        fn postconditions(w: *W, d: ids.Def, dest: g.Place) ![]const Bound {
+            if (comptime Q != *@import("../../items/mod.zig").CrateDatabase.Worker) return &.{};
+            if (d.crate != w.b.owner.crate or d == w.b.owner or d.isMade() or w.q.kind(d) != .fn_) return &.{};
+            const attrs = w.q.attrs(d);
+            const clauses = &w.q.db.crates.inReuseKey()[d.crate].builtins.attributes.contracts;
+            if (clauses.count() == 0) return &.{};
+            for (attrs) |at| {
+                const clause = clauses.get(at) orelse continue;
+                if (clause.native and clause.ensures) break;
+            } else return &.{};
+            const node_ = try w.node(dest, false);
+            if (!node_.whole or !w.integer(w.nodes.items[node_.id].ty)) return &.{};
+            w.q.read(d, .body);
+            return (try @import("../contracts.zig").ask(w.q, d)).bounds;
+        }
+
+        fn returned(w: *W, bounds: []const Bound, inputs: []const ?Id, to: u32) !void {
+            const r = w.typeRange(w.nodes.items[to].ty);
+            var lo = r.lo;
+            var hi = r.hi;
+            for (bounds) |bound| {
+                if (bound.input) |i| {
+                    if (i >= inputs.len) continue;
+                    const before = inputs[i] orelse continue;
+                    const after = w.get(to);
+                    if (bound.op == .ge or bound.op == .gt or bound.op == .eq)
+                        try w.t.apart(&w.now.facts, before, after, if (bound.op == .gt) -1 else 0);
+                    if (bound.op == .le or bound.op == .lt or bound.op == .eq)
+                        try w.t.apart(&w.now.facts, after, before, if (bound.op == .lt) -1 else 0);
+                    continue;
+                }
+                const n: i130 = bound.number;
+                switch (bound.op) {
+                    .lt => hi = @min(hi, n - 1),
+                    .le => hi = @min(hi, n),
+                    .gt => lo = @max(lo, n + 1),
+                    .ge => lo = @max(lo, n),
+                    .eq => {
+                        lo = @max(lo, n);
+                        hi = @min(hi, n);
+                    },
+                    .ne, .and_, .or_, .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => unreachable,
+                }
+            }
+            if (lo <= hi) try w.t.bound(&w.now.facts, w.get(to), lo, hi);
+        }
+
+        fn length(w: *W, pointer: Id) !Id {
+            const k = w.t.get(pointer);
+            if (k.kind == .fat) return @fromBackingInt(k.a);
+            return w.t.make(.{ .kind = .len, .a = @backingInt(pointer), .lo = 0, .hi = primRange(.usize).?.hi });
+        }
+
+        fn callBounds(w: *W, d: ids.Def, args: []const g.Operand) !?Id {
+            const slots = w.slots.get(d) orelse return null;
+            var output: ?Id = null;
+            for (slots) |slot| {
+                if (slot.slice >= args.len) continue;
+                const arg = args[slot.slice];
+                const ref = w.deref(try w.typeOf(arg)) orelse continue;
+                if (ref.unique or w.ts.tag(ref.ty) != .slice) continue;
+                const len = try w.length(try w.value(arg));
+                if (slot.input) |i| {
+                    if (i >= args.len or try w.typeOf(args[i]) != T.usize) continue;
+                    const index = try w.value(args[i]);
+                    w.t.ask();
+                    if (w.t.gap(&w.now.facts, index, len, terms.Terms.deep) >= 0) w.missing_input = true;
+                } else output = len;
+            }
+            return output;
+        }
+
         fn call(w: *W, c: @FieldType(g.Terminator, "call")) !void {
+            w.missing_input = false;
+            var output_limit: ?Id = null;
             var result: ?Id = null;
             const args = w.b.operands[c.args.start..][0..c.args.len];
+            var bounds: []const Bound = &.{};
             var pure = false;
             if (w.callee(c.callee)) |f| {
                 if (w.stepCall(c.callee) and args.len == 1 and args[0] != .constant) {
@@ -651,15 +751,25 @@ fn Walk(comptime Q: type) type {
                         }
                     }
                 } else if (w.langIs(f.def, .slice_len_fn) and args.len == 1) {
-                    const p = try w.value(args[0]);
-                    const k = w.t.get(p);
-                    result = if (k.kind == .fat) @fromBackingInt(k.a) else try w.t.make(.{ .kind = .len, .a = @backingInt(p), .lo = 0, .hi = primRange(.usize).?.hi });
+                    result = try w.length(try w.value(args[0]));
                     pure = true;
                 }
+                if (result == null and f.args.len == 0) bounds = try w.postconditions(f.def, c.dest);
+                if (w.slots.count() != 0) output_limit = try w.callBounds(f.def, args);
             }
+            // Save values, never their places. The destination may itself be an argument.
+            var inputs: [8]?Id = @splat(null);
+            for (bounds) |bound| if (bound.input) |i| {
+                if (i < inputs.len and i < args.len and try w.typeOf(args[i]) == T.usize)
+                    inputs[i] = try w.value(args[i]);
+            };
             if (!pure) try w.escape();
             const to = try w.overwrite(c.dest) orelse return;
-            const id = result orelse return;
+            const id = result orelse {
+                if (output_limit) |len| if (w.nodes.items[to].ty == T.usize) try w.t.apart(&w.now.facts, w.get(to), len, -1);
+                if (bounds.len != 0) try w.returned(bounds, &inputs, to);
+                return;
+            };
             w.set(to, id);
             if (w.t.get(id).kind != .next) return;
             const some = w.child(to, .{ .parent = 0, .kind = .downcast, .index = 1 }) orelse return;
@@ -952,14 +1062,17 @@ fn operation(message: @FieldType(@FieldType(g.Terminator, "assert"), "message"))
 /// `strict` tells which sources follow the rules of the blaze edition. With
 /// `panics` the function may panic, so what is not proved keeps its check.
 pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype, panics: bool) !Result {
-    for (b.blocks) |block| {
-        if (block.terminator == .assert) break;
-    } else return .{ .body = b.* };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const W = Walk(@TypeOf(q));
     var w: W = .{ .a = a, .ts = ts, .q = q, .b = b, .t = .{ .a = a } };
+    try w.measuredCalls();
+    if (w.slots.count() == 0) {
+        for (b.blocks) |block| {
+            if (block.terminator == .assert) break;
+        } else return .{ .body = b.* };
+    }
     try w.prepare();
     w.labels = try a.alloc(Step, w.nodes.items.len);
     var it = w.steps.iterator();
@@ -982,6 +1095,11 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
     const statements = try gpa.dupe(g.Statement, b.statements);
     for (blocks) |i| {
         const x = b.blocks[i].terminator;
+        if (x == .call and w.slots.count() != 0 and w.entry[i] != null) {
+            try w.walk(i);
+            if (w.missing_input and strict.at(b.blocks[i].origin))
+                return .{ .fault = .{ .code = .index_may_be_outside, .origin = b.blocks[i].origin } };
+        }
         if (x != .assert) continue;
         const holds: ?bool = if (w.entry[i] == null) true else blk: {
             try w.walk(i);
@@ -991,6 +1109,8 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
             break :blk known == x.assert.expected;
         };
         if (holds == true) {
+            const root = @import("root");
+            if (@hasDecl(root, "keep_bounds") and root.keep_bounds and x.assert.message == .bounds) continue;
             out[i].terminator = .{ .goto = x.assert.target };
             uncheck(out, statements, i, x.assert);
             continue;
@@ -998,7 +1118,12 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
         const code: @FieldType(flow.Fault, "code") = switch (x.assert.message) {
             .overflow, .overflow_neg => if (holds == false) .arithmetic_always_overflows else if (panics) continue else .arithmetic_may_overflow,
             .div_by_zero, .rem_by_zero => if (panics) continue else .divisor_may_be_zero,
-            .bounds => if (panics) continue else .index_may_be_outside,
+            .bounds => |bound| switch (bound.site) {
+                // Keep an entry check even for callers without a typed signature.
+                .input => continue,
+                .subscript => if (panics and !strict.needsSlot(b.blocks[i].origin)) continue else .index_may_be_outside,
+                .obligation => .index_may_be_outside,
+            },
             .misaligned, .null_pointer, .invalid_enum, .resumed => continue,
         };
         if (strict.at(b.blocks[i].origin)) return .{ .fault = .{ .code = code, .origin = b.blocks[i].origin, .operation = try operation(x.assert.message) } };

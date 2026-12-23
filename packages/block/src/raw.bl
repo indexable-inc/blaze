@@ -1,6 +1,6 @@
 //! [`RawDevice`]: a Linux block device the grant names by its `/dev` path (D182), opened by the
 //! grant in a world rooted at the path's folder, never discovered here: the grant's scope
-//! holds the path, and nothing in bstd lists `/dev` or guesses a device.
+//! holds the path, and nothing in the runtime lists `/dev` or guesses a device.
 //!
 //! # Its facts
 //!
@@ -17,7 +17,7 @@
 //! - volatile cache: sysfs `queue/write_cache` (4.7) `write through` says none; anything else,
 //!   or nothing said, a volatile cache.
 //!
-//! bstd makes no system call: the facts reach it as an effect's answer (`Effect::BlockFacts`,
+//! The runtime makes no system call: the facts reach it as an effect's answer (`Effect::BlockFacts`,
 //! the D182 list), which blaze-core's drivers answer from those calls. Until it exists the
 //! grant has no way to read them and [`RawDevice::open`] is handed them by its caller.
 //!
@@ -28,9 +28,9 @@
 //! `fsync` of a block device, which sends a cache flush). With `RWF_DSYNC` on the write
 //! (`pwritev2`, 4.7) that is one call and, on a device with forced unit access, no flush of the
 //! whole cache: the write effect does not carry the flag yet (the D182 list). [`Cache::Direct`]
-//! (`O_DIRECT`, around the page cache) is the named option: bstd reaches it through
+//! (`O_DIRECT`, around the page cache) is the named option: the runtime reaches it through
 //! `Effect::ReadInto` and `Effect::WriteFrom` with `Cache::Bypassed` over registered spans,
-//! which bstd does not expose yet, so it is refused by name today, never served buffered.
+//! which the runtime does not expose yet, so it is refused by name today, never served buffered.
 //!
 //! # macOS
 //!
@@ -59,10 +59,8 @@ use core::num::NonZeroU32;
 use blaze_core::FileName;
 
 use super::{BlockError, BlockKind, BlockOp, BlockSize, Blocks, Device, DeviceFacts, DeviceFactsOpts, Durable, Lba};
-use blaze_runtime::{
-    cx::Cx,
-    fs::{File, ReadWrite, Unsynced},
-};
+use blaze_runtime::cx::Cx;
+use blaze_entry::fs::{File, ReadWrite, Unsynced};
 
 /// Whether a device's reads and writes go through the page cache.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -136,7 +134,7 @@ impl RawDevice {
         let made = match cache {
             Cache::Buffered => said.facts(cache),
             Cache::Direct => Err(BlockKind::Unbuilt {
-                needs: "bstd reads and writes over registered spans (Effect::ReadInto, Effect::WriteFrom, Cache::Bypassed)",
+                needs: "the runtime reads and writes over registered spans (Effect::ReadInto, Effect::WriteFrom, Cache::Bypassed)",
             }),
         };
         match made {

@@ -13,7 +13,7 @@ fn a_token_behind_one_lock_guards_every_cell_across_threads() {
     let (a, b) = Token::scope(|token| {
         let a = TokenCell::new(0u32);
         let b = TokenCell::new(0u64);
-        let lock = Lock::new("bstd.tests.token", token);
+        let lock = Lock::new("tests.token", token);
         std::thread::scope(|threads| {
             for _ in 0..THREADS {
                 threads.spawn(|| {

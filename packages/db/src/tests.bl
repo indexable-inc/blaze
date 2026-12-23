@@ -9,10 +9,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap, swap_linear};
 use blaze_sim::{Broken, Config, Tape, check, controls, plants};
 use blaze_sql::desc::{Storage, ValueRef};
 use blaze_sql::schema::{Column, Schema, Table};
-use bstd::storage::{
-    BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq, IoOp, Lba,
-    SimBlockVol, StorageError,
-};
+use blaze_storage::{BatchDone, Block4K, BlockBatchReq, BlockDriver, BlockSyncReq, BlockTrimReq, IoOp, Lba, SimBlockVol, StorageError};
 
 use crate::btree::{self, KeyBound};
 use crate::error::DbError;
@@ -786,8 +783,8 @@ fn secondary_index_seek_causal_assertion() {
 fn rollback_and_time_travel_sql_snapshots() {
     with_shop_schema(|schema| with alloc = heap().alloc() {
         let mut backing = boxed_sim::<256, 64>();
-        // TimeTravelError implements Debug only in bstd's own tests.
-        let error_kind = |err: bstd::storage::TimeTravelError| core::mem::discriminant(&err);
+        // TimeTravelError implements Debug only in the runtime's own tests.
+        let error_kind = |err: blaze_storage::TimeTravelError| core::mem::discriminant(&err);
         let mut vol = must_ok(
             TimeTravelVolume::format(DriverRef(&mut *backing), 64).map_err(error_kind),
             "time travel vol",
@@ -830,7 +827,7 @@ fn rollback_and_time_travel_sql_snapshots() {
             );
         }
 
-        // Capture O(1) historical snapshot 1 on the canonical `bstd::storage::TimeTravelVolume`.
+        // Capture O(1) historical snapshot 1 on the canonical `blaze_storage::TimeTravelVolume`.
         snap1 = must_ok(
             vol.checkpoint(b"v1", 1_000, 0).map_err(error_kind),
             "snapshot 1",

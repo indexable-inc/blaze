@@ -136,7 +136,7 @@ pub struct DirectIo {
 #[inline(never)]
 extern "C" fn abort_dma_inflight(raw_errno: u16) -> ! {
     panic!(
-        "bstd::block::DirectIo: unrecoverable io_uring_enter error (errno={raw_errno}) while DMA SQE is still in flight"
+        "block::DirectIo: unrecoverable io_uring_enter error (errno={raw_errno}) while DMA SQE is still in flight"
     );
 }
 

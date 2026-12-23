@@ -59,7 +59,7 @@ impl core::error::Error for AllocFailure {}
 #[inline(never)]
 #[track_caller]
 #[blaze::pure(trusted = "formatting AllocFailure in panic! never blocks, suspends, or mutates ambient state")]
-pub(crate) fn fail(failure: AllocFailure) -> ! {
+pub fn fail(failure: AllocFailure) -> ! {
     panic!("blaze_own: {failure}")
 }
 
@@ -98,3 +98,15 @@ pub(crate) fn abort_count_overflow(what: &'static str) -> ! {
 /// The most owners a count holds before [`abort_count_overflow`]: std's bound, so the count can
 /// never wrap even with every thread racing past it at once.
 pub(crate) const MOST_COUNT: usize = usize::MAX >> 1;
+
+/// The refusal for `len + additional` elements of `what` that do not fit one allocation.
+#[cold]
+pub fn overflow(what: &'static str, len: usize, additional: usize) -> AllocFailure {
+    AllocFailure::CapacityOverflow { what, len, additional }
+}
+
+/// The refusal for a layout the allocator would not give.
+#[cold]
+pub fn refused(what: &'static str, layout: Layout) -> AllocFailure {
+    AllocFailure::Refused { what, layout }
+}

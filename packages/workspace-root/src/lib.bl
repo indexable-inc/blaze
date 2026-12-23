@@ -1,0 +1,48 @@
+//! Locate workspace files for snapshot and source tests.
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+
+/// Finds the root of the project by walking upward from `start` until a directory holds a
+/// `project.bl`. Works at any depth.
+pub fn repo_root_from(start: &std::path::Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        if dir.join("project.bl").is_file() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Returns the repository root directory by walking upward from `CARGO_MANIFEST_DIR` to the
+/// `project.bl` at the root.
+pub fn repo_root() -> std::io::Result<PathBuf> {
+    let start = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    repo_root_from(start).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no project.bl above {}", start.display()),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_workspace_root_at_any_depth() -> std::io::Result<()> {
+        let root = repo_root()?;
+        assert!(root.join("project.bl").is_file());
+        for sub in [
+            "packages/flat",
+            "packages/harness/harness",
+            "packages/bfind/crates/deeper",
+        ] {
+            let synthetic = root.join(sub);
+            assert_eq!(repo_root_from(&synthetic).as_deref(), Some(root.as_path()));
+        }
+        Ok(())
+    }
+}

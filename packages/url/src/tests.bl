@@ -1,4 +1,4 @@
-//! The parse rules (moved from bstd's `tests/names.rs` with the code, 2026-11-16), and one
+//! The parse rules (moved from the runtime's `tests/names.rs` with the code, 2026-11-16), and one
 //! case per hostile URL form a client must refuse by name.
 //!
 //! - [`HostPort::parse`] of `host:port` is [`HostPort::new`] of the host and the port: the

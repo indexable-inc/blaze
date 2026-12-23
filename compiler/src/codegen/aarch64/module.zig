@@ -51,6 +51,11 @@ const FnCompiled = struct {
         unwind: ?saved.Frame,
         frame: u32,
         mask: u32,
+
+        pub fn rebind(x: Saved, f: *const ssa.Function) bool {
+            for (x.calls) |*p| if (!p.rebind(f)) return false;
+            return true;
+        }
     };
 
     pub fn save(r: *const FnCompiled, size: u32) Saved {
@@ -121,8 +126,9 @@ const CompileBatch = struct {
     fn compile(batch: *CompileBatch, idx: usize, id: usize, core: *opt.chase.CoreScratch) void {
         if (batch.failures[id] != null) return;
         const f = &batch.module.functions.items[idx];
+        const trace = @import("../../ir/explain.zig").Trace.get(batch.module, idx);
         if (batch.pending) |dirty| {
-            if (dirty[idx]) opt.finish(batch.output.allocator(), @constCast(batch.module), idx, core) catch |err| {
+            if (dirty[idx]) opt.finish(batch.output.allocator(), f, core, trace) catch |err| {
                 batch.failures[id] = err;
                 return;
             };
@@ -141,7 +147,7 @@ const CompileBatch = struct {
             };
             if (found) return;
         }
-        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind) catch |err| {
+        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind, trace) catch |err| {
             // A partial instruction stream cannot describe the callee's clobbers.
             result.frame = err;
             return;

@@ -1,0 +1,36 @@
+use alloc::string::ToString;
+use core::fmt;
+use blaze_sim::{Broke, Config, Tape};
+use crate::{Cx, Io, io::{Limits, SimWorld}, mem::TASK_FRAME, rt::BUDGET};
+
+impl From<crate::io::Missing> for Broke {
+    fn from(error: crate::io::Missing) -> Self {
+        Self::Harness(error.to_string())
+    }
+}
+
+/// Seeded plans a control runs looking for one its plant breaks.
+pub const CONTROL_SEEDS: u32 = 256;
+
+/// A plant the oracle must catch in one of [`CONTROL_SEEDS`] seeded plans, while the code as it
+/// is passes all of them. A harness fault cannot demonstrate that a planted bug was caught.
+#[track_caller]
+pub fn control_case<P: fmt::Debug, B: Default + Copy + fmt::Debug>(
+    plant: B,
+    plan: impl Fn(&Tape) -> P,
+    run: impl Fn(&P, B) -> Result<(), Broke>,
+) {
+    blaze_sim::control(Config::cases(CONTROL_SEEDS), B::default(), plant, "", |tape, plant| {
+        blaze_sim::case(plan(tape), plant, &run)
+    });
+}
+
+/// A simulated world of `seed` with `plant`.
+pub fn world(seed: u64, plant: impl Copy + Send + Sync + 'static) -> Io {
+    Io::planted(blaze_core::testing::os(), SimWorld::new(seed, Limits::USUAL), plant)
+}
+
+/// The root context of `io`.
+pub fn root(io: &Io) -> Cx {
+    io.cx(BUDGET, TASK_FRAME).expect("a test's root frame is made")
+}

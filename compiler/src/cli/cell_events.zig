@@ -22,6 +22,18 @@ pub const Batch = struct {
     id: u32,
     parts: std.ArrayList(e.What) = .empty,
     ending: e.Ending = .Done,
+    audit_replay: bool = false,
+
+    pub fn beforeRun(b: *Batch, ready: live.Ready) !void {
+        const audit = ready.replay_audit orelse return;
+        const message = try audit.warning(b.a) orelse return;
+        try b.add(.{ .Problem = .{
+            .level = .Warning,
+            .code = "ReplayCoverage",
+            .at = place(b.id, "", 0, 0),
+            .message = message,
+        } });
+    }
 
     pub fn add(b: *Batch, what: e.What) !void {
         try b.parts.append(b.a, what);
@@ -49,6 +61,12 @@ pub const Batch = struct {
 
     pub fn value(b: *Batch, ty: S, sample: e.Sample) !void {
         try b.add(.{ .Value = .{ .name = try std.fmt.allocPrint(b.a, "r{d}", .{b.id}), .ty = try b.a.dupe(u8, ty), .sample = sample } });
+    }
+
+    pub fn callValue(b: *Batch, report: S) !void {
+        const end = std.mem.findScalar(u8, report, 0) orelse return error.InvalidSessionData;
+        if (end == 0 or !std.unicode.utf8ValidateSlice(report[0..end])) return error.InvalidSessionData;
+        try b.value(report[0..end], try e.sample(b.a, report[end + 1 ..]));
     }
 
     pub fn output(b: *Batch, stream: e.Stream, bytes: S) !void {
@@ -88,16 +106,47 @@ pub const Batch = struct {
         return .{ .edits = out, .says = f.name, .adds = f.adds, .leaves = f.leaves };
     }
 
+    pub fn diagnostics(b: *Batch, rows: []const @import("../project/rows.zig").Row) !void {
+        b.ending = .Refused;
+        for (rows) |row| {
+            var fixes: std.ArrayList(e.Fix) = .empty;
+            for (row.fixes) |f| {
+                if (f.outcome != .checks and f.outcome != .then) continue;
+                const edits = try b.a.alloc(e.Edit, f.edits.len);
+                for (edits, f.edits) |*dest, edit| {
+                    var at = place(b.id, edit.original, edit.start, edit.end);
+                    at.source = .{ .File = edit.file };
+                    dest.* = .{ .at = at, .new = edit.text };
+                }
+                try fixes.append(b.a, .{ .edits = edits, .says = f.name, .adds = f.adds, .leaves = f.leaves });
+            }
+            try b.add(.{ .Problem = .{
+                .at = .{ .source = .{ .File = row.file }, .line = @intCast(row.line), .start = 0, .end = 0 },
+                .message = row.message,
+                .code = row.code,
+                .fixes = fixes.items,
+            } });
+        }
+    }
+
     pub fn refused(b: *Batch, compiler: *const live.Session, faults: []const live.Fault, plan: behavior.Plan, rows: []const @import("../project/rows.zig").Row) !void {
         b.ending = .Refused;
         try b.edited(plan.did.items);
         for (faults, 0..) |fault, i| {
+            if (fault.generated) |at| {
+                try b.add(.{ .Problem = .{
+                    .message = try b.a.dupe(u8, fault.message),
+                    .at = .{ .source = .{ .File = try b.a.dupe(u8, at.file) }, .line = @intCast(at.line), .start = 0, .end = 0 },
+                } });
+                continue;
+            }
             const start = fault.offset orelse 0;
             var p: e.Problem = .{ .message = try b.a.dupe(u8, fault.message), .code = if (fault.code) |code| try b.a.dupe(u8, code) else null, .at = b.location(compiler, plan.body, fault.cell, start, fault.end orelse start) };
             if (fault.related) |other| {
                 const offset = fault.related_offset orelse 0;
-                const notes = try b.a.alloc(e.Note, 1);
+                const notes = try b.a.alloc(e.Note, if (fault.earlier != null) 2 else 1);
                 notes[0] = .{ .at = b.location(compiler, plan.body, other, offset, offset), .text = "related" };
+                if (fault.earlier) |prev| notes[1] = .{ .at = b.location(compiler, plan.body, prev.cell, prev.offset, prev.offset), .text = "earlier site" };
                 p.also = notes;
             }
             if (i < rows.len) {
@@ -129,6 +178,24 @@ fn place(id: u32, source: S, start: usize, end: usize) e.Place {
     return .{ .source = .{ .Cell = id }, .start = @intCast(from), .end = @intCast(@max(from, @min(source.len, end))), .line = @intCast(1 + std.mem.countScalar(u8, source[0..from], '\n')) };
 }
 
+test "a session warns about missing replay evidence before output" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var batch: Batch = .{ .a = arena.allocator(), .id = 1 };
+    var ready: live.Ready = .{ .layout = undefined, .path = "", .new_slots = &.{}, .bindings = &.{}, .shown = null, .type_name = null, .size = null };
+    try batch.beforeRun(ready);
+    ready.replay_audit = .{};
+    try batch.beforeRun(ready);
+    try t.expectEqual(0, batch.parts.items.len);
+    ready.replay_audit = .{ .unknown = true };
+    try batch.beforeRun(ready);
+    try batch.output(.Out, "ok");
+    try t.expectEqual(e.Level.Warning, batch.parts.items[0].Problem.level);
+    try t.expectEqualStrings("ReplayCoverage", batch.parts.items[0].Problem.code.?);
+    try t.expectEqualStrings("ok", batch.parts.items[1].Output.bytes);
+}
+
 test "session crash preserves partial lines, raw bytes and independent offsets" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -145,4 +212,16 @@ test "session crash preserves partial lines, raw bytes and independent offsets" 
     try t.expectEqual(0, events[2].what.Output.at);
     try t.expectEqual(e.Stream.Err, events[2].what.Output.stream);
     try t.expectEqual(9, events[3].what.Ended.how.Crashed.signal.?);
+}
+
+test "call stdout cannot become a value" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var batch: Batch = .{ .a = arena.allocator(), .id = 7 };
+    try batch.output(.Out, "u32\x00{\"Number\":\"0\"}\n");
+    try batch.callValue("u32\x00{\"Number\":\"42\"}\n");
+    try t.expect(batch.parts.items[0] == .Output);
+    try t.expectEqualStrings("42", batch.parts.items[1].Value.sample.Number);
+    try t.expectError(error.InvalidSessionData, batch.callValue("unframed"));
 }

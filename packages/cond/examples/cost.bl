@@ -27,16 +27,14 @@ use blaze_cond::{
 };
 use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::{Alloc, Arena, DropWith, LinearGuard};
-use bstd::{
-    Cx,
-    args::Args,
-    clock::{Clock, Instant},
-    entry::Error,
-    fs::{Dir, ReadOnly},
-    mem::Mem,
-    out::Out,
-    path::Path,
-};
+use blaze_entry::args::Args;
+use blaze_entry::clock::{Clock, Instant};
+use blaze_runtime::cx::Cx;
+use blaze_entry::entry::Error;
+use blaze_entry::fs::{Dir, ReadOnly};
+use blaze_runtime::mem::Mem;
+use blaze_entry::out::Out;
+use blaze_path::Path;
 
 /// The most one measurement's arena hands out: two diagrams of up to 2^23 nodes, their unique
 /// tables and caches, and the blocks their growth left behind.
@@ -494,7 +492,7 @@ using alloc: Alloc<'_>
     Ok(())
 }
 
-#[bstd::main(src = dir("."))]
+#[blaze_entry::main(src = dir("."))]
 fn main(cx: &Cx, out: Out, args: Args, clock: Clock, mem: Mem, src: Dir<ReadOnly>) -> Result<(), Error> {
     // Each measurement opens an arena of its own from `mem` and drops it when done.
     for path in args.each().skip(1) {

@@ -10,7 +10,7 @@
 //!
 //! The program trusts its host: the table's entries and its exchange are the host's promise
 //! for the run (the contract of `blaze_hosted_start`). The host does not trust the program
-//! ([`crate::hosting`] checks every range and handle).
+//! (`blaze_entry::hosting` checks every range and handle).
 
 use alloc::{string::String, vec::Vec};
 use core::{
@@ -24,13 +24,12 @@ use blaze_core::{Completion, Done, Effect, IoError, wait::Deadline};
 
 use blaze_wire::{self as wire, HostTable, Refusal};
 use crate::{
-    args::ArgList,
+    io::ArgList,
     cx::{Cx, Placed},
-    entry::{MAIN_BUDGET, Outcome, Status},
-    grant::Grant,
+    rt::{MAIN_BUDGET, Outcome, Status},
     io::{Escape, Io, Limits, Offers},
     mem::TASK_FRAME,
-    out::Stream,
+    io::Stream,
 };
 
 /// The fewest bytes an exchange may have: room for a line of output and an argument's
@@ -121,7 +120,7 @@ pub(crate) struct Run {
     pub(crate) table: HostTable,
     limits: Limits,
     /// The program's heap, taken by [`start`], the hosted program's entry, from runtime's
-    /// (`entry::process_heap`, D120): the escape's encodings are made in it, and a `heap: Heap`
+    /// (`rt::process_heap`, D120): the escape's encodings are made in it, and a `heap: Heap`
     /// parameter of `main` is handed it ([`heap`]).
     heap: crate::mem::Heap,
     /// Made in place at the first use ([`Run::later`]); initialised exactly when `made`.
@@ -131,7 +130,7 @@ pub(crate) struct Run {
 
 /// What a run makes at the first use of any of it.
 struct Later {
-    /// The command line, asked of the host at the first `io.args()`.
+    /// The command line, asked of the host on first access.
     args: OnceCell<ArgList>,
     /// The world for the escape's effects, made at the first.
     escape: OnceCell<Escape>,
@@ -519,7 +518,7 @@ fn broken(error: WireError) -> ! {
 /// `[kind, fields..]`, deterministic CBOR (blaze-cbor), the same on both sides. The kinds of
 /// this version are the effects a program reaches through the escape today; any other is
 /// refused on the program's side with a typed failure naming it, before it crosses.
-pub(crate) mod codec {
+pub mod codec {
     use alloc::{string::String, vec::Vec};
     use core::time::Duration;
 
@@ -861,7 +860,7 @@ const MAIN_UNBOUNDED: bool = MAIN_BUDGET.as_secs() == Duration::MAX.as_secs() &&
 pub fn start(table: *const HostTable, run: fn(&Cx, Io) -> Status) -> i32 {
     // The hosted program's entry: its heap is taken from runtime's entry (D120), as the native
     // start's is.
-    let this = match checked(table, crate::entry::process_heap()) {
+    let this = match checked(table, crate::rt::process_heap(blaze_own::Heap::process())) {
         Ok(this) => this,
         Err(_) => return i32::from(Status::FAILED.0),
     };
@@ -875,25 +874,14 @@ pub fn start(table: *const HostTable, run: fn(&Cx, Io) -> Status) -> i32 {
     i32::from(run(&cx, io).0)
 }
 
-/// The heap of the run the calling thread is inside: what [`start`] was handed, for a
-/// `heap: Heap` parameter of a hosted `main` (`Grant::hosted`).
+/// The current hosted run’s heap for a hosted world. A shared world has no guest heap.
+/// The entry first asks the host to grant the named parameter.
 ///
 /// # Panics
 ///
 /// Outside a run, as every reach of a hosted world does ([`Run::current`]).
-pub(crate) fn heap() -> crate::mem::Heap {
-    Run::current().heap
-}
-
-/// The grant `name` of type `T`, asked of the host: `None` when it refuses, and the program's
-/// start then ends as [`Status::REFUSED`].
-pub fn grant<T: Grant>(io: &Io, name: &'static str) -> Option<T> {
-    // A match, not `.ok()?`: on the hosted hello's path, every helper is one more function
-    // the new compiler must build (ladder README, "What the hosted hello executes").
-    match io.guest_grant(T::KIND.name(), name) {
-        Ok(()) => T::hosted(io, name),
-        Err(_) => None,
-    }
+pub fn heap(io: &Io) -> Option<crate::mem::Heap> {
+    if io.is_guest() { Some(Run::current().heap) } else { None }
 }
 
 /// What `main` returned, as its status; what a failure says goes to the host's standard

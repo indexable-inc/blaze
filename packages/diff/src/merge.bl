@@ -109,7 +109,7 @@ impl<A: Allocator> MergeResult<'_, A> {
     ) -> Result<String<B>, AllocFailure> {
         let mut out = String::new_in(alloc);
         self.render_into(style, base_label, ours_label, theirs_label, &mut out).map_err(|_| {
-            AllocFailure::CapacityOverflow { what: "bstd::diff::merge3", len: out.len(), additional: 1 }
+            AllocFailure::CapacityOverflow { what: "blaze_diff::merge3", len: out.len(), additional: 1 }
         })?;
         Ok(out)
     }

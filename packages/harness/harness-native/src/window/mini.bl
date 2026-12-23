@@ -176,7 +176,7 @@ impl Mini {
         };
         // No implicit animation: a layer's change lands at once, as everything in the app does.
         CATransaction::begin();
-        let _commit = bstd::safety::ScopeGuard::new((), |()| CATransaction::commit());
+        let _commit = blaze_safety::ScopeGuard::new((), |()| CATransaction::commit());
         CATransaction::setDisableActions(true);
         self.plate.setBorderColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(edge.0, edge.1, edge.2, edge.3).CGColor()));
         self.draw(&block::picture(face, crate::narrow(now - self.since)));

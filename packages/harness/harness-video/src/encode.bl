@@ -9,8 +9,8 @@
 //! compressed sample is sent to the caller's thread, which appends it to the writer, interleaved with the audio by time.
 //!
 //! A driver over VideoToolbox, CoreVideo, CoreMedia and AVFoundation. Errors are [`EncodeError`], naming the call and
-//! its status; the file's path is said by the caller, who chose it. Left on std, each for a piece bstd lacks (listed in
-//! the lane's report): the channel from the encoder's own threads (`std::sync::mpsc`: bstd's `Chan::send` takes a `Cx`,
+//! its status; the file's path is said by the caller, who chose it. Left on std, each for a piece the runtime lacks (listed in
+//! the lane's report): the channel from the encoder's own threads (`std::sync::mpsc`: the runtime's `Chan::send` takes a `Cx`,
 //! which a VideoToolbox callback thread has none of, and carries only `Flat` values, which a retained CMSampleBuffer is
 //! not) and the bounded waits on it (`recv_timeout`), each callback's `Sender`, the pending samples' `VecDeque` and
 //! the soundtrack's `Vec` (harness-native-blaze's `soundtrack` gives a std `Vec`; the encoder takes no allocator yet: the
@@ -23,8 +23,8 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
 use blaze_text::{Put, PutDisplay, Show, Writes};
-use bstd::Cx;
-use bstd::clock::{Clock, SleepError};
+use blaze_runtime::cx::Cx;
+use blaze_entry::clock::{Clock, SleepError};
 
 use block2::RcBlock;
 use harness_native_render::gpu::{Dev, Tex};

@@ -101,7 +101,10 @@ pub fn generatedOrigin(v: tt.View, at: u32) Tokens.Origin {
 }
 
 pub fn generated(a: A, v: tt.View, at: u32, source: []const u8) !Tokens {
-    const origin = generatedOrigin(v, at);
+    return generatedAt(a, v, generatedOrigin(v, at), source);
+}
+
+pub fn generatedAt(a: A, v: tt.View, origin: Tokens.Origin, source: []const u8) !Tokens {
     const out = try tt.lex(a, v.symbols, source, origin.edition);
     const origins = try a.alloc(Tokens.Origin, out.tokens.tags.len);
     for (origins, 0..) |*o, i| {
@@ -472,13 +475,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
     if (key == .concat) return string(c.work, v, start, try input.join(c, scope, p, v, start, end, 0), false);
     if (key == .env or key == .option_env) {
         const resolved = try input.variable(c, scope, p, v, start, end, 0, key == .option_env);
-        if (key == .env) {
-            if (resolved.value) |value| return string(c.work, v, start, value, false);
-            if (c.options.without.len != 0) return error.UndefinedEnvironmentVariable;
-            const diagnostic = resolved.diagnostic orelse try std.fmt.allocPrint(c.a, "UndefinedEnvironmentVariable: {s}", .{resolved.key});
-            try c.fault(p, .gap, diagnostic);
-            return error.BuiltinReported;
-        }
+        if (key == .env) return string(c.work, v, start, try resolved.required(c, p), false);
         const variant = lang(h, if (resolved.value == null) "None" else "Some") orelse return error.MissingLanguageItem;
         const source = if (resolved.value) |value|
             try std.fmt.allocPrint(c.work, "__variant({s})", .{try quote(c.work, value, false)})

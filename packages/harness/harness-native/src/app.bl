@@ -198,7 +198,7 @@ pub struct Chrome {
 
 pub struct App {
     pub world: World,
-    /// The heap `main` was granted (`bstd::mem::Heap::alloc`): what the app's long-lived state and caches are made in
+    /// The heap `main` was granted (`blaze_runtime::mem::Heap::alloc`): what the app's long-lived state and caches are made in
     /// ([`App::alloc`]); a frame's scratch takes a frame of its own.
     alloc: blaze_own::Alloc<'static>,
     /// The same heap's `Send` handle (`Heap::shared`): what a value that crosses a thread is made in (the daemon link's
@@ -3386,8 +3386,8 @@ mod tests {
             blaze_data::value!(in a; {"id": format!("r{}", n + r), "status": "done", "cmd": "echo hi", "session": "s1", "stages": []})
         });
         (
-            bstd::test::expect_ok(model::Msg::from_records(model::Answer::List, sessions, a)),
-            bstd::test::expect_ok(model::Msg::from_records(model::Answer::Runs, runs, a)),
+            blaze_assert::test_asserts::expect_ok(model::Msg::from_records(model::Answer::List, sessions, a)),
+            blaze_assert::test_asserts::expect_ok(model::Msg::from_records(model::Answer::Runs, runs, a)),
         )
     }
 
@@ -3438,7 +3438,7 @@ mod tests {
             {"id": 1, "kind": "claude", "mode": "chat", "status": "running", "context": {"used": used, "window": 200000, "updated_ms": 100}},
             {"id": 2, "kind": "codex", "mode": "chat", "status": "running", "context": {"used": 30000, "window": 160000, "updated_ms": 200}},
         ]);
-        let list_msg = |v: crate::proto::Value| bstd::test::expect_ok(model::Msg::rows(model::Answer::List, v));
+        let list_msg = |v: crate::proto::Value| blaze_assert::test_asserts::expect_ok(model::Msg::rows(model::Answer::List, v));
         mail.send(list_msg(rows(10000)));
         world.progress_time(1.0 / 60.0);
         let context = |sid: u64| {

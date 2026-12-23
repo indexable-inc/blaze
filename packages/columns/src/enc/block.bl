@@ -303,9 +303,12 @@ fn linear_slope(values: &[u64]) -> u64 {
 /// column's end, its padding included), and returns the body's size; what [`get`] and
 /// [`decode`] read is then inside `bodies`. Fields a scheme does not use must be zero, so a
 /// block has one encoding (rule 25). `at` names the entry's place in the column in an error.
-pub(crate) fn check(e: &Entry, bodies: &[u8], n: usize, at: usize) -> Result<usize, EncError> {
+pub(crate) fn check(e: &Entry, bodies: &[u8], n: usize, at: usize, max_get: GetCost) -> Result<usize, EncError> {
     let corrupt = |what| EncError::Corrupt { what, at };
     let scheme = Scheme::of_id(e.scheme).ok_or(corrupt("an unknown block scheme"))?;
+    if scheme.cost() > max_get {
+        return Err(corrupt("a block that requires decoding earlier rows"));
+    }
     if e.w > 64 || e.w2 > 64 {
         return Err(corrupt("a width past 64 bits"));
     }

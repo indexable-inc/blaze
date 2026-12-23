@@ -6,10 +6,77 @@ const symbols = @import("../rust/mono/effects/symbols.zig");
 const S = []const u8;
 const mask: u16 = symbols.Set.initMany(&symbols.capabilities).bits.mask;
 
+/// Conservative evidence for a recording header. A known host operation
+/// also needs an answer provider. No effect row proves that one was installed.
+pub const ReplayAudit = struct {
+    host: symbols.Set = .empty,
+    unknown: bool = false,
+
+    pub fn warning(audit: ReplayAudit, a: std.mem.Allocator) !?S {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(a);
+        for (symbols.capabilities) |effect| {
+            if (!audit.host.contains(effect)) continue;
+            if (text.items.len != 0) try text.appendSlice(a, ", ");
+            try text.appendSlice(a, @tagName(effect));
+        }
+        if (audit.unknown) {
+            if (text.items.len != 0) try text.appendSlice(a, ", ");
+            try text.appendSlice(a, "foreign or unresolved calls");
+        }
+        if (text.items.len == 0) return null;
+        return try std.fmt.allocPrint(a, "Replay cannot verify coverage of {s}. Only answers through a recorded provider can be played back.", .{text.items});
+    }
+
+    pub fn of(product: *const Product, body: session.Def) ReplayAudit {
+        if (product.owners.len != product.capabilities.len) return .{ .unknown = true };
+        var seen = false;
+        var bits: u16 = 0;
+        for (product.owners, product.capabilities) |owner, effects| {
+            if (owner != body) continue;
+            seen = true;
+            bits |= effects;
+        }
+        var result: ReplayAudit = .{ .unknown = !seen or bits & ~mask != 0 };
+        for (symbols.capabilities) |effect| if (bits & bit(effect) != 0) result.host.insert(effect);
+        return result;
+    }
+};
+
+test "session replay separates reachable host effects, opaque calls and missing evidence" {
+    const Def = session.Def;
+    const body: Def = .{ .crate = 1, .index = 1 };
+    const other: Def = .{ .crate = 1, .index = 2 };
+    var product = Product{ .owners = &.{ body, other, body } };
+    try std.testing.expect(ReplayAudit.of(&product, body).unknown);
+    product.capabilities = &.{ bit(.clock), bit(.network), bit(.files) };
+    const audit = ReplayAudit.of(&product, body);
+    try std.testing.expect(!audit.unknown);
+    try std.testing.expect(audit.host.contains(.clock) and audit.host.contains(.files));
+    try std.testing.expect(!audit.host.contains(.network));
+    const message = (try audit.warning(std.testing.allocator)).?;
+    defer std.testing.allocator.free(message);
+    try std.testing.expect(std.mem.indexOf(u8, message, "files, clock") != null);
+    product.capabilities = &.{ 0, 0, 1 << 15 };
+    try std.testing.expect(ReplayAudit.of(&product, body).unknown);
+    try std.testing.expect(ReplayAudit.of(&product, Def.none).unknown);
+}
+
 pub const Limit = struct { package: S, allowed: u16 };
 
 fn bit(effect: symbols.Effect) u16 {
     return symbols.Set.initOne(effect).bits.mask;
+}
+
+pub fn touches(a: std.mem.Allocator, evidence: []const u16) ![]const S {
+    var used: u16 = 0;
+    for (evidence) |bits| used |= bits;
+    var names: std.ArrayList(S) = .empty;
+    for (symbols.capabilities) |effect| {
+        if (used & bit(effect) != 0) try names.append(a, @tagName(effect));
+    }
+    if (evidence.len == 0 or used & ~mask != 0) try names.append(a, "unknown");
+    return names.items;
 }
 
 pub fn parse(text: S) ?Limit {

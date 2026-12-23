@@ -1,5 +1,7 @@
+//! Rank documents across scripts. Use ripgrep to scan files or regex to match text.
+//!
 //! Generic, multi-signal, cross-script search engine (`blaze-search`, re-exported as
-//! `bstd::search::engine`).
+//! `blaze_search`).
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, explicit-allocator,
 //! zero third-party dependencies.

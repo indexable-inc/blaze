@@ -40,7 +40,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_own::blaze_int::{Int, idx};
 use blaze_own::{Alloc, AllocFailure, Erased, Vec, cap, swap_linear};
 
-use crate::{AlignedIn, FormatError, Record, open};
+use blaze_format_core::{AlignedIn, FormatError, Record, open};
 
 /// Unified wire codec magic (`BZWC01`).
 pub const MAGIC: [u8; 6] = *b"BZWC01";
@@ -700,7 +700,7 @@ pub fn decode_record<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<(WireHeader, AlignedIn<A>), WireCodecError> {
     // AlignedIn rounds the copy up to whole blocks. The padded layout must fit too.
-    let max_aligned = (isize::MAX.cast_unsigned() / crate::ALIGN) * crate::ALIGN;
+    let max_aligned = (isize::MAX.cast_unsigned() / blaze_format_core::ALIGN) * blaze_format_core::ALIGN;
     let erased = Erased::new(alloc);
     let backing = alloc;
     with alloc = erased.handle() {
@@ -2341,8 +2341,8 @@ mod tests {
         encode_fastlanes_u64, encode_frame, inspect_code_frame, lz_rans4_encode, rans4_encode_into,
         usize_to_u64,
     };
-    use crate::declared::{Fields, Reflected, assert_declared};
-    use crate::test_writer::TestHeap;
+    use blaze_format_core::declared::{Fields, Reflected, assert_declared};
+    use blaze_format_core::test_writer::TestHeap;
     use crate::{Part, Record, SchemaHash, Slice, Writer, WriterOpts, must_ok, open, schema_of};
 
     fn heap() -> Alloc<'static> {
@@ -2885,7 +2885,7 @@ mod tests {
         "WireSampleRecord has padding: order its fields by alignment",
     );
 
-    impl crate::declared::Declared for WireSampleRecord {
+    impl blaze_format_core::declared::Declared for WireSampleRecord {
         const SCHEMA: SchemaHash = schema_of(&[
             Part::Str("WireSampleRecord"),
             Part::U64(1),
@@ -2904,7 +2904,7 @@ mod tests {
     #[test]
     fn decode_record_reports_refusal_of_the_final_aligned_copy() {
         with alloc = heap() {
-            let raw = [0u8; crate::ALIGN + 1];
+            let raw = [0u8; blaze_format_core::ALIGN + 1];
             let mut wire = Vec::new();
             round_trip_assert(PayloadKind::MonotonicU32, &raw, &mut wire);
             // The decoded byte vector succeeds. Refuse the two aligned blocks it is copied into.
@@ -2912,7 +2912,7 @@ mod tests {
             assert!(matches!(
                 decode_record(wire.as_slice(), usize_to_u64(raw.len()), &failing),
                 Err(WireCodecError::Alloc(AllocFailure::Refused { layout, .. }))
-                    if layout.align() == crate::ALIGN && layout.size() == 2 * crate::ALIGN
+                    if layout.align() == blaze_format_core::ALIGN && layout.size() == 2 * blaze_format_core::ALIGN
             ));
             failing.inner().assert_empty();
         }
@@ -2945,7 +2945,7 @@ mod tests {
                 "decode aligned record",
             );
             assert_eq!(hdr.uncompressed_len, usize_to_u64(bytes.len()));
-            assert!(aligned.as_ptr().addr().is_multiple_of(crate::ALIGN), "record must be ALIGN-aligned for mmap/zero-copy");
+            assert!(aligned.as_ptr().addr().is_multiple_of(blaze_format_core::ALIGN), "record must be ALIGN-aligned for mmap/zero-copy");
             let opened = must_ok(open::<WireSampleRecord>(&aligned), "zero-copy open");
             assert_eq!(opened.checksum, 0xDEAD_BEEF_CAFE_BABE);
             assert_eq!(opened.offsets.get(&aligned), &vals);

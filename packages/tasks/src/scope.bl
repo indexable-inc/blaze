@@ -1,0 +1,288 @@
+//! A scope owns its stacks on one thread. Only wakeups cross threads.
+//! A wake racing a poll stays queued even if it arrives before suspension.
+use crate::runtime::lock;
+use blaze_check::stack;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl core::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("task cancelled")
+    }
+}
+
+impl core::error::Error for Cancelled {}
+
+#[derive(Default)]
+pub(crate) struct Ready {
+    ids: Mutex<VecDeque<usize>>,
+    changed: Condvar,
+}
+
+pub(crate) struct Signal {
+    id: usize,
+    ready: Arc<Ready>,
+    queued: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl Ready {
+    pub(crate) fn signal(self: &Arc<Self>, id: usize) -> Arc<Signal> {
+        Arc::new(Signal {
+            id, ready: self.clone(), queued: AtomicBool::new(false), cancelled: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn next(&self, ids: &mut VecDeque<usize>, order: &mut impl Order) -> Result<usize, Failure> {
+        {
+            let mut incoming = self.changed.wait_while(lock(&self.ids), |new| ids.is_empty() && new.is_empty())
+                .unwrap_or_else(|e| e.into_inner());
+            ids.append(&mut incoming);
+        }
+        // Run user code outside the queue lock, including replay callbacks.
+        let position = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| order.choose(ids)))
+            .map_err(Failure::Panic)?;
+        ids.remove(position).ok_or(Failure::InvalidChoice(position))
+    }
+}
+
+impl Signal {
+    pub(crate) fn cancel(self: &Arc<Self>) {
+        self.cancelled.store(true, Ordering::Release);
+        self.wake_by_ref();
+    }
+}
+
+impl Child<'_> {
+    pub(crate) fn resume(&mut self) -> Poll<Result<(), Box<dyn std::any::Any + Send>>> {
+        // Acquire writes from any wake coalesced into this dispatch.
+        self.signal.queued.swap(false, Ordering::Acquire);
+        CURRENT.with(|slot| slot.replace(Some(self.signal.clone())));
+        let outcome = self.stack.resume();
+        CURRENT.with(|slot| slot.take());
+        outcome
+    }
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            lock(&self.ready.ids).push_back(self.id);
+            self.ready.changed.notify_one();
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<Signal>>> = const { RefCell::new(None) };
+}
+
+/// Check cancellation before polling, including when the operation is ready.
+pub fn wait<F: Future>(future: F) -> Result<F::Output, Cancelled> {
+    drive(future, Ok, Some(Err(Cancelled)))
+}
+
+// A Rust future promises exactly T. Only a fallible wait can report cancellation.
+#[cfg_attr(blaze, lang = "wait_future")]
+pub fn wait_future<F: Future<Output = T>, T>(future: F) -> T {
+    drive(future, core::convert::identity, None)
+}
+
+fn drive<F: Future, R>(future: F, done: impl FnOnce(F::Output) -> R, cancelled: Option<R>) -> R {
+    let current = CURRENT.with(|slot| slot.borrow().clone());
+    let Some(signal) = current else {
+        return done(crate::runtime::block(future));
+    };
+    let waker = Waker::from(signal.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut future = core::pin::pin!(future);
+    loop {
+        if signal.cancelled.load(Ordering::Acquire) {
+            if let Some(error) = cancelled { return error }
+        }
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return done(output);
+        }
+        // CURRENT is installed only for a running hosted stack.
+        if !stack::suspend() {
+            return done(crate::runtime::block(future));
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Failure {
+    Start(String),
+    Panic(Box<dyn std::any::Any + Send>),
+    InvalidChoice(usize),
+}
+
+pub(crate) struct Child<'a> {
+    pub(crate) stack: stack::Stack<'a>,
+    pub(crate) signal: Arc<Signal>,
+}
+
+/// Called with ready spawn indices in wake order. Return a position in the queue.
+/// Wakes during the choice enter the next batch.
+pub trait Order {
+    fn choose(&mut self, ready: &VecDeque<usize>) -> usize;
+}
+
+pub struct Fifo;
+
+impl Order for Fifo {
+    fn choose(&mut self, _: &VecDeque<usize>) -> usize { 0 }
+}
+
+pub fn all<T: 'static, F: FnOnce() -> T + 'static>(
+    jobs: impl IntoIterator<Item = F>,
+) -> Result<Vec<T>, Failure> {
+    run(jobs, |_| false, &mut Fifo)
+}
+
+/// Cancel every sibling at its next fallible wait, then drain before returning.
+pub fn first<T: 'static, F: FnOnce() -> T + 'static>(
+    jobs: impl IntoIterator<Item = F>,
+) -> Result<Option<T>, Failure> {
+    run(jobs, |_| true, &mut Fifo).map(|mut values| values.pop())
+}
+
+/// Return the first result matching stop, or every result in spawn order.
+pub fn run<T: 'static, F: FnOnce() -> T + 'static>(
+    jobs: impl IntoIterator<Item = F>, stop: fn(&T) -> bool, order: &mut impl Order,
+) -> Result<Vec<T>, Failure> {
+    let host = stack::Host::new().map_err(Failure::Start)?;
+    let ready = Arc::new(Ready::default());
+    let results = Rc::new(RefCell::new(Vec::new()));
+    let winner = Rc::new(std::cell::Cell::new(None));
+    let mut children = Vec::new();
+    for (id, job) in jobs.into_iter().enumerate() {
+        let outputs = results.clone();
+        let chosen = winner.clone();
+        let stack = host.start(64 << 10, move || {
+            let value = job();
+            if chosen.get().is_none() && stop(&value) {
+                chosen.set(Some(id));
+            }
+            outputs.borrow_mut().push((id, value));
+        }).map_err(Failure::Start)?;
+        let signal = ready.signal(id);
+        signal.wake_by_ref();
+        children.push(Some(Child { stack, signal }));
+    }
+    let mut left = children.len();
+    let mut stopping = false;
+    let mut failure = None;
+    let mut ids = VecDeque::new();
+    while left != 0 {
+        let next = if stopping { ready.next(&mut ids, &mut Fifo) } else { ready.next(&mut ids, order) };
+        if let Ok(id) = next {
+            let Some(child) = &mut children[id] else { continue };
+            let outcome = child.resume();
+            let Poll::Ready(result) = outcome else { continue };
+            children[id] = None;
+            left -= 1;
+            if let Err(payload) = result {
+                failure.get_or_insert(Failure::Panic(payload));
+            }
+        } else if let Err(error) = next {
+            failure.get_or_insert(error);
+        }
+        if !stopping && (winner.get().is_some() || failure.is_some()) {
+            stopping = true;
+            for child in children.iter().flatten() {
+                child.signal.cancel();
+            }
+        }
+    }
+    if let Some(error) = failure { return Err(error) }
+    let mut outputs = core::mem::take(&mut *results.borrow_mut());
+    if let Some(id) = winner.get() {
+        outputs.retain(|(index, _)| *index == id);
+    } else {
+        outputs.sort_unstable_by_key(|(id, _)| *id);
+    }
+    Ok(outputs.into_iter().map(|(_, value)| value).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn replay_can_choose_the_second_ready_job() {
+        struct Last;
+        impl Order for Last {
+            fn choose(&mut self, ready: &VecDeque<usize>) -> usize { ready.len() - 1 }
+        }
+        let jobs = (0..2).map(|id| move || id);
+        assert_eq!(run(jobs, |_| true, &mut Last).unwrap(), [1]);
+    }
+
+    #[test]
+    fn first_drains_a_pending_sibling() {
+        let stopped = Rc::new(Cell::new(false));
+        let jobs = (0..2).map(|i| {
+            let stopped = stopped.clone();
+            move || {
+                if i == 0 {
+                    stopped.set(wait(core::future::pending::<()>()) == Err(Cancelled));
+                }
+                i
+            }
+        });
+        assert_eq!(first(jobs).unwrap(), Some(1));
+        assert!(stopped.get());
+    }
+
+    #[test]
+    fn wake_during_poll_survives_suspension() {
+        let jobs = (0..4).map(|i| move || {
+            let mut pending = true;
+            wait(core::future::poll_fn(|cx| {
+                if core::mem::take(&mut pending) {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(i)
+                }
+            }))
+        });
+        assert_eq!(all(jobs).unwrap(), [Ok(0), Ok(1), Ok(2), Ok(3)]);
+    }
+}
+
+/// Measure a fresh process. FIFO runs the sampling closure only after every
+/// earlier closure has suspended. The return count includes only resumed waits.
+pub fn idle_100k() -> Result<(usize, Option<blaze_meter::Reading>), Failure> {
+    use std::cell::Cell;
+    const COUNT: usize = 100_000;
+    let stopped = Rc::new(Cell::new(0));
+    let jobs = (0..=COUNT).map(|id| {
+        let stopped = stopped.clone();
+        move || {
+            if id == COUNT {
+                return Some(blaze_meter::Process::now().most_resident);
+            }
+            if wait(core::future::pending::<()>()) == Err(Cancelled) {
+                stopped.set(stopped.get() + 1);
+            }
+            None
+        }
+    });
+    let peak = first(jobs)?.flatten();
+    Ok((stopped.get(), peak))
+}
