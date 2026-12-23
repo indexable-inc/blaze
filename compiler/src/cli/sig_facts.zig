@@ -121,14 +121,11 @@ pub fn layout(a: A, q: *Worker, d: Def) !S {
     var local: ty.Types.Local = undefined;
     try local.init(scratch);
     const ts: ty.Types = .{ .global = q.types.global, .local = &local };
+    // The value of a variant is a constant to evaluate, and a field can have a type by projection.
     var table: types.infer.Table = .init(scratch, ts, d.owner());
-    defer table.deinit();
+    table.erased = true;
     var memo: types.solve.Cache = .{};
-    const facts = try q.predicates(d);
-    const env = try scratch.alloc(ty.Arg, facts.len);
-    for (env, facts) |*arg, fact| arg.* = .of(.ty, fact);
-    // An array length and the number of a variant are constants, which only a solver reads.
-    var solver = types.solve.Solver(*Worker).init(q, &table, &memo, try ts.list(env));
+    var solver = types.solve.Solver(*Worker).init(q, &table, &memo, .no_args);
     var cache: @import("../rust/layout/mod.zig").Cache(*Worker) = .{ .arena = scratch, .types = ts, .items = q, .normalizer = .of(&solver) };
     const bare = try types.fold.erase(ts, try q.typeOf(d));
     const l = cache.get(bare) catch |err| switch (err) {

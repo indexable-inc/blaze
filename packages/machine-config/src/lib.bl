@@ -4,21 +4,21 @@
 #![forbid(unsafe_code)]
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Item<'a> {
-    User { name: &'a str, uid: u32 },
-    Program { path: &'a str, bytes: &'a [u8] },
-    File { path: &'a str, bytes: &'a [u8] },
-    Link { path: &'a str, target: &'a str },
-    Setting { domain: &'a str, key: &'a str, value: &'a str },
-    Service { name: &'a str, program: &'a str, user: &'a str },
+pub type Item<'a> {
+    User(name: &'a str, uid: u32) |
+    Program(path: &'a str, bytes: &'a [u8]) |
+    File(path: &'a str, bytes: &'a [u8]) |
+    Link(path: &'a str, target: &'a str) |
+    Setting(domain: &'a str, key: &'a str, value: &'a str) |
+    Service(name: &'a str, program: &'a str, user: &'a str)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Key<'a> {
-    User(&'a str),
-    Path(&'a str),
-    Setting(&'a str, &'a str),
-    Service(&'a str),
+pub type Key<'a> {
+    User(&'a str) |
+    Path(&'a str) |
+    Setting(&'a str, &'a str) |
+    Service(&'a str)
 }
 
 impl<'a> Item<'a> {
@@ -34,17 +34,17 @@ impl<'a> Item<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Definition<'a> {
+pub type Definition<'a>(
     pub place: &'a str,
     pub item: Item<'a>,
-}
+)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error<'a> {
-    Conflict(Definition<'a>, Definition<'a>),
-    Invalid(Definition<'a>),
-    Full(Definition<'a>),
-    Missing(Definition<'a>, Key<'a>),
+pub type Error<'a> {
+    Conflict(Definition<'a>, Definition<'a>) |
+    Invalid(Definition<'a>) |
+    Full(Definition<'a>) |
+    Missing(Definition<'a>, Key<'a>)
 }
 
 fn name(s: &str) -> bool {
@@ -71,9 +71,9 @@ fn valid(item: Item<'_>) -> bool {
 }
 
 
-pub struct Machine<'a, const N: usize> {
+pub type Machine<'a, const N: usize>(
     entries: blaze_fixed::FixedVec<Definition<'a>, N>,
-}
+)
 
 impl<'a, const N: usize> Machine<'a, N> {
     pub fn new() -> Self {
@@ -154,10 +154,10 @@ fn overlaps(a: &str, b: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Row<'a> {
-    Remove(Item<'a>),
-    Make(Item<'a>),
-    Change(Item<'a>, Item<'a>),
+pub type Row<'a> {
+    Remove(Item<'a>) |
+    Make(Item<'a>) |
+    Change(Item<'a>, Item<'a>)
 }
 
 /// Remove dependants first. Report a replacement at one path as one change.

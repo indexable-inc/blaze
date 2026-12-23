@@ -3,11 +3,11 @@
 use core::fmt::{self, Write};
 
 #[repr(C)]
-pub struct Report {
+pub type Report(
     ptr: *mut u8,
     capacity: usize,
     len: usize,
-}
+)
 
 impl Write for Report {
     fn write_str(mut self, s: &str) -> fmt::Result {

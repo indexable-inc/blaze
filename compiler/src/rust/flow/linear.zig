@@ -450,8 +450,10 @@ const Builder = struct {
     }
     /// A receiver owes here what its fields carry. The rest its holder owes.
     fn hides(s: *Builder, id: u32, bits: Bits) bool {
-        const l = s.receiver orelse return false;
-        return bits.loose and s.roots[@backingInt(l)] == id;
+        const root = s.roots[@backingInt(s.receiver orelse return false)];
+        // One variant of an enum is the same value.
+        const variant = s.nodes.items[id].step.variant and s.children.get(.{ .parent = root, .step = s.nodes.items[id].step }) == id;
+        return bits.loose and (id == root or variant);
     }
     fn place(s: *Builder, p: g.Place) !u32 {
         var id = s.roots[@backingInt(p.local)];
