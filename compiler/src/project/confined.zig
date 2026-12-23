@@ -35,6 +35,7 @@ pub const May = struct {
     test_of: ?[]const S = null,
     /// The folder in which `passed.zig` talks with a harness.
     told: ?S = null,
+    /// When `weak.zig` stops it, by `accel/platform.zig`'s clock. What it prints is not shown.
     deadline: ?u64 = null,
 };
 

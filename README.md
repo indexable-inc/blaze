@@ -66,7 +66,7 @@ What we want from Blaze. A tick means that a check or a test in this repository 
 - [x] `blaze test --rerun` runs everything, and a failure there clears the earlier pass
 - [ ] A lazily set value doesn’t make a test run again only because a test that uses files shares it
 - [ ] Tests get a simulated clock, files and network, so that they can be skipped too
-- [ ] `blaze test` changes a function on purpose and lists the tests that don’t notice
+- [x] `blaze test --weak` changes the code on purpose, one place at a time, and lists the changes that no test notices
 
 **The edit loop**
 
