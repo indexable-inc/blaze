@@ -99,6 +99,20 @@ const acts = [_]Act{
             return reads(p.input);
         }
     }.f },
+    .{ .name = "read through a path-only directory as zig cc opens its library", .want = .works, .do = struct {
+        fn f(p: *const Place) usize {
+            const dir = opened(p.source, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true });
+            if (!ok(dir)) return dir;
+            return linux.openat(@intCast(dir), "input", .{}, 0);
+        }
+    }.f },
+    .{ .name = "write through a path-only directory with only a read grant", .want = .refused, .do = struct {
+        fn f(p: *const Place) usize {
+            const dir = opened(p.source, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true });
+            if (!ok(dir)) return dir;
+            return linux.openat(@intCast(dir), "input", .{ .ACCMODE = .WRONLY }, 0);
+        }
+    }.f },
     .{ .name = "write below OUT_DIR, move, link and remove there", .want = .works, .do = struct {
         fn f(p: *const Place) usize {
             for ([_]usize{ writes(p.made), linux.rename(p.made, p.moved), linux.symlink(p.input, p.link), reads(p.link), linux.unlink(p.link), linux.unlink(p.moved) }) |r| if (!ok(r)) return r;

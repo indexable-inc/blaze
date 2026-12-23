@@ -625,12 +625,10 @@ pub fn run(t: *Tool) Error!u8 {
 }
 
 fn save(t: *Tool, name: S, text: S) Error!void {
-    const fd = tool.open(t.a, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }) orelse {
-        t.say("{s}: {s}", .{ name, tool.reason() });
-        return error.Usage;
+    t.save(name, text) catch |err| return switch (err) {
+        error.OpenFailed => error.Usage,
+        error.WriteFailed => error.WriteFailed,
     };
-    defer _ = std.c.close(fd);
-    try tool.put(fd, text);
 }
 
 test "base.sed gives what the Mac's sed gave" {

@@ -453,41 +453,25 @@ fn namesOpaque(a: std.mem.Allocator, ts: ty.Types, t: ty.Ty) !bool {
 // Only an explicit positive bound licenses a copy before monomorphization.
 // Region erasure must not turn a lifetime-specific bound into a blanket one.
 pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !ty.List {
-    const copy = q.lang(.copy) orelse return .no_args;
-    var preds: std.ArrayList(ty.Arg) = .empty;
-    var d = owner;
-    for (0..64) |_| {
-        for (try q.predicates(d)) |pred| {
-            try preds.append(a, .of(.ty, try @import("../../types/outlives.zig").eraseBound(ts, pred)));
-            const k = ts.get(pred);
-            if (k != .is_trait) continue;
-            const bound = k.is_trait;
-            if (bound.trait != copy or bound.polarity != .positive or bound.regions != 0) continue;
-            const args = ts.items(bound.args);
-            if (args.len != 1 or args[0].sort != .ty) return error.GapCopyPredicate;
-            const subject = args[0].term();
-            if (ts.tag(subject) == .param) try facts.behavior.put(a, subject, .copy);
-        }
-        d = q.parent(d) orelse break;
-        switch (q.kind(d)) {
-            // The bound on Self in a default body is implicit.
-            .trait => try preds.append(a, .of(.ty, try ts.make(.{ .is_trait = .{ .regions = 0, .trait = d, .args = try types.fold.erase(ts, try q.identity(d)), .polarity = .positive, .constness = .not } }))),
-            .impl, .assoc_fn, .fn_, .assoc_const => {},
-            else => break,
-        }
-    } else return error.GapCopyPredicateDepth;
-    const env = try ts.list(preds.items);
+    var copies: std.ArrayList(ty.Term) = .empty;
+    const bounds = try @import("../../types/given.zig").of(a, ts, q, owner, &copies);
+    for (copies.items) |t| try facts.behavior.put(a, t, .copy);
     // `T: Iterator<Item = String>` may have more to say of `String` through the bounds of `Item`.
-    for (preds.items) |pred| {
+    for (ts.items(bounds)) |pred| {
         const flags = ts.flags(pred.term());
-        if (!flags.has_param or flags.has_alias or ts.tag(pred.term()) == .is_projection) facts.closed_env = env;
+        if (!flags.has_param or flags.has_alias or ts.tag(pred.term()) == .is_projection) facts.closed_env = bounds;
     }
-    return env;
+    return bounds;
 }
 
-pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
-    var table = types.infer.Table.init(a, ts, h.owner.owner());
+pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, part: Part) !Facts {
+    var facts: Facts = .{ .part = part, .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
+    // Source can only rely on upstream impls. Substitution can introduce a caller's
+    // type, whose Copy and Drop impls are invisible from the generic definition.
+    var table = switch (part) {
+        .whole => types.infer.Table.init(a, ts, h.owner.owner()),
+        .instance => types.infer.Table.codegen(a, ts),
+    };
     table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
@@ -536,7 +520,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if (adj.kind != .deref) continue;
         const mut = adj.kind.deref orelse continue;
         const slot = &facts.deref[@backingInt(mut)];
-        if (slot.* == null) slot.* = try @import("adjust.zig").method(ts, q, mut);
+        if (slot.* == null) slot.* = try @import("../../types/deref.zig").method(ts, q, mut);
     }
     for (h.exprs, t.resolution) |node, res| {
         if (node != .call or res != .item or q.kind(res.item.def) != .assoc_fn) continue;

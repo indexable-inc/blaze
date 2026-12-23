@@ -19,6 +19,7 @@ comptime {
     _ = @import("base/awk.zig");
     _ = @import("base/files.zig");
     _ = @import("base/glob.zig");
+    _ = @import("base/printf.zig");
     _ = @import("base/programs.zig");
     _ = @import("base/regex.zig");
     _ = @import("base/sed.zig");
@@ -93,6 +94,7 @@ comptime {
     _ = @import("ir/opt/autovec.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/fast_math.zig");
+    _ = @import("ir/opt/remap.zig");
     _ = @import("ir/opt/rules.zig");
     _ = @import("ir/opt/scev.zig");
     _ = @import("ir/opt/tests.zig");
@@ -365,6 +367,7 @@ comptime {
     _ = @import("rust/tests/mono/intel.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/record.zig");
+    _ = @import("rust/tests/mono/slice_iteration.zig");
     _ = @import("rust/tests/mono/values.zig");
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/nesting.zig");
@@ -378,6 +381,7 @@ comptime {
     _ = @import("rust/tests/safe.zig");
     _ = @import("rust/tests/soft.zig");
     _ = @import("rust/tests/solve.zig");
+    _ = @import("rust/tests/splice.zig");
     _ = @import("rust/tests/syntax/printer.zig");
     _ = @import("rust/tests/types/lifetimes.zig");
     _ = @import("rust/tests/types/outlives.zig");

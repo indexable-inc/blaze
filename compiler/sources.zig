@@ -187,6 +187,19 @@ fn digest(t: *Tree, e: Entry) !?[32]u8 {
     return out;
 }
 
+fn embedCrate(a: std.mem.Allocator, io: std.Io, text: *std.ArrayList(u8), src: S, comptime crate: S, names: []const S) !void {
+    try text.print(a, "pub const {s} = [_]struct {{ name: []const u8, text: []const u8 }}{{\n", .{crate});
+    for (names) |name| {
+        const path = try std.fs.path.resolve(a, &.{ src, "../../crates/blaze-" ++ crate ++ "/src", name });
+        const source: S = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err| {
+            std.debug.print("sources: {s}: {t}\n", .{ path, err });
+            return err;
+        };
+        try text.print(a, "    .{{ .name = \"{s}\", .text = \"{f}\" }},\n", .{ name, std.zig.fmtString(source) });
+    }
+    try text.appendSlice(a, "};\n");
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
@@ -206,18 +219,10 @@ pub fn main(init: std.process.Init) !u8 {
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(a, "//! Written by sources.zig.\n");
     try text.print(a, "pub const version = \"{s}\";\n", .{args[3]});
-    try @import("catalog.zig").emit(a, init.io, try std.fs.path.resolve(a, &.{ args[1], "../../pkgs" }), &text);
+    try @import("catalog.zig").emit(a, init.io, try std.fs.path.resolve(a, &.{ args[1], "../../catalog" }), &text);
     // Both build.zig and dev fast run this generator with compiler/src as SRC.
-    try text.appendSlice(a, "pub const rows = [_]struct { name: []const u8, text: []const u8 }{\n");
-    for ([_]S{ "lib.rs", "code.rs", "query.rs", "files.rs", "project.rs" }) |name| {
-        const path = try std.fs.path.resolve(a, &.{ args[1], "../../crates/blaze-rows/src", name });
-        const source = std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .limited(64 << 20)) catch |err| {
-            std.debug.print("sources: {s}: {t}\n", .{ path, err });
-            return err;
-        };
-        try text.print(a, "    .{{ .name = \"{s}\", .text = \"{f}\" }},\n", .{ name, std.zig.fmtString(source) });
-    }
-    try text.appendSlice(a, "};\n");
+    try embedCrate(a, init.io, &text, args[1], "rows", &.{ "lib.rs", "code.rs", "query.rs", "files.rs", "project.rs", "plan.rs", "explain.rs", "storage.rs", "lines.rs", "edit.rs", "channel.rs" });
+    try embedCrate(a, init.io, &text, args[1], "channel", &.{ "lib.rs", "codec.rs", "storage.rs", "frame.rs" });
     var bad = false;
     for (entries) |e| {
         const d = try digest(&tree, e) orelse {

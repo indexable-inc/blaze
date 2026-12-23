@@ -72,14 +72,24 @@ test "rust.ext_effects all three-function graphs agree with transitive closure" 
     }
 }
 
-test "rust.ext_effects bounds assertions include the panic handler's foreign calls" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var out: mono.Product = .{};
-    const src = try std.mem.replaceOwned(u8, a, mono.bounds_fixture, "fn get(", "#[blaze::noalloc] fn get(");
-    try std.testing.expectError(error.EffectViolation, rust.compile.single(a, src, null, &out));
-    try std.testing.expectEqualStrings("Forbidden effect alloc in get -> <bounds> -> failed -> exit", out.fault.?);
+test "rust.ext_effects a bounds assertion panics, and what the panic does on its way does not count" {
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "#[blaze::noalloc]", null },
+        .{ "#[blaze::nonblocking] #[blaze::sans_io]", null },
+        .{ "#[blaze::nopanic]", "Forbidden effect panic in get" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        const src = try std.mem.replaceOwned(u8, a, mono.bounds_fixture, "fn get(", try std.mem.concat(a, u8, &.{ case[0], " fn get(" }));
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
+        const result = rust.compile.single(a, src, null, &out);
+        if (case[1]) |expected| {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expectEqualStrings(expected, out.fault.?);
+        } else try result;
+    }
 }
 
 test "rust.ext_effects trust stops just the promised effects at the caller boundary" {
@@ -125,6 +135,10 @@ test "rust.ext_effects a trusted edge in a cycle leaves other paths visible" {
     const rows = try graph.settleMasked(row.Row, a, &starts, &edges, &local, row.cycle, &.{ 0, panic, 0, 0 });
     try std.testing.expectEqualSlices(row.Row, &.{ panic | alloc | row.cycle, alloc | row.cycle, panic | alloc | row.cycle, panic | alloc }, rows);
     try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, try graph.witness(a, &starts, &edges, &local, rows, 0, panic));
+    // A panic that allocates and an allocation that panics are no cycle of the program, since both are trusted for the rest.
+    var ends = [_]row.Row{ 0, panic, alloc };
+    const settled = try graph.settleMasked(row.Row, a, &.{ 0, 1, 2, 3 }, &.{ 1, 2, 1 }, &ends, row.cycle, &.{ 0, ~panic, ~alloc });
+    try std.testing.expectEqualSlices(row.Row, &.{ panic, panic, alloc }, settled);
 }
 
 test "rust.ext_effects pure pointers check targets and widen only to ordinary pointers" {
@@ -166,5 +180,32 @@ test "rust.ext_effects pure pointers check targets and widen only to ordinary po
                 }
             },
         }
+    }
+}
+
+test "rust.ext_effects a cast that only reads plain values is pure, and one that can write or reach a cell is not" {
+    const state = "Forbidden effect state in main -> f";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "fn f(s:&str)->i32{ let p = s as *const str as *const u8; 3 } " ++ entry ++ "/ {} { f(\"a\") }", null },
+        .{ "fn f(s:&[u8;2])->i32{ let p = s as *const [u8;2] as *const [i8;2]; 3 } " ++ entry ++ "/ {} { f(&[1,2]) }", null },
+        .{ "#[lang=\"non_null\"] struct N<T>(*const T); #[rustc_intrinsic] const unsafe(transmute) fn transmute<A,B>(a:A)->B; " ++
+            "fn f(s:*mut u8)->i32{ let n: N<u8> = unsafe(transmute) { transmute(s) }; let p: *mut u8 = unsafe(transmute) { transmute(n) }; 3 } " ++ entry ++ "/ {} { let mut x = 1u8; f(&mut x) }", null },
+        .{ "struct N<T>(*const T); #[rustc_intrinsic] const unsafe(transmute) fn transmute<A,B>(a:A)->B; " ++
+            "fn f(s:*const u8)->i32{ let n = N(s); let p: *mut u8 = unsafe(transmute) { transmute(n) }; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
+        .{ "#[rustc_intrinsic] const unsafe(ptr) fn compare_bytes(a:*const u8,b:*const u8,n:usize)->i32; " ++
+            "fn f(s:&u8)->i32{ unsafe(ptr) { compare_bytes(s, s, 1) } } " ++ entry ++ "/ {} { f(&1) }", null },
+        .{ "fn f(s:&u8)->i32{ let p = s as *const u8 as *mut u8; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
+        .{ "struct Cell(u8); fn f(s:&u8)->i32{ let p = s as *const u8 as *const Cell; 3 } " ++ entry ++ "/ {} { f(&1) }", state },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
+        const result = rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ header, "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop { fn drop(&mut self); } ", case[0] }), null, &out, .blaze);
+        if (case[1]) |expected| {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expectEqualStrings(expected, out.fault.?);
+        } else try result;
     }
 }

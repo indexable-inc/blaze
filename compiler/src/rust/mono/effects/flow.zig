@@ -1,6 +1,7 @@
 //! Only real control flow counts, including unwinding and coroutine cancellation.
 const std = @import("std");
 const g = @import("../../flow/graph.zig");
+const ty = @import("../../types/ty.zig");
 
 fn global(op: g.Operand) bool {
     return op == .constant and op.constant.value == .static;
@@ -11,13 +12,48 @@ fn globals(b: *const g.Body, r: g.Range) bool {
     return false;
 }
 
+/// Whether a cast of pointers hides nothing: it does not make a pointer that writes from one that only reads, and it
+/// shows the same type as before or goes between plain values. The text in a `String` is reached by such casts.
+/// Cells are reached by others: `UnsafeCell::get` makes a writer from a reader.
+fn harmless(sink: anytype, b: *const g.Body, c: @FieldType(g.Rvalue, "cast")) error{OutOfMemory}!bool {
+    const ts = sink.ts();
+    const value = try sink.whole(g.operandType(ts, b.locals, b.projections, c.value) catch return false) orelse return false;
+    const from = pointee(sink, value) orelse return false;
+    const to = pointee(sink, try sink.whole(c.ty) orelse return false) orelse return false;
+    if (to.writes and !from.writes) return false;
+    return element(ts, from.ty) == element(ts, to.ty) or (plain(ts, from.ty) and plain(ts, to.ty));
+}
+/// What a pointer shows. `NonNull<T>` has the bytes and the rights of `*mut T`; no other wrapper says what it holds.
+fn pointee(sink: anytype, t: ty.Ty) ?struct { ty: ty.Ty, writes: bool } {
+    const ts = sink.ts();
+    return switch (ts.get(ts.bare(t))) {
+        inline .ref, .ptr => |p| .{ .ty = p.ty, .writes = p.mutability == .mut },
+        .adt => |x| if (sink.isNonNull(x.def)) .{ .ty = ts.items(x.args)[0].term(), .writes = true } else null,
+        else => null,
+    };
+}
+fn element(ts: ty.Types, t: ty.Ty) ty.Ty {
+    return switch (ts.get(t)) {
+        inline .slice, .array => |x| x.elem,
+        else => t,
+    };
+}
+fn plain(ts: ty.Types, t: ty.Ty) bool {
+    const e = element(ts, t);
+    return ts.tag(e) == .prim or (e != t and plain(ts, e));
+}
+
 // Flow has no Freeze proof for static addresses.
-fn state(b: *const g.Body, st: g.Statement) bool {
+fn state(sink: anytype, b: *const g.Body, st: g.Statement) !bool {
     return switch (st) {
         .assign => |x| switch (x.value) {
             .thread_local => true,
             .use => |op| global(op),
-            .cast => |c| global(c.value) or c.kind == .with_exposed_provenance or c.kind == .transmute or c.kind == .ptr_to_ptr,
+            .cast => |c| global(c.value) or switch (c.kind) {
+                .with_exposed_provenance => true,
+                .transmute, .ptr_to_ptr => !try harmless(sink, b, c),
+                else => false,
+            },
             inline .binary, .checked, .unchecked => |v| global(v.lhs) or global(v.rhs),
             inline .repeat, .unary => |v| global(v.value),
             .aggregate => |v| globals(b, v.fields),
@@ -29,13 +65,19 @@ fn state(b: *const g.Body, st: g.Statement) bool {
     };
 }
 
-fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype) !void {
+pub const Filter = @import("../../map.zig").Map(@import("../../body/hir.zig").Origin, void);
+
+fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !void {
     const r = block.statements;
-    for (b.statements[r.start..][0..r.len]) |st| {
-        if (state(b, st)) sink.seed(.state);
+    // Stored flow retains terminator origins only. An unattributed state access
+    // may belong to the selected part, so it must prevent reordering.
+    for (b.statements[r.start..][0..r.len], r.start..) |st, i| {
+        if (filter) |f| if (b.statement_origins.len != 0 and !f.contains(b.statement_origins[i])) continue;
+        if (try state(sink, b, st)) sink.seed(.state);
         if (st == .assign and st.assign.value == .cast and st.assign.value.cast.kind == .reify_fn)
             try sink.reify(b, st.assign.value.cast);
     }
+    if (filter) |f| if (!f.contains(block.origin)) return;
     switch (block.terminator) {
         inline .call, .tail_call => |c| {
             if (globals(b, c.args)) sink.seed(.state);
@@ -85,6 +127,11 @@ fn successor(b: *const g.Body, t: g.Terminator, i: usize) ?g.Block {
 }
 
 pub fn scan(a: std.mem.Allocator, b: *const g.Body, sink: anytype) !void {
+    return scanFiltered(a, b, sink, null);
+}
+
+/// Keep reachability through the entire body, counting only effects in the selected expression.
+pub fn scanFiltered(a: std.mem.Allocator, b: *const g.Body, sink: anytype, filter: ?Filter) !void {
     const Color = enum { unseen, active, done };
     const Frame = struct { block: g.Block, edge: usize = 0 };
     const color = try a.alloc(Color, b.blocks.len);
@@ -98,7 +145,7 @@ pub fn scan(a: std.mem.Allocator, b: *const g.Body, sink: anytype) !void {
         const info = b.blocks[id];
         if (top.edge == 0) {
             color[id] = .active;
-            try visit(b, info, sink);
+            try visit(b, info, sink, filter);
         }
         const dest = successor(b, info.terminator, top.edge) orelse {
             color[id] = .done;
@@ -112,6 +159,7 @@ pub fn scan(a: std.mem.Allocator, b: *const g.Body, sink: anytype) !void {
                 depth += 1;
             },
             .active => {
+                if (filter) |f| if (!f.contains(info.origin) and !f.contains(b.blocks[@backingInt(dest)].origin)) continue;
                 sink.seed(.diverge);
                 sink.seed(.unbounded);
             },

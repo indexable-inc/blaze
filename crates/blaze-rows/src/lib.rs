@@ -1,14 +1,26 @@
 //! Rows filtered and sorted with closures whose code the library can read.
-#![feature(intrinsics)]
+#![feature(intrinsics, lang_items)]
 #![allow(internal_features)]
 
+pub mod channel;
 pub mod code;
+mod explain;
 pub mod files;
+pub mod plan;
+#[cfg(test)]
+pub mod project;
 pub mod query;
+pub mod storage;
+pub mod lines;
+pub mod edit;
 
 pub use query::{Error, Query, Source};
 
 pub mod prelude {
+    pub use crate::channel::{Channel, ChannelQuery, Codec, Disk, channel};
+    pub use crate::edit::edit;
+    pub use crate::lines::Line;
+    pub use crate::storage::{read, write};
     pub use crate::files::{File, Size, ls, walk};
     pub use crate::{Query, Show};
 }
@@ -93,7 +105,7 @@ impl<T: Render> Render for Vec<T> {
     }
 }
 
-impl<'a, S: Source<Row = File> + 'a> Render for Query<'a, S> {
+impl<S: Source<Row = File>, P: query::Checks<S>> Render for Query<S, P> {
     fn render(self, out: &mut dyn Write) -> Result<(), Error> {
         let rows = self.run()?;
         let width = rows.iter().map(|row| row.size.to_string().len()).max().unwrap_or(0);
@@ -119,14 +131,15 @@ mod tests {
     struct Listing;
 
     impl Disk for Listing {
+        type Handle = ();
         fn list(&self, _: &Path) -> Result<Vec<Entry>, Error> {
             Ok(Vec::from([
-                Entry { name: "a".into(), is_dir: true },
-                Entry { name: "b".into(), is_dir: false },
+                Entry { name: "a".into(), is_dir: true, handle: () },
+                Entry { name: "b".into(), is_dir: false, handle: () },
             ]))
         }
 
-        fn stat(&self, _: &Path) -> Result<u64, Error> {
+        fn stat(&self, _: &Entry) -> Result<u64, Error> {
             Ok(12300)
         }
     }
@@ -139,5 +152,11 @@ mod tests {
         out.clear();
         Vec::from([Some("a"), None]).render(&mut out).unwrap();
         (out == b"[Some(a), None]").then_some(()).unwrap();
+    }
+}
+
+impl<T: Render> Render for Result<T, Error> {
+    fn render(self, out: &mut dyn Write) -> Result<(), Error> {
+        self?.render(out)
     }
 }
