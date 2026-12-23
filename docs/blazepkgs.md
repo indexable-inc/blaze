@@ -8,7 +8,7 @@ Blazepkgs is the community catalog of Rust command-line tools in the public Blaz
 
 ## Run a tool
 
-[Install Blaze](install.md). The native compiler includes a snapshot of the catalog. Inspect a pin before running it.
+[Install Blaze](install.md), in a release newer than `0.20261222.2`. It includes a snapshot of the catalog. Inspect a pin before running it.
 
 ```sh
 blaze pkgs

@@ -7,6 +7,10 @@ built: [compiler/src/rust/names/modes.zig]
 ---
 # Look, change or keep
 
+This serves the first half of [the goal](../../philosophy.md#the-goal), fewer tokens until correct: a
+program says once what happens to an argument, and the checker and the optimizer get the same
+references as from Rust. The cost is a spelling that models know less well than Rust's `&`.
+
 `edition = "blaze-2027"`. A Rust edition and `blaze-2026.11` keep their meaning exactly.
 
 ```rust

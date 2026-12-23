@@ -18,14 +18,14 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 - [language/ownership.md](language/ownership.md): How to borrow and move values in Blaze 2027, with Rust equivalents and fixes for five common errors.
 - [macos.md](macos.md): Which macOS interfaces blaze uses where a private, undocumented or Apple-only call beats the portable one (rule macos-private-apis), what each buys, its risk, and what is still to measure.
 - [no-rustc.md](no-rustc.md): The no-rustc rule, what counts as running rustc, the end state, and the live list of the places that still name rustc or cargo.
-- [philosophy.md](philosophy.md): What blaze believes and why: how to choose between designs, what the language and libraries should feel like, how Rust compatibility works, and what fast and correct mean here.
+- [philosophy.md](philosophy.md): What blaze is for and what it believes: the goal of least intent in and best machine code out, how to choose between designs, what the language and libraries should feel like, how Rust compatibility works, and what fast and correct mean here.
 - [philosophy/README.md](philosophy/README.md): The articles behind docs/philosophy.md: what each one argues, what Blaze takes from it, where Blaze differs, and how to query them by principle and by stance.
-- [release.md](release.md): Releases: the two workflows, what an archive holds, the R2 layout and the smoke corpus.
+- [release.md](release.md): Releases: the two workflows, what an archive holds, the R2 layout and the smoke corpus, which nothing runs today.
 - [remote-cache.md](remote-cache.md): The remote cache, an option that is off unless chosen: what crates/blaze-remote does today (the read path from a named origin, the published set and its publish, a bucket push and pull no command calls) and its settings.
 - [repl.md](repl.md): Use Blaze interactively or one cell at a time, keep declarations in a named session and query project diagnostics.
-- [terminal.md](terminal.md): What blaze shows while it works: the run line blaze-cli draws while `run` works (built), and the design of the region, the stable `blaze:` lines and the footer, whose core was deleted unused (not built).
+- [terminal.md](terminal.md): What blaze shows while it works: the run line that the older compiler draws while `run` works (built), and the design of the region, the stable `blaze:` lines and the footer, whose core was deleted unused (not built).
 - [toolchain.md](toolchain.md): blaze's own pinned nightly: what it is, how it is fetched and checked, and how its pin moves.
-- [usage.md](usage.md): Getting started: using blaze on a project, in short.
+- [usage.md](usage.md): Getting started: check, test, run and build a project, run a program from GitHub, evaluate an expression, and what does not work yet.
 - [future/harness-chat-library.md](future/harness-chat-library.md): Open and search Harness, Claude and Codex conversations with Command-O.
 - [future/harness-model-cues.md](future/harness-model-cues.md): Quiet completion sounds and readable model capability and effort in Harness.
 - [future/harness-questions-overlays.md](future/harness-questions-overlays.md): A native question view and Harness-owned hover cards.
@@ -60,10 +60,11 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 
 Designs not (fully) built, newest first.
 
+- [plan/design/the-language.md](plan/design/the-language.md) (2026-12-23): The Blaze language on one page: what a program says, what it leaves out, the one way to do each thing, what is refused on purpose, and what is built today.
 - [plan/design/quoted-code.md](plan/design/quoted-code.md) [partial] (2026-12-23): Closures whose code a library can read: `.field` in an argument is a closure over the row, `10k` is a literal, `blaze_code_of::<F>()` gives a closure's typed body as text, and `crates/blaze-rows` plans `ls("src").where(.size > 10k).sort(-.size)` from it. `blaze eval` runs one such cell.
 - [plan/design/look-change-keep.md](plan/design/look-change-keep.md) [partial] (2026-12-23): Ownership in the 2027 edition: a parameter looks (`x: T`), changes (`mut x: T`) or keeps (`move x: T`), a call says `mut` and `move`, `&` is left where a borrow is returned or stored, and no lifetime has to be written. Also `is`, `??`, `f"{x}"` and `blaze sig`.
 - [plan/design/body-store.md](plan/design/body-store.md) (2026-12-22): One machine-wide store for verdicts of bodies, squeezed graphs and lowered instances. Says what a key must hold for each, which existing key it comes from, and what has to be tested before anything is stored.
-- [plan/design/contextual-traits.md](plan/design/contextual-traits.md) [partial] (2026-12-21): The package graph records target editions. Named impls, explicit witnesses and scoped selection remain planned.
+- [plan/design/contextual-traits.md](plan/design/contextual-traits.md) [partial] (2026-12-21): The package graph records target editions. Named impls, `T via W` and scoped selection run in the native compiler; container conversion and impls that take a capability are planned.
 - [plan/design/pl-discuss.md](plan/design/pl-discuss.md) [unstarted] (2026-12-17): Five post-compile-loop PL proposals for the 2040 frontier require human sign-off before implementation.
 - [git-style-cli-split.md](git-style-cli-split.md) [partial] (2026-12-17): Split compiler execution from network, terminal and tool commands behind a sibling-only dispatcher.
 - [edition-force-good-way.md](edition-force-good-way.md) [partial] (2026-12-17): Force the good way in blaze-2026.11+ by construction across 8 tracks: automatic DropWith, one Vec prelude, comptime fn -> type, native main/test and macro burn, blaze-cli split, sysroot dedup, explicit effects, and first-principles LLM edition rules & reversals.
