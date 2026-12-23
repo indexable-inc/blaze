@@ -727,6 +727,22 @@ fn localStack(f: *ssa.Function) bool {
     return true;
 }
 
+fn returnsStackSlot(f: *const ssa.Function) bool {
+    const ops = f.insts.items(.op);
+    const lhss = f.insts.items(.lhs);
+    for (f.blocks.items) |b| {
+        const term = f.insts.get(b.inst_end - 1);
+        if (term.op != .ret or term.lhs == NONE) continue;
+        var base = term.lhs;
+        var hops: u8 = 0;
+        while (hops < 8 and base < ops.len and (ops[base] == .gep or ops[base] == .copy)) : (hops += 1) {
+            base = lhss[base];
+        }
+        if (base < ops.len and ops[base] == .stack_alloc) return true;
+    }
+    return false;
+}
+
 fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) ?Graph {
     const blocks = f.blocks.items;
     const limit: usize = switch (f.attrs.inlining) {
@@ -742,24 +758,27 @@ fn classify(f: *ssa.Function, id: usize, funcs: []const ssa.Function) ?Graph {
         graph.pair_words = bw / 8;
     }
     var stack = false;
-    for (f.insts.items(.op), 0..) |op, i| switch (op) {
-        .argument_area, .syscall, .call_indirect => return null,
-        .phi => if (i < blocks[0].inst_end) return null,
-        .stack_alloc => {
-            if (f.insts.items(.aux)[i] != ssa.NONE) return null;
-            stack = true;
-        },
-        .call => {
-            const target = f.insts.items(.aux)[i];
-            if (target == NONE or target == id) return null;
-            // Cold noreturn panic targets never return and cannot close an inlining cycle.
-            if (target < funcs.len and funcs[target].attrs.noreturn_) continue;
-            if (graph.call != NONE or f.insts.len > limit) return null;
-            graph.call = target;
-        },
-        else => {},
-    };
-    if (stack and !localStack(f)) return null;
+    for (blocks) |blk| {
+        const is_trap_blk = blk.inst_end > blk.inst_start and f.insts.items(.op)[blk.inst_end - 1] == .trap;
+        for (blk.inst_start..blk.inst_end) |i| switch (f.insts.items(.op)[i]) {
+            .argument_area, .syscall, .call_indirect => return null,
+            .phi => if (i < blocks[0].inst_end) return null,
+            .stack_alloc => {
+                if (f.insts.items(.aux)[i] != ssa.NONE) return null;
+                stack = true;
+            },
+            .call => {
+                const target = f.insts.items(.aux)[i];
+                if (target == NONE or target == id) return null;
+                // Cold noreturn panic targets and calls in trap-terminated blocks never return normally.
+                if (is_trap_blk or (target < funcs.len and funcs[target].attrs.noreturn_)) continue;
+                if ((graph.call != NONE and graph.call != target) or f.insts.len > limit) return null;
+                graph.call = target;
+            },
+            else => {},
+        };
+    }
+    if (stack and graph.pair_words == 0 and returnsStackSlot(f)) return null;
     // The fused entry cannot be a backedge target. Other cycles are safe
     // because relocation preassigns every value and block ID.
     var seen: u32 = 1;

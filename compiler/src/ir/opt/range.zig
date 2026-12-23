@@ -5,6 +5,7 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const dom = @import("dom.zig");
 const scev = @import("scev.zig");
+const bit_count = @import("bit_count.zig");
 const Plan = @import("rewrite.zig");
 const A = std.mem.Allocator;
 const F = ssa.Function;
@@ -100,8 +101,70 @@ fn isBoolVal(f: *const F, id: Id) bool {
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .adds_c, .subs_b => true,
         .bit_and => (f.insts.items(.op)[x.rhs] == .const_u64 and f.constValueAt(x.rhs) == 1) or
             (f.insts.items(.op)[x.lhs] == .const_u64 and f.constValueAt(x.lhs) == 1),
+        .select => f.insts.items(.op)[x.rhs] == .const_u64 and f.insts.items(.op)[x.aux] == .const_u64 and
+            f.constValueAt(x.rhs) <= 1 and f.constValueAt(x.aux) <= 1,
         else => false,
     };
+}
+
+const NormBool = struct { base: Id, inverted: bool };
+
+fn constOf(f: *const F, id: Id) ?u64 {
+    if (id >= f.insts.len) return null;
+    return if (f.insts.items(.op)[id] == .const_u64) f.constValueAt(id) else null;
+}
+
+/// Peels boolean wrappers (`copy`, `cmp_eq(b, 0/1)`, `cmp_ne(b, 0/1)`, `xor(b, 1)`,
+/// `select(b, 1, 0)`, `select(b, 0, 1)`) back to the underlying boolean value.
+fn normalizeBool(f: *const F, id_in: Id) NormBool {
+    var cur = id_in;
+    var inv = false;
+    var hops: u8 = 0;
+    while (hops < 6 and cur < f.insts.len) : (hops += 1) {
+        const x = f.insts.get(cur);
+        switch (x.op) {
+            .copy => cur = x.lhs,
+            .select => {
+                const tv = constOf(f, x.rhs) orelse break;
+                const fv = constOf(f, x.aux) orelse break;
+                if (!isBoolVal(f, x.lhs)) break;
+                if (tv == 1 and fv == 0) {
+                    cur = x.lhs;
+                } else if (tv == 0 and fv == 1) {
+                    cur = x.lhs;
+                    inv = !inv;
+                } else break;
+            },
+            .bit_xor => {
+                if (constOf(f, x.rhs) == 1 and isBoolVal(f, x.lhs)) {
+                    cur = x.lhs;
+                    inv = !inv;
+                } else if (constOf(f, x.lhs) == 1 and isBoolVal(f, x.rhs)) {
+                    cur = x.rhs;
+                    inv = !inv;
+                } else break;
+            },
+            .cmp_eq, .cmp_ne => {
+                const is_eq = x.op == .cmp_eq;
+                const inner, const c = if (constOf(f, x.rhs)) |cv|
+                    .{ x.lhs, cv }
+                else if (constOf(f, x.lhs)) |cv|
+                    .{ x.rhs, cv }
+                else
+                    break;
+                if (!isBoolVal(f, inner)) break;
+                if (c == 0) {
+                    cur = inner;
+                    if (is_eq) inv = !inv;
+                } else if (c == 1) {
+                    cur = inner;
+                    if (!is_eq) inv = !inv;
+                } else break;
+            },
+            else => break,
+        }
+    }
+    return .{ .base = cur, .inverted = inv };
 }
 
 /// Checks whether a comparison `cmp` is implied (true) or contradicted (false)
@@ -206,6 +269,11 @@ fn correlate(a: A, f: *F, scratch: A) !bool {
     var add_specs: std.ArrayList(AddSpec) = .empty;
     defer add_specs.deinit(scratch);
 
+    // Track pending constant branch condition rewrites (staged so preds stay valid until simplifyCfg).
+    const BranchFold = struct { br_id: u32, val_id: Id };
+    var br_folds: std.ArrayList(BranchFold) = .empty;
+    defer br_folds.deinit(scratch);
+
     const ops = f.insts.items(.op);
     const lhss = f.insts.items(.lhs);
     const rhss = f.insts.items(.rhs);
@@ -217,46 +285,79 @@ fn correlate(a: A, f: *F, scratch: A) !bool {
         const blk = blocks[b];
         const term_id = blk.inst_end - 1;
         if (ops[term_id] != .branch) continue;
-        const cond = lhss[term_id];
-        const t_blk = rhss[term_id];
-        const f_blk = auxs[term_id];
+        const norm_br = normalizeBool(f, lhss[term_id]);
+        const cond = norm_br.base;
+        const t_blk = if (norm_br.inverted) auxs[term_id] else rhss[term_id];
+        const f_blk = if (norm_br.inverted) rhss[term_id] else auxs[term_id];
         if (t_blk == f_blk or t_blk >= blocks.len or f_blk >= blocks.len) continue;
         if (!isBoolVal(f, cond)) continue;
+
+        // Canonicalize `branch(cmp_eq(cond, 0), F, T)` / `branch(select(cond, 1, 0), T, F)`
+        // directly to `branch(cond, T, F)` so SCEV, range, periodic, and autovec see the raw guard.
+        if (cond != lhss[term_id]) {
+            f.insts.items(.lhs)[term_id] = cond;
+            f.insts.items(.rhs)[term_id] = t_blk;
+            f.insts.items(.aux)[term_id] = f_blk;
+            changed = true;
+        }
 
         const t_dom = blocks[t_blk].preds_len == 1 and tree.rpo_num[t_blk] != NONE;
         const f_dom = blocks[f_blk].preds_len == 1 and tree.rpo_num[f_blk] != NONE;
         if (!t_dom and !f_dom) continue;
 
-        // Scan instructions in B that depend on `cond` (`select(cond, x, y)` or `add(x, cond)`).
-        for (blk.inst_start + 1..term_id) |id_usize| {
-            const id: u32 = @intCast(id_usize);
-            const op = ops[id];
-            if (op == .select and lhss[id] == cond) {
-                const tv = rhss[id];
-                const fv = auxs[id];
-                if (t_dom and tys[tv] == tys[id]) {
-                    if (rewriteDominatedUses(f, &tree, t_blk, id, tv)) changed = true;
+        // Scan instructions in B (and the block defining `cond` if distinct) that depend on `cond`.
+        var def_b: u32 = b;
+        if (cond < blk.inst_start or cond >= blk.inst_end) {
+            for (blocks, 0..) |cand, ci| {
+                if (cond >= cand.inst_start and cond < cand.inst_end) {
+                    def_b = @intCast(ci);
+                    break;
                 }
-                if (f_dom and tys[fv] == tys[id]) {
-                    if (rewriteDominatedUses(f, &tree, f_blk, id, fv)) changed = true;
-                }
-            } else if (op == .add and tys[id] == .u64 and (lhss[id] == cond or rhss[id] == cond)) {
-                const other = if (lhss[id] == cond) rhss[id] else lhss[id];
-                if (tys[other] != .u64) continue;
-                if (f_dom) {
-                    if (rewriteDominatedUses(f, &tree, f_blk, id, other)) changed = true;
-                }
-                if (t_dom and hasDominatedUse(f, &tree, t_blk, id)) {
-                    const insert_at = firstNonPhi(f, t_blk);
-                    const one = try plan.emit(ssa.Inst.makeConst(.u64, 1));
-                    const inc = try plan.binary(.add, other, one);
-                    try plan.stage(insert_at, .insert);
-                    try add_specs.append(scratch, .{ .orig = try plan.retain(id), .target_block = t_blk, .new_val = try plan.retain(inc) });
+            }
+        }
+        const scan_blocks = if (def_b == b) [_]u32{ b, NONE } else [_]u32{ def_b, b };
+        for (scan_blocks) |sb| {
+            if (sb == NONE) continue;
+            const sblk = blocks[sb];
+            for (sblk.inst_start + 1..sblk.inst_end - 1) |id_usize| {
+                const id: u32 = @intCast(id_usize);
+                const op = ops[id];
+                if (op == .select) {
+                    const sc = normalizeBool(f, lhss[id]);
+                    if (sc.base != cond) continue;
+                    const tv = if (sc.inverted) auxs[id] else rhss[id];
+                    const fv = if (sc.inverted) rhss[id] else auxs[id];
+                    if (t_dom and tys[tv] == tys[id]) {
+                        if (rewriteDominatedUses(f, &tree, t_blk, id, tv)) changed = true;
+                    }
+                    if (f_dom and tys[fv] == tys[id]) {
+                        if (rewriteDominatedUses(f, &tree, f_blk, id, fv)) changed = true;
+                    }
+                } else if (op == .add and tys[id] == .u64) {
+                    const nl = normalizeBool(f, lhss[id]);
+                    const nr = normalizeBool(f, rhss[id]);
+                    const other: Id = if (nl.base == cond and !nl.inverted)
+                        rhss[id]
+                    else if (nr.base == cond and !nr.inverted)
+                        lhss[id]
+                    else
+                        continue;
+                    if (tys[other] != .u64) continue;
+                    if (f_dom) {
+                        if (rewriteDominatedUses(f, &tree, f_blk, id, other)) changed = true;
+                    }
+                    if (t_dom and hasDominatedUse(f, &tree, t_blk, id)) {
+                        const insert_at = firstNonPhi(f, t_blk);
+                        const one = try plan.emit(ssa.Inst.makeConst(.u64, 1));
+                        const inc = try plan.binary(.add, other, one);
+                        try plan.stage(insert_at, .insert);
+                        try add_specs.append(scratch, .{ .orig = try plan.retain(id), .target_block = t_blk, .new_val = try plan.retain(inc) });
+                    }
                 }
             }
         }
 
-        // Fold comparisons dominated by T or F that are directly implied by `cond`.
+        // Fold comparisons and branches dominated by T or F that are directly implied by `cond`.
         for ([_]struct { edge: u32, ok: bool, truth: bool }{
             .{ .edge = t_blk, .ok = t_dom, .truth = true },
             .{ .edge = f_blk, .ok = f_dom, .truth = false },
@@ -269,8 +370,34 @@ fn correlate(a: A, f: *F, scratch: A) !bool {
                     const uid: u32 = @intCast(uid_usize);
                     switch (ops[uid]) {
                         .cmp_eq, .cmp_ne, .cmp_ult, .cmp_ule, .cmp_lt, .cmp_le => {
-                            if (impliedCmp(f, cond, arm.truth, uid)) |val| {
+                            const nq = normalizeBool(f, uid);
+                            if (nq.base == cond) {
+                                const val: u64 = @intFromBool(if (nq.inverted) !arm.truth else arm.truth);
                                 f.insts.set(uid, ssa.Inst.makeConst(tys[uid], val));
+                                changed = true;
+                            } else if (impliedCmp(f, cond, arm.truth, uid)) |val| {
+                                f.insts.set(uid, ssa.Inst.makeConst(tys[uid], val));
+                                changed = true;
+                            }
+                        },
+                        .branch => {
+                            if (ops[lhss[uid]] == .const_u64) continue;
+                            var already = false;
+                            for (br_folds.items) |bf| if (bf.br_id == uid) {
+                                already = true;
+                                break;
+                            };
+                            if (already) continue;
+                            const nb = normalizeBool(f, lhss[uid]);
+                            const known: ?u64 = if (nb.base == cond)
+                                @intFromBool(if (nb.inverted) !arm.truth else arm.truth)
+                            else
+                                impliedCmp(f, cond, arm.truth, nb.base);
+                            if (known) |val| {
+                                const effective: u64 = if (nb.base != cond and nb.inverted) 1 - val else val;
+                                const c_id = try plan.emit(ssa.Inst.makeConst(.i1, effective));
+                                try plan.stage(uid, .insert);
+                                try br_folds.append(scratch, .{ .br_id = uid, .val_id = c_id });
                                 changed = true;
                             }
                         },
@@ -281,8 +408,13 @@ fn correlate(a: A, f: *F, scratch: A) !bool {
         }
     }
 
-    if (add_specs.items.len != 0) {
-        const results = try plan.commit(a, f);
+    if (add_specs.items.len != 0 or br_folds.items.len != 0) {
+        const prepared = try plan.prepare(a, f);
+        defer prepared.deinit();
+        for (br_folds.items) |bf| {
+            f.insts.items(.lhs)[bf.br_id] = bf.val_id;
+        }
+        const results = prepared.apply();
         // Remap target blocks' dominated uses to the newly materialized `add(x, 1)`.
         for (add_specs.items) |sp| {
             const orig_mapped = results.get(sp.orig);
@@ -443,6 +575,13 @@ fn evalInst(f: *const F, scope: Scope, block: u32, id: u32) Fact {
                 r.umax = a.umax >> k;
                 r.zeros = (a.zeros >> k) | if (k == 0) 0 else ~(@as(u64, std.math.maxInt(u64)) >> k);
                 r.ones = a.ones >> k;
+                if (k == 56) {
+                    const pat = bit_count.init(f);
+                    if (pat.source(id, u64) != null) r.umax = @min(r.umax, 64);
+                } else if (k == 24) {
+                    const pat = bit_count.init(f);
+                    if (pat.source(id, u32) != null) r.umax = @min(r.umax, 32);
+                }
             } else if (b.umax < 64) {
                 r.umin = a.umin >> @intCast(b.umax);
                 r.umax = a.umax >> @intCast(b.umin);
@@ -522,7 +661,24 @@ fn evalInst(f: *const F, scope: Scope, block: u32, id: u32) Fact {
         },
         .select => {
             if (x.ty != .u64 and x.ty != .i1 and x.ty != .u32) return .top;
-            return Fact.join(scope.at(block, x.rhs), scope.at(block, x.aux));
+            const fa = scope.at(block, x.rhs);
+            const fb = scope.at(block, x.aux);
+            var joined = Fact.join(fa, fb);
+            // Unsigned min(a, b): select(a < b, a, b) or select(b < a, b, a) (and <=).
+            if (x.lhs < f.insts.len) {
+                const c = f.insts.get(x.lhs);
+                if ((c.op == .cmp_ult or c.op == .cmp_ule) and
+                    ((c.lhs == x.rhs and c.rhs == x.aux) or (c.lhs == x.aux and c.rhs == x.rhs)))
+                {
+                    if (c.lhs == x.rhs) {
+                        joined.umax = @min(fa.umax, fb.umax);
+                    } else {
+                        joined.umin = @max(fa.umin, fb.umin);
+                    }
+                    joined.tighten();
+                }
+            }
+            return joined;
         },
         .reinterpret => {
             if (x.ty == .u64 and f.insts.items(.ty)[x.lhs] == .f32) {
