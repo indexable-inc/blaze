@@ -148,6 +148,8 @@ pub fn Context(comptime Q: type) type {
         changes: std.ArrayList(struct { expr: E, adjustment: t.Adjust }) = .empty,
         spans: []Span,
         annotations: std.ArrayList(t.Typed.Annotation) = .empty,
+        /// Written types that name an alias: `ty_nodes` ends with the value alone, which does not show what the alias asks.
+        aliased: std.ArrayList(Aliased) = .empty,
         closure_results: std.ArrayList(h.TyNode) = .empty,
         /// Goals since the last `calls.solve`; undecided ones move to `waits`.
         pending: std.ArrayList(calls.Goal) = .empty,
@@ -581,6 +583,7 @@ pub fn Context(comptime Q: type) type {
                 return types.fold.mapChildren(w.c.ts, v, w);
             }
         };
+        const Aliased = struct { node: usize, ty: T };
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             return c.noted(id, try c.lowered(id, null), on);
         }
@@ -631,7 +634,9 @@ pub fn Context(comptime Q: type) type {
             c.q.types = c.ts;
             c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place.buffer };
             const raw = try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node);
-            c.ty_nodes[i] = try @import("opaque.zig").declared(c, try types.fold.erase(c.ts, raw));
+            const plain = try types.fold.erase(c.ts, raw);
+            if (c.ts.flags(plain).has_alias) try c.aliased.append(c.a, .{ .node = i, .ty = plain });
+            c.ty_nodes[i] = try @import("opaque.zig").declared(c, plain);
             return raw;
         }
         pub fn expr(c: *C, e: E, expected: ?T) anyerror!T {

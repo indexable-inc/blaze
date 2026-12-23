@@ -53,6 +53,10 @@ pub fn writtenIn(c: anytype, env: Term) !void {
         w.node = i;
         try w.type_(t);
     }
+    for (c.aliased.items) |x| {
+        w.node = x.node;
+        try w.type_(try c.table.resolve(x.ty));
+    }
 }
 
 /// Judges the value `t` that a body gives to an alias's opaque type, and `bounds`, under the alias's
