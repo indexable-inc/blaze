@@ -225,6 +225,7 @@ pub fn serve(_: A, io: Io, args: []const S) !u8 {
                 break;
             }
             const req = try std.json.parseFromSliceLeaky(Request, a, data, .{});
+            runtime.requester = fd;
             const result = req.run(a, io, &runtime, &scope) catch |err| blk: {
                 var log = Io.Writer.Allocating.init(a);
                 try engine.refuse(&log.writer, err);

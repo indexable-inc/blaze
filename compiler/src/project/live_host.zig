@@ -120,7 +120,7 @@ fn reply(status: Status, value: []const u8, output: []const u8) !void {
 fn serve() !void {
     while (try frame.receive(0)) {
         const op = try frame.tag(wire.Op);
-        if (op != .run) try frame.finish();
+        if (op != .run and op != .trial) try frame.finish();
         switch (op) {
             .state => try reply(.ok, "", ""),
             .quit => return reply(.ok, "", ""),
@@ -128,7 +128,10 @@ fn serve() !void {
                 if (generation > shared.floor) c._exit(undo_code);
                 try reply(.empty, "", "");
             },
-            .run => {
+            // A cancellation may cross a failed trial's final reply.
+            .cancel => continue,
+            .commit => return error.HostFrame,
+            .run, .trial => {
                 const path = try frame.string();
                 var new: [wire.max_slots]wire.Slot = undefined;
                 const added = try frame.slots(&new);
@@ -138,7 +141,7 @@ fn serve() !void {
                 var name: [4096]u8 = undefined;
                 @memcpy(name[0..path.len], path);
                 name[path.len] = 0;
-                try trial(name[0..path.len :0], added, cap);
+                try trial(name[0..path.len :0], added, cap, op == .trial);
             },
         }
     }
@@ -232,7 +235,14 @@ fn child(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, out: c_
     try reply(.ok, shown[0..report.len], shared.output[0..shared.count]);
 }
 
-fn capture(pid: c_int, fd: c_int, cap: wire.Limits) !?Status {
+fn decision() !wire.Op {
+    if (!try frame.receive(0)) return error.HostPipe;
+    const op = try frame.tag(wire.Op);
+    try frame.finish();
+    return op;
+}
+
+fn capture(pid: c_int, fd: c_int, cap: wire.Limits, guarded: bool) !?Status {
     shared.count = 0;
     var buf: [8192]u8 = undefined;
     while (true) {
@@ -242,8 +252,10 @@ fn capture(pid: c_int, fd: c_int, cap: wire.Limits) !?Status {
             if (c.errno(n) == .INTR) continue;
             return error.HostPipe;
         }
-        // The protocol is lockstep. Input here means disconnect or a second request.
-        if (fds[1].revents != 0) return error.HostPipe;
+        if (fds[1].revents != 0) {
+            if (guarded and try decision() == .cancel) return .cancelled;
+            return error.HostPipe;
+        }
         if (fds[0].revents == 0) {
             if (try limits.over(pid, cap.memory)) return .memory;
             continue;
@@ -275,7 +287,7 @@ fn stop(pid: c_int) !void {
     _ = try wait(pid);
 }
 
-fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits) !void {
+fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits, guarded: bool) !void {
     try limits.single();
     if (os.fflush(null) != 0) return error.HostPipe;
     const out = try pipe();
@@ -294,7 +306,7 @@ fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits) !void {
     close(control[1]);
     close(ack[0]);
     defer close(control[0]);
-    const forced = capture(pid, out[0], cap) catch |err| {
+    const forced = capture(pid, out[0], cap, guarded) catch |err| {
         try stop(pid);
         return err;
     };
@@ -308,6 +320,22 @@ fn trial(path: [:0]const u8, added: []const wire.Slot, cap: wire.Limits) !void {
     if (!try wire.read(control[0], &b)) {
         close(ack[1]);
         return reply(failure(try wait(pid)), "", shared.output[0..shared.count]);
+    }
+    if (guarded) {
+        // No mutation becomes visible until the requester is still there
+        // after the last byte of the trial's output.
+        errdefer {
+            close(ack[1]);
+            _ = wait(pid) catch 0;
+        }
+        try reply(.prepared, "", "");
+        const op = try decision();
+        if (op == .cancel) {
+            try stop(pid);
+            close(ack[1]);
+            return reply(.cancelled, "", "");
+        }
+        if (op != .commit) return error.HostFrame;
     }
     byte(ack[1], 1) catch {
         close(ack[1]);

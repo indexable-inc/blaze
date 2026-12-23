@@ -3,8 +3,8 @@ const std = @import("std");
 const c = std.c;
 pub const Slot = struct { id: u32, size: usize, alignment: usize };
 pub const Limits = struct { cpu_ms: u32 = 1000, wall_ms: u32 = 0, memory: u64 = 1024 * 1024 * 1024, output: u32 = 1 << 20 };
-pub const Op = enum(u8) { run, undo, state, quit };
-pub const Status = enum(u8) { ok, panic_cell, crash, cpu, output_limit, empty, module, slots, memory, threads, system, broken_frame };
+pub const Op = enum(u8) { run, undo, state, quit, trial, commit, cancel };
+pub const Status = enum(u8) { ok, panic_cell, crash, cpu, output_limit, empty, module, slots, memory, threads, system, broken_frame, prepared, cancelled };
 pub const max_slots = 4096;
 // The report and captured streams share one budget.
 pub const max_output = 64 << 20;

@@ -31,6 +31,7 @@ pub const Client = struct {
     output: c_int,
     frame: *wire.Frame,
     slots: []Slot,
+    requester: ?c_int = null,
 
     /// Keep the arena alive through close. Include the module directory in may.read.
     pub fn start(a: std.mem.Allocator, io: std.Io, may: confined.May, blaze: []const u8) !Client {
@@ -57,15 +58,19 @@ pub const Client = struct {
         try self.frame.put(u8, @backingInt(op));
     }
     fn exchange(self: *Client) !Reply {
+        try self.frame.send(self.input);
+        return self.receive();
+    }
+    fn receive(self: *Client) !Reply {
         const f = self.frame;
-        try f.send(self.input);
         if (!try f.receive(self.output)) return error.HostPipe;
         const r: Reply = .{ .status = try f.tag(wire.Status), .depth = try f.get(u32), .memory = try f.get(u64), .slots = try f.slots(self.slots), .shown = try f.string(), .output = try f.string() };
         try f.finish();
         return r;
     }
     pub fn run(self: *Client, path: []const u8, slots: []const Slot, limits: Limits) !Reply {
-        try self.request(.run);
+        if (self.requester) |fd| if (try disconnected(fd, -1, 0)) return error.CellCancelled;
+        try self.request(if (self.requester == null) .run else .trial);
         const f = self.frame;
         try f.putString(path);
         try f.putSlots(slots);
@@ -73,7 +78,29 @@ pub const Client = struct {
         try f.put(u32, limits.wall_ms);
         try f.put(u64, limits.memory);
         try f.put(u32, limits.output);
+        const fd = self.requester orelse return self.exchange();
+        try f.send(self.input);
+        const lost = try disconnected(fd, self.output, -1);
+        if (lost) {
+            try self.request(.cancel);
+            try f.send(self.input);
+        }
+        const first = try self.receive();
+        if (first.status != .prepared) return first;
+        if (lost) return self.receive();
+        try self.request(if (try disconnected(fd, -1, 0)) .cancel else .commit);
         return self.exchange();
+    }
+    fn disconnected(fd: c_int, response: c_int, timeout: c_int) !bool {
+        var poll = [_]c.pollfd{
+            .{ .fd = fd, .events = c.POLL.IN, .revents = 0 },
+            .{ .fd = response, .events = c.POLL.IN, .revents = 0 },
+        };
+        while (true) {
+            const n = c.poll(&poll, if (response < 0) 1 else 2, timeout);
+            if (n >= 0) return poll[0].revents != 0;
+            if (c.errno(n) != .INTR) return error.HostPipe;
+        }
     }
     pub fn state(self: *Client) !Reply {
         try self.request(.state);

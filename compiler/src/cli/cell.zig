@@ -268,7 +268,7 @@ const Native = struct {
                     .output_limit => "output exceeds the 64 MiB limit",
                     .panic_cell => "panic or early return",
                     .memory => "memory limit reached",
-                    .ok, .crash, .empty, .module, .slots, .threads, .system, .broken_frame => @tagName(reply.status),
+                    .prepared, .cancelled, .ok, .crash, .empty, .module, .slots, .threads, .system, .broken_frame => @tagName(reply.status),
                 };
                 try log.writer.print("Cell stopped ({s}). Session unchanged. External effects may remain.\n", .{why});
             }

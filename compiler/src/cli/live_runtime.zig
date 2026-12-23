@@ -14,10 +14,12 @@ pub const supported = @import("../codegen/executable.zig").Target.host == .aarch
 pub const Runtime = struct {
     active: ?*Active = null,
     replay: bool = false,
+    requester: ?c_int = null,
 
     pub fn open(self: *Runtime, io: Io, options: commands.RunOptions) !?*Active {
         if (!supported or self.replay) return null;
         if (self.active == null) self.active = try Active.start(io, options);
+        if (self.active) |active| active.host.requester = self.requester;
         return self.active;
     }
 
