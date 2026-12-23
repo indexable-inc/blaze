@@ -33,10 +33,13 @@ const Node = struct {
     /// Of the parts alone.
     held: Bits = .{},
     is_enum: bool = false,
+    consumes_fields: bool = false,
     parts: struct { start: u32 = 0, len: u32 = 0 } = .{},
     /// What its marks and parts were read from, then those of its parts.
     from: reads.Ref = .none,
-    fn inherit(n: *Node, part: Bits) bool {
+    fn inherit(n: *Node, part: Bits, field: bool) bool {
+        // The destructor cannot answer for a caller's type argument or ignore an error.
+        if (field and n.consumes_fields and !part.must_handle) return false;
         const joined = n.held.join(part);
         if (joined == n.held) return false;
         n.held = joined;
@@ -90,7 +93,7 @@ pub const Holding = struct {
         try h.list.append(solver.q.a, .{ .variant = variant, .field = field, .node = try h.intern(solver.q.a, t) });
     }
 
-    fn expand(h: *Holding, solver: anytype, id: usize) !void {
+    fn expand(h: *Holding, solver: anytype, id: usize, comptime consumesFields: anytype) !void {
         const ts = solver.ts;
         const q = solver.q;
         const t = h.nodes.items[id].t;
@@ -120,9 +123,12 @@ pub const Holding = struct {
                 }
                 h.nodes.items[id].mark = mark;
                 h.nodes.items[id].is_enum = info.kind == .enum_;
-                if (info.flags.phantom_data) {
+                const consumes = !mark.any() and !info.flags.owned_box and !info.flags.manually_drop and info.kind != .union_ and try consumesFields(q, v.def);
+                h.nodes.items[id].consumes_fields = consumes;
+                if (info.flags.phantom_data or consumes) {
                     for (ts.items(v.args)) |arg| if (arg.sort == .ty) try h.part(solver, arg.term(), 0, whole);
-                } else if (info.kind != .union_ and !info.flags.manually_drop) {
+                }
+                if (!info.flags.phantom_data and info.kind != .union_ and !info.flags.manually_drop) {
                     for (info.variants, 0..) |variant, i| for (variant.fields, 0..) |field, j|
                         try h.part(solver, try fold.subst(ts, try q.typeOf(field), v.args), @intCast(i), @intCast(j));
                 }
@@ -133,7 +139,7 @@ pub const Holding = struct {
     }
 
     /// Adds the owned types of one body and settles them.
-    pub fn collect(h: *Holding, solver: anytype, types: anytype) !void {
+    pub fn collect(h: *Holding, solver: anytype, types: anytype, comptime consumesFields: anytype) !void {
         const a = solver.q.a;
         errdefer h.* = .{};
         const base = h.nodes.items.len;
@@ -165,7 +171,7 @@ pub const Holding = struct {
         var i = base;
         while (i < h.nodes.items.len) : (i += 1) {
             if (i - base >= 1 << 16) return error.GapLinearTypeDepth;
-            try h.expand(solver, i);
+            try h.expand(solver, i, consumesFields);
         }
         if (reads.from(solver.q)) |x| {
             for (h.nodes.items[base..], base..) |node, id| for (h.parts(@intCast(id))) |p| x.also(node.from, h.nodes.items[p.node].from);
@@ -175,7 +181,7 @@ pub const Holding = struct {
         // whole batch, so no answer is read before this loop ends.
         const n = h.nodes.items.len - base;
         if (n == 0) return;
-        const Link = struct { owner: u32, next: u32 };
+        const Link = struct { offset: u16, field: bool, next: u32 };
         const none = std.math.maxInt(u32);
         const heads = try a.alloc(u32, n);
         @memset(heads, none);
@@ -184,10 +190,10 @@ pub const Holding = struct {
         for (h.nodes.items[base..], base..) |*node, id| {
             for (h.parts(@intCast(id))) |p| {
                 if (p.node < base) {
-                    _ = node.inherit(h.nodes.items[p.node].bits());
+                    _ = node.inherit(h.nodes.items[p.node].bits(), p.field != whole);
                     continue;
                 }
-                try links.append(a, .{ .owner = @intCast(id), .next = heads[p.node - base] });
+                try links.append(a, .{ .offset = @intCast(id - base), .field = p.field != whole, .next = heads[p.node - base] });
                 heads[p.node - base] = @intCast(links.items.len - 1);
             }
             if (node.bits().any()) try work.append(a, @intCast(id));
@@ -196,8 +202,8 @@ pub const Holding = struct {
             const bits = h.nodes.items[id].bits();
             var l = heads[id - base];
             while (l != none) : (l = links.items[l].next) {
-                const owner = &h.nodes.items[links.items[l].owner];
-                if (owner.inherit(bits)) try work.append(a, links.items[l].owner);
+                const owner = base + links.items[l].offset;
+                if (h.nodes.items[owner].inherit(bits, links.items[l].field)) try work.append(a, @intCast(owner));
             }
         }
     }

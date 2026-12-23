@@ -203,7 +203,7 @@ fn bodies(a: std.mem.Allocator, session: *rust.session.Session, c: *const rust.n
     return verdict;
 }
 
-fn run(table: []const Case, comptime generic: bool) !void {
+pub fn run(table: []const Case, comptime generic: bool) !void {
     var failed: usize = 0;
     for (table) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

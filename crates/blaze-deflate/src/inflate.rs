@@ -1006,6 +1006,7 @@ pub struct PlantedInflate<A: Allocator, P> {
 }
 
 impl<A: Allocator, P> Drop for PlantedInflate<A, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.storage.handle() {
             replace_linear(&mut self.window, cap::Vec::new()).free();

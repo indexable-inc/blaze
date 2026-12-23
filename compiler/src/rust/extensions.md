@@ -131,9 +131,12 @@ uses `(opaque "why")` for statements, loops, matches, assignments, `return`,
 - Parts behind an index, a dereference or a `Box` are not tracked one by one.
 - A returned value whose type holds an obligation counts as owed.
 - An unmarked struct or tuple ends field by field, in declaration order, and each
-  linear field finds its own context. An array, an enum, a struct with a `Drop`
-  and a struct marked linear without a `drop_with` impl do not: they stay
-  `linear_drop`.
+  linear field finds its own context. Arrays, enums, types with `Drop` and
+  marked types cannot use this field-by-field teardown.
+- [`#[blaze::consumes]` on the destructor](tests/linear_library.zig) promises
+  to end the linear fields of an unmarked owner without `DropWith`, including
+  on error exits. This is trusted. Type arguments and `must_handle` errors
+  keep their obligations. Overwriting a field bypasses the destructor.
 - A teardown is refused when the value or its context holds a loan
   (`GapTeardownBrand`) or when the value also has drop glue (`GapTeardownGlue`).
 
