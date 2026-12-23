@@ -402,7 +402,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
             const x = t.as(.attr, at.node);
             // Without a prelude nothing resolves a derive, and it stays one.
             if (found == null and try derives(c, scope, at)) derived = true;
-            if (!macros or x.inner == .inner or c.proc(at) != null or (!imported and @import("../attrs.zig").own(c, at))) continue;
+            if (!macros or x.inner == .inner or c.proc(at) != null or ((!imported or (last and found == null)) and @import("../attrs.zig").own(c, at))) continue;
             const r = found orelse blk: {
                 if (!last) {
                     if (c.options.expander == null and c.options.edition != .blaze2027) continue;
