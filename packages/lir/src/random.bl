@@ -20,8 +20,7 @@
 //! `MOST_TRIPS^3` iterations. A refusal is the generator's bug (its own tests,
 //! `every_pass_input_verifies` and its control, in src/simplify/sound_tests.bl).
 //!
-//! Built in this crate's tests and under the `random` feature (a backend's tests); never in a
-//! build. Every buffer is in the allocator the caller names (what `Tape::vec` hands back is
+//! For tests only. Every buffer is in the allocator the caller names (what `Tape::vec` hands back is
 //! blaze-sim's, copied out at once).
 
 use core::alloc::Allocator;

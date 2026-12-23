@@ -89,7 +89,7 @@ impl<'m, 'a: 'm, const N: usize, const KEEP: usize> Generations<'m, 'a, N, KEEP>
         }
         let mut older = Some(self.current);
         for slot in &mut self.previous {
-            core::mem::swap(slot, &mut older);
+            core::mem::swap(mut slot, &mut older);
         }
         self.current = target;
         self.pending = None;

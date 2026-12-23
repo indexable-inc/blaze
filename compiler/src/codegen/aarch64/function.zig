@@ -612,7 +612,7 @@ pub fn compileFunction(
     if (mode == .native) selection.prepare(&machine, func);
     const allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers);
     try arithmetic.prune(scratch, func, scalars, allocation.use_count);
-    const vectors: []const u5 = if (mode == .native and !allocation.has_calls) try regalloc.vectorSlots(scratch, func, allocation.use_count) else &.{};
+    const vectors: []const u5 = if (mode == .native) try regalloc.vectorSlotsFor(scratch, func, allocation.use_count, allocation.has_calls) else &.{};
     try frame.prologue(allocator, scratch, code, func, mode, &allocation);
     unwind.frame = frame.unwinding(mode, &allocation);
 
