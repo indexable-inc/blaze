@@ -272,6 +272,11 @@ pub fn Scalar(comptime release: bool) type {
             if (!release) return;
 
             const known = self.facts();
+            if (cur_op == .bit_and and ty == .u64 and is_const.get(b) and known.fitsMask(a, const_val[b])) {
+                self.alias(i, a);
+                stats.folded += 1;
+                return;
+            }
             while (rules.apply(&known, cur_op, a, b)) |found| switch (found) {
                 .value => |id| {
                     canonical[i] = id;
@@ -415,5 +420,29 @@ test "select of one and zero needs a proven boolean to reuse its condition" {
             const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
             try std.testing.expectEqual(if (release and proven) Op.cmp_ult else Op.select, result.op);
         }
+    }
+}
+
+test "unsigned bounds remove only redundant low masks" {
+    const a = std.testing.allocator;
+    for ([_]struct { factor: u64, mask: u64, redundant: bool }{
+        .{ .factor = 65537, .mask = 0xffffffff, .redundant = true },
+        .{ .factor = 65538, .mask = 0xffffffff, .redundant = false },
+        .{ .factor = 3, .mask = 0xfffffffe, .redundant = false },
+        .{ .factor = std.math.maxInt(u64), .mask = 0xffffffff, .redundant = false },
+    }) |case| {
+        var b = try ssa.SsaBuilder.init(a, "unsigned", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const word = try b.bitAnd(try b.param(0), try b.constU64(65535));
+        const product = try b.mul(word, try b.constU64(case.factor));
+        const mixed = try b.bitXor(product, word);
+        try b.ret(try b.bitAnd(mixed, try b.constU64(case.mask)));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try @import("driver.zig").optimizeFunc(a, &f);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
+        try std.testing.expectEqual(if (case.redundant) Op.bit_xor else Op.bit_and, result.op);
     }
 }

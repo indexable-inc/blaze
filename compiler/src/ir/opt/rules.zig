@@ -271,6 +271,31 @@ pub const Facts = struct {
     is_const: l1.DenseBitset,
     is_bool: l1.DenseBitset,
     values: []const u64,
+
+    /// Limit the walk on shared expressions. Saturation can lose precision
+    /// but never wraps an upper bound into a smaller value.
+    fn upper(f: *const Facts, id: Id, depth: u8) u64 {
+        const full = std.math.maxInt(u64);
+        if (f.is_const.get(id)) return f.values[id];
+        if (id < f.is_bool.bit_len and f.is_bool.get(id)) return 1;
+        if (depth == 0 or id >= f.ops.len or f.tys[id] != .u64) return full;
+        const l = f.lhs[id];
+        const r = f.rhs[id];
+        return switch (f.ops[id]) {
+            .bit_and => if (f.is_const.get(r)) f.values[r] else full,
+            .mul => f.upper(l, depth - 1) *| f.upper(r, depth - 1),
+            .add => f.upper(l, depth - 1) +| f.upper(r, depth - 1),
+            .bit_or, .bit_xor => blk: {
+                const bits = f.upper(l, depth - 1) | f.upper(r, depth - 1);
+                break :blk if (bits == 0) 0 else @as(u64, full) >> @intCast(@clz(bits));
+            },
+            else => full,
+        };
+    }
+
+    pub fn fitsMask(f: *const Facts, id: Id, mask: u64) bool {
+        return mask & (mask +% 1) == 0 and f.upper(id, 3) <= mask;
+    }
 };
 
 const Known = struct { value: u64, id: Id = NONE };
