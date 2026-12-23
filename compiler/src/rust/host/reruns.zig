@@ -65,14 +65,31 @@ pub const Reruns = struct {
         return out;
     }
 
+    // statFile folds ENOTDIR into FileNotFound on Darwin. Recover the guest's
+    // answer from the nearest existing ancestor, even for a nested missing path.
+    fn blockedParent(r: *const Reruns, file: S) !bool {
+        var path = file;
+        while (std.fs.path.dirname(path)) |parent| {
+            path = parent;
+            const stat = Dir.cwd().statFile(r.io, parent, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                error.NotDir => return true,
+                else => return err,
+            };
+            return stat.kind != .directory;
+        }
+        return false;
+    }
+
     fn state(r: *const Reruns, a: A, file: S) !inputs.Observation {
         // A script can distinguish a missing path from a non-directory parent.
         // An empty directory and an empty file also have the same content digest.
         var h = std.crypto.hash.Blake3.init(.{});
         const stat = Dir.cwd().statFile(r.io, file, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => {
-                cache.add(&h, @errorName(err));
-                return .{ .path = file, .kind = if (err == error.FileNotFound) .missing else .not_directory, .digest = cache.finish(&h) };
+                const blocked = err == error.NotDir or try r.blockedParent(file);
+                cache.add(&h, if (blocked) @errorName(error.NotDir) else @errorName(error.FileNotFound));
+                return .{ .path = file, .kind = if (blocked) .not_directory else .missing, .digest = cache.finish(&h) };
             },
             else => return err,
         };
@@ -158,7 +175,7 @@ test "rust.host an edited package keeps a script's key until a file changes that
     const said = [_]Directive{
         .{ .rerun_path = "named" },
         .{ .rerun_path = "absent" },
-        .{ .rerun_path = "parent/input" },
+        .{ .rerun_path = "parent/nested/input" },
         outside,
     };
     const first = try Key.of(a, &r, unit);
