@@ -168,6 +168,8 @@ fn buildBlaze(b: *std.Build) void {
             .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
         });
         binary.stack_size = stack_bytes;
+        // Compiled code calls routines that a test exports, and finds them with dlsym. ELF hides them from it otherwise.
+        binary.rdynamic = true;
         const runner = b.addRunArtifact(binary);
         if (correctness) b.step("test-link", "Link the correctness suite without running it").dependOn(&binary.step);
         runner.has_side_effects = true;
@@ -202,6 +204,12 @@ fn devTool(b: *std.Build, target: std.Build.ResolvedTarget, users: []const *std.
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
     const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
     tests.step.dependOn(&b.addExecutable(.{ .name = "dev", .root_module = there }).step);
+    const rules = b.addRunArtifact(exe);
+    rules.addPrefixedDirectoryArg("--root=", b.path(".."));
+    rules.addArg("rules");
+    // It reads the whole checkout.
+    rules.has_side_effects = true;
+    tests.step.dependOn(&rules.step);
     return &tests.step;
 }
 

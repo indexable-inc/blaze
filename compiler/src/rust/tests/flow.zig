@@ -1,5 +1,6 @@
 //! zig build test -Doptimize=ReleaseFast -Dfilter=rust.flow.speed
 const std = @import("std");
+const rustc = @import("asked.zig");
 const t = std.testing;
 const g = @import("../flow/graph.zig");
 const hir = @import("../body/hir.zig");
@@ -2939,6 +2940,13 @@ pub fn sources(comptime execute: bool, cases: anytype) !void {
         std.debug.print("row failed: expected {s} {d}, got {any}: {s}\n", .{ wanted, expected, got, text });
     }
     if (failed != 0) return error.RowsFailed;
+    var asked = try rustc.Rustc.open(a) orelse return;
+    for (cases) |row| {
+        const refused = @TypeOf(row[0]) != []const u8;
+        const text, const expected = if (refused) .{ row[1], row[2] } else row;
+        if (execute) try asked.value(text, expected) else try asked.check(try rustc.real(a, text), expected);
+    }
+    try asked.close();
 }
 const Outcome = union(enum) { accepted, fault: u16, value: @typeInfo(@typeInfo(@TypeOf(eval)).@"fn".return_type.?).error_union.payload };
 fn outcome(comptime execute: bool, a: A, ts: ty.Types, symbols: anytype, text: []const u8) !Outcome {

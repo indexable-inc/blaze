@@ -1,6 +1,7 @@
 //! Scores the front end, one rung at a time, over a directory of crates.
 //! Every file is measured alone, so one missing feature never hides another.
 //! zig build ladder -- DIR --rung=syntax [--all-files] [--failures] [--jobs=1]
+//! zig build ladder -- DIR --rung=syntax --oracle asks rustc about each file that we refuse. See refusals.zig.
 //! zig build ladder -- DIR --rung=code --twice makes each shared instance in its program too: `RecordDiffers` is a bug.
 //! zig build ladder -- DIR.. --rung=code --stored=STORE makes each crate from nothing, from what the crates before it
 //! left in STORE, and from all of it, and refuses other code.
@@ -35,6 +36,9 @@
 //! Run that first, for build-script outputs. See scripts.zig.
 //! zig build ladder -- --rung=tests [--only=heck,strsim | --ranks=A-B] [--since=LEDGER] [--ledger=FILE]
 //! Builds the crates' own tests with our compiler and with rustc, runs both and compares test by test. See own_tests.zig.
+//! zig build ladder -- --probes [WORD]   |   --probes-stored [DIR]
+//! Our answers to the sources of rust/host/probes.rs, or to everything that build scripts asked, beside rustc's. Exit 1
+//! when one is wrong; a gap is a refusal by name. See probes.zig.
 //! --failures adds path, one-based line and zero-based byte offset per failure.
 //! From --rung=items on it lists every failing item: state, rung, reason, path, place, types.
 //! --all-files walks the entire tree instead of package src directories.
@@ -144,7 +148,8 @@ pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bo
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
-    if (args.len != 0 and std.mem.eql(u8, args[0], "--probe")) return @import("../project/prober.zig").command(a, io, w);
+    if (args.len != 0 and std.mem.eql(u8, args[0], "--probes")) return @import("probes.zig").sources(a, io, if (args.len > 1) args[1] else "", w);
+    if (args.len != 0 and std.mem.eql(u8, args[0], "--probes-stored")) return @import("probes.zig").stored(a, io, if (args.len > 1) args[1] else try std.fs.path.join(a, &.{ try @import("../project/files.zig").corpus(a), "host", "probes" }), w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--scripts-lane")) return @import("scripts.zig").lane(a, io, w);
     if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a, args[1]));
     if (@import("steady.zig").isWorker(args)) return @import("steady.zig").worker(a, io, args, w);
@@ -344,10 +349,7 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
     if (opts.rung == .flow) return @import("flow.zig").run(a, io, roots, opts, w);
     if (opts.rung == .names) return @import("names.zig").runStage(a, io, roots, opts, .names, w);
     if (opts.rung == .items) {
-        if (opts.oracle) {
-            if (roots.len != 1) return error.ExpectedOneCorpus;
-            return @import("items.zig").oracle(a, io, roots[0], w);
-        }
+        if (opts.oracle) return error.UnknownFlag;
         if (opts.all_files) return error.ItemsRequireCrateRoots;
         const rust = @import("../rust/mod.zig");
         return @import("items.zig").run(rust.names, a, io, roots, opts, w);
@@ -357,7 +359,7 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
         if (roots.len != 1) return error.ExpectedOneCorpus;
         return @import("graph.zig").run(a, io, roots[0], opts.top, opts.oracle, opts.unlocked, w);
     }
-    if (opts.oracle or opts.unlocked) return error.RequiresGraph;
+    if ((opts.oracle and opts.rung != .syntax) or opts.unlocked) return error.RequiresGraph;
     var crates: std.ArrayList([]const u8) = .empty;
     var files: std.ArrayList(File) = .empty;
     for (roots) |root| {
@@ -386,6 +388,11 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
     const start = now();
     lease.pool.parallelForSteal(files.items.len, &batch, Batch.work);
     const wall = now() - start;
+    if (opts.oracle) {
+        var refused: std.ArrayList(@import("refusals.zig").Refused) = .empty;
+        for (files.items, results) |file, r| if (r.fault != null) try refused.append(a, .{ .path = file.path, .root = crates.items[file.crate], .edition = file.edition.name() });
+        return @import("refusals.zig").run(a, io, refused.items, w);
+    }
 
     var sum: Result = .{};
     var bytes: u64 = 0;

@@ -80,7 +80,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 
 ## Check (in `compiler/`)
 
-- Editing: `zig build check` (allowed on battery); `dev fast test <topic>` (Mac), `zig build test -Dfilter=<topic>` elsewhere and for aarch64 code generation. Full gate: `dev gate` (`zig build gate` and the tests as x86-64 under Rosetta: tests, format, Linux and Windows checks in one parallel run); `land.sh` runs it, once.
+- Editing: `zig build check` (allowed on battery); `dev fast test <topic>` (Mac), `zig build test -Dfilter=<topic>` elsewhere and for aarch64 code generation. Full gate: `dev gate` (`zig build gate` and the tests as x86-64 under Rosetta: tests, format, Linux and Windows checks in one parallel run); `dev land` runs it, once.
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
 - Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, 1 = program errors, 2 = incomplete. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
@@ -96,6 +96,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - External sizes and arithmetic: check before allocating or indexing.
 - `unsafe`: written proof, only in crates meant for it.
 - Cost per item, never per crate. Hash once, pass the identity.
+- Tools and checks: Zig, a command in `tools/dev/` or a build step. No Python or shell file: `dev rules`, in every `zig build check`, refuses one.
 - Unfinished search never caches "no". Cache key includes every input.
 - Can lose data → simulate crashes and all orders.
 - File about two things → split.

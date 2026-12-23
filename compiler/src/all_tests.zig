@@ -91,12 +91,13 @@ comptime {
     _ = @import("ladder/ledger.zig");
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
-    _ = @import("ladder/oracle.zig");
     _ = @import("ladder/outputs.zig");
     _ = @import("ladder/own_tests.zig");
     _ = @import("ladder/packages.zig");
     _ = @import("ladder/parts.zig");
     _ = @import("ladder/plan.zig");
+    _ = @import("ladder/probes.zig");
+    _ = @import("ladder/refusals.zig");
     _ = @import("ladder/reject.zig");
     _ = @import("ladder/render.zig");
     _ = @import("ladder/rows.zig");
@@ -249,6 +250,7 @@ comptime {
     _ = @import("rust/package/workspace.zig");
     _ = @import("rust/paths.zig");
     _ = @import("rust/probe.zig");
+    _ = @import("rust/rustc.zig");
     _ = @import("rust/scratch.zig");
     _ = @import("rust/session.zig");
     _ = @import("rust/symbols.zig");
@@ -264,6 +266,7 @@ comptime {
     _ = @import("rust/syntax/tokens.zig");
     _ = @import("rust/syntax/tree.zig");
     _ = @import("rust/syntax/types.zig");
+    _ = @import("rust/tests/asked.zig");
     _ = @import("rust/tests/body/associated.zig");
     _ = @import("rust/tests/body/builtin.zig");
     _ = @import("rust/tests/body/calls.zig");

@@ -4,10 +4,14 @@ summary: "Releases: what release.yaml builds and publishes, the R2 layout, the s
 ---
 # Releases
 
-`.github/workflows/release.yaml`, on a `v<version>` tag (`v[0-9]*`) or by hand, builds `blaze`
-(blaze-cli) for macOS ARM64 and Linux ARM64 with the stage 0 `.github/blaze-cli-version` names,
-publishes it to R2 and GitHub, and moves `canary` and `stable` to it (`stable` optional by hand).
-There is no yanking and no promotion apart from a release.
+Both channels name `0.20261202.0`, for macOS on ARM64 and Linux on ARM64: the newest release that
+runs on both. `.github/workflows/channel.yml` moves a channel, after it installs the version on both
+systems and runs a program with it.
+
+No release has been published since 8 December 2026. `.github/workflows/release.yaml` builds blaze with
+the release that `.github/blaze-cli-version` names; each of its runs since 3 December failed or was
+cancelled, and it has been switched off on GitHub since 11 December. It also writes `.gz` files that
+`site/install.sh` cannot install. Do not start it before it is replaced.
 
 ## Versioning
 
@@ -117,9 +121,9 @@ commit SHA (zero floating major tags). The compiler under
 ## Installing a channel
 
 ```sh
-curl -fsSL https://ix.dev/blaze | sh                         # stable
-curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary  # the newest release
-curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.2
+curl -fsSL https://blaze-releases.ix.dev/install.sh | sh                         # stable
+curl -fsSL https://blaze-releases.ix.dev/install.sh | sh -s -- --channel canary
+curl -fsSL https://blaze-releases.ix.dev/install.sh | sh -s -- --version 0.20261202.0
 ```
 
 `BLAZE_CHANNEL=canary` is the same as `--channel canary`; `--version` wins over a channel.

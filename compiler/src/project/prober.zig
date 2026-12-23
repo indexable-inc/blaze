@@ -88,24 +88,15 @@ fn declares(context: *const anyopaque, a: A, name: S) !bool {
     return false;
 }
 
-/// `blaze-ladder --probe` with a question on standard input: for probes.py, which gives the same to rustc.
-pub fn command(a: A, io: std.Io, w: *std.Io.Writer) !u8 {
+/// Answers for the system of this program, without a build that holds the library.
+pub fn alone(a: A, io: std.Io) !Prober {
     const Held = struct {
         fn library(context: *anyopaque, target: S) !?*const Library {
             if (!std.mem.eql(u8, target, (graph.Options{}).target)) return error.UnsupportedProbeTarget;
             return @ptrCast(@alignCast(context));
         }
     };
-    var buffer: [4096]u8 = undefined;
-    var in = std.Io.File.stdin().readerStreaming(io, &buffer);
     const lib = try a.create(Library);
     lib.* = try .load(a, general, io, .{}, null);
-    const prober = Prober{ .io = io, .source = try @import("../rust/session.zig").pinned(a), .context = lib, .library = Held.library };
-    while (try in.interface.takeDelimiter('\n')) |line| {
-        const q = try std.json.parseFromSliceLeaky(probes.Question, a, line, .{ .allocate = .alloc_always });
-        const c = prober.compiler();
-        try w.print("{f}\n", .{std.json.fmt(try c.answer(c.context, a, q), .{})});
-        try w.flush();
-    }
-    return 0;
+    return .{ .io = io, .source = try @import("../rust/session.zig").pinned(a), .context = lib, .library = Held.library };
 }

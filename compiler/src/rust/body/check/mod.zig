@@ -421,6 +421,7 @@ pub fn Context(comptime Q: type) type {
                 .const_param => |*v| v.* = try c.finish(v.*),
                 else => {},
             };
+            try c.compared();
             for (c.offsets.items) |*x| x.ty = try c.finish(x.ty);
             for (c.annotations.items) |*ann| {
                 ann.ty = try c.table.resolve(ann.ty);
@@ -451,6 +452,30 @@ pub fn Context(comptime Q: type) type {
             }
             try ops.validate(c);
             try comptime_check.contained(c);
+        }
+        /// A pattern needs its constant's value while the parameters are open, so it names the item that an impl gives:
+        /// `<Vec<T> as Tr>::C` can have one value for every `T`.
+        fn compared(c: *C) !void {
+            if (comptime !@hasField(@TypeOf(c.q.*), "db")) return;
+            // The path itself owes what the choice of its impl owes.
+            const mark = c.table.owed.items.len;
+            defer c.table.owed.shrinkRetainingCapacity(mark);
+            for (c.b.pats, c.pat_resolution) |pat, *whole| {
+                const named: [2]h.Opt(h.Expr) = switch (pat) {
+                    .path => |x| .{ x.value, .none },
+                    .range => |x| .{ x.start, x.end },
+                    else => continue,
+                };
+                for (named) |end| {
+                    const r = &c.resolution[@backingInt(end.unwrap() orelse continue)];
+                    if (r.* != .item or c.q.kind(r.item.def) != .assoc_const or !c.ts.flags(r.item.args).has_param) continue;
+                    if (c.q.kind(c.q.parent(r.item.def) orelse return error.MissingAssociatedOwner) != .trait) continue;
+                    var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
+                    const from = try s.provider(r.item.def, r.item.args) orelse continue;
+                    r.* = .{ .item = .{ .def = from.def, .args = try c.finish(from.args) } };
+                    if (pat == .path) whole.* = r.*;
+                }
+            }
         }
         fn captured(c: *C, captures: []const t.Capture) !void {
             for (@constCast(captures)) |*cap| {

@@ -6,9 +6,9 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 pub const Result = std.process.RunResult;
-const Panic = @import("../rust/package/cfg.zig").Panic;
-const Env = @import("../rust/package/model.zig").Env;
-const Plan = @import("../rust/session.zig").Plan;
+const Panic = @import("package/cfg.zig").Panic;
+const Env = @import("package/model.zig").Env;
+const Plan = @import("session.zig").Plan;
 
 fn after(io: Io, seconds: i64) Io.Timeout {
     const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(seconds) } };
@@ -83,8 +83,8 @@ pub fn agree(expected: Result, actual: Result, w: *Io.Writer) !bool {
 
 const Image = @import("../codegen/executable.zig").Image;
 pub const Digest = [32]u8;
-const add = @import("../rust/host/cache.zig").add;
-const finish = @import("../rust/host/cache.zig").finish;
+const add = @import("host/cache.zig").add;
+const finish = @import("host/cache.zig").finish;
 const Hash = std.crypto.hash.Blake3;
 
 /// Of all that decides what rustc's program says: the commands, which name the compiler, and `inputs`,
@@ -171,7 +171,7 @@ pub const Oracles = struct {
     }
 };
 
-test "rust.ladder oracle records keep the status and refuse another key or a changed byte" {
+test "rust.rustc records keep the status and refuse another key or a changed byte" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -221,6 +221,14 @@ const triples: []const S = switch (@import("builtin").os.tag) {
 /// The folder of the pinned toolchain. Nothing here starts rustup: its `rustc` loads a toolchain that it does not find
 /// from the network, and with another HOME it finds none. So a missing one is an error, and a person installs it.
 pub fn toolchain(a: A, io: Io) !S {
+    const homes = try rustupHomes(a);
+    return installed(a, io, homes) catch |err| {
+        if (err == error.MissingToolchain) std.log.err("{s} is not in the toolchains of {f}; a person installs it: rustup toolchain install {s}", .{ nightly, std.json.fmt(homes, .{}), nightly });
+        return err;
+    };
+}
+
+fn rustupHomes(a: A) ![]const S {
     const os = @import("../fast/os_fast.zig");
     var homes: std.ArrayList(S) = .empty;
     if (os.getenv("RUSTUP_HOME")) |set| try homes.append(a, std.mem.span(set)) else {
@@ -228,10 +236,7 @@ pub fn toolchain(a: A, io: Io) !S {
         // A run with a HOME of its own still has the person's toolchains.
         if (@import("builtin").os.tag == .macos) if (std.c.getpwuid(std.c.getuid())) |person| if (person.dir) |home| try homes.append(a, try std.fs.path.join(a, &.{ std.mem.span(home), ".rustup" }));
     }
-    return installed(a, io, homes.items) catch |err| {
-        if (err == error.MissingToolchain) std.log.err("{s} is not in the toolchains of {f}; a person installs it: rustup toolchain install {s}", .{ nightly, std.json.fmt(homes.items, .{}), nightly });
-        return err;
-    };
+    return homes.items;
 }
 
 fn installed(a: A, io: Io, homes: []const S) !S {
@@ -245,7 +250,7 @@ fn installed(a: A, io: Io, homes: []const S) !S {
     return error.MissingToolchain;
 }
 
-test "rust.ladder a missing toolchain is an error, and no search installs one" {
+test "rust.rustc a missing toolchain is an error, and no search installs one" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -320,7 +325,7 @@ pub const Confined = struct {
     }
 
     /// The paths are canonical.
-    fn init(a: A, io: Io, top: S, reads: []const S) !Confined {
+    pub fn init(a: A, io: Io, top: S, reads: []const S) !Confined {
         if (@import("builtin").os.tag != .macos) return error.GapConfinedRunner;
         const home = try toolchain(a, io);
         var text: std.ArrayList(u8) = .empty;
@@ -362,6 +367,12 @@ pub const Confined = struct {
 
     /// How rustc ended and what it said, or null when it built what `argv` asks for.
     pub fn refusal(c: Confined, a: A, io: Io, argv: []const S) !?S {
+        const done = try c.run(a, io, argv);
+        if (done.term.success()) return null;
+        return try std.fmt.allocPrint(a, "{f}: {s}", .{ done.term, done.stderr });
+    }
+
+    pub fn run(c: Confined, a: A, io: Io, argv: []const S) !Result {
         const at = try compiler(argv);
         const program = try std.fs.path.join(a, &.{ c.toolchain, "bin", "rustc" });
         // The linker has two architectures, and would take that of a translated parent, whose translator it cannot read.
@@ -375,7 +386,7 @@ pub const Confined = struct {
         try env.put("PATH", "/usr/bin");
         try env.put("TMPDIR", c.top);
         try env.put("DEVELOPER_DIR", tools);
-        const done = try std.process.run(a, io, .{
+        return try std.process.run(a, io, .{
             .argv = real,
             .environ_map = &env,
             .cwd = .{ .path = c.top },
@@ -383,17 +394,22 @@ pub const Confined = struct {
             .stdout_limit = .limited(1 << 20),
             .stderr_limit = .limited(1 << 20),
         });
-        if (done.term.success()) return null;
-        return try std.fmt.allocPrint(a, "{f}: {s}", .{ done.term, done.stderr });
     }
 };
 
-test "rust.ladder a macro in rustc reads its package and reaches nothing else" {
+test "rust.rustc a macro in rustc reads its package and reaches nothing else" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    _ = installed(a, t.io, try rustupHomes(a)) catch |err| switch (err) {
+        error.MissingToolchain => {
+            std.debug.print("the next test needs the toolchain {s}, which this machine lacks\n", .{nightly});
+            return error.SkipZigTest;
+        },
+        else => |e| return e,
+    };
     const cwd = Io.Dir.cwd();
     const top = try scratchDir(a, t.io);
     defer cwd.deleteTree(t.io, top) catch |err| std.log.err("remove {s}: {t}", .{ top, err });

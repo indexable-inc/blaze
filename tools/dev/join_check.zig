@@ -135,6 +135,7 @@ pub fn run(d: *Dev, given: []const S) !r.Exit {
     var p: Report = .{ .d = d, .base = base, .out = out, .judge = judge, .ladder = try d.path(&.{ out, "build", "bin", "blaze-ladder" }) };
     try d.env.put("ZIG_SLOT", "1");
     if (judge) return p.scores();
+    try standard(d);
     if (try conflict(d)) |file| {
         try p.part(false, try d.fmt("a conflict marker is left in {s}", .{file}));
         return p.end();
@@ -176,6 +177,22 @@ fn first(d: *Dev, steps: []const r.Step, words: S, at_start: bool) !void {
     }
     const all = r.sorted(found.items);
     for (all[0..@min(all.len, 20)]) |line| try d.say("{s}\n", .{line});
+}
+
+/// Without it "a program that uses std runs" skips on a Mac, and two failures of it once reached CI.
+fn standard(d: *Dev) !void {
+    if (!d.isSet("BLAZE_STD")) {
+        const front = try d.path(&.{ d.compiler, "src", "rust", "front.zig" });
+        const digest = r.between(try d.read(front), "\"library\", \"", "\"") orelse {
+            try d.note("join-check: {s} names no library\n", .{front});
+            return error.Refused;
+        };
+        try d.env.put("BLAZE_STD", try d.path(&.{ d.home, ".blaze", "library", digest, "library" }));
+    }
+    const std_ = d.env.get("BLAZE_STD").?;
+    if (try d.exists(try d.path(&.{ std_, "std", "src", "lib.rs" }))) return;
+    try d.note("join-check: no standard library in {s}\n", .{std_});
+    return error.Refused;
 }
 
 fn conflict(d: *Dev) !?S {

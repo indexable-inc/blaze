@@ -9,7 +9,7 @@ on:
     branches: ['release/*']
     tags: ['v*']
   pull_request:
-    paths: ['ci/**', '.github/workflows/ecosystem.yml']
+    paths: ['ci/**', '.github/workflows/ecosystem.yml', 'tools/dev/**']
   workflow_dispatch:
 
 permissions:
@@ -28,4 +28,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/blaze
-      - run: ci/ecosystem.sh
+      - uses: ./.github/actions/zig
+      - run: cd compiler && zig build dev
+      - run: tools/bin/dev ecosystem

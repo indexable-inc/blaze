@@ -184,6 +184,9 @@ test "rust.body source to erased columns and rustc UI codes" {
     var rows: Rows = .{};
     for (cases) |case| judge(&rows, a, symbols, ts, case[0], case[1]) catch |err| rows.wrong(case[0], "the columns that the test names", @errorName(err), "");
     try rows.end();
+    var asked = try @import("../asked.zig").Rustc.open(a) orelse return;
+    for (cases) |case| try asked.check(case[0], if (case[1]) |code| @backingInt(code) else 0);
+    try asked.close();
 }
 
 /// Checks one source, and what else the row's shape says about the columns.

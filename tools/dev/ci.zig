@@ -9,7 +9,8 @@ pub const usage =
     \\dev ci [--wait] [BRANCH | RUN | JOB] [REGEX]    CI state, and what each failed test printed
     \\  Every job's state, each failed test once with the jobs it failed in, then what each printed before its error. A
     \\  failed job without failed tests: its build errors, or its last 25 lines. BRANCH (default: the current one) means
-    \\  the newest run of each workflow at its newest commit. REGEX: the matching log lines of every finished job.
+    \\  the newest run of each workflow at its newest commit. REGEX: the matching log lines of every finished job;
+    \\  '^SKIP' lists the tests that each job skipped.
     \\  --wait first waits until every job has ended, 50 minutes at most.
     \\  Exit: 0 passed, 1 failed or cancelled, 2 no run, 3 still running or no jobs yet, whatever has failed so far.
     \\
@@ -165,7 +166,9 @@ fn clean(a: std.mem.Allocator, raw: S) !S {
     var group = false;
     while (lines.next()) |stamped| {
         const start = out.items.len;
-        const line = stamped[@min(stamped.len, 29)..];
+        // The first begins with a byte order mark.
+        const whole = std.mem.cutPrefix(u8, stamped, "\xef\xbb\xbf") orelse stamped;
+        const line = whole[@min(whole.len, 29)..];
         var i: usize = 0;
         while (i < line.len) : (i += 1) {
             if (line[i] == '\r') continue;
