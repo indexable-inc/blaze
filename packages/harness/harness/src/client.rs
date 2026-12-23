@@ -171,12 +171,12 @@ pub async fn stop(a: H) -> Result<()> {
         return Err(refused.context(format!("stopping harnessd at {}: its pid is unknown, so it cannot be signalled", sock.display())));
     };
     let peer = crate::daemon::SignalTarget::Process(u32::try_from(pid).context("invalid daemon pid")?);
-    if let Err(e) = peer.send(libc::SIGTERM) {
+    if let Err(e) = peer.send(blaze_sys::posix::signal::SIGTERM) {
         return Err(refused.context(format!("stopping harnessd pid {pid} ({}): SIGTERM failed: {e}", sock.display())));
     }
     for _ in 0..60 {
         if let Err(e) = peer.send(0) {
-            if e.raw_os_error() != Some(libc::ESRCH) {
+            if e.raw_os_error() != Some(i32::from(blaze_sys::Errno::Srch.raw())) {
                 return Err(refused.context(format!("checking harnessd pid {pid}: {e}")));
             }
             println!("stopped harnessd pid {pid} with SIGTERM ({refused:#})");
@@ -203,10 +203,9 @@ pub async fn ensure_daemon() -> Result<UnixStream> {
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
+            blaze_sys::posix::thread::new_session()
+                .map(|_| ())
+                .map_err(|error| std::io::Error::from_raw_os_error(i32::from(error.raw())))
         });
     }
     let mut child = tokio::process::Command::from(cmd).spawn().context("start harnessd")?;

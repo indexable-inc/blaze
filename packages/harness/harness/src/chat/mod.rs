@@ -192,7 +192,8 @@ const MAX_PICTURES: usize = 64;
 fn open_picture(path: &str, remaining: &mut u64) -> err::Result<(std::fs::File, u64)> {
     use std::os::unix::fs::OpenOptionsExt;
     // A path can be replaced between validation and sending. Never wait for a FIFO writer.
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)
+    let flags = blaze_sys::posix::io::OpenFlags::NONBLOCK;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(i32::from_ne_bytes(flags.bits().to_ne_bytes())).open(path)
         .with_context(|| format!("opening picture {path}"))?;
     let meta = file.metadata().with_context(|| format!("inspecting picture {path}"))?;
     if !meta.is_file() {

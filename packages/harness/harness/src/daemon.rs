@@ -48,14 +48,10 @@ impl SignalTarget {
             Self::Group(pid) => -checked_pid(pid)?,
         };
         loop {
-            // SAFETY: kill borrows no memory. Checked pid_t conversion and exclusion of
-            // 0 and -1 select one process or one group. The kernel validates the signal.
-            if unsafe { libc::kill(target, signal) } == 0 {
-                return Ok(());
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error);
+            match blaze_sys::posix::signal::kill(target, signal) {
+                Ok(()) => return Ok(()),
+                Err(blaze_sys::Errno::Intr) => continue,
+                Err(error) => return Err(std::io::Error::from_raw_os_error(i32::from(error.raw()))),
             }
         }
     }
@@ -284,18 +280,17 @@ impl Session {
     /// subsequent child.wait(), so a signal holding the same lock finishes
     /// before the PID can be recycled.
     fn retire_pid(&self, pid: u32) {
-        let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        use blaze_sys::posix::proc::{WaitFlags, wait_id};
+        let flags = WaitFlags::EXITED | WaitFlags::NO_WAIT;
         loop {
-            // SAFETY: the sole waiter owns this child. P_PID selects its ID,
-            // WNOWAIT leaves it waitable, and the aligned writable siginfo_t
-            // is live for the call only. No output bytes are read by Rust.
-            if unsafe { libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) } == 0 {
-                break;
-            }
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::Interrupted {
-                eprintln!("session {}: observing child {pid}: {e}; disabling signals before wait", self.id);
-                break;
+            match i32::try_from(pid).map_err(|_| blaze_sys::Errno::Inval).and_then(|id| wait_id(id, flags)) {
+                Ok(_) => break,
+                Err(blaze_sys::Errno::Intr) => continue,
+                Err(error) => {
+                    let e = std::io::Error::from_raw_os_error(i32::from(error.raw()));
+                    eprintln!("session {}: observing child {pid}: {e}; disabling signals before wait", self.id);
+                    break;
+                }
             }
         }
         *self.pid.lock() = None;
@@ -457,7 +452,7 @@ impl Session {
     pub fn kill(&self) {
         let target = self.pid.lock();
         let Some(pid) = *target else { return };
-        let signal = if self.chat.is_some() { libc::SIGTERM } else { libc::SIGHUP };
+        let signal = if self.chat.is_some() { blaze_sys::posix::signal::SIGTERM } else { blaze_sys::posix::signal::SIGHUP };
         match SignalTarget::Process(pid).send(signal) {
             Ok(()) => self.killed.store(true, Ordering::Relaxed),
             Err(e) => eprintln!("session {}: stopping child: {e}", self.id),
@@ -1289,7 +1284,7 @@ fn aside(s: &Session, text: &str) -> Result<String> {
         std::thread::Builder::new().name(format!("aside-wait-{}", s.id)).spawn(move || {
             if over.recv_timeout(core::time::Duration::from_secs(ASIDE_SECS)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 late.store(true, Ordering::Relaxed);
-                if let Err(e) = SignalTarget::Process(pid).send(libc::SIGKILL) {
+                if let Err(e) = SignalTarget::Process(pid).send(blaze_sys::posix::signal::SIGKILL) {
                     eprintln!("stopping overdue aside {pid}: {e}");
                 }
             }
