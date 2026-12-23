@@ -2198,7 +2198,7 @@ pub(crate) mod converge {
         let queue = root.join(&options.queue);
         let tab = options.tab_out.as_ref().map(|p| root.join(p));
         let tasks = options.sync_tasks.then(|| {
-            options.file.as_deref().map_or_else(|| root.join("agents/tasks.json"), PathBuf::from)
+            options.file.as_deref().map_or_else(|| root.join(".agents/tasks.json"), PathBuf::from)
         });
         let mut destinations = BTreeSet::new();
         #[cfg(unix)]

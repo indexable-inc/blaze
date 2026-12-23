@@ -3,13 +3,13 @@
   "tasks": [
     {
       "id": "agents-task-dag-queue",
-      "title": "Add DAG task queue (agents/tasks.json, tools/tasks.py, AGENTS.md rule)",
+      "title": "Add DAG task queue (.agents/tasks.json, tools/tasks.py, AGENTS.md rule)",
       "status": "done",
       "priority": 0,
       "deps": [],
       "touches": [
+        ".agents/tasks.json",
         "AGENTS.md",
-        "agents/tasks.json",
         "tools/tasks.py"
       ]
     },

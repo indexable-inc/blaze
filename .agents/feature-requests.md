@@ -12,7 +12,7 @@ Use `### YYYY-MM-DD — <Short title>` and three lines.
 - Observed failure or workaround
 - → Concrete request
 
-Find reports with `rg -n -i <symbol> agents/feature-requests.md`. Verify dated observations against current code.
+Find reports with `rg -n -i <symbol> .agents/feature-requests.md`. Verify dated observations against current code.
 
 ### 2026-11-26 — End-to-end `ConstSetPatTy` (`T is in CONST_SLICE`) + `core::reflect::FinitePat`
 
