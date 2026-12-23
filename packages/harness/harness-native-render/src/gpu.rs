@@ -13,7 +13,6 @@ use crate::media::Media;
 use crate::numeric::{to_f32, to_f64, to_u8, to_usize};
 use crate::pack::{GlyphInst, ImageInst, LineInst, PanelInst, PathInst, SpriteInst, SurfaceInst};
 use block2::RcBlock;
-use dispatch2::{DispatchRetained, DispatchSemaphore, DispatchTime};
 use harness_native_shaders::harness as shaders;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -112,7 +111,7 @@ pub struct Renderer {
     /// [`RINGS`] a pass, pass by pass (a frame drawing a windowed overlay has more than one).
     rings: Vec<Option<Ring>>,
     slot: usize,
-    sem: [DispatchRetained<DispatchSemaphore>; FRAMES],
+    sem: [blaze_dispatch::Gate; FRAMES],
     /// Only headers produced together with the uploaded band and curve tables are valid.
     outlines: Vec<[u32; 4]>,
     /// The last finished command buffer's GPU time (GPUEndTime - GPUStartTime), milliseconds as f32 bits: two reads in
@@ -194,7 +193,7 @@ pub enum RendererError {
     Resource(&'static str),
     Size { field: &'static str, value: u32, error: core::num::TryFromIntError },
     RingAllocation(std::collections::TryReserveError),
-    Semaphore { resource: &'static str, error: dispatch2::WaitError },
+    Semaphore { resource: &'static str, error: blaze_dispatch::WaitError },
     MediaBorrow(core::cell::BorrowMutError),
     NoEncoder { pass: usize },
     Frame { status: MTLCommandBufferStatus, error: Option<Retained<NSError>> },
@@ -364,6 +363,7 @@ impl Renderer {
         let curves = fixed("curves", blaze_own::pod::bytes_of_slice(marks.curves.as_slice()))?;
         let bands = fixed("bands", blaze_own::pod::bytes_of_slice(marks.bands.as_slice()))?;
         let media = Rc::new(RefCell::new(Media::new(&dev)?));
+        let gate = || blaze_dispatch::Gate::new().ok_or(RendererError::Resource("ring semaphore"));
         Ok(Self {
             panel: pipeline(&dev, &lib, "panel_vs", "panel_fs")?,
             glyph: pipeline(&dev, &lib, "glyph_vs", "glyph_fs")?,
@@ -384,7 +384,7 @@ impl Renderer {
             bands,
             rings: Vec::new(), // alloc: the renderer's rings, a pass's eight made once
             slot: 0,
-            sem: core::array::from_fn(|_| DispatchSemaphore::new(1)),
+            sem: [gate()?, gate()?, gate()?],
             outlines: marks.marks.as_slice().iter().map(|m| m.gdata).collect(),
             gpu_ms: std::sync::Arc::default(),
             media,
@@ -437,7 +437,7 @@ impl Renderer {
         // can submit a new reader, and it requires exclusive renderer access.
         for (reader, sem) in self.atlas_readers.iter().zip(&self.sem) {
             if reader.get() {
-                let _permit = match sem.try_acquire(DispatchTime::FOREVER) {
+                let _permit = match sem.acquire() {
                     Ok(permit) => permit,
                     Err(error) => {
                         self.atlas_error.set(Some(RendererError::Semaphore { resource: "atlas reader", error }));
@@ -585,7 +585,7 @@ impl Renderer {
         // cannot reuse another slot even if completion handlers run out of order.
         let ring_slot = self.slot;
         let permit = self.sem.get(ring_slot).ok_or(RendererError::Resource("ring semaphore slot"))?
-            .try_acquire(DispatchTime::FOREVER)
+            .acquire()
             .map_err(|error| RendererError::Semaphore { resource: "ring", error })?;
         self.atlas_readers.get(ring_slot).ok_or(RendererError::Resource("atlas reader slot"))?.set(false);
         let cmd = self.queue.commandBuffer().ok_or(RendererError::NoCommandBuffer)?;

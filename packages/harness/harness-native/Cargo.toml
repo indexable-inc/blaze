@@ -77,7 +77,7 @@ objc2-quartz-core.workspace = true
 objc2-core-text.workspace = true
 objc2-core-graphics.workspace = true
 objc2-core-foundation.workspace = true
-dispatch2.workspace = true
+blaze-dispatch = { path = "../../dispatch" }
 block2.workspace = true
 # The embedded browser's link to its host (src/app/browser.rs).
 harness-mach.workspace = true
