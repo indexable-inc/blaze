@@ -172,7 +172,12 @@ test "eval names the grant for each variable that a cell asks for" {
     }
 }
 
+pub const Runtime = @import("live_runtime.zig").Runtime;
+const Active = @import("live_runtime.zig").Active;
+
 pub const Cell = struct {
+    runtime: ?*Runtime = null,
+    seconds: u32 = 60,
     behaviors: []const S = &.{},
     eval_flags: []const S = &.{},
     json: bool = false,
@@ -217,20 +222,60 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     if (text.len > limit) return error.CellTooLarge;
     const accepted = record.take(text);
     for (cell.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
-    var result = respond(Native{}, a, io, cell, &record, accepted orelse .{ .text = text, .did = &.{} }) catch |err| {
-        if (err != error.InvalidBehavior) return err;
-        return .{ .status = 2, .diagnostics_text = behavior.usage ++ "\n", .snapshot = if (cell.snapshot != null) try record.save(a) else null };
+    const input = accepted orelse behavior.Choice{ .text = text, .did = &.{} };
+    var active: ?*Active = null;
+    var announce = false;
+    if (cell.runtime) |runtime| {
+        if (record.declarations.len != 0 or record.replay) runtime.replay = true;
+        active = runtime.open(io, cell.options) catch |err| blk: {
+            if (err != error.LiveUnavailable) return err;
+            runtime.replay = true;
+            break :blk null;
+        };
+        announce = active == null and !record.replay;
+        record.replay = active == null;
+        // Direct project operations have a separate, single-use stdin grant.
+        if (std.mem.startsWith(u8, input.text, "project.")) active = null;
+    }
+    defer if (active) |live| live.abandon();
+    var result = respond(Native{ .active = active }, a, io, cell, &record, input) catch |err| blk: {
+        if (err == error.InvalidBehavior) break :blk Result{ .status = 2, .diagnostics_text = behavior.usage ++ "\n" };
+        if (!announce) return err;
+        var log: Io.Writer.Allocating = .init(a);
+        try refuse(&log.writer, err);
+        break :blk Result{ .status = 2, .diagnostics_text = log.written() };
     };
+    if (announce) result.diagnostics_text = try std.mem.concat(a, u8, &.{ "Live session unavailable. Replaying items and literal bindings only.\n", result.diagnostics_text });
     if (cell.snapshot != null and result.snapshot == null) result.snapshot = try record.save(a);
     return result;
 }
 
 const Native = struct {
-    fn check(_: Native, a: A, io: Io, options: *commands.RunOptions, expr: S, query: bool, w: *Io.Writer, rows: *Rows) !u8 {
+    active: ?*Active = null,
+    fn check(self: Native, a: A, io: Io, options: *commands.RunOptions, expr: S, query: bool, w: *Io.Writer, rows: *Rows) !u8 {
+        if (self.active) |live| return live.check(expr, w, rows);
         options.build.dir = try prepare(a, io, expr, query);
         return commands.checkRows(io, options.build.dir, .kept, w, rows, true);
     }
-    fn run(_: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, start: usize) !Result {
+    fn run(self: Native, a: A, io: Io, cell: Cell, options: commands.RunOptions, expr: S, project_status: u8, start: usize) !Result {
+        if (self.active) |live| {
+            const reply = try live.run(cell.seconds);
+            const failed = reply.status != .ok;
+            var log: Io.Writer.Allocating = .init(a);
+            if (failed) {
+                const why: S = switch (reply.status) {
+                    .cpu => "time limit reached",
+                    .output_limit => "output exceeds the 64 MiB limit",
+                    .panic_cell => "panic or early return",
+                    .memory => "memory limit reached",
+                    .ok, .crash, .empty, .module, .slots, .threads, .system, .broken_frame => @tagName(reply.status),
+                };
+                try log.writer.print("Cell stopped ({s}). Session unchanged. External effects may remain.\n", .{why});
+            }
+            try hidden(a, &log.writer, expr, if (failed) try live.compiler.previous(a) else "", options.env, failed);
+            const output = try std.mem.concat(a, u8, &.{ reply.output, reply.shown, if (reply.shown.len == 0) "" else "\n" });
+            return .{ .status = @intFromBool(failed), .output = output, .diagnostics_text = log.written() };
+        }
         return execute(a, io, cell, options, expr, project_status, start);
     }
 };
@@ -238,11 +283,18 @@ const Native = struct {
 fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, input: behavior.Choice) !Result {
     const text = input.text;
     if (try record.show(a, text)) |line| return .{ .status = 0, .output = line, .diagnostics_text = "" };
+    const active = if (@TypeOf(driver) == Native) driver.active else @as(?*Active, null);
+    if (active) |live| {
+        if (common.eq(text, "undo()")) {
+            if (!try live.undo()) return .{ .status = 1, .diagnostics_text = "No earlier cell to restore.\n" };
+            return .{ .status = 0, .diagnostics_text = "" };
+        }
+    }
     var run = cell.options;
     run.restricted = true;
     run.build.stays = true;
     if (cell.interactive) run.input = "";
-    const decl = if (cell.snapshot != null) session.declaration(a, text) catch |err| blk: {
+    const decl = if (active == null and cell.snapshot != null) session.declaration(a, text) catch |err| blk: {
         if (err != error.BrokenReplItem) return err;
         break :blk text;
     } else null;
@@ -254,7 +306,7 @@ fn respond(driver: anytype, a: A, io: Io, cell: Cell, record: *behavior.Record, 
     const before = try session.restore(a, record.declarations);
     const earlier = std.mem.countScalar(u8, before, 10);
     const body = decl orelse text;
-    var plan = behavior.Plan.init(a, body, prefix.len + before.len);
+    var plan = behavior.Plan.init(a, body, if (active != null) 0 else prefix.len + before.len);
     try plan.did.appendSlice(a, input.did);
     var expr: S = undefined;
     var rendered = Io.Writer.Allocating.init(a);
