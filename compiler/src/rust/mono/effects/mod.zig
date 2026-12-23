@@ -413,8 +413,8 @@ pub fn check(queue: anytype) !void {
                 const instance = queue.ids.get(target).?;
                 try sink.edges.append(a, if (instance.symbol() != null) sink.jobs + instance.id else instance.id);
             }
-        } else if (made.machine != null) {
-            sink.unknown();
+        } else if (made.machine) |machine| {
+            if (!machine.register_only) sink.unknown();
         } else if (made.external != null) {
             sink.bits |= allowed[i];
         } else if (made.bounds) |target| {
