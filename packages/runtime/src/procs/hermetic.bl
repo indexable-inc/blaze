@@ -101,25 +101,12 @@ impl VerifiedExec {
 }
 
 pub(super) fn remaining_for_cx(cx: &Cx) -> Result<Duration, blaze_stop::Stopped> {
-    cx.check()?;
-    let deadline = cx.deadline();
-    if deadline.finite().is_some() {
-        let now = cx.io().now();
-        if deadline.passed(now) {
-            return Err(blaze_stop::Stopped::Deadline { span: cx.name(), at: deadline.get() });
-        }
-        let left = deadline.left(now);
-        if left.is_zero() {
-            return Err(blaze_stop::Stopped::Deadline { span: cx.name(), at: deadline.get() });
-        }
-        Ok(left)
-    } else {
-        Ok(Duration::from_secs(30))
-    }
+    let cap = if cx.deadline().finite().is_some() { Duration::MAX } else { Duration::from_secs(30) };
+    cx.bound().remaining(cap)
 }
 
 /// Reusable, deadline-aware async file-descriptor reader built on `blaze_runtime::fs` (`blaze-core`'s
-/// kernel-probed `Uring`/`Threads` driver + `Cx::wait` / `blaze_core::wait`) rooted at `/`
+/// kernel-probed `Uring`/`Threads` driver + `Io::wait` / `blaze_core::wait`) rooted at `/`
 /// reading `/proc/self/fd/<fd>` so reads target the exact already-opened inode with zero TOCTOU
 /// and zero bespoke blocking syscalls.
 ///
@@ -178,7 +165,8 @@ impl blaze_own::Share for RootReader {}
 
 #[cfg(target_os = "linux")]
 impl RootReader {
-    pub fn new(cx: &Cx) -> Result<Self, Fault> {
+    /// Take a dedicated world granted by the launcher with the host root as its tree.
+    pub fn new(io: crate::io::Io) -> Result<Self, Fault> {
         match crate::rt::try_reserve_reaper_slot() {
             Ok(()) => {}
             Err(crate::rt::ReaperReserveError::BacklogFull) => {
@@ -195,12 +183,6 @@ impl RootReader {
             }
         }
         let mut slot_guard = ReaperSlotGuard(true);
-        let io = match cx.io().beside(crate::rt::RootPath::new("/")) {
-            Some(Ok(io)) => io,
-            Some(Err(_)) | None => {
-                return Err(Fault::Host { call: "blaze_runtime::fs root io (open /)", code: 5 });
-            }
-        };
         let fs = crate::fs::Fs::need(&io)
             .map_err(|_| Fault::Host { call: "blaze_runtime::fs root io (missing fs)", code: 5 })?;
         let root = fs.root().read_only();
@@ -494,9 +476,7 @@ impl VerifiedExec {
 
     /// Streams the sealed snapshot in bounded 64 KiB chunks through `blaze_runtime::fs` into `on_chunk`
     /// (used by tests to verify immutability of the sealed `memfd`).
-    pub fn stream_chunks(&self, cx: &Cx, mut on_chunk: impl FnMut(&[u8])) -> Result<(), VerifiedExecError> {
-        let reader = RootReader::new(cx)
-            .map_err(|_| VerifiedExecError::Os { call: "blaze_runtime::fs root io", errno: blaze_sys::Errno::Io })?;
+    pub fn stream_chunks(&self, reader: &RootReader, cx: &Cx, mut on_chunk: impl FnMut(&[u8])) -> Result<(), VerifiedExecError> {
         let _ = reader
             .stream_fd(cx, self.fd.fd(), "read (sealed memfd)", |chunk| on_chunk(chunk))
             .map_err(|_| VerifiedExecError::Os { call: "read (sealed memfd)", errno: blaze_sys::Errno::Io })?;

@@ -14,7 +14,7 @@ use blaze_sim::{Config, Tape};
 use super::{check, control, path, root, world};
 use blaze_int::Int;
 use crate::{
-    Cx, Plant,
+    Cx, fs::Plant,
     fs::{Content, Dir, FsKind, ReadWrite, Unsynced},
     io::Io,
     net::{Addr, Conn, HostPort, Listener, NetKind},
@@ -130,7 +130,7 @@ fn served(plan: &NetPlan, io: &Io, cx: &Cx, listener: &mut Listener, peer: blaze
     }
 }
 
-fn net_run(plan: &NetPlan, plant: Plant) -> Result<(), String> {
+fn net_run(plan: &NetPlan, plant: crate::net::Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
     let at = Addr::Tcp(HostPort::parse(AT).expect("a test's address"));
@@ -172,7 +172,7 @@ fn a_net_never_passes_its_byte_limit() {
 
 #[test]
 fn the_oracle_catches_a_limit_checked_after_the_send() {
-    control(Plant::BudgetCheckedAfter, net_plan, net_run);
+    control(crate::net::Plant::BudgetCheckedAfter, net_plan, net_run);
 }
 
 const FILES: [&str; 3] = ["a", "b", "sub/c"];

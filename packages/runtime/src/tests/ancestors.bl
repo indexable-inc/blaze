@@ -11,7 +11,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root};
 use crate::{
-    Plant,
+    fs::Plant,
     fs::{AncestorKind, Fs},
     io::{Io, Limits, SimWorld},
 };

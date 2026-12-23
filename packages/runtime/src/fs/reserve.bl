@@ -55,7 +55,7 @@ enum SubmitStop {
 /// settled stop (safe to remove the scratch file) from an unsettled stop (must not race cleanup
 /// against an in-flight effect).
 fn submit_and_settle(io: &Io, cx: &Cx, key: &FileName, effect: Effect) -> Result<Done, SubmitStop> {
-    if matches!(effect, Effect::Sync { .. } | Effect::SyncExisting { .. }) && io.plant() == super::Plant::SyncSkipped {
+    if matches!(effect, Effect::Sync { .. } | Effect::SyncExisting { .. }) && io.control::<super::Plant>() == super::Plant::SyncSkipped {
         return Ok(Done::Synced);
     }
     let began = io.now();
@@ -335,7 +335,7 @@ mod tests {
     use blaze_core::sim::Faults;
     use blaze_sim::{Broke, Config, Tape};
 
-    use crate::Plant;
+    use crate::fs::Plant;
     use crate::fs::{Dir, FsKind, ReadWrite};
     use crate::io::{Io, Limits, SimWorld};
     use crate::mem::{Bytes, TASK_FRAME};

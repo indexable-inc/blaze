@@ -159,12 +159,13 @@ pub(super) fn prepare_with_exec(
 /// host runtime closure into content-addressed keys (AGENTS.md rule 21).
 /// Returns `Ok(true)` when a runtime closure was hashed, or `Ok(false)` on non-ELF files.
 pub fn feed_nix_runtime_closure(
+    io: crate::io::Io,
     cx: &Cx,
     program_path: &str,
     alloc: Alloc<'_>,
     feed: &mut dyn FnMut(&[u8]),
 ) -> Result<bool, Fault> {
-    let reader = super::RootReader::new(cx)?;
+    let reader = super::RootReader::new(io)?;
     feed_nix_runtime_closure_with(&reader, None, cx, program_path, alloc, feed)
 }
 
@@ -198,14 +199,6 @@ pub fn feed_nix_runtime_closure_with(
     // `HermeticClangProbe` always launches the verified binary via anonymous sealed `memfd`
     // (`execveat(..., AT_EMPTY_PATH)`), so model the exact memfd `$ORIGIN` (`"/"`).
     walk_nix_elf_closure(Some(reader), record_io, Some(cx), Some(alloc), None, cstr, &[], None, true, None, false, &mut opt_feed)
-}
-
-fn now_sec_for_cx(cx: Option<&Cx>) -> i64 {
-    let Some(cx) = cx else {
-        return 0;
-    };
-    let secs = cx.io().wall_ns() / 1_000_000_000;
-    i64::try_from(secs).unwrap_or(0)
 }
 
 fn check_nix_cx(cx: Option<&Cx>) -> Result<(), Fault> {
@@ -467,7 +460,10 @@ fn walk_nix_elf_closure(
     const NIX_LD_SO: &CStr = c"/run/current-system/sw/share/nix-ld/lib/ld.so";
 
     check_nix_cx(cx)?;
-    let now_sec = now_sec_for_cx(cx);
+    let now_sec = match reader {
+        Some(reader) => i64::try_from(reader.io_ref()?.wall_ns() / 1_000_000_000).unwrap_or(0),
+        None => 0,
+    };
 
     let opened_prog = match verified_exec_fd {
         Some(_) => None,
