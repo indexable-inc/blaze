@@ -59,3 +59,9 @@ impl<'a, R: Copy, K: Copy + Ord + core::fmt::Debug, V: Copy + Eq, I: Copy, A: Co
         self.edits.insert(key, value).map_err(Refusal::Allocation)
     }
 }
+
+impl<'a,R,K: Ord + Copy,V: Copy,I,A> core::fmt::Debug for Rows<'a,R,K,V,I,A> {
+    fn fmt(self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        out.debug_struct("Rows").field("base", &self.base.len()).field("edits", &self.edits.len()).finish()
+    }
+}

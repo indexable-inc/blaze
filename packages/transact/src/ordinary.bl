@@ -21,6 +21,10 @@ fn transfer(bank: &mut Bank<'_>, from: u64, to: u64, amount: u64) -> Result<(),P
     Ok(())
 }
 
+pure fn total(bank: &Bank<'_>) -> bool {
+    bank.accounts.values().map(u128::from).sum::<u128>() == 10
+}
+
 #[test]
 fn bank() {
     own::testing::with_arena(|arena| {
@@ -30,6 +34,9 @@ fn bank() {
         let mut local = Bank { accounts };
         let world = crate::World::new(arena);
         let mut bank = world.name("bank", local).unwrap();
+        bank.always("total", total).unwrap();
+        assert!(matches!(bank.land(|b| b.accounts.insert(1, 0)), Err(crate::LandError::Broken("total"))));
+        assert_eq!(bank.revision(), 0);
         transfer(&mut local, 1, 2, 3).unwrap();
         bank.land(|b| transfer(mut b, 1, 2, 3)).unwrap();
         assert_eq!(bank.read().accounts.get(1), local.accounts.get(1));
@@ -39,6 +46,8 @@ fn bank() {
         bank.land(|b| transfer(mut b, 1, 2, 6)).unwrap();
         assert!(matches!(bank.commit(move p), Err(crate::LandError::Body(Problem::Funds(1)))));
         assert_eq!(bank.read().accounts.get(1), Some(1));
+        bank.undo(1).unwrap();
+        assert_eq!(bank.read().accounts.get(1), Some(7));
     });
 }
 

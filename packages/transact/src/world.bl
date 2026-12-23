@@ -5,13 +5,14 @@ pub struct World<'a> { arena: own::Arena<'a> }
 pub struct Named<'a,S> {
     identity: &'a &'a str,
     head: S,
-    history: crate::Map<'a,usize,S>,
-    claim: Option<(&'static str, fn(&S) -> bool)>,
+    history: crate::List<'a,S>,
+    claims: crate::List<'a,(&'static str, Predicate<S>)>,
 }
 
 pub struct Preview<'a,S,F,T> {
     identity: &'a &'a str,
     revision: usize,
+    checked: usize,
     before: S,
     after: S,
     body: F,
@@ -22,6 +23,8 @@ pub struct Preview<'a,S,F,T> {
 pub enum LandError<E> {
     Body(E),
     WrongName,
+    Missing(usize),
+    Dependent(usize),
     Broken(&'static str),
     Allocation(own::AllocFailure),
 }
@@ -31,7 +34,7 @@ impl<'a> World<'a> {
 
     pub fn name<S: Copy>(self, label: &'a str, state: S) -> Result<Named<'a,S>,own::AllocFailure> {
         let identity = self.arena.try_put(label).map_err(|e| e.why)?;
-        Ok(Named { identity, head: state, history: crate::Map::new(self.arena), claim: None })
+        Ok(Named { identity, head: state, history: crate::List::new(self.arena), claims: crate::List::new(self.arena) })
     }
 }
 
@@ -43,14 +46,34 @@ impl<'a,S:Copy,F,T> Preview<'a,S,F,T> {
     }
 }
 
-type Predicate<S> = fn(&S) -> bool;
+type Predicate<S> = pure fn(&S) -> bool;
 
 impl<'a,S:Copy> Named<'a,S> {
     pub fn read(self) -> S { self.head }
 
     pub fn always(mut self, claim: &'static str, move holds: Predicate<S>) -> Result<(),LandError<()>> {
         if !holds(&self.head) { return Err(LandError::Broken(claim)); }
-        self.claim = Some((claim, holds));
+        self.claims.push((claim, holds)).map_err(LandError::Allocation)
+    }
+
+    fn check<E>(self, state: S, start: usize) -> Result<(),LandError<E>> {
+        for index in start..self.claims.len() {
+            if let Some((claim, holds)) = self.claims.get(index) {
+                if !holds(&state) { return Err(LandError::Broken(claim)); }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn revision(self) -> usize { self.history.len() }
+
+    /// Every subsequent opaque transaction may have observed the target.
+    pub fn undo(mut self, index: usize) -> Result<(),LandError<()>> {
+        let prior = self.history.get(index).ok_or(LandError::Missing(index))?;
+        if index + 1 != self.revision() { return Err(LandError::Dependent(index + 1)); }
+        self.check(prior, 0)?;
+        self.history.push(self.head).map_err(LandError::Allocation)?;
+        self.head = prior;
         Ok(())
     }
 
@@ -59,10 +82,8 @@ impl<'a,S:Copy> Named<'a,S> {
     {
         let mut after = self.head;
         let output = body(&mut after).map_err(LandError::Body)?;
-        if let Some((claim, holds)) = self.claim {
-            if !holds(&after) { return Err(LandError::Broken(claim)); }
-        }
-        Ok(Preview { identity: self.identity, revision: self.history.len(),
+        self.check(after, 0)?;
+        Ok(Preview { checked: self.claims.len(), identity: self.identity, revision: self.history.len(),
             before: self.head, after, body, output })
     }
 
@@ -71,10 +92,8 @@ impl<'a,S:Copy> Named<'a,S> {
     {
         if !core::ptr::eq(self.identity, p.identity) { return Err(LandError::WrongName); }
         if self.history.len() != p.revision { return self.land(move p.body); }
-        if let Some((claim, holds)) = self.claim {
-            if !holds(&p.after) { return Err(LandError::Broken(claim)); }
-        }
-        self.history.insert(self.history.len(), self.head).map_err(LandError::Allocation)?;
+        self.check(p.after, p.checked)?;
+        self.history.push(self.head).map_err(LandError::Allocation)?;
         self.head = p.after;
         Ok(p.output)
     }
@@ -83,4 +102,11 @@ impl<'a,S:Copy> Named<'a,S> {
         let p = self.preview(move body)?;
         self.commit(move p)
     }
+}
+
+pub fn part<S:Copy,T,E>(state: &mut S, move body: impl FnOnce(&mut S) -> Result<T,E>) -> Result<T,E> {
+    let mut candidate = *state;
+    let value = body(&mut candidate)?;
+    *state = candidate;
+    Ok(value)
 }
