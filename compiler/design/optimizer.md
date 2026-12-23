@@ -27,6 +27,12 @@ follows from. So the rows of [seeing-code](/compiler/design/seeing-code.md) are 
 and only what is `proved` or `assumed` can be in it. `facts.zig` holds them on a walk of the dominator tree and takes back what a
 subtree learned. Every rewrite asks it, and none walks dominators for itself.
 
+**What memory holds is asked at a place.** A value stays the same everywhere, a byte of memory does not. So the only question is
+`memory.at(place).read(object, offset, width)`, where the place is an instruction, and the answer is a value and the store that wrote
+it, or nothing. There is no call without a place, and nobody gets the state at the end of a block to read from. A store that cannot be
+followed makes its whole object unknown from there on, for every pointer into it. `peval` broke both halves of this rule: it
+answered a load from the state after a later store, and through an old pointer into an object it had given up on.
+
 **Rewrites are data.** `rules.zig` stays the only place for a scalar identity: a left side, a right side of any size, a condition
 over facts, a cost. Each is checked on all bytes and all conditions when it is added, and planted wrong ones must be refused.
 
