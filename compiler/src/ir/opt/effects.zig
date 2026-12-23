@@ -169,7 +169,7 @@ pub fn whyOrdered(a: std.mem.Allocator, module: *const ssa.Module, function: ssa
 
 /// Source observations can veto motion. Empty rows never certify a call.
 pub const Observations = struct {
-    rows: []const u9 = &.{},
+    rows: []const u10 = &.{},
     capabilities: []const u16 = &.{},
 };
 

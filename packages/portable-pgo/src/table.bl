@@ -1246,14 +1246,9 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         const TRAILER: usize = 32;
 
         fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], PgoRecordError> {
-            if input.len() < N {
-                return Err(PgoRecordError::TooShort);
-            }
-            let (field, rest) = input.split_at(N);
-            let mut bytes = [0u8; N];
-            bytes.copy_from_slice(field);
+            let (field, rest) = input.split_first_chunk::<N>().ok_or(PgoRecordError::TooShort)?;
             *input = rest;
-            Ok(bytes)
+            Ok(*field)
         }
 
         if bytes.len() < HEADER + TRAILER {

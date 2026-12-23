@@ -14,19 +14,20 @@ instructions or a kind of processor, 92 of assembly and 2,405 orders to inline o
 
 | Safe code loses here | Who must change | What makes it true |
 |---|---|---|
-| Memory is filled with zeros before it is written | language | an `out` slice: it can be written and not read, and the checker knows how far it is full |
+| Initial stores are overwritten before any read | optimizer | remove only stores whose bytes are all overwritten before any observer, including on paths through calls |
+| A producer fills fresh storage or stops early | package | [guard the written prefix](/compiler/design/fresh-storage.md) and publish only initialized values |
 | An index is checked although it cannot be wrong | both | an index belongs to its list, ranges in types, and checks that move out of the loop |
 | Lists with links both ways, graphs, trees with parents | language | links are indexes of a pool that nobody can mix up. No count, no check |
 | A check for overflow keeps a loop from becoming vectors | optimizer | a panic ends the task, so nobody sees which of two came first: check a whole block at its end |
-| Shuffles, masks, carry chains, multiplication without carry, AES | language | each instruction is a safe function with a meaning written in Blaze. The optimizer also finds it from the plain form |
+| Shuffles, masks, carry chains, multiplication without carry, AES | package and optimizer | each instruction is a safe function with a meaning written in Blaze. The optimizer also finds it from the plain form |
 | Vectors as wide as the machine that runs it | both | the width is no number in the source. One body, compiled for each machine, chosen once |
 | Loops that end early: search, parse, compare | both | reading ahead is allowed where it cannot fault, and a text says that some bytes after it may be read |
-| Interpreters and state machines | both | a call in last place never grows the stack, by promise, with the state in registers |
+| Interpreters and state machines | both | [last calls](/compiler/design/lastcall.md) can reuse the frame when no caller storage or cleanup remains live. Keep state in registers where it fits |
 | One buffer grows, one list turns into another | optimizer | the last use hands over its memory |
 | Many small values that end together | both | a block owns them and frees them at once |
 | Hot and cold fields in one row, flags in the spare bits of a pointer | optimizer | nobody sees the layout, so the compiler picks it from the use |
-| Reading while another writes, without a lock | language | the pattern (sequence lock, epochs, one writer) is a sealed type with a proof, and its use is safe |
-| Counts that go up and down for a value that is only lent | optimizer | a lent value is not counted |
+| Reading while another writes, without a lock | package | sealed protocols publish with release and acquire. A sequence lock can copy initialized atomic bytes (relaxed on both sides) and validate before decoding. Discarding a racing plain read cannot make it valid |
+| Counts that go up and down for a value that is only lent | package | a scoped task borrows its input through the join. An owned count may be observable, so never erase it just because the task finishes early |
 | Sums of floats, multiply and add in one step | language | the sum says that its order is free, or how much error is fine |
 | A function that is chosen while it runs | both | compile it for the value that came, see [any function](/compiler/design/call-any-function.md) |
 | Code for secrets has no branch on them | language | `Secret<T>` keeps that down to the last instruction, and the checker looks at the output |
