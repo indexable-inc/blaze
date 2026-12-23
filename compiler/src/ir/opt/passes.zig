@@ -30,6 +30,7 @@ pub const Pass = enum {
     tail_cycles,
     dispatch,
     local_slots,
+    proofs,
     heap_layout,
     // A function that is about to be emitted.
     reductions,
