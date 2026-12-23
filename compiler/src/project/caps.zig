@@ -17,25 +17,30 @@ pub fn parse(text: S) ?Limit {
     const name = text[0..cut];
     if (name.len == 0 or name[0] == '-') return null;
     for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return null;
-    const list = text[cut + 1 ..];
-    var out = Limit{ .package = name, .allowed = 0 };
-    if (std.mem.eql(u8, list, "none")) return out;
+    return .{ .package = name, .allowed = parseList(text[cut + 1 ..]) orelse return null };
+}
+
+pub fn parseList(list: S) ?u16 {
+    if (std.mem.eql(u8, list, "none")) return 0;
+    var allowed: u16 = 0;
     var parts = std.mem.splitScalar(u8, list, ',');
     while (parts.next()) |word| {
         const effect = std.meta.stringToEnum(symbols.Effect, word) orelse return null;
         const flag = bit(effect);
-        if (mask & flag == 0 or out.allowed & flag != 0) return null;
-        out.allowed |= flag;
+        if (mask & flag == 0 or allowed & flag != 0) return null;
+        allowed |= flag;
     }
-    return out;
+    return allowed;
 }
 
 pub const Policy = struct {
     limits: []const Limit,
     plan: *const session.Plan,
+    root: usize,
+    default: ?u16 = null,
 
     pub fn check(policy: Policy, a: std.mem.Allocator, product: *const Product, w: *std.Io.Writer) !bool {
-        if (policy.limits.len == 0) return true;
+        if (policy.limits.len == 0 and policy.default == null) return true;
         if (product.owners.len != product.capabilities.len or product.owners.len == 0) {
             try w.writeAll("missing package capability evidence, refusing to run\n");
             return false;
@@ -45,32 +50,42 @@ pub const Policy = struct {
         defer a.free(used);
         @memset(used, null);
         for (product.owners, product.capabilities) |owner, caps| used[owner.crate] = (used[owner.crate] orelse 0) | caps;
-        for (policy.limits) |limit| {
-            var found = false;
-            for (policy.plan.built, policy.plan.units) |maybe, unit| {
-                const crate = maybe orelse continue;
-                if (!std.mem.eql(u8, unit.package.name, limit.package)) continue;
-                const id = @backingInt(crate.options.id);
-                if (id >= session.most_crates) return error.InvalidCrateOrder;
-                const actual = used[id] orelse continue;
-                found = true;
-                const denied = actual & ~(limit.allowed & mask);
-                if (denied == 0) continue;
-                try w.print("package {s}@{s} exceeds its capability limit:", .{ limit.package, unit.package.version });
-                for (symbols.capabilities) |effect| if (denied & bit(effect) != 0) try w.print(" {s}", .{@tagName(effect)});
-                if (denied & ~mask != 0) try w.writeAll(" unknown");
-                for (product.owners, product.capabilities, 0..) |owner, caps, i| {
-                    if (owner.crate != id or caps & denied == 0) continue;
-                    if (i < product.module.functions.items.len and product.module.functions.items[i].name.len != 0) try w.print(" (reachable from {s})", .{product.module.functions.items[i].name});
-                    break;
-                }
-                try w.writeByte('\n');
-                return false;
+        var named: std.StringArrayHashMapUnmanaged(struct { allowed: u16, found: bool = false }) = .empty;
+        defer named.deinit(a);
+        for (policy.limits) |limit| try named.put(a, limit.package, .{ .allowed = limit.allowed });
+        const root = policy.plan.units[policy.root].package;
+        for (policy.plan.built, policy.plan.units, 0..) |maybe, unit, index| {
+            const crate = maybe orelse continue;
+            const id = @backingInt(crate.options.id);
+            if (id >= session.most_crates) return error.InvalidCrateOrder;
+            // Only linked instances count. A library used by both a script and the program can have host=true.
+            const actual = used[id] orelse continue;
+            const pkg = unit.package;
+            const allowed = if (named.getPtr(pkg.name)) |limit| blk: {
+                limit.found = true;
+                break :blk limit.allowed;
+            } else blk: {
+                // The binary and its sibling library share a manifest. Another version can share their name.
+                if (index == policy.root or (root.dir.len != 0 and std.mem.eql(u8, root.dir, pkg.dir))) continue;
+                break :blk policy.default orelse continue;
+            };
+            const denied = actual & ~(allowed & mask);
+            if (denied == 0) continue;
+            try w.print("package {s}@{s} exceeds its capability limit:", .{ pkg.name, pkg.version });
+            for (symbols.capabilities) |effect| if (denied & bit(effect) != 0) try w.print(" {s}", .{@tagName(effect)});
+            if (denied & ~mask != 0) try w.writeAll(" unknown");
+            for (product.owners, product.capabilities, 0..) |owner, caps, i| {
+                if (owner.crate != id or caps & denied == 0) continue;
+                if (i < product.module.functions.items.len and product.module.functions.items[i].name.len != 0) try w.print(" (reachable from {s})", .{product.module.functions.items[i].name});
+                break;
             }
-            if (!found) {
-                try w.print("no linked functions for package '{s}', check its Cargo package name\n", .{limit.package});
-                return false;
-            }
+            try w.writeByte('\n');
+            return false;
+        }
+        for (named.keys(), named.values()) |name, limit| {
+            if (limit.found) continue;
+            try w.print("no linked functions for package '{s}', check its Cargo package name\n", .{name});
+            return false;
         }
         return true;
     }
@@ -95,7 +110,7 @@ test "pkgs: package limits cover every linked version and reject unknown or miss
     units[1].package = .{ .name = "demo", .version = "2" };
     var built = [_]?*const Crate{ &first, &second };
     const plan = session.Plan{ .units = &units, .built = &built, .needed = &.{}, .ns = &.{}, .instructions = &.{} };
-    const policy = Policy{ .limits = &.{parse("demo=files").?}, .plan = &plan };
+    const policy = Policy{ .limits = &.{parse("demo=files").?}, .plan = &plan, .root = 0 };
     var out: std.Io.Writer.Allocating = .init(t.allocator);
     defer out.deinit();
     var product = Product{ .owners = &.{ .{ .index = 0, .crate = 5 }, .{ .index = 0, .crate = 8 }, .{ .index = 1, .crate = 8 } } };
@@ -109,6 +124,17 @@ test "pkgs: package limits cover every linked version and reject unknown or miss
     product.capabilities = &.{ 0, 0, 1 << 15 };
     try t.expect(!try policy.check(t.allocator, &product, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "unknown") != null);
-    const unmatched = Policy{ .limits = &.{parse("other=none").?}, .plan = &plan };
+    const default = Policy{ .limits = &.{}, .plan = &plan, .root = 0, .default = 0 };
+    try t.expect(!try default.check(t.allocator, &product, &out.writer));
+    // A same-named dependency is still limited. A sibling library from the root manifest is exempt.
+    units[0].package.dir = "root";
+    units[1].package.dir = "other";
+    units[1].host = true;
+    product.capabilities = &.{ bit(.process), bit(.files), 0 };
+    try t.expect(!try default.check(t.allocator, &product, &out.writer));
+    units[1].package = units[0].package;
+    try t.expect(try default.check(t.allocator, &product, &out.writer));
+    try t.expect(!try policy.check(t.allocator, &product, &out.writer));
+    const unmatched = Policy{ .limits = &.{parse("other=none").?}, .plan = &plan, .root = 0 };
     try t.expect(!try unmatched.check(t.allocator, &product, &out.writer));
 }
