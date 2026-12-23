@@ -105,3 +105,45 @@ test "cell clone edits a binding initializer or a row key and asks before change
     try t.expect(key.kind == .sure);
     try t.expectEqualStrings(".name.clone()", key.edits[0].text);
 }
+
+test "cell clone requires proof and edits the move instead of the later use" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const src = "fn f(move x: u8) { let y = move x; x }";
+    const c = try @import("../rust/names/crate.zig").build(a, .{
+        .id = @fromBackingInt(0),
+        .name = "cell",
+        .file = "src/main.rs",
+        .source = src,
+        .edition = .blaze2027,
+        .symbols = symbols,
+        .read = struct {
+            fn read(_: A, _: S) anyerror!S {
+                return error.FileNotFound;
+            }
+        }.read,
+    });
+    const tree = c.ast(@fromBackingInt(0));
+    for (1..tree.len()) |i| {
+        const node: syntax.Index = @fromBackingInt(@as(u32, @intCast(i)));
+        if (tree.tag(node) != .block) continue;
+        const stmts = tree.list(tree.as(.block, node).stmts);
+        const init = unmarked(tree, tree.as(.stmt_let, stmts[0]).init);
+        const later = tree.as(.stmt_expr, stmts[1]).value;
+        const site: check.Site = .{ .crate = &c, .place = .{ .buffer = @fromBackingInt(0), .node = later } };
+        var f: check.Fault = .{ .at = site, .state = .wrong, .reason = "moved", .cause = .{ .flow = .moved } };
+        try t.expectEqual(0, (try propose(a, f, src)).len);
+        f.copy = .{ .origin = .{ .place = .{ .buffer = site.place.buffer, .node = init }, .token = tree.token(init) }, .size = 1 };
+        const fix = (try propose(a, f, src))[0];
+        try t.expect(fix.kind == .sure);
+        try t.expectEqualStrings("x.clone()", fix.edits[0].text);
+        try t.expectEqualStrings("x; x }", src[fix.edits[0].start..]);
+        return;
+    }
+    return error.TestUnexpectedResult;
+}
