@@ -79,6 +79,16 @@ Before applying, compare field order, check the trait bounds and look for
 explicit callers. An impl that releases storage behind a pointer still needs
 to describe the live elements and release the storage.
 
+For a source census including local impls, feed the parser the impl items
+alone. This also works when the rest of a file needs macro expansion. The
+filter assumes the closing brace has the indentation of the impl and skips
+macro templates with a metavariable in the header. Use the totals only.
+Locations refer to the input stream.
+
+```sh
+rg -UP --sort path --no-filename -g '*.bl' '^( *)impl\b(?![^\n]*\$)[^\n]*\bDropWith<[^\n]+\n(?:[^\n]*\n)*?^\1\}' packages | compiler/tools/bin/dev end-impl /dev/stdin
+```
+
 One associated type cannot describe two independent choices of provider for
 the same owner. For example, both `impl Release<Pool> for Buffer` and
 `impl Release<Arena> for Buffer` can exist. Two `impl End for Buffer` would
