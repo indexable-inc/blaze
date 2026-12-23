@@ -5,7 +5,6 @@ extern crate alloc;
 mod describe;
 mod owned;
 pub use describe::sample_list;
-#[macro_use]
 mod wire;
 pub use wire::{Wire, WireError, decode, encode};
 mod event;
