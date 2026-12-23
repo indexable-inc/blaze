@@ -2490,6 +2490,19 @@ test "rust.flow who proves a trait by an impl owes the lifetimes that every trai
 }
 
 // Every code was checked against rustc.
+test "rust.flow a copy has the lifetimes of the impl, and a trait's opaque type those of the header" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,'b>(x:&'static i32,y:&'a i32){let v=Q(x,y); let u=v; let _:&'b i32=u.0;} struct Q<T,U>(T,U); impl<T:C> C for Q<T,T>{}", 1 },
+        .{ "fn f<'a,'b>(x:&'static i32,mut y:&'a i32){let mut z=x; let v=Q::<*mut _,*mut _>(&mut z,&mut y); let u=v; let _:*mut &'a i32=u.1; let _:*mut &'static i32=u.0;} struct Q<T,U>(T,U); impl<T:C> C for Q<T,T>{}", 1 },
+        .{ "fn f<'a>(x:&'static i32,y:&'a i32)->&'a i32{let v=Q(x,y); let u=v; let _w=v; u.0} struct Q<T,U>(T,U); impl<T:C> C for Q<T,T>{}", 0 },
+        .{ "fn f<'a>(x:&'static i32,y:&'a i32)->&'static i32{let v=Q(x,y); let u=v; u.0} struct Q<T,U>(T,U); impl<T:C,U:C> C for Q<T,U>{}", 0 },
+        .{ "fn f<'a,'b,T:for<'r> W<'r>>(){e(<T as W<'a>>::h(),<T as W<'b>>::h())} fn e<X>(_:X,_:X){} trait W<'a:'a>{fn h()->impl S+use<Self>;}", 1 },
+        .{ "fn f<'a,'b,T:for<'r> W<'r>>(){e(<T as W<'a>>::h(),<T as W<'b>>::h())} fn e<X>(_:X,_:X){} trait W<'a>{fn h()->impl S+use<'a,Self>;}", 1 },
+        .{ "fn f<'a,'b,T:W>(){e(T::h::<'a>(),T::h::<'b>())} fn e<X>(_:X,_:X){} trait W{fn h<'a:'a>()->impl S+use<Self>;}", 0 },
+    });
+}
+
+// Every code was checked against rustc.
 test "rust.flow a projection's value hides what its arguments owe" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn g<'a,'b>(){f::<'a,'b>(());} trait N{type X;} impl<T> N for T{type X=();}  fn f<'a,'b>(_:<&'a &'b () as N>::X) where 'a:'a,'b:'b{}", 1 },
@@ -3014,7 +3027,9 @@ fn loweredAs(name: []const u8, edition: @import("../ids.zig").Edition, part: flo
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{names}, &.{names.rows.len}, 1, &rust.mono.above);
     var q = db.worker(a, 0);
     try q.buildIndex();
-    const item = names.children(names.table.root)[0];
+    const item = for (names.children(names.table.root)) |child| {
+        if (q.kind(child) != .macro) break child;
+    } else return error.MissingItem;
     const owner = if (q.kind(item) == .impl or q.kind(item) == .trait) for (names.children(item)) |child| {
         if (q.kind(child) == .assoc_fn) break child;
     } else return error.MissingMethod else item;

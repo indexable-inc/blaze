@@ -504,7 +504,9 @@ pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
     const inferred = !all and c.output != null and set.has(try q.symbol("'_"));
     @memcpy(args[0..original.len], original);
     if (!all) {
-        for (args[0..original.len]) |*arg| {
+        // An impl is chosen by all that the trait's header has, so such a type always names it.
+        const header = if (q.parent(d)) |p| if (q.kind(p) == .trait) (try q.generics(d)).start else 0 else 0;
+        for (args[header..original.len]) |*arg| {
             if (arg.sort != .region) continue;
             if (!(inferred and arg.term() == c.output.?) and !set.has(q.types.field(arg.term(), .re_param, .name))) arg.* = .of(.region, .re_static);
         }
