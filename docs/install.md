@@ -38,16 +38,33 @@ again: it builds only what the edit changed, from the records the last run kept.
   `--security-opt seccomp=unconfined` (`options: --security-opt seccomp=unconfined` for a GitHub
   Actions `container:` job). The error says so when it can tell it runs in a container.
 
-You do not need Rust or rustup. blaze is its own Rust toolchain ([toolchain.md](toolchain.md)):
-`blaze-2026-10-27` today, the nightly of that date (`rustc 1.101.0-nightly (16d1ffac1
-2026-10-26)`), moved to a newer one on blaze's schedule. blaze compiles your code and the
-standard library itself and behaves as that nightly does. It reads that toolchain as records
-under `~/.blaze`, never from rustup's directory, and downloads none of it (`blaze
-toolchain`, which the installer runs, only prints the pinned nightly). blaze builds your project with
-that nightly whatever its `rust-toolchain.toml` says, so a project on a stable release or an
-older nightly builds as it is, and so does code that uses nightly features
-(`#![feature(...)]`). Code the pinned nightly cannot build, such as a feature it removed, fails
-with blaze's error.
+You do not need Rust or rustup. Blaze compiles your code and the standard library itself.
+The native compiler fetches its pinned standard library source and Zig as needed and caches
+them under `~/.blaze`. A project's `rust-toolchain.toml` does not change those pins.
+
+## Nix
+
+From a checkout, build the pinned release with stable Nix and Nixpkgs on your search path.
+
+```sh
+nix-build
+./result/bin/blaze --version
+```
+
+If `<nixpkgs>` is unavailable, use `nix-build -I nixpkgs=/path/to/nixpkgs`.
+To add `pkgs.blaze` to an existing package set, import the overlay.
+
+```nix
+import <nixpkgs> { overlays = [ (import ./overlay.nix) ]; }
+```
+
+You can also use `pkgs.callPackage ./nix/package.nix { }` directly.
+With flakes enabled, `nix run github:indexable-inc/blaze -- --version` uses the same
+package. The flake exports `overlays.default`, `packages.<system>.blaze` and
+`packages.<system>.default`.
+
+All entry points install the published binaries pinned in [nix/release.nix](../nix/release.nix).
+Update the checkout or flake input to change releases.
 
 ## What works today
 

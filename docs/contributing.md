@@ -35,7 +35,8 @@ one level down:
                               historical working reports
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
     licenses/                 NOTICE and the license texts of code blaze includes
-    Cargo.toml, flake.nix     the Rust and Nix workspaces, each with its lock
+    Cargo.toml                the Rust workspace
+    nix/                      release pins and the package for default.nix, overlay.nix and flake.nix
 
 The crates to know first:
 
@@ -180,8 +181,7 @@ one file; everything else reads it or is written from it:
 - Rust reads every pinned fact from `crates/blaze-pins` (constants parsed at compile time from
   `pins/`, [pins/README.md](../pins/README.md)) and `scripts/src/bin/toolchain_pins.rs` writes
   `pins/rust.txt`; no copy of a pinned value is kept anywhere else.
-- The flake (`rust-bin.nightly.<date>`, for the dev shells and the
-  bench nightly alike) and `Cargo.toml`'s `rust-version`.
+- `Cargo.toml`'s `rust-version`.
 
 ### Moving to a newer nightly
 
