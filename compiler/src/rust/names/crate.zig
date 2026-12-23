@@ -1636,8 +1636,8 @@ test "rust.names a .bl crate uses what is unstable without naming a feature" {
         const a = arena.allocator();
         const symbols = try a.create(Symbols);
         try symbols.init(a);
-        const c = try build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = file, .read = Files.read, .edition = .rust2024 });
-        try @import("gates.zig").check(a, c);
+        var c = try build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = file, .read = Files.read, .edition = .rust2024 });
+        try @import("gates.zig").check(a, &c);
         try std.testing.expectEqual(std.mem.endsWith(u8, file, ".rs"), c.faults().len != 0);
         for (c.faults()) |f| try std.testing.expectEqual(defs.Code.feature_gate, f.code);
     }
