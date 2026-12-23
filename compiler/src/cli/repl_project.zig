@@ -10,7 +10,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 pub const capacity = 1 << 20;
 
-const Call = union(enum) { check, build: ?S, @"test": ?S, sig: S };
+const Call = union(enum) { check, packages, build: ?S, @"test": ?S, sig: S };
 pub const Request = struct {
     call: Call,
     chain: S,
@@ -19,7 +19,7 @@ pub const Request = struct {
 
     fn target(self: Request) S {
         return switch (self.call) {
-            .check => "",
+            .check, .packages => "",
             .build, .@"test" => |s| s orelse "",
             .sig => |s| s,
         };
@@ -31,7 +31,7 @@ pub const Request = struct {
 
     fn withInput(self: Request, a: A, input: S, storage: S) !S {
         const arg = switch (self.call) {
-            .check, .sig => self.argument,
+            .check, .packages, .sig => self.argument,
             .build, .@"test" => if (self.argument.len == 0) "None" else try std.mem.concat(a, u8, &.{ "Some(", self.argument, ")" }),
         };
         const finish: S = switch (self.result) {
@@ -55,6 +55,7 @@ pub const Request = struct {
     pub fn run(self: Request, a: A, io: Io, w: *Io.Writer) !struct { status: u8, input: S } {
         var rows: Rows = .{ .a = a };
         const status = switch (self.call) {
+            .packages => return .{ .status = 0, .input = try packages(a, io, self) },
             .check => try commands.checkRows(io, ".", .kept, w, &rows, true),
             .build => |bin| try commands.buildRows(io, .{ .bin = bin, .stays = true }, w, &rows),
             // This process's own stdout is not for test programs: `blaze mcp` reads the session there.
@@ -90,7 +91,7 @@ pub fn parse(a: A, text: S) !?Request {
     if (arg) |s| if (s.len == 0 or s[0] == '-' or std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidProjectArgument;
     const close: usize = if (arg == null) 4 else 5;
     if (tags[close] != .r_paren) return error.InvalidProjectArgument;
-    const call: Call = if (eq(name, "check") and arg == null) .check else if (eq(name, "build")) .{ .build = arg } else if (eq(name, "test")) .{ .@"test" = arg } else if (eq(name, "sig")) .{ .sig = arg orelse return error.ExpectedSignaturePath } else return error.UnsupportedProjectCall;
+    const call: Call = if (eq(name, "check") and arg == null) .check else if (eq(name, "packages") and arg == null) .packages else if (eq(name, "build")) .{ .build = arg } else if (eq(name, "test")) .{ .@"test" = arg } else if (eq(name, "sig")) .{ .sig = arg orelse return error.ExpectedSignaturePath } else return error.UnsupportedProjectCall;
     const starts = lexed.tokens.items(.start);
     var i = close + 1;
     while (tags[i] != .eof) {
@@ -108,12 +109,31 @@ pub fn parse(a: A, text: S) !?Request {
     return .{ .call = call, .argument = if (arg != null) lexed.slice(text, 4) else "", .chain = text[starts[close + 1]..] };
 }
 
-pub fn encode(request: Request, rows: Rows) !S {
-    var bytes = Io.Writer.Allocating.init(rows.a);
-    const w = &bytes.writer;
+fn header(w: *Io.Writer, request: Request) !void {
     try w.writeInt(u32, 0, .little);
     try field(w, @tagName(request.call));
     try field(w, request.target());
+}
+
+fn packages(a: A, io: Io, request: Request) !S {
+    const workspace = @import("../rust/package/workspace.zig");
+    const ws = try workspace.readSelected(a, io, ".", .all);
+    var bytes = Io.Writer.Allocating.init(a);
+    const w = &bytes.writer;
+    try header(w, request);
+    for (ws.roots) |pkg| {
+        if (!workspace.within(ws.dir, pkg.dir)) return error.ProjectCommandFailed;
+        try field(w, pkg.name);
+        try field(w, if (pkg.dir.len == ws.dir.len) "." else pkg.dir[ws.dir.len + 1 ..]);
+        if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
+    }
+    return frame(&bytes);
+}
+
+pub fn encode(request: Request, rows: Rows) !S {
+    var bytes = Io.Writer.Allocating.init(rows.a);
+    const w = &bytes.writer;
+    try header(w, request);
     // Several alternatives, or several errors, can share a stale check.
     try word(w, rows.sources.count());
     for (rows.sources.values()) |source| {
@@ -149,6 +169,10 @@ pub fn encode(request: Request, rows: Rows) !S {
         }
         if (bytes.written().len - 4 > capacity) return error.ProjectAnswerTooLarge;
     }
+    return frame(&bytes);
+}
+
+fn frame(bytes: *Io.Writer.Allocating) S {
     const data = bytes.written();
     std.mem.writeInt(u32, data[0..4], @intCast(data.len - 4), .little);
     return data;
