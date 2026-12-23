@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use test_utils::expect_file;
+use blaze_snapshot::expect_file;
 
 use crate::{Edition, LexedStr, TopEntryPoint};
 

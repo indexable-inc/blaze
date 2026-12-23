@@ -32,7 +32,7 @@ use core::alloc::Allocator;
 use core::hash::BuildHasher;
 
 use blaze_own::{Alloc, Erased, FixedVec, cap};
-use blaze_format::SpanRef;
+use blaze_format_core::SpanRef;
 use blaze_hash::{FixedState, Map, MapOpts};
 
 use crate::{

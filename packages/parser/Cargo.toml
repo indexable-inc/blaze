@@ -26,7 +26,7 @@ blaze-ids.workspace = true
 # Self dev-dep enables `trace` so `blaze test -p parser` exercises the tracing spans too.
 parser.workspace = true
 blaze-core.workspace = true
-test-utils.workspace = true
+blaze-snapshot.workspace = true
 
 blaze-alloc-count.workspace = true
 blaze-hash.workspace = true

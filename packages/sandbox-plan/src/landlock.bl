@@ -1,0 +1,64 @@
+//! Landlock policy for a detected ABI and the rules of a sandbox plan.
+
+use blaze_sys::linux::{AccessFs, AccessNet, RulesetAttr};
+use super::{Access, Fault, Why};
+
+/// The loader and the system libraries: read whole (and the loader run: see `prepare`).
+/// `/lib64` holds x86-64's loader (`/lib64/ld-linux-x86-64.so.2`).
+/// Missing optional system paths are skipped in `prepare` (`Errno::NoEnt` on `Why::System`
+/// rules only); every user root and program path is still strictly required.
+#[cfg(target_arch = "x86_64")]
+pub const SYSTEM: [&str; 4] = ["/usr/lib", "/lib", "/lib64", "/etc/ld.so.cache"];
+#[cfg(not(target_arch = "x86_64"))]
+pub const SYSTEM: [&str; 3] = ["/usr/lib", "/lib", "/etc/ld.so.cache"];
+
+/// The oldest Landlock ABI that confines a child here.
+pub const LEAST_ABI: u32 = 3;
+
+/// `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL` (ABI 6).
+const SCOPES: u64 = 0b11;
+
+/// The rights every ruleset handles: everything of ABI 1, refer (2) and truncate (3).
+fn handled() -> AccessFs {
+    AccessFs::ALL_ABI1.with(AccessFs::REFER).with(AccessFs::TRUNCATE)
+}
+
+/// The rights a rule on a non-folder may carry (the kernel refuses folder rights on a file).
+fn file_rights() -> AccessFs {
+    AccessFs::EXECUTE.with(AccessFs::WRITE_FILE).with(AccessFs::READ_FILE).with(AccessFs::TRUNCATE)
+}
+
+fn rights(access: Access, subtree: bool) -> AccessFs {
+    let rights = match access {
+        Access::Read => AccessFs::READ_FILE.with(AccessFs::READ_DIR).bits(),
+        // A folder of programs is listed too (the file rights drop READ_DIR on one file).
+        Access::Exec => AccessFs::EXECUTE.with(AccessFs::READ_FILE).with(AccessFs::READ_DIR).bits(),
+        // Everything handled but running a file and making devices.
+        Access::Write => handled().bits() & !(AccessFs::EXECUTE.with(AccessFs::MAKE_CHAR).with(AccessFs::MAKE_BLOCK).bits()),
+    };
+    AccessFs::from_bits(if subtree { rights } else { rights & file_rights().bits() })
+}
+
+/// Builds the enforced filesystem, network and scope masks or refuses an older ABI.
+pub fn attributes(abi: u32) -> Result<RulesetAttr, Fault> {
+    if abi < LEAST_ABI {
+        return Err(Fault::LandlockAbi { abi, least: LEAST_ABI });
+    }
+    let attr = RulesetAttr {
+        handled_access_fs: handled().bits(),
+        handled_access_net: if abi >= 4 { AccessNet::BIND_TCP.with(AccessNet::CONNECT_TCP).bits() } else { 0 },
+        scoped: if abi >= 6 { SCOPES } else { 0 },
+    };
+    Ok(attr)
+}
+
+/// Returns the permissions for one rule, restricted to file rights for a leaf.
+pub fn rule_rights(access: Access, subtree: bool, why: Why) -> u64 {
+    // The system set also gets EXECUTE: `execve` opens the ELF interpreter (the dynamic
+    // loader under `/lib` or `/lib64`) for execution, which Landlock checks as EXECUTE.
+    let mut granted = rights(access, subtree).bits();
+    if why == Why::System {
+        granted |= AccessFs::EXECUTE.bits();
+    }
+    granted
+}

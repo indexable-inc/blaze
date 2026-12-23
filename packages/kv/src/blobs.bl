@@ -16,8 +16,8 @@ use blaze_mem::Frame;
 use blaze_own::Vec;
 
 use crate::{Key, Kv, KvError};
+use blaze_stop::Stopped;
 use blaze_runtime::{
-    Stopped,
     cx::Cx,
     fs::{Dir, Durable, ReadOnly, ReadWrite, Rights, Unsynced},
     mem::Bytes,

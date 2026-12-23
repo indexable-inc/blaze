@@ -56,10 +56,12 @@ use core::sync::atomic::{AtomicUsize, Ordering, fence};
 use blaze_own::Vec;
 
 use blaze_flat::Flat;
+use blaze_stop::Stopped;
+use blaze_work_queue::CachePadded;
 use crate::{
-    Plant, Stopped,
+    Plant,
     cx::Cx,
-    sync::{CachePadded, Lock, Signal, SpinWait, wait_ready},
+    sync::{Lock, Signal, SpinWait, wait_ready},
 };
 
 /// What a channel's messages may be: [`Copies`] (flat values, from [`bounded`]) or [`Moves`]

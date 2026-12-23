@@ -1,6 +1,6 @@
 use alloc::{fmt::format, string::String};
 
-use test_utils::expect_text;
+use blaze_snapshot::expect_text;
 
 use super::*;
 
