@@ -197,7 +197,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     if (eq(cmd, "repl")) return repl_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "pkgs")) return pkgs(args, stdout);
     if (eq(cmd, "run")) {
-        if (try @import("cli/call.zig").shell(a, io, args, stderr)) |status| return status;
+        if (try @import("cli/call.zig").shell(a, io, args, stderr, null)) |status| return status;
         const end = beforeArguments(args);
         var o = try commands.RunOptions.parse(a, args[0..end]) orelse return diagnose("usage: " ++ run_usage, .{});
         const name = o.build.dir;
@@ -273,15 +273,23 @@ test "pkgs: run and session call an unmarked function by its parameter types" {
     });
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const call = @import("cli/call.zig");
+    var driver = try commands.Persistent.init(t.io);
+    defer driver.deinit();
+    try driver.loadTestLibrary(dir);
+    driver.enter();
+    defer driver.exit();
     const target = try std.mem.concat(a, u8, &.{ dir, ".total" });
     var err: std.Io.Writer.Allocating = .init(a);
-    try t.expectEqual(@as(?u8, 2), try call.shell(a, t.io, &.{ try std.mem.concat(a, u8, &.{ dir, ".totla" }), "--x", "1" }, &err.writer));
+    errdefer std.debug.print("{s}", .{err.written()});
+    var output: std.Io.Writer.Allocating = .init(a);
+    try t.expectEqual(@as(?u8, 2), try call.shell(a, t.io, &.{ try std.mem.concat(a, u8, &.{ dir, ".totla" }), "--x", "1" }, &err.writer, &output.writer));
     try t.expect(std.mem.find(u8, err.written(), "total") != null);
-    try t.expectEqual(@as(?u8, 1), try call.shell(a, t.io, &.{ target, "--x", "1", "--scale", "0x" }, &err.writer));
+    try t.expectEqual(@as(?u8, 1), try call.shell(a, t.io, &.{ target, "--x", "1", "--scale", "0x" }, &err.writer, &output.writer));
+    try expectCallResult(a, output.written(), "Err", "1");
     const Case = struct { input: Bytes, status: u8, contains: Bytes };
     for ([_]Case{
-        .{ .input = ".total --x 2 --scale 3x", .status = 0, .contains = "Ok(18)" },
-        .{ .input = ".total '{x: 2, y: 7}' 3x", .status = 0, .contains = "Ok(27)" },
+        .{ .input = ".total --x 2 --scale 3x", .status = 0, .contains = "18" },
+        .{ .input = ".total '{x: 2, y: 7}' 3x", .status = 0, .contains = "27" },
         .{ .input = ".total --x 2", .status = 2, .contains = "scale" },
         .{ .input = ".total --x bad --scale 3x", .status = 2, .contains = "u32" },
         .{ .input = ".callback --unknown", .status = 2, .contains = "from code" },
@@ -290,8 +298,22 @@ test "pkgs: run and session call an unmarked function by its parameter types" {
         const result = try @import("cli/cell.zig").evaluate(a, t.io, .{ .options = .{ .build = .{} }, .text = text });
         errdefer std.debug.print("{s}{s}", .{ result.diagnostics_text, result.output });
         try t.expectEqual(case.status, result.status);
-        try t.expect(std.mem.find(u8, if (case.status == 0) result.output else result.diagnostics_text, case.contains) != null);
+        if (case.status == 0)
+            try expectCallResult(a, result.output, "Ok", case.contains)
+        else
+            try t.expect(std.mem.find(u8, result.diagnostics_text, case.contains) != null);
     }
+    try @import("rust/flow/drops/audit.zig").expect(.{ .states = 3 });
+}
+
+fn expectCallResult(a: std.mem.Allocator, output: Bytes, variant: Bytes, number: Bytes) !void {
+    const sample = try @import("project/events.zig").sample(a, output);
+    try std.testing.expect(sample == .Record and sample.Record.variant != null);
+    try std.testing.expectEqualStrings(variant, sample.Record.variant.?);
+    try std.testing.expectEqual(1, sample.Record.fields.len);
+    const value = sample.Record.fields[0].value;
+    try std.testing.expect(value == .Number);
+    try std.testing.expectEqualStrings(number, value.Number);
 }
 
 test "pkgs: run preserves explicit paths, files and remotes" {
