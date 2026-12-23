@@ -281,6 +281,7 @@ pub const Facts = struct {
         if (depth == 0 or id >= f.ops.len or f.tys[id] != .u64) return full;
         const l = f.lhs[id];
         const r = f.rhs[id];
+        if (f.ops[id] == .urem and f.is_const.get(r) and f.values[r] != 0) return f.values[r] - 1;
         return switch (f.ops[id]) {
             .bit_and => if (f.is_const.get(r)) f.values[r] else full,
             .mul => f.upper(l, depth - 1) *| f.upper(r, depth - 1),
@@ -291,6 +292,10 @@ pub const Facts = struct {
             },
             else => full,
         };
+    }
+
+    pub fn below(f: *const Facts, id: Id, limit: u64) bool {
+        return f.upper(id, 3) < limit;
     }
 
     pub fn fitsMask(f: *const Facts, id: Id, mask: u64) bool {

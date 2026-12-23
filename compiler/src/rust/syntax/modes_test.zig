@@ -59,6 +59,23 @@ const Sample = struct {
     }
 };
 
+test "rust.syntax count ranges use the existing pattern type only in 2027" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    for ([_][]const u8{ "0..64", "1..=255", "Slot<0..N>" }) |src| {
+        _ = try fixture.read(.blaze2027, .whole_ty, src, null);
+        for ([_]Edition{ .rust2024, .blaze }) |edition| {
+            _ = try fixture.read(edition, .whole_ty, src, "");
+        }
+    }
+    const s = try fixture.read(.blaze2027, .whole_ty, "1..=255", null);
+    const refined = s.tree.as(.ty_pattern, s.node);
+    try equal(t.Index.none, refined.ty);
+    try equal(t.RangeKind.closed, s.tree.as(.pat_range, refined.pat).kind);
+    _ = try fixture.read(.blaze2027, .whole_ty, "Slot<4>", null);
+}
+
 test "rust.syntax modes parameters and result sources" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
