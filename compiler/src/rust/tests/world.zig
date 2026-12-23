@@ -1084,3 +1084,27 @@ test "rust.world naming parameters edits every call or none" {
     try std.testing.expectEqual(4, (try Run.inEdition(a, src, null, .blaze)).named_edits);
     try std.testing.expectEqual(0, (try Run.inEdition(a, src ++ "fn other(){let f = point;}", null, .blaze)).named_edits);
 }
+
+test "rust.world typed facts retain numeric ranges and a separate reason at each call" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = header ++
+        \\fn add(a: i32, b: i32) -> i32 { a + b }
+        \\fn small(a: u32) -> u32 { a % 8 + 1 }
+        \\fn run(a: i32) -> i32 { add(add(a, 1), 2) }
+    ;
+    const checks = try Run.query(a, src, &.{}, .blaze2027, .{ .kind = .check });
+    try t.expect(std.mem.indexOf(u8, checks.text, "\"gone\"") != null);
+    try t.expect(std.mem.indexOf(u8, checks.text, "\"stays\"") != null);
+    const ranges = try Run.query(a, src, checks.left, .blaze2027, .{ .kind = .range, .definition = "crate::small" });
+    try t.expect(std.mem.indexOf(u8, ranges.text, "\"max\":7") != null);
+    const wanted: world.fact.Request = .{ .definition = "crate::run" };
+    const first = try Run.query(a, src, ranges.left, .blaze2027, wanted);
+    const again = try Run.query(a, src, first.left, .blaze2027, wanted);
+    try t.expectEqualStrings(first.text, again.text);
+    try t.expectEqual(2, std.mem.count(u8, again.text, "\"target\":{"));
+    try t.expectEqual(4, std.mem.count(u8, again.text, "\"argument\":{"));
+    try t.expectEqual(2, std.mem.count(u8, again.text, "\"because\":[{"));
+}
