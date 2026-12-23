@@ -979,7 +979,7 @@ pub fn Solver(comptime Q: type) type {
                     if (flags.has_infer or flags.has_param or flags.has_placeholder) return ambiguous;
                     const value = try @import("constant.zig").value(s.q, p.value, ts) orelse return ambiguous;
                     const k = ts.get(value);
-                    if (k != .ct_int or k.ct_int.ty != .bool) return error.InvalidConstCondition;
+                    if (k != .ct_int or k.ct_int.ty != ty.Term.bool) return error.InvalidConstCondition;
                     const x = k.ct_int;
                     return if (x.w0 == 1 and x.w1 | x.w2 | x.w3 == 0) yes else no(g);
                 },

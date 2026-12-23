@@ -145,6 +145,8 @@ pub const Gap = error{
     GapEffectArguments,
     GapElementPointer,
     GapEmptyVtable,
+    GapEnsuresCaptureLifetime,
+    GapEnsuresNonClosure,
     GapEnum,
     GapEnumRvalue,
     GapErrorExpression,

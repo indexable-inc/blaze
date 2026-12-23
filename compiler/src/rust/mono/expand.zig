@@ -435,8 +435,9 @@ const Unroller = struct {
 };
 
 comptime {
-    // A new column must be copied too, or named here as one that is not.
-    const skipped = .{ "owner", "ty_nodes", "params", "value", "unrolled", "edition", "foreign", "capabilities", "passes", "args", "closures", "opaque_defs", "faults", "fields" };
+    // A new column must be copied too, or named here as one that is not. The conditions of a contract are outside every
+    // loop, and unrolling only adds rows.
+    const skipped = .{ "owner", "ty_nodes", "params", "value", "contracts", "unrolled", "edition", "foreign", "capabilities", "passes", "args", "closures", "opaque_defs", "faults", "fields" };
     @setEvalBranchQuota(20000);
     const known = blk: {
         var names: []const []const u8 = &.{};

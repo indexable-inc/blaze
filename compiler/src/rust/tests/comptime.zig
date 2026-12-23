@@ -294,13 +294,16 @@ test "rust.ext_types a member loop cannot hide an impl that its scope replaces" 
 }
 
 test "rust.ext_comptime where const selects only true instances" {
-    const pre = "#![feature(blaze_comptime)]\n" ++ mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
-        \\struct Key<const B: bool>;
-        \\trait Allowed {}
-        \\const fn allowed<const B: bool>() -> bool { B }
-        \\impl<const B: bool> Allowed for Key<B> where const { allowed::<B>() } {}
-        \\fn require<T: Allowed>() -> i32 { 7 }
-    ;
+    const pre = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        break :blk "#![feature(blaze_comptime)]\n" ++ mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
+            \\struct Key<const B: bool>;
+            \\trait Allowed {}
+            \\const fn allowed<const B: bool>() -> bool { B }
+            \\impl<const B: bool> Allowed for Key<B> where const { allowed::<B>() } {}
+            \\fn require<T: Allowed>() -> i32 { 7 }
+        ;
+    };
     for ([_][]const u8{ "true", "false" }, 0..) |arg, i| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
@@ -317,10 +320,13 @@ test "rust.ext_comptime where const selects only true instances" {
 }
 
 test "rust.contracts disabled checks still type check the conditions in parameter scope" {
-    const pre = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
-        \\#[rustc_builtin_macro(contracts_requires)] pub macro before($t:tt) {}
-        \\#[rustc_builtin_macro(contracts_ensures)] pub macro after($t:tt) {}
-    ;
+    const pre = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        break :blk mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
+            \\#[rustc_builtin_macro(contracts_requires)] pub macro before($t:tt) {}
+            \\#[rustc_builtin_macro(contracts_ensures)] pub macro after($t:tt) {}
+        ;
+    };
     const program =
         \\fn f(x: bool) -> bool { x }
         \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { if f(true) { 7 } else { 0 } }
