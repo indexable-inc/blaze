@@ -162,7 +162,7 @@ pub fn offset(m: *const Interp, base: Value, index: Value, scale: u32) Error!Val
     }
 }
 
-/// The operations on vectors that random programs have.
+/// The operations on vectors that random programs and joined checks have.
 fn packet(op: ssa.VectorOp, l: Value, r: Value) Error!Value {
     switch (op) {
         .vwords => return .{ .packet = .{ try l.bits(), try r.bits() } },
@@ -175,6 +175,8 @@ fn packet(op: ssa.VectorOp, l: Value, r: Value) Error!Value {
         .vword0 => .{ .word = a[0] },
         .vword1 => .{ .word = a[1] },
         .vxor128 => .{ .packet = .{ a[0] ^ b[0], a[1] ^ b[1] } },
+        // The sum of all bytes, which is not cut to a byte.
+        .vsum_u8x16 => .{ .word = @reduce(.Add, @as(@Vector(16, u16), @as(@Vector(16, u8), @bitCast(a)))) },
         .vadd_u8x16 => .{ .packet = @bitCast(@as(@Vector(16, u8), @bitCast(a)) +% @as(@Vector(16, u8), @bitCast(b))) },
         else => error.Unknown,
     };

@@ -148,7 +148,7 @@ pub const OrderQuery = struct {
         if (body.statement_origins.len == statements.len) {
             for (statements, body.statement_origins) |*dest, origin| dest.* = try query.line(root, origin);
         }
-        for (terms, body.blocks) |*dest, block| dest.* = try query.line(root, block.origin);
+        for (terms, body.blocks) |*dest, block| dest.* = if (block.crate == null) try query.line(root, block.origin) else 0;
         // Trace a separate lowering so that store packing and generated
         // code are identical with and without the diagnostic.
         var map: ssa.SsaBuilder.Lines = .{};
@@ -244,6 +244,7 @@ pub const Job = struct {
     pub const Work = struct {
         body: ?*const Body = null,
         frozen_inputs: u32 = 0,
+        exclusive_inputs: u32 = 0,
         returns: []const @import("../code/abi.zig").Returns = &.{},
         assertions: ?*const adapters.Assertions = null,
         failure: ?anyerror = null,
@@ -972,6 +973,17 @@ pub const Queue = struct {
     pub fn frozen(self: *Queue, t: T) !bool {
         if (self.ts.tag(t) == .prim) return true;
         const lang = self.q.lang(.freeze) orelse return if (self.q.lang(.unsafe_cell) == null) true else error.GapFreezeTrait;
+        return self.hasAuto(lang, t);
+    }
+
+    /// Whether a mutable reference to a value of `t` is the only way to it. A value that must not move may hold
+    /// addresses of itself.
+    pub fn movable(self: *Queue, t: T) !bool {
+        if (self.ts.tag(t) == .prim) return true;
+        return self.hasAuto(self.q.lang(.unpin) orelse return false, t);
+    }
+
+    fn hasAuto(self: *Queue, lang: Def, t: T) !bool {
         var table = types.infer.Table.codegen(self.scratch, self.ts);
         defer table.deinit();
         var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
@@ -1302,7 +1314,7 @@ pub const Queue = struct {
     }
 
     /// The body that runs under the name `key`: one made for it, or its owner's, instantiated.
-    fn named(self: *Queue, key: T) anyerror!*const Stored {
+    pub fn named(self: *Queue, key: T) anyerror!*const Stored {
         if (self.madeOf(key)) |cl| return cl.body;
         const f = self.ts.get(key).fn_def;
         return &(try self.graph(try .closed(self, f.def, f.args))).body;
@@ -1551,6 +1563,7 @@ pub const Queue = struct {
         return .{
             .assertions = self.workOf(i).assertions,
             .frozen_inputs = self.workOf(i).frozen_inputs,
+            .exclusive_inputs = self.workOf(i).exclusive_inputs,
             .returns = self.workOf(i).returns,
             .instances = &self.ids,
             .vtables = &self.dispatch.vtables,
@@ -1702,7 +1715,14 @@ pub const Queue = struct {
         for (g.locals[1..][0..@min(g.args, ssa.MAX_PARAMS)], 0..) |arg, index| {
             if (self.ts.tag(arg.ty) != .ref) continue;
             const ref = self.ts.get(arg.ty).ref;
-            if (ref.mutability != .not) continue;
+            if (ref.mutability == .mut) {
+                const alone = self.movable(ref.ty) catch |err| switch (err) {
+                    error.GapFreezeTrait => false,
+                    else => return err,
+                };
+                if (alone) self.workOf(i).exclusive_inputs |= @as(u32, 1) << @intCast(index);
+                continue;
+            }
             const tag = self.ts.tag(ref.ty);
             if (tag != .adt and tag != .tuple) continue;
             const stable = self.frozen(ref.ty) catch |err| switch (err) {

@@ -449,28 +449,14 @@ impl<I: Id, A: Allocator> TableSet<I, A> {
     }
 
     /// The ids in, ascending.
-    pub fn iter(&self) -> impl Iterator<Item = I> + '_ {
-        self.storage.words.iter().enumerate().flat_map(|(at, &word)| {
-            let base = at * 64;
-            Bits(word).map(move |bit| I::from_u32(raw_of(base + bit)))
-        })
-    }
-}
-
-/// The set bits of a word, lowest first.
-struct Bits(u64);
-
-impl Iterator for Bits {
-    type Item = usize;
-
-    #[inline]
-    fn next(&mut self) -> Option<usize> {
-        if self.0 == 0 {
-            return None;
+    pub fn iter(&self) yields I {
+        for (at, &word) in self.storage.words.iter().enumerate() {
+            let mut left = word;
+            while left != 0 {
+                yield I::from_u32(raw_of(at * 64 + blaze_int::idx(left.trailing_zeros())));
+                left &= left - 1;
+            }
         }
-        let bit = self.0.trailing_zeros();
-        self.0 &= self.0 - 1;
-        Some(blaze_int::idx(bit))
     }
 }
 

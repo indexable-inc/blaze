@@ -399,7 +399,7 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
     const output = switch (kind) {
         .fn_, .assoc_fn => blk: {
             const sig = try q.signature(d);
-            if (sig.is_async) return error.GapAsyncProbe;
+            if (sig.suspends()) return error.GapAsyncProbe;
             const terms = types.items(types.get(sig.sig).sig.tys);
             break :blk terms[terms.len - 1].term();
         },
