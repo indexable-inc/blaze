@@ -114,6 +114,10 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
             break :known try stored.has(checkedKey(texts.?[i]));
         });
     }
+    if (also) |extra| if (extra.exact) |out| {
+        if (texts == null) texts = try exact(a, plan, all, place);
+        out.* = texts.?;
+    };
     var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, also != null or for (asked) |root| {
         if (!root.known) break true;
     } else false);

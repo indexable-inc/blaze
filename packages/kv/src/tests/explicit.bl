@@ -1,7 +1,8 @@
 use super::{path, root};
 use crate::{Key, Kv, blobs::{Blobs, BlobsKind}};
 use blaze_runtime::{Cx, io::Io};
-use blaze_entry::{fs::{Dir, Fs, ReadWrite, Unsynced}, test::disk};
+use blaze_file_system::test::disk;
+use blaze_file_system::{Dir, Fs, ReadWrite, Unsynced};
 
 fn data(io: &Io) -> (Cx, Dir<ReadWrite>) using fs: &Fs {
     let cx = root(io);

@@ -49,10 +49,10 @@ use blaze_core::{
 use blaze_own::{String, Vec};
 use blaze_text::Writes as _;
 
+use blaze_process::host::Exit;
 use super::{BUDGET, Outcome, listed};
 use crate::{
     grant::{Given, Kind, LaunchAlloc, Manifest, Param, Problem, Refused, Spec, Started, Want, same},
-    host::Exit,
     spec::{GrantName, Granted, RunSpec, Scope},
 };
 use blaze_runtime::{io::{Io, Limits, SimWorld}, mem::TASK_FRAME, rt::catch_unwind, task::said};
@@ -540,7 +540,7 @@ pub fn spec_of(test: &Test, alloc: LaunchAlloc) -> Result<Spec, SetupError> {
                 let vars = test.setup.env.unwrap_or(&[]);
                 let mut names = Vec::with_capacity_in(vars.len(), alloc);
                 for var in vars {
-                    if crate::env::VarName::new(var.name).is_err() {
+                    if blaze_env::VarName::new(var.name).is_err() {
                         return Err(SetupError::VarName { name: var.name });
                     }
                     names.push(String::from_str_in(var.name, alloc));
@@ -709,16 +709,16 @@ where
 
 /// The test entry's own environment: the process's start block, as `main`'s launcher reads
 /// it, never `std::env`. A test entry hands its errors to no one, so a failure panics naming it.
-fn entry_env() -> crate::env::Env {
+fn entry_env() -> blaze_env::Env {
     match blaze_runtime::rt::process_start(blaze_core::Os::process()) {
-        Ok(block) => crate::env::Env::new(crate::env::Vars::process(block), crate::env::Plant::None),
+        Ok(block) => blaze_env::Env::from_vars(blaze_env::Vars::process(block)),
         Err(why) => panic!("blaze_entry::test: {why}"),
     }
 }
 
 /// What the person running the test gave, the ONE narrowing outside the test's code:
 /// `BLAZE_SIM_SEED` and `BLAZE_SIM_SEEDS` of the test entry's environment ([`entry_env`]).
-fn given_by_the_person(env: &crate::env::Env) -> SeedsGiven {
+fn given_by_the_person(env: &blaze_env::Env) -> SeedsGiven {
     match SeedsGiven::read(var(env, seeds::SEED_VAR), var(env, seeds::SEEDS_VAR)) {
         Ok(given) => given,
         Err(why) => panic!("blaze_entry::test: {why}"),
@@ -744,8 +744,8 @@ where
 }
 
 /// The variable `name` of the test entry's environment; a panic naming it when it cannot be read.
-fn var<'e>(env: &'e crate::env::Env, name: &'static str) -> Option<&'e str> {
-    let Ok(var) = crate::env::VarName::new(name) else {
+fn var<'e>(env: &'e blaze_env::Env, name: &'static str) -> Option<&'e str> {
+    let Ok(var) = blaze_env::VarName::new(name) else {
         panic!("blaze_entry::test: {name} is no variable's name");
     };
     match env.get(&var) {
@@ -902,7 +902,7 @@ where
         Ok(cx) => cx,
         Err(stopped) => could_not(test, &stopped, alloc),
     };
-    let fs = match crate::fs::Fs::need(&io) {
+    let fs = match blaze_file_system::Fs::need(&io) {
         Ok(fs) => fs,
         Err(why) => could_not(test, &why, alloc),
     };
@@ -911,7 +911,7 @@ where
             Ok(path) => path,
             Err(why) => could_not(test, &why, alloc),
         };
-        if let Err(why) = fs.root().publish_synced(&cx, &path, crate::fs::Content::bytes(file.bytes)) {
+        if let Err(why) = fs.root().publish_synced(&cx, &path, blaze_file_system::Content::bytes(file.bytes)) {
             could_not(test, &why, alloc);
         }
     }

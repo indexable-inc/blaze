@@ -12,7 +12,7 @@ use blaze_sim::{Broke, Config, Tape};
 use super::{control_case, path, root, world, write_synced};
 use blaze_stop::Stopped;
 use blaze_runtime::{Plant, mem::TASK_FRAME, task::{TaskError, TaskWhy}};
-use crate::clock::SleepError;
+use blaze_clock::SleepError;
 
 const NAMES: [&str; 6] = ["t0", "t1", "t2", "t3", "t4", "t5"];
 
@@ -57,8 +57,8 @@ enum Ended {
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io)?;
-    let dir = crate::fs::Fs::need(&io)?.open_dir(&cx, &path("data"))?;
+    let clock = blaze_clock::Clock::need(&io)?;
+    let dir = blaze_file_system::Fs::need(&io)?.open_dir(&cx, &path("data"))?;
     write_synced(&cx, &dir, &path("f"), b"bytes")?;
     let mut ended: Vec<(usize, Ended, Ended)> = Vec::new();
     let result = cx.scope_with(|s| {

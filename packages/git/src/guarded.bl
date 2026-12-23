@@ -8,15 +8,23 @@ use core::ops::{Deref, DerefMut};
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
-// Accept any allocator borrow in the teardown callback so the guard stays covariant in `'a`,
-// and hide the higher-ranked function pointer behind a nominal struct.
-type Cleanup<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
+// A concrete callable keeps the allocator lifetime covariant and makes the
+// effects of each container's teardown visible to the sans-IO check.
+struct Release;
 
-pub(crate) struct Guarded<'a, T> {
-    inner: Cleanup<'a, T>,
+impl<'a, T: DropWith<Alloc<'a>>> FnOnce<((T, Alloc<'a>),)> for Release {
+    type Output = ();
+
+    extern "rust-call" fn call_once(self, ((value, alloc),): ((T, Alloc<'a>),)) {
+        value.drop_with(alloc);
+    }
 }
 
-impl<'a, T> Deref for Guarded<'a, T> {
+pub(crate) struct Guarded<'a, T: DropWith<Alloc<'a>>> {
+    inner: LinearGuard<(T, Alloc<'a>), Release>,
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Deref for Guarded<'a, T> {
     type Target = (T, Alloc<'a>);
 
     fn deref(&self) -> &Self::Target {
@@ -24,35 +32,31 @@ impl<'a, T> Deref for Guarded<'a, T> {
     }
 }
 
-impl<'a, T> DerefMut for Guarded<'a, T> {
+impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Guarded<'a, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.inner
     }
 }
 
-impl<T: fmt::Debug> fmt::Debug for Guarded<'_, T> {
+impl<'a, T: fmt::Debug + DropWith<Alloc<'a>>> fmt::Debug for Guarded<'a, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&self.inner.0, f)
     }
 }
 
-impl<T: PartialEq> PartialEq for Guarded<'_, T> {
+impl<'a, T: PartialEq + DropWith<Alloc<'a>>> PartialEq for Guarded<'a, T> {
     fn eq(&self, other: &Self) -> bool {
         self.inner.0 == other.inner.0
     }
 }
 
-impl<T: Eq> Eq for Guarded<'_, T> {}
+impl<'a, T: Eq + DropWith<Alloc<'a>>> Eq for Guarded<'a, T> {}
 
-pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
+pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, T> {
-    fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
-        value.drop_with(alloc);
-    }
-    let cleanup: for<'b> fn((T, Alloc<'b>)) = release::<T>;
-    Guarded { inner: LinearGuard::new((value, alloc), cleanup) }
+    Guarded { inner: LinearGuard::new((value, alloc), Release) }
 }
 
 /// Owned UTF-8 in a Git result. The guard keeps the originating grant for teardown.

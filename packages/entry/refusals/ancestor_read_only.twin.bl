@@ -1,7 +1,7 @@
 // The twin: the same folder above the start folder is read.
 use blaze_path::Path;
 use blaze_runtime::{Cx, mem::Bytes};
-use blaze_entry::fs::Ancestor;
+use blaze_file_system::Ancestor;
 
 pub fn run(cx: &Cx, above: &Ancestor, at: &Path, into: &mut Bytes<'_>) {
     let _ = above.read_all(cx, at, into);
