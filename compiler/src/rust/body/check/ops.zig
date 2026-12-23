@@ -259,7 +259,7 @@ pub fn coerceFrom(c: anytype, e: E, from: T, to: T, fresh_borrow: bool) anyerror
         const terms = c.ts.items(sig.tys);
         if (sig.flags.is_unsafe or sig.flags.variadic or terms.len != 2 or terms[0].term() != a or terms[1].term() != b) return error.InvalidUnionWiden;
         try calls.bounds(c, e, widen, args);
-        try c.adjust(e, .{ .union_widen = widen }, b);
+        try c.adjust(e, .{ .convert = widen }, b);
         return b;
     }
     if (x == .adt and y == .adt and x.adt.def == y.adt.def) {

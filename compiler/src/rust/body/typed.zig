@@ -10,7 +10,7 @@ const Table = @import("../types/infer.zig").Table;
 
 pub const Adjust = struct { kind: Kind, target: ty.Ty };
 pub const Kind = union(enum) {
-    union_widen: Def,
+    convert: Def,
     /// Between `T` and `T via W`, also inside references, arrays, slices and tuples.
     witness,
     never_to_any,
