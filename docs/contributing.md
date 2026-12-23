@@ -35,7 +35,8 @@ one level down:
                               historical working reports
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
     licenses/                 NOTICE and the license texts of code blaze includes
-    Cargo.toml, flake.nix     the Rust and Nix workspaces, each with its lock
+    Cargo.toml                the Rust workspace
+    nix/                      release pins and the package for default.nix, overlay.nix and flake.nix
 
 The crates to know first:
 
@@ -178,8 +179,7 @@ one file; everything else reads it or is written from it:
 - Rust reads every pinned fact from `crates/blaze-pins` (constants parsed at compile time from
   `pins/`, [pins/README.md](../pins/README.md)) and `scripts/src/bin/toolchain_pins.rs` writes
   `pins/rust.txt`; no copy of a pinned value is kept anywhere else.
-- The flake (`rust-bin.nightly.<date>`, for the dev shells and the
-  bench nightly alike) and `Cargo.toml`'s `rust-version`.
+- `Cargo.toml`'s `rust-version`.
 
 ### Moving to a newer nightly
 
@@ -237,7 +237,7 @@ settle, follow the profiling steps in the [compiler skill](../.agents/skills/com
   simulation test (`blaze_sim::check`) whose oracle checks the invariant, with a planted bug it
   catches ([Tests](#tests)). A review does not stand in for it.
 - The gate, on the platform you have. Say which platforms you did not run. Ordinary code PRs run the native
-  compiler's suite on Linux x86-64. Platform changes, pushes to main and manual runs cover
+  compiler's suite on Linux x86-64. Add `ci:windows`, `ci:macos`, `ci:linux-arm64` or `ci:all` to request extra tests. Platform changes, pushes to main and manual runs cover
   [all four systems](harness.md#ci). CI does not run the checks in
   `tools/gate.txt` or the tests of `crates/`, so run those yourself.
 - Build blaze with the stage-0 release installed [above](#rust-analyzer) using

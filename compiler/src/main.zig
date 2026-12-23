@@ -92,7 +92,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     }
     if (eq(cmd, "sig")) return sig_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "world")) {
-        const o = try commands.WorldOptions.parse(a, args) orelse return diagnose("usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests] [--graphs]", .{});
+        const o = try commands.WorldOptions.parse(a, args) orelse return diagnose("usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests] [--graphs [--reached]]", .{});
         return commands.world(io, o, stdout, stderr);
     }
     if (eq(cmd, "build")) {

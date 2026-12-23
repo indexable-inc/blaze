@@ -61,6 +61,26 @@ const Plan = struct {
     array: ?struct { len: ?ty.Const, end: Callee } = null,
 };
 
+pub fn dropMethod(ts: ty.Types, q: anytype, tr: Def) !Def {
+    var method: ?Def = null;
+    for ((try q.trait(tr)).items) |member| {
+        if (q.kind(member) != .assoc_fn) continue;
+        // The trait can also expose a pinned receiver. Glue supplies
+        // a plain mutable reference to the intact value.
+        const sig = try q.signature(member);
+        if (!sig.has_self or sig.is_async) continue;
+        const terms = ts.items(ts.get(sig.sig).sig.tys);
+        if (terms.len != 2 or terms[1].term() != ty.Ty.unit) continue;
+        const receiver = ts.get(terms[0].term());
+        if (receiver != .ref or receiver.ref.mutability != .mut) continue;
+        const target = ts.get(receiver.ref.ty);
+        if (target != .param or target.param.index != 0) continue;
+        if (method != null) return error.GapAmbiguousDestructor;
+        method = member;
+    }
+    return method orelse error.GapMissingDestructor;
+}
+
 const Glue = struct {
     a: A,
     ts: ty.Types,
@@ -81,23 +101,7 @@ const Glue = struct {
         const tr = solver.q.lang(.drop) orelse return error.GapDropLangItem;
         const args = try s.ts.list(&.{.of(.ty, t)});
         if (try solver.selectImpl(tr, args) == null) return null;
-        var method: ?Def = null;
-        for ((try solver.q.trait(tr)).items) |member| {
-            if (solver.q.kind(member) != .assoc_fn) continue;
-            // The trait can also expose a pinned receiver. Glue supplies
-            // a plain mutable reference to the intact value.
-            const sig = try solver.q.signature(member);
-            if (!sig.has_self or sig.is_async) continue;
-            const terms = s.ts.items(s.ts.get(sig.sig).sig.tys);
-            if (terms.len != 2 or terms[1].term() != ty.Ty.unit) continue;
-            const receiver = s.ts.get(terms[0].term());
-            if (receiver != .ref or receiver.ref.mutability != .mut) continue;
-            const target = s.ts.get(receiver.ref.ty);
-            if (target != .param or target.param.index != 0) continue;
-            if (method != null) return error.GapAmbiguousDestructor;
-            method = member;
-        }
-        const id = method orelse return error.GapMissingDestructor;
+        const id = try dropMethod(s.ts, solver.q, tr);
         const inst = try types.select.resolveInstance(solver, id, args);
         if (inst.def == id) {
             const node = solver.q.node(id);

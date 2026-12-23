@@ -38,3 +38,29 @@ Contracts: `ids.zig`, `syntax/tokens.zig`, `syntax/tree.zig`, `types/ty.zig`, `t
 Change a contract in its own commit, with every user ported.
 
 Test bottom-up: a construct alone, then std `core`, then leaf crates by downloads, then the rest.
+
+## Checked bodies
+
+`blaze world DIR --graphs --reached` starts with every body in the requested crate. It follows references into
+the standard library and path and registry dependencies, including calls in closures and promoted constants.
+The `destructor` field names the method called by drop glue for a type with a `Drop` impl. Blaze includes
+it even when a value never needs dropping.
+
+Each line is one JSON object for a body, data type or impl. Only the requested crate uses `crate::`.
+Later dependencies with the same crate name get suffixes starting at `#2` in session order.
+
+A body has a `graph` or a `why` explaining why checking or lowering failed. A generic graph is written once.
+A trait call names the selected method in `runs` and its arguments in `with` when known. For calls through
+parameters, Blaze follows the arguments supplied by concrete callers without changing the generic graph.
+An open parameter or failed trait selection leaves `unresolved: true`. Blaze also reports failed concrete
+selections on stderr once per method. The reader must resolve these calls or report them as unknown.
+A reference marked `declaration: true` has no independent checked body. This includes extern functions,
+intrinsics and constructors. A closure's graph belongs to its enclosing body.
+
+A reader that supplies its own types to an open generic function can need implementations that no caller
+in the crate selects. To include those today, add a caller with those types to the input crate.
+
+Run `zig build test -j2 -Dfilter='rust.world reached bodies'` in `compiler/` to check body identity,
+generic dispatch and repeatability. The library test uses the pinned rust-src tree on the Mac.
+Set `BLAZE_STD` to the unpacked rust-src library as CI does if the pin is absent. The checkout's
+`library/` is a different tree and can fail the source root check.
