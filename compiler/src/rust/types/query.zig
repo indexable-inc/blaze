@@ -171,7 +171,7 @@ pub const Adt = struct {
     /// A struct or union has exactly one.
     variants: []const Variant,
     repr: Repr,
-    flags: packed struct(u8) { fundamental: bool = false, phantom_data: bool = false, owned_box: bool = false, manually_drop: bool = false, unsafe_cell: bool = false, non_exhaustive: bool = false, _: u2 = 0 } = .{},
+    flags: packed struct(u8) { fundamental: bool = false, phantom_data: bool = false, owned_box: bool = false, manually_drop: bool = false, unsafe_cell: bool = false, non_exhaustive: bool = false, unsafe_fields: bool = false, _: u1 = 0 } = .{},
 
     pub const Variant = struct {
         def: Def,

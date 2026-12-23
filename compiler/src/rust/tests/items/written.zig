@@ -42,6 +42,9 @@ test "rust.items a Copy impl needs every field to be Copy" {
         .{ "struct A<'a,T>(&'a T,*mut N); impl<'a,T> Copy for A<'a,T>{}", null },
         .{ "struct A<'a>(&'a mut u8); impl<'a> Copy for A<'a>{}", "E0204" },
         .{ "enum A{X(u8),Y{n:N}} impl Copy for A{}", "E0204" },
+        .{ "struct A{unsafe n:u8} impl Copy for A{}", "E0200" },
+        .{ "struct A{unsafe n:u8} unsafe impl Copy for A{}", null },
+        .{ "struct A{n:u8} unsafe impl Copy for A{}", "E0199" },
         .{ "trait P{type X;} struct A<T:P>(T::X); impl<T:P> Copy for A<T> where T::X:Copy{}", null },
         .{ "trait P{type X;} struct A<T:P>(T::X); impl<T:P> Copy for A<T>{}", "E0204" },
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);

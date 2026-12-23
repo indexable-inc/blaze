@@ -119,6 +119,9 @@ pub fn adt(q: anytype, d: Def) Error!Adt {
         .unsafe_cell => out.flags.unsafe_cell = true,
         else => {},
     };
+    for (out.variants) |v| for (v.fields) |f| {
+        if (q.node(f).field.flags.is_unsafe) out.flags.unsafe_fields = true;
+    };
     var rust_repr = false;
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;

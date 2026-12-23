@@ -204,12 +204,14 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         if (i.items.len != 0) return q.fail(d, "E0749");
         return;
     }
-    if (unsafe_ and !trait.flags.unsafe_) {
+    // To copy an unsafe field is a promise about it.
+    const promises = trait.flags.unsafe_ or (q.langOf(tr.def) == .copy and q.types.tag(i.self) == .adt and (try q.adt(q.types.field(i.self, .adt, .def))).flags.unsafe_fields);
+    if (unsafe_ and !promises) {
         for (q.children(d)) |child| {
             if (hasAttribute(q, child, .may_dangle)) break;
         } else return q.fail(d, "E0199");
     }
-    if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");
+    if (!unsafe_ and promises) return q.fail(d, "E0200");
     const args = if (witness.named(q, d)) try @import("witness.zig").header(q, d, i) else tr.args;
     var projections: methods.MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = args, .members = &members };
     defer projections.seen.deinit(a);
