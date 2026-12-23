@@ -486,7 +486,9 @@ pub const Render = struct {
         if (x.flags.names_hazard) return error.UnprintableConstruct;
         try r.attrs(n, x.attrs);
         try r.vis(x.vis);
-        try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ "is_final", "final" }, .{ "is_const", "const" }, .{ "is_async", "async" }, .{ "is_gen", "gen" }, .{ "is_unsafe", "unsafe" }, .{ "is_safe", "safe" }, .{ "is_extern", "extern" } });
+        var said = x.flags;
+        said.is_gen = said.is_gen and !said.yields;
+        try r.flags(said, &.{ .{ "is_default", "default" }, .{ "is_final", "final" }, .{ "is_const", "const" }, .{ "is_async", "async" }, .{ "is_gen", "gen" }, .{ "is_unsafe", "unsafe" }, .{ "is_safe", "safe" }, .{ "is_extern", "extern" } });
         try r.optWord(x.abi, " ");
         if (x.flags.pure) try r.w("pure ");
         try r.w("fn ");
@@ -497,7 +499,7 @@ pub const Render = struct {
         const visible = x.params.len - hidden;
         try r.list(.{ .start = x.params.start, .len = visible }, ", ");
         try r.w(")");
-        try r.opt(" -> ", x.ret);
+        try r.opt(if (x.flags.yields) " yields " else " -> ", x.ret);
         if (!r.gone(x.ret) and r.count(x.from) != 0) {
             try r.w(" from ");
             try r.list(x.from, ", ");
