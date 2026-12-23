@@ -130,18 +130,6 @@ impl<T: Describe + ?Sized> Describe for Box<T> {
     fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
 }
 
-impl<T: Describe + ?Sized, A: core::alloc::Allocator> Describe for blaze_own::Rc<T, A> {
-    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
-}
-
-impl<T: Describe + ?Sized, A: core::alloc::Allocator> Describe for blaze_own::Box<T, A> {
-    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
-}
-
-impl<T: Describe, A: core::alloc::Allocator> Describe for blaze_own::Vec<T, A> {
-    fn describe(self, ask: Ask) -> Sample { self.as_slice().describe(ask) }
-}
-
 // Keep specialization on one axis at a time. An explicit Describe always wins.
 impl<T: core::marker::PointeeSized> Describe for T {
     default fn describe(self, ask: Ask) -> Sample { opaque(ask, "opaque") }
@@ -233,10 +221,6 @@ impl<T: Describe + ?Sized> Describe for alloc::rc::Rc<T> {
     fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
 }
 
-impl<A: core::alloc::Allocator> Describe for blaze_own::String<A> {
-    fn describe(self, ask: Ask) -> Sample { self.as_str().describe(ask) }
-}
-
 // A busy cell, like a lock or channel with hidden fields, needs no wait.
 impl<T: Describe> Describe for core::cell::RefCell<T> {
     fn describe(self, ask: Ask) -> Sample {
@@ -260,7 +244,7 @@ fn entry<K: Describe, V: Describe>(key: &K, value: &V, ask: Ask) -> Sample {
     Sample::Record { name: "Entry".to_string(), variant: None, fields, private: 0 }
 }
 
-fn entries<'a, K: Describe + 'a, V: Describe + 'a>(
+pub(crate) fn entries<'a, K: Describe + 'a, V: Describe + 'a>(
     ask: Ask, name: &str, len: usize, move mut pairs: impl Iterator<Item = (&'a K, &'a V)>,
 ) -> Sample {
     // Map iterators can seek only forward. Skip once, without describing skipped entries.
@@ -272,47 +256,7 @@ fn entries<'a, K: Describe + 'a, V: Describe + 'a>(
     })
 }
 
-impl<K: Describe, V: Describe, A: core::alloc::Allocator> Describe for blaze_own::BTreeMap<K, V, A> {
-    fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
-    }
-}
-
-impl<K: Describe, V: Describe, S, A: core::alloc::Allocator> Describe for blaze_hash::Map<K, V, S, A> {
-    fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
-    }
-}
-
 impl<K: Describe, V: Describe> Describe for alloc::collections::BTreeMap<K, V> {
-    fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
-    }
-}
-
-impl<T: Describe> Describe for blaze_own::cap::Rc<T> {
-    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
-}
-
-impl<T: Describe> Describe for blaze_own::cap::Box<T> {
-    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
-}
-
-impl<T: Describe> Describe for blaze_own::cap::Vec<T> {
-    fn describe(self, ask: Ask) -> Sample { self.as_slice().describe(ask) }
-}
-
-impl Describe for blaze_own::cap::String {
-    fn describe(self, ask: Ask) -> Sample { self.as_str().describe(ask) }
-}
-
-impl<K: Describe, V: Describe> Describe for blaze_own::cap::BTreeMap<K, V> {
-    fn describe(self, ask: Ask) -> Sample {
-        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
-    }
-}
-
-impl<K: Describe, V: Describe, S> Describe for blaze_hash::cap::Map<K, V, S> {
     fn describe(self, ask: Ask) -> Sample {
         entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
     }
