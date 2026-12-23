@@ -122,12 +122,18 @@ fn buildBlaze(b: *std.Build) void {
 
     // One conversation with the real program.
     const talk = b.createModule(.{ .root_source_file = b.path("tools/mcp/main.zig"), .target = b.graph.host });
-    const talking = b.addRunArtifact(b.addExecutable(.{ .name = "mcp", .root_module = talk }));
-    talking.addArtifactArg(exe);
+    const talker = b.addExecutable(.{ .name = "mcp", .root_module = talk });
+    const talking = b.addRunArtifact(talker);
+    if (b.option([]const u8, "blaze", "The program that test-mcp talks to, in place of building one")) |path| talking.addArg(path) else talking.addArtifactArg(exe);
     _ = talking.addOutputDirectoryArg("asked");
     talking.has_side_effects = true;
     b.step("test-mcp", "Talk to blaze mcp as an agent does").dependOn(&talking.step);
-    check.dependOn(&b.addExecutable(.{ .name = "mcp", .root_module = talk }).step);
+    const greeting = b.addRunArtifact(talker);
+    greeting.addArtifactArg(exe);
+    _ = greeting.addOutputDirectoryArg("greeted");
+    greeting.addArg("few");
+    greeting.has_side_effects = true;
+    check.dependOn(&talker.step);
 
     // What "main works" means: works.yml runs it on main.
     const works = b.createModule(.{ .root_source_file = b.path("tools/works/main.zig"), .target = b.graph.host });
@@ -262,7 +268,7 @@ fn buildBlaze(b: *std.Build) void {
         // CI runs only this step.
         if (correctness and filters.len == 0) {
             binary.step.dependOn(structure);
-            run_step.dependOn(&talking.step);
+            run_step.dependOn(&greeting.step);
             run_step.dependOn(dev_tests);
         }
     }
