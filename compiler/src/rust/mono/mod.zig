@@ -269,7 +269,7 @@ pub const Queue = struct {
         // Each touches `faulty`: their answers depend on every crate or on the lines of the source.
         .unkept = &.{ "assembled", "foreign", "globals", "jobs", "locations", "routines", "sections", "type_names", "unwinding" },
         // `known` decodes what is in `called`.
-        .nothing = &.{ "a", "arena", "asks", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled" },
+        .nothing = &.{ "a", "ahead", "arena", "asks", "c", "compare", "digests", "edges", "evaluating", "known", "open", "opened", "origins", "out", "outside", "pages", "panic", "preparing", "program", "q", "root", "scratch", "shared", "ts", "tupled" },
     };
     comptime {
         keeps.names(Queue);
@@ -341,6 +341,7 @@ pub const Queue = struct {
 
     /// The instances that other programs have too.
     shared: record.Source.All = @splat(null),
+    ahead: ?*const record.Ahead = null,
     /// Makes every shared instance here as well and refuses a difference.
     compare: bool = false,
     /// `Coverage.digests` while `measure` runs.
@@ -1353,8 +1354,8 @@ pub const Queue = struct {
     fn adopt(self: *Queue, i: usize) !bool {
         const job = self.jobs.items[i];
         if (job.made != null) return false;
-        const source = if (self.shared[tys.layerOf(job.key)]) |*s| s else return false;
-        const known = try source.find(self, job.key);
+        const ahead = if (self.ahead) |h| h.made.get(job.key) else null;
+        const known = ahead orelse try (if (self.shared[tys.layerOf(job.key)]) |*s| s else return false).find(self, job.key);
         if (known.result == .private) return false;
         // Records are made at the default limit. Below what a goal needed, or where one hit it, the answer can be another.
         const limit = recursion.of(self.q);
@@ -1443,12 +1444,18 @@ pub const Queue = struct {
                 return if (instance.symbol() != null) null else .{ .number = instance.id };
             },
             // One without code keeps no memory either.
-            .site => |site| if ((self.shared[0] orelse self.shared[1].?).variant.options.code) {
+            .site => |site| if (self.linksCode()) {
                 try self.locations.at(self, site.site, site.called);
                 return .{ .number = (try self.pool.image(self.pool.locations.get(site.site).?).placement()).offset };
             },
         }
         return .{};
+    }
+
+    /// Whether the records that this program links have code.
+    fn linksCode(self: *const Queue) bool {
+        for (self.shared) |s| if (s) |x| return x.variant.options.code;
+        return self.ahead != null;
     }
 
     fn sites(self: *Queue, c: *const record.Code, numbers: []const Linked.Number) ![]const u32 {
@@ -1719,7 +1726,15 @@ pub const Queue = struct {
     pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
         try self.sections.place(self, null);
         var i: usize = 0;
-        while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
+        var ahead = try record.Ahead.init(self, workers);
+        defer self.ahead = null;
+        defer if (ahead) |*h| h.close();
+        self.ahead = if (ahead) |*h| h else null;
+        while (i < self.jobs.items.len) {
+            if (ahead) |*h| try h.make(i);
+            const end = self.jobs.items.len;
+            while (i < end) : (i += 1) try self.prepare(i);
+        }
         var held: []const ssa.DataPointer = &.{};
         if (self.out.archives.len != 0) {
             const Natives = @import("natives.zig").Natives;
