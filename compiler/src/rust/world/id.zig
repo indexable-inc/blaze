@@ -64,7 +64,16 @@ pub const Ids = struct {
         const above = try s.get(home);
         // Fields are parts of an item. Keep their refs distinct from associated items.
         if (c.column(d, .kind) == .field) {
-            const name = try std.fmt.allocPrint(s.a, "{s}::<field {s}>", .{ above, c.text(c.column(d, .name)) });
+            const sym = c.column(d, .name);
+            const label = if (sym != .empty) c.text(sym) else blk: {
+                var index: usize = 0;
+                for (c.children(parent)) |child| {
+                    if (child == d) break :blk try std.fmt.allocPrint(s.a, "{d}", .{index});
+                    if (c.column(child, .kind) == .field) index += 1;
+                }
+                return error.NotAnItem;
+            };
+            const name = try std.fmt.allocPrint(s.a, "{s}::<field {s}>", .{ above, label });
             try s.known.put(s.a, d, name);
             return name;
         }

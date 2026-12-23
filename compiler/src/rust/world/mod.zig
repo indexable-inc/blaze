@@ -155,11 +155,17 @@ pub const World = struct {
                     else => {},
                 };
                 switch (w.uses.meaning(file, token)) {
-                    .nothing, .off => {},
-                    .unknown => if (token < macro and @import("../syntax/tokens.zig").isIdentLike(tag)) try w.unresolved(x, token, .macro, &n, &lost, to),
+                    .off => {},
+                    .nothing => if (tag == .int_lit) try w.unresolved(x, token, .tuple, &n, &lost, to),
+                    .unknown => {
+                        const dot = token > 0 and v.tokens.tags[token - 1] == .dot;
+                        if ((token < macro or (x.kind == .macro and dot)) and
+                            (@import("../syntax/tokens.zig").isIdentLike(tag) or (dot and tag == .int_lit)))
+                            try w.unresolved(x, token, .macro, &n, &lost, to);
+                    },
                     .dead => try w.unresolved(x, token, .off, &n, &lost, to),
                     .several => try w.unresolved(x, token, .several, &n, &lost, to),
-                    .typed => try w.unresolved(x, token, .typed, &n, &lost, to),
+                    .typed => try w.unresolved(x, token, if (token > 0 and v.tokens.tags[token - 1] == .dot) .receiver else .typed, &n, &lost, to),
                     .item => |d| {
                         const at = o.start(x.place.buffer, token);
                         try to.print("{s}[{d},{d},", .{ if (n == 0) "" else ",", at, at + o.spelling(x.place.buffer, token).len });
@@ -191,6 +197,8 @@ pub const World = struct {
         macro,
         several,
         typed,
+        receiver,
+        tuple,
         off,
 
         fn text(why: Lost) S {
@@ -198,6 +206,8 @@ pub const World = struct {
                 .macro => "macro tokens",
                 .several => "several meanings",
                 .typed => "needs types",
+                .receiver => "no checked receiver",
+                .tuple => "tuple element has no declaration",
                 .off => "cfg off",
             };
         }

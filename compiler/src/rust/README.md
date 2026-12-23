@@ -70,3 +70,18 @@ The plans share the standard library. Test dependencies can change feature resol
 so each plan keeps its own verdicts. Use separate commands for graphs.
 Run `zig build test -j3 -Dfilter='rust.world after any edits'` in `compiler/` to compare
 kept records with a fresh run. Set `BLAZE_SEED` and `BLAZE_SECONDS` to vary the sequence.
+
+### World references
+
+Read `refs` by byte span. Element 3 is the target ID or `"unresolved"` followed by a reason.
+A trait method has the trait declaration's ID and a fourth element `"trait method"`.
+A field has an ID like `crate::Point::<field x>` or `crate::Pair::<field 1>`.
+Its enclosing type is the item in `uses`. Plain tuple elements have no declaration.
+A macro spelling with conflicting targets stays unresolved. Inactive spans are in `unread`.
+
+For a census, copy at least 12 packages to separate subdirectories of a sample directory.
+Run `blaze world DIR >DIR/world.jsonl` for each copy, then in `compiler/` run
+`BLAZE_WORLD_SAMPLE=$sample zig build test -j3 -Dfilter='rust.world sample dot accesses'`.
+Count source dot tokens in loaded files once, including macro tokens, with default features.
+The test attributes blocked bodies by reported checker failure. Other includes omitted refs
+without evidence for a more specific cause. Use the same copies and flags for both versions.

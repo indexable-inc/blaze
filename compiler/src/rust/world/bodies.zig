@@ -294,9 +294,12 @@ pub const Bodies = struct {
         for (h.exprs, h.expr_origins, t.resolution, 0..) |*node, at, means, i| switch (node.*) {
             .method => try b.word(at, .method, means),
             .field => |x| {
-                const d = try t.fieldDef(b.ts, b.q, i, x.value) orelse continue;
-                if (d.isMade()) continue;
-                try b.target(at.place.buffer, @backingInt(at.token), d);
+                if (means != .field) continue;
+                const d = try t.fieldDef(b.ts, b.q, i, x.value);
+                if (d) |field| {
+                    if (field.isMade()) continue;
+                    try b.target(at.place.buffer, @backingInt(at.token), field);
+                }
                 const tree = b.o.c.ast(at.place.buffer);
                 if (tree.tag(at.place.node) == .expr_field)
                     try b.meant(at.place.buffer, @backingInt(tree.as(.expr_field, at.place.node).name), d);

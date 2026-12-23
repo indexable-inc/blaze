@@ -726,14 +726,23 @@ const Cause = enum {
     other,
 
     fn reason(s: S) Cause {
-        if (std.mem.eql(u8, s, "macro tokens")) return .macro;
+        if (std.mem.eql(u8, s, "macro tokens") or std.mem.eql(u8, s, "several meanings")) return .macro;
         if (std.mem.eql(u8, s, "cfg off")) return .cfg;
-        if (std.mem.startsWith(u8, s, "body: ")) return .unread;
-        return std.meta.stringToEnum(Cause, s) orelse .other;
+        return .other;
+    }
+
+    // Body-level attribution: one failure can block every projection in a body.
+    fn blocked(why: S) Cause {
+        if (std.mem.eql(u8, why, "AmbiguousCallBound")) return .bound;
+        if (std.mem.eql(u8, why, "UnnormalizedClosureExpectation")) return .closure;
+        if (std.mem.eql(u8, why, "MissingProjectionParent")) return .associated;
+        if (std.mem.eql(u8, why, "AmbiguousDerefTarget") or std.mem.eql(u8, why, "endless_deref")) return .deref;
+        if (std.mem.eql(u8, why, "OpaqueReturnDepth")) return .impl_trait;
+        return .unread;
     }
 };
 
-test "rust.world sample dot names" {
+test "rust.world sample dot accesses" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const path = std.testing.environ.getPosix("BLAZE_WORLD_SAMPLE") orelse return error.SkipZigTest;
     const io = std.testing.io;
@@ -755,6 +764,11 @@ test "rust.world sample dot names" {
         while (lines.next()) |line| try rows.append(a, try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}));
         const header_row = rows.items[0].object;
         const unread = rows.items[rows.items.len - 1].object.get("unread").?.array.items;
+        var blocked: std.StringHashMapUnmanaged(Cause) = .empty;
+        for (unread) |u| {
+            const why = u.object.get("why").?.string;
+            if (std.mem.startsWith(u8, why, "body: ")) try blocked.put(a, u.object.get("id").?.string, Cause.blocked(why[6..]));
+        }
         const symbols = try a.create(rust.names.Symbols);
         try symbols.init(a);
         defer symbols.deinit();
@@ -767,15 +781,14 @@ test "rust.world sample dot names" {
             for (rows.items[1 .. rows.items.len - 1]) |row| {
                 const f = row.object.get("file").?;
                 if (f == .null or !std.mem.eql(u8, f.string, name)) continue;
-                for (unread) |u| {
-                    if (Cause.reason(u.object.get("why").?.string) != .unread or !std.mem.eql(u8, u.object.get("id").?.string, row.object.get("id").?.string)) continue;
+                if (blocked.get(row.object.get("id").?.string)) |cause| {
                     const span = row.object.get("span").?.array.items;
-                    @memset(marks[@intCast(span[0].integer)..@intCast(span[1].integer)], .unread);
+                    @memset(marks[@intCast(span[0].integer)..@intCast(span[1].integer)], cause);
                 }
                 for (row.object.get("refs").?.array.items) |ref| {
                     const x = ref.array.items;
                     const mark = &marks[@intCast(x[0].integer)];
-                    if (!std.mem.eql(u8, x[2].string, "unresolved")) mark.* = .resolved else if (mark.* != .unread) mark.* = Cause.reason(x[3].string);
+                    if (!std.mem.eql(u8, x[2].string, "unresolved")) mark.* = .resolved else if (mark.* == .other) mark.* = Cause.reason(x[3].string);
                 }
             }
             for (unread) |u| {
@@ -792,7 +805,7 @@ test "rust.world sample dot names" {
                 else => {},
             };
             for (tokens.tags, 0..) |tag, i| {
-                if (i == 0 or tokens.tags[i - 1] != .dot or (tag != .ident and tag != .raw_ident)) continue;
+                if (i == 0 or tokens.tags[i - 1] != .dot or (tag != .ident and tag != .raw_ident and tag != .int_lit)) continue;
                 const cause = marks[tokens.starts.?.at(@intCast(i))];
                 const method = tokens.tags[i + 1] == .l_paren or tokens.tags[i + 1] == .colon_colon;
                 counts[@backingInt(if (!parsed[i] and cause == .other) Cause.macro else cause)][@intFromBool(!method)] += 1;
@@ -838,4 +851,21 @@ test "rust.world checked fields and trait methods ignore same-name decoys" {
         const refs = try r.refs(a, owner);
         try std.testing.expect(std.mem.indexOf(u8, refs, "value=crate::A::<field value>") != null);
     }
+}
+
+test "rust.world numbered projections distinguish tuple structs from tuples" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try Records.of(a,
+        \\struct Pair(i32, i32);
+        \\struct Decoy(i32, i32);
+        \\fn named(p: &Pair) -> i32 { p.1 }
+        \\fn plain(p: &(i32, i32)) -> i32 { p.1 }
+    );
+    try std.testing.expect(std.mem.endsWith(u8, try r.refs(a, "crate::named"), "1=crate::Pair::<field 1>"));
+    const refs = (try r.item("crate::plain")).get("refs").?.array.items;
+    const last = refs[refs.len - 1].array.items;
+    try std.testing.expectEqualStrings("unresolved", last[2].string);
+    try std.testing.expectEqualStrings("tuple element has no declaration", last[3].string);
 }

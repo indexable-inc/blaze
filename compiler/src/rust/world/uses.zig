@@ -274,7 +274,8 @@ pub const Uses = struct {
     }
 
     pub fn identifier(u: *const Uses, b: ids.Buffer, token: u32) ?ids.Span {
-        return if (tokens.isIdentLike(u.o.c.view(b).tokens.tags[token])) u.written(b, token) else null;
+        const tag = u.o.c.view(b).tokens.tags[token];
+        return if (tokens.isIdentLike(tag) or tag == .int_lit) u.written(b, token) else null;
     }
 
     /// Where a person wrote the token for the item that has it. Null for what a macro added.
