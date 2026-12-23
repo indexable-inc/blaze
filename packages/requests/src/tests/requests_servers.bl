@@ -13,14 +13,13 @@
 use blaze_h1::{ContentRange, Range, Why};
 use blaze_sim::{Broke, Config, Context, Tape};
 
-use super::{requests::WIRE, root, world};
+use super::requests::WIRE;
+use blaze_runtime::test::{root, world};
 use blaze_url::Url;
 use blaze_runtime::{Cx, Plant};
 use blaze_trust_roots::Roots;
-use crate::{
-    net::{Addr, Conn, HostPort, Listener},
-    requests::{Finished, Http, HttpError, HttpKind, Request, Response, Wire, plant},
-};
+use blaze_net::{Addr, Conn, HostPort, Listener};
+use crate::{Finished, Http, HttpError, HttpKind, Request, Response, Wire, plant};
 
 const AT: &str = "127.0.0.1:8003";
 
@@ -241,7 +240,7 @@ fn exchange(plan: &Plan, cx: &Cx, http: &Http, listener: &mut Listener) -> Resul
 fn run(plan: &Plan) -> Result<(), Broke> {
     let io = world(plan.seed, Plant::None);
     let cx = root(&io);
-    let net = crate::net::Net::need(&io)?;
+    let net = blaze_net::Net::need(&io)?;
     let clock = blaze_clock::Clock::need(&io)?;
     let http = Http::over(&net, &clock, &Roots::none(), SHORT);
     let mut listener = match net.listen(&cx, &Addr::Tcp(HostPort::parse(AT).expect("a test's address"))) {

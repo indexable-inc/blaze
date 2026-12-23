@@ -6,7 +6,7 @@
 //! | provider | how it answers a request |
 //! |---|---|
 //! | [`Http::over`] | runtime's sans-IO HTTP/1.1 core ([`blaze_h1`]) over a connection from that [`Net`]; never reaches further than the `Net` does |
-//! | [`crate::requests::Http::of`] | the host does it; today the simulation's routes ([`SimHttp`]) alone |
+//! | [`crate::Http::of`] | the host does it; today the simulation's routes ([`SimHttp`]) alone |
 //! | [`Http::handler`] | a function you pass: a fake for a test, a cache, a proxy |
 //!
 //! [`Http::only`] narrows whichever it is to one [`Origin`], and never widens.
@@ -27,13 +27,20 @@
 //! ([`HttpKind::NoTls`]): the only TLS in the tree is inside blaze-http's `Client`, over a
 //! rustls configuration, and runtime has no sans-IO TLS core that takes a [`Roots`] yet. The
 //! `Roots` handed in is kept for that day and trusted for nothing until then. A host that is a
-//! name is refused by the `Net` ([`crate::net::NetKind::NoLookup`]) until blaze-core can look
+//! name is refused by the `Net` ([`blaze_net::NetKind::NoLookup`]) until blaze-core can look
 //! one up.
 //!
 //! **Finishing.** A request in flight is an [`Exchange`], linear: [`Http::begin`] sends the
 //! request and [`Exchange::finish`] reads its answer and closes its connection, so neither a
 //! connection nor an answer's error can be dropped unseen. A followed redirect finishes as the
 //! next hop's `Exchange`, already sent. [`Http::request`] is the two together, hop by hop.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![feature(custom_inner_attributes, default_field_values, register_tool)]
+#![register_tool(blaze)]
+extern crate alloc;
 
 use alloc::vec::Vec;
 use core::{fmt, time::Duration};
@@ -58,7 +65,7 @@ use blaze_stop::Stopped;
 use blaze_stop::Unfinished;
 use blaze_clock::Clock;
 use blaze_trust_roots::Roots;
-use crate::{net::{Addr, Conn, Net, NetError, NetKind}, };
+use blaze_net::{Addr, Conn, Net, NetError, NetKind};
 use blaze_runtime::{cx::Cx, io::Io, mem::Bytes, narrow::Allowed};
 
 /// The redirect policy that follows none: a redirect is [`HttpKind::Redirect`] with
@@ -282,7 +289,7 @@ pub struct HttpError {
 
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "blaze_entry::requests {:?} of {}: ", self.op, self.url)?;
+        write!(f, "blaze_requests {:?} of {}: ", self.op, self.url)?;
         match &self.kind {
             HttpKind::NotAllowed => f.write_str("this Http does not reach its origin (it was narrowed)"),
             HttpKind::NoOrigin => f.write_str("it names no host to ask"),
@@ -342,7 +349,7 @@ pub struct SimRoute {
     pub body: Vec<u8>,
 }
 
-/// The simulated host's requests ([`crate::requests::Http::of`]).
+/// The simulated host's requests ([`crate::Http::of`]).
 #[derive(Debug, Default)]
 pub struct SimHttp {
     /// What it answers; a URL with no route is answered 404 with no body.
@@ -372,7 +379,7 @@ enum Provider {
 /// in the allocator its maker handed in.
 type Handled = blaze_own::Arc<Handler, SharedAlloc<'static>>;
 
-/// Making requests: from [`Http::over`], [`crate::requests::Http::of`] or [`Http::handler`].
+/// Making requests: from [`Http::over`], [`crate::Http::of`] or [`Http::handler`].
 #[derive(Clone)]
 pub struct Http {
     provider: Provider,
@@ -498,7 +505,6 @@ fn net_stop(kind: &NetKind) -> Option<&Stopped> {
         | NetKind::OverLimit(_)
         | NetKind::Unending { .. }
         | NetKind::Driver(_)
-        | NetKind::Transport(_)
         | NetKind::Answered(_) => None,
     }
 }
@@ -778,7 +784,7 @@ fn read_answer<'a>(
     into: &mut Bytes<'_>,
     alloc: blaze_own::Alloc<'a>,
 ) -> Result<Answer<'a>, HttpKind> {
-    let cx = cx.span("blaze_entry::requests: an answer's bytes");
+    let cx = cx.span("blaze_requests: an answer's bytes");
     let wire = line.wire;
     let handle = ConnHandle::new(0, core::num::NonZeroU32::MIN);
     let machine = HttpExchangeMachine::for_connected_recv(
@@ -822,11 +828,12 @@ fn map_exchange_error(
     err: blaze_machine::DriveError<HttpExchangeError, NetHttpHandlerError>,
 ) -> HttpKind {
     let map_stopped = |stopped: blaze_machine::Stopped| match cx.bound().check() {
-        Err(runtime_stopped) => HttpKind::Net(crate::net::error(
-            crate::net::NetOp::Recv,
-            conn.peer(),
-            NetKind::Stopped(runtime_stopped),
-        )),
+        Err(runtime_stopped) => HttpKind::Net(NetError {
+            op: blaze_net::NetOp::Recv,
+            // clone: the error owns its peer address.
+            addr: conn.peer().clone(),
+            kind: NetKind::Stopped(runtime_stopped),
+        }),
         Ok(()) => HttpKind::Stopped(match stopped.reason {
             blaze_machine::CancelReason::Cancelled => Stopped::Cancelled { span: cx.name() },
             blaze_machine::CancelReason::Deadline => {
@@ -897,3 +904,6 @@ pub(crate) enum Plant {
     /// `Http::only` hands back the capability it was given.
     HttpOnlyIgnored,
 }
+
+#[cfg(test)]
+mod tests;

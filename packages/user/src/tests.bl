@@ -1,0 +1,19 @@
+use blaze_runtime::{Plant, test::{root, world}};
+use blaze_file_system::test::write_synced;
+
+#[test]
+fn the_user_is_the_hosts() {
+    let io = world(7, Plant::None);
+    let cx = root(&io);
+    let user = crate::User::need(&io).expect("the simulation has a user");
+    assert_eq!((user.name().as_str(), user.uid(), user.gid()), ("sim", 1000, 1000));
+    // The home is a directory, with a directory's authority: a file written through it is
+    // where the host says the home is.
+    let path = |raw: &str| blaze_path::Path::new(raw).expect("a relative path");
+    let home = user.home();
+    write_synced(&cx, &home, &path("notes"), b"mine").expect("a write beneath the home");
+    let fs = blaze_file_system::Fs::need(&io).expect("a file tree");
+    let mut read = cx.bytes();
+    fs.open_dir(&cx, &path("home/sim")).expect("the home").read_all(&cx, &path("notes"), &mut read).expect("a read");
+    assert_eq!(read.as_slice(), b"mine");
+}

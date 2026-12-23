@@ -1,12 +1,19 @@
 //! Driving other applications (packages/runtime/std.md, "The rest of the set",
 //! `Automation`): synthesize input into them, read their UI. Narrowed to one application by
 //! [`Automation::only`], which never widens. A program's own windows are
-//! [`crate::window::Window`].
+//! [`blaze_window::Window`].
 //!
 //! Kept minimal: the type, its narrowing, and one operation (a key pressed in an application).
 //!
 //! **Provider.** The simulation only ([`SimAutomation`]): blaze-core has no
 //! effect for an accessibility or automation interface.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+#![warn(blaze::default_policy)]
+#![feature(custom_inner_attributes, register_tool)]
+#![register_tool(blaze)]
+extern crate alloc;
 
 use core::fmt;
 
@@ -23,13 +30,13 @@ pub struct AutomationError {
 
 impl fmt::Display for AutomationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "blaze_entry::automation press of a key in application {}: {}", self.app, self.kind)
+        write!(f, "blaze_automation press of a key in application {}: {}", self.app, self.kind)
     }
 }
 
 impl core::error::Error for AutomationError {}
 
-/// Other applications: from [`crate::automation::Automation::of`].
+/// Other applications: from [`crate::Automation::of`].
 #[derive(Clone)]
 pub struct Automation {
     io: Io,
@@ -95,3 +102,6 @@ pub struct SimAutomation {
     /// Every key synthesized into an application, in order.
     pub pressed: alloc::vec::Vec<(AppName, KeyEvent)>,
 }
+
+#[cfg(test)]
+mod tests;
