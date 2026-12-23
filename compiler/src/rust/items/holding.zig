@@ -223,6 +223,19 @@ pub const Holding = struct {
             .tuple, .array => if (entry.value_ptr.* != .copy) {
                 try owned.append(a, try h.intern(a, entry.key_ptr.*));
             },
+            // A signature can name what it returns by a projection such as `Self::Buffer`.
+            .alias => if (entry.value_ptr.* != .copy) {
+                var t = entry.key_ptr.*;
+                if ((try solver.normalize(&t)).status != .yes) continue;
+                t = try fold.erase(solver.ts, t);
+                switch (solver.ts.tag(t)) {
+                    .adt, .tuple, .array => {},
+                    else => continue,
+                }
+                const id = try h.intern(a, t);
+                try h.ids.put(a, entry.key_ptr.*, id);
+                try owned.append(a, id);
+            },
             else => {},
         };
         var i = base;

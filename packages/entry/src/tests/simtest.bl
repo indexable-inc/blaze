@@ -22,15 +22,15 @@
 use super::path;
 use blaze_runtime::Cx;
 use crate::{
-    fs::{Content, Dir, FsError, FsKind, ReadWrite, Unsynced},
     grant::{Given, Kind, LaunchAlloc, Manifest, Param, Refused},
     test::{Failed, Fault, Given as SeedsGiven, Planned, Replay, Setup, Test, one_seed, report, simulated},
 };
+use blaze_file_system::{Content, Dir, FsError, FsKind, ReadWrite, Unsynced};
 
 #[test]
 fn the_disk_runner_grants_only_the_filesystem() {
     use blaze_runtime::io::Offers;
-    let (io, _fs) = crate::test::disk(7, Some(0));
+    let (io, _fs) = blaze_file_system::test::disk(7, Some(0));
     assert_eq!(io.offers(), Offers { fs: true, ..Offers::NONE });
 }
 
@@ -250,7 +250,7 @@ fn a_test_that_asks_the_simulation_for_nothing_fails_by_name() {
     };
     assert!(!test.planned.once, "a clock meets late completions: the test is run under seeds");
     let idle = |given: &mut Given<'_>| -> Result<(), Refused> {
-        let _filled = given.checking().check::<crate::clock::Clock>("clock").filled()?;
+        let _filled = given.checking().check::<blaze_clock::Clock>("clock").filled()?;
         Ok(())
     };
     let idle = simulated(&test, SeedsGiven::NOTHING, alloc(), &idle).map_err(|broken| broken.failed);

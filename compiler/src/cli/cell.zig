@@ -141,6 +141,28 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     const accepted = record.take(text);
     for (cell.behaviors) |spec| if (!record.set(spec)) return error.InvalidBehavior;
     const input = accepted orelse behavior.Choice{ .text = text, .did = &.{} };
+    const imports = @import("import.zig");
+    if (cell.snapshot != null) {
+        if (try imports.declaration(a, input.text)) |binding| {
+            if (record.imports.len >= 256) return error.SessionTooLarge;
+            for (record.imports) |old| if (common.eq(old.alias, binding.alias))
+                return commandResult(cell, .{ .status = 2, .diagnostics_text = "Choose a fresh name for this import.\n" });
+            record.imports = try std.mem.concat(a, imports.Binding, &.{ record.imports, &.{binding} });
+            return commandResult(cell, .{ .status = 0, .snapshot = try record.save(a), .diagnostics_text = "" });
+        }
+        var log: Io.Writer.Allocating = .init(a);
+        const deps = imports.dependencies(a, io, input.text, record.imports, &log.writer) catch |failure| {
+            try log.writer.print("Cannot import source ({t}).\n", .{failure});
+            return commandResult(cell, .{ .status = 2, .diagnostics_text = log.written() });
+        };
+        if (deps) |entries| {
+            var isolated = cell;
+            isolated.options = .{ .build = .{}, .restricted = true, .input = "" };
+            var answer = try respond(Native{ .deps = entries }, a, io, isolated, &record, input);
+            answer.snapshot = try record.save(a);
+            return commandResult(cell, answer);
+        }
+    }
     var hint: S = "";
     const shadowed = if (cell.runtime) |runtime| if (runtime.active) |live| live.compiler.hasBinding(input.text) else false else false;
     if (!shadowed and (record.declarations.len == 0 or std.mem.find(u8, input.text, "::") != null)) {

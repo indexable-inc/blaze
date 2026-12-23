@@ -12,7 +12,7 @@ use core::fmt;
 
 use blaze_name::AppName;
 use blaze_runtime::{cx::Cx, hosted::{self, Refused}, io::Io, narrow::Allowed};
-use crate::term::KeyEvent;
+use blaze_output::term::KeyEvent;
 
 /// An automation call that failed: the call (a key pressed), the application and how.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
