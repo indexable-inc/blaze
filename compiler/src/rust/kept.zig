@@ -373,7 +373,7 @@ pub const Kept = struct {
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         const f = &k.reuse.facts;
         add(&h, .{ f.names, positions });
-        for (k.db.crates[f.crates..]) |c| {
+        for (k.db.crates.unkept[f.crates..]) |c| {
             add(&h, .{ c.options.printed, c.sources().len });
             for (c.sources(), 0..) |src, i| {
                 const text = c.texts.getPtr(@fromBackingInt(@as(u32, @intCast(i)))) orelse continue;
@@ -401,7 +401,7 @@ pub const Kept = struct {
             r.fact(d, .shell);
             r.fact(d, .scope);
             r.fact(d, .children);
-            const c = k.db.crates[d.crate];
+            const c = k.db.crates.unkept[d.crate];
             const row = c.row(d);
             if (row.kind == .opaque_type and row.parent != Def.none) r.fact(f.home(row.parent), .body);
             if (row.kind == .fn_ or row.kind == .assoc_fn) {

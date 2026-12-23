@@ -2040,7 +2040,7 @@ pub const Queue = struct {
         timer.lap("mono effects");
         try self.pool.finish(&self.ids);
         if (self.out.kept) |k| {
-            const below = if (self.q.db.base) |b| b.crates.len else 0;
+            const below = if (self.q.db.base) |b| b.crates.unkept.len else 0;
             var callers = self.pool.locations.keyIterator();
             while (callers.next()) |site| if (site.crate >= below) {
                 k.positions.* = true;
