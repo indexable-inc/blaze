@@ -812,7 +812,7 @@ pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
 }
 
 pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
-    return compile(io, given, w, requested, null, &.{});
+    return compile(io, .{ .build = given }, null, w, requested);
 }
 
 /// `blaze run`'s words before `--`: those of a build, and what the program is given.
@@ -955,17 +955,16 @@ fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
 /// Builds one program and runs it. After that the status is the program's own.
 /// Fetched programs receive only explicit user grants and the runtime baseline.
 pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
-    return compile(io, given.build, w, given.build.rows, given, args);
+    return compile(io, given, args, w, null);
 }
 
-pub fn compile(io: Io, options: BuildOptions, w: *Io.Writer, requested: ?*Rows, launch: ?RunOptions, args: []const S) !u8 {
+fn compile(io: Io, given: RunOptions, launch: ?[]const S, w: *Io.Writer, requested: ?*Rows) !u8 {
     var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
     var local: Rows = .{ .a = a, .count_only = true };
-    var o = options;
-    o.rows = requested;
-    if (launch) |given| {
+    var o = given.build;
+    if (launch != null) {
         if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
         try confined.supported();
         if (given.member) |name| {
@@ -976,9 +975,7 @@ pub fn compile(io: Io, options: BuildOptions, w: *Io.Writer, requested: ?*Rows, 
             o.single_package = true;
         }
         if (given.saved) return error.UnresolvedGrants;
-    } else if (requested == null) {
-        o.rows = &local;
-    }
+    } else o.rows = requested orelse &local;
     const isolated = try fetched(a, io, &o, w);
     const lease = try acquire(io);
     // `keep` uses it too.
@@ -986,22 +983,27 @@ pub fn compile(io: Io, options: BuildOptions, w: *Io.Writer, requested: ?*Rows, 
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
     // The program does not wait for this.
     defer if (made.library) |l| done(l, w, o.stays);
-    const given = launch orelse {
+    const args = launch orelse {
         for (made.programs) |file| try w.print("built {s}\n", .{file});
         for (made.modules) |file| try w.print("built {s}\n", .{file});
         try w.flush();
         return made.status;
     };
-    const others = isolated or given.restricted;
     if (made.status != 0) return made.status;
     if (made.programs.len != 1) {
         try w.writeAll("the package has several programs: add --bin NAME\n");
         return 1;
     }
     try w.flush();
+    return runFile(a, io, given, if (made.alone) null else made.dir, isolated, made.programs[0], args);
+}
+
+/// Session images and fetched programs receive only explicit grants.
+pub fn runFile(a: A, io: Io, given: RunOptions, package_dir: ?S, isolated: bool, file: S, args: []const S) !u8 {
+    const others = isolated or given.restricted;
     const started: []const S = if (given.restricted and !isolated) &.{"."} else &.{};
     return confined.run(a, io, .{
-        .package = if (isolated or made.alone) null else made.dir,
+        .package = if (isolated) null else package_dir,
         .isolated = isolated,
         .protected = if (isolated) try std.fs.path.join(a, &.{ try userHome(), ".blaze" }) else null,
         .keep = others,
@@ -1013,7 +1015,7 @@ pub fn compile(io: Io, options: BuildOptions, w: *Io.Writer, requested: ?*Rows, 
         .write = given.write,
         .net = given.net or !others,
         .env = if (others) given.env else null,
-    }, made.programs[0], args);
+    }, file, args);
 }
 
 /// Builds the package's tests and runs them, one program after the other. The status is the first that is not 0.

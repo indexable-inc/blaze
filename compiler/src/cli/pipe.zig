@@ -70,7 +70,14 @@ pub const Pipe = struct {
         var result: commands.Result = .{ .a = b.a };
         const status = try commands.buildRows(io, .{ .dir = dir, .stays = true, .target = target, .result = &result }, &log.writer, &rows);
         if (status != 0) {
-            if (rows.items.items.len == 0) return error.ProjectCommandFailed;
+            if (rows.items.items.len == 0) {
+                const reason = std.mem.trim(u8, log.written(), " \t\r\n");
+                try rows.add(.{
+                    .file = function,
+                    .code = if (status == 2) "incomplete" else "compile",
+                    .message = if (reason.len == 0) "No program was produced" else reason,
+                });
+            }
             return b.diagnostics(rows.items.items);
         }
         const program = result.program orelse return error.ProjectCommandFailed;
@@ -105,18 +112,12 @@ pub const Pipe = struct {
         defer out.close(io);
         const errors = try engine.capture(b.a, io, dir);
         defer errors.close(io);
-        const status = try confined.run(b.a, io, .{
-            .isolated = true,
-            .protected = dir,
-            .package = null,
-            .input = "",
-            .output = out,
-            .errors = errors,
-            .read = grants.read,
-            .write = grants.write,
-            .net = grants.net,
-            .env = grants.env,
-        }, path, &.{});
+        var options = grants;
+        options.input = "";
+        options.input_file = null;
+        options.output = out;
+        options.errors = errors;
+        const status = try commands.runFile(b.a, io, options, null, true, path, &.{});
         try b.output(.Out, try engine.readOutput(b.a, io, out));
         try b.output(.Err, try engine.readOutput(b.a, io, errors));
         if (status != 0) b.ending = .{ .Failed = .{ .ty = "ProcessExit", .message = try std.fmt.allocPrint(b.a, "{d}", .{status}) } };
