@@ -40,6 +40,18 @@ pub const Goal = struct {
         return c.fault(g.at, code, left, right);
     }
 
+    fn missingField(g: Goal, c: anytype, field: Def, result: solver.Result) anyerror {
+        const need = result.failed orelse return error.MemberFacts;
+        if (c.ts.tag(need) != .is_trait) return error.MemberFacts;
+        const parent = c.q.parent(field) orelse return error.MemberFacts;
+        const adt = if (c.q.kind(parent) == .variant) c.q.parent(parent) orelse return error.MemberFacts else parent;
+        return g.fieldFault(c, .{
+            .name = try @import("../changers.zig").fieldName(c.q, adt, field),
+            .goal = need,
+            .ty = c.ts.items(c.ts.get(need).is_trait.args)[0].term(),
+        });
+    }
+
     fn fieldFault(g: Goal, c: anytype, f: @import("../../types/members.zig").Failure) anyerror {
         c.table.loops.culprit = null;
         return c.add(.{ .origin = c.b.expr_origins[@backingInt(g.at)], .code = .unsatisfied_bound, .member = true, .name = f.name, .a = try c.table.resolve(f.goal), .b = try c.table.resolve(f.ty) });
@@ -571,17 +583,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             c.waits.live -= 1;
         },
         .no => {
-            if (comptime @hasField(@TypeOf(c.q.*), "db")) if (result.field) |field| {
-                const need = result.failed orelse return error.MemberFacts;
-                if (c.ts.tag(need) != .is_trait) return error.MemberFacts;
-                const parent = c.q.parent(field) orelse return error.MemberFacts;
-                const adt = if (c.q.kind(parent) == .variant) c.q.parent(parent) orelse return error.MemberFacts else parent;
-                return g.fieldFault(c, .{
-                    .name = try @import("../changers.zig").fieldName(c.q, adt, field),
-                    .goal = need,
-                    .ty = c.ts.items(c.ts.get(need).is_trait.args)[0].term(),
-                });
-            };
+            if (comptime @hasField(@TypeOf(c.q.*), "db")) if (result.field) |field| return g.missingField(c, field, result);
             if (comptime @hasField(@TypeOf(c.q.*), "db")) if (c.ts.tag(g.pred) == .each_field) {
                 const members = @import("../../types/members.zig");
                 const snap = c.table.snapshot();
