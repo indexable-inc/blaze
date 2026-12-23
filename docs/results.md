@@ -14,7 +14,7 @@ into one, so the commits differ from section to section. Where a report names th
 it measured, that commit is given. Where it only says "the head of this branch", the commit
 given is the one that last changed the report, marked "report at". Commits are of the
 development branch (`blaze-collate` and the branches merged into it), not of the published
-tree; `vendor/source.rev` says which development commit a published tree was made from.
+tree; `tools/pins/library.rev` says which development commit a published tree was made from.
 
 Reports are named by file. Those under reports/ are published with this
 tree. BREAKERS.md and the other `harness/*.md` files are in `harness/`. WINDOWS.md,

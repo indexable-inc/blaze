@@ -1,6 +1,6 @@
 //! shelf-pins (main's design, wave 3): the shelf's programs are pinned one by one.
 //!
-//! The pin table ([`blaze_pins::CLANG_JSON`], `pins/clang.json`) pins the whole
+//! The pin table ([`blaze_pins::CLANG_JSON`], `tools/pins/clang.json`) pins the whole
 //! archive by its SHA-256 (`targets`). Beside it, `shelf_programs` holds per host target one row
 //! per program placed on the shelf (`clang-23`, `libclang.dylib` / `libclang.so`, `lld`,
 //! `llvm-ar`, `llvm-nm`): the member's path in the archive (`member`, under the archive's top

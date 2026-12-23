@@ -1,5 +1,5 @@
 //! In-process deterministic Blaze workspace toolchain cutter (mirrors
-//! `scripts-release/src/bin/toolchain_cut.rs` bit-for-bit, with zero `Box::leak`, zero panics,
+//! `scripts/release/src/bin/toolchain_cut.rs` bit-for-bit, with zero `Box::leak`, zero panics,
 //! zero recursion, and zero subprocesses).
 //!
 //! Used by [`super::ensure`] when `~/.blaze/toolchain/<PINNED>` is absent locally and the
@@ -25,11 +25,11 @@ use blaze_toolchain::{ToolchainId, ToolchainView};
 use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Resolution, Resolver, TargetDesc, UnitGraph, UnitKind as GraphKind};
 
 /// Recorded rustc answers path relative to a Blaze repository root.
-pub(super) const ANSWERS_PATH: &str = "pins/answers/rustc.json";
+pub(super) const ANSWERS_PATH: &str = "tools/pins/answers/rustc.json";
 /// Recorded Blaze-own target answers path relative to a Blaze repository root.
-pub(super) const OWN_TARGETS_PATH: &str = "pins/answers/own_targets.json";
+pub(super) const OWN_TARGETS_PATH: &str = "tools/pins/answers/own_targets.json";
 
-/// Canonical release targets matching `scripts-release/src/bin/toolchain_cut.rs`.
+/// Canonical release targets matching `scripts/release/src/bin/toolchain_cut.rs`.
 const CANONICAL_RELEASE_TARGETS: &[&str] = &[
     "aarch64-apple-darwin",
     "aarch64-unknown-linux-gnu",
@@ -143,7 +143,7 @@ struct CrateFacts {
     dir: String,
 }
 
-/// Parsed `pins/answers/rustc.json` and `pins/answers/own_targets.json` loaded once per cut.
+/// Parsed `tools/pins/answers/rustc.json` and `tools/pins/answers/own_targets.json` loaded once per cut.
 struct AnswerDocs<'f> {
     rustc_path: PathBuf,
     rustc: blaze_data::Value<Alloc<'f>>,
@@ -417,7 +417,7 @@ fn read_json<'f>(path: &Path, alloc: Alloc<'f>) -> Result<blaze_data::Value<Allo
         .map_err(|e| CutError::new(format!("{}: {e}", path.display())))
 }
 
-/// Targets recorded in `pins/answers/rustc.json` and `pins/answers/own_targets.json`.
+/// Targets recorded in `tools/pins/answers/rustc.json` and `tools/pins/answers/own_targets.json`.
 fn recorded_targets(answers: &AnswerDocs<'_>) -> Result<Vec<String>, CutError> {
     let mut out = Vec::new();
     for (path, data) in answers.entries() {
@@ -431,7 +431,7 @@ fn recorded_targets(answers: &AnswerDocs<'_>) -> Result<Vec<String>, CutError> {
     Ok(out)
 }
 
-/// A target's cfgs from parsed `pins/answers/rustc.json` and `pins/answers/own_targets.json`.
+/// A target's cfgs from parsed `tools/pins/answers/rustc.json` and `tools/pins/answers/own_targets.json`.
 fn target_desc<'f>(
     answers: &AnswerDocs<'_>,
     triple: &str,

@@ -1,4 +1,4 @@
-//! The open-source projects of ci/ecosystem.json, built and started with the `blaze` on PATH. This runs their code: on a
+//! The open-source projects of tools/ci/ecosystem.json, built and started with the `blaze` on PATH. This runs their code: on a
 //! machine of the continuous integration, or on yours when you ask for it.
 const std = @import("std");
 const r = @import("run.zig");
@@ -6,7 +6,7 @@ const Dev = r.Dev;
 const S = []const u8;
 
 pub const usage =
-    \\dev ecosystem [PROJECT]       build and start the projects of ci/ecosystem.json with the `blaze` on PATH; runs their code
+    \\dev ecosystem [PROJECT]       build and start the projects of tools/ci/ecosystem.json with the `blaze` on PATH; runs their code
     \\  Exit 1 when a "required" project fails. A "climbing" one is only reported.
     \\
 ;
@@ -17,7 +17,7 @@ const Project = struct { name: S, tier: Tier, lang: S, repo: ?S = null, ref: ?S 
 
 pub fn run(d: *Dev, args: []const S) !r.Exit {
     if (args.len > 1) return error.Usage;
-    const file = try d.read(try d.path(&.{ d.root, "ci", "ecosystem.json" }));
+    const file = try d.read(try d.path(&.{ d.root, "tools", "ci", "ecosystem.json" }));
     const all = (try std.json.parseFromSliceLeaky(struct { projects: []const Project }, d.a, file, .{ .ignore_unknown_fields = true })).projects;
     const work = try d.scratch();
     defer d.discard(work);
@@ -40,7 +40,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         try table.writer.print("| {s} | {t} | {s} | {d} |\n", .{ project.name, project.tier, result orelse "passed", seconds });
     }
     if (ran == 0) {
-        try d.note("ecosystem: no such project in ci/ecosystem.json\n", .{});
+        try d.note("ecosystem: no such project in tools/ci/ecosystem.json\n", .{});
         return .usage;
     }
     if (d.env.get("GITHUB_STEP_SUMMARY")) |summary| if (summary.len > 0) try d.write(summary, table.written());

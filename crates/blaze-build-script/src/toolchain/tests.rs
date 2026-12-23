@@ -421,7 +421,7 @@ fn nix_dynamic_linker_and_rpath_flags_parse_raw_ld_and_wl_forms() {
     assert!(rpaths("-rpath relative/lib -Wl,-rpath,/ -L/nix/store/a/lib").is_empty());
 }
 
-/// `pins/clang.json` defines `cross_sysroots` schema rows for all 5 targets, and `Sysroot::Pinned`
+/// `tools/pins/clang.json` defines `cross_sysroots` schema rows for all 5 targets, and `Sysroot::Pinned`
 /// resolves `BLAZE_SYSROOT_<TRIPLE>` before `~/.blaze/sysroots/<triple>`, verifies SHA-256 once
 /// (Rule 74), and refuses missing/mismatched sysroots loudly with actionable messages (Rule 3).
 #[test]
@@ -436,7 +436,7 @@ fn pinned_sysroot_resolves_verifies_sha256_and_refuses_missing_loudly() {
         ("x86_64-pc-windows-msvc", "BLAZE_SYSROOT_X86_64_PC_WINDOWS_MSVC", ".blaze/sysroots/x86_64-pc-windows-msvc", "coff-pe32+"),
     ];
     for (triple, expected_env, expected_rel, expected_fmt) in targets {
-        let row = cross_sysroot_pin(PIN, triple).required("cross_sysroots row in pins/clang.json");
+        let row = cross_sysroot_pin(PIN, triple).required("cross_sysroots row in tools/pins/clang.json");
         assert_eq!(row.target, triple);
         assert_eq!(row.env_var, expected_env);
         assert_eq!(row.rel_dir, expected_rel);

@@ -158,7 +158,7 @@ Superseded refinement serialization notes.
     ];
 
     let know = FileSnapshot {
-        path: "agents/know.md",
+        path: ".agents/know.md",
         bytes: br#"# Repository facts
     ## Template
 
@@ -399,7 +399,7 @@ fn token_budget_truncation_and_blaze_tab_round_trip() {
     );
     let map_tab = ok(render_value(&map_val, OutputFormat::Tab, a));
     let map_json = ok(render_value(&map_val, OutputFormat::Json, a));
-    assert!(map_tab.as_str().contains("agents/LIVE_REALITY.md"));
+    assert!(map_tab.as_str().contains(".agents/LIVE_REALITY.md"));
     assert!(map_tab.as_str().contains("facts"));
     // `blaze-tab` must be strictly more compact than JSON!
     assert!(
@@ -449,7 +449,7 @@ fn incremental_blake3_reuse_and_cbor_round_trip() {
     assert_eq!(loaded_plan.phase.as_ref().map(Text::as_str), Some("partial"));
     assert_eq!(loaded_plan.unbuilt_count, 2);
     let fact = some(loaded.notes.as_slice().first());
-    assert_eq!(fact.ptr(a).as_str(), "agents/know.md#L4-L8");
+    assert_eq!(fact.ptr(a).as_str(), ".agents/know.md#L4-L8");
     let cbor2 = loaded.to_cbor();
     assert_eq!(cbor1.as_slice(), cbor2.as_slice(), "CBOR encoding must be bit-for-bit deterministic");
 
@@ -507,7 +507,7 @@ fn know_facts_surface_in_area_and_query_within_budget() {
 
     let area = ok(area_report(&index, "blaze-ty", a));
     assert_eq!(area.kb.len(), 2);
-    for ptr in ["agents/know.md#L4-L8", "agents/know.md#L10-L13"] {
+    for ptr in [".agents/know.md#L4-L8", ".agents/know.md#L10-L13"] {
         assert!(area.kb.as_slice().iter().any(|n| n.ptr.as_str() == ptr));
     }
     assert!(area.kb.len() <= AREA_KB_MAX_ENTRIES);
@@ -530,13 +530,13 @@ fn know_facts_surface_in_area_and_query_within_budget() {
     let res = ok(search(&index, &QueryOpts::new("blaze-ty CBOR refinement", 2000), a));
     assert!(res.used_tokens <= res.budget_tokens);
     let hit = some(res.hits.as_slice().iter().find(|h| h.kind == NodeKind::Fact));
-    assert!(hit.ptr.as_str().starts_with("agents/know.md#L"));
+    assert!(hit.ptr.as_str().starts_with(".agents/know.md#L"));
 
     let detail = ok(search(&index, &QueryOpts::new("CanonicalWireOrder", 2000), a));
-    assert!(detail.hits.as_slice().iter().any(|h| h.ptr.as_str() == "agents/know.md#L4-L8"));
+    assert!(detail.hits.as_slice().iter().any(|h| h.ptr.as_str() == ".agents/know.md#L4-L8"));
 
     let data_area = ok(area_report(&index, "blaze-data", a));
-    assert!(data_area.kb.as_slice().iter().any(|n| n.ptr.as_str() == "agents/know.md#L4-L8"));
+    assert!(data_area.kb.as_slice().iter().any(|n| n.ptr.as_str() == ".agents/know.md#L4-L8"));
 }
 
 #[test]

@@ -582,7 +582,7 @@ fn build(a: Allocator, f: *const F, k: Kernel) !F {
 // A checked map needs at least entry, header, check, failure, body and exit.
 // Skip local arrays: Packet only handles addresses based on parameters.
 pub fn mayMapElements(f: *const F) bool {
-    if (f.phi_incomings.items.len != 2 or f.insts.len > @typeInfo(Values).array.len or f.blocks.items.len < 6) return false;
+    if ((f.phi_incomings.items.len != 2 and f.phi_incomings.items.len != 4) or f.insts.len > @typeInfo(Values).array.len or f.blocks.items.len < 6) return false;
     const ops = f.insts.items(.op);
     if (std.mem.findScalar(ssa.Op, ops, .stack_alloc) != null) return false;
     inline for (.{ .{ ssa.Op.load8, ssa.Op.store8 }, .{ ssa.Op.load32, ssa.Op.store32 }, .{ ssa.Op.load64, ssa.Op.store64 } }) |pair| {
@@ -631,6 +631,7 @@ pub fn elementMap(a: Allocator, f: *F) !bool {
         _ = try cfg.simplifyCfg(a, f);
         try cfg.joinAdjacent(a, f);
     }
+    _ = try @import("fusion.zig").run(a, f);
     const k = matchLoop(f) orelse return false;
     if (k.acc != none) return false;
     for (k.body.inst_start + 1..k.body.inst_end - 1) |id| {
