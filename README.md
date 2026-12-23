@@ -160,7 +160,7 @@ See [Ownership in Blaze 2027](packages/site-web/guides/ownership.md) for the Rus
 | **Codegen & Optimizer** | Custom LLVM-free SSA optimizer & native codegen (`aarch64`, `x86-64`) | Custom LLVM-free SSA IR, optimizer & LTO (`aarch64`, `x86-64`); per-crate LLVM fallback | Custom LLVM-free SSA IR, optimizer & LTO (`aarch64`, `x86-64`, `wasm32`); per-crate LLVM fallback |
 | **Execution & Linking** | Writes signed Mach-O and ELF executables itself, with no external linker | Mach-O / ELF `.o` objects linked via `rustc`'s linker | Mach-O / ELF / COFF / Wasm `.o` objects linked via `rustc`'s linker |
 | **Caching & Granularity** | Content-addressed **per-item** store shared across checkouts; repeats only affected checks | Content-addressed **per-crate** store (APFS clones on macOS) + whole-build replay on clean git trees | Content-addressed **per-crate** store (CoW clones on APFS / reflink / ReFS) across checkouts |
-| **Targets & Scope** | macOS arm64, Linux arm64 and x86-64 (glibc); optional `bstd` & Rust extensions | macOS & Linux (`aarch64`, `x86-64`, glibc & musl) | macOS, Linux (glibc & musl), Apple mobile, Android, `wasm32`, experimental Windows x64; built-in Cargo workflow tools |
+| **Targets & Scope** | macOS arm64, Linux arm64 and x86-64 (glibc); optional `runtime` & Rust extensions | macOS & Linux (`aarch64`, `x86-64`, glibc & musl) | macOS, Linux (glibc & musl), Apple mobile, Android, `wasm32`, experimental Windows x64; built-in Cargo workflow tools |
 
 </details>
 

@@ -567,6 +567,7 @@ impl DropWith<Alloc<'_>> for DurableFile {
 }
 
 impl Drop for InMemoryDirectFs<'_> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.live, Vec::new()).drop_with_alloc_elems(self.alloc);
         replace_linear(&mut self.durable, Vec::new()).drop_with_alloc_elems(self.alloc);

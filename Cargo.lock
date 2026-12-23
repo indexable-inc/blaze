@@ -134,16 +134,21 @@ name = "bgit"
 version = "0.0.0"
 dependencies = [
  "blaze-base64",
+ "blaze-cli",
+ "blaze-cli-output",
  "blaze-core",
  "blaze-deflate",
  "blaze-git",
  "blaze-git-fetch",
  "blaze-h2",
  "blaze-hash",
+ "blaze-int",
  "blaze-machine",
  "blaze-own",
+ "blaze-runtime",
+ "blaze-safety",
+ "blaze-secret",
  "blaze-sha1",
- "blaze-std",
  "blaze-sys",
  "blaze-tls",
 ]
@@ -201,6 +206,18 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.1",
+]
+
+[[package]]
+name = "blaze-actors"
+version = "0.0.0"
+dependencies = [
+ "blaze-core",
+ "blaze-int",
+ "blaze-machine",
+ "blaze-own",
+ "blaze-runtime",
+ "blaze-text",
 ]
 
 [[package]]
@@ -303,14 +320,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-bstd-convert"
+name = "blaze-block"
 version = "0.0.0"
 dependencies = [
- "blaze-data",
- "blaze-json",
+ "blaze-core",
+ "blaze-deflate",
+ "blaze-digest",
+ "blaze-error",
+ "blaze-int",
+ "blaze-mem",
  "blaze-own",
- "blaze-toml",
- "syntax",
+ "blaze-runtime",
+ "blaze-sim",
+ "blaze-sys",
+]
+
+[[package]]
+name = "blaze-boot"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-runtime",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -521,11 +552,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-cli-output"
+version = "0.0.0"
+dependencies = [
+ "blaze-cli",
+ "blaze-own",
+ "blaze-report",
+ "blaze-runtime",
+ "blaze-terminal",
+]
+
+[[package]]
 name = "blaze-cli-spec"
 version = "0.0.0"
 dependencies = [
+ "blaze-cli",
+ "blaze-cli-output",
  "blaze-own",
- "blaze-std",
+ "blaze-runtime",
+ "blaze-safety",
+ "blaze-terminal",
 ]
 
 [[package]]
@@ -570,8 +616,8 @@ dependencies = [
  "blaze-int",
  "blaze-mem",
  "blaze-own",
+ "blaze-runtime",
  "blaze-sim",
- "blaze-std",
 ]
 
 [[package]]
@@ -658,11 +704,14 @@ dependencies = [
 name = "blaze-db"
 version = "0.0.0"
 dependencies = [
+ "blaze-digest",
+ "blaze-hash",
  "blaze-int",
  "blaze-own",
+ "blaze-safety",
  "blaze-sim",
  "blaze-sql",
- "blaze-std",
+ "blaze-storage",
 ]
 
 [[package]]
@@ -795,6 +844,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-eval"
+version = "0.0.0"
+dependencies = [
+ "blaze-hash",
+ "blaze-ids",
+ "blaze-int",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-runtime",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-fixed"
 version = "0.0.0"
 
@@ -918,11 +980,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-git-status"
+version = "0.0.0"
+dependencies = [
+ "blaze-core",
+ "blaze-git",
+ "blaze-own",
+ "blaze-runtime",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-glob"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
  "blaze-sim",
+]
+
+[[package]]
+name = "blaze-glob-dir"
+version = "0.0.0"
+dependencies = [
+ "blaze-glob",
+ "blaze-own",
+ "blaze-runtime",
 ]
 
 [[package]]
@@ -1079,6 +1161,9 @@ version = "0.0.0"
 [[package]]
 name = "blaze-iter"
 version = "0.0.0"
+dependencies = [
+ "blaze-own",
+]
 
 [[package]]
 name = "blaze-js"
@@ -1128,6 +1213,20 @@ dependencies = [
  "blaze-int",
  "blaze-leb128",
  "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
+name = "blaze-kv"
+version = "0.0.0"
+dependencies = [
+ "blaze-core",
+ "blaze-hex",
+ "blaze-ids",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-reflect",
+ "blaze-runtime",
  "blaze-sim",
 ]
 
@@ -1437,6 +1536,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-prelude"
+version = "0.0.0"
+dependencies = [
+ "blaze-assert",
+ "blaze-base64",
+ "blaze-data",
+ "blaze-deflate",
+ "blaze-digest",
+ "blaze-glob-dir",
+ "blaze-hash",
+ "blaze-iter",
+ "blaze-json",
+ "blaze-locale",
+ "blaze-memo",
+ "blaze-own",
+ "blaze-reflect",
+ "blaze-runtime",
+ "blaze-tab",
+ "blaze-text",
+ "blaze-toml",
+]
+
+[[package]]
 name = "blaze-preview"
 version = "0.0.0"
 dependencies = [
@@ -1447,6 +1569,19 @@ dependencies = [
  "blaze-sim",
  "blaze-sniff",
  "blaze-toml",
+]
+
+[[package]]
+name = "blaze-program"
+version = "0.0.0"
+dependencies = [
+ "blaze-data",
+ "blaze-json",
+ "blaze-own",
+ "blaze-pattern_domain",
+ "blaze-storage",
+ "blaze-tab",
+ "blaze-vfs",
 ]
 
 [[package]]
@@ -1593,6 +1728,7 @@ dependencies = [
  "blaze-budget",
  "blaze-bytes",
  "blaze-cbor",
+ "blaze-cell",
  "blaze-check",
  "blaze-core",
  "blaze-data",
@@ -1628,7 +1764,9 @@ dependencies = [
  "blaze-sys",
  "blaze-test_kit",
  "blaze-text",
+ "blaze-time",
  "blaze-url",
+ "blaze-watch",
  "blaze-wire",
 ]
 
@@ -1774,9 +1912,15 @@ dependencies = [
 name = "blaze-silicon"
 version = "0.0.0"
 dependencies = [
+ "blaze-atomics",
  "blaze-core",
+ "blaze-error",
  "blaze-hw-probe",
- "blaze-std",
+ "blaze-int",
+ "blaze-machine",
+ "blaze-own",
+ "blaze-runtime",
+ "blaze-safety",
  "blaze-text",
 ]
 
@@ -1807,8 +1951,9 @@ version = "0.0.0"
 dependencies = [
  "blaze-ecs",
  "blaze-own",
+ "blaze-runtime",
+ "blaze-safety",
  "blaze-sha256",
- "blaze-std",
 ]
 
 [[package]]
@@ -1911,136 +2056,32 @@ version = "0.0.0"
 dependencies = [
  "blaze-own",
  "blaze-sim",
- "blaze-std",
 ]
 
 [[package]]
-name = "blaze-std"
+name = "blaze-std-convert"
 version = "0.0.0"
 dependencies = [
- "blaze-algebra",
- "blaze-alloc_stacks",
- "blaze-archive",
- "blaze-arrow-ipc",
- "blaze-assert",
- "blaze-autodiff",
- "blaze-automaton",
- "blaze-base64",
- "blaze-bitflags",
- "blaze-budget",
- "blaze-bytes",
- "blaze-bzip2",
- "blaze-cad",
- "blaze-cad-cloth",
- "blaze-cad-field",
- "blaze-cad-mesh",
- "blaze-cad-out",
- "blaze-cad-picture",
- "blaze-cad-print",
- "blaze-cbor",
- "blaze-cell",
- "blaze-cidr",
- "blaze-cli",
- "blaze-columns",
- "blaze-cookie",
- "blaze-core",
- "blaze-cpu",
- "blaze-cron",
- "blaze-crypto",
- "blaze-csv",
  "blaze-data",
- "blaze-deflate",
- "blaze-diff",
- "blaze-digest",
- "blaze-dns",
- "blaze-dotenv",
- "blaze-ecs",
- "blaze-enum_int",
- "blaze-error",
- "blaze-flat",
- "blaze-format",
- "blaze-frame",
- "blaze-git",
- "blaze-glob",
- "blaze-graphql",
- "blaze-h1",
- "blaze-h2",
- "blaze-hash",
- "blaze-hashcons",
- "blaze-hex",
- "blaze-http",
- "blaze-hw",
- "blaze-ids",
- "blaze-image",
- "blaze-int",
- "blaze-iter",
  "blaze-json",
- "blaze-jwt",
- "blaze-keyof",
- "blaze-kit",
- "blaze-locale",
- "blaze-logical_table",
- "blaze-lz4",
- "blaze-machine",
- "blaze-markdown",
- "blaze-markup",
- "blaze-math",
- "blaze-mem",
- "blaze-memchr",
- "blaze-memo",
- "blaze-module_region",
- "blaze-name",
- "blaze-newtype",
- "blaze-order",
- "blaze-otp",
  "blaze-own",
- "blaze-ownership",
- "blaze-pattern_domain",
- "blaze-pbr",
- "blaze-phf",
- "blaze-pool",
- "blaze-query",
- "blaze-radix",
- "blaze-rate",
- "blaze-reflect",
- "blaze-regex",
- "blaze-replay_trace",
- "blaze-report",
- "blaze-router",
- "blaze-runtime",
- "blaze-search",
- "blaze-secret",
- "blaze-semver",
- "blaze-sim",
- "blaze-snappy",
- "blaze-soa_reflect",
- "blaze-sort",
- "blaze-sse",
- "blaze-strx",
- "blaze-sys",
- "blaze-tab",
- "blaze-tar",
- "blaze-template",
- "blaze-terminal",
- "blaze-test_kit",
- "blaze-text",
- "blaze-time",
  "blaze-toml",
- "blaze-unicode",
- "blaze-units",
- "blaze-url",
- "blaze-uuid",
- "blaze-video",
- "blaze-watch",
- "blaze-wire",
- "blaze-ws",
- "blaze-yaml",
- "blaze-zip",
- "blaze-zstd",
- "objc2-core-foundation",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-video-toolbox",
+ "syntax",
+]
+
+[[package]]
+name = "blaze-storage"
+version = "0.0.0"
+dependencies = [
+ "blaze-block",
+ "blaze-bytes",
+ "blaze-core",
+ "blaze-digest",
+ "blaze-enum_int",
+ "blaze-int",
+ "blaze-machine",
+ "blaze-runtime",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -2198,9 +2239,12 @@ dependencies = [
 name = "blaze-tts"
 version = "0.0.0"
 dependencies = [
+ "blaze-digest",
  "blaze-gpu-emit",
+ "blaze-machine",
+ "blaze-math",
  "blaze-own",
- "blaze-std",
+ "blaze-runtime",
 ]
 
 [[package]]
@@ -2249,6 +2293,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-vfs"
+version = "0.0.0"
+dependencies = [
+ "blaze-bytes",
+ "blaze-digest",
+ "blaze-int",
+ "blaze-runtime",
+ "blaze-sim",
+ "blaze-storage",
+]
+
+[[package]]
 name = "blaze-video"
 version = "0.0.0"
 dependencies = [
@@ -2257,6 +2313,22 @@ dependencies = [
  "blaze-safety",
  "blaze-sim",
 ]
+
+[[package]]
+name = "blaze-video-encoder"
+version = "0.0.0"
+dependencies = [
+ "blaze-core",
+ "blaze-int",
+ "blaze-own",
+ "blaze-runtime",
+ "blaze-video",
+ "blaze-video-toolbox",
+]
+
+[[package]]
+name = "blaze-video-toolbox"
+version = "0.0.0"
 
 [[package]]
 name = "blaze-vim"
@@ -3057,10 +3129,10 @@ dependencies = [
 name = "harness-chat"
 version = "0.0.0"
 dependencies = [
+ "blaze-assert",
  "blaze-data",
  "blaze-json",
  "blaze-own",
- "blaze-std",
  "blaze-text",
  "harness-proto",
 ]
@@ -3069,14 +3141,16 @@ dependencies = [
 name = "harness-chat-library"
 version = "0.0.0"
 dependencies = [
+ "blaze-assert",
  "blaze-data",
  "blaze-hash",
  "blaze-json",
  "blaze-own",
+ "blaze-safety",
  "blaze-sim",
- "blaze-std",
  "blaze-sys",
  "blaze-text",
+ "blaze-time",
  "harness-proto",
  "rusqlite",
 ]
@@ -3085,8 +3159,11 @@ dependencies = [
 name = "harness-ghostty-config"
 version = "0.0.0"
 dependencies = [
+ "blaze-assert",
+ "blaze-hex",
  "blaze-own",
- "blaze-std",
+ "blaze-runtime",
+ "blaze-safety",
  "blaze-text",
 ]
 
@@ -3094,10 +3171,10 @@ dependencies = [
 name = "harness-learn"
 version = "0.0.0"
 dependencies = [
+ "blaze-assert",
  "blaze-data",
  "blaze-json",
  "blaze-own",
- "blaze-std",
  "blaze-text",
 ]
 
@@ -3113,13 +3190,17 @@ dependencies = [
 name = "harness-native"
 version = "0.0.0"
 dependencies = [
+ "blaze-assert",
  "blaze-data",
  "blaze-ecs",
  "blaze-hash",
+ "blaze-image",
  "blaze-json",
  "blaze-own",
- "blaze-std",
+ "blaze-runtime",
+ "blaze-safety",
  "blaze-text",
+ "blaze-unicode",
  "block2",
  "bytemuck",
  "dispatch2",
@@ -3176,7 +3257,6 @@ dependencies = [
 name = "harness-native-api"
 version = "0.0.0"
 dependencies = [
- "blaze-std",
  "harness-native-flecs",
  "harness-native-ui-input-api",
  "harness-native-ui-spring-api",
@@ -3200,9 +3280,10 @@ dependencies = [
  "blaze-data",
  "blaze-ecs",
  "blaze-ecs-explorer",
+ "blaze-int",
  "blaze-json",
  "blaze-own",
- "blaze-std",
+ "blaze-safety",
  "blaze-text",
  "harness-native-flecs-derive",
  "hyperion-abi-layout",
@@ -3225,8 +3306,8 @@ name = "harness-native-kip"
 version = "0.0.0"
 dependencies = [
  "blaze-hash",
+ "blaze-hex",
  "blaze-own",
- "blaze-std",
  "blaze-text",
  "bytemuck",
 ]
@@ -3235,11 +3316,12 @@ dependencies = [
 name = "harness-native-model"
 version = "0.0.0"
 dependencies = [
+ "blaze-assert",
  "blaze-data",
  "blaze-hash",
  "blaze-json",
  "blaze-own",
- "blaze-std",
+ "blaze-runtime",
  "blaze-text",
  "harness-chat",
  "harness-native-api",
@@ -3535,10 +3617,11 @@ version = "0.0.0"
 dependencies = [
  "blaze-cbor",
  "blaze-data",
+ "blaze-ecs",
  "blaze-hash",
+ "blaze-int",
  "blaze-json",
  "blaze-own",
- "blaze-std",
  "blaze-text",
 ]
 
@@ -3546,8 +3629,9 @@ dependencies = [
 name = "harness-video"
 version = "0.0.0"
 dependencies = [
+ "blaze-image",
  "blaze-own",
- "blaze-std",
+ "blaze-runtime",
  "blaze-text",
  "block2",
  "harness-native",
@@ -3585,8 +3669,8 @@ dependencies = [
 name = "harness-vt"
 version = "0.0.0"
 dependencies = [
+ "blaze-assert",
  "blaze-own",
- "blaze-std",
  "blaze-text",
  "blaze-vt",
  "harness-ghostty-config",
@@ -5425,10 +5509,11 @@ dependencies = [
  "blaze-bytes",
  "blaze-hash",
  "blaze-ids",
+ "blaze-int",
  "blaze-mem",
  "blaze-own",
  "blaze-phf",
- "blaze-std",
+ "blaze-runtime",
  "blaze-trace",
  "parser",
  "rustc_apfloat",
@@ -6088,15 +6173,15 @@ dependencies = [
 
 [[package]]
 name = "windows-link"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
-
-[[package]]
-name = "windows-link"
 version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "windows-result"
@@ -6118,20 +6203,20 @@ dependencies = [
 
 [[package]]
 name = "windows-sys"
-version = "0.61.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
-dependencies = [
- "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-sys"
 version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
 dependencies = [
  "windows-link 0.101.0",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link 0.2.1",
 ]
 
 [[package]]

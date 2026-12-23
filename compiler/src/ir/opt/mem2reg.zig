@@ -24,6 +24,8 @@ const State = struct {
     live: bool = false,
 };
 const Header = struct { inst: ssa.Inst, next: u32 };
+const Escape = @import("terminal_slot.zig");
+const Write = struct { before: u32, addr: u32, value: u32 };
 
 pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, scratch: Allocator) !bool {
     const blocks = func.blocks.items;
@@ -34,6 +36,12 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
     const rhs = func.insts.items(.rhs);
     const tys = func.insts.items(.ty);
     const aux = func.insts.items(.aux);
+    const escape = Escape.find(func, tracked);
+    // Memory SSA must still treat this slot as escaped after promotion.
+    if (escape) |e| tracked.set(e.addr);
+    defer if (escape) |e| tracked.clear(e.addr);
+    if (tracked.popCount() == 0) return false;
+    var write: ?Write = null;
 
     // Index only fields actually read, even for very large sparse frames.
     var slots: std.array_hash_map.Auto(Field, Slot) = .empty;
@@ -124,6 +132,14 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
         fuel -= cost;
         @memset(state, .{});
         var count: usize = 0;
+        const late = if (escape) |e| e.addr == addr else false;
+        if (late) {
+            // The escaping block reads the value reaching it. This also
+            // requires initialization along the zero-iteration path.
+            state[escape.?.block].live = true;
+            queue[0] = escape.?.block;
+            count = 1;
+        }
         var id = slot.first;
         while (id != NONE) : (id = accesses[id].next) {
             const block = accesses[id].block;
@@ -175,6 +191,11 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
             }
             if (before == added) break;
         }
+        if (late) {
+            const incoming = state[escape.?.block].incoming;
+            std.debug.assert(incoming != NONE);
+            write = .{ .before = escape.?.before, .addr = addr, .value = incoming };
+        }
         for (tree.rpo_order) |block| {
             if (state[block].phi == NONE) continue;
             const start = func.phi_incomings.items.len;
@@ -206,6 +227,7 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
             const s = &state[accesses[id].block];
             if (ops[id].isStore()) {
                 s.incoming = rhs[id];
+                if (late) replacement[id] = rhs[id];
             } else {
                 std.debug.assert(s.incoming != NONE);
                 replacement[id] = s.incoming;
@@ -215,26 +237,31 @@ pub fn run(allocator: Allocator, func: *ssa.Function, tracked: l1.DenseBitset, s
     }
     if (!changed) return false;
 
-    try commit(allocator, scratch, func, heads, headers.items, replacement, masks);
+    try commit(allocator, scratch, func, heads, headers.items, replacement, masks, write);
     return true;
 }
 
-fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: []const u32, headers: []const Header, replacement: []const u32, masks: [3]u32) !void {
+fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: []const u32, headers: []const Header, replacement: []const u32, masks: [3]u32, write: ?Write) !void {
     const blocks = func.blocks.items;
     const n = func.insts.len;
-    const map = try scratch.alloc(u32, if (headers.len == 0) 0 else n + headers.len);
+    const extra = headers.len + @as(usize, @intFromBool(write != null));
+    const map = try scratch.alloc(u32, if (extra == 0) 0 else n + extra);
     defer scratch.free(map);
-    if (headers.len != 0) try func.insts.ensureTotalCapacity(allocator, map.len);
+    if (extra != 0) try func.insts.ensureTotalCapacity(allocator, map.len);
     // Preserve load IDs for cyclic loop phis and cross-field dependencies.
     const tys = func.insts.items(.ty);
     for (replacement, 0..) |value, i| {
         if (value == NONE) continue;
+        if (func.insts.items(.op)[i].isStore()) {
+            func.insts.set(i, .{ .op = .nop, .ty = .void });
+            continue;
+        }
         const width = func.insts.items(.op)[i].accessWidth();
         const from = if (value < n) tys[value] else headers[value - n].inst.ty;
         const op: ssa.Op = if (width == 8) .copy else if (from == .f32) .reinterpret else .bit_and;
         func.insts.set(i, .{ .op = op, .ty = tys[i], .lhs = value, .rhs = if (op == .bit_and) masks[@ctz(width)] else NONE });
     }
-    if (headers.len == 0) return;
+    if (extra == 0) return;
     var cursor: u32 = 0;
     for (blocks, heads) |blk, head| {
         map[blk.inst_start] = cursor;
@@ -244,7 +271,8 @@ fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: 
             map[n + idx] = cursor;
             cursor += 1;
         }
-        for (map[blk.inst_start + 1 .. blk.inst_end]) |*dst| {
+        for (map[blk.inst_start + 1 .. blk.inst_end], blk.inst_start + 1..) |*dst, at| {
+            if (write != null and write.?.before == at) cursor += 1;
             dst.* = cursor;
             cursor += 1;
         }
@@ -254,21 +282,15 @@ fn commit(allocator: Allocator, scratch: Allocator, func: *ssa.Function, heads: 
     var i = n;
     while (i != 0) {
         i -= 1;
-        var inst = func.insts.get(i);
-        remap.operands(&inst, map);
-        func.insts.set(map[i], inst);
+        func.insts.set(map[i], func.insts.get(i));
     }
     for (headers, 0..) |phi, idx| func.insts.set(map[n + idx], phi.inst);
+    if (write) |w| func.insts.set(map[w.before] - 1, .{ .op = .store64, .ty = .void, .lhs = w.addr, .rhs = w.value, .aux = 0 });
     for (blocks) |*blk| {
         blk.inst_start = map[blk.inst_start];
         blk.inst_end = map[blk.inst_end - 1] + 1;
     }
-    for (func.phi_incomings.items) |*inc| {
-        if (inc.value != NONE) inc.value = map[inc.value];
-    }
-    for (func.call_args.items) |*arg| {
-        if (arg.* != NONE) arg.* = map[arg.*];
-    }
+    remap.values(func, map);
 }
 
 test "mem2reg truncates narrow fields at reads and isolates straddling writes" {
@@ -356,6 +378,84 @@ test "mem2reg preserves f32 payload bits and rejects mixed store types" {
             const phi = f.insts.get(read.lhs);
             try t.expectEqual(ssa.Op.phi, phi.op);
             try t.expectEqual(ssa.IrType.f32, phi.ty);
+        }
+    }
+}
+
+test "mem2reg materializes a loop word only at a proven terminal escape" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Case = enum { publish, direct, cast, alias, partial, missing, reenter, read_after, derived };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var b = try ssa.SsaBuilder.init(a, "accumulate", &.{ .u64, .ptr }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        const tail = try b.createBlock();
+        b.switchToBlock(entry);
+        const limit = try b.param(0);
+        const dest = try b.param(1);
+        const word = try b.stackAlloc(8, 8);
+        const seed = try b.constU64(7);
+        if (case != .missing) try b.store64(word, seed, 0);
+        if (case == .alias) try b.store64(dest, word, 0);
+        if (case == .derived) try b.store64(dest, try b.gep(word, limit, 1), 0);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const current = try b.load64(word, 0);
+        try b.branch(try b.cmp(.cmp_ult, current, limit), body, exit);
+        b.switchToBlock(body);
+        if (case == .partial) try b.store8(word, seed, 1);
+        try b.store64(word, try b.add(current, seed), 0);
+        try b.jump(head);
+        b.switchToBlock(exit);
+        if (case == .publish) {
+            try b.store64(dest, word, 0);
+        } else {
+            const arg = if (case == .cast or case == .reenter or case == .read_after) try b.reinterpret(word, .u64) else word;
+            _ = try b.call(0, .void, &.{arg});
+        }
+        try b.jump(tail);
+        b.switchToBlock(tail);
+        if (case == .reenter) {
+            try b.jump(head);
+        } else {
+            try b.ret(if (case == .read_after) try b.load64(word, 0) else limit);
+        }
+        var f = try b.finish();
+        defer f.deinit(a);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        _ = try @import("sroa.zig").runSroa(a, &f);
+        try @import("validate.zig").validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        if (case != .publish and case != .direct and case != .cast) {
+            try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) != null);
+            continue;
+        }
+        try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
+        const at = f.blocks.items[exit].inst_start + 1;
+        const write = f.insts.get(at);
+        try t.expectEqual(ssa.Op.store64, write.op);
+        try t.expectEqual(ssa.Op.stack_alloc, ops[write.lhs]);
+        try t.expectEqual(ssa.Op.phi, ops[write.rhs]);
+        if (case == .cast) {
+            try t.expectEqual(ssa.Op.reinterpret, ops[at + 1]);
+            try t.expectEqual(write.lhs, f.insts.items(.lhs)[at + 1]);
+            try t.expectEqual(at + 1, f.callArgsOf(at + 2)[0]);
+        } else {
+            try t.expectEqual(write.lhs, if (case == .publish) f.insts.items(.rhs)[at + 1] else f.callArgsOf(at + 1)[0]);
+        }
+        try t.expect(std.mem.findScalar(ssa.Op, ops[0..at], .store64) == null);
+        for (f.phiArgsOf(write.rhs)) |inc| {
+            if (inc.block == entry) {
+                try t.expectEqual(7, f.constValueAt(inc.value));
+            } else {
+                try t.expectEqual(body, inc.block);
+                try t.expectEqual(ssa.Op.add, ops[inc.value]);
+            }
         }
     }
 }

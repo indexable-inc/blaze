@@ -719,6 +719,19 @@ pub const SsaBuilder = struct {
         });
     }
 
+    pub fn load128(self: *SsaBuilder, t: IrType, ptr: ValueId) !ValueId {
+        if (!t.isVector() or t.byteWidth() != 16) return error.InvalidNeonOperands;
+        return self.emitCall(.vector, VectorOp.vload128.encode(), t, &.{ptr});
+    }
+
+    pub fn binary128(self: *SsaBuilder, op: VectorOp, lhs: ValueId, rhs: ValueId) !ValueId {
+        const t = op.packet() orelse return error.InvalidNeonOperands;
+        const a = self.resolve(lhs);
+        const b = self.resolve(rhs);
+        if (self.insts.items(.ty)[a] != t or self.insts.items(.ty)[b] != t) return error.InvalidNeonOperands;
+        return self.emitBody(.{ .op = .v128, .ty = t, .lhs = a, .rhs = b, .aux = op.encode() });
+    }
+
     pub fn neon(self: *SsaBuilder, op: Neon, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
         return self.vector(op.vectorOp(), a, b, dest);
     }
@@ -727,7 +740,7 @@ pub const SsaBuilder = struct {
         var args = [3]ValueId{ a, b, dest };
         if (b == NONE) args[1] = dest;
         const count = op.arity();
-        const result = try self.emitCall(.syscall, op.encode(), op.resultType(), args[0..count]);
+        const result = try self.emitCall(.vector, op.encode(), op.resultType(), args[0..count]);
         return if (dest == NONE) result else dest;
     }
 

@@ -12,8 +12,8 @@
 //!    with L2 2D group swizzle (`group_m = 8`).
 //! 7. Special-function unit (`fast::exp2`) throughput (4,096 ops/thread × 262,144 threads).
 
-use bstd::int::{Cast, Int, Narrowed};
-use bstd::safety::FiniteF64;
+use blaze_int::{Cast, Int, Narrowed};
+use blaze_safety::FiniteF64;
 use blaze_hw_probe::{
     DeviceMeta, HardwareProfile, MatrixUnit, NeuralAccelerator, ProbeKind, ProbeMeasurement,
     calibrate_profile,

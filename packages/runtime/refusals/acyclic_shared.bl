@@ -3,7 +3,7 @@
 // (`Shared::holding`'s `Acyclic` assertion, the `Cycle` walk).
 use std::cell::RefCell;
 
-use bstd::own::Shared;
+use blaze_runtime::own::Shared;
 
 pub struct Node {
     pub value: u32,

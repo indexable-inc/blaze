@@ -125,12 +125,12 @@ impl fmt::Display for NotAWorker {
         match *self {
             NotAWorker::Outside { span } => write!(
                 f,
-                "bstd::task::PerWorker in {span}: not on a worker of the pool (the entry's thread, an Inline root or \
+                "blaze_runtime::task::PerWorker in {span}: not on a worker of the pool (the entry's thread, an Inline root or \
                  a foreign thread): a slot is a worker's"
             ),
             NotAWorker::NoSlot { span, worker, slots } => write!(
                 f,
-                "bstd::task::PerWorker in {span}: worker {worker} has no slot; it was made with {slots} (make it with \
+                "blaze_runtime::task::PerWorker in {span}: worker {worker} has no slot; it was made with {slots} (make it with \
                  the pool's count, cx.workers())"
             ),
         }
@@ -156,10 +156,10 @@ impl fmt::Display for FoldError {
             FoldError::NotAWorker(not) => write!(f, "{not}"),
             FoldError::Unvisited { worker } => write!(
                 f,
-                "bstd::task::PerWorker::fold: worker {worker}'s pinned queue stayed full until the deadline; its slot \
+                "blaze_runtime::task::PerWorker::fold: worker {worker}'s pinned queue stayed full until the deadline; its slot \
                  was not read"
             ),
-            FoldError::Visit(error) => write!(f, "bstd::task::PerWorker::fold: {error}"),
+            FoldError::Visit(error) => write!(f, "blaze_runtime::task::PerWorker::fold: {error}"),
         }
     }
 }
@@ -330,7 +330,7 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
                 }
                 let slot = &this.slots[idx(at)].0;
                 match catch_unwind(core::panic::AssertUnwindSafe(|| {
-                    let _entered = enter(slot, "bstd.per_worker.fold");
+                    let _entered = enter(slot, "runtime.per_worker.fold");
                     // SAFETY: on the slot's worker, between its tasks, the flag clear: no `&mut`
                     // to the slot exists while this reads it.
                     visit(unsafe { &*slot.value.get() })
@@ -338,14 +338,14 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
                     Ok(read) => Ran::Made(Some(read)),
                     Err(payload) => Ran::Failed(TaskError {
                         scope: span,
-                        task: "bstd.per_worker.fold",
+                        task: "runtime.per_worker.fold",
                         why: TaskWhy::Panicked(said(&*payload)),
                     }),
                 }
             };
             // SAFETY: the visit borrows `self` and `visit`, and this call waits for every
             // visit to end (`outlast` below) before it returns.
-            let (queued, job) = unsafe { threads::job("bstd.per_worker.fold", &tally, super::claim::Start::Open, body) };
+            let (queued, job) = unsafe { threads::job("runtime.per_worker.fold", &tally, super::claim::Start::Open, body) };
             if let Err(Full(job)) = pool.spawn_on(at, job) {
                 pool.run_now(cx.here(), job);
             }
@@ -353,7 +353,7 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
         }
         // Both scratch vectors were reserved before publishing the first borrowed visit.
         for queued in visits.as_slice() {
-            outlast(cx, pool, &tally, "bstd.per_worker.fold", cx.deadline(), || queued.done());
+            outlast(cx, pool, &tally, "runtime.per_worker.fold", cx.deadline(), || queued.done());
             with alloc = alloc { read.push(queued.take()); }
         }
         if let Some((_, error)) = tally.take_failed() {
@@ -376,7 +376,7 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
 fn enter<'s, T>(slot: &'s Slot<T>, task: &'static str) -> Entered<'s> {
     if slot.entered.swap(true, Ordering::Acquire) {
         panic!(
-            "bstd::task::PerWorker in {task}: a worker's slot entered twice through reentry or overlapping worker pools"
+            "blaze_runtime::task::PerWorker in {task}: a worker's slot entered twice through reentry or overlapping worker pools"
         );
     }
     Entered(&slot.entered)

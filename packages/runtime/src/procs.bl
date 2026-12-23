@@ -83,8 +83,8 @@ pub struct ProcsError {
 impl fmt::Display for ProcsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.proc {
-            Some(proc) => write!(f, "bstd::procs {:?} of process {proc}: {}", self.op, self.kind),
-            None => write!(f, "bstd::procs {:?} of the host's processes: {}", self.op, self.kind),
+            Some(proc) => write!(f, "blaze_runtime::procs {:?} of process {proc}: {}", self.op, self.kind),
+            None => write!(f, "blaze_runtime::procs {:?} of the host's processes: {}", self.op, self.kind),
         }
     }
 }
@@ -118,7 +118,7 @@ impl Procs {
             for it in host.procs.iter().filter(|it| self.allowed.allows(&it.id)) {
                 found
                     .try_reserve(1)
-                    .map_err(|_| Stopped::OutOfMemory { arena: "bstd::procs list", asked: size_of::<ProcInfo>() })?;
+                    .map_err(|_| Stopped::OutOfMemory { arena: "blaze_runtime::procs list", asked: size_of::<ProcInfo>() })?;
                 found.push(ProcInfo { id: it.id, parent: it.parent, alive: it.alive });
             }
             Ok(())
@@ -245,8 +245,8 @@ pub struct RunError {
 impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.proc {
-            Some(proc) => write!(f, "bstd::procs run child {proc}, {:?}: ", self.step)?,
-            None => write!(f, "bstd::procs run child, {:?}: ", self.step)?,
+            Some(proc) => write!(f, "blaze_runtime::procs run child {proc}, {:?}: ", self.step)?,
+            None => write!(f, "blaze_runtime::procs run child, {:?}: ", self.step)?,
         }
         match &self.fault {
             RunFault::Host { what, os: 0 } => write!(f, "the host refused: {what}"),

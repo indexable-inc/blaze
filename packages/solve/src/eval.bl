@@ -554,6 +554,7 @@ fn coinductive_as_inductive() -> bool {
 }
 
 impl<E> Drop for Solver<'_, E> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.env_clauses, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.env_rows, CapVec::new()).drop_with(self.alloc);

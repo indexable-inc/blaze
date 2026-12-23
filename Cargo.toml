@@ -78,18 +78,17 @@ lock = "required"
 # `edition = "blaze-2026.11"` members escalate to errors.
 warnings-as-errors = true
 # Every internal workspace member's shipped code must name no Rust `std` (blaze-cli units.rs
-# `std_look`): a member on `edition = "blaze-2026.11"` (its `std` is bstd), a pure proc macro, or
-# a LIBRARY on a Rust edition (no `[[bin]]`/`src/main.rs`, below bstd or not) whose root says
+# `std_look`): a member on `edition = "blaze-2026.11"`, a pure proc macro, or
+# a LIBRARY on a Rust edition (no `[[bin]]`/`src/main.rs`) whose root says
 # `#![no_std]` and `#![deny(blaze::std_use)]` before any item and opens no non-test
 # `allow(blaze::std_use)` hatch (a `std` feature's bridge keeps a crate here). Its tests may still
 # name Rust's std (`#[cfg(test)] extern crate std;`) until tests of the edition exist (std.md
 # row S5b). Below: the shrinking ratchet of members
-# that meet neither; a new crate not on it is refused by `std-not-bstd`.
-std = "bstd"
+# that meet neither.
 std-allow-rust = [
     "blaze-alloc-count",
-    # Stage-1 bootstrap compiler binary: thin std OS CLI over #![no_std] core (must not depend on bstd/blaze-std).
-    "blaze-bstd-convert",
+    # Stage-1 bootstrap compiler binary: thin std OS CLI over #![no_std] core (must not depend on blaze-runtime).
+    "blaze-std-convert",
     "blaze-bytes",
     "blaze-check",
     "blaze-core",
@@ -102,7 +101,7 @@ std-allow-rust = [
     "blaze-lir",
     "blaze-manifest",
     "blaze-mem",
-    # Tiny Git-style mux binary: zero-dep std OS exec dispatcher (must not depend on bstd/blaze-std/compiler).
+    # Tiny Git-style mux binary: zero-dep std OS exec dispatcher (must not depend on blaze-runtime/compiler).
     "blaze-own",
     "blaze-pqc",
     "blaze-queue",
@@ -113,7 +112,6 @@ std-allow-rust = [
     "blaze-sim",
     "blaze-solve",
     "blaze-sql",
-    "blaze-std",
     "blaze-trace",
     "blaze-url",
     "parser",
@@ -196,7 +194,7 @@ blaze-blake3.opt-level = 3 # every key's digest: its tests hash every length to 
 blaze-script.opt-level = 3
 memchr.opt-level = 3
 # The names pipeline (lex, outline, expand, resolve) runs inside every front-end test before its own work: a
-# test of the new front end resolves core, alloc, std and bstd first. Unoptimized that was about two minutes a
+# test of the new front end resolves core, alloc and std first. Unoptimized that was about two minutes a
 # run, each run under the one build lock (2026-11-16); these crates are run by those tests, not developed by
 # them. `cargo check` does no codegen, so only a test build of an edited one of these pays for it.
 blaze-lex.opt-level = 3
@@ -225,7 +223,6 @@ blaze-memchr.opt-level = 2
 blaze-format.opt-level = 2
 blaze-mem.opt-level = 2
 blaze-runtime.opt-level = 2
-blaze-std.opt-level = 2
 blaze-manifest.opt-level = 2
 # Launcher runtime and wire (keeps `on_signal` stack frames small on Linux AArch64's 16 KiB
 # SIGSTKSZ alternate stack), CAD mesh/field/math/sim (prevents `simplify_plants_are_caught`
@@ -331,9 +328,9 @@ cef-dll-sys = { path = "packages/harness/vendor/cef-dll-sys" }
 
 [workspace.dependencies]
 blaze-codemod = { path = "packages/codemod" }
-blaze-bstd-convert = { path = "packages/bstd-convert" }
 # Workspace 1 local crates + W1-only third-party crates (byte-sorted).
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon", "wasm32_simd"] }
+blaze-actors = { path = "packages/actors" }
 blaze-algebra = { path = "packages/algebra" }
 blaze-alloc-count = { path = "packages/alloc-count" }
 blaze-alloc_stacks = { path = "packages/alloc_stacks" }
@@ -346,6 +343,8 @@ blaze-automaton = { path = "packages/automaton" }
 blaze-base64 = { path = "packages/base64" }
 blaze-bitflags = { path = "packages/bitflags" }
 blaze-blake3 = { path = "packages/blake3" }
+blaze-block = { path = "packages/block" }
+blaze-boot = { path = "packages/boot" }
 blaze-budget = { path = "packages/budget" }
 blaze-bytes = { path = "packages/bytes" }
 blaze-bzip2 = { path = "packages/bzip2" }
@@ -364,6 +363,7 @@ blaze-cert = { path = "packages/cert" }
 blaze-check = { path = "packages/check" }
 blaze-cidr = { path = "packages/cidr" }
 blaze-cli = { path = "packages/cli" }
+blaze-cli-output = { path = "packages/cli-output" }
 blaze-cli-spec = { path = "packages/cli-spec" }
 blaze-columns = { path = "packages/columns" }
 blaze-comptime = { path = "packages/comptime", features = ["protocol"] }
@@ -386,6 +386,7 @@ blaze-ecs-explorer = { path = "packages/ecs-explorer" }
 blaze-ed25519 = { path = "packages/ed25519" }
 blaze-enum_int = { path = "packages/enum_int" }
 blaze-error = { path = "packages/error" }
+blaze-eval = { path = "packages/eval" }
 blaze-fixed = { path = "packages/fixed" }
 blaze-flat = { path = "packages/flat" }
 blaze-format = { path = "packages/format" }
@@ -395,7 +396,9 @@ blaze-freeze = { path = "packages/freeze" }
 blaze-frost = { path = "packages/frost" }
 blaze-git = { path = "packages/git" }
 blaze-git-fetch = { path = "packages/git-fetch", features = ["fetch"] }
+blaze-git-status = { path = "packages/git-status" }
 blaze-glob = { path = "packages/glob" }
+blaze-glob-dir = { path = "packages/glob-dir" }
 blaze-gpu-emit = { path = "packages/gpu-emit" }
 blaze-graphql = { path = "packages/graphql" }
 blaze-h1 = { path = "packages/h1" }
@@ -415,6 +418,7 @@ blaze-json = { path = "packages/json" }
 blaze-jwt = { path = "packages/jwt" }
 blaze-keyof = { path = "packages/keyof" }
 blaze-kit = { path = "packages/kit" }
+blaze-kv = { path = "packages/kv" }
 blaze-leb128 = { path = "packages/leb128" }
 blaze-lex = { path = "packages/lex" }
 blaze-lir = { path = "packages/lir" }
@@ -447,6 +451,8 @@ blaze-pins = { path = "packages/pins" }
 blaze-pool = { path = "packages/pool" }
 blaze-portable-pgo = { path = "packages/portable-pgo" }
 blaze-pqc = { path = "packages/pqc" }
+blaze-prelude = { path = "packages/prelude" }
+blaze-program = { path = "packages/program" }
 blaze-query = { path = "packages/query" }
 blaze-queue = { path = "packages/queue" }
 blaze-quic = { path = "packages/quic" }
@@ -480,7 +486,8 @@ blaze-sort = { path = "packages/sort" }
 blaze-spin = { path = "packages/spin" }
 blaze-sql = { path = "packages/sql" }
 blaze-sse = { path = "packages/sse" }
-blaze-std = { path = "packages/bstd" }
+blaze-std-convert = { path = "packages/std-convert" }
+blaze-storage = { path = "packages/storage" }
 blaze-strx = { path = "packages/strx" }
 blaze-swiss = { path = "packages/swiss" }
 blaze-sys = { path = "packages/sys" }
@@ -500,7 +507,10 @@ blaze-unicode = { path = "packages/unicode" }
 blaze-units = { path = "packages/units" }
 blaze-url = { path = "packages/url" }
 blaze-uuid = { path = "packages/uuid" }
+blaze-vfs = { path = "packages/vfs" }
 blaze-video = { path = "packages/video" }
+blaze-video-encoder = { path = "packages/video-encoder" }
+blaze-video-toolbox = { path = "packages/video-toolbox" }
 blaze-watch = { path = "packages/watch" }
 blaze-wire = { path = "packages/wire" }
 blaze-ws = { path = "packages/ws" }

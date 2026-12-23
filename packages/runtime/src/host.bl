@@ -20,7 +20,7 @@ use crate::{
 pub use crate::rt::image::build_id_in;
 
 /// This running image's linker id, read in place from its mapped header (`LC_UUID` on macOS,
-/// GNU build-id note on Linux) without starting a bstd runtime.
+/// GNU build-id note on Linux) without starting a runtime runtime.
 pub fn build_id_self() -> Option<BuildId> {
     crate::rt::image::build_id()
 }
@@ -88,7 +88,7 @@ pub struct NoBuildId;
 impl core::fmt::Display for NoBuildId {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(
-            "bstd::host: this program's image carries no linker build id (Mach-O LC_UUID on macOS; on Linux the GNU \
+            "runtime::host: this program's image carries no linker build id (Mach-O LC_UUID on macOS; on Linux the GNU \
              build-id note, written when linked with --build-id)",
         )
     }
@@ -108,7 +108,7 @@ impl HostFacts {
             // alloc: once per simulated world, its host's name.
             name: Arc::from("sim"),
             born: Born::Before(Duration::ZERO),
-            build_id: BuildId::of(b"bstd simulated!!"),
+            build_id: BuildId::of(b"runtime sim host"),
             // alloc: once per simulated world, its program's path.
             exe: Some(Arc::from("/sim/bin/blaze")),
         }

@@ -55,6 +55,19 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         };
     }
     if (lang) |item| switch (item) {
+        .blaze_described => {
+            if (comptime !@hasField(@TypeOf(s.q.*), "db") or !@hasDecl(@TypeOf(s.q.*), "typeOf")) return null;
+            if (args.len != 2 or args[1].sort != .const_ or k != .adt or k.adt.def != s.q.lang(.blaze_type_desc)) return check(false, goal);
+            if (!proj) return yes;
+            const desc = s.ts.get(args[1].term());
+            if (desc != .ct_unevaluated) return maybe;
+            const call = desc.ct_unevaluated;
+            const flags = s.ts.flags(call.args);
+            if (flags.has_param or flags.has_placeholder or flags.has_infer) return try s.itself(goal);
+            const above = s.q.db.above orelse return maybe;
+            const value = try above.described(s.q, call.def, try fold.erase(s.ts, call.args));
+            return check(try relate.eq(s.table, p.is_projection.term.term(), try s.asCompared(value)), goal);
+        },
         .pointee_trait, .discriminant_kind => {
             if (!proj) return yes;
             const out = if (item == .pointee_trait) try metadata(s, t, 0) else try discriminant(s, k);

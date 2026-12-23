@@ -214,3 +214,39 @@ fn a_display_that_fails_is_said() {
     assert_eq!(said, Some("blaze_text: a `Display` inside `format_args!` returned an error on its own"));
     assert_eq!(written(&io), "", "nothing of the failed line was written");
 }
+
+/// An error whose words are 30 pieces of seven three-byte characters: 630 bytes.
+#[derive(Debug)]
+struct Long;
+
+impl core::fmt::Display for Long {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for _ in 0..30 {
+            f.write_str("€€€€€€€")?;
+        }
+        Ok(())
+    }
+}
+
+impl core::error::Error for Long {}
+
+/// The prelude's `Error` keeps its words inline (D120: `?` reaches no heap): a short message
+/// whole, a long one cut at a character's boundary inside a piece (510 of 512 bytes; a cut by
+/// whole pieces keeps 504) with the cut said. Passes with the harness's `ok` line.
+#[test]
+fn the_entrys_error_keeps_its_words_inline_and_says_when_cut() {
+    use core::fmt::Write as _;
+
+    use crate::entry::ERROR_BYTES;
+    use blaze_own::FixedString;
+    let mut shown = FixedString::<1024>::new();
+    write!(shown, "{}", Error::new("no such file: data/a.txt")).expect("1024 bytes hold it");
+    assert_eq!(shown.as_str(), "no such file: data/a.txt");
+    shown.clear();
+    write!(shown, "{}", Error::from(Long)).expect("1024 bytes hold it");
+    let text = shown.as_str();
+    let words = text.split(" [cut").next().unwrap_or("");
+    assert_eq!((ERROR_BYTES, words.len()), (512, 510));
+    assert!(words.chars().all(|c| c == '€'));
+    assert_eq!(&text[words.len()..], " [cut: the error said 630 bytes, and an `Error` keeps 512]");
+}

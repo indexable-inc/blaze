@@ -60,7 +60,7 @@ impl Drop for TempDir {
 
 /// Every rules file with a test below.
 const TESTED: &[&str] = &[
-    "bstd-dropin-batteries",
+    "package-dropin-batteries",
     "expand-hand-extent",
     "rust-locks",
     "std-to-core",
@@ -162,8 +162,8 @@ fn std_to_core() -> TestResult {
 }
 
 #[test]
-fn bstd_dropin_batteries() -> TestResult {
-    check("bstd-dropin-batteries")
+fn package_dropin_batteries() -> TestResult {
+    check("package-dropin-batteries")
 }
 
 fn analyze_inline(
@@ -292,7 +292,7 @@ fn f() -> std::io::Result<()> {
 }
 
 #[test]
-fn bstd_dropin_batteries_rewrites_exact_dropins_and_guides_partial_and_lint_only() -> TestResult {
+fn package_dropin_batteries_rewrites_exact_dropins_and_guides_partial_and_lint_only() -> TestResult {
     // 1. Exact drop-ins including `Memchr` type position, `memchr_iter`, `memchr3`, `memrchr2`,
     //    `use ... as ...` aliases, `memmem::Finder`, `unicode_ident::UNICODE_VERSION`.
     let dropin_input = "\
@@ -307,17 +307,17 @@ fn scan<'a>(hay: &'a [u8]) -> (memchr::Memchr<'a>, memchr::memmem::Finder<'stati
 }
 ";
     let dropin_expected = "\
-use bstd::search::{memchr as find_b, memchr3, memrchr2, memchr_iter};
-use bstd::search::memmem::{find_iter, FindIter};
-use bstd::unicode::UNICODE_VERSION;
+use blaze_memchr::{memchr as find_b, memchr3, memrchr2, memchr_iter};
+use blaze_memchr::memmem::{find_iter, FindIter};
+use blaze_unicode::UNICODE_VERSION;
 
-fn scan<'a>(hay: &'a [u8]) -> (bstd::search::Memchr<'a>, bstd::search::memmem::Finder<'static>) {
+fn scan<'a>(hay: &'a [u8]) -> (blaze_memchr::Memchr<'a>, blaze_memchr::memmem::Finder<'static>) {
     let _ = (find_b, memchr3, memrchr2, find_iter, UNICODE_VERSION);
     let _: Option<FindIter<'_, '_>> = None;
-    (memchr_iter(b'x', hay), bstd::search::memmem::Finder::new(b\"abc\"))
+    (memchr_iter(b'x', hay), blaze_memchr::memmem::Finder::new(b\"abc\"))
 }
 ";
-    let (_dir, analysis) = analyze_inline("bstd-dropin-batteries", dropin_input)?;
+    let (_dir, analysis) = analyze_inline("package-dropin-batteries", dropin_input)?;
     let [rewritten]: [astlog_core::FileRewrite; 1] = analysis
         .rewritten()
         .try_into()
@@ -342,7 +342,7 @@ use toml::Table;
 use flate2::read::GzDecoder;
 use uuid::Uuid;
 ";
-    let (_dir2, guided) = analyze_inline("bstd-dropin-batteries", guided_input)?;
+    let (_dir2, guided) = analyze_inline("package-dropin-batteries", guided_input)?;
     assert!(
         guided.edits.is_empty(),
         "lint-only batteries and partial drop-ins must never produce edits: {}",
@@ -352,21 +352,21 @@ use uuid::Uuid;
     assert_eq!(
         found,
         vec![
-            "1:5 bstd-battery-memchr-manual",
-            "2:5 bstd-battery-memchr-manual",
-            "3:5 bstd-battery-crc32c-manual",
-            "4:5 bstd-battery-hex",
-            "5:5 bstd-battery-base64",
-            "6:5 bstd-battery-semver",
-            "7:5 bstd-battery-glob",
-            "8:5 bstd-battery-blake3",
-            "9:5 bstd-battery-sha2",
-            "10:5 bstd-battery-crc32fast",
-            "11:5 bstd-battery-bytemuck",
-            "12:5 bstd-battery-json",
-            "13:5 bstd-battery-toml",
-            "14:5 bstd-battery-compress",
-            "15:5 bstd-battery-text-id",
+            "1:5 package-battery-memchr-manual",
+            "2:5 package-battery-memchr-manual",
+            "3:5 package-battery-crc32c-manual",
+            "4:5 package-battery-hex",
+            "5:5 package-battery-base64",
+            "6:5 package-battery-semver",
+            "7:5 package-battery-glob",
+            "8:5 package-battery-blake3",
+            "9:5 package-battery-sha2",
+            "10:5 package-battery-crc32fast",
+            "11:5 package-battery-bytemuck",
+            "12:5 package-battery-json",
+            "13:5 package-battery-toml",
+            "14:5 package-battery-compress",
+            "15:5 package-battery-text-id",
         ]
     );
     Ok(())

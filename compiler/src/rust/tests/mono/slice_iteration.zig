@@ -36,7 +36,7 @@ test "rust.mono slice iteration requires a library iterator and a closed map" {
         for (view.functions.items) |*g| {
             try @import("../../../ir/opt/validate.zig").validateFunc(a, g, &view);
             for (g.insts.items(.op), g.insts.items(.aux)) |op, aux| {
-                if (op == .syscall and ssa.VectorOp.decode(aux) == .vstore128) return;
+                if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) return;
             }
         }
         return error.MissingVectorStore;

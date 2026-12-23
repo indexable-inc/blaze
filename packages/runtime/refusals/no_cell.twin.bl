@@ -1,5 +1,5 @@
 //! twin of no_cell.bl: the cell removed, so it compiles.
-use bstd::own::{AnyCell, none};
+use blaze_reach::{AnyCell, none};
 
 pub struct Key {
     pub id: u64,

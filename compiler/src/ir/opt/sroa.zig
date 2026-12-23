@@ -94,7 +94,6 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
     if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
-    if (tracked.popCount() == 0) return false;
     const promoted = try @import("mem2reg.zig").run(a, f, tracked, scratch);
     if (promoted) {
         const fresh = try directSlots(scratch, f);

@@ -1,4 +1,4 @@
-//! Unit tests for `bstd::gpu`: capability model, hierarchical budget narrowing, explicit-allocator
+//! Unit tests for `blaze_runtime::gpu`: capability model, hierarchical budget narrowing, explicit-allocator
 //! `Buffer` / `DeviceBuffer` / `RenderTarget`, unified vs. discrete dirty tracking, deterministic
 //! `Gpu::scope` compute dispatches, and cancellation/deadline aborts.
 

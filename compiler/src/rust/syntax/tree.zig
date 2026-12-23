@@ -192,6 +192,7 @@ pub const Node = union(enum(u8)) {
     ty_ptr: struct { mutability: Mutability, ty: Index },
     ty_slice: struct { elem: Index },
     ty_array: struct { elem: Index, len: Index },
+    ty_record: struct { elems: List },
     ty_tuple: struct { elems: List },
     ty_union: struct { elems: List },
     ty_paren: struct { ty: Index },
@@ -203,6 +204,7 @@ pub const Node = union(enum(u8)) {
     /// Parameters are `param` nodes; a name, when written, is a binding pattern.
     ty_fn: struct { binder: List, flags: FnFlags, abi: OptToken, params: List, ret: Index },
     ty_macro: struct { path: Index, open: Token, args: Range },
+    ty_const: struct { value: Index },
     ty_typeof: struct { value: Index },
     /// `for<'a> Trait<'a>` without `dyn`, unsafe binders and pattern types.
     ty_unsafe_binder: struct { binder: List, ty: Index },

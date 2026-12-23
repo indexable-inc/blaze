@@ -159,6 +159,8 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
 }
 
 fn tuple(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, depth: u32) anyerror!void {
+    const labels = c.b.pats[@backingInt(p)].tuple.labels;
+    if (c.ts.tag(t) == .tuple and c.ts.get(t).tuple.names != labels) return report(c, p, .mismatched_types, t, .err);
     var rest: ?usize = null;
     for (children, 0..) |child, i| {
         if (c.b.pats[@backingInt(child)] == .rest) {
@@ -170,7 +172,7 @@ fn tuple(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, depth:
         if (rest != null) return error.UnknownTupleArity;
         const args = try c.a.alloc(ty.Arg, children.len);
         for (args) |*arg| arg.* = .of(.ty, try c.fresh(.general));
-        const wanted = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(args) } });
+        const wanted = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(args), .names = labels } });
         try expect(c, p, t, wanted);
         break :blk args;
     };

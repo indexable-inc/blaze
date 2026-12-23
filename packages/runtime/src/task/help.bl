@@ -132,7 +132,7 @@ impl Depth {
     /// The frame entered last is left.
     pub(crate) fn leave(&self) {
         let now = self.0.get();
-        assert!(now != 0, "bstd::task::help: a helping frame left that was never entered");
+        assert!(now != 0, "blaze_runtime::task::help: a helping frame left that was never entered");
         self.0.set(now - 1);
     }
 
@@ -278,7 +278,7 @@ fn help_one(pool: &Pool, tally: &Tally, cx: &Cx, seat: Option<&Seat<'_>>) -> Hel
                 None => return Helped::Nothing,
             },
         };
-        assert!(DEPTH.enter(HELP_DEPTH), "bstd::task::help: the depth was checked above");
+        assert!(DEPTH.enter(HELP_DEPTH), "blaze_runtime::task::help: the depth was checked above");
         let leave = Leave;
         let ran = pool.run_lent(here, job);
         drop(leave);
@@ -291,7 +291,7 @@ fn help_one(pool: &Pool, tally: &Tally, cx: &Cx, seat: Option<&Seat<'_>>) -> Hel
 }
 
 /// Waits on `cx`'s thread until `ready`, by the join's deadline path (`outlast`: the span
-/// `bstd.task.join`, the scope's deadline, then the abandon wait), and counts the wait.
+/// `runtime.task.join`, the scope's deadline, then the abandon wait), and counts the wait.
 fn park(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, ready: impl FnMut() -> bool) {
     let clock = *pool.clock();
     let from = clock.now();
@@ -397,13 +397,13 @@ impl fmt::Display for BatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BatchError::NoRoom { scope, task, held } => {
-                write!(f, "bstd::task::Batch of scope {scope}: no room for the handle of task {task} after {held} (the batch's allocator refused; the task was not spawned)")
+                write!(f, "blaze_runtime::task::Batch of scope {scope}: no room for the handle of task {task} after {held} (the batch's allocator refused; the task was not spawned)")
             }
             BatchError::TooMany { scope, task } => {
-                write!(f, "bstd::task::Batch of scope {scope}: task {task} would be past the last index, {} (the task was not spawned)", u32::MAX)
+                write!(f, "blaze_runtime::task::Batch of scope {scope}: task {task} would be past the last index, {} (the task was not spawned)", u32::MAX)
             }
             BatchError::PastCapacity { scope, task, capacity } => {
-                write!(f, "bstd::task::Batch of scope {scope}: task {task} would be past the capacity {capacity} the batch was made with (rule bounded-progress; the task was not spawned)")
+                write!(f, "blaze_runtime::task::Batch of scope {scope}: task {task} would be past the capacity {capacity} the batch was made with (rule bounded-progress; the task was not spawned)")
             }
         }
     }
@@ -517,11 +517,11 @@ impl<'s, 'p, T: Send, A: Allocator> Batch<'s, 'p, T, A> {
         let in_ring = ring::restore(outer);
         match &task.held {
             Held::Queued(pending) => {
-                assert!(in_ring, "bstd::task::Batch of scope {}: task {name}'s job did not take the batch's ring", live.cx.name());
+                assert!(in_ring, "blaze_runtime::task::Batch of scope {}: task {name}'s job did not take the batch's ring", live.cx.name());
                 pending.queued.set_tag(index);
             }
             Held::Ended(_) => {
-                assert!(!in_ring, "bstd::task::Batch of scope {}: task {name} ended inline but a job took the batch's ring", live.cx.name());
+                assert!(!in_ring, "blaze_runtime::task::Batch of scope {}: task {name} ended inline but a job took the batch's ring", live.cx.name());
                 self.inline.push(index);
             }
         }
@@ -587,7 +587,7 @@ impl<T, A: Allocator, F: FnMut(Joined<T>)> Run<'_, '_, T, A, F> {
             .get_mut(index.widen_to::<usize>())
             .and_then(blaze_own::take_option);
         let Some(Entry { index, task }) = entry else {
-            panic!("bstd::task::Batch of scope {scope}: the ring gave task {index}, which is not open in this batch");
+            panic!("blaze_runtime::task::Batch of scope {scope}: the ring gave task {index}, which is not open in this batch");
         };
         let joined = task.take_ended(index);
         self.left -= 1;
@@ -650,7 +650,7 @@ impl<T, A: Allocator, F: FnMut(Joined<T>)> Joining for Run<'_, '_, T, A, F> {
     fn park(&mut self, swept: u64) {
         let live = self.live;
         let (Some(pool), Some(tally)) = (live.cx.pool(), &live.shared) else {
-            panic!("bstd::task::Batch of scope {}: a task is open with no pool to wait on", live.cx.name());
+            panic!("blaze_runtime::task::Batch of scope {}: a task is open with no pool to wait on", live.cx.name());
         };
         // The seat is given back for the park and taken again after: a parked joiner steals
         // nothing.

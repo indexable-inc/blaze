@@ -488,7 +488,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const known = if (expected != null and hint.? != .tuple) c.ts.get(try calls.known(c, expected.?)) else hint;
             const hints: []const ty.Arg = if (known != null and known.? == .tuple) c.ts.items(known.?.tuple.elems) else &.{};
             for (xs, args, 0..) |child, *arg, i| arg.* = .of(.ty, try c.expr(child, if (hints.len == xs.len) hints[i].term() else null));
-            return c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(args) } });
+            return c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(args), .names = r.labels } });
         },
         .array => |r| {
             const children = c.b.list(r);

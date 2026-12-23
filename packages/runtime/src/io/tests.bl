@@ -83,7 +83,7 @@ fn name(raw: &str) -> FileName {
 
 #[test]
 fn native_now_takes_no_lock() {
-    let dir = blaze_core::temp::TempDir::for_test("bstd-now-");
+    let dir = blaze_core::temp::TempDir::for_test("runtime-now-");
     let io = native(&dir);
     let seen = io.seen().expect("a native world is shared");
     let before = seen.locks.load(Ordering::Relaxed);
@@ -210,7 +210,7 @@ fn settle_collects_the_synchronous_rng_seed_without_waiting() {
 
 #[test]
 fn a_queued_call_still_ends_at_its_deadline() {
-    let dir = blaze_core::temp::TempDir::for_test("bstd-deadline-");
+    let dir = blaze_core::temp::TempDir::for_test("runtime-deadline-");
     let io = native(&dir);
     let cx = root(&io);
     // An inline call first, so the world is one whose file calls go inline where it can.
@@ -290,8 +290,8 @@ fn the_two_native_routes_answer_equal() {
     let inline_calls = core::cell::Cell::new(0u64);
     blaze_sim::check(Config::cases(32), |tape| -> Result<(), Broke> {
         let (one, two) = (
-            blaze_core::temp::TempDir::for_test("bstd-routes-queued-"),
-            blaze_core::temp::TempDir::for_test("bstd-routes-inline-"),
+            blaze_core::temp::TempDir::for_test("runtime-routes-queued-"),
+            blaze_core::temp::TempDir::for_test("runtime-routes-inline-"),
         );
         let (queued, inline) = (native(&one), native(&two));
         queued.queued_only(true);
@@ -335,7 +335,7 @@ fn lent_writes(io: &Io) -> Vec<u8> {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_lent_write_copies_nothing_natively() {
-    let dir = blaze_core::temp::TempDir::for_test("bstd-lent-");
+    let dir = blaze_core::temp::TempDir::for_test("runtime-lent-");
     let io = native(&dir);
     lent_writes(&io);
     let seen = io.seen().expect("a native world is shared");
@@ -359,8 +359,8 @@ fn a_lent_write_copies_nothing_natively() {
 #[test]
 fn a_whole_read_is_lent_natively_and_equals_the_queued_one() {
     let (one, two) = (
-        blaze_core::temp::TempDir::for_test("bstd-whole-queued-"),
-        blaze_core::temp::TempDir::for_test("bstd-whole-lent-"),
+        blaze_core::temp::TempDir::for_test("runtime-whole-queued-"),
+        blaze_core::temp::TempDir::for_test("runtime-whole-lent-"),
     );
     let (queued, lent) = (native(&one), native(&two));
     queued.queued_only(true);
@@ -421,12 +421,12 @@ fn a_lent_append_is_torn_by_a_crash_as_the_model_says() {
 }
 
 /// Causality test (rule 23): native `Dir::stat`, `Dir::looks`, and `Dir::facts_of` execute
-/// lock-free (`0` `bstd.io.world` locks, `inline > 0`) on Linux and macOS, producing identical
+/// lock-free (`0` `runtime.io.world` locks, `inline > 0`) on Linux and macOS, producing identical
 /// metadata to the queued control (`queued_only(true)`).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn native_stat_and_facts_of_take_no_world_lock() {
-    let dir = blaze_core::temp::TempDir::for_test("bstd-lockfree-stat-");
+    let dir = blaze_core::temp::TempDir::for_test("runtime-lockfree-stat-");
     let io_fast = native(&dir);
     let io_queued = native(&dir);
     io_queued.queued_only(true);
@@ -486,18 +486,18 @@ fn native_stat_and_facts_of_take_no_world_lock() {
     let fast_locks = seen_fast.locks.load(Ordering::Relaxed) - locks_before;
     let fast_inline = seen_fast.inline.load(Ordering::Relaxed) - inline_before;
     let queued_locks = seen_queued.locks.load(Ordering::Relaxed) - queued_locks_before;
-    assert_eq!(fast_locks, 0, "native stat/looks/facts_of took bstd.io.world lock {fast_locks} times");
+    assert_eq!(fast_locks, 0, "native stat/looks/facts_of took runtime.io.world lock {fast_locks} times");
     assert!(fast_inline >= blaze_int::Cast::<usize, u64>::widen(asked.len()) + 2, "expected inline calls >= {}, got {fast_inline}", asked.len() + 2);
-    assert!(queued_locks > 0, "control failed: queued route must take bstd.io.world lock");
+    assert!(queued_locks > 0, "control failed: queued route must take runtime.io.world lock");
     println!("native stat/looks/facts_of: {fast_locks} world locks ({fast_inline} inline) vs {queued_locks} queued locks");
 }
 
-/// Multi-worker contention test (rule 23): 8 concurrent `bstd` worker threads calling `Dir::facts_of`
-/// on a shared native `Io` experience 0 `bstd.io.world` lock acquisitions and match the queued control.
+/// Multi-worker contention test (rule 23): 8 concurrent `runtime` worker threads calling `Dir::facts_of`
+/// on a shared native `Io` experience 0 `runtime.io.world` lock acquisitions and match the queued control.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn parallel_facts_of_has_zero_world_lock_contention() {
-    let dir = blaze_core::temp::TempDir::for_test("bstd-par-facts-");
+    let dir = blaze_core::temp::TempDir::for_test("runtime-par-facts-");
     let io_fast = native(&dir);
     let io_queued = native(&dir);
     io_queued.queued_only(true);
@@ -564,7 +564,7 @@ fn parallel_facts_of_has_zero_world_lock_contention() {
     assert!(rounds.iter().all(|&r| r == 1), "every round ran");
     let locks_taken = seen_fast.locks.load(Ordering::Relaxed) - locks_before;
     let inline_calls = seen_fast.inline.load(Ordering::Relaxed) - inline_before;
-    assert_eq!(locks_taken, 0, "parallel facts_of workers took bstd.io.world lock {locks_taken} times");
+    assert_eq!(locks_taken, 0, "parallel facts_of workers took runtime.io.world lock {locks_taken} times");
     assert!(inline_calls >= 64, "expected >= 64 inline calls across parallel workers, got {inline_calls}");
     println!("parallel facts_of (8 workers x 64 rounds): {locks_taken} world locks, {inline_calls} inline calls");
 }

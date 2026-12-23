@@ -1,5 +1,5 @@
 //! A native world is made only from a root of real-OS authority (plan
-//! port27/bstd-capabilities.md P3): `bstd::test::native` makes one over a test's directory with
+//! port27/bstd-capabilities.md P3): `blaze_runtime::test::native` makes one over a test's directory with
 //! `blaze_core::testing::os()`, through `Io::native_in`, the one home of a native world's making.
 //!
 //! The half of the claim no run can show (that no code makes a native world WITHOUT a root) is
@@ -15,7 +15,7 @@ use crate::{
     path::{Path, PathWhy},
 };
 
-/// A world from `bstd::test::native` is native and over `dir` alone: a file written through
+/// A world from `blaze_runtime::test::native` is native and over `dir` alone: a file written through
 /// its root lands at `<dir>/a` on the real disk; it may read no folder above `dir`. The control:
 /// the same write in a simulated world (`Io::sim`) leaves nothing on the disk, so the disk
 /// check tells a native world from one that only looks like it (a `test::native` that made a
@@ -24,7 +24,7 @@ use crate::{
 /// Expected: `test tests::native_root::a_native_world_is_made_only_from_a_root ... ok`.
 #[test]
 fn a_native_world_is_made_only_from_a_root() {
-    let dir = std::env::temp_dir().join(std::format!("bstd-native-root-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(std::format!("runtime-native-root-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("the test's folder is made");
 
     let io = crate::test::native(&dir).expect("a native world over the test's folder, from the test's root");

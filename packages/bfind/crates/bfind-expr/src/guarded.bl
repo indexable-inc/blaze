@@ -14,6 +14,7 @@ pub struct GuardedVec<'a, T> {
 }
 
 impl<T> Drop for GuardedVec<'_, T> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.values, Vec::new()).drop_with(self.grant.local());
     }

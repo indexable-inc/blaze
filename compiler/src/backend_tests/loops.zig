@@ -100,7 +100,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
         try @import("../ir/opt/validate.zig").validateFunc(a, &f, null);
         const header = f.blocks.items[1];
         const vector = if (byte) case == .bytes or case == .inplace else independent or case == .sum or case == .dot or case == .fill;
-        try std.testing.expectEqual(vector, std.mem.findScalar(ssa.Op, f.insts.items(.op), .syscall) != null);
+        try std.testing.expectEqual(vector, std.mem.findScalar(ssa.Op, f.insts.items(.op), .vector) != null);
         const builtin = @import("builtin");
         if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin() and (vector or byte or case == .mac)) {
             var module = ssa.Module{};

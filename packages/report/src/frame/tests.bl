@@ -31,7 +31,7 @@ fn must_some<T>(value: Option<T>, what: &str) -> T {
 const HELLO: &str = "fn main(cx: &Cx, io: Io) -> Result<(), Error> {\n    io.need_out()?.line(cx, \"Hello, world!\")?;\n    Ok(())\n}\n";
 
 /// The owner's manifest, likewise.
-const MANIFEST: &str = "[package]\nname = \"hello-world\"\nversion = \"0.1.0\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\nbstd = { package = \"blaze-std\", path = \"/Volumes/Projects/blaze-macbuild-1112/packages/bstd\" }\n";
+const MANIFEST: &str = "[package]\nname = \"hello-world\"\nversion = \"0.1.0\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\nints = { package = \"blaze-int\", path = \"/Volumes/Projects/blaze-macbuild-1112/packages/int/\" }\n";
 
 /// The byte where the `nth` (from 0) `needle` starts in `text`.
 pub(super) fn at(text: &str, needle: &str, nth: usize) -> u32 {
@@ -81,10 +81,10 @@ fn cases() -> Vec<Case> {
     // The owner's manifest: the dependency blaze cannot read yet.
     let mut headline = Buffer::new(blaze_own::testing::heap().alloc());
     let mut label = Buffer::new(blaze_own::testing::heap().alloc());
-    let name = must_ok(say(Area::Cli, 2, &["bstd"], &mut headline, &mut label), "rule 2 has words");
+    let name = must_ok(say(Area::Cli, 2, &["ints"], &mut headline, &mut label), "rule 2 has words");
     let headline = source(headline.as_str());
     let label = source(label.as_str());
-    let dependency = finding(Severity::Error, name, headline, mark(MANIFEST, "bstd", 0, label));
+    let dependency = finding(Severity::Error, name, headline, mark(MANIFEST, "ints", 0, label));
     cases.push(Case { name: "manifest", path: "Cargo.toml", text: MANIFEST.as_bytes(), findings: vec![dependency] });
 
     let token = source("fn total(items: &[u32]) -> u32 {\n    let sum = items.iter().sum::<u32>();\n    sum + undefined_name\n}\n");
@@ -934,7 +934,7 @@ fn shared_lock_and_prefer_expect_render_fix_box_and_keep_machine_views_pure() {
     let alloc = blaze_own::testing::heap().alloc();
     let src = b"fn f() { let _ = Mutex::new(0); }\n";
     let sources = [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: src, first_line: 0 }];
-    let msg = "`Mutex::new`: shared lock contends across cores, serializes parallel work, and risks deadlocks; prefer a share-nothing actor (`bstd::actors` / `Inbox<M>`), a per-worker local buffer merged at end, an immutable snapshot + atomic swap, or an SPSC/MPSC ring; silence genuinely cold OS/init seams with `#[expect(blaze::shared_lock, reason = \"...\")]`";
+    let msg = "`Mutex::new`: shared lock contends across cores, serializes parallel work, and risks deadlocks; prefer a share-nothing actor (`blaze_actors` / `Inbox<M>`), a per-worker local buffer merged at end, an immutable snapshot + atomic swap, or an SPSC/MPSC ring; silence genuinely cold OS/init seams with `#[expect(blaze::shared_lock, reason = \"...\")]`";
     let finding = Finding {
         severity: Severity::Warning,
         rule: "shared-lock",
@@ -1178,7 +1178,7 @@ fn edition_gate_remedies_render_in_every_view() {
         ),
         (
             "external-crate-dep",
-            &["use bstd::json;", "use bstd::mem::Frame;", "my-crate.workspace = true"],
+            &["use blaze_json;", "use blaze_mem::Frame;", "my-crate.workspace = true"],
         ),
     ];
     for &(rule, fragments) in cases {

@@ -1,4 +1,27 @@
-//! Named local sockets derive their authority from the containing directory.
+//! Local connections (packages/runtime/std.md, "The rest of the set", `Local`): pipes and
+//! local sockets between tasks and processes.
+//!
+//! - [`pair`] makes a connected pair in memory, a [`Pair`] of two [`End`]s: what one writes
+//!   the other reads, in order and once, through a bounded buffer each way. It needs no
+//!   capability: it reaches nothing outside its own two values.
+//! - [`Local`] is the capability to the named local sockets beneath one directory: made from a
+//!   [`crate::fs::Dir`] ([`Local::beneath`]), narrowed to one socket's path by [`Local::only`], which
+//!   never widens. Its connections and listeners are [`crate::net`]'s, over blaze-core's Unix
+//!   socket effects, so it has a real provider wherever sockets do.
+//!
+//! **Finishing.** An [`End`] is linear: leaving one is a compile error, and it ends with
+//! [`End::finish`], after which its peer's reads end with 0 and its peer's writes are refused.
+//! A panic that unwinds past one closes it the same way in its `Drop`.
+//!
+//! **Waiting.** A read of an empty pipe and a write to a full one wait through the one wait
+//! (`Cx::wait_for`), each in a span naming it, until `cx`'s deadline. In S1's `Inline`
+//! layout nothing else runs while a task waits, so such a wait ends at its deadline unless
+//! the bytes or the room are there already; under a fiber layout the other end's task wakes
+//! it.
+
+mod pipe;
+
+pub use pipe::{End, LocalError, LocalKind, LocalOp, Pair, pair};
 
 use core::fmt;
 

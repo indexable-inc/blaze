@@ -48,6 +48,7 @@ pub fn singleRestricted(p: *P, restricted: bool) E!t.Index {
     defer p.leave();
     const at = p.at();
     switch (p.tag()) {
+        .l_brace => if (p.tokens.editionAt(p.pos).isBlaze()) return record(p, at, .none),
         .open_none => {
             _ = p.bump();
             const inner = try pat(p);

@@ -14,8 +14,8 @@ use super::{Backend, Box, Driver as _, Io, NativeWorld, OpenError, Plant, Start,
 
 impl Io {
     /// The target's own driver over `world.root`, made with the root of real-OS authority
-    /// `os`: the form a program's entry (`bstd::rt::run_with`, `rt::launch_with`) and a native
-    /// test (`bstd::testing::native`) make their world with.
+    /// `os`: the form a program's entry (`blaze_runtime::rt::run_with`, `rt::launch_with`) and a native
+    /// test (`blaze_runtime::test::native`) make their world with.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     ///
     /// The old form, until its callers hand the heap ([`Io::native_in_heap`]): its world's
@@ -81,7 +81,7 @@ fn open_native_in(
     let workers = match workers {
         Some(workers) => workers,
         None => {
-            // The world's workers (D171): bstd's own cells, no slots; a program that registers
+            // The world's workers (D171): runtime's own cells, no slots; a program that registers
             // slots or telemetry hands its own `Workers` (`Io::native_in_on_heap`, `rt::run_with_workers`,
             // `rt::run_with_heap_at`). One sparse reservation, nothing backed until a task uses its
             // cell; no seed, as the start draws no randomness.

@@ -23,7 +23,7 @@
 //!   hash-based signature scheme whose security rests solely on `SHAKE256` (zero lattice, ECC, or
 //!   factoring assumptions), or [`recommended::HybridVerifyingKey`] (`Ed25519 + SLH-DSA-SHAKE-128s`)
 //!   to require both classical and hash-based signatures simultaneously.
-//! - **Layered / Maximal-Skepticism Primitives (`bstd::crypto::{ct, aes_gcm, channel, frodokem, hqc, mceliece}`)**:
+//! - **Layered / Maximal-Skepticism Primitives (`blaze_crypto::{ct, aes_gcm, channel, frodokem, hqc, mceliece}`)**:
 //!   - [`ct`] (`Secret<T>`, `Choice`) enforces constant-time operations at the type level (no `Div`/`Rem`/`Index`/`PartialEq` on secrets).
 //!   - [`aes_gcm`] provides zero-table bitsliced `AES-256-GCM` and [`aes_gcm::CascadedAead`] (`ChaCha20-Poly1305` wrapped inside `AES-256-GCM`).
 //!   - [`channel`] provides a sans-IO `u32`-framed Blaze-to-Blaze encrypted channel with no 64 KiB TLS cap, wrapping **all 5 vetted KEM families** (`X25519` + `ML-KEM-1024` + `FrodoKEM-976` + `HQC-128` + 261 KiB `Classic McEliece`) + optional 256-bit `PSK` + multi-hash KDF (`SHA3-256 ⊕ BLAKE3 ⊕ SHA-256`) + `SLH-DSA-SHAKE-128s` authentication.
@@ -93,7 +93,7 @@ pub struct AuthError;
 
 impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("bstd::crypto: AEAD authentication tag mismatch")
+        f.write_str("crypto: AEAD authentication tag mismatch")
     }
 }
 
@@ -130,9 +130,9 @@ impl fmt::Display for CryptoError {
             CryptoError::Auth(err) => fmt::Display::fmt(&err, f),
             CryptoError::CiphertextTooShort { len } => write!(
                 f,
-                "bstd::crypto: ciphertext shorter than {TAG_LEN}-byte tag ({len} bytes)"
+                "crypto: ciphertext shorter than {TAG_LEN}-byte tag ({len} bytes)"
             ),
-            CryptoError::Alloc(err) => write!(f, "bstd::crypto: allocation failed ({err})"),
+            CryptoError::Alloc(err) => write!(f, "crypto: allocation failed ({err})"),
         }
     }
 }
@@ -151,7 +151,7 @@ impl fmt::Display for HkdfError {
         match *self {
             HkdfError::OutputTooLong { requested, max } => write!(
                 f,
-                "bstd::crypto::hkdf: requested {requested} bytes exceeds RFC 5869 maximum of {max} bytes"
+                "crypto::hkdf: requested {requested} bytes exceeds RFC 5869 maximum of {max} bytes"
             ),
         }
     }
@@ -174,13 +174,13 @@ impl fmt::Display for Pbkdf2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Pbkdf2Error::ZeroIterations => {
-                f.write_str("bstd::crypto::pbkdf2: iteration count must be at least 1")
+                f.write_str("crypto::pbkdf2: iteration count must be at least 1")
             }
             Pbkdf2Error::EmptyOutput => {
-                f.write_str("bstd::crypto::pbkdf2: output buffer must not be empty")
+                f.write_str("crypto::pbkdf2: output buffer must not be empty")
             }
             Pbkdf2Error::OutputTooLong { requested } => {
-                write!(f, "bstd::crypto::pbkdf2: requested {requested} bytes exceeds RFC 2898 limit")
+                write!(f, "crypto::pbkdf2: requested {requested} bytes exceeds RFC 2898 limit")
             }
         }
     }
