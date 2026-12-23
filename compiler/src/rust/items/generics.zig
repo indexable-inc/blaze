@@ -244,7 +244,7 @@ pub fn leavesOut(q: anytype, d: Def, n: tree.Index) bool {
     return uses.elided != 0;
 }
 
-fn modes(q: anytype, d: Def) bool {
+pub fn modes(q: anytype, d: Def) bool {
     const place = q.column(d, .place);
     const src = q.src(d, place);
     return @import("../edition.zig").enabled(.modes, src.tokens.editionAt(@backingInt(src.tree.token(place.node))));
