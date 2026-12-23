@@ -28,9 +28,13 @@ const Builder = struct {
     }
 
     fn vector(b: *Builder, op: ssa.VectorOp, ty: ssa.IrType, args: []const Id) !void {
+        return b.encoded(op.encode(), ty, args);
+    }
+
+    fn encoded(b: *Builder, aux: u32, ty: ssa.IrType, args: []const Id) !void {
         const start: u32 = @intCast(b.out.call_args.items.len);
         try b.out.call_args.appendSlice(b.a, args);
-        try b.emit(.{ .op = .vector, .ty = ty, .lhs = start, .rhs = @intCast(args.len), .aux = op.encode() });
+        try b.emit(.{ .op = .vector, .ty = ty, .lhs = start, .rhs = @intCast(args.len), .aux = aux });
     }
 
     fn home(b: *Builder, id: Id) !void {
@@ -45,6 +49,55 @@ const Builder = struct {
     }
 
     const slot: ssa.Inst = .{ .op = .stack_alloc, .ty = .ptr, .lhs = 16, .rhs = 16 };
+};
+
+/// `no ^ (mask & (yes ^ no))`: the bits of `yes` where the mask has ones, of `no` where it has zeros.
+const Pick = struct {
+    mask: Id,
+    yes: Id,
+    no: Id,
+    /// The two operations that nothing else reads. The last one becomes `vpick128`.
+    inner: [2]Id,
+
+    fn operands(f: *const Function, id: Id, op: ssa.VectorOp) ?[2]Id {
+        const x = f.insts.get(id);
+        return if (x.op == .v128 and x.aux == op.encode()) .{ x.lhs, x.rhs } else null;
+    }
+
+    fn of(f: *const Function, uses: []const u32, id: Id) ?Pick {
+        const last = operands(f, id, .vxor128) orelse return null;
+        for ([2][2]Id{ last, .{ last[1], last[0] } }) |outer| {
+            const kept = operands(f, outer[1], .vand128) orelse continue;
+            if (uses[outer[1]] != 1) continue;
+            for ([2][2]Id{ kept, .{ kept[1], kept[0] } }) |both| {
+                const apart = operands(f, both[1], .vxor128) orelse continue;
+                if (uses[both[1]] != 1) continue;
+                // The mask is taken before anything is written, so it may be one of the two.
+                if (apart[0] == outer[0]) return .{ .mask = both[0], .yes = apart[1], .no = outer[0], .inner = .{ outer[1], both[1] } };
+                if (apart[1] == outer[0]) return .{ .mask = both[0], .yes = apart[0], .no = outer[0], .inner = .{ outer[1], both[1] } };
+            }
+        }
+        return null;
+    }
+
+    /// How often each vector is read.
+    fn count(a: Allocator, f: *const Function) ![]u32 {
+        const uses = try a.alloc(u32, f.insts.len);
+        @memset(uses, 0);
+        for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs), 0..) |op, l, r, i| switch (op) {
+            .v128 => {
+                uses[l] += 1;
+                uses[r] += 1;
+            },
+            .store128 => uses[r] += 1,
+            .copy => uses[l] += 1,
+            .phi => for (f.phiArgsOf(@intCast(i))) |inc| {
+                uses[inc.value] += 1;
+            },
+            else => {},
+        };
+        return uses;
+    }
 };
 
 /// A home preserves all lanes across calls and freezes a load even if its source is overwritten.
@@ -79,6 +132,24 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
         phis = true;
         break;
     };
+
+    const uses = try Pick.count(a, source);
+    defer a.free(uses);
+    // What a pick reads was made before the operations it replaces, so it is there where the last of them is.
+    var gone = try Bits.init(a, source.insts.len);
+    defer gone.deinit(a);
+    var chosen = try Bits.init(a, source.insts.len);
+    defer chosen.deinit(a);
+    var back = if (@import("../ir/opt.zig").passes.runs(.picks)) source.insts.len else 0;
+    while (back > 0) {
+        back -= 1;
+        if (gone.get(back)) continue;
+        const pick = Pick.of(source, uses, @intCast(back)) orelse continue;
+        // One pick may have ended in an operation of the other. Then the first of them stands.
+        if (chosen.get(pick.inner[0]) or chosen.get(pick.inner[1]) or gone.get(pick.mask) or gone.get(pick.yes) or gone.get(pick.no)) continue;
+        chosen.set(back);
+        for (pick.inner) |id| gone.set(id);
+    }
 
     for (source.blocks.items, out.blocks.items, 0..) |block, *to, n| {
         to.inst_start = @intCast(out.insts.len);
@@ -125,11 +196,22 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
             }
             if (x.op == .v128) {
                 const op = ssa.VectorOp.decode(x.aux) orelse return error.UnsupportedOp;
+                if (gone.get(id)) {
+                    b.map.items[id] = @intCast(out.insts.len);
+                    try b.emit(.{ .op = .nop, .ty = .void });
+                    continue;
+                }
                 if (x.ty.isVector()) try b.home(id);
+                if (chosen.get(id)) {
+                    const pick = Pick.of(source, uses, id).?;
+                    try b.vector(.vload128, .void, &.{ pick.mask, id });
+                    try b.vector(.vpick128, .void, &.{ pick.yes, pick.no, id });
+                    continue;
+                }
                 var args: [3]Id = .{ x.lhs, x.rhs, NONE };
                 const inputs = op.arity() - @intFromBool(op.vectorResult());
                 if (op.vectorResult()) args[inputs] = id else b.map.items[id] = @intCast(out.insts.len);
-                try b.vector(op, op.resultType(), args[0..op.arity()]);
+                try b.encoded(x.aux, op.resultType(), args[0..op.arity()]);
                 continue;
             }
             if (x.ty.isVector()) {
@@ -164,7 +246,7 @@ const Access = enum { none, read, write, update };
 
 fn access(op: ssa.VectorOp, j: usize, count: usize) Access {
     if (op == .cas128) return .none;
-    if (op.vectorResult() and j + 1 == count) return if (op == .vmla_u32x4 or op == .vmla_f64x2) .update else .write;
+    if (op.vectorResult() and j + 1 == count) return if (op.updates()) .update else .write;
     if (op == .vstore128 and j == 1) return .write;
     return if (op.scalarInput(j)) .none else .read;
 }
@@ -540,4 +622,62 @@ test "vector values that go round a loop and swap have registers, and none acros
         try t.expect(held != 0);
         try t.expectEqual(call, kept != 0);
     }
+}
+
+test "a choice by a mask is one instruction, unless somebody reads what it was made of" {
+    const t = std.testing;
+    for (0..8) |order| for ([_]bool{ false, true }) |shared| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "choose", &.{.ptr}, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        try b.sealBlock(entry);
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const m = try b.load128(.u8x16, p, 0);
+        const x = try b.load128(.u8x16, p, 16);
+        const y = try b.load128(.u8x16, p, 32);
+        const apart = if (order & 1 == 0) try b.v128(.vxor128, x, y) else try b.v128(.vxor128, y, x);
+        const kept = if (order & 2 == 0) try b.v128(.vand128, m, apart) else try b.v128(.vand128, apart, m);
+        try b.store128(p, if (order & 4 == 0) try b.v128(.vxor128, y, kept) else try b.v128(.vxor128, kept, y), 48);
+        if (shared) try b.store128(p, kept, 64);
+        try b.ret(NONE);
+        const source = try b.finish();
+        const f = (try lower(a, &source)).?;
+        try ssa.validateFunc(a, &f, null);
+        var picks: usize = 0;
+        var others: usize = 0;
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| if (op == .vector) switch (ssa.VectorOp.decode(aux).?) {
+            .vpick128 => picks += 1,
+            .vand128, .vxor128 => others += 1,
+            else => {},
+        };
+        try t.expectEqual(@as([2]usize, if (shared) .{ 0, 3 } else .{ 1, 0 }), .{ picks, others });
+    };
+}
+
+test "a choice inside the difference of another leaves whole operands" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "nested", &.{.ptr}, .void);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    try b.sealBlock(entry);
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const m = try b.load128(.u8x16, p, 0);
+    const x = try b.load128(.u8x16, p, 16);
+    const y = try b.load128(.u8x16, p, 32);
+    const first = try b.v128(.vxor128, y, try b.v128(.vand128, m, try b.v128(.vxor128, x, y)));
+    try b.store128(p, try b.v128(.vxor128, y, try b.v128(.vand128, x, first)), 48);
+    try b.ret(NONE);
+    const source = try b.finish();
+    const f = (try lower(a, &source)).?;
+    try ssa.validateFunc(a, &f, null);
+    // Everything that is read was written: no operand names an operation that is gone.
+    for (f.insts.items(.op), 0..) |op, i| if (op == .vector) for (f.callArgsOf(@intCast(i))) |v| try t.expect(f.insts.items(.op)[v] != .nop);
 }

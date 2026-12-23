@@ -1,0 +1,204 @@
+//! Sorting the lines of files, however large they are.
+//!
+//! ```blaze
+//! let order = sort_lines::Order { keys: vec![sort_lines::Key { kind: .Numeric, ..sort_lines::Key::line() }], .. };
+//! let sorter = sort_lines::Sorter { order, .. };
+//! sorter.sort(vec![std::fs::File::open("sizes.txt")?], |line| out.write_all(line))?;
+//! ```
+//!
+//! Lines are bytes, and letters are ordered by their numbers. What does not fit in memory goes in sorted runs to
+//! files that have no name, which are merged at the end.
+
+mod keydef;
+mod merge;
+mod number;
+mod order;
+mod run;
+mod version;
+
+#[cfg(test)]
+mod tests;
+
+pub use keydef::{Ordering, incompatible, key};
+pub use order::{Filter, Key, Kind, Order, Place};
+
+use merge::{Source, Stream};
+use run::Run;
+use std::fs::File;
+use std::io::{Read, Result, Seek, Write};
+use std::path::PathBuf;
+
+/// How to sort, and with what.
+#[derive(Clone)]
+pub type Sorter(
+    pub order: Order = Order { keys: Vec::new(), separator: None, reverse: false, last_resort: true },
+    /// Only the first of equal lines.
+    pub unique: bool = false,
+    /// The byte that ends a line.
+    pub last: u8 = b'\n',
+    /// Bytes of memory for lines, and for what sorting them takes. At most 3 GiB are used.
+    pub memory: usize = 1 << 30,
+    pub threads: usize = 1,
+    /// So many files are merged at once.
+    pub batch: usize = 16,
+    /// Where files go that are only needed until the end, in turn. None is the place of the system.
+    pub places: Vec<PathBuf> = Vec::new(),
+)
+
+/// The first line that is not where it belongs.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub type Disorder(
+    /// Counted from one.
+    pub number: u64,
+    pub line: Vec<u8>,
+)
+
+impl Sorter {
+    /// Gives the lines of all files in order, each without its end.
+    pub fn sort(self, move files: Vec<File>, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let mut run = Run::default();
+        let mut runs = Vec::new();
+        let limit = self.memory.min(3 << 30);
+        let sizes = files.iter().filter_map(|file| file.metadata().ok()).filter(|facts| facts.is_file());
+        run.expect(sizes.fold(1, |sum, facts| sum + facts.len() as usize + 1).min(limit));
+        for file in files {
+            let mut file = file;
+            while !run.fill(mut file, &self.order, self.last, limit)? {
+                let mut file = self.temporary(runs.len())?;
+                let mut out = pieces::Gather::new(&mut file);
+                run.give(&self.order, self.threads, self.unique, mut |line: &[u8]| {
+                    out.put(line)?;
+                    out.put(&[self.last])
+                })?;
+                out.finish()?;
+                file.rewind()?;
+                runs.push(move file);
+                run.clear();
+            }
+        }
+        if runs.is_empty() {
+            return run.give(&self.order, self.threads, self.unique, mut sink);
+        }
+        if !run.is_empty() {
+            let mut last = Vec::new();
+            for part in run.sort(&self.order, self.threads)? {
+                last.push(Either::Here(part));
+            }
+            let there = self.fewer(move runs)?;
+            let mut all = Vec::new();
+            for file in there {
+                all.push(Either::There(Stream::new(move file, self.last)?));
+            }
+            all.extend(move last);
+            return merge::merge(move all, &self.order, self.unique, mut sink);
+        }
+        self.merge(move runs, mut sink)
+    }
+
+    /// Gives the lines of files that are in order already.
+    pub fn merge(self, move files: Vec<File>, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let streams = self.streams(self.fewer(move files)?)?;
+        merge::merge(move streams, &self.order, self.unique, mut sink)
+    }
+
+    /// The rest of a file in a file of its own, for a program that is about to write over it.
+    pub fn aside(self, move file: File) -> Result<File> {
+        let mut file = file;
+        let mut copy = self.temporary(0)?;
+        std::io::copy(&mut file, &mut copy)?;
+        copy.rewind()?;
+        Ok(copy)
+    }
+
+    /// Whether the lines are in order. With `unique` no two may be equal.
+    pub fn check(self, move source: impl Read) -> Result<Option<Disorder>> {
+        let mut stream = Stream::new(move source, self.last)?;
+        let mut before: Option<Vec<u8>> = None;
+        let mut number = 0;
+        while let Some(line) = stream.line() {
+            number += 1;
+            if let Some(before) = &mut before {
+                let order = self.order.compare(before, line);
+                if order == .Greater || self.unique && order == .Equal {
+                    return Ok(Some(Disorder { number, line: line.to_vec() }));
+                }
+            }
+            let before = before.get_or_insert_default();
+            before.clear();
+            before.extend_from_slice(line);
+            stream.advance()?;
+        }
+        Ok(None)
+    }
+
+    fn streams(self, move files: Vec<File>) -> Result<Vec<Stream<File>>> {
+        files.into_iter().map(|file| Stream::new(move file, self.last)).collect()
+    }
+
+    /// Merges neighbours until there are no more files than are merged at once. So equal lines stay in order.
+    fn fewer(self, move files: Vec<File>) -> Result<Vec<File>> {
+        let batch = self.batch.max(2);
+        let mut files = files;
+        while files.len() > batch {
+            let mut merged = Vec::new();
+            let mut rest = files.into_iter();
+            loop {
+                let group: Vec<File> = rest.by_ref().take(batch).collect();
+                if group.is_empty() {
+                    break;
+                }
+                let mut file = self.temporary(merged.len())?;
+                let mut out = pieces::Gather::new(&mut file);
+                merge::merge(self.streams(move group)?, &self.order, self.unique, mut |line: &[u8]| {
+                    out.put(line)?;
+                    out.put(&[self.last])
+                })?;
+                out.finish()?;
+                file.rewind()?;
+                merged.push(move file);
+            }
+            files = merged;
+        }
+        Ok(files)
+    }
+
+    /// A new file that is gone when it is closed, also if the program is stopped.
+    fn temporary(self, number: usize) -> Result<File> {
+        let place = match self.places.get(number % self.places.len().max(1)) {
+            Some(place) => place.clone(),
+            None => std::env::temp_dir(),
+        };
+        let mut attempt = 0u32;
+        loop {
+            let path = place.join(format!("sort-{}-{number}-{attempt}", std::process::id()));
+            let made = File::options().read(true).write(true).create_new(true).open(&path);
+            match move made {
+                Ok(file) => {
+                    std::fs::remove_file(&path)?;
+                    return Ok(file);
+                }
+                Err(error) if error.kind() == .AlreadyExists && attempt < 1000 => attempt += 1,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// Lines in memory and lines in files, in one merge.
+type Either<A, B> { Here(A) | There(B) }
+
+impl<A: Source, B: Source> Source for Either<A, B> {
+    fn line(self) -> Option<&[u8]> {
+        match self {
+            .Here(source) => source.line(),
+            .There(source) => source.line(),
+        }
+    }
+
+    fn advance(mut self) -> Result<()> {
+        match mut self {
+            .Here(source) => source.advance(),
+            .There(source) => source.advance(),
+        }
+    }
+}

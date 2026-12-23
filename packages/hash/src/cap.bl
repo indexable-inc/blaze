@@ -20,7 +20,7 @@ use core::{
     alloc::{Allocator, Layout},
     cell::UnsafeCell,
     hint,
-    iter::FusedIterator,
+    iter::{FusedIterator, Walk},
     marker::PhantomData,
     mem,
     ptr::NonNull,
@@ -340,10 +340,7 @@ impl<K, V, S, const FRAME: bool> Compact<K, V, S, FRAME> {
 
     /// Keeps entries where `keep(&k, &mut v)` returns `true`, dropping the rest.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        let mut live = self.live();
-        let ctrl = self.ctrl;
-        let groups = self.groups_usize();
-        while let Some(index) = live.next_in(ctrl, groups) {
+        for index in self.live().all(self.ctrl, self.groups_usize()) {
             let (key, value) = self.slot_entry_mut(index);
             if !keep(key, value) {
                 drop(self.take(index));
@@ -1113,7 +1110,7 @@ impl<T, S> Set<T, S> {
 
     #[inline]
     pub fn iter(&self) -> SetIter<'_, T> {
-        SetIter(self.map.keys())
+        self.map.keys()
     }
 
     /// Clones `self` into a new set backed by the active `using alloc: Alloc<'_>`.
@@ -1340,8 +1337,15 @@ pub struct Iter<'a, K, V> {
     marker: PhantomData<&'a (K, V)>,
 }
 
-impl<K, V> Iter<'_, K, V> {
-    pub(crate) fn snapshot(&self) -> Self {
+// SAFETY: the map borrow keeps the slab live and read-only. Only the cursor
+// moves with the iterator, and it lends shared references to Sync keys and values.
+unsafe impl<K: Sync, V: Sync> Send for Iter<'_, K, V> {}
+// SAFETY: advancing requires exclusive cursor access. Clones share only the
+// borrowed controls and Sync pairs, each with its own cursor.
+unsafe impl<K: Sync, V: Sync> Sync for Iter<'_, K, V> {}
+
+impl<K, V> Clone for Iter<'_, K, V> {
+    fn clone(&self) -> Self {
         Self { live: self.live.clone(), ctrl: self.ctrl, groups: self.groups, slots: self.slots, marker: PhantomData }
     }
 }
@@ -1361,6 +1365,16 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let rem = self.live.left();
         (rem, Some(rem))
+    }
+}
+
+impl<'a, K, V> Walk for Iter<'a, K, V> {
+    fn run(self) yields (&'a K, &'a V) {
+        for index in self.live.all(self.ctrl, self.groups) {
+            // SAFETY: `index` is live and borrowed for `'a`.
+            let (k, v) = unsafe { &*self.slots.as_ptr().add(index) };
+            yield (k, v);
+        }
     }
 }
 
@@ -1400,6 +1414,16 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
     }
 }
 
+impl<'a, K, V> Walk for IterMut<'a, K, V> {
+    fn run(self) yields (&'a K, &'a mut V) {
+        for index in self.live.all(self.ctrl, self.groups) {
+            // SAFETY: `index` is live and each slot is yielded at most once for `'a`.
+            let (k, v) = unsafe { &mut *self.slots.as_ptr().add(index) };
+            yield (&*k, v);
+        }
+    }
+}
+
 impl<K, V> ExactSizeIterator for IterMut<'_, K, V> {
     #[inline]
     fn len(&self) -> usize {
@@ -1432,6 +1456,14 @@ impl<'a, K, V> Iterator for Keys<'a, K, V> {
     }
 }
 
+impl<'a, K, V> Walk for Keys<'a, K, V> {
+    fn run(self) yields &'a K {
+        for (k, _) in self.0 {
+            yield k;
+        }
+    }
+}
+
 impl<K, V> ExactSizeIterator for Keys<'_, K, V> {}
 impl<K, V> FusedIterator for Keys<'_, K, V> {}
 
@@ -1446,6 +1478,14 @@ impl<'a, K, V> Iterator for Values<'a, K, V> {
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.0.size_hint()
+    }
+}
+
+impl<'a, K, V> Walk for Values<'a, K, V> {
+    fn run(self) yields &'a V {
+        for (_, v) in self.0 {
+            yield v;
+        }
     }
 }
 
@@ -1466,34 +1506,19 @@ impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
     }
 }
 
+impl<'a, K, V> Walk for ValuesMut<'a, K, V> {
+    fn run(self) yields &'a mut V {
+        for (_, v) in self.0 {
+            yield v;
+        }
+    }
+}
+
 impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {}
 impl<K, V> FusedIterator for ValuesMut<'_, K, V> {}
 
 /// Iterator over live `&T` elements of a [`Set`].
-pub struct SetIter<'a, T>(Keys<'a, T, ()>);
-
-impl<'a, T> Iterator for SetIter<'a, T> {
-    type Item = &'a T;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl<T> ExactSizeIterator for SetIter<'_, T> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-impl<T> FusedIterator for SetIter<'_, T> {}
+pub type SetIter<'a, T> = Keys<'a, T, ()>;
 
 // =================================================================================================
 // OrderMap<K, V, S> & OrderSet<T, S> — zero-stored-allocator insertion-ordered hash tables
@@ -1845,8 +1870,8 @@ impl<K, V, S> OrderMap<K, V, S> {
         let from = self.idx_slot_get(slot);
         self.idx_remove_slot(slot);
         let removed = self.entries.remove_shift(index);
-        let mut live = Live::over(self.idx_ctrl, self.idx_groups_usize(), u32_usize(self.idx_items));
-        while let Some(slot) = live.next_in(self.idx_ctrl, self.idx_groups_usize()) {
+        let (ctrl, groups) = (self.idx_ctrl, self.idx_groups_usize());
+        for slot in Live::over(ctrl, groups, u32_usize(self.idx_items)).all(ctrl, groups) {
             let cur = self.idx_slot_get(slot);
             if cur > from {
                 self.idx_slot_set(slot, cur - 1);
@@ -2085,6 +2110,14 @@ impl<K, V> DoubleEndedIterator for OrderIter<'_, K, V> {
     }
 }
 
+impl<'a, K, V> Walk for OrderIter<'a, K, V> {
+    fn run(self) yields (&'a K, &'a V) {
+        for slot in self.0 {
+            yield (&slot.key, &slot.value);
+        }
+    }
+}
+
 impl<K, V> ExactSizeIterator for OrderIter<'_, K, V> {}
 impl<K, V> FusedIterator for OrderIter<'_, K, V> {}
 
@@ -2109,6 +2142,14 @@ impl<K, V> DoubleEndedIterator for OrderIterMut<'_, K, V> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         self.0.next_back().map(|s| (&s.key, &mut s.value))
+    }
+}
+
+impl<'a, K, V> Walk for OrderIterMut<'a, K, V> {
+    fn run(self) yields (&'a K, &'a mut V) {
+        for slot in self.0 {
+            yield (&slot.key, &mut slot.value);
+        }
     }
 }
 
@@ -2642,6 +2683,8 @@ pub mod shared {
         }
 
         /// Visits every entry shard-by-shard under each shard's lock.
+        ///
+        /// This is not a walk for a `for` loop, because a walk cannot yet lend what lies behind a guard of its own.
         pub fn for_each(&self, mut visit: impl FnMut(&K, &V)) {
             for shard in self.shard_slice() {
                 let guard = ShardGuard::lock(shard);

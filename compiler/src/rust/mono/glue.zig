@@ -82,7 +82,7 @@ pub fn dropMethod(ts: ty.Types, q: anytype, tr: Def) !Def {
         // The trait can also expose a pinned receiver. Glue supplies
         // a plain mutable reference to the intact value.
         const sig = try q.signature(member);
-        if (!sig.has_self or sig.is_async) continue;
+        if (!sig.has_self or sig.suspends()) continue;
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         if (terms.len != 2 or terms[1].term() != ty.Ty.unit) continue;
         const receiver = ts.get(terms[0].term());

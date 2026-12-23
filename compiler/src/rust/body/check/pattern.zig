@@ -342,9 +342,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
             },
             else => return error.PatternResolution,
         },
-        .lang => |item| switch (item) {
-            inline else => |l| q.lang(l) orelse return error.MissingLangItem,
-        },
+        .lang => |item| try @import("../../types/query.zig").named(q, item),
         .expected => blk: {
             fixed = try @import("expected.zig").adt(c, c.b.pat_origins[@backingInt(p)], path.rest, t);
             break :blk c.ts.field(fixed.?, .adt, .def);

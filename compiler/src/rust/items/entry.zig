@@ -42,6 +42,7 @@ pub fn refusal(q: anytype, d: Def, program: ids.Crate) anyerror!?[]const u8 {
     if (q.parent(d)) |holder| if (q.kind(holder) == .foreign_mod) return "`main` is declared in an `extern` block";
     const signature = try q.signature(d);
     if (signature.is_async) return "E0752";
+    if (signature.is_gen) return "`main` cannot yield: nothing loops over it";
     if (own and named(q, d)) return "E0131";
     // An `impl Trait` argument is a parameter that is not written as one.
     if ((try q.generics(d)).count() != 0) return "E0580";

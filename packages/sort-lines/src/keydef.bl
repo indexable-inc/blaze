@@ -1,0 +1,171 @@
+//! Keys as the command line writes them: `2,3n` and `4.2,4.5r`.
+
+use crate::{Filter, Key, Kind, Order, Place};
+
+/// Which letters were given, for all keys or for one.
+#[derive(Clone, Default)]
+pub type Ordering(
+    pub kind: Option<Kind>,
+    pub filter: Filter,
+    pub reverse: bool,
+    /// Blanks at the start of a field do not count.
+    pub unblanked: bool,
+)
+
+impl Ordering {
+    /// Takes one letter. False if it means nothing.
+    pub fn add(mut self, letter: char) -> core::result::Result<bool, String> {
+        let kind = match letter {
+            'b' => {
+                self.unblanked = true;
+                return Ok(true);
+            }
+            'd' => {
+                self.filter.dictionary = true;
+                return self.fits();
+            }
+            'f' => {
+                self.filter.fold = true;
+                return Ok(true);
+            }
+            'i' => {
+                self.filter.printable = true;
+                return self.fits();
+            }
+            'r' => {
+                self.reverse = true;
+                return Ok(true);
+            }
+            'g' => Kind::General,
+            'h' => Kind::Human,
+            'M' => Kind::Month,
+            'n' => Kind::Numeric,
+            'R' => Kind::Random(std::hash::RandomState::new()),
+            'V' => Kind::Version,
+            _ => return Ok(false),
+        };
+        if let Some(other) = self.kind.replace(move kind) && other.letter() != letter {
+            return Err(incompatible(other.letter(), letter));
+        }
+        self.fits()
+    }
+
+    fn fits(self) -> core::result::Result<bool, String> {
+        match self.kind.as_ref().map(|kind| kind.letter()) {
+            Some(letter @ ('g' | 'h' | 'M' | 'n')) if self.filter.dictionary || self.filter.printable => {
+                let other = if self.filter.dictionary { 'd' } else { 'i' };
+                Err(incompatible(other, letter))
+            }
+            Some(_) | None => Ok(true),
+        }
+    }
+
+    fn is_none(self) -> bool {
+        self.kind.is_none() && self.filter == Filter::default() && !self.reverse && !self.unblanked
+    }
+
+    fn key(self, from: Place, to: Option<Place>) -> Key {
+        Key { from, to, kind: self.kind.clone().unwrap_or(.Text), filter: self.filter, reverse: self.reverse }
+    }
+
+    /// The order of lines with these keys, or with the whole line as the key if there are none.
+    pub fn order(self, move keys: Vec<Key>, separator: Option<u8>, last_resort: bool) -> Order {
+        let mut keys = keys;
+        let only_reversed = Ordering { kind: None, filter: self.filter, reverse: false, unblanked: self.unblanked };
+        if keys.is_empty() && !(self.kind.is_none() && only_reversed.is_none()) {
+            keys.push(self.key(Place { fields: 0, chars: 0, unblanked: self.unblanked }, None));
+        }
+        Order { keys, separator, reverse: self.reverse, last_resort }
+    }
+}
+
+/// What to say of two options that exclude each other.
+pub fn incompatible(a: char, b: char) -> String {
+    let (a, b) = if a.to_ascii_lowercase() <= b.to_ascii_lowercase() { (a, b) } else { (b, a) };
+    format!("options '-{a}{b}' are incompatible")
+}
+
+impl Kind {
+    fn letter(self) -> char {
+        match self {
+            .Text => ' ',
+            .Numeric => 'n',
+            .General => 'g',
+            .Human => 'h',
+            .Month => 'M',
+            .Version => 'V',
+            .Random(_) => 'R',
+        }
+    }
+}
+
+/// Reads `F[.C][LETTERS][,F[.C][LETTERS]]`. A key without letters takes those of `general`.
+pub fn key(text: &str, general: &Ordering) -> core::result::Result<Key, String> {
+    let wrong = |why: &str| format!("{why}: invalid field specification '{text}'");
+    let mut own = Ordering::default();
+    let (mut from, rest) = place(text, "at field start", mut own).map_err(|why| wrong(&why))?;
+    let mut to = None;
+    if from.fields == 0 {
+        return Err(wrong("field number is zero"));
+    }
+    if from.chars == Some(0) {
+        return Err(wrong("character offset is zero"));
+    }
+    if let Some(rest) = rest.strip_prefix(',') {
+        let (end, rest) = place(rest, "after ','", mut own).map_err(|why| wrong(&why))?;
+        if end.fields == 0 {
+            return Err(wrong("field number is zero"));
+        }
+        if !rest.is_empty() {
+            return Err(wrong("stray character in field spec"));
+        }
+        to = Some(end);
+    } else if !rest.is_empty() {
+        return Err(wrong("stray character in field spec"));
+    }
+    let ordering = if own.is_none() {
+        from.unblanked = general.unblanked;
+        if let Some(to) = &mut to {
+            to.unblanked = general.unblanked;
+        }
+        general
+    } else {
+        &own
+    };
+    let start = Place { fields: from.fields - 1, chars: from.chars.unwrap_or(1) - 1, unblanked: from.unblanked };
+    let end = to.map(|to| match to.chars {
+        None | Some(0) => Place { fields: to.fields, chars: 0, unblanked: false },
+        Some(chars) => Place { fields: to.fields - 1, chars, unblanked: to.unblanked },
+    });
+    Ok(ordering.key(start, end))
+}
+
+/// `F[.C]` as it is written.
+type Written(fields: usize, chars: Option<usize>, unblanked: bool)
+
+/// Reads one place and its letters. `b` belongs to this place, every other letter to the key.
+fn place<'a>(text: &'a str, before: &str, own: &mut Ordering) -> core::result::Result<(Written, &'a str), String> {
+    let (fields, mut rest) = count(text).ok_or_else(|| format!("invalid number {before}"))?;
+    let mut chars = None;
+    if let Some(after) = rest.strip_prefix('.') {
+        let (number, after) = count(after).ok_or("invalid number after '.'")?;
+        chars = Some(number);
+        rest = after;
+    }
+    let mut unblanked = false;
+    while let Some(letter) = rest.chars().next() {
+        if !own.add(letter)? {
+            break;
+        }
+        unblanked |= letter == 'b';
+        rest = &rest[1..];
+    }
+    Ok((Written { fields, chars, unblanked }, rest))
+}
+
+/// A number, however large, and what follows it.
+fn count(text: &str) -> Option<(usize, &str)> {
+    let end = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let (digits, rest) = text.split_at(end);
+    if digits.is_empty() { None } else { Some((digits.parse().unwrap_or(usize::MAX), rest)) }
+}

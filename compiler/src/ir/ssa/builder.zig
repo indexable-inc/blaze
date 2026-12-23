@@ -730,7 +730,7 @@ pub const SsaBuilder = struct {
 
     /// A vector operation on values. `rhs` is NONE where the operation has one operand.
     pub fn v128(self: *SsaBuilder, op: VectorOp, lhs: ValueId, rhs: ValueId) !ValueId {
-        if (!op.valued() or (rhs != NONE) != (op.binary() or op == .shrn)) return error.InvalidNeonOperands;
+        if (!op.valued() or op.immediate() or (rhs != NONE) != (op.binary() or op == .shrn)) return error.InvalidNeonOperands;
         const a = self.resolve(lhs);
         const b = if (rhs == NONE) a else self.resolve(rhs);
         for ([2]ValueId{ a, b }, 0..) |v, i| {
@@ -741,11 +741,25 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .v128, .ty = op.valueType(), .lhs = a, .rhs = b, .aux = op.encode() });
     }
 
+    /// Every lane by the same constant.
+    pub fn turned(self: *SsaBuilder, op: VectorOp, x: ValueId, by: VectorOp.Turn) !ValueId {
+        const a = self.resolve(x);
+        const t = self.insts.items(.ty)[a];
+        if (!op.immediate() or !t.isVector() or t.byteWidth() != 16) return error.InvalidNeonOperands;
+        return self.emitBody(.{ .op = .v128, .ty = op.valueType(), .lhs = a, .rhs = a, .aux = by.encode(op) });
+    }
+
+    /// The same from the memory at `x` to that at `dest`.
+    pub fn turnedAt(self: *SsaBuilder, op: VectorOp, x: ValueId, by: VectorOp.Turn, dest: ValueId) !void {
+        if (!op.immediate()) return error.InvalidNeonOperands;
+        _ = try self.emitCall(.vector, by.encode(op), .void, &.{ x, dest });
+    }
+
     pub fn neon(self: *SsaBuilder, op: Neon, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
         return self.vector(op.vectorOp(), a, b, dest);
     }
     pub fn vector(self: *SsaBuilder, op: VectorOp, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
-        if (a == NONE or (b != NONE) != (op.binary() or op == .shrn) or (dest != NONE) != op.vectorResult()) return error.InvalidNeonOperands;
+        if (a == NONE or op.immediate() or (b != NONE) != (op.binary() or op == .shrn) or (dest != NONE) != op.vectorResult()) return error.InvalidNeonOperands;
         var args = [3]ValueId{ a, b, dest };
         if (b == NONE) args[1] = dest;
         const count = op.arity();

@@ -1,0 +1,77 @@
+//! The order of version numbers and of the names that hold them: `sort1.9` before `sort1.10`.
+//!
+//! This is the order of `sort -V` and `ls -v`. Text and numbers alternate; a number is compared by its value.
+//! In text a letter comes before any other sign, and `~` before the end. Names with a dot in front come
+//! first, and an ending such as `.tar.gz` counts only if everything before it is equal.
+
+use std::cmp::Ordering;
+
+pub(crate) fn compare(a: &[u8], b: &[u8]) -> Ordering {
+    // The empty name, `.` and `..`, other hidden names, all others.
+    let class = |name: &[u8]| match name {
+        b"" => 0,
+        b"." => 1,
+        b".." => 2,
+        [b'.', ..] => 3,
+        _ => 4,
+    };
+    let classes = class(a).cmp(&class(b));
+    if classes != .Equal || class(a) < 3 {
+        return classes;
+    }
+    parts(stem(a), stem(b)).then_with(|| parts(a, b))
+}
+
+/// The name without the endings, each a dot, a letter or `~`, and any letters, digits and `~`.
+fn stem(name: &[u8]) -> &[u8] {
+    let mut end = name.len();
+    loop {
+        let tail = name[..end].iter().rev().take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'~').count();
+        let start = end - tail;
+        let begins = tail > 0 && name.get(start).is_some_and(|byte| !byte.is_ascii_digit());
+        // The first byte of a name is never the dot of an ending.
+        match name[..start].strip_suffix(b".") {
+            Some(before) if begins && !before.is_empty() => end = before.len(),
+            Some(_) | None => return &name[..end],
+        }
+    }
+}
+
+fn weight(byte: Option<&u8>) -> i32 {
+    match byte {
+        Some(b'~') => -2,
+        None => -1,
+        Some(byte) if byte.is_ascii_digit() => 0,
+        Some(byte) if byte.is_ascii_alphabetic() => i32::from(*byte),
+        Some(byte) => i32::from(*byte) + 256,
+    }
+}
+
+fn parts(a: &[u8], b: &[u8]) -> Ordering {
+    let (mut a, mut b) = (a, b);
+    let digit = |rest: &[u8]| rest.first().is_some_and(|byte| byte.is_ascii_digit());
+    while !a.is_empty() || !b.is_empty() {
+        while !a.is_empty() && !digit(a) || !b.is_empty() && !digit(b) {
+            let order = weight(a.first()).cmp(&weight(b.first()));
+            if order != .Equal {
+                return order;
+            }
+            a = a.get(1..).unwrap_or_default();
+            b = b.get(1..).unwrap_or_default();
+        }
+        let ((x, after_x), (y, after_y)) = (number(a), number(b));
+        (a, b) = (after_x, after_y);
+        let order = (x.len(), x).cmp(&(y.len(), y));
+        if order != .Equal {
+            return order;
+        }
+    }
+    Ordering::Equal
+}
+
+/// The digits in front without their zeros, and the rest.
+fn number<'a>(bytes: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+    let count = bytes.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let zeros = bytes.iter().take_while(|&&byte| byte == b'0').count();
+    (&bytes[zeros..count], &bytes[count..])
+}
