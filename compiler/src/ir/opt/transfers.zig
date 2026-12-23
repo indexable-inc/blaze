@@ -20,11 +20,11 @@ fn transferAt(m: *const ssa.Module, f: *const ssa.Function, i: usize) ?Transfer 
     const args = f.callArgsOf(i);
     if (args.len != 3) return null;
     const n = f.insts.get(args[2]);
-    if (n.op != .const_u64 or n.rhs != 0 or n.lhs > most) return null;
+    if (n.op != .const_u64 or n.constVal() > most) return null;
     // The call returns its first argument.
     const ty = f.insts.items(.ty)[i];
     if (ty != .void and ty != f.insts.items(.ty)[args[0]]) return null;
-    return .{ .kind = kind, .dest = args[0], .second = args[1], .size = n.lhs };
+    return .{ .kind = kind, .dest = args[0], .second = args[1], .size = @intCast(n.constVal()) };
 }
 
 const Part = struct { at: u32, load: ssa.Op, store: ssa.Op };
@@ -91,9 +91,9 @@ pub fn run(a: Allocator, m: *ssa.Module, id: usize) !u32 {
                 const first: u32 = @intCast(out.insts.len);
                 if (t.kind == .memset) {
                     // The library takes the low byte of an integer.
-                    out.insts.appendAssumeCapacity(.{ .op = .const_u64, .ty = .u64, .lhs = 0xff, .rhs = 0 });
+                    out.insts.appendAssumeCapacity(.makeConst(.u64, 0xff));
                     out.insts.appendAssumeCapacity(.{ .op = .bit_and, .ty = .u64, .lhs = second, .rhs = first });
-                    out.insts.appendAssumeCapacity(.{ .op = .const_u64, .ty = .u64, .lhs = 0x01010101, .rhs = 0x01010101 });
+                    out.insts.appendAssumeCapacity(.makeConst(.u64, 0x0101010101010101));
                     out.insts.appendAssumeCapacity(.{ .op = .mul, .ty = .u64, .lhs = first + 1, .rhs = first + 2 });
                 } else for (list) |p| {
                     // Every load stands before the first store, because the ranges of a move can overlap.
