@@ -23,8 +23,6 @@
 /crates/blaze-pqc/ @andrewgazelka
 /crates/blaze-ed25519/ @andrewgazelka
 /crates/blaze-sha256/ @andrewgazelka
-/crates/blaze-sfi-verify/ @andrewgazelka
-/crates/blaze-spawn/ @andrewgazelka
 /crates/blaze-sys/ @andrewgazelka
 
 # -----------------------------------------------------------------------------
@@ -33,4 +31,3 @@
 /crates/blaze-mem/ @andrewgazelka
 /crates/blaze-std/src/secret* @andrewgazelka
 /Cargo.lock @andrewgazelka
-/crates/blaze-toolchain/PINNED @andrewgazelka

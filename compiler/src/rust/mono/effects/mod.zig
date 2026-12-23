@@ -32,7 +32,7 @@ const Sink = struct {
                 if (rule == .code_run) self.bits |= try @import("reach.zig").instanceRow(queue, f.def, f.args);
             }
         }
-        try @import("flow.zig").scan(self.a, work.body.?, self);
+        try @import("../../flow/effects.zig").scan(self.a, work.body.?, self);
         const hooks = work.assertions orelse return;
         var it = hooks.valueIterator();
         while (it.next()) |key| {
@@ -295,8 +295,11 @@ pub fn check(queue: anytype) !void {
         queue.out.at = d;
         starts[i] = sink.edges.items.len;
         names[i] = queue.q.text(queue.q.name(d));
-        allowed[i] = (try declaration(queue.q, d, true)).allowed;
-        local[i] = allowed[i];
+        const said = try declaration(queue.q, d, true);
+        allowed[i] = said.allowed;
+        // The program that loads a module defines these, so they count as they do where std defines them.
+        const given = queue.out.loads != null and @import("../module.zig").isGiven(try @import("../dispatch.zig").linkName(queue.q, d));
+        local[i] = if (given) said.seeds else said.allowed;
         if (caps) |bits| bits[i] = try externalCaps(queue, d);
     }
     starts[n] = sink.edges.items.len;

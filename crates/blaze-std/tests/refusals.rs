@@ -12,7 +12,7 @@
 //! assertions are evaluated. Each has a deadline ([`COMPILE_MOST`]); one that passes it is killed
 //! and failed, naming its file.
 
-#[path = "../../blaze-cli/tests/support/mod.rs"]
+#[path = "support/mod.rs"]
 mod support;
 
 use std::{

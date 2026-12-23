@@ -1636,7 +1636,7 @@ fn Analysis(comptime Q: type) type {
                 .live, .dead => return try s.outlived(id),
                 .returned, .unwound, .use, .activate, .issue, .suspended => unreachable,
             };
-            return .{ .code = code, .origin = ev.origin, .related = s.loans.items[id].origin, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
+            return .{ .code = code, .origin = ev.origin, .related = s.loans.items[id].origin, .moved_name = if (ev.access == .move) s.b.locals[@backingInt(ev.place.local)].name else .empty, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
         }
         /// No local survives the body, except in a constant or a static.
         fn leave(s: *S, unwinds: bool) !?Fault {
@@ -1810,12 +1810,11 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .q = q,
         .b = b,
         .shapes = .{ .a = a, .ts = ts, .b = b },
-        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .thorough = facts.thorough, .needs = facts.needs, .table = .init(a, ts, b.owner.owner()) },
+        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .thorough = facts.thorough, .needs = facts.needs, .table = facts.part.tableFor(a, ts, b.owner) },
         .movable = if (facts.coroutine) |c| c.kind == .gen else false,
         .blocks = blocks,
         .at = b.blocks[0].origin,
     };
-    s.c.table.erased = true;
     // The synthetic call has no body-check debts to force this pass.
     // Even without a visible region its impl can require `A: 'static`.
     if (b.owing < b.locals.len) return s.run();

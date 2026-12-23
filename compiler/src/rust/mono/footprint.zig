@@ -3,13 +3,13 @@
 //! same again, as long as `outside` is null and the file answers in `passed.zig` still hold.
 //!
 //! It goes by what code could do, never by what a run did, so what nobody here knows counts as outside. Three things
-//! are left out, because no test that passes can tell: the runtime's own part of a panic and of `print!` (`closed`, whose
+//! are left out, because no test that passes can tell: the runtime's own part of a panic and of captured output (`hidden`, whose
 //! arguments still count), what the unwinder does, and where a panic says that it is (`Kind.location`), as long as the
 //! test does not read that itself. An address as a number is not seen: a test that depends on one is not repeatable.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
-const digest = @import("digest.zig");
+const digest = @import("../../ir/ssa/digest.zig");
 const names = @import("../names/crate.zig");
 const show = @import("../types/show.zig");
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
@@ -25,78 +25,54 @@ pub const Test = struct { path: S, key: Key, outside: ?S, fixed: bool = false, g
 
 pub const Span = @import("../code/constants.zig").Span;
 
-/// Functions of the library that take no code of the program but by an argument, and do nothing that a passing test can see.
-const closed = [_]S{
-    "std::panicking::panic_with_hook",                "std::panicking::resume_unwind",                    "std::panicking::rust_panic",             "std::panicking::panicking",
-    "std::panicking::panic_count::increase",          "std::panicking::panic_count::decrease",            "std::panicking::panic_count::get_count", "std::panicking::panic_count::count_is_zero",
-    "std::panicking::panic_count::is_zero_slow_path", "std::panicking::panic_count::finished_panic_hook", "std::panicking::catch_unwind::cleanup",  "std::io::stdio::_print",
-    "std::io::stdio::_eprint",                        "std::alloc::rust_oom",                             "std::alloc::default_alloc_error_hook",   "std::process::abort",
-};
+const Role = @import("../effect.zig").Footprint;
+const effects = @import("../items/effects.zig");
 
-// Each is answered by sys::world when the whole test can run there.
-const seams = [_]S{
-    "std::sys::random::apple::fill_bytes",   "std::sys::random::linux::fill_bytes",
-    "std::sys::random::hashmap_random_keys", "std::sys::random::linux::hashmap_random_keys",
-    "std::sys::world::keys",                 "std::sys::thread::unix::sleep",
-    "std::sys::thread::unix::sleep_until",   "std::sys::env::unix::getenv",
-    "std::sys::env::unix::env",              "std::sys::paths::unix::getcwd",
-    "std::sys::paths::unix::temp_dir",
-};
-
-/// Modules whose functions wait for another thread and change nothing else. None takes code of the program but as a `dyn`.
-const quiet = [_]S{ "std::sys::sync::once::", "std::sys::sync::mutex::", "std::sys::sync::rwlock::" };
-
-// Stop at the native boundary. spawn_unchecked still builds the trait object
-// here in the graph, including the child's code and everything it reaches.
-fn scheduled(module: S, name: S) bool {
-    const eql = std.mem.eql;
-    if (eql(u8, module, "std::sys::thread::unix")) {
-        for ([_]S{ "new", "join", "drop", "yield_now", "available_parallelism" }) |s| if (eql(u8, name, s)) return true;
+/// System symbols have no declaration here. Only the first row is
+/// independent of outside state on a given version of the system.
+const System = struct { outside: ?S = null, sets: bool = false };
+const system = std.StaticStringMap(System).initComptime(blk: {
+    const Row = struct { names: S, outside: ?S = null, sets: bool = false };
+    const rows = [_]Row{
+        .{ .names = "malloc calloc realloc reallocf free posix_memalign aligned_alloc memcpy memmove memset memcmp bcmp memchr memrchr strlen abort " ++
+            "strerror_r __xpg_strerror_r __error __errno_location " ++
+            "_tlv_atexit __cxa_thread_atexit_impl _Unwind_RaiseException _Unwind_Resume _Unwind_DeleteException " ++
+            "acos asin atan atan2 cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax fmin fmod hypot ldexp log log10 log1p log2 pow rint round sin sinh sqrt tan tanh tgamma trunc " ++
+            "acosf asinf atanf atan2f cbrtf ceilf copysignf cosf coshf erff erfcf expf exp2f expm1f fabsf fdimf floorf fmaf fmaxf fminf fmodf hypotf ldexpf logf log10f log1pf log2f powf rintf roundf sinf sinhf sqrtf tanf tanhf tgammaf truncf" },
+        .{ .outside = "it asks for the limits of the system", .names = "sysconf" },
+        .{ .outside = "it reads the clock", .names = "clock_gettime clock_gettime_nsec_np gettimeofday mach_absolute_time time" },
+        .{ .outside = "it uses random numbers", .names = "CCRandomGenerateBytes getrandom getentropy arc4random_buf" },
+        .{ .outside = "it uses threads", .names = "pthread_create pthread_join dispatch_semaphore_create dispatch_semaphore_wait dispatch_semaphore_signal __ulock_wait __ulock_wake_any __ulock_wake_all os_sync_wait_on_address os_sync_wake_by_address_any pthread_self" },
+        .{ .outside = "it reads environment variables", .names = "getenv environ _NSGetEnviron" },
+        .{ .outside = "it changes the current directory", .names = "chdir fchdir" },
+        .{ .outside = "it maps memory", .names = "mmap mmap64" },
+        .{ .outside = "it uses files", .names = "open open64 openat stat stat64 fstat fstat64 lstat statx mkdir unlink unlinkat rename opendir readdir_r readdir64 realpath getcwd read write writev close" },
+        .{ .outside = "it uses the network", .names = "socket connect bind getaddrinfo" },
+        .{ .outside = "it starts programs", .names = "fork posix_spawnp posix_spawn execvp" },
+        .{ .outside = "it asks who runs it", .names = "getuid geteuid getpwuid_r gethostname" },
+        .{ .outside = "it asks where the program is", .names = "_NSGetExecutablePath" },
+        .{ .outside = "it changes environment variables", .sets = true, .names = "setenv unsetenv putenv clearenv" },
+    };
+    @setEvalBranchQuota(50_000);
+    var out: []const struct { S, System } = &.{};
+    for (rows) |row| {
+        var it = std.mem.tokenizeScalar(u8, row.names, ' ');
+        while (it.next()) |w| out = out ++ .{.{ w, System{ .outside = row.outside, .sets = row.sets } }};
     }
-    if (eql(u8, module, "std::thread::id")) return eql(u8, name, "new");
-    if (eql(u8, module, "std::thread::current")) return eql(u8, name, "current") or eql(u8, name, "current_or_unnamed");
-    if (eql(u8, module, "core::hint")) return eql(u8, name, "spin_loop");
-    if (eql(u8, module, "std::sys::world")) return eql(u8, name, "current") or eql(u8, name, "enter");
-    return eql(u8, module, "std::sys::world::schedule") or
-        std.mem.startsWith(u8, module, "std::sys::pal::unix::sync::") or
-        std.mem.startsWith(u8, module, "std::sys::sync::thread_parking::") or
-        std.mem.startsWith(u8, module, "std::sys::sync::condvar::") or
-        std.mem.startsWith(u8, module, "std::sys::thread_local::destructors::") or
-        std.mem.startsWith(u8, module, "std::sys::thread_local::guard::");
-}
-
-/// C functions whose answer depends on their arguments and the memory behind them alone, on one version of the system.
-const plain = std.StaticStringMap(void).initComptime(blk: {
-    const words = "malloc calloc realloc reallocf free posix_memalign aligned_alloc memcpy memmove memset memcmp bcmp memchr memrchr strlen abort " ++
-        "strerror_r __xpg_strerror_r __error __errno_location " ++
-        "_tlv_atexit __cxa_thread_atexit_impl _Unwind_RaiseException _Unwind_Resume _Unwind_DeleteException " ++
-        "acos asin atan atan2 cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax fmin fmod hypot ldexp log log10 log1p log2 pow rint round sin sinh sqrt tan tanh tgamma trunc " ++
-        "acosf asinf atanf atan2f cbrtf ceilf copysignf cosf coshf erff erfcf expf exp2f expm1f fabsf fdimf floorf fmaf fmaxf fminf fmodf hypotf ldexpf logf log10f log1pf log2f powf rintf roundf sinf sinhf sqrtf tanf tanhf tgammaf truncf";
-    var out: []const struct { S } = &.{};
-    var it = std.mem.tokenizeScalar(u8, words, ' ');
-    @setEvalBranchQuota(20_000);
-    while (it.next()) |w| out = out ++ .{.{w}};
     break :blk out;
 });
 
-const Asked = struct { S, []const S };
-const asked = [_]Asked{
-    .{ "it reads the clock", &.{ "clock_gettime", "clock_gettime_nsec_np", "gettimeofday", "mach_absolute_time", "time" } },
-    .{ "it uses random numbers", &.{ "CCRandomGenerateBytes", "getrandom", "getentropy", "arc4random_buf" } },
-    .{ "it uses threads", &.{ "pthread_create", "pthread_join", "dispatch_semaphore_create", "dispatch_semaphore_wait", "dispatch_semaphore_signal", "__ulock_wait", "__ulock_wake_any", "__ulock_wake_all", "os_sync_wait_on_address", "os_sync_wake_by_address_any", "pthread_self" } },
-    .{ "it reads environment variables", &.{ "getenv", "setenv", "unsetenv", "environ", "_NSGetEnviron" } },
-    .{ "it changes the current directory", &.{ "chdir", "fchdir" } },
-    .{ "it maps memory", &.{ "mmap", "mmap64" } },
-    .{ "it uses files", &.{ "open", "open64", "openat", "stat", "stat64", "fstat", "fstat64", "lstat", "statx", "mkdir", "unlink", "unlinkat", "rename", "opendir", "readdir_r", "readdir64", "realpath", "getcwd", "read", "write", "writev", "close" } },
-    .{ "it uses the network", &.{ "socket", "connect", "bind", "getaddrinfo" } },
-    .{ "it starts programs", &.{ "fork", "posix_spawnp", "posix_spawn", "execvp" } },
-    .{ "it asks who runs it", &.{ "getuid", "geteuid", "getpwuid_r", "gethostname" } },
-    .{ "it asks where the program is", &.{"_NSGetExecutablePath"} },
-};
-
 const Edge = struct { to: u32, distance: u32 };
 /// `own` has all that it says but for what the edges lead to.
-const Node = struct { own: Key, edges: []const Edge, outside: ?S = null, looks: bool = false, does: Does = .{} };
+const Node = struct {
+    own: Key,
+    edges: []const Edge,
+    /// A trusted boundary still depends on its implementation for the key.
+    implementation: []const Edge = &.{},
+    outside: ?S = null,
+    looks: bool = false,
+    does: Does = .{},
+};
 /// What one test does to others without memory that they share by name.
 const Does = packed struct(u8) {
     /// It says what a panic does.
@@ -123,94 +99,28 @@ const Graph = struct {
     tables: []const ssa.VtableEntry,
     /// Functions, spans, threads, imports.
     nodes: []?Node,
-    /// By definition of the library.
     known: std.AutoHashMapUnmanaged(Def, Role) = .empty,
-    alloc: ?u32 = null,
-    std_: ?u32,
-    core: ?u32,
     schedules: bool = false,
-
-    const Role = enum { ordinary, closed, looks, instruction, hooks, traces, sets, file_time, inode, descriptor, command, other_metadata, native_thread };
-
-    // Only the operations recorded by sys::world. Keep walking e.g. directory
-    // handles (openat), locks and new operations until we can replay them too.
-    fn fileRole(module: S, name: S) Role {
-        const eql = std.mem.eql;
-        if (eql(u8, module, "std::sys::fs")) {
-            for ([_]S{
-                "read_dir",     "remove_file", "rename",    "rename_noreplace", "remove_dir",       "remove_dir_all",
-                "read_link",    "symlink",     "hard_link", "metadata",         "symlink_metadata", "set_permissions",
-                "canonicalize", "copy",        "exists",
-            }) |s| if (eql(u8, name, s)) return .closed;
-        } else if (eql(u8, module, "std::sys::fs::unix")) {
-            if (eql(u8, name, "ino")) return .inode;
-            for ([_]S{ "modified", "accessed", "created" }) |s| if (eql(u8, name, s)) return .file_time;
-            // File::open records the file before a handle can escape.
-            for ([_]S{
-                "open",     "file_attr", "size",    "seek",        "tell",          "duplicate",        "mkdir", "next",     "drop",           "metadata",          "file_type",
-                "read",     "read_buf",  "read_at", "read_buf_at", "read_vectored", "read_vectored_at", "write", "write_at", "write_vectored", "write_vectored_at", "flush",
-                "truncate",
-            }) |s| if (eql(u8, name, s)) return .closed;
-            if (eql(u8, name, "custom_flags") or eql(u8, name, "as_raw_fd")) return .descriptor;
-        } else if (std.mem.startsWith(u8, module, "std::os::fd::")) {
-            // File::from(OwnedFd) and raw conversions need not call C.
-            if (eql(u8, module, "std::os::fd::owned") and eql(u8, name, "drop")) return .closed;
-            return .descriptor;
-        } else if (std.mem.startsWith(u8, module, "std::os::") and std.mem.endsWith(u8, module, "::fs")) {
-            if (eql(u8, name, "ino") or eql(u8, name, "st_ino")) return .inode;
-            if (std.mem.find(u8, name, "time") != null) return .file_time;
-            if (eql(u8, name, "st_size") or eql(u8, name, "st_mode")) return .ordinary;
-            if (std.mem.startsWith(u8, name, "st_") or eql(u8, name, "as_raw_stat")) return .other_metadata;
-        }
-        return .ordinary;
-    }
 
     fn functions(g: *const Graph) u32 {
         return @intCast(g.m.functions.items.len);
     }
-    fn role(g: *Graph, d: Def) !Role {
-        if (d.isMade() or (d.crate != g.std_ and d.crate != g.core)) return .ordinary;
-        const slot = try g.known.getOrPut(g.a, d);
-        if (slot.found_existing) return slot.value_ptr.*;
-        slot.value_ptr.* = role: {
-            if (g.q.langOf(d) == .panic_impl) break :role .closed;
-            var out: std.Io.Writer.Allocating = .init(g.a);
-            defer out.deinit();
-            show.path(&out.writer, g.q, d) catch return error.OutOfMemory;
-            const text = out.written();
-            for (seams) |c| if (std.mem.eql(u8, c, text)) break :role .closed;
-            if (std.mem.eql(u8, text, "std::sys::env::unix::setenv") or std.mem.eql(u8, text, "std::sys::env::unix::unsetenv")) break :role .sets;
-            for (closed) |c| if (std.mem.eql(u8, c, text)) break :role .closed;
-            for ([_]S{ "set_hook", "take_hook", "update_hook" }) |c| if (std.mem.startsWith(u8, text, "std::panicking::") and std.mem.eql(u8, text["std::panicking::".len..], c)) break :role .hooks;
-            // Also through an impl, whose own name is in the way.
-            var at = d;
-            while (g.q.parent(at)) |up| : (at = up) if (g.q.kind(up) == .module) {
-                out.clearRetainingCapacity();
-                show.path(&out.writer, g.q, up) catch return error.OutOfMemory;
-                const own = g.q.text(g.q.name(d));
-                if (g.schedules and scheduled(out.written(), own)) break :role .closed;
-                if ((std.mem.eql(u8, out.written(), "std::thread::thread") and std.mem.eql(u8, own, "os_id")) or
-                    (std.mem.eql(u8, out.written(), "std::sys::thread::unix") and (std.mem.eql(u8, own, "id") or std.mem.eql(u8, own, "into_id")))) break :role .native_thread;
-                // A program search (e.g. PATH plus metadata) can precede
-                // Command construction even when the test never spawns it.
-                if (std.mem.eql(u8, out.written(), "std::process") and std.mem.eql(u8, own, "new")) break :role .command;
-                const file = fileRole(out.written(), own);
-                if (file != .ordinary) break :role file;
-                if (std.mem.eql(u8, out.written(), "std::sys::time::unix") and std.mem.eql(u8, own, "now")) break :role .closed;
-                // What a test writes there is not what it finds out. The same module reads.
-                if (std.mem.startsWith(u8, out.written(), "std::sys::stdio::") and (std.mem.startsWith(u8, own, "write") or std.mem.eql(u8, own, "flush"))) break :role .closed;
-                // One instruction of the processor, but for those that give the time, random numbers or what the processor is.
-                if (std.mem.startsWith(u8, out.written(), "core::core_arch::")) break :role for ([_]S{ "_rd", "__rd", "__rnd", "__cpuid", "_xgetbv" }) |x| {
-                    if (std.mem.startsWith(u8, own, x)) break .ordinary;
-                } else .instruction;
-                if (std.mem.startsWith(u8, out.written(), "std::backtrace") and !std.mem.eql(u8, own, "force_capture")) break :role .traces;
-                for (quiet) |w| if (std.mem.startsWith(u8, out.written(), w)) break :role .closed;
-                if (!std.mem.eql(u8, out.written(), "core::panic::location")) break;
-                break :role if (std.mem.eql(u8, own, "caller") or std.mem.eql(u8, own, "internal_constructor")) .ordinary else .looks;
-            };
-            break :role .ordinary;
+
+    // Only modules supply defaults. A nested function does not inherit a
+    // promise made about its enclosing function.
+    fn role(g: *Graph, d: Def) error{ OutOfMemory, GapEffectArguments }!Role {
+        if (d == Def.none or d.isMade()) return .ordinary;
+        if (g.known.get(d)) |r| return r;
+        const result = try effects.footprint(g.q, d) orelse inherited: {
+            var parent = g.q.parent(d);
+            while (parent) |p| : (parent = g.q.parent(p)) {
+                if (g.q.kind(p) != .module) continue;
+                break :inherited try g.role(p);
+            }
+            break :inherited .ordinary;
         };
-        return slot.value_ptr.*;
+        try g.known.put(g.a, d, result);
+        return result;
     }
 
     fn span(g: *const Graph, global: bool, at: u32) ?Edge {
@@ -247,14 +157,10 @@ const Graph = struct {
         const text = g.m.extern_syms.items[sym];
         var out: Node = .{ .own = keyOf(text), .edges = &.{} };
         const bare = bareName(ssa.Import.parse(text) catch return error.InvalidSymbol);
-        out.does.sets = std.mem.eql(u8, bare, "setenv") or std.mem.eql(u8, bare, "unsetenv") or std.mem.eql(u8, bare, "putenv") or std.mem.eql(u8, bare, "clearenv");
-        // `function` says when it is not.
-        if (plain.has(bare) or std.mem.eql(u8, bare, "sysconf")) return out;
-        for (asked) |row| for (row[1]) |x| if (std.mem.eql(u8, x, bare)) {
-            out.outside = row[0];
-            return out;
-        };
-        out.outside = try std.fmt.allocPrint(g.a, "it calls `{s}` of the system", .{bare});
+        if (system.get(bare)) |entry| {
+            out.does.sets = entry.sets;
+            out.outside = entry.outside;
+        } else out.outside = try std.fmt.allocPrint(g.a, "it calls `{s}` of the system", .{bare});
         return out;
     }
 
@@ -307,25 +213,44 @@ const Graph = struct {
     fn function(g: *Graph, i: u32) !Node {
         const f = &g.m.functions.items[i];
         const owner = if (i < g.owners.len) g.owners[i] else Def.none;
-        const is = if (owner == Def.none) .ordinary else try g.role(owner);
-        if (is == .closed or is == .traces or is == .sets) return .{ .own = keyOf(g.q.text(g.q.name(owner))), .edges = &.{}, .does = .{ .sets = is == .sets, .traces = is == .traces } };
-        var out: Node = .{ .own = undefined, .edges = &.{}, .looks = is == .looks, .does = .{ .hooks = is == .hooks } };
+        const is = try g.role(owner);
+        var out: Node = .{ .own = undefined, .edges = &.{}, .looks = is == .location, .does = .{ .hooks = is == .hooks, .sets = is == .sets, .traces = is == .traces } };
+        var boundary = false;
         out.outside = switch (is) {
+            .clock => "it reads the clock",
+            .environment => "it reads environment variables",
+            .files => "it uses files",
+            .random => "it uses random numbers",
+            .thread => "it reads a native thread identifier",
+            .process => "it depends on the host process",
             .file_time => "it reads a file time",
             .inode => "it reads an inode number",
-            .command => "it prepares a command",
             .descriptor => "it uses a raw file descriptor or custom open flags",
-            .native_thread => "it reads a native thread identifier",
             .other_metadata => "it reads platform-specific file metadata",
-            .ordinary, .closed, .looks, .instruction, .hooks, .traces, .sets => null,
+            .world_clock, .world_environment, .world_files, .world_random, .scheduled, .sets, .traces => world: {
+                if (is == .scheduled and !g.schedules) break :world "it uses threads";
+                boundary = true;
+                break :world null;
+            },
+            .hidden => {
+                var path: std.Io.Writer.Allocating = .init(g.a);
+                defer path.deinit();
+                show.path(&path.writer, g.q, owner) catch return error.OutOfMemory;
+                var key: Blake3 = .init(.{});
+                digest.add(&key, .{ is, path.written() });
+                out.own = end(&key);
+                return out;
+            },
+            .ordinary, .location, .instruction, .hooks, .settled, .sentinel, .compares => null,
         };
-        if (f.machine != null) {
-            out.own = @splat(0);
+        if (f.machine) |machine| {
+            out.own = keyOf(machine.code);
             out.outside = "it runs assembly or C";
             return out;
         }
         var edges: std.ArrayList(Edge) = .empty;
         var h: Blake3 = .init(.{});
+        digest.add(&h, is);
         // The same function with every number of the module gone.
         var bare = f.*;
         bare.name = "";
@@ -346,17 +271,10 @@ const Graph = struct {
                 },
                 .str_ptr, .global_addr, .extern_addr, .thread_addr => to: {
                     defer lhs.* = 0;
-                    break :to switch (op) {
-                        .str_ptr => g.span(false, lhs.*),
-                        .global_addr => g.span(true, lhs.*),
-                        .extern_addr => ext: {
-                            // `std` asks for the size of a page and the number of processors, which are in the salt of every key.
-                            const own = owner != Def.none and !owner.isMade() and owner.crate == g.std_;
-                            if (!own and std.mem.eql(u8, bareName(try ssa.Import.parse(g.m.extern_syms.items[lhs.*])), "sysconf")) out.outside = "it asks for the limits of the system";
-                            break :ext g.import(lhs.*);
-                        },
-                        else => if (lhs.* < g.threads.len) .{ .to = @intCast(g.functions() + g.spans.len + lhs.*), .distance = 0 } else null,
-                    };
+                    if (op == .str_ptr) break :to g.span(false, place);
+                    if (op == .extern_addr) break :to g.import(place);
+                    if (op == .global_addr) break :to g.span(true, place);
+                    break :to if (place < g.threads.len) .{ .to = @intCast(g.functions() + g.spans.len + place), .distance = 0 } else null;
                 },
                 .syscall => {
                     // The same instruction stands for vectors.
@@ -364,19 +282,95 @@ const Graph = struct {
                     out.outside = "it calls the system";
                     continue;
                 },
-                else => continue,
+                .const_u64,
+                .param,
+                .add,
+                .sub,
+                .mul,
+                .udiv,
+                .sdiv,
+                .urem,
+                .bit_and,
+                .bit_or,
+                .bit_xor,
+                .shl,
+                .lsr,
+                .asr,
+                .cmp_eq,
+                .cmp_ne,
+                .cmp_lt,
+                .cmp_le,
+                .cmp_ult,
+                .cmp_ule,
+                .select,
+                .stack_alloc,
+                .load8,
+                .load32,
+                .load64,
+                .store8,
+                .store32,
+                .store64,
+                .gep,
+                .block,
+                .jump,
+                .branch,
+                .phi,
+                .ret,
+                .memchr,
+                .sfi_load8,
+                .sfi_store8,
+                .sfi_load64,
+                .sfi_store64,
+                .copy,
+                .nop,
+                .umulh,
+                .adds_c,
+                .subs_b,
+                .call_indirect,
+                .fadd,
+                .fsub,
+                .fmul,
+                .fdiv,
+                .fcmp_eq,
+                .fcmp_ne,
+                .fcmp_lt,
+                .fcmp_le,
+                .fneg,
+                .fsqrt,
+                .u64_to_f64,
+                .i64_to_f64,
+                .f64_to_u64,
+                .f64_to_i64,
+                .atomic_load,
+                .atomic_store,
+                .atomic_rmw_add,
+                .atomic_rmw_sub,
+                .atomic_rmw_xchg,
+                .atomic_rmw_and,
+                .atomic_rmw_or,
+                .atomic_rmw_xor,
+                .atomic_cas,
+                .atomic_fence,
+                .load16,
+                .store16,
+                .float_resize,
+                .reinterpret,
+                .argument_area,
+                .trap,
+                .unwind,
+                .caught,
+                => continue,
             };
-            // Arc and Weak drop compare addresses in a debug assertion. Only
-            // Default for an empty slice actually shares the reference count.
-            if (to) |e| if (op == .global_addr and owner != Def.none and owner.crate == g.alloc and std.mem.eql(u8, g.q.text(g.q.name(owner)), "drop")) {
-                const d = g.spans[e.to - g.functions()].def;
-                if (d != Def.none and d.crate == g.alloc and std.mem.eql(u8, g.q.text(g.q.name(d)), "STATIC_INNER_SLICE")) continue;
-            };
+            // An address comparison alone does not share the sentinel's contents.
+            if (to) |e| if (op == .global_addr and is == .compares and try g.role(g.spans[e.to - g.functions()].def) == .sentinel) continue;
             if (to) |e| try edges.append(g.a, e) else out.outside = try std.fmt.allocPrint(g.a, "`{s}` uses data that the compiler cannot place ({t} at {d})", .{ if (owner == Def.none or owner.isMade()) "made code" else g.q.text(g.q.name(owner)), op, place });
         }
         digest.add(&h, bare);
         out.own = end(&h);
-        out.edges = edges.items;
+        if (boundary) {
+            out.implementation = edges.items;
+            out.outside = null;
+        } else out.edges = edges.items;
         return out;
     }
 
@@ -394,6 +388,8 @@ const Graph = struct {
         var from: std.ArrayList(u32) = .empty;
         defer from.deinit(g.a);
         try from.append(g.a, root);
+        var implementations: std.ArrayList(u32) = .empty;
+        defer implementations.deinit(g.a);
         var looks = false;
         var i: usize = 0;
         while (i < order.items.len) : (i += 1) {
@@ -404,6 +400,7 @@ const Graph = struct {
             }
             const n = try g.node(at);
             if (n.outside) |why| return .{ @splat(0), try g.through(why, at, from.items, number) };
+            if (n.implementation.len != 0) try implementations.append(g.a, at);
             looks = looks or n.looks;
             h.update(&n.own);
             for (n.edges) |e| {
@@ -416,7 +413,30 @@ const Graph = struct {
                 digest.add(&h, .{ number[e.to], e.distance });
             }
         }
-        if (looks) for (order.items) |at| if (g.kindOf(at) == .location) {
+        // Finish the visible graph first. A helper reached both directly
+        // and behind a boundary must still report its outside effects.
+        const visible = order.items.len;
+        defer order.items.len = visible;
+        i = 0;
+        while (i < implementations.items.len) : (i += 1) {
+            const at = implementations.items[i];
+            if (g.kindOf(at) == .location) continue;
+            const n = try g.node(at);
+            if (number[at] >= visible) h.update(&n.own);
+            const edges = if (n.implementation.len != 0) n.implementation else n.edges;
+            if (edges.len == 0) continue;
+            digest.add(&h, .{ number[at], edges.len });
+            for (edges) |e| {
+                if (seen[e.to] != round) {
+                    seen[e.to] = round;
+                    number[e.to] = @intCast(order.items.len);
+                    try order.append(g.a, e.to);
+                    try implementations.append(g.a, e.to);
+                }
+                digest.add(&h, .{ number[e.to], e.distance });
+            }
+        }
+        if (looks) for (order.items[0..visible]) |at| if (g.kindOf(at) == .location) {
             const n = try g.node(at);
             h.update(&n.own);
             // The name of the file.
@@ -451,15 +471,6 @@ const Graph = struct {
             seen[e.to] = round;
             try order.append(g.a, e.to);
         };
-    }
-    /// The runtime installs the same error functions and caches RUST_MIN_STACK
-    /// on the first spawn (the harness itself). RUST_* is in the salt.
-    fn settled(g: *const Graph, at: u32) bool {
-        const d = g.spans[at - g.functions()].def;
-        if (d == Def.none) return false;
-        const name = g.q.text(g.q.name(d));
-        return (d.crate == g.core and std.mem.eql(u8, name, "OS_FUNCTIONS")) or
-            (d.crate == g.std_ and std.mem.eql(u8, name, "MIN"));
     }
     fn kindOf(g: *const Graph, at: u32) Span.Kind {
         const n = g.functions();
@@ -545,16 +556,11 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     const total = m.functions.items.len + placed.len + threads.len + m.extern_syms.items.len;
     const nodes = try work.alloc(?Node, total);
     @memset(nodes, null);
-    var g: Graph = .{ .a = work, .q = q, .m = m, .owners = owners, .spans = placed, .threads = threads, .tables = tables, .nodes = nodes, .std_ = null, .core = null };
+    var g: Graph = .{ .a = work, .q = q, .m = m, .owners = owners, .spans = placed, .threads = threads, .tables = tables, .nodes = nodes };
     for (root.options.cfg.values) |v| if (std.mem.eql(u8, v.key, "target_os")) {
         g.schedules = std.mem.eql(u8, v.value, "macos") or std.mem.eql(u8, v.value, "linux");
         break;
     };
-    for (root.options.libraries) |l| {
-        if (std.mem.eql(u8, l.options.name, "alloc")) g.alloc = @backingInt(l.options.id);
-        if (std.mem.eql(u8, l.options.name, "std")) g.std_ = @backingInt(l.options.id);
-        if (std.mem.eql(u8, l.options.name, "core")) g.core = @backingInt(l.options.id);
-    }
     var by: std.AutoHashMapUnmanaged(Def, u32) = .empty;
     for (root.tests) |d| try by.put(work, d, std.math.maxInt(u32));
     for (owners, 0..) |d, i| if (by.getPtr(d)) |to| {
@@ -594,7 +600,7 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
         // One that asks something outside has to be followed to its end, for what it shares with others.
         if (why != null) try g.rest(seen, @intCast(round), &order);
         for (order.items) |at| if (g.nodes[at]) |n| does[round - 1].add(n.does);
-        for (order.items) |at| if (g.kindOf(at) == .shared and !g.settled(at)) {
+        for (order.items) |at| if (g.kindOf(at) == .shared and try g.role(g.spans[at - g.functions()].def) != .settled) {
             const first = try shared.getOrPut(work, at);
             if (first.found_existing) {
                 join(groups, first.value_ptr.*, @intCast(round - 1));
@@ -605,19 +611,8 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
             } else first.value_ptr.* = @intCast(round - 1);
         };
     }
-    // What the harness does by itself is in no test, as the calls of the program's own allocator are.
-    // Only a named static outside the library can change the verdict below. Avoid walking
-    // and hashing the entire harness when no test reaches one.
-    var exposed: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    var candidates = shared.iterator();
-    while (candidates.next()) |entry| {
-        const at = entry.key_ptr.*;
-        const def = g.spans[at - g.functions()].def;
-        if (def == Def.none) continue;
-        for (root.options.libraries) |l| {
-            if (@backingInt(l.options.id) == def.crate) break;
-        } else try exposed.put(work, at, entry.value_ptr.*);
-    }
+    // The harness can also reach a test's shared memory through an allocator.
+    // Only a settled static is exempt, regardless of its declaring crate.
     const last: u32 = @intCast(out.len + 1);
     order.clearRetainingCapacity();
     for (root.tests) |d| if (by.get(d).? != std.math.maxInt(u32)) {
@@ -628,11 +623,11 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
         try order.append(work, @intCast(i));
     };
     if (order.items.len == 0) return error.MissingMain;
-    if (exposed.count() != 0) try g.rest(seen, last, &order);
-    for (order.items) |at| if (exposed.get(at)) |i| {
+    if (shared.count() != 0) try g.rest(seen, last, &order);
+    for (order.items) |at| if (shared.get(at)) |i| {
         const def = g.spans[at - g.functions()].def;
         for (out, 0..) |*t, x| if (find(groups, @intCast(x)) == find(groups, i) and t.outside == null) {
-            t.outside = try std.fmt.allocPrint(a, "it uses `{s}`, which the harness changes too", .{g.q.text(g.q.name(def))});
+            t.outside = try std.fmt.allocPrint(a, "it uses `{s}`, which the harness changes too", .{if (def == Def.none) "memory" else g.q.text(g.q.name(def))});
         };
     };
     if (begins) for (out) |*t| if (t.outside == null) {

@@ -119,6 +119,18 @@ test "rust.module code that keeps or tells something is refused with the calls t
     }
 }
 
+test "rust.module a panic that the program supplies counts as only a panic" {
+    const source = "unsafe extern \"Rust\" { #[lang=\"panic_impl\"] fn panic_impl() -> !; } #[blaze::module] pub fn step() / {ROW} { unsafe(ffi) { panic_impl() } }";
+    for ([_]struct { S, ?anyerror }{ .{ "panic", null }, .{ "alloc", error.EffectViolation } }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const made = try build(a, try std.mem.replaceOwned(u8, a, source, "ROW", case[0]));
+        errdefer std.debug.print("{s}: {?} {s}\n", .{ case[0], made.failed, made.text });
+        try t.expectEqual(case[1], made.failed);
+    }
+}
+
 test "rust.module an entry is one safe function outside of impls" {
     for ([_]struct { S, S }{
         .{ "#[blaze::module] pub fn step<T>(x: &T) {}", "`step` cannot be the entry of a module: it is generic, and a module has one function" },

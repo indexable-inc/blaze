@@ -30,6 +30,17 @@ pub const Part = enum {
     whole,
     /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
     instance,
+
+    // Substitution can introduce downstream types. Use the same visibility
+    // for their ownership facts and the loans of their teardown calls.
+    pub fn tableFor(part: Part, a: std.mem.Allocator, ts: ty.Types, owner: ids.Def) types.infer.Table {
+        var table = switch (part) {
+            .whole => types.infer.Table.init(a, ts, owner.owner()),
+            .instance => types.infer.Table.codegen(a, ts),
+        };
+        table.erased = true;
+        return table;
+    }
 };
 pub const Facts = struct {
     pub const Linear = linear.Facts;
@@ -550,13 +561,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             break;
         }
     };
-    // Source can only rely on upstream impls. Substitution can introduce a caller's
-    // type, whose Copy and Drop impls are invisible from the generic definition.
-    var table = switch (part) {
-        .whole => types.infer.Table.init(a, ts, h.owner.owner()),
-        .instance => types.infer.Table.codegen(a, ts),
-    };
-    table.erased = true;
+    var table = part.tableFor(a, ts, h.owner);
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
     scan: for (columns) |col| for (col) |v| {
@@ -615,9 +620,12 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     var indexed: IdMap(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution, 0..) |node, value, res, i| {
         if (res != .item) continue;
-        if (node == .lit and node.lit == .str) {
+        if (res.item.literal != .none) {
             const ft = try ts.make(.{ .fn_def = .{ .def = res.item.def, .args = res.item.args } });
-            try facts.literals.put(a, i, try @import("../literal.zig").Call.init(ts, q, ft));
+            const call = try @import("../literal.zig").Call.init(ts, q, ft);
+            _ = try facts.classify(&solver, call.input, 0);
+            _ = try facts.classify(&solver, call.output, 0);
+            try facts.literals.put(a, i, call);
             continue;
         }
         if (node == .index or (node == .unary and node.unary.op == .deref)) {
