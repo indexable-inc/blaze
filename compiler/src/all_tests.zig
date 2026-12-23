@@ -54,6 +54,7 @@ comptime {
     _ = @import("deploy/scripted.zig");
     _ = @import("deploy/wire.zig");
     _ = @import("fast/arena.zig");
+    _ = @import("fast/bitset.zig");
     _ = @import("fast/budget.zig");
     _ = @import("fast/chase_lev.zig");
     _ = @import("fast/general.zig");
@@ -66,7 +67,6 @@ comptime {
     _ = @import("fast/team.zig");
     _ = @import("fast/work_pool.zig");
     _ = @import("know/mod.zig");
-    _ = @import("l1_frontier.zig");
     _ = @import("ladder/blockers.zig");
     _ = @import("ladder/bodies.zig");
     _ = @import("ladder/carry.zig");

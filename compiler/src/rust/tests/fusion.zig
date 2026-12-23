@@ -40,7 +40,7 @@ test "rust.mono adjacent byte maps fuse" {
     var maps: usize = 0;
     const ssa = @import("../../ir/ssa/mod.zig");
     for (view.functions.items) |*f| {
-        try @import("../../ir/opt/validate.zig").validateFunc(a, f, &view);
+        try @import("../../ir/ssa/mod.zig").validateFunc(a, f, &view);
         for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
             if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) maps += 1;
         }
@@ -73,7 +73,7 @@ test "rust.mono exclusive array output vectorizes a separate input" {
     const view = try @import("../../codegen/native.zig").prepare(a, a, &product.module);
     var stores: usize = 0;
     for (view.functions.items) |*f| {
-        try @import("../../ir/opt/validate.zig").validateFunc(a, f, &view);
+        try @import("../../ir/ssa/mod.zig").validateFunc(a, f, &view);
         for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
             if (op == .vector and ssa.VectorOp.decode(aux) == .vstore128) {
                 try std.testing.expectEqual(2, f.param_noalias_mask);

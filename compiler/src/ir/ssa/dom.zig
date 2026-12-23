@@ -1,7 +1,7 @@
-const ssa = @import("../ssa/mod.zig");
+const ssa = @import("mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Function = ssa.Function;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
@@ -35,7 +35,7 @@ pub fn computeRpo(allocator: Allocator, func: *const Function, rpo_order: []u32,
     const n_blocks = func.blocks.items.len;
     @memset(rpo_num, NONE);
     if (n_blocks == 0) return 0;
-    var visited = try l1.DenseBitset.init(allocator, n_blocks);
+    var visited = try Bitset.init(allocator, n_blocks);
     defer visited.deinit(allocator);
     const Frame = struct { block: u32, edge: u2 = 0 };
     const stack = try allocator.alloc(Frame, n_blocks);
@@ -49,7 +49,7 @@ pub fn computeRpo(allocator: Allocator, func: *const Function, rpo_order: []u32,
         const info = func.blocks.items[frame.block];
         if (info.inst_end > info.inst_start) {
             // Following the next block last places it first in the order.
-            const e = @import("cfg.zig").edges(func.insts.get(info.inst_end - 1));
+            const e = func.insts.get(info.inst_end - 1).edges();
             const target = if (frame.edge == 2) NONE else if (e[1] == NONE) (if (frame.edge == 0) e[0] else NONE) else e[1 - frame.edge];
             if (target != NONE) {
                 frame.edge += 1;

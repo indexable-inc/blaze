@@ -406,7 +406,7 @@ fn ends(a: std.mem.Allocator, source: []const u8) !u8 {
     errdefer std.debug.print("{s}\n{s}\n", .{ source, out.fault orelse "" });
     const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }";
     try rust.compile.singleEdition(a, try std.mem.concat(a, u8, &.{ stopping, source, main }), null, &out, .blaze2027);
-    for (out.module.functions.items) |*f| _ = try @import("../../ir/opt/driver.zig").optimizeFunc(a, f);
+    for (out.module.functions.items) |*f| _ = try @import("../../ir/opt.zig").optimizeFunc(a, f);
     var code = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, out.entry);

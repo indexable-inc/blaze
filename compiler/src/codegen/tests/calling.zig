@@ -3,10 +3,10 @@ const std = @import("std");
 const host = @import("builtin");
 const ssa = @import("../../ir/ssa/mod.zig");
 const jit = @import("../jit.zig");
-const Target = @import("../../ir/ssa/convention.zig").Target;
+const Target = ssa.convention.Target;
 const A = std.mem.Allocator;
 
-pub const host_abi: Target = @import("../../ir/ssa/convention.zig").host orelse .sysv;
+pub const host_abi: Target = ssa.convention.host orelse .sysv;
 
 pub fn publish(a: A, module: *const ssa.Module) !jit.JitArena {
     return publishAbi(a, module, host_abi);

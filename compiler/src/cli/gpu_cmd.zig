@@ -6,7 +6,7 @@
 const std = @import("std");
 const gpu = @import("../codegen/gpu/mod.zig");
 const ane = @import("../codegen/ane/mod.zig");
-const poly = @import("../ir/opt/poly_dedup.zig");
+const opt = @import("../ir/opt.zig");
 const mono = @import("../rust/mono/mod.zig");
 const ssa = @import("../ir/ssa/mod.zig");
 const readSource = @import("../fast/os_fast.zig").readSource;
@@ -91,7 +91,7 @@ fn compileKernel(a: Allocator, source: Bytes, comptime tensor: bool, flags: []co
                 if (list.next() != null) return error.InvalidShape;
             } else if (!std.mem.startsWith(u8, flag, "--bind=")) return error.UnknownTensorFlag;
         }
-        const folded = try poly.deduplicateModule(scratch, &mod.module, .{ .roots = roots.items });
+        const folded = try opt.deduplicateModule(scratch, &mod.module, .{ .roots = roots.items });
         for (bindings.items) |*b| b.callee = folded.aliases[b.callee];
         return ane.mil.lowerRust(a, &mod.module.functions.items[folded.aliases[0]], inputs, bindings.items);
     }

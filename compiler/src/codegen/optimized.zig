@@ -1,42 +1,64 @@
-//! Local cleanup after each inline round. Imported bodies are already in
-//! the input SSA. Local passes also consume callee effects and coldness.
+//! Optimized functions from earlier builds, for the optimizer to ask for.
 const std = @import("std");
-const ssa = @import("../ssa/mod.zig");
-const digest = @import("../ssa/digest.zig");
-const saved = @import("pack.zig");
-const squeeze = @import("../../fast/squeeze.zig");
+const ssa = @import("../ir/ssa/mod.zig");
+const digest = ssa.digest;
+const pack = @import("pack.zig");
+const squeeze = @import("../fast/squeeze.zig");
+const Kept = @import("../ir/opt.zig").Kept;
 const A = std.mem.Allocator;
 const F = ssa.Function;
 
 pub const Session = struct {
     home: []const u8,
     io: std.Io,
-    options: saved.Options,
+    options: pack.Options,
     target: []const u8,
-    cpu: @import("../../cpu_features.zig").CpuFeatures,
+    cpu: @import("../cpu_features.zig").CpuFeatures,
     hits: usize = 0,
-};
+    round: ?Round = null,
 
-pub const Round = struct {
-    session: *Session,
-    index: usize,
-};
-
-pub const Cache = struct {
-    store: saved.Store,
-    attrs: ssa.CalleeFacts,
-    layout: bool,
-
-    pub fn open(a: A, round: Round, m: *const ssa.Module, attrs: ssa.CalleeFacts, layout: bool) !Cache {
-        const s = round.session;
-        return .{
-            .store = try .openPack(a, s.io, s.home, s.options, s.target, s.cpu, m, round.index),
-            .attrs = attrs,
-            .layout = layout,
-        };
+    pub fn kept(s: *Session) Kept {
+        return .{ .context = s, .calls = &.{ .open = open, .take = take, .close = close } };
     }
 
-    pub fn take(c: *Cache, a: A, i: usize, f: *F) !bool {
+    /// A round that failed is still open.
+    pub fn deinit(s: *Session) void {
+        if (s.round) |*r| r.arena.deinit();
+        s.round = null;
+    }
+
+    fn of(context: *anyopaque) *Session {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn open(context: *anyopaque, index: usize, m: *const ssa.Module, callees: ssa.CalleeFacts, layout: bool) !void {
+        const s = of(context);
+        std.debug.assert(s.round == null);
+        s.round = .{ .arena = .init(std.heap.smp_allocator), .store = undefined, .callees = callees, .layout = layout };
+        errdefer s.deinit();
+        const r = &s.round.?;
+        r.store = try .openPack(r.arena.allocator(), s.io, s.home, s.options, s.target, s.cpu, m, index);
+    }
+
+    fn take(context: *anyopaque, a: A, i: usize, f: *F) !bool {
+        return of(context).round.?.take(a, i, f);
+    }
+
+    fn close(context: *anyopaque, m: *const ssa.Module) !void {
+        const s = of(context);
+        try s.round.?.store.publish(m.functions.items, encode);
+        s.hits += s.round.?.store.hits;
+        s.deinit();
+    }
+};
+
+const Round = struct {
+    arena: std.heap.ArenaAllocator,
+    store: pack.Store,
+    callees: ssa.CalleeFacts,
+    layout: bool,
+
+    fn take(c: *Round, a: A, i: usize, f: *F) !bool {
         if (f.machine != null or f.insts.len == 0) return false;
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         var input = f.*;
@@ -46,18 +68,13 @@ pub const Cache = struct {
         if (c.store.options.goal == .speed) {
             for (f.insts.items(.op), f.insts.items(.aux)) |op, id| {
                 if (op != .call) continue;
-                if (id >= c.attrs.len) return false;
-                digest.add(&h, c.attrs[id]);
+                if (id >= c.callees.len) return false;
+                digest.add(&h, c.callees[id]);
             }
         }
         var reader = c.store.lookup(i, h.finalResult()) orelse return false;
         try restore(&reader, a, f);
         return true;
-    }
-
-    pub fn finish(c: *Cache, s: *Session, m: *const ssa.Module) !void {
-        try c.store.publish(m.functions.items, encode);
-        s.hits += c.store.hits;
     }
 };
 

@@ -2,7 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
 /// IXTV1 structural checks do not establish translation equivalence.
-const verify_packet = @import("../../ir/verify_packet.zig");
+const verify_packet = @import("../verify_packet.zig");
 pub const IXTV1_MAGIC = verify_packet.MAGIC;
 pub const IXTV1_VERSION = verify_packet.VERSION;
 pub const ISA_X86_64: u8 = 2;

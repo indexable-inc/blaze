@@ -220,7 +220,7 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expectEqual(1, try run(a, &f, arena.allocator()));
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), op) == null);
     const magnitude = if (op == .sdiv and c >> 63 != 0) 0 -% c else c;
     if ((op == .sdiv or op == .udiv or op == .urem) and !std.math.isPowerOfTwo(magnitude)) {
@@ -342,7 +342,7 @@ fn rewriteJoinPhis(f: *ssa.Function, join: u32, cond: Id, true_pred: u32, false_
 pub fn selectDiamonds(a: A, f: *ssa.Function) !bool {
     const blocks = f.blocks.items;
     if (blocks.len < 3) return false;
-    var touched = try @import("../../l1_frontier.zig").DenseBitset.init(a, blocks.len);
+    var touched = try @import("../../fast/bitset.zig").Bitset.init(a, blocks.len);
     defer touched.deinit(a);
     var changed = false;
     for (blocks, 0..) |block, bi_usize| {
@@ -437,7 +437,7 @@ test "fast_math lowers typed f64/f32 power-of-two fdiv and empty float select di
     try std.testing.expectEqual(@as(u32, 1), try run(a, &f, arena.allocator()));
     _ = try selectDiamonds(a, &f);
     _ = try @import("cfg.zig").simplifyCfg(a, &f);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fdiv) == null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .fmul) != null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .select) != null);

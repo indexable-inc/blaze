@@ -392,7 +392,7 @@ test "rust.code direct calls pass word tails and return both limbs" {
             try @import("dispatch.zig").throughTemporary(a, ts, &native_caller, item, sig);
         }
         const entry = try module.addFunction(a, try api.lowerWith(a, ts, &native_caller, .{ .instances = &map }));
-        for (module.functions.items) |*f| try @import("../../ir/opt/validate.zig").validateFunc(a, f, &module);
+        for (module.functions.items) |*f| try ssa.validateFunc(a, f, &module);
         var code = try native.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn (u64, u64) callconv(.c) u128, entry);
@@ -427,7 +427,7 @@ test "rust.code direct calls pass word tails and return both limbs" {
     }
 }
 
-const Target = @import("../../ir/ssa/convention.zig").Target;
+const Target = ssa.convention.Target;
 const host_abi = native.host_abi;
 
 // The external oracle links zig cc callees into a separate test root.

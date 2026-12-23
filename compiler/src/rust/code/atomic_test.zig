@@ -121,7 +121,7 @@ fn ordered(kind: Kind) !void {
             try table.putAtomic(a, item, atom);
             const body = try graph(a, ts, word, item, kind);
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table, .records = &records }));
-            try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[id], &module);
+            try ssa.validateFunc(a, &module.functions.items[id], &module);
             try cases.append(a, .{ .atom = atom, .id = id, .body = body });
         }
         var code = try calling.publish(a, &module);

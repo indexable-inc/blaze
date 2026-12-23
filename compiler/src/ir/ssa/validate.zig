@@ -1,8 +1,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ssa = @import("../ssa/mod.zig");
+const ssa = @import("mod.zig");
+const jobs = @import("jobs.zig");
 const IrType = ssa.IrType;
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Op = ssa.Op;
 const Function = ssa.Function;
 const Module = ssa.Module;
@@ -11,8 +12,6 @@ const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 const DomInfo = @import("dom.zig").DomInfo;
 const computeDominators = @import("dom.zig").computeDominators;
-const edges = @import("cfg.zig").edges;
-const runBatch = @import("driver.zig").runBatch;
 
 pub const ValidateError = error{
     EmptyFunction,
@@ -42,7 +41,7 @@ const Uses = struct {
     dom: *const DomInfo,
     def_block: []const BlockId,
     ops: []const Op,
-    returned: l1.DenseBitset,
+    returned: Bitset,
 
     inline fn definition(self: *const Uses, val: ValueId) ValidateError!BlockId {
         if (val >= self.ops.len) return error.OperandOutOfBounds;
@@ -115,7 +114,7 @@ fn checkEdges(func: *const Function, seen: []u32) ValidateError!void {
             if (target) |dst| if (dst.* >= seen.len) return error.InvalidBlockTarget;
         }
         if (term.op == .unwind and term.rhs == term.aux) return error.InvalidLandingPad;
-        for (edges(term)) |dst| outgoing += @intFromBool(dst != NONE);
+        for (term.edges()) |dst| outgoing += @intFromBool(dst != NONE);
 
         const end = std.math.add(u32, blk.preds_start, blk.preds_len) catch return error.InvalidBlockTarget;
         if (end > func.block_preds.items.len) return error.InvalidBlockTarget;
@@ -129,7 +128,7 @@ fn checkEdges(func: *const Function, seen: []u32) ValidateError!void {
 }
 
 fn hasEdge(func: *const Function, from: BlockId, to: BlockId) bool {
-    const targets = edges(func.terminator(from));
+    const targets = func.terminator(from).edges();
     return targets[0] == to or targets[1] == to;
 }
 
@@ -137,9 +136,9 @@ fn hasEdge(func: *const Function, from: BlockId, to: BlockId) bool {
 /// Proves block structure, terminator completeness, target bounds, type consistency,
 /// and strict def-before-use dominance across all instructions and phis.
 pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*const Module) ValidateError!void {
-    var slab = try l1.L1ScratchSlab.init(allocator);
-    defer slab.deinit(allocator);
-    return validateFuncWithScratch(slab.allocator(), func, module_opt);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    return validateFuncWithScratch(scratch.allocator(), func, module_opt);
 }
 
 /// Validate layout before trusting instruction ranges or reading terminators.
@@ -204,7 +203,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
     var dom = try computeDominators(scratch, func);
 
     // Which blocks end in an `unwind` whose normal edge is the only way into its target.
-    const returned = try l1.DenseBitset.init(scratch, n_blocks);
+    const returned = try Bitset.init(scratch, n_blocks);
     for (func.blocks.items, 0..) |_, b| {
         const term = func.terminator(@intCast(b));
         if (term.op != .unwind) continue;
@@ -439,17 +438,27 @@ pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError
     }
     if (module.personality) |id| if (id >= module.functions.items.len) return error.InvalidCallTarget;
     for (module.data_pointers.items) |p| if (p.target == .function and p.target.function >= module.functions.items.len) return error.InvalidCallTarget;
-    if (module.functions.items.len >= 12) {
-        _ = try runBatch(null, allocator, module, null, 0, null, null, .{});
-        return;
-    }
-    var slab = try l1.L1ScratchSlab.init(allocator);
-    defer slab.deinit(allocator);
-    for (module.functions.items) |*f| {
-        defer slab.reset();
-        try validateFuncWithScratch(slab.allocator(), f, module);
-    }
+    const order = try allocator.alloc(usize, module.functions.items.len);
+    defer allocator.free(order);
+    for (order, 0..) |*id, i| id.* = i;
+    const lease = jobs.lease(order.len, 0) catch return error.OutOfMemory;
+    defer if (lease) |owned| owned.release();
+    const team = if (lease) |owned| owned.pool else null;
+    var batch: Batch = .{ .module = module, .failed = try .init(allocator, team) };
+    defer batch.failed.deinit(allocator);
+    try jobs.each(team, module, order, &batch, Batch.run);
+    return batch.failed.check();
 }
+
+const Batch = struct {
+    module: *const Module,
+    failed: jobs.First(ValidateError),
+
+    fn run(self: *Batch, i: usize, lane: usize, scratch: *jobs.Scratch) void {
+        if (self.failed.skips(i)) return;
+        validateFuncWithScratch(scratch.allocator(), &self.module.functions.items[i], self.module) catch |err| self.failed.put(lane, i, err);
+    }
+};
 
 /// The code generators put `quad_hi` in the register that `quad_lo` just took.
 fn checkQuads(tys: []const IrType, args: []const ValueId) ValidateError!void {

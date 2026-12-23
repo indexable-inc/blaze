@@ -1,7 +1,7 @@
 //! Byte-precise forwarding for disjoint memory on little-endian targets.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const Bits = @import("../../l1_frontier.zig").DenseBitset;
+const Bits = @import("../../fast/bitset.zig").Bitset;
 const Memory = @import("memory_ssa.zig");
 const Allocator = std.mem.Allocator;
 const Inst = ssa.Inst;

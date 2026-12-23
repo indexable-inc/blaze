@@ -3,7 +3,6 @@
 //! proves overflow/bounds/mask checks redundant, and reduces narrow divisions.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const dom = @import("dom.zig");
 const scev = @import("scev.zig");
 const bit_count = @import("bit_count.zig");
 const Plan = @import("rewrite.zig");
@@ -39,7 +38,7 @@ test "range needs the guarded edge to reach a masked induction increment" {
         var f = try b.finish();
         defer f.deinit(a);
         _ = try narrow(a, &f, a);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         try std.testing.expectEqual(guarded, std.mem.findScalar(Op, f.insts.items(.op), .bit_and) == null);
     }
 }
@@ -257,7 +256,7 @@ fn firstNonPhi(f: *const F, block: u32) u32 {
 fn correlate(a: A, f: *F, scratch: A) !bool {
     const blocks = f.blocks.items;
     if (blocks.len < 2 or f.insts.len > 16384) return false;
-    var tree = try dom.computeDominators(scratch, f);
+    var tree = try ssa.computeDominators(scratch, f);
     defer tree.deinit(scratch);
 
     var changed = false;
@@ -433,17 +432,17 @@ fn correlate(a: A, f: *F, scratch: A) !bool {
     return changed;
 }
 
-fn hasDominatedUse(f: *F, tree: *const dom.DomInfo, root: u32, target: Id) bool {
+fn hasDominatedUse(f: *F, tree: *const ssa.DomInfo, root: u32, target: Id) bool {
     return dominatedUses(f, tree, root, target, null, 0);
 }
 
-fn rewriteDominatedUses(f: *F, tree: *const dom.DomInfo, root: u32, old_v: Id, new_v: Id) bool {
+fn rewriteDominatedUses(f: *F, tree: *const ssa.DomInfo, root: u32, old_v: Id, new_v: Id) bool {
     return dominatedUses(f, tree, root, old_v, new_v, 0);
 }
 
 /// Phi uses belong to their incoming edge. Skip replacement definitions
 /// inserted at the start of the root, since they still need the old value.
-pub fn dominatedUses(f: *F, tree: *const dom.DomInfo, root: u32, old_v: Id, replacement: ?Id, skip_until: Id) bool {
+pub fn dominatedUses(f: *F, tree: *const ssa.DomInfo, root: u32, old_v: Id, replacement: ?Id, skip_until: Id) bool {
     if (replacement == old_v) return false;
     var changed = false;
     for (tree.rpo_order) |b| {
@@ -725,7 +724,7 @@ const BodyBound = struct {
 const Scope = struct {
     facts: []Fact,
     bounds: []const BodyBound,
-    tree: *const dom.DomInfo,
+    tree: *const ssa.DomInfo,
 
     fn at(self: Scope, block: u32, id: Id) Fact {
         var result = self.facts[id];
@@ -773,7 +772,7 @@ const CountedLoop = struct {
     body: u32,
 };
 
-fn findCountedLoop(f: *const F, h: u32, tree: *const dom.DomInfo) ?CountedLoop {
+fn findCountedLoop(f: *const F, h: u32, tree: *const ssa.DomInfo) ?CountedLoop {
     const blocks = f.blocks.items;
     if (blocks[h].preds_len < 2) return null;
     const br = f.terminator(h);
@@ -892,7 +891,7 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
     const n = f.insts.len;
     const blocks = f.blocks.items;
     if (n == 0 or blocks.len == 0 or n > 32768) return false;
-    var tree = try dom.computeDominators(scratch, f);
+    var tree = try ssa.computeDominators(scratch, f);
     defer tree.deinit(scratch);
 
     const facts = try scratch.alloc(Fact, n);
@@ -1031,10 +1030,10 @@ test "range canonicalizes Range::next loop and proves bounded accumulator overfl
 
     var f = try b.finish();
     defer f.deinit(a);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     // Run full optimizeFunc (which runs range + CFG + DCE).
-    _ = try @import("driver.zig").optimizeFunc(a, &f);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     try t.expect(std.mem.findScalar(Op, ops, .select) == null);
     try t.expect(std.mem.findScalar(Op, ops, .trap) == null);

@@ -54,7 +54,7 @@ test "JIT acquire/release, atomic RMW and CAS under contention" {
         _ = try mod.addFunction(allocator, try b.finish());
     }
     _ = try opt.optimizeModule(allocator, &mod);
-    try opt.validateModule(allocator, &mod);
+    try ssa.validateModule(allocator, &mod);
     const order = [_]ssa.Op{ .atomic_store, .atomic_load, .atomic_rmw_xchg, .atomic_rmw_sub, .atomic_fence, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_load };
     for (mod.functions.items[2..]) |*func| {
         var next: usize = 0;
@@ -345,11 +345,11 @@ test "3. Live MAP_JIT execution: grep-matcher ByteSet 256-bit stack bitset + mem
         _ = try mod.addFunction(allocator, try b.finish());
     }
 
-    try opt.validateModule(allocator, &mod);
-    const inlined = try opt.inlineSmallFunctions(allocator, &mod, 32);
+    try ssa.validateModule(allocator, &mod);
+    const inlined = try opt.testing.inlineSmallFunctions(allocator, &mod, 32);
     try testing.expect(inlined >= 5); // 4x byteset_add + 1x byteset_contains inlined into test_byteset!
     _ = try opt.optimizeModule(allocator, &mod);
-    try opt.validateModule(allocator, &mod);
+    try ssa.validateModule(allocator, &mod);
 
     var compiled = try aarch64.compileModule(allocator, &mod, .native, .native());
     defer compiled.deinit(allocator);
@@ -406,7 +406,7 @@ test "native loop spills cold outer values but keeps the hot recurrence in regis
     for (cold) |v| result = try b.add(result, v);
     try b.ret(result);
     const id = try mod.addFunction(a, try b.finish());
-    try opt.validateModule(a, &mod);
+    try ssa.validateModule(a, &mod);
     var native = try aarch64.compileModule(a, &mod, .native, .native());
     defer native.deinit(a);
     const words = native.words.items;

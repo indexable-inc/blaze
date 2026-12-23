@@ -404,7 +404,7 @@ test "rust.code record field projections preserve both words" {
         if (arity == 1) stmts[1].assign.value.binary.rhs.copy = .of(@fromBackingInt(2)) else stmts[1].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
         body.operands = &.{ .{ .copy = .of(@fromBackingInt(1)) }, .{ .copy = .of(@fromBackingInt(2)) } };
         body.projections = &.{ .{ .field = .{ .index = 0, .ty = .prim(.u64) } }, .{ .field = .{ .index = 1, .ty = .prim(.u64) } } };
-        var module: @import("../../ir/ssa/mod.zig").Module = .{};
+        var module: ssa.Module = .{};
         const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
         var code = try calling.publish(a, &module);
         defer code.deinit();
@@ -586,7 +586,7 @@ test "rust.code borrowed captures dereference the projected pointer field" {
     body.projections = &.{ .deref, .{ .field = .{ .index = 0, .ty = ptr } }, .deref, .deref, .{ .field = .{ .index = 1, .ty = ptr } }, .deref };
     stmts[4].assign.value.binary.lhs.copy.path.len = 3;
     stmts[4].assign.value.binary.rhs.copy.path = .{ .start = 3, .len = 3 };
-    var module: @import("../../ir/ssa/mod.zig").Module = .{};
+    var module: ssa.Module = .{};
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
     var code = try calling.publish(a, &module);
     defer code.deinit();

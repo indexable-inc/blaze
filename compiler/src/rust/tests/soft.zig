@@ -84,7 +84,7 @@ const Bench = struct {
         };
         var module: ssa.Module = .{};
         _ = try module.addFunction(a, f);
-        try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[0], &module);
+        try ssa.validateFunc(a, &module.functions.items[0], &module);
         return native.publishAbi(a, &module, target);
     }
 

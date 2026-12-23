@@ -17,7 +17,7 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const const_fold = @import("const_fold.zig");
 const Plan = @import("rewrite.zig");
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Allocator = std.mem.Allocator;
 const Module = ssa.Module;
 const Function = ssa.Function;
@@ -460,7 +460,7 @@ const EntryEnv = struct {
         // Identify candidate stack_allocs in block 0 that are never stored to outside block 0
         // and never escape (only used by direct load/store/gep/copy or passed to readonly calls?
         // Be strictly conservative: only allow direct load/store/gep/copy!).
-        var eligible = try l1.DenseBitset.init(a, n);
+        var eligible = try Bitset.init(a, n);
         defer eligible.deinit(a);
         for (b0.inst_start + 1..b0.inst_end) |i| {
             if (ops[i] == .stack_alloc and f.insts.items(.aux)[i] == NONE and f.insts.items(.lhs)[i] <= 512) {
@@ -867,7 +867,7 @@ test "peval synthesizes a bitmask lookup for a pure loop callee over a constant 
     const caller_id = try m.addFunction(a, try db.finish());
 
     try t.expectEqual(@as(u32, 1), try runModule(a, &m, null));
-    try @import("validate.zig").validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     const caller = &m.functions.items[caller_id];
     // Call is gone and replaced by bitmask 0b0101 (= 5) >> k & 1!
     try t.expect(std.mem.findScalar(Op, caller.insts.items(.op), .call) == null);

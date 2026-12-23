@@ -28,7 +28,7 @@ test "dominator intervals separate siblings and exclude unreachable blocks" {
     try b.ret(try b.constU64(0));
     var f = try b.finish();
     defer f.deinit(a);
-    var dom = try opt.computeDominators(a, &f);
+    var dom = try ssa.computeDominators(a, &f);
     defer dom.deinit(a);
     try std.testing.expect(dom.dominates(entry, join));
     try std.testing.expect(!dom.dominates(left, right));
@@ -81,8 +81,8 @@ test "hot RPO preserves phi edges before panic, exit and unreachable blocks" {
     const facts = try @import("../effects.zig").infer(a, &m);
     defer a.free(facts);
     m.functions.items[0].attrs.cold = false;
-    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, facts));
-    try opt.validateFunc(a, &f, &m);
+    try std.testing.expect(try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, facts));
+    try ssa.validateFunc(a, &f, &m);
     for (0..9) |i| try std.testing.expectEqual(i == 6 or i == 7, f.isColdBlock(@intCast(i), facts));
     try std.testing.expectEqual(99, f.insts.get(f.blocks.items[8].inst_start + 1).constVal());
     const phi = f.blocks.items[5].inst_start + 1;
@@ -112,7 +112,7 @@ test "boolean comparisons collapse around unsigned nonzero and inverted order" {
         var f = try b.finish();
         defer f.deinit(a);
         _ = try opt.optimizeFunc(a, &f);
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
         try std.testing.expectEqual(if (invert) Op.cmp_le else Op.cmp_ne, result.op);
         try std.testing.expectEqual(Op.param, f.insts.items(.op)[result.lhs]);
@@ -149,7 +149,7 @@ test "CFG folds nonzero branch and threads a chain of empty jumps" {
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expect(try @import("../cfg.zig").simplifyCfg(a, &f));
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expectEqual(2, f.blocks.items.len);
     try std.testing.expectEqualSlices(BlockId, &.{0}, f.predsOf(1));
     try std.testing.expectEqual(20, f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]).constVal());
@@ -180,7 +180,7 @@ test "LICM moves a header load and dependent arithmetic only in a read-only loop
         var f = try b.finish();
         defer f.deinit(a);
         _ = try @import("../licm.zig").runLicm(a, &f);
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const blk = f.blocks.items[if (writes) header else entry];
         const ops = f.insts.items(.op)[blk.inst_start..blk.inst_end];
         try std.testing.expect(std.mem.findScalar(Op, ops, .load64) != null);
@@ -209,11 +209,11 @@ test "CFG drops a dead incoming value when a branch becomes a jump" {
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expect(try @import("../cfg.zig").simplifyCfg(a, &f));
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expectEqual(0, f.phi_incomings.items.len);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .phi) == null);
     _ = try opt.optimizeFunc(a, &f);
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expectEqual(41, f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]).constVal());
 }
 
@@ -244,7 +244,7 @@ test "release bit identities preserve word boundaries after GVN and compaction" 
         var f = try b.finish();
         defer f.deinit(a);
         _ = try opt.optimizeFunc(a, &f);
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try std.testing.expect(std.mem.countScalar(Op, ops, .bit_and) <= @as(usize, @intFromBool(case == .masks)));
         try std.testing.expect(std.mem.countScalar(Op, ops, .shl) <= @as(usize, @intFromBool(case == .shift)));
@@ -309,7 +309,7 @@ test "release converts min max and wrapping abs diamonds to a select" {
         var f = try b.finish();
         defer f.deinit(a);
         _ = try opt.optimizeFunc(a, &f);
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try std.testing.expectEqual(0, std.mem.countScalar(Op, ops, .branch));
         try std.testing.expectEqual(1, std.mem.countScalar(Op, ops, .select));
@@ -360,9 +360,8 @@ test "loop egraph extracts shifts, xor cancellation and fused masks before GVN" 
         try b.ret(result);
         var f = try b.finish();
         defer f.deinit(a);
-        const stats = try opt.optimizeFunc(a, &f);
-        try opt.validateFunc(a, &f, null);
-        try std.testing.expectEqual(0, stats.l1_overflow_allocs);
+        _ = try opt.optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         const ret = std.mem.findScalar(Op, ops, .ret) orelse return error.MissingReturn;
         const root = f.insts.get(f.insts.items(.lhs)[ret]);
@@ -381,8 +380,9 @@ test "loop egraph extracts shifts, xor cancellation and fused masks before GVN" 
 
 test "loop egraph bounds hot self loops at 64 instructions" {
     const a = std.testing.allocator;
-    var slab = try @import("../../../l1_frontier.zig").L1ScratchSlab.init(a);
-    defer slab.deinit(a);
+    var slab: ssa.jobs.Scratch = undefined;
+    slab.init(a);
+    defer slab.deinit();
     const Loop = struct { cold: bool = false, size: usize, expect_edits: bool };
     for ([_]Loop{
         .{ .size = 64, .expect_edits = true },
@@ -417,7 +417,7 @@ test "loop egraph bounds hot self loops at 64 instructions" {
         const ns = start.durationTo(.now(std.testing.io, .boot)).raw.toNanoseconds();
         if (loop.expect_edits) std.debug.print("loop egraph 64 instructions {d} ns\n", .{ns});
         try std.testing.expectEqual(loop.expect_edits, edits != 0);
-        try std.testing.expectEqual(0, slab.stats.overflow_allocs);
+        try std.testing.expect(!slab.spilled);
     }
 }
 
@@ -448,10 +448,10 @@ test "loop egraph skips outer loops and preserves an intermediate used after exi
     try b.ret(shared);
     var f = try b.finish();
     defer f.deinit(a);
-    var slab = try @import("../../../l1_frontier.zig").L1ScratchSlab.init(a);
-    defer slab.deinit(a);
+    var slab = std.heap.ArenaAllocator.init(a);
+    defer slab.deinit();
     try std.testing.expectEqual(1, try @import("../loop_egraph.zig").run(slab.allocator(), &f, &.{}));
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     // finish() renumbers builder values when it emits block markers.
     const lhs = f.insts.items(.lhs);
@@ -508,10 +508,10 @@ test "a landing pad goes with the callee's last call, and no guess splits its ca
         errdefer std.debug.print("callee calls {}, through a pointer {}\n", .{ row[0], row[1] });
         var m = try unwinding(a, row[0], row[1]);
         defer m.deinit(a);
-        try opt.validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         if (row[1]) try std.testing.expectEqual(0, try @import("../devirt.zig").run(a, &m, 0));
         if (!row[1]) _ = try @import("../inliner.zig").inlineSmallFunctions(a, &m, 64);
-        try opt.validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         const ops = m.functions.items[0].insts.items(.op);
         const pads = std.mem.countScalar(Op, ops, .caught);
         try std.testing.expectEqual(pads, std.mem.countScalar(Op, ops, .unwind));
@@ -537,7 +537,7 @@ test "a landing pad is entered by one unwinding call and nothing else" {
             .no_caught => ops[caught] = .nop,
             .result_in_pad => insts.items(.lhs)[caught + 1] = call,
         }
-        const checked = opt.validateFunc(a, &m.functions.items[0], null);
+        const checked = ssa.validateFunc(a, &m.functions.items[0], null);
         switch (bad) {
             .nothing => try checked,
             .no_call => try std.testing.expectError(error.UnwindWithoutCall, checked),
@@ -572,7 +572,7 @@ test "LICM preserves instruction storage and call arguments across dependent hoi
     const storage = f.insts.items(.op).ptr;
     try std.testing.expect(try @import("../licm.zig").runLicm(a, &f));
     try std.testing.expect(storage == f.insts.items(.op).ptr);
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     const args = f.call_args.items;
     try std.testing.expectEqual(2, args.len);
     try std.testing.expect(args[0] < f.blocks.items[entry].inst_end);
@@ -611,13 +611,13 @@ test "hot layout keeps a shared return ahead of a cold call and its cleanup loop
     const facts = try @import("../effects.zig").infer(a, &m);
     defer a.free(facts);
     m.functions.items[0].attrs.cold = false;
-    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, facts));
-    try opt.validateFunc(a, &f, &m);
+    try std.testing.expect(try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, facts));
+    try ssa.validateFunc(a, &f, &m);
     try std.testing.expectEqual(@as(BlockId, 1), f.terminator(0).rhs);
     try std.testing.expectEqual(Op.ret, f.terminator(1).op);
     try std.testing.expect(f.isColdBlock(2, facts));
     try std.testing.expectEqual(@as(BlockId, 1), f.terminator(3).aux);
-    try std.testing.expect(!try opt.orderHotColdBlocks(a, &f, facts));
+    try std.testing.expect(!try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, facts));
 }
 
 test "hot layout puts the path into a trap after normal return" {
@@ -639,8 +639,8 @@ test "hot layout puts the path into a trap after normal return" {
     try b.ret(x);
     var f = try b.finish();
     defer f.deinit(a);
-    try std.testing.expect(try opt.orderHotColdBlocks(a, &f, &.{}));
-    try opt.validateFunc(a, &f, null);
+    try std.testing.expect(try @import("../dce_layout.zig").orderHotColdBlocks(a, &f, &.{}));
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expectEqual(Op.ret, f.terminator(1).op);
     const guard = f.terminator(f.terminator(0).aux);
     try std.testing.expectEqual(Op.jump, guard.op);
@@ -663,9 +663,9 @@ test "smulh is a pure commutative word operation and folds signed extremes" {
     defer f.deinit(a);
     try t.expectEqual(0, f.call_args.items.len);
     try t.expectEqual(3, std.mem.countScalar(Op, f.insts.items(.op), .smulh));
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     _ = try opt.optimizeFunc(a, &f);
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try t.expectEqual(0, std.mem.countScalar(Op, f.insts.items(.op), .smulh));
     const fold = @import("../const_fold.zig").foldBinop;
     const edges = [_]i64{ std.math.minInt(i64), -7, -1, 0, 1, 7, std.math.maxInt(i64) };
@@ -682,9 +682,9 @@ test "ir.effects an unused result cannot separate a call from its unwind termina
     const caller = &m.functions.items[0];
     const ops = caller.insts.items(.op);
     caller.insts.items(.lhs)[std.mem.findScalar(Op, ops, .ret).?] = @intCast(std.mem.findScalar(Op, ops, .param).?);
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev });
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     const call = std.mem.findScalar(Op, caller.insts.items(.op), .call) orelse return error.MissingCall;
     try std.testing.expect(caller.unwinds(call));
 }

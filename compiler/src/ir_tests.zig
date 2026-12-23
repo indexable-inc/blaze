@@ -9,13 +9,11 @@ comptime {
     _ = @import("ir/opt/licm.zig");
     _ = @import("ir/opt/loops.zig");
     _ = @import("ir/opt/mem2reg.zig");
-    _ = @import("ir/opt/pack.zig");
     _ = @import("ir/opt/periodic.zig");
     _ = @import("ir/opt/peval.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/range.zig");
     _ = @import("ir/opt/reductions.zig");
-    _ = @import("ir/opt/remap.zig");
     _ = @import("ir/opt/rewrite.zig");
     _ = @import("ir/opt/rules.zig");
     _ = @import("ir/opt/scalar.zig");
@@ -25,8 +23,9 @@ comptime {
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
-    _ = @import("ir/opt/validate.zig");
+    _ = @import("ir/ssa/jobs.zig");
     _ = @import("ir/ssa/order.zig");
     _ = @import("ir/ssa/placement.zig");
-    _ = @import("ir/verify_packet.zig");
+    _ = @import("ir/ssa/remap.zig");
+    _ = @import("ir/ssa/validate.zig");
 }

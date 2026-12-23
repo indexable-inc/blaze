@@ -95,7 +95,7 @@ test "non-RPO fallthrough to dominating header consumes fuel and preserves live 
     try b.sealBlock(done);
     try b.ret(sum);
     const id = try mod.addFunction(a, try b.finish());
-    try opt.validateModule(a, &mod);
+    try ssa.validateModule(a, &mod);
     var native = try aarch64.compileModule(a, &mod, .native, .native());
     defer native.deinit(a);
     try @import("fixture.zig").requireArmJit();
@@ -202,10 +202,10 @@ test "5. SfiAArch64_v1 emits BTI c, [x26, wN, uxtw], x27 fuel guard, and refuses
         try b.ret(i);
 
         _ = try mod.addFunction(allocator, try b.finish());
-        try opt.validateModule(allocator, &mod);
+        try ssa.validateModule(allocator, &mod);
 
         _ = try opt.optimizeModule(allocator, &mod);
-        try opt.validateModule(allocator, &mod);
+        try ssa.validateModule(allocator, &mod);
         var guard = try aarch64.compileModule(allocator, &mod, .sc_sfi_guard4g, .native());
         defer guard.deinit(allocator);
         const verified = try verifyScSfiGuard4gWords(guard.words.items[0..guard.code_words]);
@@ -548,9 +548,9 @@ test "backend strict SFI never reads or writes x18 or x29 under pressure" {
     for (lanes[1..]) |lane| result = try b.bitXor(result, lane);
     try b.ret(result);
     _ = try mod.addFunction(gpa, try b.finish());
-    try opt.validateModule(gpa, &mod);
+    try ssa.validateModule(gpa, &mod);
     _ = try opt.optimizeModule(gpa, &mod);
-    try opt.validateModule(gpa, &mod);
+    try ssa.validateModule(gpa, &mod);
 
     var counts: [2]usize = undefined;
     for ([_]aarch64.CodegenMode{ .sfi_aarch64_v1, .sc_sfi_guard4g }, &counts) |mode, *count| {

@@ -186,10 +186,10 @@ pub fn run(a: std.mem.Allocator, case: []const u8, want: Machine.Error!i32, opti
         return std.testing.expectError(error.GapUnwindRuntime, compiled);
     }
     try compiled;
-    try opt.validateModule(a, &product.module);
+    try ssa.validateModule(a, &product.module);
     if (optimized) {
         _ = try opt.optimizeModule(a, &product.module);
-        try opt.validateModule(a, &product.module);
+        try ssa.validateModule(a, &product.module);
     }
     var machine: Machine = .{ .a = a, .m = &product.module };
     const got = machine.call(product.entry, &.{});
@@ -254,7 +254,7 @@ test "rust.ownership panic abandons End values in reverse order" {
     const compiled = compile.onTop(a, &session, src, null, &product, .blaze2027, &.{.{ .name = "dep", .crate = dep }});
     if (no_runtime) return std.testing.expectError(error.GapUnwindRuntime, compiled);
     try compiled;
-    try opt.validateModule(a, &product.module);
+    try ssa.validateModule(a, &product.module);
     var machine: Machine = .{ .a = a, .m = &product.module };
     try std.testing.expectEqual(764, try machine.call(product.entry, &.{}));
 }

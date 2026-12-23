@@ -67,7 +67,7 @@ test "SWAR byteEqMask64 and shrn4 preserve independent little-endian lanes" {
             try testing.expect(std.mem.findScalar(ssa.Op, ops, op) == null);
         try testing.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .shl));
     }
-    try opt.validateModule(a, &mod);
+    try ssa.validateModule(a, &mod);
     var compiled = try aarch64.compileModule(a, &mod, .native, .native());
     defer compiled.deinit(a);
     try @import("fixture.zig").requireArmJit();

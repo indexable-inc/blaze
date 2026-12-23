@@ -2,16 +2,16 @@ const Trace = @import("../explain.zig").Trace;
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Inst = ssa.Inst;
 const Function = ssa.Function;
 const PhiIncoming = ssa.PhiIncoming;
 const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
-const DomInfo = @import("dom.zig").DomInfo;
-const computeRpo = @import("dom.zig").computeRpo;
-const OptStats = @import("driver.zig").OptStats;
+const DomInfo = ssa.DomInfo;
+const computeRpo = ssa.computeRpo;
+const OptStats = @import("pipeline.zig").OptStats;
 
 const BlockOrder = struct {
     order: []BlockId = &.{},
@@ -40,10 +40,9 @@ const BlockOrder = struct {
     }
 };
 
-fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, rpo: []const BlockId, queue: []BlockId, sink_returns: bool) !l1.DenseBitset {
-    const edges = @import("cfg.zig").edges;
+fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFacts, rpo: []const BlockId, queue: []BlockId, sink_returns: bool) !Bitset {
     const blocks = func.blocks.items;
-    const cold = try l1.DenseBitset.init(scratch, blocks.len);
+    const cold = try Bitset.init(scratch, blocks.len);
     var seeded = false;
     for (rpo) |b| {
         if (blocks[b].inst_end <= blocks[b].inst_start) continue;
@@ -68,7 +67,7 @@ fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFact
     while (i < count) : (i += 1) {
         const b = queue[i];
         if (blocks[b].inst_end <= blocks[b].inst_start) continue;
-        for (edges(func.terminator(b))) |next| {
+        for (func.terminator(b).edges()) |next| {
             if (next >= blocks.len or cold.testAndSet(next)) continue;
             queue[count] = next;
             count += 1;
@@ -89,7 +88,7 @@ fn coldBlocks(scratch: Allocator, func: *const Function, callees: ssa.CalleeFact
     while (i < count) : (i += 1) {
         for (func.predsOf(queue[i])) |p| {
             if (p == 0 or cold.get(p)) continue;
-            for (edges(func.terminator(p))) |next| {
+            for (func.terminator(p).edges()) |next| {
                 if (next != NONE and !cold.get(next)) break;
             } else {
                 cold.set(p);
@@ -141,13 +140,13 @@ pub fn orderHotColdBlocks(allocator: Allocator, func: *Function, callees: ssa.Ca
 /// In a state cycle a return executes at most once per activation.
 /// Keep paths that can take another transition together in RPO.
 pub fn orderBlocks(allocator: Allocator, func: *Function, callees: ssa.CalleeFacts, sink_returns: bool) !bool {
-    var slab = try l1.L1ScratchSlab.init(allocator);
-    defer slab.deinit(allocator);
-    const scratch = slab.allocator();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
     const layout = try computeHotColdBlockOrder(scratch, func, callees, null, sink_returns);
     if (layout.order.len == 0) return false;
     const canonical = try scratch.alloc(ValueId, func.insts.len);
-    const live = try l1.DenseBitset.init(scratch, func.insts.len);
+    const live = try Bitset.init(scratch, func.insts.len);
     for (canonical, 0..) |*v, i| {
         v.* = @intCast(i);
         live.set(i);
@@ -161,7 +160,7 @@ pub fn compactAndDce(
     allocator: Allocator,
     scratch: Allocator,
     func: *Function,
-    local: l1.DenseBitset,
+    local: Bitset,
     hoisted_consts: []const Inst,
     canonical: []const ValueId,
     has_stack_alloc: bool,
@@ -174,7 +173,7 @@ pub fn compactAndDce(
     const orig_n = func.insts.len;
     const total_n = orig_n + hoisted_consts.len;
 
-    const live = try l1.DenseBitset.init(scratch, total_n);
+    const live = try Bitset.init(scratch, total_n);
 
     var worklist: std.ArrayListUnmanaged(ValueId) = .empty;
     try worklist.ensureTotalCapacity(scratch, total_n);
@@ -185,7 +184,7 @@ pub fn compactAndDce(
     const auxs = func.insts.items(.aux);
 
     const mark = struct {
-        inline fn f(lv: l1.DenseBitset, wl: *std.ArrayListUnmanaged(ValueId), canon: []const ValueId, v_in: ValueId) void {
+        inline fn f(lv: Bitset, wl: *std.ArrayListUnmanaged(ValueId), canon: []const ValueId, v_in: ValueId) void {
             if (v_in == NONE or v_in >= lv.bit_len) return;
             var v = v_in;
             while (canon[v] != v) v = canon[v];
@@ -277,7 +276,7 @@ pub fn compactAndDce(
     return emitCompact(allocator, scratch, func, hoisted_consts, canonical, live, layout, trace);
 }
 
-fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoisted_consts: []const Inst, canonical: []const ValueId, live: l1.DenseBitset, layout: BlockOrder, trace: ?*Trace) !u32 {
+fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoisted_consts: []const Inst, canonical: []const ValueId, live: Bitset, layout: BlockOrder, trace: ?*Trace) !u32 {
     const orig_n = func.insts.len;
     const total_n = canonical.len;
     const ops = func.insts.items(.op);

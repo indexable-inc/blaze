@@ -116,7 +116,7 @@ pub const Exit = struct { code: u8, stdout: []const u8 = "", arguments: []const 
 
 /// Links a program for each processor, and runs it where this machine can.
 pub fn expectRun(a: A, m: *Module, main: ssa.FnId, exit: Exit) !void {
-    try @import("../../ir/opt.zig").validateModule(testing.allocator, m);
+    try ssa.validateModule(testing.allocator, m);
     for (std.enums.values(elf64.Machine)) |machine| {
         const bytes = try link(a, machine, m, main);
         try testing.expectEqualSlices(u8, bytes, try link(a, machine, m, main));

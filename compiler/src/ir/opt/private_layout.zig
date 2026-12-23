@@ -1,7 +1,7 @@
 //! Change private storage only. The canonical layout remains the answer for
 //! constants, ABI, pointer arithmetic and every other observer of a type.
 const std = @import("std");
-const remap = @import("remap.zig");
+const remap = ssa.remap;
 const ssa = remap.ssa;
 const Tree = @import("loop_tree.zig");
 const A = std.mem.Allocator;
@@ -294,7 +294,7 @@ fn inspect(s: *Storage, f: *F, scratch: A, funcs: []const F, report: *Report) !b
         }
     }
     if (f.attrs.cold or f.blocks.items.len < 2) return false;
-    var d = try @import("dom.zig").computeDominators(scratch, f);
+    var d = try @import("../ssa/mod.zig").computeDominators(scratch, f);
     defer d.deinit(scratch);
     const tree = try Tree.build(scratch, f, &d);
     defer scratch.free(tree);

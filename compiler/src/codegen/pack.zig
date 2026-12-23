@@ -3,10 +3,10 @@
 //! writers can cost hits only. Check the entire file before decoding a row.
 const std = @import("std");
 const builtin = @import("builtin");
-const ssa = @import("../ssa/mod.zig");
-const squeeze = @import("../../fast/squeeze.zig");
-const add = @import("../ssa/digest.zig").add;
-const publication = @import("../../store/publication.zig");
+const ssa = @import("../ir/ssa/mod.zig");
+const squeeze = @import("../fast/squeeze.zig");
+const add = ssa.digest.add;
+const publication = @import("../store/publication.zig");
 
 const Hash = std.crypto.hash.sha2.Sha256;
 pub const Key = [32]u8;
@@ -56,7 +56,7 @@ const Row = struct { bytes: S, base: bool };
 const limit = 64 << 20;
 
 // Slot names and test storage choose where bytes live. Only code and encoding inputs travel.
-fn namespace(options: Options, target: S, cpu: @import("../../cpu_features.zig").CpuFeatures, personality: bool, round: ?usize) Key {
+fn namespace(options: Options, target: S, cpu: @import("../cpu_features.zig").CpuFeatures, personality: bool, round: ?usize) Key {
     var h = Hash.init(.{});
     h.update("blaze.pack.v2");
     h.update(&@import("sources").native);
@@ -84,7 +84,7 @@ pub const Store = struct {
     keys: []?Key,
     hits: usize = 0,
 
-    pub fn openPack(a: A, io: Io, home: S, options: Options, target: []const u8, cpu: @import("../../cpu_features.zig").CpuFeatures, m: *const ssa.Module, round: ?usize) !Store {
+    pub fn openPack(a: A, io: Io, home: S, options: Options, target: []const u8, cpu: @import("../cpu_features.zig").CpuFeatures, m: *const ssa.Module, round: ?usize) !Store {
         const domain = namespace(options, target, cpu, m.personality != null, round);
         const slot: u8 = @truncate(std.hash.Wyhash.hash(0, options.name));
         const path = if (round) |r| try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.{d}", .{ home, slot, @tagName(options.goal), r }) else try std.fmt.allocPrint(a, "{s}/.blaze/store/native-1/{x:0>2}", .{ home, slot });
@@ -166,7 +166,7 @@ pub const Store = struct {
             if (w.bytes.items.len > limit - 32) return;
             std.mem.writeInt(u32, w.bytes.items[pos..][0..4], @intCast(w.bytes.items.len - pos - 4), .little);
         }
-        if (@import("../../accel/platform.zig").timing()) {
+        if (@import("../accel/platform.zig").timing()) {
             std.debug.print("pack {s} missing functions {d} distinct {d} key bytes {d} payload bytes {d}\n", .{ s.paths[0], made, misses, misses * @sizeOf(Key), payload_bytes });
         }
         const path = s.paths[@intFromBool(!replace)];

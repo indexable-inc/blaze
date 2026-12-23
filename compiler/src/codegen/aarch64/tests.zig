@@ -440,7 +440,7 @@ test "DSE split overwrite emits the same words as writing fresh storage" {
         try b.ret(x);
         const id = try module.addFunction(a, try b.finish());
         const f = &module.functions.items[id];
-        const changed = @import("../../ir/opt/dse.zig").run(f, .{ .words = &.{}, .bit_len = 0 }, &.{});
+        const changed = @import("../../ir/opt.zig").testing.forwardStores(f, .{ .words = &.{}, .bit_len = 0 }, &.{});
         try std.testing.expectEqual(fill, changed);
         var out = try compileModule(a, &module, .native, .native());
         defer out.deinit(a);

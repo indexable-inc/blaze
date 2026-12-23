@@ -1,21 +1,20 @@
 //! Shared facts and SSA emission for replacing single-body loops.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const dom = @import("dom.zig");
 const Id = ssa.ValueId;
 const none = ssa.NONE;
 const Allocator = std.mem.Allocator;
 
 pub const Facts = struct {
     defs: []u32,
-    doms: dom.DomInfo,
+    doms: ssa.DomInfo,
 
     pub fn init(a: Allocator, f: *const ssa.Function) !Facts {
         const defs = try a.alloc(u32, f.insts.len);
         errdefer a.free(defs);
         @memset(defs, none);
         for (f.blocks.items, 0..) |blk, b| @memset(defs[blk.inst_start..blk.inst_end], @intCast(b));
-        return .{ .defs = defs, .doms = try dom.computeDominators(a, f) };
+        return .{ .defs = defs, .doms = try ssa.computeDominators(a, f) };
     }
 
     pub fn deinit(self: *Facts, a: Allocator) void {
@@ -36,7 +35,7 @@ pub const Counted = struct {
     init_acc: Id,
     update: Id,
     acc_ty: ssa.IrType,
-    doms: *const dom.DomInfo,
+    doms: *const ssa.DomInfo,
     defs: []const Id,
 
     pub fn invariant(self: Counted, id: Id) bool {
@@ -75,7 +74,7 @@ fn range(f: *const ssa.Function, header: u32, def_block: []const u32) ?Range {
 }
 
 /// Two header phis, a unique entry and backedge, one exit and an invariant bound.
-pub fn counted(f: *const ssa.Function, header: u32, d: *const dom.DomInfo, def_block: []const Id) ?Counted {
+pub fn counted(f: *const ssa.Function, header: u32, d: *const ssa.DomInfo, def_block: []const Id) ?Counted {
     if (header == 0 or header >= f.blocks.items.len or d.rpo_num[header] == none) return null;
     const h_blk = f.blocks.items[header];
     if (h_blk.preds_len != 2) return null;

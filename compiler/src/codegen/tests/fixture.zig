@@ -52,7 +52,7 @@ pub fn compileNative(gpa: std.mem.Allocator, module: *Module) !aarch64.CompiledM
 }
 
 fn optimize(gpa: std.mem.Allocator, module: *Module) !void {
-    try opt.validateModule(gpa, module);
+    try ssa.validateModule(gpa, module);
     _ = try opt.optimizeModule(gpa, module);
-    try opt.validateModule(gpa, module);
+    try ssa.validateModule(gpa, module);
 }

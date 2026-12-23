@@ -1,7 +1,7 @@
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Op = ssa.Op;
 const Inst = ssa.Inst;
 const ValueId = ssa.ValueId;
@@ -14,7 +14,7 @@ pub fn getSmallConst(
     base: usize,
     hoisted: *std.ArrayListUnmanaged(Inst),
     cache: *[64]ValueId,
-    ic: l1.DenseBitset,
+    ic: Bitset,
     cv: []u64,
     k: u6,
 ) !ValueId {

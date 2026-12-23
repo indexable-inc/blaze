@@ -805,7 +805,7 @@ fn done(l: *Library, w: *Io.Writer, stays: bool) void {
     if (active != null) l.leave() else if (stays) l.close();
 }
 
-const samples = @import("../ir/opt/profile.zig");
+const samples = @import("../ir/opt.zig").profile;
 pub const Artifact = struct {
     pub const Info = struct {
         digest: S,

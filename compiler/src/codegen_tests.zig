@@ -19,6 +19,7 @@ comptime {
     _ = @import("codegen/macho.zig");
     _ = @import("codegen/macho_layout.zig");
     _ = @import("codegen/native.zig");
+    _ = @import("codegen/pack.zig");
     _ = @import("codegen/pe_coff_tests.zig");
     _ = @import("codegen/regalloc.zig");
     _ = @import("codegen/regalloc_check_test.zig");
@@ -36,6 +37,7 @@ comptime {
     _ = @import("codegen/tests/targets.zig");
     _ = @import("codegen/tier0_aarch64.zig");
     _ = @import("codegen/unwind_tables_test.zig");
+    _ = @import("codegen/verify_packet.zig");
     _ = @import("codegen/wasm.zig");
     _ = @import("codegen/x86_64.zig");
     _ = @import("codegen/x86_64/asm.zig");

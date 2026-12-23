@@ -71,14 +71,14 @@ test "1. Braun SSA + aegraph opt + linear validator reduces redundant IR and pre
     const before_count = func.instCount();
 
     // Validate before optimization.
-    try opt.validateFunc(allocator, &func, null);
+    try ssa.validateFunc(allocator, &func, null);
 
     // Run dominator-scoped aegraph + DCE.
     const stats = try opt.optimizeFunc(allocator, &func);
     const after_count = func.instCount();
 
     // Validate after optimization.
-    try opt.validateFunc(allocator, &func, null);
+    try ssa.validateFunc(allocator, &func, null);
 
     // Prove instruction count dropped substantially and optimizations fired.
     try testing.expect(after_count < before_count);
@@ -112,7 +112,7 @@ test "1. Braun SSA + aegraph opt + linear validator reduces redundant IR and pre
     try malformed.insts.append(allocator, .{ .op = .add, .ty = .u64, .lhs = 99, .rhs = 99 });
     try malformed.insts.append(allocator, .{ .op = .ret, .ty = .void, .lhs = 1 });
     try malformed.blocks.append(allocator, .{ .inst_start = 0, .inst_end = 3 });
-    try testing.expectError(error.OperandOutOfBounds, opt.validateFunc(allocator, &malformed, null));
+    try testing.expectError(error.OperandOutOfBounds, ssa.validateFunc(allocator, &malformed, null));
 }
 
 test "dev flattens both users of a forward select chain to their dominating root" {
@@ -139,7 +139,7 @@ test "dev flattens both users of a forward select chain to their dominating root
     const id = try m.addFunction(a, try b.finish());
     const f = &m.functions.items[id];
     _ = try opt.optimizeFuncDev(a, f);
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     try testing.expect(std.mem.findScalar(ssa.Op, f.insts.items(.op), .select) == null);
     var code = try aarch64.compileModule(a, &m, .native, .native());
     defer code.deinit(a);
@@ -173,7 +173,7 @@ test "optimizer keeps faulting operations and stores on both sides of division a
     var f = try b.finish();
     defer f.deinit(a);
     _ = try opt.optimizeFunc(a, &f);
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     var rest: []const ssa.Op = f.insts.items(.op);
     for ([_]ssa.Op{ .store64, .udiv, .store64, .atomic_fence, .store64, .sdiv, .urem, .load64, .ret }) |op| {
         const pos = std.mem.findScalar(ssa.Op, rest, op) orelse return error.MissingOrderedOperation;
@@ -245,7 +245,7 @@ test "native IPRA drops a save only across a direct internal leaf call" {
         try b.ret(try b.add(live, value));
         _ = try m.addFunction(a, try b.finish());
     }
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     var code = try aarch64.compileModule(a, &m, .native, .native());
     defer code.deinit(a);
     // FP/LR alone vs FP/LR plus an aligned callee-save slot.
@@ -280,7 +280,7 @@ test "native ten argument call preserves register and stack argument order" {
     for (&args, 0..) |*p, i| p.* = try caller.constU64(i + 1);
     try caller.ret(try caller.call(id, .u64, &args));
     const entry = try m.addFunction(a, try caller.finish());
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     var code = try aarch64.compileModule(a, &m, .native, .native());
     defer code.deinit(a);
     try fixture.requireArmJit();
@@ -374,11 +374,11 @@ test "inliner relocates the trap without adding a return edge" {
     try caller.ret(try caller.add(byte, try caller.constU64(1)));
     const id = try m.addFunction(a, try caller.finish());
     const publish = @import("calling.zig").publish;
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     var before = try publish(a, &m);
     defer before.deinit();
-    try testing.expectEqual(1, try opt.inlineSmallFunctions(a, &m, 32));
-    try opt.validateModule(a, &m);
+    try testing.expectEqual(1, try opt.testing.inlineSmallFunctions(a, &m, 32));
+    try ssa.validateModule(a, &m);
     const f = &m.functions.items[id];
     try testing.expectEqual(0, std.mem.countScalar(ssa.Op, f.insts.items(.op), .call));
     const guard = f.terminator(site);
@@ -489,7 +489,7 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         // form deliberately excludes the scalar control from loop recognition.
         const bound = std.mem.findScalar(ssa.Op, f.insts.items(.op), .cmp_ult).?;
         f.insts.items(.op)[bound] = .cmp_lt;
-        try opt.validateModule(a, &mod);
+        try ssa.validateModule(a, &mod);
         var baseline = try aarch64.compileModule(a, &mod, .native, .native());
         defer baseline.deinit(a);
         try fixture.requireArmJit();
@@ -497,7 +497,7 @@ test "MAP_JIT OOD scalar loops and optimized loops agree across vector boundarie
         defer before.deinit();
         f.insts.items(.op)[bound] = .cmp_ult;
         _ = try opt.optimizeModule(a, &mod);
-        try opt.validateModule(a, &mod);
+        try ssa.validateModule(a, &mod);
         var optimized = try aarch64.compileModule(a, &mod, .native, .native());
         defer optimized.deinit(a);
         // Only the transformed kernel should load 16 bytes (LDR Q).
@@ -602,7 +602,7 @@ test "MAP_JIT OOD byte fill preserves canaries and paired loads count equal lane
         _ = try mod.addFunction(a, try b.finish());
     }
     _ = try opt.optimizeModule(a, &mod);
-    try opt.validateModule(a, &mod);
+    try ssa.validateModule(a, &mod);
     var compiled = try aarch64.compileModule(a, &mod, .native, .native());
     defer compiled.deinit(a);
     for ([_]u32{ 0x3d800000, 0x3dc00000 }) |opcode| {

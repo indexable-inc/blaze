@@ -8,6 +8,23 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const convention = @import("convention.zig");
+pub const digest = @import("digest.zig");
+pub const order = @import("order.zig");
+pub const byte_map = @import("byte_map.zig");
+pub const jobs = @import("jobs.zig");
+pub const remap = @import("remap.zig");
+
+const dom = @import("dom.zig");
+pub const DomInfo = dom.DomInfo;
+pub const computeDominators = dom.computeDominators;
+pub const computeRpo = dom.computeRpo;
+
+const validate = @import("validate.zig");
+pub const ValidateError = validate.ValidateError;
+pub const validateFunc = validate.validateFunc;
+pub const validateFuncWithScratch = validate.validateFuncWithScratch;
+pub const validateModule = validate.validateModule;
+
 pub const Area = enum(u32) { incoming, outgoing };
 pub const ValueId = u32;
 pub const BlockId = u32;
@@ -85,6 +102,15 @@ pub const Inst = struct {
             .branch, .unwind => .{ &self.rhs, &self.aux },
             .ret, .trap => .{ null, null },
         };
+    }
+
+    /// The distinct blocks that a terminator can go to, the one to lay out next first.
+    pub fn edges(self: Inst) [2]BlockId {
+        var copy = self;
+        const other, const next = copy.targets();
+        const last = (next orelse return .{ NONE, NONE }).*;
+        const first = (other orelse return .{ last, NONE }).*;
+        return .{ last, if (first == last) NONE else first };
     }
 
     pub inline fn makeConst(ty: IrType, value: u64) Inst {
@@ -376,6 +402,17 @@ pub const Function = struct {
         out.block_preds = .empty;
         out.phi_incomings = .empty;
         out.call_args = .empty;
+        return out;
+    }
+
+    /// `deinit` frees the copy's columns and side tables. The name stays the original's.
+    pub fn clone(self: *const Function, allocator: Allocator) Allocator.Error!Function {
+        var out = self.emptyBody();
+        errdefer out.deinit(allocator);
+        out.insts = try self.insts.clone(allocator);
+        inline for (.{ "blocks", "block_preds", "phi_incomings", "call_args" }) |field| {
+            try @field(out, field).appendSlice(allocator, @field(self, field).items);
+        }
         return out;
     }
 

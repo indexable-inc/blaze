@@ -1,7 +1,7 @@
 //! IXTV1 wire format. Packet verification checks framing, not translation equivalence.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ssa = @import("ssa/mod.zig");
+const ssa = @import("../ir/ssa/mod.zig");
 
 pub const MAGIC = "IXTV1";
 pub const VERSION: u8 = 1;
@@ -125,18 +125,6 @@ pub fn verifyPacketWithVisitor(bytes: []const u8, expected_isa: u8, visitor: any
     _ = try r.take(s.code_len);
     if (r.rest.len != 0) return error.TrailingData;
     return s;
-}
-
-/// Function.deinit owns the columns and side tables. The immutable name is
-/// borrowed from the module, just as in the original Function.
-pub fn cloneFunction(gpa: Allocator, src: *const ssa.Function) !ssa.Function {
-    var dst = src.emptyBody();
-    errdefer dst.deinit(gpa);
-    dst.insts = try src.insts.clone(gpa);
-    inline for (.{ "blocks", "block_preds", "phi_incomings", "call_args" }) |field| {
-        try @field(dst, field).appendSlice(gpa, @field(src, field).items);
-    }
-    return dst;
 }
 
 fn narrow(comptime T: type, x: anytype) !T {
@@ -612,7 +600,7 @@ test "loop arguments, snapshot isolation and exact packet boundaries" {
         .{ .op = .block, .ty = .void, .aux = 1 }, .{ .op = .phi, .ty = .u64, .lhs = 0, .rhs = 2, .aux = 1 }, .{ .op = .branch, .ty = .void, .lhs = 4, .rhs = 1, .aux = 2 },
         .{ .op = .block, .ty = .void, .aux = 2 }, .{ .op = .ret, .ty = .void, .lhs = 4 },
     }) |x| try f.insts.append(a, x);
-    var pre = try cloneFunction(a, &f);
+    var pre = try f.clone(a);
     defer pre.deinit(a);
     f.insts.items(.lhs)[1] = 43;
     try std.testing.expectEqual(@as(u64, 42), pre.constValueAt(1));

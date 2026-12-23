@@ -2,7 +2,7 @@ const Trace = @import("../explain.zig").Trace;
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Inst = ssa.Inst;
 const Module = ssa.Module;
 const PhiIncoming = ssa.PhiIncoming;
@@ -116,7 +116,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
     for (funcs, eligible) |*f, *ok| ok.* = singleOperation(f);
     for (view.functions.items, 0..) |*caller, caller_id| {
         var shared = true;
-        var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
+        var edges = ssa.remap.Edges{ .ops = caller.insts.items(.op) };
         sites: while (edges.next(false)) |site| {
             const id = caller.insts.items(.aux)[site];
             if (id >= eligible.len or eligible[id] == .none or caller.unwinds(site)) continue;
@@ -154,7 +154,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
 /// that need extra slots. The native view borrows all unchanged columns.
 fn nativeExpressions(a: Allocator, view: *Module) !void {
     const funcs = view.functions.items;
-    var leaves = try l1.DenseBitset.init(a, funcs.len);
+    var leaves = try Bitset.init(a, funcs.len);
     defer leaves.deinit(a);
     var any = false;
     candidates: for (funcs, 0..) |*f, id| {
@@ -177,7 +177,7 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
     callers: for (funcs, 0..) |*caller, id| {
         if (caller.insts.len > 8192 or leaves.get(id)) continue;
         var added: usize = 0;
-        var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
+        var edges = ssa.remap.Edges{ .ops = caller.insts.items(.op) };
         while (edges.next(false)) |site| {
             if (!canInline(id, funcs, site, leaves, graphs)) continue;
             if (caller.attrs.cold) continue :callers;
@@ -226,10 +226,10 @@ const CallOrder = struct {
         if (measured != 0) std.mem.sortUnstable(u32, roots, funcs, hotter);
 
         // Postorder without recursion. An address use also rules out sole use.
-        const Edges = @import("remap.zig").Edges;
+        const Edges = ssa.remap.Edges;
         const Frame = struct { id: u32, edges: Edges };
         const stack = try a.alloc(Frame, funcs.len);
-        const seen = try l1.DenseBitset.init(a, funcs.len);
+        const seen = try Bitset.init(a, funcs.len);
         var n: usize = 0;
         for (roots) |root| {
             if (seen.get(root)) continue;
@@ -280,7 +280,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
 
     // Classify eligible straight-line pure/leaf callees (`bb0 -> jump* -> ret`, no branches/loops/calls).
     var measured: usize = 0;
-    const eligible = if (work) |w| w.leaves else try l1.DenseBitset.init(scratch, n_fns);
+    const eligible = if (work) |w| w.leaves else try Bitset.init(scratch, n_fns);
     for (module.functions.items, 0..) |*f, fi| {
         if (specialize) measured += @intFromBool(f.profile_count != 0);
         if (work) |w| if (!w.active[fi]) continue;
@@ -370,7 +370,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
     const last_use = try scratch.alloc(usize, if (specialize and team != null) n_fns else 0);
     @memset(last_use, 0);
     const graphs = if (work) |w| w.graphs[0..n_fns] else try scratch.alloc(?Graph, n_fns);
-    var silent: ?l1.DenseBitset = null;
+    var silent: ?Bitset = null;
     for (0..n_fns) |i| {
         const f = &module.functions.items[i];
         if (work) |w| if (!w.active[i]) continue;
@@ -397,7 +397,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
     if (last_use.len != 0) {
         for (order.ids, 0..) |i, rank| {
             const f = &module.functions.items[i];
-            var edges = @import("remap.zig").Edges{ .ops = f.insts.items(.op) };
+            var edges = ssa.remap.Edges{ .ops = f.insts.items(.op) };
             while (edges.next(false)) |site| {
                 const target = f.insts.items(.aux)[site];
                 if (target < n_fns) last_use[target] = rank;
@@ -422,7 +422,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         if (work) |w| available = @min(available, w.remaining[id]);
         const initial = available;
         var selected: std.ArrayList(u16) = .empty;
-        var edges = @import("remap.zig").Edges{ .ops = insts.items(.op) };
+        var edges = ssa.remap.Edges{ .ops = insts.items(.op) };
         while (edges.next(false)) |i| {
             const target = insts.items(.aux)[i];
             if (!canInline(id, module.functions.items, i, eligible, graphs)) {
@@ -484,7 +484,7 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
         const errors = try scratch.alloc(?anyerror, team.?.threadCount());
         @memset(errors, null);
         var batch = Batch{ .output = .{ .child = allocator }, .module = module, .growth = growth, .selections = selections, .eligible = eligible, .graphs = graphs, .errors = errors };
-        try driver.dispatch(team.?, module, jobs[0..n], &batch, Batch.run);
+        try ssa.jobs.each(team, module, jobs[0..n], &batch, Batch.run);
         for (errors) |failure| if (failure) |err| return err;
     }
     return total;
@@ -492,16 +492,17 @@ pub fn inlineActive(allocator: Allocator, module: *Module, max_insts: usize, mod
 
 const pool = @import("../../fast/work_pool.zig");
 const driver = @import("driver.zig");
+const pipeline = @import("pipeline.zig");
 const Batch = struct {
-    output: driver.OutputAllocator,
+    output: ssa.jobs.Output,
     module: *Module,
     growth: []const usize,
     selections: []const []const u16,
-    eligible: l1.DenseBitset,
+    eligible: Bitset,
     graphs: []const ?Graph,
     errors: []?anyerror,
 
-    fn run(self: *Batch, id: usize, lane: usize, core: *driver.chase.CoreScratch) void {
+    fn run(self: *Batch, id: usize, lane: usize, core: *ssa.jobs.Scratch) void {
         rewrite(self.output.allocator(), core.allocator(), self.module, id, self.growth[id], self.eligible, self.graphs, self.selections[id], .owned) catch |err| {
             self.errors[lane] = err;
         };
@@ -611,7 +612,7 @@ fn stageGraph(plan: *Plan, tables: *ssa.Function, f: *const ssa.Function, args: 
 
 // The trace snapshot owns the old call sites. Read the same final IDs as
 // other rewrite clients, including forwarded results and empty substitutions.
-fn tracePlan(t: *Trace, module: *const Module, plan: *const Plan, eligible: l1.DenseBitset, map: []const ValueId) !void {
+fn tracePlan(t: *Trace, module: *const Module, plan: *const Plan, eligible: Bitset, map: []const ValueId) !void {
     const caller = t.states.getLast().f;
     std.debug.assert(caller.insts.len == plan.base);
     std.debug.assert(map.len == plan.base);
@@ -632,7 +633,7 @@ fn borrows(f: *const ssa.Function) bool {
     return false;
 }
 
-fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph, selected: ?[]const u16, ownership: enum { owned, borrowed }) !void {
+fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: Bitset, graphs: []const ?Graph, selected: ?[]const u16, ownership: enum { owned, borrowed }) !void {
     const caller = &module.functions.items[id];
     var plan = Plan{ .a = scratch, .base = caller.insts.len };
     try plan.code.ensureTotalCapacity(scratch, added);
@@ -684,7 +685,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
     }
 
     // Finish all allocations before changing any owned column or side table.
-    if (ownership == .borrowed) caller.* = try @import("../verify_packet.zig").cloneFunction(allocator, caller);
+    if (ownership == .borrowed) caller.* = try caller.clone(allocator);
     const trace = Trace.get(module, id);
     if (trace) |t| {
         try t.record(caller, "specialize");
@@ -734,7 +735,7 @@ fn rebuildBlocks(allocator: Allocator, caller: *ssa.Function) !void {
     try @import("cfg.zig").rebuildPreds(allocator, caller);
 }
 
-const operands = @import("remap.zig").operands;
+const operands = ssa.remap.operands;
 const Graph = call_graph.Graph;
 
 const max_graph_insts = 420;
@@ -856,7 +857,7 @@ pub fn why_inlined(c: Call) Decision {
     return d;
 }
 
-fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.DenseBitset, graphs: []const ?Graph) bool {
+fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: Bitset, graphs: []const ?Graph) bool {
     const caller = &funcs[id];
     const target = caller.insts.items(.aux)[site];
     if (target == id or target >= graphs.len) return false;
@@ -887,12 +888,12 @@ fn canInline(id: usize, funcs: []const ssa.Function, site: usize, leaves: l1.Den
 
 /// Removes the landing pad of each direct call whose callee has a body without calls: only a call
 /// can unwind. `silent`: those callees, found once for the module and only when a pad exists.
-fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent: *?l1.DenseBitset) !bool {
+fn dropPads(a: Allocator, scratch: Allocator, module: *Module, id: usize, silent: *?Bitset) !bool {
     const f = &module.functions.items[id];
     const ops = f.insts.items(.op);
     if (std.mem.findScalar(ssa.Op, ops, .unwind) == null) return false;
     if (silent.* == null) {
-        const set = try l1.DenseBitset.init(scratch, module.functions.items.len);
+        const set = try Bitset.init(scratch, module.functions.items.len);
         for (module.functions.items, 0..) |*g, k| {
             const body = g.insts.items(.op);
             if (body.len != 0 and std.mem.findScalar(ssa.Op, body, .call) == null and std.mem.findScalar(ssa.Op, body, .call_indirect) == null) set.set(k);
@@ -922,7 +923,7 @@ fn localStack(f: *ssa.Function) bool {
     var storage: [1024]u8 = undefined;
     var buffer = std.heap.FixedBufferAllocator.init(&storage);
     const a = buffer.allocator();
-    const slots = l1.DenseBitset.init(a, f.insts.len) catch return false;
+    const slots = Bitset.init(a, f.insts.len) catch return false;
     if (f.ret_type.isPair()) {
         @import("store_forward.zig").EscapeScan.directExceptRet(f, slots);
     } else {
@@ -1101,7 +1102,7 @@ test "inliner inlines branching pair64 callee preserving aliasing and dissolves 
     const caller_id = try m.addFunction(a, try caller_b.finish());
 
     try std.testing.expectEqual(@as(u32, 1), try inlineSmallFunctions(a, &m, 64));
-    try @import("validate.zig").validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     for (m.functions.items[caller_id].insts.items(.op)) |op| {
         try std.testing.expect(op != .call);
     }
@@ -1169,8 +1170,8 @@ test "inliner separates exclusive inputs only within the same call" {
     const caller = try m.addFunction(a, try b.finish());
     try std.testing.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
     const f = &m.functions.items[caller];
-    _ = try driver.optimizeFunc(a, f);
-    try @import("validate.zig").validateModule(a, &m);
+    _ = try pipeline.optimizeFunc(a, f);
+    try ssa.validateModule(a, &m);
     var copies: [4]ValueId = undefined;
     var count: usize = 0;
     for (f.insts.items(.op), 0..) |op, i| {
@@ -1220,7 +1221,7 @@ test "explain inliner keeps caller IDs through two graph splits without paramete
     m.traces = &traces;
     try Trace.capture(&m, "input");
     try std.testing.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
-    try @import("validate.zig").validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     const f = &m.functions.items[caller];
     for (f.insts.items(.op)) |op| try std.testing.expect(op != .copy and op != .call);
     const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
@@ -1273,7 +1274,7 @@ test "inliner maps two-word returns after argument side effects and keeps escapi
     try std.testing.expectEqual(0, try inlineSmallFunctions(a, &m, 64));
     insts.items(.rhs)[site] = 2;
     try std.testing.expectEqual(1, try inlineSmallFunctions(a, &m, 64));
-    try @import("validate.zig").validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     const f = &m.functions.items[caller];
     var stores: usize = 0;
     for (f.insts.items(.op), 0..) |op, i| {
@@ -1338,7 +1339,7 @@ test "native samples limit automatic inline growth but preserve explicit and unm
             m.functions.items[target].attrs.inlining = .always;
             try t.expectEqual(1, try inlineSmallFunctions(a, &m, 155));
         }
-        try @import("validate.zig").validateModule(a, &m);
+        try ssa.validateModule(a, &m);
     }
 }
 
@@ -1362,7 +1363,7 @@ test "inliner propagates cleaned results through a deep chain in either module o
             _ = try m.addFunction(a, try b.finish());
         }
         _ = try driver.optimizeModuleWithOptions(a, &m, .{ .jobs = if (reverse) 2 else 1 });
-        try @import("validate.zig").validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         const root = &m.functions.items[if (reverse) depth - 1 else 0];
         const result = root.insts.get(root.insts.len - 1).lhs;
         try std.testing.expectEqual(ssa.Op.const_u64, root.insts.get(result).op);
@@ -1404,7 +1405,7 @@ test "inliner leaves an exhausted caller intact and still processes another call
     try std.testing.expectEqual(1, try inlineActive(a, &m, 155, &changed, false, null, &work));
     try std.testing.expectEqualSlices(bool, &.{ false, false, true }, &changed);
     try std.testing.expect(std.mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call) != null);
-    try @import("validate.zig").validateModule(a, &m);
+    try ssa.validateModule(a, &m);
 }
 
 test "explain inliner splices forward identity chains in place and drops only removed argument rows" {
@@ -1445,7 +1446,7 @@ test "explain inliner splices forward identity chains in place and drops only re
     m.traces = &traces;
     try Trace.capture(&m, "input");
     try t.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
-    try @import("validate.zig").validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     try t.expect(f.insts.items(.op).ptr == storage);
     try t.expectEqual(3, f.call_args.items.len);
     const vec = std.mem.findScalar(ssa.Op, f.insts.items(.op), .vector).?;
@@ -1494,7 +1495,7 @@ test "inliner charges only the reachable arm of a known length check" {
     try std.testing.expectEqual(1, try inlineActive(a, &m, 155, null, false, null, &work));
     try std.testing.expectEqual(0, work.program_remaining.?);
     try std.testing.expectEqual(1, std.mem.countScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call));
-    try @import("validate.zig").validateModule(a, &m);
+    try ssa.validateModule(a, &m);
 }
 
 test "inliner resolves a known callback but keeps an unknown callback behind the wrapper" {
@@ -1527,5 +1528,5 @@ test "inliner resolves a known callback but keeps an unknown callback behind the
     try std.testing.expectEqual(1, try @import("devirt.zig").promote(a, &m, id, false));
     const caller = &m.functions.items[id];
     try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, caller.insts.items(.op), .call));
-    try @import("validate.zig").validateModule(a, &m);
+    try ssa.validateModule(a, &m);
 }

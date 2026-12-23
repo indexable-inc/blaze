@@ -1,7 +1,7 @@
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Op = ssa.Op;
 const IrType = ssa.IrType;
 const Inst = ssa.Inst;
@@ -16,7 +16,7 @@ const GvnSlot = @import("gvn.zig").GvnSlot;
 const max_hoisted = @import("const_fold.zig").max_hoisted;
 const foldBinop = @import("const_fold.zig").foldBinop;
 const rules = @import("rules.zig");
-const OptStats = @import("driver.zig").OptStats;
+const OptStats = @import("pipeline.zig").OptStats;
 
 /// A constant a debug build already has in this block.
 pub const DevConst = struct { val: u64 = 0, ty: IrType = .void, id: ValueId = NONE };
@@ -32,14 +32,14 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
         log: if (tracing) *explain.Scalar else void,
         scratch: Allocator,
         canonical: []ValueId,
-        is_const: l1.DenseBitset,
+        is_const: Bitset,
         const_val: []u64,
         hoisted: *std.ArrayListUnmanaged(Inst),
         stats: *OptStats,
         gvn: if (release) struct {
             slots: []GvnSlot,
             undo: *std.ArrayListUnmanaged(u32),
-            is_bool: l1.DenseBitset,
+            is_bool: Bitset,
             small: *[64]ValueId,
         } else void,
 
@@ -492,8 +492,8 @@ test "inliner recovers field addresses and exact float bits after word argument 
         try b.ret(try b.reinterpret(try b.bitAnd(word, try b.constU64(mask)), .f32));
         var f = try b.finish();
         defer f.deinit(a);
-        _ = try @import("driver.zig").optimizeFunc(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
         const store = std.mem.findScalar(Op, f.insts.items(.op), .store32).?;
         try std.testing.expectEqual(Op.param, f.insts.get(f.insts.get(store).lhs).op);
         const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
@@ -514,8 +514,8 @@ test "only a reference folds a null test and the low bits implied by alignment" 
         try b.ret(try b.select(.u64, zero, try b.constU64(1), low));
         var f = try b.finish();
         defer f.deinit(a);
-        _ = try @import("driver.zig").optimizeFunc(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
         const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
         try std.testing.expectEqual(known, result.op == .const_u64);
         if (known) try std.testing.expectEqual(0, result.constVal());
@@ -524,7 +524,7 @@ test "only a reference folds a null test and the low bits implied by alignment" 
 
 test "select of one and zero needs a proven boolean to reuse its condition" {
     const a = std.testing.allocator;
-    const driver = @import("driver.zig");
+    const pipeline = @import("pipeline.zig");
     for ([_]bool{ false, true }) |release| {
         for ([_]bool{ false, true }) |proven| {
             var b = try ssa.SsaBuilder.init(a, "tag", &.{.u64}, .u64);
@@ -535,8 +535,8 @@ test "select of one and zero needs a proven boolean to reuse its condition" {
             try b.ret(try b.select(.u64, flag, try b.constU64(1), try b.constU64(0)));
             var f = try b.finish();
             defer f.deinit(a);
-            _ = if (release) try driver.optimizeFunc(a, &f) else try driver.optimizeFuncDev(a, &f);
-            try @import("validate.zig").validateFunc(a, &f, null);
+            _ = if (release) try pipeline.optimizeFunc(a, &f) else try pipeline.optimizeFuncDev(a, &f);
+            try ssa.validateFunc(a, &f, null);
             const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
             try std.testing.expectEqual(if (release and proven) Op.cmp_ult else Op.select, result.op);
         }
@@ -560,8 +560,8 @@ test "unsigned bounds remove only redundant low masks" {
         try b.ret(try b.bitAnd(mixed, try b.constU64(case.mask)));
         var f = try b.finish();
         defer f.deinit(a);
-        _ = try @import("driver.zig").optimizeFunc(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
         const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
         try std.testing.expectEqual(if (case.redundant) Op.bit_xor else Op.bit_and, result.op);
     }
@@ -578,8 +578,8 @@ test "a remainder plus an offset fits only up to the last slot" {
         try b.ret(try b.cmp(.cmp_ult, slot, try b.constU64(len)));
         var f = try b.finish();
         defer f.deinit(a);
-        _ = try @import("driver.zig").optimizeFunc(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+        try ssa.validateFunc(a, &f, null);
         const result = f.insts.get(f.insts.get(f.insts.len - 1).lhs);
         try std.testing.expectEqual(if (len == 11) Op.const_u64 else Op.cmp_ult, result.op);
         if (len == 11) try std.testing.expectEqual(@as(u64, 1), result.constVal());
@@ -661,7 +661,7 @@ test "random slot programs agree with the original checks across changing length
         defer arena.deinit();
         const stats = try @import("pass.zig").optimizePass(.release, a, &f, arena.allocator(), &.{}, false, null);
         folded += stats.folded;
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         for (cases) |case| try std.testing.expectEqual(case.result, runGuards(&f, case.args));
     }
     try std.testing.expect(folded != 0);

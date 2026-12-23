@@ -58,9 +58,9 @@ pub fn loopDepths(scratch: Allocator, func: *const Function, work: []BlockId, de
     const dag = acyclic(func, work, depth);
     @memset(depth, 0);
     if (dag) return;
-    var dom = try @import("../ir/opt/dom.zig").computeDominators(scratch, func);
+    var dom = try ssa.computeDominators(scratch, func);
     defer dom.deinit(scratch);
-    var seen = try @import("../l1_frontier.zig").DenseBitset.init(scratch, depth.len);
+    var seen = try @import("../fast/bitset.zig").Bitset.init(scratch, depth.len);
     defer seen.deinit(scratch);
     for (dom.rpo_order) |header| {
         var len: usize = 0;
@@ -320,7 +320,7 @@ pub fn analyze(scratch: Allocator, func: *const Function, native: bool, callee_c
     // at its unique definition. Phi inputs were seeded at predecessor exits.
     // Reuse the block bitset, clearing only reached blocks between values.
     if (uses.list.items.len != 0) {
-        const live_in = try @import("../l1_frontier.zig").DenseBitset.init(scratch, n_blocks);
+        const live_in = try @import("../fast/bitset.zig").Bitset.init(scratch, n_blocks);
         const queue = work;
         for (uses.heads, 0..) |head, v| {
             if (head == NONE) continue;

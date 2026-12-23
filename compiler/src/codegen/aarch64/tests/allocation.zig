@@ -505,7 +505,7 @@ test "tail cycle changes arity, swaps possibly overlapping pointers and emits no
     defer old.deinit(a);
     const opt = @import("../../../ir/opt.zig");
     _ = try opt.optimizeModule(a, &m);
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     var new = try compileModule(a, &m, .native, .native());
     defer new.deinit(a);
     for (new.words.items) |word| try std.testing.expect(word & 0xfc00_0000 != 0x9400_0000);
@@ -559,8 +559,8 @@ test "dispatch on an incoming selector branches separately in both handlers" {
     _ = try m.addFunction(a, try b.finish());
     var old = try compileModule(a, &m, .native, .native());
     defer old.deinit(a);
-    try std.testing.expect(try @import("../../../ir/opt/cfg.zig").distributeDispatch(a, &m.functions.items[0]));
-    try @import("../../../ir/opt.zig").validateModule(a, &m);
+    try std.testing.expect(try @import("../../../ir/opt.zig").testing.distributeDispatch(a, &m.functions.items[0]));
+    try ssa.validateModule(a, &m);
     var new = try compileModule(a, &m, .native, .native());
     defer new.deinit(a);
     var sites: usize = 0;

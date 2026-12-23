@@ -548,7 +548,7 @@ fn agree(comptime target: Target, comptime system: Target, comptime s: Signature
         hi.* = @truncate(zig_callee >> 32);
     };
     const thunk = try module.addFunction(a, forward);
-    for (module.functions.items) |*f| try @import("../../ir/opt/validate.zig").validateFunc(a, f, &module);
+    for (module.functions.items) |*f| try ssa.validateFunc(a, f, &module);
     var code = try native.publishAbi(a, &module, system);
     defer code.deinit();
     const run = try code.getFn(C.Caller, caller);

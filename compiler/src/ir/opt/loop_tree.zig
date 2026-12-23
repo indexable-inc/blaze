@@ -2,7 +2,6 @@
 //! whole child loop. Unreachable and irreducible backedges do not make loops.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const dom = @import("dom.zig");
 const none = ssa.NONE;
 
 pub const Node = struct {
@@ -21,7 +20,7 @@ fn representative(up: []u32, start: u32) u32 {
     return b;
 }
 
-pub fn build(a: std.mem.Allocator, f: *const ssa.Function, d: *const dom.DomInfo) ![]Node {
+pub fn build(a: std.mem.Allocator, f: *const ssa.Function, d: *const ssa.DomInfo) ![]Node {
     const nodes = try a.alloc(Node, f.blocks.items.len);
     errdefer a.free(nodes);
     @memset(nodes, .{});

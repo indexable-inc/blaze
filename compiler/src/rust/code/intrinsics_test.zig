@@ -209,7 +209,7 @@ test "rust.code u128 rotate intrinsics preserve both limbs across the word bound
             const body = try rotateGraph(a, ts, item, high);
             var module: ssa.Module = .{};
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table }));
-            try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[id], &module);
+            try ssa.validateFunc(a, &module.functions.items[id], &module);
             var code = try calling.publish(a, &module);
             defer code.deinit();
             const run = try code.getFn(*const fn (u64, u64, u32) callconv(.c) u64, id);
@@ -314,7 +314,7 @@ test "rust.code byte lane widening pair sums and 32 byte sign masks" {
         const body = try laneGraph(a, ts, item, row);
         var module: ssa.Module = .{};
         const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table }));
-        try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[id], &module);
+        try ssa.validateFunc(a, &module.functions.items[id], &module);
         var code = try calling.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn (u64, u64, u64, u64, usize) callconv(.c) u64, id);

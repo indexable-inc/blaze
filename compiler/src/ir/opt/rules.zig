@@ -3,7 +3,7 @@
 //! this table has no code. The test below evaluates both sides of each line.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Op = ssa.Op;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
@@ -268,8 +268,8 @@ pub const Facts = struct {
     lhs: []const Id,
     rhs: []const Id,
     aux: []const Id,
-    is_const: l1.DenseBitset,
-    is_bool: l1.DenseBitset,
+    is_const: Bitset,
+    is_bool: Bitset,
     values: []const u64,
 
     /// Limit the walk on shared expressions. Saturation can lose precision

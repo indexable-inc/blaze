@@ -123,7 +123,8 @@ network.
 `blaze run`.
 
 `store/` caches results by content. `fast/` holds system calls, the thread pool and in-memory emitters.
-`layers.zig` has the order of all parts, and `zig build check` refuses an import that goes up.
+`layers.zig` has the order of all parts, and `zig build check` refuses an import that goes up. It also has the doors: other
+parts may import only `ir/ssa/mod.zig` from the SSA and only `ir/opt.zig` from the optimizer.
 
 ## Where to change things
 

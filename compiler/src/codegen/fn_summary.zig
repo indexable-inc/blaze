@@ -79,7 +79,7 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
         put(&h, machine.code);
         h.update(dense.one(&machine.frame));
         h.update(dense.one(&machine.alignment));
-        @import("../ir/ssa/digest.zig").add(&h, machine.fields);
+        ssa.digest.add(&h, machine.fields);
         for (machine.refs) |ref| {
             h.update(dense.one(&ref.at));
             h.update(&.{ @backingInt(std.meta.activeTag(ref.kind)), ref.register, @backingInt(ref.part) });

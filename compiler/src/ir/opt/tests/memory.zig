@@ -22,16 +22,16 @@ test "typed vector GVN shares lane arithmetic and retains ordered memory operati
     }
     try b.ret(try b.load64(p, 0));
     _ = try module.addFunction(a, try b.finish());
-    try opt.validateModule(a, &module);
+    try ssa.validateModule(a, &module);
     _ = try opt.optimizeModule(a, &module);
-    try opt.validateModule(a, &module);
+    try ssa.validateModule(a, &module);
     const f = &module.functions.items[0];
     const ops = f.insts.items(.op);
     try std.testing.expectEqual(2, std.mem.countScalar(Op, ops, .v128));
     try std.testing.expectEqual(5, std.mem.countScalar(Op, ops, .vector));
     const i = std.mem.findScalar(Op, ops, .v128).?;
     f.insts.items(.ty)[i] = .u32x4;
-    try std.testing.expectError(error.TypeMismatch, opt.validateModule(a, &module));
+    try std.testing.expectError(error.TypeMismatch, ssa.validateModule(a, &module));
 }
 
 test "parallel optimization eliminates forwarded slots but respects overlap and truncation" {
@@ -50,9 +50,9 @@ test "parallel optimization eliminates forwarded slots but respects overlap and 
         try b.ret(if (i % 3 == 2) try b.load8(slot, 8) else try b.load64(slot, 0));
         _ = try module.addFunction(a, try b.finish());
     }
-    try opt.validateModule(a, &module);
+    try ssa.validateModule(a, &module);
     _ = try opt.optimizeModule(a, &module);
-    try opt.validateModule(a, &module);
+    try ssa.validateModule(a, &module);
     for (module.functions.items, 0..) |*func, i| {
         const ops = func.insts.items(.op);
         const result = func.insts.items(.lhs)[ops.len - 1];
@@ -83,7 +83,7 @@ test "packed local stores forward little-endian values until an overlapping writ
         var f = try b.finish();
         defer f.deinit(a);
         _ = try opt.optimizeFunc(a, &f);
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         const result = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
         if (overlap) {
@@ -108,7 +108,7 @@ test "large release prepass forwards packed four-byte prefix beyond 128 stores" 
     var f = try b.finish();
     defer f.deinit(a);
     const stats = try opt.optimizeFunc(a, &f);
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expect(stats.dce_removed > 32768);
     try std.testing.expectEqualSlices(Op, &.{ .block, .const_u64, .ret }, f.insts.items(.op));
     try std.testing.expectEqual(0x04030201, f.insts.get(1).constVal());
@@ -129,7 +129,7 @@ test "one dev pass removes a folded stack copy but preserves a gep passed to a c
     var f = try b.finish();
     defer f.deinit(a);
     _ = try opt.optimizeFuncDev(a, &f);
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     try std.testing.expectEqualSlices(Op, &.{ .block, .param, .const_u64, .stack_alloc, .gep, .store64, .call, .ret }, ops);
     const store = f.insts.get(5);
@@ -157,7 +157,7 @@ test "SROA extracts a high byte and packs dynamic byte stores without stack traf
         var f = try b.finish();
         defer f.deinit(a);
         _ = try opt.optimizeFunc(a, &f);
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try std.testing.expect(std.mem.findScalar(Op, ops, .stack_alloc) == null);
         try std.testing.expect(std.mem.findScalar(Op, ops, .bit_and) != null);
@@ -195,7 +195,7 @@ test "mem2reg merges entry and backedge stores in a loop phi" {
     var f = try b.finish();
     defer f.deinit(a);
     _ = try opt.optimizeFunc(a, &f);
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     try std.testing.expect(std.mem.findScalar(Op, ops, .stack_alloc) == null);
     const phi = std.mem.findScalar(Op, ops, .phi) orelse return error.MissingPhi;
@@ -230,7 +230,7 @@ test "mem2reg merges independent fields and invalidates both sides of a straddli
         var f = try b.finish();
         defer f.deinit(a);
         _ = try @import("../sroa.zig").runSroa(a, &f);
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try std.testing.expectEqual(promoted, std.mem.countScalar(Op, ops, .phi));
         try std.testing.expectEqual(2 - promoted, std.mem.countScalar(Op, ops, .load64));
@@ -268,7 +268,7 @@ test "single dominating narrow store forwards only the truncated bits across a b
     var f = try b.finish();
     defer f.deinit(a);
     _ = try opt.optimizeFunc(a, &f);
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     try std.testing.expect(std.mem.findScalar(Op, f.insts.items(.op), .stack_alloc) == null);
     const mask = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
     try std.testing.expectEqual(Op.bit_and, mask.op);
@@ -300,7 +300,7 @@ test "SROA packs byte equality masks across source slot reuse" {
     defer f.deinit(a);
     try std.testing.expect(try @import("../sroa.zig").runSroa(a, &f));
     _ = try opt.optimizeFunc(a, &f);
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     for ([_]Op{ .select, .cmp_eq, .stack_alloc }) |op| try std.testing.expect(std.mem.findScalar(Op, ops, op) == null);
     try std.testing.expect(std.mem.findScalar(Op, ops, .sub) != null);
@@ -333,7 +333,7 @@ test "SROA reduces a pure SSA byteEqMask64 pack" {
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expect(try @import("../sroa.zig").runSroa(a, &f));
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     const root = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
     try std.testing.expectEqual(Op.bit_or, root.op);
     try std.testing.expectEqual(Op.sub, f.insts.get(root.lhs).op);
@@ -377,9 +377,9 @@ fn checkShrn4Pack(comptime form: enum { stack, ssa }) !void {
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expect(try @import("../sroa.zig").runSroa(a, &f));
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     _ = try opt.optimizeFunc(a, &f);
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     try std.testing.expect(std.mem.findScalar(Op, ops, .stack_alloc) == null);
     try std.testing.expectEqual(1, std.mem.countScalar(Op, ops, .shl));
@@ -432,10 +432,10 @@ test "byte search and sum reject loop-carried stores" {
             try b.ret(if (search) len else sum);
             var f = try b.finish();
             defer f.deinit(a);
-            try opt.validateFunc(a, &f, null);
+            try ssa.validateFunc(a, &f, null);
             if (bounded) {
                 _ = try opt.optimizeFunc(a, &f);
-                try opt.validateFunc(a, &f, null);
+                try ssa.validateFunc(a, &f, null);
                 try std.testing.expectEqual(!write, std.mem.findScalar(Op, f.insts.items(.op), .memchr) != null);
                 continue;
             }
@@ -449,7 +449,7 @@ test "byte search and sum reject loop-carried stores" {
                 break :blk true;
             } else false;
             try std.testing.expectEqual(!write, changed);
-            try opt.validateFunc(a, &f, null);
+            try ssa.validateFunc(a, &f, null);
             const ops = f.insts.items(.op);
             try std.testing.expectEqual(write, std.mem.findScalar(Op, ops, .store8) != null);
             if (!write) {
@@ -479,7 +479,7 @@ test "rust.code halfword forwarding truncates and keeps overlapping accesses" {
         var f = try b.finish();
         defer f.deinit(a);
         _ = try opt.optimizeFunc(a, &f);
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         try std.testing.expect(f.attrs.cold and f.attrs.inlining == .never);
         const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
         if (overlap) {
@@ -501,7 +501,7 @@ test "rust.code floating arithmetic preserves lane type through optimization" {
         var f = try b.finish();
         defer f.deinit(a);
         _ = try opt.optimizeFunc(a, &f);
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const result = f.insts.get(f.insts.items(.lhs)[f.insts.len - 1]);
         try std.testing.expectEqual(ty, result.ty);
         try std.testing.expectEqual(ty, f.insts.items(.ty)[result.lhs]);
@@ -523,7 +523,7 @@ test "private stack fields survive unrelated calls but escaped fields reload" {
         var f = try b.finish();
         defer f.deinit(a);
         _ = try opt.optimizeFuncDev(a, &f);
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try std.testing.expect(std.mem.findScalar(ssa.Op, ops, .call) != null);
         try std.testing.expectEqual(escape, std.mem.findScalar(ssa.Op, ops, .stack_alloc) != null);
@@ -555,7 +555,7 @@ test "MemorySSA follows a common unaligned definition through a diamond and keep
         var f = try b.finish();
         defer f.deinit(a);
         try std.testing.expect(try @import("../sroa.zig").runSroa(a, &f));
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         for ([_]Op{ .store32, .store8, .load32 }) |op| {
             try std.testing.expectEqual(@as(usize, @intFromBool(overlap)), std.mem.countScalar(Op, ops, op));
@@ -593,10 +593,10 @@ test "MemorySSA retains a backedge write and disables deletion after search exha
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expect(!try @import("../sroa.zig").runSroa(a, &f));
-    try opt.validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     try std.testing.expectEqual(2, std.mem.countScalar(Op, ops, .store16));
-    var local = try @import("../../../l1_frontier.zig").DenseBitset.init(a, ops.len);
+    var local = try @import("../../../fast/bitset.zig").Bitset.init(a, ops.len);
     defer local.deinit(a);
     local.set(std.mem.findScalar(Op, ops, .stack_alloc).?);
     var memory = try @import("../memory_ssa.zig").init(a, &f, local);
@@ -626,7 +626,7 @@ test "MemorySSA extracts an interior halfword across a call only for an unescape
         var f = try b.finish();
         defer f.deinit(a);
         try std.testing.expectEqual(!escape, try @import("../sroa.zig").runSroa(a, &f));
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try std.testing.expectEqual(escape, std.mem.findScalar(Op, ops, .store64) != null);
         if (escape) continue;
@@ -671,7 +671,7 @@ test "MemorySSA forwards a private argument across a disjoint write but never er
         defer f.deinit(a);
         if (case != .may_alias) f.param_noalias_mask = 1;
         try std.testing.expectEqual(case == .disjoint, try @import("../sroa.zig").runSroa(a, &f));
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try std.testing.expectEqual(2, std.mem.countScalar(Op, ops, .store32));
         try std.testing.expectEqual(case != .disjoint, std.mem.findScalar(Op, ops, .load32) != null);
@@ -706,7 +706,7 @@ test "mem2reg merges exclusive argument writes at a join and leaves the writes v
         defer f.deinit(a);
         f.param_noalias_mask = 1;
         try std.testing.expectEqual(initialized, try @import("../sroa.zig").runSroa(a, &f));
-        try opt.validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try std.testing.expectEqual(@as(usize, if (initialized) 2 else 1), std.mem.countScalar(Op, ops, .store64));
         try std.testing.expectEqual(initialized, std.mem.findScalar(Op, ops, .phi) != null);
@@ -739,7 +739,7 @@ test "ir.effects share equal calls but distinguish the last argument and memory 
         try b.ret(try b.add(try b.add(first, other), again));
         _ = try m.addFunction(a, try b.finish());
         _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .release });
-        try opt.validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         var count: usize = 0;
         for (m.functions.items[1].insts.items(.op)) |op| count += @intFromBool(op == .call);
         try std.testing.expectEqual(@as(usize, 2) + @intFromBool(reads), count);
@@ -788,7 +788,7 @@ test "ir.effects dead calls through wrappers keep traps, reads, writes, cycles a
             }
             _ = try m.addFunction(a, try b.finish());
         }
-        try opt.validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         const facts = try @import("../effects.zig").infer(a, &m);
         defer a.free(facts);
         const wrapper = facts[1];
@@ -798,7 +798,7 @@ test "ir.effects dead calls through wrappers keep traps, reads, writes, cycles a
         if (case == .store) try t.expect(!wrapper.readonly and wrapper.nounwind);
         if (case == .indirect or case == .recursive) try t.expect(!wrapper.nounwind);
         _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev });
-        try opt.validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         const ops = m.functions.items[0].insts.items(.op);
         try t.expectEqual(case != .pure, std.mem.findScalar(Op, ops, .call) != null);
         try t.expect(std.mem.findScalar(Op, ops, .udiv) != null);
@@ -826,7 +826,7 @@ test "private record groups loop reads and preserves an observed address" {
         try b.ret(if (escape) slot else sum);
         var f = try b.finish();
         defer f.deinit(a);
-        try std.testing.expectEqual(!escape, try opt.layoutPrivate(a, &f, a));
+        try std.testing.expectEqual(!escape, try @import("../private_layout.zig").run(a, &f, a));
         for (f.insts.items(.op), 0..) |op, i| {
             const x = f.insts.get(i);
             if (op != .load64 and op != .store64) continue;
@@ -879,11 +879,11 @@ test "sparse private rows become columns on the stack and heap" {
             var f = try b.finish();
             defer f.deinit(a);
             f.attrs.cold = true;
-            try std.testing.expect(!(if (heap) try opt.layoutHeap(a, &f, a, &funcs) else try opt.layoutPrivate(a, &f, a)));
+            try std.testing.expect(!(if (heap) try @import("../private_layout.zig").heap(a, &f, a, &funcs) else try @import("../private_layout.zig").run(a, &f, a)));
             f.attrs.cold = false;
             if (heap) {
                 const first_call = std.mem.findScalar(Op, f.insts.items(.op), .call).?;
-                const report = try opt.explainHeapLayout(a, &f, &funcs, @intCast(first_call));
+                const report = try @import("../private_layout.zig").explain(a, &f, &funcs, @intCast(first_call));
                 try std.testing.expectEqual(transpose, report.columns);
                 if (large) try std.testing.expectEqual(@as(u32, if (case == .narrow) 1 else 8), report.cell_bytes);
                 if (case == .sparse) try std.testing.expectEqual(1, report.reads.alone[3]);
@@ -895,7 +895,7 @@ test "sparse private rows become columns on the stack and heap" {
                     try std.testing.expect(pin.remedy().len > 0);
                 }
             }
-            try std.testing.expectEqual(transpose, if (heap) try opt.layoutHeap(a, &f, a, &funcs) else try opt.layoutPrivate(a, &f, a));
+            try std.testing.expectEqual(transpose, if (heap) try @import("../private_layout.zig").heap(a, &f, a, &funcs) else try @import("../private_layout.zig").run(a, &f, a));
             if (!transpose) continue;
             if (case == .narrow) {
                 const ops = f.insts.items(.op);
@@ -948,9 +948,9 @@ test "line order follows arguments across a jump and distinguishes disjoint stor
     try b.ret(result);
     _ = try m.addFunction(a, try b.finishLocated(&lines));
     const map = lines.dense.items;
-    try t.expect(try opt.whyOrdered(a, &m, 0, map, 9, 12) == .missing_line);
-    try t.expect(try opt.whyOrdered(a, &m, 0, map, 10, 11) == .independent);
-    const unknown = try opt.whyOrdered(a, &m, 0, map, 11, 13);
+    try t.expect(try @import("../effects.zig").whyOrdered(a, &m, 0, map, 9, 12) == .missing_line);
+    try t.expect(try @import("../effects.zig").whyOrdered(a, &m, 0, map, 10, 11) == .independent);
+    const unknown = try @import("../effects.zig").whyOrdered(a, &m, 0, map, 11, 13);
     defer a.free(unknown.ordered);
     try t.expectEqual(.call, unknown.ordered[0].reason);
 
@@ -960,9 +960,9 @@ test "line order follows arguments across a jump and distinguishes disjoint stor
     const v = try leaf.param(0);
     try leaf.ret(try leaf.add(v, v));
     _ = try m.addFunction(a, try leaf.finish());
-    try opt.validateModule(a, &m);
-    try t.expect(try opt.whyOrdered(a, &m, 0, map, 11, 13) == .independent);
-    const path = (try opt.whyOrdered(a, &m, 0, map, 13, 10)).ordered;
+    try ssa.validateModule(a, &m);
+    try t.expect(try @import("../effects.zig").whyOrdered(a, &m, 0, map, 11, 13) == .independent);
+    const path = (try @import("../effects.zig").whyOrdered(a, &m, 0, map, 13, 10)).ordered;
     defer a.free(path);
     try t.expectEqual(2, path.len);
     try t.expectEqual(.overlap, path[0].reason);
@@ -992,9 +992,9 @@ test "ir.effects share a returned quotient but preserve the first possible trap"
         const n = try leaf.param(0);
         try leaf.ret(try leaf.udiv(n, try leaf.param(1)));
         _ = try m.addFunction(a, try leaf.finish());
-        try opt.validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         _ = try opt.optimizeModule(a, &m);
-        try opt.validateModule(a, &m);
+        try ssa.validateModule(a, &m);
         var count: u32 = 0;
         for (m.functions.items[0].insts.items(.op)) |op| {
             if (op == .call) count += 1;

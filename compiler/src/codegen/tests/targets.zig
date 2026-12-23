@@ -4,7 +4,7 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const fixture = @import("fixture.zig");
 const opt = @import("../../ir/opt.zig");
 const aarch64 = @import("../aarch64.zig");
-const verify_packet = @import("../../ir/verify_packet.zig");
+const verify_packet = @import("../verify_packet.zig");
 
 fn sumLoop(mod: *ssa.Module, offset: u64) !void {
     var b = try fixture.builder("sum_to", &.{.u64});
@@ -32,7 +32,7 @@ fn sumLoop(mod: *ssa.Module, offset: u64) !void {
     try b.sealBlock(done);
     try b.ret(try b.add(sum, try b.constU64(offset)));
     _ = try mod.addFunction(testing.allocator, try b.finish());
-    try opt.validateModule(testing.allocator, mod);
+    try ssa.validateModule(testing.allocator, mod);
 }
 test "backend IXTV1 emission from SSA passes strict verifyPacket" {
     const gpa = testing.allocator;
@@ -41,10 +41,10 @@ test "backend IXTV1 emission from SSA passes strict verifyPacket" {
     try sumLoop(&mod, 0);
     const module = &mod;
     try testing.expectEqual(1, module.functions.items.len);
-    var pre_fn = try verify_packet.cloneFunction(gpa, &module.functions.items[0]);
+    var pre_fn = try module.functions.items[0].clone(gpa);
     defer pre_fn.deinit(gpa);
     _ = try opt.optimizeModule(gpa, module);
-    try opt.validateModule(gpa, module);
+    try ssa.validateModule(gpa, module);
     var compiled = try aarch64.compileModule(gpa, module, .sc_sfi_guard4g, .native());
     defer compiled.deinit(gpa);
     const fn_words = compiled.words.items[compiled.fn_byte_offsets.items[0] / 4 .. compiled.code_words];
@@ -71,10 +71,10 @@ test "backend x86_64-sfi compiles a loop to SfiX86_64_v1_Strict and IXTV1 isa=2"
     try sumLoop(&mod, 7);
     const module = &mod;
     try testing.expectEqual(1, module.functions.items.len);
-    var pre = try verify_packet.cloneFunction(gpa, &module.functions.items[0]);
+    var pre = try module.functions.items[0].clone(gpa);
     defer pre.deinit(gpa);
     _ = try opt.optimizeModule(gpa, module);
-    try opt.validateModule(gpa, module);
+    try ssa.validateModule(gpa, module);
     var compiled = try x86_64.compileModule(gpa, module, .sfi_x86_64_v1_strict);
     defer compiled.deinit(gpa);
     const code = compiled.functionBytes(0);
@@ -98,7 +98,7 @@ test "backend x86_64-windows links a Win64 entry point" {
     try b.ret(try b.mul(try b.constU64(6), try b.constU64(7)));
     const main = try mod.addFunction(gpa, try b.finish());
     _ = try opt.optimizeModule(gpa, &mod);
-    try opt.validateModule(gpa, &mod);
+    try ssa.validateModule(gpa, &mod);
     var compiled = try x86_64.compileModule(gpa, &mod, .native_windows);
     defer compiled.deinit(gpa);
     const pe = try @import("../pe_coff.zig").emitLinkedPe(gpa, .{ .code = compiled.functionBytes(main) });

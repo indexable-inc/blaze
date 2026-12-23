@@ -6,15 +6,6 @@ const Function = ssa.Function;
 const Inst = ssa.Inst;
 const NONE = ssa.NONE;
 
-/// Distinct successors, the one to lay out next first.
-pub fn edges(t: Inst) [2]u32 {
-    var copy = t;
-    const other, const next = copy.targets();
-    const last = (next orelse return .{ NONE, NONE }).*;
-    const first = (other orelse return .{ last, NONE }).*;
-    return .{ last, if (first == last) NONE else first };
-}
-
 /// Lets a callee that cannot unwind return without its landing pad. The caller of this rebuilds
 /// the predecessors, which leaves the pad unreachable.
 pub fn dropPad(f: *Function, call: usize) void {
@@ -27,7 +18,7 @@ pub fn rebuildPreds(a: A, f: *Function) !void {
     const blocks = f.blocks.items;
     for (blocks) |*b| b.preds_len = 0;
     for (blocks) |b| {
-        for (edges(f.insts.get(b.inst_end - 1))) |dst| {
+        for (f.insts.get(b.inst_end - 1).edges()) |dst| {
             if (dst != NONE) blocks[dst].preds_len += 1;
         }
     }
@@ -39,7 +30,7 @@ pub fn rebuildPreds(a: A, f: *Function) !void {
     }
     try f.block_preds.resize(a, total);
     for (blocks, 0..) |b, i| {
-        for (edges(f.insts.get(b.inst_end - 1))) |dst| {
+        for (f.insts.get(b.inst_end - 1).edges()) |dst| {
             if (dst == NONE) continue;
             const d = &blocks[dst];
             f.block_preds.items[d.preds_start + d.preds_len] = @intCast(i);
@@ -75,7 +66,7 @@ fn walk(f: *Function, terms: ?[]const Inst, ids: ?[]u32) bool {
         top = aux[b.inst_start];
         const t = if (terms) |ts| ts[id] else f.insts.get(b.inst_end - 1);
         if (terms == null and (fold(f, t).op != t.op or trampoline(f, id, t))) changed = true;
-        for (edges(t)) |dst| {
+        for (t.edges()) |dst| {
             if (dst == NONE) continue;
             const next = &aux[blocks[dst].inst_start];
             if (next.* != dst) continue;
@@ -165,7 +156,7 @@ pub fn simplifyTracked(a: A, f: *Function, scratch: A, trace: ?*Trace) !bool {
             for (f.phi_incomings.items[phi.lhs..][0..phi.rhs]) |inc| {
                 if (ids[inc.block] == NONE) continue;
                 // A reachable predecessor may have lost just this edge.
-                const e = edges(terms[inc.block]);
+                const e = terms[inc.block].edges();
                 if (e[0] != old and e[1] != old) continue;
                 if (first == NONE) first = inc.value;
                 same = same and first == inc.value;
@@ -202,7 +193,7 @@ pub fn simplifyTracked(a: A, f: *Function, scratch: A, trace: ?*Trace) !bool {
         }
         try out.blocks.append(a, .{ .inst_start = start, .inst_end = @intCast(out.insts.len) });
     }
-    @import("remap.zig").values(&out, values);
+    ssa.remap.values(&out, values);
     try rebuildPreds(a, &out);
     if (trace) |t| try t.mapped(&out, values, ids, "cfg");
     f.deinit(a);
@@ -258,7 +249,7 @@ pub fn joinTracked(a: A, f: *Function, trace: ?*Trace) !void {
         f.insts.set(b.inst_end - 1, last);
     }
     for (f.phi_incomings.items) |*inc| inc.block = ids[inc.block];
-    @import("remap.zig").values(f, values);
+    ssa.remap.values(f, values);
     try rebuildPreds(a, f);
     if (trace) |t| {
         const old = t.states.getLast().f;

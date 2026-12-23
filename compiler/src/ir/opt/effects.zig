@@ -61,7 +61,7 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
         switch (ops[end].terminator() orelse return unknown) {
             .ret => {},
             .jump, .branch => {
-                for (@import("cfg.zig").edges(f.insts.get(end))) |target| {
+                for (f.insts.get(end).edges()) |target| {
                     if (target != ssa.NONE and (target <= index or target >= f.blocks.items.len)) out.removable = false;
                 }
             },

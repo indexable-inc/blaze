@@ -154,7 +154,10 @@ fn buildBlaze(b: *std.Build) void {
     layers.addDirectoryArg(b.path("src"));
     layers.has_side_effects = true;
     structure.dependOn(&layers.step);
-    check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "sources", .root_module = b.createModule(.{ .root_source_file = b.path("sources.zig"), .target = b.graph.host }) })).step);
+    for ([_][]const u8{ "layers", "lists", "sources" }) |name| {
+        const root = b.createModule(.{ .root_source_file = b.path(b.fmt("{s}.zig", .{name})), .target = b.graph.host });
+        check.dependOn(&b.addRunArtifact(b.addTest(.{ .name = name, .root_module = root })).step);
+    }
     const lists = b.addRunArtifact(b.addExecutable(.{ .name = "lists", .root_module = b.createModule(.{ .root_source_file = b.path("lists.zig"), .target = b.graph.host }) }));
     lists.addDirectoryArg(b.path("src"));
     lists.has_side_effects = true;
