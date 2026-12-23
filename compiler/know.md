@@ -58,10 +58,6 @@ Overwriting in place gets every running copy killed for a bad signature. `rm`, t
 seen: 2026-11-30
 Store paths open with `O_NOFOLLOW`. Pass `/private/tmp/...`.
 
-## rustc_lexer is overwritten on every toolchain bump
-about: packages/rustc_lexer
-Edits there are lost unless the bump script changes too.
-
 ## Every done extension links to a named Zig test
 about: compiler/src/rust/extensions.md
 holds: compiler/src/rust/extensions.md tests
