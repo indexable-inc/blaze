@@ -18,6 +18,22 @@ let n = total(cart);
 
 `add` changes the cart and keeps the item. `total` only reads.
 
+## Speed
+
+Rebuild after an edit to one function:
+
+```
+            Cargo    Blaze
+helix      6.84 s    82 ms   ████████████████████████████ 83×
+just       1.51 s    43 ms   ████████████ 35×
+bevy      22.81 s   884 ms   █████████ 26×
+nushell    7.20 s   323 ms   ███████ 22×
+bun       10.63 s   486 ms   ███████ 22×
+ripgrep    1.18 s    62 ms   ██████ 19×
+```
+
+Median of five, Linux on ARM64 with 16 cores, October 2026, with Blaze v1. The compiler on `main` is newer and not in this chart yet.
+
 ## Use
 
 ```sh
