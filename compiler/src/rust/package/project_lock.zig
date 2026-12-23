@@ -3,7 +3,7 @@
 const std = @import("std");
 const m = @import("model.zig");
 const hash = @import("../../store/file_hash.zig");
-const publication = @import("../../store/publication.zig");
+pub const publication = @import("../../store/publication.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = m.S;
