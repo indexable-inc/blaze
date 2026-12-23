@@ -2256,8 +2256,11 @@ pub fn Constraints(comptime Q: type) type {
                 if (p == .dynamic) {
                     try s.relate(p.dynamic.region, k.dynamic.region, .co, 0);
                 } else try s.outlive(x, try s.free(k.dynamic.region), 0);
-                const preds = try s.open(k.dynamic.preds, k.dynamic.regions, .every);
-                for (s.ts.items(preds)) |pred| try s.prove(try evidence.existential(s, x, pred.term(), 0), depth + 1);
+                // The solver owes the quantified predicate. Let prove record it before opening its binder.
+                for (s.ts.items(k.dynamic.preds)) |pred| {
+                    const goal = try evidence.existential(s, x, pred.term(), k.dynamic.regions);
+                    try s.prove(goal, depth + 1);
+                }
                 return;
             }
             switch (p) {
