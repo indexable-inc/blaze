@@ -2782,15 +2782,15 @@ test "rust.items implied bounds resolve associated types in the header" {
 }
 
 test "rust.body anonymous parameters are independent and inferred at the call" {
-    const pool = "trait Allocator{fn id(&self)->u32;} struct Pool<T,A:Allocator>(T,A);";
+    const pool = "trait Allocator{fn id(self)->u32;} struct Pool<T,A:Allocator>(T,A);";
     var cases: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "#[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} " ++
         @import("items/written.zig").receivers ++ pool };
-    cases.row("impl<T> Pool<T,_>{fn alloc_id(&self)->u32{self.1.id()}}", null);
-    cases.row("fn len(pool:&Pool<_,_>)->usize{pool.len()} impl<T> Pool<T,_>{fn len(&self)->usize{0}}", null);
+    cases.row("impl<T> Pool<T,_>{fn alloc_id(self)->u32{self.1.id()}}", null);
+    cases.row("fn len(pool:&Pool<_,_>)->usize{pool.len()} impl<T> Pool<T,_>{fn len(self)->usize{0}}", null);
     cases.row("fn f(){take::<u8>(1u8,true,2u8)} fn take<T>(a:T,b:_,c:_){}", null);
     cases.row("fn f(){take::<u8,bool>(1u8,true)} fn take<T>(a:T,b:_){}", .wrong_generic_count);
     cases.row("fn f(a:&N<2>,b:&N<3>){take(a,b)} struct N<const K:usize>; fn take(a:&N<_>,b:&N<_>){}", null);
-    cases.row("fn f(a:&N<2>){a.read()} struct N<const K:usize>; impl N<_>{fn read(&self){}}", null);
+    cases.row("fn f(a:&N<2>){a.read()} struct N<const K:usize>; impl N<_>{fn read(self){}}", null);
     cases.row("fn f(a:&N<2>){take::<2>(a)} struct N<const K:usize>; fn take(a:&N<_>){}", .wrong_generic_count);
     cases.in.implied_by = "Pool";
     cases.row("fn f(){let _=make::<u8>();} fn make<A>()->Pool<u8,A>{loop{}}", .unsatisfied_bound);
