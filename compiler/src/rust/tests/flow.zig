@@ -737,6 +737,44 @@ const Input = struct {
     }
 };
 
+test "rust.flow pure fn pointers can forget purity but cannot acquire it" {
+    const solve = @import("solve.zig");
+    const lang = " #[lang=\"sized\"] trait Sized {} #[lang=\"copy\"] trait Copy {} ";
+    const defs = lang ++ "pure fn good() {} fn ordinary() {}";
+    for ([_]struct { ?typed.Code, []const u8 }{
+        .{ null, "fn f()->pure fn(){good}" ++ defs },
+        .{ null, "fn f()->fn(){good}" ++ defs },
+        .{ null, "fn f(p:pure fn())->fn(){p}" ++ defs },
+        .{ null, "fn f(p:pure fn())->unsafe fn(){p}" ++ defs },
+        .{ null, "fn f(b:bool){let p=if b{good}else{ordinary}; p()}" ++ defs },
+        .{ null, "fn f()->pure fn(){good as pure fn()}" ++ defs },
+        .{ .mismatched_types, "fn f()->pure fn(){ordinary}" ++ defs },
+        .{ .mismatched_types, "fn f(p:fn())->pure fn(){p}" ++ defs },
+        .{ .mismatched_types, "fn f(p:fn(&u8))->pure fn(&'static u8){p}" ++ defs },
+        .{ .mismatched_types, "fn f()->pure fn(){marked} #[blaze::pure] fn marked(){}" ++ defs },
+        .{ .mismatched_types, "fn f()->pure fn(){||{}}" ++ defs },
+        .{ .mismatched_types, "fn f(p:fn()){take(p)} fn take(_:pure fn()){}" ++ defs },
+        .{ .mismatched_types, "fn f(p:&fn())->&pure fn(){p}" ++ defs },
+        .{ .mismatched_types, "fn f(b:bool)->pure fn(){let p=if b{ordinary}else{good};p}" ++ defs },
+        .{ .non_primitive_cast, "fn f(){let _=ordinary as pure fn();}" ++ defs },
+        .{ .non_primitive_cast, "fn f(p:fn()){let _=p as pure fn();}" ++ defs },
+        .{ .non_primitive_cast, "fn f(){let _=(||{}) as pure fn();}" ++ defs },
+    }) |row| {
+        errdefer std.debug.print("{s}\n", .{row[1]});
+        try t.expectEqual(row[0], try solve.checkIn(.blaze, row[1]));
+    }
+    const method = "trait A{fn get()->pure fn();} struct B; impl A for B{fn get()->fn(){loop{}}}";
+    try t.expectEqualStrings("E0053", (try solve.itemsIn(.blaze, method ++ lang)) orelse return error.ExpectedRejection);
+    const trusted = "#[blaze::pure(trusted = \"ok\")] pure fn f() {}";
+    try t.expectEqualStrings("a `pure fn` cannot use a trusted effect exemption", (try solve.itemsIn(.blaze, trusted ++ lang)) orelse return error.ExpectedRejection);
+    // Calling the ordinary pointer is allowed to panic in Rust 2024.
+    try @import("programs.zig").expectSource(
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
+        \\pure fn good()->i32{37}
+        \\fn f()->i32{let p:pure fn()->i32=good; let q:fn()->i32=p; q()}
+    , 37);
+}
+
 test "rust.flow source through lowered graphs" {
     try sources(true, [_]struct { []const u8, u128 }{
         .{ "fn f()->i32{let x=7;match x{0=>1,_=>x+3}}", 10 },
@@ -3406,7 +3444,7 @@ test "rust.flow variadic cursor lives only for this invocation" {
         const symbols = try a.create(@import("../mod.zig").names.Symbols);
         try symbols.init(a);
         const ts = try types(a);
-        const result = try outcome(false, a, ts, symbols, try std.mem.concat(a, u8, &.{src, list}));
+        const result = try outcome(false, a, ts, symbols, try std.mem.concat(a, u8, &.{ src, list }));
         if (i == 2) try t.expect(result == .fault) else try t.expect(result == .accepted);
     }
 }

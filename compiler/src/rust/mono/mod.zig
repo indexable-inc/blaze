@@ -592,6 +592,16 @@ pub const Queue = struct {
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = key.def;
         };
+        if (try self.evaluateOrResolve(key)) |item| {
+            try self.evaluate(item);
+            const value = self.pool.items.get(item).?;
+            try self.pool.item(key, value.t, value.image);
+        }
+    }
+
+    /// Guard lookup against cycles too, but release the trait key before
+    /// evaluating its impl. Both names ask for the same constant body.
+    fn evaluateOrResolve(self: *Queue, key: Item) anyerror!?Item {
         if (self.evaluating.count() >= 64) return error.ConstantDepth;
         if ((try self.evaluating.getOrPut(self.a, key)).found_existing) return error.ConstantCycle;
         defer _ = self.evaluating.remove(key);
@@ -602,17 +612,13 @@ pub const Queue = struct {
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &infer, &self.solve_cache, T.no_args);
             const found = adapters.implementing(self, &solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
             // The trait's own default stays under this key.
-            if (found.def != key.def) {
-                const item: Item = .{ .def = found.def, .args = try self.concrete(found.args, T.no_args) };
-                try self.evaluate(item);
-                const value = self.pool.items.get(item).?;
-                return self.pool.item(key, value.t, value.image);
-            }
+            if (found.def != key.def) return .{ .def = found.def, .args = try self.concrete(found.args, T.no_args) };
         }
         const generic = &(try self.graph(try .complete(self, key.def, key.args))).body;
         const image = try self.run(generic, key.args, self.evaluating.count());
         const t = try self.represent(generic.head.locals[0].ty, key.args);
         try self.pool.item(key, t, try self.valid(image, t, .constant));
+        return null;
     }
 
     /// `image`, when it is a value of `t`.
@@ -1369,6 +1375,8 @@ pub const Queue = struct {
                 self.jobs.items[i].made = own;
                 return;
             }
+            // The body binds a VaList cursor. It is never an extra ABI argument.
+            if (!f.def.isMade() and self.q.node(f.def) == .item_fn and self.q.node(f.def).item_fn.flags.variadic) return error.GapVariadicDefinition;
             if (try self.adopt(i)) return if (self.compare) self.confirm(i);
             return self.instantiate(i);
         }

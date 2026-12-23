@@ -50,6 +50,24 @@ test "rust.mono type_id_fields rejects missing variants" {
     try expectCodes(arena.allocator(), declarations, "const F: Id = type_id_field_representing_type(type_id::<E>(), 1, 1);", &.{80});
 }
 
+test "rust.mono associated constant depth counts one body per list member" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const declarations =
+        \\trait Count { const LEN: usize; }
+        \\impl Count for () { const LEN: usize = 0; }
+        \\impl<T: Count> Count for (u8,T) { const LEN: usize = T::LEN + 1; }
+        \\
+    ;
+    const list = comptime blk: {
+        var t: S = "()";
+        for (0..40) |_| t = "(u8," ++ t ++ ")";
+        break :blk t;
+    };
+    try expectCodes(arena.allocator(), declarations, "type List = " ++ list ++ "; const N: usize = 1 / ((List::LEN == 40) as usize);", &.{});
+    try expectCodes(arena.allocator(), declarations, "struct Loop; impl Count for Loop { const LEN: usize = <Loop as Count>::LEN; } const N: usize = Loop::LEN;", &.{391});
+}
+
 test "rust.mono every constant and static has a value, used or not" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

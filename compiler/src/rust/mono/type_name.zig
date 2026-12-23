@@ -213,6 +213,7 @@ pub fn Printer(comptime Queue: type) type {
                 },
                 .fn_ptr => |x| {
                     const sig = p.ts.get(x.sig).sig;
+                    if (sig.flags.is_pure) try w.writeAll("pure ");
                     if (sig.flags.is_unsafe) try w.writeAll("unsafe ");
                     const abi = q.text(sig.abi);
                     if (abi.len != 0 and !std.mem.eql(u8, abi, "Rust")) try w.print("extern \"{s}\" ", .{abi});

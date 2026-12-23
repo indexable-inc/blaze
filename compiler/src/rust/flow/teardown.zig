@@ -73,7 +73,7 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
                     if (tys.len != 3 or tys[2].term() != Ty.unit) return error.GapTeardownTrait;
                     method = items[0];
                 }
-                if (behavior.get(value) == .move and !try branded(&shapes, solver, chosen.def, implementation, value, way)) {
+                if (behavior.get(value) != .copy and !try branded(&shapes, solver, chosen.def, implementation, value, way)) {
                     way.callee = try ts.make(.{ .fn_def = .{ .def = method.?, .args = args } });
                 }
                 if (found != null) several = true;
@@ -109,6 +109,25 @@ fn branded(shapes: *Shapes, solver: anytype, impl_def: Def, implementation: *con
         return ts.flags(if (wanted == .ref) wanted.ref.ty else head[1].term()).has_region;
     }
 
+    if (way.by == .shared and wanted == .ref and ts.tag(wanted.ref.region) == .re_param) {
+        // A borrow made here lasts only for this call. The impl must take
+        // any such lifetime, even when its other lifetimes are tied together.
+        var check: Outer = .{ .ts = ts, .region = wanted.ref.region };
+        _ = try check.visit(head[0].term());
+        _ = try check.visit(wanted.ref.ty);
+        for (predicates) |p| _ = try check.visit(p);
+        if (check.used) return true;
+        way.linked = true;
+        return false;
+    }
+    // A nested context can repeat a lifetime across several arguments.
+    // Check both its Copy impl and the teardown at the actual drop.
+    if (way.by == null and actual_context == .adt and wanted == .adt) {
+        for (ts.items(wanted.adt.args)) |arg| if (arg.sort == .ty) {
+            way.linked = true;
+            return false;
+        };
+    }
     // Both operands are live reads. Their lifetimes need no relation if the
     // impl accepts each independently, including the bounds on its parameters.
     if (ts.tag(context) != .adt or !header.any_lifetimes) return true;
@@ -170,6 +189,18 @@ fn branded(shapes: *Shapes, solver: anytype, impl_def: Def, implementation: *con
     return false;
 }
 
+const Outer = struct {
+    ts: ty.Types,
+    region: Ty,
+    used: bool = false,
+
+    pub fn visit(s: *Outer, t: Ty) ty.Error!Ty {
+        if (t == s.region) s.used = true;
+        if (s.used or !s.ts.flags(t).has_region) return t;
+        return @import("../types/fold.zig").mapChildren(s.ts, t, s);
+    }
+};
+
 fn independent(ts: ty.Types, t: Ty) bool {
     if (ts.tag(t) != .adt) return false;
     for (ts.items(ts.get(t).adt.args)) |arg| if (arg.sort != .region or ts.tag(arg.term()) != .re_param) return false;
@@ -210,7 +241,13 @@ pub fn parts(s: anytype, l: g.Local) ![]Part {
 fn split(s: anytype, l: g.Local, place: g.Place, t: Ty, out: *std.ArrayList(Part), depth: u32) !void {
     if (depth >= 64) return error.GapAggregateDropDepth;
     if (s.facts.linear.holds(t)) {
-        if (try find(s, l, t)) |with| return out.append(s.a, .{ .place = place, .with = if (s.facts.behavior.get(t) == .drop) .glue else with });
+        if (try find(s, l, t)) |binding| {
+            var with = binding;
+            if (s.facts.behavior.get(t) == .drop) {
+                if (with == .call) with.call.glue = true else with = .glue;
+            }
+            return out.append(s.a, .{ .place = place, .with = with });
+        }
         if (!s.facts.linear.unit(t)) if (s.facts.parts(s.ts, t)) |fields| {
             for (s.ts.items(fields), 0..) |f, i| {
                 const ft = f.term();
@@ -271,7 +308,7 @@ pub fn settle(a: A, b: *const g.Body, reached: []const bool) !g.Body {
     for (blocks, reached) |*block, live| {
         if (block.terminator != .drop or block.terminator.drop.with == null or live) continue;
         // A consumer can end the obligation but leave ordinary fields to drop.
-        if (block.terminator.drop.with.? == .glue) {
+        if (block.terminator.drop.with.?.ordinary()) {
             block.terminator.drop.with = null;
             continue;
         }

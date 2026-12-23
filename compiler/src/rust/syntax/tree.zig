@@ -49,7 +49,8 @@ pub const FnFlags = packed struct(u32) {
     is_final: bool = false,
     /// `unsafe(ptr) fn`: the body is not one big unsafe block.
     names_hazard: bool = false,
-    _: u22 = 0,
+    is_pure: bool = false,
+    _: u21 = 0,
 };
 pub const ItemFlags = packed struct(u32) {
     is_unsafe: bool = false,

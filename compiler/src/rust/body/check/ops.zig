@@ -201,7 +201,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     }
     if (x == .fn_def and y == .fn_ptr and calls.addressed(c.q, x.fn_def.def)) {
         const reified = try calls.pointer(c, x.fn_def.def, x.fn_def.args);
-        // One step where only the binder or the safety differs: a pointer between would lose what the item's lifetimes promise.
+        // A pointer between would lose what the item's lifetimes promise.
         var left = reified;
         var right = b;
         if (try settle(c, e, &left, &right) and try rebinds(c, c.ts.get(left).fn_ptr, c.ts.get(right).fn_ptr)) {
@@ -820,12 +820,20 @@ test "rust.body object unsizing requires both size and trait evidence" {
     }
 }
 
-/// Whether a pointer to a function serves as another whose binder or safety differs.
+/// A caller may take on more obligations or rely on fewer guarantees.
+pub fn relax(from: ty.SigFlags, to: ty.SigFlags) ty.SigFlags {
+    var flags = from;
+    flags.is_unsafe = from.is_unsafe or to.is_unsafe;
+    flags.is_pure = from.is_pure and to.is_pure;
+    return flags;
+}
+
+/// Whether a pointer to a function serves as another whose binder or guarantees differ.
 /// `for<'a> fn(&'a u8)` serves as `fn(&'static u8)`. Flow asks whether the binders allow it.
 fn rebinds(c: anytype, from: @FieldType(ty.Kind, "fn_ptr"), to: @FieldType(ty.Kind, "fn_ptr")) !bool {
     var sig = c.ts.get(try fold.erase(c.ts, from.sig)).sig;
-    const widens = !sig.flags.is_unsafe and c.ts.field(to.sig, .sig, .flags).is_unsafe;
-    if (!widens and from.regions == to.regions) return false;
-    sig.flags.is_unsafe = sig.flags.is_unsafe or widens;
+    const flags = relax(sig.flags, c.ts.field(to.sig, .sig, .flags));
+    if (flags == sig.flags and from.regions == to.regions) return false;
+    sig.flags = flags;
     return eq(&c.table, try c.ts.make(.{ .sig = sig }), try fold.erase(c.ts, to.sig));
 }

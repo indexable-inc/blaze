@@ -115,7 +115,7 @@ const count_glue =
     \\struct Count(*mut i32);
     \\impl D for Count { fn drop(&mut self) { unsafe { *self.0 = *self.0 + 1; } } }
     \\#[blaze::linear] struct Managed(Count);
-    \\impl With<&Heap> for Managed { fn end(self, _h: &Heap) {} }
+    \\impl With<&Heap> for Managed { fn end(self, h: &Heap) { unsafe { *self.0.0 = *self.0.0 + h.0; } } }
     \\
 ;
 const teardowns = [_]Case{
@@ -159,10 +159,12 @@ const teardowns = [_]Case{
     .{ "linear_drop", "", "let mut h = Heap(0); let _t = Some(Buf(1)); 0" },
     // Glue and erased lifetimes matter only when the compiler must generate a call.
     .{ null, count_glue ++ "fn pass(h: &Heap, m: Managed)->Managed { m }", "0" },
-    .{ "GapTeardownGlue", count_glue ++ "fn f(h: &Heap, _m: Managed) {}", "0" },
-    .{ "GapTeardownGlue", count_glue ++ "fn other() {} fn f(h: &Heap, m: Managed) { other(); m.end(h); }", "0" },
+    .{ null, count_glue ++ "fn f(h: &Heap, _m: Managed) {}", "0" },
+    .{ "GapTeardownGlue", count_glue ++ "fn f(h: &Heap, m: Managed, b: bool) { if b { return; } let Managed(c) = m; }", "0" },
+    .{ "GapTeardownGlue", count_glue ++ "#[blaze::consumes] fn f(h: &Heap, m: Managed, b: bool, p: *mut i32) { let _x = if b { m } else { Managed(Count(p)) }; }", "0" },
+    .{ null, count_glue ++ "fn other() {} fn f(h: &Heap, m: Managed) { other(); m.end(h); }", "0" },
     // At the join the ordinary destructor may still run and unwind before m ends.
-    .{ "GapTeardownGlue", count_glue ++ "fn f(h: &Heap, m: Managed, p: *mut i32, b: bool) { { let d; if b { d = Count(p); } } m.end(h); }", "0" },
+    .{ null, count_glue ++ "fn f(h: &Heap, m: Managed, p: *mut i32, b: bool) { { let d; if b { d = Count(p); } } m.end(h); }", "0" },
     .{ null, branded_mem ++ "fn f<'a>(d: &Dev<'a>, m: Mem<'a>) { m.end(d); }", "0" },
     .{ null, branded_mem ++ "fn f<'a>(d: &Dev<'a>, m: Mem<'a>) {}", "0" },
     .{ null, branded_mem ++ "fn other() {} fn f<'a>(d: &Dev<'a>, m: Mem<'a>) { other(); m.end(d); }", "0" },
@@ -174,8 +176,9 @@ const teardowns = [_]Case{
 
 /// The digits are the order in which values ended.
 const orders = [_]struct { i32, []const u8, []const u8 }{
-    // Explicit consumption leaves ordinary fields to drop exactly once.
-    .{ 1, count_glue, "let mut n = 0; let h = Heap(0); let m = Managed(Count(&mut n)); m.end(&h); n" },
+    // Both paths run the consumer (+10) and ordinary field drop (+1) once.
+    .{ 11, count_glue, "let mut n = 0; let h = Heap(10); let m = Managed(Count(&mut n)); m.end(&h); n" },
+    .{ 11, count_glue, "let mut n = 0; let h = Heap(10); { let _m = Managed(Count(&mut n)); } n" },
     // Fields in declaration order, each at most once.
     .{ 123, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); { let _c = Buf(3); let _t = Two { a: Buf(1), b: Buf(2) }; } h.0" },
     .{ 21, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); { let t = Two { a: Buf(1), b: Buf(2) }; free(t.b, &mut h); } h.0" },
@@ -262,7 +265,7 @@ test "rust.ext_effects drop_with takes the only binding that provides its contex
     for (&table) |*case| case[1] = try std.mem.concat(std.testing.allocator, u8, &.{ contexts, case[1] });
     defer for (table) |case| std.testing.allocator.free(case[1]);
     try run(&table, false);
-    try audit.expect(.{ .drop_with = 17 });
+    try audit.expect(.{ .drop_with = 20 });
 }
 test "rust.ext_effects drop_with ends each value once, in reverse order" {
     for (orders) |case| {
@@ -277,7 +280,7 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
         const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);
         try std.testing.expectEqual(case[0], main());
     }
-    try audit.expect(.{ .drop_with = 11 });
+    try audit.expect(.{ .drop_with = 12 });
 }
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);
@@ -351,12 +354,41 @@ test "rust.ext_effects drop_with checks the brand of a borrowed context" {
     ;
     try run(&.{
         .{ null, types ++ "fn f<'a>(d: &Dev<'a>, m: Mem<'a>) {}", "0" },
+        .{ null, types ++ "fn f<'a>(d: Dev<'a>, m: Mem<'a>) {}", "0" },
+        .{ "lifetime", types ++ "fn f<'a,'b>(d: Dev<'a>, m: Mem<'b>) {}", "0" },
         .{ null, many ++ "fn f<'a,'b>(d: &Dev<'a>, m: Page<'b,'a>) {}", "0" },
         .{ "lifetime", many ++ "fn f<'a,'b>(d: &Dev<'a>, m: Page<'a,'b>) {}", "0" },
         .{ "lifetime", types ++ "fn f<'a,'b>(d: &Dev<'a>, m: Mem<'b>) {}", "0" },
         .{ "lifetime", types ++ "fn f<'a,'b>(d: &Dev<'a>, m: Mem<'b>) where 'a: 'b {}", "0" },
     }, false);
-    try audit.expect(.{ .drop_with = 2 });
+    try audit.expect(.{ .drop_with = 3 });
+}
+
+test "rust.ext_effects drop_with borrows a binding only for the call" {
+    const types = contexts ++
+        \\struct Dev<'a>(*mut &'a i32);
+        \\#[blaze::linear] struct Mem<'a>(*mut &'a i32);
+        \\impl<'a> With<&'a Dev<'a>> for Mem<'a> { fn end(self, _d: &'a Dev<'a>) { let Mem(_) = self; } }
+        \\
+    ;
+    try run(&.{
+        .{ "GapTeardownBrand", types ++ "fn f<'a>(d: Dev<'a>, m: Mem<'a>) {}", "0" },
+    }, false);
+}
+
+test "rust.ext_effects drop_with compares nested context lifetimes" {
+    const types = contexts ++
+        \\struct Dev<'a,T>(*mut &'a i32, T);
+        \\impl<'a,T:Duplicable> Duplicable for Dev<'a,T> {}
+        \\#[blaze::linear] struct Mem(i32);
+        \\impl<'a> With<Dev<'a,&'a i32>> for Mem { fn end(self, _d: Dev<'a,&'a i32>) { let Mem(_) = self; } }
+        \\
+    ;
+    try run(&.{
+        .{ null, types ++ "fn f<'a>(d: Dev<'a,&'a i32>, m: Mem) {}", "0" },
+        .{ "lifetime", types ++ "fn f<'a,'b>(d: Dev<'a,&'b i32>, m: Mem) {}", "0" },
+    }, false);
+    try audit.expect(.{ .drop_with = 1 });
 }
 
 test "rust.ext_effects drop_with checks a context forwarded to the payload" {

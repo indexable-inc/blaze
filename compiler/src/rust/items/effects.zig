@@ -14,6 +14,11 @@ pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
 
 const Attributes = struct { marks: std.EnumSet(Mark) = .empty, trusted: Row = 0 };
 
+pub fn validatePure(q: anytype, d: Def) !void {
+    if (q.kind(d) != .fn_) return q.fail(d, "only a free function can be declared `pure fn`");
+    if ((try read(q, d)).trusted != 0) return q.fail(d, "a `pure fn` cannot use a trusted effect exemption");
+}
+
 fn read(q: anytype, d: Def) !Attributes {
     var result: Attributes = .{};
     for (q.attrs(d)) |place| {
@@ -117,6 +122,11 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
     while (iter.next()) |m| allowed &= effect.limit(m);
     const node = q.node(d);
     if (node == .item_fn) {
+        // Unlike #[blaze::pure], the function type promises an empty row.
+        if (node.item_fn.flags.is_pure) {
+            if (foreign) return q.fail(d, "a foreign function cannot be declared `pure fn`");
+            return .{ .allowed = 0, .trusted = 0 };
+        }
         const range = node.item_fn.effects;
         if (range.start != range.end) {
             const v = q.db.crates[d.crate].view(q.column(d, .place).buffer);

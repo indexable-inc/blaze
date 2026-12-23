@@ -38,10 +38,16 @@ const Sink = struct {
     pub fn drop(self: *Sink, b: *const g.Body, d: @FieldType(g.Terminator, "drop")) !void {
         switch (try ends.resolve(self.drops, try g.placeType(self.ts, b.locals, b.projections, d.place), d)) {
             .trivial => {},
-            .item => |t| try self.call(.{ .constant = .{ .ty = t, .value = .zero_sized } }),
+            .item => |t| try self.call(b, .{ .constant = .{ .ty = t, .value = .zero_sized } }),
         }
     }
-    pub fn call(self: *Sink, op: g.Operand) !void {
+    pub fn call(self: *Sink, b: *const g.Body, op: g.Operand) !void {
+        const callee = self.ts.get(try g.operandType(self.ts, b.locals, b.projections, op));
+        if (callee == .fn_ptr and self.ts.get(callee.fn_ptr.sig).sig.flags.is_pure) {
+            // Each target is checked separately. An indirect edge may still close a cycle.
+            self.bits |= row.cycle;
+            return;
+        }
         if (op != .constant) return self.unknown();
         if (self.intrinsics.native(op.constant.ty)) |intrinsic| return switch (intrinsic) {
             .simple => |simple| switch (simple) {

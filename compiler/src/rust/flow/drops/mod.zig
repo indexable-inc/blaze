@@ -407,6 +407,8 @@ fn Pass(comptime Q: type) type {
             const found = try s.find(p, false);
             if (found.node == none) return;
             if (found.below) {
+                // A single flag cannot also track ordinary glue left by a partial move.
+                if (kind == .move and s.droppable(s.nodes.items[found.node].t)) return error.GapTeardownGlue;
                 // Initialization proved that a contextual value moved in part is owed nowhere.
                 const last = s.b.projection(p)[p.path.len - 1];
                 const held = last != .field or s.facts.linear.holds(last.field.ty);
@@ -597,7 +599,10 @@ fn Pass(comptime Q: type) type {
                 // The parts of a contextual value are owed on their own from here.
                 .fake_read => |x| if (x.cause == .destructure and s.phase != .collect and s.roots.len != 0) {
                     const found = try s.find(x.place, false);
-                    if (found.node != none and !found.below and s.nodes.items[found.node].whole) try s.turn(found.node, false, o);
+                    if (found.node != none and !found.below and s.nodes.items[found.node].whole) {
+                        if (s.droppable(s.nodes.items[found.node].t)) return error.GapTeardownGlue;
+                        try s.turn(found.node, false, o);
+                    }
                 },
                 .storage_live, .storage_dead, .set_discriminant, .ascribe, .mention => {},
             }

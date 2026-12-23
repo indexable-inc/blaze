@@ -200,6 +200,9 @@ pub const Parser = struct {
         };
         return tok;
     }
+    pub fn atPureFn(p: *const Parser) bool {
+        return p.word("pure") and p.peek(1) == .kw_fn;
+    }
     pub fn word(p: *const Parser, comptime s: []const u8) bool {
         return p.wordAt(0, s);
     }
@@ -400,5 +403,53 @@ test "rust.syntax a trait, an impl and an extern block refuse items of other kin
         const found = (try parse(a, &tokens, sample[1], 0)).tree.faults();
         try std.testing.expectEqual(@as(usize, if (bar == null) 0 else 1), found.len);
         if (bar) |i| try std.testing.expectEqual(i, tokens.starts.?.at(@backingInt(found[0].token)));
+    }
+}
+
+test "rust.syntax pure fn is contextual on free items and pointer types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = try a.create(symbols.Symbols);
+    try s.init(a);
+    defer s.deinit();
+    const lex = @import("source.zig").lex;
+    const input = try lex(a, s,
+        \\pub pure fn id<T>(x: T) -> T { x }
+        \\type Compute<T> = for<'a> pure fn(&'a T) -> &'a T;
+        \\fn pure() { pure fn local() {} let pure: pure fn() = local; pure(); }
+        \\type Alias = pure;
+    , .rust2024);
+    for ([_]bool{ false, true }) |full| {
+        const parsed = try run(a, &input, .file, 0, full);
+        const tree = &parsed.tree;
+        try std.testing.expectEqual(0, tree.faults().len);
+        const list = tree.list(tree.as(.root, .none).items);
+        try std.testing.expectEqual(4, list.len);
+        try std.testing.expect(tree.as(.item_fn, list[0]).flags.is_pure);
+        const ptr = tree.as(.ty_fn, tree.as(.item_type, list[1]).ty);
+        try std.testing.expect(ptr.flags.is_pure);
+        try std.testing.expectEqual(1, ptr.binder.len);
+        try std.testing.expect(!tree.as(.item_fn, list[2]).flags.is_pure);
+        try std.testing.expectEqual(t.Tag.ty_path, tree.tag(tree.as(.item_type, list[3]).ty));
+    }
+    const empty = try lex(a, s, "pure fn f() /{} {}", .blaze);
+    try std.testing.expectEqual(0, (try parseFull(a, &empty)).tree.faults().len);
+    for ([_][]const u8{
+        "impl S { pure fn f() {} }",
+        "trait T { pure fn f() {} }",
+        "extern { pure fn f(); }",
+        "pure fn f();",
+        "pure fn f(self) {}",
+        "pure fn f() /{io} {}",
+        "pure fn f() using a: A {}",
+        "pure unsafe fn f() {}",
+        "extern pure fn f() {}",
+        "type F = pure fn(...);",
+        "type F = pure unsafe fn();",
+    }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        const bad = try lex(a, s, src, .blaze);
+        try std.testing.expect((try parseFull(a, &bad)).tree.faults().len != 0);
     }
 }

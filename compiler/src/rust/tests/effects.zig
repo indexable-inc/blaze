@@ -22,6 +22,9 @@ test "rust.ext_effects instances and witnesses" {
         .{ "fn f()->i32 {g()} fn g()->i32 {f()} " ++ entry ++ "/ {diverge,unbounded} { f() }", null },
         .{ "unsafe extern \"C\" { fn leaf()->i32 / {positions}; } " ++ entry ++ "/ {} {unsafe(ffi) {leaf()}}", "Forbidden effect positions in main -> leaf" },
         .{ "unsafe extern \"C\" { fn leaf()->i32 / {suspend}; } " ++ entry ++ "/ {} {unsafe(ffi) {leaf()}}", "Forbidden effect suspend in main -> leaf" },
+        .{ "fn apply(f:pure fn()->i32)->i32 {f()} pure fn g()->i32 {3} #[blaze::nopanic] " ++ entry ++ "{ apply(g) }", null },
+        .{ "pure fn g()->i32 { let f: pure fn()->i32 = g; f() } " ++ entry ++ "{ g() }", "Forbidden effect diverge in g" },
+        .{ "unsafe extern \"C\" { fn leaf()->i32 / {io}; } pure fn g()->i32 { unsafe(ffi) {leaf()} } fn apply(f:pure fn()->i32)->i32 { f() } " ++ entry ++ "{ apply(g) }", "Forbidden effect io in g -> leaf" },
         .{ "fn apply(f:fn()->i32)->i32 {f()} fn g()->i32 {3} #[blaze::nopanic] " ++ entry ++ "{ apply(g) }", "Forbidden effect panic in main -> apply" },
     };
     for (cases) |case| {

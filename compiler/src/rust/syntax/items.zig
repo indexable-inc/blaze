@@ -39,6 +39,10 @@ pub fn items(p: *P, home: Home) E!L {
         const outer = try a.attrs(p, false);
         const at = p.pos;
         const one = try item(p, outer);
+        if (home != .module and p.tree.tag(one) == .item_fn and p.tree.as(.item_fn, one).flags.is_pure) {
+            p.pos = at;
+            return p.fail("only a free function can be declared `pure fn`");
+        }
         if (home.refuses(p.tree.tag(one))) |why| {
             p.pos = at;
             p.message = why;
@@ -65,7 +69,7 @@ pub fn starts(p: *P) bool {
         .kw_unsafe => p.peek(1) != .l_brace and (p.peek(1) != .l_paren or !grantedBlock(p)),
         .kw_macro_rules => p.peek(1) == .bang and @import("tokens.zig").isIdentLike(p.peek(2)),
         .kw_union => @import("tokens.zig").isIdentLike(p.peek(1)),
-        else => (p.word("final") and p.peek(1) == .kw_fn) or p.word("macro") or (p.word("safe") and (p.peek(1) == .kw_fn or p.peek(1) == .kw_static)) or (p.word("reuse") and @import("tokens.zig").isIdentLike(p.peek(1))),
+        else => p.atPureFn() or (p.word("final") and p.peek(1) == .kw_fn) or p.word("macro") or (p.word("safe") and (p.peek(1) == .kw_fn or p.peek(1) == .kw_static)) or (p.word("reuse") and @import("tokens.zig").isIdentLike(p.peek(1))),
     };
 }
 
@@ -91,6 +95,10 @@ pub fn item(p: *P, outer: L) E!I {
     const vis = try a.vis(p);
     var f: t.ItemFlags = .{};
     var ff: t.FnFlags = .{};
+    if (p.atPureFn()) {
+        ff.is_pure = true;
+        _ = p.bump();
+    }
     var abi: t.OptToken = .none;
     var restriction: I = .none;
     var hazards: ?hazard.Set = null;
@@ -161,6 +169,7 @@ pub fn item(p: *P, outer: L) E!I {
         // The where clause can precede or follow using, but cannot appear twice.
         const early_generics: ?I = if (p.tag() == .kw_where) try g.finish(p) else null;
         const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;
+        if (ff.is_pure and using != .none) return p.fail("a `pure fn` cannot take `using` parameters");
         if (using != .none and ff.variadic) return p.fail("a function takes either `...` or `using` parameters");
         if (using != .none) params = try types.usingParameters(p, params);
         const generics = early_generics orelse try g.finish(p);
@@ -168,6 +177,7 @@ pub fn item(p: *P, outer: L) E!I {
         if (p.tag() == .slash and p.tokens.editionAt(p.pos) == .blaze) {
             _ = p.bump();
             _ = try p.expect(.l_brace);
+            if (ff.is_pure and p.tag() != .r_brace) return p.fail("a `pure fn` must have an empty effect row");
             while (p.tag() != .r_brace) {
                 _ = try p.name();
                 if (!p.eat(.comma)) break;
@@ -175,6 +185,7 @@ pub fn item(p: *P, outer: L) E!I {
             _ = try p.expect(.r_brace);
         }
         const body_row = p.at();
+        if (ff.is_pure and p.tag() == .semi) return p.fail("a `pure fn` requires a body");
         const body: I = if (p.eat(.semi)) .none else if (p.full) try stmts.block(p, .plain, .none) else blk: {
             const start = p.at();
             if (p.tag() != .l_brace) return p.fail("expected function body");

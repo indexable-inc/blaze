@@ -112,7 +112,7 @@ fn primary(p: *P, plus: bool) E!t.Index {
     const binder = if (has_binder) try paths.binder(p) else t.List{};
     switch (p.tag()) {
         .kw_unsafe, .kw_extern, .kw_fn => return function(p, at, binder),
-        else => {},
+        else => if (p.atPureFn()) return function(p, at, binder),
     }
     const path = try paths.path(p, .ty);
     if (!has_binder and p.eat(.bang)) {
@@ -167,6 +167,10 @@ fn objectBounds(p: *P, plus: bool) E!t.List {
 
 fn function(p: *P, at: t.Token, binder: t.List) E!t.Index {
     var flags: t.FnFlags = .{};
+    if (p.atPureFn()) {
+        flags.is_pure = true;
+        _ = p.bump();
+    }
     flags.is_unsafe = p.eat(.kw_unsafe);
     flags.is_extern = p.eat(.kw_extern);
     const abi: t.OptToken = if (flags.is_extern and (p.tag() == .str_lit or p.tag() == .raw_str_lit)) p.opt(p.bump()) else .none;
@@ -184,6 +188,7 @@ pub fn parameters(p: *P, flags: *t.FnFlags, bare: bool) E!t.List {
         if (flags.variadic) return p.fail("variadic parameter must be last");
         const attrs = try @import("attrs.zig").attrs(p, false);
         if (first and !bare and isReceiver(p)) {
+            if (flags.is_pure) return p.fail("a `pure fn` cannot take a receiver");
             try p.push(try receiver(p, attrs));
         } else {
             try p.push(try parameter(p, attrs, flags, bare));
@@ -192,6 +197,7 @@ pub fn parameters(p: *P, flags: *t.FnFlags, bare: bool) E!t.List {
         if (!p.eat(.comma)) break;
     }
     _ = try p.expect(.r_paren);
+    if (flags.is_pure and flags.variadic) return p.fail("a `pure fn` cannot be variadic");
     return p.finish(mark);
 }
 

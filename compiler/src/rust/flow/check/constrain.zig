@@ -2921,7 +2921,14 @@ pub fn Constraints(comptime Q: type) type {
                         // The erased impl lookup could not compare the two brands.
                         if (w == .call and w.call.linked) {
                             const tr = s.q.lang(.drop_with) orelse return error.GapTeardownBrand;
-                            const args = try s.ts.list(&.{ .of(.ty, try s.place(v.place)), .of(.ty, try s.place(w.call.context)) });
+                            var cx = try s.place(w.call.context);
+                            if (w.call.by == .shared) {
+                                cx = try s.ts.make(.{ .ref = .{ .region = try s.fresh(), .ty = cx, .mutability = .not } });
+                            } else if (s.ts.tag(cx) == .adt) {
+                                const copy = s.q.lang(.copy) orelse return error.GapTeardownBrand;
+                                _ = try s.select(copy, try s.ts.list(&.{.of(.ty, cx)}), 0) orelse return error.GapTeardownBrand;
+                            }
+                            const args = try s.ts.list(&.{ .of(.ty, try s.place(v.place)), .of(.ty, cx) });
                             _ = try s.select(tr, args, 0) orelse return error.GapTeardownBrand;
                         }
                     },

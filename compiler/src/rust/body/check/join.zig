@@ -74,8 +74,8 @@ fn fits(c: anytype, e: E, from: T, to: T) !?Step {
         .fn_def, .fn_ptr, .closure => {
             if (y != .fn_ptr) return null;
             const actual = try pointer(c, from) orelse return null;
-            for ([_]T{ actual, try relaxed(c, actual) }) |t|
-                if (if (x == .closure) try eq(&c.table, t, to) else try relate.identical(&c.table, c.ts.get(t), y)) return .converts;
+            const t = try relaxed(c, actual, to);
+            if (if (x == .closure) try eq(&c.table, t, to) else try relate.identical(&c.table, c.ts.get(t), y)) return .converts;
             return null;
         },
         .adt => |r| {
@@ -125,7 +125,7 @@ fn proof(c: anytype, comptime item: @import("../../types/query.zig").LangItem, f
     return (try s.prove(try s.traitGoal(tr, try c.ts.list(&.{ .of(.ty, from), .of(.ty, to) })))).status;
 }
 
-/// Two different functions share a pointer type at once, an unsafe one if either is unsafe.
+/// Two functions share only the guarantees both make.
 fn functions(c: anytype, a: T, b: T) !?T {
     for ([_]T{ a, b }) |v| switch (c.ts.tag(v)) {
         .fn_def, .closure => {},
@@ -135,8 +135,8 @@ fn functions(c: anytype, a: T, b: T) !?T {
     const first = try pointer(c, a) orelse return null;
     const second = try pointer(c, b) orelse return null;
     if (try serves(c, first, second)) return first;
-    const wide = try relaxed(c, first);
-    return if (try serves(c, wide, try relaxed(c, second))) wide else null;
+    const wide = try relaxed(c, first, second);
+    return if (try serves(c, wide, try relaxed(c, second, first))) wide else null;
 }
 /// Whether two fn pointers are one type up to lifetimes. Flow asks whether the binders allow it.
 fn serves(c: anytype, a: T, b: T) !bool {
@@ -161,10 +161,12 @@ fn pointer(c: anytype, v: T) !?T {
     }
 }
 
-fn relaxed(c: anytype, v: T) !T {
+fn relaxed(c: anytype, v: T, other: T) !T {
     var f = c.ts.get(v).fn_ptr;
     var sig = c.ts.get(f.sig).sig;
-    sig.flags.is_unsafe = true;
+    const flags = ops.relax(sig.flags, c.ts.field(c.ts.field(other, .fn_ptr, .sig), .sig, .flags));
+    if (flags == sig.flags) return v;
+    sig.flags = flags;
     f.sig = try c.ts.make(.{ .sig = sig });
     return c.ts.make(.{ .fn_ptr = f });
 }

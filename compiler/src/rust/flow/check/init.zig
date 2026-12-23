@@ -484,12 +484,15 @@ const Analysis = struct {
                     .branded => return error.GapTeardownBrand,
                     .glue => return error.GapTeardownGlue,
                     .call => |c| {
+                        // A consumer can move an argument that owes only ordinary
+                        // glue into a local that owes both on another path.
+                        if (c.glue and self.plan.consumes) return error.GapTeardownGlue;
                         self.plan.reached[@backingInt(id)] = true;
                         if (self.divided(v.place) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
                         self.read(c.context);
                     },
                 } else {} else self.owe(owed);
-                const can_unwind = owed != null or ((v.with == null or v.with.? == .glue) and self.mayDrop(v.place));
+                const can_unwind = owed != null or ((v.with == null or v.with.?.ordinary()) and self.mayDrop(v.place));
                 // What a place behind a reference or an index loses, the assignment after it puts back.
                 if (self.part(v.place) != null) try self.consume(v.place);
                 if (can_unwind) try self.unwind(v.unwind);
