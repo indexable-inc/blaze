@@ -352,45 +352,13 @@ pub fn shifted(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
 
 const Pattern = @import("../../ir/opt/bit_count.zig");
 
-// After the highest one is smeared through the word, the complement
-// has exactly the leading zeros set. Every stage must use its own input twice.
-fn leading(p: Pattern, comptime Word: type, inverse: u32) ?u32 {
-    const ones = std.math.maxInt(Word);
-    var v = p.with(inverse, .bit_xor, ones) orelse return null;
-    var shift: u64 = @bitSizeOf(Word) / 2;
-    while (shift != 0) : (shift >>= 1) {
-        if (p.ops[v] != .bit_or) return null;
-        const a = p.l[v];
-        const b = p.r[v];
-        const x: u32, const base: u32 = if (p.with(b, .lsr, shift)) |s|
-            .{ a, s }
-        else if (p.with(a, .lsr, shift)) |s|
-            .{ b, s }
-        else
-            return null;
-        if (base != x) {
-            // `(base | c) >> shift == base >> shift` when `c >> shift == 0`.
-            if (p.ops[x] != .bit_or) return null;
-            const other = if (p.l[x] == base) p.r[x] else if (p.r[x] == base) p.l[x] else return null;
-            if (p.ops[other] != .const_u64 or (p.f.constValueAt(other) >> @intCast(shift)) != 0) return null;
-        }
-        v = x;
-    }
-    // Without the input mask, upper bits can enter the low word during smearing.
-    return if (Word == u32) p.with(v, .bit_and, ones) else v;
-}
-fn count(p: Pattern, i: u32, comptime Word: type) ?Unary {
-    const ones = std.math.maxInt(Word);
-    const x = p.source(i, Word) orelse return null;
-    if (leading(p, Word, x)) |source| return .{ .kind = if (Word == u32) .clz32 else .clz, .src = source };
-    if (p.ops[x] == .bit_and) {
-        for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, diff| {
-            const v = p.with(inv, .bit_xor, ones) orelse continue;
-            const dec = p.narrow(Word, diff) orelse continue;
-            if (p.with(dec, .sub, 1) == v or p.with(dec, .add, ones) == v) return .{ .kind = if (Word == u32) .ctz32 else .ctz, .src = p.with(v, .bit_and, ones) orelse v };
-        }
-    }
-    return .{ .kind = if (Word == u32) .cnt32 else .cnt, .src = p.with(x, .bit_and, ones) orelse x };
+fn count(p: Pattern, i: u32) ?Unary {
+    const c = p.count(i) orelse return null;
+    return .{ .src = c.src, .kind = switch (c.kind) {
+        .ones => if (c.wide) .cnt else .cnt32,
+        .leading => if (c.wide) .clz else .clz32,
+        .trailing => if (c.wide) .ctz else .ctz32,
+    } };
 }
 fn absolute(p: Pattern, i: u32) ?Unary {
     const cmp = p.l[i];
@@ -501,11 +469,10 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
         const match = switch (op) {
             .bit_and => rotateWord(p, i) orelse (if (p.reverseBits(i, u32)) |src| Unary{ .kind = .rbit32, .src = src } else null),
             .bit_or => reverse(p, i) orelse rotateWord(p, i),
-            .lsr => count(p, i, u64) orelse count(p, i, u32),
+            .lsr => count(p, i),
             .select => if (cssc) absolute(p, i) else null,
             else => null,
         } orelse continue;
-        if (!cssc and match.kind != .clz and match.kind != .clz32 and match.kind != .ror32 and match.kind != .rbit and match.kind != .rbit32) continue;
         if (kinds.len == 0) {
             kinds = try scratch.alloc(emit.Scalar, f.insts.len);
             @memset(kinds, .ordinary);
@@ -515,25 +482,6 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
         lowered.*.?.insts.set(i, .{ .op = .copy, .ty = f.insts.items(.ty)[i], .lhs = match.src });
     }
     return kinds;
-}
-
-// Keep shared intermediates and leave last-use fusion proofs intact.
-pub fn prune(scratch: Allocator, f: *const Function, kinds: []emit.Scalar, uses: []const u32) !void {
-    if (kinds.len == 0) return;
-    const counts = try scratch.dupe(u32, uses);
-    var i = counts.len;
-    while (i > 0) {
-        i -= 1;
-        if (counts[i] != 0) continue;
-        switch (f.insts.items(.op)[i]) {
-            .add, .sub, .bit_xor, .bit_and, .bit_or, .mul, .lsr, .shl, .cmp_lt, .cmp_le => {
-                counts[f.insts.items(.lhs)[i]] -= 1;
-                counts[f.insts.items(.rhs)[i]] -= 1;
-                kinds[i] = .dead;
-            },
-            else => {},
-        }
-    }
 }
 
 fn extremum(a: Allocator, code: *std.ArrayListUnmanaged(u32), f: *const Function, locs: []const Loc, i: u32, cmp: u32) !bool {

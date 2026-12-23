@@ -401,17 +401,17 @@ test "AArch64 word counts require a truncated product and bounded smear" {
             var count: usize = 0;
             for (image.words.items[0..image.code_words]) |word| {
                 const op = word & 0xffff_fc00;
-                if (op == enc.cntW(0, 0) or op == enc.ctzW(0, 0) or op == enc.clzW(0, 0)) {
+                if (op == enc.cntW(0, 0) or op == enc.ctzW(0, 0) or op == enc.clzW(0, 0) or word == 0x0e205800) {
                     count += 1;
                     try std.testing.expectEqual(switch (case) {
-                        .pop, .high_smear => enc.cntW(0, 0),
+                        .pop, .high_smear => if (cssc) enc.cntW(0, 0) else 0x0e205800,
                         .leading => enc.clzW(0, 0),
-                        .trailing => enc.ctzW(0, 0),
+                        .trailing => if (cssc) enc.ctzW(0, 0) else enc.clzW(0, 0),
                         .full_product => return error.UnexpectedWordCount,
                     }, op);
                 }
             }
-            try std.testing.expectEqual(@as(usize, @intFromBool(case == .leading or (cssc and case != .full_product))), count);
+            try std.testing.expectEqual(@as(usize, @intFromBool(case != .full_product)), count);
             if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin() or (cssc and !aarch64.CpuFeatures.native().cssc)) continue;
             for ([_]u64{ 0, 1, 0x8000_0000, 0x12345678_00000010, 1 << 32, std.math.maxInt(u64) }) |value| {
                 const x: u32 = @truncate(value);

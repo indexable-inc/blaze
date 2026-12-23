@@ -13,9 +13,12 @@ const items = @import("programs.zig").items ++
 
 /// The code of `probe` as the front end writes it. It is the first function that `main` calls.
 fn probe(a: std.mem.Allocator, source: []const u8) !*const ssa.Function {
+    return probeIn(a, .rust2024, source);
+}
+fn probeIn(a: std.mem.Allocator, edition: @import("../ids.zig").Edition, source: []const u8) !*const ssa.Function {
     const product = try a.create(mono.Product);
     product.* = .{};
-    try @import("../compile.zig").single(a, try std.mem.concat(a, u8, &.{ items, source }), null, product);
+    try @import("../compile.zig").singleEdition(a, try std.mem.concat(a, u8, &.{ items, source }), null, product, edition);
     return &product.module.functions.items[1];
 }
 
@@ -37,4 +40,36 @@ test "rust.code facts a match over every variant tests one variant less" {
     // Without `_` the type would have other values. With it, every value that is written has its test.
     const open = try probe(a, "fn probe(x:i32)->i32{match x{1=>1,2=>2,_=>3}}" ++ main ++ "probe(1)+probe(2)+probe(9)}");
     try t.expectEqual(2, count(open, .branch));
+}
+
+/// The ways that the front end proved are never taken.
+fn proofs(f: *const ssa.Function) usize {
+    var n: usize = 0;
+    for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| n += @intFromBool(op == .trap and aux == ssa.proved_away);
+    return n;
+}
+
+test "rust.code facts only a proved condition on a result reaches the optimizer" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const caller = "#[lang=\"panic\"] fn failed(_:&'static str)->!{loop{}} fn probe(x:u64,y:u64)->u64{low(x,y)} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{probe(37,5) as i32}";
+    for ([_]struct { []const u8, usize }{
+        .{ "#[blaze::ensures(|out| *out < 16)] fn low(x:u64,y:u64)->u64{x&15}", 1 },
+        .{ "#[blaze::ensures(|out| *out <= y)] fn low(x:u64,y:u64)->u64{if x<y {x} else {y}}", 1 },
+        // Nobody says it, it is not so, or it was only tried.
+        .{ "fn low(x:u64,y:u64)->u64{x&15}", 0 },
+        .{ "#[blaze::ensures(|out| *out < 16)] fn low(x:u64,y:u64)->u64{x&31}", 0 },
+        .{ "#[blaze::ensures(|out| *out < 2)] fn low(x:u64,y:u64)->u64{let z=x&255;(z*z)&3}", 0 },
+        // The parameter no longer holds what the caller passed.
+        .{ "#[blaze::ensures(|out| *out <= y)] fn low(x:u64,mut y:u64)->u64{y=x;x}", 0 },
+        // The callee checks this one itself, whoever calls.
+        .{ "#[blaze::requires(x < 99)] fn low(x:u64,y:u64)->u64{x}", 0 },
+    }) |row| {
+        const f = try probeIn(a, .blaze, try std.mem.concat(a, u8, &.{ caller, row[0] }));
+        t.expectEqual(row[1], proofs(f)) catch |err| {
+            std.debug.print("{s}\n", .{row[0]});
+            return err;
+        };
+    }
 }
