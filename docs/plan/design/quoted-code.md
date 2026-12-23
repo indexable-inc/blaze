@@ -7,7 +7,7 @@ summary: "How a library reads a quoted closure and writes a replacement expressi
 Read the typed closure, choose which operations to move, then return a program that the compiler checks.
 See the [row planner](../../../packages/rows/src/plan.rs) for a filter split across stages.
 
-## 3. `blaze_code_of`
+## `blaze_code_of`
 
 ```rust
 #[rustc_intrinsic]
