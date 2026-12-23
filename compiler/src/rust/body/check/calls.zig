@@ -1225,7 +1225,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     }
     if (miss.private) return c.fault(e, .private_item, initial, .err);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
-        const crate = c.q.db.crates[c.b.owner.crate];
+        const crate = c.q.fact(c.b.owner, .body);
         if (comptime @hasDecl(@TypeOf(crate.*), "foundTraits")) {
             if (crate.options.edition == .blaze2027) {
                 if (try findTraitMethod(c, &s, e, x.name, &chain, crate)) |found| {

@@ -812,10 +812,10 @@ pub const Queue = struct {
             self.out.constant = d;
         };
         if (depth >= 128) return error.ConstantDepth;
-        const section = self.q.db.crates[d.crate].metadata.items[d.index].link_section;
-        if (section) |s| {
+        const source = self.q.fact(d, .shell);
+        if (source.metadata.items[d.index].link_section) |s| {
             if (thread) return error.GapLinkSection;
-            try sections.check(self.q.db.crates[d.crate], self.q.text(s));
+            try sections.check(source, self.q.text(s));
         }
         const body = &(try self.graph(try .closed(self, d, T.no_args))).body;
         const t = try self.represent(body.head.locals[0].ty, T.no_args);
@@ -1218,7 +1218,7 @@ pub const Queue = struct {
             .faults => |fs| {
                 const f = fs[0];
                 self.out.fault = if (f.left.len == 0) @tagName(f.code) else try std.mem.concat(self.a, u8, &.{ @tagName(f.code), " ", f.left });
-                if (f.member) self.out.member = q.db.crates[d.crate].symbols.get(f.name);
+                if (f.member) self.out.member = q.text(f.name);
                 return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
             },
             .refused => |r| {
@@ -1298,7 +1298,7 @@ pub const Queue = struct {
         const checks = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
         const output = try self.normalized(try graphs.declared(self.ts, q, d), key.args);
         var children: std.ArrayList(Body) = .empty;
-        const result = flows.family(self.scratch, self.ts, q, if (part == .instance) &self.solve_cache else &self.proof_cache, h, t, output, q.db.crates[d.crate].options.edition, checks, &children, part) catch |err| return self.refused(.flow, err);
+        const result = flows.family(self.scratch, self.ts, q, if (part == .instance) &self.solve_cache else &self.proof_cache, h, t, output, q.db.crates.inReuseKey()[d.crate].options.edition, checks, &children, part) catch |err| return self.refused(.flow, err);
         return switch (result) {
             .fault => |f| .{ .fault = f },
             .body => |b| .{ .family = try graphs.keep(self.a, .stays, self.scratch, self.ts, q, b, children.items) },
@@ -1327,7 +1327,7 @@ pub const Queue = struct {
             self.out.step = step;
             if (same) high = most else low = most + 1;
         }
-        self.out.member = self.q.db.crates[key.def.crate].symbols.get((try self.unrolled(&checked.h, &typed, base, low)).last);
+        self.out.member = self.q.text((try self.unrolled(&checked.h, &typed, base, low)).last);
         return self.flowFault(key.def, fault);
     }
 
@@ -1519,8 +1519,9 @@ pub const Queue = struct {
         if (how.external == null and how.machine == null and how.bounds == null and how.shim == null and how.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
-            if (self.q.db.crates[f.def.crate].metadata.items[f.def.index].link_section) |s| {
-                if (!try sections.plainCode(self.q.db.crates[f.def.crate], self.q.text(s))) return error.GapLinkSection;
+            const source = self.q.fact(f.def, .shell);
+            if (source.metadata.items[f.def.index].link_section) |s| {
+                if (!try sections.plainCode(source, self.q.text(s))) return error.GapLinkSection;
             }
             if ((try self.dispatch.marksOf(self, f.def)).naked) {
                 if (self.asks != null) self.outside = true;
@@ -1823,7 +1824,7 @@ pub const Queue = struct {
 
     /// Reads the `global_asm!` blocks of every crate. In a lane a block that fails defines nothing.
     pub fn assemblies(self: *Queue, coverage: ?*Coverage, lane: bool) !void {
-        for (self.q.db.crates) |crate| if (self.holds(crate)) for (crate.rows.items(.kind), 0..) |kind, i| {
+        for (self.q.db.crates.unkept) |crate| if (self.holds(crate)) for (crate.rows.items(.kind), 0..) |kind, i| {
             if (kind != .global_asm) continue;
             const d = try Def.init(crate.options.id, @intCast(i));
             self.q.why = null;
@@ -2186,7 +2187,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     queue.attach();
     queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;
-    queue.shared = try record.Source.all(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare, .obligations = db.obligations }, db.types.global.own > 1 and try queue.type_names.clash(a, a, db.crates));
+    queue.shared = try record.Source.all(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare, .obligations = db.obligations }, db.types.global.own > 1 and try queue.type_names.clash(a, a, db.crates.inReuseKey()));
     defer for (&queue.shared) |*s| if (s.*) |*source| source.close();
     try queue.assemblies(if (measurement) |m| m.coverage else null, false);
     if (measurement) |m| if (m.from == .crate) {

@@ -87,7 +87,7 @@ const Request = struct {
             if (r.rows) |rows| {
                 const signature = if (rec.effects == null) rec.source orelse rec.rust else rec.rust;
                 const message = if (rec.traits) |traits| try std.fmt.allocPrint(a, "{s}\ntraits {s}", .{ signature, traits }) else signature;
-                try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = message });
+                try rows.add(.{ .crate = q.db.crates.unkept[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = message });
             }
         }
         if (r.rows != null) return 0;

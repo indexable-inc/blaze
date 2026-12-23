@@ -251,7 +251,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
             if (!db.indexed) continue;
         }
         r.enter(.code);
-        const root = db.crates[i];
+        const root = db.crates.unkept[i];
         var arena: @import("../fast/arena.zig") = .init(scratch);
         defer arena.deinit();
         const a = arena.allocator();
