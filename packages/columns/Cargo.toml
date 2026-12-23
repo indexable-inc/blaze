@@ -14,6 +14,7 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+blaze-format-core.workspace = true
 # Every buffer, in the allocator the caller names.
 blaze-own.workspace = true
 # Integer conversions that say what they do, in place of `as`.

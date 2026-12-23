@@ -617,6 +617,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-collection-check",
  "blaze-deflate",
+ "blaze-format-core",
  "blaze-hash",
  "blaze-int",
  "blaze-leb128",
