@@ -30,12 +30,15 @@ const Run = struct {
     }
     /// A build keeps the graphs and a check does not, and each starts from what the other left.
     fn deep(a: A, source: S, before: ?[]align(16) const u8, depth: check.Depth) !Run {
+        return inEdition(a, source, before, depth, .rust2024);
+    }
+    fn inEdition(a: A, source: S, before: ?[]align(16) const u8, depth: check.Depth, edition: @import("../ids.zig").Edition) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
         text = source;
         var s: Session = try .init(mem, &.{});
-        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = edition });
         var db = try s.queries(1);
         var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{} };
         const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past, depth, null);
