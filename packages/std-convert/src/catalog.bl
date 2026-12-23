@@ -930,7 +930,7 @@ impl EffectKind {
             Self::ReadClock | Self::ReadWallClock | Self::Sleep => "clock: &blaze_clock::Clock",
             Self::NetConnect | Self::NetListen | Self::NetRead | Self::NetWrite => "net: &blaze_entry::net::Net",
             Self::HttpGet | Self::HttpPost => "http: &blaze_entry::requests::Http",
-            Self::RunProcess => "procs: &blaze_entry::procs::Procs",
+            Self::RunProcess => "procs: &blaze_process::Procs",
             Self::SpawnThread => "scope: &mut blaze_runtime::task::Scope",
             Self::WriteOut => "out: &mut blaze_output::out::Out",
             Self::WriteErr => "err: &mut blaze_output::out::Out",

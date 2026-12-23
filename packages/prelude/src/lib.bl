@@ -117,13 +117,13 @@ pub mod blaze_2026_11 {
     pub use blaze_code::Code;
     pub use blaze_input::In;
     pub use blaze_opener::Opener;
+    pub use blaze_process::host::Host;
     pub use blaze_power::Power;
     pub use blaze_streams::Streams;
     pub use blaze_entry::{
         automation::Automation,
         device::{Bluetooth, Camera, Clipboard, Location, Notify, Screen, Serial, Usb},
         grant::Spec,
-        host::Host,
         net::Net,
         user::User,
         window::Window,
