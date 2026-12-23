@@ -12,6 +12,7 @@ const Report = extern struct { ptr: [*]u8, capacity: usize, len: usize };
 const Cell = *const fn ([*]const [*]u8, *Report) callconv(.c) u32;
 const Shared = struct {
     floor: u64,
+    streaming: bool,
     streams: [2][wire.max_output]u8,
     counts: [2]usize,
     shown: [wire.max_output]u8,
@@ -34,8 +35,8 @@ const Shared = struct {
     fn captured(s: *const Shared, status: Status) wire.Reply {
         return .{
             .status = status,
-            .output = s.streams[0][0..s.counts[0]],
-            .stderr = s.streams[1][0..s.counts[1]],
+            .output = if (s.streaming) "" else s.streams[0][0..s.counts[0]],
+            .stderr = if (s.streaming) "" else s.streams[1][0..s.counts[1]],
             .code = s.code,
             .shown = if (status == .ok or status == .panic_cell) s.shown[0..s.len] else "",
         };
@@ -148,7 +149,7 @@ fn reply(result: wire.Reply) !void {
 fn serve() !void {
     while (try frame.receive(0)) {
         const op = try frame.tag(wire.Op);
-        if (op != .run and op != .trial) try frame.finish();
+        if (op != .run and op != .trial and op != .watch) try frame.finish();
         switch (op) {
             .state => try reply(.{ .status = .ok }),
             .quit => return reply(.{ .status = .ok }),
@@ -159,7 +160,7 @@ fn serve() !void {
             // A cancellation may cross a failed trial's final reply.
             .cancel => continue,
             .commit => return error.HostFrame,
-            .run, .trial => {
+            .run, .trial, .watch => {
                 const path = try frame.string();
                 var new: [wire.max_slots]wire.Slot = undefined;
                 const added = try frame.slots(&new);
@@ -169,7 +170,8 @@ fn serve() !void {
                 var name: [4096]u8 = undefined;
                 @memcpy(name[0..path.len], path);
                 name[path.len] = 0;
-                try trial(name[0..path.len :0], added, cap, op == .trial);
+                shared.streaming = op == .watch;
+                try trial(name[0..path.len :0], added, cap, op != .run);
             },
         }
     }
@@ -301,7 +303,13 @@ fn capture(pid: c_int, out: c_int, stderr: c_int, cap: wire.Limits, guarded: boo
                 return error.HostPipe;
             }
             if (got == 0) fd.fd = -1;
-            if (!shared.append(stream, buf[0..@intCast(got)], cap.output)) return .output_limit;
+            const chunk = buf[0..@intCast(got)];
+            if (shared.streaming) {
+                const bytes = chunk[0..@min(chunk.len, cap.output - shared.count())];
+                if (bytes.len != 0) try frame.reply(if (stream == 0) .{ .status = .piece, .output = bytes } else .{ .status = .piece, .stderr = bytes });
+                shared.counts[stream] += bytes.len;
+                if (bytes.len != chunk.len) return .output_limit;
+            } else if (!shared.append(stream, chunk, cap.output)) return .output_limit;
         }
         if (try limits.over(pid, cap.memory)) return .memory;
     }

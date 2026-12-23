@@ -64,6 +64,7 @@ pub const Batch = struct {
         try b.output(.Out, r.output);
         try b.output(.Err, r.stderr);
         const payload = if (r.shown.len == 0) "" else try @import("effects.zig").decode(b.a, try b.a.dupe(u8, r.shown), &b.parts);
+        if (r.exit_status) |status| try b.add(.{ .Problem = .{ .code = "ProcessExit", .message = try std.fmt.allocPrint(b.a, "exit status {d}", .{status}), .at = place(b.id, "", 0, 0) } });
         b.ending = switch (r.status) {
             .ok => .Done,
             .panic_cell => if (probe and r.code == 3) .Done else if (r.code == 2) .{ .Failed = .{ .ty = "blaze_rows::Error", .message = payload } } else .{ .Panicked = .{ .message = payload } },
@@ -72,7 +73,7 @@ pub const Batch = struct {
             .cancelled => .{ .Stopped = .{ .limit = .Asked } },
             .output_limit => .{ .Stopped = .{ .limit = .Output } },
             .crash => .{ .Crashed = .{ .signal = r.signal } },
-            .prepared, .empty, .module, .slots, .threads, .system, .broken_frame => .{ .Failed = .{ .ty = "Host", .message = @tagName(r.status) } },
+            .piece, .prepared, .empty, .module, .slots, .threads, .system, .broken_frame => .{ .Failed = .{ .ty = "Host", .message = @tagName(r.status) } },
         };
         if (b.ending == .Done and payload.len != 0) try b.value(ty, try e.sample(b.a, payload));
     }

@@ -32,7 +32,7 @@ pub fn run(a: A, io: Io, args: []const S) !u8 {
         .behaviors = flags.behaviors,
     } };
     defer server.pipe.deinit();
-    server.pipe.started = Server.started;
+    server.pipe.publish = Server.sendEvent;
     server.pipe.context = &server;
     if (flags.session) |name| {
         if (name.len == 0 or name.len > 64) return error.InvalidSessionName;
@@ -94,7 +94,7 @@ const Server = struct {
     control: c_int = -1,
     failure: ?anyerror = null,
 
-    fn started(raw: *anyopaque, event: events.Event) !void {
+    fn sendEvent(raw: *anyopaque, event: events.Event) !void {
         const s: *Server = @ptrCast(@alignCast(raw));
         try s.send(event);
     }
