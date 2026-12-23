@@ -8,6 +8,7 @@ const Session = @import("session.zig").Session;
 const ty = @import("types/ty.zig");
 const body = @import("body/mod.zig");
 const flow = @import("flow/mod.zig");
+const check = @import("check.zig");
 const data = @import("items/data.zig");
 const tree = @import("syntax/tree.zig");
 const S = []const u8;
@@ -196,7 +197,7 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
 }
 
 /// Recorded from the pinned compiler. The list depends only on the
-/// architecture, and verify.sh compares both files with that compiler.
+/// architecture, and `dev host` compares both files with that compiler.
 fn targetFeatures(triple: S) !S {
     const arch = triple[0 .. std.mem.findScalar(u8, triple, '-') orelse return error.UnsupportedProbeTarget];
     if (eql(arch, "aarch64")) return @embedFile("host/target_features/aarch64.txt");
@@ -422,7 +423,7 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
         // Its items are judged one by one.
         .foreign_mod, .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => return,
     };
-    if (!@import("check.zig").hasBody(root, d, kind)) {
+    if (!check.hasBody(root, d, kind)) {
         const parent = q.parent(d) orelse return error.MissingBody;
         // Anywhere else rustc wants a body.
         if (q.kind(parent) != .trait and q.kind(parent) != .foreign_mod) return error.MissingBody;
@@ -450,10 +451,11 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
     try features(mem, types, q, root, &checked.h, &checked.t, verdict);
     if (assembled) |triple| try assembly(mem, q, root, &checked.h, triple, verdict);
     const erased = try @import("types/mod.zig").fold.erase(types, output);
-    switch (try flow.runWithItems(mem, types, q, cache, &checked.h, &checked.t, erased, edition, true)) {
-        .body => {},
-        .fault => |fault| try verdict.note(@backingInt(fault.code) < 9000, @tagName(fault.code), d, fault.origin.place, @backingInt(fault.origin.token)),
-    }
+    const fault = if (try check.evaluated(q, d)) try check.graphed(q, d) else switch (try flow.runWithItems(mem, types, q, cache, &checked.h, &checked.t, erased, edition, true)) {
+        .body => null,
+        .fault => |f| f,
+    };
+    if (fault) |f| try verdict.note(@backingInt(f.code) < 9000, @tagName(f.code), d, f.origin.place, @backingInt(f.origin.token));
 }
 
 /// Whether the assembler of the target takes each `asm!` of a body. What ours refuses is an error only if rustc says so
@@ -489,7 +491,7 @@ fn refusal(mem: A, root: *const names.Crate, x: *const body.hir.Asm, triple: S) 
     return null;
 }
 
-/// Whether rustc refused the name of this instruction of another processor. host/foreign_instructions.py recorded it.
+/// Whether rustc refused the name of this instruction of another processor. `dev foreign` recorded it.
 fn foreign(triple: S, name: S) !bool {
     const list = if (std.mem.startsWith(u8, triple, "x86_64-"))
         @embedFile("host/foreign_instructions/x86_64.txt")

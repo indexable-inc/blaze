@@ -29,6 +29,8 @@ pub const Family = struct {
     body: Stored,
     /// The closures inside, in the same parameters.
     children: []const Stored,
+    /// The body of a constant or static, and it surely has a value: see `sure.zig`.
+    sure: bool = false,
 
     /// `Stored` in a file. The columns lie at `at` after the front, and then the bytes of the questions.
     const Part = struct { head: g.Head, lens: Lens, at: u32, len: u32, asks: ?Asks };
@@ -38,7 +40,7 @@ pub const Family = struct {
     const Lens = struct { locals: u32, projections: u32, operands: u32, statements: u32, blocks: u32, targets: u32 };
     /// The promoted constants of a body are one list, which each of them holds too.
     const Whole = struct { body: Part, promoted: []const Part };
-    const Front = struct { body: Whole, children: []const Whole };
+    const Front = struct { body: Whole, children: []const Whole, sure: bool };
     /// What the bytes in a file or an image hold.
     pub const squeezed = [_]type{ Front, Stored.Columns };
 
@@ -48,7 +50,7 @@ pub const Family = struct {
         const body = try whole(scratch, &rest, &f.body);
         for (f.children, children) |*child, *to| to.* = try whole(scratch, &rest, child);
         var front = w.bytes(scratch);
-        try front.one(Front, &.{ .body = body, .children = children });
+        try front.one(Front, &.{ .body = body, .children = children, .sure = f.sure });
         try w.row(item, topic(in_const), &.{ front.bytes.items, rest.bytes.items });
     }
 
@@ -92,7 +94,7 @@ pub const Family = struct {
         const front = try r.one(a, Front, found.front);
         const children = try a.alloc(Stored, front.children.len);
         for (front.children, children) |*child, *to| to.* = try placedWhole(r, a, child, found.rest);
-        const out: Family = .{ .body = try placedWhole(r, a, &front.body, found.rest), .children = children };
+        const out: Family = .{ .body = try placedWhole(r, a, &front.body, found.rest), .children = children, .sure = front.sure };
         if (squeeze.marked) try out.prove(r.ts.allocator());
         return out;
     }
@@ -238,7 +240,7 @@ pub const Stored = struct {
 
     /// The job of the one instance is done, whoever made that instance and however often.
     pub fn leave(s: *const Stored, passing: anytype) void {
-        if (s.passed and passing.?.last()) s.free(passing.?.a);
+        if (s.passed and passing.?.last()) s.free(passing.?.until.readers.a);
     }
 
     fn free(s: *const Stored, a: A) void {
@@ -277,7 +279,7 @@ pub fn keeps(q: *Worker, d: Def) query.Error!query.Keeps {
 
 /// Computes the answer of the topics `graph` and `graphInConst`.
 pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
-    if (q.reads == null) if (q.db.recordOf(d)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
+    if (q.reads == null) if (q.db.recordOf(d, .graph)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
         const out = try q.a.create(Graph);
         out.* = .{ .family = found };
         return .{ .kind = .graph, .body = out, .final = true, .mapped = true };
@@ -327,10 +329,14 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     var children: std.ArrayList(g.Body) = .empty;
     return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates[d.crate].options.edition, checks, &children, .whole)) {
         .fault => |f| .{ .fault = f },
-        .body => |b| .{ .family = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
-            .file => .{ .settles = p.a },
-            .readers => if (!in_const and try once(q, d)) .{ .once = p.a } else .stays,
-        } else .stays, a, .{ .global = ts.global }, q, b, children.items) },
+        .body => |b| family: {
+            var out = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
+                .file => .{ .settles = p.of(d) },
+                .readers => if (!in_const and try once(q, d)) .{ .once = p.of(d) } else .stays,
+            } else .stays, a, .{ .global = ts.global }, q, b, children.items);
+            out.sure = (q.kind(d) == .const_ or q.kind(d) == .static) and @import("sure.zig").sure(q, &b);
+            break :family .{ .family = out };
+        },
     };
 }
 

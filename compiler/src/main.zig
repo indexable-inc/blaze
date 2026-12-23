@@ -64,6 +64,13 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         const o = checkOptions(args) orelse return diagnose("usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
         return commands.check(io, o.of, if (o.fresh) .fresh else .kept, stderr);
     }
+    if (eq(cmd, "world")) {
+        const graphs = args.len != 0 and eq(args[0], "--graphs");
+        const of = args[@intFromBool(graphs)..];
+        const named = of.len == 3 and eq(of[1], "--bin");
+        if (of.len == 0 or !(of.len == 1 or named) or std.mem.startsWith(u8, of[0], "-")) return diagnose("usage: blaze world [--graphs] DIR [--bin NAME]", .{});
+        return commands.world(io, of[0], if (named) of[2] else null, graphs, stdout, stderr);
+    }
     if (eq(cmd, "build")) {
         const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]", .{});
         return commands.build(io, o, stderr);

@@ -84,7 +84,7 @@ fn buildBlaze(b: *std.Build) void {
         user_step.dependOn(&beside.step);
         // A changed bridge needs a new library but no script again, so a score brings its own.
         score_step.dependOn(&beside.step);
-        // Loaded into each script, so it holds nothing but its own four functions.
+        // Loaded into each script, so it holds nothing but its own few functions.
         const parents = b.addLibrary(.{ .name = "blaze-host-parents", .linkage = .dynamic, .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true }) });
         parents.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/parents.c") });
         const loaded = b.addInstallArtifact(parents, .{ .dest_dir = .{ .override = .bin } });
@@ -217,6 +217,12 @@ fn devTool(b: *std.Build, target: std.Build.ResolvedTarget, users: []const *std.
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
     const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
     tests.step.dependOn(&b.addExecutable(.{ .name = "dev", .root_module = there }).step);
+    const rules = b.addRunArtifact(exe);
+    rules.addPrefixedDirectoryArg("--root=", b.path(".."));
+    rules.addArg("rules");
+    // It reads the whole checkout.
+    rules.has_side_effects = true;
+    tests.step.dependOn(&rules.step);
     return &tests.step;
 }
 

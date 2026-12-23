@@ -199,7 +199,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         try c.adjust(e, .{ .closure_fn = .{ .is_unsafe = target.flags.is_unsafe } }, b);
         return b;
     }
-    if (x == .fn_def and y == .fn_ptr) {
+    if (x == .fn_def and y == .fn_ptr and calls.addressed(c.q, x.fn_def.def)) {
         const reified = try calls.pointer(c, x.fn_def.def, x.fn_def.args);
         try c.adjust(e, .reify_fn, reified);
         return coerce(c, e, reified, b);
@@ -484,7 +484,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .use_temp => |child| return c.part(child, expected, try c.demand(expected)),
         .assign_pat => return error.DestructuringAssignment,
         .const_block => |d| return c.anonymous(d, try c.demand(expected)),
-        .become_ => return error.TailCall,
+        .become_ => return if (c.inFunction()) error.TailCall else c.fault(e, .return_outside_function, .err, .err),
         .pin_mut => |child| {
             const d = c.q.lang(.pin) orelse return error.MissingPin;
             if ((try c.q.generics(d)).count() != 1) return error.PinParameters;
@@ -621,7 +621,7 @@ pub fn knownThin(c: anytype, t: T) !bool {
         .yes => true,
         .no => false,
         .ambiguous => error.UnknownPointerMetadata,
-        .overflow => error.ObligationOverflow,
+        .overflow => c.endless(.endless_goal, t),
     };
 }
 
@@ -700,6 +700,7 @@ pub fn validate(c: anytype) !void {
                     const left = c.ts.get(a);
                     const right = c.ts.get(b);
                     if (left == .fn_def and (integer(to) or right == .ptr)) {
+                        if (!calls.addressed(c.q, left.fn_def.def)) return c.fault(e, .invalid_cast, a, b);
                         if (right == .ptr and !try knownThin(c, right.ptr.ty)) return c.fault(e, .invalid_cast, a, b);
                         try c.adjust(x.value, .reify_fn, try calls.pointer(c, left.fn_def.def, left.fn_def.args));
                         continue;

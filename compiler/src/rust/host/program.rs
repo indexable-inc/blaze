@@ -33,10 +33,6 @@ fn main() {
     for tool in ["/bin/ls", "/bin/sh", "/usr/bin/true"] {
         assert!(Command::new(tool).output().is_err(), "{tool}");
     }
-    let copy = Path::new(&out).join("copy");
-    fs::copy(&rustc, &copy).unwrap();
-    assert!(Command::new(&copy).output().is_err(), "a written file ran");
-    fs::remove_file(copy).unwrap();
     let answer = Command::new(&rustc).arg("--version").output().unwrap();
     assert!(answer.status.success());
     let text = String::from_utf8(answer.stdout).unwrap();

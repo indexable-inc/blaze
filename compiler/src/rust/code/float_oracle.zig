@@ -1,4 +1,4 @@
-//! Called by c_oracle.py. Every argument has different bits even if its
+//! Called by `dev c-oracle`. Every argument has different bits even if its
 //! type repeats. C hashes the object representations without FP arithmetic.
 const std = @import("std");
 const g = @import("../flow/graph.zig");

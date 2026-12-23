@@ -1,4 +1,4 @@
-// Probe sources that probes.py gives to our compiler and to rustc.
+// Probe sources that `zig build ladder -- --probes` gives to our compiler and to rustc.
 //# assoc
 pub fn f(x: Vec<u8>) { let _ = std::boxed::Box::<u8>::try_new(1); }
 //# bound

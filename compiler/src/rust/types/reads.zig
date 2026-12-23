@@ -7,6 +7,7 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const Def = @import("../ids.zig").Def;
+const IdMap = @import("../map.zig").Map;
 
 pub const Kind = enum(u2) {
     /// Of this lane: what one answer in a cache was made from.
@@ -51,11 +52,12 @@ pub const Reads = struct {
     steps: std.ArrayList(Step) = .empty,
     units: std.ArrayList(Unit) = .empty,
     buckets: std.array_hash_map.Auto(Bucket, void) = .empty,
-    /// All that the evaluator of constants read: it remembers too much for one answer to know its own part.
-    pool: std.ArrayList(Ref) = .empty,
-    pool_node: ?u30 = null,
+    /// What was read for a node after its frame was closed.
+    late: IdMap(Late, void) = .empty,
 
     open_frames: std.ArrayList(Frame) = .empty,
+    /// Those inside the innermost of `open_frames` that found no memory. Then `broken` is set.
+    lost_frames: u32 = 0,
     pending: std.ArrayList(Ref) = .empty,
     serial: u32 = 0,
     recent: [1 << recent_bits]u64 = @splat(0),
@@ -64,6 +66,7 @@ pub const Reads = struct {
 
     const recent_bits = 10;
     const Frame = struct { start: u32, serial: u32, id: ?u30 = null };
+    const Late = struct { node: u32, ref: Ref };
 
     fn own(r: *const Reads, d: Def) ?usize {
         const at = r.offsets[d.crate] + d.index;
@@ -71,7 +74,10 @@ pub const Reads = struct {
     }
     pub fn touch(r: *Reads, ref: Ref) void {
         if (ref == Ref.none or r.open_frames.items.len == 0) return;
-        const serial = r.open_frames.items[r.open_frames.items.len - 1].serial;
+        const frame = &r.open_frames.items[r.open_frames.items.len - 1];
+        // An answer that this frame made and takes again.
+        if (ref.kind == .node and frame.id == ref.index) return;
+        const serial = frame.serial;
         const key = @as(u64, serial) << 32 | @as(u32, @bitCast(ref));
         const slot = &r.recent[(key *% 0x9e3779b97f4a7c15) >> (64 - recent_bits)];
         if (slot.* == key) return;
@@ -111,10 +117,14 @@ pub const Reads = struct {
         r.serial +%= 1;
         // A number that comes again would hide reads.
         if (r.serial == 0) r.broken = true;
-        r.open_frames.append(r.a, .{ .start = @intCast(r.pending.items.len), .serial = r.serial }) catch @panic("out of memory for the reads of a check");
+        // Each `close` takes the frame of its `open`.
+        if (r.lost_frames == 0) if (r.open_frames.append(r.a, .{ .start = @intCast(r.pending.items.len), .serial = r.serial })) return else |_| {};
+        r.broken = true;
+        r.lost_frames += 1;
     }
     /// What was read since `open`. The caller tells the frame around it, if that depends on it.
     pub fn close(r: *Reads) Ref {
+        if (r.endLost()) return .faulty;
         const f = r.open_frames.pop().?;
         const list = r.pending.items[f.start..];
         defer r.pending.shrinkRetainingCapacity(f.start);
@@ -130,6 +140,11 @@ pub const Reads = struct {
         };
         return .{ .kind = .node, .index = id };
     }
+    fn endLost(r: *Reads) bool {
+        if (r.lost_frames == 0) return false;
+        r.lost_frames -= 1;
+        return true;
+    }
     fn node(r: *Reads) ?u30 {
         const id = std.math.cast(u30, r.nodes.items.len) orelse {
             r.broken = true;
@@ -143,21 +158,17 @@ pub const Reads = struct {
     }
     /// What the innermost open frame will have read when it closes, for an answer that is stored before that.
     pub fn here(r: *Reads) Ref {
-        if (r.open_frames.items.len == 0) return .faulty;
+        if (r.open_frames.items.len == 0 or r.lost_frames != 0) return .faulty;
         const f = &r.open_frames.items[r.open_frames.items.len - 1];
         if (f.id == null) f.id = r.node() orelse return .faulty;
         return .{ .kind = .node, .index = f.id.? };
     }
-    /// Closes a frame of the evaluator of constants.
-    pub fn pooled(r: *Reads) Ref {
-        const f = r.open_frames.pop().?;
-        defer r.pending.shrinkRetainingCapacity(f.start);
-        std.debug.assert(f.id == null);
-        r.pool.appendSlice(r.a, r.pending.items[f.start..]) catch {
+    /// Whoever read `node`, which `here` gave, has read `ref` too, also if its frame is closed.
+    pub fn also(r: *Reads, of_: Ref, ref: Ref) void {
+        if (of_.kind != .node or ref == Ref.none or ref == of_) return;
+        r.late.put(r.a, .{ .node = of_.index, .ref = ref }, {}) catch {
             r.broken = true;
         };
-        if (r.pool_node == null) r.pool_node = r.node() orelse return .faulty;
-        return .{ .kind = .node, .index = r.pool_node.? };
     }
     /// A question about `d` that found nothing wrong. One about a crate below is kept with that crate.
     pub fn unit(r: *Reads, d: Def, ask: Ask, from_: Ref) void {
@@ -168,18 +179,70 @@ pub const Reads = struct {
     }
     /// After the last question of the lane.
     pub fn finish(r: *Reads) void {
-        std.debug.assert(r.open_frames.items.len == 0);
-        const id = r.pool_node orelse return;
-        r.nodes.items[id] = .{ .start = @intCast(r.edges.items.len), .len = @intCast(r.pool.items.len) };
-        r.edges.appendSlice(r.a, r.pool.items) catch {
+        std.debug.assert(r.open_frames.items.len == 0 and r.lost_frames == 0);
+        r.join() catch {
             r.broken = true;
         };
+    }
+    fn join(r: *Reads) A.Error!void {
+        const list = try r.a.alloc(Late, r.late.count());
+        var it = r.late.keyIterator();
+        for (list) |*x| x.* = it.next().?.*;
+        std.mem.sort(Late, list, {}, struct {
+            fn before(_: void, x: Late, y: Late) bool {
+                return if (x.node != y.node) x.node < y.node else @as(u32, @bitCast(x.ref)) < @as(u32, @bitCast(y.ref));
+            }
+        }.before);
+        var at: usize = 0;
+        while (at < list.len) {
+            const id = list[at].node;
+            // What its frame read becomes a node of its own.
+            const first = r.node() orelse return;
+            r.nodes.items[first] = r.nodes.items[id];
+            const start = r.edges.items.len;
+            try r.edges.append(r.a, .{ .kind = .node, .index = first });
+            while (at < list.len and list[at].node == id) : (at += 1) try r.edges.append(r.a, list[at].ref);
+            r.nodes.items[id] = .{ .start = @intCast(start), .len = @intCast(r.edges.items.len - start) };
+        }
     }
     pub fn of(r: *const Reads, id: u30) []const Ref {
         const n = r.nodes.items[id];
         return r.edges.items[n.start..][0..n.len];
     }
 };
+
+/// By key, what each answer of a table was made from. Without a recorder it does nothing.
+pub fn Origins(comptime K: type) type {
+    return struct {
+        at: IdMap(K, Ref) = .empty,
+
+        const Self = @This();
+
+        /// The answer of `key` is taken.
+        pub fn met(o: *const Self, r: ?*Reads, key: K) void {
+            if (r) |x| x.touch(o.of(key));
+        }
+        pub fn of(o: *const Self, key: K) Ref {
+            return o.at.get(key) orelse .faulty;
+        }
+        /// The answer of `key` is made from what the innermost frame reads.
+        pub fn made(o: *Self, r: ?*Reads, key: K) void {
+            if (r) |x| o.put(x, key, x.here());
+        }
+        /// Closes the frame that was opened for the answer of `key`. Whoever asked depends on it, also when there is none.
+        pub fn close(o: *Self, r: ?*Reads, key: K) void {
+            const x = r orelse return;
+            const from_ = x.close();
+            x.touch(from_);
+            o.put(x, key, from_);
+        }
+        fn put(o: *Self, r: *Reads, key: K, ref: Ref) void {
+            o.at.put(r.a, key, ref) catch {
+                r.broken = true;
+            };
+        }
+    };
+}
 
 /// What the fields of a struct that outlives one question keep from it. An answer that is taken from one without a word
 /// about what it was made from is a read that no later check knows of, so the struct names every field here or does not
@@ -206,6 +269,14 @@ pub const Keeps = struct {
     }
 };
 
+/// For an answer that is kept beside no cache: what `here` gives, and `none` without a recorder.
+pub inline fn origin(q: anytype) Ref {
+    return if (from(q)) |r| r.here() else .none;
+}
+/// An answer with this `origin` is taken.
+pub inline fn met(q: anytype, ref: Ref) void {
+    if (from(q)) |r| r.touch(ref);
+}
 /// The recorder of `q`, a worker or a stand-in of a small test. Null when nobody keeps what is read.
 pub inline fn from(q: anytype) ?*Reads {
     return if (comptime @hasField(std.meta.Child(@TypeOf(q)), "reads")) q.reads else null;
@@ -243,12 +314,60 @@ test "rust.reads a frame holds each read once, and one that was named early is f
     try t.expectEqualSlices(Ref, &.{ one, .{ .kind = .step, .index = 11 } }, r.of(early.index));
     try t.expectEqualSlices(Ref, &.{ one, early, .{ .kind = .bucket, .index = 0 } }, r.of(all.index));
     try t.expectEqual(Ref.faulty, r.here());
-    for (0..2) |i| {
-        r.open();
-        r.step(d, i);
-        try t.expectEqual(r.pooled(), Ref{ .kind = .node, .index = r.pool_node.? });
-    }
+    // Read for `early` after it closed, twice.
+    const step: Ref = .{ .kind = .step, .index = 8 };
+    for (0..2) |_| r.also(early, step);
+    r.also(early, .none);
+    var table: Origins(Def) = .{};
+    r.open();
+    table.met(&r, d);
+    r.open();
+    r.step(d, 0);
+    table.close(&r, d);
+    table.met(&r, d);
+    const both = r.close();
+    try t.expectEqual(step, table.of(d));
     r.finish();
-    try t.expectEqual(2, r.of(r.pool_node.?).len);
+    try t.expectEqualSlices(Ref, &.{ .faulty, step }, r.of(both.index));
+    const now = r.of(early.index);
+    try t.expectEqual(2, now.len);
+    try t.expectEqual(step, now[1]);
+    try t.expectEqualSlices(Ref, &.{ one, .{ .kind = .step, .index = 11 } }, r.of(now[0].index));
     try t.expect(!r.broken);
+}
+
+test "rust.reads without memory every frame still closes and nothing may be kept" {
+    const t = std.testing;
+    const d: Def = .{ .crate = 1, .index = 2 };
+    var failed: usize = 0;
+    for (0..100) |n| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = n });
+        var r: Reads = .{ .a = failing.allocator(), .offsets = &.{ 0, 10 }, .below = 10, .width = 4 };
+        // Deep enough to grow the list of frames more than once.
+        for (0..40) |i| {
+            r.open();
+            r.step(d, i);
+            if (i % 3 == 0) _ = r.here();
+        }
+        for (0..40) |i| {
+            // Others open and close inside it first.
+            if (i % 3 != 0) {
+                r.open();
+                r.fact(d, .shell);
+                r.open();
+                r.step(d, i);
+                _ = r.close();
+                r.touch(r.close());
+            }
+            r.touch(r.close());
+        }
+        r.finish();
+        try t.expectEqual(0, r.pending.items.len);
+        try t.expectEqual(failing.has_induced_failure, r.broken);
+        failed += @intFromBool(r.broken);
+        if (!r.broken) break;
+    } else return error.NeverWhole;
+    try t.expect(failed > 5);
 }

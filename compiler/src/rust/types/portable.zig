@@ -20,7 +20,11 @@ fn numbered(comptime T: type) bool {
     return T == Term or T == Arg or T == Def or T == Symbol;
 }
 
-pub const Topic = enum(u32) { checked, graph, graph_in_const };
+/// A crate has one file for what each stage finds out, so that a change to a later one keeps those of the earlier.
+pub const Part = enum(u1) { checked, graph };
+pub const Records = [2]?*Record;
+/// `asked` is one row at item 0.
+pub const Topic = enum(u32) { checked, graph, graph_in_const, asked };
 /// Where the bytes of one answer are. Sorted by `item`, then by `topic`.
 pub const Row = extern struct {
     item: u32,
@@ -43,12 +47,14 @@ pub const Row = extern struct {
 
 /// Names a crate in every program: `verdicts.zig` gives a crate the key of all that it is made from.
 pub const Key = [32]u8;
-const magic: u64 = 0x31797064_6f625a42;
+const magic: u64 = 0x32797064_6f625a42;
 pub const Header = extern struct {
     /// Of all that follows, up to the bodies.
     sum: u64 = 0,
     magic: u64 = magic,
     key: Key,
+    /// Of the sources of the stages whose answers `asked` holds.
+    above: Key,
     crates: u32,
     symbols: u32,
     terms: u32,
@@ -81,6 +87,7 @@ pub const Writer = struct {
     term_of: IdMap(Term, u32) = .empty,
     rows: std.ArrayList(Row) = .empty,
     bodies: std.ArrayList(u8) = .empty,
+    above: Key = @splat(0),
     /// `squeeze` asks for numbers where nothing can fail.
     failed: ?error{ OutOfMemory, GapMadeItem, TooManyDefinitions } = null,
 
@@ -179,6 +186,7 @@ pub const Writer = struct {
         }
         var head: Header = .{
             .key = key,
+            .above = w.above,
             .crates = @intCast(crates.len),
             .symbols = @intCast(ends.len),
             .terms = @intCast(w.term_ends.items.len),
@@ -203,6 +211,7 @@ pub const Writer = struct {
 pub const Record = struct {
     ts: ty.Types,
     text: *Symbols,
+    head: *const Header,
     crates: []const u11,
     symbol_ends: []const u32,
     symbol_text: []const u8,
@@ -259,6 +268,7 @@ pub const Record = struct {
         r.* = .{
             .ts = .{ .global = ts.global },
             .text = text,
+            .head = head,
             .crates = crates,
             .symbol_ends = @ptrCast(@alignCast(bytes[at[1]..][0 .. @as(usize, head.symbols) * 4])),
             .symbol_text = bytes[at[2]..][0..head.text],

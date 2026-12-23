@@ -22,6 +22,7 @@ const cache = @import("../items/mod.zig").cache;
 const DB = @import("../items/mod.zig").CrateDatabase;
 const Lock = @import("../../fast/sync.zig").Lock;
 const Budget = @import("../../fast/budget.zig").Budget;
+const work = @import("../../fast/work_pool.zig");
 const Row = @import("../effect.zig").Row;
 const Panic = @import("../package/cfg.zig").Panic;
 const A = std.mem.Allocator;
@@ -217,12 +218,7 @@ pub const Source = struct {
 
     pub fn find(s: *Source, queue: *Queue, key: T) !*const Record {
         if (s.variant.find(key)) |known| return known;
-        const lane = s.lane orelse if (s.variant.db != null) try s.variant.borrow() else lane: {
-            const lane = try queue.a.create(Lane);
-            try lane.init(s.variant, queue.q.db, queue.q.query_scratch orelse queue.q.db.scratch, queue.a);
-            break :lane lane;
-        };
-        s.lane = lane;
+        const lane = try s.open(queue);
         // A lane of the library's own database opens a graph of that database, which no job here frees.
         defer if (s.variant.db == null) {
             queue.opened = lane.queue.opened;
@@ -230,11 +226,92 @@ pub const Source = struct {
         return lane.make(key);
     }
 
+    /// The lane of this source. `queue` is the program's, of which other threads may hold others.
+    fn open(s: *Source, queue: *const Queue) !*Lane {
+        if (s.lane) |lane| return lane;
+        const lane = if (s.variant.db != null) try s.variant.borrow() else lane: {
+            const lane = try queue.a.create(Lane);
+            try lane.init(s.variant, queue.q.db, queue.q.query_scratch orelse queue.q.db.scratch, queue.a);
+            break :lane lane;
+        };
+        s.lane = lane;
+        return lane;
+    }
+
     pub fn close(s: *Source) void {
         const lane = s.lane orelse return;
         if (s.variant.db != null) s.variant.giveBack(lane) else lane.deinit();
         s.lane = null;
     }
+};
+
+/// Makes the instances that a program waits for on many threads, those of its own crates too, before the program
+/// numbers them one by one. It asks nobody else for them: what fails here, or is the program's to answer, it makes itself.
+pub const Ahead = struct {
+    pool: *work.WorkPool,
+    queue: *Queue,
+    /// The records of the program's own layer, which end with it.
+    own: Variant,
+    /// By thread.
+    threads: []Source.All,
+    made: IdMap(T, *const Record) = .empty,
+
+    /// Fewer are made sooner than lanes are opened.
+    const least = 8;
+
+    /// Null where each reader of a graph is counted and may be the last. One thread does the same as many, because the
+    /// records decide the order of the functions in the program.
+    pub fn init(queue: *Queue, workers: ?*work.WorkPool) !?Ahead {
+        const pool = workers orelse return null;
+        const db = queue.q.db;
+        if (db.passing) |p| if (p.until == .readers) return null;
+        const threads = try queue.a.alloc(Source.All, pool.threadCount());
+        for (threads) |*to| for (to, queue.shared) |*own, shared| {
+            own.* = if (shared) |s| .{ .variant = s.variant } else null;
+        };
+        return .{ .pool = pool, .queue = queue, .threads = threads, .own = .{ .a = queue.a, .db = null, .options = .{ .panic = queue.panic, .target = queue.out.target, .code = true, .obligations = db.obligations } } };
+    }
+
+    pub fn close(h: *Ahead) void {
+        for (h.threads) |*all| for (all) |*s| if (s.*) |*source| source.close();
+    }
+
+    /// Makes what the jobs from `first` on lack.
+    pub fn make(h: *Ahead, first: usize) !void {
+        const queue = h.queue;
+        const own = queue.ts.global.own;
+        for (h.threads) |*all| if (all[own] == null) {
+            all[own] = .{ .variant = &h.own };
+        };
+        var keys: std.ArrayList(T) = .empty;
+        defer keys.deinit(queue.scratch);
+        for (queue.jobs.items[first..]) |job| {
+            if (job.made != null) continue;
+            const s = h.threads[0][ty.layerOf(job.key)] orelse continue;
+            if (s.variant.find(job.key) == null) try keys.append(queue.scratch, job.key);
+        }
+        if (keys.items.len < least) return;
+        const found = try queue.scratch.alloc(?*const Record, keys.items.len);
+        defer queue.scratch.free(found);
+        @memset(found, null);
+        const wave: Wave = .{ .ahead = h, .keys = keys.items, .found = found };
+        h.pool.parallelForSteal(keys.items.len, &wave, Wave.one);
+        for (keys.items, found) |key, record| if (record) |r| try h.made.put(queue.a, key, r);
+    }
+
+    const Wave = struct {
+        ahead: *Ahead,
+        keys: []const T,
+        found: []?*const Record,
+
+        fn one(w: *const Wave, i: usize, worker: *work.WorkerCtx) void {
+            const key = w.keys[i];
+            const source = &w.ahead.threads[worker.worker_id][ty.layerOf(key)].?;
+            // The program meets the same reason when it makes this one.
+            const lane = source.open(w.ahead.queue) catch return;
+            w.found[i] = lane.make(key) catch null;
+        }
+    };
 };
 
 /// Whether a crate above `base` has language items. It then answers for `base` too.
@@ -293,7 +370,7 @@ pub const Variant = struct {
     pub const unsaved = .{ "common", "lock", "idle", "fresh" };
     /// Holds the records. Every thread allocates here.
     a: A,
-    /// The database whose records these are, or null for those of `common`.
+    /// The database whose records these are, or null for those of `common` or of one program: see `Ahead`.
     db: ?*DB,
     common: ?*Common = null,
     options: Options,
@@ -467,7 +544,7 @@ pub const Lane = struct {
         record.deepest = q.deepest;
         // An impl for a type that is refused could be one for any type. So a program can fail because of a crate that
         // the next one lacks, and nothing in the record names it.
-        const own = l.variant.db == null and (record.result == .failed or !reaches(l.queue.ts.global, record));
+        const own = l.variant.db == null and (record.result == .failed or (l.variant.common != null and !reaches(l.queue.ts.global, record)));
         return l.variant.publish(key, if (own) &private else &record, l.keep);
     }
     const private: Record = .{ .needs = &.{}, .result = .private };
@@ -538,10 +615,10 @@ const Writer = struct {
         while (i < seen.count()) : (i += 1) {
             const id = seen.keys()[i];
             const image = queue.pool.image(id);
-            if (image.function) |key| {
+            if (image.function()) |key| {
                 _ = try w.function(key);
                 try w.address(key);
-            } else if (image.vtable) |view| {
+            } else if (queue.pool.view(image)) |view| {
                 try w.table(.{ .source = view.table.key.source, .interface = view.table.key.interface });
             } else if (queue.pool.owners.get(id)) |d| {
                 if (!w.named.contains(id)) try w.static(d);
@@ -620,8 +697,8 @@ const Writer = struct {
 
     fn target(w: *Writer, id: constants.ImageId) !Datum.Target {
         const image = w.queue.pool.image(id);
-        if (image.function) |key| return .{ .function = key };
-        if (image.vtable) |view| return .{ .table = .{ .need = w.tables.get(view.table.offset - view.table.before) orelse return error.InvalidRecord, .before = view.before } };
+        if (image.function()) |key| return .{ .function = key };
+        if (w.queue.pool.view(image)) |view| return .{ .table = .{ .need = w.tables.get(view.table.offset - view.table.before) orelse return error.InvalidRecord, .before = view.before } };
         if (w.named.get(id)) |at| return .{ .need = at };
         return .{ .datum = try w.datum(id) };
     }

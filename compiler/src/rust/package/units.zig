@@ -23,6 +23,8 @@ pub const Unit = struct {
     build_script: ?usize,
     host: bool,
     harness: bool,
+    /// The system that it is built for. A session has the crates of one: see `front.Plan.half`.
+    triple: S = "",
     metadata_sources: []const environment.Source = &.{},
 };
 
@@ -176,6 +178,7 @@ const Plan = struct {
             .build_script = script,
             .host = host,
             .harness = harness,
+            .triple = triple,
         };
         const id = self.units.items.len;
         if (t.kind != .bin and !harness) {

@@ -151,11 +151,11 @@ fn setAside(p: *Round) !void {
 fn runScripts(p: *Round, all: []const S, last: bool) !void {
     const d = p.d;
     const corpus = try d.path(&.{ d.home, ".blaze", "corpus" });
-    // 1: some scripts have no outputs yet. It says which.
-    if (try d.runFor(.{ .argv = try std.mem.concat(d.a, S, &.{ &.{ p.ladder, "--ready", corpus }, all }) }, &.{ 0, 1 }) == 0) return;
-    try d.run(.{ .argv = try d.self(&.{ "zig", "build", "host-scripts" }) });
     // A crate that is for another system needs what its scripts say there. The last score knows which.
     const systems: []const S = if (last) &.{try d.fmt("--systems={s}", .{try p.old("ledger")})} else &.{};
+    // 1: some scripts have no outputs yet. It says which.
+    if (try d.runFor(.{ .argv = try std.mem.concat(d.a, S, &.{ &.{ p.ladder, "--ready", corpus }, all, systems }) }, &.{ 0, 1 }) == 0) return;
+    try d.run(.{ .argv = try d.self(&.{ "zig", "build", "host-scripts" }) });
     // 1: a script was refused, and its crates say so.
     const code = try d.runFor(try p.step(try std.mem.concat(d.a, S, &.{ &.{ "--scripts", corpus }, all, systems, &.{p.jobs} }), "scripts"), &.{ 0, 1 });
     try d.say("{s}{s}\n", .{ r.tail(try d.read(try p.at("scripts")), 1), if (code == 1) " (some were refused)" else "" });

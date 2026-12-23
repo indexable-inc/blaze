@@ -66,7 +66,7 @@ test "rust.flow format uses the resolved constructor per piece and borrows its i
 
 fn called(a: A, ts: ty.Types, q: anytype, h: *hir.Body, expected: []const []const u8) !void {
     const rust = @import("../../mod.zig");
-    const checked = try rust.body.check(a, ts, q, h, .rust2024);
+    const checked = try rust.body.check(a, ts, q, h);
     var cache: @import("../../flow/mod.zig").Cache = .{};
     const out = try @import("../../flow/mod.zig").runWithItems(a, ts, q, &cache, h, &checked, .unit, .rust2024, true);
     try std.testing.expect(out == .body);

@@ -11,7 +11,7 @@ From `compiler/` on Apple silicon macOS with Zig 0.17.1 and the pinned nightly o
 | `zig build ladder -j2 -- DIR --rung=code --jobs=1 --failures` | Compile concrete function roots and their demands without running the results. Each failure includes an example definition and token. |
 | `zig build -j2 -Doptimize=ReleaseFast` | Build the native command. |
 | `zig-out/bin/blaze mono src/rust/mono/entry.rs -o /tmp/entry` | Emit a Mach-O executable for a single source with an unmangled C entry under `no_main` or a Rust entry with a `start` language item. |
-| `python3 src/rust/mono/bench.py` | Compile trees in fresh processes. Check the exact instance count and depth at each size. |
+| `dev mono-trees` | Compile trees in fresh processes. Check the exact instance count and depth at each size. |
 
 Native throughput covers in-memory source through machine code before filesystem publication.
 The code rung shares the loader and query database with flow. Each concrete root

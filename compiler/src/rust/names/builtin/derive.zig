@@ -11,7 +11,7 @@ const lang = @import("input.zig").lang;
 const Str = []const u8;
 const Bytes = std.ArrayList(u8);
 const Def = ids.Def;
-const Key = enum { Clone, Copy, PartialEq, Default, Eq, Debug, Hash, Ord, PartialOrd, CoercePointee, ConstParamTy, From, Reborrow, CoerceShared };
+pub const Key = enum { Clone, Copy, PartialEq, Default, Eq, Debug, Hash, Ord, PartialOrd, CoercePointee, ConstParamTy, From, Reborrow, CoerceShared };
 
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
