@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "Use Blaze interactively or one cell at a time, keep declarations in a named session and query project diagnostics."
+summary: "Use Blaze interactively or one cell at a time, keep declarations in a named session, query project diagnostics and serve all of it to an agent with blaze mcp."
 ---
 # Start with `blaze repl`
 
@@ -37,8 +37,8 @@ expression from stdin.
 Sessions live under `~/.blaze/repl`. Names have 1–64 ASCII letters, digits, underscores or hyphens, are case
 sensitive and are shared across directories. Close one writer before opening another.
 
-Put one function, struct, enum, trait, impl, type alias, constant
-or simple binding in its own cell. Each cell builds on the declarations before it, in an ordinary `blaze-2027`
+Put one function, struct, enum, trait, impl, type alias, constant,
+`use` or simple binding in its own cell. Each cell builds on the declarations before it, in an ordinary `blaze-2027`
 package. A rejected declaration leaves the session
 unchanged. Expressions run once. Mutations do not carry over.
 
@@ -113,5 +113,42 @@ For a `project.` cell the host checks the query, runs the requested command in t
 and sends up to 1 MiB of rows to the confined cell on stdin. The cell cannot
 request another command over that stream.
 REPL input is limited to 1 MiB per cell and captured output to 64 MiB.
+
+## Give it to an agent
+
+`blaze mcp` serves the REPL over the Model Context Protocol on stdin and
+stdout. The agent gets one tool, `blaze`, with one argument, `code`: a cell.
+Start it in the project, as Claude Code does:
+
+```sh
+claude mcp add blaze -- blaze mcp
+```
+
+Other clients take a line in their JSON configuration. Set the working
+directory to the project if the client does not:
+
+```json
+{ "mcpServers": { "blaze": { "command": "blaze", "args": ["mcp"], "cwd": "/path/to/project" } } }
+```
+
+Each server has a session of its own in memory, which ends with the server.
+Name one with `blaze mcp --session dev` to keep it. No other process can open
+that session while the server runs.
+
+The answer is what `blaze eval` prints. Program output and diagnostics are in
+one text. A failed cell is a result with `isError`, never a protocol error.
+The server keeps the first 24 KiB and the last 8 KiB of an answer and says how
+many rows and bytes it left out. Cells run one after the other. A cell has no
+time limit: a client that cancels a call ends its cell.
+
+Cells have the rights of `blaze eval`. Give all cells of a server more when
+you start it, for example `blaze mcp --grant net --grant fs=rw:/tmp/out`.
+A cell cannot do that. When the system refuses an access, the answer names the
+flag that would allow it. Paths must exist, and none may allow writes to
+`~/.blaze`, which holds the programs of the next cells.
+
+The server speaks revision 2025-11-25 of the protocol and older ones that start
+with `initialize`. It answers a newer client with an error that sends it back
+to `initialize`, because revision 2026-07-28 has no sessions.
 
 See [planned extensions](plan/design/repl.md).

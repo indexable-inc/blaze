@@ -65,7 +65,8 @@ fn prepare(a: A, io: Io, expr: S, query: bool) !S {
 }
 
 // report.write shows files relative to the package. Leave dependency frames alone.
-fn diagnostics(w: *Io.Writer, text: S, expr: S) !void {
+// The first `earlier` lines of `expr` are declarations of the session, so a cell's own lines count from 1.
+fn diagnostics(w: *Io.Writer, text: S, expr: S, earlier: usize) !void {
     if (text.len == 0) return;
     const last = 1 + std.mem.count(u8, expr, "\n");
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -80,8 +81,9 @@ fn diagnostics(w: *Io.Writer, text: S, expr: S) !void {
         if (std.mem.cutPrefix(u8, std.mem.trimStart(u8, line, " "), "--> src/main.rs:")) |where| {
             const colon = std.mem.indexOfScalar(u8, where, ':') orelse return error.InvalidCellPosition;
             const n = try std.fmt.parseInt(usize, where[0..colon], 10);
-            const mapped = std.math.clamp(n -| 1, 1, last);
-            try w.print(" --> cell:{d}:", .{mapped});
+            const line_of_all = if (n <= 1) earlier + 1 else @min(n - 1, last);
+            const mapped = if (line_of_all > earlier) line_of_all - earlier else line_of_all;
+            try w.print(" --> {s}:{d}:", .{ if (line_of_all > earlier) "cell" else "session", mapped });
             wrapper = n <= 1 or n - 1 > last;
             gutter = if (wrapper) null else mapped;
             if (n <= 1) {
@@ -109,6 +111,11 @@ fn diagnostics(w: *Io.Writer, text: S, expr: S) !void {
 }
 
 pub const limit = (64 << 20) - prefix.len - suffix.len;
+/// Says why a cell was refused before the compiler read it.
+pub fn refuse(w: *Io.Writer, err: anyerror) !void {
+    if (session.advice(err)) |text| try w.print("blaze: {t}: {s}\n", .{ err, text }) else try w.print("blaze: {t}\n", .{err});
+}
+
 pub const Result = struct { status: u8, diagnostics_text: S, output: S = "", snapshot: ?S = null };
 pub const Cell = struct {
     text: S,
@@ -145,7 +152,12 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     if (cell.interactive) run.input = "";
     const text = std.mem.trim(u8, cell.text, " \r\n\t");
     if (text.len > limit) return error.CellTooLarge;
-    const decl = if (cell.snapshot != null) try session.declaration(a, text) else null;
+    var broken = false;
+    const decl = if (cell.snapshot != null) session.declaration(a, text) catch |err| blk: {
+        if (err != error.BrokenReplItem) return err;
+        broken = true;
+        break :blk text;
+    } else null;
     const request = if (decl == null) try project.parse(a, text) else null;
     if (request) |req| {
         if (req.result == .write and run.write.len == 0) return .{
@@ -165,7 +177,7 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
         // Check the query before authorizing a build or test.
         const checked = try commands.checkRows(io, run.build.dir, .kept, &out.writer, null, true);
         if (checked != 0) {
-            try diagnostics(&rendered.writer, out.written(), expr);
+            try diagnostics(&rendered.writer, out.written(), expr, std.mem.countScalar(u8, before, '\n'));
             return .{ .status = checked, .diagnostics_text = rendered.written() };
         }
         var log = Io.Writer.Allocating.init(a);
@@ -180,12 +192,14 @@ pub fn evaluate(a: A, io: Io, cell: Cell) !Result {
     run.output = if (!cell.stream_stdout and decl == null and @import("builtin").os.tag != .windows) try capture(a, io, run.build.dir) else null;
     defer if (run.output) |file| file.close(io);
     const result = if (decl != null) commands.checkRows(io, run.build.dir, .kept, &out.writer, null, true) else commands.run(io, run, &.{}, &out.writer);
-    try diagnostics(&rendered.writer, out.written(), expr);
+    try diagnostics(&rendered.writer, out.written(), expr, std.mem.countScalar(u8, before, '\n'));
     const status = result catch |err| blk: {
         if (err != error.GapConfinedRunner and err != error.GapLandlock) return err;
         try rendered.writer.print("blaze eval cannot confine this program ({t})\n", .{err});
         break :blk @as(u8, 2);
     };
+    // It was only checked, and nothing of it is kept.
+    if (broken and status == 0) return error.BrokenReplItem;
     return .{
         .status = if (status != 0) status else project_status,
         .diagnostics_text = rendered.written(),
@@ -237,6 +251,10 @@ test "eval keys every generated file and the compiler version" {
 test "eval positions start at the expression and preserve dependency diagnostics" {
     var out = Io.Writer.Allocating.init(t.allocator);
     defer out.deinit();
-    try diagnostics(&out.writer, " --> src/main.rs:2:4\n  |\n2 | 1 + x\n  |     ^\n --> src/main.rs:3:2\n --> src/main.rs:4:1\n  |\n4 | }) }\n  | ^\n --> blaze-rows/src/lib.rs:7:3\n", "1 + x\n y");
+    try diagnostics(&out.writer, " --> src/main.rs:2:4\n  |\n2 | 1 + x\n  |     ^\n --> src/main.rs:3:2\n --> src/main.rs:4:1\n  |\n4 | }) }\n  | ^\n --> blaze-rows/src/lib.rs:7:3\n", "1 + x\n y", 0);
     try t.expectEqualStrings(" --> cell:1:4\n  |\n1 | 1 + x\n  |     ^\n --> cell:2:2\n --> cell:2:3\n --> blaze-rows/src/lib.rs:7:3\n", out.written());
+    out.clearRetainingCapacity();
+    // Two lines of the session, then the cell. The wrapper's own first line counts as the cell's.
+    try diagnostics(&out.writer, " --> src/main.rs:4:1\n  |\n4 | f(1)\n  | ^\n --> src/main.rs:3:4\n  |\n3 | fn f() {}\n --> src/main.rs:1:9\n --> src/main.rs:5:1\n", "let a = 1;\nfn f() {}\nf(1)", 2);
+    try t.expectEqualStrings(" --> cell:1:1\n  |\n1 | f(1)\n  | ^\n --> session:2:4\n  |\n2 | fn f() {}\n --> cell:1:1\n --> cell:1:5\n", out.written());
 }

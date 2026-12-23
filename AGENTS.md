@@ -59,7 +59,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - Before you write a new API, example, prototype or library idea, in replies too, read how [bstd](.agents/skills/bstd/SKILL.md) shapes that thing. Files are a relative `Path` under a handed-in `Dir`. There is no current directory.
 - Reject at compile time where you can. Else return a typed error that names the failure. No production panic, swallowed error, fallback, stub or wildcard over a finite enum.
 - Check external sizes and arithmetic before you allocate or index.
-- Write unsafe only in designated crates, with a written proof.
+- Prove `unsafe`, in this order: write it safe and teach the compiler the fact it lacks; else state what must hold as a contract that the compiler checks; else keep it in a designated crate, test it under the [checks for undefined behavior](docs/plan/design/unsafe.md) that exist, and call it unproved. A comment is not a proof.
 - Where data can be lost, simulate crashes and every order of events.
 - Key a cache on every input. Never cache "no" from an incomplete search. Hash once, pass the identity.
 
@@ -85,7 +85,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - When you repeat a lookup, workaround, command or costly retry, improve the tool now. Test it, name it in the skill for that task (here only if every task needs it), delete the old path.
 - Write new tools and checks in Zig, under `tools/dev/` or as build steps. `dev rules` rejects Python and shell files.
 - Fix misleading guidance where you find it, or record a checked fact in `.agents/know.md`.
-- In the code you touch, split mixed concerns and remove dead, duplicate and special-case paths. `dev reach` finds Zig that nothing imports.
+- In the code you touch, split mixed concerns and remove dead, duplicate and special-case paths. `dev jank [--all] [DIR...]` ranks clones and nested decisions in Zig and Rust. Default Zig compiler, `--rust` for crates, `--history` adds frequently co-edited files. Review differences before merging copies. `dev reach` finds unimported files.
 - Call code done only when a real command uses it.
 - Replace a wrong requirement openly: say why, define the new behavior, move callers, tests and docs together. Keep promised compatibility or provide a migration.
 
