@@ -10,7 +10,7 @@ use blaze_sys::bulk_io::NativeBulkReader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use blaze_own::Share as _;
 
-/// Platform-native [`BulkReader`] pinned to a live [`blaze_entry::fs::Dir`] root descriptor so the
+/// Platform-native [`BulkReader`] pinned to a live [`blaze_file_system::Dir`] root descriptor so the
 /// underlying directory fd can never close while this reader exists.
 #[cfg(any(
     target_os = "macos",
@@ -51,7 +51,7 @@ impl BulkReader for AnchoredBulkReader {
     }
 }
 
-/// Pinned native OS directory anchor derived from a live [`blaze_entry::fs::Dir`], keeping the
+/// Pinned native OS directory anchor derived from a live [`blaze_file_system::Dir`], keeping the
 /// underlying root directory descriptor alive while bulk operations execute against it.
 pub struct NativeDirAnchor<'a> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -480,6 +480,12 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         if (peval_hits == 0 and inlined == 0 and module.functions.items.len == before) break;
         @memset(changes[before..module.functions.items.len], true);
     }
+    try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
+    try Trace.capture(module, "tail-cycle");
+    for (module.functions.items, 0..) |*f, i| {
+        if (try cfg.distributeDispatch(allocator, f)) changes[i] = true;
+    }
+    try Trace.capture(module, "dispatch");
     // Charge stack space to the final caller, after all inlining.
     for (module.functions.items, 0..) |*f, i| {
         sroa.promoteLocal(f, module.functions.items);

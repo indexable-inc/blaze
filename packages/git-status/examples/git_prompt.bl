@@ -10,7 +10,10 @@ use core::time::Duration;
 
 use blaze_git_status::{PromptStyle, Repo, StatusOpts, StatusTiming, UntrackedMode, format_status};
 use blaze_runtime::{Cx, mem::{Erased, Mem, String}};
-use blaze_entry::{clock::Clock, entry::Error, fs::Fs, out::Out};
+use blaze_clock::Clock;
+use blaze_entry::{entry::Error};
+use blaze_file_system::Fs;
+use blaze_output::out::Out;
 
 #[blaze_entry::main]
 fn main(cx: &Cx, fs: Fs, clock: Clock, mem: Mem, out: Out) -> Result<(), Error> {

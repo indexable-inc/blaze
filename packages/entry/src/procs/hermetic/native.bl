@@ -17,8 +17,8 @@ use blaze_own::Alloc;
 
 use blaze_sandbox_plan::{Capture, Event, Fault, HermeticSpec, Stream, Usage};
 use super::{Port, StartView};
+use blaze_clock::Clock;
 use crate::{
-    clock::Clock,
     procs::{Exit, Input, OutPipe, Output, ParentDeath, Read, Run, RunSpec, Spawner, Started, Streams, Waited},
 };
 use blaze_runtime::cx::Cx;

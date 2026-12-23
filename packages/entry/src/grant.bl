@@ -43,11 +43,11 @@ use blaze_path::Path;
 use blaze_runtime::{cx::Cx, rt::Outcome, io::{Io, Missing}};
 use crate::{
     entry::Status,
-    fs::{Dir, ReadOnly, ReadWrite},
     net::{Addr, HostPort},
-    out::Out,
     spec::{Granted, Layers, Provider, RunSpec, Scope},
 };
+use blaze_file_system::{Dir, ReadOnly, ReadWrite};
+use blaze_output::out::Out;
 
 mod compose;
 mod defaults;
@@ -85,14 +85,14 @@ pub type LaunchAlloc = SharedAlloc<'static>;
 /// What a capability parameter of `main` is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    /// The command line ([`crate::args::Args`]). Fills itself.
+    /// The command line ([`blaze_args::Args`]). Fills itself.
     Args,
     /// Standard output (named `out`) or standard error (named `err`). Fills itself.
     Out,
-    /// Standard input ([`crate::input::In`]), named `input` (`in` is Rust's keyword). Fills
+    /// Standard input ([`blaze_input::In`]), named `input` (`in` is Rust's keyword). Fills
     /// itself: the process's own stream reaches nothing outside it.
     In,
-    /// The clock ([`crate::clock::Clock`]). Fills itself.
+    /// The clock ([`blaze_clock::Clock`]). Fills itself.
     Clock,
     /// Named arenas ([`blaze_runtime::mem::Mem`]). Fills itself.
     Mem,
@@ -105,7 +105,7 @@ pub enum Kind {
     Dir { write: bool },
     /// One network endpoint ([`crate::net::Net`]), connected to or listened on.
     Net,
-    /// Named environment variables ([`crate::env::Env`]).
+    /// Named environment variables ([`blaze_env::Env`]).
     Env,
     /// One root capability whole, by its name in [`blaze_runtime::io::Offers::NAMES`].
     Whole(&'static str),
@@ -535,45 +535,58 @@ pub trait Grant: Sized {
     }
 }
 
+impl Grant for blaze_input::In {
+    const KIND: Kind = Kind::In;
+
+    /// Standard input fills itself: the process's own, as `Out`'s streams are.
+    fn grant(from: &Granting<'_>) -> Result<blaze_input::In, Want> {
+        blaze_input::In::need(from.process()).map_err(Want::NotOffered)
+    }
+
+    // `hosted` is the trait's: `None`, as the hosted wire does not carry standard input yet
+    // (guest.bl encodes no `Effect::ReadStdin`), so a hosted start that asks for `input` is
+    // refused naming it rather than failing at its first read.
+}
+
 impl Grant for Out {
     const KIND: Kind = Kind::Out;
 
     fn grant(from: &Granting<'_>) -> Result<Out, Want> {
         match from.name {
-            "err" => crate::out::Out::need_err(from.process()).map_err(Want::NotOffered),
-            _ => crate::out::Out::need(from.process()).map_err(Want::NotOffered),
+            "err" => blaze_output::out::Out::need_err(from.process()).map_err(Want::NotOffered),
+            _ => blaze_output::out::Out::need(from.process()).map_err(Want::NotOffered),
         }
     }
 
     fn hosted(io: &Io, name: &str) -> Option<Out> {
         match name {
-            "err" => crate::out::Out::err(io),
-            _ => crate::out::Out::of(io),
+            "err" => blaze_output::out::Out::err(io),
+            _ => blaze_output::out::Out::of(io),
         }
     }
 }
 
-impl Grant for crate::args::Args {
+impl Grant for blaze_args::Args {
     const KIND: Kind = Kind::Args;
 
-    fn grant(from: &Granting<'_>) -> Result<crate::args::Args, Want> {
-        crate::args::Args::need(from.process()).map_err(Want::NotOffered)
+    fn grant(from: &Granting<'_>) -> Result<blaze_args::Args, Want> {
+        blaze_args::Args::need(from.process()).map_err(Want::NotOffered)
     }
 
-    fn hosted(io: &Io, _: &str) -> Option<crate::args::Args> {
-        crate::args::Args::of(io)
+    fn hosted(io: &Io, _: &str) -> Option<blaze_args::Args> {
+        blaze_args::Args::of(io)
     }
 }
 
-impl Grant for crate::clock::Clock {
+impl Grant for blaze_clock::Clock {
     const KIND: Kind = Kind::Clock;
 
-    fn grant(from: &Granting<'_>) -> Result<crate::clock::Clock, Want> {
-        crate::clock::Clock::need(from.run_world()).map_err(Want::NotOffered)
+    fn grant(from: &Granting<'_>) -> Result<blaze_clock::Clock, Want> {
+        blaze_clock::Clock::need(from.run_world()).map_err(Want::NotOffered)
     }
 
-    fn hosted(io: &Io, _: &str) -> Option<crate::clock::Clock> {
-        crate::clock::Clock::of(io)
+    fn hosted(io: &Io, _: &str) -> Option<blaze_clock::Clock> {
+        blaze_clock::Clock::of(io)
     }
 }
 
@@ -616,7 +629,7 @@ fn granted_dir(from: &Granting<'_>, wants_write: bool) -> Result<Dir<ReadWrite>,
     if wants_write && !*write {
         return Err(Want::Widens);
     }
-    let fs = crate::fs::Fs::need(io).map_err(Want::NotOffered)?;
+    let fs = blaze_file_system::Fs::need(io).map_err(Want::NotOffered)?;
     if path.as_str() == START_FOLDER {
         return Ok(fs.root());
     }
@@ -656,16 +669,16 @@ impl Grant for crate::net::Net {
     }
 }
 
-impl Grant for crate::env::Env {
+impl Grant for blaze_env::Env {
     const KIND: Kind = Kind::Env;
 
-    fn grant(from: &Granting<'_>) -> Result<crate::env::Env, Want> {
+    fn grant(from: &Granting<'_>) -> Result<blaze_env::Env, Want> {
         let (scope, io) = from.scope("env")?;
         let Scope::Env { names } = scope else { return Err(Want::WrongKind { given: scope.kind_name() }) };
-        let env = crate::env::Env::need(io).map_err(Want::NotOffered)?;
+        let env = blaze_env::Env::need(io).map_err(Want::NotOffered)?;
         let mut kept = Vec::with_capacity_in(names.len(), from.alloc());
         for name in names.iter() {
-            kept.push(crate::env::VarName::new(name.as_str()).map_err(|why| from.failed(&why))?);
+            kept.push(blaze_env::VarName::new(name.as_str()).map_err(|why| from.failed(&why))?);
         }
         Ok(env.only(&kept))
     }
@@ -691,11 +704,11 @@ impl<'g> Granting<'g> {
     }
 }
 
-impl Grant for crate::fs::Fs {
+impl Grant for blaze_file_system::Fs {
     const KIND: Kind = Kind::Whole("fs");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::fs::Fs::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_file_system::Fs::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -707,11 +720,11 @@ impl Grant for crate::network::Network {
     }
 }
 
-impl Grant for crate::rng::Rng {
+impl Grant for blaze_random::Rng {
     const KIND: Kind = Kind::Whole("rng");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::rng::Rng::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_random::Rng::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -723,35 +736,35 @@ impl Grant for crate::host::Host {
     }
 }
 
-impl Grant for crate::streams::Streams {
+impl Grant for blaze_streams::Streams {
     const KIND: Kind = Kind::Whole("streams");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::streams::Streams::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_streams::Streams::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
-impl Grant for crate::term::Term {
+impl Grant for blaze_output::term::Term {
     const KIND: Kind = Kind::Whole("term");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::term::Term::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_output::term::Term::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
-impl Grant for crate::keys::Keys {
+impl Grant for blaze_keys::Keys {
     const KIND: Kind = Kind::Whole("keys");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::keys::Keys::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_keys::Keys::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
-impl Grant for crate::roots::Roots {
+impl Grant for blaze_trust_roots::Roots {
     const KIND: Kind = Kind::Whole("roots");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::roots::Roots::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_trust_roots::Roots::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -771,11 +784,11 @@ impl Grant for crate::user::User {
     }
 }
 
-impl Grant for crate::code::Code {
+impl Grant for blaze_code::Code {
     const KIND: Kind = Kind::Whole("code");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::code::Code::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_code::Code::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -795,27 +808,27 @@ impl Grant for crate::automation::Automation {
     }
 }
 
-impl Grant for crate::opener::Opener {
+impl Grant for blaze_opener::Opener {
     const KIND: Kind = Kind::Whole("opener");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::opener::Opener::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_opener::Opener::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
-impl Grant for crate::power::Power {
+impl Grant for blaze_power::Power {
     const KIND: Kind = Kind::Whole("power");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::power::Power::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_power::Power::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
-impl Grant for crate::audio::Audio {
+impl Grant for blaze_audio::Audio {
     const KIND: Kind = Kind::Whole("audio");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::audio::Audio::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_audio::Audio::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -855,7 +868,7 @@ impl Grant for blaze_gpu_device::Gpu {
     const KIND: Kind = Kind::Whole("gpu");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::gpu::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_graphics::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -869,7 +882,7 @@ impl Grant for crate::procs::hermetic::Hermetic {
     fn grant(from: &Granting<'_>) -> Result<crate::procs::hermetic::Hermetic, Want> {
         let io = from.whole(Self::KIND)?;
         let spawner = crate::procs::Spawner::need(io).map_err(Want::NotOffered)?;
-        let clock = crate::clock::Clock::need(io).map_err(Want::NotOffered)?;
+        let clock = blaze_clock::Clock::need(io).map_err(Want::NotOffered)?;
         Ok(crate::procs::hermetic::Hermetic::new(crate::procs::hermetic::HermeticCapOpts { spawner, clock }))
     }
 }

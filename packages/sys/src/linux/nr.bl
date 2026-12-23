@@ -2,8 +2,8 @@
 //!
 //! Linux's system call ABI is stable: a number never changes once released. The values are
 //! the kernel's `arch/x86/entry/syscalls/syscall_64.tbl` and `include/uapi/asm-generic/unistd.h`
-//! (aarch64). Every row is checked against the `libc` crate's `SYS_*` constant by the test
-//! `the_number_table_is_libcs`, so a wrong number fails a test and never a build of user code.
+//! (aarch64). Every row is checked against the target header's `__NR_*` value by the test
+//! `the_number_table_matches_headers`, so a wrong number fails a test and never a build of user code.
 //!
 //! What replaces each `libc::SYS_*` the tree names. A number used as data (a seccomp filter's
 //! list, a probe) becomes `blaze_sys::linux::nr::<NAME>` below; a `libc::syscall` of it becomes
@@ -644,22 +644,22 @@ pub use x86_64_only::{CREAT, LINK, MKDIR, OPEN, RENAME, RMDIR, UNLINK};
 #[cfg(target_arch = "x86_64")]
 pub use x86_64_only::TABLE as X86_64_ONLY;
 
-/// The x86-64-only rows are libc's `SYS_*` numbers.
+/// The x86-64-only rows are the x86-64 header's `__NR_*` numbers.
 #[cfg(all(test, target_arch = "x86_64"))]
 mod x86_64_only_tests {
     #[test]
-    fn the_x86_64_only_rows_are_libcs() {
-        let libcs: &[(&str, libc::c_long)] = &[
-            ("OPEN", libc::SYS_open),
-            ("CREAT", libc::SYS_creat),
-            ("MKDIR", libc::SYS_mkdir),
-            ("RMDIR", libc::SYS_rmdir),
-            ("LINK", libc::SYS_link),
-            ("UNLINK", libc::SYS_unlink),
-            ("RENAME", libc::SYS_rename),
+    fn the_x86_64_only_rows_match_headers() {
+        let expected: &[(&str, i64)] = &[
+            ("OPEN", super::super::header_nr::SYS_open),
+            ("CREAT", super::super::header_nr::SYS_creat),
+            ("MKDIR", super::super::header_nr::SYS_mkdir),
+            ("RMDIR", super::super::header_nr::SYS_rmdir),
+            ("LINK", super::super::header_nr::SYS_link),
+            ("UNLINK", super::super::header_nr::SYS_unlink),
+            ("RENAME", super::super::header_nr::SYS_rename),
         ];
-        assert_eq!(libcs.len(), super::X86_64_ONLY.len());
-        for ((name, ours), (theirs_name, theirs)) in super::X86_64_ONLY.iter().zip(libcs) {
+        assert_eq!(expected.len(), super::X86_64_ONLY.len());
+        for ((name, ours), (theirs_name, theirs)) in super::X86_64_ONLY.iter().zip(expected) {
             assert_eq!(name, theirs_name);
             assert_eq!(Ok(*ours), usize::try_from(*theirs), "{name}");
         }
