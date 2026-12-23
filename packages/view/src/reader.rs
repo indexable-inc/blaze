@@ -48,7 +48,7 @@ impl Reader {
                 Input::Text(blocks) => blocks.feed(byte),
                 Input::Tool(args) => args.feed(byte),
             };
-            match result {
+            match move result {
                 Ok(Some(cell)) => self.cells.push(move cell),
                 Ok(None) => {}
                 Err(error) => {
@@ -102,7 +102,7 @@ impl Blocks {
         let line = core::str::from_utf8(&self.line).map_err(|_| ReadError::Utf8)?;
         let marker = line.trim_end();
         let tag = marker.trim_start_matches('`');
-        let width = marker.len() - tag.len();
+        let width = marker.len().saturating_sub(tag.len());
         if width >= 3 {
             if self.fences.is_empty() {
                 self.capture = tag.trim() == "blaze";
