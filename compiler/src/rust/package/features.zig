@@ -27,6 +27,8 @@ const Closure = struct {
     aliases: std.StringArrayHashMapUnmanaged(Alias) = .empty,
     declarations: std.StringArrayHashMapUnmanaged([]const S) = .empty,
     enabled: Names = .empty,
+    /// What `error.UnknownFeature` is about.
+    unknown: *S,
 
     fn index(self: *Closure, p: m.Package) !void {
         for (p.deps) |dep| {
@@ -57,7 +59,10 @@ const Closure = struct {
     fn enable(self: *Closure, name: S) !void {
         if (self.implicit(name)) {
             self.aliases.getPtr(name).?.active = true;
-        } else if (!self.declarations.contains(name)) return error.UnknownFeature;
+        } else if (!self.declarations.contains(name)) {
+            self.unknown.* = name;
+            return error.UnknownFeature;
+        }
         try self.enabled.put(self.a, name, {});
     }
 
@@ -90,7 +95,8 @@ fn less(_: void, left: S, right: S) bool {
 
 /// The names of all that a package has.
 pub fn every(a: A, p: m.Package) ![]const S {
-    var c: Closure = .{ .a = a };
+    var unknown: S = undefined;
+    var c: Closure = .{ .a = a, .unknown = &unknown };
     try c.index(p);
     var all: Names = .empty;
     for (c.declarations.keys()) |name| try all.put(a, name, {});
@@ -99,8 +105,8 @@ pub fn every(a: A, p: m.Package) ![]const S {
 }
 
 /// All temporary storage and the returned slices live in the plan arena.
-pub fn expand(a: A, p: m.Package, requested: []const S, defaults: bool, testing: bool) !m.Expansion {
-    var c: Closure = .{ .a = a };
+pub fn expand(a: A, p: m.Package, requested: []const S, defaults: bool, testing: bool, unknown: *S) !m.Expansion {
+    var c: Closure = .{ .a = a, .unknown = unknown };
     if (requested.len != 0 or defaults) {
         try c.index(p);
         if (defaults and (c.declarations.contains("default") or c.implicit("default"))) try c.enable("default");
@@ -148,13 +154,14 @@ test "rust.package feature closure, renamed and weak forwarding, implicit names 
         },
     };
     const Case = struct { requested: []const S, defaults: bool, testing: bool, expected: []const S, edges: []const usize };
+    var unknown: S = "";
     for ([_]Case{
         .{ .requested = &.{}, .defaults = true, .testing = false, .expected = &.{ "a", "b", "default", "y" }, .edges = &.{ 0, 1, 3 } },
         .{ .requested = &.{"weak"}, .defaults = false, .testing = false, .expected = &.{"weak"}, .edges = &.{} },
         .{ .requested = &.{"y"}, .defaults = false, .testing = true, .expected = &.{"y"}, .edges = &.{ 1, 2 } },
         .{ .requested = &.{ "b", "weak" }, .defaults = false, .testing = true, .expected = &.{ "a", "b", "weak", "y" }, .edges = &.{ 0, 1, 2, 3 } },
     }) |case| {
-        const result = try expand(a, p, case.requested, case.defaults, case.testing);
+        const result = try expand(a, p, case.requested, case.defaults, case.testing, &unknown);
         try t.expectEqual(case.expected.len, result.features.len);
         for (case.expected, result.features) |want, got| try t.expectEqualStrings(want, got);
         try t.expectEqual(case.edges.len, result.requests.len);
@@ -170,7 +177,8 @@ test "rust.package feature closure, renamed and weak forwarding, implicit names 
     }
     const all = try every(a, p);
     for ([_]S{ "default", "a", "b", "weak", "y" }, all) |want, got| try t.expectEqualStrings(want, got);
-    try t.expectError(error.UnknownFeature, expand(a, p, &.{"x"}, false, false));
-    try t.expectError(error.UnknownFeature, expand(a, p, &.{"absent"}, true, false));
-    try t.expectError(error.WeakRequiredDependency, expand(a, p, &.{"z?/flag"}, false, true));
+    try t.expectError(error.UnknownFeature, expand(a, p, &.{"x"}, false, false, &unknown));
+    try t.expectError(error.UnknownFeature, expand(a, p, &.{"absent"}, true, false, &unknown));
+    try t.expectEqualStrings("absent", unknown);
+    try t.expectError(error.WeakRequiredDependency, expand(a, p, &.{"z?/flag"}, false, true, &unknown));
 }

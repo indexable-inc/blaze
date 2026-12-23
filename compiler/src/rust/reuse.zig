@@ -122,6 +122,8 @@ pub const Past = struct {
     facts: ?Facts = null,
     world: Key = undefined,
     also: ?Also = null,
+    /// What the check's lanes read, for answers that a build makes from theirs.
+    lanes: []const *const Reads = &.{},
 };
 
 /// Someone with questions of their own, once the check has asked its own.
@@ -264,6 +266,11 @@ pub const Reuse = struct {
             r.red.set(at);
             try queue.append(a, at);
         }
+        // What named one of these can stand in a body that says what it did.
+        for (edit.gone) |d| for (edit.base.fact_at[r.facts.position(d).? * facts_mod.parts ..][0..facts_mod.parts]) |at| if (at != gone and !r.red.isSet(at)) {
+            r.red.set(at);
+            try queue.append(a, at);
+        };
         for (edit.sought) |k| {
             const name = r.facts.bucketName(.{ k.owner, k.tag, k.payload, @backingInt(k.name) });
             for (g.buckets, g.facts.len..) |b, i| if (b.name == name) {
@@ -309,6 +316,22 @@ pub const Reuse = struct {
         return out;
     }
 
+    /// For other answers about the same program, which have a file of their own: `old` is what it has of them, and `red`
+    /// what of it does not hold. `known` are the facts of a check that ran before. Each of the old answers is a unit,
+    /// whose name is that of the answer.
+    pub fn beside(a: A, backing: A, db: *Database, known: ?Facts, key: Key, bytes: []align(16) const u8, workers: []const *Database.Worker, team: Team) !Reuse {
+        const facts = known orelse try Facts.read(a, backing, db, team);
+        var r: Reuse = .{ .a = a, .backing = backing, .db = db, .facts = facts, .buckets = try facts.buckets(a), .key = undefined, .holds = .{} };
+        r.key = try r.world(key);
+        r.old = Graph.read(bytes, r.key) orelse .{};
+        try r.redden(workers, team);
+        return r;
+    }
+    /// The name of old answer `i`, or null where it does not hold.
+    pub fn heldBeside(r: *const Reuse, i: usize) ?u128 {
+        return if (r.red.isSet(flat(&r.old, .{ .kind = .unit, .index = @intCast(i) }))) null else r.old.names[r.old.units[i].what / 4];
+    }
+
     pub fn stands(r: *const Reuse, d: Def, question: reads.Ask) bool {
         // A crate below the program's own has one verdict for all of it.
         const at = r.facts.position(d) orelse return false;
@@ -335,6 +358,14 @@ pub const Reuse = struct {
     /// Finds what holds. `workers` are of this run's lanes, whose faults the caller drops.
     pub fn verify(r: *Reuse, workers: []const *Database.Worker, team: Team) !void {
         const g = &r.old;
+        try r.redden(workers, team);
+        for (g.units, 0..) |u, i| if (!r.red.isSet(flat(g, .{ .kind = .unit, .index = @intCast(i) }))) {
+            const at = r.places[u.what / 4];
+            if (at != gone) r.holds.set(at * 4 + u.what % 4);
+        };
+    }
+    fn redden(r: *Reuse, workers: []const *Database.Worker, team: Team) !void {
+        const g = &r.old;
         if (g.units.len + g.pieces.len == 0) return;
         var arena: std.heap.ArenaAllocator = .init(r.backing);
         defer arena.deinit();
@@ -351,10 +382,6 @@ pub const Reuse = struct {
             try queue.append(a, @intCast(i));
         };
         _ = try r.spread(a, &queue, try .of(a, g), workers, team);
-        for (g.units, 0..) |u, i| if (!r.red.isSet(flat(g, .{ .kind = .unit, .index = @intCast(i) }))) {
-            const at = r.places[u.what / 4];
-            if (at != gone) r.holds.set(at * 4 + u.what % 4);
-        };
     }
     const gone = std.math.maxInt(u32);
 
@@ -502,10 +529,56 @@ pub const Reuse = struct {
             try k.piece(p.name, try k.before(p.from), g.text[p.start..][0..p.len]);
         }
         try k.drain();
+        return try r.written(a, &k, workers, team);
+    }
+
+    /// An answer of `beside`: one that a lane made, or an old one by its number.
+    pub const Beside = struct { name: u128, from: union(enum) { made: struct { lane: usize, ref: reads.Ref }, held: u32 } };
+    /// A graph of `list`. Clears those of `keep` that read something which went wrong or that nobody recorded: they would never hold.
+    pub fn saveBeside(r: *Reuse, a: A, list: []const Beside, keep: []bool, lanes: []const *const Reads, workers: []const *Database.Worker, team: Team) !?[]align(16) const u8 {
+        for (lanes) |l| if (l.broken) return null;
+        var arena: std.heap.ArenaAllocator = .init(r.backing);
+        defer arena.deinit();
+        var k: Keep = try .init(arena.allocator(), r, lanes);
+        for (list, keep) |x, yes| if (yes) {
+            const from = switch (x.from) {
+                .made => |m| try k.now(m.lane, m.ref),
+                .held => |i| try k.before(r.old.units[i].from),
+            };
+            try k.units.append(k.a, .{ .what = @intCast(k.names.items.len * 4), .from = from });
+            try k.names.append(k.a, x.name);
+        };
+        try k.drain();
+        const g: Graph = .{ .names = k.names.items, .facts = k.facts.items, .buckets = k.buckets.items, .steps = k.steps.items, .units = k.units.items, .nodes = k.nodes.items, .edges = k.edges.items };
+        const by: Turned = try .of(k.a, &g);
+        var bad: std.DynamicBitSetUnmanaged = try .initEmpty(k.a, by.offsets.len);
+        var queue: List(u32) = .empty;
+        try queue.append(k.a, 0);
+        while (queue.pop()) |v| for (by.readers[by.offsets[v]..by.offsets[v + 1]]) |x| {
+            const at = flat(&g, x);
+            if (bad.isSet(at)) continue;
+            bad.set(at);
+            try queue.append(k.a, @intCast(at));
+        };
+        var n: usize = 0;
+        var i: usize = 0;
+        for (keep) |*yes| if (yes.*) {
+            yes.* = !bad.isSet(flat(&g, .{ .kind = .unit, .index = @intCast(i) }));
+            if (yes.*) {
+                k.units.items[n] = k.units.items[i];
+                n += 1;
+            }
+            i += 1;
+        };
+        k.units.shrinkRetainingCapacity(n);
+        return try r.written(a, &k, workers, team);
+    }
+
+    fn written(r: *Reuse, a: A, k: *Keep, workers: []const *Database.Worker, team: Team) ![]align(16) const u8 {
         // Digests of the new answers.
         const walks = try k.a.alloc(Answers, workers.len);
         for (walks, workers) |*w, q| w.* = .init(q.a, r, q);
-        var digesting: Digesting = .{ .r = r, .k = &k, .walks = walks };
+        var digesting: Digesting = .{ .r = r, .k = k, .walks = walks };
         team.each(k.fresh.items.len, &digesting, Digesting.one);
         if (digesting.failed.load(.monotonic)) return error.OutOfMemory;
         const out: Graph = .{ .names = k.names.items, .facts = k.facts.items, .buckets = k.buckets.items, .steps = k.steps.items, .pieces = k.pieces.items, .units = k.units.items, .nodes = k.nodes.items, .edges = k.edges.items, .text = k.text.items };

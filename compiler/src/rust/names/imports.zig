@@ -60,6 +60,10 @@ const Module = struct {
     associated: bool = false,
     parent: Def = .none,
     block: bool = false,
+    /// `#![no_implicit_prelude]`, which also holds for the modules inside.
+    bare: bool = false,
+    /// Of a body that `splice.zig` reads into a crate that is done: its names are in the solver's tables.
+    late: bool = false,
     keys: List(Key) = .empty,
     globs: List(u32) = .empty,
 };
@@ -206,6 +210,8 @@ pub const Table = struct {
     underscore: Symbol,
     prelude: ?Def = null,
     macro_prelude: ?Def = null,
+    /// Edition 2015, where `no_implicit_prelude` leaves the macros of a `#[macro_use]` in the source, not the library's.
+    old_macros: bool = false,
     macro_imports: Map(Symbol, Def) = .empty,
     /// Without a row: a macro of the compiler, which says its sort itself.
     sorts: Map(Def, Sort) = .empty,
@@ -215,6 +221,7 @@ pub const Table = struct {
     externs: Map(Symbol, Def) = .empty,
     /// The roots among them that a path began at, until `settle`.
     named: Map(Def, void) = .empty,
+    noting: bool = true,
     /// What `winner` reads from `settle` on, in place of `slots` and `winners`.
     settled: ?Settled = null,
     slots: std.HashMapUnmanaged(Key, u32, Key.Context, 80) = .empty,
@@ -253,6 +260,20 @@ pub const Table = struct {
         const m = try t.ensureModule(def);
         m.parent = parent;
         m.block = true;
+        m.late = t.settled != null;
+    }
+
+    pub fn withoutPrelude(t: *const Table, def: Def) bool {
+        var scope = def;
+        while (t.home(scope).modules.get(scope)) |m| : (scope = m.parent) if (m.bare) return true;
+        return false;
+    }
+
+    /// As in rustc, a module without the prelude still has the macros of the compiler from it.
+    fn fromPrelude(t: *const Table, q: Search, found: ?Binding) ?Binding {
+        const b = found orelse return null;
+        if (q.ns == .macros and !t.home(b.def).sorts.contains(b.def)) return b;
+        return if (t.withoutPrelude(q.scope)) null else b;
     }
 
     pub fn enclosingModule(t: *const Table, def: Def) Def {
@@ -275,7 +296,7 @@ pub const Table = struct {
     }
 
     fn winner(t: *const Table, key: Key) ?Binding {
-        if (t.settled) |s| return s.get(key);
+        if (t.settled) |s| if (s.get(key)) |b| return b;
         return t.winners.items[t.slots.get(key) orelse return null];
     }
 
@@ -304,8 +325,8 @@ pub const Table = struct {
     /// The crate that `name` begins a path with.
     pub fn @"extern"(t: *const Table, name: Symbol) !?Def {
         const root = t.externs.get(name) orelse return null;
-        // Only the mutable solver has a list.
-        if (t.settled == null) try @constCast(t).named.put(t.a, root, {});
+        // Whoever reads names has a list: before `settle`, and in `splice.zig`.
+        if (t.noting) try @constCast(t).named.put(t.a, root, {});
         return root;
     }
 
@@ -319,7 +340,7 @@ pub const Table = struct {
     pub fn define(t: *Table, scope: Def, ns: Ns, name: Symbol, def: Def, vis: Vis) !void {
         if (name == t.underscore or name == .empty) return;
         const key: Key = .{ .scope = scope, .name = name, .ns = ns };
-        if (t.settled != null) return t.late(key, .{ .def = def, .vis = vis });
+        if (t.settled != null and !t.modules.get(scope).?.late) return t.late(key, .{ .def = def, .vis = vis });
         // Also when it is the same one: `extern crate std;` twice.
         if (t.slots.get(key)) |slot| if (t.candidate(slot, none) != null)
             return t.faults.append(t.a, .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0), .code = .duplicate, .text = t.symbols.get(name) });
@@ -566,14 +587,15 @@ pub const Table = struct {
             }
             if (result == null and lexical and i == 0 and ns == .macros and q.use == null) {
                 if (t.macro_imports.get(key.name)) |d| result = t.fits(q, .{ .def = d, .vis = .{ .restricted = t.root } });
+                if (!t.old_macros) result = t.fromPrelude(q, result);
             }
             if (result == null and lexical and i == 0 and t.prelude != null) {
                 key.scope = t.prelude.?;
-                result = t.fits(q, try t.read(key, q.use));
+                result = t.fromPrelude(q, t.fits(q, try t.read(key, q.use)));
             }
             if (result == null and lexical and i == 0 and ns == .macros and t.macro_prelude != null and q.use == null) {
                 key.scope = t.macro_prelude.?;
-                result = t.fits(q, try t.read(key, null));
+                result = t.fromPrelude(q, t.fits(q, try t.read(key, null)));
             }
             if (result == null and i == 0 and lexical and ns == .types and q.use != null) {
                 const word = t.symbols.get(first);
@@ -732,6 +754,7 @@ pub const Table = struct {
     pub fn settle(t: *Table, keep: A) !void {
         t.externs = try t.externs.clone(keep);
         t.named = .empty;
+        t.noting = false;
         t.dependencies = try t.dependencies.clone(keep);
         t.macro_imports = try t.macro_imports.clone(keep);
         t.sorts = try t.sorts.clone(keep);

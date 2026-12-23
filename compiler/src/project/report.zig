@@ -379,7 +379,12 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .unhandled => "this result must be handled",
             .linear_context => "more than one binding could end this value",
         }),
-        .item => return w.print("{s}", .{rule(if (f.codes.len == 1) f.codes[0] else 0)}),
+        .item => {
+            const code = if (f.codes.len == 1) f.codes[0] else 0;
+            // The evaluator says why after the number.
+            if (code == 80 and f.reason.len > "E0080 ".len) return w.print("this cannot be evaluated: {s}", .{f.reason["E0080 ".len..]});
+            return w.writeAll(rule(code));
+        },
         .script, .failed, .cut => return skip(w, f),
     }
 }
@@ -387,6 +392,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
 /// Rules between items, by rustc's number.
 fn rule(code: u16) S {
     return switch (code) {
+        15 => "a constant cannot call a function that is not `const`",
         34 => "more than one trait gives this item: name the trait",
         46 => "this impl leaves out an item that its trait requires",
         49 => "this method does not have the generic parameters that the trait declares",
@@ -414,6 +420,7 @@ fn rule(code: u16) S {
         200 => "this trait is `unsafe`, so its impl must be too",
         201 => "this impl defines the same item twice",
         204 => "this type cannot be `Copy`: one of its fields is not",
+        391 => "this needs itself before it is known",
         367 => "this destructor can run while compiling, but a field's cannot",
         207 => "this parameter does not appear in the trait, the type or a bound of the impl",
         210 => "this impl of a foreign trait needs a type of this crate before its parameters",
@@ -474,6 +481,13 @@ fn rule(code: u16) S {
         801 => "`self` cannot have a type parameter of the method as its type",
         else => "this item breaks a rule of the language",
     };
+}
+
+test "project. a constant without a value is told with what its evaluation did" {
+    var buffer: [200]u8 = undefined;
+    var w: Io.Writer = .fixed(&buffer);
+    try sentence(&w, .{ .cause = .item, .state = .wrong, .codes = &.{80}, .reason = "E0080 a division by zero", .at = null });
+    try std.testing.expectEqualStrings("this cannot be evaluated: a division by zero", w.buffered());
 }
 
 test "project. a bound that does not hold is told with the one that it comes down to" {

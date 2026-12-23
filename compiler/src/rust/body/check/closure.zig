@@ -819,8 +819,10 @@ fn expectations(c: anytype, e: E, is_async: bool, self: T, regions: *u32, kind: 
             // As in rustc, `AsyncFn` says nothing of a plain closure. `Fn() -> F` says what an async one returns, not what its body gives.
             if (b.is_async and !is_async) continue;
             if (b.is_async != is_async) b.output = null;
-            if (self != b.self or c.ts.tag(b.input) != .tuple) continue;
+            if (self != b.self) continue;
+            // `F: FnOnce<A>` asks for its kind before it knows `A`.
             if (c.ts.tag(pred) == .is_trait and (asked == null or @backingInt(b.kind) < @backingInt(asked.?))) asked = b.kind;
+            if (c.ts.tag(b.input) != .tuple) continue;
             if (found != null and found.?.output != null) continue;
             found = b;
             named.* = if (b.output != null) try bySelf(c, pred) else .no_args;

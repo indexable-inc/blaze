@@ -65,11 +65,8 @@ repository, and keep rust-analyzer's crate names. Edit them, build and test from
 commit like any other file. A plain clone builds:
 
     git clone https://github.com/indexable-inc/blaze && cd blaze
-    sh site/install.sh --version "$(cat .github/blaze-cli-version)"
+    curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
     blaze build --release -p blaze-cli
-
-This installs CI's stage-0 floor and fallback. By default, CI uses a newer canary when
-available. An explicit `blaze_version` input or `BLAZE_VERSION` overrides that selection.
 
 The fork repositories (indexable-inc/rust-analyzer, indexable-inc/rustc_abi) are archived.
 

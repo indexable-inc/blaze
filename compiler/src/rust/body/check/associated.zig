@@ -635,9 +635,9 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path, names: []const ids.Symbol) !Ba
     for (names, 0..) |name, i| {
         const ty_ = try c.table.resolve(subject.ty);
         const raw = try c.table.resolve(subject.raw);
-        // The bounds in scope name the members of parameters and of their members, not of other types.
+        // The bounds in scope name the members of parameters, not of other types.
         if (trait == null and self_owner == null) switch (c.ts.tag(ty_)) {
-            .param, .alias => {},
+            .param => {},
             else => return c.fault(e, .ambiguous_member_type, ty_, .err),
         };
         const m = if (trait) |r| try paths.member(c.q, c.b.owner, r, name) else try paths.inferred(c.q, c.b.owner, ty_, name, self_owner);

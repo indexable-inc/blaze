@@ -76,14 +76,20 @@ pub const StoreOptions = struct {
     }
 };
 
+pub fn rootOf(init: std.process.Init) !Bytes {
+    const env = init.minimal.environ;
+    const root = workspace.lookupEnv(env, "BLAZE_STORE_DIR") orelse try std.fs.path.join(init.arena.allocator(), &.{
+        workspace.lookupEnv(env, "HOME") orelse return error.MissingHome, ".blaze", "store",
+    });
+    if (root.len == 0) return error.EmptyStorePath;
+    return root;
+}
+
 pub fn cmdStore(init: std.process.Init, args: []const Bytes, stdout: *Io.Writer) !u8 {
     const env = init.minimal.environ;
     const opts = try StoreOptions.parse(env, args);
     const a = init.arena.allocator();
-    const root = workspace.lookupEnv(env, "BLAZE_STORE_DIR") orelse try std.fs.path.join(a, &.{
-        workspace.lookupEnv(env, "HOME") orelse return error.MissingHome, ".blaze", "store",
-    });
-    if (root.len == 0) return error.EmptyStorePath;
+    const root = try rootOf(init);
     const start = Io.Clock.Timestamp.now(init.io, .boot);
     const r = gc.run(a, init.io, root, opts.config, if (opts.status) .status else if (opts.dry_run) .dry_run else .live) catch |err|
         return diagnose("store {s} failed for '{s}' ({s})", .{ args[0], root, @errorName(err) });

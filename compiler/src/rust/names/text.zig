@@ -15,7 +15,8 @@ pub const Text = struct {
     lines: []const u32,
     /// The bytes that continue a character.
     rest: []const u32,
-    /// Set once somebody asked for a line or column, so an answer can follow from where a token stands. Null in an image.
+    /// Set once somebody but those of `Crate.lines` asked for a line or column, so an answer can follow from where a token
+    /// stands. Null in an image.
     placed: ?*std.atomic.Value(bool) = null,
     /// For `splice.zig`: no edit can be put in, and what its comments on items say.
     fixed: bool = false,
@@ -64,9 +65,16 @@ pub const Text = struct {
         return @intCast(upTo(t.lines, offset));
     }
 
+    pub const At = struct { line: u32, column: u32 };
     /// Both from 1; columns count characters.
-    pub fn place(t: *const Text, offset: u32) struct { line: u32, column: u32 } {
-        const n = t.line(offset);
+    pub fn place(t: *const Text, offset: u32) At {
+        if (t.placed) |placed| placed.store(true, .monotonic);
+        return t.noted(offset);
+    }
+
+    /// `place` for one who notes in `Crate.lines` that it asked.
+    pub fn noted(t: *const Text, offset: u32) At {
+        const n: u32 = @intCast(upTo(t.lines, offset));
         const start = t.lines[n - 1];
         const before = if (t.rest.len == 0) 0 else upTo(t.rest, offset -| 1) - upTo(t.rest, start -| 1);
         return .{ .line = n, .column = @intCast(1 + (offset - start) - if (offset == start) 0 else before) };

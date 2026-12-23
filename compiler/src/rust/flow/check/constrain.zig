@@ -150,6 +150,8 @@ pub fn Constraints(comptime Q: type) type {
         locals: []T = &.{},
         /// The region that each borrow statement creates.
         borrows: []?Node = &.{},
+        /// Whose generics the body names: not a closure or a block in it.
+        item: Def = undefined,
         generic: ty.List = .no_args,
         /// The late-bound lifetimes of the item: a closure in it can name them too.
         late: ty.List = .no_args,
@@ -1250,6 +1252,8 @@ pub fn Constraints(comptime Q: type) type {
             try s.lists(header, args, .exact, header, args, 0);
             if (s.paid) |paid| try paid.put(s.a, .{ .def = it.def, .need = .header, .args = try s.erase(it.args) }, {});
             try s.demand(it.def, it.args, depth + 1);
+            // The impl may count on lifetimes that its header implies, and only a trait above says them.
+            for (try s.q.superOutlives(tr)) |p| try s.prove(try fold.subst(s.ts, p, args), depth + 1);
             return it;
         }
         /// The impl and its arguments. Nothing is owed yet.
@@ -1980,10 +1984,10 @@ pub fn Constraints(comptime Q: type) type {
         }
         /// The source gives the place this type.
         fn ascribe(s: *S, p: g.Place, t: T, w: Way) !void {
-            const wanted = try s.declared(t, .fresh);
             // The caller of a closure owes that what goes in is well formed, so here it only has to be possible:
             // `&'a &'b u8` asks nothing, a bound by `'static` does.
             const param = p.path.len == 0 and @backingInt(p.local) != 0 and @backingInt(p.local) <= s.b.args;
+            const wanted = try if (param) s.declared(t, .fresh) else s.said(t);
             try if (param) s.allows(wanted) else s.formed(wanted, 0);
             try s.relate(try s.place(p), wanted, w, 0);
         }
@@ -2030,7 +2034,11 @@ pub fn Constraints(comptime Q: type) type {
                     },
                     else => {},
                 },
-                .term, .bytes, .assembly => {},
+                .term => |v| if (s.ts.tag(v) == .ct_param and !try s.quiet(t)) {
+                    const param = (try s.q.generics(s.item)).at(s.ts.field(v, .ct_param, .index));
+                    try s.sub(try s.declared(try s.q.typeOf(param.def), .unknown), t);
+                },
+                .bytes, .assembly => {},
                 .static => |def| try s.address(def, t),
                 .item => |v| if (v.promoted) |index| {
                     try s.sub(try s.promoted(index), t);
@@ -2064,7 +2072,7 @@ pub fn Constraints(comptime Q: type) type {
         /// The arguments of `def` have the lifetimes that the source gives them, in types that are well formed.
         fn follow(s: *S, r: g.WrittenRange, def: Def, args: T) !void {
             for (s.b.written[r.start..][0..r.len]) |w| {
-                const wanted = try s.declared(w.ty, .fresh);
+                const wanted = try if (w.is == .signature) s.declared(w.ty, .fresh) else s.said(w.ty);
                 // A closure takes its signature to be well formed, and nothing asks the body around it.
                 if (w.is != .signature) try s.formed(wanted, 0);
                 switch (w.is) {
@@ -2362,6 +2370,7 @@ pub fn Constraints(comptime Q: type) type {
                 .closure, .anon_const => item = s.q.parent(item) orelse break,
                 else => break,
             } else return error.GapRegionParentDepth;
+            s.item = item;
             const instance = s.args != T.no_args;
             const args = try s.a.dupe(Arg, s.ts.items(if (instance) s.args else try s.q.identity(item)));
             for (args) |*arg| {
@@ -2485,18 +2494,6 @@ pub fn Constraints(comptime Q: type) type {
                 n += 1;
             };
             list.items.len = n;
-            // `impl Tr<Out: 'a>` says it of its `Out`.
-            if (v.kind == .projection) {
-                const base = s.ts.items(v.args)[0];
-                if (base.sort == .ty and s.ts.tag(base.term()) == .alias) {
-                    const b = s.ts.get(base.term()).alias;
-                    const base_args = try query.front(s.q, s.ts, b.def, b.args);
-                    for (try s.q.itemBounds(b.def)) |p| if (s.ts.tag(p) == .outlives_ty) if (try s.longest(try fold.subst(s.ts, p, base_args))) |bound| {
-                        const x = s.ts.get(bound).outlives_ty;
-                        if (try s.land(x.ty, .unknown) == t) try list.append(s.a, x.region);
-                    };
-                }
-            }
             try s.lasting.put(s.a, t, list.items);
             return list.items;
         }
@@ -2564,7 +2561,7 @@ pub fn Constraints(comptime Q: type) type {
                 .list => |args| for (args) |arg| try s.implied(arg.term(), depth),
                 .tuple => |v| try s.implied(v.elems, depth),
                 .alias => |v| {
-                    if (!bound) for (try outlives.behind(s.ts, s.q, v)) |b| try s.promise(try s.land(b.subject, .unknown), try s.free(b.bound), 0);
+                    if (!bound) for (try outlives.behind(s.ts, s.q, v, .item)) |b| try s.promise(try s.land(b.subject, .unknown), try s.free(b.bound), 0);
                     try s.implied(v.args, depth);
                 },
                 inline .ptr, .pattern, .via => |v| try s.implied(v.ty, depth),
@@ -2749,9 +2746,34 @@ pub fn Constraints(comptime Q: type) type {
             for (try s.all(t)) |p| try s.both(p.node, try s.universal());
         }
         fn declared(s: *S, t: T, erased: Erased) !T {
-            const inner = try fold.open(s.ts, try fold.subst(s.ts, t, s.generic), s.late);
-            return s.land(inner, erased);
+            return s.land(try s.unbound(t), erased);
         }
+        fn unbound(s: *S, t: T) !T {
+            const inner = try fold.open(s.ts, try fold.subst(s.ts, t, s.generic), s.late);
+            if (s.ts.flags(inner).outer == 0) return inner;
+            // What the body left out in more than one place.
+            const left = try s.a.alloc(Arg, try @import("../../types/holes.zig").count(s.ts, inner));
+            for (left) |*arg| arg.* = .of(.region, try s.fresh());
+            return fold.open(s.ts, inner, try s.ts.list(left));
+        }
+        /// As `declared`, for a type that the body writes. What a projection is made of has to be well formed too, and
+        /// its value does not show it.
+        fn said(s: *S, t: T) !T {
+            const inner = try s.unbound(t);
+            var w: Projected = .{ .s = s };
+            _ = try w.visit(inner);
+            return s.land(inner, .fresh);
+        }
+        const Projected = struct {
+            s: *S,
+            pub fn visit(w: *Projected, t: T) anyerror!T {
+                const s = w.s;
+                if (!s.ts.flags(t).has_alias) return t;
+                const k = s.ts.get(t);
+                if (k == .alias and k.alias.kind == .projection and s.ts.flags(t).outer == 0) try s.formed(try s.land(k.alias.args, .fresh), 0);
+                return fold.mapChildren(s.ts, t, w);
+            }
+        };
 
         /// New nodes for the locals and borrows of `b`.
         fn enter(s: *S) !void {
@@ -2783,7 +2805,15 @@ pub fn Constraints(comptime Q: type) type {
                             try s.equate(from.ptr.ty, to.ptr.ty);
                         },
                         .ascribe => |v| {
-                            try s.ascribe(v.place, s.b.annotations[v.annotation], if (v.variance == .covariant) .co else .exact);
+                            const way: Way = switch (v.variance) {
+                                .invariant => .exact,
+                                .covariant => .co,
+                                .contravariant => .contra,
+                            };
+                            switch (v.to) {
+                                .annotation => |i| try s.ascribe(v.place, s.b.annotations[i], way),
+                                .value => |x| try s.relate(try s.place(v.place), try s.operand(x), way, 0),
+                            }
                         },
                         .storage_live, .storage_dead, .assume, .set_discriminant, .fake_read, .mention => {},
                     }
