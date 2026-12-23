@@ -98,6 +98,15 @@ impl<T> RecordFrame for Result<T, Broke> {
     }
 }
 
+/// Keep the drawn plan in a failing report without turning a harness
+/// fault into evidence that the oracle caught a planted bug.
+pub fn case<P: fmt::Debug, F>(plan: P, plant: F, run: impl FnOnce(&P, F) -> Result<(), Broke>) -> Result<(), Broke> {
+    run(&plan, plant).map_err(|failure| match failure {
+        Broke::Oracle(why) => Broke::Oracle(format!("{why}\nplan {plan:?}")),
+        Broke::Harness(why) => Broke::Harness(format!("{why}\nplan {plan:?}")),
+    })
+}
+
 /// What a case's body returns.
 pub trait Outcome {
     fn ended(self) -> Ended;

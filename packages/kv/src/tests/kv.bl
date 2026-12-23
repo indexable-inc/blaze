@@ -91,13 +91,10 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
     world.offers = Offers { fs: true, ..Offers::NONE };
     let io = Io::simulated(world);
-    let result = with fs = Fs::need(&io).harness()? {
-        exercise(plan, plant, &io)
-    };
-    result.map_err(|failure| match failure {
-        Broke::Oracle(why) => Broke::Oracle(format!("{why}\nplan {plan:?}")),
-        Broke::Harness(why) => Broke::Harness(format!("{why}\nplan {plan:?}")),
-    })
+    with fs = Fs::need(&io).harness()? {
+        exercise(plan, plant, &io)?;
+        Ok(())
+    }
 }
 
 fn exercise(plan: &Plan, plant: Plant, io: &Io) -> Result<(), Broke> using fs: &Fs {
@@ -150,12 +147,12 @@ fn exercise(plan: &Plan, plant: Plant, io: &Io) -> Result<(), Broke> using fs: &
 /// is kept by a crash, whole: never a part of a value, never an older one.
 #[test]
 fn kv_agrees_with_a_model_through_crashes() {
-    blaze_sim::check(Config::cases(150), |tape| run(&plan(tape), Plant::None));
+    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_put_without_a_sync() {
     blaze_sim::control(Config::cases(CONTROL_SEEDS), Plant::None, Plant::KvPutUnsynced, "", |tape, plant| {
-        run(&plan(tape), plant)
+        blaze_sim::case(plan(tape), plant, run)
     });
 }
