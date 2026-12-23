@@ -67,6 +67,8 @@ pub const Code = enum(u16) {
     unhandled = 9005,
     /// More than one binding could end the value.
     linear_context = 9006,
+    code_once = 9007,
+    code_effect = 9008,
 
     /// Flow reports what it does not support as an error, never as a fault.
     pub fn state(_: Code) State {

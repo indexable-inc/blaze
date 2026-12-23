@@ -155,6 +155,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
         .fault => |f| return .{ .fault = f },
         .body => |x| x,
     };
+    if (try @import("code_param.zig").check(a, ts, q, h, &proved)) |fault| return .{ .fault = fault };
     if (t.closures.len == 0) return finish(a, ts, &proved, q, facts);
     // What a closure needs is owed by the body around it, so the inner ones go
     // first. The outer one still speaks first.

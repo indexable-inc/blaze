@@ -423,6 +423,8 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .linear_suspend => "this value must be used up before the function suspends",
             .unhandled => "this result must be handled",
             .linear_context => "more than one binding could end this value",
+            .code_once => "call each code parameter exactly once on every path, in parameter order",
+            .code_effect => "call the code parameter before any other effect or loop",
         }),
         .item => {
             const code = if (f.codes.len == 1) f.codes[0] else 0;

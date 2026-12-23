@@ -3520,3 +3520,35 @@ fn traceDrops(a: A, ts: ty.Types, body: @import("../flow/graph.zig").Body) !@imp
     try flow.validate(&out);
     return out;
 }
+
+test "rust.flow code must run once on both arms and before a loop or effect" {
+    const Code = @import("../flow/fault.zig").Code;
+    for ([_]struct { ?Code, []const u8 }{
+        .{ null, "if yes { check() } else { !check() }" },
+        .{ null, "let b = check(); while yes {} b" },
+        .{ null, "if yes { return check(); } check()" },
+        .{ .code_once, "if yes { check() } else { false }" },
+        .{ .code_once, "check(); check()" },
+        .{ .code_once, "loop { if check() { break true; } }" },
+        .{ .code_effect, "while yes {} check()" },
+        .{ .code_effect, "side(); check()" },
+        .{ .code_effect, "let check = || true; check()" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(@import("../mod.zig").names.Symbols);
+        try symbols.init(a);
+        const source = try std.mem.concat(a, u8, &.{
+            "fn test(code check: fn()->bool, yes: bool)->bool { ", case[1],
+            " } fn side() {} impl C for bool {} ",                 markers,
+        });
+        errdefer std.debug.print("source {s}\n", .{source});
+        const r = try loweredIn(.blaze, .whole, a, try types(a), symbols, source);
+        const result = try r.out;
+        if (case[0]) |code| {
+            try t.expect(result == .fault);
+            try t.expectEqual(code, result.fault.code);
+        } else try t.expect(result == .body);
+    }
+}
