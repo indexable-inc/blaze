@@ -219,7 +219,7 @@ impl<K, V> Leaf<K, V> {
     /// Entry `idx`, if the node has that many.
     #[inline]
     fn entry(&self, idx: usize) -> Option<(&K, &V)> {
-        Some((self.keys_init().get(idx)?, self.vals_init().get(idx)?))
+        if idx < self.len() { Some(self.key_val(idx)) } else { None }
     }
 
     #[inline]
@@ -257,8 +257,7 @@ impl<K, V> Leaf<K, V> {
         let (mut below, mut left) = (0, keys.len());
         while left > 0 {
             let half = left.div_ceil(2);
-            let Some(here) = keys.get(below + half - 1) else { break };
-            let here = here.borrow();
+            let here = keys[below + half - 1].borrow();
             let take = if or_equal { here <= key } else { here < key };
             below = if take { below + half } else { below };
             left -= half;
