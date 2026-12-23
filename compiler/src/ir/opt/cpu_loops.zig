@@ -41,7 +41,8 @@ pub fn mapModule(a: Allocator, temp: Allocator, module: *ssa.Module) !void {
         defer _ = arena.reset(.retain_capacity);
         const scratch = arena.allocator();
         var candidate = try f.clone(scratch);
-        if (!counted) _ = try pipeline.optimizeFunc(scratch, &candidate);
+        // A small loop only needs its conditions in one form.
+        _ = if (counted) try pipeline.optimizeFuncDev(scratch, &candidate) else try pipeline.optimizeFunc(scratch, &candidate);
         if (!try autovec.elementMap(scratch, &candidate)) continue;
         _ = try pipeline.optimizeFuncDev(scratch, &candidate);
         f.* = try candidate.clone(a);
