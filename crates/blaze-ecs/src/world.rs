@@ -2423,7 +2423,7 @@ impl<'a> World<'a> {
             slot.row = 0;
             // The final generation permanently retires this slot. Recycling it
             // would make an ancient handle valid again.
-            if let Some(next) = slot.generation.checked_add(1) {
+            if let Some(next) = blaze_pool::raw::next(slot.generation, u32::MAX) {
                 slot.generation = next;
                 self.free_slots.try_push(slot_idx).map_err(|r| EcsError::Alloc(r.why))?;
             }

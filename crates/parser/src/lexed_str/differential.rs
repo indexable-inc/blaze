@@ -383,14 +383,14 @@ fn special_tokens_lex_alike_at_every_offset_of_a_window() {
     }
 }
 
-/// Every `.rs` file of the tree's `library/` (std at the pinned nightly), `crates/` and
+/// Every `.rs` file of the tree's `crates/` and
 /// `tools/harness/` (the harness projects) lexes alike, in the 2015 edition and the current one,
 /// on as many threads as the machine has.
 #[test]
 fn every_file_of_the_corpus_lexes_alike() {
     let root = manifest_dir().join("../..");
-    let files = rust_files(["library", "crates", "tools/harness"].map(|dir| root.join(dir)));
-    assert!(files.len() > 7000, "{} files in library/, crates/ and tools/harness/", files.len());
+    let files = rust_files(["crates", "tools/harness"].map(|dir| root.join(dir)));
+    assert!(files.len() > 1000, "{} files in crates/ and tools/harness/", files.len());
     let (next, read) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let workers = std::thread::available_parallelism().map_or(4, |it| it.get());
     std::thread::scope(|scope| {

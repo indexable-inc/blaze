@@ -45,10 +45,10 @@ const FnCompiled = struct {
         return r.mapped orelse r.words.items;
     }
     fn summarize(r: *const FnCompiled, masks: []const u32) u32 {
-        if (r.words.items.len == 0 or r.externs.items.len != 0) return FULL_CALLER_SAVED;
+        if (r.code().len == 0 or r.externs.items.len != 0) return FULL_CALLER_SAVED;
         // A return through a landing pad passed the unwinder, which keeps none of them.
         if (r.unwind.landings.items.len != 0) return FULL_CALLER_SAVED;
-        var mask = computeArm64ClobberMask(r.words.items);
+        var mask = computeArm64ClobberMask(r.code());
         // Before relocation direct BLs and address materializations are NOPs.
         // Real BLR and SVC instructions already saturate the decoder's mask.
         for (r.calls.items) |call| mask |= masks[call.callee];
@@ -72,6 +72,7 @@ const CompileBatch = struct {
     arenas: []std.heap.ArenaAllocator,
     results: []FnCompiled,
     pending: ?[]bool,
+    cache: ?*DepBuild,
     output: opt.OutputAllocator,
     failures: []?anyerror,
 
@@ -79,8 +80,22 @@ const CompileBatch = struct {
         for (f.insts.items(.op)) |op| if (op == .call or op == .call_indirect) return false;
         return true;
     }
+    fn restore(batch: *CompileBatch, cache: *DepBuild, idx: usize, arena: Allocator, scratch: Allocator) !bool {
+        const masks = batch.ipra.callee_clobbers orelse return false;
+        const rec = try cache.caller(scratch, batch.module, idx, masks) orelse return false;
+        const r = &batch.results[idx];
+        r.* = .{ .mapped = rec.entry.words, .frame = rec.entry.frame_size, .unwind = .{ .frame = rec.native_frame.?.* } };
+        try r.calls.appendSlice(arena, rec.entry.calls);
+        r.clobber_mask = r.summarize(masks);
+        if (r.clobber_mask != rec.entry.summary.clobber_mask) return error.Corrupt;
+        return true;
+    }
+
     fn compile(batch: *CompileBatch, idx: usize, id: usize, core: *opt.chase.CoreScratch) void {
-        if (batch.failures[id] != null) return;
+        if (batch.failures[id] != null) {
+            batch.results[idx] = .{};
+            return;
+        }
         const f = &batch.module.functions.items[idx];
         if (batch.pending) |dirty| {
             if (dirty[idx]) opt.finish(batch.output.allocator(), @constCast(batch.module), idx, core) catch |err| {
@@ -94,6 +109,11 @@ const CompileBatch = struct {
         }
         const result = &batch.results[idx];
         const arena = batch.arenas[id].allocator();
+        if (batch.cache) |cache| if (batch.restore(cache, idx, arena, core.allocator()) catch |err| {
+            batch.failures[id] = err;
+            result.* = .{};
+            return;
+        }) return;
         result.* = .{};
         result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind);
         if (f.machine != null) return;
@@ -243,14 +263,13 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         defer for (workers) |*arena| arena.deinit();
         const failures = try scratch.alloc(?anyerror, lanes);
         @memset(failures, null);
-        var batch = CompileBatch{ .module = module, .mode = mode, .cpu = cpu, .arenas = workers, .results = results, .ipra = .{ .callee_clobbers = masks }, .pending = pending, .output = .{ .child = allocator }, .failures = failures };
+        var batch = CompileBatch{ .module = module, .mode = mode, .cpu = cpu, .arenas = workers, .results = results, .ipra = .{ .callee_clobbers = masks }, .pending = pending, .cache = cache, .output = .{ .child = allocator }, .failures = failures };
         // Fused jobs classify after optimization. Emit leaves in the first pass.
         var first: usize = 0;
         for (module.functions.items, results, 0..) |*f, *r, i| {
             if (@as(?*DepBuild, cache)) |b| if (b.hits[i]) |hit| {
                 const e = hit.entry();
                 r.* = .{ .mapped = e.words, .frame = e.frame_size, .clobber_mask = e.summary.clobber_mask };
-                b.count += 1;
                 continue;
             };
             if (!fused and masks != null) r.is_leaf = CompileBatch.leaf(f);
@@ -266,6 +285,10 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         batch.pending = null;
         if (masks) |table| try batch.callers(scratch, team, order, table);
 
+        if (@TypeOf(cache) != @TypeOf(null)) {
+            for (failures) |e| if (e) |err| return err;
+        }
+
         // Publish all offsets before workers copy. Each relocation only
         // writes its own function, so patch directly in the destination.
         var total: usize = 0;
@@ -278,9 +301,12 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         }
         if (@as(?*DepBuild, cache)) |b| {
             for (results, 0..) |*r, i| {
-                // An entry has no room for the frame that the unwind tables describe.
-                if (r.mapped != null or r.unwind.frame != null or module.functions.items[i].machine != null or r.calls.items.len + r.addresses.items.len + r.rodata.items.len + r.globals.items.len + r.externs.items.len != 0) continue;
-                try b.capture(i, module.functions.items[i].name, r.code(), try r.frame, r.clobber_mask);
+                if (r.mapped != null) {
+                    b.count += 1;
+                    continue;
+                }
+                if (r.unwind.landings.items.len + r.addresses.items.len + r.rodata.items.len + r.globals.items.len + r.externs.items.len != 0) continue;
+                try b.capture(i, &module.functions.items[i], r.code(), try r.frame, r.clobber_mask, r.calls.items, if (r.unwind.frame) |*frame| frame else null);
             }
             try b.publish();
         }
@@ -422,7 +448,7 @@ fn patchAddress(words: []u32, word_idx: u32, rd: u5, target_byte: i64) CodegenEr
     words[word_idx + 1] = enc.addImm(rd, rd, page_off, false);
 }
 
-test "store.store_tests. BZFN native leaf splice preserves callers and invalidates changed bodies" {
+test "store.store_tests. BZFN native callers survive private edits and invalidate on CPU changes" {
     const t = std.testing;
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
@@ -430,7 +456,7 @@ test "store.store_tests. BZFN native leaf splice preserves callers and invalidat
     defer arena.deinit();
     const a = arena.allocator();
     const other: types.CpuFeatures = .{ .cssc = true };
-    for ([_]u64{ 42, 42, 43, 42, 42, 42 }, [_]types.CpuFeatures{ .{}, .{}, .{}, .{}, other, other }, [_]usize{ 0, 1, 0, 1, 0, 1 }) |value, cpu, hits| {
+    for ([_]u64{ 42, 42, 0x1122334455667788, 42, 42, 42 }, [_]types.CpuFeatures{ .{}, .{}, .{}, .{}, other, other }, [_]usize{ 0, 2, 1, 2, 0, 2 }) |value, cpu, hits| {
         var m: Module = .{};
         var leaf = try ssa.SsaBuilder.init(a, "dep", &.{}, .u64);
         defer leaf.deinit();
@@ -453,5 +479,55 @@ test "store.store_tests. BZFN native leaf splice preserves callers and invalidat
         try t.expectEqual(hits, cache.count);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
         try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
+    }
+}
+
+test "store.store_tests. BZFN parallel callers track register kills, tier and unwind frames" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const Case = struct { sum: bool = false, tier: u8 = 1, hits: usize };
+    for ([_]Case{
+        .{ .hits = 0 },
+        .{ .hits = 17 },
+        .{ .sum = true, .hits = 0 },
+        .{ .sum = true, .hits = 17 },
+        .{ .tier = 2, .hits = 0 },
+        .{ .tier = 2, .hits = 17 },
+        .{ .hits = 17 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: Module = .{ .personality = 16 };
+        for (0..16) |i| {
+            var b = try ssa.SsaBuilder.init(a, "client", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const live = try b.param(0);
+            const args = [_]ssa.ValueId{ live, try b.constU64(i) };
+            const first = try b.call(16, .u64, &args);
+            const second = try b.call(16, .u64, &.{ first, live });
+            try b.ret(try b.add(second, live));
+            _ = try m.addFunction(a, try b.finish());
+        }
+        var leaf = try ssa.SsaBuilder.init(a, "dep", &.{ .u64, .u64 }, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.ret(if (case.sum) try leaf.add(try leaf.param(0), try leaf.param(1)) else try leaf.constU64(42));
+        _ = try m.addFunction(a, try leaf.finish());
+        var cache: DepBuild = .{ .arena = a, .compiler = @splat(1), .mode = .native, .cpu = .{}, .tier = case.tier, .lookup = .batched, .store = .{ .io = t.io, .dir = try dir.dir.openDir(t.io, ".", .{}) } };
+        defer cache.deinit();
+        try cache.prepare(17);
+        for (0..17) |i| try cache.consider(@splat(if (i == 16) @as(u8, 1) else 2), &m, i);
+        try cache.matchBatch(&m, 2);
+        const expected = try compileModule(a, &m, .native, .{});
+        const actual = try compileWithDeps(a, &m, &cache);
+        try t.expectEqual(case.hits, cache.count);
+        try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
+        try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
+        try t.expectEqualSlices(u32, expected.fn_byte_offsets.items, actual.fn_byte_offsets.items);
+        try t.expectEqualDeep(expected.unwind, actual.unwind);
+        for (actual.unwind.entries, 0..) |entry, i| try t.expectEqual(i != 16, entry.at != null);
     }
 }

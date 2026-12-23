@@ -1070,10 +1070,6 @@ pub fn Constraints(comptime Q: type) type {
             s.budget -= 1;
         }
 
-        pub fn traitGoal(s: *S, tr: Def, args: T) !T {
-            return s.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
-        }
-
         /// The predicates, and what each one implies through supertraits.
         fn rows(s: *S, preds: []const T) ![]const Row {
             var set: std.array_hash_map.Auto(T, void) = .empty;
@@ -1085,13 +1081,13 @@ pub fn Constraints(comptime Q: type) type {
                 const p = set.keys()[i];
                 const k = s.ts.get(p);
                 const def = switch (k) {
-                    .is_trait => |v| v.trait,
+                    inline .each_field, .is_trait => |v| v.trait,
                     .is_projection => |v| v.def,
                     else => continue,
                 };
                 // Binders open again for each use; any opening erases the same.
                 const args = switch (s.ts.get(try s.instantiate(p, .fresh))) {
-                    inline .is_trait, .is_projection => |v| v.args,
+                    inline .each_field, .is_trait, .is_projection => |v| v.args,
                     else => unreachable,
                 };
                 try list.append(s.a, .{ .pred = p, .def = def, .erased = try s.erase(args) });
@@ -1163,7 +1159,7 @@ pub fn Constraints(comptime Q: type) type {
             slot.value_ptr.* = row.erased;
             const interim = s.interim;
             const out = try s.erase(switch (s.ts.get(try s.landPred(try s.instantiate(row.pred, .fresh)))) {
-                inline .is_trait, .is_projection => |v| v.args,
+                inline .each_field, .is_trait, .is_projection => |v| v.args,
                 else => unreachable,
             });
             if (s.interim == interim) try s.meanings.put(s.a, row.pred, out) else _ = s.meanings.remove(row.pred);
@@ -1193,7 +1189,7 @@ pub fn Constraints(comptime Q: type) type {
         fn landPred(s: *S, p: T) !T {
             var k = s.ts.get(p);
             switch (k) {
-                .is_trait => |*v| v.args = try s.land(v.args, .unknown),
+                inline .each_field, .is_trait => |*v| v.args = try s.land(v.args, .unknown),
                 .is_projection => |*v| {
                     v.args = try s.land(v.args, .unknown);
                     v.term = .of(v.term.sort, try s.land(v.term.term(), .unknown));
@@ -1409,7 +1405,7 @@ pub fn Constraints(comptime Q: type) type {
                     else => {},
                 }
                 if (s.q.kind(d) == .trait) {
-                    try s.prove(try s.traitGoal(d, try query.front(s.q, s.ts, d, args)), depth);
+                    try s.prove(try s.ts.traitGoal(d, try query.front(s.q, s.ts, d, args)), depth);
                 }
                 if (s.q.kind(d) == .impl and (try s.q.impl(d)).trait == null) {
                     // The signature names the header's own lifetimes through `Self`.
@@ -1461,8 +1457,24 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 .is_trait => |p| if (p.polarity == .positive) {
                     const args = try s.land(p.args, .unknown);
-                    try s.pay(try s.traitGoal(p.trait, args));
+                    try s.pay(try s.ts.traitGoal(p.trait, args));
                     try s.trait(p.trait, args, depth);
+                },
+                .each_field => |p| {
+                    const members = @import("../../types/members.zig");
+                    const args = try s.land(p.args, .unknown);
+                    const container = s.ts.items(args)[0].term();
+                    const fields = try members.Members.ofContainer(s.ts, s.q, container, false) orelse {
+                        switch (try s.find(s.env, .each_field, p.trait, try s.erase(args))) {
+                            .one => |fact| try s.equate(s.ts.get(fact).each_field.args, args),
+                            .nothing, .several => try s.lose(&.{args}),
+                        }
+                        return;
+                    };
+                    for (0..fields.count(s.ts)) |i| {
+                        const field_type = try fields.fieldTypeWithRegions(s.ts, s.q, @intCast(i), .keep);
+                        try s.prove(try members.instance(s.ts, .{ .trait = p.trait, .args = args }, field_type), depth + 1);
+                    }
                 },
                 .const_has_type, .const_holds => {},
                 else => return error.GapRegionPredicate,
@@ -1573,7 +1585,7 @@ pub fn Constraints(comptime Q: type) type {
                 else => return,
             };
             for (s.ts.items(list)) |arg| {
-                const goal = try s.traitGoal(tr, try s.ts.list(&.{arg}));
+                const goal = try s.ts.traitGoal(tr, try s.ts.list(&.{arg}));
                 try s.prove(goal, depth);
             }
         }
@@ -1611,7 +1623,7 @@ pub fn Constraints(comptime Q: type) type {
             }
         }
         fn each(s: *S, tr: Def, list: T, depth: usize) !void {
-            for (s.ts.items(list)) |arg| if (arg.sort == .ty) try s.prove(try s.traitGoal(tr, try s.ts.list(&.{arg})), depth + 1);
+            for (s.ts.items(list)) |arg| if (arg.sort == .ty) try s.prove(try s.ts.traitGoal(tr, try s.ts.list(&.{arg})), depth + 1);
         }
 
         /// The value of a projection, or itself when nothing more is known.
@@ -2029,7 +2041,7 @@ pub fn Constraints(comptime Q: type) type {
             }
             if (try s.quiet(t)) return;
             const tr = s.q.lang(.copy) orelse return error.GapCopyLangItem;
-            try s.prove(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})), 0);
+            try s.prove(try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})), 0);
         }
         fn operand(s: *S, op: g.Operand) anyerror!T {
             const c = switch (op) {
@@ -2065,7 +2077,7 @@ pub fn Constraints(comptime Q: type) type {
                         return error.GapMemberLoop;
                     }
                     const param = generics.at(index);
-                    try s.sub(try s.declared(try s.q.typeOf(param.def), .unknown), t);
+                    try s.sub(try s.declared(try param.constType(s.q), .unknown), t);
                 },
                 .bytes, .assembly => {},
                 .static => |def| try s.address(def, t),
@@ -2221,7 +2233,7 @@ pub fn Constraints(comptime Q: type) type {
             if (depth == max_depth) return s.lose(&.{ x, y });
             // The impls of these traits say no more than the steps below.
             if (s.paid != null) inline for (.{ .unsize, .coerce_unsized, .dispatch_from_dyn }) |item|
-                if (s.q.lang(item)) |tr| try s.pay(try s.traitGoal(tr, try s.ts.list(&.{ .of(.ty, x), .of(.ty, y) })));
+                if (s.q.lang(item)) |tr| try s.pay(try s.ts.traitGoal(tr, try s.ts.list(&.{ .of(.ty, x), .of(.ty, y) })));
             const p = s.ts.get(x);
             const k = s.ts.get(y);
             // The solver found a wrapper's coercion through impls, and each of them is owed.
@@ -2457,8 +2469,8 @@ pub fn Constraints(comptime Q: type) type {
                 }
                 if (s.q.kind(d) == .trait) {
                     const own_args = try query.front(s.q, s.ts, d, s.generic);
-                    try preds.append(s.a, try s.traitGoal(d, own_args));
-                    try erased.append(s.a, .of(.ty, try s.traitGoal(d, try s.erase(own_args))));
+                    try preds.append(s.a, try s.ts.traitGoal(d, own_args));
+                    try erased.append(s.a, .of(.ty, try s.ts.traitGoal(d, try s.erase(own_args))));
                 }
                 // An item inside a function body does not see the function's generics.
                 if ((try s.q.generics(d)).parent == null) break;
@@ -2883,7 +2895,7 @@ pub fn Constraints(comptime Q: type) type {
                 try s.sized(t, 0);
                 // Its well-formedness gives the lifetimes that the projections in its fields ask for. What is paid
                 // names no lifetime, so two locals of one type pay the same.
-                if (s.paid != null and !(try owed.getOrPut(s.a, l.ty)).found_existing) if (sizes) |tr| try s.pay(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
+                if (s.paid != null and !(try owed.getOrPut(s.a, l.ty)).found_existing) if (sizes) |tr| try s.pay(try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
             }
             for (s.b.blocks) |block| {
                 const r = block.statements;

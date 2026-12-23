@@ -111,8 +111,16 @@ fn proves(f: *const F, loop: Loop, len: u32) bool {
         },
         else => return false,
     }
-    if (!inclusive and loop.bound == len) return true;
-    const n = literal(f, loop.bound) orelse return false;
+    if (within(f, loop.bound, len, inclusive)) return true;
+    // A masked prefix (e.g. len & !15) cannot exceed either unsigned operand.
+    const bound = f.insts.get(loop.bound);
+    return bound.op == .bit_and and bound.ty == .u64 and
+        (within(f, bound.lhs, len, inclusive) or within(f, bound.rhs, len, inclusive));
+}
+
+fn within(f: *const F, bound: u32, len: u32, inclusive: bool) bool {
+    if (!inclusive and bound == len) return true;
+    const n = literal(f, bound) orelse return false;
     const limit = literal(f, len) orelse return false;
     return if (inclusive) n < limit else n <= limit;
 }
@@ -336,6 +344,66 @@ test "SCEV checked increment can wrap for an inclusive bound or a larger step" {
             try validate(a, &f, null);
             var data: [64]u64 = @splat(0);
             try std.testing.expectEqual(@as(u64, if (safe) std.math.maxInt(u64) else 0), try @import("autovec.zig").executeLoop(&f, 0, 0, &data));
+        }
+    }
+}
+
+test "SCEV masked prefix removes only implied array checks" {
+    const a = std.testing.allocator;
+    const Case = enum { dynamic, reversed, fixed, inclusive, short, bit_or };
+    for (std.enums.values(Case)) |case| {
+        var b = try ssa.SsaBuilder.init(a, "prefix", &.{ .ptr, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const check = try b.createBlock();
+        const latch = try b.createBlock();
+        const exit = try b.createBlock();
+        const fail = try b.createBlock();
+        b.switchToBlock(entry);
+        const base = try b.param(0);
+        const n = try b.param(2);
+        const mask = try b.constU64(15);
+        const bound = switch (case) {
+            .reversed => try b.bitAnd(mask, n),
+            .bit_or => try b.bitOr(n, mask),
+            else => try b.bitAnd(n, mask),
+        };
+        const len = switch (case) {
+            .dynamic, .reversed, .inclusive => n,
+            .fixed, .bit_or => try b.constU64(15),
+            .short => try b.constU64(14),
+        };
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(header);
+        b.switchToBlock(header);
+        const i = try b.readVar(0, header);
+        try b.branch(try b.cmp(if (case == .inclusive) .cmp_ule else .cmp_ult, i, bound), check, exit);
+        b.switchToBlock(check);
+        try b.branch(try b.cmp(.cmp_ule, len, i), fail, latch);
+        b.switchToBlock(latch);
+        try b.store8(try b.gep(base, i, 1), mask, 0);
+        try b.writeVar(0, latch, try b.add(i, try b.constU64(1)));
+        try b.jump(header);
+        b.switchToBlock(exit);
+        try b.ret(i);
+        b.switchToBlock(fail);
+        try b.ret(try b.constU64(std.math.maxInt(u64)));
+        var before = try b.finish();
+        defer before.deinit(a);
+        var after = try @import("../verify_packet.zig").cloneFunction(a, &before);
+        defer after.deinit(a);
+        const safe = case == .dynamic or case == .reversed or case == .fixed;
+        try std.testing.expectEqual(safe, try run(a, &after, a));
+        try @import("validate.zig").validateFunc(a, &after, null);
+        try std.testing.expectEqual(2, std.mem.countScalar(ssa.Op, before.insts.items(.op), .branch));
+        try std.testing.expectEqual(@as(usize, if (safe) 1 else 2), std.mem.countScalar(ssa.Op, after.insts.items(.op), .branch));
+        const execute = @import("autovec.zig").executeLoop;
+        for ([_]usize{ 0, 1, 14, 15, 16, 17, 31, std.math.maxInt(usize) }) |size| {
+            var old: [64]u64 = @splat(0);
+            var new = old;
+            try std.testing.expectEqual(try execute(&before, size, 0, &old), try execute(&after, size, 0, &new));
+            try std.testing.expectEqualSlices(u64, &old, &new);
         }
     }
 }

@@ -72,14 +72,24 @@ test "rust.ext_effects all three-function graphs agree with transitive closure" 
     }
 }
 
-test "rust.ext_effects bounds assertions include the panic handler's foreign calls" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var out: mono.Product = .{};
-    const src = try std.mem.replaceOwned(u8, a, mono.bounds_fixture, "fn get(", "#[blaze::noalloc] fn get(");
-    try std.testing.expectError(error.EffectViolation, rust.compile.single(a, src, null, &out));
-    try std.testing.expectEqualStrings("Forbidden effect alloc in get -> <bounds> -> failed -> exit", out.fault.?);
+test "rust.ext_effects a bounds assertion panics, and what the panic does on its way does not count" {
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "#[blaze::noalloc]", null },
+        .{ "#[blaze::nonblocking] #[blaze::sans_io]", null },
+        .{ "#[blaze::nopanic]", "Forbidden effect panic in get" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        const src = try std.mem.replaceOwned(u8, a, mono.bounds_fixture, "fn get(", try std.mem.concat(a, u8, &.{ case[0], " fn get(" }));
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], out.fault orelse "" });
+        const result = rust.compile.single(a, src, null, &out);
+        if (case[1]) |expected| {
+            try std.testing.expectError(error.EffectViolation, result);
+            try std.testing.expectEqualStrings(expected, out.fault.?);
+        } else try result;
+    }
 }
 
 test "rust.ext_effects trust stops just the promised effects at the caller boundary" {
@@ -125,6 +135,10 @@ test "rust.ext_effects a trusted edge in a cycle leaves other paths visible" {
     const rows = try graph.settleMasked(row.Row, a, &starts, &edges, &local, row.cycle, &.{ 0, panic, 0, 0 });
     try std.testing.expectEqualSlices(row.Row, &.{ panic | alloc | row.cycle, alloc | row.cycle, panic | alloc | row.cycle, panic | alloc }, rows);
     try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, try graph.witness(a, &starts, &edges, &local, rows, 0, panic));
+    // A panic that allocates and an allocation that panics are no cycle of the program, since both are trusted for the rest.
+    var ends = [_]row.Row{ 0, panic, alloc };
+    const settled = try graph.settleMasked(row.Row, a, &.{ 0, 1, 2, 3 }, &.{ 1, 2, 1 }, &ends, row.cycle, &.{ 0, ~panic, ~alloc });
+    try std.testing.expectEqualSlices(row.Row, &.{ panic, panic, alloc }, settled);
 }
 
 test "rust.ext_effects pure pointers check targets and widen only to ordinary pointers" {
@@ -193,5 +207,22 @@ test "rust.ext_effects a cast that only reads plain values is pure, and one that
             try std.testing.expectError(error.EffectViolation, result);
             try std.testing.expectEqualStrings(expected, out.fault.?);
         } else try result;
+    }
+}
+
+test "rust.ext_effects a test footprint requires one known fact and a reason" {
+    for ([_][]const u8{
+        "#[blaze::footprint]",
+        "#[blaze::footprint(hidden)]",
+        "#[blaze::footprint(hidden, trusted = \"\")]",
+        "#[blaze::footprint(unknown, trusted = \"reason\")]",
+        "#[blaze::footprint(clock, trusted = \"timer\")] #[blaze::footprint(hidden, trusted = \"discarded\")]",
+    }) |attr| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const src = try std.mem.concat(a, u8, &.{ header, attr, entry, "{3}" });
+        var out: mono.Product = .{};
+        try std.testing.expectError(error.GapEffectArguments, rust.compile.single(a, src, null, &out));
     }
 }

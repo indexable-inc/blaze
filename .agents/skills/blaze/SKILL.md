@@ -5,7 +5,8 @@ description: Start any Blaze task here. Select a toolchain, focus checks, isolat
 
 # Start here
 
-Find which compiler serves the failing command before you port a fix: the native one in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)) or the older one in Rust ([commands it still serves](../../../compiler/src/cli/older.zig), [workspace and codegen tiers](../../LIVE_REALITY.md)).
+Releases use the native compiler in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)). Check [remaining Rust dependencies](../../../docs/plan/design/one-compiler.md) before changing the older compiler or its library.
+Write no `use` lines in new `blaze-2027` code: [names are found](../../../docs/plan/design/found-names.md). Qualify a name that several items have.
 A fact is missing? Run `blaze know --check` and repair its [condition](../../know.md). A search hides facts whose check fails.
 
 - [compiler](../compiler/SKILL.md) — semantics, cache, ladder scores, profiling, hangs, hot code
@@ -14,6 +15,10 @@ A fact is missing? Run `blaze know --check` and repair its [condition](../../kno
 - [writing](../writing/SKILL.md) — docs, scripts, instructions, diagnostics, reports
 - [blazepkgs](../blazepkgs/SKILL.md) — pinned tools, `blaze run NAME`
 - [harness](../harness/SKILL.md) — systems, views, captures
+
+In the REPL leave out `use` and `?`. Blaze reports tried edits with `did:`.
+
+Preview individually checked fixes with `blaze eval 'project.check().fix()'` or [select one choice and grant writes](../../../docs/repl.md#preview-and-write-fixes).
 
 ## Focus a run
 
@@ -52,4 +57,3 @@ cat lib/DIGEST
 1. Copy `patch` to `compiler/library.patch`, set `library_digest` in pins.zig, and clone `lib` as library under the new digest only.
 2. Set `library.sha256` there to what `zig build release -- sum FOLDER/library` prints.
 3. Run `zig build quick`. It refuses a patch whose digest is not its own, as after a merge in which both sides changed it: git keeps one side's DIGEST. Rebuild the patch then.
-4. After an edit in `library/`, the older compiler's full copy, regenerate its digest with the command of `blaze know library`.

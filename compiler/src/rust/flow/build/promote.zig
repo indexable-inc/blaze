@@ -265,6 +265,7 @@ fn Search(comptime S: type) type {
             const ts = w.solver.ts;
             const next = depth + 1;
             const res = w.t.resolution[i];
+            if (res == .item and res.item.literal == .runtime) return false;
             if (w.annotated.contains(e)) w.named = true;
             return switch (w.h.exprs[i]) {
                 .lit, .const_block, .offset_of => true,
@@ -532,6 +533,8 @@ pub const Promotions = struct {
         if (b.raw) return null;
         if (s.facts.promoted.whole.get(b.value)) |r| return r;
         const i = @backingInt(b.value);
+        const res = s.t.resolution[i];
+        if (res == .item and res.item.literal == .runtime) return null;
         return if (b.mutability == .not and s.h.exprs[i] == .lit and s.t.adjust_at[i] == s.t.adjust_at[i + 1]) .{} else null;
     }
 
@@ -560,15 +563,29 @@ pub const Promotions = struct {
             const checked = try s.temp(pointee, o);
             if (bare) try s.rawValue(e, checked) else try s.into(e, checked);
         }
-        const p = g.Place.of(@fromBackingInt(1));
+        return self.build(s, e, pointee, t, o, .{ .borrow = .{ .root = r, .bare = bare } });
+    }
+
+    pub fn list(self: *Promotions, s: anytype, e: E, input: ty.Ty, output: ty.Ty, t: ty.Ty, o: hir.Origin) anyerror!g.Operand {
+        return self.build(s, e, output, t, o, .{ .list = input });
+    }
+
+    const Source = union(enum) { borrow: struct { root: Root, bare: bool }, list: ty.Ty };
+
+    fn build(self: *Promotions, s: anytype, e: E, pointee: ty.Ty, t: ty.Ty, o: hir.Origin, source: Source) anyerror!g.Operand {
+        const borrowed = source == .borrow or pointee != t;
+        const p = g.Place.of(if (borrowed) @fromBackingInt(1) else .ret);
         // The value names no local, so the same tables build it in a body of its own.
         var claims: std.ArrayList(g.Claim) = .empty;
-        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = false, .annotations = s.annotations, .depth = s.depth, .claims = &claims };
+        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = source == .list, .annotations = s.annotations, .depth = s.depth, .claims = &claims };
         _ = try made.block();
         _ = try made.local(t, true, .empty, o);
-        _ = try made.local(pointee, false, .empty, s.h.expr_origins[@backingInt(e)]);
-        if (bare) try made.rawValue(e, p) else try made.into(e, p);
-        try made.assign(.of(.ret), .{ .ref = .{ .place = p, .region = .erased, .kind = if (r.mutability == .mut) .mutable else .shared } }, o);
+        if (borrowed) _ = try made.local(pointee, false, .empty, s.h.expr_origins[@backingInt(e)]);
+        switch (source) {
+            .borrow => |b| if (b.bare) try made.rawValue(e, p) else try made.into(e, p),
+            .list => |input| try made.listCall(@backingInt(e), p, input),
+        }
+        if (borrowed) try made.assign(.of(.ret), .{ .ref = .{ .place = p, .region = .erased, .kind = if (source == .borrow and source.borrow.root.mutability == .mut) .mutable else .shared } }, o);
         made.finish(.return_, o);
         // flow/check/constrain.zig walks this body where the constant is used, so its lifetimes are checked.
         for (made.statements.items) |*x| switch (x.*) {

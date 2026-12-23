@@ -2,9 +2,25 @@
 status: plan
 summary: "A project as a database that agents query and change through the REPL: items, uses, errors and fixes are rows; a change is a transaction that is checked before it is written; an error offers fixes that the compiler has already tried."
 date: 2026-12-23
-phase: unstarted
+phase: partial
+built: [compiler/src/project/report.zig, compiler/src/project/recheck.zig, compiler/src/rust/names/candidates.zig, compiler/src/project/wrappers.zig, crates/blaze-rows/src/project.rs]
 ---
 # A project is a database
+
+## Today
+
+Native diagnostics and [project queries](../../repl.md#preview-and-write-fixes) share
+fixes for missing names, simple imports, trait methods and some type mismatches.
+A trial checks the affected crate in memory. It records which errors disappeared
+and the first new one. Trials stop at eight per file or 32 per run. Propagating
+with `?` is a choice because it can return early.
+
+The plan combines individually tried edits and shows unselected diagnostics.
+It does not recheck the combination. Writes stage the files, check for stale
+text and attempt rollback on failure. Crash recovery and a check of the
+combined plan remain open. Native compilation and end-to-end trials await verification.
+
+## Target
 
 ```rust
 project.check()                                   // errors, each with the fixes that work
@@ -41,7 +57,21 @@ Three cases, by what the fix means:
    The compiler does it and says so. To ask would cost a turn and teach nothing.
 2. **Several answers, or one that changes what the program does.** It asks, as above. One short call accepts.
 3. **A fix that only makes the error go away.** It is never offered as a fix: `clone()`, `unwrap()`, `wrapping_add`, `unsafe`, an
-   `allow`, a weaker test. The message may name such a form and say what it gives up.
+   `allow`, a weaker test. The message may name such a form and say what it gives up. A cell of the REPL is different: it runs once,
+   so [it may copy a value](live-session.md) and says so.
+
+## What stays silent and what is written down
+
+The compiler fills in a lot. Where it puts the result depends on one question: can it change what the program does?
+
+- **No: nothing is written.** Imports, types, lifetimes, derives, the fields that a method borrows. `blaze sig` shows them.
+- **Yes: the compiler writes it into the file.** A missing `?` leaves the function at that place. If money was taken and not yet
+  given, a reader has to see that. So a model may leave out the `?`, and spends no turn on it, but the file has it.
+- **In a cell of the REPL a `Result` that is used as its value ends the cell on an error.** Nothing is written there: a cell happens
+  entirely or not at all, so no half state can be left behind.
+
+`?` without a mark at all would be an exception: every call might leave, and only its type tells. `let r = save();` would then mean
+two things, the result or the value.
 
 ## A change is a transaction
 

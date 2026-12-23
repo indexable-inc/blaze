@@ -7,6 +7,10 @@ description: New bstd API, Rust drivers, files and paths, memory ownership, inpu
 
 Give common work one short call that a model would guess and that is also the fast and safe one. First look for the idea in [homes](../../../tools/homes.txt) and extend that home. What decides between designs: [one standard library](../../../docs/philosophy.md#4-one-standard-library-that-people-enjoy).
 
+## Text with holes
+
+Run `blaze test crates/blaze-text/template` for the constant parser of fixed parts and format options. It shares source with blaze-text and needs no output driver. Compiler selection and borrowed values have separate [native tests](../../../compiler/src/rust/tests/ownership.zig).
+
 ## Drivers and waits
 
 - [blaze-core](../../../crates/blaze-core/src/lib.rs) advances each durability `Effect` on its `Completion`. Keep pending publication and cleanup across errors.
@@ -20,6 +24,8 @@ Give common work one short call that a model would guess and that is also the fa
 - Take `using dir: &Dir<ReadOnly>`: the call stays short and the signature honest. Never use `std::fs`, `std::path`, `impl AsRef<Path>` or a real-disk default behind a trait. Tests hand in the simulation's `Dir`.
 
 ## Ownership and input
+
+- Use a [Pool](../../../docs/plan/design/pools-and-links.md) where you would write an index into a Vec. Store links as `Id<T>`.
 
 - [cap::Vec](../../../crates/blaze-own/src/cap.rs) stores no allocator. Keep its growth allocator alive until its elements are destroyed, also when `?` returns. Across helpers use `BrandedAlloc::scope` with `BrandedVec`. Check bounds separately.
 - [RelPath::parse](../../../crates/blaze-std/src/safety.rs) checks spelling only. Block symlink traversal during extraction. Send a URL as `as_str()`, since its display redacts fields. Escape markup separately.

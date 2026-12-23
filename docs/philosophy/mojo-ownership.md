@@ -2,12 +2,14 @@
 status: record
 summary: "Mojo puts ownership in argument conventions, reads by default, and ends values at last use."
 date: 2026-12-23
+---
+<!--
 url: https://mojolang.org/docs/manual/values/
 author: Modular
 year: 2026
 principles: [2]
 stance: partly
----
+-->
 # Introduction to ownership
 
 An argument is an immutable reference unless the function says `mut`, which changes it, or `var`,

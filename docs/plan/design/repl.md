@@ -1,5 +1,7 @@
 ---
 status: plan
+date: 2026-12-23
+phase: unstarted
 summary: "Proposed crate queries, build specifications, richer session values and shared output for the REPL and agents."
 ---
 # A typed project workspace
@@ -35,6 +37,6 @@ versioned workspace-scoped snapshots. Mark live handles as ephemeral.
 Consider session listing, reset, close, an environment default and a private
 warm worker that can exit without losing committed state.
 
-Expose the same requests through MCP. Render aligned tables in a terminal
+Return typed rows from [`blaze mcp`](../../repl.md#give-it-to-an-agent) beside its text. Render aligned tables in a terminal
 and a compact schema followed by rows for agents. Give the test harness a
 typed channel for individual results, including failures before normal exit.

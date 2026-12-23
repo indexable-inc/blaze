@@ -32,7 +32,7 @@ const Sink = struct {
                 if (rule == .code_run) self.bits |= try @import("reach.zig").instanceRow(queue, f.def, f.args);
             }
         }
-        try @import("flow.zig").scan(self.a, work.body.?, self);
+        try @import("../../flow/effects.zig").scan(self.a, work.body.?, self);
         const hooks = work.assertions orelse return;
         var it = hooks.valueIterator();
         while (it.next()) |key| {
@@ -42,6 +42,10 @@ const Sink = struct {
     }
     pub fn ts(self: *const Sink) @import("../../types/ty.zig").Types {
         return self.types;
+    }
+    /// The code of an instance has the parts already.
+    pub fn rebuilds(_: *const Sink, _: @import("../../types/ty.zig").Ty) !bool {
+        return false;
     }
     pub fn isNonNull(self: *const Sink, d: Def) bool {
         return self.non_null == d;
@@ -55,6 +59,8 @@ const Sink = struct {
     pub fn unknown(self: *Sink) void {
         self.bits = row.all;
     }
+    /// `body` has the functions behind them from `Work.assertions`.
+    pub fn asserted(_: *Sink, _: @FieldType(@FieldType(g.Terminator, "assert"), "message")) !void {}
     pub fn drop(self: *Sink, b: *const g.Body, d: @FieldType(g.Terminator, "drop")) !void {
         switch (try ends.resolve(self.drops, try g.placeType(self.types, b.locals, b.projections, d.place), d)) {
             .trivial => {},
@@ -104,13 +110,19 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
         if (@import("symbols.zig").of(rule.symbol)) |known| return .{ .allowed = symbolRow(known), .trusted = 0 };
     const contract = try items.contract(q, d, foreign);
     var out: Declaration = .{ .allowed = contract.allowed, .trusted = contract.trusted };
-    if (q.langOf(d)) |lang| switch (lang) {
-        .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_const_async_fn_resumed, .panic_const_async_fn_resumed_panic, .panic_const_gen_fn_none_panic, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl => out.seeds |= row.bit(.panic),
-        else => {},
-    };
-    inline for (.{ .rustc_allocator, .rustc_reallocator, .rustc_allocator_zeroed }) |name| {
-        if (@import("../../items/data.zig").hasAttribute(q, d, name)) out.seeds |= row.bit(.alloc);
-    }
+    const has = @import("../../items/data.zig").hasAttribute;
+    const panics = has(q, d, .panic_handler) or if (q.langOf(d)) |lang| switch (lang) {
+        .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_const_async_fn_resumed, .panic_const_async_fn_resumed_panic, .panic_const_gen_fn_none_panic, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl, .begin_panic => true,
+        else => false,
+    } else false;
+    // To run out of memory ends the program, and the row said that it allocates.
+    const allocates = has(q, d, .rustc_allocator) or has(q, d, .rustc_reallocator) or has(q, d, .rustc_allocator_zeroed) or
+        (has(q, d, .rustc_std_internal_symbol) and std.mem.eql(u8, q.text(q.name(d)), "__rust_alloc_error_handler"));
+    if (panics) out.seeds |= row.bit(.panic);
+    if (allocates) out.seeds |= row.bit(.alloc);
+    // What a panic does on its way, such as printing under a lock, and how an allocator works are not the caller's
+    // business. `caps` sees both.
+    if (panics or allocates or has(q, d, .rustc_deallocator)) out.trusted |= ~out.seeds;
     return out;
 }
 
@@ -127,6 +139,83 @@ fn symbolRow(known: @import("symbols.zig").Known) row.Row {
     return if (said.unknown) row.all else said.bits;
 }
 
+/// The step from a call of a value to its code. No source names it, so a path leaves it out.
+const step = "<call>";
+/// What a message calls the function `d`. A closure goes by the function that has it.
+fn label(queue: anytype, d: Def) ![]const u8 {
+    const q = queue.q;
+    if (d.isMade()) return "<bounds>";
+    if (q.langOf(d) == .drop_glue) return "<drop>";
+    if (q.kind(d) == .assoc_fn) if (q.parent(d)) |p| if (q.langOf(p)) |lang| if (lang == .@"fn" or lang == .fn_mut or lang == .fn_once) return step;
+    if (q.kind(d) != .closure) return q.text(q.name(d));
+    var owner = d;
+    while (q.kind(owner) == .closure) owner = q.parent(owner) orelse return "<closure>";
+    return std.fmt.allocPrint(queue.a, "<closure in {s}>", .{q.text(q.name(owner))});
+}
+fn follows(queue: anytype, msg: *std.ArrayList(u8), name: []const u8) !void {
+    if (name.len != 0 and name.ptr != step.ptr) try msg.print(queue.a, " -> {s}", .{name});
+}
+
+/// The calls of the program with one vertex more for each function whose source is trusted and which calls what its caller
+/// gave it. Trust is about the function's own code: that vertex has the calls of before, and the function has it and what
+/// was given. Null where there is none.
+const Split = struct { starts: []const usize, edges: []const u32, local: []row.Row, trusted: []row.Row, names: []const []const u8 };
+fn split(queue: anytype, defs: *Definitions, starts: []const usize, edges: []const u32, local: []row.Row, trusted: []row.Row, names: []const []const u8) !?Split {
+    const a = queue.scratch;
+    const jobs = queue.jobs.items;
+    var given: std.array_hash_map.Auto(u32, []const u32) = .empty;
+    var all: ?[]const row.Row = null;
+    for (jobs, trusted[0..jobs.len], 0..) |job, *mask, i| {
+        if (mask.* == 0) continue;
+        const f = queue.ts.get(job.key).fn_def;
+        if (!try defs.open(f.def)) continue;
+        // What a panic and an allocator do on their way counts for nobody.
+        if ((try declaration(queue.q, f.def, false)).seeds != 0) continue;
+        if (all == null) all = try graph.settle(row.Row, a, starts, edges, local, row.cycle);
+        if (all.?[i] & mask.* == 0) continue;
+        const targets = (try defs.givenTo(f.def, f.args)).vertices orelse {
+            mask.* = 0;
+            continue;
+        };
+        if (targets.len != 0) try given.put(a, @intCast(i), targets);
+    }
+    if (given.count() == 0) return null;
+    const n = local.len;
+    const more = n + given.count();
+    var to: Split = .{ .starts = undefined, .edges = undefined, .local = try a.alloc(row.Row, more), .trusted = try a.alloc(row.Row, more), .names = undefined };
+    const to_starts = try a.alloc(usize, more + 1);
+    const to_names = try a.alloc([]const u8, more);
+    var to_edges: std.ArrayList(u32) = .empty;
+    for (0..n) |i| {
+        to_starts[i] = to_edges.items.len;
+        to_names[i] = names[i];
+        if (given.getIndex(@intCast(i))) |at| {
+            try to_edges.append(a, @intCast(n + at));
+            try to_edges.appendSlice(a, given.values()[at]);
+            to.local[i] = 0;
+            to.trusted[i] = 0;
+        } else {
+            try to_edges.appendSlice(a, edges[starts[i]..starts[i + 1]]);
+            to.local[i] = local[i];
+            to.trusted[i] = trusted[i];
+        }
+    }
+    for (given.keys(), n..) |i, at| {
+        to_starts[at] = to_edges.items.len;
+        // The function before it on every path has the name.
+        to_names[at] = "";
+        try to_edges.appendSlice(a, edges[starts[i]..starts[i + 1]]);
+        to.local[at] = local[i];
+        to.trusted[at] = trusted[i];
+    }
+    to_starts[more] = to_edges.items.len;
+    to.starts = to_starts;
+    to.edges = to_edges.items;
+    to.names = to_names;
+    return to;
+}
+
+const Definitions = @import("own.zig").Definitions;
 const opaque_call: u16 = 1 << 15;
 
 fn externalCaps(queue: anytype, d: Def) !u16 {
@@ -158,7 +247,7 @@ pub fn check(queue: anytype) !void {
         const made = queue.howOf(job);
         queue.out.at = d;
         if (made.bounds != null or made.machine != null or made.shim != null or (if (queue.workOf(i).linked) |l| l.code.?.made else queue.made.contains(job.key))) {
-            names[i] = if (made.bounds != null) "<bounds>" else if (made.machine != null) "<assembly>" else if (made.shim != null) "<fn pointer>" else "<closure>";
+            names[i] = if (made.bounds != null) "<bounds>" else if (made.machine != null) "<assembly>" else if (made.shim != null) "<fn pointer>" else try label(queue, d);
             allowed[i] = row.all;
         } else {
             names[i] = queue.q.text(queue.q.name(d));
@@ -206,8 +295,11 @@ pub fn check(queue: anytype) !void {
         queue.out.at = d;
         starts[i] = sink.edges.items.len;
         names[i] = queue.q.text(queue.q.name(d));
-        allowed[i] = (try declaration(queue.q, d, true)).allowed;
-        local[i] = allowed[i];
+        const said = try declaration(queue.q, d, true);
+        allowed[i] = said.allowed;
+        // The program that loads a module defines these, so they count as they do where std defines them.
+        const given = queue.out.loads != null and @import("../module.zig").isGiven(try @import("../dispatch.zig").linkName(queue.q, d));
+        local[i] = if (given) said.seeds else said.allowed;
         if (caps) |bits| bits[i] = try externalCaps(queue, d);
     }
     starts[n] = sink.edges.items.len;
@@ -216,22 +308,44 @@ pub fn check(queue: anytype) !void {
         const image = queue.pool.image(id.*);
         if (image.state == .placed) try sink.requirePure(image.function() orelse return error.GapPureFunctionInstance);
     }
-    for (sink.pure.items) |target| allowed[target] = 0;
-    const rows = try graph.settleMasked(row.Row, a, starts, sink.edges.items, local, row.cycle, trusted);
+    // A pointer hides who gave what, so its type speaks of all that a call does.
+    const pure = try a.alloc(bool, n);
+    @memset(pure, false);
+    for (sink.pure.items) |target| pure[target] = true;
+    if (queue.out.loads != null) try @import("../module.zig").closed(queue, starts, sink.edges.items, names);
+    var defs: Definitions = .init(queue);
+    const calls: Split = try split(queue, &defs, starts, sink.edges.items, local, trusted, names) orelse
+        .{ .starts = starts, .edges = sink.edges.items, .local = local, .trusted = trusted, .names = names };
+    const rows = try graph.settleMasked(row.Row, a, calls.starts, calls.edges, calls.local, row.cycle, calls.trusted);
     queue.out.effects = rows[0..jobs.len];
     if (caps) |bits| {
         const settled = try graph.settle(u16, a, starts, sink.edges.items, bits, 0);
         queue.out.capabilities = settled[0..jobs.len];
     }
-    for (rows, allowed, 0..) |actual, limit, i| {
-        const forbidden = actual & ~limit;
+    if (queue.out.audit_rows) try defs.audit(rows, trusted);
+    // A generic function may go beyond its row through what it was given. Its definition says what it does by itself.
+    const suspect = try a.alloc(bool, n);
+    for (rows[0..n], allowed, pure, suspect, 0..) |actual, limit, whole, *to, i| {
+        to.* = i < jobs.len and !whole and actual & ~limit != 0 and try defs.open(queue.ts.get(jobs[i].key).fn_def.def);
+        if (to.*) try defs.add(queue.ts.get(jobs[i].key).fn_def.def);
+    }
+    if (defs.roots.count() != 0) try defs.settle(rows);
+    for (rows[0..n], allowed, pure, suspect, 0..) |actual, limit, whole, generic, i| {
+        const d = if (i < jobs.len) queue.ts.get(jobs[i].key).fn_def.def else queue.foreign.items[i - jobs.len];
+        const forbidden = actual & (if (whole) row.all else ~limit) & (if (generic) defs.of(d) else row.all);
         if (forbidden == 0) continue;
-        queue.out.at = if (i < jobs.len) queue.ts.get(jobs[i].key).fn_def.def else queue.foreign.items[i - jobs.len];
+        queue.out.at = d;
         const effect: row.Effect = @fromBackingInt(@intCast(@ctz(forbidden)));
-        const path = try graph.witness(a, starts, sink.edges.items, local, rows, @intCast(i), row.bit(effect));
         var msg: std.ArrayList(u8) = .empty;
         try msg.print(queue.a, "Forbidden effect {s} in {s}", .{ row.word(effect), names[i] });
-        for (path[1..]) |v| try msg.print(queue.a, " -> {s}", .{names[v]});
+        var from: ?u32 = @intCast(i);
+        if (generic) {
+            const way = try defs.witness(d, row.bit(effect));
+            for (way.defs[1..]) |x| try follows(queue, &msg, try label(queue, x));
+            from = way.vertex;
+            if (from) |v| try follows(queue, &msg, names[v]);
+        }
+        if (from) |v| for ((try graph.witness(a, calls.starts, calls.edges, calls.local, rows, v, row.bit(effect)))[1..]) |x| try follows(queue, &msg, calls.names[x]);
         queue.out.fault = msg.items;
         return error.EffectViolation;
     }

@@ -506,13 +506,7 @@ pub fn traitBound(c: anytype, at: Expr, parent: Def, args: T) !void {
 fn traitGoal(c: anytype, parent: Def, args: T) !T {
     const own = try query.front(c.q, c.ts, parent, args);
     if (own == T.no_args) return error.TraitMethodArguments;
-    return c.ts.make(.{ .is_trait = .{
-        .trait = parent,
-        .args = own,
-        .regions = 0,
-        .polarity = .positive,
-        .constness = .not,
-    } });
+    return c.ts.traitGoal(parent, own);
 }
 
 fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
@@ -583,7 +577,7 @@ fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *co
 }
 
 /// The type that `p` names through associated types, as in `Self::Reader { .. }`. Null when its last segment is a variant.
-pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
+pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?Base {
     if (p.rest.len == 0) return null;
     switch (p.base) {
         .qualified, .ty => {},
@@ -602,8 +596,7 @@ pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
     const found = try chain(c, e, p, p.rest);
     const known = try calls.known(c, try calls.deferProjections(c, e, found.ty));
     if (c.ts.tag(known) != .adt) return error.RecordAssociated;
-    try given(c, e, found.raw);
-    return known;
+    return .{ .ty = known, .raw = found.raw };
 }
 
 /// The type before the last name of a path that starts at a trait, such as `<T as Tr>::Kind::A`.

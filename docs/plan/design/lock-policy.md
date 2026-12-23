@@ -5,6 +5,9 @@ date: 2026-11-04
 ---
 # Lock policy
 
+The `blaze.lock` of the older compiler was removed on 2026-12-23. The native compiler is getting one lock file of
+that name for a whole project. Where this page and that plan differ, the plan decides.
+
 The lock-file design Andrew approved on 2026-11-04 is not built: blaze reads `Cargo.lock`
 (`crates/blaze-manifest/src/lock.rs`) but writes neither it nor `blaze.lock`, has no `blaze lock`,
 and nothing reads `lock = "required"` (root `Cargo.toml` sets it). The design follows.
@@ -179,7 +182,7 @@ its first argument when that is a string literal. A constructor that forwards a 
 (bstd's `Lock::new`, `Once`, `Flight`, `Chan`, `Swap`, `RankedLock`) carries the attribute
 once, at its own body, and its callers then need none for that type.
 
-The ratchet (`scripts/src/bin/ambient/sansio.rs`): a column `locks_constructed` per crate, the count of
+The design tracks `locks_constructed` per crate, the count of
 those calls in shipped code by the same rule as the lint, and `locks_without_reason` beside it.
 `locks_constructed` may only fall; `locks_without_reason` falls to 0 and is then held there.
 

@@ -3,7 +3,7 @@ status: plan
 summary: "Every memory bound is a share of its parent's (D228): a sub-allocator is made with `parent.child(ChildOpts { name, share })`, its bound taken out of the parent's, so children never sum past the parent; a full allocator is a typed `Full { who, bound, used, wanted }` the owner reads one way (`Describe::refusal`) for Root, Frame and SharedBump, and the panic of an infallible allocation prints it. Root constructors are allowed only at real roots (the entry's heap, the scheduler's task frames, tests), enforced by the `freestanding-bound` lint, which also flags literal reservations and literal `Duration`s given to waits. What is built, what is specified only, and what cannot be said yet."
 date: 2026-11-27
 phase: partial
-built: [crates/blaze-own/src/alloc_ref.rs, crates/blaze-mem/src/bound.rs, crates/blaze-lint/src/rules/freestanding_bound.rs, crates/blaze-cli/src/names/scope.rs]
+built: [crates/blaze-own/src/alloc_ref.rs, crates/blaze-mem/src/bound.rs]
 unbuilt: [tools/ratchets/freestanding-bound.txt]
 switches: [crates/blaze-mem/src/frame.rs -> crates/blaze-mem/src/bound.rs]
 ---
@@ -93,7 +93,7 @@ kinds, tests exempt:
    of bstd), never a bare length.
 Not yet read: `RootOpts { reserve: .. }` literals and a spawn's scratch (`may_overlap`).
 Deny for opted-in crates (`#![deny(blaze::freestanding_bound)]`: blaze-mem, blaze-own); elsewhere
-a per-crate count that only falls (`tools/ratchets/freestanding-bound.txt`, shaped as casts.txt).
+a per-crate count that only falls (`tools/ratchets/freestanding-bound.txt`).
 
 ## Built (2026-11-27, uncompiled)
 

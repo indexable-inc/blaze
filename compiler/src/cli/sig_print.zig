@@ -8,6 +8,7 @@ const ty = @import("../rust/types/ty.zig");
 const query = @import("../rust/types/query.zig");
 const show = @import("../rust/types/show.zig");
 const facts = @import("sig_facts.zig");
+const error_set = @import("../rust/items/error_set.zig");
 const Def = ids.Def;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -44,11 +45,16 @@ pub fn describe(a: A, dir: S, q: *Worker, d: Def) !Record {
     const c = q.db.crates[d.crate];
     const place = q.column(d, .place);
     const spot = try c.find(place, null) orelse return error.MissingSourceLocation;
+    if (q.kind(d) == .macro) {
+        const prefix: S = if (q.node(d) == .item_macro_rules) "macro_rules!" else "macro";
+        return .{ .file = try paths.shown(a, dir, spot.file), .line = spot.line(), .rust = try std.fmt.allocPrint(a, "{s} {s}", .{ prefix, q.text(q.name(d)) }) };
+    }
     const g = try q.generics(d);
     const fun = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn;
     const sig = if (fun) try q.signature(d) else null;
     var rust: W.Allocating = .init(a);
-    const p: Printer = .{ .q = q, .d = d, .w = &rust.writer, .names = try Names.init(a, q, g, if (sig) |s| s.regions else 0) };
+    var p: Printer = .{ .q = q, .d = d, .w = &rust.writer, .names = try Names.init(a, q, g, if (sig) |s| s.regions else 0) };
+    if (c.options.edition == .blaze2027) try p.qualify(a);
     var rec: Record = .{ .file = try paths.shown(a, dir, spot.file), .line = spot.line(), .rust = "" };
     if (sig) |s| {
         const per_callback = try p.function(s);
@@ -75,6 +81,7 @@ const Names = struct {
     outer: ?*const Names = null,
     failure: *?anyerror,
     opaque_depth: u32 = 0,
+    qualified: std.AutoHashMapUnmanaged(Def, ids.Symbol) = .empty,
 
     fn init(a: A, q: *Worker, g: *const query.Generics, late: u32) !Names {
         const early = try a.alloc(usize, g.count());
@@ -127,7 +134,7 @@ const Names = struct {
         return s.q.text(sym);
     }
     pub fn name(s: Names, d: Def) ids.Symbol {
-        return s.q.name(d);
+        return s.qualified.get(d) orelse s.q.name(d);
     }
     pub fn parent(s: Names, d: Def) ?Def {
         return s.q.parent(d);
@@ -164,6 +171,36 @@ const Printer = struct {
     d: Def,
     w: *W,
     names: Names,
+    tokens: std.AutoHashMapUnmanaged(u32, S) = .empty,
+
+    fn qualify(p: *Printer, a: A) !void {
+        const c = p.q.db.crates[p.d.crate];
+        const buffer = p.q.bufferOf(p.d);
+        var it = c.found_paths.iterator();
+        while (it.next()) |entry| {
+            const at = entry.key_ptr.*;
+            const owner = c.owners.get(at) orelse continue;
+            if (owner != p.d and p.q.parent(owner) != p.d) continue;
+            const t = c.ast(at.buffer);
+            if (t.tag(at.node) != .path) continue;
+            const segments = t.list(t.as(.path, at.node).segments);
+            const path = entry.value_ptr.*;
+            const r = c.path(at) orelse continue;
+            if (r.res != .def or segments.len <= r.unresolved) continue;
+            if (at.buffer == buffer) try p.tokens.put(a, @backingInt(t.token(segments[0])), path);
+            const rest = segments[1 .. segments.len - r.unresolved];
+            var full: W.Allocating = .init(a);
+            if (rest.len != 0) {
+                try full.writer.writeAll(path);
+                for (rest) |segment| try full.writer.print("::{s}", .{c.view(at.buffer).word(@backingInt(t.token(segment)))});
+            }
+            const spelling_ = if (rest.len == 0) path else full.written();
+            // Two spellings may have lowered to the same type.
+            const hit = try p.names.qualified.getOrPut(a, r.res.def);
+            if (!hit.found_existing or std.mem.lessThan(u8, spelling_, p.q.text(hit.value_ptr.*)))
+                hit.value_ptr.* = try p.q.symbol(spelling_);
+        }
+    }
 
     fn term(p: Printer, t: ty.Term) !void {
         show.write(p.w, p.q.types, p.names, t) catch |err| return p.names.failure.* orelse err;
@@ -176,11 +213,23 @@ const Printer = struct {
         for (start..end) |at| {
             const i: u32 = @intCast(at);
             if (i != start and !v.adjacent(i - 1)) try w.writeByte(' ');
+            if (d == p.d) if (p.tokens.get(i)) |path| {
+                try w.writeAll(path);
+                continue;
+            };
             if (v.tokens.tags[i] == .raw_ident) try w.writeAll("r#");
             try w.writeAll(v.word(i));
         }
     }
     fn visibility(p: Printer, d: Def, vis: tree.Index) !void {
+        const q = p.q;
+        if (q.db.crates[d.crate].options.edition == .blaze2027) {
+            if (q.parent(d)) |owner| {
+                const kind = q.kind(owner);
+                if (kind == .variant or kind == .trait or (kind == .impl and q.node(owner).item_impl.trait != .none)) return;
+            }
+            return p.w.writeAll("pub ");
+        }
         if (vis == .none) return;
         const start = @backingInt(p.q.source(d).tree.token(vis));
         try p.spelling(p.w, d, start, p.afterVisibility(d, vis, start));
@@ -215,6 +264,21 @@ const Printer = struct {
                 if (insert != end) try out.writer.writeByte(' ');
                 start = insert;
             }
+        }
+        // The errors that the body says are what a caller has to know.
+        if (try error_set.hole(q, p.d)) |hole| {
+            const at = @backingInt(src.tree.token(hole));
+            try p.spelling(&out.writer, p.d, start, at);
+            if (at != start and !q.db.crates[p.d.crate].view(q.bufferOf(p.d)).adjacent(at - 1)) try out.writer.writeByte(' ');
+            const errors = try q.errorSet(p.d);
+            const one = [_]ty.Arg{.of(.ty, errors)};
+            const members = if (q.lang(.error_union)) |def| @import("../rust/types/unions.zig").members(q.types, def, errors) else null;
+            const to: Printer = .{ .q = q, .d = p.d, .w = &out.writer, .names = p.names };
+            for (members orelse &one, 0..) |member, i| {
+                if (i != 0) try out.writer.writeAll(" | ");
+                try to.term(member.term());
+            }
+            start = at + 1;
         }
         try p.spelling(&out.writer, p.d, start, end);
         try out.writer.writeAll(if (blaze) " / " else " // effects: ");
@@ -253,6 +317,7 @@ const Printer = struct {
 
     fn generics(p: Printer) !void {
         const g = p.names.g;
+        const args = p.q.types.items(try p.q.identity(p.d));
         var first = true;
         for (0..p.names.end) |i| {
             try p.w.writeAll(if (first) "<" else ", ");
@@ -265,10 +330,10 @@ const Printer = struct {
             try p.w.writeAll(if (first) "<" else ", ");
             first = false;
             if (param.sort == .const_) try p.w.writeAll("const ");
-            try p.term(try p.q.param(param.def));
+            try p.term(args[i].term());
             if (param.sort == .const_) {
                 try p.w.writeAll(": ");
-                try p.term(try p.q.typeOf(param.def));
+                try p.term(try param.constType(p.q));
             }
             if (param.default) |arg| {
                 try p.w.writeAll(" = ");
@@ -306,6 +371,11 @@ const Printer = struct {
             try p.w.writeAll(sep.*);
             sep.* = ", ";
             try p.term(pred);
+            if (try p.q.predicateOrigin(d, pred)) |origin| {
+                try p.w.writeAll(" /* implied by ");
+                try show.path(p.w, p.q, origin);
+                try p.w.writeAll(" */");
+            }
         }
     }
 
@@ -357,6 +427,19 @@ const Printer = struct {
 
     fn data(p: Printer, a: A, r: *Record) !void {
         const q = p.q;
+        if (q.kind(p.d) == .trait) {
+            try p.visibility(p.d, q.node(p.d).item_trait.vis);
+            try p.w.print("trait {s}", .{q.text(q.name(p.d))});
+            try p.generics();
+            return p.bounds();
+        }
+        if (q.kind(p.d) == .const_) {
+            try p.visibility(p.d, q.node(p.d).item_const.vis);
+            try p.w.print("const {s}", .{q.text(q.name(p.d))});
+            try p.generics();
+            try p.w.writeAll(": ");
+            return p.term(try q.typeOf(p.d));
+        }
         if (q.kind(p.d) == .type_alias) {
             try p.visibility(p.d, q.node(p.d).item_type.vis);
             try p.w.print("type {s}", .{q.text(q.name(p.d))});
@@ -375,7 +458,9 @@ const Printer = struct {
             .union_ => q.node(p.d).item_union.vis,
             .enum_ => q.node(p.d).item_enum.vis,
         };
+        // Rust sees a public type with private fields even if the source spells pub on a field.
         try p.visibility(p.d, vis);
+        const start = p.w.buffered().len;
         try p.w.writeAll(switch (info.kind) {
             .struct_ => "struct ",
             .union_ => "union ",
@@ -396,7 +481,7 @@ const Printer = struct {
             });
             for (v.fields, 0..) |field, j| {
                 if (j != 0) try p.w.writeAll(", ");
-                try p.visibility(field, q.node(field).field.vis);
+                if (!info.sealed) try p.visibility(field, q.node(field).field.vis);
                 if (v.shape == .record) try p.w.print("{s}: ", .{q.text(q.name(field))});
                 try p.term(try q.typeOf(field));
             }
@@ -408,6 +493,7 @@ const Printer = struct {
         }
         if (tuple) try p.bounds();
         if (info.kind == .enum_) try p.w.writeAll(" }") else if (info.variants[0].shape != .record) try p.w.writeByte(';');
+        if (info.sealed) r.source = try std.fmt.allocPrint(a, "sealed {s}", .{p.w.buffered()[start..]});
         const layout = try facts.layout(a, q, p.d);
         if (layout.len != 0) r.layout = layout;
         if (p.names.base != 0) {

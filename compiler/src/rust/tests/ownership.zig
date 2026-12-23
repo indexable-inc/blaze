@@ -58,6 +58,24 @@ fn runPair(rows: *programs.Rows, comptime pair: Pair) void {
     }
 }
 
+test "rust.ownership an upstream generic copies a caller-defined type during instance flow" {
+    // A linear type in the dependency enables instance checks, as in bstd.
+    const library = base ++
+        \\#[blaze::linear] pub struct Token(pub i32);
+        \\pub fn copied<T: Duplicable>(value: &T) -> T { *value }
+    ;
+    const caller = imports ++
+        \\struct Id(i32);
+        \\impl Duplicable for Id {}
+        \\fn f() -> i32 {
+        \\    let Token(n) = Token(37);
+        \\    let id = Id(n);
+        \\    copied(&id).0
+        \\}
+    ;
+    try programs.expectAcross(library, caller ++ entry, .{ .rust2024, .rust2024 }, 37);
+}
+
 test "rust.ownership cart and a parser whose result survives the next call" {
     var rows: programs.Rows = .{};
     runPair(&rows, .{
@@ -651,5 +669,218 @@ test "rust.ownership a specialized callback has no indirect call after optimizat
     _ = try @import("../../ir/opt.zig").optimizeModule(a, &product.module);
     for (product.module.functions.items) |func| {
         for (func.insts.items(.op)) |op| try std.testing.expect(op != .call_indirect);
+    }
+}
+
+test "rust.ownership a head releases its guards before the arm in 2027" {
+    const library = base ++ iteration ++
+        \\pub struct D(pub *mut i32, pub i32);
+        \\impl Drop for D {
+        \\    fn drop(&mut self) { unsafe { *self.0 = *self.0 * 10 + self.1; } }
+        \\}
+        \\pub fn digit(n:i32,d:i32)->i32 { n*10+d }
+        \\pub fn both(a:&D,b:&D)->i32 { a.1+b.1 }
+        \\pub fn one(d:&D)->Items { Items(d.1) }
+        \\#[macro_export] macro_rules! choose { ($v:expr,$body:block)=>{match $v {1=>$body,_=>{}}} }
+    ;
+    const start = imports ++ "fn f()->i32 { let mut n=0; ";
+    const end = " n }" ++ entry;
+    var rows: programs.Rows = .{};
+    rows.check(programs.expectAcross(library, start ++ "match move D(&raw mut n,1) {D(_,x) if n==x=>{n=digit(n,2);},_=>{}}" ++ end, .{ .rust2024, .blaze2027 }, 12));
+    // The guard records 1 and the arm records 2. In the nested case the inner guard records 2.
+    inline for (.{
+        .{ "match D(&raw mut n,1).1 {1=>{n=digit(n,2);},_=>{}}", 21, 21, 12 },
+        .{ "match D(&raw mut n,1) {_=>{n=digit(n,2);}}", 21, 21, 12 },
+        .{ "match D(&raw mut n,1).1 {1 if n==1=>{n=digit(n,2);},_=>{}}", 1, 1, 12 },
+        .{ "match D(&raw mut n,1) {D(_,1) if n==1=>{n=digit(n,2);},_=>{}}", 1, 1, 12 },
+        .{ "match both(&D(&raw mut n,1),&D(&raw mut n,2)) {3=>{n=digit(n,3);},_=>{}}", 321, 321, 213 },
+        .{ "if let 1=D(&raw mut n,1).1 {n=digit(n,2);}", 21, 21, 12 },
+        .{ "if let 0=D(&raw mut n,1).1 {} else {n=digit(n,2);}", 21, 12, 12 },
+        .{ "while let 1=D(&raw mut n,1).1 {n=digit(n,2);break;}", 21, 21, 12 },
+        .{ "let 0=D(&raw mut n,1).1 else {return digit(n,2);};", 12, 12, 12 },
+        .{ "match D(&raw mut n,1).1 {1=>{if let 2=D(&raw mut n,2).1 {n=digit(n,3);}},_=>{}}", 321, 321, 123 },
+        .{ "dep::choose!(D(&raw mut n,1).1,{n=digit(n,2);});", 21, 21, 21 },
+    }) |row| {
+        inline for (.{ rust.ids.Edition.rust2021, rust.ids.Edition.rust2024, rust.ids.Edition.blaze2027 }, .{ row[1], row[2], row[3] }) |edition, want| {
+            rows.check(programs.expectAcross(library, start ++ row[0] ++ end, .{ .rust2024, edition }, want));
+        }
+    }
+    inline for (.{ rust.ids.Edition.rust2021, rust.ids.Edition.rust2024, rust.ids.Edition.blaze2027 }) |edition| {
+        const mode = comptime if (edition == .blaze2027) "move " else "";
+        rows.check(programs.expectAcross(library, start ++ "for x in " ++ mode ++ "one(&D(&raw mut n,1)) {n=digit(n,sum(x,1));}" ++ end, .{ .rust2024, edition }, if (edition == .blaze2027) 12 else 21));
+    }
+    try rows.end();
+}
+
+test "rust.ownership a match arm can take the same lock again" {
+    const library = base ++
+        \\pub struct Guard(pub *mut i32, pub i32);
+        \\impl Drop for Guard { fn drop(&mut self) { unsafe { *self.0=0; } } }
+        \\pub fn lock(p:*mut i32)->Guard {
+        \\    unsafe { while *p!=0 {} *p=1; }
+        \\    Guard(p,37)
+        \\}
+    ;
+    // Fail before the second lock would spin forever on a regression.
+    try programs.expectAcross(library, imports ++
+        \\fn f()->i32 {
+        \\    let mut held=0;
+        \\    match lock(&raw mut held).1 {
+        \\        37 => {
+        \\            if held!=0 { return -1; }
+        \\            let again=lock(&raw mut held);
+        \\            again.1
+        \\        }
+        \\        _ => 0
+        \\    }
+        \\}
+    ++ entry, .{ .rust2024, .blaze2027 }, 37);
+}
+
+test "rust.ownership text keeps typed holes and a constant template without allocation" {
+    const lib = base ++
+        \\pub mod pre { pub mod rust_2024 {} }
+        \\#[prelude_import] use crate::pre::rust_2024::*;
+        \\#[macro_export] #[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
+        \\#[macro_export] #[rustc_diagnostic_item="format_macro"]
+        \\macro_rules! format { ($($arg:tt)*) => { $crate::render!($($arg)*) } }
+        \\#[rustc_intrinsic] const fn blaze_text_template<F>() -> &'static str;
+        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[rustc_diagnostic_item="blaze_text"]
+        \\pub trait Text { type Holes; const TEMPLATE: &'static str; fn holes(&self)->&Self::Holes; }
+        \\impl<F,H> Text for (F,H) {
+        \\    type Holes = H;
+        \\    const TEMPLATE: &'static str = blaze_text_template::<F>();
+        \\    fn holes(&self)->&H { &self.1 }
+        \\}
+        \\pub struct Id(pub i32);
+        \\pub fn sql<'a,T:Text<Holes=(&'a Id,&'a i32)>>(t:T)->i32 {
+        \\    let (_,len): (*const u8,usize) = unsafe { transmute(T::TEMPLATE) };
+        \\    if len != 17 { return 1; }
+        \\    sum(t.holes().0.0, *t.holes().1)
+        \\}
+        \\pub fn print<'a,T:Text<Holes=(&'a i32,)>>(t:T)->i32 { *t.holes().0 }
+        \\
+    ;
+    const src = imports ++
+        \\fn f()->i32 / {panic} {
+        \\    let x = 4;
+        \\    if print(f"{x}") != 4 { return 2; }
+        \\    let id = Id(32);
+        \\    let answer = sql(f"id={id} and n={x + 1:>4}");
+        \\    sum(answer, id.0 - 32)
+        \\}
+        \\
+    ++ entry;
+    try programs.expectAcross(lib, src, .{ .rust2024, .blaze2027 }, 37);
+}
+
+test "rust.ownership a code argument runs once and exposes its expression" {
+    const lib = base ++
+        \\#[rustc_intrinsic] const fn blaze_code_of<F>() -> &'static str;
+        \\#[rustc_intrinsic] const fn blaze_source_of<F>() -> &'static str;
+        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\pub fn verify<F:FnOnce()->bool>(code check:F)->bool {
+        \\    let result = check();
+        \\    let (_,len): (*const u8,usize) = unsafe { transmute(blaze_source_of::<F>()) };
+        \\    let (_,quoted): (*const u8,usize) = unsafe { transmute(blaze_code_of::<F>()) };
+        \\    result && len == 6 && quoted > len
+        \\}
+        \\pub fn once(code check:fn()->bool)->bool { check() }
+        \\
+    ;
+    const src = imports ++
+        \\fn f()->i32 {
+        \\    let mut x = 0;
+        \\    if !once({ x += 1; true }) { return 1; }
+        \\    if verify(x == 1) { 37 } else { 2 }
+        \\}
+        \\
+    ++ entry;
+    try programs.expectAcross(lib, src, .{ .rust2024, .blaze2027 }, 37);
+}
+
+test "rust.ownership omitted exits call the user's Try implementation" {
+    var rows: programs.Rows = .{};
+    const check =
+        \\    done(0).0 + done(1).0 + done(2).0 + extra().0
+        \\}
+    ;
+    runPair(&rows, .{
+        .expected = 37,
+        .library =
+        \\#[lang="Try"] pub trait Try { type Output; #[lang="from_output"] fn from_output(x:Self::Output)->Self; }
+        \\pub struct Score(pub i32);
+        \\impl Try for Score { type Output=(); fn from_output(_:())->Self { Score(10) } }
+        ,
+        .blaze =
+        \\fn done(x:i32)->Score { if x == 0 { return; } if x == 1 { return Score(7); }; }
+        \\fn f()->i32 { let extra = || -> Score {};
+        ++ check,
+        .ordinary =
+        \\fn done(x:i32)->Score { if x == 0 { return Score::from_output(()); } if x == 1 { return Score(7); } Score::from_output(()) }
+        \\fn f()->i32 { let extra = || -> Score { Score::from_output(()) };
+        ++ check,
+    });
+    try rows.end();
+}
+
+fn tryTypes(comptime mode: S) S {
+    return
+    \\#[lang="sized"] trait Sized {}
+    \\#[lang="copy"] trait Copy {}
+    \\#[lang="drop"] trait Drop {}
+    \\enum Exit<E,T>{Stop(E), Done(T)}
+    \\struct Other;
+    \\#[lang="future_trait"] trait Future { #[lang="future_output"] type Output; }
+    \\#[lang="error_union"] struct U<M>(M);
+    \\struct A; struct B;
+    \\#[lang="Try"] trait Try { type Output; #[lang="from_output"] fn from_output(
+    ++ mode ++ "x:Self::Output)->Self; }" ++
+        \\impl<E,T> Try for Exit<E,T> { type Output=T; fn from_output(
+    ++ mode ++ "x:T)->Self { Exit::Done(x) } }";
+}
+
+test "rust.ownership only omitted exits with known Try and unit output succeed" {
+    const check = @import("solve.zig").checkIn;
+    const t = std.testing;
+    const defs = comptime tryTypes("move ");
+    inline for (.{
+        "fn f()->Exit<i32,()>{}",
+        "fn f()->Exit<A|B,()>{return;}",
+        "fn f()->Exit<i32,()>{let x=1;}",
+        "async fn f()->Exit<i32,()>{}",
+        "async fn f()->Exit<i32,()>{return;}",
+        "fn f()->impl Future<Output=Exit<i32,()>>{async {return;}}",
+    }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        try t.expectEqual(null, try check(.blaze2027, src ++ defs));
+    }
+    inline for (.{
+        "fn f()->Exit<i32,()>{1}",
+        "fn f()->Exit<i32,()>{()}",
+        "fn f()->Exit<i32,()>{return ();}",
+        "fn f()->Exit<i32,()>{{}}",
+        "fn f()->Exit<i32,()>{let x:Exit<i32,()> = {};x}",
+        "fn f()->Exit<(),i32>{}",
+        "fn f()->Other{}",
+        "fn f<T:Try<Output=()>>()->T{}",
+        "fn f<E>()->Exit<E,()>{}",
+        "fn f(){let g:fn()->Exit<i32,()> = ||{};}",
+    }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        try t.expectEqual(.mismatched_types, try check(.blaze2027, src ++ defs));
+    }
+    inline for (.{
+        "fn f()->Other{return;}",
+        "fn f()->Exit<(),i32>{return;}",
+        "fn f<T:Try<Output=()>>()->T{return;}",
+    }) |src| try t.expectEqual(.missing_return_value, try check(.blaze2027, src ++ defs));
+    try t.expectEqual(.not_const, try check(.blaze2027, "const fn f()->Exit<i32,()>{}" ++ defs));
+    try t.expectEqual(.not_const, try check(.blaze2027, "const fn f()->Exit<i32,()>{return;}" ++ defs));
+    const old = comptime tryTypes("");
+    for ([_]rust.ids.Edition{ .rust2024, .blaze }) |ed| {
+        try t.expectEqual(.mismatched_types, try check(ed, "fn f()->Exit<i32,()>{}" ++ old));
+        try t.expectEqual(.missing_return_value, try check(ed, "fn f()->Exit<i32,()>{return;}" ++ old));
     }
 }

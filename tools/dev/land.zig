@@ -38,15 +38,17 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     for ([_][2]S{ .{ "GIT_TERMINAL_PROMPT", "0" }, .{ "GIT_HTTP_LOW_SPEED_LIMIT", "1000" }, .{ "GIT_HTTP_LOW_SPEED_TIME", "15" } }) |pair| try d.env.put(pair[0], pair[1]);
 
     try mainState(d);
+    // Git shell-quotes %P. The other three paths are Git's temporary files.
     var merged = false;
+    var url: S = "";
     for (0..3) |_| {
         try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
         // Squashed at the end, so a merge gives the same result and keeps resolved conflicts resolved.
         try git.run(d, &.{ "merge", "-q", "--no-edit", "origin/main" });
         try quick(d);
         try twice(d, &.{ "git", "push", "-q", "-u", "origin", branch });
-        try request(d, branch, title, body);
-        const step: r.Step = .{ .argv = &.{ "gh", "pr", "merge", branch, try d.fmt("--{t}", .{how}), "--admin", "--subject", title } };
+        url = try request(d, branch, title, body);
+        const step: r.Step = .{ .argv = &.{ "gh", "pr", "merge", url, try d.fmt("--{t}", .{how}), "--admin", "--subject", title } };
         merged = try d.runFor(step, &.{ 0, 1 }) == 0;
         if (merged) break;
         try twice(d, &.{ "git", "fetch", "-q", "origin", "main" });
@@ -58,7 +60,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
         try d.note("land: GitHub did not merge it\n", .{});
         return .fail;
     }
-    const state = try d.text(.{ .argv = &.{ "gh", "pr", "view", branch, "--json", "state", "--jq", ".state" } });
+    const state = try d.text(.{ .argv = &.{ "gh", "pr", "view", url, "--json", "state", "--jq", ".state" } });
     if (!r.eql(state, "MERGED")) {
         try d.note("land: the pull request is {s}, not merged\n", .{state});
         return .fail;
@@ -81,13 +83,19 @@ fn quick(d: *Dev) !void {
     try d.run(.{ .argv = try d.self(&.{ "zig", "build", "quick" }), .cwd = d.compiler });
 }
 
-fn request(d: *Dev, branch: S, title: S, body: S) !void {
-    // Exit 1: the branch has no pull request yet.
-    const open = try d.textFor(.{ .argv = &.{ "gh", "pr", "view", branch, "--json", "url", "--jq", ".url" } }, &.{ 0, 1 });
-    if (open[0] != 0) return d.run(.{ .argv = &.{ "gh", "pr", "create", "--head", branch, "--base", "main", "--title", title, "--body", body } });
-    try d.say("{s}\n", .{open[1]});
+/// The address of the branch's pull request. `gh pr view BRANCH` also finds one that is merged, and then what was pushed
+/// since would count as landed.
+fn request(d: *Dev, branch: S, title: S, body: S) !S {
+    const open = try d.text(.{ .argv = &.{ "gh", "pr", "list", "--head", branch, "--base", "main", "--state", "open", "--json", "url", "--jq", ".[].url" } });
+    if (open.len == 0) {
+        const made = try d.text(.{ .argv = &.{ "gh", "pr", "create", "--head", branch, "--base", "main", "--title", title, "--body", body } });
+        try d.say("{s}\n", .{made});
+        return made;
+    }
+    try d.say("{s}\n", .{open});
     // Prints the address again.
-    _ = try d.text(.{ .argv = &.{ "gh", "pr", "edit", branch, "--title", title, "--body", body } });
+    _ = try d.text(.{ .argv = &.{ "gh", "pr", "edit", open, "--title", title, "--body", body } });
+    return open;
 }
 
 /// Nobody waits for the tests on main, so each landing says when they fail. A run that a newer commit overtook in the

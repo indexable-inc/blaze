@@ -132,6 +132,38 @@ fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
     var prev = entry;
     var index = zero;
     var acc = zero;
+    if (!k.fill and !count) {
+        // Each UADDLV widens 16 bytes exactly. Only the wrapping u64 adds
+        // change order. Round down before stepping so all four loads fit.
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        var sums: [4]Id = undefined;
+        const batch = lanes * sums.len;
+        const end = try b.bitAnd(len, try b.constU64(~(batch - 1)));
+        try b.writeVar(0, entry, zero);
+        for (0..sums.len) |j| try b.writeVar(@intCast(j + 1), entry, zero);
+        try b.jump(head);
+        b.switchToBlock(head);
+        index = try b.readVar(0, head);
+        for (&sums, 0..) |*v, j| v.* = try b.readVar(@intCast(j + 1), head);
+        try b.branch(try b.cmp(.cmp_ult, index, end), body, done);
+        b.switchToBlock(body);
+        try b.sealBlock(body);
+        const ptr = try b.gep(base, index, k.scale);
+        for (sums, 0..) |v, j| {
+            const src = if (j == 0) ptr else try b.gep(ptr, try b.constU64(16 * j), 1);
+            const part = try b.neon(.sum, src, none, none);
+            try b.writeVar(@intCast(j + 1), body, try b.add(v, part));
+        }
+        try b.writeVar(0, body, try b.add(index, try b.constU64(batch)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(done);
+        try b.sealBlock(done);
+        acc = try b.add(try b.add(sums[0], sums[1]), try b.add(sums[2], sums[3]));
+        prev = done;
+    }
     for ([_]bool{ true, false }) |wide| {
         const head = try b.createBlock();
         const body = try b.createBlock();

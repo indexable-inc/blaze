@@ -2,12 +2,14 @@
 status: record
 summary: "Small random inputs compared with a second implementation find bugs that examples miss."
 date: 2026-12-23
+---
+<!--
 url: https://matklad.github.io/2026/09/19/finding-bugs.html
 author: Alex Kladov (matklad)
 year: 2026
 principles: [6]
 stance: agree
----
+-->
 # Finding Bugs
 
 The author finds a known bug in the `regex` crate, and another one, by comparing it with

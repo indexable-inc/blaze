@@ -582,6 +582,7 @@ pub const Plan = struct {
             .read = read,
             .edition = u.edition,
             .name = u.crate_name,
+            .proc_macro_target = u.target.kind == .proc_macro,
         };
         const given = try p.scripted(s.a, &u, index);
         if (given == null) if (u.build_script) |script| for (p.reviewed) |facts| try facts.apply(s.a, &u, p.units[script], read);
@@ -598,13 +599,6 @@ pub const Plan = struct {
                 try deps.append(a, .{ .name = "proc_macro", .crate = lib });
                 break;
             };
-        }
-        var flags: std.ArrayList(Str) = .empty;
-        var values: std.ArrayList(cfg.Value) = .empty;
-        for (u.cfgs) |flag| {
-            if (std.mem.indexOfScalar(u8, flag, '=')) |eq| {
-                try values.append(a, .{ .key = flag[0..eq], .value = std.mem.trim(u8, flag[eq + 1 ..], "\"") });
-            } else try flags.append(a, flag);
         }
         var links: std.ArrayList(Str) = .empty;
         var link_dirs: std.ArrayList(Str) = .empty;
@@ -626,7 +620,7 @@ pub const Plan = struct {
             .read = read,
             .edition = u.edition,
             .program = u.target.kind != .lib and u.target.kind != .proc_macro and !u.harness,
-            .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
+            .cfg = try cfg.Set.fromFlags(a, u.cfgs, u.features),
             .deps = deps.items,
             .without = if (given) |o| o.without else &.{},
             .links = links.items,
@@ -634,6 +628,7 @@ pub const Plan = struct {
             .env = env,
             .expander = try p.expander(a, p.built, index, u, given),
             .name = u.crate_name,
+            .proc_macro_target = u.target.kind == .proc_macro,
             .harness = u.harness,
             .published = u.package.checksum != null,
         };
