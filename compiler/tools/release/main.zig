@@ -200,8 +200,8 @@ fn archive(a: A, io: Io, version: S, triple: S, bin: S, out: S) !void {
     try write(a, io, out, try std.fmt.allocPrint(a, "{s}.tar.gz", .{folder}), try pack(a, &files, folder));
 }
 
-fn make(a: A, io: Io, dir: S, package: older.Package) !S {
-    const at = try std.fs.path.join(a, &.{ dir, @tagName(package) });
+fn make(a: A, io: Io, dir: S) !S {
+    const at = try std.fs.path.join(a, &.{ dir, "hello" });
     try cwd().deleteTree(io, at);
     try cwd().createDirPath(io, try std.fs.path.join(a, &.{ at, "src" }));
     const put = struct {
@@ -210,10 +210,7 @@ fn make(a: A, io: Io, dir: S, package: older.Package) !S {
         }
     }.f;
     try put(a, io, at, "Cargo.toml", "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
-    try put(a, io, at, "src/main.rs", switch (package) {
-        .plain => "fn main() { println!(\"hello from blaze\"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n",
-        .writes => "fn main() { let to = std::env::temp_dir().join(\"blaze-row-proof\"); std::fs::write(&to, \"x\").unwrap(); std::fs::remove_file(to).unwrap(); }\n#[test]\nfn writes() { main() }\n",
-    });
+    try put(a, io, at, "src/main.rs", "fn main() { println!(\"hello from blaze\"); }\n#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n");
     return at;
 }
 
@@ -262,7 +259,7 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
     defer root.close(io);
     try root.deleteTree(io, ripgrep.folder);
     try std.tar.extract(io, root, &gzip.reader, .{});
-    const hello = try make(a, io, dir, .plain);
+    const hello = try make(a, io, dir);
     var bad: u8 = 0;
     for (uses) |use| {
         const at = switch (use.of) {
@@ -296,7 +293,7 @@ fn rows(a: A, io: Io, blaze: S, given: S) !u8 {
     for (older.rows) |r| {
         if (older.row(r.command) == null) continue;
         for ([_]S{ "--new", "--old" }) |which| {
-            const at = try make(a, io, dir, r.package);
+            const at = try make(a, io, dir);
             const ran = try execute(a, io, try std.mem.concat(a, S, &.{ &.{ program, which }, r.proof }), at);
             const passed = passes(ran);
             const new = std.mem.eql(u8, which, "--new");

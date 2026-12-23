@@ -24,6 +24,7 @@ const ids = @import("../rust/ids.zig");
 const archives = @import("archives.zig");
 const mono = @import("../rust/mono/mod.zig");
 const confined = @import("confined.zig");
+const remote = @import("../rust/package/gh_fetch.zig");
 const executable = @import("../codegen/executable.zig");
 const Target = executable.Target;
 const pool = @import("../fast/work_pool.zig");
@@ -484,10 +485,12 @@ pub const BuildOptions = struct {
 };
 
 /// Writes the package's programs, once every body is checked. Statuses are those of `check`.
-pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
+pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
+    var o = given;
+    _ = try fetched(a, io, &o, w);
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
@@ -497,13 +500,59 @@ pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
     return made.status;
 }
 
+/// `blaze run`'s words before `--`: those of a build, and what the program is given.
+pub const RunOptions = struct {
+    build: BuildOptions,
+    net: bool = false,
+    read: []const S = &.{},
+    write: []const S = &.{},
+
+    /// Null when the words do not fit.
+    pub fn parse(a: A, args: []const S) !?RunOptions {
+        var rest: std.ArrayList(S) = .empty;
+        var read: std.ArrayList(S) = .empty;
+        var write: std.ArrayList(S) = .empty;
+        var net = false;
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            if (!std.mem.eql(u8, args[i], "--grant")) {
+                try rest.append(a, args[i]);
+                continue;
+            }
+            i += 1;
+            if (i == args.len) return null;
+            const what = args[i];
+            if (std.mem.eql(u8, what, "net")) net = true else if (std.mem.cutPrefix(u8, what, "fs=ro:")) |p| try read.append(a, p) else if (std.mem.cutPrefix(u8, what, "fs=rw:")) |p| try write.append(a, p) else return null;
+        }
+        return .{ .build = BuildOptions.parse(rest.items) orelse return null, .net = net, .read = read.items, .write = write.items };
+    }
+};
+
+/// Puts the folder of a package of GitHub in the place of its name. True when it was one.
+fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
+    const spec = remote.parseRemoteSpec(o.dir) catch {
+        try w.print("not a package of GitHub: {s}. Its form is github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]\n", .{o.dir});
+        return error.Diagnosed;
+    } orelse return false;
+    var env = try confined.environment(a);
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+    const at = remote.checkout(a, io, &env, try userHome(), spec, w) catch |err| return if (err == error.NotFetched) error.Diagnosed else err;
+    try w.print("{s}/{s} at {s}\n", .{ spec.owner, spec.repo, at.commit[0..12] });
+    try w.flush();
+    o.dir = at.path;
+    return true;
+}
+
 /// Builds one program and runs it. After that the status is the program's own.
-pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
+/// One's own has the network. One of GitHub reads the folder it is started in, and has no network unless asked.
+pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
+    var o = given.build;
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
     try confined.supported();
+    const others = try fetched(a, io, &o, w);
     const lease = try pool.acquirePool(io, try threads());
     // `keep` uses it too.
     defer lease.release();
@@ -516,8 +565,14 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
         return 1;
     }
     try w.flush();
-    // A file alone has no package. What lies beside it, perhaps a whole home directory, is not its own.
-    return confined.run(a, io, if (made.alone) null else made.dir, made.programs[0], args);
+    const started: []const S = if (others) &.{"."} else &.{};
+    return confined.run(a, io, .{
+        .package = if (made.alone) null else made.dir,
+        .keep = others,
+        .read = try std.mem.concat(a, S, &.{ started, given.read }),
+        .write = given.write,
+        .net = given.net or !others,
+    }, made.programs[0], args);
 }
 
 /// Builds the package's tests and runs them, one program after the other. The status is the first that is not 0.
@@ -543,7 +598,7 @@ pub fn runTests(io: Io, given: BuildOptions, args: []const S, w: *Io.Writer) !u8
     for (made.programs) |file| {
         try w.print("running {s}\n", .{file});
         try w.flush();
-        const said = try confined.run(a, io, if (made.alone) null else made.dir, file, args);
+        const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir }, file, args);
         if (status == 0) status = said;
     }
     return status;
@@ -935,6 +990,19 @@ test "rust.check a single file is a program" {
     }
 }
 
+test "rust.check the words of run: grants beside those of a build" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = (try RunOptions.parse(a, &.{ "--grant", "net", "gh:a/b", "--grant", "fs=ro:x", "--bin", "c", "--grant", "fs=rw:y" })).?;
+    try t.expect(o.net and o.read.len == 1 and o.write.len == 1);
+    try t.expectEqualStrings("gh:a/b", o.build.dir);
+    try t.expectEqualStrings("x", o.read[0]);
+    try t.expectEqualStrings("y", o.write[0]);
+    for ([_][]const S{ &.{"--grant"}, &.{ "--grant", "all" }, &.{"--quiet"} }) |bad| try t.expectEqual(null, try RunOptions.parse(a, bad));
+}
+
 test "rust.check run builds a program and confines it" {
     confined.supported() catch return error.SkipZigTest;
     if (Target.host == null) return error.SkipZigTest;
@@ -969,7 +1037,7 @@ test "rust.check run builds a program and confines it" {
         \\#[repr(C)] struct Args { program: *const u8, a: *const u8, b: *const u8, c: *const u8, d: *const u8 }
         \\#[unsafe(no_mangle)] extern "C" fn main(n: i32, args: *const Args) -> i32 {
         \\    unsafe {
-        \\        if n != 5 { return 100; }
+        \\        if n != 5 && n != 6 { return 100; }
         \\        let file = creat((*args).a, 420);
         \\        if file < 0 { return 1; }
         \\        if write(file, (*args).a, 3) != 3 { return 2; }
@@ -980,9 +1048,10 @@ test "rust.check run builds a program and confines it" {
         \\        if unlink((*args).c) == 0 { return 8; }
         \\        let any = calloc(1, 16);
         \\        *any = FAMILY;
-        \\        if bind(socket(2, 1, 0), any, 16) == 0 { return 9; }
+        \\        if (bind(socket(2, 1, 0), any, 16) == 0) != (n == 6) { return 9; }
         \\        if open((*args).d, 0) >= 0 { return 10; }
         \\        if fork() >= 0 { return 11; }
+        \\        if n == 6 && socket(1, 1, 0) >= 0 && FAMILY == 2 { return 12; }
         \\        42
         \\    }
         \\}
@@ -996,9 +1065,18 @@ test "rust.check run builds a program and confines it" {
     const file = try std.fs.path.join(a, &.{ root, "src", "main.rs" });
     var out = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
-    try t.expectEqual(42, try run(t.io, .{ .dir = root }, &.{ inside, outside, secret, "/etc/passwd" }, &out.writer));
+    // A word more, and it expects the network, which one's own package has.
+    try t.expectEqual(42, try run(t.io, .{ .build = .{ .dir = root } }, &.{ inside, outside, secret, "/etc/passwd", "net" }, &out.writer));
+    const app = try std.fs.path.join(a, &.{ root, "target", "blaze", "app" });
+    const words: []const S = &.{ inside, outside, secret, "/etc/passwd" };
+    try t.expectEqual(42, try confined.run(a, t.io, .{ .package = root }, app, words));
+    // Others' packages stay as they were fetched, and what is given by hand is given.
+    try t.expectEqual(1, try confined.run(a, t.io, .{ .package = root, .keep = true }, app, words));
+    try t.expectEqual(5, try confined.run(a, t.io, .{ .package = root, .write = &.{parent} }, app, words));
+    try tmp.dir.deleteFile(t.io, "outside");
+    try t.expectEqual(6, try confined.run(a, t.io, .{ .package = root, .read = &.{secret} }, app, words));
     // Its first check writes the first name, which a file alone may not.
-    try t.expectEqual(1, try run(t.io, .{ .dir = file }, &.{ beside, outside, secret, "/etc/passwd" }, &out.writer));
+    try t.expectEqual(1, try run(t.io, .{ .build = .{ .dir = file } }, &.{ beside, outside, secret, "/etc/passwd" }, &out.writer));
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "outside", .{}));
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "app/src/beside", .{}));
     try t.expectEqual(3, (try tmp.dir.statFile(t.io, "app/inside", .{})).size);
@@ -1049,7 +1127,7 @@ test "rust.check build writes a program for every target from any machine" {
         const bytes = try tmp.dir.readFileAlloc(t.io, try std.fs.path.join(a, &.{ "app", @tagName(target) }), a, .unlimited);
         try t.expectEqualStrings(magic, bytes[0..4]);
         if (target != Target.host) {
-            try t.expectError(error.GapConfinedRunner, run(t.io, .{ .dir = root, .target = target }, &.{}, &out.writer));
+            try t.expectError(error.GapConfinedRunner, run(t.io, .{ .build = .{ .dir = root, .target = target } }, &.{}, &out.writer));
             continue;
         }
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
