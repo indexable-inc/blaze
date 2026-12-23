@@ -362,7 +362,7 @@ fn invoke(a: A, io: Io, request: cell.Cell, target: Target, explicit: []const S,
     return cell.execute(a, io, request, options, 0, words.items);
 }
 
-pub fn shell(a: A, io: Io, args: []const S, err: *W) !?u8 {
+pub fn shell(a: A, io: Io, args: []const S, err: *W, capture: ?*W) !?u8 {
     if (args.len == 0 or args[0].len == 0 or args[0][0] == '-' or @import("../rust/package/gh_fetch.zig").isRemoteSpec(args[0])) return null;
     const target = Target.parse(args[0]) orelse return null;
     if (Io.Dir.cwd().access(io, args[0], .{})) |_| return null else |e| if (e != error.FileNotFound) return e;
@@ -377,8 +377,9 @@ pub fn shell(a: A, io: Io, args: []const S, err: *W) !?u8 {
         if (@import("../project/grants.zig").parse(args[i + 1]) != null) try flags.appendSlice(a, args[i..][0..2]) else try named.append(a, args[i + 1]);
     }
     const options = try commands.RunOptions.parse(a, flags.items) orelse return 2;
-    const result = try invoke(a, io, .{ .options = options, .text = args[0], .stream_stdout = true }, target, named.items, args[i..]);
+    const result = try invoke(a, io, .{ .options = options, .text = args[0], .stream_stdout = capture == null }, target, named.items, args[i..]);
     try err.writeAll(result.diagnostics_text);
+    if (capture) |out| try out.writeAll(result.output);
     return result.status;
 }
 
