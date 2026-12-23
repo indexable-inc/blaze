@@ -329,7 +329,7 @@ fn check(seed: u64) !void {
         if (k == 0) _ = try opt.optimizeFunc(testing.allocator, &f);
         _ = try module.addFunction(testing.allocator, f);
     }
-    try opt.validateModule(testing.allocator, &module);
+    try ssa.validateModule(testing.allocator, &module);
     var code = try fixture.load(&module);
     defer code.deinit();
     for (0..4) |_| {
