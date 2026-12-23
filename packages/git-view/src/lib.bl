@@ -460,3 +460,20 @@ pub fn checkout<'b, 'a>(edits: &'b Delta<'a, 'b>) -> Result<&'b [Write<'b, 'a>],
     }
     Ok(edits.files.as_slice())
 }
+
+/// Rebuild even if the input and output stores share no objects. Report
+/// every failure against its commit instead of stopping at the first one.
+pub fn replay<'a>(source: &impl git::storage::ObjectStore<'a>,
+    destination: &mut impl git::storage::ObjectStore<'a>, commits: &[Oid],
+    mut report: impl FnMut(Oid, Result<Oid, Error>)) using alloc: own::Alloc<'a>
+{
+    for &id in commits {
+        let result = import_commit(source, id).and_then(|mut state| {
+            with alloc = alloc { export_commit(destination, &mut state, None) }
+        });
+        report(id, result);
+    }
+}
+
+#[cfg(test)]
+mod tests;
