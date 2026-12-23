@@ -221,9 +221,7 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits, rgba:
         }
     }
     let data = data(bytes, chunks.at, &h)?;
-    let (color, depth) = if rgba.is_some() {
-        (Color::Rgba, Depth::Eight)
-    } else if h.indexed {
+    let (color, depth) = if rgba.is_some() || h.indexed {
         (Color::Rgba, Depth::Eight)
     } else if !data.transparency.is_empty() {
         (if h.color == Color::Grey { Color::GreyAlpha } else { Color::Rgba }, h.depth)

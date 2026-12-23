@@ -285,8 +285,6 @@ pub enum ImageError {
     Header { field: &'static str, value: u32 },
     /// A sample refers past the end of PLTE.
     PaletteIndex { index: usize, entries: usize },
-    /// IHDR asks for what bstd's PNG does not do: `what`, as `value`.
-    Unsupported { what: &'static str, value: u32 },
     /// The image passes the decode limit `limit`: it asks `asked`, the most is `most`.
     Limit { limit: &'static str, asked: u64, most: u64 },
     /// The zlib stream in the IDAT chunks is refused (bad, truncated, or past the rows).
@@ -319,9 +317,6 @@ impl fmt::Display for ImageError {
             ImageError::Missing { chunk } => write!(f, "png: the image has no {chunk} chunk"),
             ImageError::Header { field, value } => write!(f, "png: IHDR's {field} is {value}, which PNG does not allow"),
             ImageError::PaletteIndex { index, entries } => write!(f, "png: palette index {index} exceeds a palette of {entries} entries"),
-            ImageError::Unsupported { what, value } => {
-                write!(f, "png: IHDR asks for {what} ({value}), which bstd::image does not decode")
-            }
             ImageError::Limit { limit, asked, most } => {
                 write!(f, "png: the image's {limit} is {asked}, past the decode limit {most}")
             }
