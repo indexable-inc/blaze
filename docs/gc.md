@@ -5,12 +5,18 @@ summary: "What `blaze gc` does: the store's byte budget and its two settings, co
 # Collecting what blaze keeps on disk
 
 `blaze gc [--max-gb <N> | --max-bytes <N>] [--dry-run] [--all-formats] [--background]`
-(`crates/blaze-cli/src/gc.rs`) keeps the home's plain store within a budget.
+(`crates/blaze-cli/src/gc.rs`) keeps the home's plain store within a budget. The older compiler serves it, so a release
+for Linux x86-64 has no `blaze gc` ([release.md](release.md#what-an-archive-holds)).
+
+The native compiler keeps its own caches beside that store.
+`blaze store gc [--dry-run] [--max-bytes=N] [--reserve-free=N] [--min-age=SECONDS]` trims the
+folders `cache`, `items`, `registry` and `certs` in `~/.blaze/store` (`compiler/src/store/gc.zig`), and
+`blaze store status` prints their size and budget. The rest of this page is about `blaze gc`.
 
 ## The store and the budget
 
-The store is one folder per form, `~/.blaze/store/f<FORMAT>s<SEGMENT>/`: `f6s3` today
-(`FORMAT` and `SEGMENT_FORMAT` in `crates/blaze-cas/src/plain/format.rs`). Every checkout on the
+The store is one folder per form, `~/.blaze/store/f<FORMAT>s<SEGMENT>/`: `f8s4` in this tree
+(`FORMAT` and `SEGMENT_FORMAT` in `crates/blaze-cas/src/plain/format.rs`) and `f6s3` in the released older compiler. Every checkout on the
 machine shares it.
 
 The budget defaults to 12 GiB (`DEFAULT_MAX_STORE_BYTES`). `--max-gb` or `--max-bytes` sets it for

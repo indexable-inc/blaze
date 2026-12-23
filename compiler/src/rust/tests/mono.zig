@@ -396,3 +396,28 @@ test "rust.mono native projection through a forwarded call preserves argument or
         try t.expectEqual(37, run());
     }
 }
+
+test "rust.mono native expressions cross consecutive call continuations but keep branches" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = @import("programs.zig").items ++
+        \\#[lang="copy"] trait Copy {}
+        \\#[inline] fn flip(x:u64, y:u64) -> u64 { x ^ y }
+        \\#[inline] fn mix(x:u64, y:u64) -> u64 { flip(flip(x, y), 17) }
+        \\#[inline] fn choose(x:u64, y:u64) -> u64 { if x > y { x } else { y } }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { choose(mix(55,3), 9) as i32 }
+    ;
+    var out: Product = .{};
+    try single(a, src, null, &out);
+    const Op = @import("../../ir/ssa/mod.zig").Op;
+    const view = try @import("../../ir/opt/inliner.zig").inlineSingle(a, &out.module);
+    const ops = view.functions.items[out.entry].insts.items(.op);
+    try t.expectEqual(1, std.mem.countScalar(Op, ops, .call));
+    try t.expectEqual(2, std.mem.countScalar(Op, ops, .bit_xor));
+    var image = try @import("../code/native_test.zig").publish(a, &view);
+    defer image.deinit();
+    const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+    try t.expectEqual(37, run());
+}

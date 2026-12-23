@@ -48,12 +48,12 @@ pub fn prepare(a: A, temp: A, input: *const ssa.Module) !ssa.Module {
     defer arena.deinit();
     for (view.functions.items) |*f| {
         const counted = f.blocks.items.len == 4 and f.phi_incomings.items.len == 2 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .store8) != null;
-        if (!counted and !autovec.mayMapBytes(f)) continue;
+        if (!counted and !autovec.mayMapElements(f)) continue;
         defer _ = arena.reset(.retain_capacity);
         const scratch = arena.allocator();
         var candidate = try clone(scratch, f);
         if (!counted) _ = try opt.optimizeFunc(scratch, &candidate);
-        if (!try autovec.byteMap(scratch, &candidate)) continue;
+        if (!try autovec.elementMap(scratch, &candidate)) continue;
         _ = try opt.optimizeFuncDev(scratch, &candidate);
         f.* = try clone(a, &candidate);
     }

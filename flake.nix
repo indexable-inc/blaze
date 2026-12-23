@@ -9,7 +9,7 @@
       forEach = nixpkgs.lib.genAttrs (builtins.attrNames (import ./nix/release.nix).targets);
     in
     {
-      overlays.default = import ./overlay.nix;
+      overlays.default = import ./nix/overlay.nix;
       packages = forEach (
         system:
         let

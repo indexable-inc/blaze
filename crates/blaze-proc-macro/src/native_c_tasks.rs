@@ -15,7 +15,7 @@
 //!    An assumed FAILURE cannot be said today: a check EXPECTED to fail on this target is
 //!    answered success, the script takes the wrong branch, and the discharge reports that as an
 //!    error (correct, not helpful). The end state is a pinned answer per (clang, target, source
-//!    digest) for compile-only checks, as pins/answers/clang.json holds for flag checks; the
+//!    digest) for compile-only checks, as tools/pins/answers/clang.json holds for flag checks; the
 //!    harness can produce them. That comes after the object runner works on ring.
 //! 2. Look each unit up by key ([`c_tasks::look`]) against today's facts: a path under the
 //!    script's `OUT_DIR` is the `OUT_DIR` STATE the request saw at its spawn, from the record
@@ -813,7 +813,7 @@ const LAID_MTIME: u64 = 946_684_800;
 /// new form.
 pub const TREE_RUNNER: &str = "native_c_tasks ShelfTree 3";
 
-/// The host tools one crate's tree may start (pins/clang.json `host_tools`, `granted` to its
+/// The host tools one crate's tree may start (tools/pins/clang.json `host_tools`, `granted` to its
 /// package), each by its SHA-256 (native_runner_c.rs), and the OS build their libraries and
 /// shells are of.
 #[derive(Clone, Copy)]
@@ -823,7 +823,7 @@ pub struct TreeTools<'t> {
     pub os_build: &'t str,
 }
 
-/// `package`'s [`TreeTools`] on this machine: the tools the table grants it (pins/clang.json
+/// `package`'s [`TreeTools`] on this machine: the tools the table grants it (tools/pins/clang.json
 /// `host_tools` for `host`), each program at its real path keyed by its SHA-256 (a tool under
 /// its name, each program it starts under `<tool>+<path>`, as native_unit.rs keys a native
 /// script's), and the OS build (`/System/Library/CoreServices/SystemVersion.plist`, fact_pins.rs
@@ -1368,7 +1368,7 @@ impl TreeRunner for ShelfTree<'_> {
                 }
                 false => {
                     let Some(tool) = self.tools.tools.iter().find(|tool| tool.name == first) else {
-                        return Err(fail(&["`", first, "` is not a host tool the table grants this package (pins/clang.json `host_tools`)"]));
+                        return Err(fail(&["`", first, "` is not a host tool the table grants this package (tools/pins/clang.json `host_tools`)"]));
                     };
                     let Some(keyed) = self.tools.keys.iter().find(|keyed| keyed.name == tool.name) else {
                         return Err(fail(&["the host tool `", first, "` has no digest"]));

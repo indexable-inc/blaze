@@ -35,7 +35,7 @@ use bstd::{
 const INDEX_PATH: RelPath<'static> = RelPath::new(".blaze/ctx-index.cbor");
 const INDEX_REL_PATH: &str = INDEX_PATH.as_str();
 const DOCS_DIR: RelPath<'static> = RelPath::new("docs");
-const KNOW: RelPath<'static> = RelPath::new("agents/know.md");
+const KNOW: RelPath<'static> = RelPath::new(".agents/know.md");
 const CRATES_DIR: RelPath<'static> = RelPath::new("crates");
 const CARGO_TOML: RelPath<'static> = RelPath::new("Cargo.toml");
 const LIB_RS: RelPath<'static> = RelPath::new("src/lib.rs");

@@ -26,7 +26,7 @@ pub(super) const MANIFESTS_DOC: &str = r#"
                                 and the line to write. The workspace roots (`Cargo.toml` for W1
                                 and, when present, `apps/Cargo.toml` for W2): every directory
                                 with a Cargo.toml under crates/, tools/astlog/, and (when W2
-                                exists) apps/, plus scripts/ and scripts-release/, is a member
+                                exists) apps/, plus scripts/ and scripts/release/, is a member
                                 of exactly one workspace
                                 (less `NOT_MEMBERS`, which must stay out; `apps/Cargo.toml` is
                                 W2's workspace root), and has exactly one `[workspace.dependencies]`
@@ -47,7 +47,7 @@ const NOT_MEMBERS: [(&str, &str); 1] = [
 ];
 
 /// Single members outside the directory scans.
-const MEMBER_DIRS: [&str; 2] = ["scripts", "scripts-release"];
+const MEMBER_DIRS: [&str; 2] = ["scripts", "scripts/release"];
 
 /// The keys an entry may hold beside `workspace = true`.
 const ALLOWED: [&str; 4] = ["workspace", "features", "optional", "default-features"];

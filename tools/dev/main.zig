@@ -24,6 +24,7 @@ const commands = .{
     .{ "land", @import("land.zig") },
     .{ "mains", @import("mains.zig") },
     .{ "mono-trees", @import("mono_trees.zig") },
+    .{ "pkgbench", @import("pkgbench.zig") },
     .{ "reach", @import("reach.zig") },
     .{ "round", @import("round.zig") },
     .{ "rustc", @import("rustc.zig") },

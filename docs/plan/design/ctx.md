@@ -1,18 +1,18 @@
 ---
 status: current
-summary: "blaze-ctx (crates/blaze-ctx): a 3-level context tree over the repository's crates, docs and facts from agents/know.md, searched by BM25 + char 3-grams + optional dense embeddings + 1-hop graph expansion, printed as token-budgeted blaze-tab tables or JSON from an incremental BLAKE3/CBOR index."
+summary: "blaze-ctx (crates/blaze-ctx): a 3-level context tree over the repository's crates, docs and facts from .agents/know.md, searched by BM25 + char 3-grams + optional dense embeddings + 1-hop graph expansion, printed as token-budgeted blaze-tab tables or JSON from an incremental BLAKE3/CBOR index."
 ---
 # blaze-ctx: Hierarchical Repo Context & Hybrid Search Engine
 
 ## 1. What it is for
 
 Raw `grep` and whole-file reads over a repository of ~190 workspace crates, hundreds of documents
-and the facts in `agents/know.md` miss the design docs linked to a crate, confuse `record` and
+and the facts in `.agents/know.md` miss the design docs linked to a crate, confuse `record` and
 `superseded` docs with `current` ones, and spend context tokens on irrelevant bodies.
 
 `blaze-ctx` (`crates/blaze-ctx`) is a deterministic, zero-third-party, sans-IO context engine that:
 
-1. Keeps a **3-level summary tree** over crates, docs, and facts in `agents/know.md`.
+1. Keeps a **3-level summary tree** over crates, docs, and facts in `.agents/know.md`.
 2. Runs **hybrid retrieval** (field-weighted BM25 + character 3-gram overlap + optional dense `EmbeddingStore` cosine similarity + 1-hop typed graph expansion).
 3. Packs the best results within a **token budget** (`--budget <tokens>`), printed as **`blaze-tab`** tables (`crates/blaze-tab`) or JSON (`crates/blaze-json`) over `blaze-data::Value`.
 4. Caches parsed nodes in deterministic RFC 8949 CBOR (`.blaze/ctx-index.cbor`, via `crates/blaze-cbor`) keyed by per-file BLAKE3 content hashes (`crates/blaze-blake3`).
@@ -38,7 +38,7 @@ The library (`crates/blaze-ctx/src/lib.rs`) is `#![no_std]`, `#![blaze::sans_io]
 - **Level 1 — Unified Concept Nodes**:
   - **`CrateNode`**: crate name, workspace path, entry file (`src/lib.rs` or `src/main.rs`), status badge (`live | parked | experimental`), domain, 1-line summary (from `Cargo.toml` description or `//!` doc comment), linked design docs, workspace dependencies, and exported public items (`pub struct|enum|trait|fn|type|mod|const|use`) with line numbers.
   - **`DocNode`**: path, front-matter status (`current | plan | record | superseded | unmarked`), date, `superseded_by`, domain, title, summary, exact fenced-code-aware heading tree (`## Heading -> Lstart-Lend`), mentioned crates, and linked docs.
-  - **`AgentNoteNode`** — Each `## ` heading in `agents/know.md` starts a note. The heading supplies the claim, the paths in `about:` and `holds:` supply its areas, and the body supplies searchable detail. The line range points to the whole section.
+  - **`AgentNoteNode`** — Each `## ` heading in `.agents/know.md` starts a note. The heading supplies the claim, the paths in `about:` and `holds:` supply its areas, and the body supplies searchable detail. The line range points to the whole section.
 - **Level 2 — Exact Slice Pointers (`file#Lstart-Lend`)**: Every heading section, crate export, and note carries a verified 1-based line range pointer so agents open only the exact slice they need.
 
 ### Hybrid Retrieval & Explicit Semantics (Rule 3, Rule 25)
@@ -62,5 +62,5 @@ current directory, and `--root` is refused with that hint):
 - `blaze-ctx [--grant root=<dir>] index [--format tab|json]` — incrementally builds/updates `<root>/.blaze/ctx-index.cbor` and reports counts, cache reuse, index size, and timing.
 - `blaze-ctx [--grant root=<dir>] query "<text>" [--budget <tokens>] [--format tab|json] [--no-expand]` — runs hybrid search + 1-hop graph expansion and prints the token-budgeted result slice.
 - `blaze-ctx [--grant root=<dir>] outline <doc-path> [--format tab|json]` — prints the doc's heading tree with exact `path#Lstart-Lend` slice pointers.
-- `blaze-ctx [--grant root=<dir>] area <crate-or-topic> [--format tab|json]` — prints the crate card, dependencies, reverse dependents, top exports, linked design docs, and related facts from `agents/know.md`.
+- `blaze-ctx [--grant root=<dir>] area <crate-or-topic> [--format tab|json]` — prints the crate card, dependencies, reverse dependents, top exports, linked design docs, and related facts from `.agents/know.md`.
 - `blaze-ctx [--grant root=<dir>] map [--format tab|json]` — prints the Level-0 domain map.

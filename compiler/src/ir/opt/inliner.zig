@@ -105,18 +105,25 @@ fn nativeExpressions(a: Allocator, view: *Module) !void {
     var leaves = try l1.DenseBitset.init(a, funcs.len);
     defer leaves.deinit(a);
     var any = false;
-    for (funcs, 0..) |*f, id| {
-        if (f.blocks.items.len != 1 or (f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) continue;
+    candidates: for (funcs, 0..) |*f, id| {
+        if (f.blocks.items.len == 0 or (f.attrs.inlining != .hint and f.attrs.inlining != .always) or f.attrs.cold or f.attrs.noreturn_ or f.ret_type.isPair()) continue;
         const n: usize = f.param_count;
         if (f.insts.len < n + 4 or f.insts.len > n + 10) continue;
         const end = f.insts.get(f.insts.len - 1);
         if (end.op != .ret or end.lhs == NONE or end.lhs == 0 or f.insts.items(.ty)[end.lhs] != f.ret_type) continue;
-        for (f.insts.items(.op)[1 .. f.insts.len - 1]) |op| {
-            if (op != .param and !op.isPureValue()) break;
-        } else {
-            leaves.set(id);
-            any = true;
+        // A substituted call can leave a jump to its continuation. The
+        // linear remapper can fuse these blocks only in execution order.
+        for (f.blocks.items, 0..) |block, i| {
+            if (i + 1 < f.blocks.items.len) {
+                const jump = f.insts.get(block.inst_end - 1);
+                if (jump.op != .jump or jump.aux != i + 1) continue :candidates;
+            }
+            for (f.insts.items(.op)[block.inst_start + 1 .. block.inst_end - 1]) |op| {
+                if (op != .param and !op.isPureValue()) continue :candidates;
+            }
         }
+        leaves.set(id);
+        any = true;
     }
     if (!any) return;
     const graphs = try a.alloc(?Graph, funcs.len);
