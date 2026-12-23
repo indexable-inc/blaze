@@ -650,3 +650,28 @@ test "rust.check an impl without a header says nothing in a crate that cannot se
         try t.expectEqual(above, f.at.?.crate);
     }
 }
+
+test "rust.ext_comptime description diagnostics identify the field or the producer error" {
+    const prefix = prelude ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[lang="blaze_type_desc"] enum Shape { Existing(Key), Record(&'static [Field]), Error(&'static str) }
+        \\struct Field { name: &'static str, ty: Shape }
+        \\struct Key(u128);
+        \\#[rustc_intrinsic] const fn type_id<T:PointeeSized>() -> Key;
+        \\const ONE: Field = Field { name: "x", ty: Shape::Existing(type_id::<u8>()) };
+        \\type Made = const {
+    ;
+    for ([_][2]S{
+        .{ "Shape::Record(&[ONE, ONE])", "Record[1].name: duplicate field" },
+        .{ "Shape::Error(\"line 3: bad column\")", "line 3: bad column" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const source = try std.mem.concat(a, u8, &.{ prefix, case[0], " }; fn use_it(x: Made) {}" });
+        const run = try Run.in(a, .blaze, source, null, .flow);
+        errdefer std.debug.print("{s}", .{run.report});
+        try std.testing.expectEqual(1, run.status);
+        try std.testing.expectEqual(1, std.mem.count(u8, run.report, case[1]));
+    }
+}
