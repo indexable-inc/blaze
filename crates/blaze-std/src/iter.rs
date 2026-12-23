@@ -19,6 +19,9 @@
 use core::fmt;
 use core::iter::FusedIterator;
 
+mod items;
+pub use items::Items;
+
 /// One synchronous generator step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenStep<T> {
