@@ -44,6 +44,9 @@ test "rust.code facts a unique borrow is alone unless its target must not move, 
     defer arena.deinit();
     const a = arena.allocator();
     const f = try probe(a,
+        \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang="coerce_unsized"] trait CoerceUnsized<T>{}
+        \\impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a mut U> for &'a mut T{}
+        \\impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a U> for &'a T{}
         \\#[lang="unpin"] auto trait Unpin{} struct Two{a:u64,b:u64} struct Pinned{a:u64} impl !Unpin for Pinned{}
         \\fn call(){} fn probe(x:&mut Two,y:&mut Pinned,z:&Two,w:&mut [u64],v:&[u32])->u64{x.a=1;y.a=2;call();z.b}
         \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32{
