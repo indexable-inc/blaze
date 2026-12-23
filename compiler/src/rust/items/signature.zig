@@ -190,6 +190,11 @@ fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbo
     } else c.output = if (receiver) |r| r.output(said) else said.output();
     const result_ty = if (ret != .none) try lower.lower(q, d, c, ret) else ty.Term.unit;
     args[count] = .of(.ty, if (flags.is_async) try asyncOutput(q, d, c) else result_ty);
+    if (abi != .empty) for (args) |arg| {
+        const part = q.types.get(arg.term());
+        if (part == .tuple and part.tuple.names != .empty)
+            return q.fail(d, "a structural record has no foreign ABI");
+    };
     return .{
         .sig = try q.types.make(.{ .sig = .{ .tys = try q.types.list(args), .flags = .{ .is_unsafe = flags.is_unsafe, .variadic = flags.variadic, .pure = flags.pure }, .abi = abi } }),
         .regions = c.regions,
