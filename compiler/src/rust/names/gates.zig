@@ -391,7 +391,7 @@ pub fn checkFrom(a: std.mem.Allocator, c: *Crate, from: From) !void {
     try scan(a, c, &out, false, from);
     for (out.items) |use| {
         const token = c.ast(use.place.buffer).token(use.place.node);
-        if (c.view(use.place.buffer).tokens.editionAt(@backingInt(token)) == .blaze) continue;
+        if (c.view(use.place.buffer).tokens.editionAt(@backingInt(token)).isBlaze()) continue;
         try c.fault(use.place, .feature_gate, use.what);
     }
 }
@@ -505,7 +505,7 @@ const Free = struct {
             };
             for (list) |n| {
                 const value = bare(t, tags, n);
-                if (t.tag(value) == .expr_attrs or t.tag(value) == .expr_macro) try out.put(a, value, {});
+                if (t.tag(value) == .expr_attrs or t.tag(value) == .expr_macro or t.tag(value) == .expr_text) try out.put(a, value, {});
             }
         }
     }

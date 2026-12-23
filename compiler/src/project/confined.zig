@@ -38,6 +38,8 @@ pub const May = struct {
     test_of: ?[]const S = null,
     /// The folder in which `passed.zig` talks with a harness.
     told: ?S = null,
+    /// What it prints goes nowhere.
+    quiet: bool = false,
 };
 
 /// The program's status, or as in a shell 128 and the signal that ended it.
@@ -63,7 +65,7 @@ pub fn run(a: A, io: Io, may: May, file: S, args: []const S) !u8 {
         to.* = try cwd.realPathFileAlloc(io, p, a);
         try env.put(try std.mem.concat(a, u8, &.{ @import("../rust/package/units.zig").program_env, programName(p) }), to.*);
     };
-    const whole: May = .{ .package = null, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts };
+    const whole: May = .{ .package = null, .read = reads.items, .write = writes.items, .net = may.net, .test_of = starts, .quiet = may.quiet };
     const home: ?S = if (starts != null and may.package != null) try cwd.realPathFileAlloc(io, may.package.?, a) else null;
     return switch (builtin.os.tag) {
         .macos => apple(a, io, whole, home, real, args, &env),
@@ -80,7 +82,7 @@ fn programName(file: S) S {
 
 /// The status of a program that Windows ended is a number that no `u8` holds.
 fn boxed(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const std.process.Environ.Map) !u8 {
-    const code = try @import("../rust/host/windows_box.zig").run(a, io, .{ .program = real, .args = args, .cwd = home, .env = env, .read = may.read, .write = may.write, .net = may.net, .starts = may.test_of });
+    const code = try @import("../rust/host/windows_box.zig").run(a, io, .{ .program = real, .args = args, .cwd = home, .env = env, .read = may.read, .write = may.write, .net = may.net, .starts = may.test_of, .quiet = may.quiet });
     if (std.math.cast(u8, code)) |status| return status;
     std.debug.print("blaze: the program ended with 0x{x}{s}\n", .{ code, switch (code) {
         0xC0000005 => ", an access of memory that is not its own",
@@ -265,7 +267,7 @@ fn apple(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *const
     };
     try words.appendSlice(a, &.{ "-p", policy.written(), real });
     try words.appendSlice(a, args);
-    var child = try std.process.spawn(io, .{ .argv = words.items, .cwd = if (home) |p| .{ .path = p } else .inherit, .environ_map = env });
+    var child = try std.process.spawn(io, .{ .argv = words.items, .stdout = if (may.quiet) .ignore else .inherit, .stderr = if (may.quiet) .ignore else .inherit, .cwd = if (home) |p| .{ .path = p } else .inherit, .environ_map = env });
     defer child.kill(io);
     return switch (try child.wait(io)) {
         .exited => |code| code,
@@ -404,7 +406,14 @@ fn landlock(a: A, io: Io, may: May, home: ?S, real: S, args: []const S, env: *co
     if (linux.errno(linux.pipe2(&report, .{ .CLOEXEC = true })) != .SUCCESS) return error.ConfinedPipe;
     defer _ = linux.close(report[0]);
     const forked = linux.fork();
-    if (forked == 0) become(report[1], at, grants.items, starts == .scoped, program, unknown, argv, environ.slice.ptr);
+    if (forked == 0) {
+        if (may.quiet) {
+            const nowhere = linux.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+            if (linux.errno(nowhere) != .SUCCESS) linux.exit_group(127);
+            for ([_]linux.fd_t{ 1, 2 }) |fd| if (linux.errno(linux.dup2(@intCast(nowhere), fd)) != .SUCCESS) linux.exit_group(127);
+        }
+        become(report[1], at, grants.items, starts == .scoped, program, unknown, argv, environ.slice.ptr);
+    }
     _ = linux.close(report[1]);
     if (linux.errno(forked) != .SUCCESS) return error.ConfinedFork;
     const pid: linux.pid_t = @intCast(forked);

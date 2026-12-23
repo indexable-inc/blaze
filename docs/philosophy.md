@@ -10,7 +10,8 @@ other limits: human typing speed, C linkers, and promises made years ago. Blaze 
 whole stack looks like without those limits, then builds it so that existing Rust still runs.
 
 This page says how to decide. [AGENTS.md](../AGENTS.md) has the working rules, and the
-[design docs](README.md) say what is built and what is only planned.
+[design docs](README.md) say what is built and what is only planned. The
+[articles behind it](philosophy/README.md) say where these ideas came from and who disagrees.
 
 ## 1. Choose the design you would want in twenty years
 
@@ -45,10 +46,9 @@ A crate's edition picks the language it is written in. There are two kinds, with
 - **Do not split a feature without a reason.** One that cannot change valid Rust may work in every
   edition. One that is only good as a default, or needs syntax Rust has taken, belongs to Blaze.
 
-Borrowing is the clearest example. Rust makes the caller build a reference with `&` or `&mut`. A
-Blaze edition may let the signature say whether a function looks at a value, changes it or keeps
-it. A Rust crate still sees ordinary references. See [the edition](plan/design/edition.md) for
-what is planned and what is built.
+In [`blaze-2027`](plan/design/look-change-keep.md), `add(mut cart, move item)` lets
+`add` change the cart and keep the item. A Rust caller writes `add(&mut cart, item)`.
+Both calls have the same effect. A crate on `blaze-2026.11` keeps the Rust spelling.
 
 *Rules out:* "Rust does it this way" as a reason inside a Blaze edition, and a change to a Rust
 edition's meaning because the new meaning is nicer.
@@ -59,11 +59,11 @@ Judge a language feature by the mistakes it prevents and by how much else must b
 the code. Do not judge it by the number of characters.
 
 - **A signature tells the truth.** If a function allocates, reads a file or checks the clock, it
-  takes that power as an argument. If it can panic or block, its type says so.
-- **Write what you decide. Ask for the rest.** Source holds the author's choices. What the
-  compiler can work out, such as a type or an effect, may be left out, in a `pub` function
-  as in a private one. It must then be there to ask for: as an inlay hint in an editor, and as
-  the full signature from one command. Left out is fine. Unknowable is not.
+  takes that power as an argument. If it can panic or block, its signature says so, written or shown on request.
+- The compiler may infer types and effects in both public and private functions.
+  Show what it inferred in the editor and with [`blaze sig PATH`](plan/design/look-change-keep.md#7-blaze-sig).
+  The command should show the effects and the full Rust signature, including references,
+  lifetimes and bounds.
 - **Types carry the facts.** Prefer `ByteLen` to `u64`, a named choice to a `bool`, and
   `usize is 1..` to a comment saying "never zero".
 - **Obligations cannot be forgotten.** A value that must be closed, committed or freed is an

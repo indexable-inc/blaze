@@ -183,7 +183,7 @@ const Directives = struct {
             d.revisions = out.items;
         } else if (eql(u8, key, "edition")) {
             const first = value[0 .. std.mem.indexOf(u8, value, "..") orelse value.len];
-            for (std.enums.values(Edition)) |e| if (e != .blaze and eql(u8, e.name(), std.mem.trim(u8, first, " "))) {
+            for (std.enums.values(Edition)) |e| if (!e.isBlaze() and eql(u8, e.name(), std.mem.trim(u8, first, " "))) {
                 d.edition = e;
                 return;
             };

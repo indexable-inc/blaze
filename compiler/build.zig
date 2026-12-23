@@ -182,6 +182,8 @@ fn buildBlaze(b: *std.Build) void {
             .strip = strip,
             .link_libc = true,
         });
+        if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64)
+            tests.addCSourceFile(.{ .file = b.path("src/rust/code/variadic_caller.c") });
         check.dependOn(&b.addTest(.{ .name = name, .root_module = tests }).step);
         // Without a filter test_runner.zig leaves the hardware tests out.
         const correctness = comptime std.mem.eql(u8, step, "test");

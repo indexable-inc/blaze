@@ -31,6 +31,8 @@ pub const Box = struct {
     starts: ?[]const S = null,
     /// Null: those of this process.
     streams: ?[3]W.HANDLE = null,
+    /// What it prints goes nowhere.
+    quiet: bool = false,
 };
 
 pub const Error = error{ ConfinementFailed, OutOfMemory, InvalidWtf8, NameTooLong };
@@ -326,7 +328,7 @@ fn supervise(a: A, box: Box, sid: *const Sid) !u32 {
 
     var streams: [3]Stream = @splat(.{});
     defer for (&streams) |*s| s.close();
-    for (&streams, 0..) |*s, i| try s.open(i, if (box.streams) |given| given[i] else null);
+    for (&streams, 0..) |*s, i| try s.open(i, if (box.streams) |given| given[i] else null, box.quiet and i != 0);
     var handles: [3]W.HANDLE = undefined;
     for (&handles, streams) |*to, s| to.* = s.theirs.?;
 
@@ -462,11 +464,11 @@ const Stream = struct {
     carried: bool = false,
     thread: ?std.Thread = null,
 
-    fn open(s: *Stream, i: usize, given: ?W.HANDLE) !void {
+    fn open(s: *Stream, i: usize, given: ?W.HANDLE, nowhere: bool) !void {
         s.input = i == 0;
         const own = given orelse Win.GetStdHandle(@as(u32, 0) -% 10 -% @as(u32, @intCast(i)));
         var mode: u32 = undefined;
-        if (own == null or own.? == W.INVALID_HANDLE_VALUE) {
+        if (nowhere or own == null or own.? == W.INVALID_HANDLE_VALUE) {
             const inherit: W.SECURITY_ATTRIBUTES = .{ .nLength = @sizeOf(W.SECURITY_ATTRIBUTES), .lpSecurityDescriptor = null, .bInheritHandle = .TRUE };
             const nothing = Win.CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral("NUL"), 0xC0000000, 3, &inherit, 3, 0, null);
             if (nothing == null or nothing.? == W.INVALID_HANDLE_VALUE) return failed("open", "NUL");

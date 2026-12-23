@@ -333,7 +333,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                     const tr = try c.q.trait(parent);
                     const edition = c.b.editionAt(c.b.expr_origins[@backingInt(at)]);
                     if (tr.flags.skip_array_method and kind == .array and (edition == .rust2015 or edition == .rust2018)) continue;
-                    if (tr.flags.skip_boxed_slice_method and kind == .adt and edition != .rust2024 and edition != .blaze and c.q.lang(.owned_box) == kind.adt.def) {
+                    if (tr.flags.skip_boxed_slice_method and kind == .adt and edition != .rust2024 and !edition.isBlaze() and c.q.lang(.owned_box) == kind.adt.def) {
                         const args = c.ts.items(kind.adt.args);
                         if (args.len != 0 and c.ts.tag(args[0].term()) == .slice) continue;
                     }
@@ -739,7 +739,12 @@ fn supplied(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.Path.
         if (arg != .lifetime) break false;
     } else syntax.infers;
     for (g.own, g.start..) |param, position| {
-        if (param.synthetic or (g.has_self and param.def == def)) continue;
+        if (g.has_self and param.def == def) continue;
+        if (param.synthetic) {
+            // A holder's hidden lifetime accepts an explicit argument.
+            const kind = c.q.kind(def);
+            if (kind != .struct_ and kind != .enum_ and kind != .union_) continue;
+        }
         if (open and param.sort != .region) continue;
         if (param.sort == .region and syntax.inferred_lifetimes) continue;
         const variable = all[position].term();

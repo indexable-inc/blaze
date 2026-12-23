@@ -580,6 +580,10 @@ pub const Promotions = struct {
         self.* = made.promotions;
         const body = try s.a.create(g.Body);
         body.* = .{ .phase = .lowered, .owner = s.h.owner, .args = 0, .locals = made.locals.items, .blocks = made.blocks.items, .statements = made.statements.items, .statement_origins = made.origins.items, .projections = made.projections.items, .operands = made.operands.items, .targets = made.targets.items, .promoted = &.{}, .asms = &.{}, .annotations = &.{}, .claims = claims.items };
+        return self.register(s, t, body);
+    }
+
+    pub fn register(self: *Promotions, s: anytype, t: ty.Ty, body: *g.Body) !g.Operand {
         const index = std.math.cast(u32, self.entries.items.len) orelse return error.TooManyPromotions;
         try self.entries.append(s.a, body);
         return .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = s.h.owner, .args = .no_args, .promoted = index } } } };

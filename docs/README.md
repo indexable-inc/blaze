@@ -14,9 +14,11 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 - [git-subcommand-graph.md](git-subcommand-graph.md): Transitive workspace dependency audit of blaze-cli and inventory of Git-style sibling binaries.
 - [harness.md](harness.md): The harnesses that test blaze (real crates' own tests, and blaze held to itself), what each checks, and how CI runs them.
 - [install.md](install.md): Installing blaze: the install script, updating, GitHub Actions and what gets installed.
+- [language/ownership.md](language/ownership.md): How to borrow and move values in Blaze 2027, with Rust equivalents and fixes for five common errors.
 - [macos.md](macos.md): Which macOS interfaces blaze uses where a private, undocumented or Apple-only call beats the portable one (rule macos-private-apis), what each buys, its risk, and what is still to measure.
 - [no-rustc.md](no-rustc.md): The no-rustc rule, what counts as running rustc, the end state, and the live list of the places that still name rustc or cargo.
 - [philosophy.md](philosophy.md): What blaze believes and why: how to choose between designs, what the language and libraries should feel like, how Rust compatibility works, and what fast and correct mean here.
+- [philosophy/README.md](philosophy/README.md): The articles behind docs/philosophy.md: what each one argues, what Blaze takes from it, where Blaze differs, and how to query them by principle and by stance.
 - [release.md](release.md): Releases: the two workflows, what an archive holds, the R2 layout and the smoke corpus.
 - [remote-cache.md](remote-cache.md): The remote cache, an option that is off unless chosen: what crates/blaze-remote does today (the read path from a named origin, the published set and its publish, a bucket push and pull no command calls) and its settings.
 - [repl.md](repl.md): Blaze's primary typed REPL and stateful `blaze eval --session` interface: relational crate pipelines, Datalog-complete `fixpoint`/`reachable_from`/`sccs`, canonical `BuildSpec`/`EmitMode`, `.blzrepl` orthogonal persistence, and minimal CLI wrappers.
@@ -57,6 +59,7 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 Designs not (fully) built, newest first.
 
 - [plan/design/quoted-code.md](plan/design/quoted-code.md) [partial] (2026-12-23): Closures whose code a library can read: `.field` in an argument is a closure over the row, `10k` is a literal, `blaze_code_of::<F>()` gives a closure's typed body as text, and `crates/blaze-rows` plans `ls("src").where(.size > 10k).sort(-.size)` from it. `blaze eval` runs one such cell.
+- [plan/design/look-change-keep.md](plan/design/look-change-keep.md) [partial] (2026-12-23): Ownership in the 2027 edition: a parameter looks (`x: T`), changes (`mut x: T`) or keeps (`move x: T`), a call says `mut` and `move`, `&` is left where a borrow is returned or stored, and no lifetime has to be written. Also `is`, `??`, `f"{x}"` and `blaze sig`.
 - [plan/design/body-store.md](plan/design/body-store.md) (2026-12-22): One machine-wide store for verdicts of bodies, squeezed graphs and lowered instances. Says what a key must hold for each, which existing key it comes from, and what has to be tested before anything is stored.
 - [plan/design/contextual-traits.md](plan/design/contextual-traits.md) [partial] (2026-12-21): The package graph records target editions. Named impls, explicit witnesses and scoped selection remain planned.
 - [plan/design/pl-discuss.md](plan/design/pl-discuss.md) [unstarted] (2026-12-17): Five post-compile-loop PL proposals for the 2040 frontier require human sign-off before implementation.

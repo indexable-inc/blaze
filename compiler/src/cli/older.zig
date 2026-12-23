@@ -22,6 +22,7 @@ pub const rows = [_]Row{
     .{ .command = "clean", .why = absent, .proof = &.{"clean"} },
     .{ .command = "gc", .why = absent, .proof = &.{"gc"} },
     .{ .command = "completions", .why = absent, .proof = &.{ "completions", "zsh" } },
+    .{ .command = "__complete", .why = absent, .proof = &.{ "__complete", "--shell", "bash", "--", "blaze", "si" } },
     .{ .command = "man", .why = absent, .proof = &.{"man"} },
     .{ .command = "prof", .why = absent, .proof = &.{ "prof", "--help" } },
     .{ .command = "query", .why = absent, .proof = &.{ "query", "--help" } },
@@ -46,5 +47,6 @@ test "older: a command has one row, and check is this compiler's" {
         for (rows[0..i]) |other| try t.expect(!std.mem.eql(u8, r.command, other.command));
     }
     try t.expectEqual(null, row("check"));
+    try t.expectEqual(null, row("sig"));
     try t.expectEqual(null, row("--version"));
 }

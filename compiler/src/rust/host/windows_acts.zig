@@ -396,6 +396,13 @@ test "rust.host each forbidden act works on Windows, but not in the box" {
             std.debug.print("{s}: {s} keeps the name of the container\n", .{ name, path });
         }
     }
+    // The same program says nothing when it is to be quiet.
+    {
+        const say = try tmp.dir.createFile(io, "said", .{});
+        defer say.close(io);
+        _ = try windows_box.run(a, io, .{ .program = program, .args = &args, .env = &env, .cwd = own, .read = &.{given}, .write = &.{ own, temp }, .streams = .{ say.handle, say.handle, say.handle }, .quiet = true });
+    }
+    try t.expectEqual(0, (try tmp.dir.readFileAlloc(io, "said", a, .limited(1 << 16))).len);
     try t.expectEqualSlices(u8, before, try rights(a, own));
     try t.expectEqualSlices(u8, inner, try rights(a, try under(a, own, "below\\old")));
     try t.expectEqual(0, wrong);

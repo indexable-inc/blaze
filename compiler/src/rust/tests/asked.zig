@@ -65,7 +65,7 @@ pub const Rustc = struct {
                 .rust2018 => "2018",
                 .rust2021 => "2021",
                 .rust2024 => "2024",
-                .blaze => return error.OursAlone,
+                .blaze, .blaze2027 => return error.OursAlone,
             }}),
             "-Awarnings",
             "-Coverflow-checks=yes",

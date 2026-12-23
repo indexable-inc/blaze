@@ -362,6 +362,7 @@ fn attempt(a: std.mem.Allocator, p: *const Place, act: *const fn (*const Place) 
             _ = linux.chdir(p.source);
             Try.run(&x);
         };
+        j.copied = worker.resident() catch linux.exit_group(@backingInt(worker.Status.supervisor));
         j.start = .{ .call = .{ .context = &x, .run = Try.run } };
         const status = worker.run(a, j) catch |err| {
             std.debug.print("worker: {t}\n", .{err});

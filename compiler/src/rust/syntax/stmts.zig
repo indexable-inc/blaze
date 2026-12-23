@@ -64,7 +64,7 @@ fn statement(p: *P, place: Place) E!I {
     if (p.eat(.kw_let)) {
         const pat = try patterns.single(p);
         const ty = if (p.eat(.colon)) try types.ty(p) else I.none;
-        const init = if (p.eat(.eq)) try expr.expr(p) else I.none;
+        const init = if (p.eat(.eq)) try expr.marked(p, false, 0) else I.none;
         const other = if (init != .none and p.eat(.kw_else)) try block(p, .plain, .none) else I.none;
         if (!fragment) _ = try p.expect(.semi);
         return p.add(at, .{ .stmt_let = .{

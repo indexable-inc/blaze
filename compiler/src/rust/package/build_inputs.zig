@@ -158,7 +158,7 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
         if (s.len != 1 or s[0] < '1' or s[0] > '3') return error.ManifestResolver;
         p.resolver = s[0] - '0';
     } else p.resolver = switch (ed) {
-        .rust2024, .blaze => 3,
+        .rust2024, .blaze, .blaze2027 => 3,
         .rust2021 => 2,
         .rust2015, .rust2018 => 1,
     };
