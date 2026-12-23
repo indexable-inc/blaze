@@ -1,9 +1,13 @@
 //! Rows filtered and sorted with closures whose code the library can read.
-#![feature(intrinsics)]
+#![feature(intrinsics, lang_items)]
 #![allow(internal_features)]
 
 pub mod code;
+mod explain;
 pub mod files;
+pub mod plan;
+#[cfg(test)]
+pub mod project;
 pub mod query;
 
 pub use query::{Error, Query, Source};
@@ -93,7 +97,7 @@ impl<T: Render> Render for Vec<T> {
     }
 }
 
-impl<'a, S: Source<Row = File> + 'a> Render for Query<'a, S> {
+impl<S: Source<Row = File>, P: query::Checks<S>> Render for Query<S, P> {
     fn render(self, out: &mut dyn Write) -> Result<(), Error> {
         let rows = self.run()?;
         let width = rows.iter().map(|row| row.size.to_string().len()).max().unwrap_or(0);
