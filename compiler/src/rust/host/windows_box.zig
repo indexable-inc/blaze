@@ -326,7 +326,7 @@ fn supervise(a: A, box: Box, sid: *const Sid) !u32 {
     for (&handles, streams) |*to, s| to.* = s.theirs.?;
 
     // Without the first Windows opens no socket and starts no process here. The next two are those of Windows' own TLS.
-    const capabilities = comptime [_]Sid{ .capability("registryRead"), .capability("lpacCryptoServices"), .capability("lpacIdentityServices"), .of(&.{ 3, 1 }), .of(&.{ 3, 2 }), .of(&.{ 3, 3 }) };
+    const capabilities = [_]Sid{ .capability("registryRead"), .capability("lpacCryptoServices"), .capability("lpacIdentityServices"), .of(&.{ 3, 1 }), .of(&.{ 3, 2 }), .of(&.{ 3, 3 }) };
     var given: [capabilities.len]Capability = undefined;
     for (&given, &capabilities) |*to, *s| to.* = .{ .sid = &s.bytes };
     const security: Capabilities = .{ .container = &sid.bytes, .list = &given, .count = if (box.net) given.len else if (box.starts != null) 1 else 0 };
