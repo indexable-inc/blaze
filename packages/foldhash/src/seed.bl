@@ -67,34 +67,22 @@ impl SharedSeed {
     /// [`SharedSeed`] as much as possible, using the per-hasher seed to
     /// differentiate between hash instances.
     pub const fn from_u64(seed: u64) -> Self {
-        macro_rules! mix {
-            ($x: expr) => {
-                folded_multiply($x, ARBITRARY5)
-            };
-        }
-
-        let seed_a = mix!(mix!(mix!(seed)));
-        let seed_b = mix!(mix!(mix!(seed_a)));
-        let seed_c = mix!(mix!(mix!(seed_b)));
-        let seed_d = mix!(mix!(mix!(seed_c)));
-        let seed_e = mix!(mix!(mix!(seed_d)));
-        let seed_f = mix!(mix!(mix!(seed_e)));
-
         // Zeroes form a weak-point for the multiply-mix, and zeroes tend to be
         // a common input. So we want our global seeds that are XOR'ed with the
         // input to always be non-zero. To also ensure there is always a good spread
         // of bits, we give up 3 bits of entropy and simply force some bits on.
         const FORCED_ONES: u64 = (1 << 63) | (1 << 31) | 1;
-        Self {
-            seeds: [
-                seed_a | FORCED_ONES,
-                seed_b | FORCED_ONES,
-                seed_c | FORCED_ONES,
-                seed_d | FORCED_ONES,
-                seed_e | FORCED_ONES,
-                seed_f | FORCED_ONES,
-            ],
+        let mut seeds = [0; 6];
+        let mut value = seed;
+        let mut i = 0;
+        while i < seeds.len() {
+            value = folded_multiply(value, ARBITRARY5);
+            value = folded_multiply(value, ARBITRARY5);
+            value = folded_multiply(value, ARBITRARY5);
+            seeds[i] = value | FORCED_ONES;
+            i += 1;
         }
+        Self { seeds }
     }
 }
 
