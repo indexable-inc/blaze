@@ -1582,7 +1582,7 @@ mod tests {
         let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::with_reserve(1 << 34, blaze_mem::Tag::Other).expect("the test's frame")));
         let erased: &'static blaze_own::Erased<&'static blaze_mem::Frame> = Box::leak(Box::new(blaze_own::Erased::new(frame)));
         let alloc: Alloc<'static> = erased.handle();
-        let tree = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("scripts-release/ is a folder of the tree");
+        let tree = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("scripts/release/ is two folders below the tree");
         let mut library = side(Origin::Library, &tree.join("library"), alloc);
         let (desc, _) = target_desc(tree, triple, alloc);
         let target: &'static TargetDesc<'static> = Box::leak(Box::new(desc));
@@ -1624,7 +1624,7 @@ mod tests {
     /// uses Win32 APIs directly).
     #[test]
     fn windows_msvc_targets_are_recorded_and_resolve_sysroot() {
-        let tree = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("scripts-release/ is a folder of the tree");
+        let tree = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("scripts/release/ is two folders below the tree");
         let recorded = recorded_targets(tree);
         let recorded_refs: Vec<&str> = recorded.iter().map(String::as_str).collect();
         let frame = blaze_mem::Frame::with_reserve(1 << 20, blaze_mem::Tag::Other).expect("the test's frame");

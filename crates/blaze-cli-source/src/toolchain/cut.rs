@@ -1,5 +1,5 @@
 //! In-process deterministic Blaze workspace toolchain cutter (mirrors
-//! `scripts-release/src/bin/toolchain_cut.rs` bit-for-bit, with zero `Box::leak`, zero panics,
+//! `scripts/release/src/bin/toolchain_cut.rs` bit-for-bit, with zero `Box::leak`, zero panics,
 //! zero recursion, and zero subprocesses).
 //!
 //! Used by [`super::ensure`] when `~/.blaze/toolchain/<PINNED>` is absent locally and the
@@ -29,7 +29,7 @@ pub(super) const ANSWERS_PATH: &str = "pins/answers/rustc.json";
 /// Recorded Blaze-own target answers path relative to a Blaze repository root.
 pub(super) const OWN_TARGETS_PATH: &str = "pins/answers/own_targets.json";
 
-/// Canonical release targets matching `scripts-release/src/bin/toolchain_cut.rs`.
+/// Canonical release targets matching `scripts/release/src/bin/toolchain_cut.rs`.
 const CANONICAL_RELEASE_TARGETS: &[&str] = &[
     "aarch64-apple-darwin",
     "aarch64-unknown-linux-gnu",

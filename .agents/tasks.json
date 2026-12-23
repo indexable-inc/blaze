@@ -239,8 +239,8 @@
       "priority": 1,
       "deps": [],
       "touches": [
-        "scripts-release/",
-        "scripts/"
+        "scripts/",
+        "scripts/release/"
       ],
       "branch": "feat/split-scripts-release-from-gate",
       "commit": "baf9e68358"

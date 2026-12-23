@@ -91,7 +91,7 @@ const FRONT_FIELDS: [&str; 8] =
 const TREE: [&str; 11] =
     ["crates", "harness", "tools", "docs", "site", "library", "vendor", ".github", "licenses", "scripts", "scripts-release"];
 /// Top-level repo roots checked in a `plan` doc's body and valid in its `unbuilt` list.
-const PLAN_ROOTS: [&str; 8] = ["compiler", "crates", "scripts", "scripts-release", "tools", "pins", "library", ".agents"];
+const PLAN_ROOTS: [&str; 7] = ["compiler", "crates", "scripts", "tools", "pins", "library", ".agents"];
 const PLAN_RATCHET: &str = "tools/ratchets/plan-frontmatter.txt";
 const SWITCHES_FILE: &str = "tools/switches.txt";
 /// Check docs/ links separately and skip upstream code, including the harness's vendored crates.
@@ -1625,7 +1625,7 @@ fn selftest(p: &Patterns) {
             == [
                 "d.md: `unbuilt` is a list, `[crates/x, crates/y]`, not 'crates/x'",
                 "d.md: `unbuilt` goes with status plan, and only with it: a current doc names no path still to come",
-                "d.md: `unbuilt` lists 'foo/y', which is not a repo path under `compiler/`, `crates/`, `scripts/`, `scripts-release/`, `tools/`, `pins/`, `library/`, `.agents/`",
+                "d.md: `unbuilt` lists 'foo/y', which is not a repo path under `compiler/`, `crates/`, `scripts/`, `tools/`, `pins/`, `library/`, `.agents/`",
                 "d.md: `unbuilt` lists `crates/x` twice",
                 "d.md: `unbuilt` goes with status plan, and only with it: a current doc names no path still to come",
             ],

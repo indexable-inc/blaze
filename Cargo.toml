@@ -4,7 +4,7 @@ members = [
     # The repository's scripts, built by the pinned released blaze (docs/plan/design/scripts.md).
     "scripts",
     # Release-only scripts (`toolchain_cut`, `library_archive`), kept out of gate builds.
-    "scripts-release",
+    "scripts/release",
 ]
 exclude = [
     # Workspace 2 (`apps/Cargo.toml`): harness, shell, UI, CAD, SQL, site, astlog, and standalone apps.
@@ -579,7 +579,7 @@ objc2-video-toolbox = { version = "0.3.2", default-features = false, features = 
 parser = { path = "crates/parser", version = "0.0.0", features = ["trace", "mem"] }
 rustc_lexer = { path = "crates/rustc_lexer" }
 scripts = { path = "scripts" }
-scripts-release = { path = "scripts-release" }
+scripts-release = { path = "scripts/release" }
 tar = { version = "0.4.46", default-features = false }
 target-features = { path = "crates/target-features", version = "0.0.0" }
 test-utils = { path = "crates/test-utils", version = "0.0.0" }

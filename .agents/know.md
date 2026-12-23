@@ -75,7 +75,7 @@ Look at the first before adding a seam to the second.
 ## Editing library/ means regenerating its digest
 about: library
 holds: library/DIGEST
-holds: scripts-release/src/bin/library_archive.rs has `digest`
+holds: scripts/release/src/bin/library_archive.rs has `digest`
 Run `blaze run -q -p scripts-release --bin library_archive -- '{"command":"digest"}'`.
 A stale digest makes every fresh home fail at startup.
 
