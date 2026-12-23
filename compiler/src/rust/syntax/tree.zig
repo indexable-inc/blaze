@@ -312,7 +312,7 @@ pub const Node = union(enum(u8)) {
     expr_builtin: struct { name: Token, args: Range },
     expr_macro: struct { path: Index, open: Token, args: Range },
     /// Attributes on an expression that has no attribute list of its own.
-    expr_attrs: struct { attrs: List, value: Index },
+    expr_attrs: struct { attrs: List, value: Index, label: OptToken = .none },
 
     /// Where parsing failed. The tree also has the message in `errors`.
     invalid: struct {},

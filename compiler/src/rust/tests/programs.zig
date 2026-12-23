@@ -713,3 +713,12 @@ test "rust.code x86 archive refuses overflow before writing any byte of a field"
         try t.expectEqualSlices(u8, &unchanged, &code);
     }
 }
+
+test "rust.calls labels check a function and a method without changing the receiver or order" {
+    try expectSourceIn(.blaze2027,
+        \\struct Score { value: i32 }
+        \\impl Score { fn add(self, r#for: i32) -> i32 { self.value + r#for } }
+        \\fn points(base: i32, bonus: i32) -> i32 { base + bonus }
+        \\fn f() -> i32 { Score { value: 30 }.add(for: points(4, bonus: 3)) }
+    , 37);
+}

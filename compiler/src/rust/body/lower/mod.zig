@@ -734,6 +734,24 @@ fn Builder(comptime Names: type) type {
             const body = try @import("assert.zig").body(b, arg, target);
             return b.push(arg, try sugar.store(b, .{ .def = def, .params = &.{}, .ret = .none, .body = body, .by_move = false, .kind = .closure }));
         }
+        /// Keep the names in evaluation order until method lookup selects a declaration.
+        fn argumentLabels(b: *B, list: t.List) Error!h.Range(ids.Symbol) {
+            const tr = b.tree();
+            for (tr.list(list)) |n| {
+                if (tr.tag(n) == .expr_attrs and tr.as(.expr_attrs, n).label != .none) break;
+            } else return .{};
+            const nodes = try b.active(list);
+            const len: u32 = @intCast(nodes.len);
+            const start = try reserve(ids.Symbol, b.a, &b.field_names, len);
+            for (nodes, b.field_names.items[start..]) |n, *name| {
+                name.* = .empty;
+                if (tr.tag(n) == .expr_attrs) {
+                    if (tr.as(.expr_attrs, n).label.unwrap()) |tok| name.* = b.text(tok);
+                }
+            }
+            return .{ .start = start, .len = len };
+        }
+
         fn callArguments(b: *B, i: I, x: @FieldType(t.Node, "expr_call"), callee: E) Error!h.Range(E) {
             const mode = b.callMode(i, callee);
             if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
@@ -882,9 +900,9 @@ fn Builder(comptime Names: type) type {
                 .expr_call => |x| {
                     if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) if (try b.legacyCall(i, x)) |e| return e;
                     const callee = try b.expr(x.callee);
-                    return b.call(i, .{ .call = .{ .callee = callee, .args = try b.callArguments(i, x, callee) } });
+                    return b.call(i, .{ .call = .{ .callee = callee, .labels = try b.argumentLabels(x.args), .args = try b.callArguments(i, x, callee) } });
                 },
-                .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, b.implicitMode(i)) } }),
+                .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .labels = try b.argumentLabels(x.args), .args = try b.sequence(E, x.args, b.implicitMode(i)) } }),
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },

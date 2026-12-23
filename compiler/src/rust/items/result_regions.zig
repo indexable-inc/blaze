@@ -54,7 +54,7 @@ pub fn select(q: anytype, d: Def, params: []const tree.Index, args: []ty.Arg, fr
     return merge(q, d, args, selected, count, fixed.only);
 }
 
-fn parameterName(q: anytype, d: Def, n: tree.Index) ?ids.Symbol {
+pub fn parameterName(q: anytype, d: Def, n: tree.Index) ?ids.Symbol {
     const src = q.source(d);
     const tr = &src.tree;
     const tok = if (tr.tag(n) == .param_self) tr.as(.param_self, n).name else blk: {
