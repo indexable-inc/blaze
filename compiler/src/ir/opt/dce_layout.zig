@@ -212,72 +212,28 @@ pub fn compactAndDce(
                 }
             }
         }
-        switch (ops[id]) {
-            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
-            .add,
-            .sub,
-            .mul,
-            .umulh,
-            .adds_c,
-            .subs_b,
-            .udiv,
-            .sdiv,
-            .urem,
-            .bit_and,
-            .bit_or,
-            .bit_xor,
-            .shl,
-            .lsr,
-            .asr,
-            .cmp_eq,
-            .cmp_ne,
-            .cmp_lt,
-            .cmp_le,
-            .cmp_ult,
-            .cmp_ule,
-            .fadd,
-            .fsub,
-            .fmul,
-            .fdiv,
-            .fcmp_eq,
-            .fcmp_ne,
-            .fcmp_lt,
-            .fcmp_le,
-            .store8,
-            .store16,
-            .store32,
-            .store64,
-            .gep,
-            .sfi_store8,
-            .sfi_store64,
-            .atomic_store,
-            .atomic_rmw_add,
-            .atomic_rmw_sub,
-            .atomic_rmw_xchg,
-            .atomic_rmw_and,
-            .atomic_rmw_or,
-            .atomic_rmw_xor,
-            => {
+        switch (ops[id].operands()) {
+            .pair => {
                 mark(live, &worklist, canonical, lhss[id]);
                 mark(live, &worklist, canonical, rhss[id]);
             },
-            .select, .atomic_cas, .memchr => {
+            .triple => {
                 mark(live, &worklist, canonical, lhss[id]);
                 mark(live, &worklist, canonical, rhss[id]);
                 mark(live, &worklist, canonical, auxs[id]);
             },
-            .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+            .lhs => {
                 mark(live, &worklist, canonical, lhss[id]);
             },
-            .phi => {
+            .none => if (ops[id] == .phi) {
                 const start = lhss[id];
                 const count = rhss[id];
                 for (func.phi_incomings.items[start .. start + count]) |inc| {
                     mark(live, &worklist, canonical, inc.value);
                 }
             },
-            .call, .call_indirect, .syscall => {
-                if (ops[id] == .call_indirect) mark(live, &worklist, canonical, auxs[id]);
+            .arguments, .indirect => |kind| {
+                if (kind == .indirect) mark(live, &worklist, canonical, auxs[id]);
                 const start = lhss[id];
                 const argc = rhss[id];
                 for (func.call_args.items[start .. start + argc]) |a| {
@@ -405,64 +361,20 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
             },
             else => {},
         }
-        switch (n_ops[idx]) {
-            .const_u64, .param, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
-            .add,
-            .sub,
-            .mul,
-            .umulh,
-            .adds_c,
-            .subs_b,
-            .udiv,
-            .sdiv,
-            .urem,
-            .bit_and,
-            .bit_or,
-            .bit_xor,
-            .shl,
-            .lsr,
-            .asr,
-            .cmp_eq,
-            .cmp_ne,
-            .cmp_lt,
-            .cmp_le,
-            .cmp_ult,
-            .cmp_ule,
-            .fadd,
-            .fsub,
-            .fmul,
-            .fdiv,
-            .fcmp_eq,
-            .fcmp_ne,
-            .fcmp_lt,
-            .fcmp_le,
-            .store8,
-            .store16,
-            .store32,
-            .store64,
-            .gep,
-            .sfi_store8,
-            .sfi_store64,
-            .atomic_store,
-            .atomic_rmw_add,
-            .atomic_rmw_sub,
-            .atomic_rmw_xchg,
-            .atomic_rmw_and,
-            .atomic_rmw_or,
-            .atomic_rmw_xor,
-            => {
+        switch (n_ops[idx].operands()) {
+            .pair => {
                 n_lhss[idx] = resolveNew(canonical, remap, n_lhss[idx]);
                 n_rhss[idx] = resolveNew(canonical, remap, n_rhss[idx]);
             },
-            .select, .atomic_cas, .memchr => {
+            .triple => {
                 n_lhss[idx] = resolveNew(canonical, remap, n_lhss[idx]);
                 n_rhss[idx] = resolveNew(canonical, remap, n_rhss[idx]);
                 n_auxs[idx] = resolveNew(canonical, remap, n_auxs[idx]);
             },
-            .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+            .lhs => {
                 n_lhss[idx] = resolveNew(canonical, remap, n_lhss[idx]);
             },
-            .phi => {
+            .none => if (n_ops[idx] == .phi) {
                 const old_start = n_lhss[idx];
                 const count = n_rhss[idx];
                 if (in_place) {
@@ -478,8 +390,8 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
                 }
                 n_lhss[idx] = new_start;
             },
-            .call, .call_indirect, .syscall => {
-                if (n_ops[idx] == .call_indirect) n_auxs[idx] = resolveNew(canonical, remap, n_auxs[idx]);
+            .arguments, .indirect => |kind| {
+                if (kind == .indirect) n_auxs[idx] = resolveNew(canonical, remap, n_auxs[idx]);
                 const old_start = n_lhss[idx];
                 const argc = n_rhss[idx];
                 if (in_place) {
