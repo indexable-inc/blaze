@@ -479,7 +479,7 @@ test "cell edition checks a call with embedded arguments, session and view" {
     const target = [_]cell.File{
         .{ .path = "numbers/src/lib.bl", .text =
         \\#![feature(default_field_values)]
-        \\pub struct Pair { pub x: u32, pub y: u32 = 4 }
+        \\pub type Pair(pub x: u32, pub y: u32 = 4)
         \\pub fn total(pair: Pair, mut scale: u32) -> u32 { (pair.x + pair.y) * scale }
         },
     };
