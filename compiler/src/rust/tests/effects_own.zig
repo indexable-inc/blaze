@@ -42,7 +42,9 @@ fn expect(case: Case) !void {
         },
         .fault => |text| {
             try std.testing.expectError(error.EffectViolation, result);
-            try std.testing.expectEqualStrings(text, out.fault.?);
+            // The place of a limit is said behind it. It moves with the lines above.
+            const said = out.fault.?;
+            try std.testing.expectEqualStrings(text, said[0 .. std.mem.find(u8, said, " (limit at ") orelse said.len]);
         },
     }
 }
@@ -57,6 +59,20 @@ const io = effect.bit(.io);
 const alloc = effect.bit(.alloc);
 const block = effect.bit(.block);
 const given = effect.bit(.given);
+
+test "rust.ext_effects a C function without a row does what is known of its name" {
+    const c = "unsafe extern \"C\" { fn abort()->!; fn getpid()->i32; fn malloc(n:usize)->*mut u8; fn frobnicate()->i32; #[link_name=\"getpid\"] fn strlen()->i32; } ";
+    try all(&.{
+        .{ c ++ "#[blaze::limit(io, alloc, block)] " ++ entry ++ "{ unsafe(ffi) { abort() } }", .{ .row = effect.bit(.diverge) } },
+        .{ c ++ "#[blaze::limit(io)] " ++ entry ++ "{ unsafe(ffi) { malloc(1); } 0 }", .{ .row = alloc } },
+        .{ c ++ "#[blaze::limit(alloc)] " ++ entry ++ "{ unsafe(ffi) { malloc(1); } 0 }", .{ .fault = "Forbidden effect alloc in main -> malloc" } },
+        .{ c ++ "#[blaze::limit(io)] " ++ entry ++ "{ unsafe(ffi) { getpid() } }", .{ .fault = "Forbidden effect io in main -> getpid" } },
+        // The name that is linked counts, not the one in the source.
+        .{ c ++ "#[blaze::limit(io)] " ++ entry ++ "{ unsafe(ffi) { strlen() } }", .{ .fault = "Forbidden effect io in main -> strlen" } },
+        // Nobody knows this one, so it can do anything.
+        .{ c ++ "#[blaze::limit(io)] " ++ entry ++ "{ unsafe(ffi) { frobnicate() } }", .{ .fault = "Forbidden effect io in main -> frobnicate" } },
+    });
+}
 
 test "rust.ext_effects callbacks count for the caller that wrote them" {
     try all(&.{

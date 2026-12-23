@@ -42,6 +42,7 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try b.syscall(39, &.{});
     const packet = try b.load128(.u8x16, ptr, 0);
     try b.store128(ptr, try b.v128(.vxor128, packet, packet), 0);
+    _ = try b.vector(.vxor128, ptr, ptr, ptr);
     const fp = try b.reinterpret(n, .f64);
     const g = try b.constTyped(.f64, @bitCast(@as(f64, 3)));
     for (std.enums.values(ssa.Op)) |op| switch (op) {
@@ -103,6 +104,8 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try pads.addFunction(a, try caller.finish());
     for (pads.functions.items[0].insts.items(.op)) |op| covered.insert(op);
     try std.testing.expectError(error.NoUnwindTables, x.compileModule(a, &pads, .native));
+    var missing = covered.complement().iterator();
+    while (missing.next()) |op| std.debug.print("no function has {t}\n", .{op});
     try std.testing.expectEqual(std.EnumSet(ssa.Op).len, covered.count());
     var c = try x.compileModule(a, &m, .native);
     defer c.deinit(a);

@@ -343,12 +343,12 @@ fn check(seed: u64) !void {
         prng = .init(seed);
         var f = try generate(r);
         errdefer f.deinit(testing.allocator);
-        // The second stays as it was written: it is not optimized below.
+        // The second stays as it was written: the interpreter reads it, and nothing optimizes it below.
         if (k == 0) _ = try opt.optimizeFunc(testing.allocator, &f);
         _ = try module.addFunction(testing.allocator, f);
     }
     try ssa.validateModule(testing.allocator, &module);
-    var code = try fixture.load(&module);
+    var code = try fixture.loadAsWritten(&module);
     defer code.deinit();
     for (0..4) |_| {
         const x = r.int(u64);

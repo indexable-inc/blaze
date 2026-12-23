@@ -67,6 +67,8 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     out = try s.audited(out);
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         if (drops and facts.endings.count() != 0) {
+            try s.expand(0);
+            publishBody(&s, &out, true);
             try @import("ending.zig").lower(&s, &out);
             publishBody(&s, &out, true);
         }
@@ -105,7 +107,7 @@ pub fn forLoans(a: A, ts: ty.Types, b: *const g.Body, facts: Facts) !g.Body {
             try s.operands.appendSlice(a, b.operands);
         }
         s.origin = b.locals[@backingInt(d.place.local)].origin;
-        const call = try s.once(d.place, with, false, d.target, d.unwind, block.cleanup);
+        const call = try s.contextCall(d.place, with.call, d.target, d.unwind, block.cleanup);
         s.blocks.items[i].terminator = .{ .goto = call };
     }
     if (s.blocks.items.len == 0) return b.*;
@@ -191,6 +193,7 @@ fn Pass(comptime Q: type) type {
         origin: Origin = undefined,
         cleanup: bool = false,
         resume_block: ?g.Block = null,
+        expanded: usize = 0,
 
         operands: std.ArrayList(g.Operand) = .empty,
         projections: std.ArrayList(g.Projection) = .empty,
@@ -207,7 +210,7 @@ fn Pass(comptime Q: type) type {
         fn audited(s: *S, out: g.Body) !g.Body {
             if (!@import("builtin").is_test) return out;
             const audit = @import("audit.zig");
-            for (s.nodes.items) |node| if (node.whole) {
+            for (s.nodes.items) |node| if (node.whole and !s.facts.contexts.contains(node.t)) {
                 audit.skip(.drop_with);
                 return out;
             };
@@ -693,10 +696,10 @@ fn Pass(comptime Q: type) type {
 
         // The new body.
 
-        fn cursor(s: *const S) u32 {
+        pub fn cursor(s: *const S) u32 {
             return @intCast(s.stmts.items.len);
         }
-        fn since(s: *const S, start: u32) g.Range {
+        pub fn since(s: *const S, start: u32) g.Range {
             return .{ .start = start, .len = s.cursor() - start };
         }
         fn emit(s: *S, stmt: g.Statement, o: Origin) !void {
@@ -833,18 +836,36 @@ fn Pass(comptime Q: type) type {
             return out;
         }
 
-        fn once(s: *S, place: g.Place, with: ?g.Teardown, shell: bool, target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Block {
-            const start = s.cursor();
-            const c = (with orelse return s.append(.{ .drop = .{ .place = place, .target = target, .unwind = unwind, .shell = shell } }, .{}, cleanup)).call;
+        pub fn contextOperand(s: *S, c: @FieldType(g.Teardown, "call")) !g.Operand {
             var context: g.Operand = .{ .copy = c.context };
             if (c.by) |kind| {
                 const r = try s.fresh(c.ty);
                 try s.emit(.{ .assign = .{ .place = r, .value = .{ .ref = .{ .kind = kind, .region = .erased, .place = c.context } } } }, s.origin);
                 context = .{ .move = r };
             }
+            return context;
+        }
+
+        fn once(s: *S, place: g.Place, with: ?g.Teardown, shell: bool, target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Block {
+            // Keep the selected provider until the exit decides between end and abandon.
+            if (with) |w| {
+                const t = try g.placeType(s.ts, s.locals.items, s.projections.items, place);
+                if (!s.facts.contexts.contains(t)) return s.contextCall(place, w.call, target, unwind, cleanup);
+            }
+            return s.append(.{ .drop = .{ .place = place, .target = target, .unwind = unwind, .shell = shell, .with = with } }, .{}, cleanup);
+        }
+
+        fn contextCall(s: *S, place: g.Place, c: @FieldType(g.Teardown, "call"), target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Block {
+            const start = s.cursor();
+            const t = try g.placeType(s.ts, s.locals.items, s.b.projections, place);
+            const item = s.facts.endings.get(t);
+            const abandoning = cleanup or s.facts.end_mode == .abandon;
+            const callee = if (item != null and abandoning) item.?.abandon else c.callee;
+            const result = if (item != null and !abandoning) item.?.result else ty.Ty.unit;
+            const context = try s.contextOperand(c);
             const at: u32 = @intCast(s.operands.items.len);
             try s.operands.appendSlice(s.a, &.{ .{ .move = place }, context });
-            return s.append(.{ .call = .{ .callee = .{ .constant = .{ .ty = c.callee, .value = .zero_sized } }, .args = .{ .start = at, .len = 2 }, .dest = try s.fresh(.unit), .target = target, .unwind = unwind } }, s.since(start), cleanup);
+            return s.append(.{ .call = .{ .callee = .{ .constant = .{ .ty = callee, .value = .zero_sized } }, .args = .{ .start = at, .len = 2 }, .dest = try s.fresh(result), .target = target, .unwind = unwind } }, s.since(start), cleanup);
         }
 
         fn parts(s: *S, id: u32, exit: Exit, earlier: bool) anyerror!Exit {
@@ -858,16 +879,7 @@ fn Pass(comptime Q: type) type {
                     return s.end(n.first, null, try s.leaf(n.place, null, true, exit, earlier or held), earlier);
                 },
                 .element => {
-                    const len = paths.count(s.ts, n.t).?;
-                    if (len > 4096) return error.GapArrayDropLadder;
-                    var out = exit;
-                    var i = len;
-                    while (i > 0) {
-                        i -= 1;
-                        const step: g.Projection = .{ .constant_index = .{ .offset = i, .min_len = len, .from_end = false } };
-                        out = try s.field(id, step, s.ts.get(n.t).array.elem, .{ .parent = id, .index = i, .kind = .element }, out, earlier or i != 0);
-                    }
-                    return out;
+                    return s.elements(id, n.place, n.t, exit, earlier);
                 },
             }
 
@@ -913,6 +925,23 @@ fn Pass(comptime Q: type) type {
         /// The fields below `id`, which is `owner` or one of its variants.
         fn ladder(s: *S, id: u32, owner: u32, variant: u32, exit: Exit, earlier: bool) anyerror!Exit {
             const list = try s.fields(s.nodes.items[owner].t, variant);
+            return s.sequence(id, s.nodes.items[id].place, list, exit, earlier);
+        }
+
+        fn elements(s: *S, id: u32, base: g.Place, t: ty.Ty, exit: Exit, earlier: bool) anyerror!Exit {
+            const len = paths.count(s.ts, t) orelse return error.GapSymbolicArrayPart;
+            if (len > 4096) return error.GapArrayDropLadder;
+            var out = exit;
+            var i = len;
+            while (i > 0) {
+                i -= 1;
+                const step: g.Projection = .{ .constant_index = .{ .offset = i, .min_len = len, .from_end = false } };
+                out = try s.field(base, step, s.ts.get(t).array.elem, .{ .parent = id, .index = i, .kind = .element }, out, earlier or i != 0);
+            }
+            return out;
+        }
+
+        fn sequence(s: *S, id: u32, base: g.Place, list: []const ty.Arg, exit: Exit, earlier: bool) anyerror!Exit {
             var low: usize = 0;
             while (low < list.len and !s.droppable(list[low].term())) low += 1;
             var out = exit;
@@ -921,21 +950,61 @@ fn Pass(comptime Q: type) type {
                 i -= 1;
                 const t = list[i].term();
                 const index: u32 = @intCast(i);
-                out = try s.field(id, .{ .field = .{ .index = index, .ty = t } }, t, .{ .parent = id, .index = index, .kind = .field }, out, earlier or i != low);
+                out = try s.field(base, .{ .field = .{ .index = index, .ty = t } }, t, .{ .parent = id, .index = index, .kind = .field }, out, earlier or i != low);
             }
             return out;
         }
 
-        fn field(s: *S, id: u32, step: g.Projection, t: ty.Ty, key: Key, exit: Exit, earlier: bool) !Exit {
-            if (s.ids.get(key)) |child| return s.end(child, null, exit, earlier);
+        fn field(s: *S, base: g.Place, step: g.Projection, t: ty.Ty, key: Key, exit: Exit, earlier: bool) !Exit {
+            if (key.parent != none) if (s.ids.get(key)) |child| return s.end(child, null, exit, earlier);
             if (!s.droppable(t)) return exit;
-            const base = s.nodes.items[id].place;
+            return s.leaf(try s.project(base, step), null, false, exit, earlier);
+        }
+
+        /// Move analysis already guarded these whole drops. Expand only those
+        /// whose ordinary glue would skip an End. Appended drops are the queue.
+        pub fn expand(s: *S, start: usize) !void {
+            var i = start;
+            while (i < s.blocks.items.len) : (i += 1) {
+                const block = s.blocks.items[i];
+                if (block.terminator != .drop or block.terminator.drop.shell) continue;
+                const d = block.terminator.drop;
+                const t = try g.placeType(s.ts, s.locals.items, s.projections.items, d.place);
+                if (!s.facts.end_parts.derived(t)) continue;
+                // Nested arrays can have a small type and an enormous product.
+                const size = paths.count(s.ts, t) orelse 1;
+                if (size > 4096 - s.expanded) return error.GapArrayDropLadder;
+                s.expanded += size;
+                s.origin = block.origin;
+                s.cleanup = block.cleanup;
+                const exit: Exit = .{ .target = d.target, .unwind = d.unwind };
+                const jump: g.Terminator = .{ .goto = try s.aggregate(d.place, t, exit) };
+                s.blocks.items[i].terminator = jump;
+            }
+        }
+
+        fn aggregate(s: *S, base: g.Place, t: ty.Ty, exit: Exit) !g.Block {
+            if (s.ts.tag(t) == .array) return (try s.elements(none, base, t, exit, false)).target;
+            if (s.facts.parts(s.ts, t)) |list| return (try s.sequence(none, base, s.ts.items(list), exit, false)).target;
+            const info = try s.solver.q.adt(s.ts.get(t).adt.def);
+            const start: u32 = @intCast(s.targets.items.len);
+            try s.targets.appendNTimes(s.a, undefined, info.variants.len);
+            for (0..info.variants.len) |i| {
+                const variant: u32 = @intCast(i);
+                const place = try s.project(base, .{ .downcast = variant });
+                const entry = try s.sequence(none, place, try s.fields(t, variant), exit, false);
+                s.targets.items[start + i] = .{ .value = variant, .block = entry.target };
+            }
+            return s.dispatch(base, .prim(info.repr.int orelse .isize), .{ .start = start, .len = @intCast(info.variants.len) }, exit.target, s.cleanup);
+        }
+
+        fn project(s: *S, base: g.Place, step: g.Projection) !g.Place {
             const start = s.projections.items.len;
             try s.projections.ensureUnusedCapacity(s.a, base.path.len + 1);
             s.projections.appendSliceAssumeCapacity(s.projections.items[base.path.start..][0..base.path.len]);
             s.projections.appendAssumeCapacity(step);
             const at = std.math.cast(u32, start) orelse return error.TooManyDropProjections;
-            return s.leaf(.{ .local = base.local, .path = .{ .start = at, .len = base.path.len + 1 } }, null, false, exit, earlier);
+            return .{ .local = base.local, .path = .{ .start = at, .len = base.path.len + 1 } };
         }
 
         pub fn fields(s: *S, t: ty.Ty, variant: u32) anyerror![]const ty.Arg {

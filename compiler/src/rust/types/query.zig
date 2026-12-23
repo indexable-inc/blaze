@@ -166,6 +166,8 @@ pub const Signature = struct {
     /// What a lifetime that the output leaves out stands for.
     elided: ?ty.Region = null,
     is_async: bool = false,
+    /// `fn f(..) yields T`: the result is a walk, and `T` is what each turn gets.
+    is_gen: bool = false,
     implicit: u32 = 0,
     /// A parameter or the result has the length of a slice as its limit, as in `i: 0..xs.len()`.
     /// A caller asks here, so that the rest of the declaration's text is none of its business.
@@ -173,6 +175,16 @@ pub const Signature = struct {
     /// Of a closure whose types come from a bound with a binder: its inputs and result
     /// again, with the lifetimes that the binder names. `sig` has them erased.
     bound: ty.List = .no_args,
+
+    /// Whether the result hides a value that runs the body later: a future, or a walk.
+    pub fn suspends(s: Signature) bool {
+        return s.is_async or s.is_gen;
+    }
+
+    /// The kind of that value.
+    pub fn hides(s: Signature) ?Coroutine.Kind {
+        return if (s.is_async) .future else if (s.is_gen) .gen else null;
+    }
 };
 
 pub const Callable = struct {
@@ -446,6 +458,8 @@ pub const LangItem = enum {
     range_inclusive_new,
     into_iter,
     next,
+    walk,
+    walk_run,
     into_future,
     poll,
     branch,
@@ -515,7 +529,19 @@ pub const LangItem = enum {
     end_error,
     end_fn,
     abandon,
+    /// Trusted count contracts for constructors and one-to-one projections.
+    /// The second operand is the count, or the first owns that count.
+    blaze_counted,
+    blaze_preserves_count,
 };
+
+/// The one definition that code made by the compiler names as `item`. `drop_with` is never one: a program can have several.
+pub fn named(q: anytype, item: LangItem) error{MissingLangItem}!Def {
+    return switch (item) {
+        .drop_with => error.MissingLangItem,
+        inline else => |x| q.lang(x) orelse error.MissingLangItem,
+    };
+}
 
 /// What evaluating a constant in a type gives.
 pub const Answer = union(enum) {

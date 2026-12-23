@@ -223,10 +223,17 @@ pub const Stored = struct {
     /// The whole graph, but for its promoted constants.
     pub fn body(s: *const Stored, a: A) !g.Body {
         var out: g.Body = undefined;
-        inline for (comptime std.meta.fieldNames(g.Head)) |name| @field(out, name) = @field(s.head, name);
-        inline for (.{ "statement_origins", "promoted", "annotations", "written", "claims", "frozen" }) |name| @field(out, name) = &.{};
         const opened = try s.open(a);
-        inline for (columns) |name| @field(out, name) = @field(opened, name);
+        // The header only holds the argument locals. Prefer the full columns.
+        // Check-only slices have no stored column and reopen empty.
+        inline for (comptime std.meta.fieldNames(g.Body)) |name| {
+            @field(out, name) = if (@hasField(Columns, name))
+                @field(opened, name)
+            else if (@hasField(g.Head, name))
+                @field(s.head, name)
+            else
+                &.{};
+        }
         return out;
     }
 
@@ -328,7 +335,11 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     const output = try types.fold.erase(ts, try declared(ts, q, d));
     var children: std.ArrayList(g.Body) = .empty;
     return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates.inReuseKey()[d.crate].options.edition, checks, &children, .whole)) {
-        .fault => |f| .{ .fault = f },
+        .fault => |f| fault: {
+            var kept = f;
+            if (f.providers.len != 0) kept.providers = try q.a.dupe(@import("fault.zig").Provider, f.providers);
+            break :fault .{ .fault = kept };
+        },
         .body => |b| family: {
             var out = try keep(q.a, if (q.db.passing) |p| switch (p.until) {
                 .file => .{ .settles = p.of(d, .instance) },
@@ -347,6 +358,8 @@ fn once(q: *Worker, d: Def) !bool {
     // A later quote can still reach this graph through any callee's effect row.
     if (q.db.quotes) return false;
     if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return false;
+    // Each loop over a walk puts the walk's graph into its own: see `mono/walk.zig`.
+    if ((try q.signature(d)).is_gen) return false;
     const params = try q.generics(d);
     for (0..params.count()) |i| if (params.at(@intCast(i)).sort != .region) return false;
     // Any number of constants can call it.

@@ -182,7 +182,7 @@ fn Judge(comptime Q: type) type {
         fn method(c: *C, item: Def) anyerror!bool {
             const q = c.q;
             const sig = try q.signature(item);
-            if (!sig.has_self or sig.is_async) return true;
+            if (!sig.has_self or sig.suspends()) return true;
             for ((try q.generics(item)).own) |p| if (p.sort != .region) return true;
             const tys = c.ts.items(c.ts.field(sig.sig, .sig, .tys));
             for (tys[1..]) |t| if (try c.names(t.term(), true)) return true;

@@ -47,32 +47,42 @@ pub fn infer(a: std.mem.Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
 
 const PtrOrigin = enum { local, arg0, other };
 
-fn ptrOrigin(f: *const ssa.Function, start: Id) PtrOrigin {
-    const ops = f.insts.items(.op);
-    const lhss = f.insts.items(.lhs);
-    const rhss = f.insts.items(.rhs);
-    const auxs = f.insts.items(.aux);
-    var v = start;
-    var hops: u8 = 0;
-    while (hops < 8 and v < ops.len) : (hops += 1) {
-        switch (ops[v]) {
-            .stack_alloc => return .local,
-            .param => return if (auxs[v] == 0) .arg0 else .other,
-            .gep, .copy, .reinterpret => v = lhss[v],
-            .add => {
-                const l = lhss[v];
-                const r = rhss[v];
-                if (l < ops.len and ops[l] == .const_u64) {
-                    v = r;
-                } else if (r < ops.len and ops[r] == .const_u64) {
-                    v = l;
-                } else return .other;
-            },
-            else => return .other,
-        }
-    }
-    return .other;
+/// `at` is the distance behind the first argument, if it is known.
+const Origin = struct { of: PtrOrigin, at: ?u64 = null };
+
+fn ptrOrigin(f: *const ssa.Function, ptr: Id) Origin {
+    const memory = @import("memory_ssa.zig");
+    const place = memory.Place.of(f, ptr, true);
+    const x = f.insts.get(place.from);
+    if (x.op == .stack_alloc) return .{ .of = .local };
+    if (x.op != .param or x.aux != 0) return .{ .of = .other };
+    if (place.known) return .{ .of = .arg0, .at = place.at };
+    return .{ .of = if (memory.Access.isPointer(f, place.from)) .arg0 else .other };
 }
+
+/// The bytes behind the first argument that a function writes.
+const Written = struct {
+    first: u64 = std.math.maxInt(u64),
+    end: u64 = 0,
+    lost: bool = false,
+
+    fn add(w: *Written, at: ?u64, width: u64) void {
+        const first = at orelse return w.lose();
+        if (first > 255) return w.lose();
+        w.first = @min(w.first, first);
+        w.end = @max(w.end, first + width);
+    }
+
+    fn lose(w: *Written) void {
+        w.lost = true;
+    }
+
+    fn tell(w: Written, out: *Attrs) void {
+        if (!out.writes_only_arg0 or w.lost or w.end == 0 or w.end > 255) return;
+        out.written_first = @intCast(w.first);
+        out.written_end = @intCast(w.end);
+    }
+};
 
 fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs {
     if (f.machine != null or f.blocks.items.len == 0 or f.convention != .system) return unknown;
@@ -83,6 +93,7 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
     out.writes_only_arg0 = true;
     out.nounwind = true;
     out.removable = !is_pair and !f.attrs.noreturn_;
+    var written: Written = .{};
     const ops = f.insts.items(.op);
     // Forward edges give a cheap termination proof. Even a side-effect-free
     // loop must run when its result is unused.
@@ -143,8 +154,14 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                             // Read-only callee preserves both readonly and writes_only_arg0.
                         } else if (callee.writes_only_arg0) {
                             const cargs = f.callArgsOf(idx);
-                            const orig: PtrOrigin = if (cargs.len >= 1) ptrOrigin(f, cargs[0]) else .other;
+                            const place: Origin = if (cargs.len >= 1) ptrOrigin(f, cargs[0]) else .{ .of = .other };
+                            const orig = place.of;
                             if (orig != .local) out.readonly = false;
+                            if (orig == .arg0) {
+                                // The first operand of a call with two results is the caller's slot, not an argument.
+                                const at = if (callee.written_end == 0 or f.insts.items(.ty)[idx].isPair()) null else place.at;
+                                written.add(if (at) |n| n +| callee.written_first else null, callee.written_end - callee.written_first);
+                            }
                             if (orig == .other or (is_pair and orig == .arg0)) out.writes_only_arg0 = false;
                         } else {
                             out.readonly = false;
@@ -159,9 +176,11 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                 .store8, .store16, .store32, .store64, .store128 => {
                     out.pure = false;
                     out.removable = false;
-                    switch (ptrOrigin(f, lhs)) {
+                    const place = ptrOrigin(f, lhs);
+                    switch (place.of) {
                         .local => {},
                         .arg0 => {
+                            written.add(if (place.at) |n| n +| target else null, op.accessWidth());
                             out.readonly = false;
                             if (is_pair) out.writes_only_arg0 = false;
                         },
@@ -188,6 +207,7 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
             }
         }
     }
+    written.tell(&out);
     return out;
 }
 
@@ -320,7 +340,7 @@ const Graph = struct {
     fn safe(f: *const ssa.Function, addr: Access) bool {
         if (addr.base == .slot) return true;
         const proof = f.borrow(addr.ptr) orelse return false;
-        return @as(u64, addr.offset) + addr.width <= proof.bytes;
+        return @as(u64, addr.offset) + addr.width <= proof.whole();
     }
 
     fn effect(g: Graph, i: Id, inst: ssa.Inst) ?@FieldType(Edge, "reason") {
@@ -347,3 +367,33 @@ const Graph = struct {
         };
     }
 };
+
+test "a function tells which bytes behind its first argument it writes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    // Two fields, the same through a call for a part of a larger value, and a place that is not known.
+    for (0..3) |k| {
+        var b = try ssa.SsaBuilder.init(a, "writes", &.{ .ptr, .u64 }, .void);
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const n = try b.param(1);
+        switch (k) {
+            0 => {
+                try b.store32(p, n, 8);
+                try b.store64(try b.add(p, try b.constU64(16)), n, 0);
+            },
+            1 => _ = try b.call(0, .void, &.{ try b.add(p, try b.constU64(32)), n }),
+            else => try b.store64(try b.gep(p, n, 8), n, 0),
+        }
+        try b.ret(null);
+        try m.functions.append(a, try b.finish());
+    }
+    const facts = try infer(a, &m);
+    for (facts, [_][2]u8{ .{ 8, 24 }, .{ 40, 56 }, .{ 0, 0 } }) |fact, range| {
+        try t.expect(fact.writes_only_arg0);
+        try t.expectEqual(range, [2]u8{ fact.written_first, fact.written_end });
+    }
+}

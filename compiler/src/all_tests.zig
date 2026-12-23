@@ -145,6 +145,7 @@ comptime {
     _ = @import("project/shared.zig");
     _ = @import("project/test_image.zig");
     _ = @import("project/verdicts.zig");
+    _ = @import("project/weak.zig");
     _ = @import("project/wrappers.zig");
     _ = @import("project_io_test.zig");
     _ = @import("rust/body/check/calls.zig");
@@ -381,6 +382,7 @@ comptime {
     _ = @import("rust/tests/mono/slice_iteration.zig");
     _ = @import("rust/tests/mono/values.zig");
     _ = @import("rust/tests/mono/vectors.zig");
+    _ = @import("rust/tests/mono/walk.zig");
     _ = @import("rust/tests/native_edits.zig");
     _ = @import("rust/tests/nesting.zig");
     _ = @import("rust/tests/ownership.zig");
