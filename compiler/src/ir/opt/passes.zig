@@ -13,6 +13,7 @@ pub const Pass = enum {
     aligned_slots,
     slots,
     halves,
+    gathers,
     loads,
     facts,
     threading,

@@ -76,10 +76,13 @@ pub fn optimize(comptime level: OptLevel, allocator: Allocator, func: *Function,
     if (try passes.select()) try passes.narrow(5);
     const loops = try passes.loops();
     const cheaper = to.last and try passes.divisions();
+    // A caller that has the bytes as values wants to see them read one by one, so not before everything is inlined.
+    const gathered = to.last and runs(.gathers) and try @import("gathers.zig").run(allocator, func, scratch.allocator());
+    try passes.done("gathers");
     const moved = runs(.hoisting) and try licm.runLicmWithFacts(allocator, func, scratch.allocator(), callees);
     try passes.done("licm");
     const told = to.last and forget(func);
-    if (moved or loops or cheaper or told) try passes.scalar();
+    if (moved or loops or cheaper or gathered or told) try passes.scalar();
     return passes.stats;
 }
 
