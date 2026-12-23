@@ -7,12 +7,12 @@ use blaze_data::Value;
 pub(crate) type Json<'a> = Value<Alloc<'a>>;
 
 #[derive(Debug)]
-pub enum WireError {
-    Syntax(blaze_json::Error),
-    Write(String),
-    Expected(&'static str),
-    Missing(&'static str),
-    UnknownVariant(String),
+pub type WireError {
+    Syntax(blaze_json::Error) |
+    Write(String) |
+    Expected(&'static str) |
+    Missing(&'static str) |
+    UnknownVariant(String)
 }
 
 pub trait Wire: Sized {
@@ -581,8 +581,14 @@ impl Wire for crate::Request {
                 let value = body.ok_or(WireError::Expected("record"))?;
                 Ok(Self::Compile { function: field(value, "function")?, target: field(value, "target")? })
             }
-            "Run" => Ok(Self::Run { digest: field(body.ok_or(WireError::Expected("record"))?, "digest")? }),
-            "Export" => Ok(Self::Export { digest: field(body.ok_or(WireError::Expected("record"))?, "digest")? }),
+            "Run" => {
+                let value = body.ok_or(WireError::Expected("record"))?;
+                Ok(Self::Run { digest: field(value, "digest")? })
+            }
+            "Export" => {
+                let value = body.ok_or(WireError::Expected("record"))?;
+                Ok(Self::Export { digest: field(value, "digest")? })
+            }
             "Sample" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
                 Ok(Self::Sample {

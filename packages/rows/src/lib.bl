@@ -151,7 +151,7 @@ mod tests {
     use files::{Disk, Entry, Files};
     use std::path::Path;
 
-    struct Listing;
+    type Listing()
 
     impl Disk for Listing {
         type Handle = ();
@@ -170,7 +170,7 @@ mod tests {
     #[test]
     fn aligns_sizes_and_renders_nested_values() {
         let mut out = Vec::new();
-        Query::new(Files::new(Listing, "", false)).render(&mut out).unwrap();
+        Query::new(Files::new(Listing(), "", false)).render(&mut out).unwrap();
         (out == b"    0 B  a\n12.3 kB  b\n2 rows").then_some(()).unwrap();
         out.clear();
         Vec::from([Some("a"), None]).render(&mut out).unwrap();

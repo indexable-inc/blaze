@@ -6,15 +6,15 @@ use core::str;
 use crate::edit::{Change, Edit, Summary};
 use crate::files::RealDisk;
 
-pub struct Replacement<'a> {
+pub type Replacement<'a>(
     pub file: &'a str,
     pub start: usize,
     pub end: usize,
     pub text: &'a str,
     original: &'a str,
-}
+)
 
-pub struct Fix<'a> {
+pub type Fix<'a>(
     pub label: &'a str,
     pub name: &'a str,
     pub kind: &'a str,
@@ -23,18 +23,18 @@ pub struct Fix<'a> {
     pub removed: &'a str,
     pub first: &'a str,
     pub edits: Vec<Replacement<'a>>,
-}
+)
 
-pub struct Row<'a> {
+pub type Row<'a>(
     pub crate_name: &'a str,
     pub file: &'a str,
     pub line: u32,
     pub code: &'a str,
     pub message: &'a str,
     pub fixes: Vec<Fix<'a>>,
-}
+)
 
-pub struct Answer<'a>(&'a [u8], Vec<&'a str>);
+pub type Answer<'a>(&'a [u8], Vec<&'a str>)
 
 fn invalid() -> Error {
     io::ErrorKind::InvalidData.into()
@@ -99,10 +99,10 @@ fn decode<'a>(bytes: &mut &'a [u8], sources: &[&'a str]) -> Result<Row<'a>, Erro
 }
 
 /// A single-use grant. A different operation or target cannot consume the answer.
-pub struct Project<'a, R> {
+pub type Project<'a, R>(
     input: R,
     storage: &'a mut [u8],
-}
+)
 
 type Rows<'a> = Result<Query<Answer<'a>>, Error>;
 
@@ -179,14 +179,14 @@ impl<'a> Source for Answer<'a> {
 }
 
 /// A callable path and the two kinds of inputs to its signature.
-pub struct Command<'a> {
+pub type Command<'a>(
     pub name: &'a str,
     pub help: &'a str,
     pub parameters: &'a str,
     pub capabilities: &'a str,
-}
+)
 
-pub struct Commands<'a>(Answer<'a>);
+pub type Commands<'a>(Answer<'a>)
 
 impl<'a> Source for Commands<'a> {
     type Row = Command<'a>;
@@ -267,17 +267,17 @@ impl Render for Row<'_> {
     }
 }
 
-pub struct Plan<'a> {
+pub type Plan<'a>(
     edit: Edit<RealDisk>,
     left: Vec<Row<'a>>,
     overlaps: usize,
     next: Option<&'a str>,
-}
+)
 
-pub struct Written {
+pub type Written(
     summary: Summary,
     overlaps: usize,
-}
+)
 
 impl Render for Written {
     fn render(move self, out: &mut dyn Write) -> Result<(), Error> {
@@ -399,7 +399,7 @@ fn plan<'a>(
         c.after.replace_range(edit.start..edit.end, edit.text);
         c.replacements += 1;
     }
-    Ok(Plan { edit: Edit::batch(RealDisk, move changes, 0), left, overlaps: skipped, next })
+    Ok(Plan { edit: Edit::batch(RealDisk(), move changes, 0), left, overlaps: skipped, next })
 }
 
 #[cfg(test)]

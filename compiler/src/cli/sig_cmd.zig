@@ -203,6 +203,20 @@ test "rust.sig 2026 keeps parameters by value and shows inferred effects" {
     }});
 }
 
+test "rust.sig shows a call of what was handed in" {
+    try packageGoldens("blaze-2027", ownership_traits ++ "#[lang=\"legacy_receiver\"] trait Receive {} impl<T:?Sized> Receive for &T {} mod parser;",
+        \\trait Say { fn say(self) -> u8; }
+        \\type Held(run: pure fn() -> u8, any: extern "C" fn() -> u8)
+        \\fn tell(x: &dyn Say) -> u8 { x.say() }
+        \\fn any(x: &Held) -> u8 { (x.any)() }
+        \\fn pure_one(x: &Held) -> u8 { (x.run)() }
+    , &.{
+        .{ .path = "tell", .source_only = true, .expected = "blaze  fn tell(x: &dyn Say) -> u8 / {given}" },
+        .{ .path = "any", .source_only = true, .expected = "blaze  fn any(x: &Held) -> u8 / {given}" },
+        .{ .path = "pure_one", .source_only = true, .expected = "blaze  fn pure_one(x: &Held) -> u8 / {}" },
+    });
+}
+
 test "rust.sig 2027 qualifies a type found in a sibling module" {
     try packageGoldens("blaze-2027", ownership_traits ++ "mod parser; fn consume(move x: Token) {}", "pub type Token()", &.{.{ .path = "consume", .expected =
         \\src/lib.rs:1
