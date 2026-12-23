@@ -2,10 +2,10 @@ const fixture = @import("fixture.zig");
 const Probe = @import("thread_probe.zig");
 const std = @import("std");
 const testing = std.testing;
-const ssa = @import("../ir/ssa/mod.zig");
-const aarch64 = @import("../codegen/aarch64.zig");
-const jit = @import("../codegen/jit.zig");
-const macho = @import("../codegen/macho.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const aarch64 = @import("../aarch64.zig");
+const jit = @import("../jit.zig");
+const macho = @import("../macho.zig");
 const SsaBuilder = ssa.SsaBuilder;
 const Module = ssa.Module;
 
@@ -69,7 +69,7 @@ fn verifySignedChild(compiled: *aarch64.CompiledModule, entry: ssa.FnId, comptim
     const allocator = testing.allocator;
     const io = testing.io;
     const out_path = "/tmp/" ++ name;
-    try (@import("../codegen/executable.zig").Image{ .aarch64_macos = compiled.* }).write(allocator, io, out_path, entry, name);
+    try (@import("../executable.zig").Image{ .aarch64_macos = compiled.* }).write(allocator, io, out_path, entry, name);
     defer std.Io.Dir.deleteFileAbsolute(io, out_path) catch {};
 
     try fixture.checkSignature(out_path);
@@ -119,7 +119,7 @@ test "native mixed vector reductions retain independent result widths" {
     try b.ret(try b.load64(dst, 0));
     _ = try mod.addFunction(a, try b.finish());
     const host = @import("builtin");
-    const x86 = @import("../codegen/x86_64.zig");
+    const x86 = @import("../x86_64.zig");
     var image = try x86.compileModule(a, &mod, if (host.os.tag == .windows) .native_windows else .native);
     defer image.deinit(a);
     var arena = if (host.cpu.arch == .x86_64) try jit.JitArena.load(a, &image) else try fixture.load(&mod);
@@ -310,7 +310,7 @@ test "libSystem sysconf and getpid via MAP_JIT and signed Mach-O" {
 }
 
 test "MAP_JIT fuel exhaustion in a self-loop allows a fresh call" {
-    const sfi = @import("../codegen/sfi/in_daemon_sfi.zig");
+    const sfi = @import("../sfi/in_daemon_sfi.zig");
     if (!sfi.supported) return error.SkipZigTest;
     var engine = try sfi.SfiEngine.init(.fuel);
     defer engine.deinit();
@@ -326,7 +326,7 @@ test "MAP_JIT fuel exhaustion in a self-loop allows a fresh call" {
         enc.subImm(1, 1, 1, false),
         enc.cbnz(1, -4),
         enc.movz(0, 42, 0),
-        @import("../accel/inproc_sfi_exec.zig").leave,
+        @import("../../accel/inproc_sfi_exec.zig").leave,
     };
     const exhausted = try engine.execute(&words, 3);
     try testing.expect(exhausted.fuel_exhausted);
@@ -409,7 +409,7 @@ fn captureCrash(arena: *jit.JitArena, id: u32) !void {
     var pipe: [2]c_int = undefined;
     if (std.c.pipe(&pipe) != 0) return error.PipeFailed;
     defer _ = std.c.close(pipe[0]);
-    const pid = @import("../codegen/executable_memory.zig").fork();
+    const pid = @import("../executable_memory.zig").fork();
     if (pid == 0) {
         _ = std.c.close(pipe[0]);
         if (std.c.dup2(pipe[1], 2) < 0) std.c._exit(2);
@@ -478,7 +478,7 @@ test "JIT thread locals start from their image in each thread" {
         var mod: Module = .{};
         defer mod.deinit(testing.allocator);
         const id = try Probe.add(&mod, alignment);
-        var arena = try @import("../rust/code/native_test.zig").publish(testing.allocator, &mod);
+        var arena = try @import("calling.zig").publish(testing.allocator, &mod);
         defer arena.deinit();
         try Probe.expectThreads(&arena, id);
     }
@@ -486,7 +486,7 @@ test "JIT thread locals start from their image in each thread" {
 
 test "saved images and lazy JITs build the thread locals of their own process" {
     try fixture.requireArmJit();
-    const images = @import("../codegen/jit_image.zig");
+    const images = @import("../jit_image.zig");
     var scratch = std.heap.ArenaAllocator.init(testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();

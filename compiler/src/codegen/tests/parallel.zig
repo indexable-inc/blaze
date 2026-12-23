@@ -1,14 +1,14 @@
 const fixture = @import("fixture.zig");
 const std = @import("std");
 const testing = std.testing;
-const ssa = @import("../ir/ssa/mod.zig");
-const opt = @import("../ir/opt.zig");
-const aarch64 = @import("../codegen/aarch64.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const opt = @import("../../ir/opt.zig");
+const aarch64 = @import("../aarch64.zig");
 const SsaBuilder = ssa.SsaBuilder;
 const Module = ssa.Module;
 
 test "AArch64 fused optimization emits the serial image in FnId order on every run" {
-    const backend = @import("../codegen/aarch64/module.zig");
+    const backend = @import("../aarch64/module.zig");
     const a = testing.allocator;
     const Leaf = struct {
         fn append(mod: *Module, i: usize) !void {
@@ -89,7 +89,7 @@ test "AArch64 worker scratch reuse preserves serial call displacements and bytes
     var mod: Module = .{};
     defer mod.deinit(a);
     for (0..count) |i| try Pair.append(&mod, i);
-    const backend = @import("../codegen/aarch64/module.zig");
+    const backend = @import("../aarch64/module.zig");
     var parallel = try backend.compileOptimizedModuleFused(a, &mod, .native, .native());
     defer parallel.deinit(a);
 
@@ -154,8 +154,8 @@ test "parallel reachability pins only live pointers and preserves distinct signa
 }
 
 test "regalloc packed and general liveness agree across a diamond and a loop" {
-    const arm = @import("../codegen/aarch64/regalloc.zig");
-    const x86 = @import("../codegen/x86_64.zig");
+    const arm = @import("../aarch64/regalloc.zig");
+    const x86 = @import("../x86_64.zig");
     const a = testing.allocator;
     for ([_]bool{ false, true }) |loop| {
         var mod: Module = .{};

@@ -210,7 +210,7 @@ test "rust.code an image whose frames have cleanups needs unwind tables" {
             continue;
         }
         try compiled;
-        const image = @import("../code/native_test.zig").publish(a, &product.module);
+        const image = @import("../../codegen/tests/calling.zig").publish(a, &product.module);
         if (panic[0] == 'u') {
             try std.testing.expectError(error.NoUnwindTables, image);
             continue;

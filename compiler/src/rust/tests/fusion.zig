@@ -46,7 +46,7 @@ test "rust.mono adjacent byte maps fuse" {
         }
     }
     try std.testing.expectEqual(2, maps);
-    var code = try @import("../code/native_test.zig").publish(a, &view);
+    var code = try @import("../../codegen/tests/calling.zig").publish(a, &view);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, product.entry);
     try std.testing.expectEqual(37, run());
@@ -90,7 +90,7 @@ test "rust.mono exclusive array output vectorizes a separate input" {
             try std.testing.expect(op != .vector or ssa.VectorOp.decode(aux) != .vstore128);
         }
     }
-    var code = try @import("../code/native_test.zig").publish(a, &view);
+    var code = try @import("../../codegen/tests/calling.zig").publish(a, &view);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, product.entry);
     try std.testing.expectEqual(24, run());

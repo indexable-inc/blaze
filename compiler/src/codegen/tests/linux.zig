@@ -3,12 +3,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const elf = std.elf;
-const ssa = @import("../ir/ssa/mod.zig");
-const elf64 = @import("../codegen/elf64.zig");
-const x86_64 = @import("../codegen/x86_64.zig");
-const aarch64 = @import("../codegen/aarch64.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const elf64 = @import("../elf64.zig");
+const x86_64 = @import("../x86_64.zig");
+const aarch64 = @import("../aarch64.zig");
 const fixture = @import("fixture.zig");
-const exits = @import("../fast/exits.zig");
+const exits = @import("../../fast/exits.zig");
 const Probe = @import("thread_probe.zig");
 const Module = ssa.Module;
 const A = std.mem.Allocator;
@@ -112,10 +112,11 @@ const Reader = struct {
     }
 };
 
-const Exit = struct { code: u8, stdout: []const u8 = "", arguments: []const []const u8 = &.{} };
+pub const Exit = struct { code: u8, stdout: []const u8 = "", arguments: []const []const u8 = &.{} };
 
-fn expectRun(a: A, m: *Module, main: ssa.FnId, exit: Exit) !void {
-    try @import("../ir/opt.zig").validateModule(testing.allocator, m);
+/// Links a program for each processor, and runs it where this machine can.
+pub fn expectRun(a: A, m: *Module, main: ssa.FnId, exit: Exit) !void {
+    try @import("../../ir/opt.zig").validateModule(testing.allocator, m);
     for (std.enums.values(elf64.Machine)) |machine| {
         const bytes = try link(a, machine, m, main);
         try testing.expectEqualSlices(u8, bytes, try link(a, machine, m, main));
@@ -391,21 +392,5 @@ test "Linux images name the libraries and symbols that the loader binds" {
             wrong.data_pointers = &.{pointer};
             try testing.expectError(error.InvalidPatch, elf64.emitLinkedElf(a, machine, wrong));
         }
-    }
-}
-
-test "rust.code a C main's result is the exit status on Linux" {
-    const mono = @import("../rust/mono/mod.zig");
-    const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
-    for ([_]struct { []const u8, u8 }{
-        .{ "fn status()->i32 { 0 }", 0 },
-        .{ "fn status()->i32 { let mut i=0; let mut n=0; while i<10 {i=i+1; n=n+i;} n }", 55 },
-    }) |row| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var product: mono.Product = .{};
-        try @import("../rust/compile.zig").single(a, try std.mem.concat(a, u8, &.{ prefix, row[0], "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { status() }" }), null, &product);
-        try expectRun(a, &product.module, product.entry, .{ .code = row[1] });
     }
 }

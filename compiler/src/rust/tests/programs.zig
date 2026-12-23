@@ -48,7 +48,7 @@ pub fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u
     var product: mono.Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
     errdefer std.debug.print("source {s} fault {?s}\n", .{ source, product.fault });
     try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ prefix, source, entry }), null, &product, edition);
-    var code = try @import("../code/native_test.zig").publish(a, &product.module);
+    var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, 0);
     try std.testing.expectEqual(expected, run());
@@ -64,7 +64,7 @@ pub fn expectAcross(dep: []const u8, src: []const u8, editions: [2]@import("../i
     errdefer std.debug.print("{t} {t}: {s} fault {?s}\n", .{ editions[0], editions[1], src, product.fault });
     const macros = try compile.add(&s, dep, &product, editions[0], &.{});
     try compile.onTop(a, &s, src, null, &product, editions[1], &.{.{ .name = "dep", .crate = macros }});
-    var code = try @import("../code/native_test.zig").publish(a, &product.module);
+    var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
     defer code.deinit();
     try std.testing.expectEqual(expected, (try code.getFn(*const fn () callconv(.c) i32, 0))());
 }

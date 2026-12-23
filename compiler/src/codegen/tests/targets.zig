@@ -1,10 +1,10 @@
 const std = @import("std");
 const testing = std.testing;
-const ssa = @import("../ir/ssa/mod.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 const fixture = @import("fixture.zig");
-const opt = @import("../ir/opt.zig");
-const aarch64 = @import("../codegen/aarch64.zig");
-const verify_packet = @import("../ir/verify_packet.zig");
+const opt = @import("../../ir/opt.zig");
+const aarch64 = @import("../aarch64.zig");
+const verify_packet = @import("../../ir/verify_packet.zig");
 
 fn sumLoop(mod: *ssa.Module, offset: u64) !void {
     var b = try fixture.builder("sum_to", &.{.u64});
@@ -62,7 +62,7 @@ test "backend IXTV1 emission from SSA passes strict verifyPacket" {
     try testing.expectEqual(fn_words.len * 4, summary.code_len);
 }
 
-const x86_64 = @import("../codegen/x86_64.zig");
+const x86_64 = @import("../x86_64.zig");
 
 test "backend x86_64-sfi compiles a loop to SfiX86_64_v1_Strict and IXTV1 isa=2" {
     const gpa = testing.allocator;
@@ -101,7 +101,7 @@ test "backend x86_64-windows links a Win64 entry point" {
     try opt.validateModule(gpa, &mod);
     var compiled = try x86_64.compileModule(gpa, &mod, .native_windows);
     defer compiled.deinit(gpa);
-    const pe = try @import("../codegen/pe_coff.zig").emitLinkedPe(gpa, .{ .code = compiled.functionBytes(main) });
+    const pe = try @import("../pe_coff.zig").emitLinkedPe(gpa, .{ .code = compiled.functionBytes(main) });
     defer gpa.free(pe);
     try testing.expect(std.mem.startsWith(u8, pe, "MZ"));
 }

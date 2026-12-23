@@ -1,9 +1,9 @@
 const std = @import("std");
 const t = std.testing;
 const fixture = @import("fixture.zig");
-const native = @import("../codegen/native.zig");
-const jit = @import("../codegen/jit.zig");
-const ssa = @import("../ir/ssa/mod.zig");
+const native = @import("../native.zig");
+const jit = @import("../jit.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
 
 test "native parity across direct emission and cold and warm ARM64 builds" {
     const a = t.allocator;

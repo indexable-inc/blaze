@@ -1,8 +1,8 @@
 //! Thread-locals of every kind in one module, for each way that code gets to run.
 const std = @import("std");
 const testing = std.testing;
-const ssa = @import("../ir/ssa/mod.zig");
-const jit = @import("../codegen/jit.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const jit = @import("../jit.zig");
 const fixture = @import("fixture.zig");
 const Module = ssa.Module;
 

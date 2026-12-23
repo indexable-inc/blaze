@@ -45,7 +45,7 @@ test "rust.ext_types scaled literals run natively" {
         var out: rust.mono.Product = .{};
         errdefer std.debug.print("{s} {s}: {?s}\n", .{ case[1], case[2], out.fault });
         try rust.compile.single(a, source, null, &out);
-        const code = try @import("../../code/native_test.zig").publish(a, &out.module);
+        const code = try @import("../../../codegen/tests/calling.zig").publish(a, &out.module);
         const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);
         try std.testing.expectEqual(case[0], main());
     }

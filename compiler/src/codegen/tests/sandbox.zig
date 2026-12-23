@@ -1,9 +1,9 @@
 const std = @import("std");
 const testing = std.testing;
-const ssa = @import("../ir/ssa/mod.zig");
-const opt = @import("../ir/opt.zig");
-const aarch64 = @import("../codegen/aarch64.zig");
-const jit = @import("../codegen/jit.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const opt = @import("../../ir/opt.zig");
+const aarch64 = @import("../aarch64.zig");
+const jit = @import("../jit.zig");
 const SsaBuilder = ssa.SsaBuilder;
 const Module = ssa.Module;
 

@@ -191,6 +191,8 @@ fn buildBlaze(b: *std.Build) void {
     };
     inline for (.{
         .{ "test", "all_tests", "Run compiler correctness tests" },
+        .{ "test-ir", "ir_tests", "Run the tests of the optimizer alone, a part of test" },
+        .{ "test-codegen", "codegen_tests", "Run the tests of the optimizer and the code generators, a part of test" },
         .{ "test-bench", "bench_tests", "Run hardware and performance tests" },
     }) |suite| {
         const step, const name, const description = suite;
@@ -204,12 +206,15 @@ fn buildBlaze(b: *std.Build) void {
         });
         if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64)
             tests.addCSourceFile(.{ .file = b.path("src/rust/code/variadic_caller.c") });
-        const suite_check = b.addTest(.{ .name = name, .root_module = tests });
-        suite_check.step.dependOn(structure);
-        check.dependOn(&suite_check.step);
-        // Without a filter test_runner.zig leaves the hardware tests out.
         const correctness = comptime std.mem.eql(u8, step, "test");
-        const selected: []const []const u8 = if (filters.len != 0 or correctness) filters else &.{ "accel.", "codegen.sfi.", "codegen.neon_kernels", "store benchmark" };
+        const bench = comptime std.mem.eql(u8, step, "test-bench");
+        if (correctness or bench) {
+            const suite_check = b.addTest(.{ .name = name, .root_module = tests });
+            suite_check.step.dependOn(structure);
+            check.dependOn(&suite_check.step);
+        }
+        // Without a filter test_runner.zig leaves the hardware tests out.
+        const selected: []const []const u8 = if (filters.len != 0 or !bench) filters else &.{ "accel.", "codegen.sfi.", "codegen.neon_kernels", "store benchmark" };
         const binary = b.addTest(.{
             .name = name,
             .root_module = tests,
@@ -224,7 +229,7 @@ fn buildBlaze(b: *std.Build) void {
         runner.has_side_effects = true;
         for (selected) |filter| runner.addArg(b.fmt("--filter={s}", .{filter}));
         // Timings need the machine to themselves.
-        if (!correctness) runner.setEnvironmentVariable("BLAZE_TEST_JOBS", "1");
+        if (bench) runner.setEnvironmentVariable("BLAZE_TEST_JOBS", "1");
         if (correctness) gate.dependOn(&runner.step);
         const run_step = b.step(step, description);
         run_step.dependOn(&runner.step);

@@ -1,10 +1,10 @@
 const fixture = @import("fixture.zig");
 const std = @import("std");
 const testing = std.testing;
-const ssa = @import("../ir/ssa/mod.zig");
-const opt = @import("../ir/opt.zig");
-const aarch64 = @import("../codegen/aarch64.zig");
-const jit = @import("../codegen/jit.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const opt = @import("../../ir/opt.zig");
+const aarch64 = @import("../aarch64.zig");
+const jit = @import("../jit.zig");
 const SsaBuilder = ssa.SsaBuilder;
 const Module = ssa.Module;
 const IrType = ssa.IrType;
@@ -373,7 +373,7 @@ test "inliner relocates the trap without adding a return edge" {
     const byte = try caller.call(checked, .u64, &.{input});
     try caller.ret(try caller.add(byte, try caller.constU64(1)));
     const id = try m.addFunction(a, try caller.finish());
-    const publish = @import("../rust/code/native_test.zig").publish;
+    const publish = @import("calling.zig").publish;
     try opt.validateModule(a, &m);
     var before = try publish(a, &m);
     defer before.deinit();

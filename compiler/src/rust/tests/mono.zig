@@ -184,7 +184,7 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         var out: Product = .{};
         errdefer std.debug.print("case {s} fault {?s}\n", .{ case[0], out.fault });
         try single(a, try std.mem.concat(a, u8, &.{ head, case[0] }), null, &out);
-        var image = try @import("../code/native_test.zig").publish(a, &out.module);
+        var image = try @import("../../codegen/tests/calling.zig").publish(a, &out.module);
         defer image.deinit();
         const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
         try t.expectEqual(case[1], run());
@@ -328,7 +328,7 @@ test "rust.mono native single operation inlining respects inline attributes and 
         try t.expectEqual(2, std.mem.countScalar(Op, out.module.functions.items[out.entry].insts.items(.op), .call));
         const ops = view.functions.items[out.entry].insts.items(.op);
         try t.expectEqual(if (case[1]) @as(usize, 1) else 2, std.mem.countScalar(Op, ops, .call));
-        var image = try @import("../code/native_test.zig").publish(a, &view);
+        var image = try @import("../../codegen/tests/calling.zig").publish(a, &view);
         defer image.deinit();
         const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
         try t.expectEqual(37, run());
@@ -360,7 +360,7 @@ test "rust.mono native pure expressions survive repeated arguments and branches"
     const view = try @import("../../ir/opt/inliner.zig").inlineSingle(a, &out.module);
     try t.expectEqual(3, std.mem.countScalar(Op, out.module.functions.items[probe].insts.items(.op), .call));
     try t.expectEqual(1, std.mem.countScalar(Op, view.functions.items[probe].insts.items(.op), .call));
-    var image = try @import("../code/native_test.zig").publish(a, &view);
+    var image = try @import("../../codegen/tests/calling.zig").publish(a, &view);
     defer image.deinit();
     const run = try image.getFn(*const fn (u64) callconv(.c) i32, probe);
     try t.expectEqual(63, run(34));
@@ -390,7 +390,7 @@ test "rust.mono native projection through a forwarded call preserves argument or
         const view = try @import("../../ir/opt/inliner.zig").inlineSingle(a, &out.module);
         const ops = view.functions.items[out.entry].insts.items(.op);
         try t.expectEqual(case[1], std.mem.countScalar(Op, ops, .call));
-        var image = try @import("../code/native_test.zig").publish(a, &view);
+        var image = try @import("../../codegen/tests/calling.zig").publish(a, &view);
         defer image.deinit();
         const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
         try t.expectEqual(37, run());
@@ -416,7 +416,7 @@ test "rust.mono native expressions cross consecutive call continuations but keep
     const ops = view.functions.items[out.entry].insts.items(.op);
     try t.expectEqual(1, std.mem.countScalar(Op, ops, .call));
     try t.expectEqual(2, std.mem.countScalar(Op, ops, .bit_xor));
-    var image = try @import("../code/native_test.zig").publish(a, &view);
+    var image = try @import("../../codegen/tests/calling.zig").publish(a, &view);
     defer image.deinit();
     const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
     try t.expectEqual(37, run());
@@ -448,7 +448,7 @@ test "rust.mono native field reads stay on opposite sides of a write" {
     const Op = @import("../../ir/ssa/mod.zig").Op;
     const ops = view.functions.items[out.entry].insts.items(.op);
     try t.expectEqual(1, std.mem.countScalar(Op, ops, .call));
-    var image = try @import("../code/native_test.zig").publish(a, &view);
+    var image = try @import("../../codegen/tests/calling.zig").publish(a, &view);
     defer image.deinit();
     const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
     try t.expectEqual(37, run());

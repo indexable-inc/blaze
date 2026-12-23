@@ -1,9 +1,9 @@
 const std = @import("std");
 const testing = std.testing;
 test "SfiTestPool live Apple Silicon batches reset memory and recover from traps and fuel exhaustion" {
-    if (!@import("../codegen/sfi/in_daemon_sfi.zig").supported) return error.SkipZigTest;
-    const runner = @import("../codegen/sfi/sfi_test_runner.zig");
-    const Builder = @import("../accel/inproc_sfi_exec.zig").SfiBuilder;
+    if (!@import("../sfi/in_daemon_sfi.zig").supported) return error.SkipZigTest;
+    const runner = @import("../sfi/sfi_test_runner.zig");
+    const Builder = @import("../../accel/inproc_sfi_exec.zig").SfiBuilder;
     var pool = try runner.SfiTestPool.init(testing.allocator);
     defer pool.deinit();
 

@@ -1,7 +1,7 @@
 //! Optimised loops against the unoptimised ones, evaluated and as machine code.
 const std = @import("std");
-const ssa = @import("../ir/ssa/mod.zig");
-const autovec = @import("../ir/opt/autovec.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const autovec = @import("../../ir/opt/autovec.zig");
 
 test "autovec four-way reductions, ordered overlapping map and every tail" {
     const a = std.testing.allocator;
@@ -86,22 +86,22 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
         try b.ret(if (writes) i else acc);
         var f = try b.finish();
         defer f.deinit(a);
-        var original = try @import("../ir/verify_packet.zig").cloneFunction(a, &f);
+        var original = try @import("../../ir/verify_packet.zig").cloneFunction(a, &f);
         defer original.deinit(a);
         if (independent) f.param_noalias_mask = 2;
         if (case == .quotient) {
             try std.testing.expect(try autovec.unroll(a, &f, a));
             try std.testing.expectEqual(1, f.blocks.items.len);
-            try @import("../ir/opt/validate.zig").validateFunc(a, &f, null);
+            try @import("../../ir/opt/validate.zig").validateFunc(a, &f, null);
             var data: [64]u64 = @splat(0);
             for (0..51) |len| try std.testing.expectEqual(try autovec.executeLoop(&original, len, 32, &data), try autovec.executeLoop(&f, len, 32, &data));
             continue;
         }
-        _ = try @import("../ir/opt/driver.zig").optimizeFunc(a, &f);
+        _ = try @import("../../ir/opt/driver.zig").optimizeFunc(a, &f);
         if (independent) try std.testing.expectEqual(2, f.param_noalias_mask);
         try std.testing.expectEqual(7, f.blocks.items.len);
         try std.testing.expect(!try autovec.unroll(a, &f, a));
-        try @import("../ir/opt/validate.zig").validateFunc(a, &f, null);
+        try @import("../../ir/opt/validate.zig").validateFunc(a, &f, null);
         const header = f.blocks.items[1];
         const vector = if (byte) case == .bytes or case == .inplace else independent or case == .sum or case == .product or case == .union_bits or case == .intersection or case == .parity or case == .dot or case == .fill;
         try std.testing.expectEqual(vector, std.mem.findScalar(ssa.Op, f.insts.items(.op), .vector) != null);
@@ -109,8 +109,8 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
         if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin() and (vector or byte or case == .mac)) {
             var module = ssa.Module{};
             defer module.deinit(a);
-            _ = try module.addFunction(a, try @import("../ir/verify_packet.zig").cloneFunction(a, &f));
-            var image = try @import("../codegen/aarch64.zig").compileModule(a, &module, .native, .native());
+            _ = try module.addFunction(a, try @import("../../ir/verify_packet.zig").cloneFunction(a, &f));
+            var image = try @import("../aarch64.zig").compileModule(a, &module, .native, .native());
             defer image.deinit(a);
             for (0..lengths) |len| {
                 var data: [64]u64 = undefined;
@@ -121,7 +121,7 @@ test "autovec four-way reductions, ordered overlapping map and every tail" {
                 var storage: [size + 2]u8 align(16) = @splat(0x55);
                 const input = storage[@intFromBool(byte)..][0..size];
                 @memcpy(input, std.mem.asBytes(&data));
-                const actual = try @import("../codegen/tier0_aarch64.zig").runJitRaw(image.words.items, @intFromPtr(input), @intFromPtr(input) + size / 2, len);
+                const actual = try @import("../tier0_aarch64.zig").runJitRaw(image.words.items, @intFromPtr(input), @intFromPtr(input) + size / 2, len);
                 try std.testing.expectEqual(expected, actual);
                 try std.testing.expectEqualSlices(u8, std.mem.asBytes(&reference), input);
                 if (byte) try std.testing.expect(storage[0] == 0x55 and storage[size + 1] == 0x55);
@@ -183,14 +183,14 @@ test "periodic reductions preserve tails, overflow and non-coprime strides" {
         defer module.deinit(a);
         _ = try module.addFunction(a, try b.finish());
         const f = &module.functions.items[0];
-        try std.testing.expect(try @import("../ir/opt/periodic.zig").run(a, f, a));
-        try @import("../ir/opt/validate.zig").validateFunc(a, f, null);
+        try std.testing.expect(try @import("../../ir/opt/periodic.zig").run(a, f, a));
+        try @import("../../ir/opt/validate.zig").validateFunc(a, f, null);
         if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
-            var image = try @import("../codegen/aarch64.zig").compileModule(a, &module, .native, .native());
+            var image = try @import("../aarch64.zig").compileModule(a, &module, .native, .native());
             defer image.deinit(a);
             var expected: u64 = 17;
             for (0..35) |count| {
-                const got = try @import("../codegen/tier0_aarch64.zig").runJitRaw(image.words.items, count, 0, 0);
+                const got = try @import("../tier0_aarch64.zig").runJitRaw(image.words.items, count, 0, 0);
                 try std.testing.expectEqual(expected, got);
                 const value = table[(count * stride) & 7];
                 expected +%= if (stride == 1) value *% value else value;

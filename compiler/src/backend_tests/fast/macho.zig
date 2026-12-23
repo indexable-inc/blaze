@@ -9,7 +9,7 @@ const m = @import("../../fast/parallel_macho.zig");
 const fast = builtin.mode == .fast;
 const mode = @tagName(builtin.mode);
 const print = std.debug.print;
-const harness = @import("../fixture.zig");
+const harness = @import("../../codegen/tests/fixture.zig");
 
 const limit = 2 * 1024 * 1024;
 

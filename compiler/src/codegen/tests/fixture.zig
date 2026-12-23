@@ -1,9 +1,9 @@
 const std = @import("std");
 const testing = std.testing;
-const ssa = @import("../ir/ssa/mod.zig");
-const opt = @import("../ir/opt.zig");
-const aarch64 = @import("../codegen/aarch64.zig");
-const jit = @import("../codegen/jit.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const opt = @import("../../ir/opt.zig");
+const aarch64 = @import("../aarch64.zig");
+const jit = @import("../jit.zig");
 const SsaBuilder = ssa.SsaBuilder;
 const Module = ssa.Module;
 const IrType = ssa.IrType;
@@ -30,7 +30,7 @@ pub fn requireArmJit() error{SkipZigTest}!void {
 }
 
 pub fn requireAppleSilicon() error{SkipZigTest}!void {
-    if (!@import("../codegen/executable_memory.zig").live) return error.SkipZigTest;
+    if (!@import("../executable_memory.zig").live) return error.SkipZigTest;
 }
 
 pub fn checkExit(argv: []const []const u8, expected: u8) !void {
