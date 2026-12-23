@@ -139,8 +139,22 @@ pub fn command(a: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     }
     for (std.enums.values(Edit), sums) |kind, s| if (s.attempts != 0)
         try w.print("{t}: {d} attempts, {d} checked, {d} without errors\n", .{ kind, s.attempts, s.checked, s.right });
+    if (!compared(&sums)) {
+        try w.writeAll("incomplete: no edit produced a comparison. Increase EDITS or choose another seed.\n");
+        return 2;
+    }
     try w.print("{d} differences\n", .{different});
     return if (different == 0) 0 else 1;
+}
+
+fn compared(sums: []const Sum) bool {
+    for (sums) |sum| if (sum.checked != 0) return true;
+    return false;
+}
+
+test "ladder edits require at least one completed comparison" {
+    try std.testing.expect(!compared(&.{.{ .attempts = 2 }}));
+    try std.testing.expect(compared(&.{ .{}, .{ .attempts = 1, .checked = 1 } }));
 }
 
 const Check = struct { status: ?u8, text: S };
