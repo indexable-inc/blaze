@@ -60,24 +60,24 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
     var table_cap: usize = 16;
     var has_stack_alloc = false;
     var has_store = false;
+    var has_gep = false;
     var pure_count: usize = 0;
-    if (release) {
-        for (ops) |op| {
-            if (op == .stack_alloc) has_stack_alloc = true;
+    // Seed constants before address folding, independent of block order.
+    for (ops, lhss, rhss, 0..) |op, lo, hi, idx| {
+        if (op == .stack_alloc) has_stack_alloc = true;
+        if (op == .gep) has_gep = true;
+        if (op == .const_u64) {
+            is_const.set(idx);
+            const_val[idx] = (@as(u64, hi) << 32) | @as(u64, lo);
+        }
+        if (release) {
             if (op.isStore()) has_store = true;
             // Forwarded scalar loads may become constants before GVN.
             if (op.isPureValue() or op == .load8 or op == .load16 or op == .load32 or op == .load64) pure_count += 1;
         }
+    }
+    if (release) {
         while (table_cap < pure_count * 2) table_cap *= 2;
-    } else {
-        // Pre-populate const metadata so out-of-order block layouts still fold constants.
-        for (ops, lhss, rhss, 0..) |op, lo, hi, idx| {
-            if (op == .stack_alloc) has_stack_alloc = true;
-            if (op == .const_u64) {
-                is_const.set(idx);
-                const_val[idx] = (@as(u64, hi) << 32) | @as(u64, lo);
-            }
-        }
     }
     const gvn_slots = if (release) try scratch.alloc(GvnSlot, table_cap) else &[_]GvnSlot{};
     if (release) for (gvn_slots) |*slot| {
@@ -104,32 +104,18 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
     // Compute escapes before copies and derived addresses disappear.
     const empty: l1.DenseBitset = .{ .words = &.{}, .bit_len = 0 };
     const local = if (has_stack_alloc) try l1.DenseBitset.init(scratch, cap_vals) else empty;
-    const candidate_gep = if (has_stack_alloc) try l1.DenseBitset.init(scratch, cap_vals) else empty;
-    var has_candidate = false;
     if (has_stack_alloc) {
-        for (ops, 0..) |op, id| {
-            if (op == .stack_alloc) local.set(id);
-            if (op == .gep and ops[lhss[id]] == .stack_alloc and ops[rhss[id]] == .const_u64) {
-                candidate_gep.set(id);
-                has_candidate = true;
-            }
-        }
+        // Turn constant field accesses into direct offsets before deciding
+        // which values can survive unrelated calls and indirect writes.
+        if (has_gep) for (ops, lhss, 0..) |op, ptr, i| {
+            if (op.accessWidth() == 0 or ops[ptr] != .gep) continue;
+            scalar.address(@intCast(i), if (op.isStore()) &auxs[i] else &rhss[i]);
+        };
+        EscapeScan.direct(func, local);
     }
-    var escapes = EscapeScan{ .f = func, .slots = local, .candidate = candidate_gep, .base = lhss, .canon = null };
-    if (has_stack_alloc) escapes.scan(false);
-    // Until folding completes, an indirect store may still alias a direct load.
-    const forwarding_local = if (has_candidate) try l1.DenseBitset.init(scratch, cap_vals) else local;
-    if (has_candidate) {
-        forwarding_local.copyFrom(local);
-        for (ops, 0..) |op, id| {
-            if (op != .gep) continue;
-            forwarding_local.clear(lhss[id]);
-            if (!candidate_gep.get(id)) local.clear(lhss[id]);
-        }
-    }
-    if (release and has_store) _ = @import("dse.zig").run(func, forwarding_local);
+    if (release and has_store) _ = @import("dse.zig").run(func, local);
     const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
-    var stores: StoreTable = .{ .allocator = scratch, .local = forwarding_local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = scalar.canonical, .is_const = is_const, .const_val = const_val };
+    var stores: StoreTable = .{ .allocator = scratch, .local = local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = scalar.canonical, .is_const = is_const, .const_val = const_val };
 
     const Scope = struct { last: u32, mark: usize };
     var scopes: std.ArrayListUnmanaged(Scope) = .empty;
@@ -167,10 +153,11 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
             // First resolve operands through `canonical`.
             switch (op) {
                 .const_u64 => {
+                    if (!release) continue;
+                    // DSE can turn a forwarded load into a new constant.
                     const c = (@as(u64, rhss[i]) << 32) | @as(u64, lhss[i]);
                     is_const.set(i);
                     const_val[i] = c;
-                    if (!release) continue;
                     const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = NONE };
                     if (try scalar.intern(i, key)) {
                         if (c < 64 and ty == .u64 and block == 0 and small_const_ids[c] == NONE) {
@@ -261,12 +248,33 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
 
     try scalar.flatten();
 
-    if (has_candidate) {
-        escapes.canon = canonical;
-        escapes.scan(true);
-    }
     // Run O(n) Dead Code Elimination + Compaction (integrating any hoisted constants at block 0).
     const removed = try compactAndDce(allocator, scratch, func, local, hoisted_consts.items, canonical[0 .. orig_n + hoisted_consts.items.len], has_stack_alloc, module_opt, if (release) dom else null, hot_cold_layout, &stats);
     stats.dce_removed = removed;
     return stats;
+}
+
+test "private stack fields survive unrelated calls but escaped fields reload" {
+    const a = std.testing.allocator;
+    const opt = @import("../opt.zig");
+    for ([_]bool{ false, true }) |escape| {
+        var b = try ssa.SsaBuilder.init(a, "field", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const input = try b.param(0);
+        const slot = try b.stackAlloc(24, 8);
+        const field = try b.gep(slot, try b.constU64(1), 8);
+        try b.store64(field, input, 8);
+        _ = try b.call(0, .u64, if (escape) &.{field} else &.{});
+        try b.ret(try b.load64(slot, 16));
+        var f = try b.finish();
+        defer f.deinit(a);
+        _ = try opt.optimizeFuncDev(a, &f);
+        try opt.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try std.testing.expect(std.mem.findScalar(ssa.Op, ops, .call) != null);
+        try std.testing.expectEqual(escape, std.mem.findScalar(ssa.Op, ops, .stack_alloc) != null);
+        const result = f.insts.items(.lhs)[ops.len - 1];
+        try std.testing.expectEqual(if (escape) ssa.Op.load64 else ssa.Op.param, ops[result]);
+    }
 }
