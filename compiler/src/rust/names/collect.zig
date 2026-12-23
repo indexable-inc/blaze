@@ -402,7 +402,7 @@ const Walk = struct {
         };
         const parent = c.row(ctx.parent);
         const assoc = parent.kind == .impl or parent.kind == .trait;
-        if (vis_node != .none and switch (parent.kind) {
+        if (c.options.edition != .blaze2027 and vis_node != .none and switch (parent.kind) {
             .enum_, .trait, .variant => true,
             .impl => c.ast(parent.place.buffer).as(.item_impl, parent.place.node).trait != .none,
             else => switch (node) {
@@ -411,7 +411,13 @@ const Walk = struct {
                 else => false,
             },
         }) try c.fault(.{ .buffer = p.buffer, .node = vis_node }, .needless_visibility, "");
-        const vis = if (parent.kind == .enum_ or parent.kind == .trait or parent.kind == .variant) parent.vis else try w.visibility(ctx, p, vis_node);
+        // The defining crate owns visibility, even for items supplied by a macro.
+        const vis: Vis = if (c.options.edition == .blaze2027 and node != .item_use)
+            .public
+        else if (parent.kind == .enum_ or parent.kind == .trait or parent.kind == .variant)
+            parent.vis
+        else
+            try w.visibility(ctx, p, vis_node);
         const kind: defs.Kind = switch (node) {
             .item_mod => .module,
             .item_struct => .struct_,
@@ -597,7 +603,11 @@ const Walk = struct {
                     .data_unit => {},
                     else => try c.fault(p, .syntax, "invalid fields"),
                 }
-                if (ctor) |f| try c.table.define(scope, .values, bound, f, w.constructorVisibility(f));
+                if (ctor) |f| {
+                    if (node == .item_struct and node.item_struct.sealed == .yes)
+                        try c.table.sealed_ctors.put(c.table.a, f, {});
+                    try c.table.define(scope, .values, bound, f, w.constructorVisibility(f));
+                }
             },
             else => {},
         }

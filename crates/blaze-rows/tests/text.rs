@@ -12,6 +12,7 @@ struct Table {
     reads: RefCell<Vec<String>>,
     renamed: RefCell<Vec<String>>,
     crash: Cell<bool>,
+    fail_second: Cell<bool>,
 }
 
 impl Table {
@@ -70,6 +71,9 @@ impl Storage for &Table {
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         assert!(from.parent() == to.parent() && from != to);
         let bytes = self.bytes(name(from))?;
+        if self.renamed.borrow().len() == 1 && self.fail_second.replace(false) {
+            return Err(ErrorKind::Interrupted.into());
+        }
         if self.crash.get() {
             assert!(bytes == b"new" && self.bytes(name(to))? == b"old");
             return Err(ErrorKind::Interrupted.into());
@@ -132,6 +136,17 @@ fn replace_requires_one_match_and_validates_the_whole_chain() {
     assert!(disk.bytes("a").unwrap() == b"x\nb\nx");
     plan.write().unwrap();
     assert!(disk.bytes("a").unwrap() == b"x\nz\nx");
+}
+
+#[test]
+fn failed_second_rename_restores_first_and_removes_staged_files() {
+    let disk = Table::default();
+    disk.put("a", b"old");
+    disk.put("b", b"old");
+    disk.fail_second.set(true);
+    assert!(disk.walk().edit().replace_all("old", "new").write().is_err());
+    assert!(disk.files.borrow().len() == 2);
+    assert!(disk.bytes("a").unwrap() == b"old" && disk.bytes("b").unwrap() == b"old");
 }
 
 #[test]

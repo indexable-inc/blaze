@@ -347,7 +347,6 @@ fn confining(b: *std.Build, step: *std.Build.Step, sources: std.Build.Module.Imp
 
 fn releaseTool(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("tools/release/main.zig"), .target = target, .optimize = .safe, .imports = &.{
-        .{ .name = "older", .module = b.createModule(.{ .root_source_file = b.path("src/cli/older.zig"), .target = target }) },
         .{ .name = "pins", .module = b.createModule(.{ .root_source_file = b.path("src/store/pins.zig"), .target = target }) },
         .{ .name = "library.patch", .module = b.createModule(.{ .root_source_file = b.path("library.patch") }) },
     } });

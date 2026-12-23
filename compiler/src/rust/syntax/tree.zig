@@ -81,6 +81,7 @@ pub const BlockKind = enum(u32) { plain, unsafe_, const_, async_, async_move, ge
 pub const ClosureFlags = packed struct(u32) { is_move: bool = false, is_async: bool = false, is_gen: bool = false, is_const: bool = false, is_static: bool = false, row: bool = false, _: u26 = 0 };
 pub const UseKind = enum(u32) { simple, glob, nested };
 pub const VisKind = enum(u32) { public, crate, self, super, in_path };
+pub const Seal = enum(u32) { no, yes };
 /// `dotted` is `...`, which only patterns have.
 pub const RangeKind = enum(u32) { half_open, closed, dotted };
 pub const Unary = enum(u32) { neg, not, deref };
@@ -106,8 +107,8 @@ pub const Node = union(enum(u8)) {
     item_foreign_mod: struct { attrs: List, vis: Index, flags: ItemFlags, abi: OptToken, items: List },
     /// `body` is a `block`, a `lazy_body`, or none for a declaration.
     item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, hazards: Hazards = .{}, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) }, using: OptToken = .none, from: List = .{}, body: Index },
-    item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
-    item_union: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
+    item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index, sealed: Seal = .no },
+    item_union: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index, sealed: Seal = .no },
     item_enum: struct { attrs: List, vis: Index, name: Token, generics: Index, variants: List },
     item_trait: struct { impl_vis: Index = .none, attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, items: List },
     item_trait_alias: struct { attrs: List, vis: Index, name: Token, generics: Index, bounds: List },

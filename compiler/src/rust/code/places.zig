@@ -359,10 +359,28 @@ fn ensureHomes(c: *C, a: std.mem.Allocator) ![]Home {
     return c.homes.?;
 }
 
+/// Load addresses once in the prologue. A borrow may survive this frame, so even a
+/// scalar or a zero-sized binding needs the host's address from its first use.
+pub fn bindSlots(c: *C, table: V, slots: []const ?u32) !void {
+    if (slots.len != c.body.locals.len) return error.InvalidBody;
+    const homes = try ensureHomes(c, c.b.allocator);
+    for (slots, c.body.locals, 0..) |slot, local, i| {
+        const index = slot orelse continue;
+        if (i <= c.body.args) return error.InvalidLocal;
+        const ptr = try c.b.add(table, try c.b.constU64(@as(u64, index) * 8));
+        const base = try c.b.load64(ptr, 0);
+        const id: u32 = @intCast(i * lower.stride);
+        if (try values.inMemory(c.ts, c.records, local.ty)) {
+            homes[id].base = base;
+        } else try scalarHomes(c, homes, id, local.ty, base);
+    }
+}
+
 pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig").Table, direct_result: bool) !void {
     for (c.body.locals, 0..) |local, i| {
         if (!try values.inMemory(c.ts, c.records, local.ty)) continue;
         const homes = try ensureHomes(c, a);
+        if (homes[i * lower.stride].base != ssa.NONE) continue;
         if (i == 0 and direct_result) continue;
         const info = if (c.ts.tag(local.ty) == .array) try arrays.shape(c.ts, c.records, local.ty) else (try records_api.lookup(c.records, local.ty)).info.extent();
         homes[i * lower.stride].base = try values.reserve(c, info);
@@ -390,38 +408,42 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
     const id = @backingInt(p.local) * lower.stride;
     if (homes[id].base != ssa.NONE) return;
     const t = c.body.locals[@backingInt(p.local)].ty;
+    try scalarHomes(c, homes, id, t, null);
+}
+
+fn scalarHomes(c: *C, homes: []Home, id: u32, t: ty.Ty, supplied: ?V) !void {
     if (c.ts.tag(t) == .fn_def or values.empty(t)) {
         // Even a zero-sized borrow requires a non-null address.
-        homes[id].base = try c.b.stackAlloc(1, 1);
+        homes[id].base = supplied orelse try c.b.stackAlloc(1, 1);
     } else if (lower.wide(c.ts, t) or slices.fat(c.ts, c.records, t)) {
-        const base = try c.b.stackAlloc(16, if (lower.wide(c.ts, t)) 16 else 8);
+        const base = supplied orelse try c.b.stackAlloc(16, if (lower.wide(c.ts, t)) 16 else 8);
         homes[id] = .{ .base = base, .size = 8 };
         homes[id + 1] = .{ .base = base, .size = 8, .offset = 8 };
     } else if (records_api.nominal(c.ts, t)) {
         const info = try records_api.lookup(c.records, t);
         if (info.emptyRecord()) {
-            homes[id].base = try c.b.stackAlloc(1, info.info.alignment);
+            homes[id].base = supplied orelse try c.b.stackAlloc(1, info.info.alignment);
             return;
         }
         if (info.enumeration) |e| {
-            const base = try values.reserve(c, e.info.extent());
+            const base = supplied orelse try values.reserve(c, e.info.extent());
             homes[id] = e.wordHome(base, 0);
             if (e.words() == 2) homes[id + 1] = e.wordHome(base, 1);
             return;
         }
         const rec = try records_api.pair(c.ts, c.records, t);
-        const base = try c.b.stackAlloc(@intCast(rec.info.size), rec.info.alignment);
+        const base = supplied orelse try c.b.stackAlloc(@intCast(rec.info.size), rec.info.alignment);
         for (0..rec.fields.len) |i| homes[id + i] = try records_api.fieldHome(c, rec, base, i);
     } else if (c.ts.tag(t) == .tuple) {
         const fields = c.ts.items(c.ts.get(t).tuple.elems);
         if (fields.len != 2) return error.GapTupleHome;
         // Only the record knows the order of the fields in memory: one with a niche goes first.
         const info = (try records_api.lookup(c.records, t)).info;
-        const ptr = try c.b.stackAlloc(@intCast(info.size), info.alignment);
+        const ptr = supplied orelse try c.b.stackAlloc(@intCast(info.size), info.alignment);
         for (fields, info.offsets, homes[id..][0..2]) |field, offset, *home| home.* = try Home.init(c, field.term(), ptr, @intCast(offset));
     } else {
         const size = try width(c.ts, t, c.records);
-        homes[id] = try Home.init(c, t, try c.b.stackAlloc(size, size), 0);
+        homes[id] = try Home.init(c, t, supplied orelse try c.b.stackAlloc(size, size), 0);
     }
 }
 

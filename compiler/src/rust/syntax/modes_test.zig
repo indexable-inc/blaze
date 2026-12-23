@@ -253,3 +253,26 @@ test "rust.syntax modes follow each expansion token" {
     try s.binding(params[1], .change, false);
     try equal(1, s.item().from.len);
 }
+
+test "rust.syntax sealed qualifies only a Blaze 2027 struct or union" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    const s = try fixture.read(.blaze2027, .file,
+        \\pub(crate) sealed struct A { sealed: u32 }
+        \\sealed union U { n: i32 }
+        \\struct B(sealed, sealed::T);
+        \\fn sealed() { sealed struct Local(i32); }
+    , null);
+    const items = s.tree.list(s.tree.as(.root, .none).items);
+    try equal(t.Seal.yes, s.tree.as(.item_struct, items[0]).sealed);
+    try equal(t.Seal.yes, s.tree.as(.item_union, items[1]).sealed);
+    try equal(t.Seal.no, s.tree.as(.item_struct, items[2]).sealed);
+    _ = try fixture.read(.blaze2027, .file, "sealed enum E { V }", "");
+    _ = try fixture.read(.blaze2027, .file, "struct S { sealed x: u32 }", "Split");
+    _ = try fixture.read(.blaze2027, .file, "struct S(sealed u32);", "Split");
+    for ([_]Edition{ .rust2021, .blaze }) |ed| {
+        _ = try fixture.read(ed, .file, "sealed struct S;", "");
+        _ = try fixture.read(ed, .file, "struct sealed { sealed: u32 }", null);
+    }
+}
