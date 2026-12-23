@@ -18,6 +18,7 @@ bzip2 (decode)	crates/blaze-bzip2	blaze_bzip2::Decoder
 calling conventions and argument placement	crates/blaze-abi	blaze_abi
 cbor	crates/blaze-cbor	blaze_cbor
 cli parsing, man pages, and completions	crates/blaze-std	bstd::cli
+closure code as text	.	compiler/src/rust/mono/quote.zig
 codemod (syntax-aware rust rewrites)	crates/blaze-codemod	blaze_codemod
 control-flow analysis and basic-block layout	crates/blaze-cfg-layout	blaze_cfg_layout
 cpu LIR optimization and verified rewrites	crates/blaze-lir	blaze_lir::simplify
@@ -46,6 +47,7 @@ portable PGO profiles	crates/blaze-portable-pgo	blaze_portable_pgo
 query answer (have / absent / need)	crates/blaze-query	blaze_query::Answer
 radix sort	crates/blaze-radix	blaze_radix::Radix
 ragged rows (CSR)	crates/blaze-own	blaze_own::cap::Lists
+row queries	crates/blaze-rows	blaze_rows
 semver	crates/blaze-semver	blaze_semver::Version
 sha-1	crates/blaze-sha1	blaze_sha1
 sha-256	crates/blaze-sha256	blaze_sha256
