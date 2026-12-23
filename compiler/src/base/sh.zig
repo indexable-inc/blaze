@@ -76,7 +76,7 @@ pub const Shell = struct {
         // A name for this directory is kept, though it goes through a link.
         const named = sh.get("PWD") orelse "";
         const now = tool.stat(a, ".");
-        const stays = named.len != 0 and named[0] == '/' and if (tool.stat(a, named)) |s| now != null and s.dev == now.?.dev and s.ino == now.?.ino else false;
+        const stays = named.len != 0 and named[0] == '/' and if (tool.stat(a, named)) |s| now != null and s.same(now.?) else false;
         if (!stays) try sh.put("PWD", try directory(a), if (sh.vars.get("PWD")) |v| v.exported else false);
         return sh;
     }
@@ -777,7 +777,7 @@ pub const Shell = struct {
 
     fn runs(a: tool.A, file: S) bool {
         const s = tool.stat(a, file) orelse return false;
-        return tool.isFile(s) and s.mode & 0o111 != 0;
+        return s.kind == .file and s.mode & 0o111 != 0;
     }
 
     /// Becomes the program. Only a fork of the shell calls it, or `exec`.

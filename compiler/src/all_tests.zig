@@ -23,6 +23,7 @@ comptime {
     _ = @import("base/regex.zig");
     _ = @import("base/sed.zig");
     _ = @import("base/text.zig");
+    _ = @import("base/tool.zig");
     _ = @import("cas.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");

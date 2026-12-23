@@ -921,9 +921,7 @@ const Make = struct {
     // -- making
 
     fn time(m: *Make, name: S) ?i128 {
-        const s = tool.stat(m.a, name) orelse return null;
-        const t = s.mtime();
-        return @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
+        return (tool.stat(m.a, name) orelse return null).mtime;
     }
 
     /// Where a file is that a search path may hold.

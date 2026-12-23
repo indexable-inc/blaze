@@ -1,6 +1,7 @@
 //! What each program of the base set runs in: its words, its environment, and files by descriptor. A program is one
 //! process that ends soon, so nothing is freed but by its arena.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = std.c;
 pub const A = std.mem.Allocator;
 pub const S = []const u8;
@@ -131,26 +132,106 @@ pub fn open(a: A, file: S, flags: c.O) ?c.fd_t {
     return if (fd < 0) null else fd;
 }
 
-pub fn stat(a: A, file: S) ?c.Stat {
+/// What the system says of a file, the same on each: the `Stat` of Zig's C library is another type on every system, and none on Linux.
+pub const Status = struct {
+    kind: Kind,
+    /// Without its kind.
+    mode: c.mode_t,
+    size: u64,
+    links: u64,
+    /// These two together are the file.
+    dev: u64,
+    ino: u64,
+    /// In nanoseconds since 1970.
+    mtime: i128,
+
+    pub const Kind = enum { file, dir, link, fifo, char, block, socket, other };
+
+    pub fn same(s: Status, other: Status) bool {
+        return s.dev == other.dev and s.ino == other.ino;
+    }
+
+    /// As calls that set a time take it.
+    pub fn time(s: Status) c.timespec {
+        return .{ .sec = @intCast(@divFloor(s.mtime, std.time.ns_per_s)), .nsec = @intCast(@mod(s.mtime, std.time.ns_per_s)) };
+    }
+
+    fn of(mode: u32, s: struct { size: u64, links: u64, dev: u64, ino: u64, sec: i64, nsec: i64 }) Status {
+        const kind: Kind = switch (mode & c.S.IFMT) {
+            c.S.IFREG => .file,
+            c.S.IFDIR => .dir,
+            c.S.IFLNK => .link,
+            c.S.IFIFO => .fifo,
+            c.S.IFCHR => .char,
+            c.S.IFBLK => .block,
+            c.S.IFSOCK => .socket,
+            else => .other,
+        };
+        return .{ .kind = kind, .mode = @intCast(mode & 0o7777), .size = s.size, .links = s.links, .dev = s.dev, .ino = s.ino, .mtime = @as(i128, s.sec) * std.time.ns_per_s + s.nsec };
+    }
+};
+
+pub fn stat(a: A, file: S) ?Status {
+    return ask(c.AT.FDCWD, z(a, file), 0);
+}
+
+pub fn lstat(a: A, file: S) ?Status {
+    return ask(c.AT.FDCWD, z(a, file), c.AT.SYMLINK_NOFOLLOW);
+}
+
+/// Of an open file.
+pub fn fstat(fd: c.fd_t) ?Status {
+    if (builtin.os.tag == .linux) return ask(fd, "", c.AT.EMPTY_PATH);
     var s: c.Stat = undefined;
-    return if (c.fstatat(c.AT.FDCWD, z(a, file), &s, 0) == 0) s else null;
+    return if (c.fstat(fd, &s) == 0) apple(s) else null;
 }
 
-pub fn lstat(a: A, file: S) ?c.Stat {
+fn ask(dir: c.fd_t, file: [*:0]const u8, flags: u32) ?Status {
+    if (builtin.os.tag == .linux) {
+        var s: std.os.linux.Statx = undefined;
+        if (c.statx(dir, file, flags, .{ .TYPE = true, .MODE = true, .NLINK = true, .MTIME = true, .INO = true, .SIZE = true }, &s) != 0) return null;
+        return .of(s.mode, .{ .size = s.size, .links = s.nlink, .dev = @as(u64, s.dev_major) << 32 | s.dev_minor, .ino = s.ino, .sec = s.mtime.sec, .nsec = s.mtime.nsec });
+    }
     var s: c.Stat = undefined;
-    return if (c.fstatat(c.AT.FDCWD, z(a, file), &s, c.AT.SYMLINK_NOFOLLOW) == 0) s else null;
+    return if (c.fstatat(dir, file, &s, flags) == 0) apple(s) else null;
 }
 
-pub fn isDir(s: c.Stat) bool {
-    return s.mode & c.S.IFMT == c.S.IFDIR;
+fn apple(s: c.Stat) Status {
+    const m = s.mtime();
+    return .of(s.mode, .{ .size = @intCast(s.size), .links = s.nlink, .dev = @as(u32, @bitCast(s.dev)), .ino = s.ino, .sec = m.sec, .nsec = m.nsec });
 }
 
-pub fn isFile(s: c.Stat) bool {
-    return s.mode & c.S.IFMT == c.S.IFREG;
-}
-
-pub fn isLink(s: c.Stat) bool {
-    return s.mode & c.S.IFMT == c.S.IFLNK;
+test "base: a file has the same status by its name and when it is open" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const name = try join(a, dir, "file");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "12345", .flags = .{ .permissions = .fromMode(0o640) } });
+    try tmp.dir.symLink(t.io, "file", "link", .{});
+    // Before 1970 too, where whole seconds and the rest have to go the same way.
+    for ([_]i128{ 1_700_000_000_123_456_789, -1_500_000_000 }) |when| {
+        const wanted: Status = .{ .kind = .file, .mode = 0, .size = 0, .links = 0, .dev = 0, .ino = 0, .mtime = when };
+        if (c.utimensat(c.AT.FDCWD, z(a, name), &.{ wanted.time(), wanted.time() }, 0) != 0) return error.TimeNotSet;
+        const s = stat(a, name).?;
+        try t.expectEqual(when, s.mtime);
+        try t.expectEqual(Status.Kind.file, s.kind);
+        try t.expectEqual(5, s.size);
+        try t.expectEqual(1, s.links);
+        try t.expectEqual(0o640, s.mode);
+        const fd = open(a, name, .{}).?;
+        defer _ = c.close(fd);
+        try t.expectEqualDeep(s, fstat(fd).?);
+        try t.expectEqualDeep(s, stat(a, try join(a, dir, "link")).?);
+    }
+    try t.expectEqual(Status.Kind.link, lstat(a, try join(a, dir, "link")).?.kind);
+    try t.expectEqual(Status.Kind.dir, stat(a, dir).?.kind);
+    try t.expectEqual(null, stat(a, try join(a, dir, "none")));
+    try t.expectEqual(c.E.NOENT, errno());
 }
 
 /// Sorted, so that every machine sees one order.
