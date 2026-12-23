@@ -52,3 +52,184 @@ test "closed graph compaction preserves root and canonical metadata positions" {
         if (op == .call) try std.testing.expectEqual(0, target);
     }
 }
+
+/// Check a u32 -> u32 entry at index zero. A path can become interpretable
+/// after inlining or promotion even if lowering used memory or opaque calls.
+pub fn comparePasses(a: std.mem.Allocator, module: *ssa.Module, level: OptLevel, input: u32, expected: u32) !OptStats {
+    const check: Comparison = .{ .module = module, .input = input, .expected = expected };
+    try check.after("lowering");
+    return optimizeModuleWithOptions(a, module, .{ .level = level, .jobs = 1, .probe = .{ .comparison = &check } });
+}
+
+pub const Comparison = struct {
+    module: *const ssa.Module,
+    input: u32,
+    expected: u32,
+
+    pub fn after(self: Comparison, name: []const u8) !void {
+        std.debug.assert(self.module.functions.items.len > 0);
+        var fuel: u32 = 4096;
+        const result = self.run(0, &.{self.input}, &fuel, 0) orelse return;
+        const checksum: u32 = @truncate(result);
+        errdefer std.debug.print("checksum diverged after {s} for input {d}\n", .{ name, self.input });
+        try std.testing.expectEqual(self.expected, checksum);
+    }
+
+    // The instruction budget is shared by every call and loop iteration.
+    fn run(self: Comparison, id: u32, args: []const u64, fuel: *u32, depth: u8) ?u64 {
+        if (depth == 8 or id >= self.module.functions.items.len) return null;
+        const f = &self.module.functions.items[id];
+        var values: [512]u64 = undefined;
+        var incoming: [512]u64 = undefined;
+        if (f.insts.len > values.len or f.blocks.items.len == 0) return null;
+        var previous: u32 = ssa.NONE;
+        var current: u32 = 0;
+        while (fuel.* > 0) {
+            const block = f.blocks.items[current];
+            const start = block.inst_start;
+            const count = block.inst_end - start;
+            if (count == 0 or count > fuel.*) return null;
+            fuel.* -= count;
+            // Read all incoming edges before overwriting any loop-carried value.
+            for (start..block.inst_end) |i| {
+                if (f.insts.items(.op)[i] != .phi) continue;
+                for (f.phiArgsOf(i)) |edge| {
+                    if (edge.block != previous) continue;
+                    incoming[i] = values[edge.value];
+                    break;
+                } else return null;
+            }
+            previous = current;
+            for (start..block.inst_end) |i| {
+                const v = f.insts.get(i);
+                if (v.op == .block or v.op == .nop) continue;
+                if (v.op == .ret) return if (v.lhs == ssa.NONE) null else values[v.lhs];
+                if (v.op == .jump or v.op == .branch) {
+                    current = if (v.op == .branch and values[v.lhs] != 0) v.rhs else v.aux;
+                    break;
+                }
+                if (v.op == .call) {
+                    const ids = f.callArgsOf(i);
+                    var params: [16]u64 = undefined;
+                    if (ids.len > params.len) return null;
+                    for (ids, 0..) |arg, k| params[k] = values[arg];
+                    values[i] = self.run(v.aux, params[0..ids.len], fuel, depth + 1) orelse return null;
+                } else if (v.op == .phi) {
+                    values[i] = incoming[i];
+                } else values[i] = scalar(v, values[0..f.insts.len], args) orelse return null;
+            } else return null;
+        }
+        return null;
+    }
+
+    fn scalar(v: ssa.Inst, values: []const u64, args: []const u64) ?u64 {
+        // SSA integer arithmetic is word-sized. Lowering emits the masks.
+        return switch (v.op) {
+            .param => if (v.aux < args.len) args[v.aux] else null,
+            .const_u64 => v.constVal(),
+            .copy, .reinterpret => values[v.lhs],
+            .select => values[if (values[v.lhs] != 0) v.rhs else v.aux],
+            .add,
+            .sub,
+            .mul,
+            .umulh,
+            .smulh,
+            .adds_c,
+            .subs_b,
+            .bit_and,
+            .bit_or,
+            .bit_xor,
+            .shl,
+            .lsr,
+            .asr,
+            .cmp_eq,
+            .cmp_ne,
+            .cmp_lt,
+            .cmp_le,
+            .cmp_ult,
+            .cmp_ule,
+            .udiv,
+            .urem,
+            .sdiv,
+            => @import("opt/const_fold.zig").foldBinop(v.op, values[v.lhs], values[v.rhs]),
+            .block, .nop, .phi, .call, .jump, .branch, .ret => unreachable,
+            .str_ptr,
+            .stack_alloc,
+            .load8,
+            .load16,
+            .load32,
+            .load64,
+            .store8,
+            .store16,
+            .store32,
+            .store64,
+            .gep,
+            .syscall,
+            .memchr,
+            .sfi_load8,
+            .sfi_store8,
+            .sfi_load64,
+            .sfi_store64,
+            .fn_ptr,
+            .call_indirect,
+            .global_addr,
+            .fadd,
+            .fsub,
+            .fmul,
+            .fdiv,
+            .fcmp_eq,
+            .fcmp_ne,
+            .fcmp_lt,
+            .fcmp_le,
+            .fneg,
+            .fsqrt,
+            .u64_to_f64,
+            .i64_to_f64,
+            .f64_to_u64,
+            .f64_to_i64,
+            .extern_addr,
+            .atomic_load,
+            .atomic_store,
+            .atomic_rmw_add,
+            .atomic_rmw_sub,
+            .atomic_rmw_xchg,
+            .atomic_rmw_and,
+            .atomic_rmw_or,
+            .atomic_rmw_xor,
+            .atomic_cas,
+            .atomic_fence,
+            .float_resize,
+            .argument_area,
+            .trap,
+            .thread_addr,
+            .unwind,
+            .caught,
+            .vector,
+            .v128,
+            => null,
+        };
+    }
+};
+
+test "compare passes follows a call before inlining and observes the same sum after" {
+    const a = std.testing.allocator;
+    var module: ssa.Module = .{};
+    defer module.deinit(a);
+    for (0..2) |id| {
+        var b = try ssa.SsaBuilder.init(a, "word", &.{.u32}, .u32);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        try b.ret(if (id == 0) try b.call(1, .u32, &.{x}) else try b.binop(.add, .u32, x, try b.constTyped(.u32, 7)));
+        var f = try b.finish();
+        errdefer f.deinit(a);
+        _ = try module.addFunction(a, f);
+    }
+    const check: Comparison = .{ .module = &module, .input = 35, .expected = 42 };
+    var fuel: u32 = 1;
+    try std.testing.expect(check.run(0, &.{check.input}, &fuel, 0) == null);
+    fuel = 128;
+    try std.testing.expectEqual(@as(?u64, 42), check.run(0, &.{check.input}, &fuel, 0));
+    _ = try comparePasses(a, &module, .release, check.input, check.expected);
+    try std.testing.expectEqual(@as(?u64, 42), check.run(0, &.{check.input}, &fuel, 0));
+}
