@@ -1,0 +1,158 @@
+//! Advisory. Equal normalized bodies can have different types and invariants.
+const std = @import("std");
+const r = @import("run.zig");
+const functions = @import("jank_functions.zig");
+const fragments = @import("jank_blocks.zig");
+const near = @import("jank_near.zig");
+const F = functions.Function;
+const S = []const u8;
+
+pub const usage =
+    \\dev jank [--all] [DIR...]     Zig review leads, first 10 per kind or all. Default: compiler/src and tools/dev.
+    \\                              Bodies of 40+ tokens, names normalized. Blocks: 60+ consecutive tokens, sampled by winnowing.
+    \\                              Similar: >=70% Jaccard on >=32 distinct five-token windows with local names.
+    \\                              20+ branch points (switch counts once), max brace depth. Advisory, not equivalence.
+    \\
+;
+
+const Group = struct {
+    first: usize,
+    count: usize,
+    saved: usize,
+    fn bigger(_: void, x: Group, y: Group) bool {
+        return if (x.saved != y.saved) x.saved > y.saved else x.first < y.first;
+    }
+};
+
+fn byBody(_: void, x: F, y: F) bool {
+    if (x.tokens.len != y.tokens.len) return x.tokens.len > y.tokens.len;
+    const order = std.mem.order(u64, x.tokens, y.tokens);
+    if (order != .eq) return order == .lt;
+    return byLocation(x, y);
+}
+
+fn byLocation(x: F, y: F) bool {
+    if (std.mem.eql(u8, x.path, y.path)) return x.line < y.line;
+    return std.mem.lessThan(u8, x.path, y.path);
+}
+
+fn byBranches(_: void, x: F, y: F) bool {
+    if (x.branches != y.branches) return x.branches > y.branches;
+    if (x.depth != y.depth) return x.depth > y.depth;
+    return byLocation(x, y);
+}
+
+fn bySimilarity(_: void, x: near.Pair, y: near.Pair) bool {
+    if (x.percent != y.percent) return x.percent > y.percent;
+    if (x.left != y.left) return x.left < y.left;
+    return x.right < y.right;
+}
+
+fn groups(a: std.mem.Allocator, items: []F) ![]Group {
+    std.mem.sort(F, items, {}, byBody);
+    var list: std.ArrayList(Group) = .empty;
+    var i: usize = 0;
+    while (i < items.len and items[i].tokens.len >= 40) {
+        const start = i;
+        i += 1;
+        while (i < items.len and std.mem.eql(u64, items[start].tokens, items[i].tokens)) i += 1;
+        try list.append(a, .{ .first = start, .count = i - start, .saved = (i - start - 1) * items[start].tokens.len });
+    }
+    std.mem.sort(Group, list.items, {}, Group.bigger);
+    return list.items;
+}
+
+fn location(d: *r.Dev, f: F) !void {
+    try d.say(" {s}:{d}-{d} {s}", .{ f.path, f.line, f.end, f.name });
+}
+
+fn report(d: *r.Dev, fs: []F, limit: usize) !void {
+    const reps = try groups(d.a, fs);
+    const sequences = try d.a.alloc([]const u64, reps.len);
+    var repeated: usize = 0;
+    for (reps, 0..) |g, i| {
+        sequences[i] = fs[g.first].tokens;
+        if (g.count > 1) repeated += 1;
+    }
+    const blocks = try fragments.blocks(d.a, sequences);
+    const pairs = try near.pairs(d.a, sequences);
+    std.mem.sort(near.Pair, pairs, {}, bySimilarity);
+    try d.say("{d} functions, {d} repeated groups, {d} similar pairs, {d} shared blocks (one representative per group)\n", .{ fs.len, repeated, pairs.len, blocks.len });
+    for (reps[0..@min(limit, repeated)]) |g| {
+        try d.say("same {d} extra tokens, {d} copies", .{ g.saved, g.count });
+        for (fs[g.first..][0..@min(g.count, limit)]) |f| try location(d, f);
+        if (g.count > limit) try d.say(" +{d} more", .{g.count - limit});
+        try d.say("\n", .{});
+    }
+    for (pairs[0..@min(limit, pairs.len)]) |p| {
+        try d.say("similar {d}%", .{p.percent});
+        try location(d, fs[reps[p.left].first]);
+        try location(d, fs[reps[p.right].first]);
+        try d.say("\n", .{});
+    }
+    for (blocks[0..@min(limit, blocks.len)]) |b| {
+        try d.say("block {d} tokens", .{b.len});
+        for ([_]usize{ b.left, b.right }, [_]usize{ b.x, b.y }) |id, offset| {
+            var f = fs[reps[id].first];
+            f.line = f.lines[offset];
+            f.end = f.lines[offset + b.len - 1];
+            try location(d, f);
+        }
+        try d.say("\n", .{});
+    }
+    std.mem.sort(F, fs, {}, byBranches);
+    for (fs[0..@min(limit, fs.len)]) |f| {
+        if (f.branches < 20) break;
+        try d.say("branches {d}, depth {d}", .{ f.branches, f.depth });
+        try location(d, f);
+        try d.say("\n", .{});
+    }
+}
+
+pub fn run(d: *r.Dev, args: []const S) !r.Exit {
+    const all = args.len != 0 and std.mem.eql(u8, args[0], "--all");
+    const dirs = args[@intFromBool(all)..];
+    var paths: std.ArrayList(S) = .empty;
+    const roots: []const S = if (dirs.len > 0) dirs else &.{ "compiler/src", "tools/dev" };
+    for (roots) |root| {
+        if (std.mem.startsWith(u8, root, "-")) return error.Usage;
+        var dir = try std.Io.Dir.cwd().openDir(d.io, try d.path(&.{ d.root, root }), .{ .iterate = true });
+        defer dir.close(d.io);
+        var walk = try dir.walk(d.a);
+        while (try walk.next(d.io)) |entry| {
+            if (entry.kind == .file and std.mem.endsWith(u8, entry.path, ".zig"))
+                try paths.append(d.a, try d.path(&.{ root, entry.path }));
+        }
+    }
+    var fs: std.ArrayList(F) = .empty;
+    for (r.sorted(paths.items)) |path| {
+        const text = try std.Io.Dir.cwd().readFileAllocOptions(d.io, try d.path(&.{ d.root, path }), d.a, .unlimited, .of(u8), 0);
+        functions.extract(d.a, path, text, &fs) catch |err| {
+            try d.note("jank: {s}: {t}\n", .{ path, err });
+            return .fail;
+        };
+    }
+    try report(d, fs.items, if (all) std.math.maxInt(usize) else 10);
+    return .ok;
+}
+
+test "rank repeated bodies by extra tokens, independent of walk order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const body: [80]u64 = @splat(42);
+    const f = F{ .name = "f", .path = "a", .line = 1, .end = 9, .depth = 0, .branches = 0, .tokens = &body };
+    var other = f;
+    other.path = "b";
+    var short = f;
+    short.tokens = body[0..39];
+    var items = [_]F{ other, short, f };
+    const result = try groups(arena.allocator(), &items);
+    try std.testing.expectEqual(1, result.len);
+    try std.testing.expectEqual(80, result[0].saved);
+    try std.testing.expectEqualStrings("a", items[0].path);
+}
+
+test {
+    _ = near;
+    _ = fragments;
+}
