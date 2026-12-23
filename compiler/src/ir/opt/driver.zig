@@ -78,9 +78,10 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
         _ = try cfg.simplifyCfgWithScratch(allocator, func, slab.allocator());
         slab.reset();
     }
-    var changed = false;
+    var changed = try @import("private_layout.zig").run(allocator, func, slab.allocator());
+    slab.reset();
     if (func.blocks.items.len >= 4) {
-        changed = try @import("autovec.zig").unroll(allocator, func, slab.allocator());
+        changed = try @import("autovec.zig").unroll(allocator, func, slab.allocator()) or changed;
         slab.reset();
         const simplified = try @import("scev.zig").run(allocator, func, slab.allocator());
         slab.reset();
@@ -89,7 +90,7 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     const reduced = try @import("fast_math.zig").run(allocator, func, slab.allocator());
     total.strength_reduced += reduced;
     slab.reset();
-    if (try licm.runLicmWithScratch(allocator, func, slab.allocator()) or changed or reduced != 0) {
+    if (try licm.runLicmWithScratch(if (module) |m| m.callee_attrs else &.{}, func, slab.allocator()) or changed or reduced != 0) {
         slab.reset();
         mergeStats(&total, try optimizePass(.release, allocator, func, slab.allocator(), module, layout));
     }
@@ -411,5 +412,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         if (inlined == 0 and module.functions.items.len == before) break;
         @memset(changes[before..module.functions.items.len], true);
     }
+    // Charge stack space to the final caller, after all inlining.
+    for (module.functions.items) |*f| sroa.promoteLocal(f, module.functions.items);
     return total;
 }

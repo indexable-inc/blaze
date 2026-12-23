@@ -15,11 +15,6 @@
 //! (a second line); a probe past one slot is rare at that load. Growth rehashes from the kept
 //! hashes, reading no value.
 //!
-//! # Measured
-//!
-//! `examples/codec.bl` compares a push against `blaze_hash::HashMap` (the same FixedState hash,
-//! hashbrown's layout) and std's SipHash map, each building the codes and values too. Against
-//! blaze-hash's map: not yet measured.
 
 #![forbid(unsafe_code)]
 
