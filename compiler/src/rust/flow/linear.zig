@@ -187,11 +187,11 @@ pub const Plan = struct {
         return if (b.linear) .linear_drop else .unhandled;
     }
 
-    fn child(p: *const Plan, id: u32, step: Step) ?u32 {
+    pub fn child(p: *const Plan, id: u32, step: Step) ?u32 {
         const c = p.children.get(.{ .parent = id, .step = step }) orelse return null;
         return if (c == none) null else c;
     }
-    fn locate(p: *const Plan, place: g.Place) Target {
+    pub fn locate(p: *const Plan, place: g.Place) Target {
         var id = p.roots[@backingInt(place.local)];
         for (p.body.projection(place), 0..) |s, i| {
             if (i == 0 and s == .deref and p.receiver == place.local) continue;

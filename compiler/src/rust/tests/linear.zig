@@ -176,6 +176,9 @@ const teardowns = [_]Case{
 
 /// The digits are the order in which values ended.
 const orders = [_]struct { i32, []const u8, []const u8 }{
+    // The nearer provider has the same type, but never received the request.
+    .{ 7, "fn make(h: &mut Heap) -> Buf { Buf(7) }", "let mut outer = Heap(0); let mut inner = Heap(0); with alloc = &mut inner { let x = make(&mut outer); } outer.0 + inner.0 * 10" },
+    .{ 5, "fn make() -> Buf using h: &mut Heap { Buf(5) }", "let mut outer = Heap(0); let mut inner = Heap(0); with alloc = &mut outer { let x = make(); } outer.0 + inner.0 * 10" },
     // Fields in declaration order, each at most once.
     .{ 123, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); { let _c = Buf(3); let _t = Two { a: Buf(1), b: Buf(2) }; } h.0" },
     .{ 21, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); { let t = Two { a: Buf(1), b: Buf(2) }; free(t.b, &mut h); } h.0" },
@@ -279,7 +282,7 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
         const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);
         try std.testing.expectEqual(case[0], main());
     }
-    try audit.expect(.{ .drop_with = 11 });
+    try audit.expect(.{ .drop_with = 13 });
 }
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);
@@ -304,6 +307,7 @@ test "rust.ext_effects drop_with transfers glue on return, residual and unwind" 
     for ([_]struct { []const u8, i32 }{
         .{ fixture ++ start ++ "}", 123 },
         .{ fixture ++ start ++ "raise()}", 1000123 },
+        .{ fixture ++ "} } fn make(h:&mut H,p:*mut i32)->Value{Value(Field(p))} fn run(p:*mut i32){let mut other=0; let mut first=H(p); let mut second=H(&raw mut other); let v=make(&mut first,p); raise()}", 1000123 },
         .{ fixture ++ "raise()" ++ start ++ "}", 1000123 },
         .{ fixture ++ "} } fn work(p:*mut i32,x:i32)->i32{let mut h=H(p); let v=Value(Field(p)); let y=x?; log(p,4); y} fn run(p:*mut i32){work(p,0);}", 123 },
     }) |case| {
@@ -379,6 +383,7 @@ test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind con
         \\fn call() {}
     ;
     try run(&.{
+        .{ null, setup, "let h = Heap(0); with alloc = h { let t = open(); call(); } 0" },
         .{ null, setup, "let rollback = &Heap(0); let alloc = *rollback; let t = open(); call(); t.end(alloc); 0" },
         // Two names for one value leave nothing to choose, unless one of them can change.
         .{ null, setup, "let rollback = Heap(0); let alloc = rollback; let t = open(); call(); t.end(alloc); 0" },
@@ -387,4 +392,94 @@ test "rust.ext_effects a borrowed rollback handle leaves one by-value unwind con
         .{ "linear_context", setup, "let first = Heap(0); let scratch = Heap(1); let alloc = scratch; let t = open(); call(); t.end(alloc); 0" },
     }, false);
     try audit.expect(.{ .drop_with = 3 });
+    try audit.expect(.{ .drop_with = 2 });
+}
+
+test "rust.ext_effects the maker selects the end provider across moves and joins" {
+    const make = contexts ++ "fn make(h: &mut Heap) -> Buf { Buf(h.0) } fn relay(h: &mut Heap) -> Buf { make(h) } fn tick() {} ";
+    try run(&.{
+        .{ null, make ++ "fn f(a: &Heap) { let b = &*a; let c = b; let v = Slot(1); }", "0" },
+        .{ "wrong_provider", make ++ "fn wrapped(a: &mut Heap) -> Option<Buf> { Some(make(a)) }", "let mut a = Heap(1); let mut b = Heap(2); if let Some(v) = wrapped(&mut a) { v.end(&mut b); } 0" },
+        .{ "provider_signature", make ++ "fn choose(a: &mut Heap, b: &mut Heap) -> Buf { make(a) }", "0" },
+        .{ null, make, "let mut h = Heap(1); let mut a = h; let v = Buf(2); 0" },
+        .{ null, make ++ "struct Boxed(Buf);", "let mut a = Heap(1); let mut b = Heap(2); let x = relay(&mut a); let y = Boxed(x); tick(); 0" },
+        .{ null, make, "let mut a = Heap(1); let mut b = Heap(2); loop { let x = make(&mut a); tick(); if b.0 == 2 { break; } } 0" },
+        .{ "wrong_provider", make ++ "struct PairOfHeaps(Heap, Heap);", "let mut p = PairOfHeaps(Heap(1), Heap(2)); let a = &mut p.0; let b = &mut p.1; let x = make(a); x.end(b); 0" },
+        .{ "wrong_provider", make, "let mut a = Heap(1); let mut b = Heap(2); let x = make(&mut a); x.end(&mut b); 0" },
+        .{ "provider_gone", make, "let mut b = Heap(2); let x = { let mut a = Heap(1); make(&mut a) }; 0" },
+        .{ "linear_context", make ++ "fn f(a: &mut Heap, b: &mut Heap, c: bool) { let x = if c { make(a) } else { make(b) }; }", "0" },
+    }, false);
+    try audit.expect(.{ .drop_with = 4 });
+}
+
+test "rust.ext_effects a written lifetime chooses a provider before erasure" {
+    const setup = contexts ++
+        \\#[blaze::linear] struct Lease<'a>(&'a i32);
+        \\impl<'a> With<&Heap> for Lease<'a> { fn end(self, h: &Heap) { let Lease(_) = self; } }
+        \\fn lease<'a>(a: &'a Heap, b: &Heap) -> Lease<'a> { Lease(&a.0) }
+        \\
+    ;
+    try run(&.{
+        .{ null, setup ++ "fn f<'a>(v: Lease<'a>, a: &'a Heap, b: &Heap) {}", "0" },
+        .{ "wrong_provider", setup, "let a = Heap(0); let b = Heap(0); let v = lease(&a, &b); v.end(&b); 0" },
+    }, false);
+    try audit.expect(.{ .drop_with = 1 });
+}
+
+test "rust.ext_effects nested slots return once to their own heaps on every exit" {
+    const unwind = @import("unwinding.zig");
+    // Each heap has one slot. Log its number on allocation and again on free.
+    // A wrong heap or a duplicate release writes 9 instead.
+    const fixture =
+        \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx:C); }
+        \\struct Heap(*mut i32,i32,bool);
+        \\#[blaze::linear] struct Slot(i32,bool);
+        \\struct Inner(Slot);
+        \\struct Outer(Inner,Slot);
+        \\fn alloc(h:&mut Heap,bomb:bool)->Slot {
+        \\    log(h.0,if h.2 {9} else {h.1}); h.2=true; Slot(h.1,bomb)
+        \\}
+        \\impl With<&mut Heap> for Slot {
+        \\    fn end(self,h:&mut Heap) {
+        \\        let Slot(id,bomb)=self;
+        \\        log(h.0,if h.2 && h.1==id {id} else {9}); h.2=false;
+        \\        if bomb {raise()}
+        \\    }
+        \\}
+        \\enum Route { #[lang="Continue"] Value(i32), #[lang="Break"] Stop(i32) }
+        \\#[lang="branch"] fn split(x:i32)->Route { if x==0 { Route::Stop(x) } else { Route::Value(x) } }
+        \\#[lang="from_residual"] fn failure(x:i32)->i32 { x }
+        \\fn step(at:i32,n:i32){if at==n {raise()}}
+        \\fn work(p:*mut i32,take:bool,at:i32,x:i32)->i32 {
+        \\    let mut a=Heap(p,1,false); let mut b=Heap(p,2,false);
+        \\    loop {
+        \\        step(at,1);
+        \\        let first=Inner(alloc(&mut a,at==6));
+        \\        step(at,2);
+        \\        let pair=Outer(first,alloc(&mut b,at==7));
+        \\        step(at,3);
+        \\        let y=x?;
+        \\        step(at,4);
+        \\        if take { let moved=pair.0; }
+        \\        step(at,5);
+        \\        break;
+        \\    }
+        \\    1
+        \\}
+    ;
+    for ([_]bool{ false, true }) |take| {
+        for (0..8) |at| {
+            for (0..2) |x| {
+                var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+                defer arena.deinit();
+                const a = arena.allocator();
+                const program = try std.fmt.allocPrint(a, "{s}fn run(p:*mut i32){{work(p,{},{d},{d});}}", .{ fixture, take, at, x });
+                const digits: i32 = if (at == 1) 0 else if (at == 2) 11 else 1212;
+                const caught = at != 0 and (at <= 3 or x != 0 or at >= 6);
+                errdefer std.debug.print("take={} at={d} x={d}\n", .{ take, at, x });
+                try unwind.run(a, program, digits + @as(i32, if (caught) 1000000 else 0), false);
+                if (!unwind.no_runtime) try audit.expect(.{ .drop_with = 1 });
+            }
+        }
+    }
 }

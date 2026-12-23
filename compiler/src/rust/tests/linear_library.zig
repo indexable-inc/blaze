@@ -110,6 +110,7 @@ test "rust.ext_effects releasing a buffer also requires ending its marked reques
 }
 
 test "rust.ext_effects an alias of the allocator leaves one teardown context" {
+test "rust.ext_effects allocator aliases share one teardown context" {
     const context =
         \\#[blaze::drop_with] trait With<C> { #[blaze::consumes] fn end(self, cx: C); }
         \\struct Heap(i32);
