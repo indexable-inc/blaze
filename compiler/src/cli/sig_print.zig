@@ -268,7 +268,7 @@ const Printer = struct {
             try p.term(args[i].term());
             if (param.sort == .const_) {
                 try p.w.writeAll(": ");
-                try p.term(try p.q.typeOf(param.def));
+                try p.term(param.const_ty orelse try p.q.typeOf(param.def));
             }
             if (param.default) |arg| {
                 try p.w.writeAll(" = ");
@@ -306,6 +306,11 @@ const Printer = struct {
             try p.w.writeAll(sep.*);
             sep.* = ", ";
             try p.term(pred);
+            if (try p.q.predicateOrigin(d, pred)) |origin| {
+                try p.w.writeAll(" /* implied by ");
+                try show.path(p.w, p.q, origin);
+                try p.w.writeAll(" */");
+            }
         }
     }
 

@@ -224,6 +224,30 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
     });
 }
 
+test "rust.sig names anonymous type and const arguments and identifies the declared bound" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='demo'\nversion='1.0.0'\nedition='blaze-2027'\n" });
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
+        \\#[lang="sized"] trait Sized {}
+        \\trait Mark {}
+        \\struct Batch<T: Mark, const N: usize>([T; N]);
+        \\fn inspect(x: &Batch<_, _>) {}
+    });
+    var out: W.Allocating = .init(a);
+    var err: W.Allocating = .init(a);
+    errdefer std.debug.print("{s}{s}", .{ out.written(), err.written() });
+    try t.expectEqual(0, try execute(a, t.io, .{ .dir = root, .path = "inspect" }, &out.writer, &err.writer));
+    for ([_]S{ "__Arg0, const __Arg1: usize", "Batch<__Arg0, __Arg1>", "__Arg0: Mark /* implied by demo::Batch */" }) |part|
+        try t.expect(std.mem.find(u8, out.written(), part) != null);
+}
+
 test "rust.sig selects a workspace binary alongside its library and reads a standalone file" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
