@@ -211,7 +211,7 @@ pub const Program = struct {
 };
 
 /// What stands in the three files of a program, and how many functions are edited, or null for one that is read again.
-const Step = struct { lib: S, part: S, main: S = "fn main() {}", edited: ?usize };
+const Step = struct { lib: S, part: S, main: S = "fn main() {}", edited: ?usize, faults: ?bool = null };
 /// Each step says the same as a check from nothing.
 fn compareSteps(steps: []const Step) !void {
     const t = std.testing;
@@ -230,6 +230,7 @@ fn compareSteps(steps: []const Step) !void {
         errdefer std.debug.print("step {d}: {?t}, {?d}\n{s}\n", .{ n, kept_.refused, kept_.edited, kept_.text });
         try t.expect(kept_.refused == null);
         try t.expectEqual(step.edited, kept_.edited);
+        if (step.faults) |yes| try t.expectEqual(yes, whole.faults);
         // The rest is not asked again.
         if (step.edited) |k| try t.expect(kept_.bodies <= k + 4);
         try t.expectEqualStrings(whole.text, kept_.text);
@@ -314,7 +315,7 @@ const Rig = struct {
         };
         // Each can wait for an answer of another.
         try t.expectEqual(rig.lanes, db.memo.waiting.items.len);
-        const at: ?verdicts.At = if (keeping) .{ .home = rig.root, .base = place.key } else null;
+        const at: ?verdicts.At = if (keeping) .{ .home = rig.root, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null;
         const report = try verdicts.judge(mem, t.allocator, t.io, db, try p.crates(mem), &p.plan, p.keys, at, if (keeping) &program.own else null, .{ .pool = rig.pool }, .flow, null);
         var out: std.Io.Writer.Allocating = .init(a);
         try @import("report.zig").write(mem, &out.writer, rig.root, "app", report);
@@ -472,6 +473,28 @@ test "rust.reuse a check of new functions in the image of a program says the sam
         .{ .lib = lib, .part = off ++ "fn more()->i32 {own!()} #[cfg(no)] mod tests {}", .edited = 1 },
         .{ .lib = lib, .part = "fn more()->i32 {own!()} " ++ off ++ "#[cfg(no)] mod tests {}", .edited = 1 },
         .{ .lib = lib, .part = "#[cfg(no)] mod off {} use super::*; pub fn inner()->i32 {last()} fn more()->i32 {own!()} macro_rules! own { ()=>{5} } macro_rules! none { ()=>{} } fn again()->i32 {own!()} none!{} #[cfg(no)] mod tests {}", .edited = 2 },
+    });
+}
+
+test "rust.reuse a constant that reads its own line is evaluated again when that line moves" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head = "#![feature(lang_items,intrinsics)] mod part; #[lang=\"panic_location\"] pub struct Location<'a> {filename:&'a str,pub line:u32,col:u32} #[rustc_intrinsic] pub const fn caller_location()->&'static Location<'static>;\n";
+    // Line 2 of the first, and what needs it to be that.
+    const line = "pub const LINE:usize=caller_location().line as usize;";
+    const own = head ++ line ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}";
+    const other = "use app::LINE; const HERE:[i32;LINE]=[1,2]; fn main() {}";
+    try compareSteps(&.{
+        .{ .lib = own, .part = "", .edited = null, .faults = false },
+        .{ .lib = own, .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ "// said\n" ++ line ++ " pub const OWN:[i32;LINE]=[1,2]; pub fn f()->i32 {1}", .part = "", .edited = null, .faults = true },
+        .{ .lib = own, .part = "", .edited = null, .faults = false },
+        .{ .lib = "// said\n" ++ own, .part = "", .edited = null, .faults = true },
+        // Only the crate above is wrong then.
+        .{ .lib = head ++ line, .part = "", .main = other, .edited = null, .faults = false },
+        .{ .lib = head ++ "\n" ++ line, .part = "", .main = other, .edited = null, .faults = true },
+        .{ .lib = head ++ line ++ " // said", .part = "", .main = other, .edited = null, .faults = false },
+        .{ .lib = head ++ line ++ " // said\n\n", .part = "pub fn g()->i32 {1}", .main = other, .edited = null, .faults = false },
+        .{ .lib = head ++ "\n" ++ line ++ " // said\n\n", .part = "pub fn g()->i32 {2}", .main = other, .edited = null, .faults = true },
     });
 }
 

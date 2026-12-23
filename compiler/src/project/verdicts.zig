@@ -67,6 +67,10 @@ pub const At = struct {
     home: []const u8,
     base: Key,
     contents: []const ?Key = &.{},
+
+    fn published(at: At, unit: usize) bool {
+        return unit < at.contents.len and at.contents[unit] != null;
+    }
 };
 
 /// Between a check and the image of its crates.
@@ -86,18 +90,31 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
     defer stored.close();
     const all = try keys(a, plan, plan_keys, place, team);
     const asked = try a.dupe(check.Root, roots);
-    const mine = try a.alloc(Key, roots.len);
+    const units = try a.alloc(usize, roots.len);
     var n: usize = 0;
-    for (plan.built, all) |crate, key| if (crate != null) {
-        mine[n] = checkedKey(key);
-        asked[n].known = try stored.has(mine[n]);
+    for (plan.built, 0..) |crate, i| if (crate != null) {
+        units[n] = i;
         n += 1;
     };
+    var texts: ?[]const Key = null;
+    for (asked, units) |*root, i| {
+        root.known = try stored.has(checkedKey(all[i])) or (try stored.has(placedKey(all[i])) and known: {
+            if (texts == null) texts = try exact(a, plan, all, place);
+            break :known try stored.has(checkedKey(texts.?[i]));
+        });
+    }
     var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, for (asked) |root| {
         if (!root.known) break true;
     } else false);
     const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth, pause);
-    for (mine, asked, found.clean) |key, root, clean| if (clean and !root.known) try stored.put(key);
+    const by_place = try placed(a, plan, place);
+    for (units, asked, found.clean) |i, root, clean| if (clean and !root.known) {
+        if (by_place[i]) {
+            if (texts == null) texts = try exact(a, plan, all, place);
+            try stored.put(placedKey(all[i]));
+        }
+        try stored.put(checkedKey(if (by_place[i]) texts.?[i] else all[i]));
+    };
     try bodies.keep(io);
     if (own) |o| o.past = bodies.past;
     return found;
@@ -145,6 +162,54 @@ const Bodies = struct {
         try publication.write(io, Io.Dir.cwd(), b.path, &.{past.left orelse return}, .{ .kind = .private, .make_path = true });
     }
 };
+
+/// By unit, whether an answer about it can follow from where a token stands, which `keys` do not say: somebody asked for
+/// a line of its text, or of one below it. The text of a published package never changes, so its lines do not either.
+fn placed(a: A, plan: *const session.Plan, at: At) ![]const bool {
+    const out = try a.alloc(bool, plan.units.len);
+    for (plan.units, plan.built, out, 0..) |unit, built, *yes, i| {
+        yes.* = for (unit.dependencies) |dep| {
+            if (out[dep.unit]) break true;
+        } else false;
+        if (at.published(i)) continue;
+        var texts = (built orelse continue).texts.valueIterator();
+        while (texts.next()) |x| if (x.placed) |asked| if (asked.load(.monotonic)) {
+            yes.* = true;
+        };
+    }
+    return out;
+}
+
+/// `all` with the texts of what is not published, so with every line and column.
+fn exact(a: A, plan: *const session.Plan, all: []const Key, at: At) ![]const Key {
+    const out = try a.alloc(Key, plan.units.len);
+    for (plan.units, plan.built, all, out, 0..) |unit, built, *key, *to, i| {
+        var h = Blake3.init(.{});
+        h.update("crate with its text 1");
+        h.update(key);
+        if (built) |c| if (!at.published(i)) for (c.sources(), 0..) |_, buffer| {
+            const x = c.texts.getPtr(@fromBackingInt(@intCast(buffer))) orelse continue;
+            for ([_][]const u8{ x.file, x.bytes orelse return error.CrateFromImage }) |bytes| {
+                h.update(std.mem.asBytes(&@as(u64, bytes.len)));
+                h.update(bytes);
+            }
+        };
+        for (unit.dependencies) |dep| h.update(&out[dep.unit]);
+        h.final(to);
+    }
+    return out;
+}
+
+/// Says that the verdict on this crate is under the key of `exact`.
+fn placedKey(key: Key) Key {
+    var h = Blake3.init(.{});
+    h.update("checked by place 1");
+    h.update(&sources.verdicts);
+    h.update(&key);
+    var out: Key = undefined;
+    h.final(&out);
+    return out;
+}
 
 /// `keys` name what is checked, and this who checked it: that is more than what the library is made with.
 pub fn checkedKey(key: Key) Key {
