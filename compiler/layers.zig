@@ -8,6 +8,8 @@ const S = []const u8;
 const order = [_]S{
     // The system, threads and hashes.
     "fast",        "accel",         "store",
+    // The programs of build scripts.
+    "base",
     // From SSA to machine code.
     "ir",          "codegen",
     // From source to SSA.

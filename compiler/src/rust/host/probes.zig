@@ -8,6 +8,7 @@
 //! same answer. So the compiler is no input of the script, but its answers are.
 const std = @import("std");
 const cache = @import("cache.zig");
+const apple_sdk = @import("apple_sdk.zig");
 const Io = std.Io;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -90,6 +91,11 @@ pub const Records = struct {
         return given;
     }
 
+    /// For a person who wants to know which SDK stands behind a record.
+    pub fn named(r: Records, a: A, asked: Asked, version: S, build: S) !void {
+        try r.write(try std.mem.concat(a, u8, &.{ "apple-sdk-", std.fmt.bytesToHex(asked.answer, .lower)[0..16] }), try std.fmt.allocPrint(a, "{s} {s}\n", .{ version, build }));
+    }
+
     /// Whether the questions would be answered now as they were.
     pub fn same(r: Records, a: A, list: []const Asked) !bool {
         for (list) |old| if (!std.mem.eql(u8, &try r.current(a, old.question), &old.answer)) return false;
@@ -98,6 +104,7 @@ pub const Records = struct {
 
     /// What a stored question is answered now.
     fn current(r: Records, a: A, question: Digest) !Digest {
+        if (std.mem.eql(u8, &question, &apple_sdk.question)) return apple_sdk.asked(try apple_sdk.installed(a, r.io)).answer;
         const name = std.fmt.bytesToHex(question, .lower);
         if (r.stored(a, &name)) |given| return given.digest() else |err| if (err != error.FileNotFound) return err;
         const text = try r.dir.readFileAlloc(r.io, try std.mem.concat(a, u8, &.{ &name, ".json" }), a, .limited(32 << 20));
@@ -158,4 +165,7 @@ test "rust.host a probe is compiled once for every crate, and again by another c
     fake.accepts = false;
     try t.expect(!try records.same(a, &asked));
     try t.expectEqual(3, fake.calls);
+    // An SDK that this machine does not have made the output.
+    try t.expect(!try records.same(a, &.{.{ .question = apple_sdk.question, .answer = @splat(7) }}));
+    try t.expect(try records.same(a, &.{apple_sdk.asked(try apple_sdk.installed(a, t.io))}));
 }

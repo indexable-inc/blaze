@@ -538,6 +538,8 @@ pub const Cache = struct {
             return old.err.raise();
         } else |err| if (err != error.FileNotFound) return err;
         return self.decided(a, units, index, image, env, metadata) catch |err| {
+            // Another SDK can let it pass, and the name of this record holds none.
+            if (host.apple_sdk.among(self.runner.asked)) return err;
             if (Final.of(err)) |final| {
                 var file = try dir.?.createFileAtomic(self.runner.io, name, .{ .replace = true });
                 defer file.deinit(self.runner.io);

@@ -16,6 +16,13 @@ comptime {
     _ = @import("backend_tests/sandbox.zig");
     _ = @import("backend_tests/specialization.zig");
     _ = @import("backend_tests/targets.zig");
+    _ = @import("base/awk.zig");
+    _ = @import("base/files.zig");
+    _ = @import("base/glob.zig");
+    _ = @import("base/programs.zig");
+    _ = @import("base/regex.zig");
+    _ = @import("base/sed.zig");
+    _ = @import("base/text.zig");
     _ = @import("cas.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/env_cmd.zig");
@@ -166,9 +173,11 @@ comptime {
     _ = @import("rust/flow/states.zig");
     _ = @import("rust/flow/teardown.zig");
     _ = @import("rust/flow/validate.zig");
+    _ = @import("rust/host/apple_sdk.zig");
     _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
     _ = @import("rust/host/cache.zig");
+    _ = @import("rust/host/causes.zig");
     _ = @import("rust/host/diagnostics.zig");
     _ = @import("rust/host/directives.zig");
     _ = @import("rust/host/environment.zig");

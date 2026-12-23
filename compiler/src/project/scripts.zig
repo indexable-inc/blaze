@@ -560,7 +560,7 @@ pub const Live = struct {
     }
 
     fn refuse(l: *Live, index: usize, id: [32]u8, name: S, err: anyerror, detail: S) !void {
-        const r: Refusal = .{ .id = try std.fmt.allocPrint(l.keep, "{x}", .{&id}), .script = name, .err = @errorName(err), .detail = try gist(l.keep, detail) };
+        const r: Refusal = .{ .id = try std.fmt.allocPrint(l.keep, "{x}", .{&id}), .script = name, .err = @errorName(err), .detail = try host.causes.gist(l.keep, detail) };
         try l.refusals.put(l.keep, id, r);
         // For readers, who do not run anything.
         try l.meet(index, id, r);
@@ -573,17 +573,6 @@ pub const Live = struct {
         defer file.deinit(l.io);
         try file.file.writeStreamingAll(l.io, try std.json.Stringify.valueAlloc(l.a, r, .{}));
         try file.replace(l.io);
-    }
-
-    /// The end of what a script said, where its reason is.
-    fn gist(a: A, said: S) !S {
-        var kept: [3]S = @splat("");
-        var lines = std.mem.tokenizeAny(u8, said, "\r\n");
-        while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "note: run with ")) continue;
-            kept = .{ kept[1], kept[2], line[0..@min(line.len, 400)] };
-        }
-        return std.mem.trim(u8, try std.mem.join(a, " | ", &kept), " |");
     }
 
     pub fn refused(l: *Live, index: usize, err: anyerror) !void {

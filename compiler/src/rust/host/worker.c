@@ -9,6 +9,8 @@
 
 extern char **environ;
 extern int sandbox_init_with_parameters(const char *, unsigned long long, const char **, char **);
+extern int sandbox_check(pid_t, const char *, int, ...);
+extern const int SANDBOX_CHECK_NO_REPORT;
 
 // The system limits the processes of a user, not of a guest, and other work of this user starts some too. So the
 // limit leaves room for that work, and the supervisor counts the guest's own. A guest whose probe could not start
@@ -17,6 +19,8 @@ enum { ROOM = 256, NEAR = 64, OWN = 16 };
 
 // What the person's own programs keep.
 #define SPARE (4ull << 30)
+
+enum { RUN_NAME = 64 };
 
 // The driver gives them as "CPU,FILE,WALL,ALL,MEMORY", because this file is in the key of every answer and a run
 // that ended well ends the same under any other limit. FILES is here, because a guest that cannot open one more
@@ -29,11 +33,8 @@ static int bounded(const char *text, struct bounds *b) {
     return sscanf(text, "%llu,%llu,%llu,%llu,%llu%n", &b->cpu, &b->file, &b->wall, &b->all, &b->memory, &end) == 5 && !text[end];
 }
 
-// Without a buffer the system only estimates the space needed.
-static int processes(uint32_t kind, uint32_t id) {
-    static pid_t pids[32768];
-    return proc_listpids(kind, id, pids, sizeof(pids)) / (int)sizeof(pid_t);
-}
+static pid_t pids[32768];
+static int processes(void) { return proc_listpids(PROC_UID_ONLY, getuid(), pids, sizeof(pids)) / (int)sizeof(pid_t); }
 
 static int limit(int kind, rlim_t value) {
     struct rlimit bounds = {value, value};
@@ -82,8 +83,9 @@ static int guest(int argc, char **argv, const struct bounds *b) {
     }
     // Never NULL: the profile names every parameter's path only where it is granted.
     const char *none = argv[1];
-    enum { FIXED = 16 };
-    char ask[4096];
+    enum { FIXED = 18 };
+    char ask[4096], run[RUN_NAME];
+    if (!getenv("RUN") || snprintf(run, sizeof(run), "%s", getenv("RUN")) >= (int)sizeof(run) || unsetenv("RUN")) return 65;
     if (snprintf(ask, sizeof(ask), "%s/ask", private ? private : none) >= (int)sizeof(ask)) return 64;
     // Every root is an argument, so no fixed number bounds them. The guest is replaced before it could free this.
     enum { ROOT = 64, RULES = 4096 };
@@ -92,13 +94,15 @@ static int guest(int argc, char **argv, const struct bounds *b) {
     char (*names)[16] = calloc(argc, sizeof(*names)), *profile = malloc(room);
     if (!params || !names || !profile) return 65;
     const char *fixed[FIXED] = {"IMAGE", argv[1], "SOURCE", argv[2], "OUT", argv[3], "LIBRARY", library,
-        "SHIMS", shims ? shims : none, "PRIVATE", private ? private : none, "CACHE", store ? store : none, "ASK", ask};
+        "SHIMS", shims ? shims : none, "PRIVATE", private ? private : none, "CACHE", store ? store : none, "ASK", ask, "RUN", run};
     memcpy(params, fixed, sizeof(fixed));
     strcpy(profile,
         "(version 1)(deny default)"
         "(allow file-read* (subpath (param \"SOURCE\")) (subpath (param \"OUT\")) (literal (param \"IMAGE\")))"
         "(allow file-map-executable (literal (param \"IMAGE\")))"
-        "(allow file-write* (subpath (param \"OUT\")))");
+        "(allow file-write* (subpath (param \"OUT\")))"
+        // Nothing has this name. It marks the processes of this run: see `ours`.
+        "(allow mach-lookup (global-name (param \"RUN\")))");
     // Both programs start confined: exec keeps the profile, and a fork cannot
     // reach any other executable. The loader needs its own files and nothing else.
     if (program) strcat(profile,
@@ -110,6 +114,10 @@ static int guest(int argc, char **argv, const struct bounds *b) {
     if (shims || tool) strcat(profile, "(allow process-fork)");
     if (shims) strcat(profile,
         "(allow process-exec file-read* file-map-executable (subpath (param \"SHIMS\")))"
+        // What the script compiled there. The system resolves the path before it asks, and the program keeps this
+        // profile. A program with the rights of another user is none of the script's.
+        "(allow process-exec (subpath (param \"OUT\")))"
+        "(deny process-exec (require-all (subpath (param \"OUT\")) (require-any (file-mode #o4000) (file-mode #o2000))))"
         "(allow file-read* (subpath (param \"PRIVATE\")))"
         "(allow file-write* (require-all (subpath (param \"ASK\")) (vnode-type REGULAR-FILE)))");
     // Zig looks its own path up, which reads the attributes of every parent.
@@ -171,21 +179,75 @@ static int guest(int argc, char **argv, const struct bounds *b) {
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/event.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <mach/mach_time.h>
 
-static uint64_t resident(pid_t group) {
-    static pid_t pids[4096];
-    int count = proc_listpids(PROC_PGRP_ONLY, group, pids, sizeof(pids)) / (int)sizeof(pid_t);
-    uint64_t sum = 0;
-    struct proc_taskinfo info;
-    for (int i = 0; i < count; i++)
-        if (proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &info, sizeof(info)) == sizeof(info)) sum += info.pti_resident_size;
-    return sum;
+// A process can leave its group and its parent, but never its profile, and that has the name of the run. A process
+// without a profile may look up every name, so the second question tells it apart. -1: it is ending.
+static int ours(pid_t pid, const char *run) {
+    enum { GLOBAL_NAME = 2 };
+    int named = sandbox_check(pid, "mach-lookup", GLOBAL_NAME | SANDBOX_CHECK_NO_REPORT, run);
+    if (named) return named < 0 ? -1 : 0;
+    int all = sandbox_check(pid, "mach-lookup", GLOBAL_NAME | SANDBOX_CHECK_NO_REPORT, "blaze.run.none");
+    return all < 0 ? -1 : all;
+}
+
+enum { PIDS = 100000 };
+// By process id: the round that saw it last, whether it is ours, and the processor time it had.
+static struct { uint32_t round; int ours; uint64_t cpu; } known[PIDS];
+static uint32_t round_;
+struct sum { int user, own; uint64_t memory, cpu; };
+
+// `cpu` grows over the rounds, so it holds what has ended. A process keeps its answer while it lives.
+static int count(pid_t root, const char *run, struct sum *sum) {
+    sum->user = processes();
+    sum->own = 0;
+    sum->memory = 0;
+    if (sum->user <= 0) return 71;
+    round_++;
+    for (int i = 0; i < sum->user; i++) {
+        const pid_t pid = pids[i];
+        if (pid <= 0 || pid >= PIDS) continue;
+        if (known[pid].round != round_ - 1 || known[pid].ours < 0) {
+            known[pid].ours = !run ? 0 : pid == root ? 1 : ours(pid, run);
+            known[pid].cpu = 0;
+        }
+        known[pid].round = round_;
+        if (known[pid].ours <= 0) continue;
+        struct proc_taskinfo info;
+        if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof(info)) != sizeof(info)) {
+            if (errno != ESRCH) return 71;
+            continue;
+        }
+        sum->own++;
+        sum->memory += info.pti_resident_size;
+        const uint64_t cpu = info.pti_total_user + info.pti_total_system;
+        if (cpu > known[pid].cpu) sum->cpu += cpu - known[pid].cpu;
+        known[pid].cpu = cpu;
+    }
+    return 0;
+}
+
+// Asks again before each signal, so an id that the system gave to another process is safe. One that forks while
+// we look is seen in the next round, so only two empty ones end this.
+static int clear(const char *run) {
+    for (int empty = 0, rounds = 0; empty < 2; rounds++) {
+        if (rounds == 2000) return 71;
+        int alive = 0;
+        for (int i = 0, n = processes(); i < n; i++) if (pids[i] > 0 && ours(pids[i], run) == 1) {
+            alive = 1;
+            kill(pids[i], SIGKILL);
+        }
+        empty = alive ? 0 : empty + 1;
+        if (alive) usleep(1000);
+    }
+    return 0;
 }
 
 // Of this Mac, as the system counts it before it stops programs. All of it if the system does not say.
@@ -211,7 +273,7 @@ static volatile sig_atomic_t stopped;
 static void stop(int signal) { (void)signal; stopped = 1; }
 
 // Never rely on timers or descriptors controlled by the guest.
-static int supervise(pid_t pid, int most, int tool, const struct bounds *b, const char *ask, int *gone) {
+static int supervise(pid_t pid, int most, int tool, const struct bounds *b, const char *ask, const char *run, int *gone) {
     int queue = kqueue();
     if (queue < 0) return 71;
     struct kevent ev;
@@ -220,10 +282,16 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
     const uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     uint64_t before = start, waited = 0;
     int crowded = 0;
+    struct sum sum = {0};
+    mach_timebase_info_data_t base;
+    if (mach_timebase_info(&base)) return 71;
     for (;;) {
-        int status;
-        if (processes(PROC_UID_ONLY, getuid()) + NEAR >= most) crowded = 1;
-        if (processes(PROC_PGRP_ONLY, pid) > OWN) return 76;
+        int status, failed = count(pid, run, &sum);
+        if (failed) return failed;
+        if (sum.user + NEAR >= most) crowded = 1;
+        if (sum.own > OWN) return 76;
+        if (sum.memory > b->memory) return 74;
+        if (sum.cpu / base.denom * base.numer / 1000000000 >= b->cpu) return 78;
         int result = waitpid(pid, &status, WNOHANG);
         *gone = result == pid;
         if (result == pid && crowded) return 75;
@@ -241,12 +309,6 @@ static int supervise(pid_t pid, int most, int tool, const struct bounds *b, cons
         if (ask && asking(ask)) waited += now - before;
         before = now;
         if (now - start - waited > b->wall || now - start > b->all) return 73;
-        struct proc_taskinfo info;
-        if (tool) {
-            if (resident(pid) > b->memory) return 74;
-        } else if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof(info)) == sizeof(info)) {
-            if (info.pti_resident_size > b->memory) return 74;
-        } else if (errno != ESRCH) return 71;
         struct timespec tick = {0, 2000000};
         if (kevent(queue, NULL, 0, &ev, 1, &tick) < 0 && errno != EINTR) return 71;
     }
@@ -272,14 +334,19 @@ int main(int argc, char **argv) {
         posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP)) return 71;
     posix_spawn_file_actions_t files;
     if (posix_spawn_file_actions_init(&files) ||
+        // Zig cannot become clang with this descriptor closed, and the first file that a guest opens would take it.
+        posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0) ||
         posix_spawn_file_actions_addinherit_np(&files, STDOUT_FILENO) ||
         posix_spawn_file_actions_addinherit_np(&files, STDERR_FILENO)) return 71;
     all[0] = "@worker";
-    int used = processes(PROC_UID_ONLY, getuid());
-    if (used <= 0) return 71;
-    char most[32];
+    // None of these is ours.
+    struct sum before = {0};
+    if (count(0, NULL, &before)) return 71;
+    const int used = before.user;
+    char most[32], run[RUN_NAME + 4];
+    snprintf(run, sizeof(run), "RUN=blaze.run.%d.%llu", getpid(), clock_gettime_nsec_np(CLOCK_REALTIME));
     snprintf(most, sizeof(most), "MOST=%d", used + ROOM);
-    char *clean[] = {most, NULL};
+    char *clean[] = {most, run, NULL};
     // The guest has a group of its own, so whoever stops ours does not reach it.
     for (int i = 0; i < 3; i++) if (signal((int[]){SIGTERM, SIGINT, SIGHUP}[i], stop) == SIG_ERR) return 71;
     pid_t pid;
@@ -289,13 +356,13 @@ int main(int argc, char **argv) {
     for (int i = 4; !asks && !tool && i + 2 < argc && argv[i][0] != '/' && !strchr(argv[i], '='); i += argv[i][1] == 'e' ? 1 : 2)
         if (!strcmp(argv[i], "+tools")) asks = snprintf(ask, sizeof(ask), "%s/ask", argv[i+2]) < (int)sizeof(ask);
     int gone = 0;
-    int code = supervise(pid, used + ROOM, tool, &limits, asks ? ask : NULL, &gone);
+    int code = supervise(pid, used + ROOM, tool, &limits, asks ? ask : NULL, run + 4, &gone);
     // Once waited for, its id may be another process's.
     if (code && !gone) {
         kill(pid, SIGKILL);
         waitpid(pid, NULL, 0);
     }
-    // A probe can outlive the script that started it.
-    kill(-pid, SIGKILL);
-    return code;
+    // A child can outlive the script that started it.
+    const int left = clear(run + 4);
+    return left ? left : code;
 }
