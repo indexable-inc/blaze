@@ -2085,6 +2085,9 @@ pub const Queue = struct {
         for (self.out.module.functions.items, owners, 0..) |*f, d, index| {
             try @import("range_iteration.zig").lower(self, @intCast(index), f);
             try @import("slice_iteration.zig").lower(self, f);
+            const key = self.jobs.items[index].key;
+            if (self.dispatch.default_alloc == key) f.heap = .allocate;
+            if (self.dispatch.default_free == key) f.heap = .release;
             if (f.attrs.inlining == .auto and !d.isMade() and @import("../items/data.zig").inlined(self.q, d)) f.attrs.inlining = .hint;
         }
         timer.report("mono slices");
