@@ -72,7 +72,7 @@ fn place(a: A, io: Io, bytes: S, input: pins.Input, to: S) !void {
 }
 
 /// Refuses an edit of a file in place, which `unpacked` in library_names.zig would not see. The directories stay as they
-/// are, because `rm -r ~/.blaze`, which docs/install.md gives for uninstalling, cannot empty one that is read-only.
+/// are, because `rm -r ~/.blaze`, which packages/site-web/guides/install.md gives for uninstalling, cannot empty one that is read-only.
 fn protect(a: A, io: Io, dir: S) !void {
     if (builtin.os.tag == .windows) return;
     const root = try Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });

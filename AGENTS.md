@@ -59,17 +59,17 @@ When a commit or PR uses someone's idea, diagnosis, workaround or patch, cite th
 ## Code
 
 - Do throwaway work (bulk edits, counting, checking) with `blaze eval 'ls("src").where(.size > 10k)'` or `blaze repl` before Python or shell. Writes need `--grant fs=rw:PATH`. If the installed `blaze` refuses `eval`, run `zig build` in `compiler/` and use `zig-out/bin/blaze`. Where Blaze is the worse choice, the missing call is a bug in bstd: fix it.
-- A session answers with data, never with text for a reader. [Text is made by a view, one for each reader](docs/plan/design/session-layers.md).
+- A session answers with data, never with text for a reader. [Text is made by a view, one for each reader](packages/session/session-layers.md).
 - **The REPL is the product. The command line is not first class.** A feature is a typed call in the REPL that returns values to filter, join and act on: `project.check()`, `project.diff("main")`, `project.merge("main")`. It is done when it works there, through `blaze repl`, `blaze eval` and `blaze mcp` alike.
   A command exists only where a program that is not a model has to start something: git, CI, an editor, a shell script. It is a thin wrapper that calls the same function and prints its rows. It has no logic, option or output of its own. Never design, document or test the command first.
-- Treat the project as a [database](docs/plan/design/code-is-data.md), not as text. Ask the REPL for items, uses and errors before you search files. Change code through it where a call exists, and add the call where you keep editing by hand.
+- Treat the project as a [database](packages/session/code-is-data.md), not as text. Ask the REPL for items, uses and errors before you search files. Change code through it where a call exists, and add the call where you keep editing by hand.
 - Give each error the fix, tried by the compiler. One right answer: apply it and say so. Several: list them with what each leads to, accepted by one short call. Never offer what only silences the error.
-- Match rustc on frozen Rust editions. Break things only in the [Blaze edition](docs/plan/design/edition.md), and move all internal callers together.
+- Match rustc on frozen Rust editions. Break things only in the [Blaze edition](compiler/design/edition.md), and move all internal callers together.
 - Use bstd in new Rust, never std or the global allocator. Pass allocator, files, clock and network explicitly. Keep a pure state machine behind thin I/O.
 - Before you write a new API, example, prototype or library idea, in replies too, read how [bstd](.agents/skills/bstd/SKILL.md) shapes that thing. Files are a relative `Path` under a handed-in `Dir`. There is no current directory.
 - Reject at compile time where you can. Else return a typed error that names the failure. No production panic, swallowed error, fallback, stub or wildcard over a finite enum.
 - Check external sizes and arithmetic before you allocate or index.
-- Prove `unsafe`, in this order: write it safe and teach the compiler the fact it lacks; else state what must hold as a contract that the compiler checks; else keep it in a designated crate, test it under the [checks for undefined behavior](docs/plan/design/unsafe.md) that exist, and call it unproved. A comment is not a proof.
+- Prove `unsafe`, in this order: write it safe and teach the compiler the fact it lacks; else state what must hold as a contract that the compiler checks; else keep it in a designated crate, test it under the [checks for undefined behavior](compiler/src/rust/unsafe.md) that exist, and call it unproved. A comment is not a proof.
 - Where data can be lost, simulate crashes and every order of events.
 - Key a cache on every input. Never cache "no" from an incomplete search. Hash once, pass the identity.
 
@@ -127,7 +127,7 @@ What counts as evidence:
 - `compiler/`: native compiler, Zig 0.17.1. Its tools are in `compiler/tools/`. [Rust front end](compiler/src/rust/README.md) for check and ladder.
 - `packages/NAME/`: every package, one folder each: source kept here, or a `package.bl` that pins a tool outside ([Blazepkgs](.agents/skills/blazepkgs/SKILL.md)). The folder has no `blaze-` prefix; the crate inside still does.
 - Keep the root to `compiler` and `packages`. A new tool goes to `compiler/tools/` if it serves the compiler, else it is a package.
-- `packages/bstd` is going away: add new code to a package of its own, never to bstd ([plan](docs/plan/design/packages.md)).
+- `packages/bstd` is going away: add new code to a package of its own, never to bstd ([plan](packages/bstd/packages.md)).
 - std is ours: official Rust source plus [`compiler/library.patch`](.agents/skills/blaze/SKILL.md#rebuild-librarypatch-offline). The checkout holds only the patch. Its public API stays Rust's. What is inside is ours to change.
 
 ## Reply
