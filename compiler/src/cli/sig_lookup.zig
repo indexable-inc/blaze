@@ -25,7 +25,8 @@ pub fn find(a: A, q: *Worker, roots: []const *const Crate, path: S, err_out: *st
         } else {
             for (try search.resolve(path)) |d| {
                 const k = q.kind(d);
-                if (k == .fn_ or k == .assoc_fn or k == .type_alias or nominal(q, d)) try found.put(a, d, {});
+                const extra = c.options.edition == .blaze2027 and (k == .macro or k == .trait or k == .const_);
+                if (extra or k == .fn_ or k == .assoc_fn or k == .type_alias or nominal(q, d)) try found.put(a, d, {});
             }
         }
     }
@@ -61,7 +62,7 @@ const Search = struct {
         }
         if (s.c.options.edition == .blaze2027 and current.count() == 0) {
             const prefix = path.len != first.len;
-            inline for (.{ .types, .values }) |ns| {
+            for ([_]@import("../rust/names/defs.zig").Namespace{ .types, .values, .macros }) |ns| {
                 if (ns == .types or !prefix) {
                     if (s.c.candidate(root, name, ns)) |binding| {
                         if (binding == .def) try current.put(s.a, binding.def, {});
@@ -113,7 +114,8 @@ const Search = struct {
 
     fn module(s: Search, to: *Set, d: Def, name: ids.Symbol, lexical: bool) !void {
         const home = s.q.db.crates[d.crate];
-        inline for (.{ .types, .values }) |ns| {
+        for ([_]@import("../rust/names/defs.zig").Namespace{ .types, .values, .macros }) |ns| {
+            if (ns == .macros and s.c.options.edition != .blaze2027) continue;
             const binding = if (lexical)
                 home.table.resolve(d, ns, &.{name}, .scope)
             else

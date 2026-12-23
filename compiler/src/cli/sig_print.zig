@@ -44,6 +44,10 @@ pub fn describe(a: A, dir: S, q: *Worker, d: Def) !Record {
     const c = q.db.crates[d.crate];
     const place = q.column(d, .place);
     const spot = try c.find(place, null) orelse return error.MissingSourceLocation;
+    if (q.kind(d) == .macro) {
+        const prefix: S = if (q.node(d) == .item_macro_rules) "macro_rules!" else "macro";
+        return .{ .file = try paths.shown(a, dir, spot.file), .line = spot.line(), .rust = try std.fmt.allocPrint(a, "{s} {s}", .{ prefix, q.text(q.name(d)) }) };
+    }
     const g = try q.generics(d);
     const fun = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn;
     const sig = if (fun) try q.signature(d) else null;
@@ -389,6 +393,19 @@ const Printer = struct {
 
     fn data(p: Printer, a: A, r: *Record) !void {
         const q = p.q;
+        if (q.kind(p.d) == .trait) {
+            try p.visibility(p.d, q.node(p.d).item_trait.vis);
+            try p.w.print("trait {s}", .{q.text(q.name(p.d))});
+            try p.generics();
+            return p.bounds();
+        }
+        if (q.kind(p.d) == .const_) {
+            try p.visibility(p.d, q.node(p.d).item_const.vis);
+            try p.w.print("const {s}", .{q.text(q.name(p.d))});
+            try p.generics();
+            try p.w.writeAll(": ");
+            return p.term(try q.typeOf(p.d));
+        }
         if (q.kind(p.d) == .type_alias) {
             try p.visibility(p.d, q.node(p.d).item_type.vis);
             try p.w.print("type {s}", .{q.text(q.name(p.d))});
