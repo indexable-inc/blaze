@@ -177,12 +177,18 @@ fn counted(q: *Database.Worker, d: Def) !void {
             } else return;
         },
         .anon_const => {
-            const context = q.column(d, .const_context);
-            if (context != .array_length and context != .argument) return;
-            switch (q.kind(q.parent(d) orelse return)) {
-                // Nobody evaluates what an alias or a default says before something uses it. An enum is asked for its variants.
-                .type_alias, .assoc_type, .param_const, .param_type, .variant => return,
-                else => if (q.node(d) == .lit) return,
+            switch (q.column(d, .const_context)) {
+                .array_length, .argument, .parameter => {},
+                .repeat_count, .condition, .inline_body, .block => return,
+            }
+            var owner = q.parent(d) orelse return;
+            // An enum is asked for its variants.
+            if (q.kind(owner) == .variant or q.node(d) == .lit) return;
+            if (q.kind(owner) == .param_const or q.kind(owner) == .param_type) owner = q.parent(owner) orelse return;
+            // Nobody evaluates what an alias says before something uses it, but its types have to be right.
+            if (q.kind(owner) == .type_alias) {
+                _ = try @import("body/stored.zig").sound(q, d);
+                return;
             }
         },
         else => return,
@@ -604,9 +610,10 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     return report;
 }
 
-/// Item queries write rustc's code in the reason, or the name that `body/stored.zig` gives a fault of a body they need.
+/// Item queries write rustc's code in the reason, or the name that `body/stored.zig` gives a fault of a body they need,
+/// which types can follow.
 fn numbered(a: A, reason: S) A.Error![]const u16 {
-    if (std.meta.stringToEnum(typed_tree.Code, reason)) |code| return typedCodes(a, code);
+    if (std.meta.stringToEnum(typed_tree.Code, std.mem.sliceTo(reason, ' '))) |code| return typedCodes(a, code);
     if (reason.len < 5 or reason[0] != 'E' or (reason.len > 5 and std.ascii.isAlphanumeric(reason[5]))) return &.{};
     const n = std.fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};
     return a.dupe(u16, &.{n});
@@ -651,7 +658,7 @@ fn flowCodes(a: A, code: @import("flow/fault.zig").Code) A.Error![]const u16 {
 test "rust.check a fault of an item has a number, also when it comes from a body" {
     const t = std.testing;
     for ([_]struct { S, []const u16 }{
-        .{ "E0204", &.{204} },        .{ "E0072: Item", &.{72} }, .{ "return_outside_function", &.{572} },
+        .{ "E0204", &.{204} },        .{ "E0072: Item", &.{72} }, .{ "mismatched_types u8", &.{308} },
         .{ "GapOpenInstance", &.{} }, .{ "other", &.{} },         .{ "E02045", &.{} },
     }) |case| {
         const got = try numbered(t.allocator, case[0]);

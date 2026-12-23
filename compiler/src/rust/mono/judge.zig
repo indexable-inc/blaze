@@ -11,7 +11,8 @@ const refusals = @import("refusals.zig");
 
 pub fn judge(q: *DB.Worker, d: Def) Error!void {
     const kind = q.kind(d);
-    if (kind != .enum_ and (try q.generics(d)).count() != 0) return;
+    const generic = kind != .enum_ and (try q.generics(d)).count() != 0;
+    if (generic and kind != .anon_const) return;
     const queue = mono.Queue.evaluator(q) catch return error.OutOfMemory;
     // As for any constant: the evaluator of this thread keeps what it read before.
     if (q.reads) |r| r.open();
@@ -19,7 +20,16 @@ pub fn judge(q: *DB.Worker, d: Def) Error!void {
     switch (kind) {
         .enum_ => return numbers(q, queue, d),
         .anon_const => {
-            _ = try answered(q, queue, d);
+            if (!generic) {
+                _ = try answered(q, queue, d);
+                return;
+            }
+            // Parameters are in scope, and most such constants name none.
+            switch (try @import("../types/solve/constant.zig").written(q, d)) {
+                .value, .open => {},
+                .cycle => return q.fail(d, "E0391 ConstantCycle"),
+                .fault => |f| return q.repeat(d, f),
+            }
             return;
         },
         else => {},
