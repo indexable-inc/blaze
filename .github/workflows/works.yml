@@ -36,9 +36,24 @@ jobs:
           cd "$RUNNER_TEMP"
           make zs 'zstd-sys = "2"' 'fn main() { unsafe { let s = [7u8; 4096]; let mut d = [0u8; 4096]; let mut b = [0u8; 4096]; let n = zstd_sys::ZSTD_compress(d.as_mut_ptr().cast(), 4096, s.as_ptr().cast(), 4096, 3); let m = zstd_sys::ZSTD_decompress(b.as_mut_ptr().cast(), 4096, d.as_ptr().cast(), n); println!("{} {} {}", n < 100, m, b == s); } }'
           make mi 'libmimalloc-sys = "0.1"' 'fn main() { unsafe { let p = libmimalloc_sys::mi_malloc(16); println!("{}", !p.is_null()); libmimalloc_sys::mi_free(p); } }'
-          for c in zs mi; do
+          make al 'alsa-sys = "0.6"' 'use alsa_sys::*; use std::{ffi::CStr, ptr::null_mut}; fn main() { unsafe {
+            println!("ALSA {}", CStr::from_ptr(snd_asoundlib_version()).to_str().unwrap());
+            let mut p = null_mut(); let r = snd_pcm_open(&mut p, c"default".as_ptr(), SND_PCM_STREAM_PLAYBACK, 0);
+            println!("default: {} {}", r, CStr::from_ptr(snd_strerror(r)).to_str().unwrap());
+            let r = snd_pcm_open(&mut p, c"null".as_ptr(), SND_PCM_STREAM_PLAYBACK, 0); println!("null: {r}");
+            if r == 0 { let mut h = null_mut(); snd_pcm_hw_params_malloc(&mut h); snd_pcm_hw_params_any(p, h); let mut n = 7; let r = snd_pcm_hw_params_get_channels_max(h, &mut n); println!("channels: {r} {n}"); }
+          } }'
+          make cp 'cpal = "0.18"' 'use cpal::traits::*; fn main() { let h = cpal::default_host(); println!("{:?} {}", h.id(), h.default_output_device().is_some()); match h.output_devices() { Ok(d) => for d in d { println!("{:?} {:?}", d.id(), d.default_output_config()); }, Err(e) => println!("{e}") } }'
+          make ud 'libudev-sys = "0.1"' 'fn main() { unsafe { let u = libudev_sys::udev_new(); println!("{}", !u.is_null()); let e = libudev_sys::udev_enumerate_new(u); println!("{} {}", libudev_sys::udev_enumerate_add_match_subsystem(e, c"mem".as_ptr()), libudev_sys::udev_enumerate_scan_devices(e)); println!("{}", !libudev_sys::udev_enumerate_get_list_entry(e).is_null()); } }'
+          run() { echo "-- built program"; "./$1/out"; echo "exit $?"; echo "-- blaze run"; "$blaze" run "$1"; echo "exit $?"; }
+          for c in zs mi al cp ud; do
             echo "::group::$c"
-            for t in x86_64 aarch64; do echo "-- for $t"; "$blaze" build "$c" --target $t-unknown-linux-gnu -o "$c/$t" || echo "NOT BUILT $c for $t"; done; if "$blaze" build "$c" -o "$c/out"; then "./$c/out"; echo "exit $?"; else echo "NOT BUILT $c"; fi
+            for t in x86_64 aarch64; do echo "-- for $t"; "$blaze" build "$c" --target $t-unknown-linux-gnu -o "$c/$t" || echo "NOT BUILT $c for $t"; done
+            if "$blaze" build "$c" -o "$c/out"; then run "$c"; else echo "NOT BUILT $c"; fi
             echo "::endgroup::"
           done 2>&1 | tee crates.txt
-          ! rg -q 'NOT BUILT' crates.txt 2>/dev/null && ! awk '/NOT BUILT/ {f=1} END {exit !f}' crates.txt
+          echo "::group::with libasound"
+          sudo apt-get install -y libasound2t64 libasound2-data > apt.txt 2>&1 || tail -5 apt.txt
+          for c in al cp; do run "$c"; done 2>&1 | tee -a crates.txt
+          echo "::endgroup::"
+          ! awk '/NOT BUILT/ {f=1} END {exit !f}' crates.txt
