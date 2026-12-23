@@ -261,7 +261,7 @@ const SelfBorrow = struct {
             w.found = true;
             return t;
         }
-        if (w.nesting == 256) return error.TooDeep;
+        if (w.nesting == ty.nesting_limit) return error.TooDeep;
         w.nesting += 1;
         defer w.nesting -= 1;
         switch (w.ts.get(t)) {

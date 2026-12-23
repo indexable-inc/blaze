@@ -461,7 +461,7 @@ fn SuperTypes(comptime Q: type) type {
             const ts = s.ts;
             if (!ts.flags(t).has_alias) return t;
             if (v.seen.get(t)) |prior| return prior;
-            if (v.depth >= 256) return error.FoldOverflow;
+            if (v.depth >= ty.nesting_limit) return error.FoldOverflow;
             v.depth += 1;
             defer v.depth -= 1;
             const result = if (ts.tag(t) == .alias) try v.reveal(t) else try types.fold.mapChildren(ts, t, v);
@@ -507,7 +507,7 @@ pub fn MethodTypes(comptime Q: type) type {
             const q = v.q;
             if (!q.types.flags(t).has_alias) return t;
             if (v.seen.get(t)) |result| return result;
-            if (v.depth == 256) return q.fail(v.trait, "method projection depth");
+            if (v.depth == ty.nesting_limit) return q.fail(v.trait, "method projection depth");
             v.depth += 1;
             defer v.depth -= 1;
             if (q.types.tag(t) == .alias) {

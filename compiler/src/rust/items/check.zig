@@ -41,7 +41,7 @@ pub const Parameters = struct {
     pub fn visit(self: *Parameters, t: ty.Term) types.fold.Error!ty.Term {
         if (!self.ts.flags(t).has_param) return t;
         if ((try self.seen.getOrPut(self.ts.allocator(), t)).found_existing) return t;
-        if (self.depth == 256) return error.FoldOverflow;
+        if (self.depth == ty.nesting_limit) return error.FoldOverflow;
         self.depth += 1;
         defer self.depth -= 1;
         switch (self.ts.get(t)) {
