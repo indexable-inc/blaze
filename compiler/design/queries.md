@@ -63,5 +63,5 @@ Counting, sums and order stay outside the braces, in the chain. So no rule is ne
 
 ## Test
 
-The [forty questions](/compiler/design/questions.md) written in both forms. A question belongs to the form in which it has fewer names that exist
+The forty questions of `codex/asks` written in both forms. A question belongs to the form in which it has fewer names that exist
 only for the form. All of them must type check, and a planted mistake of each kind above must be found.
