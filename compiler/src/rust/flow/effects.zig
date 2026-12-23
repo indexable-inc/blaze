@@ -96,6 +96,25 @@ fn hides(ts: ty.Types, t: ty.Ty, places: bool) bool {
     };
 }
 
+/// Whether the same bits show a function as a `to` that they did not show as a `from`. `NonNull<T>` made of a `*const T` has
+/// `T` as before, whatever that is.
+pub fn invents(ts: ty.Types, from: ty.Ty, to: ty.Ty) bool {
+    if (hides(ts, from) or !hides(ts, to)) return false;
+    if (ts.get(to) != .adt) return true;
+    for (ts.items(ts.get(to).adt.args)) |e| {
+        if (e.sort == .ty and hides(ts, e.term()) and !behind(ts, from, e.term())) return true;
+    }
+    return false;
+}
+
+/// Whether the pointer `t` leads to an `at`.
+fn behind(ts: ty.Types, t: ty.Ty, at: ty.Ty) bool {
+    return switch (ts.get(t)) {
+        inline .ref, .ptr => |x| x.ty == at or behind(ts, x.ty, at),
+        else => false,
+    };
+}
+
 fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !void {
     const r = block.statements;
     // Stored flow retains terminator origins only. An unattributed state access
