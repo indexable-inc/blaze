@@ -271,6 +271,22 @@ pub fn parameters(c: *Context, plan: *const Plan, opts: Options) !Entry {
         for (0..n) |j| {
             defer index += 1;
             var v = try wordAt(c.b, plan, &args, index);
+            if (j == 0 and plan.offset(index) == null and c.ts.tag(local.ty) == .ref) {
+                // Rust validity requires a non-null, aligned data word. A raw
+                // pointer or slice length never receives this certificate.
+                const ref = c.ts.get(local.ty).ref;
+                const elem = switch (c.ts.get(ref.ty)) {
+                    .array => |array| array.elem,
+                    .slice => |slice| slice.elem,
+                    else => ref.ty,
+                };
+                var proof = ssa.Borrow{ .input = @intCast(index - first), .alignment = 1 };
+                if (c.ts.tag(elem) == .prim) {
+                    proof.alignment = @intCast(@import("../layout/mod.zig").primitive(c.ts.get(elem).prim).alignment);
+                    proof.frozen = ref.mutability == .not;
+                }
+                c.b.insts.items(.rhs)[v] = @bitCast(proof);
+            }
             if (try values.inMemory(c.ts, c.records, local.ty)) {
                 try values.put(c, dest, .{ .memory = v });
                 continue;

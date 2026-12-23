@@ -273,6 +273,15 @@ pub fn Scalar(comptime release: bool) type {
             if (!release) return;
 
             const known = self.facts();
+            // Rust reference validity excludes zero and fixes low address bits.
+            if (a < orig_n and is_const.get(b) and (cur_op == .cmp_eq or cur_op == .cmp_ne or cur_op == .bit_and)) {
+                if (func.borrow(a)) |proof| {
+                    if (proof.alignment != 0) {
+                        if (cur_op == .bit_and and const_val[b] < proof.alignment) return self.constant(i, ty, 0);
+                        if (cur_op != .bit_and and const_val[b] == 0) return self.constant(i, ty, @intFromBool(cur_op == .cmp_ne));
+                    }
+                }
+            }
             if (cur_op == .bit_and and ty == .u64 and is_const.get(b) and known.fitsMask(a, const_val[b])) {
                 self.alias(i, a);
                 stats.folded += 1;

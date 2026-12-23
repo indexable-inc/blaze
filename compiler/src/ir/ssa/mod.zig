@@ -119,6 +119,26 @@ pub const Attributes = packed struct(u8) {
 
 pub const MAX_PARAMS: usize = 32;
 
+/// A reference is non-null even when empty. Alignment zero means that
+/// only separation is known. Neither fact licenses a speculative load.
+/// The unused rhs of param and scoped copy travels with the definition
+/// through renumbering, hashing and serialization. NONE is unannotated.
+pub const Borrow = packed struct(u32) {
+    input: u5,
+    exclusive: bool = false,
+    frozen: bool = false,
+    alignment: u8 = 0,
+    tag: u17 = marker,
+
+    const marker = 0x10b0;
+
+    pub fn decode(inst: Inst) ?Borrow {
+        if (inst.op != .param and inst.op != .copy) return null;
+        const proof: Borrow = @bitCast(inst.rhs);
+        return if (proof.tag == marker) proof else null;
+    }
+};
+
 pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false, convention: convention.Choice = .system };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 
@@ -206,6 +226,28 @@ pub const Function = struct {
     pub fn callConvention(self: *const Function, i: usize) convention.Choice {
         if (self.insts.items(.op)[i] != .call_indirect) return .system;
         return self.insts.items(.ty)[self.insts.items(.aux)[i]].convention();
+    }
+
+    pub fn borrow(self: *const Function, id: ValueId) ?Borrow {
+        const inst = self.insts.get(id);
+        if (inst.op != .param) return Borrow.decode(inst);
+        if (inst.aux >= MAX_PARAMS) return null;
+        var proof = Borrow.decode(inst) orelse Borrow{ .input = @intCast(inst.aux) };
+        proof.exclusive = self.param_noalias_mask & (@as(u32, 1) << proof.input) != 0;
+        return if (proof.exclusive or proof.alignment != 0) proof else null;
+    }
+
+    /// Whole-body rebuilds with the same ABI must transfer every input.
+    pub fn inheritInputs(self: *Function, source: *const Function) void {
+        std.debug.assert(self.param_count == source.param_count);
+        self.param_noalias_mask = source.param_noalias_mask;
+        var words: [MAX_PARAMS]u32 = @splat(NONE);
+        for (source.insts.items(.op), source.insts.items(.aux), source.insts.items(.rhs)) |op, index, rhs| {
+            if (op == .param) words[index] = rhs;
+        }
+        for (self.insts.items(.op), self.insts.items(.aux), self.insts.items(.rhs)) |op, index, *rhs| {
+            if (op == .param) rhs.* = words[index];
+        }
     }
 
     // Bit i certifies that pointer parameter i is exclusive for the call.
