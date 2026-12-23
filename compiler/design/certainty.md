@@ -48,6 +48,28 @@ assume aligned(p, 16) because "the allocator rounds up to a page"
 `unsafe` is then no kind of code. It is an assumption that nobody has shown yet, about one named statement. Each one can be replaced by a
 proof later, and no caller notices.
 
+## What to mark
+
+Mark what a reader could get wrong **without being told**. Leave out what the compiler reports when somebody gets it wrong.
+
+A parameter answers two questions: is there a value before the call, and is there one after it?
+
+| | Same value after | New value after | None after |
+|---|---|---|---|
+| **Value before** | `x: T` | `mut x: T` | `move x: T` |
+| **None before** | | `out x: T` | |
+
+The signature always says which. At the call:
+
+- `f(mut x)` is marked. Whoever misses that `x` changed goes on with a wrong value, and nothing reports it.
+- `f(x)` is enough when `f` takes `x` for good. Whoever misses it and uses `x` again gets an error with the place.
+
+There is no `uniq`: `mut` already means that nobody else looks. A value that is shared and still changes has a type that says so.
+A reference is a value that is stored or returned, never a way to pass something.
+
+This also makes proofs short. `mut x: T` is a function from the old value to the new one, written in place, so a statement about it
+needs no memory, no addresses and no question about who else might point there.
+
 ## A better version of a function
 
 ```
