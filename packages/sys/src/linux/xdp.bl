@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Linux `AF_XDP` zero-copy packet socket syscalls (`linux/if_xdp.h`).
 //!
 //! Typed raw Linux syscall wrappers over [`crate::linux_net_abi`]'s `AF_XDP` ABI types:
@@ -42,8 +43,6 @@ pub enum XdpSockOpt<'a> {
 }
 
 /// `socket(AF_XDP, SOCK_RAW | flags, 0)`: opens a new Linux `AF_XDP` socket descriptor.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn socket_xdp(flags: SockFlags) -> Result<OwnedFd, Errno> {
     let sock_type = u32::try_from(SOCK_RAW).map_err(raw::invalid)? | flags.bits();
     // SAFETY: `socket` takes integer domain/type/protocol arguments and dereferences no user memory.
@@ -57,8 +56,6 @@ pub fn socket_xdp(flags: SockFlags) -> Result<OwnedFd, Errno> {
 /// For [`XdpSockOpt::UmemReg`], `reg.addr..reg.addr + reg.len` must name a live, page-aligned
 /// readable/writable mapping until all sharing sockets, mappings and outstanding DMA are
 /// released. Access frames only while user-owned, initializing TX data before publication.
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: callers retain UMEM and transfer frame ownership through the rings.
 pub unsafe fn setsockopt_xdp(socket: Fd, opt: XdpSockOpt<'_>) -> Result<(), Errno> {
     let count_word: u32;
@@ -98,8 +95,6 @@ pub unsafe fn setsockopt_xdp(socket: Fd, opt: XdpSockOpt<'_>) -> Result<(), Errn
 
 /// `getsockopt(socket, SOL_XDP, XDP_MMAP_OFFSETS, ...)`: reads the kernel's ring offsets for
 /// `mmap`ing the RX, TX, Fill, and Completion rings.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn getsockopt_xdp_mmap_offsets(socket: Fd) -> Result<XdpMmapOffsets, Errno> {
     let mut offsets = XdpMmapOffsets::default();
     let mut len = u32::try_from(size_of::<XdpMmapOffsets>()).map_err(raw::overflow)?;
@@ -124,8 +119,6 @@ pub fn getsockopt_xdp_mmap_offsets(socket: Fd) -> Result<XdpMmapOffsets, Errno> 
 
 /// `bind(socket, sockaddr_xdp, sizeof(sockaddr_xdp))`: binds an `AF_XDP` socket to an interface
 /// and hardware NIC queue.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn bind_xdp(socket: Fd, addr: &SockaddrXdp) -> Result<(), Errno> {
     // SAFETY: `addr` points to `size_of::<SockaddrXdp>()` live initialized bytes read by the kernel.
     raw::check(unsafe {
@@ -151,8 +144,6 @@ pub fn bind_xdp(socket: Fd, addr: &SockaddrXdp) -> Result<(), Errno> {
 /// [`getsockopt_xdp_mmap_offsets`], and must be unmapped with `munmap` before releasing ownership.
 /// Check every offset, alignment and descriptor extent against `len` before access. Never
 /// borrow the whole ring exclusively while the kernel can access it.
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: the caller owns the configured ring's mapping, synchronization and teardown.
 pub unsafe fn mmap_xdp_ring(socket: Fd, len: usize, pgoff: u64) -> Result<NonNull<u8>, Errno> {
     if len == 0 || len > usize::from_ne_bytes(isize::MAX.to_ne_bytes()) {
@@ -174,8 +165,6 @@ pub unsafe fn mmap_xdp_ring(socket: Fd, len: usize, pgoff: u64) -> Result<NonNul
 
 /// Runtime kernel probe: returns `true` if `socket(AF_XDP, SOCK_RAW | SOCK_CLOEXEC, 0)` succeeds
 /// (meaning `CONFIG_XDP_SOCKETS` is enabled and permitted for this process).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn probe_af_xdp_supported() -> bool {
     socket_xdp(SockFlags::CLOSE_ON_EXEC).is_ok()
 }

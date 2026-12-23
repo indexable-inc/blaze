@@ -1,3 +1,4 @@
+#![blaze::limit(alloc)]
 //! A single read-only view over a file with stable backing bytes.
 
 use core::{ops::Deref, ptr::NonNull};
@@ -32,7 +33,6 @@ impl SealedRoMap {
     /// The caller must guarantee the backing file is immutable/sealed (for example a finalized
     /// content-addressed CAS segment) and will not be modified or truncated while this mapping
     /// exists. Concurrent mutation or truncation of an `mmap`-backed slice is undefined behavior.
-    #[blaze::noalloc]
     pub unsafe fn open_path(path: &[u8], stats: &mut BulkStats) -> Result<Self, BulkError> {
         #[cfg(any(
             target_os = "macos",
@@ -100,7 +100,6 @@ impl SealedRoMap {
     /// The caller must guarantee the backing file is immutable/sealed and will not be modified or
     /// truncated while this mapping exists.
     #[cfg(unix)]
-    #[blaze::noalloc]
     pub unsafe fn open_at(dir: Fd, path: Path<'_>, stats: &mut BulkStats) -> Result<Self, BulkError> {
         #[cfg(any(
             target_os = "macos",
@@ -129,7 +128,6 @@ impl SealedRoMap {
     /// The caller must guarantee the backing file is immutable/sealed and will not be modified or
     /// truncated below `len` bytes while this mapping exists.
     #[cfg(unix)]
-    #[blaze::noalloc]
     pub unsafe fn from_fd(fd: Fd, len: usize, stats: &mut BulkStats) -> Result<Self, BulkError> {
         #[cfg(any(
             target_os = "macos",
@@ -178,25 +176,23 @@ impl SealedRoMap {
         windows,
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
     ))]
+    #[blaze::may(alloc)]
     const fn empty() -> Self {
         Self { base: NonNull::dangling(), len: 0 }
     }
 
-    #[blaze::noalloc]
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: the view stays live through the borrow, has immutable bytes and fits isize.
         // The empty view uses a non-null aligned dangling pointer.
         unsafe { core::slice::from_raw_parts(self.base.as_ptr(), self.len) }
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic)]
     pub const fn len(&self) -> usize {
         self.len
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic)]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -207,6 +203,7 @@ impl SealedRoMap {
     windows,
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
+#[blaze::may(alloc)]
 fn checked_len(size: u64) -> Result<usize, BulkError> {
     match isize::try_from(size) {
         Ok(len) => Ok(len.unsigned_abs()),
@@ -218,7 +215,6 @@ fn checked_len(size: u64) -> Result<usize, BulkError> {
     target_os = "macos",
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
-#[blaze::noalloc]
 fn file_size(fd: Fd) -> Result<u64, BulkError> {
     let size = stat_fd(fd).map_err(|errno| BulkError::Os { op: BulkOp::Stat, errno })?.st_size;
     if size < 0 {
@@ -228,6 +224,7 @@ fn file_size(fd: Fd) -> Result<u64, BulkError> {
 }
 
 impl AsRef<[u8]> for SealedRoMap {
+    #[blaze::may(alloc)]
     fn as_ref(&self) -> &[u8] {
         self.as_slice()
     }
@@ -236,12 +233,14 @@ impl AsRef<[u8]> for SealedRoMap {
 impl Deref for SealedRoMap {
     type Target = [u8];
 
+    #[blaze::may(alloc)]
     fn deref(&self) -> &[u8] {
         self.as_slice()
     }
 }
 
 impl Drop for SealedRoMap {
+    #[blaze::may(alloc)]
     fn drop(&mut self) {
         if self.len != 0 {
             #[cfg(any(

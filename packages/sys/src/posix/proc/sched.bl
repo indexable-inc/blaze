@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! A process's priority (`getpriority`, `setpriority`) and the machine's load
 //! (`getloadavg`).
 
@@ -42,21 +43,18 @@ unsafe extern "C" {
     /// `int getpriority(int which, id_t who)` (sys/resource.h): the nice value, -20 to 19.
     /// -1 is a value too: clear `errno` first to tell it from an error.
     /// replaces libc::getpriority
-    #[blaze::noalloc(trusted = "POSIX getpriority C syscall")]
-    #[blaze::nopanic(trusted = "POSIX getpriority C syscall")]
+    #[blaze::limit(panic, alloc, trusted = "POSIX getpriority C syscall")]
     pub fn getpriority(which: priority_which_t, who: id_t) -> c_int;
 
     /// `int setpriority(int which, id_t who, int prio)` (sys/resource.h): the nice value set.
     /// replaces libc::setpriority
-    #[blaze::noalloc(trusted = "POSIX setpriority C syscall")]
-    #[blaze::nopanic(trusted = "POSIX setpriority C syscall")]
+    #[blaze::limit(panic, alloc, trusted = "POSIX setpriority C syscall")]
     pub fn setpriority(which: priority_which_t, who: id_t, prio: c_int) -> c_int;
 
     /// `int getloadavg(double loadavg[], int nelem)` (stdlib.h): up to `nelem` (3) load
     /// averages written; how many, or -1.
     /// replaces libc::getloadavg
-    #[blaze::noalloc(trusted = "POSIX getloadavg C syscall")]
-    #[blaze::nopanic(trusted = "POSIX getloadavg C syscall")]
+    #[blaze::limit(panic, alloc, trusted = "POSIX getloadavg C syscall")]
     pub fn getloadavg(loadavg: *mut f64, nelem: c_int) -> c_int;
 }
 
@@ -77,8 +75,6 @@ pub use crate::macos::sched_yield;
 
 /// `setpriority(PRIO_PROCESS, 0, nice)`: this process's (on Linux, this thread's) nice value
 /// set. [`Errno::Acces`] for a lower value without privilege.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn set_nice(nice: c_int) -> Result<(), Errno> {
     #[cfg(target_os = "linux")]
     return setpriority(PriorityOf::Process, 0, nice);
@@ -90,8 +86,6 @@ pub fn set_nice(nice: c_int) -> Result<(), Errno> {
 /// The machine's load averages over 1, 5 and 15 minutes: the kernel's, from `sysinfo` (no
 /// file read). `None` where the call failed (a filter that refuses it).
 #[cfg(target_os = "linux")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn load_average() -> Option<[f64; 3]> {
     sysinfo().ok().map(|info| info.load_averages())
 }
@@ -99,8 +93,6 @@ pub fn load_average() -> Option<[f64; 3]> {
 /// The machine's load averages over 1, 5 and 15 minutes: `getloadavg` into three. `None`
 /// where the system could not say all three.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn load_average() -> Option<[f64; 3]> {
     let mut averages = [0.0f64; 3];
     // SAFETY: `averages` is three live doubles; the call writes at most the three it is told.

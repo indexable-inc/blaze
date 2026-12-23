@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 use crate::bulk_io::slab::AlignedByteLen;
 
 // Both hypervisor drivers are AArch64-only.
@@ -23,8 +24,6 @@ unsafe impl Send for AnonymousPrivateGuestRam {}
 unsafe impl Sync for AnonymousPrivateGuestRam {}
 
 impl AnonymousPrivateGuestRam {
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     fn map_pages(bytes: usize) -> Result<Self, Errno> {
         // The platform allocator already checked its guest page multiple.
         let len = AlignedByteLen::<GUEST_PAGE_BYTES>::new(bytes).ok_or(Errno::Overflow)?;
@@ -43,28 +42,20 @@ impl AnonymousPrivateGuestRam {
         Ok(AnonymousPrivateGuestRam { base, len })
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn len(&self) -> usize {
         self.len.get()
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn is_empty(&self) -> bool {
         self.len.get() == 0
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: one non-null, zero-filled mapping of at most isize::MAX bytes, live
         // for this borrow. Mapping callers exclude guest access while slices exist.
         unsafe { core::slice::from_raw_parts(self.base.as_ptr(), self.len.get()) }
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: the non-null initialized RW mapping fits in isize. The exclusive
         // borrow excludes host aliases and mapping callers must exclude guest access.
@@ -72,14 +63,13 @@ impl AnonymousPrivateGuestRam {
     }
 
     /// Leaks the host allocation on VM teardown failure so the kernel never frees live stage-2 RAM.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn leak_on_teardown_failure(self) {
         core::mem::forget(self);
     }
 }
 
 impl Drop for AnonymousPrivateGuestRam {
+    #[blaze::may(panic, alloc)]
     fn drop(&mut self) {
         // SAFETY: `self.base` and `self.len.get()` come directly from our private `mmap`, and no VM maps it.
         if unsafe { munmap(self.base, self.len.get()) }.is_err() {}

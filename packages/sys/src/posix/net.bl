@@ -360,8 +360,7 @@ const CMSG_ALIGNMENT: usize = size_of::<usize>();
 const CMSG_ALIGNMENT: usize = 4;
 
 /// Round up only when the aligned length is representable.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 const fn cmsg_align(len: usize) -> Option<usize> {
     let mask = CMSG_ALIGNMENT - 1;
     match len.checked_add(mask) {
@@ -375,18 +374,15 @@ const CMSG_HEADER: usize = size_of::<cmsghdr>();
 const _: () = assert!(CMSG_HEADER <= crate::u32_to_usize(c_uint::MAX) && CMSG_HEADER % CMSG_ALIGNMENT == 0);
 
 #[cfg(target_os = "linux")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 const fn control_bytes(len: size_t) -> usize { len }
 
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 const fn control_bytes(len: socklen_t) -> usize { crate::u32_to_usize(len) }
 
 // Callers bound the length to c_uint::MAX before extracting the low word.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 const fn control_word(len: usize) -> c_uint {
     let [a, b, c, d, ..] = len.to_le_bytes();
     c_uint::from_le_bytes([a, b, c, d])
@@ -394,8 +390,7 @@ const fn control_word(len: usize) -> c_uint {
 
 /// `CMSG_LEN(len)`: a control message's `cmsg_len` for `len` bytes of data.
 /// replaces libc::CMSG_LEN
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn CMSG_LEN(len: c_uint) -> c_uint {
     control_word(CMSG_HEADER).saturating_add(len)
 }
@@ -403,8 +398,7 @@ pub const fn CMSG_LEN(len: c_uint) -> c_uint {
 /// `CMSG_SPACE(len)`: the bytes of control buffer a message of `len` bytes of data takes,
 /// padding included. As with `CMSG_LEN`, an unrepresentable size saturates at `c_uint::MAX`.
 /// replaces libc::CMSG_SPACE
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn CMSG_SPACE(len: c_uint) -> c_uint {
     let Some(aligned) = cmsg_align(crate::u32_to_usize(len)) else {
         return c_uint::MAX;
@@ -419,8 +413,7 @@ pub const fn CMSG_SPACE(len: c_uint) -> c_uint {
 /// buffer cannot hold a header. The pointer may be unaligned. Before reading a payload,
 /// check both the header's declared length and the available control bytes.
 /// replaces libc::CMSG_FIRSTHDR
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn CMSG_FIRSTHDR(mhdr: &msghdr) -> *mut cmsghdr {
     if control_bytes(mhdr.msg_controllen) >= size_of::<cmsghdr>() {
         mhdr.msg_control.cast()
@@ -432,8 +425,7 @@ pub const fn CMSG_FIRSTHDR(mhdr: &msghdr) -> *mut cmsghdr {
 /// `CMSG_DATA(cmsg)`: where the control message's data starts. Address arithmetic only:
 /// nothing is read.
 /// replaces libc::CMSG_DATA
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn CMSG_DATA(cmsg: *const cmsghdr) -> *mut u8 {
     cmsg.cast::<u8>().wrapping_add(CMSG_HEADER).cast_mut()
 }
@@ -451,9 +443,8 @@ pub const fn CMSG_DATA(cmsg: *const cmsghdr) -> *mut u8 {
 /// `msg_control` grants read access to `msg_controllen` live bytes. Supply null to
 /// start or the address of a header in that buffer. The current and next length
 /// fields must be initialized and stable. Zero the buffer before constructing a message.
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: the caller supplies readable length fields under the control buffer's provenance.
+#[blaze::limit(panic, alloc)]
 pub unsafe fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: *const cmsghdr) -> *mut cmsghdr {
     if cmsg.is_null() {
         return CMSG_FIRSTHDR(mhdr);
@@ -1130,8 +1121,7 @@ const _: () = {
 // ---------------------------------------------------------------------------------------------
 
 /// `len` checked to fit a [`sockaddr_storage`]: [`Errno::Inval`] past it.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 const fn within_storage(len: socklen_t) -> Result<socklen_t, Errno> {
     if crate::u32_to_usize(len) > size_of::<sockaddr_storage>() { Err(Errno::Inval) } else { Ok(len) }
 }
@@ -1142,8 +1132,7 @@ const fn within_storage(len: socklen_t) -> Result<socklen_t, Errno> {
 /// other than 0 is [`Errno::ProtoNoSupport`], a family other than `AF_UNIX`, `AF_INET` and
 /// `AF_INET6` [`Errno::AfNoSupport`], before any call.
 /// replaces libc::socket
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn socket(domain: c_int, kind: c_int, protocol: c_int) -> Result<Fd, Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -1181,8 +1170,7 @@ pub fn socket(domain: c_int, kind: c_int, protocol: c_int) -> Result<Fd, Errno> 
 /// `socketpair`: two connected sockets of `domain` and `kind`, of `protocol`; the caller owns
 /// both and closes them. On Linux, `crate::linux::sock::socketpair`.
 /// replaces libc::socketpair
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn socketpair(domain: c_int, kind: c_int, protocol: c_int) -> Result<[Fd; 2], Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -1204,8 +1192,7 @@ pub fn socketpair(domain: c_int, kind: c_int, protocol: c_int) -> Result<[Fd; 2]
 /// its family, a flow label (the typed address has none), or a Unix path the typed address
 /// refuses (empty, which an abstract name's leading NUL is).
 #[cfg(target_os = "linux")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 fn linux_addr(at: &sockaddr_storage, len: socklen_t) -> Result<crate::linux::SockAddr, Errno> {
     use crate::linux::SockAddr;
     let len = crate::u32_to_usize(within_storage(len)?);
@@ -1263,8 +1250,7 @@ fn linux_addr(at: &sockaddr_storage, len: socklen_t) -> Result<crate::linux::Soc
 /// `len` past a `sockaddr_storage`. On Linux, `crate::linux::bind` (see [`connect`] for what
 /// it refuses).
 /// replaces libc::bind
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn bind(socket: Fd, at: &sockaddr_storage, len: socklen_t) -> Result<(), Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -1284,8 +1270,7 @@ pub fn bind(socket: Fd, at: &sockaddr_storage, len: socklen_t) -> Result<(), Err
 /// `crate::linux::connect`: an address it has no typed form for (a family other than Unix,
 /// IPv4 and IPv6, an abstract Unix name, an IPv6 flow label) is a refusal before the call.
 /// replaces libc::connect
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn connect(socket: Fd, at: &sockaddr_storage, len: socklen_t) -> Result<(), Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -1301,8 +1286,7 @@ pub fn connect(socket: Fd, at: &sockaddr_storage, len: socklen_t) -> Result<(), 
 
 /// Encodes `path` into a `sockaddr_un` stored in `sockaddr_storage`. Refuses empty paths, NUL
 /// bytes inside `path`, or paths that do not fit `sockaddr_un::sun_path`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 fn unix_sockaddr(path: &[u8]) -> Result<(sockaddr_storage, socklen_t), Errno> {
     if path.is_empty() {
         return Err(Errno::Inval);
@@ -1349,8 +1333,7 @@ fn unix_sockaddr(path: &[u8]) -> Result<(sockaddr_storage, socklen_t), Errno> {
 /// Refuses empty paths, NUL bytes inside `path`, or paths that do not fit `sockaddr_un::sun_path`
 /// with [`Errno::Inval`] / [`Errno::NameTooLong`] before any syscall. The returned [`super::io::OwnedFd`]
 /// closes automatically on drop.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn connect_unix(path: &[u8]) -> Result<super::io::OwnedFd, Errno> {
     let (storage, socklen) = unix_sockaddr(path)?;
     #[cfg(target_os = "linux")]
@@ -1366,8 +1349,7 @@ pub fn connect_unix(path: &[u8]) -> Result<super::io::OwnedFd, Errno> {
 }
 
 /// Opens a non-blocking, close-on-exec `AF_UNIX` `SOCK_STREAM` listener bound to `path`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn listen_unix(path: &[u8], backlog: c_int) -> Result<super::io::OwnedFd, Errno> {
     let (storage, socklen) = unix_sockaddr(path)?;
     // Closing a bound Unix socket does not remove its filesystem entry.
@@ -1392,8 +1374,7 @@ pub fn listen_unix(path: &[u8], backlog: c_int) -> Result<super::io::OwnedFd, Er
 
 /// Accepts one connection from a non-blocking `AF_UNIX` listener, returning a non-blocking,
 /// close-on-exec [`super::io::OwnedFd`]. Returns [`Errno::Again`] when no connection is queued.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn accept_unix(listener: Fd) -> Result<super::io::OwnedFd, Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -1415,8 +1396,7 @@ pub fn accept_unix(listener: Fd) -> Result<super::io::OwnedFd, Errno> {
 /// `listen`: the socket takes connections, up to `backlog` waiting ([`SOMAXCONN`] at most).
 /// [`Errno::Inval`] for a negative backlog.
 /// replaces libc::listen
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn listen(socket: Fd, backlog: c_int) -> Result<(), Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -1438,8 +1418,7 @@ pub fn listen(socket: Fd, backlog: c_int) -> Result<(), Errno> {
 /// `getsockname`: the socket's own address and its length. On Linux,
 /// `crate::linux::sock::getsockname`.
 /// replaces libc::getsockname
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn getsockname(socket: Fd) -> Result<(sockaddr_storage, socklen_t), Errno> {
     let capacity = socklen_t::try_from(size_of::<sockaddr_storage>()).map_err(crate::overflow)?;
     #[cfg(target_os = "linux")]
@@ -1460,8 +1439,7 @@ pub fn getsockname(socket: Fd) -> Result<(sockaddr_storage, socklen_t), Errno> {
 /// `crate::linux::sendmsg` of one part. Linux MSG_ZEROCOPY returns [`Errno::Inval`]
 /// because the payload borrow ends when this call returns.
 /// replaces libc::send
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn send(socket: Fd, bytes: &[u8], flags: MsgFlags) -> Result<usize, Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -1483,8 +1461,7 @@ pub fn send(socket: Fd, bytes: &[u8], flags: MsgFlags) -> Result<usize, Errno> {
 /// `recv`: bytes received into `into`: how many, 0 once a stream's peer has closed. On
 /// Linux, `crate::linux::recvmsg` into one part.
 /// replaces libc::recv
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn recv(socket: Fd, into: &mut [u8], flags: MsgFlags) -> Result<usize, Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -1501,8 +1478,7 @@ pub fn recv(socket: Fd, into: &mut [u8], flags: MsgFlags) -> Result<usize, Errno
 
 /// Safe wrappers accept only options with an inline, byte-counted ABI. In particular,
 /// Linux SO_GET_FILTER counts instructions, and SO_ATTACH_FILTER reads a nested pointer.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 const fn byte_option(level: c_int, name: c_int) -> Result<(), Errno> {
     match (level, name) {
         (SOL_SOCKET, SO_REUSEADDR | SO_TYPE | SO_ERROR | SO_BROADCAST | SO_SNDBUF | SO_RCVBUF
@@ -1531,9 +1507,8 @@ const fn byte_option(level: c_int, name: c_int) -> Result<(), Errno> {
 /// # Safety
 ///
 /// `value` is `len` initialized bytes and the option reads only those bytes synchronously.
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: callers establish the option's read extent and lifetime.
+#[blaze::limit(panic, alloc)]
 unsafe fn set_raw(socket: Fd, level: c_int, name: c_int, value: *const u8, len: usize) -> Result<(), Errno> {
     #[cfg(target_os = "linux")]
     if len > crate::u32_to_usize(c_int::MAX.unsigned_abs()) {
@@ -1561,9 +1536,8 @@ unsafe fn set_raw(socket: Fd, level: c_int, name: c_int, value: *const u8, len: 
 ///
 /// `into` is `len` exclusive writable bytes. The option accesses only these bytes
 /// synchronously, and all bytes it reads have been initialized.
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: callers establish the option's write extent, exclusivity and lifetime.
+#[blaze::limit(panic, alloc)]
 unsafe fn get_raw(socket: Fd, level: c_int, name: c_int, into: *mut u8, len: usize) -> Result<usize, Errno> {
     #[cfg(target_os = "linux")]
     if len > crate::u32_to_usize(c_int::MAX.unsigned_abs()) {
@@ -1591,16 +1565,14 @@ unsafe fn get_raw(socket: Fd, level: c_int, name: c_int, into: *mut u8, len: usi
 /// typed `crate::linux::setsockopt`; this is the one for a level and name a table holds,
 /// as blaze-core's `sockopt::knob`, on both systems.)
 /// replaces libc::setsockopt
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn setsockopt_int(socket: Fd, level: c_int, name: c_int, value: c_int) -> Result<(), Errno> {
     setsockopt_bytes(socket, level, name, &value.to_ne_bytes())
 }
 
 /// `setsockopt` of a [`linger`] option (`SO_LINGER`, macOS's `SO_LINGER_SEC`).
 /// replaces libc::setsockopt
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn setsockopt_linger(socket: Fd, level: c_int, name: c_int, value: linger) -> Result<(), Errno> {
     let [a, b, c, d] = value.l_onoff.to_ne_bytes();
     let [e, f, g, h] = value.l_linger.to_ne_bytes();
@@ -1610,8 +1582,7 @@ pub fn setsockopt_linger(socket: Fd, level: c_int, name: c_int, value: linger) -
 /// `setsockopt` of an option whose value is bytes (`TCP_CONGESTION`'s name).
 /// Returns [`Errno::Inval`] for options outside this module's byte-counted set.
 /// replaces libc::setsockopt
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn setsockopt_bytes(socket: Fd, level: c_int, name: c_int, value: &[u8]) -> Result<(), Errno> {
     byte_option(level, name)?;
     // SAFETY: this inline option reads at most the initialized slice during the call.
@@ -1621,8 +1592,7 @@ pub fn setsockopt_bytes(socket: Fd, level: c_int, name: c_int, value: &[u8]) -> 
 /// `getsockopt` of an `int` option. [`Errno::Inval`] when the system wrote other than an
 /// `int`'s bytes.
 /// replaces libc::getsockopt
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn getsockopt_int(socket: Fd, level: c_int, name: c_int) -> Result<c_int, Errno> {
     let mut value = [0; size_of::<c_int>()];
     let got = getsockopt_bytes(socket, level, name, &mut value)?;
@@ -1635,8 +1605,7 @@ pub fn getsockopt_int(socket: Fd, level: c_int, name: c_int) -> Result<c_int, Er
 /// `getsockopt` of a [`linger`] option. [`Errno::Inval`] when the system wrote other than a
 /// `struct linger`.
 /// replaces libc::getsockopt
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn getsockopt_linger(socket: Fd, level: c_int, name: c_int) -> Result<linger, Errno> {
     let mut value = [0; size_of::<linger>()];
     let got = getsockopt_bytes(socket, level, name, &mut value)?;
@@ -1650,8 +1619,7 @@ pub fn getsockopt_linger(socket: Fd, level: c_int, name: c_int) -> Result<linger
 /// `getsockopt` of an option whose value is bytes, into `into`: how many were written.
 /// Returns [`Errno::Inval`] for options outside this module's byte-counted set.
 /// replaces libc::getsockopt
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn getsockopt_bytes(socket: Fd, level: c_int, name: c_int, into: &mut [u8]) -> Result<usize, Errno> {
     byte_option(level, name)?;
     // SAFETY: this inline option receives exclusive access to the initialized slice for the call.
@@ -1661,8 +1629,7 @@ pub fn getsockopt_bytes(socket: Fd, level: c_int, name: c_int, into: &mut [u8]) 
 /// `getsockopt(SOL_SOCKET, SO_ERROR)`: the socket's pending error, cleared by the read
 /// (`None` when there was none). What a non-blocking `connect` ended in.
 /// replaces libc::getsockopt (SO_ERROR)
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn pending_error(socket: Fd) -> Result<Option<Errno>, Errno> {
     match getsockopt_int(socket, SOL_SOCKET, SO_ERROR)? {
         0 => Ok(None),
@@ -1676,8 +1643,7 @@ pub fn pending_error(socket: Fd) -> Result<Option<Errno>, Errno> {
 /// Process id at connection time on a Unix socket. Linux can report zero when the
 /// peer is outside the caller's PID namespace. Never use that value as a signal target.
 /// replaces libc::getsockopt (LOCAL_PEERPID on macOS, SO_PEERCRED on Linux)
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn peer_pid(socket: Fd) -> Result<pid_t, Errno> {
     #[cfg(target_os = "linux")]
     return peer_cred(socket).map(|cred| cred.pid);
@@ -1694,9 +1660,8 @@ pub fn peer_pid(socket: Fd) -> Result<pid_t, Errno> {
 /// `T` is the C type the option takes, `#[repr(C)]` and with no padding the system would
 /// read uninitialised. The option reads at most these bytes synchronously, with
 /// no indirect accesses or retained pointers.
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: the caller establishes the inline ABI and initialization of the representation.
+#[blaze::limit(panic, alloc)]
 pub unsafe fn setsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, value: &T) -> Result<(), Errno> {
     // SAFETY: the shared borrow covers the caller-certified readable representation.
     unsafe { set_raw(socket, level, name, ptr::from_ref(value).cast(), size_of::<T>()) }
@@ -1711,9 +1676,8 @@ pub unsafe fn setsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, v
 /// `T` has the option's C layout and accepts every bit pattern, including partial
 /// updates on error. The option accesses only this object synchronously, reading
 /// no uninitialized padding, and takes a byte count.
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: the caller establishes the option's byte ABI and validity of partial writes.
+#[blaze::limit(panic, alloc)]
 pub unsafe fn getsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, into: &mut T) -> Result<(), Errno> {
     // SAFETY: the exclusive borrow covers the caller-certified output representation.
     let got = unsafe { get_raw(socket, level, name, ptr::from_mut(into).cast(), size_of::<T>()) }?;
@@ -1727,8 +1691,7 @@ pub unsafe fn getsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, i
 /// when it connected.
 /// replaces libc::getsockopt (SO_PEERCRED)
 #[cfg(target_os = "linux")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn peer_cred(socket: Fd) -> Result<ucred, Errno> {
     let mut cred = ucred::default();
     // SAFETY: `SO_PEERCRED` gives a `struct ucred`: three plain integers, no padding.
@@ -1738,8 +1701,7 @@ pub fn peer_cred(socket: Fd) -> Result<ucred, Errno> {
 
 /// Effective user and group of the peer on a connected Unix socket.
 /// replaces libc::getpeereid on macOS and libc::getsockopt (SO_PEERCRED) on Linux
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn peer_ids(socket: Fd) -> Result<(super::types::uid_t, super::types::gid_t), Errno> {
     #[cfg(target_os = "linux")]
     return peer_cred(socket).map(|cred| (cred.uid, cred.gid));
@@ -1754,8 +1716,7 @@ pub fn peer_ids(socket: Fd) -> Result<(super::types::uid_t, super::types::gid_t)
 
 /// Returns `Ok(true)` if the connected Unix domain socket's peer has the same effective UID as
 /// this process (`SO_PEERCRED` on Linux, `getpeereid` on macOS).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn peer_is_self_uid(socket: Fd) -> Result<bool, Errno> {
     let me = super::thread::geteuid();
     peer_ids(socket).map(|(uid, _)| uid == me)
@@ -1765,8 +1726,7 @@ pub fn peer_is_self_uid(socket: Fd) -> Result<bool, Errno> {
 /// token (`audit_token_t`, eight `u32`s), as it was when it connected.
 /// replaces libc::getsockopt (LOCAL_PEERTOKEN)
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn peer_token(socket: Fd) -> Result<[u32; 8], Errno> {
     let mut token = [0u32; 8];
     // SAFETY: `LOCAL_PEERTOKEN` gives an `audit_token_t`, `unsigned int val[8]`.
@@ -1783,9 +1743,8 @@ pub fn peer_token(socket: Fd) -> Result<[u32; 8], Errno> {
 /// The name, iovec array, parts and control data are initialized, readable and stable
 /// for their declared lengths during the call. With Linux MSG_ZEROCOPY, keep payloads
 /// live and immutable until completion is reported.
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: the caller supplies the nested buffers and maintains their send lifetimes.
+#[blaze::limit(panic, alloc)]
 pub unsafe fn sendmsg(socket: Fd, message: &msghdr, flags: MsgFlags) -> Result<usize, Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -1811,9 +1770,8 @@ pub unsafe fn sendmsg(socket: Fd, message: &msghdr, flags: MsgFlags) -> Result<u
 /// The iovec array is initialized and readable. The name, parts and control buffers
 /// are exclusively writable for their declared lengths and disjoint from each other,
 /// the header and the iovec array for the duration of the call.
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: the caller supplies the nested array and disjoint writable output buffers.
+#[blaze::limit(panic, alloc)]
 pub unsafe fn recvmsg(socket: Fd, message: &mut msghdr, flags: MsgFlags) -> Result<usize, Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -1837,9 +1795,8 @@ pub unsafe fn recvmsg(socket: Fd, message: &mut msghdr, flags: MsgFlags) -> Resu
 /// Each header meets [`sendmsg`]'s requirements, including zero-copy lifetimes.
 /// Its buffers are disjoint from the writable header array.
 #[cfg(target_os = "linux")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: the caller maintains each header's readable inputs through completion.
+#[blaze::limit(panic, alloc)]
 pub unsafe fn sendmmsg(socket: Fd, messages: &mut [mmsghdr], flags: MsgFlags) -> Result<usize, Errno> {
     // SAFETY: the exclusive slice covers every length write and cannot alias the inputs.
     unsafe { crate::linux::sock::sendmmsg(socket, messages, flags) }
@@ -1856,9 +1813,8 @@ pub unsafe fn sendmmsg(socket: Fd, messages: &mut [mmsghdr], flags: MsgFlags) ->
 /// Each header meets [`recvmsg`]'s requirements. Its outputs are also disjoint
 /// from every other message, the header array and the optional timeout.
 #[cfg(target_os = "linux")]
-#[blaze::noalloc]
-#[blaze::nopanic]
 // SAFETY: the caller supplies readable vectors and exclusive outputs across the batch.
+#[blaze::limit(panic, alloc)]
 pub unsafe fn recvmmsg(
     socket: Fd,
     messages: &mut [mmsghdr],

@@ -92,29 +92,25 @@ impl Handle {
     pub const INVALID: Handle = Handle(usize::MAX as *mut c_void);
 
     /// The handle with this raw value: one a call or a child's inherited table gave.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn from_raw(raw: *mut c_void) -> Handle {
         Handle(raw)
     }
 
     /// The raw value, for a structure field the kernel reads (`STARTUPINFOW::hStdInput`).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn raw(self) -> *mut c_void {
         self.0
     }
 
     /// Whether this is [`Handle::NULL`].
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn is_null(self) -> bool {
         self.0.is_null()
     }
 
     /// Whether this is [`Handle::INVALID`].
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn is_invalid(self) -> bool {
         self == Handle::INVALID
     }
@@ -133,15 +129,13 @@ impl Bool {
     pub const TRUE: Bool = Bool(1);
 
     /// Whether it is true: any nonzero value is.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn is_true(self) -> bool {
         self.0 != 0
     }
 
     /// `Ok` when true, else the thread's last error: how every `BOOL` call is checked.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn ok(self) -> Result<(), WinError> {
         if self.is_true() { Ok(()) } else { Err(WinError::last()) }
     }
@@ -165,22 +159,19 @@ impl Socket {
     /// `INVALID_SOCKET` (`~0`): what `WSASocketW` returns on failure.
     pub const INVALID: Socket = Socket(usize::MAX);
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn from_raw(raw: usize) -> Socket {
         Socket(raw)
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn raw(self) -> usize {
         self.0
     }
 
     /// The socket as the handle it is: what `CreateIoCompletionPort` and
     /// `SetFileCompletionNotificationModes` take.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn as_handle(self) -> Handle {
         Handle(core::ptr::without_provenance_mut(self.0))
     }
@@ -226,8 +217,7 @@ pub struct GUID {
 impl GUID {
     /// The GUID written `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`, as one 128-bit number in
     /// that order (windows-sys's `GUID::from_u128`).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn from_u128(value: u128) -> GUID {
         let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = value.to_be_bytes();
         GUID {
@@ -247,16 +237,14 @@ pub struct WinError(pub u32);
 
 impl WinError {
     /// The calling thread's last error (`GetLastError`), read right after the call that failed.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn last() -> WinError {
         // SAFETY: `GetLastError` reads the calling thread's own slot and takes nothing.
         WinError(unsafe { foundation::GetLastError() })
     }
 
     /// The calling thread's last Winsock error (`WSAGetLastError`).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn last_socket() -> WinError {
         // SAFETY: as `last`; `WSAGetLastError` reads the thread's Winsock error.
         WinError(u32::from_ne_bytes(unsafe { net::WSAGetLastError() }.to_ne_bytes()))
@@ -264,23 +252,20 @@ impl WinError {
 
     /// The Win32 code an `NTSTATUS` means (`RtlNtStatusToDosError`; `ERROR_MR_MID_NOT_FOUND`,
     /// 317, for a status with no mapping, which is the refusal itself, not a stand-in).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn from_ntstatus(status: NTSTATUS) -> WinError {
         // SAFETY: ntdll accepts any status code and takes no caller pointers.
         WinError(unsafe { foundation::RtlNtStatusToDosError(status) })
     }
 
     /// The code.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn code(self) -> u32 {
         self.0
     }
 
     /// Maps this Win32 error code into the closest cross-platform [`crate::Errno`].
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn to_errno(self) -> crate::Errno {
         crate::win_pure::win32_error_to_errno(self.0)
     }
@@ -321,23 +306,20 @@ impl OwnedHandle {
     /// Transfer exclusive ownership of a real kernel handle closable with `CloseHandle`
     /// on any thread. Exclude pseudo-handles, search handles and sockets. Ensure all
     /// uses requiring a live handle finish before close, including outstanding waits.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const unsafe fn from_raw(raw: Handle) -> OwnedHandle {
         OwnedHandle(raw)
     }
 
     /// Borrows the underlying [`Handle`].
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn handle(&self) -> Handle {
         self.0
     }
 
     /// Transfers ownership out without closing the handle.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     #[must_use = "the caller now owns the single close obligation"]
+    #[blaze::limit(panic, alloc)]
     pub fn into_raw(self) -> Handle {
         let raw = self.0;
         core::mem::forget(self);
@@ -367,23 +349,20 @@ impl OwnedSocket {
     ///
     /// Transfer exclusive ownership of a live socket. Keep Winsock initialized and
     /// prevent concurrent Winsock calls on this socket during close on any thread.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const unsafe fn from_raw(raw: Socket) -> OwnedSocket {
         OwnedSocket(raw)
     }
 
     /// Borrows the underlying [`Socket`].
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn socket(&self) -> Socket {
         self.0
     }
 
     /// Transfers ownership out without closing the socket.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     #[must_use = "the caller now owns the single close obligation"]
+    #[blaze::limit(panic, alloc)]
     pub fn into_raw(self) -> Socket {
         let raw = self.0;
         core::mem::forget(self);
@@ -447,14 +426,12 @@ pub struct SpawnedProcess {
 pub use diagnostics::{add_function_table, delete_function_table};
 pub use diagnostics::{flush_current_instruction_cache, flush_instruction_cache};
 
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub const fn u32_to_usize(v: u32) -> usize {
     crate::u32_to_usize(v)
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 const fn clamp_usize_to_u32(len: usize) -> u32 {
     #[cfg(target_pointer_width = "64")]
     {
@@ -471,8 +448,7 @@ const fn clamp_usize_to_u32(len: usize) -> u32 {
     }
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 const fn clamp_usize_to_i32(len: usize) -> i32 {
     let clamped = clamp_usize_to_u32(len);
     let max = u32::from_ne_bytes(i32::MAX.to_ne_bytes());
@@ -487,8 +463,7 @@ const fn clamp_usize_to_i32(len: usize) -> i32 {
 
 /// Strictly opens `rel_utf16` beneath directory handle `dir` via `ntdll::NtCreateFile`.
 /// Rejects path escapes (`..`, leading `\`/`/`, `:`, NUL) before calling the kernel.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn open_beneath(
     dir: Handle,
     rel_utf16: &[u16],
@@ -503,8 +478,7 @@ pub fn open_beneath(
 }
 
 /// Closes an [`OwnedHandle`] and reports any `CloseHandle` error.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn close(handle: OwnedHandle) -> Result<(), WinError> {
     let raw = handle.into_raw();
     // SAFETY: `into_raw` transferred unique ownership here so `Drop` will not double-close.
@@ -512,43 +486,37 @@ pub fn close(handle: OwnedHandle) -> Result<(), WinError> {
 }
 
 /// Positioned synchronous read at `offset` (`ReadFile` with `OVERLAPPED` offset). Returns `Ok(0)` at EOF.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn read_at(file: Handle, offset: u64, dst: &mut [u8]) -> Result<usize, WinError> {
     fs::read_at(file, offset, dst)
 }
 
 /// Positioned synchronous write at `offset` (`WriteFile` with `OVERLAPPED` offset).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn write_at(file: Handle, offset: u64, src: &[u8]) -> Result<usize, WinError> {
     fs::write_at(file, offset, src)
 }
 
 /// Data-sync barrier (`NtFlushBuffersFileEx` with `FLUSH_FLAGS_FILE_DATA_SYNC_ONLY`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn sync_barrier(file: Handle) -> Result<(), WinError> {
     fs::flush_data_sync(file)
 }
 
 /// Full durable flush through storage caches (`FlushFileBuffers`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn sync_full(file: Handle) -> Result<(), WinError> {
     fs::flush_file_buffers(file)
 }
 
 /// Sets a file's logical byte length (`SetFileInformationByHandle(FileEndOfFileInfo)`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn set_len(file: Handle, len: u64) -> Result<(), WinError> {
     fs::set_end_of_file(file, len)
 }
 
 /// Renames `from` to `to` via `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING`, optional `MOVEFILE_WRITE_THROUGH`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn rename(
     from: fs::WideCStr<'_>,
     to: fs::WideCStr<'_>,
@@ -567,8 +535,7 @@ pub fn rename(
 }
 
 /// Removes a file (`DeleteFileW`) or empty directory (`RemoveDirectoryW`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn remove(path: fs::WideCStr<'_>, is_dir: bool) -> Result<(), WinError> {
     if is_dir {
         fs::remove_directory(path)
@@ -578,15 +545,13 @@ pub fn remove(path: fs::WideCStr<'_>, is_dir: bool) -> Result<(), WinError> {
 }
 
 /// Creates a directory at `path` (`CreateDirectoryW`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn make_dir(path: fs::WideCStr<'_>) -> Result<(), WinError> {
     fs::create_directory(path)
 }
 
 /// Reads metadata for open file handle `file` (`GetFileInformationByHandle`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn stat(file: Handle) -> Result<fs::BY_HANDLE_FILE_INFORMATION, WinError> {
     let mut info = fs::BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `info` is a live `BY_HANDLE_FILE_INFORMATION` written by `GetFileInformationByHandle`.
@@ -598,8 +563,7 @@ pub fn stat(file: Handle) -> Result<fs::BY_HANDLE_FILE_INFORMATION, WinError> {
 /// (`GetFileInformationByHandleEx`). Returns `Ok(0)` when `ERROR_NO_MORE_FILES` is reached.
 /// The buffer must be 8-byte aligned. Success gives the submitted capacity in bytes,
 /// so stop at the first record with a zero `NextEntryOffset`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn list(dir: Handle, buf: &mut [u8], restart: bool) -> Result<usize, WinError> {
     let cap = clamp_usize_to_u32(buf.len());
     if cap == 0 {
@@ -629,8 +593,7 @@ pub fn list(dir: Handle, buf: &mut [u8], restart: bool) -> Result<usize, WinErro
 
 /// Zero-copy ReFS/Dev Drive block clone (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
 /// Never falls back to copying bytes (Rule 3): returns the kernel's `WinError` if unsupported.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn clone_file(
     source: Handle,
     target: Handle,
@@ -642,8 +605,7 @@ pub fn clone_file(
 }
 
 /// Reserves `bytes` of virtual address space (`VirtualAlloc(MEM_RESERVE, PAGE_NOACCESS)`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn reserve(bytes: usize) -> Result<NonNull<c_void>, WinError> {
     // SAFETY: null base allocates a brand-new uncommitted reservation with no prior references.
     let base = unsafe {
@@ -658,8 +620,7 @@ pub fn reserve(bytes: usize) -> Result<NonNull<c_void>, WinError> {
 ///
 /// The caller owns all pages touched by the range, including partially covered pages,
 /// in one reservation. All live references and concurrent accesses must permit `prot`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub unsafe fn commit(
     address: NonNull<c_void>,
     bytes: usize,
@@ -679,8 +640,7 @@ pub unsafe fn commit(
 /// `address` must be the exact base address returned by [`reserve`] / `VirtualAlloc`, and no live
 /// references, pending I/O or concurrent accesses may use any part of the reservation
 /// during or after release.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub unsafe fn release(address: NonNull<c_void>) -> Result<(), WinError> {
     // SAFETY: caller owns the reservation and guarantees no live references remain.
     foundation::check_bool(unsafe { memory::VirtualFree(address.as_ptr(), 0, memory::MEM_RELEASE) })
@@ -692,8 +652,7 @@ pub unsafe fn release(address: NonNull<c_void>) -> Result<(), WinError> {
 /// # Safety
 ///
 /// Same contract as [`release`].
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub unsafe fn unmap(address: NonNull<c_void>) -> Result<(), WinError> {
     // SAFETY: delegates to `release` under identical caller contract.
     unsafe { release(address) }
@@ -705,8 +664,7 @@ pub unsafe fn unmap(address: NonNull<c_void>) -> Result<(), WinError> {
 ///
 /// The caller owns all committed pages touched, including partially covered pages,
 /// in one reservation. All live references and concurrent accesses must permit `prot`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub unsafe fn protect(
     address: NonNull<c_void>,
     bytes: usize,
@@ -724,8 +682,7 @@ pub unsafe fn protect(
 /// Parks the calling thread while `*word == expected`, up to `timeout_ms` (`WaitOnAddress`).
 /// Recheck the condition after a wake, which can be spurious. Synchronize published
 /// data through atomic operations on the word independently of this wait.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn park(word: &AtomicU32, expected: u32, timeout_ms: u32) -> Result<ParkOutcome, WinError> {
     // SAFETY: `word` is an aligned live 4-byte atomic and `expected` is a live 4-byte stack value;
     // `WaitOnAddress` reads both for the duration of the call only.
@@ -749,8 +706,7 @@ pub fn park(word: &AtomicU32, expected: u32, timeout_ms: u32) -> Result<ParkOutc
 }
 
 /// Wakes one thread parked on `word` (`WakeByAddressSingle`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn unpark(word: &AtomicU32) {
     // SAFETY: `WakeByAddressSingle` only hashes the address and wakes one waiter; it never
     // dereferences `word`.
@@ -758,16 +714,14 @@ pub fn unpark(word: &AtomicU32) {
 }
 
 /// Wakes all threads parked on `word` (`WakeByAddressAll`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn unpark_all(word: &AtomicU32) {
     // SAFETY: `WakeByAddressAll` only hashes the address and wakes waiters; it never dereferences `word`.
     unsafe { threading::WakeByAddressAll(word.as_ptr().cast()) }
 }
 
 /// Creates a new I/O completion port (`CreateIoCompletionPort`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn completion_port(threads: u32) -> Result<OwnedHandle, WinError> {
     let raw = io::create_completion_port(threads)?;
     // SAFETY: `create_completion_port` returned a fresh handle owned by this caller.
@@ -776,16 +730,14 @@ pub fn completion_port(threads: u32) -> Result<OwnedHandle, WinError> {
 
 /// Queries a child with query and synchronization access. Returns `Ok(None)`
 /// while running and `Ok(Some(code))` once exited, including exit code 259.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn child_exit(process: Handle) -> Result<Option<u32>, WinError> {
     threading::process_exit_code(process)
 }
 
 /// Reads the monotonic (`QueryPerformanceCounter`) or UTC wall (`GetSystemTimePreciseAsFileTime`)
 /// clock as a [`crate::Timespec`].
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn clock(kind: ClockKind) -> Result<crate::Timespec, WinError> {
     match kind {
         ClockKind::Monotonic => {
@@ -805,8 +757,7 @@ pub fn clock(kind: ClockKind) -> Result<crate::Timespec, WinError> {
 
 /// Sleeps until monotonic `deadline` (one bounded `Sleep` step for the remaining milliseconds,
 /// capped below `INFINITE`; returns immediately if `now >= deadline`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn sleep_until(deadline: crate::Timespec) -> Result<(), WinError> {
     let now = clock(ClockKind::Monotonic)?;
     if now.sec > deadline.sec || (now.sec == deadline.sec && now.nsec >= deadline.nsec) {
@@ -837,8 +788,7 @@ pub fn sleep_until(deadline: crate::Timespec) -> Result<(), WinError> {
 /// inputs. Supply at least one of application and command line. Keep `startup` and all
 /// nested pointers valid with the required access for the call, including the extended
 /// structure and attribute list when `EXTENDED_STARTUPINFO_PRESENT` is set.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub unsafe fn spawn(
     application: Option<fs::WideCStr<'_>>,
     command_line: PWSTR,
@@ -885,22 +835,19 @@ pub unsafe fn spawn(
 }
 
 /// Terminates the calling process immediately with `code` (`ExitProcess`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn exit(code: u32) -> ! {
     threading::exit_process(code)
 }
 
 /// Fills `out` with cryptographic random bytes from `bcryptprimitives::ProcessPrng`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn random(out: &mut [u8]) -> Result<(), WinError> {
     security::process_prng(out)
 }
 
 /// Creates a non-inheritable Winsock socket (`WSASocketW`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn socket(af: i32, kind: i32, protocol: i32, overlapped: bool) -> Result<OwnedSocket, WinError> {
     let mut flags = net::WSA_FLAG_NO_HANDLE_INHERIT;
     if overlapped {
@@ -921,8 +868,7 @@ pub fn socket(af: i32, kind: i32, protocol: i32, overlapped: bool) -> Result<Own
 ///
 /// Keep `sock` open and `addr` aligned and readable for the call. The positive
 /// byte count must describe a valid address for the socket family.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub unsafe fn connect(
     sock: Socket,
     addr: *const net::SOCKADDR,
@@ -941,8 +887,7 @@ pub unsafe fn connect(
 ///
 /// Keep `sock` open and `addr` aligned and readable for the call. The positive
 /// byte count must describe a valid address for the socket family.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub unsafe fn bind(
     sock: Socket,
     addr: *const net::SOCKADDR,
@@ -956,8 +901,7 @@ pub unsafe fn bind(
 }
 
 /// Marks `sock` as a passive listening socket (`listen`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn listen(sock: Socket, backlog: i32) -> Result<(), WinError> {
     // SAFETY: `listen` takes a socket handle and integer backlog; reads no caller memory.
     if unsafe { net::listen(sock, backlog) } != 0 {
@@ -967,8 +911,7 @@ pub fn listen(sock: Socket, backlog: i32) -> Result<(), WinError> {
 }
 
 /// Accepts one pending connection on listening socket `sock` (`accept`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn accept(sock: Socket) -> Result<OwnedSocket, WinError> {
     // SAFETY: null address/length pointers omit peer address output.
     let raw = unsafe { net::accept(sock, core::ptr::null_mut(), core::ptr::null_mut()) };
@@ -980,8 +923,7 @@ pub fn accept(sock: Socket) -> Result<OwnedSocket, WinError> {
 }
 
 /// Sends bytes on connected socket `sock` (`send`, capped to `i32::MAX` per call).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn send(sock: Socket, buf: &[u8], flags: net::SEND_RECV_FLAGS) -> Result<usize, WinError> {
     let want = clamp_usize_to_i32(buf.len());
     // SAFETY: synchronous send only reads the clamped prefix during the call.
@@ -996,8 +938,7 @@ pub fn send(sock: Socket, buf: &[u8], flags: net::SEND_RECV_FLAGS) -> Result<usi
 }
 
 /// Receives bytes from connected socket `sock` (`recv`, capped to `i32::MAX` per call).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn receive(sock: Socket, buf: &mut [u8], flags: net::SEND_RECV_FLAGS) -> Result<usize, WinError> {
     let want = clamp_usize_to_i32(buf.len());
     // SAFETY: synchronous recv has exclusive access to the clamped prefix until return.
@@ -1012,8 +953,7 @@ pub fn receive(sock: Socket, buf: &mut [u8], flags: net::SEND_RECV_FLAGS) -> Res
 }
 
 /// Shuts down send/receive halves of `sock` (`shutdown`).
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn shutdown(sock: Socket, how: net::WINSOCK_SHUTDOWN_HOW) -> Result<(), WinError> {
     // SAFETY: `shutdown` takes only a socket handle and direction code.
     if unsafe { net::shutdown(sock, how) } != 0 {
@@ -1023,8 +963,7 @@ pub fn shutdown(sock: Socket, how: net::WINSOCK_SHUTDOWN_HOW) -> Result<(), WinE
 }
 
 /// Creates a non-inheritable anonymous byte pipe (`CreatePipe`), returning `(read, write)`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn pipe(buffer_size: u32) -> Result<(OwnedHandle, OwnedHandle), WinError> {
     let (read, write) = io::create_pipe(buffer_size)?;
     // SAFETY: `create_pipe` returned two fresh handles owned by this caller.

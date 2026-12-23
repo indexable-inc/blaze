@@ -63,8 +63,7 @@ const PR_GET_AUXV: usize = 0x4155_5856;
 /// on a kernel before 6.4. `crate::facts::Aux::from_prctl` calls it, only where the
 /// probed fact `KernelFacts::get_auxv` says the kernel has it (D185); nothing here decides.
 /// replaces libc::prctl(libc::PR_GET_AUXV, ..)
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn prctl_get_auxv(into: &mut [u8]) -> Result<usize, crate::Errno> {
     let dst = if into.is_empty() { 0 } else { into.as_mut_ptr().expose_provenance() };
     // SAFETY: null with zero length queries the size. Otherwise `into` is writable for the
@@ -112,8 +111,7 @@ impl Auxv {
     /// [`AuxvError::Malformed`] where no end comes before the bytes do; [`AuxvError::TooLong`]
     /// past [`CAP`] pairs.
     /// replaces the parse in libc's `getauxval`
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn from_bytes(bytes: &[u8]) -> Result<Auxv, AuxvError> {
         let mut table = Auxv { pairs: [(0, 0); CAP], len: 0 };
         let mut at = 0usize;
@@ -140,8 +138,7 @@ impl Auxv {
     /// `vector` points into one 8-byte aligned allocation of initialized words through
     /// the `AT_NULL` pair or `CAP + 1` pairs, whichever comes first. These words remain
     /// readable and unchanged while this runs.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub unsafe fn from_vector(vector: *const u64) -> Result<Auxv, AuxvError> {
         let mut table = Auxv { pairs: [(0, 0); CAP], len: 0 };
         for pair in 0..=CAP {
@@ -158,8 +155,7 @@ impl Auxv {
     }
 
     /// Adds one pair: [`AuxvError::TooLong`] once [`CAP`] are held.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn push(&mut self, key: u64, value: u64) -> Result<(), AuxvError> {
         let slot = self.pairs.get_mut(self.len).ok_or(AuxvError::TooLong)?;
         *slot = (key, value);
@@ -170,8 +166,7 @@ impl Auxv {
     /// The value of `key` (one of the `AT_*` constants here), `None` where the vector has no
     /// such pair. The first pair of the key where the kernel wrote two (it does not).
     /// replaces libc::getauxval (over a table in hand; the facts are [`crate::facts::Aux`])
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn get(&self, key: u64) -> Option<u64> {
         for &(at, value) in self.pairs() {
             if at == key {
@@ -182,8 +177,7 @@ impl Auxv {
     }
 
     /// The pairs, in the kernel's order, [`AT_NULL`] not among them.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn pairs(&self) -> &[(u64, u64)] {
         self.pairs.get(..self.len).unwrap_or(&[])
     }

@@ -68,16 +68,14 @@ pub struct MachTime(pub u64);
 impl MachTime {
     /// Now on Mach's absolute clock, through the cold table's `mach_absolute_time` (a read of
     /// the commpage: no system call).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn now() -> MachTime {
         // SAFETY: `uint64_t mach_absolute_time(void)`: no arguments, no memory.
         MachTime(unsafe { cold::mach_absolute_time() })
     }
 
     /// `nanos` after this point, on `timebase`; it stops at `u64::MAX`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn after(self, nanos: u64, timebase: Timebase) -> MachTime {
         MachTime(self.0.saturating_add(timebase.ticks(nanos)))
     }
@@ -94,8 +92,7 @@ pub struct Timebase {
 impl Timebase {
     /// `ticks` of Mach time in nanoseconds, without a 128-bit division: `(t / d) * n + (t % d)
     /// * n / d`, which is exact and stops at `u64::MAX`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn nanos(self, ticks: u64) -> u64 {
         crate::macos_proc::ticks_to_ns(ticks, crate::macos_proc::MachTimebase {
             numer: self.numer.get(),
@@ -104,8 +101,7 @@ impl Timebase {
     }
 
     /// `nanos` in ticks of Mach time, the inverse of [`Timebase::nanos`] (rounded down).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn ticks(self, nanos: u64) -> u64 {
         Self { numer: self.denom, denom: self.numer }.nanos(nanos)
     }
@@ -144,15 +140,13 @@ pub trait Calls {
 }
 
 /// A C call's `int` result: the value, or the thread's `errno` where it said -1.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 fn int_said(result: c_int) -> Result<c_int, Errno> {
     if result < 0 { Err(crate::posix::signal::errno()) } else { Ok(result) }
 }
 
 /// A C call's `ssize_t` result: the count, or the thread's `errno` where it said -1.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 fn count_said(result: isize) -> Result<usize, Errno> {
     if result < 0 { Err(crate::posix::signal::errno()) } else { Ok(result.unsigned_abs()) }
 }
@@ -176,67 +170,58 @@ impl Calls for Public {
     const NAME: &'static str = "Public";
 
     /// The cold table's `getpid` (unistd.h), which finds libSystem's at its first call.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn getpid(&self) -> i32 {
         // SAFETY: `pid_t getpid(void)`: no arguments, no memory.
         unsafe { cold::getpid() }
     }
 
     /// [`crate::posix::io::read`]: the cold table's `read`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn read(&self, fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
         crate::posix::io::read(fd, into)
     }
 
     /// [`crate::posix::io::pread`]: the cold table's `pread`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn pread(&self, fd: Fd, into: &mut [u8], at: u64) -> Result<usize, Errno> {
         crate::posix::io::pread(fd, into, at)
     }
 
     /// [`crate::posix::io::write`]: libSystem's `write`, bound at load.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn write(&self, fd: Fd, bytes: &[u8]) -> Result<usize, Errno> {
         crate::posix::io::write(fd, bytes)
     }
 
     /// [`crate::posix::io::open`]: the cold table's variadic `openat` from the current
     /// directory.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn open(&self, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
         crate::posix::io::open(path, flags, mode)
     }
 
     /// [`crate::posix::io::close`]: libSystem's `close`, bound at load.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn close(&self, fd: OwnedFd) -> Result<(), Errno> {
         crate::posix::io::close(fd)
     }
 
     /// [`crate::posix::proc::stat_fd`]: libSystem's `fstat`, bound at load.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn fstat(&self, fd: Fd) -> Result<stat, Errno> {
         crate::posix::proc::stat_fd(fd)
     }
 
     /// [`crate::posix::io::status_flags`]: libSystem's variadic `fcntl` wrapper.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn status_flags(&self, fd: Fd) -> Result<OpenFlags, Errno> {
         crate::posix::io::status_flags(fd)
     }
 
     /// [`crate::posix::io::clock_gettime`] of `CLOCK_MONOTONIC_RAW`, which on macOS is Mach's
     /// unslewed continuous time in nanoseconds (it counts sleep).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn now_ns(&self) -> Result<u64, Errno> {
         let now = crate::posix::io::clock_gettime(ClockId::MonotonicRaw)?;
         let (Ok(sec), Ok(nsec)) = (u64::try_from(now.sec), u64::try_from(now.nsec)) else {
@@ -247,8 +232,7 @@ impl Calls for Public {
 
     /// The park's own call: the cold table's `os_sync_wait_on_address_with_deadline`
     /// (os/os_sync_wait_on_address.h, macOS 14.4), the public face of `__ulock_wait2`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn wait(&self, word: &AtomicU32, expected: u32, deadline: MachTime) -> Result<(), Errno> {
         // The absolute clock's origin is already expired. libSystem instead
         // treats zero as an invalid argument (os/os_sync_wait_on_address.h).
@@ -272,8 +256,7 @@ impl Calls for Public {
 
     /// The park's wake: the cold table's `os_sync_wake_by_address_any`; `ENOENT` is "nobody
     /// waited", which is `Ok(false)`.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn wake(&self, word: &AtomicU32) -> Result<bool, Errno> {
         // SAFETY: a wake of a live word's address; the kernel reads no memory of it.
         let got = unsafe { cold::os_sync_wake_by_address_any(word.as_ptr().cast(), WORD, OS_SYNC_PRIVATE) };
@@ -320,14 +303,12 @@ impl Entry {
     ];
 
     /// Its row of [`KERNEL_ENTRIES`].
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub const fn symbol(self) -> Symbol {
         self.select(KERNEL_ENTRIES)
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub(crate) const fn select<T: Copy>(self, rows: [T; 10]) -> T {
         // The table has one row per variant, in this order (`ALL`; the test checks); the
         // array pattern is irrefutable, so no index can be out of range.
@@ -511,8 +492,7 @@ pub struct Kernel {
 
 impl Kernel {
     /// The strategy, from this process's facts: a refusal naming the first entry `facts` lacks.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn new(facts: &MacFacts) -> Result<Kernel, KernelRefusal> {
         let at = |entry: Entry| -> Result<*mut c_void, KernelRefusal> {
             let name = entry.symbol().name;
@@ -550,23 +530,20 @@ const F_GETFL: c_int = 3;
 impl Calls for Kernel {
     const NAME: &'static str = "Kernel";
 
-    #[blaze::noalloc(trusted = "libsystem_kernel __getpid C fn pointer")]
-    #[blaze::nopanic(trusted = "libsystem_kernel __getpid C fn pointer")]
+    #[blaze::limit(panic, alloc, trusted = "libsystem_kernel __getpid C fn pointer")]
     fn getpid(&self) -> i32 {
         // SAFETY: `__getpid` takes nothing and touches no memory.
         unsafe { (self.getpid)() }
     }
 
-    #[blaze::noalloc(trusted = "libsystem_kernel read_nocancel C fn pointer")]
-    #[blaze::nopanic(trusted = "libsystem_kernel read_nocancel C fn pointer")]
+    #[blaze::limit(panic, alloc, trusted = "libsystem_kernel read_nocancel C fn pointer")]
     fn read(&self, fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
         // SAFETY: `into` is live memory of `into.len()` bytes the call writes at most that
         // many of and keeps no pointer to; on an error the stub sets `errno` (`cerror_nocancel`).
         count_said(unsafe { (self.read)(fd.raw(), into.as_mut_ptr().cast(), into.len()) })
     }
 
-    #[blaze::noalloc(trusted = "libsystem_kernel pread_nocancel C fn pointer")]
-    #[blaze::nopanic(trusted = "libsystem_kernel pread_nocancel C fn pointer")]
+    #[blaze::limit(panic, alloc, trusted = "libsystem_kernel pread_nocancel C fn pointer")]
     fn pread(&self, fd: Fd, into: &mut [u8], at: u64) -> Result<usize, Errno> {
         let Ok(at) = i64::try_from(at) else {
             return Err(Errno::Inval);
@@ -576,15 +553,13 @@ impl Calls for Kernel {
         count_said(unsafe { (self.pread)(fd.raw(), into.as_mut_ptr().cast(), into.len(), at) })
     }
 
-    #[blaze::noalloc(trusted = "libsystem_kernel write_nocancel C fn pointer")]
-    #[blaze::nopanic(trusted = "libsystem_kernel write_nocancel C fn pointer")]
+    #[blaze::limit(panic, alloc, trusted = "libsystem_kernel write_nocancel C fn pointer")]
     fn write(&self, fd: Fd, bytes: &[u8]) -> Result<usize, Errno> {
         // SAFETY: `bytes` is live memory of `bytes.len()` bytes the call only reads.
         count_said(unsafe { (self.write)(fd.raw(), bytes.as_ptr().cast(), bytes.len()) })
     }
 
-    #[blaze::noalloc(trusted = "libsystem_kernel open_nocancel C fn pointer")]
-    #[blaze::nopanic(trusted = "libsystem_kernel open_nocancel C fn pointer")]
+    #[blaze::limit(panic, alloc, trusted = "libsystem_kernel open_nocancel C fn pointer")]
     fn open(&self, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
         let mode = if flags.bits() & OpenFlags::CREATE.bits() != 0 {
             let Ok(mode) = u16::try_from(mode) else { return Err(Errno::Inval) };
@@ -600,8 +575,7 @@ impl Calls for Kernel {
         Ok(unsafe { OwnedFd::from_raw(fd) })
     }
 
-    #[blaze::noalloc(trusted = "libsystem_kernel close_nocancel C fn pointer")]
-    #[blaze::nopanic(trusted = "libsystem_kernel close_nocancel C fn pointer")]
+    #[blaze::limit(panic, alloc, trusted = "libsystem_kernel close_nocancel C fn pointer")]
     fn close(&self, fd: OwnedFd) -> Result<(), Errno> {
         let raw = fd.into_raw();
         // SAFETY: the call takes a number and no memory; `fd` owned the descriptor, which is
@@ -610,29 +584,25 @@ impl Calls for Kernel {
     }
 
     /// [`Public`]'s: `fstat` has no `_nocancel` form and is already libsystem_kernel's stub.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn fstat(&self, fd: Fd) -> Result<stat, Errno> {
         Public.fstat(fd)
     }
 
-    #[blaze::noalloc(trusted = "libsystem_kernel fcntl_nocancel C fn pointer")]
-    #[blaze::nopanic(trusted = "libsystem_kernel fcntl_nocancel C fn pointer")]
+    #[blaze::limit(panic, alloc, trusted = "libsystem_kernel fcntl_nocancel C fn pointer")]
     fn status_flags(&self, fd: Fd) -> Result<OpenFlags, Errno> {
         // SAFETY: `F_GETFL` reads no argument and no memory.
         let flags = int_said(unsafe { (self.fcntl)(fd.raw(), F_GETFL, 0) })?;
         Ok(OpenFlags::from_bits(u32::from_ne_bytes(flags.to_ne_bytes())))
     }
 
-    #[blaze::noalloc(trusted = "libsystem_kernel mach_continuous_time C fn pointer")]
-    #[blaze::nopanic(trusted = "libsystem_kernel mach_continuous_time C fn pointer")]
+    #[blaze::limit(panic, alloc, trusted = "libsystem_kernel mach_continuous_time C fn pointer")]
     fn now_ns(&self) -> Result<u64, Errno> {
         // SAFETY: `mach_continuous_time` takes nothing; a commpage read.
         Ok(self.timebase.nanos(unsafe { (self.continuous)() }))
     }
 
-    #[blaze::noalloc(trusted = "libsystem_kernel __ulock_wait2 C fn pointer")]
-    #[blaze::nopanic(trusted = "libsystem_kernel __ulock_wait2 C fn pointer")]
+    #[blaze::limit(panic, alloc, trusted = "libsystem_kernel __ulock_wait2 C fn pointer")]
     fn wait(&self, word: &AtomicU32, expected: u32, deadline: MachTime) -> Result<(), Errno> {
         let now = MachTime::now();
         if deadline <= now {
@@ -652,8 +622,7 @@ impl Calls for Kernel {
         Err(Errno::from_raw(u16::try_from(got.unsigned_abs()).map_err(crate::overflow)?))
     }
 
-    #[blaze::noalloc(trusted = "libsystem_kernel __ulock_wake C fn pointer")]
-    #[blaze::nopanic(trusted = "libsystem_kernel __ulock_wake C fn pointer")]
+    #[blaze::limit(panic, alloc, trusted = "libsystem_kernel __ulock_wake C fn pointer")]
     fn wake(&self, word: &AtomicU32) -> Result<bool, Errno> {
         // SAFETY: a wake of a live word's address; the kernel reads no memory of it.
         let got = unsafe { (self.ulock_wake)(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, word.as_ptr().cast(), 0) };
@@ -707,8 +676,8 @@ mod nr {
 /// `number` is a system call whose arguments are `a0..a3` and whose memory contract (what it
 /// reads or writes through a pointer argument) the caller meets.
 #[cfg(target_arch = "aarch64")]
-#[blaze::noalloc(trusted = "raw svc #0x80 kernel syscall trap never allocates")]
-#[blaze::nopanic(trusted = "raw svc #0x80 kernel syscall trap never panics")]
+#[blaze::limit(alloc, trusted = "raw svc #0x80 kernel syscall trap never allocates")]
+#[blaze::limit(panic, trusted = "raw svc #0x80 kernel syscall trap never panics")]
 #[inline(always)]
 // SAFETY: callers must provide the XNU operands and live buffers described above.
 unsafe fn trap(number: usize, a0: i32, a1: *const u8, a2: usize, a3: u64) -> Result<usize, Errno> {
@@ -744,8 +713,7 @@ unsafe fn trap(number: usize, a0: i32, a1: *const u8, a2: usize, a3: u64) -> Res
 impl Trap {
     /// The strategy, from this process's facts: it needs [`Kernel`] for the calls it does not
     /// trap, so it refuses as [`Kernel::new`] does.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn new(facts: &MacFacts) -> Result<Trap, KernelRefusal> {
         Ok(Trap { kernel: Kernel::new(facts)? })
     }
@@ -755,8 +723,7 @@ impl Trap {
 impl Calls for Trap {
     const NAME: &'static str = "Trap";
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn getpid(&self) -> i32 {
         // SAFETY: `getpid` takes no arguments and cannot fail.
         match unsafe { trap(nr::GETPID, 0, core::ptr::null(), 0, 0) } {
@@ -765,16 +732,14 @@ impl Calls for Trap {
         }
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn read(&self, fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
         // SAFETY: `into` is live memory of `into.len()` bytes the kernel writes at most that
         // many of and keeps no pointer to.
         unsafe { trap(nr::READ, fd.raw(), into.as_mut_ptr(), into.len(), 0) }
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn pread(&self, fd: Fd, into: &mut [u8], at: u64) -> Result<usize, Errno> {
         if i64::try_from(at).is_err() {
             return Err(Errno::Inval);
@@ -784,22 +749,19 @@ impl Calls for Trap {
         unsafe { trap(nr::PREAD, fd.raw(), into.as_mut_ptr(), into.len(), at) }
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn write(&self, fd: Fd, bytes: &[u8]) -> Result<usize, Errno> {
         // SAFETY: `bytes` is live memory of `bytes.len()` bytes the kernel only reads.
         unsafe { trap(nr::WRITE, fd.raw(), bytes.as_ptr(), bytes.len(), 0) }
     }
 
     /// [`Kernel`]'s `__open_nocancel`: not trapped.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn open(&self, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
         self.kernel.open(path, flags, mode)
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn close(&self, fd: OwnedFd) -> Result<(), Errno> {
         let raw = fd.into_raw();
         // SAFETY: the call takes a number and no memory; `fd` owned the descriptor.
@@ -807,36 +769,31 @@ impl Calls for Trap {
     }
 
     /// [`Public`]'s `fstat`: not trapped.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn fstat(&self, fd: Fd) -> Result<stat, Errno> {
         self.kernel.fstat(fd)
     }
 
     /// [`Kernel`]'s `__fcntl_nocancel`: not trapped.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn status_flags(&self, fd: Fd) -> Result<OpenFlags, Errno> {
         self.kernel.status_flags(fd)
     }
 
     /// [`Kernel`]'s `mach_continuous_time`: a commpage read, no system call to trap.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn now_ns(&self) -> Result<u64, Errno> {
         self.kernel.now_ns()
     }
 
     /// [`Kernel`]'s `__ulock_wait2`: not trapped.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn wait(&self, word: &AtomicU32, expected: u32, deadline: MachTime) -> Result<(), Errno> {
         self.kernel.wait(word, expected, deadline)
     }
 
     /// [`Kernel`]'s `__ulock_wake`: not trapped.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     fn wake(&self, word: &AtomicU32) -> Result<bool, Errno> {
         self.kernel.wake(word)
     }

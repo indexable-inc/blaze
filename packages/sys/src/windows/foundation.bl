@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! `Win32::Foundation` and `Win32::System::SystemServices`: handles' lifetime, the thread's last
 //! error, the Win32 error codes the tree matches, `FILETIME`, wait results, and the few
 //! system-services constants. `HANDLE`, `INVALID_HANDLE_VALUE` and `NTSTATUS` are the root's
@@ -396,8 +397,8 @@ unsafe extern "system" {
     /// `GetLastError` (errhandlingapi.h).
     ///
     /// replaces windows_sys::Win32::Foundation::GetLastError
-    #[blaze::noalloc(trusted = "GetLastError reads the calling thread's existing error slot")]
-    #[blaze::nopanic(trusted = "GetLastError returns a numeric code without invoking callbacks")]
+    #[blaze::limit(alloc, trusted = "GetLastError reads the calling thread's existing error slot")]
+    #[blaze::limit(panic, trusted = "GetLastError returns a numeric code without invoking callbacks")]
     pub fn GetLastError() -> WIN32_ERROR;
     /// `LocalFree` (winbase.h): frees what a call allocated for the caller (a security
     /// descriptor from `GetSecurityInfo`); null on success.
@@ -421,28 +422,22 @@ unsafe extern "system" {
     /// `RtlNtStatusToDosError` (winternl.h): the Win32 code an `NTSTATUS` means.
     ///
     /// replaces windows_sys::Win32::Foundation::RtlNtStatusToDosError
-    #[blaze::noalloc(trusted = "ntdll translates status codes using its built-in mapping table")]
-    #[blaze::nopanic(trusted = "unmapped status codes return ERROR_MR_MID_NOT_FOUND")]
+    #[blaze::limit(alloc, trusted = "ntdll translates status codes using its built-in mapping table")]
+    #[blaze::limit(panic, trusted = "unmapped status codes return ERROR_MR_MID_NOT_FOUND")]
     pub fn RtlNtStatusToDosError(status: NTSTATUS) -> u32;
 }
 
 /// Converts a Win32 `BOOL` return value into `Ok(())` or `Err(WinError::last())`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub(crate) fn check_bool(ok: Bool) -> Result<(), WinError> {
     if ok.is_true() { Ok(()) } else { Err(WinError::last()) }
 }
 
 /// Converts an `NTSTATUS` into `Ok(())` when non-negative or `Err(WinError::from_ntstatus)`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub(crate) fn check_ntstatus(status: NTSTATUS) -> Result<(), WinError> {
     if status >= 0 { Ok(()) } else { Err(WinError::from_ntstatus(status)) }
 }
 
 /// `SetLastError`: sets the calling thread's Win32 last-error code.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn set_last_error(code: u32) {
     // SAFETY: `SetLastError` writes only the calling thread's own TEB last-error slot.
     unsafe { SetLastError(code) }
@@ -451,8 +446,6 @@ pub fn set_last_error(code: u32) {
 impl super::OwnedHandle {
     /// Opens a non-inheritable file and takes its sole close obligation before
     /// returning. Use `windows::close` to observe close errors or drop for cleanup.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn create_file(
         path: super::fs::WideCStr<'_>,
         access: u32,
@@ -474,8 +467,6 @@ impl super::OwnedHandle {
 /// The caller uniquely owns a live kernel handle closed by `CloseHandle` (never a
 /// pseudo-handle, socket or search handle). No wait may be pending on it and no
 /// other user may race the close or use the handle after successful close.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub unsafe fn close_handle(handle: Handle) -> Result<(), WinError> {
     // SAFETY: the caller guarantees exclusive close rights and no pending wait.
     unsafe { CloseHandle(handle) }.ok()
@@ -483,8 +474,6 @@ pub unsafe fn close_handle(handle: Handle) -> Result<(), WinError> {
 
 /// `SetHandleInformation` for [`HANDLE_FLAG_INHERIT`]: enables or disables child inheritance on
 /// `handle`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn set_handle_inherit(handle: Handle, inherit: bool) -> Result<(), WinError> {
     let flags = if inherit { HANDLE_FLAG_INHERIT } else { 0 };
     // SAFETY: `SetHandleInformation` takes only a kernel handle and integer bitmasks.
@@ -494,8 +483,6 @@ pub fn set_handle_inherit(handle: Handle, inherit: bool) -> Result<(), WinError>
 /// Duplicates `source` in the current process with `DUPLICATE_SAME_ACCESS` and `bInheritHandle`
 /// set to `true`, returning an owned inheritable [`super::OwnedHandle`]. Rejects
 /// `INVALID_HANDLE_VALUE`, which would grant the child access to this process.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn duplicate_inheritable(source: Handle) -> Result<super::OwnedHandle, WinError> {
     if source.is_invalid() {
         return Err(WinError(ERROR_INVALID_HANDLE));
@@ -504,8 +491,6 @@ pub fn duplicate_inheritable(source: Handle) -> Result<super::OwnedHandle, WinEr
 }
 
 /// Duplicate within this process. Here -1 means the current process pseudo-handle.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub(super) fn duplicate_handle(source: Handle, inherit: bool) -> Result<super::OwnedHandle, WinError> {
     let current = super::threading::get_current_process();
     let mut dup = Handle::NULL;
@@ -534,6 +519,7 @@ mod tests {
 
     /// winerror.h's values for the codes the IOCP driver tells apart.
     #[test]
+    #[blaze::may(panic, alloc)]
     fn the_codes_are_winerror_h_s() {
         assert_eq!((ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_HANDLE_EOF), (997, 995, 38));
         assert_eq!(u32::from_ne_bytes(STATUS_COMMITMENT_LIMIT.to_ne_bytes()), 0xC000_012D);

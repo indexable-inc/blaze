@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! What the process asks of its host, by system call: its ids, its group and session, the
 //! system's names (`uname`), resource limits (`prlimit64`) and CPU affinity. Each is the
 //! kernel's own call, which the C library's function of the same name wraps; `posix::thread`
@@ -25,8 +26,6 @@ use crate::Errno;
 /// `getuid`: this process's real user id. Cannot fail.
 ///
 /// replaces libc::getuid
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn getuid() -> u32 {
     // SAFETY: the call takes nothing and cannot fail.
     let [a, b, c, d, ..] = unsafe { raw::syscall0(nr::GETUID) }.to_le_bytes();
@@ -36,8 +35,6 @@ pub fn getuid() -> u32 {
 /// `geteuid`: this process's effective user id. Cannot fail.
 ///
 /// replaces libc::geteuid
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn geteuid() -> u32 {
     // SAFETY: the call takes nothing and cannot fail.
     let [a, b, c, d, ..] = unsafe { raw::syscall0(nr::GETEUID) }.to_le_bytes();
@@ -47,8 +44,6 @@ pub fn geteuid() -> u32 {
 /// `getegid`: this process's effective group id. Cannot fail.
 ///
 /// replaces libc::getegid
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn getegid() -> u32 {
     // SAFETY: the call takes nothing and cannot fail.
     u32::try_from(unsafe { raw::syscall0(nr::GETEGID) }).unwrap_or(u32::MAX)
@@ -58,8 +53,6 @@ pub fn getegid() -> u32 {
 /// Cannot fail.
 ///
 /// replaces libc::getppid
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn getppid() -> i32 {
     // SAFETY: the call takes nothing and cannot fail.
     let [a, b, c, d, ..] = unsafe { raw::syscall0(nr::GETPPID) }.to_le_bytes();
@@ -70,8 +63,6 @@ pub fn getppid() -> i32 {
 /// no such process.
 ///
 /// replaces libc::getpgid
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn getpgid(pid: i32) -> Result<i32, Errno> {
     // SAFETY: the call takes a number and no memory.
     let group = raw::check(unsafe { raw::syscall1(nr::GETPGID, raw::signed(pid)) })?;
@@ -84,8 +75,6 @@ pub fn getpgid(pid: i32) -> Result<i32, Errno> {
 /// exec: one instruction, no memory.
 ///
 /// replaces libc::setpgid
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn setpgid(pid: i32, group: i32) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
     raw::check(unsafe { raw::syscall2(nr::SETPGID, raw::signed(pid), raw::signed(group)) }).map(|_| ())
@@ -95,8 +84,6 @@ pub fn setpgid(pid: i32, group: i32) -> Result<(), Errno> {
 /// id. [`Errno::Perm`] where it already leads a group. Safe between a fork and an exec.
 ///
 /// replaces libc::setsid
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn setsid() -> Result<i32, Errno> {
     // SAFETY: the call takes nothing.
     let session = raw::check(unsafe { raw::syscall0(nr::SETSID) })?;
@@ -107,8 +94,6 @@ pub fn setsid() -> Result<i32, Errno> {
 /// such process, [`Errno::Perm`] where a policy refuses it.
 ///
 /// replaces libc::getsid
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn getsid(pid: crate::posix::types::pid_t) -> Result<crate::posix::types::pid_t, Errno> {
     // SAFETY: the call takes a number and no memory.
     let session = raw::check(unsafe { raw::syscall1(nr::GETSID, raw::signed(pid)) })?;
@@ -118,8 +103,6 @@ pub fn getsid(pid: crate::posix::types::pid_t) -> Result<crate::posix::types::pi
 /// `getcpu`: the CPU number and NUMA node the calling thread is running on, as `(cpu, node)`.
 ///
 /// replaces libc::getcpu
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn getcpu() -> Result<(u32, u32), Errno> {
     let mut cpu = 0u32;
     let mut node = 0u32;
@@ -193,8 +176,6 @@ const _: () = {
 /// [`Errno::Fault`] cannot happen for the local it writes, so in practice it does not fail.
 ///
 /// replaces libc::uname
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn uname() -> Result<Utsname, Errno> {
     let mut name = Utsname::ZERO;
     // SAFETY: the kernel writes one `struct new_utsname` (390 bytes, the layout asserted
@@ -283,8 +264,6 @@ const _: () = {
 /// The one call behind the C library's `getrlimit`, `setrlimit` and `prlimit`.
 ///
 /// replaces libc::getrlimit, libc::setrlimit and libc::prlimit
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn prlimit64(pid: i32, resource: Resource, new: Option<&Rlimit>) -> Result<Rlimit, Errno> {
     let mut old = Rlimit::default();
     let new = match new {
@@ -339,8 +318,6 @@ impl CpuSet {
     /// `cpu` added (`CPU_SET`); a CPU at or past [`CPU_SETSIZE`] is not, and is `false`.
     ///
     /// replaces libc::CPU_SET
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn insert(&mut self, cpu: usize) -> bool {
         let Some(word) = self.bits.get_mut(cpu / 64) else { return false };
         let [bit, ..] = (cpu % 64).to_le_bytes();
@@ -351,8 +328,6 @@ impl CpuSet {
     /// Whether `cpu` is in the set (`CPU_ISSET`).
     ///
     /// replaces libc::CPU_ISSET
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn contains(&self, cpu: usize) -> bool {
         let [bit, ..] = (cpu % 64).to_le_bytes();
         self.bits.get(cpu / 64).is_some_and(|word| word & 1u64.rotate_left(u32::from(bit)) != 0)
@@ -361,8 +336,6 @@ impl CpuSet {
     /// How many CPUs are in it (`CPU_COUNT`).
     ///
     /// replaces libc::CPU_COUNT
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn count(&self) -> u32 {
         let mut total = 0u32;
         for word in &self.bits {
@@ -377,8 +350,6 @@ impl CpuSet {
 /// system has online, [`Errno::Srch`] for no such thread.
 ///
 /// replaces libc::sched_setaffinity
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn sched_setaffinity(thread: i32, set: &CpuSet) -> Result<(), Errno> {
     // SAFETY: `set` is a live `CpuSet` of the size given, which the kernel reads and does not
     // keep.
@@ -399,8 +370,6 @@ pub fn sched_setaffinity(thread: i32, set: &CpuSet) -> Result<(), Errno> {
 /// them stay [`CpuSet::EMPTY`]'s.
 ///
 /// replaces libc::sched_getaffinity
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn sched_getaffinity(thread: i32) -> Result<CpuSet, Errno> {
     let mut set = CpuSet::EMPTY;
     // SAFETY: `set` is a live `CpuSet` of the size given, which the kernel writes at most that

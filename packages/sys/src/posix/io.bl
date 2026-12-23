@@ -35,8 +35,7 @@ pub enum PrivateOpen {
 }
 
 impl PrivateOpen {
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub(crate) fn flags(self) -> OpenFlags {
         let flags = match self {
             Self::Follow(flags) => flags,
@@ -46,8 +45,7 @@ impl PrivateOpen {
     }
 
     /// Linux O_PATH with NoFollow can open the link itself.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn open_at(self, dir: crate::Fd, path: crate::Path<'_>, mode: u32) -> Result<OwnedFd, crate::Errno> {
         let flags = self.flags();
         super::retry_intr(|| openat(dir, path, flags, mode))
@@ -118,16 +116,14 @@ use crate::Errno;
 /// A C call's `int` result: the value, or the thread's `errno` where it said -1 (any negative
 /// value: none of these calls returns another). macOS: Linux has no C call and no `errno`.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub(super) fn said(result: c_int) -> Result<c_int, Errno> {
     if result < 0 { Err(super::signal::errno()) } else { Ok(result) }
 }
 
 /// A C call's `ssize_t` result: the count, or the thread's `errno` where it said -1. macOS.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub(super) fn counted(result: isize) -> Result<usize, Errno> {
     if result < 0 { Err(super::signal::errno()) } else { Ok(result.unsigned_abs()) }
 }
@@ -135,8 +131,7 @@ pub(super) fn counted(result: isize) -> Result<usize, Errno> {
 /// A count of items passed to a C call as its `int`: [`Errno::Inval`] past `c_int::MAX`, which
 /// the call would refuse the same way. macOS.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 fn c_count(len: usize) -> Result<c_int, Errno> {
     match c_int::try_from(len) {
         Ok(count) => Ok(count),

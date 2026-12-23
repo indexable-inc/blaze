@@ -159,24 +159,19 @@ mod on_macos {
         // SAFETY: Darwin unistd.h uses int descriptors, size_t lengths and ssize_t results.
         unsafe extern "C" {
             /// unistd.h: `int close(int fd)`.
-            #[blaze::noalloc(trusted = "POSIX close C syscall")]
-            #[blaze::nopanic(trusted = "POSIX close C syscall")]
+            #[blaze::limit(panic, alloc, trusted = "POSIX close C syscall")]
             pub(in crate::posix::io) fn close(fd: c_int) -> c_int;
             /// unistd.h: `ssize_t write(int fd, const void *buf, size_t nbyte)`.
-            #[blaze::noalloc(trusted = "POSIX write C syscall")]
-            #[blaze::nopanic(trusted = "POSIX write C syscall")]
+            #[blaze::limit(panic, alloc, trusted = "POSIX write C syscall")]
             pub(in crate::posix::io) fn write(fd: c_int, from: *const c_void, len: usize) -> isize;
             /// unistd.h: `int dup(int fildes)`.
-            #[blaze::noalloc(trusted = "POSIX dup C syscall")]
-            #[blaze::nopanic(trusted = "POSIX dup C syscall")]
+            #[blaze::limit(panic, alloc, trusted = "POSIX dup C syscall")]
             pub(in crate::posix::io) fn dup(fd: c_int) -> c_int;
             /// unistd.h: `int dup2(int fildes, int fildes2)`.
-            #[blaze::noalloc(trusted = "POSIX dup2 C syscall")]
-            #[blaze::nopanic(trusted = "POSIX dup2 C syscall")]
+            #[blaze::limit(panic, alloc, trusted = "POSIX dup2 C syscall")]
             pub(in crate::posix::io) fn dup2(from: c_int, to: c_int) -> c_int;
             /// unistd.h: `int pipe(int fildes[2])`.
-            #[blaze::noalloc(trusted = "POSIX pipe C syscall")]
-            #[blaze::nopanic(trusted = "POSIX pipe C syscall")]
+            #[blaze::limit(panic, alloc, trusted = "POSIX pipe C syscall")]
             pub(in crate::posix::io) fn pipe(ends: *mut c_int) -> c_int;
         }
     }
@@ -195,23 +190,20 @@ mod on_macos {
         /// # Safety
         ///
         /// `raw` is an open descriptor nothing else owns.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
+        #[blaze::limit(panic, alloc)]
         pub const unsafe fn from_raw(raw: c_int) -> OwnedFd {
             OwnedFd(raw)
         }
 
         /// The descriptor, lent.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
+        #[blaze::limit(panic, alloc)]
         pub const fn fd(&self) -> Fd {
             Fd::new(self.0)
         }
 
         /// The descriptor's number, no longer owned: nothing closes it.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
         #[must_use = "the caller now owns the single close obligation"]
+        #[blaze::limit(panic, alloc)]
         pub fn into_raw(self) -> c_int {
             let raw = self.0;
             core::mem::forget(self);
@@ -289,8 +281,7 @@ mod on_macos {
 
     /// `openat`: `path` opened from `dir`, through the cold table; `mode` is passed for a
     /// create only. [`crate::linux::openat`]'s signature. replaces libc::openat.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn openat(dir: Fd, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
         let mode = if flags.bits() & OpenFlags::CREATE.bits() != 0 {
             // Darwin promotes its unsigned 16-bit mode to a signed C int.
@@ -311,8 +302,7 @@ mod on_macos {
 
     /// `close`, reporting its error. The descriptor is gone either way (macOS frees the number
     /// before it can fail, `EINTR` included), so a close is never retried. replaces libc::close.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn close(fd: OwnedFd) -> Result<(), Errno> {
         let raw = fd.into_raw();
         // SAFETY: `close` takes a number and no memory; `fd` owned the descriptor.
@@ -321,8 +311,7 @@ mod on_macos {
 
     /// `read`: up to `into.len()` bytes from the descriptor's position; 0 at the end, through
     /// the cold table. replaces libc::read.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn read(fd: Fd, into: &mut [u8]) -> Result<usize, Errno> {
         // SAFETY: MaybeUninit<u8> has the layout of u8 and read_uninit only writes bytes.
         let dst = unsafe { core::slice::from_raw_parts_mut(into.as_mut_ptr().cast(), into.len()) };
@@ -330,8 +319,7 @@ mod on_macos {
     }
 
     /// Read into spare capacity, returning the length of the initialized prefix.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn read_uninit(fd: Fd, into: &mut [core::mem::MaybeUninit<u8>]) -> Result<usize, Errno> {
         // SAFETY: `into` is live memory of `into.len()` bytes the call writes at most that
         // many bytes of.
@@ -339,8 +327,7 @@ mod on_macos {
     }
 
     /// `pread`: up to `into.len()` bytes from offset `at`; 0 at the end. replaces libc::pread.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn pread(fd: Fd, into: &mut [u8], at: u64) -> Result<usize, Errno> {
         let Ok(at) = i64::try_from(at) else {
             return Err(Errno::Inval);
@@ -351,8 +338,7 @@ mod on_macos {
 
     /// `pread` into an uninitialized slice: up to `into.len()` bytes from offset `at`; 0 at the
     /// end. Returns how many leading bytes the call initialized.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn pread_uninit(fd: Fd, into: &mut [core::mem::MaybeUninit<u8>], at: u64) -> Result<usize, Errno> {
         let Ok(at) = i64::try_from(at) else {
             return Err(Errno::Inval);
@@ -364,8 +350,7 @@ mod on_macos {
 
     /// `write`: up to `bytes.len()` bytes at the descriptor's position (its end, for
     /// `O_APPEND`); it may write fewer. replaces libc::write.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn write(fd: Fd, bytes: &[u8]) -> Result<usize, Errno> {
         // SAFETY: `bytes` is live memory of `bytes.len()` bytes the call only reads.
         counted(unsafe { sys_fd::write(fd.raw(), bytes.as_ptr().cast::<c_void>(), bytes.len()) })
@@ -373,8 +358,7 @@ mod on_macos {
 
     /// `pwrite`: up to `bytes.len()` bytes at offset `at`; it may write fewer. replaces
     /// libc::pwrite.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn pwrite(fd: Fd, bytes: &[u8], at: u64) -> Result<usize, Errno> {
         let Ok(at) = i64::try_from(at) else {
             return Err(Errno::Inval);
@@ -385,8 +369,7 @@ mod on_macos {
 
     /// `fsync`: the file's data handed to the drive, and its metadata; on macOS this does not
     /// flush the drive's own cache ([`full_fsync`] does). replaces libc::fsync.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn fsync(fd: Fd) -> Result<(), Errno> {
         // SAFETY: the call takes a number and no memory.
         said(unsafe { cold::fsync(fd.raw()) }).map(|_| ())
@@ -405,8 +388,7 @@ mod on_macos {
     }
 
     impl Whence {
-        #[blaze::noalloc]
-        #[blaze::nopanic]
+        #[blaze::limit(panic, alloc)]
         pub(in crate::posix::io) const fn raw(self) -> c_int {
             match self {
                 Self::Hole => 3,
@@ -418,8 +400,7 @@ mod on_macos {
     /// `lseek` with `SEEK_DATA` or `SEEK_HOLE`: where the file's next data, or its next hole,
     /// begins at or after `at`. [`Errno::Nxio`] when there is none. [`crate::linux::lseek`]'s
     /// signature. replaces libc::lseek.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn lseek(fd: Fd, at: u64, whence: Whence) -> Result<u64, Errno> {
         let Ok(at) = i64::try_from(at) else {
             return Err(Errno::Inval);
@@ -433,8 +414,7 @@ mod on_macos {
     }
 
     /// `ftruncate`: the file made `len` bytes long. replaces libc::ftruncate.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn ftruncate(fd: Fd, len: u64) -> Result<(), Errno> {
         let Ok(len) = i64::try_from(len) else {
             return Err(Errno::FBig);
@@ -478,8 +458,7 @@ mod on_macos {
     /// `fcntl(F_GETPATH)`: writes the NUL-terminated path of `fd` into `buf` (`PATH_MAX` = 1024
     /// bytes on macOS) and returns its length in bytes (excluding the NUL terminator).
     /// replaces libc::fcntl with libc::F_GETPATH
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn fcntl_getpath(
         fd: Fd,
         buf: &mut [u8; crate::u32_to_usize(crate::posix::proc::PATH_MAX.unsigned_abs())],
@@ -500,16 +479,14 @@ mod on_macos {
     /// `fcntl(F_BARRIERFSYNC)`: the file's bytes ordered before any later write reaches the
     /// drive, without flushing the drive's cache. replaces libc::fcntl with libc::F_BARRIERFSYNC.
     /// replaces libc::F_BARRIERFSYNC (with fcntl: blaze_sys::posix::io::barrier_fsync; macOS only)
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn barrier_fsync(fd: Fd) -> Result<(), Errno> {
         super::fcntl_int(fd, F_BARRIERFSYNC, 0).map(|_| ())
     }
 
     /// `fcntl(F_FULLFSYNC)`: the file's bytes through the drive's own cache onto its medium.
     /// replaces libc::F_FULLFSYNC (with fcntl: blaze_sys::posix::io::full_fsync; macOS only)
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn full_fsync(fd: Fd) -> Result<(), Errno> {
         super::fcntl_int(fd, F_FULLFSYNC, 0).map(|_| ())
     }
@@ -517,8 +494,7 @@ mod on_macos {
     /// `fcntl(F_NOCACHE)`: the file's reads and writes kept out of the page cache (`on`) or
     /// in it. replaces libc::fcntl with libc::F_NOCACHE.
     /// replaces libc::F_NOCACHE (with fcntl: blaze_sys::posix::io::set_no_cache(fd, on); macOS only)
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn set_no_cache(fd: Fd, on: bool) -> Result<(), Errno> {
         super::fcntl_int(fd, F_NOCACHE, c_int::from(on)).map(|_| ())
     }
@@ -526,8 +502,7 @@ mod on_macos {
     /// `fcntl(F_RDAHEAD)`: turn kernel read-ahead on (`enabled`) or off for this descriptor.
     /// replaces libc::fcntl with libc::F_RDAHEAD.
     /// replaces libc::F_RDAHEAD (with fcntl: blaze_sys::posix::io::set_read_ahead(fd, enabled); macOS only)
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn set_read_ahead(fd: Fd, enabled: bool) -> Result<(), Errno> {
         super::fcntl_int(fd, F_RDAHEAD, c_int::from(enabled)).map(|_| ())
     }
@@ -535,8 +510,7 @@ mod on_macos {
     /// `fcntl(F_GLOBAL_NOCACHE)`: turn data caching off (`enabled`) or on globally across all
     /// descriptors referencing this file's vnode. replaces libc::fcntl with libc::F_GLOBAL_NOCACHE.
     /// replaces libc::F_GLOBAL_NOCACHE (with fcntl: blaze_sys::posix::io::set_global_no_cache(fd, enabled); macOS only)
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn set_global_no_cache(fd: Fd, enabled: bool) -> Result<(), Errno> {
         super::fcntl_int(fd, F_GLOBAL_NOCACHE, c_int::from(enabled)).map(|_| ())
     }
@@ -560,8 +534,7 @@ mod on_macos {
     /// `fcntl(F_RDADVISE)`: the system's read-ahead of `count` bytes of `fd` at `at` begun,
     /// not waited for. replaces libc::fcntl with libc::F_RDADVISE.
     /// replaces libc::F_RDADVISE (with fcntl and libc::radvisory: blaze_sys::posix::io::read_advise(fd, at, count); macOS only)
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn read_advise(fd: Fd, at: u64, count: u32) -> Result<(), Errno> {
         let (Ok(offset), Ok(count)) = (i64::try_from(at), c_int::try_from(count)) else {
             return Err(Errno::Inval);
@@ -636,8 +609,7 @@ mod on_macos {
     /// its length; `store.bytes_alloc` says how many bytes were. replaces libc::fcntl with
     /// libc::F_PREALLOCATE.
     /// replaces libc::F_PREALLOCATE (with fcntl and libc::fstore_t: blaze_sys::posix::io::preallocate(fd, &mut Fstore); macOS only)
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn preallocate(fd: Fd, store: &mut Fstore) -> Result<(), Errno> {
         // SAFETY: `F_PREALLOCATE` reads and writes one `fstore_t`, live for the call (the
         // layout asserted above).
@@ -668,8 +640,7 @@ mod on_macos {
     /// `fcntl(F_PUNCHHOLE)`: deallocate `len` bytes starting at `at`, reading back as zeros;
     /// both must be multiples of the file system's block size (APFS refuses others with
     /// [`Errno::Inval`]). replaces libc::fcntl with libc::F_PUNCHHOLE.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn punch_hole(fd: Fd, at: u64, len: u64) -> Result<(), Errno> {
         let (Ok(offset), Ok(length)) = (i64::try_from(at), i64::try_from(len)) else {
             return Err(Errno::Inval);
@@ -709,8 +680,7 @@ mod on_macos {
     }
 
     impl IoPolicy {
-        #[blaze::noalloc]
-        #[blaze::nopanic]
+        #[blaze::limit(panic, alloc)]
         const fn raw(self) -> c_int {
             match self {
                 Self::Default => IOPOL_DEFAULT,
@@ -734,8 +704,7 @@ mod on_macos {
     }
 
     impl IoScope {
-        #[blaze::noalloc]
-        #[blaze::nopanic]
+        #[blaze::limit(panic, alloc)]
         const fn raw(self) -> c_int {
             match self {
                 Self::Process => IOPOL_SCOPE_PROCESS,
@@ -746,8 +715,7 @@ mod on_macos {
 
     /// `getiopolicy_np(IOPOL_TYPE_DISK, scope)`: query the disk I/O policy of the current
     /// process or thread.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn get_io_policy(scope: IoScope) -> Result<IoPolicy, Errno> {
         // SAFETY: `getiopolicy_np` takes only integer constants and touches no memory.
         let raw = said(unsafe { cold::getiopolicy_np(IOPOL_TYPE_DISK, scope.raw()) })?;
@@ -764,8 +732,7 @@ mod on_macos {
 
     /// `setiopolicy_np(IOPOL_TYPE_DISK, scope, policy)`: set the disk I/O policy of the current
     /// process or thread.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
+    #[blaze::limit(panic, alloc)]
     pub fn set_io_policy(scope: IoScope, policy: IoPolicy) -> Result<(), Errno> {
         // SAFETY: `setiopolicy_np` takes only integer constants and touches no memory.
         said(unsafe { cold::setiopolicy_np(IOPOL_TYPE_DISK, scope.raw(), policy.raw()) }).map(|_| ())
@@ -781,8 +748,7 @@ mod on_macos {
 
 /// `open`: `path` opened from the current directory, `mode` the permission bits of a file it
 /// creates. `openat(CWD, ..)`. replaces libc::open, libc::open64.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn open(path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
     openat(CWD, path, flags, mode)
 }
@@ -814,16 +780,14 @@ impl LockOp {
 
 /// Takes or releases an advisory file lock. Use `NONBLOCK` for bounded waits.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn flock(fd: Fd, op: LockOp) -> Result<(), Errno> {
     // SAFETY: flock takes only an integer fd and flags and touches no caller memory.
     said(unsafe { crate::macos::cold::flock(fd.raw(), op.bits()) }).map(|_| ())
 }
 
 /// `mkdirat`: creates directory `path` beneath directory descriptor `dir` with permissions `mode`.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn mkdirat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
     #[cfg(target_os = "macos")]
     {
@@ -866,8 +830,7 @@ pub const FIONBIO: c_ulong = on_macos::FIONBIO_REQUEST;
 /// `fcntl(fd, command, arg)` with an `int` argument, 0 for a command that takes none (an
 /// extra argument through `...` is not read), through libSystem's `fcntl`.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 fn fcntl_int(fd: Fd, command: c_int, arg: c_int) -> Result<c_int, Errno> {
     // SAFETY: every command this file passes takes an `int` or nothing, and no memory.
     said(unsafe { crate::macos::ffi::fcntl(fd.raw(), command, arg) })
@@ -876,8 +839,7 @@ fn fcntl_int(fd: Fd, command: c_int, arg: c_int) -> Result<c_int, Errno> {
 /// `fcntl(F_GETFL)`: the descriptor's status flags and access mode. replaces libc::fcntl with
 /// libc::F_GETFL.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn status_flags(fd: Fd) -> Result<OpenFlags, Errno> {
     fcntl_int(fd, F_GETFL, 0).map(|flags| OpenFlags::from_bits(u32::from_ne_bytes(flags.to_ne_bytes())))
 }
@@ -886,8 +848,7 @@ pub fn status_flags(fd: Fd) -> Result<OpenFlags, Errno> {
 /// `O_NONBLOCK` and, on Linux, `O_DIRECT` and `O_NOATIME` change; the access mode does not).
 /// replaces libc::fcntl with libc::F_SETFL.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn set_status_flags(fd: Fd, flags: OpenFlags) -> Result<(), Errno> {
     fcntl_int(fd, F_SETFL, c_int::from_ne_bytes(flags.bits().to_ne_bytes())).map(|_| ())
 }
@@ -896,8 +857,7 @@ pub fn set_status_flags(fd: Fd, flags: OpenFlags) -> Result<(), Errno> {
 /// other flags kept. replaces the pair libc::fcntl(fd, libc::F_GETFL) and
 /// libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK).
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn set_nonblocking(fd: Fd, on: bool) -> Result<(), Errno> {
     let now = status_flags(fd)?;
     let then = if on {
@@ -914,8 +874,7 @@ pub fn set_nonblocking(fd: Fd, on: bool) -> Result<(), Errno> {
 /// `fcntl(F_GETFD)`: whether the descriptor closes on exec; [`Errno::BadF`] for a number no
 /// descriptor has (the check whether one is open). replaces libc::fcntl with libc::F_GETFD.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn close_on_exec(fd: Fd) -> Result<bool, Errno> {
     fcntl_int(fd, F_GETFD, 0).map(|flags| flags & FD_CLOEXEC != 0)
 }
@@ -923,8 +882,7 @@ pub fn close_on_exec(fd: Fd) -> Result<bool, Errno> {
 /// `fcntl(F_SETFD, FD_CLOEXEC)` (`on`) or `fcntl(F_SETFD, 0)`: whether the descriptor closes
 /// on exec. replaces libc::fcntl with libc::F_SETFD, libc::FD_CLOEXEC.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn set_close_on_exec(fd: Fd, on: bool) -> Result<(), Errno> {
     fcntl_int(fd, F_SETFD, if on { FD_CLOEXEC } else { 0 }).map(|_| ())
 }
@@ -933,8 +891,7 @@ pub fn set_close_on_exec(fd: Fd, on: bool) -> Result<(), Errno> {
 /// descriptor of the same open file, numbered `lowest` or the lowest free number above it.
 /// replaces libc::fcntl with libc::F_DUPFD_CLOEXEC, libc::F_DUPFD.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn dup_at_least(fd: Fd, lowest: c_int, close_on_exec: bool) -> Result<OwnedFd, Errno> {
     let cloexec = on_macos::F_DUPFD_CLOEXEC;
     let copy = fcntl_int(fd, if close_on_exec { cloexec } else { F_DUPFD }, lowest)?;
@@ -945,8 +902,7 @@ pub fn dup_at_least(fd: Fd, lowest: c_int, close_on_exec: bool) -> Result<OwnedF
 /// `dup`: a second descriptor of the same open file, the lowest free number, not closed on
 /// exec. replaces libc::dup.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn dup(fd: Fd) -> Result<OwnedFd, Errno> {
     // SAFETY: the call takes a number and no memory.
     let copy = said(unsafe { sys_fd::dup(fd.raw()) })?;
@@ -958,8 +914,7 @@ pub fn dup(fd: Fd) -> Result<OwnedFd, Errno> {
 /// first (an owner of `to` now owns the copy); `to` itself, not closed on exec. Nothing
 /// changes where they are the same. replaces libc::dup2.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn dup2(from: Fd, to: Fd) -> Result<Fd, Errno> {
     // SAFETY: the call takes numbers and no memory.
     said(unsafe { sys_fd::dup2(from.raw(), to.raw()) }).map(Fd::new)
@@ -967,8 +922,7 @@ pub fn dup2(from: Fd, to: Fd) -> Result<Fd, Errno> {
 
 /// `pipe`: a pipe's read end and write end, neither closed on exec nor non-blocking (the
 /// flags are a second call on macOS, which has no `pipe2`). replaces libc::pipe.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn pipe() -> Result<(OwnedFd, OwnedFd), Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -994,8 +948,7 @@ pub fn pipe() -> Result<(OwnedFd, OwnedFd), Errno> {
 /// inputs and exclusively writable outputs (including nested pointers) for as long as the
 /// device may access them. Uphold all device-specific lifetime and ownership requirements.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub unsafe fn ioctl(fd: Fd, request: c_ulong, arg: *mut c_void) -> Result<c_int, Errno> {
     // SAFETY: the caller guarantees the device accepts this pointer and all accesses it makes.
     said(unsafe { crate::macos::cold::ioctl_ptr(fd.raw(), request, arg) })
@@ -1004,8 +957,7 @@ pub unsafe fn ioctl(fd: Fd, request: c_ulong, arg: *mut c_void) -> Result<c_int,
 /// `ioctl(FIONBIO)`: the descriptor's non-blocking mode set (`on`) or cleared in one call (a
 /// socket's, where `fcntl` would take two). replaces libc::ioctl with libc::FIONBIO.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn fionbio(fd: Fd, on: bool) -> Result<(), Errno> {
     let mut on = c_int::from(on);
     // SAFETY: `FIONBIO` reads one `int`, a live local.
@@ -1015,8 +967,7 @@ pub fn fionbio(fd: Fd, on: bool) -> Result<(), Errno> {
 /// `preadv`: up to the slices' total from offset `at`, filling them in order; 0 at the end.
 /// It may read fewer than asked (the caller continues). replaces libc::preadv.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn preadv(fd: Fd, into: &mut [IoSliceMut<'_>], at: u64) -> Result<usize, Errno> {
     let count = c_int::from(on_macos::IovecCount::checked(into.len())?.get());
     let Ok(at) = i64::try_from(at) else {
@@ -1032,8 +983,7 @@ pub fn preadv(fd: Fd, into: &mut [IoSliceMut<'_>], at: u64) -> Result<usize, Err
 /// `pwritev`: up to the slices' total written at offset `at`, in order; it may write fewer
 /// than asked (the caller continues). replaces libc::pwritev.
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn pwritev(fd: Fd, from: &[IoSlice<'_>], at: u64) -> Result<usize, Errno> {
     let count = c_int::from(on_macos::IovecCount::checked(from.len())?.get());
     let Ok(at) = i64::try_from(at) else {
@@ -1048,8 +998,7 @@ pub fn pwritev(fd: Fd, from: &[IoSlice<'_>], at: u64) -> Result<usize, Errno> {
 /// `readlink`: what the symbolic link `path` names, written into `into` and lent back, no NUL
 /// added; a result that fills `into` is refused as [`Errno::NameTooLong`] (it may be cut), as
 /// [`crate::linux::readlinkat`] refuses it. replaces libc::readlink.
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::limit(panic, alloc)]
 pub fn readlink<'a>(path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8], Errno> {
     #[cfg(target_os = "linux")]
     {
@@ -1084,8 +1033,7 @@ unsafe extern "C" {
     /// stream when `stream` is null). Declaration only (never called from blaze-sys itself, so
     /// `libblaze_sys.rlib` references no C-library symbol on Linux).
     /// replaces libc::fflush
-    #[blaze::noalloc(trusted = "POSIX fflush C stdio flush")]
-    #[blaze::nopanic(trusted = "POSIX fflush C stdio flush")]
+    #[blaze::limit(panic, alloc, trusted = "POSIX fflush C stdio flush")]
     pub fn fflush(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
 }
 

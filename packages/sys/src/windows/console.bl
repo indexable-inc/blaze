@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Windows console handles, ANSI virtual terminal processing, and window dimensions:
 //! `Win32::System::Console`, declared from the Win32 API reference (`consoleapi.h`,
 //! `consoleapi2.h`, `processenv.h`, `wincontypes.h`).
@@ -112,8 +113,6 @@ pub enum StdStream {
 }
 
 impl StdStream {
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn id(self) -> STD_HANDLE {
         match self {
             StdStream::Input => STD_INPUT_HANDLE,
@@ -125,8 +124,6 @@ impl StdStream {
 
 /// Returns the borrowed standard handle for `stream`, or `Ok(None)` when detached.
 /// The process can replace it and Windows validates it only on use. Do not close it.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn std_handle(stream: StdStream) -> Result<Option<Handle>, WinError> {
     // SAFETY: `GetStdHandle` takes a constant selector and reads no caller memory.
     let handle = unsafe { GetStdHandle(stream.id()) };
@@ -144,8 +141,6 @@ pub fn std_handle(stream: StdStream) -> Result<Option<Handle>, WinError> {
 ///
 /// Returns `Ok(true)` if VT processing is now active on a real console, `Ok(false)` if the
 /// handle is detached or is not a console screen buffer, and `Err(WinError)` for unexpected errors.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn enable_virtual_terminal(stream: StdStream) -> Result<bool, WinError> {
     let Some(handle) = std_handle(stream)? else {
         return Ok(false);
@@ -174,8 +169,6 @@ pub fn enable_virtual_terminal(stream: StdStream) -> Result<bool, WinError> {
 }
 
 /// Queries the visible console dimensions (`cols x rows`) for `stream`.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn window_size(stream: StdStream) -> Result<Option<crate::WindowSize>, WinError> {
     let Some(handle) = std_handle(stream)? else {
         return Ok(None);
@@ -198,8 +191,6 @@ pub fn window_size(stream: StdStream) -> Result<Option<crate::WindowSize>, WinEr
     }))
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn screen_buffer_info(handle: Handle) -> Result<Option<CONSOLE_SCREEN_BUFFER_INFO>, WinError> {
     let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
     // SAFETY: Windows checks the borrowed handle and synchronously writes to

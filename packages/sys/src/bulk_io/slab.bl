@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Fixed, 2 MiB-aligned hugepage slab pool allocated once per worker and reused across tasks.
 //!
 //! Eliminates per-file `mmap`/`munmap` churn and cross-core TLB shootdowns across Linux, macOS,
@@ -30,8 +31,6 @@ static NEXT_SLAB_ID: AtomicU64 = AtomicU64::new(1);
 pub struct AlignedByteLen<const ALIGN: usize>(usize);
 
 impl<const ALIGN: usize> AlignedByteLen<ALIGN> {
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn new(bytes: usize) -> Option<Self> {
         if ALIGN.is_power_of_two() && bytes != 0
             && bytes <= usize::from_ne_bytes(isize::MAX.to_ne_bytes())
@@ -43,8 +42,6 @@ impl<const ALIGN: usize> AlignedByteLen<ALIGN> {
         }
     }
 
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn get(self) -> usize {
         self.0
     }
@@ -54,7 +51,7 @@ impl<const ALIGN: usize> AlignedByteLen<ALIGN> {
         target_os = "macos",
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
     ))]
-    #[blaze::noalloc]
+    #[blaze::may(panic)]
     fn reservation(self) -> Result<usize, BulkError> {
         self.get().checked_add(ALIGN).and_then(Self::new).map(Self::get)
             .ok_or(BulkError::InvalidArg {
@@ -63,7 +60,7 @@ impl<const ALIGN: usize> AlignedByteLen<ALIGN> {
             })
     }
 
-    #[blaze::noalloc]
+    #[blaze::may(panic)]
     fn rounded(bytes: usize) -> Option<Self> {
         let mask = ALIGN.wrapping_sub(1);
         Self::new(bytes.checked_add(mask)? & !mask)
@@ -90,7 +87,7 @@ unsafe impl Send for FixedSlabPool {}
 
 impl FixedSlabPool {
     /// Allocates a fresh 2 MiB-aligned slab pool once with `opts`.
-    #[blaze::noalloc]
+    #[blaze::may(panic)]
     pub fn try_new(opts: FixedSlabPoolOpts) -> Result<Self, BulkError> {
         if opts.slot_bytes == 0 || opts.slot_count == 0 {
             return Err(BulkError::InvalidArg {
@@ -171,57 +168,41 @@ impl FixedSlabPool {
     }
 
     /// Monotonic identity of this pool allocation (distinguishes recycled virtual addresses).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn id(&self) -> u64 {
         self.id
     }
 
     /// Logical byte capacity of each slot.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn slot_bytes(&self) -> usize {
         self.slot_bytes
     }
 
     /// Number of fixed slots in this pool.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn slot_count(&self) -> usize {
         self.slot_count
     }
 
     /// Total mapped VM byte length (always a multiple of [`SLAB_ALIGN`]).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn total_bytes(&self) -> usize {
         self.total_len.get()
     }
 
     /// OS VM backing selected when this pool was created.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn backing(&self) -> SlabBacking {
         self.backing
     }
 
     /// Base pointer of slot 0 (guaranteed 2 MiB aligned).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn as_ptr(&self) -> *const u8 {
         self.base.as_ptr()
     }
 
     /// Returns `true` when the slab base pointer is aligned to [`SLAB_ALIGN`] (2 MiB).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn is_2mib_aligned(&self) -> bool {
         (self.base.as_ptr().addr() & (SLAB_ALIGN - 1)) == 0
     }
 
     /// Borrows slot `slot_index` as an immutable byte slice.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn slot_slice(&self, slot_index: usize) -> Result<&[u8], BulkError> {
         if slot_index >= self.slot_count {
             return Err(BulkError::SlotOutOfRange {
@@ -236,8 +217,6 @@ impl FixedSlabPool {
     }
 
     /// Borrows slot `slot_index` as a mutable byte slice.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn slot_slice_mut(&mut self, slot_index: usize) -> Result<&mut [u8], BulkError> {
         if slot_index >= self.slot_count {
             return Err(BulkError::SlotOutOfRange {
@@ -254,7 +233,7 @@ impl FixedSlabPool {
     }
 
     /// Copies `data` into slot `slot_index` starting at `offset`.
-    #[blaze::noalloc]
+    #[blaze::may(panic)]
     pub fn write_slot(
         &mut self,
         slot_index: usize,
@@ -275,8 +254,6 @@ impl FixedSlabPool {
 
     /// Fills `out` with `[base_addr, slot_bytes]` iovec pairs for `IORING_REGISTER_BUFFERS`,
     /// returning the number of slots written (`min(self.slot_count, out.len())`).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn as_iovecs(&self, out: &mut [[usize; 2]]) -> usize {
         let count = self.slot_count.min(out.len());
         let base_addr = self.base.as_ptr().expose_provenance();
@@ -292,8 +269,6 @@ impl FixedSlabPool {
 
     /// Raw mutable pointer to slot `slot_index` (for `io_uring` fixed-buffer SQEs).
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub(super) fn slot_ptr(&self, slot_index: usize) -> Result<*mut u8, BulkError> {
         if slot_index >= self.slot_count {
             return Err(BulkError::SlotOutOfRange {
@@ -307,6 +282,7 @@ impl FixedSlabPool {
 }
 
 impl Drop for FixedSlabPool {
+    #[blaze::may(panic, alloc)]
     fn drop(&mut self) {
         #[cfg(any(
             target_os = "macos",
@@ -333,7 +309,7 @@ impl Drop for FixedSlabPool {
     target_os = "macos",
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
-#[blaze::noalloc]
+#[blaze::may(panic)]
 fn alloc_aligned_unix(length: AlignedByteLen<SLAB_ALIGN>) -> Result<NonNull<u8>, BulkError> {
     let total_len = length.get();
     let over_len = length.reservation()?;
@@ -379,7 +355,7 @@ fn alloc_aligned_unix(length: AlignedByteLen<SLAB_ALIGN>) -> Result<NonNull<u8>,
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
-#[blaze::noalloc]
+#[blaze::may(panic)]
 fn alloc_linux(length: AlignedByteLen<SLAB_ALIGN>, policy: SlabPolicy) -> Result<(NonNull<u8>, SlabBacking), BulkError> {
     let total_len = length.get();
     if matches!(policy, SlabPolicy::HugePagePreferred | SlabPolicy::StrictHugetlb) {
@@ -408,7 +384,7 @@ fn alloc_linux(length: AlignedByteLen<SLAB_ALIGN>, policy: SlabPolicy) -> Result
 }
 
 #[cfg(windows)]
-#[blaze::noalloc]
+#[blaze::may(panic)]
 fn alloc_windows(
     length: AlignedByteLen<SLAB_ALIGN>,
 ) -> Result<(NonNull<core::ffi::c_void>, NonNull<u8>), BulkError> {
