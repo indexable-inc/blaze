@@ -29,12 +29,15 @@ fn state(b: *const g.Body, st: g.Statement) bool {
     };
 }
 
-fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype) !void {
+pub const Filter = @import("../../map.zig").Map(@import("../../body/hir.zig").Origin, void);
+
+fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype, filter: ?Filter) !void {
     const r = block.statements;
-    for (b.statements[r.start..][0..r.len]) |st| if (state(b, st)) {
+    for (b.statements[r.start..][0..r.len], r.start..) |st, i| if ((filter == null or filter.?.contains(b.statement_origins[i])) and state(b, st)) {
         sink.seed(.state);
         break;
     };
+    if (filter) |f| if (!f.contains(block.origin)) return;
     switch (block.terminator) {
         inline .call, .tail_call => |c| {
             if (globals(b, c.args)) sink.seed(.state);
@@ -84,6 +87,11 @@ fn successor(b: *const g.Body, t: g.Terminator, i: usize) ?g.Block {
 }
 
 pub fn scan(a: std.mem.Allocator, b: *const g.Body, sink: anytype) !void {
+    return scanFiltered(a, b, sink, null);
+}
+
+/// Keep reachability through the entire body, counting only effects in the selected expression.
+pub fn scanFiltered(a: std.mem.Allocator, b: *const g.Body, sink: anytype, filter: ?Filter) !void {
     const Color = enum { unseen, active, done };
     const Frame = struct { block: g.Block, edge: usize = 0 };
     const color = try a.alloc(Color, b.blocks.len);
@@ -97,7 +105,7 @@ pub fn scan(a: std.mem.Allocator, b: *const g.Body, sink: anytype) !void {
         const info = b.blocks[id];
         if (top.edge == 0) {
             color[id] = .active;
-            try visit(b, info, sink);
+            try visit(b, info, sink, filter);
         }
         const dest = successor(b, info.terminator, top.edge) orelse {
             color[id] = .done;
@@ -111,6 +119,7 @@ pub fn scan(a: std.mem.Allocator, b: *const g.Body, sink: anytype) !void {
                 depth += 1;
             },
             .active => {
+                if (filter) |f| if (!f.contains(info.origin) and !f.contains(b.blocks[@backingInt(dest)].origin)) continue;
                 sink.seed(.diverge);
                 sink.seed(.unbounded);
             },
