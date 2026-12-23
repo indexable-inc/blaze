@@ -1504,10 +1504,10 @@ index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..d2d6afddd0b80c199e6457a7e43299dc
  #[unstable(feature = "complex_numbers", issue = "154023")]
 diff --git a/core/src/reflect.rs b/core/src/reflect.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..72323626b20ccb381968d6b9b65d2fa427a4c951
+index 0000000000000000000000000000000000000000..22288765b479aa897e5a9f57c6736591b9304c7f
 --- /dev/null
 +++ b/core/src/reflect.rs
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,450 @@
 +//! Compile-time reflection over fields, variants and functions: blaze's `blaze_comptime`
 +//! extension (docs/v2/plan/design/comptime.md, phase 2).
 +//!
@@ -1573,6 +1573,13 @@ index 0000000000000000000000000000000000000000..72323626b20ccb381968d6b9b65d2fa4
 +    /// The enum's identifier, as `#[derive(Debug)]` would name it (`Shape` for `a::Shape<u8>`).
 +    const NAME: &'static str = intrinsics::blaze_adt_name::<Self>();
 +}
++
++/// Every variant has a unit constructor. Only the trait solver implements this.
++#[lang = "blaze_unit_enum"]
++#[rustc_deny_explicit_impl]
++#[rustc_dyn_incompatible_trait]
++#[unstable(feature = "blaze_comptime", issue = "none")]
++pub unsafe trait UnitEnum: Enum {}
 +
 +/// `Self` is a field of `Base`: what `for<F: Field<T>>` ranges over and the type of the
 +/// constant a `for const f in fields_of::<T>()` loop binds.

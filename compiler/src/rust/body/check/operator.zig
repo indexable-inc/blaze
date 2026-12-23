@@ -475,6 +475,7 @@ const recursion = @import("../../recursion.zig");
 pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyerror!T {
     const mark = c.table.owed.items.len;
     defer calls.place(c, mark, e);
+    if (c.table.loops.items.items.len != 0) if (try @import("comptime.zig").metadata(c, e, x, c.table.shallow(initial))) |value| return value;
     var base = initial;
     const mut = mutating(c, e);
     // A field that this body may not name does not stand in the way of one behind a deref.

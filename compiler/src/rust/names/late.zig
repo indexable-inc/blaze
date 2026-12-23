@@ -938,7 +938,10 @@ pub const Walk = struct {
             },
             inline .expr_while, .expr_for, .expr_loop => |p, tag| {
                 defer w.restore(checkpoint);
-                if (tag == .expr_for) try w.visit(p.iter);
+                if (tag == .expr_for) {
+                    const domain = if (p.kind == .@"inline") d.Reflection.domain(&w.c.sources()[@backingInt(w.at.buffer)], w.c.symbols, p.iter) else null;
+                    try w.visit(if (domain) |r| r.args else p.iter);
+                }
                 try w.label(p.label, true);
                 if (tag == .expr_while) try w.condition(p.cond);
                 if (tag == .expr_for) try w.whole(p.pat);

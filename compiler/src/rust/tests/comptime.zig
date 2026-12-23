@@ -17,6 +17,7 @@ const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn i
     \\#[lang="deref"] trait Deref { #[lang="deref_target"] type Target: ?Sized; fn deref(&self) -> &Self::Target; }
     \\#[lang="discriminant_kind"] trait Tagged { #[lang="discriminant_type"] type Tag; }
     \\#[lang="blaze_enum"] trait Enum {}
+    \\#[lang="blaze_unit_enum"] trait UnitEnum: Enum {}
     \\#[lang="blaze_variants"] struct Variants<T> { t: Owns<T> }
     \\#[lang="blaze_variant_representing_type"] struct Which<T, const V: u32> { t: Owns<T> }
     \\#[lang="blaze_variant_of"] #[repr(transparent)] struct View<T, const V: u32> { value: T }
@@ -178,6 +179,101 @@ test "rust.ext_comptime refuses by name and names the field" {
         std.debug.print("{s}\n  expected {s} '{s}', got {s} '{s}'\n", .{ case[2], case[0], case[3], got, out.member });
     }
     try std.testing.expectEqual(0, failed);
+}
+
+test "rust.ext_comptime generic variants expand per enum and return static names" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const items =
+        \\pub enum Signal { Stop, Go(bool) }
+        \\fn name<E: Enum>(index: usize) -> &'static str {
+        \\    inline for v in variants::<E>() {
+        \\        if v.index == index { return v.name; }
+        \\    }
+        \\    ""
+        \\}
+        \\fn count<E: Enum>() -> i32 {
+        \\    let mut n = 0;
+        \\    inline for _ in variants::<E>() { n += 1; }
+        \\    n
+        \\}
+        \\fn bytes(s: &'static str) -> &'static [u8] { unsafe(ptr) { &*(s as *const str as *const [u8]) } }
+    ;
+    const main =
+        \\match (bytes(name::<Shape>(1)), bytes(name::<Signal>(1))) {
+        \\    ([b'L', b'i', b'n', b'e'], [b'G', b'o']) => if count::<Shape>() == 3 { count::<Signal>() } else { 0 },
+        \\    _ => 0
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: mono.Product = .{};
+    errdefer std.debug.print("fault {?s}\n", .{out.fault});
+    try rust.compile.singleEdition(a, try source(a, items, main), null, &out, .blaze);
+    const code = try @import("../code/native_test.zig").publish(a, &out.module);
+    try std.testing.expectEqual(2, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
+}
+
+test "rust.ext_comptime reflected constructors, tags and generic field layout" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const items =
+        \\#[repr(C)] struct Pair { pub x: i32, pub y: bool }
+        \\enum Mode { Off, #[blaze::tag("on")] HTTPServer }
+        \\fn second<E: UnitEnum>() -> Maybe<E> {
+        \\    inline for v in variants::<E>() {
+        \\        if v.index == 1 { return Maybe::Yes(v.value); }
+        \\    }
+        \\    Maybe::No
+        \\}
+        \\fn bytes(s: &'static str) -> &'static [u8] { unsafe(ptr) { &*(s as *const str as *const [u8]) } }
+        \\fn fields_sum<T: Struct>() -> usize {
+        \\    let mut n = 0usize;
+        \\    inline for f in fields::<T>() { n += f.size; n += f.align; n += f.offset; }
+        \\    n
+        \\}
+    ;
+    const main =
+        \\if let Maybe::Yes(Mode::HTTPServer) = second::<Mode>() {
+        \\    inline for v in variants::<Mode>() {
+        \\        if let [b'o', b'n'] = bytes(v.tag) {
+        \\            if let [b'h', b't', b't', b'p', b'_', b's', b'e', b'r', b'v', b'e', b'r'] = bytes(v.snake) {
+        \\                return fields_sum::<Pair>() as i32;
+        \\            }
+        \\        }
+        \\    }
+        \\}
+        \\0
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: mono.Product = .{};
+    errdefer std.debug.print("fault {?s}\n", .{out.fault});
+    try rust.compile.singleEdition(a, try source(a, items, main), null, &out, .blaze);
+    const code = try @import("../code/native_test.zig").publish(a, &out.module);
+    try std.testing.expectEqual(14, (try code.getFn(*const fn () callconv(.c) i32, out.entry))());
+}
+
+test "rust.ext_comptime reflection refuses wrong domains and hidden members" {
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "not_iterable", "", "inline for _ in variants::<P>() {} 0" },
+        .{ "not_iterable", "", "inline for _ in variants::<u32>() {} 0" },
+        .{ "not_iterable", "", "inline for _ in fields::<Shape>() {} 0" },
+        .{ "unsatisfied_bound", "", "inline for v in variants::<Shape>() { let _ = v.value; } 0" },
+        .{ "no_field", "", "inline for v in variants::<Shape>() { let _ = v.offset; } 0" },
+        .{ "not_iterable", "", "inline for _ in fields::<i32>() {} 0" },
+        .{ "private", "", "inline for _ in fields::<Hidden>() {} 0" },
+        .{ "private", "mod inner { enum Secret { A, B } }", "inline for _ in variants::<inner::Secret>() {} 0" },
+        .{ "unsatisfied_bound", "fn unbound<E>() { inline for _ in variants::<E>() {} }", "unbound::<Shape>(); 0" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}\n", .{case[2]});
+        const got = if (rust.compile.singleEdition(a, try source(a, case[1], case[2]), null, &out, .blaze)) |_| "accepted" else |err| out.fault orelse @errorName(err);
+        try std.testing.expectEqualStrings(case[0], got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len]);
+    }
 }
 
 test "rust.ext_types a member loop cannot hide an impl that its scope replaces" {

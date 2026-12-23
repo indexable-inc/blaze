@@ -67,6 +67,12 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         .pointee_sized, .destruct => return yes,
         .blaze_struct => return check(try @import("../members.zig").reflectable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
         .blaze_enum => return check(try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
+        .blaze_unit_enum => {
+            const enumeration = try @import("../members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null;
+            if (!enumeration) return check(false, goal);
+            for ((try s.q.adt(k.adt.def)).variants) |v| if (v.shape != .unit) return check(false, goal);
+            return yes;
+        },
         .blaze_variant => {
             if (args.len != 2 or args[1].sort != .ty) return error.InvalidTraitArguments;
             const view: ?Term = if (proj) p.is_projection.term.term() else null;
