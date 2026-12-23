@@ -563,9 +563,18 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             switch (k) {
                 .adt => |x| for (try c.q.predicates(x.def)) |p| try c.declared(p, x.args),
                 // `check/mod.zig` asks this of a body's types.
-                .dynamic => if (Body == void) if (try @import("object.zig").unusable(c.q, c.ts, t) != null) {
+                .dynamic => if (Body == void) if (try @import("object.zig").unusable(c.q, c.ts, t)) |trait_def| {
                     c.refused = true;
-                    const err = c.q.report(c.at, .wrong, "E0038");
+                    const why: []const u8 = reason: {
+                        for ((try c.q.trait(trait_def)).items) |method| {
+                            if (c.q.kind(method) != .assoc_fn) continue;
+                            for (c.q.children(method)) |child| {
+                                if (c.q.kind(child) == .param_impl and c.q.node(child).ty_impl.callback != .none) break :reason "E0038 callback";
+                            }
+                        }
+                        break :reason "E0038";
+                    };
+                    const err = c.q.report(c.at, .wrong, why);
                     return if (err == error.Reported) t else err;
                 },
                 inline .slice, .array => |x| try c.require(.sized, x.elem),

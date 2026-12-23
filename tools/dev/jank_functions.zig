@@ -9,8 +9,79 @@ pub const Function = struct {
     end: usize,
     tokens: []const u64,
     lines: []const u32 = &.{},
+    complexity: usize = 0,
+    peak_line: usize = 0,
     branches: usize,
     depth: usize,
+};
+
+/// Distinguish flat guards from decisions buried in blocks. An else-if chain
+/// remains flat. Data braces alone never contribute to the score.
+pub const Score = struct {
+    depth: usize = 0,
+    total: usize = 0,
+    branches: usize = 0,
+    max_depth: usize = 0,
+    peak: usize = 0,
+    line: usize = 0,
+
+    pub fn step(self: *Score, tag: enum { decision, alternative, chain, open, close, other }, line: u32) void {
+        const cost: usize = switch (tag) {
+            .decision => self.depth + 1,
+            .alternative, .chain => 1,
+            .open => {
+                self.depth += 1;
+                self.max_depth = @max(self.max_depth, self.depth);
+                return;
+            },
+            .close => {
+                self.depth -= 1;
+                return;
+            },
+            .other => return,
+        };
+        self.branches += 1;
+        self.total += cost;
+        if (cost > self.peak) {
+            self.peak = cost;
+            self.line = line;
+        }
+    }
+
+    pub fn finish(self: Score, f: *Function) void {
+        f.depth = self.max_depth;
+        f.branches = self.branches;
+        f.complexity = self.total;
+        f.peak_line = self.line;
+    }
+};
+
+pub const Builder = struct {
+    hashes: std.ArrayList(u64) = .empty,
+    lines: std.ArrayList(u32) = .empty,
+    ids: std.StringHashMapUnmanaged(u64) = .empty,
+
+    pub fn clear(b: *Builder) void {
+        b.hashes.clearRetainingCapacity();
+        b.lines.clearRetainingCapacity();
+        b.ids.clearRetainingCapacity();
+    }
+
+    pub fn add(b: *Builder, tmp: std.mem.Allocator, text: S, normalize: bool, line: u32) !void {
+        const hash = if (normalize) id: {
+            const id = try b.ids.getOrPut(tmp, text);
+            if (!id.found_existing) id.value_ptr.* = b.ids.count();
+            break :id id.value_ptr.*;
+        } else std.hash.Wyhash.hash(0, text) | (1 << 63);
+        try b.hashes.append(tmp, hash);
+        try b.lines.append(tmp, line);
+    }
+
+    pub fn finish(b: Builder, a: std.mem.Allocator, f: *Function) !void {
+        f.tokens = try a.dupe(u64, b.hashes.items);
+        errdefer a.free(f.tokens);
+        f.lines = try a.dupe(u32, b.lines.items);
+    }
 };
 
 const Mark = struct {
@@ -54,8 +125,7 @@ pub fn extract(a: std.mem.Allocator, path: S, source: [:0]const u8, out: *std.Ar
         }
         mark.close = tree.lastToken(node);
     }
-    var hashes: std.ArrayList(u64) = .empty;
-    var lines: std.ArrayList(u32) = .empty;
+    var builder: Builder = .{};
     var index: u32 = 0;
     while (index < marks.len) : (index += 1) {
         const mark = marks[index];
@@ -73,11 +143,9 @@ pub fn extract(a: std.mem.Allocator, path: S, source: [:0]const u8, out: *std.Ar
             .branches = 0,
             .depth = 0,
         };
-        hashes.clearRetainingCapacity();
-        lines.clearRetainingCapacity();
-        var ids: std.StringHashMapUnmanaged(u64) = .empty;
+        builder.clear();
+        var score: Score = .{};
         var previous: std.zig.Token.Tag = .l_brace;
-        var depth: usize = 0;
         var t = mark.open + 1;
         while (t < mark.close) : (t += 1) {
             if (marks[t].close != 0) {
@@ -85,31 +153,22 @@ pub fn extract(a: std.mem.Allocator, path: S, source: [:0]const u8, out: *std.Ar
                 continue;
             }
             const tag = tree.tokenTag(t);
-            switch (tag) {
+            score.step(switch (tag) {
                 .doc_comment, .container_doc_comment => continue,
-                .keyword_if, .keyword_for, .keyword_while, .keyword_catch, .keyword_orelse, .keyword_and, .keyword_or, .keyword_switch => f.branches += 1,
-                .l_brace => {
-                    depth += 1;
-                    f.depth = @max(depth, f.depth);
-                },
-                .r_brace => depth -= 1,
-                else => {},
-            }
+                .keyword_if => if (previous == .keyword_else) .alternative else .decision,
+                .keyword_for, .keyword_while, .keyword_switch => .decision,
+                .keyword_catch, .keyword_orelse, .keyword_and, .keyword_or => .chain,
+                .l_brace => .open,
+                .r_brace => .close,
+                else => .other,
+            }, marks[t].line);
             const text = tree.tokenSlice(t);
-            if (tag == .identifier and previous != .period and !marks[t].field and !literal(text)) {
-                const id = try ids.getOrPut(tmp, text);
-                if (!id.found_existing) id.value_ptr.* = ids.count();
-                try hashes.append(tmp, id.value_ptr.*);
-            } else {
-                // Disjoint from first-use IDs, which fit in a token index.
-                try hashes.append(tmp, std.hash.Wyhash.hash(0, text) | (1 << 63));
-            }
-            try lines.append(tmp, marks[t].line);
+            try builder.add(tmp, text, tag == .identifier and previous != .period and !marks[t].field and !literal(text), marks[t].line);
             previous = tag;
         }
-        f.tokens = try a.dupe(u64, hashes.items);
+        score.finish(&f);
+        try builder.finish(a, &f);
         errdefer a.free(f.tokens);
-        f.lines = try a.dupe(u32, lines.items);
         errdefer a.free(f.lines);
         try out.append(a, f);
     }
@@ -165,6 +224,7 @@ test "jank counts a method inside a returned struct separately" {
     try std.testing.expectEqual(1, list.items[0].depth);
     try std.testing.expectEqual(2, list.items[1].branches);
     try std.testing.expectEqual(2, list.items[1].depth);
+    try std.testing.expectEqual(3, list.items[1].complexity);
 }
 
 test "jank keeps declared fields and boolean values distinct" {
@@ -186,4 +246,21 @@ test "one switch decision, independent of dispatch table width" {
     var list: std.ArrayList(Function) = .empty;
     try extract(arena.allocator(), "table.zig", "fn f(n:u8) u8 {return switch(n){ 0 => 1, 1 => 2, else => 3 };}", &list);
     try std.testing.expectEqual(1, list.items[0].branches);
+}
+
+test "jank shows the first deepest decision and distinguishes flat guards" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var list: std.ArrayList(Function) = .empty;
+    try extract(arena.allocator(), "example.zig",
+        \\fn a() void {
+        \\    if (x) {
+        \\        if (y) return;
+        \\    }
+        \\}
+        \\fn b() void { if (x) return; if (y) return; }
+    , &list);
+    try std.testing.expectEqual(3, list.items[0].peak_line);
+    try std.testing.expectEqual(3, list.items[0].complexity);
+    try std.testing.expectEqual(2, list.items[1].complexity);
 }

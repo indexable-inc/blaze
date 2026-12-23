@@ -67,6 +67,21 @@ pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
 
 pub const Contract = struct { allowed: Row, trusted: Row };
 
+pub fn written(q: anytype, d: Def, range: @import("../syntax/tree.zig").Range) !Row {
+    const v = q.db.crates[d.crate].view(q.column(d, .place).buffer);
+    var row: Row = 0;
+    var i = @backingInt(range.start) + 2;
+    while (i < @backingInt(range.end) - 1) : (i += 2) {
+        const name = v.word(i);
+        const mask = inline for (std.meta.tags(Effect)) |e| {
+            if (std.mem.eql(u8, name, effect.word(e))) break effect.bit(e);
+        } else return error.UnknownEffect;
+        if (row & mask != 0) return error.DuplicateEffect;
+        row |= mask;
+    }
+    return row;
+}
+
 pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
     const attrs = try read(q, d);
     var allowed = limit(attrs.marks);
@@ -77,18 +92,7 @@ pub fn contract(q: anytype, d: Def, foreign: bool) !Contract {
         if (node.item_fn.flags.pure) allowed = 0;
         const range = node.item_fn.effects;
         if (range.start != range.end) {
-            const v = q.db.crates[d.crate].view(q.column(d, .place).buffer);
-            var row: Row = 0;
-            var i = @backingInt(range.start) + 2;
-            while (i < @backingInt(range.end) - 1) : (i += 2) {
-                const name = v.word(i);
-                const mask = inline for (std.meta.tags(Effect)) |e| {
-                    if (std.mem.eql(u8, name, effect.word(e))) break effect.bit(e);
-                } else return error.UnknownEffect;
-                if (row & mask != 0) return error.DuplicateEffect;
-                row |= mask;
-            }
-            allowed &= row;
+            allowed &= try written(q, d, range);
         } else allowed &= unwritten(q, d);
     }
     if (!foreign) if (q.parent(d)) |p| if (try within(q, p)) {

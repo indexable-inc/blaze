@@ -763,7 +763,8 @@ pub const Walk = struct {
             .bound_trait => |p| {
                 defer w.restore(checkpoint);
                 try w.binder(p.binder);
-                try w.visit(p.path);
+                // A callback names a language trait even if a local type shadows Fn.
+                if (p.flags.callback) try w.many(t.as(.path, p.path).segments) else try w.visit(p.path);
             },
             .bound_outlives => |p| try w.lifetime(p.lifetime),
             .lifetime => try w.lifetime(t.token(n)),

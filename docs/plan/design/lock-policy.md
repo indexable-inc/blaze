@@ -5,6 +5,9 @@ date: 2026-11-04
 ---
 # Lock policy
 
+The `blaze.lock` of the older compiler was removed on 2026-12-23. The native compiler is getting one lock file of
+that name for a whole project. Where this page and that plan differ, the plan decides.
+
 The lock-file design Andrew approved on 2026-11-04 is not built: blaze reads `Cargo.lock`
 (`crates/blaze-manifest/src/lock.rs`) but writes neither it nor `blaze.lock`, has no `blaze lock`,
 and nothing reads `lock = "required"` (root `Cargo.toml` sets it). The design follows.

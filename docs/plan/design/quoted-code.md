@@ -27,6 +27,7 @@ runs before any size is read, and `explain()` shows the plan.
   receives its own code and effects. The library gives the resulting program to `blaze_code_run`.
 - `compiler/src/cli/eval_cmd.zig` runs the cell. `compiler/src/rust/syntax/scale.zig` reads the scale in
   `10k`, and `compiler/src/rust/mono/quote.zig` records the expression before lowering.
+- [REPL cells](../../repl.md#search-and-change-files) use the same prelude as `blaze eval`.
 
 ## 1. Row shorthand (syntax, body lowering)
 
@@ -132,6 +133,10 @@ or row of a losing candidate unless a predicate needs them. Scan errors stop
 the query. Statistics are outside this plan.
 
 ## 5. `blaze eval`
+
+In `walk("src").where(.name.ends_with(".rs")).lines().where(.text.contains("TODO"))`,
+the file query emits only survivors to the text reader. Line predicates see complete
+rows. An unsorted line limit stops both scans. Batch edits consume the same file query.
 
 `blaze eval 'EXPR'` compiles EXPR as the tail of `main` in the blaze-rows prelude, runs it confined
 with the working directory readable, and prints the value. `ls` rows print as a table.

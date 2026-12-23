@@ -72,7 +72,7 @@ pub fn run(a: A, io: Io, args: []const S, out: *Io.Writer, err: *Io.Writer) !u8 
             continue;
         }
         const result = engine.evaluate(temp, io, .{ .text = line, .options = .{ .build = .{} }, .snapshot = session.snapshot, .interactive = true }) catch |failure| {
-            try err.print("blaze repl: {t}\n", .{failure});
+            try engine.refuse(err, failure);
             status = 2;
             continue;
         };
