@@ -196,6 +196,15 @@ pub fn inlineSmallFunctions(allocator: Allocator, module: *Module, max_insts: us
     return inlineSmallFunctionsTracked(allocator, module, max_insts, null, false, null);
 }
 
+// Last use is a traversal position, independent of the caller's ID.
+const CallOrder = struct {
+    ids: []const u32 = &.{},
+
+    fn at(order: CallOrder, rank: usize) usize {
+        return if (order.ids.len == 0) rank else order.ids[rank];
+    }
+};
+
 pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_insts: usize, modified: ?[]bool, specialize: bool, team: ?*pool.WorkPool) !u32 {
     if (modified) |mask| @memset(mask, false);
     const n_fns = module.functions.items.len;
@@ -295,9 +304,12 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
 
     const last_use = try scratch.alloc(usize, if (specialize and team != null) n_fns else 0);
     @memset(last_use, 0);
+    const order = CallOrder{};
     const graphs = try scratch.alloc(?Graph, n_fns);
     var silent: ?l1.DenseBitset = null;
-    for (module.functions.items, 0..) |*f, i| {
+    for (0..n_fns) |rank| {
+        const i = order.at(rank);
+        const f = &module.functions.items[i];
         graphs[i] = null;
         if (eligible.get(i)) continue;
         // Straight-line leaves have already proved they contain no calls.
@@ -317,7 +329,7 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
             var edges = @import("remap.zig").Edges{ .ops = f.insts.items(.op) };
             while (edges.next(false)) |site| {
                 const target = f.insts.items(.aux)[site];
-                if (target < n_fns) last_use[target] = i;
+                if (target < n_fns) last_use[target] = rank;
             }
         }
     }
@@ -325,7 +337,8 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
     const growth = try scratch.alloc(usize, jobs.len);
     var n: usize = 0;
     var variants: @import("specialize.zig").Variants = .{ .first = n_fns };
-    for (0..n_fns) |id| {
+    for (0..n_fns) |rank| {
+        const id = order.at(rank);
         if (eligible.get(id)) continue;
         const insts = module.functions.items[id].insts;
         if (insts.len > 8192) continue;
@@ -351,8 +364,8 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
         if (count == 0 or added > 4096 or caller.insts.len + added > 8192) continue;
         // Only defer callers that cannot themselves be read by a later
         // inline or specialization. Graphs with calls may change before
-        // dispatch, so consume those immediately in original FIFO order.
-        if (team != null and stable and graphs[id] == null and (!specialize or last_use[id] <= id or caller.blocks.items.len > 16)) {
+        // dispatch, so consume those immediately in the same order.
+        if (team != null and stable and graphs[id] == null and (!specialize or last_use[id] <= rank or caller.blocks.items.len > 16)) {
             jobs[n] = id;
             growth[id] = added;
             n += 1;
