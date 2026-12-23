@@ -276,7 +276,7 @@ fn Search(comptime S: type) type {
                     },
                     .builtin, .local, .field, .variant, .offset => false,
                 },
-                .field, .index => w.projects(e) and try w.readable(e, next),
+                .field, .index => w.projects(e) and try w.readable(e, next) and !try w.tears(e),
                 .unary => |u| blk: {
                     if (res != .builtin or u.op == .deref or !try w.adjusted(u.value, next)) break :blk false;
                     if (u.op == .neg and w.h.exprs[@backingInt(u.value)] != .lit) w.traps = true;
@@ -406,6 +406,20 @@ fn Search(comptime S: type) type {
             return (try w.solver.require(lang, t)).status == .yes;
         }
         /// Whether this value does neither, whatever others of its type do: `None` holds nothing.
+        /// Whether taking the value of `e` moves out of an array, which is a fault where it stands.
+        fn tears(w: *W, e: E) !bool {
+            var at = e;
+            while (w.projects(at)) at = switch (w.h.exprs[@backingInt(at)]) {
+                .field => |x| x.value,
+                .index => {
+                    const ts = w.solver.ts;
+                    const tr = w.solver.q.lang(.copy) orelse return true;
+                    return try w.solver.selectImpl(tr, try ts.list(&.{.of(.ty, w.t.expr_ty[@backingInt(e)])})) == null;
+                },
+                else => unreachable,
+            };
+            return false;
+        }
         fn unowned(w: *W, e: E, depth: usize) anyerror!bool {
             if (depth >= limit) return error.GapExpressionDepth;
             const i = @backingInt(e);
