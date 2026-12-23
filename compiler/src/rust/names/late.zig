@@ -925,6 +925,8 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "enum E { A(u8), B } use E::*; fn f() { let A = 1; }", .shadowed },
         .{ "fn f<const N: usize>() { let mut N = 1; }", .shadowed },
         .{ "fn f<T, T>() {}", .duplicate },
+        .{ "mod a { pub mod b {} } use a::b::{self, self};", .duplicate },
+        .{ "mod a { pub mod b {} } use a::b::{self}; use a::b;", .duplicate },
         .{ "fn f<'a, 'a>() {}", .duplicate },
         .{ "struct S<T, const T: usize>;", .duplicate },
         .{ "trait R<T> { fn f<T>(); }", .duplicate },

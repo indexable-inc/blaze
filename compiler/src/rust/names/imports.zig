@@ -652,8 +652,8 @@ pub const Table = struct {
         p.resolved = null;
         p.primitive = null;
         if (u.path.len == 0) return;
-        const self_leaf = u.path.len > 1 and u.path[u.path.len - 1] == t.self_kw;
-        const path = if (self_leaf) u.path[0 .. u.path.len - 1] else u.path;
+        const path = t.leads(u);
+        const self_leaf = path.len != u.path.len;
         const name = u.alias orelse path[path.len - 1];
         var failure: ?defs.Code = null;
         // One namespace that may be exported is enough. The others are imported as widely as they are seen.
@@ -763,6 +763,12 @@ pub const Table = struct {
         t.a = undefined;
     }
 
+    /// The path of what `u` names: `a::{self}` is `a`.
+    fn leads(t: *const Table, u: Use) []const Symbol {
+        const itself = u.path.len > 1 and u.path[u.path.len - 1] == t.self_kw;
+        return u.path[0 .. u.path.len - @intFromBool(itself)];
+    }
+
     /// Whether `id` names what an item or an import before it has named: the first of two is no mistake.
     fn follows(t: *const Table, key: Key, id: u32) bool {
         const at = t.slots.get(key) orelse return false;
@@ -781,7 +787,8 @@ pub const Table = struct {
             const u = p.use;
             var issue = p.problem;
             if (!u.glob and u.path.len != 0) {
-                const name = u.alias orelse u.path[u.path.len - 1];
+                const path = t.leads(u);
+                const name = u.alias orelse path[path.len - 1];
                 for (spaces) |ns| {
                     const key: Key = .{ .scope = u.scope, .ns = ns, .name = name };
                     const b = t.winner(key) orelse continue;
