@@ -639,3 +639,26 @@ fn lock_table_merge_marks_hidden_single_slot_overflow() {
     let used = Used { locks: sum, ..Used::ZERO };
     assert!(Output::new().render(LocksReport { used: &used, worker_ns: Some(1) }).contains("OVERFLOWED"));
 }
+
+#[test]
+fn nested_measurements_include_inner_work_and_keep_the_value() {
+    let ((value, inner), outer) = measure(|| {
+        call(Call::Open);
+        measure(|| {
+            heap_allocated(23);
+            call(Call::Read);
+            42
+        })
+    });
+    assert_eq!(value, 42);
+    let inner = inner.expect("one thread");
+    let outer = outer.expect("one thread");
+    assert_eq!(inner.total_calls(), Ok(1));
+    assert_eq!(outer.total_calls(), Ok(2));
+    assert_eq!(inner.allocations(), Ok(1));
+    assert_eq!(outer.count(Count::HeapBytes), 23);
+    let mut out = Output::new();
+    let lines = out.render(Usage(Ok(outer)));
+    assert_eq!(lines.lines().count(), 4);
+    assert!(lines.ends_with("allocations 1\nallocated bytes 23\nsystem calls 2"));
+}
