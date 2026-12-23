@@ -8,14 +8,7 @@ summary: "Installing blaze with Homebrew or the install script, updating, GitHub
 curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
-Then, in a project of yours:
-
-```sh
-blaze run
-```
-
-blaze builds all of it itself: no cargo or rustc runs. Change a function and run `blaze run`
-again: it builds only what the edit changed. What to do next: [usage.md](usage.md).
+Run `blaze run` in a project, then follow the [usage guide](usage.md).
 
 ## What you need
 
@@ -25,9 +18,7 @@ again: it builds only what the edit changed. What to do next: [usage.md](usage.m
   not supported; the installer says so.
 - **On Linux, kernel 6.2 or newer with Landlock.** `blaze run`, `blaze test`, build scripts and procedural macros are
   confined with it, and blaze refuses to run them without it. A container's default seccomp profile can block it. Then pass
-  the minimal profile in `docs/docker/seccomp-blaze.json` ([docker.md](docker.md)) and do not disable seccomp. Where a
-  managed runner forbids custom profiles, fall back to `--security-opt seccomp=unconfined`
-  (`options: --security-opt seccomp=unconfined` for a GitHub Actions `container:` job).
+  a [custom profile](docker.md) that allows Landlock.
 - **No C compiler for Rust code.** Blaze writes the executable itself. A build script that compiles C uses the Zig that blaze
   fetches. On macOS it can also need the SDK in Apple's command line tools (`xcode-select --install`). The installer still
   asks for a C compiler when it finds none.
@@ -37,14 +28,7 @@ them under `~/.blaze`. A project's `rust-toolchain.toml` does not change those p
 
 ## What works today
 
-Every release is installed on clean machines and must pass this before the installer gives it to anyone:
-
-| | macOS, Apple silicon | Linux, ARM64 and x86-64 |
-|---|---|---|
-| a new program: `blaze check`, `run`, `build -o app` and `test` | passes | passes |
-| ripgrep 14.1.1: `blaze check`, `build` and `run` | passes | passes |
-| ripgrep 14.1.1: `blaze test`, its own tests | passes | passes |
-
+On macOS and Linux, try `blaze check`, `blaze run` and `blaze test` on a small project.
 A build script that starts a tool such as cmake or perl can still fail on every system.
 
 ## Windows
@@ -82,15 +66,9 @@ shell uses. Run `"$(brew --prefix blaze)/bin/blaze" --version` to check the Home
 Update with `brew upgrade blaze`. The [tap](https://github.com/indexable-inc/homebrew-tap)
 follows each release within about an hour. Remove it with `brew uninstall blaze`.
 
-If you installed from the earlier tap in this repository, first run
-`brew uninstall indexable-inc/blaze/blaze` and `brew untap indexable-inc/blaze`.
-Your local cache in `~/.blaze` stays in place.
-
 ## The installer
 
-The installer downloads the archive for your machine from `https://blaze-releases.ix.dev`
-([release.md](release.md#where-the-bytes-are)), unpacks it while it arrives, and installs nothing
-until it matches the release's checksum. A download that stalls resumes where it stopped. It puts
+The installer checks the release checksum before installing. It puts
 `blaze` in `~/.blaze/bin` and adds that folder to `PATH` in your login shell's startup file (zsh,
 bash, fish or nushell). Your first build also compiles the parts of the standard library it uses, which takes a few seconds, once.
 

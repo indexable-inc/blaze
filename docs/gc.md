@@ -1,39 +1,24 @@
 ---
 status: current
-summary: "Which store files `blaze gc` and `blaze clean` reclaim and how to preview them."
+summary: "Preview cache removal and choose a disk budget for Blaze."
 ---
-# Collecting what blaze keeps on disk
+# Free disk space
 
-`blaze store status` shows the size and budget of `~/.blaze/store`. If set, `BLAZE_STORE_DIR`
-selects the store for these maintenance commands.
+Check `blaze store status` before deleting anything. To stay within budget,
+preview with `blaze gc --dry-run`, then run `blaze gc`. To clear all eligible
+entries regardless of age, use `blaze clean --dry-run` before `blaze clean`.
+The preview reserves nothing. Active leases and files that change can affect the result.
 
-- `blaze gc --dry-run` previews a trim to the budget. `blaze store gc` takes the same options.
-- `blaze clean --dry-run` previews removal of all eligible cache entries regardless of age or budget.
-- Omit `--dry-run` to remove files. Both commands report entry counts and logical bytes.
-  Add `--json` for a machine-readable report. A missing store stays absent.
-
-## What can go
-
-The collector considers `checked-crates-1` and files under `bodies-1`, `checked-bodies-1`,
-`settled-1`, `instances-1`, `jit`, `registry`, `cache`, `items` and `certs`. Rebuilding
-can recreate them. The collector skips symlinks, files with multiple links and directories
-protected by a journal. An active store lease stops the sweep. The collector checks each
-file again before deleting it, so the live count can differ from the preview.
-
-Images have their own eviction policy. Host records, extents, other store formats,
-compiler downloads and project outputs stay in place.
+Blaze can rebuild the removed entries. Project outputs, compiler downloads and
+images stay in place. See the [collection policy](../compiler/src/store/gc.zig).
 
 ## The budget
 
-`blaze gc` starts above 90% of the budget or below the free space reserve. It aims for
-75% of the budget and enough free space to restore the reserve. It prefers entries that
-cost little to rebuild for their size and have seen little recent use.
+Set `BLAZE_STORE_DIR` to choose the store. Set `BLAZE_STORE_MAX_BYTES` for its
+budget and `BLAZE_STORE_RESERVE_FREE_BYTES` for space to leave free on the volume.
+For example, `BLAZE_STORE_MAX_BYTES=8G blaze gc --dry-run` previews a smaller
+budget without changing future runs.
 
-| Option | Environment | Default |
-|---|---|---|
-| `--max-bytes=N` | `BLAZE_STORE_MAX_BYTES` | smaller of 32 GiB and 15% of the volume |
-| `--reserve-free=N` | `BLAZE_STORE_RESERVE_FREE_BYTES` | larger of 10 GiB and 5% of the volume |
-| `--min-age=SECONDS` | `BLAZE_STORE_MIN_AGE_SECS` | 300 |
-
-Byte counts accept binary suffixes `K`, `M`, `G` and `T`. Options override the environment.
+Collection starts above 90% of the budget or below the free space reserve. It aims
+for 75% of the budget and enough free space to restore the reserve.
 `BLAZE_STORE_GC=off` disables budget collection. Explicit `clean` still runs.
