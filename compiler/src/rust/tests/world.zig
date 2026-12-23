@@ -231,3 +231,16 @@ test "rust.world the checked bodies: one line each, with the types that they nam
     }
     try std.testing.expect(body and data and kept);
 }
+
+test "rust.world global assembly is one call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: Records = try .of(a, "#[rustc_builtin_macro] macro_rules! global_asm { () => {} } global_asm!(\"nop\"); fn run() -> i32 { 1 }");
+    var n: usize = 0;
+    for (r.lines) |x| if (x.object.get("kind")) |kind| if (std.mem.eql(u8, kind.string, "call")) {
+        n += 1;
+        try std.testing.expectEqualStrings("global_asm!(\"nop\");", r.cut(x.object.get("span").?));
+    };
+    try std.testing.expectEqual(1, n);
+}

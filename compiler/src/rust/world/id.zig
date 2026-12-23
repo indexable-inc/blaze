@@ -30,9 +30,9 @@ pub fn kindOf(c: *const Crate, d: Def) ?Kind {
         .static => .static,
         .use, .extern_crate => .use,
         .foreign_mod => .@"extern",
-        .global_asm => .call,
         .macro => .macro,
-        .variant, .constructor, .param_type, .param_const, .param_lifetime, .closure, .anon_const, .opaque_type, .param_impl, .field => null,
+        // Assembly has the place of its parsed text. The call that gives it is what the source has.
+        .global_asm, .variant, .constructor, .param_type, .param_const, .param_lifetime, .closure, .anon_const, .opaque_type, .param_impl, .field => null,
     };
 }
 
@@ -146,7 +146,7 @@ fn spelled(a: A, c: *const Crate, d: Def, kind: Kind) extent.Error!S {
             const abi = t.as(.item_foreign_mod, p.node).abi.unwrap();
             break :blk if (abi) |token| std.fmt.allocPrint(a, "extern {s}", .{v.word(@backingInt(token))}) else "extern";
         },
-        .call => "global_asm!",
+        .call => unreachable, // `kindOf` gives none
     };
 }
 

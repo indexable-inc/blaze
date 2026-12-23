@@ -177,13 +177,14 @@ pub const Outline = struct {
         for (o.files, 0..) |f, file| {
             const t = c.ast(f.buffer);
             const v = c.view(f.buffer);
+            const all_off = c.inactive.contains(.{ .buffer = f.buffer, .node = rootOf(t) });
             var lost: std.ArrayList(struct { place: Place, extent: Extent }) = .empty;
             for (0..t.len()) |i| {
                 const place: Place = .{ .buffer = f.buffer, .node = @fromBackingInt(@as(u32, @intCast(i))) };
                 switch (t.tag(place.node)) {
                     .item_macro_call => {
                         if (have.contains(place)) continue;
-                        if (!c.inactive.contains(place)) {
+                        if (!all_off and !c.inactive.contains(place)) {
                             try found.append(o.a, try o.call(scratch, place));
                             continue;
                         }
@@ -203,8 +204,9 @@ pub const Outline = struct {
                     const maker = for (attributes) |token| {
                         if (x.extent.holds(token)) break token;
                     } else {
-                        if (c.inactive.contains(x.place)) try o.off.append(o.a, .{ .file = @intCast(file), .extent = x.extent });
-                        try o.unread.append(o.a, .{ .id = name, .why = if (c.inactive.contains(x.place)) "cfg off" else "not reached", .file = @intCast(file), .span = o.span(f.buffer, x.extent) });
+                        const off = all_off or c.inactive.contains(x.place);
+                        if (off) try o.off.append(o.a, .{ .file = @intCast(file), .extent = x.extent });
+                        try o.unread.append(o.a, .{ .id = name, .why = if (off) "cfg off" else "not reached", .file = @intCast(file), .span = o.span(f.buffer, x.extent) });
                         continue;
                     };
                     // `#[path::to::name(..)]`
