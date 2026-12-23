@@ -204,15 +204,19 @@ impl Store<'_> {
     pub fn get<'a>(self, id: &Digest, into: &'a mut Bytes<'_>) -> Result<Value<'a>, Error> {
         into.clear();
         self.dir.read_all(self.cx, &object(id)?, mut into).map_err(Error::Fs)?;
-        let bytes = into.as_slice();
-        if blaze_blake3::hash(bytes) != *id {
-            return Err(Error::Corrupt);
-        }
-        if let Some(data) = bytes.strip_prefix(&[0]) {
-            return Ok(Value::File(data));
-        }
-        Ok(Value::Tree(Tree::open(bytes)?))
+        decode(id, into.as_slice())
     }
+}
+
+/// The check is identical for bytes from disk and bytes from a peer.
+pub fn decode<'a>(id: &Digest, bytes: &'a [u8]) -> Result<Value<'a>, Error> {
+    if blaze_blake3::hash(bytes) != *id {
+        return Err(Error::Corrupt);
+    }
+    if let Some(data) = bytes.strip_prefix(&[0]) {
+        return Ok(Value::File(data));
+    }
+    Ok(Value::Tree(Tree::open(bytes)?))
 }
 
 impl Store<'_> {

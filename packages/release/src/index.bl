@@ -1,0 +1,60 @@
+//! Resolve ordinary store trees one verified response at a time. Trees
+//! hold only references, so looking up a signature never reads a body.
+fn tree<'a>(id: &crate::Digest, bytes: &'a [u8]) -> Result<blaze_store::Tree<'a>, blaze_store::Error> {
+    let value = blaze_store::decode(id, bytes)?;
+    match move value {
+        blaze_store::Value::Tree(value) => Ok(move value),
+        blaze_store::Value::File(_) => Err(blaze_store::Error::Corrupt),
+    }
+}
+
+pub fn machine(root: &crate::Digest, bytes: &[u8], target: &str)
+    -> Result<Option<crate::Digest>, blaze_store::Error>
+{
+    tree(root, bytes)?.child(target)
+}
+
+#[derive(Clone, Copy)]
+pub type Index(
+    pub signatures: crate::Digest,
+    pub definitions: crate::Digest,
+    pub native: crate::Digest,
+    pub programs: crate::Digest,
+)
+
+impl Index {
+    pub fn open(id: &crate::Digest, bytes: &[u8]) -> Result<Self, blaze_store::Error> {
+        let rows = tree(id, bytes)?;
+        Ok(Index {
+            signatures: rows.child("signatures")?.ok_or(blaze_store::Error::Corrupt)?,
+            definitions: rows.child("definitions")?.ok_or(blaze_store::Error::Corrupt)?,
+            native: rows.child("native")?.ok_or(blaze_store::Error::Corrupt)?,
+            programs: rows.child("programs")?.ok_or(blaze_store::Error::Corrupt)?,
+        })
+    }
+
+    pub fn import(self) -> (crate::race::Import, crate::race::Action) {
+        crate::race::Import::new(self.signatures)
+    }
+
+    pub fn signature(self, bytes: &[u8], name: &str) -> Result<Option<crate::Digest>, blaze_store::Error> {
+        tree(&self.signatures, bytes)?.child(name)
+    }
+
+    pub fn function(self, bytes: &[u8], name: &str, domain: &crate::Digest, key: &crate::Digest)
+        -> Result<Option<crate::race::Function>, blaze_store::Error>
+    {
+        let Some(source) = tree(&self.definitions, bytes)?.child(name)? else { return Ok(None); };
+        let mut hash = blaze_blake3::Hasher::new();
+        hash.update(domain);
+        hash.update(key);
+        Ok(Some(crate::race::Function { source, input: hash.finalize() }))
+    }
+
+    pub fn compiled(self, bytes: &[u8], function: crate::race::Function)
+        -> Result<Option<crate::Digest>, blaze_store::Error>
+    {
+        let mut hex = [0u8; 64];
+        tree(&self.native, bytes)?.child(blaze_hex::encode_array_str(&function.input, &mut hex))
+    }
+}

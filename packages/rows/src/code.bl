@@ -4,8 +4,9 @@ const fn blaze_code_of<F>() -> &'static str;
 
 pub const LIMIT: usize = 256;
 pub const NONE: usize = usize::MAX;
-pub const EFFECTS: [&str; 9] = [
+pub const EFFECTS: [&str; 10] = [
     "panic", "alloc", "block", "diverge", "io", "suspend", "positions", "unbounded", "state",
+    "given",
 ];
 
 #[derive(Clone, Copy)]
