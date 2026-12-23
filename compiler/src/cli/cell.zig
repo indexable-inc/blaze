@@ -17,6 +17,7 @@ const channel_manifest = 3 + sources.rows.len;
 const file_count = channel_manifest + 1 + sources.channel.len;
 const Files = [file_count]File;
 const prefix = "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { Show::show({\n";
+const query_prefix = "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { let mut __blaze_answer_storage = [0u8; " ++ std.fmt.comptimePrint("{d}", .{project.capacity}) ++ "]; Show::show({\n";
 const suffix = "\n}) }\n";
 fn manifest(comptime name: S, comptime edition: S) S {
     return "[package]\nname = \"" ++ name ++ "\"\nversion = \"0.1.0\"\nedition = \"" ++ edition ++ "\"\n";
@@ -27,7 +28,7 @@ fn generate(a: A, expr: S) !Files {
 }
 
 fn package(a: A, expr: S, query: bool) !Files {
-    const head = if (query) "use blaze_rows::prelude::*; fn main() -> Result<(), blaze_rows::Error> { let mut __blaze_answer_storage = [0u8; " ++ std.fmt.comptimePrint("{d}", .{project.capacity}) ++ "]; Show::show({\n" else prefix;
+    const head = if (query) query_prefix else prefix;
     var files: Files = undefined;
     files[0] = .{ .path = "Cargo.toml", .text = comptime manifest("cell", "blaze-2027") ++ "[dependencies]\nblaze-rows = { path = \"blaze-rows\" }\n" };
     files[1] = .{ .path = "src/main.rs", .text = try std.mem.concat(a, u8, &.{ head, expr, suffix }) };
@@ -179,7 +180,7 @@ fn respond(a: A, io: Io, cell: Cell, record: *behavior.Record, input: behavior.C
         try @import("../project/confined.zig").supported();
     }
     const before = try session.restore(a, record.declarations);
-    const body = if (request) |req| try req.expression(a) else decl orelse text;
+    const body = decl orelse text;
     var plan = behavior.Plan.init(a, body, prefix.len + before.len);
     try plan.did.appendSlice(a, input.did);
     var expr: S = undefined;
@@ -187,10 +188,23 @@ fn respond(a: A, io: Io, cell: Cell, record: *behavior.Record, input: behavior.C
     var remaining: usize = 16;
     var rounds: usize = 0;
     while (true) {
-        expr = try std.mem.concat(a, u8, &.{ before, plan.body });
+        // Only the query chain is written verbatim in the generated program.
+        // A fix must never change which project operation was authorized.
+        const generated = if (request) |req| blk: {
+            var query = req;
+            if (req.result == .rows) {
+                plan.skip = text.len - req.chain.len;
+                query.chain = plan.body[plan.skip..];
+            } else plan.skip = plan.body.len;
+            const value = try query.expression(a);
+            plan.start = query_prefix.len + before.len + value.len;
+            if (req.result == .rows) plan.start -= query.chain.len + "\n.run()?".len;
+            break :blk value;
+        } else plan.body;
+        expr = try std.mem.concat(a, u8, &.{ before, generated });
         run.build.dir = try prepare(a, io, expr, request != null);
         // Reserve one check for the batch. Only the original cell is free.
-        var rows: Rows = .{ .a = a, .cell = .{ .start = plan.start, .end = plan.start + plan.body.len, .limit = if (rounds == 4 or request != null) 0 else remaining -| 1 } };
+        var rows: Rows = .{ .a = a, .cell = .{ .start = plan.start, .end = plan.start + (plan.body.len - plan.skip), .limit = if (rounds == 4) 0 else remaining -| 1 } };
         var log = Io.Writer.Allocating.init(a);
         const status = try commands.checkRows(io, run.build.dir, .kept, &log.writer, &rows, true);
         if (status == 0) break;
@@ -225,7 +239,7 @@ fn respond(a: A, io: Io, cell: Cell, record: *behavior.Record, input: behavior.C
         _ = try session.declaration(a, plan.body) orelse return error.InvalidSession;
         record.declarations = try session.append(a, record.declarations, plan.body);
     }
-    record.last = .{ .text = if (request != null) text else plan.body, .did = plan.did.items };
+    record.last = .{ .text = plan.body, .did = plan.did.items };
     if (decl != null) return .{ .status = 0, .output = answer.written(), .diagnostics_text = "", .did = plan.did.items };
     var project_status: u8 = 0;
     if (request) |req| {

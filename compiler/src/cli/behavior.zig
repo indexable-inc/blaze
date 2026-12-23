@@ -164,6 +164,7 @@ pub const Plan = struct {
     a: A,
     body: S,
     start: usize,
+    skip: usize = 0,
     did: std.ArrayList(Did) = .empty,
     tried: std.Io.Writer.Allocating,
 
@@ -175,16 +176,16 @@ pub const Plan = struct {
         if (fix.edits.len == 0) return null;
         const edits = try self.a.dupe(check.Edit, fix.edits);
         for (edits) |*e| {
-            const stop = self.start + self.body.len;
-            if (!eq(e.file, "src/main.rs") or stop > e.original.len or !eq(e.original[self.start..stop], self.body)) return null;
+            const stop = self.start + (self.body.len - self.skip);
+            if (!eq(e.file, "src/main.rs") or stop > e.original.len or !eq(e.original[self.start..stop], self.body[self.skip..])) return null;
             // A trait import at the opening brace precedes the wrapper newline.
-            if (fix.producer == .imports and e.start == e.end and e.start + 1 == self.start) {
+            if (self.skip == 0 and fix.producer == .imports and e.start == e.end and e.start + 1 == self.start) {
                 e.start = self.start;
                 e.end = self.start;
             }
             if (e.start < self.start or e.end > stop or e.end < e.start) return null;
-            e.start -= self.start;
-            e.end -= self.start;
+            e.start = e.start - self.start + self.skip;
+            e.end = e.end - self.start + self.skip;
             e.original = self.body;
         }
         return edits;
