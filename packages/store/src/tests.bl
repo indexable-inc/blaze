@@ -121,3 +121,31 @@ fn every_write_leaves_a_whole_object_and_a_whole_root() {
     assert_eq!(sweep.moments, 11);
     assert!(sweep.failures().is_empty());
 }
+
+#[test]
+fn forget_rewrites_shared_history_and_backup_then_survives_restart() {
+    let io = blaze_runtime::io::Io::sim(97);
+    let cx = io.cx(core::time::Duration::MAX, 8 << 20).unwrap();
+    let parent = blaze_entry::fs::Fs::need(&io).unwrap().open_dir(&cx, &super::path("data").unwrap()).unwrap();
+    let folder = super::path("copies").unwrap();
+    let (secret, safe) = super::with_store(&cx, &parent, &folder, |store| {
+        let secret = store.put(b"private")?;
+        let safe = store.put(b"removed")?;
+        let old = store.tree(&[super::Entry { name: "data", child: secret }])?;
+        let head = store.tree(&[super::Entry { name: "parent", child: old }])?;
+        store.pin("main", head)?;
+        store.pin("backup", old)?;
+        store.pin("cache", secret)?;
+        let proof = store.forget(secret, b"removed")?;
+        assert_eq!(proof.rewritten, 3);
+        assert_eq!(proof.removed, 3);
+        Ok((secret, safe))
+    }).unwrap();
+    assert!(io.crash());
+    super::with_store(&cx, &parent, &folder, |store| {
+        assert_eq!(store.root("cache")?, Some(safe));
+        assert_eq!(store.forget(secret, b"removed")?.rewritten, 0);
+        assert!(store.get(&secret, &mut cx.bytes()).is_err());
+        Ok(())
+    }).unwrap();
+}
