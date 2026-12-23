@@ -78,7 +78,7 @@ pub const Instance = struct {
     }
 };
 pub const Instances = IdMap(ty.Ty, Instance);
-pub const convention = @import("../../ir/ssa/convention.zig");
+pub const convention = ssa.convention;
 pub const Target = convention.Target;
 pub const Checks = struct {
     ub: bool,

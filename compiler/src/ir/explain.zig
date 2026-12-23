@@ -162,7 +162,7 @@ pub const Trace = struct {
     pub fn insert(t: *Trace, m: *const ssa.Module, callee: u32, site: usize, f: *const F, start: usize, end: usize, result: u32, linear: bool) !void {
         const a = t.arena.allocator();
         const orig = m.traces.?[callee].original;
-        try t.sites.append(a, .{ .stage = t.states.items.len, .callee = callee, .site = site, .body = try @import("verify_packet.zig").cloneFunction(a, f), .start = start, .end = end, .result = result, .known = linear and orig != null and identical(orig.?, f) });
+        try t.sites.append(a, .{ .stage = t.states.items.len, .callee = callee, .site = site, .body = try f.clone(a), .start = start, .end = end, .result = result, .known = linear and orig != null and identical(orig.?, f) });
     }
     pub fn mapped(t: *Trace, f: *const F, map: []const u32, blocks: []const u32, pass: S) !void {
         try t.append(f, pass);
@@ -193,7 +193,7 @@ pub const Trace = struct {
     }
 
     pub fn lower(t: *Trace, f: *const F) !void {
-        t.lowered = try @import("verify_packet.zig").cloneFunction(t.arena.allocator(), f);
+        t.lowered = try f.clone(t.arena.allocator());
     }
 
     pub fn get(m: *const ssa.Module, i: usize) ?*Trace {
@@ -214,7 +214,7 @@ pub const Trace = struct {
     }
     fn append(t: *Trace, f: *const F, pass: S) !void {
         const a = t.arena.allocator();
-        try t.states.append(a, .{ .f = try @import("verify_packet.zig").cloneFunction(a, f), .base = t.next, .pass = pass });
+        try t.states.append(a, .{ .f = try f.clone(a), .base = t.next, .pass = pass });
         t.next += @intCast(f.insts.len);
     }
 

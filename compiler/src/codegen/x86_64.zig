@@ -280,7 +280,7 @@ pub fn readsSlot(before: []const u8) bool {
     return last[0] & 0xF8 == 0x48 and last[1] == 0x8B and last[2] & 0xC7 == 0x05;
 }
 
-const BitCount = @import("../ir/opt/bit_count.zig");
+const BitCount = @import("../ir/opt.zig").BitCount;
 /// What an instruction becomes that is not what its operation says.
 const Scan = union(enum) { ordinary, dead, count: BitCount.Count };
 
@@ -296,7 +296,7 @@ fn countBits(a: Allocator, original: *const ssa.Function, lowered: *?ssa.Functio
         if (scans.len == 0) {
             scans = try a.alloc(Scan, p.ops.len);
             @memset(scans, .ordinary);
-            lowered.* = try @import("../ir/verify_packet.zig").cloneFunction(a, original);
+            lowered.* = try original.clone(a);
         }
         scans[i] = .{ .count = found };
         lowered.*.?.insts.set(i, .{ .op = .copy, .ty = original.insts.items(.ty)[i], .lhs = found.src });

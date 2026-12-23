@@ -1,7 +1,7 @@
 //! Byte-precise forwarding for disjoint memory on little-endian targets.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const Bits = @import("../../l1_frontier.zig").DenseBitset;
+const Bits = @import("../../fast/bitset.zig").Bitset;
 const Memory = @import("memory_ssa.zig");
 const Allocator = std.mem.Allocator;
 const Inst = ssa.Inst;
@@ -85,6 +85,7 @@ pub fn byteFacts(a: Allocator, f: *Function) !Bits {
 
 const Plan = @import("rewrite.zig");
 const halves = @import("halves.zig");
+const runs = @import("passes.zig").runs;
 
 pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool {
     return runTracked(a, f, scratch, null);
@@ -92,8 +93,9 @@ pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool 
 
 const Trace = @import("../explain.zig").Trace;
 pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
-    var forwarded = try forwardSlots(a, f, scratch, trace);
-    forwarded = try halves.join(a, f, scratch) or forwarded;
+    const settled = runs(.aligned_slots) and try @import("aligned_slots.zig").run(f, scratch);
+    var forwarded = try forwardSlots(a, f, scratch, trace) or settled;
+    forwarded = runs(.halves) and try halves.join(a, f, scratch) or forwarded;
     if (trace) |t| try t.record(f, "sroa");
     return try runSwarPacks(a, f, scratch) or forwarded;
 }
@@ -157,7 +159,7 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) 
     if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
-    const widened = try halves.widen(a, f, tracked, scratch);
+    const widened = runs(.halves) and try halves.widen(a, f, tracked, scratch);
     if (widened) {
         const fresh = try directSlots(scratch, f);
         tracked.deinit(scratch);
@@ -600,8 +602,8 @@ test "sroa narrows masked wide load from stack slot and promotes partial stores"
     try b.ret(try b.add(low, try b.load64(slot, 8)));
     var f = try b.finish();
     defer f.deinit(a);
-    _ = try @import("driver.zig").optimizeFunc(a, &f);
-    try @import("validate.zig").validateFunc(a, &f, null);
+    _ = try @import("pipeline.zig").optimizeFunc(a, &f);
+    try ssa.validateFunc(a, &f, null);
     const ops = f.insts.items(.op);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .stack_alloc) == null);
     try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
@@ -619,8 +621,8 @@ test "sroa narrows masked wide load from stack slot and promotes partial stores"
     try b2.ret(try b2.load64(s2, 0));
     var f2 = try b2.finish();
     defer f2.deinit(a);
-    _ = try @import("driver.zig").optimizeFunc(a, &f2);
-    try @import("validate.zig").validateFunc(a, &f2, null);
+    _ = try @import("pipeline.zig").optimizeFunc(a, &f2);
+    try ssa.validateFunc(a, &f2, null);
     try t.expect(std.mem.findScalar(ssa.Op, f2.insts.items(.op), .load64) == null);
 }
 
@@ -642,7 +644,7 @@ test "sroa gives up on a vector of which only half is known and leaves nothing b
         var f = try b.finish();
         defer f.deinit(a);
         try t.expect(try runSroa(a, &f));
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try t.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .load8));
         try t.expectEqual(1, std.mem.countScalar(ssa.Op, ops, .load128));

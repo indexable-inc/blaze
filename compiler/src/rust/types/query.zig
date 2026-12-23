@@ -521,6 +521,7 @@ pub const LangItem = enum {
     blaze_variants,
     blaze_variant,
     blaze_variant_of,
+    blaze_test_start,
     blaze_variant_representing_type,
     va_arg_safe,
     blaze_unit_enum,

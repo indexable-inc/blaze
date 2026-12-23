@@ -1,22 +1,22 @@
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const IrType = ssa.IrType;
 const Inst = ssa.Inst;
 const Function = ssa.Function;
 const ValueId = ssa.ValueId;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
-const computeDominators = @import("dom.zig").computeDominators;
+const computeDominators = ssa.computeDominators;
 const GvnKey = @import("gvn.zig").GvnKey;
 const GvnSlot = @import("gvn.zig").GvnSlot;
 const StoreTable = @import("store_forward.zig").StoreTable;
 const EscapeScan = @import("store_forward.zig").EscapeScan;
-const max_hoisted = @import("const_fold.zig").max_hoisted;
+const max_hoisted = @import("scalar.zig").max_hoisted;
 const compactAndDce = @import("dce_layout.zig").compactAndDce;
-const OptStats = @import("driver.zig").OptStats;
-const OptLevel = @import("driver.zig").OptLevel;
+const OptStats = @import("pipeline.zig").OptStats;
+const OptLevel = @import("pipeline.zig").OptLevel;
 const Scalar = @import("scalar.zig").Scalar;
 const DevConst = @import("scalar.zig").DevConst;
 
@@ -45,7 +45,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
 
     // Invert Euler numbering for a linear walk with scoped GVN rollback.
     var entry_order = [_]u32{0};
-    const singleton = @import("dom.zig").DomInfo{ .idom = &entry_order, .tin = &entry_order, .tout = &entry_order, .rpo_order = &entry_order, .rpo_num = &entry_order };
+    const singleton = ssa.DomInfo{ .idom = &entry_order, .tin = &entry_order, .tout = &entry_order, .rpo_order = &entry_order, .rpo_num = &entry_order };
     const dom = if (release) (if (n_blocks == 1) singleton else try computeDominators(scratch, func)) else {};
     const order = if (release) (if (n_blocks == 1) entry_order[0..] else try scratch.alloc(BlockId, dom.rpo_order.len)) else {};
     if (release and n_blocks != 1) {
@@ -54,8 +54,8 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
 
     // Flat per-value metadata (indexed by ValueId; hoisted constants get ids >= orig_n).
     const cap_vals = orig_n + max_hoisted;
-    const is_const = try l1.DenseBitset.init(scratch, cap_vals);
-    const is_bool = if (release) try l1.DenseBitset.init(scratch, cap_vals) else {};
+    const is_const = try Bitset.init(scratch, cap_vals);
+    const is_bool = if (release) try Bitset.init(scratch, cap_vals) else {};
     const const_val = try scratch.alloc(u64, cap_vals);
 
     var hoisted_consts: std.ArrayListUnmanaged(Inst) = .empty;
@@ -84,7 +84,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
         if (release) {
             if (op.isStore()) has_store = true;
             // Forwarded scalar loads may become constants before GVN.
-            if (op.isPureValue() or op == .call or op == .load8 or op == .load16 or op == .load32 or op == .load64) pure_count += 1;
+            if (op.isPureValue() or op == .call or op.isLoad()) pure_count += 1;
         }
     }
     if (release) {
@@ -115,8 +115,8 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
     };
     const canonical: []const ValueId = scalar.canonical;
     // Compute escapes before copies and derived addresses disappear.
-    const empty: l1.DenseBitset = .{ .words = &.{}, .bit_len = 0 };
-    const local = if (has_stack_alloc) try l1.DenseBitset.init(scratch, cap_vals) else empty;
+    const empty: Bitset = .{ .words = &.{}, .bit_len = 0 };
+    const local = if (has_stack_alloc) try Bitset.init(scratch, cap_vals) else empty;
     if (has_stack_alloc) {
         // Turn constant field accesses into direct offsets before deciding
         // which values can survive unrelated calls and indirect writes.
@@ -131,7 +131,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
         _ = @import("dse.zig").run(func, local, callees);
         if (tracing) try trace.record(func, "dse");
     }
-    const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
+    const slot_has_narrow = if (has_stack_alloc) try Bitset.init(scratch, orig_n) else empty;
     var stores: StoreTable = .{ .allocator = scratch, .local = local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = scalar.canonical, .is_const = is_const, .const_val = const_val };
 
     const Scope = struct { last: u32, mark: usize };
@@ -227,7 +227,6 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 .fcmp_lt,
                 .fcmp_le,
                 => {
-                    if (release and (op == .cmp_ult or op == .cmp_ule) and try scalar.guarded(i, block, dom.idom)) continue;
                     try scalar.binary(i, op, ty);
                 },
                 .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try scalar.unary(i, op, ty),

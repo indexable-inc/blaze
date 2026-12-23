@@ -373,7 +373,7 @@ pub const Kept = struct {
     // Facts deliberately ignore numbering and places. A linked program cannot:
     // new definitions may add roots and caller locations carry line and column.
     fn layoutKey(k: *const Kept, positions: bool) u128 {
-        const add = @import("../ir/ssa/digest.zig").add;
+        const add = ssa.digest.add;
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         const f = &k.reuse.facts;
         add(&h, .{ f.names, positions });

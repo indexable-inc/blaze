@@ -1,9 +1,8 @@
 //! Move invariants in stable SSA order. Compact once at the pass boundary.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const dom = @import("dom.zig");
-const Order = @import("../ssa/order.zig");
-const l1 = @import("../../l1_frontier.zig");
+const Order = ssa.order;
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Allocator = std.mem.Allocator;
 const NONE = ssa.NONE;
 
@@ -14,7 +13,7 @@ pub fn runLicm(allocator: Allocator, func: *ssa.Function) !bool {
     return runLicmWithScratch(allocator, func, arena.allocator());
 }
 
-fn invariantOperands(inst: ssa.Inst, owner: []const ssa.BlockId, inside: l1.DenseBitset) bool {
+fn invariantOperands(inst: ssa.Inst, owner: []const ssa.BlockId, inside: Bitset) bool {
     var inputs = inst.directOperands();
     while (inputs.next()) |input| if (inside.get(owner[input.value])) return false;
     return true;
@@ -52,9 +51,9 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
         if (backward and preheader) break;
     } else return false;
 
-    const tree = try dom.computeDominators(scratch, func);
+    const tree = try ssa.computeDominators(scratch, func);
     const body = try scratch.alloc(u32, blocks.len);
-    const inside = try l1.DenseBitset.init(scratch, blocks.len);
+    const inside = try Bitset.init(scratch, blocks.len);
     var order = try Order.init(scratch, blocks, func.insts.len);
     const owner = order.owner;
 
@@ -199,7 +198,7 @@ test "LICM keeps the entry memory version only across disjoint writes" {
         const compare = moves or case == .unknown;
         const expected = if (compare) try execute(&f, 3, if (case == .unknown) 0 else 8, &data) else 0;
         _ = try runLicm(a, &f);
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const target = f.blocks.items[if (moves) entry else header];
         const ops = f.insts.items(.op)[target.inst_start..target.inst_end];
         try std.testing.expect(std.mem.findScalar(ssa.Op, ops, .load64) != null);
@@ -236,7 +235,7 @@ test "LICM never speculates a disjoint load on a zero-trip path" {
     defer f.deinit(a);
     f.param_noalias_mask = 2;
     try std.testing.expect(!try runLicm(a, &f));
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
 }
 
 test "LICM hoists invariant float math and in-bounds local stack loads from guarded body" {
@@ -272,7 +271,7 @@ test "LICM hoists invariant float math and in-bounds local stack loads from guar
     var f = try b.finish();
     defer f.deinit(a);
     try std.testing.expect(try runLicm(a, &f));
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     const pre = f.blocks.items[entry];
     const pre_ops = f.insts.items(.op)[pre.inst_start..pre.inst_end];
     try std.testing.expect(std.mem.findScalar(ssa.Op, pre_ops, .load64) != null);

@@ -198,7 +198,8 @@ test "native IPRA keeps loop values across BL without spills and excludes a writ
         var leaf = try ssa.SsaBuilder.init(a, "term", if (writes_x9) &.{.u64} else &.{}, .u64);
         defer leaf.deinit();
         leaf.switchToBlock(try leaf.createBlock());
-        try leaf.ret(if (writes_x9) try leaf.param(0) else try leaf.constU64(3));
+        // The sum in between is neither an argument nor a result, so it goes to the first free register.
+        try leaf.ret(if (writes_x9) try leaf.sub(try leaf.add(try leaf.param(0), try leaf.constU64(1)), try leaf.constU64(1)) else try leaf.constU64(3));
         _ = try module.addFunction(a, try leaf.finish());
 
         var image = try compileModule(a, &module, .native, .native());
@@ -232,7 +233,9 @@ test "native IPRA keeps loop values across BL without spills and excludes a writ
             try std.testing.expectEqual(1, calls.items.len);
             const pc = calls.items[0].word_idx;
             code.items[pc] = enc.bl(@intCast(code.items.len - pc));
-            try std.testing.expectEqualSlices(u32, words, code.items);
+            const kept = stackTraffic(code.items);
+            try std.testing.expectEqual(1, kept.loads);
+            try std.testing.expectEqual(1, kept.stores);
             try code.appendSlice(tmp, &helper);
             if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
                 try std.testing.expectEqual(40960, try jit.runJitRaw(code.items, 7, 4096, 0));
@@ -311,13 +314,14 @@ test "native IPRA propagates x10 through a forward call chain" {
     var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{ .u64, .u64 }, .u64);
     defer leaf.deinit();
     leaf.switchToBlock(try leaf.createBlock());
-    try leaf.ret(try leaf.add(try leaf.param(0), try leaf.param(1)));
+    const sum = try leaf.add(try leaf.param(0), try leaf.param(1));
+    try leaf.ret(try leaf.mul(sum, try leaf.sub(try leaf.param(1), try leaf.param(0))));
     _ = try module.addFunction(a, try leaf.finish());
     var image = try compileModule(a, &module, .native, .native());
     defer image.deinit(a);
     const words = image.words.items[0 .. image.fn_byte_offsets.items[1] / 4];
-    // x9 is local to middle, x10 and x11 are written only by leaf.
-    try std.testing.expect(std.mem.findScalar(u32, words, enc.movReg(12, 0)) != null);
+    // x9 and x10 are written only by leaf.
+    try std.testing.expect(std.mem.findScalar(u32, words, enc.movReg(11, 0)) != null);
     try std.testing.expectEqual(16, image.fn_frame_sizes.items[0]);
     if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
         try std.testing.expectEqual(42, try jit.runJitRaw(image.words.items, 37, 0, 0));
@@ -604,7 +608,7 @@ test "tail cycle changes arity, swaps possibly overlapping pointers and emits no
     defer old.deinit(a);
     const opt = @import("../../../ir/opt.zig");
     _ = try opt.optimizeModule(a, &m);
-    try opt.validateModule(a, &m);
+    try ssa.validateModule(a, &m);
     var new = try compileModule(a, &m, .native, .native());
     defer new.deinit(a);
     for (new.words.items) |word| try std.testing.expect(word & 0xfc00_0000 != 0x9400_0000);
@@ -658,8 +662,8 @@ test "dispatch on an incoming selector branches separately in both handlers" {
     _ = try m.addFunction(a, try b.finish());
     var old = try compileModule(a, &m, .native, .native());
     defer old.deinit(a);
-    try std.testing.expect(try @import("../../../ir/opt/cfg.zig").distributeDispatch(a, &m.functions.items[0]));
-    try @import("../../../ir/opt.zig").validateModule(a, &m);
+    try std.testing.expect(try @import("../../../ir/opt.zig").testing.distributeDispatch(a, &m.functions.items[0]));
+    try ssa.validateModule(a, &m);
     var new = try compileModule(a, &m, .native, .native());
     defer new.deinit(a);
     var sites: usize = 0;

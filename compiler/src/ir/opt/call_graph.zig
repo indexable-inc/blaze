@@ -2,7 +2,7 @@
 //! a rewrite, so refresh the edges of those bodies before scheduling callers.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const l1 = @import("../../l1_frontier.zig");
+const Bitset = @import("../../fast/bitset.zig").Bitset;
 const A = std.mem.Allocator;
 
 pub const max_calls = 16;
@@ -69,7 +69,7 @@ pub const Work = struct {
     active: []bool,
     remaining: []u16,
     program_remaining: ?usize = null,
-    leaves: l1.DenseBitset,
+    leaves: Bitset,
     graphs: []Graph,
     targets: []std.ArrayList(u32),
 
@@ -85,7 +85,7 @@ pub const Work = struct {
         return .{
             .active = active,
             .remaining = remaining,
-            .leaves = try l1.DenseBitset.init(a, capacity),
+            .leaves = try Bitset.init(a, capacity),
             .graphs = try a.alloc(Graph, capacity),
             .targets = targets,
         };
@@ -96,7 +96,7 @@ pub const Work = struct {
             const targets = &w.targets[i];
             if (first or dirty) {
                 targets.clearRetainingCapacity();
-                var edges = @import("remap.zig").Edges{ .ops = f.insts.items(.op) };
+                var edges = ssa.remap.Edges{ .ops = f.insts.items(.op) };
                 while (edges.next(false)) |site| {
                     const id = f.insts.items(.aux)[site];
                     if (id < funcs.len) try targets.append(a, id);

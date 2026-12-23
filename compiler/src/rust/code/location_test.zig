@@ -6,6 +6,7 @@ const layout = @import("../layout/mod.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const lower = @import("lower.zig");
 const native = @import("native_test.zig");
+const calling = @import("../../codegen/tests/calling.zig");
 const calls = lower.calls;
 const limit = @import("abi.zig").limit;
 const t = std.testing;
@@ -182,8 +183,8 @@ test "rust.code caller location follows direct calls, tracked callers and functi
         opts.location = false;
         const direct = try module.addFunction(a, try lower.lowerWith(a, ts, &direct_body, opts));
         const through = try module.addFunction(a, try lower.lowerWith(a, ts, &pointer_body, opts));
-        for (module.functions.items) |*func| try @import("../../ir/opt/validate.zig").validateFunc(a, func, &module);
-        var code = try native.publish(a, &module);
+        for (module.functions.items) |*func| try ssa.validateFunc(a, func, &module);
+        var code = try calling.publish(a, &module);
         defer code.deinit();
         for (1..5) |x| {
             for (&expected, marks) |*e, mark| {

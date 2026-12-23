@@ -3,7 +3,7 @@
 //! that the field can be a value. `join` makes one access of the two words that go to or from memory.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const Bits = @import("../../l1_frontier.zig").DenseBitset;
+const Bits = @import("../../fast/bitset.zig").Bitset;
 const Plan = @import("rewrite.zig");
 const Allocator = std.mem.Allocator;
 const Function = ssa.Function;
@@ -243,7 +243,7 @@ test "a field that is a vector on one path and two words on another is a value, 
     var f = try b.finish();
     defer f.deinit(a);
     try t.expect(try @import("sroa.zig").runSroa(a, &f));
-    try @import("validate.zig").validateFunc(a, &f, null);
+    try ssa.validateFunc(a, &f, null);
     var loads: usize = 0;
     var phis: usize = 0;
     for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.ty)) |op, base, ty| {
@@ -276,7 +276,7 @@ test "two words from memory are one vector load, except across a store" {
         var arena: std.heap.ArenaAllocator = .init(a);
         defer arena.deinit();
         try t.expect(try join(a, &f, arena.allocator()));
-        try @import("validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const ops = f.insts.items(.op);
         try t.expectEqual(@intFromBool(!between), std.mem.countScalar(ssa.Op, ops, .load128));
         const store = std.mem.findScalar(ssa.Op, ops, .store128).?;

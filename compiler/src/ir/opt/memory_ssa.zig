@@ -2,7 +2,7 @@
 //! class. A block entry is an implicit memory phi over predecessor exits.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const Bits = @import("../../l1_frontier.zig").DenseBitset;
+const Bits = @import("../../fast/bitset.zig").Bitset;
 const Allocator = std.mem.Allocator;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;

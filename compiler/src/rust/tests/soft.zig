@@ -9,7 +9,7 @@ const abi = @import("../code/abi.zig");
 const soft = @import("../code/soft.zig");
 const lower = @import("../code/lower.zig");
 const eval = @import("../code/eval.zig");
-const native = @import("../code/native_test.zig");
+const native = @import("../../codegen/tests/calling.zig");
 const Float = @import("../code/scalar_eval.zig").Float;
 const t = std.testing;
 
@@ -86,7 +86,7 @@ const Bench = struct {
         };
         var module: ssa.Module = .{};
         _ = try module.addFunction(a, f);
-        try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[0], &module);
+        try ssa.validateFunc(a, &module.functions.items[0], &module);
         return native.publishAbi(a, &module, target);
     }
 
@@ -96,7 +96,7 @@ const Bench = struct {
         const text = comptime std.fmt.comptimePrint("{d} {s}{s}; 0 {s} 1{s}; ret", .{
             1 + @as(u8, @intFromBool(pair)), @typeName(R), " " ++ @typeName(A) ++ if (pair) " " ++ @typeName(A) else "", op, if (pair) " 2" else "",
         });
-        var body = try native.parse(self.a, text);
+        var body = try @import("../code/native_test.zig").parse(self.a, text);
         if (comptime std.mem.eql(u8, op, "cast")) {
             const statements = try self.a.dupe(g.Statement, body.statements);
             statements[0].assign.value.cast.kind = if (!isFloat(A)) .int_to_float else if (isFloat(R)) .float_to_float else .float_to_int;

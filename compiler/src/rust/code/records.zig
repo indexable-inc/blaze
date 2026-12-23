@@ -378,6 +378,7 @@ fn evalEach(self: *eval.Frame, dst: eval.Slot, operands: []const g.Operand, fiel
 
 test "rust.code record field projections preserve both words" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -403,9 +404,9 @@ test "rust.code record field projections preserve both words" {
         if (arity == 1) stmts[1].assign.value.binary.rhs.copy = .of(@fromBackingInt(2)) else stmts[1].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
         body.operands = &.{ .{ .copy = .of(@fromBackingInt(1)) }, .{ .copy = .of(@fromBackingInt(2)) } };
         body.projections = &.{ .{ .field = .{ .index = 0, .ty = .prim(.u64) } }, .{ .field = .{ .index = 1, .ty = .prim(.u64) } } };
-        var module: @import("../../ir/ssa/mod.zig").Module = .{};
+        var module: ssa.Module = .{};
         const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
-        var code = try native.publish(a, &module);
+        var code = try calling.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
         var random = std.Random.DefaultPrng.init(144);
@@ -459,6 +460,7 @@ test {
 
 test "rust.code C small records enter through registers and stack" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -500,12 +502,12 @@ test "rust.code C small records enter through registers and stack" {
             try std.testing.expectEqual(code[sub + 3] + 16 + shadow, code[args + lea.len]);
             try std.testing.expectEqualSlices(u8, &.{ 0x49, 0x8b, 0x42, 8 * word }, code[args + lea.len + 1 ..][0..4]);
         };
-        inline for (comptime native.callable) |target| {
+        inline for (comptime calling.callable) |target| {
             var module: ssa.Module = .{};
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = target, .target = target }));
-            var code = try native.publishAbi(a, &module, target);
+            var code = try calling.publishAbi(a, &module, target);
             defer code.deinit();
-            const cc = comptime native.callerConvention(target);
+            const cc = comptime calling.callerConvention(target);
             const run = try code.getFn(*const fn (Small, Fill, Fill, Fill, Fill, Fill, Fill, Fill, Small) callconv(cc) Small, id);
             var random = std.Random.DefaultPrng.init(100);
             const rng = random.random();
@@ -558,6 +560,7 @@ test "rust.code tuple assignments read aliased fields before writing" {
 
 test "rust.code borrowed captures dereference the projected pointer field" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -583,9 +586,9 @@ test "rust.code borrowed captures dereference the projected pointer field" {
     body.projections = &.{ .deref, .{ .field = .{ .index = 0, .ty = ptr } }, .deref, .deref, .{ .field = .{ .index = 1, .ty = ptr } }, .deref };
     stmts[4].assign.value.binary.lhs.copy.path.len = 3;
     stmts[4].assign.value.binary.rhs.copy.path = .{ .start = 3, .len = 3 };
-    var module: @import("../../ir/ssa/mod.zig").Module = .{};
+    var module: ssa.Module = .{};
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
-    var code = try native.publish(a, &module);
+    var code = try calling.publish(a, &module);
     defer code.deinit();
     const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
     try std.testing.expectEqual(@as(u64, 37), run(34, 3));
@@ -594,6 +597,7 @@ test "rust.code borrowed captures dereference the projected pointer field" {
 
 test "rust.code aggregate constructor reads overlapping inputs before filling the caller slot" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -631,7 +635,7 @@ test "rust.code aggregate constructor reads overlapping inputs before filling th
         const f = try lower.lowerWith(a, ts, &body, .{ .records = &table });
         if (field == word) try std.testing.expect(std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null);
         const id = try module.addFunction(a, f);
-        var code = try native.publish(a, &module);
+        var code = try calling.publish(a, &module);
         defer code.deinit();
         const run = try code.getFn(*const fn (*[3]u64, *const u64, *const u64, *const u64) callconv(.c) void, id);
         var data = [_]u64{ 11, 22, 33 };
@@ -642,6 +646,7 @@ test "rust.code aggregate constructor reads overlapping inputs before filling th
 
 test "rust.code aggregate copies preserve individual word fields through the internal ABI" {
     const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -664,7 +669,7 @@ test "rust.code aggregate copies preserve individual word fields through the int
     try std.testing.expectEqual(0, std.mem.countScalar(ssa.Op, ops, .store64));
     var module: ssa.Module = .{};
     const id = try module.addFunction(a, f);
-    var code = try native.publish(a, &module);
+    var code = try calling.publish(a, &module);
     defer code.deinit();
     const run = try code.getFn(*const fn (*[3]u32, *const [3]u32) callconv(.c) void, id);
     const input = [_]u32{ 0x7fc01234, 0x80000000, 42 };

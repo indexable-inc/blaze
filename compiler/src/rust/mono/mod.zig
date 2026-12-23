@@ -45,7 +45,7 @@ const calls = code.calls;
 const unrolling = @import("expand.zig");
 pub const record = @import("record.zig");
 pub const loaded = @import("module.zig");
-const digest = @import("../../ir/ssa/digest.zig");
+const digest = ssa.digest;
 pub const footprint = @import("footprint.zig");
 const recursion = @import("../recursion.zig");
 const places = @import("../code/places.zig");
@@ -116,7 +116,7 @@ pub const OrderQuery = struct {
     left: u32,
     right: u32,
     lines: []const u32 = &.{},
-    /// The instance as it was lowered, for `ir/opt/effects.zig` to answer from. Null when the
+    /// The instance as it was lowered, for `opt.explainOrder` to answer from. Null when the
     /// source has no such instance. This file must not reach the optimizer, or each edit of a
     /// pass would empty the caches.
     traced: ?ssa.Function = null,
@@ -2431,7 +2431,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
             try queue.seed(d);
         } else {
             if (sig.abi != .empty or sig.flags.is_unsafe or params.len != 1) return error.InvalidMain;
-            const hook = q.lang(.start) orelse return error.GapStartRuntime;
+            // A program that a test starts looks for the request of its harness first.
+            const hook = (if (out.test_child) q.lang(.blaze_test_start) else null) orelse q.lang(.start) orelse return error.GapStartRuntime;
             const ty = queue.ts;
             const result = params[0].term();
             const generics = try q.generics(hook);

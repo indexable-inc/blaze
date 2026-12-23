@@ -4,7 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../ir/ssa/mod.zig");
-const Bits = @import("../l1_frontier.zig").DenseBitset;
+const Bits = @import("../fast/bitset.zig").Bitset;
 const Function = ssa.Function;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
@@ -55,7 +55,7 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
     for (tys, ops) |t, op| count += @intFromBool(t.isVector() or op == .store128 or op == .v128);
     if (count == 0) return null;
     if (source.insts.len + 8 * count >= NONE or source.call_args.items.len + 4 * count >= NONE) return error.UnsupportedOp;
-    @import("../ir/opt/validate.zig").validateFunc(a, source, null) catch |err| return switch (err) {
+    ssa.validateFunc(a, source, null) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.UnsupportedOp,
     };
@@ -152,7 +152,7 @@ pub fn lower(a: Allocator, source: *const Function) !?Function {
         }
         to.inst_end = @intCast(out.insts.len);
     }
-    @import("../ir/opt/remap.zig").values(out, b.map.items);
+    ssa.remap.values(out, b.map.items);
     return b.out;
 }
 
@@ -299,7 +299,7 @@ pub fn registers(scratch: Allocator, f: *const Function, counts: []const u32) ![
     }
 
     const depth = try scratch.alloc(u32, blocks.len);
-    try @import("../ir/opt/dom.zig").loopDepths(scratch, f, try scratch.alloc(ssa.BlockId, blocks.len), depth);
+    try ssa.loopDepths(scratch, f, try scratch.alloc(ssa.BlockId, blocks.len), depth);
     const words = 2 * ops.len / 64 + 1;
     const lines = try scratch.alloc(usize, pool * words);
     @memset(lines, 0);
@@ -516,7 +516,7 @@ test "vector values that go round a loop and swap have registers, and none acros
         const a = arena.allocator();
         const source = try accumulate(a, call);
         const f = (try lower(a, &source)).?;
-        try @import("../ir/opt/validate.zig").validateFunc(a, &f, null);
+        try ssa.validateFunc(a, &f, null);
         const counts = try a.alloc(u32, f.insts.len);
         @memset(counts, 0);
         for (f.insts.items(.op), 0..) |op, i| if (op == .vector) for (f.callArgsOf(@intCast(i))) |v| {

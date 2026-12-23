@@ -5,7 +5,6 @@
 //! sweep without enumerating associative permutations.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
-const dom = @import("dom.zig");
 const limit = 64;
 
 const Form = struct {
@@ -39,7 +38,7 @@ const Graph = struct {
     nodes: [limit]Node = undefined,
     len: usize = 0,
     f: *ssa.Function,
-    tree: *const dom.DomInfo,
+    tree: *const ssa.DomInfo,
     by_id: []u8,
     heads: [limit]u8 = undefined,
     uses: []u8,
@@ -203,7 +202,7 @@ pub fn run(scratch: std.mem.Allocator, f: *ssa.Function, callees: ssa.CalleeFact
         if (blk.preds_len == 0) continue;
         for (f.predsOf(@intCast(h))) |p| if (p >= h) break :scan;
     } else return 0;
-    const tree = try dom.computeDominators(scratch, f);
+    const tree = try ssa.computeDominators(scratch, f);
     const graph = try scratch.create(Graph);
     graph.* = .{
         .f = f,

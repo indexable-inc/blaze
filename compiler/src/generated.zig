@@ -149,8 +149,8 @@ const Finding = struct {
 };
 
 fn execute(a: A, module: *const Module, row: oracle.Case, finding: *Finding) !void {
-    try opt.validateModule(a, module);
-    var image = try @import("rust/code/native_test.zig").publish(a, module);
+    try ssa.validateModule(a, module);
+    var image = try @import("codegen/tests/calling.zig").publish(a, module);
     defer image.deinit();
     const run = try image.getFn(*const fn (u32) callconv(.c) u32, 0);
     finding.actual = run(row.input);
@@ -196,7 +196,7 @@ fn compare(p: *const Program, finding: *Finding) !void {
         const scratch = phase.allocator();
         var view = product.module;
         view.functions = try product.module.functions.clone(scratch);
-        for (view.functions.items) |*f| f.* = try @import("ir/verify_packet.zig").cloneFunction(scratch, f);
+        for (view.functions.items) |*f| f.* = try f.clone(scratch);
         _ = try comparePasses(scratch, &view, level, row.input, row.expected, &finding.mismatch);
         try execute(scratch, &view, row, finding);
     }
@@ -328,151 +328,20 @@ const Comparison = struct {
     expected: u32,
     mismatch: *Mismatch,
 
+    /// What the interpreter cannot follow says nothing.
     fn after(self: *const Comparison, name: []const u8) error{PassMismatch}!void {
-        std.debug.assert(self.module.functions.items.len > 0);
-        var fuel: u32 = 4096;
-        const result = self.run(0, &.{self.input}, &fuel, 0) orelse return;
-        const checksum: u32 = @truncate(result);
+        const result = self.run(4096) catch |err| if (err == error.Trap) null else return;
+        const checksum: ?u32 = if (result) |word| @truncate(word) else null;
         if (checksum == self.expected) return;
-        self.mismatch.* = .{ .pass = name, .actual = checksum };
+        self.mismatch.* = .{ .pass = name, .actual = checksum orelse 0 };
         return error.PassMismatch;
     }
 
-    // The instruction budget is shared by every call and loop iteration.
-    fn run(self: Comparison, id: u32, args: []const u64, fuel: *u32, depth: u8) ?u64 {
-        if (depth == 8 or id >= self.module.functions.items.len) return null;
-        const f = &self.module.functions.items[id];
-        var values: [512]u64 = undefined;
-        var incoming: [512]u64 = undefined;
-        if (f.insts.len > values.len or f.blocks.items.len == 0) return null;
-        var previous: u32 = ssa.NONE;
-        var current: u32 = 0;
-        while (fuel.* > 0) {
-            const block = f.blocks.items[current];
-            const start = block.inst_start;
-            const count = block.inst_end - start;
-            if (count == 0 or count > fuel.*) return null;
-            fuel.* -= count;
-            // Read all incoming edges before overwriting any loop-carried value.
-            for (start..block.inst_end) |i| {
-                if (f.insts.items(.op)[i] != .phi) continue;
-                for (f.phiArgsOf(i)) |edge| {
-                    if (edge.block != previous) continue;
-                    incoming[i] = values[edge.value];
-                    break;
-                } else return null;
-            }
-            previous = current;
-            for (start..block.inst_end) |i| {
-                const v = f.insts.get(i);
-                if (v.op == .block or v.op == .nop) continue;
-                if (v.op == .ret) return if (v.lhs == ssa.NONE) null else values[v.lhs];
-                if (v.op == .jump or v.op == .branch) {
-                    current = if (v.op == .branch and values[v.lhs] != 0) v.rhs else v.aux;
-                    break;
-                }
-                if (v.op == .call) {
-                    const ids = f.callArgsOf(i);
-                    var params: [16]u64 = undefined;
-                    if (ids.len > params.len) return null;
-                    for (ids, 0..) |arg, k| params[k] = values[arg];
-                    values[i] = self.run(v.aux, params[0..ids.len], fuel, depth + 1) orelse return null;
-                } else if (v.op == .phi) {
-                    values[i] = incoming[i];
-                } else values[i] = scalar(v, values[0..f.insts.len], args) orelse return null;
-            } else return null;
-        }
-        return null;
-    }
-
-    fn scalar(v: ssa.Inst, values: []const u64, args: []const u64) ?u64 {
-        // SSA integer arithmetic is word-sized. Lowering emits the masks.
-        return switch (v.op) {
-            .param => if (v.aux < args.len) args[v.aux] else null,
-            .const_u64 => v.constVal(),
-            .copy, .reinterpret => values[v.lhs],
-            .select => values[if (values[v.lhs] != 0) v.rhs else v.aux],
-            .add,
-            .sub,
-            .mul,
-            .umulh,
-            .smulh,
-            .adds_c,
-            .subs_b,
-            .bit_and,
-            .bit_or,
-            .bit_xor,
-            .shl,
-            .lsr,
-            .asr,
-            .cmp_eq,
-            .cmp_ne,
-            .cmp_lt,
-            .cmp_le,
-            .cmp_ult,
-            .cmp_ule,
-            .udiv,
-            .urem,
-            .sdiv,
-            => @import("ir/opt/const_fold.zig").foldBinop(v.op, values[v.lhs], values[v.rhs]),
-            .block, .nop, .phi, .call, .jump, .branch, .ret => unreachable,
-            .str_ptr,
-            .stack_alloc,
-            .load8,
-            .load16,
-            .load32,
-            .load64,
-            .load128,
-            .store128,
-            .store8,
-            .store16,
-            .store32,
-            .store64,
-            .gep,
-            .syscall,
-            .memchr,
-            .sfi_load8,
-            .sfi_store8,
-            .sfi_load64,
-            .sfi_store64,
-            .fn_ptr,
-            .call_indirect,
-            .global_addr,
-            .fadd,
-            .fsub,
-            .fmul,
-            .fdiv,
-            .fcmp_eq,
-            .fcmp_ne,
-            .fcmp_lt,
-            .fcmp_le,
-            .fneg,
-            .fsqrt,
-            .u64_to_f64,
-            .i64_to_f64,
-            .f64_to_u64,
-            .f64_to_i64,
-            .extern_addr,
-            .atomic_load,
-            .atomic_store,
-            .atomic_rmw_add,
-            .atomic_rmw_sub,
-            .atomic_rmw_xchg,
-            .atomic_rmw_and,
-            .atomic_rmw_or,
-            .atomic_rmw_xor,
-            .atomic_cas,
-            .atomic_fence,
-            .float_resize,
-            .argument_area,
-            .trap,
-            .thread_addr,
-            .unwind,
-            .caught,
-            .vector,
-            .v128,
-            => null,
-        };
+    fn run(self: *const Comparison, fuel: u32) ssa.Interp.Error!u64 {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var machine = ssa.Interp.init(arena.allocator(), self.module, .{ .fuel = fuel });
+        return (try machine.call(0, &.{.{ .word = self.input }})).bits();
     }
 };
 
@@ -492,12 +361,10 @@ test "compare passes follows a call before inlining and observes the same sum af
     }
     var mismatch: Mismatch = .{};
     const check: Comparison = .{ .module = &module, .input = 35, .expected = 42, .mismatch = &mismatch };
-    var fuel: u32 = 1;
-    try std.testing.expect(check.run(0, &.{check.input}, &fuel, 0) == null);
-    fuel = 128;
-    try std.testing.expectEqual(@as(?u64, 42), check.run(0, &.{check.input}, &fuel, 0));
+    try std.testing.expectError(error.Unknown, check.run(1));
+    try std.testing.expectEqual(42, try check.run(128));
     try std.testing.expectError(error.PassMismatch, comparePasses(a, &module, .release, check.input, 43, &mismatch));
     try std.testing.expectEqualStrings("lowering", mismatch.pass);
     _ = try comparePasses(a, &module, .release, check.input, check.expected, &mismatch);
-    try std.testing.expectEqual(@as(?u64, 42), check.run(0, &.{check.input}, &fuel, 0));
+    try std.testing.expectEqual(42, try check.run(128));
 }

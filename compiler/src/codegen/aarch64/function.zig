@@ -39,9 +39,8 @@ const collectPhiMoves = emit.collectPhiMoves;
 const emitParallelMoves = emit.emitParallelMoves;
 const Calls = @import("calls.zig");
 const enc = @import("enc.zig");
-const reductions = @import("../../ir/opt/reductions.zig");
 
-const DomInfo = @import("../../ir/opt/dom.zig").DomInfo;
+const DomInfo = ssa.DomInfo;
 
 fn emitPrecompiled(
     allocator: Allocator,
@@ -606,13 +605,9 @@ pub fn compileFunction(
     var lowered: ?Function = null;
     var page_safe = false;
     if (mode == .native) {
-        lowered = try reductions.lower(scratch, original);
-        const autovec = @import("../../ir/opt/autovec.zig");
-        if (autovec.searchCandidate(original)) {
-            var copy = try @import("../../ir/verify_packet.zig").cloneFunction(scratch, original);
-            page_safe = autovec.runPageSafe(&copy);
-            if (page_safe) lowered = copy else copy.deinit(scratch);
-        }
+        const loops = try @import("../../ir/opt.zig").lowerLoops(scratch, original);
+        lowered = loops.function;
+        page_safe = loops.page_safe;
     }
     defer if (lowered) |*f| f.deinit(scratch);
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
@@ -624,7 +619,7 @@ pub fn compileFunction(
     defer machine.deinit(scratch);
     if (mode == .native) selection.prepare(&machine, func);
     const allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers);
-    try @import("../../ir/opt/bit_count.zig").prune(scratch, func, scalars, allocation.use_count);
+    try @import("../../ir/opt.zig").BitCount.prune(scratch, func, scalars, allocation.use_count);
     const vectors: []const u5 = if (mode == .native) try @import("../vector_homes.zig").registers(scratch, func, allocation.use_count) else &.{};
     try frame.prologue(allocator, scratch, code, func, mode, &allocation);
     unwind.frame = frame.unwinding(mode, &allocation);
@@ -646,7 +641,7 @@ pub fn compileFunction(
         .vectors = vectors,
         .cold = cold,
         .page_safe = page_safe,
-        .dom = if (mode.isSfi()) try @import("../../ir/opt.zig").computeDominators(scratch, func) else null,
+        .dom = if (mode.isSfi()) try ssa.computeDominators(scratch, func) else null,
         .code = code,
         .calls = .{ .allocator = allocator, .code = code, .func = func, .mode = mode, .locs = allocation.locs, .landings = &unwind.landings, .landing_allocator = patch_allocator },
         .call_patches = call_patches,
