@@ -108,12 +108,34 @@ fn validPath(s: S, built: bool) bool {
     return false;
 }
 
+fn linksSource(doc: S, body: S, path: S) bool {
+    candidates: for (body, 0..) |c, i| {
+        if (c != ']') continue;
+        var target = std.mem.cutPrefix(u8, body[i..], "](") orelse continue;
+        for (doc) |ch| {
+            if (ch == '/') target = std.mem.cutPrefix(u8, target, "../") orelse continue :candidates;
+        }
+        const tail = std.mem.cutPrefix(u8, target, path) orelse continue;
+        if (r.starts(tail, ")") or r.starts(tail, "#") or r.starts(tail, "/")) return true;
+    }
+    return false;
+}
+
+test "a plan can link to its source or a file under it" {
+    const doc = "docs/plan/a.md";
+    const link = "[reader](../../packages/read/lib.rs#input)";
+    try std.testing.expect(linksSource(doc, link, "packages/read"));
+    try std.testing.expect(linksSource(doc, link, "packages/read/lib.rs"));
+    try std.testing.expect(!linksSource(doc, link, "packages/rea"));
+    try std.testing.expect(!linksSource("docs/a.md", link, "packages/read"));
+}
+
 const Scan = struct {
     d: *r.Dev,
     switches: S,
     check: bool,
 
-    fn list(self: Scan, key: S, raw: S, body: S) !usize {
+    fn list(self: Scan, doc: S, key: S, raw: S, body: S) !usize {
         if (raw.len < 2 or raw[0] != '[' or raw[raw.len - 1] != ']') return error.ExpectedList;
         const items = trim(raw[1 .. raw.len - 1]);
         if (items.len == 0) return 0;
@@ -136,7 +158,7 @@ const Scan = struct {
                     try self.d.note("{s} lists {s}\n", .{ key, path });
                     return error.WrongPathStatus;
                 }
-                if (!r.has(body, try self.d.fmt("`{s}", .{path}))) return error.UnmentionedPath;
+                if (!r.has(body, try self.d.fmt("`{s}", .{path})) and !(built and linksSource(doc, body, path))) return error.UnmentionedPath;
             }
         }
         return seen.count();
@@ -158,7 +180,7 @@ const Scan = struct {
             const is_list = eql(key, "built") or eql(key, "unbuilt") or eql(key, "switches");
             if (is_list or eql(key, "phase")) plan_only = true else if (!eql(key, "status") and !eql(key, "date") and !eql(key, "summary") and !eql(key, "superseded_by")) return error.UnknownKey;
             if (is_list) {
-                const count = try self.list(key, value, body);
+                const count = try self.list(path, key, value, body);
                 if (eql(key, "built")) built = count;
             }
             try fields.put(self.d.a, key, if (is_list) value else try scalar(self.d.a, value));
