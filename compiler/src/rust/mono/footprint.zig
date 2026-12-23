@@ -110,7 +110,7 @@ const Graph = struct {
     std_: ?u32,
     core: ?u32,
 
-    const Role = enum { ordinary, closed, looks, instruction, hooks, traces, sets, file_time, inode, descriptor, other_metadata };
+    const Role = enum { ordinary, closed, looks, instruction, hooks, traces, sets, file_time, inode, descriptor, command, other_metadata };
 
     // Only the operations recorded by sys::world. Keep walking e.g. directory
     // handles (openat), locks and new operations until we can replay them too.
@@ -168,6 +168,9 @@ const Graph = struct {
                 out.clearRetainingCapacity();
                 show.path(&out.writer, g.q, up) catch return error.OutOfMemory;
                 const own = g.q.text(g.q.name(d));
+                // A program search (e.g. PATH plus metadata) can precede
+                // Command construction even when the test never spawns it.
+                if (std.mem.eql(u8, out.written(), "std::process") and std.mem.eql(u8, own, "new")) break :role .command;
                 const file = fileRole(out.written(), own);
                 if (file != .ordinary) break :role file;
                 if (std.mem.eql(u8, out.written(), "std::sys::time::unix") and std.mem.eql(u8, own, "now")) break :role .closed;
@@ -287,6 +290,7 @@ const Graph = struct {
         out.outside = switch (is) {
             .file_time => "it reads a file time",
             .inode => "it reads an inode number",
+            .command => "it prepares a command",
             .descriptor => "it uses a raw file descriptor or custom open flags",
             .other_metadata => "it reads platform-specific file metadata",
             .ordinary, .closed, .looks, .instruction, .hooks, .traces, .sets => null,

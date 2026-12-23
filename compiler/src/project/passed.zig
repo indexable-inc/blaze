@@ -46,7 +46,7 @@ fn stamp(io: Io, program: S) !Stamp {
 }
 /// A record that nobody can read is none.
 fn read(a: A, io: Io, program: S) !Record {
-    const text = Io.Dir.cwd().readFileAlloc(io, try path(a, program), a, .limited(256 << 20)) catch |err| return if (err == error.FileNotFound) .{} else err;
+    const text = Io.Dir.cwd().readFileAlloc(io, try path(a, program), a, .limited(256 << 20)) catch |err| return if (err == error.OutOfMemory) err else .{};
     return std.json.parseFromSliceLeaky(Record, a, text, .{}) catch |err| if (err == error.OutOfMemory) err else .{};
 }
 fn write(a: A, io: Io, program: S, r: Record) !void {
@@ -238,13 +238,23 @@ pub fn learn(a: A, io: Io, program: S, p: *const Plan, folder: S) !void {
 
 // Serialize identical harnesses. A fresh directory beside the executable keeps
 // temp_dir stable, including across filtered runs and changes in test order.
-pub fn room(a: A, io: Io, file: S) !struct { guard: Io.File, folder: S } {
+pub fn lock(a: A, io: Io, file: S) !Io.File {
+    return Io.Dir.cwd().createFile(io, try std.mem.concat(a, u8, &.{ file, ".lock" }), .{ .truncate = false, .lock = .exclusive });
+}
+
+pub fn room(a: A, io: Io, file: S) !S {
     const cwd = Io.Dir.cwd();
-    const guard = try cwd.createFile(io, try std.mem.concat(a, u8, &.{ file, ".lock" }), .{ .truncate = false, .lock = .exclusive });
-    errdefer guard.close(io);
     const folder = try std.mem.concat(a, u8, &.{ file, ".world" });
-    try cwd.createDir(io, folder, .fromMode(0o700));
-    return .{ .guard = guard, .folder = folder };
+    cwd.createDir(io, folder, .fromMode(0o700)) catch |err| {
+        if (err != error.PathAlreadyExists) return err;
+        // Preserve any interrupted run, never adopt its inputs or temp files.
+        var suffix: [16]u8 = undefined;
+        io.random(&suffix);
+        const stale = try std.fmt.allocPrint(a, "{s}.{s}", .{ folder, std.fmt.bytesToHex(suffix, .lower) });
+        try cwd.rename(folder, cwd, stale, io);
+        try cwd.createDir(io, folder, .fromMode(0o700));
+    };
+    return folder;
 }
 
 const Snapshot = struct { bytes: S, digest: [64]u8 };

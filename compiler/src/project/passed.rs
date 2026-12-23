@@ -108,3 +108,4 @@ fn record_temp(name: &str) {
     assert!(before > UNIX_EPOCH + START + Duration::from_secs(3600));
     assert!(child > UNIX_EPOCH + START + Duration::from_secs(3600));
 }
+#[test] fn x_command() { let _ = std::process::Command::new("cat"); }

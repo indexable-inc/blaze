@@ -618,6 +618,8 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
     for (made.programs) |file| {
         var env = try confined.environment(a);
         _ = try confined.programPaths(a, io, &env, made.started);
+        const guard = try passed.lock(a, io, file);
+        defer guard.close(io);
         const p = try passed.plan(a, io, file, args, &env, asked.rerun, if (made.alone) "." else made.dir);
         if (asked.why) if (p) |x| for (x.record.tests) |t| if (t.outside) |why| try w.print("{s} runs every time: {s}\n", .{ t.path, why });
         if (p) |x| if (x.left != 0) {
@@ -626,13 +628,14 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
         };
         try w.print("running {s}\n", .{file});
         try w.flush();
-        const room = try passed.room(a, io, file);
-        defer room.guard.close(io);
-        const folder = room.folder;
+        const folder = try passed.room(a, io, file);
         defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
         try passed.tell(a, io, file, p, folder);
         const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet }, file, args);
-        if (p) |*x| passed.learn(a, io, file, x, folder) catch |err| try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
+        if (p) |*x| passed.learn(a, io, file, x, folder) catch |err| {
+            try passed.forget(a, io, file);
+            try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
+        };
         if (p == null and said != 0) try passed.forget(a, io, file);
         if (status == 0) status = said;
     }
@@ -1487,7 +1490,7 @@ test "rust.check tests run again only when something they can reach changed, and
     var trial: Trial = undefined;
     try trial.open(a);
     defer trial.close();
-    const always = "ignored x_fd x_from x_inode x_modified x_thread x_write_one x_write_two";
+    const always = "ignored x_command x_fd x_from x_inode x_modified x_thread x_write_one x_write_two";
     const dir = trial.tmp.dir;
     try dir.createDirPath(t.io, "app/entries");
     try dir.writeFile(t.io, .{ .sub_path = "app/entries/z", .data = "" });
