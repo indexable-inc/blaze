@@ -133,10 +133,15 @@ jobs:
           $env:BLAZE_SHA256SUMS = "$www\v$env:VERSION\SHA256SUMS"
           $installer = Join-Path $env:GITHUB_WORKSPACE 'packages\site-web\install.ps1'
           $bin = "$env:BLAZE_HOME\bin"
+          function Assert-Clean($step) {
+            $left = Get-ChildItem -Force -LiteralPath $env:BLAZE_HOME -Filter '.install.*'
+            if ($left) { throw "Staging files after $step include $($left.FullName -join ', ')" }
+          }
           function Expect-Failure($pattern) {
             $message = try { & $installer; 'installed' } catch { "$_" }
             if ($message -notmatch $pattern) { throw "Expected $pattern, got $message" }
             if (Test-Path "$bin\blaze.exe") { throw 'Activated a failed installation' }
+            Assert-Clean $pattern
           }
           $row = "$sum  $file"
           Expect-Failure 'Offline installation needs'
@@ -185,12 +190,13 @@ jobs:
             try { & $installer } catch { $failed = $true }
             if (-not $failed) { throw 'Replaced a locked file' }
           } finally { $held.Dispose() }
+          Assert-Clean 'rollback'
           if ((Get-Content "$bin\LICENSE-MIT") -ne 'previous release' -or (Get-FileHash "$bin\blaze.exe").Hash -ne $old) {
             throw 'Failed update changed the previous install'
           }
           pwsh -NoProfile -NonInteractive -File $installer
           if ($LASTEXITCODE -ne 0 -or (Get-Content "$bin\LICENSE-MIT" -Raw).Trim() -eq 'previous release') { throw 'Offline replacement failed' }
-          if (Get-ChildItem -Force $env:BLAZE_HOME -Filter '.install.*') { throw 'Offline staging files remain' }
+          Assert-Clean 'offline replacement'
       - name: Install it
         id: unix_install
         if: runner.os != 'Windows'

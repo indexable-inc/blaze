@@ -90,13 +90,17 @@ function Install-Blaze {
         }
         if ($offline -or $env:BLAZE_VERIFY -eq '1') { Verify-Manifest $manifest $offline }
         $want = $null
-        foreach ($line in [IO.File]::ReadLines($manifest)) {
-            if (-not $line) { continue }
-            if ($line -cnotmatch '^([a-fA-F0-9]{64})  ([A-Za-z0-9_.-]+)$') { throw 'Invalid checksum row in SHA256SUMS.' }
-            if ($Matches[2] -cne "$folder.tar.gz") { continue }
-            if ($want) { throw "Duplicate checksum for $folder.tar.gz." }
-            $want = $Matches[1]
-        }
+        # PowerShell 5.1 can leave a ReadLines enumerator open when a bad row throws.
+        $reader = [IO.File]::OpenText($manifest)
+        try {
+            while ($null -ne ($line = $reader.ReadLine())) {
+                if (-not $line) { continue }
+                if ($line -cnotmatch '^([a-fA-F0-9]{64})  ([A-Za-z0-9_.-]+)$') { throw 'Invalid checksum row in SHA256SUMS.' }
+                if ($Matches[2] -cne "$folder.tar.gz") { continue }
+                if ($want) { throw "Duplicate checksum for $folder.tar.gz." }
+                $want = $Matches[1]
+            }
+        } finally { $reader.Dispose() }
         if (-not $want) { throw "No Windows checksum for $folder.tar.gz in SHA256SUMS." }
         $archive = Join-Path $temp 'archive.tar.gz'
         if ($offline) {
@@ -158,7 +162,7 @@ function Install-Blaze {
             }
         } finally { $lock.Dispose() }
     } finally {
-        Remove-Item -Recurse -Force $temp -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction Continue
     }
     Write-Host "Installed $says in $bin"
 
