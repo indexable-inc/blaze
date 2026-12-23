@@ -272,7 +272,7 @@ test "release bit identities preserve word boundaries after GVN and compaction" 
                         try std.testing.expectEqual(expected, values[inst.lhs]);
                         break;
                     },
-                    else => @import("../const_fold.zig").foldBinop(op, values[inst.lhs], values[inst.rhs]) orelse return error.UnexpectedInstruction,
+                    else => ssa.meaning.binary(op, values[inst.lhs], values[inst.rhs]) orelse return error.UnexpectedInstruction,
                 };
             }
         }
@@ -667,7 +667,7 @@ test "smulh is a pure commutative word operation and folds signed extremes" {
     _ = try opt.optimizeFunc(a, &f);
     try ssa.validateFunc(a, &f, null);
     try t.expectEqual(0, std.mem.countScalar(Op, f.insts.items(.op), .smulh));
-    const fold = @import("../const_fold.zig").foldBinop;
+    const fold = ssa.meaning.binary;
     const edges = [_]i64{ std.math.minInt(i64), -7, -1, 0, 1, 7, std.math.maxInt(i64) };
     for (edges) |l| for (edges) |r| {
         const high: i64 = @intCast((@as(i128, l) * r) >> 64);

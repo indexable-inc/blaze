@@ -7,6 +7,7 @@ const Bitset = @import("../../fast/bitset.zig").Bitset;
 const Op = ssa.Op;
 const Id = ssa.ValueId;
 const NONE = ssa.NONE;
+const value = ssa.meaning.lanes;
 
 /// `x y` any value, `f` a value known to be 0 or 1, `A B C` constants. Lower
 /// lines see what an upper line left. Guards name the words' width W.
@@ -205,50 +206,6 @@ fn allowed(comptime T: type, when: Guard, a: T, b: T, c: T) bool {
         .@"A!=0" => a != 0,
         // B and C are half words, so this cannot wrap at twice the width.
         .@"A*B+C<2^(W/2)" => (@as(@Int(.unsigned, 2 * w), a) * b + c) >> w / 2 == 0,
-    };
-}
-
-/// What a binary integer operation means on each lane of words of type T.
-/// Shift counts wrap at the width. A zero divisor is the caller's to refuse.
-pub fn value(comptime T: type, comptime n: usize, comptime op: Op, a: @Vector(n, T), b: @Vector(n, T)) @Vector(n, T) {
-    const w = @bitSizeOf(T);
-    const V = @Vector(n, T);
-    const S = @Vector(n, @Int(.signed, w));
-    const count: @Vector(n, std.math.Log2Int(T)) = @truncate(b);
-    const yes: V = @splat(1);
-    const no: V = @splat(0);
-    const sa: S = @bitCast(a);
-    const sb: S = @bitCast(b);
-    return switch (op) {
-        .add => a +% b,
-        .sub => a -% b,
-        .mul => a *% b,
-        .smulh => blk: {
-            const D = @Vector(n, @Int(.signed, 2 * w));
-            const high: S = @truncate((@as(D, sa) * @as(D, sb)) >> @splat(w));
-            break :blk @bitCast(high);
-        },
-        .umulh => blk: {
-            const D = @Vector(n, @Int(.unsigned, 2 * w));
-            break :blk @truncate((@as(D, a) * @as(D, b)) >> @splat(w));
-        },
-        .adds_c => @select(T, a +% b < a, yes, no),
-        .subs_b, .cmp_ult => @select(T, a < b, yes, no),
-        .udiv => a / b,
-        .sdiv => @bitCast(@divTrunc(sa, sb)),
-        .urem => a % b,
-        .bit_and => a & b,
-        .bit_or => a | b,
-        .bit_xor => a ^ b,
-        .shl => a << count,
-        .lsr => a >> count,
-        .asr => @bitCast(sa >> count),
-        .cmp_eq => @select(T, a == b, yes, no),
-        .cmp_ne => @select(T, a != b, yes, no),
-        .cmp_lt => @select(T, sa < sb, yes, no),
-        .cmp_le => @select(T, sa <= sb, yes, no),
-        .cmp_ule => @select(T, a <= b, yes, no),
-        else => @compileError("no integer meaning: " ++ @tagName(op)),
     };
 }
 

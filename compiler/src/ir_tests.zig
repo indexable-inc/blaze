@@ -23,9 +23,11 @@ comptime {
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
+    _ = @import("ir/opt/tests/random.zig");
     _ = @import("ir/ssa/jobs.zig");
     _ = @import("ir/ssa/order.zig");
     _ = @import("ir/ssa/placement.zig");
+    _ = @import("ir/ssa/random.zig");
     _ = @import("ir/ssa/remap.zig");
     _ = @import("ir/ssa/validate.zig");
 }

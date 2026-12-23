@@ -10,11 +10,10 @@ const ValueId = ssa.ValueId;
 const NONE = ssa.NONE;
 const gvnLookup = @import("gvn.zig").gvnLookup;
 const gvnInsert = @import("gvn.zig").gvnInsert;
-const getSmallConst = @import("const_fold.zig").getSmallConst;
 const GvnKey = @import("gvn.zig").GvnKey;
 const GvnSlot = @import("gvn.zig").GvnSlot;
-const max_hoisted = @import("const_fold.zig").max_hoisted;
-const foldBinop = @import("const_fold.zig").foldBinop;
+/// Constants that one pass can add. They get the ids after the last instruction.
+pub const max_hoisted = 128;
 const rules = @import("rules.zig");
 const OptStats = @import("pipeline.zig").OptStats;
 
@@ -185,7 +184,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     .value => |id| self.const_val[id],
                     .constant => |c| c,
                 };
-                const new = foldBinop(to.op, old, mask).?;
+                const new = ssa.meaning.binary(to.op, old, mask).?;
                 if (new != old) return self.constant(i, ty, new);
                 self.alias(i, v);
                 self.stats.folded += 1;
@@ -332,7 +331,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             if (ty == .f32 or ty == .u16 or (a < orig_n and (tys[a] == .f32 or tys[a] == .u16))) return;
 
             if (is_const.get(a) and is_const.get(b)) {
-                if (foldBinop(cur_op, const_val[a], const_val[b])) |folded| return self.constant(i, ty, folded);
+                if (ssa.meaning.binary(cur_op, const_val[a], const_val[b])) |folded| return self.constant(i, ty, folded);
             }
             if (!release) return;
 
@@ -404,10 +403,8 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             };
             const base = self.canonical.len - max_hoisted;
             const hoisted = self.hoisted;
-            if (release and v < 64) {
-                const id = try getSmallConst(self.scratch, base, hoisted, self.gvn.small, self.is_const, self.const_val, @intCast(v));
-                return if (id == NONE) null else id;
-            }
+            const small = release and v < 64;
+            if (small and self.gvn.small[@intCast(v)] != NONE) return self.gvn.small[@intCast(v)];
             // At most max_hoisted words, so this scan is of bounded cost.
             if (std.mem.findScalar(u64, self.const_val[base..][0..hoisted.items.len], v)) |k| return @intCast(base + k);
             if (hoisted.items.len >= max_hoisted) return null;
@@ -415,6 +412,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             try hoisted.append(self.scratch, Inst.makeConst(.u64, v));
             self.is_const.set(id);
             self.const_val[id] = v;
+            if (small) self.gvn.small[@intCast(v)] = id;
             return id;
         }
 
@@ -446,32 +444,11 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                     return;
                 }
             }
-            if (ty == .f32) return;
-            if (is_const.get(a)) {
-                const cv = const_val[a];
-                const folded: ?u64 = switch (op) {
-                    .fneg => @bitCast(-@as(f64, @bitCast(cv))),
-                    .fsqrt => blk: {
-                        const fv: f64 = @bitCast(cv);
-                        break :blk if (fv >= 0.0) @bitCast(@sqrt(fv)) else null;
-                    },
-                    .u64_to_f64 => @bitCast(@as(f64, @floatFromInt(cv))),
-                    .i64_to_f64 => @bitCast(@as(f64, @floatFromInt(@as(i64, @bitCast(cv))))),
-                    .f64_to_u64 => blk: {
-                        const fv: f64 = @bitCast(cv);
-                        break :blk if (std.math.isFinite(fv) and fv >= 0.0 and fv < 18446744073709551616.0) @as(u64, @intFromFloat(fv)) else null;
-                    },
-                    .f64_to_i64 => blk: {
-                        const fv: f64 = @bitCast(cv);
-                        break :blk if (std.math.isFinite(fv) and fv >= -9223372036854775808.0 and fv < 9223372036854775808.0) @bitCast(@as(i64, @intFromFloat(fv))) else null;
-                    },
-                    else => null,
-                };
-                if (folded) |folded_val| {
-                    return self.constant(i, ty, folded_val);
-                }
+            if (op != .reinterpret and is_const.get(a)) {
+                const from = if (a < self.func.insts.len) self.func.insts.items(.ty)[a] else .u64;
+                if (ssa.meaning.unary(op, from, ty, const_val[a])) |v| return self.constant(i, ty, v);
             }
-            if (!release) return;
+            if (!release or ty == .f32) return;
             const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = a, .rhs = NONE, .aux = NONE };
 
             _ = try self.intern(i, key);
@@ -609,7 +586,7 @@ fn runGuards(f: *const Function, args: [5]u64) u64 {
                 values[i] = lengths[values[x.lhs]];
                 continue;
             }
-            values[i] = if (x.op == .param) args[x.aux] else if (x.op == .const_u64) x.constVal() else foldBinop(x.op, values[x.lhs], values[x.rhs]).?;
+            values[i] = if (x.op == .param) args[x.aux] else if (x.op == .const_u64) x.constVal() else ssa.meaning.binary(x.op, values[x.lhs], values[x.rhs]).?;
         }
     }
     unreachable; // Every path in these graphs ends in a return.

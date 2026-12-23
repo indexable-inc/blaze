@@ -181,7 +181,7 @@ pub fn run(a: A, f: *ssa.Function, scratch: A) !u32 {
 }
 
 test "fast_math integer reductions hold for every 8-bit operand and constant" {
-    const value = @import("rules.zig").value;
+    const value = ssa.meaning.lanes;
     const V = @Vector(256, u8);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -228,7 +228,7 @@ fn differential(op: Op, c: u64, inputs: []const u64) !void {
     }
 
     // Execute the actual replacement graph, including remapped IDs.
-    const fold = @import("const_fold.zig").foldBinop;
+    const fold = ssa.meaning.binary;
     const values = try arena.allocator().alloc(u64, f.insts.len);
     for (inputs) |x| {
         for (0..f.insts.len) |i| {

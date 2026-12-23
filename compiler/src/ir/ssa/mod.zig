@@ -13,6 +13,8 @@ pub const order = @import("order.zig");
 pub const byte_map = @import("byte_map.zig");
 pub const jobs = @import("jobs.zig");
 pub const remap = @import("remap.zig");
+pub const meaning = @import("meaning.zig");
+pub const Interp = @import("interp.zig");
 
 const dom = @import("dom.zig");
 pub const DomInfo = dom.DomInfo;
@@ -24,6 +26,11 @@ pub const ValidateError = validate.ValidateError;
 pub const validateFunc = validate.validateFunc;
 pub const validateFuncWithScratch = validate.validateFuncWithScratch;
 pub const validateModule = validate.validateModule;
+
+/// Random programs, for tests of what changes or runs them.
+pub const testing = if (@import("builtin").is_test) struct {
+    pub const random = @import("random.zig");
+} else struct {};
 
 pub const Area = enum(u32) { incoming, outgoing };
 pub const ValueId = u32;

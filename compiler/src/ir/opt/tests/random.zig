@@ -1,0 +1,45 @@
+//! Random programs do after a pass what they did before it.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ssa = @import("../../ssa/mod.zig");
+const check = ssa.testing.random.check;
+
+/// Runs `pass` on each function by itself.
+fn each(comptime pass: fn (Allocator, *ssa.Function, Allocator) anyerror!void) fn (Allocator, *ssa.Module) anyerror!void {
+    return struct {
+        fn change(a: Allocator, m: *ssa.Module) !void {
+            for (m.functions.items) |*f| {
+                var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+                defer scratch.deinit();
+                try pass(a, f, scratch.allocator());
+            }
+        }
+    }.change;
+}
+
+test "joined blocks and skipped jumps keep what random programs do" {
+    try check(std.testing.allocator, 400, each(struct {
+        fn pass(a: Allocator, f: *ssa.Function, scratch: Allocator) !void {
+            const cfg = @import("../cfg.zig");
+            _ = try cfg.simplify(a, f, scratch, null);
+            // Nothing is left for a second time.
+            if (try cfg.simplify(a, f, scratch, null)) return error.Different;
+        }
+    }.pass));
+}
+
+test "one function optimized alone keeps what random programs do" {
+    try check(std.testing.allocator, 400, each(struct {
+        fn pass(a: Allocator, f: *ssa.Function, _: Allocator) !void {
+            _ = try @import("../pipeline.zig").optimizeFunc(a, f);
+        }
+    }.pass));
+}
+
+test "an optimized module keeps what random programs do" {
+    try check(std.testing.allocator, 400, struct {
+        fn change(a: Allocator, m: *ssa.Module) !void {
+            _ = try @import("../driver.zig").optimizeModule(a, m);
+        }
+    }.change);
+}

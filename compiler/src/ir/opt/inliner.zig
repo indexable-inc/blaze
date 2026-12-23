@@ -800,7 +800,7 @@ fn estimate(c: Call, d: *Decision) void {
             if (v.op == .const_u64) known[i] = v.constVal();
             if (v.op == .copy) known[i] = known[v.lhs];
             if (v.op.operands() == .pair and v.lhs < i and v.rhs < i and known[v.lhs] != null and known[v.rhs] != null and f.insts.items(.ty)[v.lhs] == .u64) {
-                known[i] = @import("const_fold.zig").foldBinop(v.op, known[v.lhs].?, known[v.rhs].?);
+                known[i] = ssa.meaning.binary(v.op, known[v.lhs].?, known[v.rhs].?);
                 if (known[i] != null) {
                     d.folded += 1;
                     continue;
