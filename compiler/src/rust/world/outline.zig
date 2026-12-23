@@ -74,7 +74,6 @@ pub const Outline = struct {
         for (rows.items(.place), 0..) |place, i| {
             const d = try Def.init(c.options.id, @intCast(i));
             const kind = id.kindOf(c, d) orelse continue;
-            if (place.node == .none) return error.ItemWithoutPlace;
             const x = try extent.of(scratch.allocator(), c.ast(place.buffer), c.view(place.buffer), place.node);
             _ = scratch.reset(.retain_capacity);
             try found.append(a, .{ .id = try o.names.get(d), .kind = kind, .name = nameOf(c, d), .def = d, .place = place, .extent = x });
