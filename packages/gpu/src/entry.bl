@@ -1320,8 +1320,7 @@ pub struct Entry {
     pub code: Code,
 }
 
-/// A crate's entry points, the static `gpu::entries!` writes at the crate root as `GPU_ENTRIES`:
-/// what a device build of the crate compiles.
+/// A device build compiles the entries in the crate root's `GPU_ENTRIES` static.
 #[derive(Copy, Clone, Debug)]
 pub struct Entries(pub &'static [Entry]);
 
