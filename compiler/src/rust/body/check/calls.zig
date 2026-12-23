@@ -482,14 +482,16 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
     if (final) try w.grounded(c);
 }
 
-/// An explicit trait path fixes the callee. Only its implementation for
+/// A trait path or method fixes the callee. Only its implementation for
 /// each payload field depends on which enum the caller supplies.
-fn payloadGoal(c: anytype, g: Goal) bool {
+pub fn payloadGoal(c: anytype, g: Goal) bool {
+    if (comptime !@hasField(@TypeOf(c.*), "member_goals")) return false;
     if (c.table.loops.items.items.len == 0 or g.of != null or c.ts.tag(g.pred) != .is_trait) return false;
-    if (c.b.exprs[@backingInt(g.at)] != .path) return false;
+    const node = c.b.exprs[@backingInt(g.at)];
+    if (node != .path and node != .method) return false;
     const p = c.ts.get(g.pred).is_trait;
     if (p.regions != 0 or p.polarity != .positive or p.constness != .not) return false;
-    const subject = c.ts.items(p.args)[0].term();
+    const subject = c.table.shallow(c.ts.items(p.args)[0].term());
     for (c.table.loops.items.items) |loop| {
         if (!loop.payload or loop.value != subject or !loop.unroll.holds(g.at)) continue;
         for (c.table.loops.items.items) |outer| {

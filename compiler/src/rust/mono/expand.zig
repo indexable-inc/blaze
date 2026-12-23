@@ -44,6 +44,7 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
     var u: Unroller = undefined;
     u.a = a;
     u.ts = queue.ts;
+    u.payloads = .empty;
     inline for (columns) |c| {
         @field(u, c[0]) = .empty;
         const src = @field(if (c[1]) h else t, c[0]);
@@ -57,9 +58,15 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
     while (i < u.exprs.items.len) : (i += 1) {
         if (u.exprs.items[i] != .inline_for) continue;
         const loop = u.exprs.items[i].inline_for;
-        const domain = try queue.concrete(u.expr_ty.items[@backingInt(loop.domain)], T.no_args);
-        const all = try members.Members.of(u.ts, queue.q, domain) orelse return error.MemberContainer;
         const di = @backingInt(loop.domain);
+        const source = try queue.concrete(u.expr_ty.items[di], T.no_args);
+        const payload = u.payloads.get(loop.domain);
+        const active = payload == null and u.ts.tag(source) == .ref;
+        const domain = if (payload) |p| p.domain else if (active) try u.ts.make(.{ .adt = .{
+            .def = queue.q.lang(.blaze_variants) orelse return error.MissingMemberDomain,
+            .args = try u.ts.list(&.{.of(.ty, u.ts.field(source, .ref, .ty))}),
+        } }) else source;
+        const all = try members.Members.of(u.ts, queue.q, domain) orelse return error.MemberContainer;
         if (queue.q.lang(.blaze_variants) == u.ts.field(domain, .adt, .def)) {
             if (all.kind != .variants or try members.enumerable(u.ts, queue.q, all.container) != true) return error.MemberContainer;
         } else if (try members.reflectable(u.ts, queue.q, all.container) != true) return error.PrivateMember;
@@ -75,12 +82,38 @@ pub fn unroll(queue: anytype, a: std.mem.Allocator, h: *const hir.Body, t: *cons
         const annotations = try u.take("annotations", loop);
         const outlives = try u.take("outlives", loop);
         const given = try u.take("given", loop);
-        const steps = try a.alloc(hir.Stmt, count + 1);
-        steps[0] = .{ .expr = .{ .value = loop.domain, .semi = true } };
-        for (steps[1..], 0..) |*step, k| {
+        const goals = try u.take("member_goals", loop);
+        const steps = try a.alloc(hir.Stmt, if (active) 1 else count + 1);
+        const arms = try a.alloc(hir.Arm, if (active) count else 0);
+        const origin = u.expr_origins.items[i];
+        for (0..count) |k| {
             const m = try all.at(u.ts, queue.q, @intCast(k));
-            step.* = .{ .expr = .{ .value = try u.copy(queue, all, .{ .loop = loop, .label = @fromBackingInt(@as(u32, @intCast(i))), .own = own, .to = .{ .key = m.key, .value = try queue.concrete(m.value, T.no_args) }, .field = @intCast(k), .variant = if (all.kind == .fields) all.kind.fields.variant else null, .annotations = annotations, .outlives = outlives, .given = given }), .semi = true } };
+            var step: Step = .{
+                .loop = loop,
+                .label = @fromBackingInt(@as(u32, @intCast(i))),
+                .own = own,
+                .to = .{ .key = m.key, .value = try queue.concrete(m.value, T.no_args) },
+                .field = @intCast(k),
+                .variant = if (all.kind == .fields) all.kind.fields.variant else null,
+                .annotations = annotations,
+                .outlives = outlives,
+                .given = given,
+                .member_goals = goals,
+            };
+            if (payload) |p| step.binding = p.locals[k];
+            if (active) {
+                const pat = try u.variantPattern(queue, origin, source, all, &step);
+                arms[k] = .{ .pat = pat, .guard = .none, .body = try u.copy(queue, all, step) };
+            } else {
+                steps[k + 1] = .{ .expr = .{ .value = try u.copy(queue, all, step), .semi = true } };
+            }
         }
+        const dispatch = if (active) try u.node(origin, .{ .match = .{
+            .value = loop.domain,
+            .arms = try u.append(hir.Arm, "arms", arms),
+            .source = .match,
+        } }, T.unit) else loop.domain;
+        steps[0] = .{ .expr = .{ .value = dispatch, .semi = true } };
         const stmts = try u.append(hir.Stmt, "stmts", steps);
         u.exprs.items[i] = .{ .block = .{ .stmts = stmts, .tail = .none, .is_unsafe = false, .labelled = true } };
         u.retire(loop);
@@ -114,7 +147,7 @@ fn metadata(a: std.mem.Allocator, queue: anytype, all: members.Members, step: *c
     const q = queue.q;
     const index = step.field;
     switch (slot) {
-        .value => return error.MemberConstructor,
+        .value, .payload => return error.MemberConstructor,
         .tag => {
             const d = all.kind.variants[index].def;
             q.read(d, .shell);
@@ -165,10 +198,15 @@ const columns = .{
     .{ "field_pats", true },      .{ "extra", true },        .{ "expr_ty", false },  .{ "adjust_at", false },
     .{ "adjusts", false },        .{ "resolution", false },  .{ "pat_ty", false },   .{ "pat_derefs", false },
     .{ "pat_resolution", false }, .{ "pat_mode", false },    .{ "local_ty", false }, .{ "annotations", false },
-    .{ "outlives", false },       .{ "given", false },       .{ "offsets", false },
+    .{ "member_goals", false },   .{ "outlives", false },    .{ "given", false },    .{ "offsets", false },
 };
 
+const Payload = struct { domain: T, locals: []const hir.Local };
+
 const Step = struct {
+    payload: ?Payload = null,
+    binding: ?hir.Local = null,
+    member_goals: []const typed.MemberGoal,
     loop: *const hir.Unroll,
     /// The loop itself, which stays as the target of `break`.
     label: E,
@@ -213,6 +251,8 @@ const Step = struct {
 const Unroller = struct {
     a: std.mem.Allocator,
     ts: ty.Types,
+    payloads: std.AutoHashMapUnmanaged(E, Payload),
+    member_goals: List(typed.MemberGoal),
     exprs: List(hir.Node),
     expr_origins: List(hir.Origin),
     pats: List(hir.PatNode),
@@ -261,7 +301,7 @@ const Unroller = struct {
         var out: @TypeOf(list.*) = .empty;
         var kept: usize = 0;
         for (list.items) |row| {
-            const inside = if (comptime std.mem.eql(u8, column, "outlives")) loop.holds(row.at) else if (comptime std.mem.eql(u8, column, "given")) loop.holds(row.call) else switch (row.on) {
+            const inside = if (comptime std.mem.eql(u8, column, "outlives") or std.mem.eql(u8, column, "member_goals")) loop.holds(row.at) else if (comptime std.mem.eql(u8, column, "given")) loop.holds(row.call) else switch (row.on) {
                 inline .pat, .constructor => |p| @backingInt(p) >= loop.first.pat and @backingInt(p) < loop.last.pat,
                 inline .expr, .args, .owner, .signature => |e| loop.holds(e),
             };
@@ -276,6 +316,44 @@ const Unroller = struct {
         return out.items;
     }
 
+    fn pattern(u: *Unroller, origin: hir.Origin, n: hir.PatNode, t: T, mode: typed.BindingMode, resolution: typed.Resolution, derefs: []const T) !hir.Pat {
+        const id = u.pats.items.len;
+        if (id >= limit) return error.GapUnrolledSize;
+        try u.pats.append(u.a, n);
+        try u.pat_origins.append(u.a, origin);
+        try u.pat_ty.append(u.a, t);
+        try u.pat_mode.append(u.a, mode);
+        try u.pat_resolution.append(u.a, resolution);
+        try u.pat_derefs.append(u.a, derefs);
+        return @fromBackingInt(@as(u32, @intCast(id)));
+    }
+
+    // Positional patterns use declaration order even for named fields. Matching
+    // the reference once keeps every borrow under the discriminant test.
+    fn variantPattern(u: *Unroller, queue: anytype, origin: hir.Origin, source: T, all: members.Members, s: *Step) !hir.Pat {
+        const v = all.kind.variants[s.field];
+        const domain = try u.ts.make(.{ .adt = .{
+            .def = queue.q.lang(.blaze_fields) orelse return error.MissingMemberDomain,
+            .args = try u.ts.list(&.{ .of(.ty, s.to.value), .of(.ty, T.unit) }),
+        } });
+        const fields = try members.Members.of(u.ts, queue.q, domain) orelse return error.MemberVariant;
+        const locals = try u.a.alloc(hir.Local, v.fields.len);
+        const start = u.extra.items.len;
+        for (locals, 0..) |*local, i| {
+            const member = try fields.at(u.ts, queue.q, @intCast(i));
+            const t = try queue.concrete(member.value, T.no_args);
+            local.* = @fromBackingInt(@as(u32, @intCast(u.locals.items.len)));
+            try u.locals.append(u.a, .{ .name = .empty, .origin = origin, .kind = .binding });
+            try u.local_ty.append(u.a, try u.ts.make(.{ .ref = .{ .ty = t, .region = .re_erased, .mutability = .not } }));
+            const pat = try u.pattern(origin, .{ .bind = .{ .local = local.*, .mode = .{}, .sub = .none } }, t, .{ .ref = .not }, .{ .local = local.* }, &.{});
+            try u.extra.append(u.a, @backingInt(pat));
+        }
+        s.payload = .{ .domain = domain, .locals = locals };
+        const path = try u.a.create(hir.Path);
+        path.* = .{ .base = .{ .res = .{ .def = v.def } }, .args = &.{}, .rest = &.{} };
+        return u.pattern(origin, .{ .tuple_struct = .{ .path = path, .elems = .{ .start = @intCast(start), .len = @intCast(locals.len) } } }, all.container, .move, .{ .variant = s.field }, try u.a.dupe(T, &.{source}));
+    }
+
     /// Returns the block of one iteration.
     fn copy(u: *Unroller, queue: anytype, all: members.Members, step: Step) anyerror!E {
         var s = step;
@@ -283,7 +361,11 @@ const Unroller = struct {
         const last = s.loop.last;
         const origin = u.expr_origins.items[@backingInt(s.label)];
         s.block = try u.node(origin, .err, T.unit);
-        const value = try u.node(origin, .zero_sized, s.to.key);
+        const value = if (s.binding) |l| blk: {
+            const e = try u.node(origin, .{ .local = l }, u.local_ty.items[@backingInt(l)]);
+            u.resolution.items[@backingInt(e)] = .{ .local = l };
+            break :blk e;
+        } else try u.node(origin, .zero_sized, s.to.key);
         s.at = .{ .expr = @intCast(u.exprs.items.len), .pat = @intCast(u.pats.items.len), .local = @intCast(u.locals.items.len) };
         for (first.local..last.local) |i| {
             try u.locals.append(u.a, u.locals.items[i]);
@@ -309,6 +391,7 @@ const Unroller = struct {
                 .{ .field = .{ .value = s.shift(n.member.value), .name = .empty } }
             else if (n == .field and resolution == .builtin and u.expr_ty.items[@backingInt(n.field.value)] == s.own.key) blk: {
                 const slot = std.meta.stringToEnum(hir.Metadata, queue.q.text(n.field.name)) orelse return error.MemberMetadata;
+                if (slot == .payload) break :blk .{ .borrow = .{ .raw = false, .mutability = .not, .value = s.shift(n.field.value) } };
                 if (slot != .value) break :blk .{ .lit = try metadata(u.a, queue, all, &s, slot) };
                 const v = all.kind.variants[s.field];
                 if (v.shape != .unit) return error.MemberConstructor;
@@ -336,6 +419,7 @@ const Unroller = struct {
             const payload = try u.node(u.expr_origins.items[i], .{ .downcast = .{ .value = inner, .variant = v.index } }, v.base);
             u.exprs.items[id].field.value = payload;
         };
+        for (s.member_goals) |row| try u.member_goals.append(u.a, try u.move(&s, row));
         for (s.annotations) |row| try u.annotations.append(u.a, try u.move(&s, row));
         for (s.outlives) |row| try u.outlives.append(u.a, try u.move(&s, row));
         for (s.given) |row| try u.given.append(u.a, try u.move(&s, row));
@@ -369,6 +453,12 @@ const Unroller = struct {
             *const hir.Asm => return error.GapMemberAssembly,
             *const hir.Unroll => {
                 const out = try u.a.create(hir.Unroll);
+                const d = u.expr_ty.items[@backingInt(v.domain)];
+                if (u.payloads.get(v.domain)) |payload| {
+                    try u.payloads.put(u.a, s.shift(v.domain), payload);
+                } else if (u.ts.tag(d) == .ref and u.ts.field(d, .ref, .ty) == s.own.key) {
+                    try u.payloads.put(u.a, s.shift(v.domain), s.payload orelse return error.MemberVariant);
+                }
                 out.* = .{ .index = v.index, .pat = s.shiftPat(v.pat), .domain = s.shift(v.domain), .body = s.shift(v.body), .first = s.shiftMark(v.first), .last = s.shiftMark(v.last) };
                 return out;
             },

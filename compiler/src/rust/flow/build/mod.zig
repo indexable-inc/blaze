@@ -1174,17 +1174,21 @@ const Builder = struct {
             .zero_sized => try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized } } }, o),
             .inline_for => |v| {
                 if (hir.reflection(s.h.exprs[@backingInt(v.domain)]) == null) try s.discard(v.domain);
-                const head = try s.block();
-                const round = try s.block();
+                const key = s.t.pat_ty[@backingInt(v.pat)];
+                const active = s.ts.tag(s.t.expr_ty[@backingInt(v.domain)]) == .ref and s.ts.tag(key) == .param;
                 const done = try s.block();
                 const exit = try s.block();
+                const head = if (active) done else try s.block();
                 try s.labels.append(s.a, .{ .of = e, .head = head, .exit = exit, .dest = d, .mark = mark });
-                s.finish(.{ .goto = head }, o);
-                s.start(head);
-                // The number of members is unknown. Borrow checking follows both edges.
-                s.finish(.{ .false_edge = .{ .real = done, .imaginary = round } }, o);
-                s.start(round);
-                const key = s.t.pat_ty[@backingInt(v.pat)];
+                // A value chooses exactly one arm. A query or payload can
+                // have zero or many members, so check both edges.
+                if (!active) {
+                    const round = try s.block();
+                    s.finish(.{ .goto = head }, o);
+                    s.start(head);
+                    s.finish(.{ .false_edge = .{ .real = done, .imaginary = round } }, o);
+                    s.start(round);
+                }
                 const value: g.Operand = if (s.ts.tag(key) == .ref)
                     try s.memberConstant(key, s.ts.field(key, .ref, .ty), .empty)
                 else

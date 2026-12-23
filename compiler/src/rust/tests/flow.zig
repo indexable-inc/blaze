@@ -3301,6 +3301,18 @@ test "rust.flow generic variant loops check every iteration before expansion" {
         \\}
     ++ domains);
     try t.expect(good == .accepted);
+    const active = try outcome(false, a, ts, symbols,
+        \\fn encode<E: Enum>(v: &E, x: Token) {
+        \\    inline for arm in v {
+        \\        let moved = x;
+        \\        let payload = arm.payload;
+        \\        inline for field in payload { field.write(); }
+        \\    }
+        \\}
+        \\trait Write { fn write(&self); }
+        \\#[lang="blaze_fields"] struct Fields<T, P> { t: Owns<T>, p: Owns<P> }
+    ++ domains);
+    try t.expect(active == .accepted);
     const bad = try outcome(false, a, ts, symbols,
         \\fn twice<E: Enum>(x: Token) {
         \\    inline for _ in variants::<E>() { let moved = x; }

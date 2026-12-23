@@ -57,9 +57,23 @@ const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn i
 ;
 const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 ";
 
+const active_fields =
+    \\fn score<E: Enum>(value: &E) -> i32 {
+    \\    let mut n = 0;
+    \\    inline for arm in value {
+    \\        n += arm.index as i32;
+    \\        let payload = arm.payload;
+    \\        inline for field in payload { n += field.weigh(); }
+    \\        inline for field in payload { n += Weigh::weigh(field); }
+    \\    }
+    \\    n
+    \\}
+;
+
 const Case = struct { i32, []const u8, []const u8 };
 /// Result, items, body of `main`.
 const accepted = [_]Case{
+    .{ 229, active_fields, "score(&Shape::Dot) + score(&Shape::Line(5)) + score(&Shape::Box { w: 8, solid: true })" },
     // Fields of different types, each with its own impl.
     .{ 103, "", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { n += p.[f].weigh(); } n" },
     // The domain can come from a value, and the binding can be ignored.
@@ -112,6 +126,11 @@ const accepted = [_]Case{
 const Refused = struct { []const u8, []const u8, []const u8, []const u8 };
 /// Fault or error, items, body of `main`, name of the field.
 const refused = [_]Refused{
+    .{ "bound", active_fields ++ " pub enum Mixed { Good(i32), Bad { silent: Mute } }", "score(&Mixed::Good(1))", "silent" },
+    .{ "no_field", "", "inline for v in variants::<Shape>() { let p = v.payload; } 0", "" },
+    .{ "GapMemberPayloadUse", "fn take<T>(x: T) {}", "inline for arm in &Shape::Dot { take(arm.payload); } 0", "" },
+    .{ "GapMutableMemberLoop", "", "let mut x = Shape::Dot; inline for a in &mut x {} 0", "" },
+    .{ "not_iterable", "", "inline for a in &p() {} 0", "" },
     .{ "unsatisfied_bound", "fn weigh<T: Weigh>(t: &T) -> i32 { t.weigh() }", "let m = M { loud: 1, mute: Mute(2) }; let mut n = 0; inline for f in fields_of::<M>() { n += weigh(&m.[f]); } n", "mute" },
     .{ "no_method", "", "let m = M { loud: 1, mute: Mute(2) }; let mut n = 0; inline for f in fields_of::<M>() { n += m.[f].weigh(); } n", "mute" },
     // Only `Weigh` was asked for, so the body may not assume `i32`.
