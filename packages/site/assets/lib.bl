@@ -1,0 +1,4 @@
+//! Trusted artwork for inline HTML, independent of the GPU renderer.
+
+pub const YC: &str = include_str!("yc.svg");
+pub const SIGNATURE: &str = include_str!("signature.svg");
