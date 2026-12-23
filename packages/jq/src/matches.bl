@@ -1,0 +1,159 @@
+//! Regular expressions, for `match` and `test`.
+
+use std::{alloc::Global, cell::RefCell, collections::HashMap, rc::Rc};
+
+use blaze_regex::{ParseOptions, Regex, RegexLimits};
+
+use crate::eval::{Cx, Done, Stop};
+use crate::ops::fail;
+use crate::value::{Map, Value};
+
+/// The patterns met so far, each compiled once.
+type Patterns = RefCell<HashMap<String, Rc<Regex<Global>>>>;
+
+type Search(regex: Rc<Regex<Global>>, all: bool, nonempty: bool)
+
+const LIMITS: RegexLimits = RegexLimits { most_steps: usize::MAX, ..RegexLimits::USUAL };
+
+fn search(cx: Cx<'_>, value: Value, pattern: Value, flags: Value) -> Result<(Rc<str>, Search), Stop> {
+    let (mut pattern, mut flags) = (pattern.clone(), flags.clone());
+    let listed = pattern.as_list().is_some();
+    if let Value::Arr(parts) = &pattern {
+        flags = parts.get(1).cloned().unwrap_or_default();
+        let first = parts.first().cloned().unwrap_or_default();
+        pattern = first;
+    }
+    let Value::Str(text) = value else { return Err(fail(format!("{} cannot be matched, as it is not a string", value.said()))) };
+    let Value::Str(pattern) = &pattern else {
+        return Err(fail(if listed { format!("{} is not a string", pattern.said()) } else { format!("{} not a string or array", pattern.kind().name()) }));
+    };
+    let names = match &flags {
+        Value::Null => "",
+        Value::Str(flags) => &**flags,
+        Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Arr(_) | Value::Obj(_) => return Err(fail(format!("{} is not a string", flags.said()))),
+    };
+    let mut options = ParseOptions::DEFAULT;
+    let (mut all, mut nonempty, mut spaced) = (false, false, false);
+    for flag in names.chars() {
+        match flag {
+            'g' => all = true,
+            'i' => options.case_insensitive = true,
+            'p' => options.dot_all = true,
+            'n' => nonempty = true,
+            'x' => spaced = true,
+            // `^` and `$` stand for the ends of the whole text already, and the longest match is
+            // not told apart from the first.
+            's' | 'l' => {}
+            _ => return Err(fail(format!("{names} is not a valid modifier string"))),
+        }
+    }
+    let name = format!("{names}/{pattern}");
+    let known = cx.run.patterns.borrow().get(&name).cloned();
+    let regex = match move known {
+        Some(regex) => regex,
+        None => {
+            let plain = if spaced { without_blanks(pattern) } else { pattern.to_string() };
+            let regex = Regex::compile_with_options(&plain, LIMITS, options, Global).map_err(|error| fail(format!("{pattern} (at offset {}) is not a valid regex: {error}", error.offset)))?;
+            let regex = Rc::new(move regex);
+            cx.run.patterns.borrow_mut().insert(move name, regex.clone());
+            regex
+        }
+    };
+    Ok((text.clone(), Search { regex, all, nonempty }))
+}
+
+/// A pattern of the `x` flag: blanks count for nothing in it, and `#` starts a comment.
+fn without_blanks(pattern: &str) -> String {
+    let mut out = String::new();
+    let mut chars = pattern.chars();
+    let mut in_class = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                out.push(ch);
+                out.extend(chars.next());
+                continue;
+            }
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '#' if !in_class => {
+                let _ = chars.by_ref().find(|ch| *ch == '\n');
+                continue;
+            }
+            _ if ch.is_whitespace() && !in_class => continue,
+            _ => {}
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_match(cx: Cx<'_>, value: Value, pattern: Value, flags: Value) -> Result<bool, Stop> {
+    let (text, search) = search(cx, value, pattern, flags)?;
+    if search.nonempty {
+        let mut any = false;
+        each_match(cx, value, pattern, flags, &mut |_| {
+            any = true;
+            Ok(())
+        })?;
+        return Ok(any);
+    }
+    search.regex.is_match(&text, usize::MAX, Global).map_err(|error| fail(error.to_string()))
+}
+
+/// A match object for the first match, or for each with the `g` flag.
+fn each_match(cx: Cx<'_>, value: Value, pattern: Value, flags: Value, out: &mut dyn FnMut(Value) -> Done) -> Done {
+    let (text, search) = search(cx, value, pattern, flags)?;
+    let regex = &search.regex;
+    let mut from = 0;
+    // Offsets count characters, so they are counted on from the last match.
+    let (mut seen, mut chars) = (0, 0);
+    while from <= text.len() {
+        let found = regex.captures_from(&text, from, usize::MAX, Global).map_err(|error| fail(error.to_string()))?;
+        let Some(groups) = found else { break };
+        let Some(whole) = groups.get(0) else { break };
+        chars += text[seen..whole.start].chars().count();
+        seen = whole.start;
+        from = if whole.end > whole.start { whole.end } else { whole.end + text[whole.end..].chars().next().map_or(1, char::len_utf8) };
+        if whole.end > whole.start || !search.nonempty {
+            let mut captures = Vec::new();
+            for group in 1..groups.len() {
+                let name = regex.named_captures().iter().find(|name| name.group as usize == group).map_or(Value::Null, |name| Value::text(regex.capture_name(*name)));
+                captures.push(match groups.get(group) {
+                    Some(span) => {
+                        let part = &text[span.start..span.end];
+                        let offset = if span.start >= seen { chars + text[seen..span.start].chars().count() } else { text[..span.start].chars().count() };
+                        found_part(offset, part, Some(name))
+                    }
+                    None => Value::map(Map::from_iter([
+                        (Rc::from("offset"), Value::Num(-1.0)),
+                        (Rc::from("string"), Value::Null),
+                        (Rc::from("length"), Value::Num(0.0)),
+                        (Rc::from("name"), name),
+                    ])),
+                });
+            }
+            let mut found = found_part(chars, &text[whole.start..whole.end], None);
+            if let Value::Obj(map) = &mut found {
+                Rc::make_mut(mut map).insert(Rc::from("captures"), Value::list(move captures));
+            }
+            out(move found)?;
+        }
+        if !search.all {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn found_part(offset: usize, part: &str, move name: Option<Value>) -> Value {
+    let mut map = Map::from_iter([
+        (Rc::from("offset"), Value::count(offset)),
+        (Rc::from("length"), Value::count(part.chars().count())),
+        (Rc::from("string"), Value::text(part)),
+    ]);
+    if let Some(name) = move name {
+        map.insert(Rc::from("name"), move name);
+    }
+    Value::map(move map)
+}

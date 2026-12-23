@@ -2935,7 +2935,8 @@ test "rust.names found names consider std and direct dependencies together" {
         .{ .source = "fn f(_:Restricted){}", .missing = true },
         .{ .source = "fn f(_:Hidden){}", .missing = true },
         .{ .source = "fn f(_:Old){}", .missing = true },
-        .{ .source = "fn f(_:Future){}", .missing = true },
+        // Blaze has every unstable feature, with or without a line for it.
+        .{ .source = "fn f(_:Future){}" },
         .{ .source = "#![feature(future)] fn f(_:Future){}" },
         .{ .source = "fn f(_:collections){}", .missing = true },
     }) |case| {
@@ -3115,8 +3116,8 @@ test "rust.calls labels must name the corresponding parameter" {
 
 test "rust.contracts a sampled scalar bound keeps the guard and exports no caller fact" {
     _ = try told(run(.body, .{ .edition = .blaze2027, .sampled_bound = true },
-        \\#[blaze::ensures(|out| *out < 3)]
-        \\fn f(x: u32) -> u32 { if x == 0 { 1 } else { 2 } }
+        \\#[blaze::ensures(|out| *out < 2)]
+        \\fn f(x: u32) -> u32 { let y = x & 255; (y * y) & 3 }
     ));
 }
 
