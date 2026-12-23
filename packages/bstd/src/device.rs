@@ -1,4 +1,4 @@
-//! The device capabilities (docs/plan/design/std.md, "Sound, and the device capabilities"):
+//! The device capabilities (packages/bstd/std.md, "Sound, and the device capabilities"):
 //! [`Camera`], [`Screen`], [`Location`], [`Bluetooth`], [`Usb`], [`Serial`], [`Clipboard`] and
 //! [`Notify`]. Each has a type and its narrowing, so that code cannot reach a device unasked
 //! and a host can say it has none, and nothing more: a device's protocol logic lives outside

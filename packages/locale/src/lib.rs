@@ -1,4 +1,4 @@
-//! The locale (docs/plan/design/std.md, "The rest of the set", `Locale`): time zone,
+//! The locale (packages/bstd/std.md, "The rest of the set", `Locale`): time zone,
 //! language and formats. Ambient and different per machine, so a deterministic program takes
 //! it from `bstd::Io::locale` or does without. Once obtained it is plain data: holding one
 //! reaches nothing.

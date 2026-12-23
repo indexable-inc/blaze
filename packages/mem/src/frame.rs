@@ -417,7 +417,7 @@ impl Drop for ResetGuard<'_> {
 impl Frame {
     /// A frame for tasks of `tag`, of at most [`FRAME_RESERVE`]: no memory until it is used.
     ///
-    /// A ROOT constructor (docs/plan/design/bounds-have-parents.md), as
+    /// A ROOT constructor (packages/mem/bounds-have-parents.md), as
         /// [`Frame::with_reserve`] is.
     #[track_caller]
     pub fn new(tag: Tag) -> Result<Frame, MemError> {
