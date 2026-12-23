@@ -949,7 +949,7 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
             try passed.tell(a, io, file, p, folder, &retries);
             const launch = now();
             var may: confined.May = .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
-            const said = if (asked.capture) |out| try captured(a, io, &may, folder, file, args, out, w) else try confined.run(a, io, may, file, args);
+            const said = if (asked.capture) |out| try runCaptured(a, io, &may, folder, file, args, out, w) else try confined.run(a, io, may, file, args);
             if (timing()) std.debug.print("us confined program {d}\n", .{(now() - launch) / 1000});
             if (said == 86) if (try retries.retry(a, io, file, p, folder)) |name| {
                 try w.print("{s} will run every time because the fixed scheduler could not safely switch threads. Retrying with the system scheduler.\n", .{name});
@@ -977,7 +977,7 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
 }
 
 /// Runs a test program with its output in files of `folder`, and hands it on when the program has ended.
-fn captured(a: A, io: Io, may: *confined.May, folder: S, file: S, args: []const S, out: *Io.Writer, w: *Io.Writer) !u8 {
+fn runCaptured(a: A, io: Io, may: *confined.May, folder: S, file: S, args: []const S, out: *Io.Writer, w: *Io.Writer) !u8 {
     var dir = try Io.Dir.cwd().openDir(io, folder, .{});
     defer dir.close(io);
     const output = try dir.createFile(io, "stdout", .{ .read = true, .exclusive = true });
