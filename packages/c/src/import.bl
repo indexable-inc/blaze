@@ -16,48 +16,48 @@ use crate::place::{Place, RelPath, Root};
 use crate::{at, narrow};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ImportState {
+pub type ImportState {
     /// A probe of one place is out ([`ImportEffect::Read`]).
-    Probing,
+    Probing |
     /// The front end is working with no ask out: step with [`ImportEvent::Tick`].
-    Waiting,
-    Done,
-    Failed,
+    Waiting |
+    Done |
+    Failed
 }
 
 /// What the import asks its driver for: the bytes at one place, or that nothing is there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ImportEffect<'m> {
-    Read { place: Place<'m> },
+pub type ImportEffect<'m> {
+    Read( place: Place<'m> )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ImportEvent<'e> {
+pub type ImportEvent<'e> {
     /// The probed place holds `text`.
-    Present { text: &'e [u8] },
+    Present( text: &'e [u8] ) |
     /// Nothing is at the probed place.
-    Absent,
+    Absent |
     /// Time passed (for a front end that works between asks, and for deadlines).
-    Tick,
+    Tick
 }
 
 /// Why an import stopped.
-pub enum ImportError<'a> {
+pub type ImportError<'a> {
     /// The front end stopped: in the header at `place` (`None`: before any, or the request as a
     /// whole), at byte `at`, for `fault`.
-    Front { place: Option<(Root, OwnedString<'a>)>, at: u32, fault: FrontFault },
+    Front( place: Option<(Root, OwnedString<'a>)>, at: u32, fault: FrontFault ) |
     /// A place answered two ways in one import.
-    Reads(ReadsError),
+    Reads(ReadsError) |
     /// The front end's model is not one the record takes.
-    Model(ModelError),
+    Model(ModelError) |
     /// Stepped in a state that takes no event.
-    OutOfState { state: ImportState },
+    OutOfState( state: ImportState ) |
     /// The driver's deadline for the front end passed (rule 18).
-    Deadline,
+    Deadline
 }
 
 impl core::fmt::Debug for ImportError<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    fn fmt(self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Front { place, at, fault, .. } => f
                 .debug_struct("Front")
@@ -75,7 +75,7 @@ impl core::fmt::Debug for ImportError<'_> {
 
 /// What an import is made from.
 #[blaze::args]
-pub struct ImportOpts<'r, F> {
+pub type ImportOpts<'r, F>(
     pub front: F,
     pub request: &'r Request<'r>,
     pub target: CTarget<'r>,
@@ -84,19 +84,19 @@ pub struct ImportOpts<'r, F> {
     pub toolchain: blaze_ids::ContentId,
     pub now: u64,
     pub alloc: Alloc<'r>,
-}
+)
 
 /// What an import makes: the declaration record and its read list (handed back together, rule
 /// 76), and both keys.
-pub struct Imported<'a> {
+pub type Imported<'a>(
     pub request_key: RequestKey,
     pub key: ImportKey,
     pub record: crate::RecordBytes<'a>,
     pub reads: ReadList<'a>,
-}
+)
 
 /// The import machine (D170 C5).
-pub struct Import<'a, F> {
+pub type Import<'a, F>(
     state: ImportState,
     front: Option<F>,
     request_key: RequestKey,
@@ -111,11 +111,11 @@ pub struct Import<'a, F> {
     opened_at: Vec<(Root, u32, u32)>,
     done: Option<Imported<'a>>,
     alloc: Alloc<'a>,
-}
+)
 
 impl<F> Drop for Import<'_, F> {
     #[blaze::consumes]
-    fn drop(&mut self) {
+    fn drop(mut self) {
         replace_linear(&mut self.probe, String::new()).drop_with(self.alloc);
         replace_linear(&mut self.opened, String::new()).drop_with(self.alloc);
         with alloc = self.alloc {
@@ -125,7 +125,7 @@ impl<F> Drop for Import<'_, F> {
 }
 
 impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
-    pub fn new(opts: ImportOpts<'a, F>) -> Result<Import<'a, F>, ImportError<'a>> {
+    pub fn new(move opts: ImportOpts<'a, F>) -> Result<Import<'a, F>, ImportError<'a>> {
         let request_key = RequestKey::of(KeyInputs {
             request: opts.request,
             target: opts.target,
@@ -156,11 +156,11 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
         Ok(import)
     }
 
-    pub fn state(&self) -> ImportState {
+    pub fn state(self) -> ImportState {
         self.state
     }
 
-    pub fn next_effect(&self) -> Option<ImportEffect<'_>> {
+    pub fn next_effect(self) -> Option<ImportEffect<'_>> {
         match self.state {
             ImportState::Probing => {
                 let Ok(path) = RelPath::new(self.probe.as_str()) else { return None };
@@ -170,11 +170,11 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
         }
     }
 
-    pub fn next_deadline(&self) -> Option<u64> {
+    pub fn next_deadline(self) -> Option<u64> {
         self.front.as_ref().and_then(|f| f.next_deadline())
     }
 
-    pub fn step(&mut self, now: u64, event: ImportEvent<'_>) -> Result<(), ImportError<'a>> {
+    pub fn step(mut self, now: u64, move event: ImportEvent<'_>) -> Result<(), ImportError<'a>> {
         let result = self.advance(now, event);
         if result.is_err() {
             self.state = ImportState::Failed;
@@ -182,7 +182,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
         result
     }
 
-    fn advance(&mut self, now: u64, event: ImportEvent<'_>) -> Result<(), ImportError<'a>> {
+    fn advance(mut self, now: u64, move event: ImportEvent<'_>) -> Result<(), ImportError<'a>> {
         match (self.state, event) {
             (ImportState::Probing, ImportEvent::Present { text }) => {
                 let path = RelPath::new(self.probe.as_str()).map_err(|error| ImportError::Front {
@@ -239,25 +239,25 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
     }
 
     /// What the import made, once [`ImportState::Done`].
-    pub fn finish(mut self) -> Result<Imported<'a>, ImportError<'a>> {
+    pub fn finish(move mut self) -> Result<Imported<'a>, ImportError<'a>> {
         if self.state != ImportState::Done {
             return Err(ImportError::OutOfState { state: self.state });
         }
         take_option(&mut self.done).ok_or(ImportError::OutOfState { state: self.state })
     }
 
-    fn front_mut(&mut self) -> Result<&mut F, ImportError<'a>> {
+    fn front_mut(mut self) -> Result<&mut F, ImportError<'a>> {
         self.front.as_mut().ok_or(ImportError::OutOfState { state: self.state })
     }
 
-    fn stepped(&mut self, stepped: Result<(), FrontError>) -> Result<(), ImportError<'a>> {
+    fn stepped(mut self, move stepped: Result<(), FrontError>) -> Result<(), ImportError<'a>> {
         if let Err(e) = stepped {
             return Err(self.front_error(e));
         }
         self.after_front()
     }
 
-    fn front_error(&mut self, e: FrontError) -> ImportError<'a> {
+    fn front_error(mut self, move e: FrontError) -> ImportError<'a> {
         self.state = ImportState::Failed;
         let place = e.file.and_then(|f| self.opened_at.get(at(f.0))).and_then(|&(root, start, end)| {
             let path = self.opened.as_str().get(at(start)..at(end))?;
@@ -269,7 +269,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
 
     /// Starts the probe of folder `self.dir` of the front end's ask; `false` when the search has
     /// no such folder.
-    fn probe_next(&mut self) -> Result<bool, ImportError<'a>> {
+    fn probe_next(mut self) -> Result<bool, ImportError<'a>> {
         let front = self.front.as_ref().ok_or(ImportError::OutOfState { state: self.state })?;
         let Some(FrontEffect::Read { name, search }) = front.next_effect() else {
             return Err(self.front_error(FrontError {
@@ -289,7 +289,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
     }
 
     /// After the front end was stepped: probe its new ask, wait for it, or finish.
-    fn after_front(&mut self) -> Result<(), ImportError<'a>> {
+    fn after_front(mut self) -> Result<(), ImportError<'a>> {
         let state = self.front.as_ref().ok_or(ImportError::OutOfState { state: self.state })?.state();
         match state {
             FrontState::Reading => {
@@ -367,24 +367,24 @@ fn validate_target(decls: &crate::DeclsBuilder<'_>, abi: &crate::CAbi) -> Result
 /// time. The expansion's implementation is its recorder of reads over the package and the
 /// toolchain's shelf; a test's is a map.
 pub trait Files {
-    fn read(&mut self, place: Place<'_>) -> Option<&[u8]>;
-    fn now(&mut self) -> u64;
+    fn read(mut self, move place: Place<'_>) -> Option<&[u8]>;
+    fn now(mut self) -> u64;
 }
 
 impl Imported<'_> {
     /// Typed functions, records, typedefs and constants borrowed from this import.
-    pub fn members(&self) -> Result<crate::DeclsView<'_>, crate::ViewError> {
+    pub fn members(self) -> Result<crate::DeclsView<'_>, crate::ViewError> {
         crate::DeclsView::open(self.record.as_slice())
     }
 }
 
 /// Read headers through the supplied files until the front end finishes or the deadline passes.
 pub fn import<'a, #[blaze::linear] F: CFrontEnd<'a>>(
-    opts: ImportOpts<'a, F>,
+    move opts: ImportOpts<'a, F>,
     files: &mut impl Files,
     deadline: u64,
 ) -> Result<Imported<'a>, ImportError<'a>> {
-    let mut machine = Import::new(opts)?;
+    let mut machine = Import::new(move opts)?;
     loop {
         let now = files.now();
         if now > deadline {

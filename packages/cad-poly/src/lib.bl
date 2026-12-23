@@ -30,7 +30,7 @@ mod vec3;
 mod tests;
 
 use blaze_cad_mesh::{Defect, WeldError};
-use blaze_own::AllocFailure;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 pub use boolean::{BoolOp, boolean_op, difference, intersection, union};
 pub use mesh::{
@@ -43,28 +43,33 @@ pub use ops::{
 };
 pub use selector::{Axis, EdgeSelector, FaceSelector, count_selected_faces, select_edges, select_faces};
 
+/// Ends `value` with `alloc` on every way out, a panic included.
+pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(move value: T, move alloc: Alloc<'a>) -> LinearGuard<T, impl FnOnce(T) + 'a> {
+    LinearGuard::new(move value, move |owned| owned.drop_with(alloc))
+}
+
 /// Typed error returned by every operation in `blaze-cad-poly`.
 #[derive(Clone, Copy, PartialEq)]
-pub enum PolyError {
-    Alloc(AllocFailure),
-    InvalidParameter,
-    LineageExhausted,
-    OperationExhausted,
-    NonFiniteCoordinate,
-    InvalidVertexIndex,
-    DegenerateFace,
-    NonManifoldEdge,
-    NonManifoldVertex,
-    InsetTooLarge,
-    InvertedLattice,
-    SelectorDepthExceeded,
-    Weld(WeldError),
-    Verify(Defect),
+pub type PolyError {
+    Alloc(AllocFailure) |
+    InvalidParameter |
+    LineageExhausted |
+    OperationExhausted |
+    NonFiniteCoordinate |
+    InvalidVertexIndex |
+    DegenerateFace |
+    NonManifoldEdge |
+    NonManifoldVertex |
+    InsetTooLarge |
+    InvertedLattice |
+    SelectorDepthExceeded |
+    Weld(WeldError) |
+    Verify(Defect)
 }
 
 impl From<AllocFailure> for PolyError {
     #[inline]
-    fn from(e: AllocFailure) -> Self {
+    fn from(move e: AllocFailure) -> Self {
         PolyError::Alloc(e)
     }
 }
