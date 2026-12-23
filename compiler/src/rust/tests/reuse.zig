@@ -835,3 +835,15 @@ test "rust.reuse changing an omitted record default checks its caller again" {
     try std.testing.expect(std.mem.indexOf(u8, again.bodies, "omitted") != null);
     try std.testing.expect(std.mem.indexOf(u8, again.bodies, "unrelated") == null);
 }
+
+test "rust.ext_named an unused default must be constant and have the declared type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = prelude ++ "fn runtime() -> bool { true } fn choose(opts: { hide: bool = ";
+    for ([_]S{ "1i32", "runtime()" }) |bad| {
+        const program_text = try std.mem.concat(a, u8, &.{ src, bad, " }) {}" });
+        const result = try Run.in(a, .blaze, program_text, null, .flow);
+        try std.testing.expectEqual(1, result.status);
+    }
+}

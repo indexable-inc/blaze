@@ -122,7 +122,7 @@ pub fn alone(q: anytype, d: Def) !bool {
     if (q.kind(d) != .anon_const) return false;
     return switch (q.column(d, .const_context)) {
         .argument, .array_length, .parameter => !try q.enables(d, "generic_const_exprs"),
-        .repeat_count, .condition, .inline_body, .block => false,
+        .repeat_count, .condition, .inline_body, .block, .record_default => false,
     };
 }
 

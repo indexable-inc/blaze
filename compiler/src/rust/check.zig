@@ -215,7 +215,7 @@ fn counted(q: *Database.Worker, d: Def) !void {
         .anon_const => {
             switch (q.column(d, .const_context)) {
                 .array_length, .argument, .parameter => {},
-                .repeat_count, .condition, .inline_body, .block => return,
+                .repeat_count, .condition, .inline_body, .block, .record_default => return,
             }
             var owner = q.parent(d) orelse return;
             // An enum is asked for its variants.
