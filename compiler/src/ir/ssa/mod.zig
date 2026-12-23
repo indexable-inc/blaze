@@ -168,7 +168,7 @@ pub const BlockInfo = struct {
     preds_len: u32 = 0,
 };
 
-pub const Attributes = packed struct(u8) {
+pub const Attributes = packed struct(u16) {
     cold: bool = false,
     noreturn_: bool = false,
     inlining: enum(u2) { auto, hint, always, never } = .auto,
@@ -176,6 +176,8 @@ pub const Attributes = packed struct(u8) {
     readonly: bool = false,
     nounwind: bool = false,
     removable: bool = false,
+    writes_only_arg0: bool = false,
+    _: u7 = 0,
 
     pub const CallOrder = enum { barrier, repeat_only, free };
 

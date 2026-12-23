@@ -57,9 +57,9 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     var build: std.ArrayList(S) = .empty;
     const optimise: S = switch (what) {
         .@"test", .random => "-Odebug",
-        .blaze, .ladder => "-Osafe",
+        .ladder => "-Osafe",
         // Without safety checks, which fill all new memory with one byte and so hide what reads it unwritten.
-        .steady => "-Ofast",
+        .blaze, .steady => "-Ofast",
     };
     const tests = what == .@"test" or what == .random;
     const root: S = if (tests) "-Mroot=src/all_tests.zig" else if (what == .blaze) "-Mroot=src/main.zig" else "-Mroot=src/ladder_main.zig";

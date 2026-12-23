@@ -10,15 +10,16 @@ const S = []const u8;
 const Package = pb.Package;
 
 pub const usage =
-    \\dev optbench PKG BLOOD [BLAZE] [--runs=N] [--rebuild] [--filter=a,b] [--diagnose]
+    \\dev optbench PKG BLOOD [BLAZE] [--runs=N] [--rebuild] [--save] [--filter=a,b] [--diagnose]
     \\  Fast edit-measure-diagnose loop on Apple Silicon.
-    \\  Omitting BLAZE builds a 4-second fast compiler via `dev fast blaze`.
+    \\  Omitting BLAZE builds a fast compiler via `dev fast blaze`.
     \\  Caches Blood binaries + 6-run baselines in compiler/.zig-cache/optbench-blood/.
     \\  Compiles all selected Blaze fixtures in parallel and sorts worst-first.
     \\  --runs=N      timed Blaze runs per workload after 1 warmup (default 3, max 6)
     \\  --rebuild     ignore cached Blood baselines and rebuild them
+    \\  --save        merge this run's ratios into optbench-last.tsv even when filtered
     \\  --filter=a,b  comma-separated package subset
-    \\  --diagnose    dump --explain IR stats and otool hot-function breakdown
+    \\  --diagnose    dump bench::main SSA, remaining call targets, and AArch64 loop disassembly
     \\
 ;
 
@@ -52,11 +53,14 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     var npos: usize = 0;
     var runs: usize = 3;
     var rebuild = false;
+    var save = false;
     var diagnose = false;
     var filter: ?S = null;
     for (argv) |arg| {
         if (r.eql(arg, "--rebuild")) {
             rebuild = true;
+        } else if (r.eql(arg, "--save")) {
+            save = true;
         } else if (r.eql(arg, "--diagnose")) {
             diagnose = true;
         } else if (std.mem.cutPrefix(u8, arg, "--runs=")) |v| {
@@ -122,7 +126,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     built[0] = (try d.each(steps[0..1]))[0];
     var offset: usize = 1;
     while (offset < steps.len) {
-        const end = @min(offset + 6, steps.len);
+        const end = @min(offset + 3, steps.len);
         const ok = try d.each(steps[offset..end]);
         @memcpy(built[offset..end], ok);
         offset = end;
@@ -162,7 +166,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
 
     std.mem.sort(Row, rows.items, {}, worseFirst);
 
-    try d.say("package\tcyc_x\tdelta\tinsn_x\tblaze_ipc\tblood_ipc\tblaze_Mcyc\tblood_Mcyc\n", .{});
+    try d.say("package\tcyc_x\tdelta\tinsn_x\tblaze_ipc\tblood_ipc\tblaze_Mcyc\tfloor+\tblood_Mcyc\n", .{});
     var log_cyc: f64 = 0;
     var log_insn: f64 = 0;
     var wins: usize = 0;
@@ -174,14 +178,17 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
             const diff = row.cyc_ratio - p;
             break :blk try d.fmt("{s}{d:.2}x", .{ if (diff >= 0) "+" else "", diff });
         } else "-";
-        try d.say("{s}\t{d:.2}x\t{s}\t{d:.2}x\t{d:.2}\t{d:.2}\t{d:.1}\t{d:.1}\n", .{
+        const blaze_m = @as(f64, @floatFromInt(row.blaze_cyc)) / 1e6;
+        const floor_gap = @max(0.0, blaze_m - 40.0);
+        try d.say("{s}\t{d:.2}x\t{s}\t{d:.2}x\t{d:.2}\t{d:.2}\t{d:.1}\t+{d:.1}\t{d:.1}\n", .{
             @tagName(row.pkg),
             row.cyc_ratio,
             delta_str,
             row.insn_ratio,
             row.blaze_ipc,
             row.blood_ipc,
-            @as(f64, @floatFromInt(row.blaze_cyc)) / 1e6,
+            blaze_m,
+            floor_gap,
             @as(f64, @floatFromInt(row.blood_cyc)) / 1e6,
         });
     }
@@ -191,7 +198,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
         const gm_cyc = @exp(log_cyc / n);
         const gm_insn = @exp(log_insn / n);
         try d.note("geomean: {d:.2}x cycles, {d:.2}x instructions | wins: {d}/{d} | failed: {d}\n", .{ gm_cyc, gm_insn, wins, rows.items.len, failed });
-        if (filter == null and failed == 0) try savePrev(d, try d.path(&.{ d.compiler, ".zig-cache", "optbench-last.tsv" }), rows.items);
+        if ((filter == null or save) and failed == 0) try savePrev(d, try d.path(&.{ d.compiler, ".zig-cache", "optbench-last.tsv" }), prev, rows.items);
     }
 
     if (diagnose) {
@@ -290,9 +297,13 @@ fn loadPrev(d: *Dev, path: S) !std.StringHashMapUnmanaged(f64) {
     return map;
 }
 
-fn savePrev(d: *Dev, path: S, rows: []const Row) !void {
+fn savePrev(d: *Dev, path: S, prev: std.StringHashMapUnmanaged(f64), rows: []const Row) !void {
+    var merged = prev;
+    for (rows) |row| try merged.put(d.a, @tagName(row.pkg), row.cyc_ratio);
     var out: std.Io.Writer.Allocating = .init(d.a);
-    for (rows) |row| try out.writer.print("{s}\t{d:.4}\n", .{ @tagName(row.pkg), row.cyc_ratio });
+    for (std.enums.values(Package)) |c| {
+        if (merged.get(@tagName(c))) |v| try out.writer.print("{s}\t{d:.4}\n", .{ @tagName(c), v });
+    }
     try d.write(path, out.written());
 }
 
@@ -300,16 +311,22 @@ const V = std.json.Value;
 const ExplainRow = struct {
     function: S = "",
     after: []const Block = &.{},
-    const Block = struct { phis: []const V = &.{}, instructions: []const V = &.{} };
+    const Block = struct { id: u32 = 0, phis: []const V = &.{}, instructions: []const V = &.{} };
 };
 
 fn diagnoseRow(d: *Dev, row: Row) !void {
-    try d.say("\n=== DIAGNOSE {s} (cycles {d:.2}x, insns {d:.2}x) ===\n", .{ @tagName(row.pkg), row.cyc_ratio, row.insn_ratio });
+    try d.say("\n=== DIAGNOSE {s} (cycles {d:.2}x, insns {d:.2}x, blaze {d:.1}M vs blood {d:.1}M) ===\n", .{
+        @tagName(row.pkg),
+        row.cyc_ratio,
+        row.insn_ratio,
+        @as(f64, @floatFromInt(row.blaze_cyc)) / 1e6,
+        @as(f64, @floatFromInt(row.blood_cyc)) / 1e6,
+    });
     if (row.explain) |path| {
         if (try d.exists(path)) try summarizeExplain(d, path);
     }
-    try summarizeAsm(d, "Blaze", row.blaze_exe, "4main17h");
-    try summarizeAsm(d, "Blood", row.blood_exe, "_main:");
+    try summarizeAsm(d, "Blaze", row.blaze_exe, "4main17h", true);
+    try summarizeAsm(d, "Blood", row.blood_exe, "_main:", false);
 }
 
 fn summarizeExplain(d: *Dev, path: S) !void {
@@ -320,7 +337,6 @@ fn summarizeExplain(d: *Dev, path: S) !void {
     const input = &reader.interface;
     var arena = std.heap.ArenaAllocator.init(d.a);
     defer arena.deinit();
-    var printed: usize = 0;
     while (true) {
         defer _ = arena.reset(.retain_capacity);
         var line: std.Io.Writer.Allocating = .init(arena.allocator());
@@ -331,7 +347,7 @@ fn summarizeExplain(d: *Dev, path: S) !void {
         input.toss(1);
         const text = line.written();
         const parsed = std.json.parseFromSliceLeaky(ExplainRow, arena.allocator(), text, .{ .ignore_unknown_fields = true }) catch continue;
-        if (std.mem.find(u8, parsed.function, "main") == null or std.mem.find(u8, parsed.function, "lang_start") != null or std.mem.find(u8, parsed.function, "guard") != null) continue;
+        if (std.mem.find(u8, parsed.function, "4main17h") == null or std.mem.find(u8, parsed.function, "lang_start") != null or std.mem.find(u8, parsed.function, "guard") != null) continue;
         var insts: usize = 0;
         var calls: usize = 0;
         var traps: usize = 0;
@@ -353,12 +369,62 @@ fn summarizeExplain(d: *Dev, path: S) !void {
         try d.say("  SSA {s}: blks={d} insts={d} phis={d} calls={d} traps={d} allocs={d} ld={d} st={d} div={d} vec={d}\n", .{
             parsed.function, parsed.after.len, insts, phis, calls, traps, allocs, loads, stores, divs, vecs,
         });
-        printed += 1;
-        if (printed >= 6) break;
+        var shown: usize = 0;
+        for (parsed.after, 0..) |blk, bi| {
+            if (shown >= 400) {
+                try d.say("    ... ({d} more blocks)\n", .{parsed.after.len - bi});
+                break;
+            }
+            try d.say("    bb{d}: (phis={d} insts={d})\n", .{ bi, blk.phis.len, blk.instructions.len });
+            for (blk.phis) |p| {
+                if (shown >= 400) break;
+                try d.say("      phi ", .{});
+                try printJsonCompact(d, p);
+                try d.say("\n", .{});
+                shown += 1;
+            }
+            for (blk.instructions) |inst| {
+                if (shown >= 400) break;
+                try d.say("      ", .{});
+                try printJsonCompact(d, inst);
+                try d.say("\n", .{});
+                shown += 1;
+            }
+        }
+        break;
     }
 }
 
-fn summarizeAsm(d: *Dev, side: S, exe: S, needle: S) !void {
+fn printJsonCompact(d: *Dev, v: V) !void {
+    switch (v) {
+        .null => try d.say("null", .{}),
+        .bool => |b| try d.say("{s}", .{if (b) "true" else "false"}),
+        .integer => |n| try d.say("{d}", .{n}),
+        .float => |fl| try d.say("{d}", .{fl}),
+        .string, .number_string => |s| try d.say("{s}", .{s}),
+        .array => |arr| {
+            try d.say("[", .{});
+            for (arr.items, 0..) |item, i| {
+                if (i != 0) try d.say(" ", .{});
+                try printJsonCompact(d, item);
+            }
+            try d.say("]", .{});
+        },
+        .object => |obj| {
+            try d.say("{{", .{});
+            var it = obj.iterator();
+            var i: usize = 0;
+            while (it.next()) |e| : (i += 1) {
+                if (i != 0) try d.say(" ", .{});
+                try d.say("{s}=", .{e.key_ptr.*});
+                try printJsonCompact(d, e.value_ptr.*);
+            }
+            try d.say("}}", .{});
+        },
+    }
+}
+
+fn summarizeAsm(d: *Dev, side: S, exe: S, needle: S, dump_details: bool) !void {
     const out = d.text(.{ .argv = &.{ "/usr/bin/otool", "-tvV", exe } }) catch return;
     var lines = r.lines(out);
     var in_fn = false;
@@ -370,6 +436,8 @@ fn summarizeAsm(d: *Dev, side: S, exe: S, needle: S) !void {
     var spills: usize = 0;
     var neon: usize = 0;
     var branches: usize = 0;
+    var fn_lines: std.ArrayList(S) = .empty;
+    var call_lines: std.ArrayList(S) = .empty;
     while (lines.next()) |line| {
         if (std.mem.endsWith(u8, line, ":")) {
             if (in_fn) break;
@@ -382,7 +450,11 @@ fn summarizeAsm(d: *Dev, side: S, exe: S, needle: S) !void {
         if (!in_fn) continue;
         if (line.len < 18) continue;
         total += 1;
-        if (std.mem.find(u8, line, "\tbl\t") != null) calls += 1;
+        if (dump_details) try fn_lines.append(d.a, line);
+        if (std.mem.find(u8, line, "\tbl\t") != null) {
+            calls += 1;
+            if (dump_details) try call_lines.append(d.a, line);
+        }
         if (std.mem.find(u8, line, "\tbrk\t") != null) traps += 1;
         if (std.mem.find(u8, line, "\tudiv\t") != null or std.mem.find(u8, line, "\tsdiv\t") != null) divs += 1;
         if (std.mem.find(u8, line, "[sp") != null) spills += 1;
@@ -392,4 +464,10 @@ fn summarizeAsm(d: *Dev, side: S, exe: S, needle: S) !void {
     try d.say("  ASM {s} ({s}): ops={d} br={d} bl={d} brk={d} div={d} sp={d} neon={d}\n", .{
         side, fn_name, total, branches, calls, traps, divs, spills, neon,
     });
+    if (dump_details) {
+        for (call_lines.items) |cl| try d.say("    CALL {s}\n", .{cl});
+        const limit = @min(fn_lines.items.len, 90);
+        for (fn_lines.items[0..limit]) |l| try d.say("    {s}\n", .{l});
+        if (fn_lines.items.len > limit) try d.say("    ... ({d} more asm ops)\n", .{fn_lines.items.len - limit});
+    }
 }

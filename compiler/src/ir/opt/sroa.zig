@@ -96,11 +96,67 @@ pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace
     return try runSwarPacks(a, f, scratch) or forwarded;
 }
 
+/// Narrows loads from tracked local stack slots whose sole use is a low-bit mask
+/// (`load64(slot, off) & 0xff -> load8(slot, off)`), enabling per-field mem2reg
+/// when adjacent bytes hold distinct enum fields or unwritten padding.
+fn narrowMaskedLoads(f: *Function, tracked: Bits, scratch: Allocator) !bool {
+    const n = f.insts.len;
+    const ops = f.insts.items(.op);
+    const tys = f.insts.items(.ty);
+    const lhss = f.insts.items(.lhs);
+    const rhss = f.insts.items(.rhs);
+
+    var any_wide = false;
+    for (ops, lhss) |op, ptr| {
+        if ((op == .load64 or op == .load32 or op == .load16) and ptr < n and tracked.get(ptr) and ops[ptr] == .stack_alloc) {
+            any_wide = true;
+            break;
+        }
+    }
+    if (!any_wide) return false;
+
+    const uses = try scratch.alloc(u32, n);
+    defer scratch.free(uses);
+    @memset(uses, 0);
+    for (0..n) |i| {
+        var inputs = f.operands(i);
+        while (inputs.next()) |u| {
+            if (u.value < n) uses[u.value] +|= 1;
+        }
+    }
+
+    var changed = false;
+    for (0..n) |i| {
+        if (ops[i] != .bit_and or tys[i] != .u64) continue;
+        const l = lhss[i];
+        const r = rhss[i];
+        if (l >= n or r >= n or ops[r] != .const_u64 or uses[l] != 1) continue;
+        const lop = ops[l];
+        const w = accessWidth(lop);
+        if (w <= 1 or isStore(lop)) continue;
+        const ptr = lhss[l];
+        if (ptr >= n or !tracked.get(ptr) or ops[ptr] != .stack_alloc) continue;
+        const mask = f.constValueAt(r);
+        const new_op: ssa.Op = if (mask <= 0xff)
+            .load8
+        else if (mask <= 0xffff and w > 2)
+            .load16
+        else if (mask <= 0xffffffff and w > 4)
+            .load32
+        else
+            continue;
+        ops[l] = new_op;
+        changed = true;
+    }
+    return changed;
+}
+
 fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
     if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
-    const promoted = try @import("mem2reg.zig").run(a, f, tracked, scratch);
+    const narrowed = try narrowMaskedLoads(f, tracked, scratch);
+    const promoted = try @import("mem2reg.zig").run(a, f, tracked, scratch) or narrowed;
     if (trace) |t| try t.record(f, "mem2reg");
     if (promoted) {
         const fresh = try directSlots(scratch, f);
@@ -154,8 +210,15 @@ fn forwardLoad(f: *Function, plan: *Plan, src: []ByteSource, bytes: Bits, i: Id,
     const width = accessWidth(inst.op);
     const off = inst.rhs;
     if (inst.ty != .u64) return false;
+    var any_written = false;
     for (latest[0..width]) |writer| {
+        if (writer == Memory.UNWRITTEN) continue;
         if (writer == NONE or f.insts.items(.ty)[f.insts.items(.rhs)[writer]] != .u64) return false;
+        any_written = true;
+    }
+    if (!any_written) {
+        _ = try plan.emit(Inst.makeConst(.u64, 0));
+        return true;
     }
     if (width == 8 and allBytes(ops, latest)) {
         var vals: [8]Id = undefined;
@@ -169,8 +232,7 @@ fn forwardLoad(f: *Function, plan: *Plan, src: []ByteSource, bytes: Bits, i: Id,
                 packed_value = if (lane == 0) part else try plan.binary(.bit_or, packed_value, part);
             }
         }
-    } else {
-        if (!std.mem.allEqual(Id, latest[0..width], latest[0])) return false;
+    } else if (std.mem.allEqual(Id, latest[0..width], latest[0])) {
         const store = f.insts.get(latest[0]);
         const shift = (off - store.aux) * 8;
         if (width == 1 and store.op == .store64) {
@@ -183,12 +245,42 @@ fn forwardLoad(f: *Function, plan: *Plan, src: []ByteSource, bytes: Bits, i: Id,
         } else {
             _ = try plan.immediate(.bit_and, value, if (width == 1) 255 else if (width == 2) 65535 else 0xffffffff);
         }
+    } else {
+        // General multi-run byte-precise packer: stitch contiguous runs of narrow stores
+        // (and 0-filled unwritten padding runs on local stack_allocs) into one register value.
+        var packed_val: Id = NONE;
+        var lane: usize = 0;
+        while (lane < width) {
+            const w = latest[lane];
+            if (w == Memory.UNWRITTEN) {
+                lane += 1;
+                continue;
+            }
+            var end = lane + 1;
+            while (end < width and latest[end] == w) : (end += 1) {}
+            const store = f.insts.get(w);
+            const span = end - lane;
+            const src_off = (off + @as(u32, @intCast(lane))) - store.aux;
+            var part = if (src_off == 0) store.rhs else try plan.immediate(.lsr, store.rhs, src_off * 8);
+            const need_mask = span < 8 and !(end == 8) and !(span == 1 and bytes.get(part));
+            if (need_mask) {
+                const mask: u64 = (@as(u64, 1) << @intCast(span * 8)) - 1;
+                part = try plan.immediate(.bit_and, part, mask);
+            }
+            if (lane != 0) part = try plan.immediate(.shl, part, @intCast(lane * 8));
+            packed_val = if (packed_val == NONE) part else try plan.binary(.bit_or, packed_val, part);
+            lane = end;
+        }
+        if (packed_val == NONE) return false;
+        if (packed_val < f.insts.len) {
+            _ = try plan.emit(.{ .op = .copy, .ty = inst.ty, .lhs = packed_val });
+        }
     }
     return true;
 }
 
 fn allBytes(ops: []const ssa.Op, writers: [8]Id) bool {
-    for (writers) |w| if (w == NONE or ops[w] != .store8) return false;
+    for (writers) |w| if (w == NONE or w == Memory.UNWRITTEN or ops[w] != .store8) return false;
     return true;
 }
 
@@ -439,4 +531,28 @@ test "only unobserved heap addresses become stack slots" {
         try std.testing.expectEqual(observe, std.mem.findScalar(ssa.Op, ops, .call) != null);
         try std.testing.expectEqual(!observe, std.mem.findScalar(ssa.Op, ops, .stack_alloc) != null);
     }
+}
+
+test "sroa narrows masked wide load from stack slot and promotes partial stores" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "narrow_mask", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const tag = try b.param(0);
+    const val = try b.param(1);
+    const slot = try b.stackAlloc(16, 8);
+    try b.store8(slot, tag, 0);
+    try b.store64(slot, val, 8);
+    const wide = try b.load64(slot, 0);
+    const low = try b.bitAnd(wide, try b.constU64(0xff));
+    try b.ret(try b.add(low, try b.load64(slot, 8)));
+    var f = try b.finish();
+    defer f.deinit(a);
+    _ = try @import("driver.zig").optimizeFunc(a, &f);
+    try @import("validate.zig").validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    try t.expect(std.mem.findScalar(ssa.Op, ops, .stack_alloc) == null);
+    try t.expect(std.mem.findScalar(ssa.Op, ops, .load64) == null);
+    try t.expect(std.mem.findScalar(ssa.Op, ops, .load8) == null);
 }

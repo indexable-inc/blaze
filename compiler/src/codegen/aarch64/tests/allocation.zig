@@ -469,3 +469,102 @@ test "native regalloc evicts hoisted loop constants back to remat under pressure
     var image = try compileModule(a, &module, .native, .native());
     defer image.deinit(a);
 }
+
+test "native regalloc keeps multi-word constants hoisted over 1-word constants and coalesces single-block backedges" {
+    const t = std.testing;
+    const a = t.allocator;
+    // 1. Multi-word constant materialization cost wins register eviction over 1-word constant.
+    {
+        var module: Module = .{};
+        defer module.deinit(a);
+        const params: [21]ssa.IrType = @splat(.u64);
+        var b = try ssa.SsaBuilder.init(a, "const_cost", &params, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        var vals: [21]ssa.ValueId = undefined;
+        for (&vals, 0..) |*v, idx| v.* = try b.param(@intCast(idx));
+        const cheap = try b.constU64(60);
+        const cheap2 = try b.constU64(100);
+        const magic = try b.constU64(0x44b8_2fa0_9b5a_52cc);
+        try b.writeVar(0, entry, vals[0]);
+        try b.writeVar(1, entry, vals[1]);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const cnt = try b.readVar(0, head);
+        var acc = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, cnt, vals[2]), body, exit);
+        b.switchToBlock(body);
+        for (vals[3..]) |v| acc = try b.add(acc, v);
+        acc = try b.mul(acc, cheap);
+        acc = try b.mul(acc, cheap2);
+        acc = try b.umulh(acc, magic);
+        try b.writeVar(0, body, try b.add(cnt, try b.constU64(1)));
+        try b.writeVar(1, body, acc);
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.sealBlock(head);
+        try b.ret(try b.readVar(1, exit));
+        _ = try module.addFunction(a, try b.finish());
+        const f = &module.functions.items[0];
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const alloc = try regalloc.allocate(arena.allocator(), f, .native, &.{});
+        try t.expectEqual(.reg, alloc.locs[magic].tag);
+        try t.expect(alloc.locs[cheap].tag == .remat or alloc.locs[cheap2].tag == .remat);
+        var image = try compileModule(a, &module, .native, .native());
+        defer image.deinit(a);
+    }
+    // 2. Single-block backedge phi coalescing keeps acc update in the phi's register even when read at exit.
+    {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "backedge_coalesce", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const n = try b.param(0);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const next_acc = try b.add(acc, i);
+        const next_i = try b.add(i, try b.constU64(1));
+        try b.writeVar(1, body, next_acc);
+        try b.writeVar(0, body, next_i);
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.sealBlock(head);
+        try b.ret(try b.readVar(1, exit));
+        _ = try module.addFunction(a, try b.finish());
+        const f = &module.functions.items[0];
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const alloc = try regalloc.allocate(arena.allocator(), f, .native, &.{});
+        const hblk = f.blocks.items[1];
+        var pid = hblk.inst_start + 1;
+        var checked: usize = 0;
+        while (pid < hblk.inst_end and f.insts.items(.op)[pid] == .phi) : (pid += 1) {
+            for (f.phiArgsOf(pid)) |inc| {
+                if (inc.block == 2) {
+                    try t.expectEqual(.reg, alloc.locs[pid].tag);
+                    try t.expectEqual(alloc.locs[pid], alloc.locs[inc.value]);
+                    checked += 1;
+                }
+            }
+        }
+        try t.expectEqual(@as(usize, 2), checked);
+        var image = try compileModule(a, &module, .native, .native());
+        defer image.deinit(a);
+    }
+}
