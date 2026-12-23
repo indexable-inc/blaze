@@ -18,4 +18,42 @@ asked for, and let a program state facts that no analysis finds. The first four 
 
 A fact is one of three: proven, checked when it runs, or not used. An unproven claim never changes the code.
 
+## What survives to machine code
+
+Read down each column. A dash keeps the fact on surviving definitions without using it.
+Call proofs belong to a batch. The next batch infers them again from the new bodies.
+
+| Stage or pass | Exclusive | Frozen bytes | Pure | Cannot panic | Non-null and aligned |
+|---|---|---|---|---|---|
+| Rust body → ABI words | restricted loans | primitive or Freeze | unknown | unknown | reference data word |
+| effects, driver | promotion candidate | — | infer | infer safe to skip | — |
+| inliner | scope per call | scope per call | rederive | drop leaf pads on no unwind | scoped copy |
+| memory_ssa, dse | separate writes | — | skip call | require safe return | — |
+| sroa, mem2reg | promote direct inputs | — | — | — | — |
+| pass, scalar, gvn | — | — | share | require safe return | fold null and mask |
+| licm | hoist loads | hoist loads | hoist calls | require safe return | — |
+| autovec | prove independence | — | — | — | — |
+| fusion, reductions | copy inputs | copy inputs | — | — | copy inputs |
+| dce_layout | — | — | delete | require safe return | — |
+| specialize | drop on constant | drop on constant | rederive | rederive | drop on constant |
+| validate, poly_dedup, cache, pack | check or key | check or key | batch key | batch key | check or key |
+| cfg, dom, call_graph, devirt, profile, prune, remap, rewrite | — | — | — | — | — |
+| bit_count, const_fold, fast_math, loop_egraph, loop_tree, periodic, rules, scev, store_forward, terminal_slot | — | — | — | — | — |
+| Native emission | vector accesses | preheader load | one call | fewer calls | constant |
+
+The borrow checker excludes competing accesses during a mutable loan. Lowering certifies
+only simple scalar, array and slice signatures without opaque uses. Inlined copies compare
+only within one call. The vectorizer consumes this proof before rebuilding the scalar tail.
+An unknown pair means `overlap`. A raw alias used to violate exclusivity is invalid.
+
+A shared loan forbids writes to Freeze bytes, including writes through unsafe pointers.
+Interior mutability loses this proof. Loop motion uses only mandatory reads inside the
+known prefix of an entry argument. Reference validity rules out null and misalignment
+even for empty slices. It gives no permission to read them. Raw pointers get neither fact.
+
+A direct, closed SSA body supplies the effect proof. An `indirect` call or `opaque`
+operation such as assembly stops it. No unwind alone still allows division traps and
+infinite loops. Sharing, moving and skipping calls here also require a terminating body
+without traps or memory effects. A remaining bounds `check` keeps its failure path.
+
 What stopped the optimizer is a row with a [fix](/compiler/design/fixes.md#speed-is-a-fix-too).
