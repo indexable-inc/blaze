@@ -328,39 +328,52 @@ const Pattern = struct {
     }
     // After the highest one is smeared through the word, the complement
     // has exactly the leading zeros set. Every stage must use its own input twice.
-    fn leading(p: Pattern, inverse: u32) ?u32 {
-        var v = p.with(inverse, .bit_xor, std.math.maxInt(u64)) orelse return null;
-        for ([_]u64{ 32, 16, 8, 4, 2, 1 }) |shift| {
+    fn leading(p: Pattern, comptime Word: type, inverse: u32) ?u32 {
+        const ones = std.math.maxInt(Word);
+        var v = p.with(inverse, .bit_xor, ones) orelse return null;
+        var shift: u64 = @bitSizeOf(Word) / 2;
+        while (shift != 0) : (shift >>= 1) {
             if (p.ops[v] != .bit_or) return null;
             const x = @min(p.l[v], p.r[v]);
             if (p.with(@max(p.l[v], p.r[v]), .lsr, shift) != x) return null;
             v = x;
         }
-        return v;
+        // Without the input mask, upper bits can enter the low word during smearing.
+        return if (Word == u32) p.with(v, .bit_and, ones) else v;
     }
-    fn count(p: Pattern, i: u32) ?Unary {
-        const product = p.with(i, .lsr, 56) orelse return null;
-        const bytes = p.with(product, .mul, 0x0101010101010101) orelse return null;
-        const sum = p.with(bytes, .bit_and, 0x0f0f0f0f0f0f0f0f) orelse return null;
+    fn narrow(p: Pattern, comptime Word: type, v: u32) ?u32 {
+        return if (Word == u32) p.with(v, .bit_and, std.math.maxInt(Word)) else v;
+    }
+    fn count(p: Pattern, i: u32, comptime Word: type) ?Unary {
+        const ones = std.math.maxInt(Word);
+        // The multiply accumulates byte totals modulo the word width. Without
+        // truncation, shifting the full product would leave extra high bits.
+        const product = p.narrow(Word, p.with(i, .lsr, @bitSizeOf(Word) - 8) orelse return null) orelse return null;
+        const bytes = p.with(product, .mul, 0x0101010101010101 & ones) orelse return null;
+        const sum = p.narrow(Word, p.with(bytes, .bit_and, 0x0f0f0f0f0f0f0f0f & ones) orelse return null) orelse return null;
         if (p.ops[sum] != .add) return null;
-        const pairs = @min(p.l[sum], p.r[sum]);
-        if (p.with(@max(p.l[sum], p.r[sum]), .lsr, 4) != pairs or p.ops[pairs] != .add) return null;
-        const a = p.with(p.l[pairs], .bit_and, 0x3333333333333333) orelse return null;
-        const b = p.with(p.r[pairs], .bit_and, 0x3333333333333333) orelse return null;
-        const sub = @min(a, b);
-        if (p.with(@max(a, b), .lsr, 2) != sub or p.ops[sub] != .sub) return null;
+        const groups = @min(p.l[sum], p.r[sum]);
+        if (p.with(@max(p.l[sum], p.r[sum]), .lsr, 4) != groups) return null;
+        const pairs = p.narrow(Word, groups) orelse return null;
+        if (p.ops[pairs] != .add) return null;
+        const a = p.with(p.l[pairs], .bit_and, 0x3333333333333333 & ones) orelse return null;
+        const b = p.with(p.r[pairs], .bit_and, 0x3333333333333333 & ones) orelse return null;
+        const dif = @min(a, b);
+        if (p.with(@max(a, b), .lsr, 2) != dif) return null;
+        const sub = p.narrow(Word, dif) orelse return null;
+        if (p.ops[sub] != .sub) return null;
         const x = p.l[sub];
-        const half_bits = p.with(p.r[sub], .bit_and, 0x5555555555555555) orelse return null;
+        const half_bits = p.with(p.r[sub], .bit_and, 0x5555555555555555 & ones) orelse return null;
         if (p.with(half_bits, .lsr, 1) != x) return null;
-        if (p.leading(x)) |source| return .{ .kind = .clz, .src = source };
+        if (p.leading(Word, x)) |source| return .{ .kind = if (Word == u32) .clz32 else .clz, .src = source };
         if (p.ops[x] == .bit_and) {
-            for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, dec| {
-                const ones = std.math.maxInt(u64);
+            for ([_]u32{ p.l[x], p.r[x] }, [_]u32{ p.r[x], p.l[x] }) |inv, diff| {
                 const v = p.with(inv, .bit_xor, ones) orelse continue;
-                if (p.with(dec, .sub, 1) == v or p.with(dec, .add, ones) == v) return .{ .kind = .ctz, .src = p.with(v, .bit_and, ones) orelse v };
+                const dec = p.narrow(Word, diff) orelse continue;
+                if (p.with(dec, .sub, 1) == v or p.with(dec, .add, ones) == v) return .{ .kind = if (Word == u32) .ctz32 else .ctz, .src = p.with(v, .bit_and, ones) orelse v };
             }
         }
-        return .{ .kind = .cnt, .src = p.with(x, .bit_and, std.math.maxInt(u64)) orelse x };
+        return .{ .kind = if (Word == u32) .cnt32 else .cnt, .src = p.with(x, .bit_and, ones) orelse x };
     }
     fn absolute(p: Pattern, i: u32) ?Unary {
         const cmp = p.l[i];
@@ -382,11 +395,11 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
     for (p.ops, 0..) |op, idx| {
         const i: u32 = @intCast(idx);
         const match = switch (op) {
-            .lsr => p.count(i),
+            .lsr => p.count(i, u64) orelse p.count(i, u32),
             .select => if (cssc) p.absolute(i) else null,
             else => null,
         } orelse continue;
-        if (!cssc and match.kind != .clz) continue;
+        if (!cssc and match.kind != .clz and match.kind != .clz32) continue;
         if (kinds.len == 0) {
             kinds = try scratch.alloc(emit.Scalar, f.insts.len);
             @memset(kinds, .ordinary);

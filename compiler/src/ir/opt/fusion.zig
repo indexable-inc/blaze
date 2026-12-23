@@ -2,6 +2,7 @@
 //! have been proved redundant. Match the whole CFG before emitting anything.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
+const byte_map = @import("../ssa/byte_map.zig");
 const scev = @import("scev.zig");
 const F = ssa.Function;
 
@@ -64,12 +65,8 @@ pub fn run(a: std.mem.Allocator, f: *F) !bool {
     if (seen != 127) return false;
 
     var ids: [96]u32 = @splat(ssa.NONE);
-    var b = try ssa.SsaBuilder.define(a, f.name, f.signature());
+    var b = try byte_map.start(a, f);
     defer b.deinit();
-    b.attrs = f.attrs;
-    const pre = try b.createBlock();
-    b.switchToBlock(pre);
-    try b.sealBlock(pre);
     // Only hoist invariant literals and masks. Reject even dead calls or loads
     // between the maps, and any dependence on the first loop's final index.
     for ([_]ssa.BlockInfo{ blocks[0], bridge }) |block| {
@@ -87,29 +84,9 @@ pub fn run(a: std.mem.Allocator, f: *F) !bool {
         }
     }
     if (ids[x.base] == ssa.NONE or ids[x.bound] == ssa.NONE or ids[x.operand] == ssa.NONE or ids[y.operand] == ssa.NONE) return false;
-    const head = try b.createBlock();
-    const body = try b.createBlock();
-    const done = try b.createBlock();
-    const one = try b.constU64(1);
-    try b.writeVar(0, pre, try b.constU64(0));
-    try b.jump(head);
-    b.switchToBlock(head);
-    const i = try b.readVar(0, head);
-    try b.branch(try b.cmp(.cmp_ult, i, ids[x.bound]), body, done);
-    b.switchToBlock(body);
-    try b.sealBlock(body);
-    const addr = try b.gep(ids[x.base], i, 1);
-    var value = try b.load8(addr, 0);
-    for ([_]Map{ x, y }) |m| value = try b.binop(m.op, .u64, value, ids[m.operand]);
-    try b.store8(addr, value, 0);
-    try b.writeVar(0, body, try b.add(i, one));
-    try b.jump(head);
-    try b.sealBlock(head);
-    b.switchToBlock(done);
-    try b.sealBlock(done);
-    try b.ret(null);
-    const mask = f.param_noalias_mask;
-    f.* = try b.finish();
-    f.param_noalias_mask = mask;
+    f.* = try byte_map.finish(&b, f, ids[x.base], ids[x.bound], &.{
+        .{ .op = x.op, .operand = ids[x.operand] },
+        .{ .op = y.op, .operand = ids[y.operand] },
+    });
     return true;
 }

@@ -288,7 +288,7 @@ fn parameter(p: *P, attrs: t.List, flags: *t.FnFlags, kind: Signature, modes: bo
     }
     flags.variadic = p.eat(.dot_dot_dot);
     if (flags.variadic and mode == .keep) return p.fail("write `args: ...` without `move`");
-    const typ = if (flags.variadic) t.Index.none else try ty(p);
+    const typ = if (flags.variadic) t.Index.none else try callback(p, flags, mode, try ty(p));
     return p.add(at, .{ .param = .{ .attrs = attrs, .pat = pat, .ty = typ, .mode = if (flags.variadic) .rust else mode } });
 }
 
@@ -431,4 +431,35 @@ test "rust.ext_types union boundaries" {
             if (expected == .ty_union) try std.testing.expectEqual(3, result.tree.as(.ty_union, result.node).elems.len);
         } else try std.testing.expect(result.tree.faults().len != 0);
     }
+}
+
+pub fn effectRow(p: *P) E!t.Range {
+    const start = p.at();
+    if (p.tag() == .slash and p.tokens.editionAt(p.pos).isBlaze()) {
+        _ = p.bump();
+        _ = try p.expect(.l_brace);
+        while (p.tag() != .r_brace) {
+            _ = try p.name();
+            if (!p.eat(.comma)) break;
+        }
+        _ = try p.expect(.r_brace);
+    }
+    return .{ .start = start, .end = p.at() };
+}
+
+/// Only a whole parameter changes. A change parameter lends a writable pointer slot.
+fn callback(p: *P, flags: *t.FnFlags, mode: t.Mode, written: t.Index) E!t.Index {
+    if (mode == .rust or mode == .change or p.tree.tag(written) != .ty_fn) return written;
+    const f = p.tree.as(.ty_fn, written);
+    if (f.flags.is_unsafe or f.flags.is_extern or f.flags.variadic) return written;
+    const at = p.tree.token(written);
+    const effects = try effectRow(p);
+    if (f.flags.pure or effects.start != effects.end) flags.callback_limit = true;
+    const mark = p.mark();
+    for (p.tree.list(f.params)) |param| try p.push(p.tree.as(.param, param).ty);
+    const args = try p.add(at, .{ .paren_args = .{ .inputs = try p.finish(mark), .output = f.ret } });
+    const seg = try p.add(at, .{ .segment = .{ .args = args } });
+    const path = try p.add(at, .{ .path = .{ .global = .no, .qself = .none, .trait_len = 0, .segments = try p.tree.addList(p.a, &.{seg}) } });
+    const bound = try p.add(at, .{ .bound_trait = .{ .binder = f.binder, .flags = .{ .callback = true, .once = mode == .keep }, .path = path } });
+    return p.add(at, .{ .ty_impl = .{ .bounds = try p.tree.addList(p.a, &.{bound}), .callback = written, .effects = effects } });
 }

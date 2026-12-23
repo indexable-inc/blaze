@@ -53,7 +53,8 @@ pub const FnFlags = packed struct(u32) {
     /// `unsafe(ptr) fn`: the body is not one big unsafe block.
     names_hazard: bool = false,
     pure: bool = false,
-    _: u21 = 0,
+    callback_limit: bool = false,
+    _: u20 = 0,
 };
 pub const ItemFlags = packed struct(u32) {
     is_unsafe: bool = false,
@@ -71,7 +72,9 @@ pub const BoundFlags = packed struct(u32) {
     maybe_const: bool = false, // [const] Trait or ~const Trait
     is_async: bool = false,
     negative: bool = false, // !Trait
-    _: u27 = 0,
+    callback: bool = false,
+    once: bool = false,
+    _: u25 = 0,
 };
 pub const BindingFlags = packed struct(u32) { by_ref: bool = false, is_mut: bool = false, ref_mut: bool = false, _: u29 = 0 };
 pub const BlockKind = enum(u32) { plain, unsafe_, const_, async_, async_move, gen, gen_move, async_gen, async_gen_move, try_ };
@@ -192,7 +195,7 @@ pub const Node = union(enum(u8)) {
     ty_paren: struct { ty: Index },
     ty_never: struct {},
     ty_infer: struct {},
-    ty_impl: struct { bounds: List },
+    ty_impl: struct { bounds: List, callback: Index = .none, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) } },
     /// `dyn A + B`, or the bare 2015 form.
     ty_dyn: struct { bounds: List, bare: enum(u32) { no, yes } },
     /// Parameters are `param` nodes; a name, when written, is a binding pattern.

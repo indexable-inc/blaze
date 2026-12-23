@@ -106,7 +106,7 @@ fn resolvePackage(build: *commands.BuildOptions) error{ UnknownPackage, Conflict
 }
 
 const pkgs_usage = "blaze pkgs [NAME]";
-const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--caps PACKAGE=none|files,network,...] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH ... | --use-grants] [-- ARGS]";
+const run_usage = "blaze run [NAME | -p NAME | ./DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--caps-default LIST] [--caps PACKAGE=LIST] [--grant net|stdin|fs=ro:PATH|fs=rw:PATH ... | --use-grants] [-- ARGS]";
 
 fn pkgs(args: []const Bytes, stdout: *std.Io.Writer) !u8 {
     if (args.len > 1) return diagnose("usage: " ++ pkgs_usage, .{});
@@ -125,7 +125,7 @@ const help = protocol.help ++
     "blaze check [--fresh] [DIR | FILE.rs]\n" ++
     "blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\n" ++
     pkgs_usage ++ "\n" ++
-    run_usage ++ "\n" ++
+    run_usage ++ "\n  LIST = none or a comma-separated subset of files,network,clock,environment,process,random\n" ++
     repl_cmd.usage ++ "\n" ++
     eval_cmd.usage ++ "\n" ++
     sig_cmd.usage ++ "\n" ++
@@ -211,6 +211,10 @@ test "pkgs: legacy option arguments are not catalog names" {
     const a = arena.allocator();
     try t.expect(try runRoute(a, &.{ "-q", "-p", "scripts", "--bin", "task" }) == .legacy);
     try t.expect(try runRoute(a, &.{ "unknown", "-q" }) == .catalog);
+    for ([_][]const Bytes{ &.{"--caps-default"}, &.{ "--caps-default", "none", "--caps-default", "clock" }, &.{ "--caps-default", "all", "ripgrep" } }) |args| {
+        try t.expect(try runRoute(a, args) == .catalog);
+        try t.expect(try commands.RunOptions.parse(a, args) == null);
+    }
     try t.expect(try runRoute(a, &.{ "--grant", "net", "unknown", "--", "-q" }) == .catalog);
     try t.expect(try runRoute(a, &.{ "./unknown", "--", "-q" }) == .normal);
 }

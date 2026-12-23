@@ -52,7 +52,7 @@ pub const Cache = struct {
     sources: std.StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
 
-    pub fn prepare(c: *Cache, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Dep) !void {
+    pub fn prepare(c: *Cache, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Patch) !void {
         const allocator = c.online orelse return;
         var names: std.StringArrayHashMapUnmanaged(void) = .empty;
         next: for (requests) |r| {
@@ -226,7 +226,7 @@ pub fn missingSources(a: A, c: *Cache, dir: S, opts: Options) ![]const S {
 /// Reads the source when it is there and the index record otherwise.
 const Selection = struct {
     c: *Cache,
-    pub fn prepare(s: Selection, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Dep) !void {
+    pub fn prepare(s: Selection, a: A, deps: []const m.Dep, requests: []const m.Request, patches: []const m.Patch) !void {
         return s.c.prepare(a, deps, requests, patches);
     }
     pub fn records(s: Selection, name: S) ![]const index.Record {
@@ -246,7 +246,7 @@ const Selection = struct {
 // The oracle checks version membership only. Index records do not specify target paths.
 pub const Historical = struct {
     c: *Cache,
-    pub fn prepare(_: Historical, _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Dep) !void {}
+    pub fn prepare(_: Historical, _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Patch) !void {}
     pub fn records(h: Historical, name: S) ![]const index.Record {
         return h.c.records(name);
     }
@@ -366,4 +366,59 @@ test "rust.package a published crate ignores its author's paths" {
     const saved = try snapshot(scratch.allocator(), &c, units[2].package.dir, .own);
     _ = scratch.reset(.free_all);
     try t.expectEqualDeep(units, try saved.emit(scratch.allocator()));
+}
+
+test "rust.package Git patches apply only to active registry dependencies" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
+        \\[workspace]
+        \\members = ["independent", "dependent"]
+        \\[patch.crates-io]
+        \\fork = { package = "calloop", git = "https://example.invalid/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+        \\terminal = { path = "vendor" }
+    });
+    inline for (.{ "independent", "dependent", "vendor" }) |dir| {
+        try tmp.dir.createDirPath(io, dir ++ "/src");
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/src/lib.rs", .data = "" });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/Cargo.toml", .data =
+        \\[package]
+        \\name = "terminal"
+        \\version = "1.0.0"
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "independent/Cargo.toml", .data =
+        \\[package]
+        \\name = "independent"
+        \\version = "1.0.0"
+        \\[dependencies]
+        \\terminal = "1"
+        \\calloop = { version = "1", optional = true }
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dependent/Cargo.toml", .data =
+        \\[package]
+        \\name = "dependent"
+        \\version = "1.0.0"
+        \\[dependencies]
+        \\events = { package = "calloop", version = "1" }
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const independent = try tmp.dir.realPathFileAlloc(io, "independent", a);
+    const dependent = try tmp.dir.realPathFileAlloc(io, "dependent", a);
+    var c: Cache = .{ .a = a, .io = io, .until = null, .index_dir = root, .src_dir = "" };
+    const nodes = try select(a, &c, independent, .own);
+    try t.expectEqual(2, nodes.len);
+    for (nodes) |node| {
+        if (!node.root) try t.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, "vendor", a), node.pkg.dir);
+    }
+    var opts: Options = .own;
+    opts.features = &.{"calloop"};
+    try t.expectError(error.UnsupportedPatchSource, select(a, &c, independent, opts));
+    try t.expectError(error.UnsupportedPatchSource, select(a, &c, dependent, .own));
+    try t.expectError(error.UnsupportedPatchSource, select(a, &c, root, .own));
 }

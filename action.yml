@@ -11,8 +11,14 @@ inputs:
   cache:
     description: Keep blaze's store between runs on GitHub's own runners (`true` or `false`).
     default: "true"
+  cache-scope:
+    description: Optional name to isolate independent stores in this repository.
+    default: ""
 
 outputs:
+  cache-hit:
+    description: "true for an exact store hit, false for a prefix match, empty for a miss or disabled cache."
+    value: ${{ steps.store.outputs.cache-hit }}
   version:
     description: The version that was installed.
     value: ${{ steps.install.outputs.version }}
@@ -33,9 +39,14 @@ runs:
       id: install
       shell: bash
       env:
+        SCOPE: ${{ inputs.cache-scope }}
         ACTION: ${{ github.action_path }}
         BLAZE_VERSION: ${{ inputs.version }}
       run: |
+        case "$SCOPE" in
+          *[!a-zA-Z0-9_-]*) echo "::error::cache-scope accepts letters, digits, _ and - only"; exit 1 ;;
+        esac
+        echo "prefix=blaze${SCOPE:+-${#SCOPE}-$SCOPE}" >> "$GITHUB_OUTPUT"
         sh "$ACTION/site/install.sh" --minimal
         home=${BLAZE_HOME:-$HOME/.blaze}
         version=$("$home/bin/blaze" --version)
@@ -44,6 +55,7 @@ runs:
         echo "version=${version#blaze }" >> "$GITHUB_OUTPUT"
 
     - name: Keep the store
+      id: store
       if: inputs.cache == 'true' && runner.environment == 'github-hosted'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -53,7 +65,7 @@ runs:
           ${{ steps.install.outputs.home }}/corpus
           ${{ steps.install.outputs.home }}/library
           ${{ steps.install.outputs.home }}/zig
-        key: blaze-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
+        key: ${{ steps.install.outputs.prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
         restore-keys: |
-          blaze-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}-
-          blaze-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-
+          ${{ steps.install.outputs.prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}-
+          ${{ steps.install.outputs.prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-

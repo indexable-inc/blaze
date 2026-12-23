@@ -19,6 +19,7 @@ comptime {
     _ = @import("base/awk.zig");
     _ = @import("base/files.zig");
     _ = @import("base/glob.zig");
+    _ = @import("base/printf.zig");
     _ = @import("base/programs.zig");
     _ = @import("base/regex.zig");
     _ = @import("base/sed.zig");
@@ -94,6 +95,7 @@ comptime {
     _ = @import("ir/opt/autovec.zig");
     _ = @import("ir/opt/dse.zig");
     _ = @import("ir/opt/fast_math.zig");
+    _ = @import("ir/opt/remap.zig");
     _ = @import("ir/opt/rules.zig");
     _ = @import("ir/opt/scev.zig");
     _ = @import("ir/opt/tests.zig");
