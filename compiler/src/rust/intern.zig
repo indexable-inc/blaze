@@ -48,8 +48,17 @@ pub const Beside = struct {
 /// `single` belongs to one thread at a time and has no locks.
 pub const Sharing = enum { shared, single };
 
+/// What tells the length of an item. Its first word can: then an item has no other word, and none is empty.
+pub fn Length(comptime T: type) type {
+    return union(enum) {
+        stored,
+        /// 0 where the first word does not say it. The length is stored for these.
+        first: fn (T) callconv(.@"inline") u32,
+    };
+}
+
 /// `known[i]` always has id `i`, so callers can switch on constants. Ids have `id_bits` bits.
-pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const []const T, comptime sharing: Sharing) type {
+pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const []const T, comptime sharing: Sharing, comptime length: Length(T)) type {
     return struct {
         const Self = @This();
         /// `NoNumbers`: every id is taken.
@@ -148,7 +157,18 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
             if (id < known.len) return known[id];
             // Whoever handed over the id published the chunk and the item first.
             const words = self.placeOf(id);
-            return @as([*]const T, @ptrCast(words + 1))[0..words[0]];
+            return @as([*]const T, @ptrCast(words))[0 .. said(@ptrCast(words)) orelse (words - 1)[0]];
+        }
+
+        /// The length of `item` by its first word.
+        inline fn said(item: [*]const T) ?u32 {
+            return switch (length) {
+                .stored => null,
+                .first => |f| switch (f(item[0])) {
+                    0 => null,
+                    else => |n| n,
+                },
+            };
         }
 
         inline fn placeOf(self: *const Self, id: u32) [*]u32 {
@@ -169,8 +189,10 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
 
         fn append(self: *Self, s: *Shard, item: []const T) Error!u32 {
             const len = std.math.cast(u32, item.len) orelse return error.OutOfMemory;
-            const need = 1 + (std.math.divCeil(usize, item.len * @sizeOf(T), 4) catch unreachable);
-            const id = if (need > chunk_words)
+            const ahead: u32 = @intFromBool(length == .stored or said(item.ptr) == null);
+            // The id of an empty item is a place in its own chunk too.
+            const need = ahead + @max(1, std.math.divCeil(usize, item.len * @sizeOf(T), 4) catch unreachable);
+            const start = if (need > chunk_words)
                 // Longer than a chunk: neighbouring chunks in one piece, all its own.
                 try self.reserve(std.math.divCeil(usize, need, chunk_words) catch unreachable)
             else blk: {
@@ -182,11 +204,12 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
                 s.left -= @intCast(need);
                 break :blk s.next;
             };
-            // Only an empty item fits into the last word of all.
+            const id = start + ahead;
+            // The last word of all is an item of one word.
             if (id == empty) return error.NoNumbers;
             const words = self.placeOf(id);
-            words[0] = len;
-            @memcpy(@as([*]T, @ptrCast(words + 1))[0..item.len], item);
+            if (ahead != 0) (words - 1)[0] = len;
+            @memcpy(@as([*]T, @ptrCast(words))[0..item.len], item);
             return id;
         }
 
@@ -330,7 +353,7 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
 
 test "rust.intern ids are stable across growth and threads" {
     const t = std.testing;
-    const Words = Interner(u32, 25, &.{ &.{}, &.{ 7, 7 } }, .shared);
+    const Words = Interner(u32, 25, &.{ &.{}, &.{ 7, 7 } }, .shared, .stored);
     const words = try t.allocator.create(Words);
     defer t.allocator.destroy(words);
     try words.init(general);
@@ -357,7 +380,7 @@ test "rust.intern ids are stable across growth and threads" {
 test "rust.intern items of every length around a chunk survive later ones" {
     const t = std.testing;
     inline for (.{ Sharing.shared, Sharing.single }) |sharing| {
-        const Bytes = Interner(u8, 29, &.{""}, sharing);
+        const Bytes = Interner(u8, 29, &.{""}, sharing, .stored);
         const bytes = try t.allocator.create(Bytes);
         defer t.allocator.destroy(bytes);
         try bytes.init(t.allocator);

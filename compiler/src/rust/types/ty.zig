@@ -184,7 +184,7 @@ pub fn isRegion(tag: Tag) bool {
     };
 }
 
-/// The first word of a term is its flags with the tag in the low byte.
+/// The first word of a term is its flags, with the tag in the low 6 bits and a `Count` after it.
 pub const Flags = packed struct(u32) {
     _: u8 = 0,
     has_infer: bool = false,
@@ -290,14 +290,40 @@ pub inline fn named(word: u32) Term {
     return @fromBackingInt(word & id_bits);
 }
 
+/// How many items a list has, where that is 1 to 3. Else 0.
+const Count = u2;
+const tag_bits = 6;
+
 fn head(tag: Tag, flags: Flags) u32 {
     return @as(u32, @bitCast(flags)) | @backingInt(tag);
 }
+fn headOfList(flags: Flags, len: usize) u32 {
+    const count: Count = if (len <= std.math.maxInt(Count)) @intCast(len) else 0;
+    return head(.list, flags) | @as(u32, count) << tag_bits;
+}
 pub inline fn tagOf(first: u32) Tag {
-    return @fromBackingInt(@intCast(first & 0xff));
+    return @fromBackingInt(@intCast(first & (1 << tag_bits) - 1));
+}
+/// How many words a term has, itself too. 0 for a list whose head does not say it.
+const lengths: [1 << tag_bits]u8 = blk: {
+    var out: [1 << tag_bits]u8 = @splat(0);
+    for (std.meta.fieldNames(Kind), 0..) |name, i| {
+        const P = @FieldType(Kind, name);
+        out[i] = 1 + switch (@typeInfo(P)) {
+            .@"struct" => |s| s.field_names.len,
+            .void => 0,
+            else => 1,
+        };
+    }
+    out[@backingInt(Tag.list)] = 0;
+    break :blk out;
+};
+inline fn lengthOf(first: u32) u32 {
+    const count: Count = @truncate(first >> tag_bits);
+    return if (count != 0) @as(u32, count) + 1 else lengths[first & (1 << tag_bits) - 1];
 }
 
-pub const Shared = Interner(u32, layer_shift, known, .shared);
+pub const Shared = Interner(u32, layer_shift, known, .shared, .{ .first = lengthOf });
 
 pub const Global = struct {
     /// Points into this value. Whoever maps an image calls `mount`.
@@ -381,7 +407,7 @@ fn refusal(err: Shared.Error) Error {
         error.NoNumbers => error.GapTermSpace,
     };
 }
-const Words = Interner(u32, layer_shift, &.{}, .single);
+const Words = Interner(u32, layer_shift, &.{}, .single, .{ .first = lengthOf });
 
 /// The view a pass holds. Copy it freely; it is two pointers.
 pub const Types = struct {
@@ -471,13 +497,13 @@ pub const Types = struct {
         }
         var buf: [33]u32 = undefined;
         if (args.len < buf.len) {
-            buf[0] = head(.list, f);
+            buf[0] = headOfList(f, args.len);
             @memcpy(buf[1..][0..args.len], @as([]const u32, @ptrCast(args)));
             return self.store(f, layer, buf[0 .. args.len + 1]);
         }
         const long = try self.allocator().alloc(u32, args.len + 1);
         defer self.allocator().free(long);
-        long[0] = head(.list, f);
+        long[0] = headOfList(f, args.len);
         @memcpy(long[1..], @as([]const u32, @ptrCast(args)));
         return self.store(f, layer, long);
     }

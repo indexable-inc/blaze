@@ -129,7 +129,7 @@ pub fn keyword(tag: Tag) Symbol {
 }
 
 pub const Symbols = struct {
-    table: @import("intern.zig").Interner(u8, 29, &words, .shared),
+    table: @import("intern.zig").Interner(u8, 29, &words, .shared, .stored),
 
     pub fn init(self: *Symbols, a: A) A.Error!void {
         try self.table.init(a);
