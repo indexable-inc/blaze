@@ -99,14 +99,14 @@ fn grid_quotient(n: u128, exp: i32, negative: bool, divisor: f64) -> i64 {
 }
 
 /// Divide by an integral unit with a single round to nearest, ties to even.
-#[blaze::pure]
+#[blaze::limit(block, io, suspend, positions, state)]
 pub(super) fn from_grid(count: i64, unit: i64) -> f64 {
     let value = ratio(count.unsigned_abs(), unit.unsigned_abs());
     if (count < 0) != (unit < 0) { -value } else { value }
 }
 
 /// Round the ratio once, even when casting either operand would lose low bits.
-#[blaze::pure]
+#[blaze::limit(block, io, suspend, positions, state)]
 pub(crate) fn ratio(magnitude: u64, divisor: u64) -> f64 {
     if magnitude == 0 || divisor == 0 || (magnitude <= 1u64 << 53 && divisor <= 1u64 << 53) {
         // Each half converts exactly. The sum is exact through 2^53, and

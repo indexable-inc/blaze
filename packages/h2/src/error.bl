@@ -6,7 +6,7 @@
 //! connection error is any error that prevents further processing of the frame layer or corrupts
 //! any connection state" (a GOAWAY, here [`H2Error::Connection`]). Section 7 lists the codes.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::fmt;
 

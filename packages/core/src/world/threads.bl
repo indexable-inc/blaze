@@ -72,7 +72,7 @@
 //! (`std::panic::resume_unwind`, caught at the thread's top): its closure's destructors run,
 //! and an atomic operation in one of them is std's alone, not a step.
 //!
-//! This module starts threads, so it is not `#![blaze::sans_io]`. It is a world all the same:
+//! This module starts threads, so it is not `#![blaze::limit(io)]`. It is a world all the same:
 //! the Rust body of [`two`] is how a theorem's function runs where it is stated, and what a
 //! proof reads of it is its model, `Blaze.Threads.two`, which a translated core's function
 //! calls in place of this body. Outside blaze-core's own test build, [`crate::atomic`]'s types

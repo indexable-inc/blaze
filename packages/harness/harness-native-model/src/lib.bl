@@ -29,7 +29,6 @@
 //!
 //! Apple only, as harness-vt (its terminals) is: off Apple targets the crate is empty.
 #![cfg(target_vendor = "apple")]
-#![feature(allocator_api)]
 pub use harness_chat as chat;
 
 use core::cell::RefCell;

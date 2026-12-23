@@ -13,7 +13,7 @@
 //! dimension arrows, and paired with an ISO engineering title block reporting part name, units,
 //! bounding dimensions, exact volume, surface area, triangle count, and `VERIFIED` status.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 

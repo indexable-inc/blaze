@@ -9,7 +9,7 @@
 //!   shoulder, armscye, side, crotch, sleeve) starts within `5–18 mm` of its mate — eliminating
 //!   violent pre-weld stretching, collar explosions, and shoulder pinching by construction!
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, cos, sin};

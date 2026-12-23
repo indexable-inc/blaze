@@ -4,7 +4,7 @@
 //! continuum membrane and isometric dihedral bending solver reproduces realistic garment drape
 //! across heavy canvas, military twill, ribbed jersey, ballistic Cordura, and full-grain leather.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::MaterialRole;
 use blaze_cad_out::Material;

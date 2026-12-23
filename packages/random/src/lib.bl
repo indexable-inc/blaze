@@ -10,8 +10,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![feature(custom_inner_attributes, register_tool)]
-#![register_tool(blaze)]
 
 use core::num::NonZero;
 
@@ -27,41 +25,32 @@ pub struct Rng {
 }
 
 impl Rng {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(panic, alloc, block, io, suspend, positions, state)]
     fn new(seed: u64) -> Rng {
         Rng { draws: SplitMix64::new(seed) }
     }
 
     /// Another generator, seeded from this one's next number.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, io, suspend, positions, state)]
     pub fn fork(&mut self) -> Rng {
         Rng::new(self.draws.next_u64())
     }
 
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, io, suspend, positions, state)]
     pub fn next_u64(&mut self) -> u64 {
         self.draws.next_u64()
     }
 
     /// A number in `0..n`. An empty range cannot be asked for: `n` is not zero (it was once
     /// answered 0, a number not in the range, unsaid).
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::limit(alloc, block, io, suspend, positions, state)]
     pub fn below(&mut self, n: NonZero<u64>) -> u64 {
         self.draws.below(n.get())
     }
 
-    #[blaze::pure(trusted = "SplitMix64::fill writes little-endian u64 draws into out without blocking, suspending, or ambient state")]
-    #[blaze::noalloc(trusted = "SplitMix64::fill writes directly into out and never allocates")]
-    #[blaze::nonblocking(trusted = "SplitMix64::fill is in-memory PRNG arithmetic and never blocks")]
+    #[blaze::limit(block, io, suspend, positions, state, trusted = "SplitMix64::fill writes little-endian u64 draws into out without blocking, suspending, or ambient state")]
+    #[blaze::limit(alloc, trusted = "SplitMix64::fill writes directly into out and never allocates")]
+    #[blaze::limit(block, trusted = "SplitMix64::fill is in-memory PRNG arithmetic and never blocks")]
     pub fn fill(&mut self, out: &mut [u8]) {
         self.draws.fill(out);
     }

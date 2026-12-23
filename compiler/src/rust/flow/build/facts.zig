@@ -472,7 +472,7 @@ pub const Facts = struct {
                 try f.unsized.put(solver.table.a, v, {});
                 break :blk if (elem == .drop) .drop else .move;
             },
-            inline .pattern, .via => |p| try f.within(solver, v, p.ty, depth) orelse return null,
+            .pattern => |p| try f.within(solver, v, p.ty, depth) orelse return null,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;
                 var complete = true;

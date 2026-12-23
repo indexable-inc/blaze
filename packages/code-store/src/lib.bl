@@ -250,6 +250,15 @@ pub type Calls<'a>(
     pub edges: &'a [Edge],
 )
 
+impl Calls<'_> {
+    /// Include the changed definition and every known transitive caller once.
+    /// Supply old and new edges together when a change can remove calls.
+    pub fn recheck<'a>(self, id: Id, scratch: &'a mut [Id]) -> Result<&'a [Id], Error> {
+        let count = reach(&[Row { id, value: None }], self.edges, mut scratch)?;
+        Ok(&scratch[..count])
+    }
+}
+
 pub fn callers(branches: &[Calls<'_>], id: Id, move mut emit: impl FnMut(Digest, Id)) {
     for branch in branches {
         for edge in branch.edges {

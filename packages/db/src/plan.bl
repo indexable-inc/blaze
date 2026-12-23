@@ -11,7 +11,7 @@
 //! Also inspects `JOIN ... ON` predicates to select Hash Join (`JoinStrategy::HashJoin`) when an
 //! equi-join column pair is present, falling back to Nested-Loop Join for non-equi predicates.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::alloc::Allocator;
 

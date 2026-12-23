@@ -486,15 +486,6 @@ fn incomplete_signature_leaves_the_next_alias_intact() {
 }
 
 #[test]
-fn chained_pipe_match_uses_the_entire_pipeline_as_scrutinee() {
-    let tree = clean("fn f() { x |> f(1) |> g(2, _) |> match { 0 => a, _ => b } }");
-    assert!(has_run(&tree, &["MATCH_EXPR", "BIN_EXPR", "BIN_EXPR", "PATH_EXPR"]));
-    assert_eq!(tree.iter().filter(|it| *it == "PIPE_GT \"|>\"").count(), 3);
-    assert_eq!(tree.iter().filter(|it| *it == "UNDERSCORE_EXPR").count(), 1);
-    assert_eq!(tree.iter().filter(|it| *it == "MATCH_ARM").count(), 2);
-}
-
-#[test]
 fn postfix_match_after_await_and_try() {
     let tree = clean("async fn f() { x.await?.match { Some(v) => v, None => 0 } }");
     assert!(has_run(&tree, &["MATCH_EXPR", "TRY_EXPR", "AWAIT_EXPR", "PATH_EXPR"]));

@@ -49,7 +49,7 @@
 //! holds; a proof here of a commit by "write, barrier, rename" waits for the epoch on
 //! [`Named`] and the proofs under `lean/BlazeCore/World` redone over it.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use std::alloc::Global;
 

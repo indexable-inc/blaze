@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! A thread's and the process's own counters: what the meter reads (blaze-meter, D169).
 //!
 //! - [`getrusage`] with [`Who::Thread`] (`RUSAGE_THREAD`): this thread's user and system time
@@ -31,8 +32,6 @@ pub enum Who {
 
 /// `getrusage`: the times and faults of `who`. One system call, no lock; used by blaze-meter's
 /// `Meter::now` (a thread) and `Process::now` (the process).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn getrusage(who: Who) -> Result<Rusage, Errno> {
     let who = match who {
         Who::Process => 0,
@@ -84,6 +83,7 @@ pub struct PerfCounters {
     pub cycles: OwnedFd,
 }
 
+#[blaze::may(panic, alloc)]
 fn open_one(config: u64, group: Option<Fd>) -> Result<OwnedFd, Errno> {
     let mut attr = PerfAttr {
         kind: HARDWARE,
@@ -109,8 +109,6 @@ fn open_one(config: u64, group: Option<Fd>) -> Result<OwnedFd, Errno> {
 /// cycles, counting from now. Opened once a thread, by its first meter read.
 /// replaces libc::syscall(libc::SYS_perf_event_open) (only for this thread's user-mode instructions+cycles group; as blaze_sys::linux::perf_counters_open(); returns Result<PerfCounters, Errno>; a caller's own perf_event_attr, pid or sampling ring is not this call)
 /// replaces libc::SYS_perf_event_open
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn perf_counters_open() -> Result<PerfCounters, Errno> {
     let instructions = open_one(INSTRUCTIONS, None)?;
     let cycles = open_one(CYCLES, Some(instructions.fd()))?;
@@ -298,8 +296,6 @@ impl PerfOpenFlags {
 /// [`Errno::NoSys`] under a filter. The meter's own counters are [`perf_counters_open`].
 /// replaces libc::syscall(libc::SYS_perf_event_open) (the general form: as blaze_sys::linux::perf_event_open(&PerfEventAttr, pid, cpu, group: Option<Fd>, PerfOpenFlags); returns Result<OwnedFd, Errno>, the site's negative check becomes the Err)
 /// replaces libc::SYS_perf_event_open (the call; the number as data stays nr::PERF_EVENT_OPEN)
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn perf_event_open(
     attr: &PerfEventAttr,
     pid: i32,
@@ -326,8 +322,6 @@ pub fn perf_event_open(
 }
 
 /// One `read` of the group: (instructions, cycles) since [`perf_counters_open`].
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn perf_counters_read(leader: Fd) -> Result<(u64, u64), Errno> {
     // `PERF_FORMAT_GROUP` without other bits: `nr`, then each counter's value.
     let mut read = [0u64; 3];
@@ -348,6 +342,7 @@ mod perf_event_open_tests {
     /// A user-only task clock of this thread, the event a perf sampler opens: a descriptor,
     /// or one of the refusals a kernel or container gives, never another error.
     #[test]
+    #[blaze::may(panic, alloc)]
     fn a_task_clock_opens_or_is_refused() {
         let flags = PerfAttrFlags::EXCLUDE_KERNEL | PerfAttrFlags::EXCLUDE_HV | PerfAttrFlags::USE_CLOCKID;
         let attr = PerfEventAttr {

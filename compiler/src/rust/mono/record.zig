@@ -105,7 +105,16 @@ pub const Datum = struct {
 /// An operand that a program fills in: `aux` of a call or a function's address, else `lhs`.
 pub const Site = struct { at: u32, to: union(enum) { need: u32, datum: u32, symbol: S } };
 
+pub const Summary = struct {
+    callees: []const T,
+    local: Row,
+    trusted: Row,
+    previous: @import("effects/graph.zig").Previous,
+};
+pub const Summaries = IdMap(T, ?Summary);
+
 pub const Code = struct {
+    summary: ?Summary = null,
     needs: []const Need,
     function: ssa.Function,
     sites: []const Site,
@@ -257,6 +266,8 @@ pub const From = union(enum) { made: struct { lane: usize, ref: @import("../type
 
 /// Who keeps the instances of a program's own crates from one build to the next: `rust/kept.zig`.
 pub const Keeper = struct {
+    summaries: *Summaries,
+    allocator: A,
     of: *anyopaque,
     /// Lanes of the check and earlier programs precede this program's.
     first_lane: usize,

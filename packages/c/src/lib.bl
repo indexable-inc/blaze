@@ -30,9 +30,6 @@
 //! answers it.
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-#![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator)]
@@ -63,8 +60,8 @@ mod tests;
 
 #[cfg(test)]
 #[track_caller]
-pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
-    match result {
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(move result: Result<T, E>, msg: &str) -> T {
+    match move result {
         Ok(value) => value,
         Err(error) => panic!("{msg}: {error:?}"),
     }
@@ -72,8 +69,8 @@ pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -
 
 #[cfg(test)]
 #[track_caller]
-pub(crate) fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
-    match result {
+pub(crate) fn must_err<T: core::fmt::Debug, E>(move result: Result<T, E>, msg: &str) -> E {
+    match move result {
         Err(error) => error,
         Ok(value) => panic!("{msg}: unexpected success {value:?}"),
     }
@@ -81,8 +78,8 @@ pub(crate) fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) 
 
 #[cfg(test)]
 #[track_caller]
-pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
-    match value {
+pub(crate) fn must_some<T>(move value: Option<T>, msg: &str) -> T {
+    match move value {
         Some(value) => value,
         None => panic!("{msg}"),
     }
@@ -133,13 +130,13 @@ pub(crate) fn narrow(value: usize) -> Option<u32> {
 
 /// Keep scratch live across fallible steps and release it on every exit.
 fn scoped<'a, T: DropWith<Alloc<'a>>>(
-    #[blaze::consumes] value: T,
+    #[blaze::consumes] move value: T,
 ) -> LinearGuard<T, impl FnOnce(T)> using alloc: Alloc<'a> {
-    LinearGuard::new(value, move |value| value.drop_with(alloc))
+    LinearGuard::new(move value, move |value| value.drop_with(alloc))
 }
 
 /// Compact adjacent equal keys in a sorted column of copyable rows.
-fn dedup<T: Copy, K: Eq>(rows: &mut Vec<T>, key: impl Fn(T) -> K) {
+fn dedup<T: Copy, K: Eq>(rows: &mut Vec<T>, move key: impl Fn(T) -> K) {
     let mut last = None;
     rows.retain_mut(|row| {
         let current = key(*row);
@@ -151,31 +148,31 @@ fn dedup<T: Copy, K: Eq>(rows: &mut Vec<T>, key: impl Fn(T) -> K) {
 
 /// A declaration or read-list record. The format writer grows this buffer directly,
 /// so returning the completed record never copies its bytes.
-pub struct RecordBytes<'a> {
+pub type RecordBytes<'a>(
     bytes: Vec<u8>,
     alloc: Alloc<'a>,
-}
+)
 
 impl RecordBytes<'_> {
-    pub fn as_slice(&self) -> &[u8] {
+    pub fn as_slice(self) -> &[u8] {
         self.bytes.as_slice()
     }
 }
 
 impl Drop for RecordBytes<'_> {
     #[blaze::consumes]
-    fn drop(&mut self) {
+    fn drop(mut self) {
         with alloc = self.alloc { self.bytes.clear_and_free() }
     }
 }
 
 /// The writer's trait methods have no capability parameter.
-pub struct RecordIn<'a>(Alloc<'a>);
+pub type RecordIn<'a>(Alloc<'a>)
 
 impl<'a> WriterIn for RecordIn<'a> {
     type Buffer = RecordBytes<'a>;
 
-    fn buffer(self, capacity: usize) -> RecordBytes<'a> {
+    fn buffer(move self, capacity: usize) -> RecordBytes<'a> {
         let bytes = with alloc = self.0 { Vec::with_capacity(capacity) };
         RecordBytes { bytes, alloc: self.0 }
     }
@@ -184,27 +181,27 @@ impl<'a> WriterIn for RecordIn<'a> {
 impl<'a> WriteBuffer for RecordBytes<'a> {
     type In = RecordIn<'a>;
 
-    fn len(&self) -> usize {
+    fn len(self) -> usize {
         self.bytes.len()
     }
 
-    fn clear(&mut self) {
+    fn clear(mut self) {
         self.bytes.clear();
     }
 
-    fn reserve(&mut self, additional: usize) {
+    fn reserve(mut self, additional: usize) {
         with alloc = self.alloc { self.bytes.reserve(additional) }
     }
 
-    fn extend_from_slice(&mut self, bytes: &[u8]) {
+    fn extend_from_slice(mut self, bytes: &[u8]) {
         with alloc = self.alloc { self.bytes.extend_from_slice(bytes) }
     }
 
-    fn resize(&mut self, len: usize, fill: u8) {
+    fn resize(mut self, len: usize, fill: u8) {
         with alloc = self.alloc { self.bytes.resize(len, fill) }
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    fn as_mut_slice(mut self) -> &mut [u8] {
         self.bytes.as_mut_slice()
     }
 }

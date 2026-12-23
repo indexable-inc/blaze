@@ -282,7 +282,7 @@ pub fn Database(comptime Names: type) type {
             const Q = @This();
             const keeps_worker: Keeps = .{
                 // `Queue` in `mono/mod.zig` names those of `evaluator`.
-                .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent", "holding" },
+                .recorded = &.{ "memo", "checker", "evaluator", "effect_limits", "lent", "holding" },
                 .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_memory", "cycles", "reads", "trail", "heard", "why" },
             };
             comptime {
@@ -312,7 +312,7 @@ pub fn Database(comptime Names: type) type {
             cycles: u32 = 0,
             holding: @import("holding.zig").Holding = .{},
             /// Of modules, for `effects.zig`.
-            sans_io: IdMap(Def, bool) = .empty,
+            effect_limits: IdMap(Def, @import("../effect.zig").Row) = .empty,
             memo: ?*Memo = null,
             /// What the running questions read of the program's own crates, for a check that keeps it.
             reads: ?*Reads = null,
@@ -795,17 +795,6 @@ pub fn Database(comptime Names: type) type {
                 var it = q.db.index.blanketImpls(tr);
                 it.reads = q.reads;
                 it.from = q.traitViewer(home, tr);
-                return it;
-            }
-            pub fn witnesses(q: *Q, scope: Def, called: ids.Symbol) []const Def {
-                q.sought(.witness(scope, called));
-                return q.db.index.witnesses(scope, called);
-            }
-            pub fn witnessImpls(q: *Q, home: ?ids.Crate, scope: Def, called: ids.Symbol) idx.ImplIterator {
-                q.sought(.witness(scope, called));
-                var it = q.db.index.witnessImpls(scope, called);
-                it.reads = q.reads;
-                it.from = q.viewer(home);
                 return it;
             }
             pub fn failedInherent(q: *Q, sym: ids.Symbol) []const Def {

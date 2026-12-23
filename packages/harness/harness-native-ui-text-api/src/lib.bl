@@ -1,7 +1,5 @@
 //! What a leaf primitive shows: words, a glyph, a picture. The host's typesetter measures and shapes them.
 #![no_std]
-#![feature(register_tool)]
-#![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
 use blaze_own::{Alloc, cap::String as CapString};

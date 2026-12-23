@@ -1,3 +1,4 @@
+#![blaze::limit(panic, alloc)]
 //! Pure `#![no_std]` Linux fast-networking kernel ABI layouts, constants, and sysfs classifiers.
 //!
 //! Compiled on every host target (macOS, Linux, Windows) so `io_uring` zero-copy RX
@@ -342,8 +343,6 @@ impl RdmaDeviceCap {
     /// Returns the detected device name bytes (empty if unnamed).
     #[inline]
     #[must_use]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub fn name_bytes(&self) -> &[u8] {
         let len = usize::from(self.name_len).min(self.name.len());
         match self.name.get(..len) {
@@ -355,8 +354,6 @@ impl RdmaDeviceCap {
     /// Priority rank for selecting the highest-floor RDMA adapter when multiple devices exist.
     #[inline]
     #[must_use]
-    #[blaze::noalloc]
-    #[blaze::nopanic]
     pub const fn priority_rank(&self) -> u8 {
         match self.kind {
             RdmaDeviceKind::MellanoxConnectX => 3,
@@ -370,8 +367,6 @@ impl RdmaDeviceCap {
 /// Builds default hardware capability metadata for a classified [`RdmaDeviceKind`].
 #[inline]
 #[must_use]
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub const fn default_cap_for_kind(kind: RdmaDeviceKind, uverbs_present: bool) -> RdmaDeviceCap {
     let (inline_max_bytes, max_sge, blueflame, srd) = match kind {
         RdmaDeviceKind::MellanoxConnectX => (INLINE_BYTES, 16, true, false),
@@ -393,8 +388,6 @@ pub const fn default_cap_for_kind(kind: RdmaDeviceKind, uverbs_present: bool) ->
 
 /// Parses an ASCII hexadecimal `u16` (with optional `0x`/`0X` prefix and whitespace) such as
 /// `/sys/class/infiniband/<dev>/device/vendor` (`"0x15b3\n"`).
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn parse_hex_u16(bytes: &[u8]) -> Option<u16> {
     let mut start = 0usize;
     let mut end = bytes.len();
@@ -438,8 +431,6 @@ pub fn parse_hex_u16(bytes: &[u8]) -> Option<u16> {
     Some(acc)
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn starts_with_bytes(haystack: &[u8], prefix: &[u8]) -> bool {
     if haystack.len() < prefix.len() {
         return false;
@@ -454,8 +445,6 @@ fn starts_with_bytes(haystack: &[u8], prefix: &[u8]) -> bool {
     true
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
@@ -483,8 +472,6 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 /// Classifies a Linux `/sys/class/infiniband/<dev_name>` adapter into [`RdmaDeviceKind`] using
 /// its sysfs name, `board_id`, `device/vendor` hex contents, and whether the host runs under
 /// Azure Hyper-V VMBus SR-IOV.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub fn classify_infiniband_device(
     dev_name: &[u8],
     board_id: &[u8],
@@ -615,6 +602,7 @@ mod tests {
     use core::mem::{align_of, size_of};
 
     #[test]
+    #[blaze::may(panic, alloc)]
     fn abi_constants_match_linux_uapi() {
         assert_eq!(SOL_UDP, 17);
         assert_eq!(UDP_SEGMENT, 103);
@@ -641,6 +629,7 @@ mod tests {
     }
 
     #[test]
+    #[blaze::may(panic, alloc)]
     fn abi_struct_sizes_and_alignments() {
         assert_eq!(size_of::<XdpDesc>(), 16);
         assert_eq!(align_of::<XdpDesc>(), 8);
@@ -657,6 +646,7 @@ mod tests {
     }
 
     #[test]
+    #[blaze::may(panic, alloc)]
     fn parse_hex_u16_handles_sysfs_formats() {
         assert_eq!(parse_hex_u16(b"0x15b3\n"), Some(0x15b3));
         assert_eq!(parse_hex_u16(b"0X1D0F\r\n"), Some(0x1d0f));
@@ -667,6 +657,7 @@ mod tests {
     }
 
     #[test]
+    #[blaze::may(panic, alloc)]
     fn rdma_sysfs_classifier_identifies_all_silicon_families() {
         assert_eq!(
             classify_infiniband_device(b"mlx5_0", b"MT_0000000834\n", b"0x15b3\n", false),

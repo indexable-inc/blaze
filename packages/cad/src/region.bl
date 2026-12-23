@@ -10,7 +10,7 @@
 //! physical-dimension [`FeatureTarget`]s so narrow panel seams, grooves, ribs, and perforations
 //! are preserved automatically during meshing and decimation.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_field::{
     Axis, Bound, BoxOpts, CadPlant, CapsuleOpts, CompileOpts, CylinderOpts, Detail, EdgeSelect, Ex, ExtrudeOpts, Graph, Name,

@@ -136,8 +136,6 @@ pub const Kind = union(enum(u8)) {
     alias: struct { kind: AliasKind, def: Def, args: List },
     /// Missing endpoints are `no_args`. Alternatives are pattern types with the same base.
     pattern: struct { ty: Ty, kind: PatternKind, start: Const = .no_args, end: Const = .no_args, alternatives: List = .no_args },
-    /// The layout of `ty`, and the impls of the named impl `witness`.
-    via: struct { ty: Ty, witness: Def },
     infer: struct { kind: InferKind, id: u32 },
     /// Stands for any type while a binder is entered.
     placeholder: struct { universe: u32, id: u32 },
@@ -201,17 +199,17 @@ pub const Flags = packed struct(u32) {
     has_placeholder: bool = false,
     has_err: bool = false,
     has_unevaluated: bool = false,
-    has_via: bool = false,
     /// A lifetime that comparing two terms cannot see: erased, or inside a closure.
     has_hidden: bool = false,
     /// One more than the largest depth that escapes the term.
     outer: u14 = 0,
+    reserved: u1 = 0,
 
     pub inline fn of(first: u32) Flags {
         return @bitCast(first & ~@as(u32, (1 << @bitSizeOf(@FieldType(Flags, "_"))) - 1));
     }
     fn join(a: Flags, b: Flags) Flags {
-        const facts = 0x3fe00;
+        const facts = (1 << @bitOffsetOf(Flags, "outer")) - (1 << @bitOffsetOf(Flags, "has_infer"));
         var out: Flags = @bitCast(@as(u32, @bitCast(a)) | (@as(u32, @bitCast(b)) & facts));
         out.outer = @max(a.outer, b.outer);
         return out;
@@ -577,7 +575,6 @@ pub const Types = struct {
             .re_infer => .{ .has_region = true, .has_infer = true },
             .re_param => .{ .has_param = true, .has_region = true },
             .alias => .{ .has_alias = true },
-            .via => .{ .has_via = true },
             .placeholder => .{ .has_placeholder = true },
             .re_placeholder => .{ .has_placeholder = true, .has_region = true },
             .re_static => .{ .has_region = true },

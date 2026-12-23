@@ -1,7 +1,7 @@
 //! The bugs a control can plant in [`crate::ReadList::under_planted`] (D165, rule 78): shipped
 //! code passes `NoPlant` (through `under`), so every check compiles to `false`.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::planted::Plants;
 

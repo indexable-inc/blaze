@@ -157,6 +157,9 @@ pub const From = union(enum) {
     kept,
     /// Nothing, and it leaves nothing. The library and the published packages still come from their images.
     fresh,
+    /// A source grant lasts one invocation. Neither a previous image nor a later
+    /// unprivileged check may stand in for reading the files under these roots.
+    shared_source: S,
     /// The verdicts on whole crates.
     verdicts,
     /// These, and `error.Unchanged` when an earlier build wrote the same programs and all is as it was then.
@@ -320,7 +323,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     const settling = opened.settling;
     var p = opened.package;
     errdefer p.release();
-    const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
+    const at: ?verdicts.At = if (how.from == .fresh or how.from == .shared_source) null else placed(all);
     var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
     const also = if (how.records) |x| try x.choose(a, &p, w) else null;
     const judged = try a.create(verdicts.Own);
@@ -351,6 +354,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
     const file: ?S = if (@import("../rust/paths.zig").isSource(real) and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
+    if (how.from == .shared_source and (file != null or active != null)) return error.SourceNeedsLocalPackage;
     var cache = try project.registry(a, io, how.until);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
@@ -368,6 +372,10 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| done(l, w, false);
     const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .member = how.member, .graph = options, .pool = workers };
     const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
+    const shared_source = if (how.from == .shared_source)
+        try files.SharedSource.open(a, io, try graph.workspaceDir(a, &cache, dir), how.from.shared_source)
+    else
+        null;
     const planned = project.Ready.of(a, &cache, from, o);
     if (cache.note.len != 0) try w.print("{s}\n", .{cache.note});
     var ready: project.Ready = planned catch |err| switch (err) {
@@ -401,7 +409,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     const what: ?S = switch (how.from) {
         .kept => "",
         .built => |b| b.what,
-        .fresh, .verdicts => null,
+        .fresh, .shared_source, .verdicts => null,
     };
     if (what) |build_of| if (!builtin.is_test) {
         const home = try userHome();
@@ -451,7 +459,10 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     // The caller keeps what a shared one learns, and calls `leave` before `a` ends.
     const all = lib orelse shared;
     var above = o;
-    if (all) |l| {
+    if (shared_source) |root| {
+        // Host programs and scripts have already been built with their ordinary roots.
+        ready.shared_source = root;
+    } else if (all) |l| {
         above.kept = .{ .library = l, .published = cache.src_dir };
         // The image holds one plan, and a mixed one is checked as two.
         if (how.from == .kept and !mixed) if (settling) |s| {
@@ -549,6 +560,8 @@ pub const checked: Target = Target.parse(graph.machine).?;
 fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
     try w.print("not {s}: {s}: ", .{ what, dir });
     switch (err) {
+        error.SourceOutsideWorkspace => try w.writeAll("--source-root must resolve to a directory inside this workspace.\n"),
+        error.SourceNeedsLocalPackage => try w.writeAll("--source-root needs a local package outside a persistent session.\n"),
         error.MissingLibrarySource => try w.print("the source of the standard library is not on this machine. It belongs in {s}\n", .{try session.pinned(a)}),
         error.MissingScriptCompiler => try w.print("the build scripts of the standard library run first and get Zig {s} as their C compiler, which is not on this machine. It belongs in {s}\n", .{ builtin.zig_version_string, try @import("../rust/host/mod.zig").images.Parts.compiler(a, try userHome()) }),
         else => try w.print("{t}\n", .{err}),
@@ -941,7 +954,40 @@ const Optimization = struct {
     }
 };
 
+fn sourceRoot(previous: ?S, args: []const S, i: usize) ?S {
+    if (previous != null or i >= args.len) return null;
+    const arg = args[i];
+    return if (arg.len == 0 or arg[0] == '-' or std.mem.findScalar(u8, arg, 0) != null) null else arg;
+}
+
+/// A later pass must see the original argument even if it looks like another flag.
+fn expectsValue(args: []const S, i: usize) bool {
+    return i != 0 and (std.mem.eql(u8, args[i - 1], "--opt") or std.mem.eql(u8, args[i - 1], "--source-root"));
+}
+
+pub fn checkOptions(args: []const S) ?struct { of: S, from: From } {
+    var fresh = false;
+    var selected: ?S = null;
+    var shared: ?S = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--fresh")) {
+            if (fresh) return null;
+            fresh = true;
+        } else if (std.mem.eql(u8, arg, "--source-root")) {
+            i += 1;
+            shared = sourceRoot(shared, args, i) orelse return null;
+        } else {
+            if (selected != null or std.mem.startsWith(u8, arg, "-")) return null;
+            selected = arg;
+        }
+    }
+    return .{ .of = selected orelse ".", .from = if (shared) |root| .{ .shared_source = root } else if (fresh) .fresh else .kept };
+}
+
 pub const BuildOptions = struct {
+    source_root: ?S = null,
     inventory: ?*Inventory = null,
     /// Return one linked value in the caller's arena without publishing a file.
     result: ?*Compiled = null,
@@ -983,7 +1029,7 @@ pub const BuildOptions = struct {
         var has_goal = false;
         var given = !allow_dir;
         var words: Words = .{ .args = args };
-        const Flag = enum { @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--bin", @"--module", @"-o" };
+        const Flag = enum { @"--source-root", @"--opt", @"--target", @"--profile", @"--profile-map", @"--explain", @"--explain-only", @"--bin", @"--module", @"-o" };
         while (words.next()) |arg| {
             const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
@@ -993,6 +1039,7 @@ pub const BuildOptions = struct {
             };
             const word = words.next() orelse return null;
             switch (flag) {
+                .@"--source-root" => o.source_root = sourceRoot(o.source_root, args, words.index - 1) orelse return null,
                 .@"--opt" => {
                     if (has_goal) return null;
                     o.goal = std.meta.stringToEnum(native.Goal, word) orelse return null;
@@ -1016,6 +1063,7 @@ pub const BuildOptions = struct {
                 .@"-o" => o.output = if (o.output == null) word else return null,
             }
         }
+        if (o.source_root != null and o.module != null) return null;
         if (o.explain_only != null and o.explain == null) return null;
         if (o.explain != null and o.module != null) return null;
         if (o.profile != null and (o.goal != .speed or o.module != null)) return null;
@@ -1101,8 +1149,7 @@ pub const RunOptions = struct {
         const Flag = enum { @"-p", @"--package", @"--caps-default", @"--caps", @"--use-grants", @"--grant" };
         var words: Words = .{ .args = args };
         while (words.next()) |arg| {
-            // Don't remove an option from between --opt and its argument.
-            if (words.index > 1 and std.mem.eql(u8, args[words.index - 2], "--opt") and std.mem.startsWith(u8, arg, "-")) return null;
+            if (expectsValue(args, words.index - 1) and std.mem.startsWith(u8, arg, "-")) return null;
             const flag = std.meta.stringToEnum(Flag, arg) orelse {
                 try rest.append(a, arg);
                 continue;
@@ -1177,6 +1224,10 @@ fn fetched(a: A, io: Io, o: *BuildOptions, w: *Io.Writer) !bool {
         try w.print("not a package of GitHub: {s}. Its form is github:OWNER/REPO[@BRANCH, TAG or COMMIT][/FOLDER]\n", .{o.dir});
         return error.Diagnosed;
     } orelse return false;
+    if (o.source_root != null) {
+        try w.writeAll("--source-root is only available for a local workspace.\n");
+        return error.Diagnosed;
+    }
     const at = try checkout(a, io, spec, w);
     try w.print("{s}/{s} at {s}\n", .{ spec.owner, spec.repo, at.commit[0..12] });
     try w.flush();
@@ -1466,7 +1517,7 @@ pub const TestOptions = struct {
                 try rest.append(a, arg);
                 continue;
             };
-            if (flag.* or (i != 0 and std.mem.eql(u8, args[i - 1], "--opt"))) return null;
+            if (flag.* or expectsValue(args, i)) return null;
             flag.* = true;
         }
         if (o.inventory and o.list) return null;
@@ -1559,7 +1610,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = o.result != null or o.limits.len != 0 or o.caps_default != null;
-    const from: From = if (lib == null and o.output == null and optimization.map == null and optimization.inventory == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
+    const from: From = if (o.source_root) |root| .{ .shared_source = root } else if (lib == null and o.output == null and optimization.map == null and optimization.inventory == null and o.explain == null and !audit_caps) .{ .built = &built } else .verdicts;
     const l = load(a, io, lib, o.dir, target, workers, w, .{ .script_inputs = o.script_inputs, .rows = o.rows, .from = from, .depth = .graph, .single_package = o.single_package, .tests = o.tests, .stored_macros = o.stored_macros, .until = o.until }) catch |err| {
         if (err == error.Unchanged) return .{ .status = 0, .dir = built.dir, .alone = built.alone, .programs = built.programs.made, .started = built.programs.started, .modules = built.programs.modules };
         return .{ .status = try loadFailure(a, w, o.rows, "built", o.dir, err) };
@@ -2049,6 +2100,72 @@ test "native optimization goals select distinct executable records across build,
         try t.expectEqual(null, try RunOptions.parse(a, bad));
         try t.expectEqual(null, try TestOptions.parse(a, bad));
     }
+}
+
+test "rust.check source root is separate from runtime grants" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = &[_]S{ "./app", "--source-root", "shared" };
+    try t.expectEqualStrings("shared", checkOptions(args).?.from.shared_source);
+    try t.expectEqualStrings("shared", BuildOptions.parse(args).?.source_root.?);
+    try t.expectEqualStrings("shared", (try TestOptions.parse(a, args)).?.build.source_root.?);
+    const run_opts = (try RunOptions.parse(a, args)).?;
+    try t.expectEqualStrings("shared", run_opts.build.source_root.?);
+    try t.expect(run_opts.read.len == 0 and run_opts.write.len == 0 and !run_opts.saved);
+    for ([_][]const S{ &.{"--source-root"}, &.{ "--source-root", "" }, &.{ "--source-root", "a", "--source-root", "b" }, &.{ "--source-root", "--rerun", "a" }, &.{ "--source-root", "--grant", "net", "a" } }) |bad| {
+        try t.expectEqual(null, checkOptions(bad));
+        try t.expectEqual(null, BuildOptions.parse(bad));
+        try t.expectEqual(null, try RunOptions.parse(a, bad));
+        try t.expectEqual(null, try TestOptions.parse(a, bad));
+    }
+}
+
+test "rust.check source root shares a module for one invocation" {
+    try checkSharedModule(false);
+}
+
+test "rust.check source root follows a link to an authorized module" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try checkSharedModule(true);
+}
+
+fn checkSharedModule(link: bool) !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "app/src");
+    try tmp.dir.createDirPath(t.io, "shared");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['app']\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "shared/util.rs", .data = "pub fn value() -> bool { true }" });
+    const app = try tmp.dir.realPathFileAlloc(t.io, "app", a);
+    const shared = try tmp.dir.realPathFileAlloc(t.io, "shared", a);
+    if (link) {
+        const file = try tmp.dir.realPathFileAlloc(t.io, "shared/util.rs", a);
+        try tmp.dir.symLink(t.io, file, "app/src/util.rs", .{});
+    }
+    const source: S = if (link)
+        \\#[rustc_builtin_macro] macro_rules! include_str { () => {} }
+        \\mod util;
+        \\fn main() { include_str!("util.rs"); let x: bool = util::value(); }
+    else
+        \\#[rustc_builtin_macro] macro_rules! include_str { () => {} }
+        \\#[path = "../../shared/util.rs"] mod util;
+        \\fn main() { include_str!("../../shared/util.rs"); let x: bool = util::value(); }
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = source });
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(0, try check(t.io, app, .{ .shared_source = shared }, &out.writer));
+    try t.expect(try check(t.io, app, .kept, &out.writer) != 0);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "shared/util.rs", .data = "pub fn value() -> u8 { 0 }" });
+    try t.expectEqual(1, try check(t.io, app, .{ .shared_source = shared }, &out.writer));
+    try t.expect(std.mem.find(u8, out.written(), "E0308") != null);
 }
 
 test "rust.check workspace checks all targets and dependencies, separating faults from gaps" {

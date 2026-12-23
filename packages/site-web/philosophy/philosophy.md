@@ -167,7 +167,7 @@ guesses.
 - **Promise only what was asked for.** Each order, layout or panic that a program did not mean to
   fix is one the optimizer must keep.
 - **Cost can be asked for and refused.** One query shows what a call will do, as `.explain()` does
-  for a file query, and a contract such as `#[blaze::noalloc]` fails the build when it does more.
+  for a file query, and a contract such as `#[blaze::limit(alloc)]` fails the build when it does more.
 - **Overlap instead of waiting.** Start each piece when its own inputs are ready.
 - **Measure, then change.** Profile before saying why something is slow. State the cores, the
   machine load and whether the caches were warm.

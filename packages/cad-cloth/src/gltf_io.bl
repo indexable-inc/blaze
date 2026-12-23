@@ -11,7 +11,7 @@
 //!   `mat_dark`), and the full skeleton `skins[0]` + `nodes` hierarchy — directly consumable by
 //!   ASTRA's `import_metahuman.py` with zero Blender in the loop!
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_data::Value;
 use blaze_int::Int;

@@ -32,7 +32,7 @@
 //! reads records. `alloc`'s `Vec<u8, A>` is a writer's buffer too, in a named allocator, for the crates not yet moved off it, and the deprecated item on the
 //! global heap that callers not yet ported use (`Aligned`).
 //!
-//! The core is sans-IO: it reaches no clock, environment or IO. `#![blaze::sans_io]` is on each
+//! The core is sans-IO: it reaches no clock, environment or IO. `#![blaze::limit(io)]` is on each
 //! module, not the root, for the reason the root's comment gives; `declared.bl` and
 //! `verified.bl`, which define the exported macros, carry it nowhere for the same reason.
 //!
@@ -44,13 +44,8 @@
 //! | `const_cmp`, `const_trait_impl` | comparing two `TypeId`s in a constant |
 //! | `allocator_api` | the optional `Global` and allocator-parameterized `alloc::vec::Vec` writer |
 #![no_std]
-#![feature(allocator_api)]
-#![feature(type_info, const_cmp, const_trait_impl)]
-#![feature(thread_local, cfg_target_thread_local)]
-// `register_tool` for `#[blaze::args]` (writer.bl) and each module's `#![blaze::sans_io]`.
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
-// No `#![blaze::trust(unsafe, ..)]` and no `#![blaze::sans_io]` here, though the crate holds
+// `register_tool` for `#[blaze::args]` (writer.bl) and each module's `#![blaze::limit(io)]`.
+// No `#![blaze::trust(unsafe, ..)]` and no `#![blaze::limit(io)]` here, though the crate holds
 // `unsafe` (`raw.bl`, the impls of `Record` here and in `declared.bl`) and is a sans-IO core:
 // rustc treats a crate whose root carries a tool inner attribute as macro-expanded, and then
 // refuses `$crate::__record_fields!`, the recursion `record!` builds its field list with
@@ -305,7 +300,6 @@ fn field_bytes<'a, F: Record>(
     }
     Ok(bytes)
 }
-
 
 // SAFETY: integer without padding, valid for every bit pattern.
 unsafe impl Record for u8 {
@@ -992,7 +986,7 @@ impl core::error::Error for FormatError {}
 /// A walk shares proofs only while a guard keeps the same bytes borrowed. Recursive
 /// Record::check calls carry just the buffer, so locate its active walk by address and length.
 mod check_ctx {
-    #![blaze::sans_io]
+    #![blaze::limit(io)]
 
     use core::{
         any::TypeId,

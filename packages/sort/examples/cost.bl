@@ -7,7 +7,6 @@
 //! sorts' thresholds were set from. `cost quick` stops at 100,000 keys.
 
 // Implementing `RadixKey`, a `#[rustc_specialization_trait]`, asks for the feature.
-#![feature(min_specialization)]
 
 use core::cmp::Ordering;
 use core::fmt::Debug;

@@ -902,7 +902,6 @@ impl<'t, S: Sink> Parser<'t, S> {
             parts[SyntaxKind::SHR.index()] = [SyntaxKind::R_ANGLE, SyntaxKind::R_ANGLE, EOF];
             parts[SyntaxKind::PIPEEQ.index()] = [SyntaxKind::PIPE, SyntaxKind::EQ, EOF];
             parts[SyntaxKind::PIPE2.index()] = [SyntaxKind::PIPE, SyntaxKind::PIPE, EOF];
-            parts[SyntaxKind::PIPE_GT.index()] = [SyntaxKind::PIPE, SyntaxKind::R_ANGLE, EOF];
             parts[SyntaxKind::DOT3.index()] = [SyntaxKind::DOT, SyntaxKind::DOT, SyntaxKind::DOT];
             parts[SyntaxKind::DOT2EQ.index()] = [SyntaxKind::DOT, SyntaxKind::DOT, SyntaxKind::EQ];
             parts[SyntaxKind::SHLEQ.index()] =

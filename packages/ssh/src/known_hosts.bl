@@ -71,7 +71,7 @@ using alloc: Alloc<'a> {
     Ok(out)
 }
 
-#[blaze::pure]
+#[blaze::limit(block, io, suspend, positions, state)]
 fn endpoint(part: &str) -> Option<(&str, Option<u16>)> {
     let (host, port) = if let Some(rest) = part.strip_prefix('[') {
         let (host, port) = rest.split_once("]:")?;
@@ -145,7 +145,7 @@ fn key_field<'a>(key: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(field)
 }
 
-#[blaze::pure]
+#[blaze::limit(block, io, suspend, positions, state)]
 fn matches_key(algorithm: &str, mut key: &[u8]) -> bool {
     if key_field(&mut key) != Some(algorithm.as_bytes()) {
         return false;

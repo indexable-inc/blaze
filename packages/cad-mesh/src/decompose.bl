@@ -29,7 +29,7 @@
 //! DETERMINISM: a function of the input in its order (the hull's diagonal on coplanar points
 //! follows its input order); not order-free.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 

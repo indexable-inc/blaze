@@ -9,7 +9,7 @@
 //! Each returned vector belongs to the supplied output allocator. Call
 //! `drop_with(alloc)` on it, or place it under a [`LinearGuard`] before further fallible work.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_cad_mesh::MeshView;
 use blaze_cad_out::{Image, Limits as OutLimits, PngKind, PngOpts, png_planted};

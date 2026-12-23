@@ -258,7 +258,7 @@ test "rust.mono native files reject damage and other targets and keep only the e
 pub const Goal = saved.Goal;
 // The ordinary view borrows unchanged SSA columns. Whole-function passes and
 // inlining can rewrite any column, including callees referenced by later calls.
-fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
+pub fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
     return optimizeCached(a, temp, input, goal, null);
 }
 

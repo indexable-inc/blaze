@@ -190,6 +190,14 @@ pub const Pipe = struct {
     }
 };
 
+/// Prints the problems of an answer, for a test that got another answer than it expected.
+fn explain(answer: []const ev.Event) void {
+    for (answer) |event| switch (event.what) {
+        .Problem => |p| std.debug.print("problem: {s}\n", .{p.message}),
+        else => std.debug.print("event: {t}\n", .{event.what}),
+    };
+}
+
 test "session compiles one entry twice and exports the first image after the second" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -198,8 +206,23 @@ test "session compiles one entry twice and exports the first image after the sec
     defer arena.deinit();
     const a = arena.allocator();
     try tmp.dir.createDirPath(t.io, "src");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "project.bl", .data = "Project { name: \"example\" }" });
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() {}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "project.bl", .data = "name: \"example\"" });
+    // A test program loads no standard library, so the package has what it needs of one.
+    // A parameter written as `fn() -> T` would be a callback of any type. The alias keeps it a pointer.
+    const lang =
+        \\#![feature(no_core, lang_items)] #![no_core]
+        \\#[lang = "pointee_sized"] pub trait PointeeSized {}
+        \\#[lang = "meta_sized"] pub trait MetaSized: PointeeSized {}
+        \\#[lang = "sized"] pub trait Sized: MetaSized {}
+        \\#[lang = "copy"] pub trait Copy {}
+        \\#[lang = "drop"] pub trait Drop {}
+        \\type Entry<T> = fn() -> T;
+        \\#[lang = "start"] fn begin<T>(move main: Entry<T>, move count: isize, move words: *const *const u8, move signal: u8) -> isize { 0 }
+        \\pub type Option<T> { #[lang = "None"] None | #[lang = "Some"] Some(T) }
+        \\use Option::*;
+        \\
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = lang ++ "pub fn start() {}" });
     var hash: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash("pub fn start() {}", &hash, .{});
     const function: commands.FunctionRef = .{ .path = "example::start", .digest = &std.fmt.bytesToHex(hash, .lower) };
@@ -209,6 +232,7 @@ test "session compiles one entry twice and exports the first image after the sec
     var first: S = "";
     for ([_]executable.Target{ .aarch64_linux, .x86_64_linux }) |target| {
         const answer = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = target.triple() } });
+        errdefer explain(answer);
         try t.expect(answer[0].what == .Compiled);
         const info = answer[0].what.Compiled;
         try t.expectEqualStrings(target.triple(), info.target);
@@ -216,14 +240,17 @@ test "session compiles one entry twice and exports the first image after the sec
         try t.expect(!std.mem.eql(u8, first, info.digest));
         if (first.len == 0) first = info.digest;
     }
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() { let changed = 1; }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = lang ++ "pub fn start() { let changed = 1; }" });
     const stale = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = executable.Target.aarch64_linux.triple() } });
+    errdefer explain(stale);
     try t.expect(stale[0].what == .Problem);
     try t.expect(std.mem.find(u8, stale[0].what.Problem.message, "function changed") != null);
     const exported = try p.submit(a, t.io, base, .{ .Export = .{ .digest = first } });
     try t.expectEqualStrings("\x7fELF", exported[0].what.Output.bytes[0..4]);
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = "pub fn start() { let n: Option<u32> = 1u32; }" });
+    // `project/wrappers.zig` offers `Some(..)` for the last expression of a block.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.bl", .data = lang ++ "pub fn start() { let _ = pick(); } fn pick() -> Option<u32> { 1u32 }" });
     const failed = try p.submit(a, t.io, base, .{ .Compile = .{ .function = function, .target = executable.Target.aarch64_linux.triple() } });
+    errdefer explain(failed);
     try t.expect(failed[0].what == .Problem);
     const problem = failed[0].what.Problem;
     try t.expect(problem.fixes.len > 0);

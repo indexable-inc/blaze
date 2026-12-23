@@ -332,13 +332,6 @@ pub const Table = struct {
         return root;
     }
 
-    /// While items are collected: `settle` drops what it reads.
-    pub fn defined(t: *const Table, scope: Def, ns: Ns, name: Symbol) ?Def {
-        const slot = t.slots.get(.{ .scope = scope, .name = name, .ns = ns }) orelse return null;
-        const i = t.candidate(slot, none) orelse return null;
-        return t.candidates.items[i].binding.?.def;
-    }
-
     pub fn define(t: *Table, scope: Def, ns: Ns, name: Symbol, def: Def, vis: Vis) !void {
         if (name == t.underscore or name == .empty) return;
         const key: Key = .{ .scope = scope, .name = name, .ns = ns };

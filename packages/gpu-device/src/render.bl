@@ -1,8 +1,10 @@
+#![blaze::limit(panic, alloc, block)]
 use super::*;
 
 impl Gpu {
     /// Allocates an offscreen RGBA8 [`RenderTarget`] of `width` × `height` pixels in `alloc`,
     /// zero-initialized and counted against this device's budget.
+    #[blaze::may(panic, alloc, block)]
     pub fn render_target_in<A: Allocator>(
         &self,
         width: u32,
@@ -45,65 +47,41 @@ pub struct RenderTarget<A: Allocator> {
 
 impl<A: Allocator> RenderTarget<A> {
     /// Width in pixels (always `>= 1`).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn width(&self) -> u32 {
         self.width
     }
 
     /// Height in pixels (always `>= 1`).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn height(&self) -> u32 {
         self.height
     }
 
     /// Byte size (`width * height * 4`) charged against the [`Gpu`] budget.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn byte_len(&self) -> u64 {
         self._lease.bytes()
     }
 
     /// Memory coherence kind of the device that owns this target.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn memory_kind(&self) -> MemoryKind {
         self.memory_kind
     }
 
     /// Backing allocator handed in at construction.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn allocator(&self) -> &A {
         self.pixels.allocator()
     }
 
     /// Raw RGBA8 pixels in row-major order (`len == width * height * 4`).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn pixels(&self) -> &[u8] {
         self.pixels.as_slice()
     }
 
     /// Mutable raw RGBA8 pixels in row-major order (`len == width * height * 4`).
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn pixels_mut(&mut self) -> &mut [u8] {
         self.pixels.as_mut_slice()
     }
 
     /// Fills every pixel with `rgba`.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn clear(&mut self, rgba: [u8; 4]) {
         let [r, g, b, a] = rgba;
         let pixels = self.pixels.as_mut_slice();
@@ -118,9 +96,6 @@ impl<A: Allocator> RenderTarget<A> {
     }
 
     /// Writes `rgba` at `(x, y)`. Returns `true` if in bounds, `false` otherwise.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn set_pixel(&mut self, x: u32, y: u32, rgba: [u8; 4]) -> bool {
         if x >= self.width || y >= self.height {
             return false;
@@ -147,9 +122,6 @@ impl<A: Allocator> RenderTarget<A> {
     }
 
     /// Reads the RGBA8 pixel at `(x, y)`, or `None` if out of bounds.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn get_pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         if x >= self.width || y >= self.height {
             return None;
@@ -165,6 +137,7 @@ impl<A: Allocator> RenderTarget<A> {
 
     /// Evaluates `shader(x, y)` deterministically over every pixel in row-major order, checking
     /// `check` for cancellation and deadline expiration before each scanline.
+    #[blaze::may(panic, alloc, block)]
     pub fn fill_shader(
         &mut self,
         check: &dyn Fn() -> Result<(), Stopped>,
@@ -189,6 +162,7 @@ impl<A: Allocator> RenderTarget<A> {
 }
 
 impl<A: Allocator> fmt::Debug for RenderTarget<A> {
+    #[blaze::may(panic, alloc, block)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RenderTarget")
             .field("width", &self.width)

@@ -8,7 +8,7 @@
 //! The `TREE` extension is parsed into a flat node table so staged-change diffing against `HEAD`
 //! can prune any unchanged directory subtree in O(1) without reading its tree object.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_git_fetch::Oid;
 use blaze_memchr::memchr;

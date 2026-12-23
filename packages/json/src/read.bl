@@ -71,9 +71,9 @@ impl<'t> Str<'t> {
     }
 }
 
-/// The scalar and next byte offset for an escape starting at a backslash.
+/// The scalar and next byte offset for the escape in `text` whose backslash is at `i`.
 /// Both validation and decoding use the same surrogate and width checks.
-fn escape(text: &str, i: usize) -> Result<(char, usize), Error> {
+pub fn escape(text: &str, i: usize) -> Result<(char, usize), Error> {
     let bytes = text.as_bytes();
     let ch = match bytes.get(i + 1) {
         Some(b'"') => '"',

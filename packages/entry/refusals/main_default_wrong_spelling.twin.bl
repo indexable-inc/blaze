@@ -1,5 +1,4 @@
 // The twin: a folder spelled as a folder, and an endpoint as an endpoint.
-#![feature(macro_attr)]
 
 use blaze_runtime::Cx;
 use blaze_net::Net;

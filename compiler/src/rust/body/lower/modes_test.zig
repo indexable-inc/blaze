@@ -26,6 +26,7 @@ fn withLibrary(a: A, edition: ids.Edition, comptime source: []const u8, comptime
         .id = @fromBackingInt(@as(u32, @intFromBool(lib != null))),
         .name = "sample",
         .file = "lib.rs",
+        .source = try @import("../../syntax/spelled.zig").spelled(a, edition, source),
         .read = File.read,
         .edition = edition,
     });
@@ -234,7 +235,7 @@ test "rust.body modes is binds in a condition and yields bool elsewhere" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const b = try fixture(arena.allocator(), .blaze2027,
-        \\enum E { V(u8), N }
+        \\type E { V(u8) | N }
         \\fn example(x:E) {
         \\    if x is E::V(n) && n > 3 { n; }
         \\    x is E::N
@@ -259,8 +260,8 @@ test "rust.body modes default evaluates the alternative only on Break" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const b = try fixture(arena.allocator(), .blaze2027,
-        \\enum Option { Some(u8), None }
-        \\enum Result { Ok(u8), Err }
+        \\type Option { Some(u8) | None }
+        \\type Result { Ok(u8) | Err }
         \\fn example(move x:Option, move y:Result, z:u8) { x ?? y ?? z }
     );
     var m = tail(&b).match;

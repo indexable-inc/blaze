@@ -4,7 +4,7 @@
 //! Each table is its own value behind a reference, so a statement's check reads only the tables
 //! it names and an edit to one table's struct rechecks only the statements naming it.
 
-#![blaze::sans_io]
+#![blaze::limit(alloc, block, io)]
 
 use crate::desc::{RustTy, Storage};
 
@@ -34,8 +34,6 @@ pub struct Column<'s> {
 
 impl<'s> Schema<'s> {
     /// The table named `name`, without regard to ASCII case.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn table(&self, name: &str) -> Option<&'s Table<'s>> {
         self.tables.iter().copied().find(|table| table.name.eq_ignore_ascii_case(name))
     }
@@ -43,8 +41,6 @@ impl<'s> Schema<'s> {
 
 impl<'s> Table<'s> {
     /// The column named `name`, without regard to ASCII case, and its index.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn column(&self, name: &str) -> Option<(u32, &'s Column<'s>)> {
         // Include the last representable column without incrementing past it.
         self.columns

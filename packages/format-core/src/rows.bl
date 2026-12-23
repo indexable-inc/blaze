@@ -20,7 +20,7 @@
 //!
 //! [`Seeker`] seeks a batch of keys in ascending order, each from where the one before it ended,
 //! so the rows' pages are touched in ascending order and a page the keys share is probed once.
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use core::cmp::Ordering;
 

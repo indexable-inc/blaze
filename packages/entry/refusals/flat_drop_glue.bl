@@ -1,6 +1,5 @@
 //! refused: the type has drop glue
 // A channel's message with a `Drop` impl inside, though nothing in it is an address.
-#![feature(allocator_api)]
 
 use std::{alloc::Global, num::NonZeroUsize};
 

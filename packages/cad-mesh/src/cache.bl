@@ -19,7 +19,7 @@
 //! (an order is their output): start from [`crate::canon`]'s form for a result that depends on
 //! the mesh alone.
 
-#![blaze::sans_io]
+#![blaze::limit(io)]
 
 use blaze_own::{Alloc, AllocFailure};
 
