@@ -24,7 +24,10 @@ P
         echo input > "$top/toolchain/one"
     fi
     for t in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
-        tar -C "$work" -czf "$dir/blaze-v$v-$t.tar.gz" "blaze-$v"
+        folder=blaze-v$v-$t
+        mv "$top" "$work/$folder"
+        tar -C "$work" -czf "$dir/$folder.tar.gz" "$folder"
+        mv "$work/$folder" "$top"
     done
     (cd "$dir" && if command -v sha256sum >/dev/null; then sha256sum -- *; else shasum -a 256 -- *; fi) > "$work/sums"
     mv "$work/sums" "$dir/SHA256SUMS"
@@ -51,9 +54,19 @@ cat > "$work/bin/tar" <<'P'
 echo unpack >> "$TAR_LOG"
 exec "$REAL_TAR" "$@"
 P
-chmod +x "$work/bin/curl" "$work/bin/sleep" "$work/bin/tar"
+export REAL_MV="$(command -v mv)"
+cat > "$work/bin/mv" <<'P'
+#!/bin/sh
+for last do :; done
+if [ "${FAIL_MOVE:-}" = "$last" ] && [ ! -e "$WWW/failed" ]; then
+    touch "$WWW/failed"
+    exit 1
+fi
+exec "$REAL_MV" "$@"
+P
+chmod +x "$work/bin/curl" "$work/bin/sleep" "$work/bin/tar" "$work/bin/mv"
 export WWW="$www" LOG="$work/log" BREAKS="$work/breaks" CUT=70000 BLAZE_RELEASES=https://test
-export HOME="$work/user" SHELL=/bin/zsh; unset ZDOTDIR BLAZE_HOME XDG_CONFIG_HOME BLAZE_VERSION BLAZE_MINIMAL || :
+export HOME="$work/user" SHELL=/bin/zsh; unset ZDOTDIR BLAZE_HOME XDG_CONFIG_HOME BLAZE_VERSION BLAZE_MINIMAL BLAZE_ARCHIVE BLAZE_SHA256SUMS FAIL_MOVE || :
 PATH=$work/bin:$PATH; echo 0 > "$BREAKS"
 blaze=$HOME/.blaze/bin/blaze
 install() { "$shell" "$script" "$@" > "$work/out" 2>&1; }
@@ -75,6 +88,57 @@ script=$plain; install
 echo 3 > "$BREAKS"; : > "$LOG"; install --version 2.0
 check "resumes where it stopped" '[ "$($blaze --version)" = "blaze 2.0" ] && grep -q "^210000 " "$LOG"'
 check "keeps one version" '[ "$(ls ~/.blaze/bin | grep -c "^blaze-[0-9]")" = 1 ]'
+asset=$(awk '$2 ~ /\.tar\.gz$/ {print $2; exit}' "$LOG")
+archive=$www/v2.0/$asset
+sums=$www/v2.0/SHA256SUMS
+export BLAZE_ARCHIVE="$archive" BLAZE_SHA256SUMS="$sums"
+: > "$LOG"
+refused
+check "offline needs an explicit version" '[ ! -s "$LOG" ]'
+export BLAZE_VERSION=2.0
+check "offline uses local bytes without curl" 'install && [ ! -s "$LOG" ]'
+unset BLAZE_SHA256SUMS
+refused
+check "offline does not substitute remote checksums" 'grep -q "BLAZE_SHA256SUMS" "$work/out"'
+export BLAZE_SHA256SUMS=$work/manifest
+cat "$sums" "$sums" > "$work/manifest"
+refused
+check "one checksum row per target" 'grep -q "duplicate checksum" "$work/out"'
+awk '{print $0, "extra"}' "$sums" > "$work/manifest"
+refused
+check "checksum rows have two fields" 'grep -q "invalid" "$work/out"'
+export BLAZE_SHA256SUMS=$sums BLAZE_ARCHIVE=$work/offline
+refused
+check "offline names the missing artifact" 'grep -q "missing offline archive" "$work/out"'
+cp "$archive" "$work/offline"
+printf x >> "$work/offline"
+: > "$TAR_LOG"
+refused
+check "offline rehashes before unpacking" '[ ! -s "$TAR_LOG" ]'
+other=$(awk -v asset="$asset" '$2 != asset {print $2; exit}' "$sums")
+export BLAZE_ARCHIVE=$www/v2.0/$other BLAZE_SHA256SUMS=$work/manifest
+awk -v other="$other" -v asset="$asset" '$2 == other {print $1, asset}' "$sums" > "$work/manifest"
+refused
+check "offline rejects a different root without networking" '[ ! -s "$LOG" ] && grep -q "archive root" "$work/out"'
+script=$work/stamped.sh
+export BLAZE_VERSION=1.0
+awk '{print $1, $2}' "$www/v1.0/SHA256SUMS" | sed 's/^[^ ]*/0000000000000000000000000000000000000000000000000000000000000000/' > "$work/manifest"
+refused
+check "a local manifest cannot replace a stamped pin" '[ ! -s "$LOG" ] && grep -q "installer pin" "$work/out"'
+script=$plain
+unset BLAZE_VERSION BLAZE_ARCHIVE BLAZE_SHA256SUMS
+for file in blaze-host-tool blaze; do
+    export FAIL_MOVE=$HOME/.blaze/bin/$file
+    rm -f "$www/failed"
+    refused --version 1.0
+    check "rollback after replacing $file failed" '[ -f "$www/failed" ] && [ "$($blaze --version)" = "blaze 2.0" ] && cmp "$work/blaze-2.0/blaze-host-tool" ~/.blaze/bin/blaze-host-tool && [ ! -f ~/.blaze/bin/blaze-1.0 ]'
+done
+unset FAIL_MOVE
+export ZDOTDIR=$work/blocked
+touch "$ZDOTDIR"
+refused --version 1.0
+unset ZDOTDIR
+check "a failed PATH update restores the launcher and helper" '[ "$($blaze --version)" = "blaze 2.0" ] && cmp "$work/blaze-2.0/blaze-host-tool" ~/.blaze/bin/blaze-host-tool && [ ! -f ~/.blaze/bin/blaze-1.0 ]'
 export REPORT_VERSION=9.0
 refused --version 1.0
 unset REPORT_VERSION
