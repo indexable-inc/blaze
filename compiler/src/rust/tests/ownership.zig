@@ -554,6 +554,13 @@ test "rust.ownership callback parameters accept captures, items and pointers" {
         \\fn once(move g:fn()->i32)->i32 { g() }
         \\fn f()->i32 { let t = Token(37); let g = move || take(move t); once(move g) }
         ,
+        \\fn twice(mut g:impl FnMut()->i32)->i32 { g() + g() }
+        \\fn f()->i32 {
+        \\    let mut n = 17i32;
+        \\    let mut next = || { n = n + 1; n };
+        \\    twice(mut next)
+        \\}
+        ,
         \\fn run(g:fn()->i32)->i32 { g() }
         \\fn f()->i32 { let p:fn()->i32 = ||37; let address:fn(&fn()->i32)->i32 = run; address(&p) }
         ,
@@ -604,14 +611,18 @@ test "rust.ownership callback errors name the bad result and the consumed callba
         \\#[lang="fn"] #[rustc_paren_sugar] trait Fn<A:Tuple>:FnMut<A> {}
     ;
     try refused(.{ 382, "g", traits ++ "fn twice(move g:fn()->i32)->i32 { g() + g() }" });
+    try refused(.{ 382, "g", traits ++ "fn once(move g:fn()->i32)->i32 { g() } fn again(move g:fn()->i32)->i32 { once(move g) + g() }" });
     try refused(.{ 308, "wrong", traits ++ "fn run(g:fn(i32)->i32) {} fn f(){ let wrong = false; run(|x| wrong); }" });
     const dyn = programs.items ++ traits ++ "trait Run { fn run(self, g:fn(i32)->i32); } fn f(x:&dyn Run) {}";
     try std.testing.expectEqualStrings("E0038 callback", (try @import("solve.zig").itemsIn(.blaze2027, dyn)) orelse return error.Accepted);
 }
 
 test "rust.ownership a callback row checks the closure even without a row on the caller" {
-    inline for (.{ "pure fn()->i32", "fn()->i32 / {}" }) |ty| {
-        const source = imports ++ "fn run(g:" ++ ty ++ ")->i32 { g() } ";
+    inline for (.{
+        "fn run(g:pure fn()->i32)->i32 { g() } ",
+        "fn run(g:fn()->i32 / {})->i32 { 37 } ",
+    }) |run| {
+        const source = imports ++ run;
         try programs.expectAcross(base, source ++ "fn f()->i32 { let x = 37; run(||x) }" ++ entry, .{ .rust2024, .blaze2027 }, 37);
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
