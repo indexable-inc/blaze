@@ -444,6 +444,7 @@ const Shared = struct {
     /// Asks one question about a definition, and records what it read if it found nothing.
     fn one(s: *Shared, lane: usize, i: usize, comptime ask: reads.Ask) void {
         const l = &s.lanes[lane];
+        if (l.out_of_memory) return;
         const d = s.defs[i];
         const before = l.q.faults.items.len;
         const faults = l.faults.items.len;
@@ -451,10 +452,13 @@ const Shared = struct {
         if (record) |r| r.open();
         switch (ask) {
             .answer => l.q.answer(d) catch |err| l.guard(d, err),
-            .rule => inline for (rules) |pass| pass(&l.q, d) catch |err| l.guard(d, err),
+            .rule => inline for (rules) |pass| {
+                if (!l.out_of_memory) pass(&l.q, d) catch |err| l.guard(d, err);
+            },
             .body => l.body(d) catch |err| l.guard(d, err),
         }
         const from = if (record) |r| r.close() else reads.Ref.none;
+        if (l.out_of_memory) return;
         if (l.q.faults.items.len != before or l.faults.items.len != faults) return s.refused[d.crate].store(true, .monotonic);
         if (record) |r| r.unit(d, ask, from);
     }
@@ -681,6 +685,8 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             const end = if (ask == .body and pause != null) Pause.after(whole, start) else whole.len;
             shared.defs = whole[start..end];
             team.each(shared.defs.len, &shared, func);
+            // No pause, reuse or later pass should observe an incomplete batch.
+            for (lanes) |*l| if (l.out_of_memory) return error.OutOfMemory;
             if (end != whole.len) pause.?.call(pause.?.of, shared.defs);
             start = end;
         }
@@ -724,7 +730,6 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     var spots: std.AutoHashMapUnmanaged(Spot, void) = .empty;
     var cuts: std.ArrayList(Fault) = .empty;
     for (lanes) |*l| {
-        if (l.out_of_memory) return error.OutOfMemory;
         try l.queries();
         report.checked += l.checked;
         report.typed_ns += l.typed_ns;
