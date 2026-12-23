@@ -146,7 +146,7 @@ pub const Checked = union(enum) {
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
-    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, wrapper: Wrapper = .none };
+    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, wrapper: Wrapper = .none, capture: ?ty.Ty = null };
     pub const Refused = struct {
         err: anyerror,
         /// The first fault that a query reported during the check.
@@ -308,6 +308,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
                 .name = f.name,
                 .member = f.member,
                 .wrapper = Wrapper.forFault(q, ts, d, f),
+                .capture = if (f.code == .moved_capture and f.a != .err and !f.a.isLocal()) f.a else null,
             };
             out.* = .{ .faults = faults };
             final = q.cycles == cycles;

@@ -303,6 +303,10 @@ const Lane = struct {
                     .left = f.left,
                     .right = f.right,
                     .wrapper = f.wrapper,
+                    .copy = if (f.capture != null and c.options.edition == .blaze2027)
+                        try flows.cloneInfo(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, f.capture.?, f.origin)
+                    else
+                        null,
                 });
             },
             .flow => |f| try l.faults.append(l.keep, .{

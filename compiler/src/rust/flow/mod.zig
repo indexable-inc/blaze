@@ -360,13 +360,17 @@ fn recordCopy(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, own
     if (f.code != .moved and f.code != .borrowed_move and f.code != .borrowed_content) return;
     const origin = if (f.code == .moved) f.taken orelse return else f.origin;
     const value = f.taken_type orelse f.of orelse return;
+    f.copy = try cloneInfo(a, ts, q, cache, owner, value, origin);
+}
+
+pub fn cloneInfo(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: ids.Def, value: ty.Ty, origin: hir.Origin) !?@import("fault.zig").Copy {
     const mark = q.mark();
     defer q.forget(mark);
     const size = @import("check/layouts.zig").copySize(a, ts, q, cache, owner, value) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return;
+        return null;
     };
-    f.copy = .{ .origin = origin, .size = size orelse return };
+    return .{ .origin = origin, .size = size orelse return null };
 }
 
 /// A move can be reported at the enclosing call. Use the declaration of the place, not the span of the call.
