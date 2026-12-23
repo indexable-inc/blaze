@@ -56,6 +56,9 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// - `const_u64`: `lhs` = low 32 bits, `rhs` = high 32 bits (inline, zero pool indirection)
 /// - `param`: `aux` = parameter index (`0..MAX_PARAMS - 1`)
 /// - `str_ptr`: `lhs` = rodata byte offset, `rhs` = byte length
+/// - `global_addr`: `lhs` = byte offset in the globals. Both name the object that holds that byte or starts there, never
+///   one that ends there: `gep` or `add` makes the end of an object from its start. A pass that finds an address and
+///   cannot tell which of the two it means leaves it as it is.
 /// - binary ops (`add`..`cmp_ule`): `lhs` = ValueId, `rhs` = ValueId
 /// - `select`: `lhs` = cond ValueId, `rhs` = true ValueId, `aux` = false ValueId
 /// - `argument_area`: lhs bytes at caller SP (after shadow), aux Area, rhs `convention.Choice` of an outgoing one.
@@ -586,7 +589,8 @@ pub const DataPointer = struct {
     },
     /// The vtables that code can read through this address. Pruning keeps their functions.
     tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
-    /// Where what the address belongs to starts, if that is not the address itself: it can also point behind the end.
+    /// Where what the address belongs to starts. The address can also point behind its end, where the next object
+    /// starts. Without this it may mean either.
     object: u32 = NONE,
     /// How many bytes there are from the target on, or 0 if nobody said.
     len: u32 = 0,

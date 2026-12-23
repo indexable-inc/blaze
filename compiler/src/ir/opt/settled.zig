@@ -24,7 +24,13 @@ pub fn run(m: *Module) !usize {
     std.mem.sortUnstable(Piece, pieces, {}, before);
     var s: Settled = .{ .m = m, .pieces = pieces, .written = try a.alloc(bool, pieces.len) };
     for (pieces, s.written) |p, *w| w.* = p.kept;
-    for (m.data_pointers.items) |p| if (p.target == .global) s.expose(if (p.object == none) p.target.global else p.object);
+    // `find` gives the last of those that start at one place.
+    if (pieces.len != 0) for (pieces[1..], pieces[0 .. pieces.len - 1], s.written[1..], s.written[0 .. pieces.len - 1]) |p, q, *w, v| {
+        if (p.global == q.global and p.at == q.at) w.* = w.* or v;
+    };
+    for (m.data_pointers.items) |p| if (p.target == .global) {
+        if (p.object == none) s.expose(p.target.global) else s.write(p.object);
+    };
     for (m.definitions.items) |d| if (d.at == .global) s.expose(d.at.global);
     var longest: usize = 0;
     for (m.functions.items) |*f| {
@@ -70,8 +76,14 @@ const Settled = struct {
         return if (p.global == global and at - p.at < p.len) @intCast(i - 1) else null;
     }
 
-    fn expose(s: *Settled, at: u32) void {
+    fn write(s: *Settled, at: u32) void {
         if (s.find(true, at)) |i| s.written[i] = true;
+    }
+
+    /// For an address that does not say what it belongs to: also what ends there.
+    fn expose(s: *Settled, at: u32) void {
+        s.write(at);
+        if (at != 0) s.write(at - 1);
     }
 
     fn machine(s: *Settled, x: *const ssa.Machine) void {
@@ -224,6 +236,57 @@ test "settled: a static is a constant once nothing in the program can write it" 
     inline for (.{ .call, .address, .data, .exported }) |how| try testing.expectEqual(0, try testFlag(a, .write, how));
     try testing.expectEqual(0, try testFlag(a, .pass, .call));
     try testing.expectEqual(2, try testFlag(a, .write, .no));
+}
+
+test "settled: a static that is written only through its end is no constant, and stays" {
+    for ([_]bool{ true, false }) |said| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: Module = .{};
+        // `static mut LIST: [u64; 2]`, right in front of another static that is only read.
+        const list = try m.addGlobal(a, &([_]u8{7} ++ @as([15]u8, @splat(0))), 8);
+        try m.pieces.append(a, .{ .at = list, .len = 16, .alignment = 8, .global = true, .writable = true });
+        const next = try m.addGlobal(a, &.{ 5, 0, 0, 0, 0, 0, 0, 0 }, 8);
+        try m.pieces.append(a, .{ .at = next, .len = 8, .alignment = 8, .global = true, .writable = true });
+        try testing.expectEqual(list + 16, next);
+        // `static END: *mut u64 = (&raw mut LIST).add(1).cast()`
+        const end = try m.addGlobal(a, &@as([8]u8, @splat(0)), 8);
+        try m.pieces.append(a, .{ .at = end, .len = 8, .alignment = 8, .global = true });
+        try m.fix(a, end, 8);
+        try m.addDataPointer(a, .{ .at = end, .target = .{ .global = list + 16 }, .object = if (said) list else none });
+
+        var w = try ssa.SsaBuilder.init(a, "writes", &.{.u64}, .u64);
+        w.switchToBlock(try w.createBlock());
+        const stop = try w.reinterpret(try w.load64(try w.globalAddr(end), 0), .u64);
+        try w.store64(try w.reinterpret(try w.sub(stop, try w.param(0)), .ptr), try w.constU64(9), 0);
+        try w.ret(try w.constU64(0));
+        _ = try m.addFunction(a, try w.finish());
+        m.entries = &.{0};
+        // The load of a constant becomes its value, but not this one.
+        _ = try @import("loads.zig").run(a, &m.functions.items[0], &.{}, &m, a);
+        try testing.expectEqual(1, std.mem.countScalar(ssa.Op, m.functions.items[0].insts.items(.op), .global_addr));
+
+        // Alone it keeps the list in the program, and the store is in it.
+        var alone = m;
+        alone.functions = try m.functions.clone(a);
+        try @import("reach.zig").run(a, &alone, .all);
+        const p = alone.data_pointers.items[0];
+        try testing.expectEqualSlices(u8, &.{ 7, 0 }, alone.globals.items[p.target.global - 16 ..][0..2]);
+
+        var r = try ssa.SsaBuilder.init(a, "reads", &.{}, .u64);
+        r.switchToBlock(try r.createBlock());
+        try r.ret(try r.load64(try r.globalAddr(list), 0));
+        _ = try m.addFunction(a, try r.finish());
+        var n = try ssa.SsaBuilder.init(a, "reads next", &.{}, .u64);
+        n.switchToBlock(try n.createBlock());
+        try n.ret(try n.load64(try n.globalAddr(next), 0));
+        _ = try m.addFunction(a, try n.finish());
+        m.entries = &.{ 0, 1, 2 };
+        // Who says what the address belongs to leaves the neighbour settled.
+        try testing.expectEqual(@as(usize, if (said) 1 else 0), try run(&m));
+        try testing.expect(std.mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .load64) != null);
+    }
 }
 
 test "settled: addresses that the image fills in are not read as numbers" {

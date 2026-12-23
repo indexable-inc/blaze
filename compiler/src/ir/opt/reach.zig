@@ -143,6 +143,14 @@ const Reach = struct {
         try r.work.append(r.a, if (global) .{ .global = i } else .{ .constant = i });
     }
 
+    /// The same for an address that does not say what it belongs to: also what ends there.
+    fn around(r: *Reach, global: bool, at: u32) !void {
+        try r.data(global, at);
+        const x = r.area(global);
+        const i = x.find(at -| 1) orelse return;
+        if (x.pieces[i].at + x.pieces[i].len == at) try r.data(global, x.pieces[i].at);
+    }
+
     fn import(r: *Reach, sym: u32) !void {
         if (sym >= r.imports.len) return error.InvalidSymbol;
         if (r.imports[sym]) return;
@@ -150,7 +158,7 @@ const Reach = struct {
         // The program itself can define what it imports.
         for (r.m.definitions.items) |d| if (d.sym == sym) switch (d.at) {
             .code => |c| try r.function(c.function),
-            .global => |at| try r.data(true, at),
+            .global => |at| try r.around(true, at),
         };
     }
 
@@ -158,7 +166,10 @@ const Reach = struct {
         switch (p.target) {
             .function => |id| try r.function(id),
             .external => |to| try r.import(to.sym),
-            .rodata, .global => |at| try r.data(p.target == .global, if (p.object == ssa.NONE) at else p.object),
+            .rodata, .global => |at| if (p.object == ssa.NONE)
+                try r.around(p.target == .global, at)
+            else
+                try r.data(p.target == .global, p.object),
         }
     }
 
@@ -238,14 +249,14 @@ const Reach = struct {
                     r.fixed = true;
                 },
                 .rodata, .global => |at| {
-                    try r.data(ref.kind == .global, at);
+                    try r.around(ref.kind == .global, at);
                     r.fixed = true;
                 },
             };
             for (x.fields) |field| {
                 r.fixed = true;
                 switch (field.target) {
-                    .global => |at| try r.data(true, at),
+                    .global => |at| try r.around(true, at),
                     .symbol => |sym| try r.import(sym),
                     .thread => |t| try r.thread(t.number),
                     .code, .absolute, .tls_index => {},
