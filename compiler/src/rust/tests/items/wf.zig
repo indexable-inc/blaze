@@ -691,3 +691,78 @@ test "rust.items the values of an enum's variants fit its tag and differ" {
         .{ "#[repr(u128)] enum E{A=0xffffffff_ffffffff_ffffffff_ffffffff,B}", "E0370" },
     });
 }
+
+// Every row was run through rustc.
+test "rust.items an associated type is as visible as its trait and what the impl is for" {
+    const more = "struct P; trait V{type Y;} impl V for P{type Y=u8;} pub trait G{type O;} pub trait H<T>{type O;} pub struct W<T>(T); ";
+    try table(&.{
+        .{ more ++ "impl G for u8{type O=u8;}", null },
+        .{ more ++ "impl G for u8{type O=P;}", "E0446" },
+        .{ more ++ "impl G for u8{type O=W<P>;}", "E0446" },
+        .{ more ++ "impl G for u8{type O=fn(P);}", "E0446" },
+        .{ more ++ "impl G for u8{type O=*const dyn V<Y=u8>;}", "E0446" },
+        .{ more ++ "impl G for u8{type O=<P as V>::Y;}", "E0446" },
+        .{ more ++ "impl G for P{type O=P;}", null },
+        .{ more ++ "impl G for [P;2]{type O=P;}", null },
+        .{ more ++ "impl G for fn(P){type O=P;}", null },
+        .{ more ++ "impl H<P> for u8{type O=P;}", null },
+        .{ more ++ "impl H<u8> for u8{type O=P;}", "E0446" },
+        .{ more ++ "impl V for u8{type Y=P;}", null },
+        .{ more ++ "impl G for <P as V>::Y{type O=P;}", "E0446" },
+        .{ more ++ "impl<T:V> G for W<T>{type O=u8;}", null },
+        .{ "mod m{pub(super) struct P; pub trait G{type O;} impl G for u8{type O=P;}}", "E0446" },
+        .{ "mod m{pub struct P; pub trait G{type O;} impl G for u8{type O=P;}}", null },
+        .{ "mod m{pub(super) struct P; pub(crate) trait G{type O;} impl G for u8{type O=P;}}", null },
+        .{ "mod m{struct P; pub(super) trait G{type O;} impl G for u8{type O=P;}}", "E0446" },
+        .{ more ++ "pub trait K{type O:V;}", null },
+        .{ more ++ "pub trait K{type O<T:V>;}", "E0446" },
+        .{ more ++ "trait K{type O<T:V>;}", null },
+        .{ more ++ "pub trait K{const C:P;}", null },
+        .{ more ++ "pub trait K{fn f()->impl V;}", "E0446" },
+        .{ more ++ "pub trait K{fn f()->W<impl H<P>>;}", "E0446" },
+        .{ more ++ "pub trait K{fn f()->P;}", null },
+        .{ more ++ "trait K{fn f()->impl V;}", null },
+    });
+}
+
+// Every row was run through rustc.
+test "rust.items an impl has the supertraits of its supertraits" {
+    try table(&.{
+        .{ "trait P:A{} trait C:P{} impl<T> P for T where T:C{} impl<T> C for T{}", "E0277" },
+        .{ "trait P:A{} trait C:P{} impl<T> P for T where T:C{} impl<T:A> C for T{}", null },
+        .{ "trait P:A{} trait C:P{} impl<T> P for T where T:C{} impl C for u8{}", null },
+        .{ "trait P:A{} trait C:P{} impl<T> P for T where T:C{} impl C for u16{}", "E0277" },
+        .{ "trait P<X:?Sized>:A{} trait C{type O:P<Self>;} impl<T> P<T> for T::O where T:C{} impl<T> C for T{type O=T;}", "E0277" },
+        .{ "trait P<X:?Sized>:A{} trait C{type O:P<Self>;} impl<T> P<T> for T::O where T:C{} impl<T:A> C for T{type O=T;}", null },
+        .{ "trait P:A{} trait C:P{} trait D:C{} impl<T:D> P for T{} impl<T:D> C for T{} impl D for u16{}", "E0277" },
+        .{ "trait G<T:A>{} trait K<T>=G<T>;", "E0277" },
+        .{ "trait G<T:A>{} trait K<T:A>=G<T>;", null },
+        .{ "auto trait N{} impl<T> !N for [T]{} struct W<T:N+?Sized>(*const T); struct S(W<str>);", "E0277" },
+        .{ "auto trait N{} struct W<T:N+?Sized>(*const T); struct S(W<str>);", null },
+    });
+}
+
+// Every row was run through rustc, whose code for some of these is E0478.
+test "rust.items an impl has its supertraits, and its types their bounds, for every lifetime" {
+    try table(&.{
+        .{ "trait Z{} trait Y:Z{} impl Z for &'static u8{} impl Y for &u8{}", "E0308" },
+        .{ "trait Z{} trait Y:Z{} impl Z for &'static u8{} impl Y for &'static u8{}", null },
+        .{ "trait Z{} trait Y:Z{} impl<'a> Z for &'a u8{} impl Y for &u8{}", null },
+        .{ "trait Z{} trait Y:Z{} impl<'a> Z for (&'a u8,&'a u8){} impl<'a,'b> Y for (&'a u8,&'b u8){}", "E0308" },
+        .{ "trait Z{} trait Y:Z{} impl<'a,'b:'a> Z for (&'a u8,&'b u8){} impl<'a,'b> Y for (&'a u8,&'b u8){}", "E0308" },
+        .{ "trait Z{} trait Y:Z{} impl<'a,'b:'a> Z for (&'a u8,&'b u8){} impl<'a,'b:'a> Y for (&'a u8,&'b u8){}", null },
+        .{ "trait Z{} trait Y:Z{} impl<T:'static> Z for T{} impl<T> Y for T{}", "E0310" },
+        .{ "trait Z{} trait Y:Z{} impl<T:'static> Z for T{} impl<T:'static> Y for T{}", null },
+        .{ "trait Z{} trait Y:Z{} trait D{} impl Z for &dyn D{} impl Y for &(dyn D+'_){}", "E0308" },
+        .{ "trait Z{} trait P{type A:Z;} impl Z for &'static u8{} impl<'a> P for &'a u8{type A=&'a u8;}", "E0308" },
+        .{ "trait Z{} trait P{type A:Z;} impl Z for &'static u8{} impl<'a> P for &'a u8{type A=&'static u8;}", null },
+        .{ "trait Z{} trait P{type A<'x>:Z where Self:'x;} impl<'a> Z for &'a u8{} impl P for u8{type A<'x>=&'x u8;}", null },
+        .{ "trait Z<'a>{} trait P{type A:for<'x> Z<'x>;} impl<'a> Z<'a> for u8{} impl<'a> P for &'a u8{type A=u8;}", null },
+        .{ "trait Z<'a>{} trait Y<'a>:Z<'a>{} impl<'a,'b> Z<'a> for &'b u8{} impl<'a,'b> Y<'b> for &'a u8{}", null },
+        // What a trait asks of its implementors is known of each type that has it.
+        .{ "trait V:'static{} struct Wk<T>(*const T); trait Bk{} impl<'a,T:'a> Bk for &'a Wk<T>{} trait Hk{type O:Bk;} impl<'a,T:V> Hk for (&'a u8,T){type O=&'a Wk<T>;}", null },
+        .{ "trait V{} struct Wk<T>(*const T); trait Bk{} impl<'a,T:'a> Bk for &'a Wk<T>{} trait Hk{type O:Bk;} impl<'a,T:V> Hk for (&'a u8,T){type O=&'a Wk<T>;}", "E0309" },
+        .{ "trait V:'static{} trait N{type Q:V;} struct Wk<T>(*const T); trait Bk{} impl<'a,T:'a> Bk for &'a Wk<T>{} trait Hk{type O:Bk;} impl<'a,X:N> Hk for (&'a u8,X){type O=&'a Wk<X::Q>;}", null },
+        .{ "trait V{} trait N{type Q:V;} struct Wk<T>(*const T); trait Bk{} impl<'a,T:'a> Bk for &'a Wk<T>{} trait Hk{type O:Bk;} impl<'a,X:N> Hk for (&'a u8,X){type O=&'a Wk<X::Q>;}", "E0309" },
+    });
+}
