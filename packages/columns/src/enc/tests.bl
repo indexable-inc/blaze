@@ -469,7 +469,7 @@ fn corrupt_bytes_are_refused_or_read_in_bounds() {
     });
 }
 
-/// The layout of the smallest frame-of-reference column, byte for byte (tables.md).
+/// The layout of the smallest frame-of-reference column, byte for byte (columns.md).
 #[test]
 fn a_frame_of_reference_column_is_these_bytes() {
     // Not 5, 6, 7: a line through them leaves nothing to pack, so `Linear` wins with no body.

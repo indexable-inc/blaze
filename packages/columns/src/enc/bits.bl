@@ -1,6 +1,6 @@
 //! Bit-packing: `n` values of `w` bits each (0 to 64), end to end, least significant bit first,
 //! value `i` at bit `i * w` of the packed bytes. The horizontal order, not FastLanes' interleaved
-//! one (tables.md, "The bit-packing layout"): value `i` is one unaligned 8-byte load at byte
+//! one (columns.md, "The bit-packing layout"): value `i` is one unaligned 8-byte load at byte
 //! `i * w / 8`, a shift by `i * w % 8` and a mask, the floor for reading one value; a block of
 //! eight values is exactly `w` bytes, so the vector unpack takes eight lanes whose byte offsets
 //! and shifts are fixed by `w` alone.

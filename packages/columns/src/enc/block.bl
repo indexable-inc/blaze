@@ -1,6 +1,6 @@
 //! The schemes of one block of up to [`BLOCK`] integers (`u64`; any narrower column widens).
 //! A block is a fixed-size directory [`Entry`] that holds its scheme and every parameter, and
-//! a body that holds only packed values (tables.md, "Layout"), so a constant-time `get` is an
+//! a body that holds only packed values (columns.md, "Layout"), so a constant-time `get` is an
 //! entry load and a value load, with no header parsed and no scheme to dispatch on: `For` is
 //! `Linear` with a slope of 0, one formula, `base + slope * j + packed[j]`.
 //!
