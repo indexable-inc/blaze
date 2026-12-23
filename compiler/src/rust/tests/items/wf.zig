@@ -835,6 +835,27 @@ test "rust.items an impl for one lifetime serves each that is known to equal it"
 }
 
 // Every row was run through the pinned rustc.
+test "rust.items whether an impl gives an item cannot depend on that item" {
+    const pre = " trait Gr{type A;} trait Ga<X>{type A;} trait Bn{} impl Bn for u8{} struct St<T>(T); ";
+    inline for (.{
+        .{ "impl<T:Gr> Gr for (T,) where Self::A:Bn{type A=u8;}", "E0275" },
+        .{ "impl<T:Gr> Gr for (T,) where T::A:Bn{type A=u8;}", null },
+        .{ "impl<T:Gr> Gr for (T,) where <(T,) as Gr>::A:Bn{type A=u8;}", "E0275" },
+        .{ "impl<T:Gr<A=Self::A>> Gr for (T,){type A=u8;}", "E0275" },
+        .{ "impl<T> Gr for (T,) where Self:Gr{type A=u8;}", null },
+        .{ "impl<T> Gr for (T,) where Self:Gr<A=u8>{type A=u8;}", null },
+        .{ "impl<T,Y> Ga<Y> for St<T> where Self::A:Bn{type A=u8;}", "E0275" },
+        .{ "impl<T,Y> Ga<Y> for St<T> where <St<T> as Ga<u8>>::A:Bn{type A=u8;}", "E0275" },
+        .{ "impl Gr for u8 where Self::A:Bn{type A=u8;}", "E0275" },
+        .{ "impl<T> Gr for St<T> where <St<St<T>> as Gr>::A:Bn{type A=u8;}", "E0275" },
+        .{ "trait Gq:Gr{} impl<T> Gr for St<T> where Self:Gq,Self::A:Bn{type A=u8;}", null },
+        .{ "impl<T> Gr for St<T>{type A=u8;} impl<T> St<T> where <Self as Gr>::A:Bn{}", null },
+        .{ "trait Mt{type A; fn f() where Self::A:Bn;} impl<T> Mt for St<T>{type A=u8; fn f() where Self::A:Bn{}}", null },
+        .{ "impl<T:Gr> Gr for St<T> where Self::A:Bn{type A=T::A;}", "E0275" },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
+// Every row was run through the pinned rustc.
 test "rust.items an object has its own traits already, and a foreign function has one symbol" {
     const pre = " trait Kn{} trait Up:Kn{} trait Nn{fn n(&self);} trait Gn<T>{} trait Gp:Gn<u8>{} ";
     inline for (.{
