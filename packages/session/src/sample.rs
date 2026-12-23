@@ -6,11 +6,11 @@ wire_types! {
 pub struct Ask {
     /// Where to start inside the value.
     pub path: Vec<Step>,
-    /// Items to leave out at the start of the list or text at `path`.
+    /// Skip this many list items or bytes at `path`. Resume text at the next character boundary.
     pub skip: u64,
     /// Items of each list.
     pub items: u32,
-    /// Bytes of each text. The cut is between characters.
+    /// Bytes of each text or byte string. The cut is between characters.
     pub text: u32,
     /// Lists and records inside each other.
     pub depth: u32,
@@ -25,6 +25,7 @@ pub enum Step {
 }
 /// Describing a value changes nothing, reads nothing from outside, and takes time by what `ask` allows and not by the size of the value.
 pub trait Describe {
+    /// A step that does not fit returns an empty `PathError::InvalidStep` record.
     fn describe(self, ask: Ask) -> Sample;
 }
 

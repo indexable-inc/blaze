@@ -297,3 +297,31 @@ impl<K: Describe, V: Describe> Describe for alloc::collections::BTreeMap<K, V> {
         entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
     }
 }
+
+impl<T: Describe> Describe for blaze_own::cap::Rc<T> {
+    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
+}
+
+impl<T: Describe> Describe for blaze_own::cap::Box<T> {
+    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
+}
+
+impl<T: Describe> Describe for blaze_own::cap::Vec<T> {
+    fn describe(self, ask: Ask) -> Sample { self.as_slice().describe(ask) }
+}
+
+impl Describe for blaze_own::cap::String {
+    fn describe(self, ask: Ask) -> Sample { self.as_str().describe(ask) }
+}
+
+impl<K: Describe, V: Describe> Describe for blaze_own::cap::BTreeMap<K, V> {
+    fn describe(self, ask: Ask) -> Sample {
+        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
+    }
+}
+
+impl<K: Describe, V: Describe, S> Describe for blaze_hash::cap::Map<K, V, S> {
+    fn describe(self, ask: Ask) -> Sample {
+        entries(ask, core::any::type_name::<Self>(), self.len(), self.iter())
+    }
+}
