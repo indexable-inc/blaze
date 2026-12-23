@@ -57,7 +57,8 @@ use blaze_own::{String, Vec};
 use blaze_text::Writes as _;
 
 use super::{Grant, Granting, Kind, LaunchAlloc, Manifest, Param, Want, same};
-use crate::{net::Net, spec::Scope};
+use blaze_net::Net;
+use crate::spec::Scope;
 
 /// How a parameter takes its grants: its form in the manifest.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -585,7 +586,7 @@ pub fn scope_of<A: Allocator + Clone>(
             if listen && matches!(narrow, Narrow::Connect) {
                 return Err(bad);
             }
-            crate::net::HostPort::parse(endpoint).map_err(|_| bad.clone())?;
+            blaze_net::HostPort::parse(endpoint).map_err(|_| bad.clone())?;
             Ok(Scope::Net { at: String::from_str_in(endpoint, alloc), listen })
         }
         Kind::Env => {

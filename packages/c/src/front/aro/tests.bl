@@ -8,7 +8,7 @@ use blaze_ids::ContentId;
 use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
-use blaze_sim::{Broke, Config, Tape, broke, check};
+use blaze_sim::{Broke, Config, Tape, check};
 
 use super::ast::{Ast, AstError, BinaryOp, BuiltinTyKind, MOST_DEPTH, NodeId, NodeKind, UnaryOp};
 use super::lex::{
@@ -1908,14 +1908,14 @@ fn sim_if_expr_signed_unsigned_oracle() {
                 src.as_str().as_bytes(),
             )
             .map_err(|cause| {
-                broke!(oracle: "preprocessor error on valid #if expression ", format_args!("{:?}", cause))
+                Broke::oracle_shown(format_args!("preprocessor error on valid #if expression {cause:?}"))
             })?;
             matches!(pp.tokens(), [token] if pp.token_text(*token) == "OK")
         };
         counting.assert_empty();
 
         if got != expected {
-            return Err(broke!(oracle: "mismatch for op ", op, " expected ", expected, " got ", got));
+            return Err(Broke::oracle_shown(format_args!("mismatch for op {op} expected {expected} got {got}")));
         }
         Ok(())
     });
@@ -2028,18 +2028,18 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
                 src.as_str().as_bytes(),
             )
             .map_err(|cause| {
-                broke!(oracle: "preprocess failed on valid pack/macro program ", format_args!("{:?}", cause))
+                Broke::oracle_shown(format_args!("preprocess failed on valid pack/macro program {cause:?}"))
             })?;
 
             if pp.current_pack() != model_pack {
-                return Err(broke!(oracle: "pack stack mismatch"));
+                return Err(Broke::oracle("pack stack mismatch"));
             }
             // Verify pasted token and blue-painted recursion token.
             let matches_tokens = matches!(pp.tokens(), [first, second, ..]
                 if pp.token_text(*first).strip_prefix("fn_") == Some(suffix_str)
                     && pp.token_text(*second) == "REC");
             if !matches_tokens {
-                return Err(broke!(oracle: "macro paste or blue-paint mismatch"));
+                return Err(Broke::oracle("macro paste or blue-paint mismatch"));
             }
         }
         counting.assert_empty();
@@ -2114,13 +2114,13 @@ fn sim_deterministic_include_dag_and_read_lists() {
                         },
                     )
                     .map_err(|cause| {
-                        broke!(oracle: "begin failed ", format_args!("{:?}", cause))
+                        Broke::oracle_shown(format_args!("begin failed {cause:?}"))
                     })?;
                 let mut fno = 0u32;
                 while st == FrontState::Reading {
                     let pending = pp
                         .pending_read()
-                        .ok_or_else(|| broke!(oracle: "missing pending read"))?;
+                        .ok_or_else(|| Broke::oracle("missing pending read"))?;
                     let req_name = pending.name().as_str();
                     out_reads.push_str(req_name);
                     out_reads.push(';');
@@ -2160,18 +2160,18 @@ fn sim_deterministic_include_dag_and_read_lists() {
                             );
                             fno += 1;
                             step_res.map_err(|cause| {
-                                broke!(oracle: "step file failed ", format_args!("{:?}", cause))
+                                Broke::oracle_shown(format_args!("step file failed {cause:?}"))
                             })?
                         }
                         None => pp
                             .step(PpInput::Missing)
                             .map_err(|cause| {
-                                broke!(oracle: "unexpected missing ", format_args!("{:?}", cause))
+                                Broke::oracle_shown(format_args!("unexpected missing {cause:?}"))
                             })?,
                     };
                 }
                 if st != FrontState::Done {
-                    return Err(broke!(oracle: "did not reach Done"));
+                    return Err(Broke::oracle("did not reach Done"));
                 }
                 let rendered = render_tokens(&pp);
                 out_tokens.push_str(rendered.as_str());
@@ -2212,10 +2212,10 @@ fn sim_deterministic_include_dag_and_read_lists() {
             )?;
 
             if toks1.as_str() != toks2.as_str() {
-                return Err(broke!(oracle: "non-deterministic token output"));
+                return Err(Broke::oracle("non-deterministic token output"));
             }
             if reads1.as_str() != reads2.as_str() {
-                return Err(broke!(oracle: "non-deterministic read list"));
+                return Err(Broke::oracle("non-deterministic read list"));
             }
         }
         counting.assert_empty();
