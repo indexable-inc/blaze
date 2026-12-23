@@ -4,7 +4,49 @@ summary: "Use Blaze interactively or one cell at a time, keep declarations in a 
 ---
 # Start with `blaze repl`
 
-Run `blaze repl` in your project. Enter each of these lines as a cell.
+Run `blaze repl` in your project. A cell can leave out a `use` or a `?`.
+Blaze checks the edit before running the cell. For example, a function
+that returns an option needs `Some` around its last value.
+
+```text
+> fn answer() -> Option<i32> { 42 }
+did: Some(42)
+> answer()
+Some(42)
+```
+
+| Behavior | Default | What Blaze does |
+|---|---|---|
+| `imports` | auto | Uses the only item with the missing name. |
+| `question` | auto | Adds `?` where an operation needs the value inside a `Result` or `Option`. |
+| `wrap` | auto | Wraps the last value in `Ok` or `Some`. |
+| `borrow` | auto | Adds, changes or drops `mut` or `move` when only one form checks. |
+| `clone` | auto | Copies a moved or borrowed value and reports its size in bytes, excluding heap data. Asks before changing a copy. |
+| `fix` | ask | Offers other tried edits, including a choice between items with the same name. |
+| `say` | on | Prints the `did:` line. Set it to `off` to hide the line and keep the edits in the session. |
+
+Enter `behavior` to list settings or `behavior.question` to read one.
+Enter `behavior.question = ask` to change it for the session. You can also
+start with `blaze repl --behavior question=ask` or use the same flag with
+`blaze eval` or `blaze mcp`. Repeat the flag to set several behaviors.
+
+With `auto`, Blaze applies compatible edits together. With `ask`, it shows
+what each edit leads to. Enter its letter next, or `yes` for a single choice.
+Any other cell drops the offer. Without a session, `blaze eval` prints a
+command you can run. With `off`, you get the original error.
+
+Blaze tries up to four rounds and sixteen checks of edits. It runs the
+cell once if it checks. Otherwise it shows the original error and what
+it tried. At the top level a propagated error or missing value ends the
+cell and gives `blaze eval` a nonzero exit status. A call like `r.is_err()`
+still sees the result itself.
+
+Use `--json` with `blaze eval` or `blaze repl` for one object per cell. Its `did` array
+lists each behavior by `name` with its `edit`, even with `say` off.
+
+## Keep declarations
+
+Enter each of these lines as a cell.
 
 ```rust
 fn half(x: i32) -> i32 { x / 2 }
@@ -45,7 +87,8 @@ unchanged. Expressions run once. Mutations do not carry over.
 Blaze rebuilds `let name = value` from source. It accepts literals, tuples and
 simple literal arithmetic. It refuses calls and other initializers it cannot
 safely replay with `CannotReplayLet`, before executing them. To run an effect
-once, enter an expression or put the binding inside a block expression.
+once, enter an expression or follow the binding with another statement in
+the same cell. Bindings in a mixed cell stay local to that run.
 
 ## Search and change files
 
@@ -134,6 +177,12 @@ directory to the project if the client does not:
 Each server has a session of its own in memory, which ends with the server.
 Name one with `blaze mcp --session dev` to keep it. No other process can open
 that session while the server runs.
+
+Start with `blaze mcp --behavior question=ask` to review each proposed
+`?`. Send `yes` as the next cell to accept a single offer, or send a
+letter to pick one. The answer shows applied edits on a `did:` line.
+`structuredContent.did` lists each edit by `name` and `edit` even when
+`behavior.say = off` hides that line.
 
 The answer is what `blaze eval` prints. Program output and diagnostics are in
 one text. A failed cell is a result with `isError`, never a protocol error.

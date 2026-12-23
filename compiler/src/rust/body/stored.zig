@@ -151,7 +151,7 @@ pub const Checked = union(enum) {
         }
     };
     /// `typed.Fault` with its types as text, because they can name variables of the check.
-    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none, wrapper: Wrapper = .none };
+    pub const Fault = struct { origin: hir.Origin, code: typed.Code, left: Str, right: Str, name: ids.Symbol, member: bool, implied_by: Def = .none, wrapper: Wrapper = .none, capture: ?ty.Ty = null };
     pub const Refused = struct {
         err: anyerror,
         /// The first fault that a query reported during the check.
@@ -319,7 +319,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
                 out.* = .{ .body = kept };
             } else out.* = .{ .refused = .{ .err = error.GapUnsettledBody, .cause = null } };
         } else {
-            out.* = .{ .faults = try spelled(q, ts, b.t.faults) };
+            out.* = .{ .faults = try spelled(q, ts, d, b.t.faults) };
             final = q.cycles == cycles;
         }
     } else |err| {
@@ -327,7 +327,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         // A body with a fault says no errors, so there is no signature to check it against.
         if (try unsaid(room.arena.allocator(), ts, q, d, &room.solved, err)) |faults| {
             q.forget(mark);
-            out.* = .{ .faults = try spelled(q, ts, faults) };
+            out.* = .{ .faults = try spelled(q, ts, d, faults) };
         } else out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.behind(err) } };
         final = q.cycles == cycles and err != error.Cycle;
     }
@@ -346,9 +346,19 @@ fn unsaid(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved, err: anyerror
     };
 }
 
-fn spelled(q: *Worker, ts: ty.Types, faults: []const typed.Fault) A.Error![]const Checked.Fault {
+fn spelled(q: *Worker, ts: ty.Types, d: Def, faults: []const typed.Fault) A.Error![]const Checked.Fault {
     const out = try q.a.alloc(Checked.Fault, faults.len);
-    for (out, faults) |*to, f| to.* = .{ .origin = f.origin, .code = f.code, .left = if (f.code == .sealed_field) q.text(f.name) else try text(q, ts, f.a), .right = try text(q, ts, f.b), .name = f.name, .member = f.member, .implied_by = f.implied_by, .wrapper = if (f.code == .mismatched_types) Wrapper.of(q, ts, f.a, f.b) else .none };
+    for (out, faults) |*to, f| to.* = .{
+        .origin = f.origin,
+        .code = f.code,
+        .left = if (f.code == .sealed_field) q.text(f.name) else try text(q, ts, f.a),
+        .implied_by = f.implied_by,
+        .right = try text(q, ts, f.b),
+        .name = f.name,
+        .member = f.member,
+        .wrapper = Wrapper.forFault(q, ts, d, f),
+        .capture = if (f.code == .moved_capture and f.a != .err and !f.a.isLocal()) f.a else null,
+    };
     return out;
 }
 
@@ -460,6 +470,27 @@ pub const Wrapper = enum {
     ok,
     some,
     propagate,
+    receiver,
+    cell_option,
+    file_only,
+
+    fn forFault(q: *Worker, ts: ty.Types, d: Def, f: typed.Fault) Wrapper {
+        const mismatch = f.code == .mismatched_types;
+        if (!mismatch and f.code != .no_method and f.code != .no_field and f.code != .not_dereferencable) return .none;
+        if (mismatch) {
+            const relation = of(q, ts, f.a, f.b);
+            if (relation != .propagate) return relation;
+        }
+        const actual = containerKind(q, ts, f.a);
+        if (actual == .none) return .none;
+        const output = containerKind(q, ts, f.output);
+        // The generated entry point returns an io::Result. A missing Option
+        // there becomes a cell error. A nested function keeps its own residual.
+        if (actual == .some and output == .ok and !f.closure and q.parent(d) == q.db.crates[d.crate].table.root and std.mem.eql(u8, q.text(q.name(d)), "main")) return .cell_option;
+        if (output != actual) return if (mismatch) .file_only else .none;
+        // The trial checks FromResidual and the operation on the payload.
+        return if (mismatch) .propagate else .receiver;
+    }
 
     fn of(q: anytype, ts: ty.Types, actual: ty.Term, want: ty.Term) Wrapper {
         if (actual == ty.Term.err or want == ty.Term.err) return .none;
@@ -473,8 +504,14 @@ pub const Wrapper = enum {
         const adt = ts.get(container).adt;
         const args = ts.items(adt.args);
         if (args.len == 0 or !matches(ts, args[0].term(), value)) return .none;
-        if (q.lang(.Ok)) |d| if (q.parent(d) == adt.def) return .ok;
-        if (q.lang(.Some)) |d| if (q.parent(d) == adt.def) return .some;
+        return containerKind(q, ts, container);
+    }
+
+    fn containerKind(q: anytype, ts: ty.Types, container: ty.Term) Wrapper {
+        if (container == ty.Term.err or ts.tag(container) != .adt) return .none;
+        const def = ts.get(container).adt.def;
+        if (q.lang(.Ok)) |d| if (q.parent(d) == def) return .ok;
+        if (q.lang(.Some)) |d| if (q.parent(d) == def) return .some;
         return .none;
     }
 
