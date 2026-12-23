@@ -1,5 +1,7 @@
 ---
 status: plan
+date: 2026-12-23
+phase: unstarted
 summary: "Proposed crate queries, build specifications, richer session values and shared output for the REPL and agents."
 ---
 # A typed project workspace

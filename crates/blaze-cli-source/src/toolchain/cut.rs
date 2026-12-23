@@ -1,6 +1,4 @@
-//! In-process deterministic Blaze workspace toolchain cutter (mirrors
-//! `scripts/release/src/bin/toolchain_cut.rs` bit-for-bit, with zero `Box::leak`, zero panics,
-//! zero recursion, and zero subprocesses).
+//! In-process deterministic Blaze workspace toolchain cutter.
 //!
 //! Used by [`super::ensure`] when `~/.blaze/toolchain/<PINNED>` is absent locally and the
 //! running `blaze` is invoked inside a Blaze checkout whose `crates/blaze-toolchain/PINNED`
@@ -29,7 +27,7 @@ pub(super) const ANSWERS_PATH: &str = "tools/pins/answers/rustc.json";
 /// Recorded Blaze-own target answers path relative to a Blaze repository root.
 pub(super) const OWN_TARGETS_PATH: &str = "tools/pins/answers/own_targets.json";
 
-/// Canonical release targets matching `scripts/release/src/bin/toolchain_cut.rs`.
+/// Canonical release targets.
 const CANONICAL_RELEASE_TARGETS: &[&str] = &[
     "aarch64-apple-darwin",
     "aarch64-unknown-linux-gnu",
@@ -38,7 +36,7 @@ const CANONICAL_RELEASE_TARGETS: &[&str] = &[
     "wasm64-blaze-wasip1",
 ];
 
-/// Features asked of `sysroot` beyond its default (`panic-unwind`), matching `toolchain_cut`.
+/// Features asked of `sysroot` beyond its default (`panic-unwind`).
 const SYSROOT_FEATURES: &[&str] = &["backtrace"];
 
 /// Scoped virtual arena reservation for one in-process workspace toolchain cut.
@@ -807,8 +805,7 @@ fn is_executable(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Iterative directory walk under `top/start_dir`, matching `toolchain_cut.rs`'s sorted traversal
-/// without recursion (respecting `tools/ratchets/recursion.txt`).
+/// Iterative walk under `top/start_dir` in sorted order.
 fn walk_dir_iterative(top: &Path, start_dir: &str, out: &mut Vec<(String, Vec<u8>, Mode)>) -> Result<(), CutError> {
     let mut stack = vec![start_dir.to_owned()];
     while let Some(dir) = stack.pop() {
@@ -1199,7 +1196,7 @@ pub(super) fn cut_workspace_toolchain(req: &CutWorkspaceRequest<'_>) -> Result<C
     }
 
     // Deduplicate vendored registry crates in `library/` against identical SHA-256 registry packs
-    // from `workspace`, matching `toolchain_cut.rs` bit-for-bit.
+    // from `workspace`.
     let mut ws_registry_by_pin: BTreeMap<(String, String, String), &[u8]> = BTreeMap::new();
     for (&ws_id, &pack) in &workspace.packs {
         let p = workspace.lock.package(ws_id);

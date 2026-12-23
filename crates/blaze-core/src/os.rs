@@ -13,9 +13,7 @@
 //! The proof that no code makes a native driver without the root is the type: `Os` has a
 //! private field and implements neither `Clone`, `Copy` nor `Default`, so outside this file
 //! the only `&Os` there is comes from [`Os::process`] or [`testing::os`]; [`native_in`] and
-//! [`system_wall_ns_in`] take one. Which code may call [`Os::process`] is held by the reach
-//! ratchet (tools/ratchets/ambient-reach.txt, counted like `Heap::process()`: free inside the
-//! top-level `fn main` of an entry file, counted everywhere else), not by a flag at run time.
+//! [`system_wall_ns_in`] take one. Only the program entry point may call [`Os::process`].
 
 use std::{io, path::Path, time::SystemTime, time::UNIX_EPOCH};
 
@@ -34,11 +32,8 @@ static OS: Os = Os { _only_here: () };
 
 impl Os {
     /// The process's root, for the program's entry only: `bstd::rt::run`, `rt::launch` and
-    /// `guest::start`'s caller in bstd, a plain binary's `fn main`. A library never calls it;
-    /// it takes `&Os` from its caller. Which code may call it is held by the reach ratchet
-    /// (tools/ratchets/ambient-reach.txt counts every call outside an entry file's top-level
-    /// `fn main`, per crate), not by a flag at run time, as `blaze_own::Heap::process` is:
-    /// taking it costs nothing.
+    /// `guest::start`'s caller in bstd, a plain binary's `fn main`. A library never calls it.
+    /// It takes `&Os` from its caller.
     #[inline]
     pub const fn process() -> &'static Os {
         &OS

@@ -2,12 +2,14 @@
 status: record
 summary: "A library can offer files without ambient authority, but only for code that opts in."
 date: 2026-12-23
+---
+<!--
 url: https://github.com/bytecodealliance/cap-std
 author: the cap-std contributors
 year: 2020
 principles: [4, 8]
 stance: partly
----
+-->
 # cap-std
 
 A `Dir` stands for an open directory, and files are opened only beneath it, even when a path

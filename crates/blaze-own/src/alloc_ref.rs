@@ -440,8 +440,7 @@ impl<'a> Alloc<'a> {
 // The one bridge to Rust's heap (the `std` feature), kept for callers not yet handed an
 // allocator: `Heap` (the process's heap as a capability, D102: stays, `Heap::process()` is the
 // program's entry) and `Alloc::global()`, `SharedAlloc::global()`, `Vec::into_global`,
-// `Erased<Global>::adopt` (D170: they go; about 2,000 calls in 430 files, most of them tests,
-// counted by tools/ratchets/alloc-global.txt).
+// `Erased<Global>::adopt` (D170).
 #[cfg(any(test, feature = "std"))]
 mod global {
     use super::{Alloc, Erased, SharedAlloc};
@@ -516,10 +515,7 @@ mod global {
     impl Heap {
         /// The process's heap, for the program's entry only: `rt::run`, `rt::launch` and
         /// `guest::start`'s caller in bstd, a plain binary's `fn main`. A library never calls
-        /// it; it takes `&Heap` or an `Alloc<'_>` from its caller. Which code may call it is
-        /// held by the ratchet (tools/ratchets/alloc-global.txt counts every call, per crate),
-        /// not by a flag at run time: the hosted start runs no atomic (guest.rs), and taking it
-        /// costs nothing.
+        /// it. A library takes `&Heap` or an `Alloc<'_>` from its caller.
         #[inline]
         pub const fn process() -> &'static Heap {
             &HEAP

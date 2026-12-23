@@ -35,8 +35,6 @@ use crate::guarded::{Guarded, guard};
 use super::super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::super::source::NamesSource;
 use super::super::types::{Bounds, Env, ParamBound, SelfTy, Why};
-// The parent's own imports of the allocator and `format!` (no new line naming `std`:
-// tools/ratchets/std-alloc.txt).
 use super::{Alloc, FrameLowering, Member, Store, Want, format, members};
 
 /// What an impl's member fns are made in, kept when the impl's head is made (its module, its

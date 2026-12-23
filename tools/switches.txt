@@ -4,8 +4,7 @@
 # deletes the old path. Against `base`, the rows whose new path the base already had only fall:
 # a new row is taken when its new path is new in the change and its old path already existed at
 # the base (opening a switch is allowed, opening one silently is not). A row whose old or new
-# path does not exist is refused. Checked by scripts/src/bin/homes.rs
-# (`{"command": "switches-check", "base": ".."}`) in the gate. One path a field, from the root.
+# path does not exist is refused. Check with dev homes BASE. One path a field, from the root.
 # old path	new path	decision or doc	what deletes the old
 crates/blaze-borrow/src/inst.rs	crates/blaze-query	D225 (query-answers.md)	`Selected`'s eight bool facts (relates_nothing, is_auto_trait, ..) answer blaze_query::Answer with flow-lower `Facts`; the trait marked #[blaze::query]
 crates/blaze-build/src/lib.rs	crates/blaze-query	D225 (query-answers.md)	`Adts`' 33 Option and 2 Result<Option> facts answer blaze_query::Answer; the trait marked #[blaze::query]

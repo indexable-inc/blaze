@@ -78,6 +78,7 @@ fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, cache: *types.s
         .ty_nodes = try fill(a, T, b.ty_nodes.len, .err),
         .resolution = try fill(a, t.Resolution, n, .builtin),
         .pat_resolution = try fill(a, t.Resolution, m, .builtin),
+        .label_indices = try fill(a, u32, b.field_inits.len + b.field_pats.len, std.math.maxInt(u32)),
         .pat_mode = try fill(a, t.BindingMode, m, .move),
         .pat_derefs = try fill(a, []const T, m, &.{}),
         .adjust_at = try fill(a, u32, n + 1, 0),
@@ -118,6 +119,7 @@ fn columns(c: anytype) anyerror!t.Typed {
         .resolution = c.resolution,
         .offsets = c.offsets.items,
         .pat_resolution = c.pat_resolution,
+        .label_indices = c.label_indices,
         .pat_mode = c.pat_mode,
         .pat_derefs = c.pat_derefs,
         .adjust_at = c.adjust_at,
@@ -163,6 +165,7 @@ pub fn Context(comptime Q: type) type {
         ty_nodes: []T,
         resolution: []t.Resolution,
         pat_resolution: []t.Resolution,
+        label_indices: []u32,
         pat_mode: []t.BindingMode,
         pat_derefs: [][]const T,
         adjust_at: []u32,
@@ -1098,7 +1101,11 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     const path = x.path;
     if (path.rest.len > 1 or path.args.len > 1) return error.RecordPath;
     const associated = @import("associated.zig");
-    var fixed: ?T = try associated.record(c, e, path);
+    var fixed: ?T = null;
+    if (try associated.record(c, e, path)) |found| {
+        try associated.given(c, e, found.raw);
+        fixed = found.ty;
+    }
     const rest: []const ids.Symbol = if (fixed == null) path.rest else &.{};
     const target = if (fixed) |v| c.ts.field(v, .adt, .def) else switch (path.base) {
         .res => |r| switch (r) {
@@ -1158,11 +1165,12 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     if (adt.kind != .struct_ and x.base != .none) return error.NonStructUpdate;
     if (adt.kind == .union_ and x.fields.len != 1) return error.UnionFieldCount;
     const seen = try fill(c.a, bool, fs.len, false);
-    for (c.b.list(x.fields)) |f| {
+    for (c.b.list(x.fields), x.fields.start..) |f, label| {
         const index = try fieldIndex(c, variant.def, fs, f.name) orelse return c.fault(f.value, .not_a_struct_field, result, .err);
         if (seen[index]) return c.fault(f.value, .duplicate_field, result, .err);
         seen[index] = true;
         _ = try c.expr(f.value, try fieldType(c, fs[index], args));
+        c.label_indices[label] = index;
     }
     switch (x.base) {
         .none => if (adt.kind != .union_ and x.fields.len != fs.len) return c.fault(e, .missing_field, result, .err),

@@ -10,7 +10,7 @@ Metal, Vulkan, CUDA or the CPU with one typed call. blaze compiles host and devi
 session, so generic kernels, shared structs and the borrow checker work across the boundary.
 
 Built so far: `crates/gpu` and `crates/gpu-macros` (the attributes, `gpu::Pod`, launch checks,
-a CPU dispatcher, MSL and WGSL from the macros' own lowering). The front matter uses the fields `scripts/src/bin/docs.rs` checks, so this file
+a CPU dispatcher, MSL and WGSL from the macros' own lowering). The front matter uses the fields `dev docs check` checks, so this file
 can move under `docs/plan/` unchanged once it's adopted.
 
 The 10-29 decision "no GPU" in [decisions.md](../../plan.md) covers blaze's own work. That work is

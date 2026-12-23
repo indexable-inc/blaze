@@ -6000,51 +6000,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
-name = "scripts"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-cli-spec",
- "blaze-export",
- "blaze-hash",
- "blaze-hex",
- "blaze-lex",
- "blaze-lint",
- "blaze-mem",
- "blaze-own",
- "blaze-paths",
- "blaze-pins",
- "blaze-script",
- "blaze-sha256",
- "blaze-sim",
- "blaze-surface",
- "blaze-text",
- "blaze-toolchain",
- "blaze-zir",
- "edition",
-]
-
-[[package]]
-name = "scripts-release"
-version = "0.0.0"
-dependencies = [
- "blaze-fetch",
- "blaze-hex",
- "blaze-manifest",
- "blaze-mem",
- "blaze-own",
- "blaze-pins",
- "blaze-remote",
- "blaze-script",
- "blaze-sha256",
- "blaze-text",
- "blaze-toml",
- "blaze-toolchain",
- "blaze-unit-graph",
- "edition",
-]
-
-[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"

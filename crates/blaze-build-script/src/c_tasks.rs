@@ -1040,8 +1040,7 @@ pub enum CompilerKind {
     /// The shelf's pinned `bin/clang-23` (tools/pins/clang.json), run under the hermetic Seatbelt
     /// grant the native script runner uses (blaze-proc-macro native_script.rs).
     ShelfClang = 1,
-    /// blaze-cfront (c.md D174), the pinned clang's libraries in blaze's helper; not built yet
-    /// (tools/pins/cfront.json has no target).
+    /// blaze-cfront (c.md D174) would link the pinned clang libraries into a helper.
     Cfront = 2,
 }
 

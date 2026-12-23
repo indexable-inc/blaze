@@ -2,12 +2,14 @@
 status: record
 summary: "Agents need code that is easy to search, reads alone, and names its side effects."
 date: 2026-12-23
+---
+<!--
 url: https://lucumr.pocoo.org/2026/2/9/a-language-for-agents/
 author: Armin Ronacher
 year: 2026
 principles: [3, 9]
 stance: partly
----
+-->
 # A Language For Agents
 
 Agents do best where a file explains itself: types are written, names carry their package, there are

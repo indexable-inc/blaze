@@ -31,8 +31,7 @@ Each decision is stated once, in its final form; detail lives in
   (content-addressed plain store), and `crates/blaze-run` (in-process run/test machines).
 - **Not built:** finishing the three live switches tracked in [end-state.md](end-state.md)
   (in-node regions D156, single ready-set `TaskKind` driver D157, and module-cell names D158),
-  aspect-grained item digests, and retiring remaining third-party/std exceptions listed in
-  `tools/ratchets/`.
+  aspect-grained item digests, and retiring remaining third-party/std exceptions.
 
 ## 1. Goal order
 
@@ -373,8 +372,7 @@ errors, ambient reads, unnamed/unbounded waits, map-order output, incomplete key
 
 **Zero third-party crates** (Andrew, 2026-11-15: "we should have 0 third party and all the things
 you said worth adding"). The end state: every crate the `blaze` binary links depends only on
-crates of this workspace. A gate ratchet (scripts/src/bin/thirdparty.rs, its list
-tools/ratchets/third-party.txt) holds the count per crate and lets it only fall; a new crate may
+crates of this workspace. Third-party counts must only fall. A new crate may
 depend only on workspace crates already at zero. Measured on main after the delete, 2026-11-15:
 413 third-party packages in the lock graph, 102 used directly (serde by 25 crates, serde_json 16,
 tracing 14, libc 12, crossbeam-channel 10); `blaze-id` pulled 58 through `blaze-ids` and

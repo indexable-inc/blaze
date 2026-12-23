@@ -2,12 +2,14 @@
 status: record
 summary: "Marking functions as async splits a language in two, and the split spreads to every caller."
 date: 2026-12-23
+---
+<!--
 url: https://journal.stuffwithstuff.com/2015/02/01/what-color-is-your-function/
 author: Bob Nystrom
 year: 2015
 principles: [3, 4]
 stance: partly
----
+-->
 # What Color is Your Function?
 
 When some functions are asynchronous, they are called differently, only their own kind can call

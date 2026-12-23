@@ -2,12 +2,14 @@
 status: record
 summary: "Capturing code instead of its value makes short queries, and makes some names ambiguous."
 date: 2026-12-23
+---
+<!--
 url: https://adv-r.hadley.nz/evaluation.html
 author: Hadley Wickham
 year: 2019
 principles: [3, 4]
 stance: partly
----
+-->
 # Advanced R: Evaluation
 
 An R function can receive the code of its argument along with the place it was written, then

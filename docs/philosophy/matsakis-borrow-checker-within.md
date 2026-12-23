@@ -2,12 +2,14 @@
 status: record
 summary: "Four changes would make Rust accept programs that already follow its own borrowing rule."
 date: 2026-12-23
+---
+<!--
 url: https://smallcultfollowing.com/babysteps/blog/2024/06/02/the-borrow-checker-within/
 author: Niko Matsakis
 year: 2024
 principles: [2, 3]
 stance: partly
----
+-->
 # The borrow checker within
 
 The rule against mixing mutation and sharing is right, but the checker refuses code that obeys it.
