@@ -9,7 +9,7 @@ const add = @import("../ir/ssa/digest.zig").add;
 const publication = @import("../store/publication.zig");
 const tables = @import("unwind_tables.zig");
 const Hash = std.crypto.hash.sha2.Sha256;
-const Key = [32]u8;
+pub const Key = [32]u8;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Io = std.Io;
@@ -55,12 +55,16 @@ pub const Store = struct {
     hits: usize = 0,
 
     pub fn open(a: A, io: Io, home: S, options: Options, target: @import("executable.zig").Target, cpu: @import("../cpu_features.zig").CpuFeatures, m: *const ssa.Module) !Store {
+        return openPack(a, io, home, options, target, cpu, m, null);
+    }
+
+    pub fn openPack(a: A, io: Io, home: S, options: Options, target: @import("executable.zig").Target, cpu: @import("../cpu_features.zig").CpuFeatures, m: *const ssa.Module, round: ?usize) !Store {
         var h = Hash.init(.{});
         h.update(&@import("sources").native);
         h.update(builtin.zig_version_string);
-        add(&h, .{ builtin.cpu.arch, builtin.os.tag, builtin.mode, builtin.is_test, target, cpu, m.personality != null, options });
+        add(&h, .{ builtin.cpu.arch, builtin.os.tag, builtin.mode, builtin.is_test, target, cpu, m.personality != null, options, round });
         const slot: u8 = @truncate(std.hash.Wyhash.hash(0, options.name));
-        const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/native-1/{x:0>2}", .{ home, slot });
+        const path = if (round) |r| try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.{d}", .{ home, slot, @tagName(options.goal), r }) else try std.fmt.allocPrint(a, "{s}/.blaze/store/native-1/{x:0>2}", .{ home, slot });
         var s: Store = .{ .a = a, .io = io, .options = options, .domain = h.finalResult(), .paths = .{ path, try std.mem.concat(a, u8, &.{ path, ".changes" }) }, .keys = try a.alloc(?Key, m.functions.items.len) };
         @memset(s.keys, null);
         for (s.paths, 0..) |file, i| {
@@ -111,9 +115,7 @@ pub const Store = struct {
             };
         }
         const key = h.finalResult();
-        s.keys[i] = key;
-        const old = s.rows.get(key) orelse return false;
-        var r: squeeze.Reader = .{ .by = {}, .bytes = old.bytes };
+        var r = s.lookup(i, key) orelse return false;
         const T = std.meta.Child(@TypeOf(result));
         const x = r.one(a, T.Saved) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -123,8 +125,24 @@ pub const Store = struct {
         return true;
     }
 
+    pub fn lookup(s: *Store, i: usize, key: Key) ?squeeze.Reader {
+        s.keys[i] = key;
+        const old = s.rows.get(key) orelse return null;
+        return .{ .by = {}, .bytes = old.bytes };
+    }
+
     /// After all checks and before addresses are written into the patches.
     pub fn capture(s: *Store, results: anytype) A.Error!void {
+        return s.publish(results, saveCode);
+    }
+
+    fn saveCode(w: *squeeze.Writer, result: anytype) A.Error!bool {
+        const saved = result.save(result.frame catch return false);
+        try w.one(@TypeOf(saved), &saved);
+        return true;
+    }
+
+    pub fn publish(s: *Store, results: anytype, comptime encode: anytype) A.Error!void {
         var outside: usize = 0;
         var made: usize = 0;
         for (s.keys) |maybe| {
@@ -149,10 +167,7 @@ pub const Store = struct {
             try w.bytes.appendNTimes(s.a, 0, 4);
             if (old) |row| {
                 try w.bytes.appendSlice(s.a, row.bytes);
-            } else {
-                const saved = result.save(result.frame catch return);
-                try w.one(@TypeOf(saved), &saved);
-            }
+            } else if (!try encode(&w, result)) return;
             if (w.bytes.items.len > limit - 32) return;
             std.mem.writeInt(u32, w.bytes.items[pos..][0..4], @intCast(w.bytes.items.len - pos - 4), .little);
         }

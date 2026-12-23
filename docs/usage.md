@@ -61,8 +61,11 @@ Use `i32`, `u32`, `i64`, `u64`, `f32` or `f64` for arguments and results. JavaSc
 `BigInt` for 64-bit integers and `Number` for the other types. Use `>>> 0` to read a `u32`
 result as unsigned. Integer arithmetic uses release overflow rules.
 
-This target accepts one self-contained source file with straight-line scalar code and direct calls.
-Branches, loops, memory, host imports, packages and WASI are outside this subset.
+This target accepts one self-contained source file with scalar operations, direct calls,
+branches and loops. When a function loads or stores integers through an address, the module
+exports a growable `memory` starting at 64 KiB. Addresses outside Wasm32 or the current
+memory trap. Stack allocations that survive optimization, host imports, packages and WASI
+are unsupported.
 
 ## Run a program from GitHub
 
