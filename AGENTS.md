@@ -74,7 +74,7 @@ The user should have to say a thing once. An instruction that differs from the w
 ## Map
 
 - `compiler/`: the native compiler, in Zig 0.17.1. Its tools are in `compiler/tools/`.
-- `packages/NAME/`: every package, as source or as a `package.bl` that pins a tool outside. `packages/entry` grants capabilities over the `packages/runtime` driver. Name each package you use directly.
+- `packages/NAME/`: every package, as source or as a `package.bl` that pins a tool outside. `packages/grant` defines capabilities a program can request and `packages/entry` starts it. `packages/sim-test` runs simulation tests. Name each package you use directly.
 - The root holds only these two. Rules stand in module headers, longer designs beside their code, designs of the whole language in `compiler/design/`, user guides with the website.
 - std is ours: official source plus [`compiler/library.patch`](compiler/src/store/pins.zig). Its public API stays Rust's.
 
