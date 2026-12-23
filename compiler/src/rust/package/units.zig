@@ -40,7 +40,6 @@ pub fn emit(a: A, nodes: []const m.Node, opts: m.Options) ![]const Unit {
 }
 
 pub fn emitDiagnosed(a: A, nodes: []const m.Node, opts: m.Options, why: ?*S) ![]const Unit {
-    _ = why;
     const state = try a.alloc(State, nodes.len);
     @memset(state, .{});
     var plan: Plan = .{ .a = a, .opts = opts, .state = state };
@@ -60,7 +59,16 @@ pub fn emitDiagnosed(a: A, nodes: []const m.Node, opts: m.Options, why: ?*S) ![]
                 if (n.pkg.deps[e.dep].kind == .dev) continue;
                 switch (state[e.node].mark) {
                     .done => continue,
-                    .active => return error.PackageCycle,
+                    .active => {
+                        if (why) |message| {
+                            const start_at = std.mem.findScalar(usize, stack.items, e.node) orelse return error.InvalidPackageEdge;
+                            var names: std.ArrayList(S) = .empty;
+                            for (stack.items[start_at..]) |id| try names.append(a, nodes[id].pkg.name);
+                            try names.append(a, nodes[e.node].pkg.name);
+                            message.* = try std.mem.join(a, " -> ", names.items);
+                        }
+                        return error.PackageCycle;
+                    },
                     .unseen => try stack.append(a, e.node),
                 }
                 continue;
