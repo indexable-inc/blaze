@@ -183,18 +183,19 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@impor
 }
 
 pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32) !@import("../../syntax/tokens.zig").Tokens {
-    return rules(c, d, source, raw_first, raw_last, false);
+    return rules(c, d, source, raw_first, raw_last, null);
 }
 
-fn attrArm(v: tt.View, i: u32) bool {
-    return v.tokens.tags[i] == .ident and std.mem.eql(u8, v.word(i), "attr");
+fn attrArm(v: tt.View, i: u32, end: u32) ?u32 {
+    const at = i + @as(u32, @intFromBool(v.tokens.tags[i] == .kw_unsafe));
+    return if (at < end and v.tokens.tags[at] == .ident and std.mem.eql(u8, v.word(at), "attr")) at else null;
 }
 
 pub fn hasAttribute(v: tt.View, body: tree.Range) bool {
     var i = @backingInt(body.start);
     const end = @backingInt(body.end);
     while (i < end) {
-        if (attrArm(v, i)) return true;
+        if (attrArm(v, i, end) != null) return true;
         const rhs = v.mate(i) + 2;
         if (rhs >= end or v.mate(rhs) <= rhs) return false;
         i = v.mate(rhs) + 1;
@@ -203,7 +204,7 @@ pub fn hasAttribute(v: tt.View, body: tree.Range) bool {
     return false;
 }
 
-pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, attribute: bool) !@import("../../syntax/tokens.zig").Tokens {
+pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, attribute: ?Place) !@import("../../syntax/tokens.zig").Tokens {
     const h = c.home(d);
     const r = c.row(d);
     // Matching keeps nothing but the winning arm's output.
@@ -230,8 +231,10 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
         i += 1;
     }
     while (i < end) {
-        const attr = node == .item_macro_rules and attrArm(v, i);
-        const first = i + 1;
+        const arm = if (node == .item_macro_rules) attrArm(v, i, end) else null;
+        const attr = arm != null;
+        const unsafe_arm = attr and arm.? != i;
+        const first = (arm orelse i) + 1;
         var close = v.mate(i);
         // Match both groups together so the template sees captures from both.
         if (attr) {
@@ -246,13 +249,17 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
         const key: Crate.Arm = .{ .def = d, .at = i };
         i = v.mate(rhs) + 1;
         if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
-        if (attr != attribute) continue;
+        if (attr != (attribute != null)) continue;
         const matcher = c.matchers.get(key) orelse blk: {
             const compiled = try @import("../match.zig").compile(c.a, scratch, v, first, if (attr) close + 1 else close);
             try c.matchers.put(c.a, key, compiled);
             break :blk compiled;
         };
         if (try matcher.matchIn(scratch, &whole, @import("../../syntax/parse.zig").parse)) |caps| {
+            if (attribute) |at| {
+                const wrapped = c.ast(at.buffer).as(.attr, at.node).is_unsafe == .yes;
+                if (wrapped != unsafe_arm) try c.fault(at, .invalid_attribute, if (wrapped) "unnecessary `unsafe` on safe attribute invocation" else "unsafe attribute invocation requires `unsafe`");
+            }
             try c.contexts.append(c.a, .{ .macro = d });
             const context: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
             const mode = transparency(c, d);
@@ -590,4 +597,21 @@ test "rust.names declarative attribute gates definitions and foreign calls indep
     try std.testing.expectEqual(0, blaze.faults().len);
     try std.testing.expectEqual(0, (try attributeCrate(a, syms, .blaze, call, &blaze)).faults().len);
     try std.testing.expectEqual(0, (try attributeCrate(a, syms, .rust2024, "dep::w!();", &dep)).faults().len);
+}
+
+test "rust.names declarative attribute safety follows the matching arm" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(@import("../crate.zig").Symbols);
+    try syms.init(a);
+    const dep = try attributeCrate(a, syms, .rust2024, enabled ++
+        "#[macro_export] macro_rules! w { unsafe attr(a) ($i:item) => {$i}; attr() ($i:item) => {$i}; }", null);
+    try std.testing.expectEqual(0, dep.faults().len);
+    const c = try attributeCrate(a, syms, .rust2024, enabled ++
+        "#[unsafe(dep::w)] struct A; #[dep::w(a)] struct B; #[dep::w] struct C; #[unsafe(dep::w(a))] struct D;", &dep);
+    try std.testing.expectEqual(2, c.faults().len);
+    for (c.faults()) |f| try std.testing.expectEqual(defs.Code.invalid_attribute, f.code);
+    try std.testing.expectEqualStrings("unnecessary `unsafe` on safe attribute invocation", c.faults()[0].text);
+    try std.testing.expectEqualStrings("unsafe attribute invocation requires `unsafe`", c.faults()[1].text);
 }

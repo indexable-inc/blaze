@@ -379,7 +379,7 @@ const Walk = struct {
                 const x = found orelse return;
                 if (x.call.args == null) {
                     const input = x.call.input;
-                    const tokens = lexical.rules(c, x.call.macro, input.view, input.first, input.last, true) catch |err| return rejected(c, x.call.macro, x.call.at, err);
+                    const tokens = lexical.rules(c, x.call.macro, input.view, input.first, input.last, x.call.at) catch |err| return rejected(c, x.call.macro, x.call.at, err);
                     return w.output(ctx, x.call.at, tokens);
                 }
                 try w.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = x.call });
