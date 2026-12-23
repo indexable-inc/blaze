@@ -2,8 +2,6 @@
 //! Query answers compare exactly, including order and missing rows.
 #![forbid(unsafe_code)]
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 
 pub trait State: Copy {
     type Key: Copy + Ord;

@@ -16,9 +16,6 @@
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
-#![feature(register_tool)]
-#![register_tool(blaze)]
-
 
 extern crate alloc;
 /// Keep driver reads, byte offsets and token counts within the syntax library's u32 range.

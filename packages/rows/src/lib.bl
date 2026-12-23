@@ -1,6 +1,4 @@
 //! Rows filtered and sorted with closures whose code the library can read.
-#![feature(intrinsics, lang_items)]
-#![allow(internal_features)]
 
 pub mod channel;
 pub mod code;

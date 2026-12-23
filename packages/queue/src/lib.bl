@@ -32,10 +32,7 @@
 //! [`QueuePlant`] seam (`blaze_own::planted`, D165): shipped code passes `NoPlant`.
 
 #![no_std]
-#![feature(allocator_api)]
 // `#![blaze::trust]` below names blaze's tool; inert under rustc.
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 // No IO, no clock, no environment: atomics and the allocator it is handed (the spins are
 // blaze-spin's one bounded spin).
 #![blaze::limit(io)]

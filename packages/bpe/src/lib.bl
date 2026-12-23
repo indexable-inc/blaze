@@ -5,8 +5,6 @@
 //! Categories from regex-syntax 0.8.12 src/unicode_tables/general_category.rs
 //! (see LICENSE-regex and LICENSE-UNICODE). This vocabulary uses Unicode 16.
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![blaze::limit(io)]
 #![forbid(unsafe_code)]
 

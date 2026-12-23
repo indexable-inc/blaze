@@ -99,9 +99,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![feature(contracts, default_field_values, register_tool)]
-#![allow(incomplete_features, reason = "contracts state what a directory quota guarantees")]
-#![register_tool(blaze)]
 
 extern crate alloc;
 
@@ -476,7 +473,6 @@ impl Meta {
         Meta { len: meta.len, dir: meta.dir, stamp }
     }
 }
-
 
 /// Replace a whole file beneath `dir`. A single-component path uses `dir` itself.
 /// On Linux and macOS the native world's root must exist. The worker creates

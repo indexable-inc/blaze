@@ -1,5 +1,4 @@
 // The twin: write if granted, else read (accepted).
-#![feature(macro_attr)]
 
 use blaze_runtime::Cx;
 use blaze_entry::{grant::OneOf};

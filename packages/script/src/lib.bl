@@ -30,8 +30,6 @@
 //! (`blaze_data`) and these become the runtime's (`blaze::std_use` moves the callers).
 
 // `#[expect(blaze::..)]` names a blaze lint; inert under rustc.
-#![feature(allocator_api, register_tool)]
-#![register_tool(blaze)]
 
 pub mod child;
 pub mod engine;

@@ -42,10 +42,7 @@
 //! `linux::probe`'s docs. macOS has the same shape in `macos_facts::MacFacts`.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
 // `openat` and `ioctl` of macOS's table of calls found at first use are defined here (variadic).
-#![cfg_attr(target_os = "macos", feature(c_variadic))]
-#![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
     reason = "the one home of system calls: raw `asm!` system calls on Linux and libSystem's declared symbols on macOS, each `unsafe` block stating the kernel contract it relies on"

@@ -1,7 +1,6 @@
 //! refused: `main` cannot take a `u32`
 // A parameter of `main` whose type is no capability (blaze_entry::grant::Grant) is refused at that
 // parameter: the error names the type and lists the kinds.
-#![feature(macro_attr)]
 
 use blaze_runtime::Cx;
 use blaze_output::out::Out;

@@ -15,8 +15,6 @@
 //! blaze-ids depends on this crate, so as a dev-dependency it would bring a second copy of it
 //! whose `PlainKey` is another trait.
 
-#![feature(allocator_api, min_specialization)]
-
 use std::{
     alloc::Global,
     collections::HashMap as StdMap,

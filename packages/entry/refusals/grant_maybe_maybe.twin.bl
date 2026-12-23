@@ -1,5 +1,4 @@
 // The twin: one `Maybe`.
-#![feature(macro_attr)]
 
 use blaze_runtime::Cx;
 use blaze_entry::{grant::Maybe};

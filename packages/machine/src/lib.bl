@@ -26,9 +26,6 @@
 //!   and deterministic [`Script`] unit tests.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![cfg_attr(blaze, feature(lang_items))]
-#![register_tool(blaze)]
 #![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::implicit_allocator)]

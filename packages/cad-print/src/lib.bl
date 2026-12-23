@@ -15,8 +15,6 @@
 //! | [`heatmap`] | Per-face severity classification ([`classify_faces`]) and deterministic RGBA8 / PNG heatmap renderer ([`render_heatmap_rgba`], [`render_heatmap_png`]) |
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes, default_field_values)]
-#![register_tool(blaze)]
 #![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]

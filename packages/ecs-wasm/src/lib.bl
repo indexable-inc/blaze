@@ -12,8 +12,6 @@
 //! Never write linear memory while a guest call is executing.
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![blaze::limit(io)]
 #![deny(blaze::std_use)]
 #![blaze::trust(

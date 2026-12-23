@@ -23,10 +23,6 @@
 //! the compiler runs it in const evaluation and a test runs it as it is.
 
 #![no_std]
-#![cfg_attr(test, feature(thread_local))]
-#![feature(allocator_api, allocator_ext, cfg_target_thread_local)]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;

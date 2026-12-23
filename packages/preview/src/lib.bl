@@ -10,8 +10,6 @@
 //! - **Structured binary metadata** (Mach-O/ELF arch, PNG/GIF dimensions, SQLite, Parquet, Zstd).
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![deny(blaze::std_use)]
 #![blaze::limit(io)]
 #![forbid(unsafe_code)]

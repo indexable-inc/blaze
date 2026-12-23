@@ -48,8 +48,6 @@
 //! alone (4 KiB at half the official crate's speed); the wide tree runs them all side by side.
 
 #![no_std]
-#![feature(portable_simd, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 // A core but for one site: [`cpu`]'s process-wide cache of the CPU's features (`FOUND`), which
 // D170 moves to blaze-sys as a value the driver reads once and hands in; blaze-sys has no CPU
 // call yet (wave-1124-sansio, W1 group a's report). The `*_on` entries take it handed in.

@@ -36,10 +36,7 @@
 
 #![forbid(unsafe_code)]
 // `variant_count`: `controls` checks that a plant enum's `ALL` lists every variant but `NONE`.
-#![allow(incomplete_features)]
-#![feature(specialization, allocator_ext, fundamental, register_tool, custom_inner_attributes, variant_count)]
 // `#![blaze::limit(io)]` in each sans-IO module; inert under rustc.
-#![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
     reason = "std's `thread_local!`, which the driver's panic hook keeps its depth and the caught panic in, expands to an `unsafe` block; the crate writes none (`forbid(unsafe_code)`)"

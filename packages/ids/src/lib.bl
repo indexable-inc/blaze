@@ -10,8 +10,6 @@
 //! - A [`Fingerprint`] is the 128 bits of a result kept for early cutoff.
 
 // `min_specialization`: implementing `blaze_hash::PlainKey`, a specialization trait, needs it.
-#![feature(allocator_api, allocator_ext, min_specialization, portable_simd, register_tool)]
-#![register_tool(blaze)]
 #![deny(unsafe_code)]
 
 use core::{alloc::Allocator, fmt, hash, marker::PhantomData, num::NonZeroUsize};

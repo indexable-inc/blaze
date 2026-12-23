@@ -35,12 +35,8 @@
 //! [`IoFault`] is the typed failure `Done::Failed` is to carry in place of [`IoError`]'s text.
 
 #![deny(unsafe_code)]
-#![feature(allocator_api, allocator_ext)]
 // `#![blaze::limit(io)]` marks a sans-IO core for `blaze::sans_io_core`; inert under rustc.
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 // The system's random source (`std::random`): [`Effect::Random`] on every target.
-#![feature(random)]
 
 pub mod atomic;
 pub mod boot;

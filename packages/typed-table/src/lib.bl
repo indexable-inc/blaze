@@ -1,10 +1,7 @@
 //! Index contiguous rows by typed IDs. Use logical_table for layout-free projections.
 
 #![no_std]
-#![feature(allocator_ext, core_intrinsics)]
 // blaze's lints (`blaze::trust`) name their tool; inert under rustc.
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 

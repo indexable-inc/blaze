@@ -1,5 +1,4 @@
 // The twin: the same test with its endpoint named in the attribute.
-#![feature(macro_attr)]
 use blaze_runtime::Cx;
 use blaze_entry::net::Net;
 

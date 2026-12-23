@@ -25,8 +25,6 @@
 //!   LLM-first [`blaze_data::Value`], [`blaze_tab`], JSON, and `--explain` renderers.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]

@@ -1,5 +1,4 @@
 // The twin: the same test names the one capability it uses.
-#![feature(macro_attr)]
 use blaze_runtime::Cx;
 use blaze_clock::Clock;
 

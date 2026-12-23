@@ -953,7 +953,6 @@ impl<A: Allocator> Erased<A> {
     /// A collection over it crosses a thread:
     ///
     /// ```
-    /// #![feature(allocator_ext)]
     /// let erased = blaze_own::Erased::new(std::alloc::Global);
     /// let mut v = blaze_own::Vec::new_in(erased.shared());
     /// v.push(1u32);
@@ -993,7 +992,6 @@ impl<A: Allocator> Erased<A> {
     /// `ArenaLocal`); does not compile for `Global` or `Heap`:
     ///
     /// ```compile_fail,E0277
-    /// #![feature(allocator_api)]
     /// let erased = blaze_own::Erased::new(std::alloc::Global);
     /// let _ = erased.bump();
     /// ```

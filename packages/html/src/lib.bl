@@ -13,8 +13,6 @@
 //! so that nested spans and table cells are released too.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![blaze::limit(io)]
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]

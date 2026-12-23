@@ -6,9 +6,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![feature(contracts, custom_inner_attributes, register_tool)]
-#![allow(incomplete_features, reason = "nightly contracts")]
-#![register_tool(blaze)]
 extern crate alloc;
 
 use alloc::{format, string::String, sync::Arc};

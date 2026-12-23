@@ -26,8 +26,6 @@
 //! each lane with the scalar encoder used for the tail.
 
 #![no_std]
-#![feature(allocator_api, portable_simd, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]

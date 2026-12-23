@@ -7,8 +7,6 @@
 //! step so UIs like `blaze-shell`'s `ll` table can stream live folder sizes without blocking.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]

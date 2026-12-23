@@ -7,9 +7,6 @@
 //!   external processes, and `rust { ... }` cells come out as [`Request`]s answered by the host.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
-#![feature(fn_traits, unboxed_closures)]
-#![register_tool(blaze)]
 #![blaze::limit(io)]
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]

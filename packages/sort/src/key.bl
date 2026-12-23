@@ -48,8 +48,6 @@ use crate::plant::{self, Plant};
 /// for `f32` and `f64`, which are not, it is `total_cmp`'s.
 ///
 /// A wrapper can delegate to its only field when that field determines identity and order.
-/// Implementing the specialization trait requires `#![feature(min_specialization)]`.
-///
 /// ```ignore
 /// use blaze_sort::RadixKey;
 ///
