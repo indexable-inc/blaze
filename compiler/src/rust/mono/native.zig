@@ -109,6 +109,7 @@ fn cached(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: type
         .cpu = cpu,
         .arena = scratch,
         .tier = @backingInt(goal),
+        .lookup = if (module.functions.items.len >= 16) .batched else .immediate,
     };
     defer cache.deinit();
 
@@ -119,6 +120,7 @@ fn cached(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: type
         f.name = "rust.mono";
         try cache.consider(shard(f), module, i);
     }
+    if (cache.lookup == .batched) try cache.matchBatch(module, 0);
     const image = try arm.compileWithDeps(a, module, &cache);
     hits.* = cache.count;
     return image;
