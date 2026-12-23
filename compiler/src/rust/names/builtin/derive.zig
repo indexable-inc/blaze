@@ -54,8 +54,10 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
             const words = t.list(path.segments);
             const v = c.view(at.buffer);
             if (eq(v.word(@backingInt(t.token(words[0]))), "blaze") and eq(v.word(@backingInt(t.token(words[1]))), "intercept")) {
+                // `attrs.zig` has refused it elsewhere.
+                if (c.column(d, .kind) != .trait) continue;
                 const start = @backingInt(attr.args.start);
-                if (@backingInt(attr.args.end) != start + 3 or v.tokens.tags[start] != .l_paren or v.tokens.tags[start + 1] != .ident or c.column(d, .kind) != .trait) {
+                if (@backingInt(attr.args.end) != start + 3 or v.tokens.tags[start] != .l_paren or v.tokens.tags[start + 1] != .ident) {
                     try c.fault(at, .invalid_attribute, "expected #[blaze::intercept(Wrapper)] on a trait");
                     continue;
                 }
