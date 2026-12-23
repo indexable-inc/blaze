@@ -2738,9 +2738,9 @@ test "rust.check a confined program changes a file by its path only where it may
         \\}
         \\#[repr(C)] struct Args { program: *const u8, own: *const u8, outside: *const u8, link: *const u8, other: *const u8, set: *const u8 }
         \\// Its mode lies in memory, where no filter sees it. So it must make no file at all.
-        \\#[cfg(target_os = "macos")] unsafe fn openat2(p: *const u8) -> i64 { -1 }
+        \\#[cfg(target_os = "macos")] unsafe extern "C" fn openat2(p: *const u8) -> i64 { -1 }
         \\#[cfg(not(target_os = "macos"))] unsafe extern "C" { fn syscall(n: i64, dir: i64, p: *const u8, how: *const u64, size: usize) -> i64; }
-        \\#[cfg(not(target_os = "macos"))] unsafe fn openat2(p: *const u8) -> i64 {
+        \\#[cfg(not(target_os = "macos"))] unsafe extern "C" fn openat2(p: *const u8) -> i64 {
         \\    let how = [65u64, 2541, 0];
         \\    unsafe { syscall(437, -100, p, &how as *const [u64; 3] as *const u64, 24) }
         \\}
