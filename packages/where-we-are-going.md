@@ -32,6 +32,8 @@ Many small packages, each one idea, all our own. They find each other by name th
 - **Each package in the form of the newest language.** The change that builds a feature also moves the packages to it. In work: options as named arguments with defaults, no builder that only collects them and no bare `true` in a call; methods that borrow only the fields they use, so no `mem::take` or clone to please the checker; a condition where one line says what is right, such as `decode(encode(x)) == x`; one recorder for every capability in place of hand-written fakes. When these are in, each package is read once as a whole and written the way it would be written new.
 - **Nothing from outside.** What is left is listed in [DEPENDENCIES.md](/packages/harness/DEPENDENCIES.md).
 
+- **Blaze builds software and sets up a machine.** `store`, `nar` and `machine` are missing. See [a build is a function](/compiler/design/builds.md).
+
 ## Areas
 
 There are about 300 packages now and there will be thousands. A flat list of them costs a model thousands of tokens and says nothing about what belongs together.
