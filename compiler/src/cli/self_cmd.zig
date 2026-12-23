@@ -17,7 +17,7 @@ pub fn command(init: std.process.Init, args: []const S, out: *std.Io.Writer) !u8
     if (eq(version, unreleased)) return common.diagnose("this blaze was built from a checkout, so no release replaces it", .{});
     var client: @import("../rust/package/fetch.zig").Client = .init(a, init.io);
     defer client.deinit();
-    const latest = try named(client.get(a, releases ++ "/latest") catch |err| return unreachable_(err));
+    const latest = try named(client.get(a, releases ++ "/channels/stable") catch |err| return unreachable_(err));
     if (!newer(latest, version)) {
         try out.print("blaze {s} is the latest\n", .{version});
         return 0;

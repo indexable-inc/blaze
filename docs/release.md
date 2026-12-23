@@ -55,8 +55,8 @@ pinned checksum or the release's `SHA256SUMS`.
 | key | what | `Cache-Control` |
 |---|---|---|
 | `v<version>/<asset>` | `blaze-v<version>-<triple>.tar.gz` and `SHA256SUMS` | a year, `immutable` |
-| `latest` | the version of the latest release, and a newline | 60 s |
-| `channels/stable`, `channels/canary` | the same as `latest`, for a blaze or an installer from before it | 60 s |
+| `channels/stable` | the version of the latest release, and a newline; the name is from when there were channels | 60 s |
+| `channels/canary` | the same, for an installer from then | 60 s |
 | `native/<name>` | an input that blaze fetches; its name ends in the first 16 digits of its SHA-256 | a year, `immutable` |
 | `install.sh` | `site/install.sh` with the latest release's checksums in it | 60 s |
 

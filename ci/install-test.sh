@@ -6,7 +6,7 @@ shell=${1:-sh}
 script=$PWD/site/install.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-www=$work/www; mkdir -p "$work/bin" "$work/user"
+www=$work/www; mkdir -p "$www/channels" "$work/bin" "$work/user"
 
 # Two releases for every target: a program that knows its version, and one compiler input.
 for v in 1.0 2.0; do
@@ -23,7 +23,7 @@ P
     (cd "$dir" && if command -v sha256sum >/dev/null; then sha256sum -- *; else shasum -a 256 -- *; fi) > "$work/sums"
     mv "$work/sums" "$dir/SHA256SUMS"
 done
-echo 1.0 > "$www/latest"
+echo 1.0 > "$www/channels/stable"
 
 # A curl that serves those files, honours -C, and breaks archives after $CUT bytes until $BREAKS runs out.
 cat > "$work/bin/curl" <<'P'

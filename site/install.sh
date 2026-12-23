@@ -59,7 +59,7 @@ main() {
 
     if [ -z "$version" ]; then version=${pinned%%[!0-9.]*}; fi
     if [ -z "$version" ]; then
-        version=$(get "$releases/latest") || fail "could not reach $releases" "Is the network up?"
+        version=$(get "$releases/channels/stable") || fail "could not reach $releases" "Is the network up?"
     fi
     version=${version#v}
     case "$version" in

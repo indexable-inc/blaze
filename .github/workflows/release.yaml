@@ -132,9 +132,8 @@ jobs:
               --content-type 'text/plain; charset=utf-8' --cache-control 'public,max-age=60' --only-show-errors
           }
           put install.sh install.sh
-          put latest latest
-          # A blaze or an installer from before 0.20261223 asks for one of these.
+          # Every installer ever published asks for channels/stable, or for channels/canary when it was told to.
           put latest channels/stable
           put latest channels/canary
           gh release edit "v$VERSION" --prerelease=false --latest
-          test "$(curl -fsS "https://blaze-releases.ix.dev/latest?$GITHUB_RUN_ID")" = "$VERSION"
+          test "$(curl -fsS "https://blaze-releases.ix.dev/channels/stable?$GITHUB_RUN_ID")" = "$VERSION"
