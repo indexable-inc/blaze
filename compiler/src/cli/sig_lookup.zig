@@ -99,6 +99,9 @@ const Search = struct {
 
     fn methods(s: Search, to: *Set, d: Def, tr: Def, name: ?ids.Symbol) !void {
         var it = s.q.implsOf(s.c.options.id, tr, .{ .def = d });
+        // Only declarations on this type. The second bucket holds blanket impls.
+        it.later = .{};
+        while (it.next()) |impl| {
             const info = try s.q.impl(impl);
             for (s.q.children(tr)) |item| {
                 if (s.q.kind(item) != .assoc_fn or (name != null and s.q.name(item) != name.?)) continue;
