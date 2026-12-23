@@ -432,3 +432,17 @@ test "rust.ext_types union boundaries" {
         } else try std.testing.expect(result.tree.faults().len != 0);
     }
 }
+
+pub fn effectRow(p: *P) E!t.Range {
+    const start = p.at();
+    if (p.tag() == .slash and p.tokens.editionAt(p.pos).isBlaze()) {
+        _ = p.bump();
+        _ = try p.expect(.l_brace);
+        while (p.tag() != .r_brace) {
+            _ = try p.name();
+            if (!p.eat(.comma)) break;
+        }
+        _ = try p.expect(.r_brace);
+    }
+    return .{ .start = start, .end = p.at() };
+}
