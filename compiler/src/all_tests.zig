@@ -20,6 +20,7 @@ comptime {
     _ = @import("base/awk.zig");
     _ = @import("base/files.zig");
     _ = @import("base/glob.zig");
+    _ = @import("base/laws.zig");
     _ = @import("base/printf.zig");
     _ = @import("base/programs.zig");
     _ = @import("base/regex.zig");
@@ -31,11 +32,13 @@ comptime {
     _ = @import("cli/call.zig");
     _ = @import("cli/cell.zig");
     _ = @import("cli/cell_events.zig");
+    _ = @import("cli/command_index.zig");
     _ = @import("cli/deploy_cmd.zig");
     _ = @import("cli/effects.zig");
     _ = @import("cli/env_cmd.zig");
     _ = @import("cli/eval_cmd.zig");
     _ = @import("cli/explain.zig");
+    _ = @import("cli/launchers.zig");
     _ = @import("cli/mcp.zig");
     _ = @import("cli/mcp_cmd.zig");
     _ = @import("cli/mcp_text.zig");
@@ -112,6 +115,7 @@ comptime {
     _ = @import("ir/opt/licm.zig");
     _ = @import("ir/opt/loops.zig");
     _ = @import("ir/opt/mem2reg.zig");
+    _ = @import("ir/opt/pack.zig");
     _ = @import("ir/opt/periodic.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/range.zig");
@@ -122,6 +126,7 @@ comptime {
     _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");
     _ = @import("ir/opt/specialize.zig");
+    _ = @import("ir/opt/sroa.zig");
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
@@ -244,6 +249,7 @@ comptime {
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
+    _ = @import("rust/flow/contracts.zig");
     _ = @import("rust/flow/drops/failure.zig");
     _ = @import("rust/flow/order.zig");
     _ = @import("rust/flow/states.zig");

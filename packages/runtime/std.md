@@ -2,7 +2,7 @@
 
 ## Today
 
-See [the runtime](src/lib.bl).
+See [the runtime](/packages/runtime/src/lib.bl).
 
 Keep these guarantees across
 package boundaries. A call should say which resources it needs and when

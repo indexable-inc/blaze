@@ -303,10 +303,32 @@ impl Decoder {
         codes.len().saturating_mul(8)
     }
 
+    /// Check one row at a time so a literal cannot cross a string boundary.
+    pub(super) fn check(&self, codes: &[u8], start: usize) -> Result<(), EncError> {
+        let mut bytes = codes.iter().enumerate();
+        while let Some((i, &code)) = bytes.next() {
+            if code == ESCAPE {
+                if bytes.next().is_none() {
+                    return Err(EncError::Corrupt { what: "an escape at a string's end", at: start + i });
+                }
+            } else if self.lens[usize::from(code)] == 0 {
+                return Err(EncError::Corrupt { what: "a code no symbol is", at: start + i });
+            }
+        }
+        Ok(())
+    }
+
     /// `codes` decoded into the start of `buf` (at least [`Decoder::bound`] long); the bytes
     /// written. `index` names the string in an error.
     #[inline(always)]
     pub fn decode(&self, codes: &[u8], buf: &mut [u8], index: usize) -> Result<usize, EncError> {
+        self.check(codes, 0)?;
+        self.decode_checked(codes, buf, index)
+    }
+
+    /// Decode a row checked against this table on opening.
+    #[inline(always)]
+    pub(super) fn decode_checked(&self, codes: &[u8], buf: &mut [u8], index: usize) -> Result<usize, EncError> {
         let need = Decoder::bound(codes);
         let have = buf.len();
         if have < need {
@@ -324,9 +346,6 @@ impl Decoder {
                 continue;
             }
             let len = usize::from(self.lens[usize::from(code)]);
-            if len == 0 {
-                return Err(EncError::Corrupt { what: "a code no symbol is", at });
-            }
             // 8 bytes a code are in `buf`: the whole word is written, `len` of it kept.
             buf.get_mut(o..o + 8).ok_or(EncError::Buffer { index, need, have })?
                 .copy_from_slice(&self.symbols[usize::from(code)].to_le_bytes());

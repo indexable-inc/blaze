@@ -407,3 +407,67 @@ test "rust.builtin coercion and const derive emit the oracle impl sets" {
     }
     try t.expectEqual(4, count);
 }
+
+/// A method becomes an ordinary generic call. The interceptor owns the
+/// arguments and decides whether to call the provider, even for defaults.
+pub fn intercept(c: *Crate, p: Place, wrapper: Str, module: Str) !?Str {
+    const t = c.ast(p.buffer);
+    if (t.tag(p.node) != .item_trait) {
+        try c.fault(p, .invalid_attribute, "intercept needs a trait definition");
+        return null;
+    }
+    const trait = t.as(.item_trait, p.node);
+    const v = c.view(p.buffer);
+    if (trait.generics != .none or trait.bounds.len != 0 or v.tokens.tags[@backingInt(trait.name)] != .ident) {
+        try c.fault(p, .invalid_attribute, "intercept needs a plain trait without parameters or supertraits");
+        return null;
+    }
+    const name = v.word(@backingInt(trait.name));
+    var out: Bytes = .empty;
+    const e: Emit = .{ .a = c.work, .v = v, .out = &out };
+    try out.print(c.work, "impl<__Provider:{s}> {s} for {s}<__Provider>{{", .{ name, name, wrapper });
+    for (t.list(trait.items)) |node| {
+        const method: Place = .{ .buffer = p.buffer, .node = node };
+        if (!c.active(method)) continue;
+        const why = "intercept needs methods with a borrowed self and named arguments";
+        if (t.tag(node) != .item_fn) {
+            try c.fault(method, .invalid_attribute, why);
+            return null;
+        }
+        const f = t.as(.item_fn, node);
+        const params = t.list(f.params);
+        const first = @backingInt(t.token(node));
+        if (params.len == 0 or t.tag(params[0]) != .param_self or t.as(.param_self, params[0]).by_ref != .yes or
+            v.tokens.tags[first] != .kw_fn or f.using != .none or v.tokens.tags[@backingInt(f.name)] != .ident)
+        {
+            try c.fault(method, .invalid_attribute, why);
+            return null;
+        }
+        var end = if (f.body == .none) first else @backingInt(t.token(f.body));
+        if (f.body == .none) {
+            while (end < v.tokens.tags.len and v.tokens.tags[end] != .semi) : (end = v.mate(end) + 1) {}
+            if (end == v.tokens.tags.len) {
+                try c.fault(method, .invalid_attribute, why);
+                return null;
+            }
+        }
+        try e.range(first, end);
+        const fun = v.word(@backingInt(f.name));
+        const label = try std.mem.join(c.work, "::", &.{ module, name, fun });
+        try out.print(c.work, "{{{s}::intercept(self,{s},(", .{ wrapper, try @import("../builtin.zig").quote(c.work, label, false) });
+        for (params[1..]) |arg| {
+            const pat = if (t.tag(arg) == .param) t.as(.param, arg).pat else .none;
+            if (pat == .none or t.tag(pat) != .pat_bind or t.as(.pat_bind, pat).sub != .none) {
+                try c.fault(method, .invalid_attribute, why);
+                return null;
+            }
+            try e.token(@backingInt(t.as(.pat_bind, pat).name));
+            try out.append(c.work, ',');
+        }
+        try out.print(c.work, "),|__provider,__args| <__Provider as {s}>::{s}(__provider", .{ name, fun });
+        for (0..params.len - 1) |i| try out.print(c.work, ",__args.{d}", .{i});
+        try out.appendSlice(c.work, "))}");
+    }
+    try out.append(c.work, '}');
+    return out.items;
+}

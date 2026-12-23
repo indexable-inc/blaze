@@ -17,7 +17,7 @@ use crate::getopts::{Fail, Matches, Options};
 use crate::term;
 use crate::{
     CliOptions, Color, Config, Edition, EmitMode, ErrorKind, FileLines, FileName,
-    FormatReportFormatterBuilder, Input, Session, StyleEdition, Verbosity, Version, load_config,
+    FormatReportFormatter, Input, Session, StyleEdition, Verbosity, Version, load_config,
 };
 
 /// Runs rustfmt's command line on `args` (without the program name) and returns its exit code.
@@ -563,9 +563,10 @@ fn format_and_emit_report<T: Write>(session: &mut Session<'_, T>, input: Input, 
             if report.has_warnings() {
                 eprintln!(
                     "{}",
-                    FormatReportFormatterBuilder::new(&report)
-                        .enable_colors(should_print_with_colors(session))
-                        .build()
+                    FormatReportFormatter {
+                        report: &report,
+                        enable_colors: should_print_with_colors(session),
+                    }
                 );
             }
         }
