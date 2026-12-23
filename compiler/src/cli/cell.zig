@@ -349,7 +349,8 @@ test "eval tries two imports together, never runs trials and keeps the original 
         fn check(self: *@This(), alloc: A, _: Io, _: *commands.RunOptions, expr: S, _: bool, w: *Io.Writer, rows: *Rows) !u8 {
             self.checks += 1;
             var front: @import("../rust/session.zig").Session = try .init(alloc, &.{});
-            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.rs", .source = try std.mem.concat(alloc, u8, &.{ " " * *prefix.len, expr }), .id = @fromBackingInt(0), .read = read, .edition = .rust2021 });
+            const padding: [prefix.len]u8 = @splat(' ');
+            const c = try front.add(.{ .symbols = front.symbols, .name = "cell", .file = "src/main.rs", .source = try std.mem.concat(alloc, u8, &.{ &padding, expr }), .id = @fromBackingInt(0), .read = read, .edition = .rust2021 });
             var db = try front.queries(1);
             const report = try @import("../rust/check.zig").program(alloc, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
             try @import("../project/report.zig").diagnose(alloc, w, ".", "cell", report, rows, &db);
