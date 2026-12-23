@@ -15,7 +15,7 @@ use blaze_units::Length;
 
 use crate::{Limits, guard};
 use crate::glb::{BYTE, FLOAT, MaterialField, SHORT, UNSIGNED_BYTE, UNSIGNED_INT, UNSIGNED_SHORT};
-use crate::png::{PngError, PngKind, decode_png};
+use crate::png::{DecodedPng, PngError, PngKind, decode_png};
 use crate::scene::{
     Anisotropy, Clearcoat, MassFacts, Material, MaterialTextures, Matrix, Sheen, Transform, Transmission, Trs, Up,
     unturn, unturn_extent, unturn_rotation, unturn_tensor,
@@ -1425,7 +1425,7 @@ fn decode_glb<'a>(
         image_limits.most_pixels -= u64::from(width) * u64::from(height);
         match decoded.kind {
             PngKind::Rgba8 => {
-                let rgba = LinearGuard::dismiss(decoded).pixels;
+                let DecodedPng { pixels: rgba, width: _, height: _, kind: _ } = LinearGuard::dismiss(decoded);
                 push_loaded(images, LoadedImage { width, height, rgba }, a)?;
             }
             PngKind::Grey8 => {
@@ -1982,6 +1982,7 @@ fn decode_glb<'a>(
             Some(mi) => Some(ctx.build_mesh(mi, part_id, main_dequant, a, &mut budget, materials)?),
             None => None,
         };
+        let mesh = guard(mesh, a);
 
         let lod_slice = raw_lods.get(idx(node.lods.0)..idx(node.lods.1))
             .ok_or(GlbReadError::InvalidStructure { why: "invalid LOD range" })?;
@@ -1997,7 +1998,7 @@ fn decode_glb<'a>(
             name,
             parent: parent_part,
             transform,
-            mesh,
+            mesh: LinearGuard::dismiss(mesh),
             lods: LinearGuard::dismiss(lods),
             mass: node.mass,
         };

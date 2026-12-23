@@ -732,6 +732,7 @@ pub fn read_glb_panel_metadata(
                 Some(value) => Some(value.as_str().ok_or(GltfIoError::UnsupportedAccessor)?),
                 None => None,
             };
+            let panels = &mut table.panels;
             let name = LinearGuard::new(
                 with alloc = alloc { cap::Vec::try_from_slice(name_str.as_bytes())? },
                 move |name| name.drop_with(alloc),
@@ -741,7 +742,7 @@ pub fn read_glb_panel_metadata(
                 None => None,
             };
             let panel = LoadedPanelEntry { id, name: LinearGuard::dismiss(name), kind, layer, fabric_idx, host_panel };
-            let inserted = with alloc = alloc { table.panels.try_push(panel) };
+            let inserted = with alloc = alloc { panels.try_push(panel) };
             if let Err(refused) = inserted {
                 refused.value.drop_with(alloc);
                 return Err(GltfIoError::Alloc(refused.why));
