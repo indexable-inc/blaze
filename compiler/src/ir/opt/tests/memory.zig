@@ -818,23 +818,30 @@ test "sparse private rows become columns unless the row escapes or reads are den
         const exit = try b.createBlock();
         const input = try b.param(0);
         const slot = try b.stackAlloc(512, 8);
-        const index = try b.bitAnd(input, try b.constU64(15));
-        const row = try b.add(slot, try b.mul(index, try b.constU64(32)));
         try b.store64(slot, input, 88);
-        try b.store64(row, input, 24);
-        if (case == .overlap) try b.store64(row, input, 20);
+        try b.writeVar(0, 0, try b.constU64(0));
         try b.jump(body);
         b.switchToBlock(body);
+        const index = try b.readVar(0, body);
+        const row = try b.add(slot, try b.mul(index, try b.constU64(32)));
+        try b.store64(row, input, 24);
+        if (case == .overlap) try b.store64(row, input, 20);
         var sum = try b.load64(row, 24);
         if (case == .dense) {
             sum = try b.add(sum, try b.load64(row, 0));
             sum = try b.add(sum, try b.load64(row, 8));
         }
-        try b.branch(input, body, exit);
+        const next = try b.add(index, try b.constU64(1));
+        try b.writeVar(0, body, next);
+        try b.branch(try b.cmp(.cmp_ult, next, try b.constU64(16)), body, exit);
+        try b.sealBlock(body);
         b.switchToBlock(exit);
         try b.ret(if (case == .escape) row else sum);
         var f = try b.finish();
         defer f.deinit(a);
+        f.attrs.cold = true;
+        try std.testing.expect(!try opt.layoutPrivate(a, &f, a));
+        f.attrs.cold = false;
         try std.testing.expectEqual(case == .sparse, try opt.layoutPrivate(a, &f, a));
         if (case != .sparse) continue;
         const ops = f.insts.items(.op);
@@ -846,6 +853,7 @@ test "sparse private rows become columns unless the row escapes or reads are den
         try std.testing.expectEqual(0, load.rhs);
         const first = std.mem.findScalar(Op, ops, .store64).?;
         try std.testing.expectEqual(16, f.insts.get(first).aux);
-        try std.testing.expectEqual(0, f.insts.get(first + 1).aux);
+        const second = std.mem.findScalarPos(Op, ops, first + 1, .store64).?;
+        try std.testing.expectEqual(0, f.insts.get(second).aux);
     }
 }

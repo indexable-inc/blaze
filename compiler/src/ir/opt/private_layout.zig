@@ -105,7 +105,8 @@ const Storage = struct {
             for (block.inst_start..block.inst_end) |i| {
                 const x = f.insts.get(i);
                 if (x.op.accessWidth() == 0 or x.op.isStore() or !s.address(f, x.lhs)) continue;
-                indexed = indexed or x.lhs != s.slot;
+                // A loop-invariant row does not make a column scan.
+                indexed = indexed or (x.lhs != s.slot and x.lhs >= block.inst_start and x.lhs < block.inst_end);
                 const field = &heat[(x.rhs % s.stride) / s.width];
                 if (hot.before(field.*)) field.* = hot;
             }
@@ -157,7 +158,9 @@ const Storage = struct {
 };
 
 pub fn run(a: A, f: *F, scratch: A) !bool {
-    if (f.blocks.items.len < 2) return false;
+    // A zero sample count marks the function cold. Function samples
+    // cannot distinguish two loops in the same function.
+    if (f.attrs.cold or f.blocks.items.len < 2) return false;
     var budget: u32 = 4;
     for (f.insts.items(.op), 0..) |op, i| {
         if (op != .stack_alloc) continue;
