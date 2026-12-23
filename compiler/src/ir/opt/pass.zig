@@ -260,8 +260,8 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
 
     if (tracing) try log.finish(trace, func, hoisted_consts.items, canonical);
     // Run O(n) Dead Code Elimination + Compaction (integrating any hoisted constants at block 0).
-    const removed = try compactAndDce(allocator, scratch, func, local, hoisted_consts.items, canonical[0 .. orig_n + hoisted_consts.items.len], has_stack_alloc, module_opt, if (release) dom else null, hot_cold_layout, &stats);
-    if (tracing) try trace.record(func, "dce");
+    const removed = try compactAndDce(allocator, scratch, func, local, hoisted_consts.items, canonical[0 .. orig_n + hoisted_consts.items.len], has_stack_alloc, module_opt, if (release) dom else null, hot_cold_layout, &stats, if (tracing) trace else null);
+
     stats.dce_removed = removed;
     return stats;
 }

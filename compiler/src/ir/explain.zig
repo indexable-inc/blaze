@@ -20,6 +20,9 @@ const Snapshot = struct {
     pass: S,
     scalar: ?Scalar = null,
     extra: usize = 0,
+    compacted: bool = false,
+    remap: []const u32 = &.{},
+    blocks: []const u32 = &.{},
 
     fn id(s: Snapshot, i: usize) Id {
         const n: Id = @intCast(i);
@@ -155,6 +158,17 @@ pub const Trace = struct {
         t.next += @intCast(f.insts.len);
     }
 
+    pub fn compact(t: *Trace, f: *const F, remap: []const u32, blocks: []const u32) !void {
+        const n = t.states.items.len;
+        try t.record(f, "dce");
+        if (n == t.states.items.len) return;
+        const s = &t.states.items[n];
+        s.compacted = true;
+        const a = t.arena.allocator();
+        s.remap = try a.dupe(u32, remap);
+        s.blocks = try a.dupe(u32, blocks);
+    }
+
     pub fn capture(m: *const ssa.Module, pass: S) !void {
         if (m.traces == null) return;
         for (m.functions.items, 0..) |*f, i| if (get(m, i)) |t| try t.record(f, pass);
@@ -256,6 +270,24 @@ fn roots(w: *W, s: Snapshot) !void {
 }
 
 fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool) !void {
+    if (y.compacted) {
+        const count = if (y.remap.len == 0) y.f.insts.len else y.remap.len;
+        for (0..count) |i| {
+            const op = x.f.insts.items(.op)[i];
+            if (op == .block) continue;
+            const dst = if (y.remap.len == 0) i else y.remap[i];
+            if (dst == ssa.NONE) {
+                if (op.isSideEffecting()) {
+                    try comma(w, first);
+                    try json(w, .{ x.id(i), null, .{ "unknown", "memory" } });
+                }
+                continue;
+            }
+            try comma(w, first);
+            try json(w, .{ x.id(i), y.id(dst), .{"same"} });
+        }
+        return;
+    }
     if (y.scalar) |log| return log.emit(w, x, y, first);
     const unchanged = identical(&x.f, &y.f);
     for (0..@max(x.f.insts.len, y.f.insts.len)) |i| {
@@ -322,7 +354,12 @@ pub fn write(a: A, ex: *Explanation, m: *const ssa.Module, goal: S, target: S) !
         try roots(w, before);
         try w.writeAll(",\"after\":");
         try roots(w, after);
-        try w.writeAll("}}\n");
+        try w.writeAll(",\"maps\":[");
+        for (states[1..], 0..) |s, k| {
+            if (k > 0) try w.writeByte(',');
+            try json(w, .{ .pass = s.pass, .blocks = s.blocks, .values = s.remap, .extra = s.f.insts.len - (if (s.scalar != null) s.extra else s.f.insts.len) });
+        }
+        try w.writeAll("]}}\n");
     }
     ex.bytes = out.written();
 }

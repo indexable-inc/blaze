@@ -56,3 +56,16 @@ for these extra terms. Use the explicit IDs, including for operand lookup.
   operation's width. ["phi"] requires equal incoming values on every edge,
   ignoring a self edge only with a non-self input. ["same"] also permits
   a copy of an equal operand and commutative operand exchange.
+
+## Compaction and layout
+
+`roots.maps` has one {pass,blocks,values,extra} per stage. Each maps the
+previous graph to that stage. extra counts trailing terms in the stage's
+ID space. For dce, blocks and values are old-to-new local index arrays
+(empty is identity), with 4294967295 for a removed value. For scalar the
+indices are unchanged. For unknown changes derive correspondence or
+refuse it. Compose these maps and the ordered equalities to pair roots.
+Check surviving edges and phi predecessor labels under the permutation.
+Recompute liveness from roots through operand and phi edges. No discarded
+value may still be needed and no effect may disappear without proof.
+The final stage maps to after by index. Without stages use before.

@@ -1,3 +1,4 @@
+const Trace = @import("../explain.zig").Trace;
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -146,7 +147,7 @@ pub fn orderHotColdBlocks(allocator: Allocator, func: *Function, module_opt: ?*c
         v.* = @intCast(i);
         live.set(i);
     }
-    _ = try emitCompact(allocator, scratch, func, &.{}, canonical, live, layout);
+    _ = try emitCompact(allocator, scratch, func, &.{}, canonical, live, layout, null);
     return true;
 }
 
@@ -163,6 +164,7 @@ pub fn compactAndDce(
     dom_opt: ?DomInfo,
     hot_cold_layout: bool,
     stats: *OptStats,
+    trace: ?*Trace,
 ) !u32 {
     const orig_n = func.insts.len;
     const total_n = orig_n + hoisted_consts.len;
@@ -268,10 +270,10 @@ pub fn compactAndDce(
 
     const layout: BlockOrder = if (hot_cold_layout) try computeHotColdBlockOrder(scratch, func, module_opt, dom_opt) else .{};
     if (layout.order.len != 0) stats.blocks_reordered += 1;
-    return emitCompact(allocator, scratch, func, hoisted_consts, canonical, live, layout);
+    return emitCompact(allocator, scratch, func, hoisted_consts, canonical, live, layout, trace);
 }
 
-fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoisted_consts: []const Inst, canonical: []const ValueId, live: l1.DenseBitset, layout: BlockOrder) !u32 {
+fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoisted_consts: []const Inst, canonical: []const ValueId, live: l1.DenseBitset, layout: BlockOrder, trace: ?*Trace) !u32 {
     const orig_n = func.insts.len;
     const total_n = canonical.len;
     const ops = func.insts.items(.op);
@@ -280,7 +282,10 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
     if (in_place) {
         for (canonical, 0..) |v, i| {
             if (v != i) break;
-        } else return 0;
+        } else {
+            if (trace) |t| try t.compact(func, &.{}, &.{});
+            return 0;
+        }
     }
 
     const remap: []ValueId = if (in_place) &.{} else try scratch.alloc(ValueId, total_n);
@@ -430,7 +435,10 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
         }
     }
 
-    if (in_place) return 0;
+    if (in_place) {
+        if (trace) |t| try t.compact(func, &.{}, &.{});
+        return 0;
+    }
     const removed: u32 = if (orig_n > new_insts.len) @intCast(orig_n - new_insts.len) else 0;
 
     // Repeated ranges can expand a side table. Reserve both before
@@ -454,5 +462,6 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
     new_phi_incomings.deinit(scratch);
     new_call_args.deinit(scratch);
 
+    if (trace) |t| try t.compact(func, remap, layout.inverse);
     return removed;
 }
