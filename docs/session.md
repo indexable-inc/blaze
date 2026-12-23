@@ -20,6 +20,21 @@ See the [requests](../packages/session/samples/requests.jsonl) and
 reads the same events from the beginning and follows new ones. The reader cannot
 send cells. The writer stores events under `~/.blaze/session` until normal exit.
 
+Each `Cell` starts with `Started`. Join `Output.bytes` by byte offset within each
+stream before decoding text. An output chunk may split a character. The session
+reports standard library operations when the guest returns. A crash can lose
+those records. `Ended` closes the request.
+
+To read the second item of a saved list from cell 1, send
+
+```json
+{"Sample":{"cell":1,"ask":{"path":[{"Item":1}],"skip":0,"items":10,"text":64,"depth":3}}}
+```
+
+A wrong step gives `InvalidStep`. A missing result gives a problem. `Undo`
+takes the number of the most recent committed cell. `Stop` targets the running
+cell and has no separate reply.
+
 ## Ask Blaze about packages
 
 The length-prefixed protocol moved to `--project`.

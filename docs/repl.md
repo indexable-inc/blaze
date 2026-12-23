@@ -79,7 +79,7 @@ expression from stdin.
 Sessions live under `~/.blaze/repl`. Names have 1–64 ASCII letters, digits, underscores or hyphens, are case
 sensitive. Close one writer before opening another.
 
-On Apple silicon macOS the REPL, named eval and MCP use a live host when the sandbox permits it.
+On Apple silicon macOS the REPL, eval and MCP use a live host when the sandbox permits it.
 This integration awaits runtime testing. Keep the same compiler, directory, grants and granted environment
 when reopening a name. A named host exits after 30 idle minutes. Its values and items are then gone.
 Behavior settings remain on disk.
@@ -94,9 +94,10 @@ undo()
 v.len()
 ```
 
-The last expression gives `1`. A stored expression result has the name `rN`, counting successful code cells
-from one. Undo frees that number. A borrowed temporary can only be printed, and a display that consumes
-a query leaves `()`. Bind a query before displaying it to keep it.
+The last expression gives `1`. A stored expression result has the name `rN`, where N counts submitted cells
+from one. Failed cells and undo leave gaps. A borrowed temporary has only its initial sample.
+Describing a query leaves it unevaluated. Use `.run()?` for its rows.
+The [session pipe](session.md) lets a reader ask for a different part of a stored value.
 
 A panic or a stopped cell leaves the previous values intact. `undo()` restores one of the last eight
 states per call. Neither reverses effects outside the process, such as a file write.
@@ -168,8 +169,7 @@ An ordinary cell can read the current directory. It cannot write, use the networ
 `--grant fs=rw:PATH` or `--grant env=NAME`. Confined execution requires macOS or Linux with Landlock.
 
 The only variable that a cell always has is `TMPDIR`, a private folder that goes when the host or standalone cell exits. On Windows
-these are `TMP` and `TEMP`, and `SystemRoot`, which the system needs to load its libraries. Blaze names the grant
-for each other variable that a cell asks for. The tests that `project.test` runs are not cells: they have the
+these are `TMP` and `TEMP`, and `SystemRoot`, which the system needs to load its libraries. Live cells report the grant for a missing variable when the standard library looks it up. The tests that `project.test` runs are not cells: they have the
 environment, as with `blaze test`.
 
 For a `project.` cell the host checks the query, runs the requested command in the current directory
@@ -204,8 +204,8 @@ letter to pick one. The answer shows applied edits on a `did:` line.
 `structuredContent.did` lists each edit by `name` and `edit` even when
 `behavior.say = off` hides that line.
 
-The answer is what `blaze eval` prints. Program output and diagnostics are in
-one text. A failed cell is a result with `isError`, never a protocol error.
+Program output and diagnostics share one answer. In live sessions, lines from
+program output and values start with `| `. A failed cell is a result with `isError`, never a protocol error.
 The server keeps the first 24 KiB and the last 8 KiB of an answer and says how
 many rows and bytes it left out. Cells run one after the other.
 

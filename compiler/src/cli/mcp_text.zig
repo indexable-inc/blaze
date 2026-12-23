@@ -7,7 +7,7 @@ const S = []const u8;
 pub const description =
     \\Run one Blaze cell (Rust with checked arithmetic) to compute, query files or inspect the project. Returns output and diagnostics.
     \\
-    \\An expression prints its value. Live sessions keep bindings and mutations. Use rN for the result of successful cell N and undo() to restore one of the last eight states. A replay notice means only items and literal bindings persist. Examples, one cell each:
+    \\An expression prints its value. Live sessions keep bindings and mutations. Use rN for a stored result of cell N, counting all submissions and undo() to restore one of the last eight states. A replay notice means only items and literal bindings persist. Examples, one cell each:
     \\
     \\
 ++ examples ++
@@ -25,7 +25,7 @@ pub const description =
 pub const examples =
     \\fn double(x: i32) -> Option<i32> { x.checked_mul(2) }
     \\double(21)
-    \\walk("src").where(.name.ends_with(".rs")).sort(-.size).take(5)
+    \\walk("src").where(.name.ends_with(".rs")).sort(-.size).take(5).run()?
     \\std::fs::read_to_string("Cargo.toml").lines().filter(|l| l.contains("version")).count()
 ;
 
