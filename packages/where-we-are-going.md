@@ -17,6 +17,9 @@ Many small packages, each one idea, all our own. They find each other by name th
 - **The latest Blaze everywhere**, moved by the compiler's own rewrite. Then the edition names go. [How](/compiler/design/one-blaze.md)
 - **No macros of our own.** 169 `macro_rules!` in 76 files on 2026-12-23. [What replaces them](/compiler/design/without-macros.md)
 - **Less to write.** An allocator that is clear from the code is not written. A promise such as `nopanic` is said once for a package or module. A value ends in one way, `End`. [How](/compiler/design/end-of-a-value.md)
+- **An error needs no hand-written path.** `.map_err(..)` stands 10,400 times in our packages, 1,200 times only to put a word in front of a text. `?` widens the error by itself and records where it passed. Words are added only where they say what the reader cannot see.
+- **A test says what it uses.** `test "reads back" using fs: Fs` and not `Fs::need(&io).map_err(..)?` (290 times). The runner gives a simulated one.
+- **[Every diagnostic brings its fix](/compiler/design/fixes.md)**, and a move to a newer Blaze is a set of fixes.
 - **Words that say nothing go.** Counted in our packages on 2026-12-23, to be removed from Blaze and from the code by `project.upgrade`, one after the other, the most frequent first:
   - `pub` (73,000): everything can be used. `sealed` protects an invariant.
   - `use` lines (19,000) and `mod` lines (2,600): a bare name comes from the own package or the core, everything else is written `http::Server` at each use, and a file is a module. The session fills in the package when a bare name fits one item. So a file is exact, and nothing that another package adds can change what a name means.

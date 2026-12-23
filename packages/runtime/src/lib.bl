@@ -248,8 +248,8 @@ pub mod test {
     #[cfg(any(test, feature = "testing"))]
     pub use crate::rt::caught::{At, Caught, catch, expect_panic};
     #[cfg(any(test, feature = "testing"))]
-    pub use blaze_test_kit::{Disp, List, Text, collect};
-    /// The test arena the containers live in: never freed, the test process's (packages/test_kit/src/lib.bl).
+    pub use blaze_test_collections::{Disp, List, Text, collect};
+    /// The test arena the containers live in: never freed, the test process's (packages/test-collections/src/lib.bl).
     #[cfg(any(test, feature = "testing"))]
     pub use blaze_own::testing::arena;
     /// A test's own arena, reset between cases and freed when it ends: `with_arena(|arena| ..)`

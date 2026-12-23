@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 
-use crate::ALIGN;
+use blaze_format_core::ALIGN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZeroCopyError {

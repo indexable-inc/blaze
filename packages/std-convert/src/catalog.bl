@@ -107,8 +107,8 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "smallvec",
         rust_ident: "smallvec",
         disposition: DepDisposition::DirectPackage,
-        target: "blaze_kit::InlineVec",
-        summary: "Inline-first vectors with explicit allocator live in `blaze_kit::InlineVec`.",
+        target: "blaze_inline_vec::InlineVec",
+        summary: "Inline-first vectors with explicit allocator live in `blaze_inline_vec::InlineVec`.",
         // SmallVec<[T; N]> needs its type arguments rebuilt, not just a rename.
         path_rewrites: &[],
     },
@@ -217,7 +217,7 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "serde",
         disposition: DepDisposition::NeedsDecision,
         target: "blaze_data::{FromValue, ToValue} / blaze_reflect::comptime",
-        summary: "Replace `Serialize`/`Deserialize` derives with `blaze_data::{FromValue, ToValue}` or `blaze_format` / comptime reflection, or keep `serde` for external wire types.",
+        summary: "Replace `Serialize`/`Deserialize` derives with `blaze_data::{FromValue, ToValue}` or `blaze_format_core` / comptime reflection, or keep `serde` for external wire types.",
         // Allocator-parametric value traits cannot stand in for serde traits or derives.
         path_rewrites: &[],
     },
@@ -443,9 +443,9 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         package: "rkyv",
         rust_ident: "rkyv",
         disposition: DepDisposition::NeedsDecision,
-        target: "blaze_format",
-        summary: "Zero-copy on-disk/wire records live in `blaze_format` (`blaze-format`), or keep `rkyv` if binary format compatibility is frozen.",
-        // The archive traits and derive macros differ from blaze_format.
+        target: "blaze_format_core",
+        summary: "Zero-copy on-disk/wire records live in `blaze_format_core` (`blaze-format-core`), or keep `rkyv` if binary format compatibility is frozen.",
+        // The archive traits and derive macros differ from blaze_format_core.
         path_rewrites: &[],
     },
     CrateMapping {
@@ -490,7 +490,7 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         rust_ident: "heed",
         disposition: DepDisposition::NeedsDecision,
         target: "blaze_kv::Kv (or sans-IO Store trait)",
-        summary: "LMDB wrapper: replace with `blaze_kv::Kv` / `blaze_format` (0 deps, crash-simulatable), isolate behind a sans-IO `KvStore` trait, or keep `heed`.",
+        summary: "LMDB wrapper: replace with `blaze_kv::Kv` / `blaze_format_core` (0 deps, crash-simulatable), isolate behind a sans-IO `KvStore` trait, or keep `heed`.",
         path_rewrites: &[],
     },
     CrateMapping {

@@ -1,3 +1,5 @@
+//! Store lossless trees and navigate with cursors. Use rustc_lexer for tokens alone.
+//!
 //! blaze's lossless syntax trees: flat trees ([`FlatTree`]) and the cursors over them.
 #![forbid(
     // missing_debug_implementations,

@@ -1,3 +1,5 @@
+//! Describe external commands for shell help and completion. Use cli for argument parsing.
+//!
 //! Pure `#![no_std]`, zero-unsafe, sans-IO CLI schema, help/usage renderer, and
 //! flag/subcommand completion spec parser built on `blaze-own` explicit allocators
 //! (`Alloc<'a>`, `cap::Vec`, `cap::String`) and `blaze_cli::CommandSpec`.
