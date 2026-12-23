@@ -23,9 +23,14 @@ const Built = struct {
     /// The functions of which an instance was made, each once and in the order of their text.
     made: S,
     taken: usize,
+    held: bool,
     left: Left,
 
     fn of(a: A, pool: *work.WorkPool, source: S, last: Left, verdict: enum { asked, known }) !Built {
+        return build(a, pool, source, last, verdict == .known, .instances);
+    }
+
+    fn build(a: A, pool: *work.WorkPool, source: S, last: Left, known: bool, mode: enum { instances, program_only, omit_owners }) !Built {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
@@ -34,14 +39,16 @@ const Built = struct {
         const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
         var db = try s.queries(@intCast(pool.threadCount()));
         var past: reuse.Past = .{ .key = @splat(7), .bytes = last.checked };
-        const found = try check.program(mem, t.allocator, &db, &.{.{ .crate = c, .known = verdict == .known }}, .{ .pool = pool }, if (verdict == .known) null else &past, .graph, null);
+        const found = try check.program(mem, t.allocator, &db, &.{.{ .crate = c, .known = known }}, .{ .pool = pool }, if (known) null else &past, .graph, null);
         for (found.faults) |f| std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
         try t.expectEqual(0, found.status());
         const kept = try Kept.open(mem, t.allocator, &db, &past, @splat(9), last.instances, .{ .pool = pool });
         defer kept.close();
-        var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }}, .kept = try kept.keeper() };
+        const held = kept.proof != null;
+        var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }}, .kept = if (mode == .instances) try kept.keeper() else null };
         errdefer std.debug.print("fault {?s}\n", .{product.fault});
         try mono.fromDatabase(mem, &db, c, pool, &product, null);
+        kept.watch(if (mode == .omit_owners) &.{} else product.owners);
         _ = try kept.finish(mem);
         var names: std.array_hash_map.String(void) = .empty;
         var taken: usize = 0;
@@ -60,7 +67,7 @@ const Built = struct {
         var left = last;
         if (past.left) |x| left.checked = try aligned(a, &.{x});
         if (try kept.save(mem)) |parts| left.instances = try aligned(a, parts);
-        return .{ .code = try a.dupe(u8, code), .made = try std.mem.join(a, " ", names.keys()), .taken = taken, .left = left };
+        return .{ .code = try a.dupe(u8, code), .made = try std.mem.join(a, " ", names.keys()), .taken = taken, .left = left, .held = held };
     }
     fn aligned(a: A, parts: []const S) ![]align(16) const u8 {
         var n: usize = 0;
@@ -127,10 +134,70 @@ test "rust.kept an edit makes the instances that read what it changed, and the p
         const source = try std.mem.replaceOwned(u8, a, program, case[0], case[1]);
         const whole: Built = try .of(a, lease.pool, source, .{}, .asked);
         const again: Built = try .of(a, lease.pool, source, first.left, .asked);
+        if (!std.mem.eql(u8, whole.code, first.code)) try t.expect(!again.held);
         try t.expectEqualSlices(u8, whole.code, again.code);
         try t.expectEqualStrings(case[2], again.made);
         try t.expect(again.taken != 0);
         const back: Built = try .of(a, lease.pool, program, again.left, .asked);
         try t.expectEqualSlices(u8, first.code, back.code);
     }
+}
+
+test "rust.mono native program reads reject a reached edit and expose a missing owner" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = prelude ++
+        "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop { fn drop(&mut self); }" ++
+        "fn other(x:i32)->i32{x+3} fn start(x:i32)->i32{x+4}";
+    // A private body has no instance row to invalidate the program for us.
+    const first: Built = try .build(a, lease.pool, source, .{}, false, .program_only);
+    const outside = try std.mem.replaceOwned(u8, a, source, "+3", "+77");
+    const same: Built = try .build(a, lease.pool, outside, first.left, false, .program_only);
+    try t.expect(same.held);
+    try t.expectEqualSlices(u8, first.code, same.code);
+    const inside = try std.mem.replaceOwned(u8, a, source, "+4", "+8");
+    const changed: Built = try .build(a, lease.pool, inside, first.left, false, .program_only);
+    try t.expect(!changed.held);
+    const broken: Built = try .build(a, lease.pool, source, .{}, false, .omit_owners);
+    const missed: Built = try .build(a, lease.pool, inside, broken.left, false, .program_only);
+    try t.expect(missed.held and !std.mem.eql(u8, broken.code, missed.code));
+}
+
+test "rust.mono native two programs share a new instance and save its original reads" {
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    const pool = lease.pool;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    text = program;
+    var s: Session = try .init(a, &.{});
+    const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
+    var db = try s.queries(@intCast(pool.threadCount()));
+    var past: reuse.Past = .{ .key = @splat(7) };
+    const found = try check.program(a, t.allocator, &db, &.{.{ .crate = c, .known = false }}, .{ .pool = pool }, &past, .graph, null);
+    try t.expectEqual(0, found.status());
+    var shared: Kept.Shared = .{};
+    var last: Left = .{};
+    for (0..2) |i| {
+        const k = try Kept.open(a, t.allocator, &db, &past, @splat(9), &.{}, .{ .pool = pool });
+        defer k.close();
+        shared.join(k, .{ .panic = try c.options.cfg.panic(), .target = null, .code = true });
+        var product: mono.Product = .{ .roots = &.{.{ .name = "start", .signature = .{ .uniform = .{ .scalar = .i32, .arity = 1 } } }}, .kept = try k.keeper() };
+        try mono.fromDatabase(a, &db, c, pool, &product, null);
+        k.watch(product.owners);
+        try t.expect(k.used.items.len > 0);
+        for (k.used.items) |x| try t.expectEqual(i == 1, x.from.made.lane < past.lanes.len);
+        past.facts = k.reuse.facts;
+        past.lanes = try k.finish(a);
+        if (i == 1) last.instances = try Built.aligned(a, (try k.save(a)).?);
+    }
+    const edited = try std.mem.replaceOwned(u8, a, program, "i32 = 3", "i32 = 4");
+    const after: Built = try .of(a, pool, edited, last, .asked);
+    const fresh: Built = try .of(a, pool, edited, .{}, .asked);
+    try t.expectEqualStrings("area", after.made);
+    try t.expectEqualSlices(u8, fresh.code, after.code);
 }
