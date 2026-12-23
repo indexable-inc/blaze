@@ -347,9 +347,9 @@ pub struct TableSet<I: Id, A: Allocator> {
 }
 
 // Keep the id brand out of drop checking. Only the integer buffer needs cleanup.
-pub(crate) struct TableWords<A: Allocator> {
-    pub(crate) words: cap::Vec<u64>,
-    pub(crate) alloc: A,
+struct TableWords<A: Allocator> {
+    words: cap::Vec<u64>,
+    alloc: A,
 }
 
 impl<A: Allocator> Drop for TableWords<A> {

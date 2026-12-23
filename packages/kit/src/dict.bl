@@ -32,13 +32,13 @@ use core::{
 
 use blaze_hash::FixedState;
 use blaze_int::Int;
-use blaze_own::{AllocFailure, Erased, Refused, Vec, cap};
+use blaze_own::{AllocFailure, Refused, Vec};
 
 use crate::{
     error::{fail, overflow},
     id::Id,
     plant::{self, Plant},
-    table::{MOST, TableWords},
+    table::MOST,
 };
 
 /// An empty slot.
@@ -52,7 +52,7 @@ pub struct Dict<C: Id, K: Hash + Eq, A: Allocator + Clone> {
     values: Vec<K, A>,
     codes: Vec<C, A>,
     /// `hash32 << 32 | code`, or [`EMPTY`]; a power of two long.
-    slots: TableWords<A>,
+    slots: Vec<u64, A>,
     _code: PhantomData<fn(C) -> C>,
 }
 
@@ -75,7 +75,7 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         Dict {
             values: Vec::new_in(alloc.clone()),
             codes: Vec::new_in(alloc.clone()),
-            slots: TableWords { words: cap::Vec::new(), alloc },
+            slots: Vec::new_in(alloc),
             _code: PhantomData,
         }
     }
@@ -123,8 +123,8 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
     where
         K: core::borrow::Borrow<Q>,
     {
-        for at in probes(hash, self.slots.words.len()) {
-            let Some(&slot) = self.slots.words.get(at) else { return Err(None) };
+        for at in probes(hash, self.slots.len()) {
+            let Some(&slot) = self.slots.get(at) else { return Err(None) };
             if slot == EMPTY {
                 return Err(Some(at));
             }
@@ -142,18 +142,16 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
 
     /// Double the table using the stored hashes, publishing only after all codes fit.
     fn try_rehash(&mut self) -> Result<(), AllocFailure> {
-        let old = self.slots.words.len();
+        let old = self.slots.len();
         let slots = old.checked_mul(2).ok_or_else(|| overflow(type_name::<Self>(), old, old))?.max(MIN_SLOTS);
-        let alloc = self.slots.alloc.clone();
-        let erased = Erased::new(&alloc);
-        let words = with alloc = erased.handle() { cap::Vec::try_from_elem(EMPTY, slots) }?;
-        let mut table = TableWords { words, alloc };
-        for &slot in self.slots.words.iter().filter(|&&slot| slot != EMPTY) {
+        let mut table = Vec::try_with_capacity_in(slots, self.slots.allocator().clone())?;
+        table.resize(slots, EMPTY);
+        for &slot in self.slots.iter().filter(|&&slot| slot != EMPTY) {
             let hash = (slot >> 32).truncate_to::<u32>();
             let at = probes(hash, slots)
-                .find(|&at| table.words.get(at) == Some(&EMPTY))
+                .find(|&at| table.get(at) == Some(&EMPTY))
                 .ok_or_else(|| overflow(type_name::<Self>(), slots, 1))?;
-            *table.words.get_mut(at).ok_or_else(|| overflow(type_name::<Self>(), at, 1))? = slot;
+            *table.get_mut(at).ok_or_else(|| overflow(type_name::<Self>(), at, 1))? = slot;
         }
         self.slots = table;
         Ok(())
@@ -179,14 +177,14 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
             return Err(Refused { value, why });
         }
         // Grow past a load of 3/4.
-        if len >= self.slots.words.len() / 4 * 3 {
+        if len >= self.slots.len() / 4 * 3 {
             if let Err(why) = self.try_rehash() {
                 return Err(Refused { value, why });
             }
         }
         let at = match self.find(hash, &value) {
             Err(Some(at)) => at,
-            Err(None) => return Err(Refused { value, why: overflow(type_name::<Self>(), self.slots.words.len(), 1) }),
+            Err(None) => return Err(Refused { value, why: overflow(type_name::<Self>(), self.slots.len(), 1) }),
             Ok(code) => {
                 // Equality can change between probes for keys with interior mutability.
                 self.codes.push(code);
@@ -195,7 +193,7 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         };
         let raw = if plant::on(Plant::DictReusesCode) && raw > 0 { raw - 1 } else { raw };
         let code = C::from_u32(raw);
-        let Some(slot) = self.slots.words.get_mut(at) else {
+        let Some(slot) = self.slots.get_mut(at) else {
             return Err(Refused { value, why: overflow(type_name::<Self>(), at, 1) });
         };
         *slot = (u64::from(hash) << 32) | u64::from(raw);
@@ -230,7 +228,7 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
             Ok(_) | Err(_) => return Err(overflow(type_name::<Self>(), len, 1)),
         };
         self.values.try_reserve(1)?;
-        if len >= self.slots.words.len() / 4 * 3 {
+        if len >= self.slots.len() / 4 * 3 {
             self.try_rehash()?;
         }
         let value = own(key)?;
@@ -240,13 +238,13 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
         let code = C::from_u32(raw);
         let at = match self.find(hash, key) {
             Err(Some(at)) => at,
-            Err(None) => return Err(overflow(type_name::<Self>(), self.slots.words.len(), 1)),
+            Err(None) => return Err(overflow(type_name::<Self>(), self.slots.len(), 1)),
             Ok(existing) => {
                 self.codes.push(existing);
                 return Ok(existing);
             }
         };
-        let slot = self.slots.words.get_mut(at).ok_or_else(|| overflow(type_name::<Self>(), at, 1))?;
+        let slot = self.slots.get_mut(at).ok_or_else(|| overflow(type_name::<Self>(), at, 1))?;
         *slot = (u64::from(hash) << 32) | u64::from(raw);
         self.values.push(value);
         self.codes.push(code);
@@ -264,7 +262,7 @@ impl<C: Id, K: Hash + Eq, A: Allocator + Clone> Dict<C, K, A> {
     /// Empties the dictionary, keeping its room.
     pub fn clear(&mut self) {
         self.codes.clear();
-        self.slots.words.iter_mut().for_each(|slot| *slot = EMPTY);
+        self.slots.iter_mut().for_each(|slot| *slot = EMPTY);
         // Even a panicking destructor must not leave a slot pointing into cleared storage.
         self.values.clear();
     }
@@ -288,8 +286,7 @@ fn colliding_keys_survive_a_full_probe_and_growth() {
     for raw in 0..8u32 {
         dict.values.push(Key(raw));
         dict.codes.push(raw);
-        let erased = Erased::new(&dict.slots.alloc);
-        with alloc = erased.handle() { dict.slots.words.push((u64::from(hash) << 32) | u64::from(raw)) };
+        dict.slots.push((u64::from(hash) << 32) | u64::from(raw));
     }
     assert_eq!(dict.code_of(&Key(8)), None);
     assert_eq!(dict.push(Key(8)), 8);
