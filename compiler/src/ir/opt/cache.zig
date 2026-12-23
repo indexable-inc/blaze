@@ -1,5 +1,5 @@
 //! Local cleanup after each inline round. Imported bodies are already in
-//! the input SSA. The only external fact read by these passes is coldness.
+//! the input SSA. Local passes also consume callee effects and coldness.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const digest = @import("../ssa/digest.zig");
@@ -24,16 +24,19 @@ pub const Round = struct {
 
 pub const Cache = struct {
     store: saved.Store,
-    cold: []const bool,
+    attrs: []const ssa.Attributes,
     layout: bool,
 
     pub fn open(a: A, round: Round, m: *const ssa.Module, layout: bool) !Cache {
         const s = round.session;
-        const cold = try a.alloc(bool, m.functions.items.len);
-        for (m.functions.items, cold) |*f, *bit| bit.* = f.attrs.cold;
+        const attrs = if (m.callee_attrs.len == m.functions.items.len) m.callee_attrs else blk: {
+            const snapshot = try a.alloc(ssa.Attributes, m.functions.items.len);
+            for (m.functions.items, snapshot) |*f, *slot| slot.* = f.attrs;
+            break :blk snapshot;
+        };
         return .{
             .store = try .openPack(a, s.io, s.home, s.options, s.target, s.cpu, m, round.index),
-            .cold = cold,
+            .attrs = attrs,
             .layout = layout,
         };
     }
@@ -48,8 +51,8 @@ pub const Cache = struct {
         if (c.store.options.goal == .speed) {
             for (f.insts.items(.op), f.insts.items(.aux)) |op, id| {
                 if (op != .call) continue;
-                if (id >= c.cold.len) return false;
-                digest.add(&h, c.cold[id]);
+                if (id >= c.attrs.len) return false;
+                digest.add(&h, c.attrs[id]);
             }
         }
         var reader = c.store.lookup(i, h.finalResult()) orelse return false;

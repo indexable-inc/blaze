@@ -1,62 +1,77 @@
-//! Find a page by its path and summary.
+//! Search the working tree, including new pages before they are staged.
 const std = @import("std");
 const r = @import("run.zig");
 const S = []const u8;
 
 pub const usage =
-    \\dev docs [WORD ...]           status and path of each page; all words must match
-    \\  Searches paths and summaries, ignoring ASCII case. Add --summary to see descriptions.
-    \\dev docs check                validate front matter, plan paths and switches
-    \\dev docs write                drop resolved plan exceptions
+    \\dev docs [--summary] [WORD ...]
+    \\  Find all words in a path, Markdown page or //! comments, ignoring ASCII case.
+    \\  Add --summary to show the first matching line.
     \\
 ;
 
-const Index = struct {
-    status: S = "",
-
-    fn match(index: *Index, line: S, words: []const S) !?struct { path: S, detail: S } {
-        if (std.mem.cutPrefix(u8, line, "## ")) |heading| {
-            index.status = std.mem.trimEnd(u8, heading, "\r");
-            return null;
+fn excerpt(path: S, text: S, words: []const S, matched: []bool) ?S {
+    const markdown = std.mem.endsWith(u8, path, ".md");
+    if (!markdown and (!r.has(text, "//!") or r.has(text, "\x00"))) return null;
+    for (words, matched) |word, *seen| seen.* = std.ascii.findIgnoreCase(path, word) != null;
+    var first: ?S = null;
+    var hit: ?S = null;
+    var rows = r.lines(text);
+    while (rows.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        const body = if (markdown) line else std.mem.cutPrefix(u8, line, "//!") orelse continue;
+        const content = std.mem.trim(u8, body, " \t");
+        if (content.len == 0) continue;
+        if (first == null and !r.eql(content, "---")) first = content;
+        for (words, matched) |word, *seen| {
+            if (!seen.* and std.ascii.findIgnoreCase(content, word) != null) {
+                seen.* = true;
+                if (hit == null) hit = content;
+            }
         }
-        if (!r.starts(line, "- [")) return null;
-        const path = r.between(line, "](", ")") orelse return error.InvalidDocIndex;
-        if (index.status.len == 0 or path.len == 0) return error.InvalidDocIndex;
-        for (words) |word| if (std.ascii.findIgnoreCase(line, word) == null) return null;
-        return .{ .path = path, .detail = std.mem.trimEnd(u8, line[(std.mem.findScalar(u8, line, ')') orelse return error.InvalidDocIndex) + 1 ..], "\r") };
+        if (first != null and std.mem.findScalar(bool, matched, false) == null) break;
     }
-};
+    if (!markdown and first == null and hit == null) return null;
+    if (std.mem.findScalar(bool, matched, false) != null) return null;
+    return hit orelse first orelse "";
+}
 
 pub fn run(d: *r.Dev, args: []const S) !r.Exit {
-    if (args.len == 1 and (r.eql(args[0], "check") or r.eql(args[0], "write"))) return @import("doc_index.zig").run(d, r.eql(args[0], "write"));
     const summary = args.len != 0 and r.eql(args[0], "--summary");
     const words = args[@intFromBool(summary)..];
-    const data = try @import("doc_index.zig").list(d);
-    var rows = r.lines(data);
-    var index: Index = .{};
-    var section: S = "";
-    while (rows.next()) |line| {
-        const row = try index.match(line, words) orelse continue;
-        if (!r.eql(section, index.status)) {
-            section = index.status;
-            try d.say("{s}\n", .{section});
-        }
-        try d.say("docs/{s}{s}\n", .{ row.path, if (summary) row.detail else "" });
+    const matched = try d.a.alloc(bool, words.len);
+    const listed = try d.text(.{ .argv = &.{ "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard" }, .cwd = d.root });
+    var files: std.ArrayList(S) = .empty;
+    var paths = std.mem.splitScalar(u8, listed, 0);
+    while (paths.next()) |path| if (path.len != 0) {
+        try files.append(d.a, path);
+    };
+    var found = false;
+    for (r.sorted(files.items)) |path| {
+        const name = try d.path(&.{ d.root, path });
+        // Git also lists unstaged deletions, symlinks and submodules.
+        const stat = std.Io.Dir.cwd().statFile(d.io, name, .{ .follow_symlinks = false }) catch |err| {
+            if (err == error.FileNotFound) continue;
+            return err;
+        };
+        if (stat.kind != .file) continue;
+        const text = try d.read(name);
+        defer d.a.free(text);
+        const line = excerpt(path, text, words, matched) orelse continue;
+        if (summary) try d.say("{s}  {s}\n", .{ path, line }) else try d.say("{s}\n", .{path});
+        found = true;
     }
-    if (section.len != 0) return .ok;
+    if (found) return .ok;
     try d.note("No matching docs. Try fewer words or blaze know.\n", .{});
     return .fail;
 }
 
-test "docs searches summaries, emits a path once and keeps plan status" {
+test "docs finds words across lines and paths but excludes source code" {
     const t = std.testing;
-    var i: Index = .{};
-    try t.expect(try i.match("## Plans\r", &.{}) == null);
-    const line = "- [design.md](design.md) [partial]: Local workspace selection.\r";
-    const row = (try i.match(line, &.{ "DESIGN", "workspace" })).?;
-    try t.expectEqualStrings("Plans", i.status);
-    try t.expectEqualStrings("design.md", row.path);
-    try t.expectEqualStrings(" [partial]: Local workspace selection.", row.detail);
-    try t.expect(try i.match(line, &.{ "workspace", "network" }) == null);
-    try t.expectError(error.InvalidDocIndex, i.match("- [broken]", &.{}));
+    var matched: [3]bool = undefined;
+    const source = "#![no_std]\r\n//! Read files\r\n  //! in batches\r\nfn write() {}";
+    try t.expectEqualStrings("Read files", excerpt("lib.rs", source, &.{ "LIB", "files", "batches" }, &matched).?);
+    try t.expect(excerpt("lib.rs", source, &.{"write"}, matched[0..1]) == null);
+    try t.expect(excerpt("lib.rs", "fn read() {}", &.{"lib"}, matched[0..1]) == null);
+    try t.expectEqualStrings("Write changes", excerpt("README.md", "# Intro\nWrite changes", &.{"write"}, matched[0..1]).?);
 }

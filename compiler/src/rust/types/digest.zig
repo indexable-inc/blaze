@@ -12,7 +12,7 @@ const Error = error{ OutOfMemory, TypeTooDeep, GapCrateIdentity };
 /// Each term is hashed once, from its children's digests, so shared parts cost nothing extra.
 /// `t` has its free lifetimes erased. `q` is the worker of an item query. `names` lives as long as `keep`.
 pub fn of(a: std.mem.Allocator, keep: std.mem.Allocator, ts: ty.Types, q: anytype, names: *Names, t: Term) !u128 {
-    try names.fill(a, keep, q.db.crates);
+    try names.fill(a, keep, q.db.crates.inReuseKey());
     var walk: Walk(Strong, Session(@TypeOf(q))) = .{ .a = a, .ts = ts, .text = q.db.symbols, .names = .{ .a = a, .keep = keep, .q = q, .names = names } };
     defer walk.known.deinit(a);
     return walk.term(t);

@@ -25,7 +25,7 @@ harness-native-flecs-derive.workspace = true
 hyperion-api-layouts.workspace = true
 hyperion-layout.workspace = true
 hyperion-panic.workspace = true
-inventory.workspace = true
+blaze-registry = { path = "../../registry" }
 
 [lints.rust]
 unsafe_code = "allow"

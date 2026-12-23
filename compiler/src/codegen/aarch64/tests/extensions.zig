@@ -435,3 +435,178 @@ test "AArch64 word counts require a truncated product and bounded smear" {
         }
     }
 }
+
+test "native MFunc FP bank keeps a single use on the right of subtraction" {
+    const t = std.testing;
+    inline for (.{ f32, f64 }) |T| {
+        const ty: ssa.IrType = if (T == f32) .f32 else .f64;
+        var module: Module = .{};
+        defer module.deinit(t.allocator);
+        var b = try ssa.SsaBuilder.init(t.allocator, "subtract", &.{ ty, ty }, ty);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        try b.ret(try b.fsub(x, try b.fmul(x, y)));
+        _ = try module.addFunction(t.allocator, try b.finish());
+        var image = try compileModule(t.allocator, &module, .native, .native());
+        defer image.deinit(t.allocator);
+        const words = image.words.items;
+        const start = std.mem.findScalar(u32, words, enc.precision(enc.fmulD(0, 0, 1), T == f32)) orelse return error.MissingProduct;
+        // One new operand transfer between two separately rounded operations.
+        try t.expect(start + 2 < words.len);
+        try t.expectEqual(enc.precision(enc.fsubD(0, 1, 0), T == f32), words[start + 2]);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            var arena = try @import("../../jit.zig").JitArena.load(t.allocator, &image);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn (T, T) callconv(.c) T, 0);
+            try t.expectEqual(@as(T, -9), run(3, 4));
+        }
+    }
+}
+
+test "native MFunc FP bank materializes shared results and keeps vector slots disjoint" {
+    const t = std.testing;
+    const mir = @import("../../mfunc.zig");
+    const regalloc = @import("../regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "mixed", &.{ .ptr, .ptr, .f64 }, .f64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const src = try b.param(0);
+    const dst = try b.param(1);
+    const x = try b.param(2);
+    const q = try b.vector(.vload128, src, ssa.NONE, try b.stackAlloc(16, 16));
+    const product = try b.fmul(x, x);
+    const delta = try b.fsub(product, x);
+    _ = try b.vector(.vstore128, q, dst, ssa.NONE);
+    try b.ret(try b.fadd(product, delta));
+    const f = try b.finish();
+    const allocation = try regalloc.allocate(a, &f, .native, null);
+    const slots = try regalloc.vectorSlots(a, &f, allocation.use_count);
+    var m = try mir.MFunc.init(a, f.blocks.items);
+    defer m.deinit(a);
+    const body = f.blocks.items[0];
+    @import("../selection.zig").block(&m, &f, allocation, &.{}, slots, body.inst_start + 1, body.inst_end);
+    const ops = f.insts.items(.op);
+    const mul = m.get(@intCast(std.mem.findScalar(ssa.Op, ops, .fmul).?));
+    try t.expect(mul.op == .fp and mul.fp.bank == .d and !mul.fp.forward);
+    const load = m.get(@intCast(std.mem.findScalar(ssa.Op, ops, .syscall).?));
+    const store = m.get(@intCast(std.mem.findScalarLast(ssa.Op, ops, .syscall).?));
+    try t.expect(load.op == .neon and store.op == .neon);
+    try t.expect(load.vector.dst >= 16 and store.vector.lhs == load.vector.dst);
+    try t.expectEqual(0, store.vector.rhs);
+}
+
+test "native vector population reduction counts whole words and never includes padding" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]u64{ 0xffff_ffff, 63 }) |mask| {
+        var module: Module = .{};
+        defer module.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "population", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const len = try b.param(1);
+        const zero = try b.constU64(0);
+        try b.writeVar(0, entry, zero);
+        try b.writeVar(1, entry, zero);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const sum = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, i, len), body, exit);
+        b.switchToBlock(body);
+        const x = try b.load64(try b.gep(ptr, i, 8), 0);
+        const bits = try b.bitAnd(try portableCount(&b, x), try b.constU64(mask));
+        try b.writeVar(1, body, try b.add(sum, bits));
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(sum);
+        _ = try module.addFunction(a, try b.finish());
+        var image = try compileModule(a, &module, .native, .{});
+        defer image.deinit(a);
+        var vectors: usize = 0;
+        for (image.words.items[0..image.code_words]) |word| {
+            if (word & 0xffff_fc00 == 0x4e20_5800) vectors += 1;
+        }
+        // A mask that drops the 64th bit count must stay scalar.
+        try t.expectEqual(mask != 63, vectors != 0);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            var arena = try @import("../../jit.zig").JitArena.load(a, &image);
+            defer arena.deinit();
+            const run = try arena.getFn(*const fn ([*]const u64, usize) callconv(.c) u64, 0);
+            var words: [35]u64 = @splat(std.math.maxInt(u64));
+            for (&words, 0..) |*word, j| {
+                if (j % 3 == 0) word.* = j * 0x0123_4567_89ab;
+            }
+            var expected: u64 = 0;
+            for (0..words.len) |n| {
+                try t.expectEqual(expected, run(&words, n));
+                expected += @as(u64, @popCount(words[n])) & mask;
+            }
+        }
+    }
+}
+
+test "native masked word rotate requires complementary shifts of the same zero-extended word" {
+    const t = std.testing;
+    const Case = struct {
+        k: u6 = 13,
+        reverse: bool = false,
+        masked_input: bool = true,
+        other: bool = false,
+        gap: u6 = 0,
+        output: bool = true,
+        rotate: bool = true,
+    };
+    for ([_]Case{
+        .{ .k = 1 },
+        .{ .k = 31, .reverse = true },
+        .{ .masked_input = false, .rotate = false },
+        .{ .other = true, .rotate = false },
+        .{ .gap = 1, .rotate = false },
+        .{ .output = false, .rotate = false },
+    }) |case| {
+        var module: Module = .{};
+        defer module.deinit(t.allocator);
+        var b = try ssa.SsaBuilder.init(t.allocator, "rotate", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const low = std.math.maxInt(u32);
+        const mask = try b.constU64(low);
+        const src = if (case.masked_input) try b.bitAnd(x, mask) else x;
+        const left_k = 32 - case.k + case.gap;
+        const right = try b.lsr(src, try b.constU64(case.k));
+        const shifted = try b.shl(if (case.other) y else src, try b.constU64(left_k));
+        const left = if (case.reverse or !case.output) shifted else try b.bitAnd(shifted, mask);
+        const joined = if (case.reverse) try b.bitOr(left, right) else try b.bitOr(right, left);
+        try b.ret(if (case.output) try b.bitAnd(joined, mask) else joined);
+        _ = try module.addFunction(t.allocator, try b.finish());
+        var image = try compileModule(t.allocator, &module, .native, .{});
+        defer image.deinit(t.allocator);
+        var count: usize = 0;
+        for (image.words.items[0..image.code_words]) |word| {
+            if (word & 0xffe0_fc00 == enc.rorW(0, 0, @intCast(case.k))) count += 1;
+        }
+        try t.expectEqual(@as(usize, @intFromBool(case.rotate)), count);
+        if (builtin.cpu.arch == .aarch64 and builtin.os.tag.isDarwin()) {
+            const second: u64 = 0xba9876543210fedc;
+            for ([_]u64{ 0, 1, 1 << 32, 0xfeedface81234567, std.math.maxInt(u64) }) |first| {
+                const v = if (case.masked_input) first & low else first;
+                const value = (v >> case.k) | ((if (case.other) second else v) << left_k);
+                try t.expectEqual(if (case.output) value & low else value, try jit.runJitRaw(image.words.items, first, second, 0));
+            }
+        }
+    }
+}

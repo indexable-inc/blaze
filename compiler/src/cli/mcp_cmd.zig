@@ -1,4 +1,4 @@
-//! `blaze mcp`: the REPL for a model, over stdin and stdout. See docs/repl.md.
+//! `blaze mcp`: the REPL for a model, over stdin and stdout. See packages/site-web/guides/repl.md.
 //! This process keeps the session and talks. Each cell runs in a process of its own, `blaze mcp --cell`, so that neither
 //! a crash nor what a test prints reaches the protocol, and so that a cell can be stopped. That process ends itself and
 //! its group when its stdin ends, so it also goes when this one is killed.
@@ -54,7 +54,6 @@ pub fn run(a: A, io: Io, args: []const S, stdout: *Io.Writer, stderr: *Io.Writer
             .writes = given.options.write.len != 0,
             .net = given.options.net,
         }),
-        .net = given.options.net,
         .limit = limit orelse 60,
         .argv = try std.mem.concat(a, S, &.{ &.{ try std.process.executablePathAlloc(io, a), "mcp", "--cell" }, given.flags.grants }),
         .session = repl.Session.open(a, io, given.flags.session) catch |err| return if (err == error.SessionBusy) common.diagnose("another process writes to session {s}: close it or name another", .{given.flags.session.?}) else err,
@@ -99,7 +98,6 @@ const Server = struct {
     session: repl.Session,
     argv: []const S,
     endpoint: S = "",
-    net: bool,
     /// Seconds for one cell.
     limit: u32,
     /// Guards all of the above and `leash`, and stdout.
@@ -230,7 +228,7 @@ const Server = struct {
             defer s.lock.unlock(io);
             s.stop();
         }
-        var said = try explain(a, try term, watch.why, code, try readLog(a, io, log), try Io.Dir.cwd().realPathFileAlloc(io, ".", a), s.net);
+        var said = try explain(a, try term, watch.why, try readLog(a, io, log));
         const len = try state.length(io);
         if (len != 0) {
             if (len > Change.limit) return error.SessionTooLarge;
@@ -284,7 +282,7 @@ const Watch = struct {
     }
 };
 
-fn explain(a: A, term: std.process.Child.Term, stopped: ?Stop, code: S, text: S, cwd: S, net: bool) !Server.Said {
+fn explain(a: A, term: std.process.Child.Term, stopped: ?Stop, text: S) !Server.Said {
     if (!term.success()) if (stopped) |why| {
         const cause = switch (why) {
             .seconds => |n| try std.fmt.allocPrint(a, "blaze: this cell was stopped after {d} s, the limit for one cell. Do less in one cell. Only the person can allow more, when they start it: blaze mcp --limit SECONDS", .{n}),
@@ -300,7 +298,7 @@ fn explain(a: A, term: std.process.Child.Term, stopped: ?Stop, code: S, text: S,
         .unknown => |status| try std.fmt.allocPrint(a, "the compiler ended with {d}", .{status}),
     };
     const failed = !term.success();
-    const all = try std.mem.concat(a, u8, &.{ text, end, try words.advice(a, code, text, cwd, net) orelse "" });
+    const all = try std.mem.concat(a, u8, &.{ text, end });
     // Some clients take no empty text.
     return .{ .text = if (all.len == 0) "(no output)" else all, .failed = failed };
 }
@@ -364,8 +362,7 @@ fn one(a: A, io: Io, options: commands.RunOptions, stdout: *Io.Writer, stderr: *
         try engine.refuse(stderr, err);
         return 2;
     };
-    try stderr.writeAll(result.output);
-    try stderr.writeAll(result.diagnostics_text);
+    try @import("render.zig").agent(result, stderr);
     try stderr.flush();
     const change: Change = .{ .snapshot = result.snapshot, .did = result.did };
     try change.write(stdout, token);
@@ -430,13 +427,13 @@ test "mcp the end of a cell is told when its output does not tell it" {
         .{ .{ .exited = 139 }, "x\n", "x\nthe program was ended by signal 11", true },
         .{ .{ .unknown = 9 }, "", "the compiler ended with 9", true },
     }) |case| {
-        const got = try explain(a, case[0], null, "1", case[1], "/w", false);
+        const got = try explain(a, case[0], null, case[1]);
         try t.expectEqualStrings(case[2], got.text);
         try t.expectEqual(case[3], got.failed);
     }
     const killed: std.process.Child.Term = if (windows) .{ .exited = 1 } else .{ .signal = .KILL };
-    try t.expect(std.mem.startsWith(u8, (try explain(a, killed, .{ .seconds = 60 }, "1", "row", "/w", false)).text, "row\nblaze: this cell was stopped after 60 s"));
-    try t.expect(std.mem.endsWith(u8, (try explain(a, killed, .output, "1", "", "/w", false)).text, "It had printed nothing."));
+    try t.expect(std.mem.startsWith(u8, (try explain(a, killed, .{ .seconds = 60 }, "row")).text, "row\nblaze: this cell was stopped after 60 s"));
+    try t.expect(std.mem.endsWith(u8, (try explain(a, killed, .output, "")).text, "It had printed nothing."));
     // It ended by itself just before.
-    try t.expectEqualStrings("42\n", (try explain(a, .{ .exited = 0 }, .{ .seconds = 60 }, "1", "42\n", "/w", false)).text);
+    try t.expectEqualStrings("42\n", (try explain(a, .{ .exited = 0 }, .{ .seconds = 60 }, "42\n")).text);
 }

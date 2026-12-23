@@ -1,6 +1,6 @@
 ;; bstd-dropin-batteries: mechanical Stage-1 Bun-mode codemod for verified 1-to-1 drop-in
 ;; third-party crates, plus lint-only guidance for batteries whose API differs slightly
-;; (docs/plan/design/std-bstd-bridge.md).
+;; (packages/bstd-convert/std-bstd-bridge.md).
 ;;
 ;; Mechanical rewrites (exact signature-compatible exports verified in `packages/bstd`):
 ;;   - `memchr::{memchr, memchr2, memchr3, memrchr, memrchr2, memrchr3, memchr_iter, Memchr}`

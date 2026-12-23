@@ -167,7 +167,7 @@ Each check takes the model's `Detail::Shape` tapes, so reliefs never rerun a che
 
 ## Tests
 
-`src/tests.rs` holds thirteen properties. Each has an oracle and a planted bug its control must
+`src/tests.bl` holds thirteen properties. Each has an oracle and a planted bug its control must
 catch (`CadPlant`):
 - intervals contain points;
 - a simplified tape equals the full tape bit for bit;

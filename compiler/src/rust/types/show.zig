@@ -119,6 +119,16 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             try w.writeByte(']');
         },
         .tuple => |x| {
+            if (x.names != .empty) {
+                var names = std.mem.splitScalar(u8, q.text(x.names)[1..], ',');
+                try w.writeByte('{');
+                for (ts.items(x.elems), 0..) |elem, i| {
+                    if (i != 0) try w.writeAll(", ");
+                    try w.print("{s}: ", .{names.next().?});
+                    try term(w, ts, q, elem.term(), n);
+                }
+                return w.writeByte('}');
+            }
             try w.writeByte('(');
             const elems = ts.items(x.elems);
             try list(w, ts, q, elems, n);

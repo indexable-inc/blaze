@@ -1,3 +1,7 @@
+//! A sealed buffer can expose its length while reserving changes to its owner.
+//! Copying the length preserves the invariant. Moving out storage or mutating
+//! a field through a shared reference can break it just as assignment can.
+//!
 //! A seal protects a place. Follow its projections to the operation that
 //! uses it, including the borrow inserted for a method receiver.
 const hir = @import("hir.zig");
@@ -15,7 +19,7 @@ pub fn outside(c: anytype, owner: Def) !bool {
 }
 
 pub fn blaze(c: anytype) bool {
-    return c.q.db.crates[c.b.owner.crate].options.edition == .blaze2027;
+    return c.q.db.crates.inReuseKey()[c.b.owner.crate].options.edition == .blaze2027;
 }
 
 pub fn copied(c: anytype, value: ty.Ty) !bool {

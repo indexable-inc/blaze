@@ -84,8 +84,9 @@ fn prepareEnvironment(env: *std.process.Environ.Map, given: ?[]const S, temp: S)
     for (temps) |name| try env.put(name, temp);
 }
 
-/// What a process needs of the system itself, whatever it was given. Windows finds the libraries for sockets by it.
-const needed: []const S = if (builtin.os.tag == .windows) &.{"SystemRoot"} else &.{};
+/// What a process needs of the system itself, whatever it was given. Windows finds the libraries for sockets by the first,
+/// and starts no program in an app container (error 203) without the second, from which it makes the container's own.
+const needed: []const S = if (builtin.os.tag == .windows) &.{ "SystemRoot", "LOCALAPPDATA" } else &.{};
 /// What names the folder for temporary files.
 pub const temps: []const S = if (builtin.os.tag == .windows) &.{ "TMP", "TEMP" } else &.{"TMPDIR"};
 

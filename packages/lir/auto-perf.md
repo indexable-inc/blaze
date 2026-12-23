@@ -1,0 +1,17 @@
+# Profile-guided specialization
+
+## Today
+
+The [profile tables](src/pgo.bl) can rank hot bodies.
+The native compiler still needs to connect those choices to code generation.
+
+## Which code to compile
+
+Start with static estimates for loops and cold paths. Merge samples across runs with
+exponential decay so old workloads lose influence. Use the same profile for ahead-of-time
+builds and for ranking loops to recompile in the background. Include the chosen tier
+and profile inputs in the code key.
+
+When one constant argument dominates a hot call, clone the callee for that value.
+Keep the generic call for all other values. Compare code size and instructions
+against ordinary inlining before keeping a specialization.

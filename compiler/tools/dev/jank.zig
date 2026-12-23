@@ -173,7 +173,7 @@ fn scan(d: *r.Dev, paths: []const S, comptime is_rs: bool, limit: usize) !bool {
     var failed: usize = 0;
     var count: usize = 0;
     for (paths) |path| {
-        if (std.mem.endsWith(u8, path, ".rs") != is_rs) continue;
+        if ((std.mem.endsWith(u8, path, ".rs") or std.mem.endsWith(u8, path, ".bl")) != is_rs) continue;
         count += 1;
         const text = try std.Io.Dir.cwd().readFileAllocOptions(d.io, try d.path(&.{ d.root, path }), std.heap.page_allocator, .unlimited, .of(u8), 0);
         defer std.heap.page_allocator.free(text);
@@ -282,7 +282,7 @@ pub fn run(d: *r.Dev, args: []const S) !r.Exit {
                 if (!try cached(entry.dir, d.io, tag)) try walk.enter(d.io, entry);
             }
             if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.path, ".rs") and (rust_only or !std.mem.endsWith(u8, entry.path, ".zig"))) continue;
+            if (!std.mem.endsWith(u8, entry.path, ".rs") and !std.mem.endsWith(u8, entry.path, ".bl") and (rust_only or !std.mem.endsWith(u8, entry.path, ".zig"))) continue;
             try paths.append(d.a, if (r.eql(root, ".")) try d.a.dupe(u8, entry.path) else try d.path(&.{ root, entry.path }));
         }
     }

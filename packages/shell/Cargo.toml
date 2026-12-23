@@ -12,14 +12,14 @@ repository.workspace = true
 
 [lib]
 name = "blaze_shell"
-path = "src/lib.rs"
+path = "src/lib.bl"
 doctest = false
 
-# Off macOS the binary is the headless REPL (src/main.rs) and the library's GPU-independent modules (src/lib.rs), so
+# Off macOS the binary is the headless REPL (src/main.bl) and the library's GPU-independent modules (src/lib.bl), so
 # blaze's workspace check and tests on Linux build it.
 [[bin]]
 name = "blaze-shell"
-path = "src/main.rs"
+path = "src/main.bl"
 
 [dependencies]
 blaze-own = { workspace = true, features = ["std"] }
@@ -54,14 +54,7 @@ blaze-data.workspace = true
 blaze-paths.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2.workspace = true
-objc2-foundation.workspace = true
-objc2-app-kit.workspace = true
-objc2-metal.workspace = true
-objc2-quartz-core.workspace = true
-objc2-core-foundation.workspace = true
-objc2-core-graphics.workspace = true
-objc2-core-text.workspace = true
+blaze-objc = { path = "../objc" }
 
 [dev-dependencies]
 # A test's root allocator (`blaze_own::testing::heap()`), in place of the global heap.

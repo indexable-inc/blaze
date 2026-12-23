@@ -75,7 +75,7 @@ fn applySorted(a: A, old: S, sorted: []const check.Edit) !S {
 pub fn run(a: A, fault: check.Fault, edits: []const check.Edit, original: ?*const session.Database) !check.Report {
     const c = (fault.at orelse return error.NoSource).crate;
     const index = @backingInt(c.options.id);
-    const crates: []const *const Crate = if (original) |db| db.crates else &.{};
+    const crates: []const *const Crate = if (original) |db| db.crates.unkept else &.{};
     if (index > crates.len) return error.InvalidCrateOrder;
     const sources = try overlay(a, c, edits);
     const previous = current;
@@ -84,7 +84,7 @@ pub fn run(a: A, fault: check.Fault, edits: []const check.Edit, original: ?*cons
 
     var front: session.Session = try .init(a, crates[0..index]);
     if (original) |db| if (db.base) |base| {
-        if (index < base.crates.len) return error.InvalidLibraryIndex;
+        if (index < base.crates.unkept.len) return error.InvalidLibraryIndex;
         front.base = base;
     };
     var options = c.options;

@@ -264,13 +264,6 @@ test "release bit identities preserve word boundaries after GVN and compaction" 
                 values[i] = switch (op) {
                     .block => continue,
                     .param => word,
-                    .syscall => blk: {
-                        try std.testing.expectEqual(ssa.SMULH, inst.aux);
-                        const args = f.callArgsOf(i);
-                        const lhs: i64 = @bitCast(values[args[0]]);
-                        const rhs: i64 = @bitCast(values[args[1]]);
-                        break :blk @bitCast(@as(i64, @intCast((@as(i128, lhs) * rhs) >> 64)));
-                    },
                     .const_u64 => inst.constVal(),
                     .ret => {
                         try std.testing.expectEqual(expected, values[inst.lhs]);
@@ -646,4 +639,46 @@ test "hot layout puts the path into a trap after normal return" {
     const guard = f.terminator(f.terminator(0).aux);
     try std.testing.expectEqual(Op.jump, guard.op);
     try std.testing.expectEqual(Op.trap, f.terminator(guard.aux).op);
+}
+
+test "smulh is a pure commutative word operation and folds signed extremes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "signed_high", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const left = try b.smulh(x, y);
+    const right = try b.smulh(y, x);
+    _ = try b.smulh(x, x);
+    try b.ret(try b.sub(left, right));
+    var f = try b.finish();
+    defer f.deinit(a);
+    try t.expectEqual(0, f.call_args.items.len);
+    try t.expectEqual(3, std.mem.countScalar(Op, f.insts.items(.op), .smulh));
+    try opt.validateFunc(a, &f, null);
+    _ = try opt.optimizeFunc(a, &f);
+    try opt.validateFunc(a, &f, null);
+    try t.expectEqual(0, std.mem.countScalar(Op, f.insts.items(.op), .smulh));
+    const fold = @import("../const_fold.zig").foldBinop;
+    const edges = [_]i64{ std.math.minInt(i64), -7, -1, 0, 1, 7, std.math.maxInt(i64) };
+    for (edges) |l| for (edges) |r| {
+        const high: i64 = @intCast((@as(i128, l) * r) >> 64);
+        try t.expectEqual(@as(u64, @bitCast(high)), fold(.smulh, @bitCast(l), @bitCast(r)).?);
+    };
+}
+
+test "ir.effects an unused result cannot separate a call from its unwind terminator" {
+    const a = std.testing.allocator;
+    var m = try unwinding(a, false, false);
+    defer m.deinit(a);
+    const caller = &m.functions.items[0];
+    const ops = caller.insts.items(.op);
+    caller.insts.items(.lhs)[std.mem.findScalar(Op, ops, .ret).?] = @intCast(std.mem.findScalar(Op, ops, .param).?);
+    try opt.validateModule(a, &m);
+    _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev });
+    try opt.validateModule(a, &m);
+    const call = std.mem.findScalar(Op, caller.insts.items(.op), .call) orelse return error.MissingCall;
+    try std.testing.expect(caller.unwinds(call));
 }

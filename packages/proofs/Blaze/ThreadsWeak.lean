@@ -1,7 +1,7 @@
 import Blaze.Atomic
 
 /-!
-The weak-memory world of `Blaze.Threads` (docs/plan/design/proofs-for-sans-io.md, section 8):
+The weak-memory world of `Blaze.Threads` (packages/core/proofs-for-sans-io.md, section 8):
 release and acquire by views, where a load may read a stale value. It runs the same `Prog`s and
 the same `two` as the sequentially consistent `World`; only what one operation does differs.
 
@@ -87,7 +87,7 @@ cycle): R1 lets both through. That the kernel's futex look is as above.
 **The Rust runners.** `blaze_core::world::threads::two` takes turns and does the real
 operation, so it runs the sequentially consistent world only and panics on exactly the runs
 that world refuses: the Rust body and `Prog.value` agree wherever it runs. `two_weak` runs this
-world: its step is `packages/core/src/world/weak.rs`, this file operation for operation,
+world: its step is `packages/core/src/world/weak.bl`, this file operation for operation,
 held to it by the litmus runs of `Blaze/Tests/ThreadsWeak.lean` restated in Rust.
 -/
 

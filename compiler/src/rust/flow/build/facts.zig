@@ -842,6 +842,17 @@ pub fn arguments(s: anytype, exprs: []const hir.Expr) anyerror!g.Range {
 }
 
 pub fn operands(s: anytype, r: hir.Range(hir.Expr), receiver: ?hir.Expr) anyerror!g.Range {
+    if (r.labels != .empty) {
+        const children = s.h.list(r);
+        const order = s.h.extra[r.start + r.len ..][0..r.len];
+        const start = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+        _ = try s.operands.addManyAsSlice(s.a, r.len);
+        for (order) |index| {
+            const value = try s.queued(children[index]);
+            s.operands.items[start + index] = value;
+        }
+        return .{ .start = start, .len = r.len };
+    }
     return evaluate(s, s.h.list(r), receiver);
 }
 

@@ -2,7 +2,7 @@ import Blaze.Auto
 import BlazeModel.blaze_core.wait.reaping.a_reaped_child_is_reported
 
 /-!
-`blaze_core::wait::reaping` (packages/core/src/wait/reaping.rs): the reap of a child, proved
+`blaze_core::wait::reaping` (packages/core/src/wait/reaping.bl): the reap of a child, proved
 over its generated models.
 
 - `a_reaped_child_is_reported`: for every life the child starts with, every moment its exit

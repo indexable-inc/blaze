@@ -611,3 +611,139 @@ test "MemorySSA extracts an interior halfword across a call only for an unescape
         try std.testing.expectEqual(24, f.constValueAt(shift.rhs));
     }
 }
+
+test "MemorySSA forwards a private argument across a disjoint write but never erases caller stores" {
+    const a = std.testing.allocator;
+    const Case = enum { disjoint, may_alias, volatile_read, fence, call, escaped, derived, repeated, overflow };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("argument case {s}\n", .{@tagName(case)});
+        var b = try ssa.SsaBuilder.init(a, "arguments", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const q = try b.param(1);
+        const x = try b.param(2);
+        const offset: u32 = if (case == .overflow) std.math.maxInt(u32) - 1 else 6;
+        try b.store32(p, x, offset);
+        try b.store32(q, x, 6);
+        switch (case) {
+            .disjoint, .may_alias, .overflow => {},
+            .volatile_read => _ = try b.atomicLoad(.u64, q),
+            .fence => try b.atomicFence(),
+            .call => _ = try b.call(0, .u64, &.{}),
+            .escaped => try b.store64(q, p, 0),
+            .derived => try b.store8(try b.gep(p, x, 1), x, 0),
+            .repeated => try b.store8(try b.param(0), x, 6),
+        }
+        try b.jump(exit);
+        b.switchToBlock(exit);
+        try b.ret(try b.load32(p, offset));
+        var f = try b.finish();
+        defer f.deinit(a);
+        if (case != .may_alias) f.param_noalias_mask = 1;
+        try std.testing.expectEqual(case == .disjoint, try @import("../sroa.zig").runSroa(a, &f));
+        try opt.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try std.testing.expectEqual(2, std.mem.countScalar(Op, ops, .store32));
+        try std.testing.expectEqual(case != .disjoint, std.mem.findScalar(Op, ops, .load32) != null);
+        if (case == .disjoint) {
+            const mask = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
+            try std.testing.expectEqual(Op.bit_and, mask.op);
+            try std.testing.expectEqual(0xffffffff, f.constValueAt(mask.rhs));
+        }
+    }
+}
+
+test "mem2reg merges exclusive argument writes at a join and leaves the writes visible" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |initialized| {
+        var b = try ssa.SsaBuilder.init(a, "argument_join", &.{ .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const change = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const x = try b.param(1);
+        const y = try b.param(2);
+        if (initialized) try b.store64(p, x, 8);
+        try b.branch(try b.cmp(.cmp_ult, x, y), change, exit);
+        b.switchToBlock(change);
+        try b.store64(p, y, 8);
+        try b.jump(exit);
+        b.switchToBlock(exit);
+        try b.ret(try b.load64(p, 8));
+        var f = try b.finish();
+        defer f.deinit(a);
+        f.param_noalias_mask = 1;
+        try std.testing.expectEqual(initialized, try @import("../sroa.zig").runSroa(a, &f));
+        try opt.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try std.testing.expectEqual(@as(usize, if (initialized) 2 else 1), std.mem.countScalar(Op, ops, .store64));
+        try std.testing.expectEqual(initialized, std.mem.findScalar(Op, ops, .phi) != null);
+        try std.testing.expectEqual(!initialized, std.mem.findScalar(Op, ops, .load64) != null);
+    }
+}
+
+test "ir.effects dead calls through wrappers keep traps, reads, writes, cycles and indirect calls" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Case = enum { pure, load, store, divide, trap, atomic, indirect, recursive, loop };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var m: Module = .{};
+        defer m.deinit(a);
+        // Caller first forces postorder. The argument can trap even when the call disappears.
+        for (0..3) |i| {
+            var b = try ssa.SsaBuilder.init(a, "chain", &.{.u64}, .u64);
+            defer b.deinit();
+            b.attrs = .{ .inlining = .never, .pure = true, .readonly = true, .nounwind = true, .removable = true };
+            b.switchToBlock(try b.createBlock());
+            const x = try b.param(0);
+            if (i == 0) {
+                const v = try b.udiv(try b.constU64(10), x);
+                _ = try b.call(1, .u64, &.{v});
+                try b.ret(x);
+            } else if (i == 1) {
+                try b.ret(try b.call(2, .u64, &.{x}));
+            } else switch (case) {
+                .pure => try b.ret(try b.add(x, x)),
+                .load => try b.ret(try b.load64(x, 0)),
+                .store => {
+                    try b.store64(x, x, 0);
+                    try b.ret(x);
+                },
+                .divide => try b.ret(try b.udiv(try b.constU64(1), x)),
+                .trap => try b.trap(),
+                .atomic => try b.ret(try b.atomicLoad(.u64, x)),
+                .indirect => try b.ret(try b.callIndirect(x, .u64, &.{x})),
+                .recursive => try b.ret(try b.call(1, .u64, &.{x})),
+                .loop => {
+                    const body = try b.createBlock();
+                    try b.jump(body);
+                    b.switchToBlock(body);
+                    try b.jump(body);
+                },
+            }
+            _ = try m.addFunction(a, try b.finish());
+        }
+        try opt.validateModule(a, &m);
+        const facts = try @import("../effects.zig").infer(a, &m);
+        defer a.free(facts);
+        const wrapper = facts[1];
+        try t.expectEqual(case == .pure, wrapper.removable);
+        if (case == .pure) try t.expect(wrapper.readonly and wrapper.pure and wrapper.nounwind);
+        if (case == .load) try t.expect(wrapper.readonly and !wrapper.pure);
+        if (case == .store) try t.expect(!wrapper.readonly and wrapper.nounwind);
+        if (case == .indirect or case == .recursive) try t.expect(!wrapper.nounwind);
+        _ = try opt.optimizeModuleWithOptions(a, &m, .{ .level = .dev });
+        try opt.validateModule(a, &m);
+        try t.expectEqual(0, m.callee_attrs.len);
+        const ops = m.functions.items[0].insts.items(.op);
+        try t.expectEqual(case != .pure, std.mem.findScalar(Op, ops, .call) != null);
+        try t.expect(std.mem.findScalar(Op, ops, .udiv) != null);
+        try t.expect(std.mem.findScalar(Op, m.functions.items[1].insts.items(.op), .call) != null);
+    }
+}

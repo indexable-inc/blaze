@@ -56,6 +56,6 @@ pub fn add(s: *Session, src: S, out: *Product, edition: Edition, deps: []const n
     source = src;
     defer source = null;
     const c = try s.add(.{ .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))), .symbols = s.symbols, .libraries = try s.preludes(deps), .edition = edition, .deps = deps, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .values = out.cfg, .flags = out.cfg_flags } });
-    for (s.crates.items) |dep| if (s.base == null or @backingInt(dep.options.id) >= s.base.?.crates.len) try complete(dep, out);
+    for (s.crates.items) |dep| if (s.base == null or @backingInt(dep.options.id) >= s.base.?.offsets.len) try complete(dep, out);
     return c;
 }

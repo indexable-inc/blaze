@@ -168,6 +168,8 @@ pub const Effects = struct {
     exits: std.ArrayList(Signature.Exit) = .empty,
     seen_exits: Map(struct { local: g.Local, method: T }, void) = .empty,
     program: ?Program = null,
+    /// Edges of which an instance has only one: the impls that a specialized trait can have there.
+    choices: std.ArrayList(struct { first: usize, end: usize }) = .empty,
     /// Bodies that traits give, asked about themselves.
     bodies: Map(Node, void) = .empty,
     filter: ?flow.Filter = null,
@@ -307,7 +309,7 @@ pub const Effects = struct {
             return rule == .check;
         }
         const parts = e.ts.items(e.ts.get((try q.signature(d)).sig).sig.tys);
-        if (parts.len != 1 or parts[0].term() != T.bool or !hasBody(q.db.crates[d.crate], d, q.kind(d))) return false;
+        if (parts.len != 1 or parts[0].term() != T.bool or !hasBody(q.bodySource(d), d, q.kind(d))) return false;
         const no = switch ((try flows.stored.graph(q, d, false)).*) {
             .family => |family| (try e.unchecked(scratch, &try family.body.body(scratch))).off[0],
             .fault, .refused => false,
@@ -710,7 +712,9 @@ const One = struct {
                     // A specialized impl can fit too, once the caller has chosen the types.
                     var several: std.ArrayList(types.solve.Instance) = .empty;
                     const by_trait = try o.solver.providers(f.def, f.args, &several) orelse return err;
+                    const first = o.e.edges.items.len;
                     for (several.items) |x| try o.edge(x.def, x.args);
+                    try o.e.choices.append(o.e.a, .{ .first = first, .end = o.e.edges.items.len });
                     if (by_trait) break :given;
                     return;
                 };
@@ -730,7 +734,7 @@ const One = struct {
             },
             else => {},
         }
-        if (!hasBody(q.db.crates[f.def.crate], f.def, q.kind(f.def))) return o.lose();
+        if (!hasBody(q.bodySource(f.def), f.def, q.kind(f.def))) return o.lose();
         switch ((try flows.stored.graph(q, f.def, false)).*) {
             .family => |family| try o.scan(&try family.body.body(o.a), f.args),
             .fault, .refused => o.lose(),

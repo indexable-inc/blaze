@@ -1,0 +1,18 @@
+# Identify the code that made a result
+
+## Today
+
+A [compiler identity](artifact_cache.zig) covers unrelated
+changes too. A hand-written version risks missing the one change that matters.
+
+## Per-function identity
+
+Keep the request key independent of the producer. Otherwise changing the expander
+would also rename every reference to a macro call, including diagnostic locations.
+Require the [producer identity](/packages/ids/src/producer.bl) when forming
+the result key used for storage and lookup.
+
+Derive that identity from the entry function, its transitive callees and the build
+settings that affect them. Keep the whole compiler identity whenever those dependencies
+are incomplete. Change one producer in isolation and check that only its results
+and their dependents need recomputing.

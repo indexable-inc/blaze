@@ -153,7 +153,7 @@ pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
     if (!variants and try members.reflectable(c.ts, c.q, container, c.b.owner) == false) return c.fault(x.domain, .private, container, .err);
     const own = try members.params(c.ts, (try c.q.generics(c.b.owner)).count(), x.index);
     try c.table.loops.items.append(c.table.a, .{ .unroll = x, .origin = c.b.expr_origins[@backingInt(e)], .domain = domain, .active = active, .payload = payload, .key = own.key, .value = own.value });
-    if (!variants and !payload and (tag == .param or tag == .alias)) try assumeFields(c, container, own.value);
+    if (!variants and !payload and (c.ts.flags(container).has_param or tag == .alias)) try assumeFields(c, container, own.value);
     try c.loops.append(c.a, .{ .label = e, .ty = .unit });
     try @import("pattern.zig").pattern(c, x.pat, if (payload) try @import("ops.zig").reference(c.ts, own.value, .not) else own.key, .move);
     _ = try c.expr(x.body, .unit);

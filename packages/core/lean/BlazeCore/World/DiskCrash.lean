@@ -6,7 +6,7 @@ import BlazeModel.blaze_core.world.disk.a_crash_cuts_an_appended_file_to_a_prefi
 import BlazeModel.blaze_core.world.disk.a_crash_keeps_a_synced_file
 
 /-!
-`blaze_core::world::disk` (packages/core/src/world/disk.rs): the two crash theorems left,
+`blaze_core::world::disk` (packages/core/src/world/disk.bl): the two crash theorems left,
 proved over the generated models.
 
 - `appended_proof`: on a well-formed, small disk, a crash the disk allows cuts a file whose

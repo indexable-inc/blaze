@@ -267,6 +267,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                 .sub,
                 .mul,
                 .umulh,
+                .smulh,
                 .adds_c,
                 .subs_b,
                 .udiv,
@@ -306,6 +307,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                             if (left != right or (!op.isCompare() and ty != left)) return error.TypeMismatch;
                         } else if (!left.isIntOrPtr() or !right.isIntOrPtr()) return error.TypeMismatch;
                     }
+                    if (op == .smulh and ty != .u64) return error.TypeMismatch;
                     if (op.isCompare() and ty != .i1) return error.TypeMismatch;
                 },
                 .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
@@ -437,7 +439,7 @@ pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError
     if (module.personality) |id| if (id >= module.functions.items.len) return error.InvalidCallTarget;
     for (module.data_pointers.items) |p| if (p.target == .function and p.target.function >= module.functions.items.len) return error.InvalidCallTarget;
     if (module.functions.items.len >= 12) {
-        _ = try runBatch(null, allocator, module, null, 0, null, null, false);
+        _ = try runBatch(null, allocator, module, null, 0, null, null, .{});
         return;
     }
     var slab = try l1.L1ScratchSlab.init(allocator);

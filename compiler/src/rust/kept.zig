@@ -224,7 +224,7 @@ pub const Kept = struct {
                 const nodes = try side.nodesOf(&k.reuse.facts, s.item);
                 if (s.node >= nodes.len) return null;
                 const place = nodes[s.node];
-                const tree = k.db.crates[s.item.crate].ast(place.buffer);
+                const tree = k.db.crates.unkept[s.item.crate].ast(place.buffer);
                 break :blk .{ .site = .{ .site = .{ .crate = s.item.crate, .origin = .{ .place = place, .token = tree.token(place.node) } }, .called = s.called } };
             },
             inline .function, .demanded, .address, .table, .routine, .static, .end => |v, tag| @unionInit(Need, @tagName(tag), v),
@@ -281,7 +281,7 @@ pub const Kept = struct {
                 const place = s.site.origin.place;
                 // A place of a constant in another item, or a token that is not the node's own.
                 if (item_of.crate != s.site.crate or place.node == .none) return false;
-                if (k.db.crates[s.site.crate].ast(place.buffer).token(place.node) != s.site.origin.token) return false;
+                if (k.db.crates.unkept[s.site.crate].ast(place.buffer).token(place.node) != s.site.origin.token) return false;
                 const node = for (try side.nodesOf(&k.reuse.facts, item_of), 0..) |p, i| {
                     if (std.meta.eql(p, place)) break i;
                 } else return false;

@@ -1,0 +1,10 @@
+[package]
+name = "blaze-miniz"
+description = "Independent DEFLATE reference for blaze-deflate tests and benchmarks"
+publish = false
+version.workspace = true
+license = "MIT"
+edition = "2021"
+
+[lib]
+doctest = false

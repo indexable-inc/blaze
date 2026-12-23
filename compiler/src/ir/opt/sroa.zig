@@ -1,4 +1,4 @@
-//! Byte-precise stack forwarding for little-endian targets.
+//! Byte-precise forwarding for disjoint memory on little-endian targets.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Bits = @import("../../l1_frontier.zig").DenseBitset;
@@ -13,18 +13,52 @@ pub fn runSroa(a: Allocator, f: *Function) !bool {
     return runSroaWithScratch(a, f, a);
 }
 
-fn directSlots(a: Allocator, f: *Function) !Bits {
-    var local = try Bits.init(a, f.insts.len);
-    errdefer local.deinit(a);
-    @import("store_forward.zig").EscapeScan.direct(f, local);
+// Exclusivity separates arguments but doesn't identify derived addresses.
+// Require a single SSA base per argument, direct writes and no opaque effects.
+fn seedArguments(f: *Function, tracked: Bits) void {
+    if (f.param_noalias_mask == 0) return;
+    const ops = f.insts.items(.op);
+    const aux = f.insts.items(.aux);
     const lhs = f.insts.items(.lhs);
-    for (f.insts.items(.op), 0..) |op, i| {
-        const width = accessWidth(op);
-        if (width == 0 or !local.get(lhs[i])) continue;
-        const off = if (isStore(op)) f.insts.items(.aux)[i] else f.insts.items(.rhs)[i];
-        if (@as(u64, off) + width > lhs[lhs[i]]) local.clear(lhs[i]);
+    var bases: [ssa.MAX_PARAMS]Id = @splat(NONE);
+    var written: u32 = 0;
+    for (ops, 0..) |op, i| {
+        if (op == .param) {
+            const p = aux[i];
+            if (p >= bases.len or bases[p] != NONE) return;
+            bases[p] = @intCast(i);
+        } else if (op.isStore()) {
+            const ptr = lhs[i];
+            if (ops[ptr] == .stack_alloc and @as(u64, aux[i]) + op.accessWidth() <= lhs[ptr]) continue;
+            if (ops[ptr] != .param or aux[ptr] >= bases.len) return;
+            written |= @as(u32, 1) << @intCast(aux[ptr]);
+        } else if (op.isSideEffecting() and op != .block and op != .jump and op != .branch and op != .ret and op != .trap) {
+            // Includes volatile accesses (lowered as atomics), calls and unwind.
+            return;
+        }
     }
-    return local;
+    var mask = written & f.param_noalias_mask;
+    while (mask != 0) : (mask &= mask - 1) {
+        const base = bases[@ctz(mask)];
+        if (base != NONE) tracked.set(base);
+    }
+}
+
+fn directSlots(a: Allocator, f: *Function) !Bits {
+    var tracked = try Bits.init(a, f.insts.len);
+    errdefer tracked.deinit(a);
+    seedArguments(f, tracked);
+    @import("store_forward.zig").EscapeScan.direct(f, tracked);
+    const lhs = f.insts.items(.lhs);
+    const ops = f.insts.items(.op);
+    for (ops, 0..) |op, i| {
+        const width = accessWidth(op);
+        if (width == 0 or !tracked.get(lhs[i])) continue;
+        const off = if (isStore(op)) f.insts.items(.aux)[i] else f.insts.items(.rhs)[i];
+        const limit = if (ops[lhs[i]] == .stack_alloc) lhs[lhs[i]] else std.math.maxInt(u32);
+        if (@as(u64, off) + width > limit) tracked.clear(lhs[i]);
+    }
+    return tracked;
 }
 
 const accessWidth = ssa.Op.accessWidth;
@@ -49,60 +83,7 @@ fn byteFacts(a: Allocator, f: *Function) !Bits {
     return bytes;
 }
 
-// Temporary IDs follow the original instruction range. This allows planning
-// expansions before the final positions of forward SSA references are known.
-const Plan = struct {
-    a: Allocator,
-    base: usize,
-    code: std.ArrayList(Inst) = .empty,
-    edits: std.ArrayList(struct { target: Id, end: usize }) = .empty,
-
-    fn emit(p: *Plan, inst: Inst) !Id {
-        const id: Id = @intCast(p.base + p.code.items.len);
-        try p.code.append(p.a, inst);
-        return id;
-    }
-    fn binary(p: *Plan, op: ssa.Op, lhs: Id, rhs: Id) !Id {
-        return p.emit(.{ .op = op, .ty = .u64, .lhs = lhs, .rhs = rhs });
-    }
-    fn immediate(p: *Plan, op: ssa.Op, lhs: Id, value: u64) !Id {
-        return p.binary(op, lhs, try p.emit(Inst.makeConst(.u64, value)));
-    }
-
-    fn apply(p: *Plan, a: Allocator, f: *Function, memory: ?*Memory) !void {
-        const map = try p.a.alloc(Id, p.base + p.code.items.len);
-        defer p.a.free(map);
-        const len = map.len - p.edits.items.len;
-        var out: std.MultiArrayList(Inst) = .{};
-        try out.setCapacity(a, len);
-        if (memory) |m| _ = m.discard();
-        var prev: usize = 0;
-        var generated: usize = 0;
-        for (p.edits.items) |edit| {
-            while (prev < edit.target) : (prev += 1) {
-                map[prev] = @intCast(out.len);
-                out.appendAssumeCapacity(f.insts.get(prev));
-            }
-            while (generated < edit.end) : (generated += 1) {
-                map[p.base + generated] = @intCast(out.len);
-                out.appendAssumeCapacity(p.code.items[generated]);
-            }
-            map[prev] = @intCast(out.len - 1);
-            prev += 1;
-        }
-        while (prev < p.base) : (prev += 1) {
-            map[prev] = @intCast(out.len);
-            out.appendAssumeCapacity(f.insts.get(prev));
-        }
-        for (f.blocks.items) |*b| {
-            if (b.inst_start != 0) b.inst_start = map[b.inst_start - 1] + 1;
-            b.inst_end = map[b.inst_end - 1] + 1;
-        }
-        f.insts.deinit(a);
-        f.insts = out;
-        @import("remap.zig").values(f, map);
-    }
-};
+const Plan = @import("rewrite.zig");
 
 pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool {
     const forwarded = try forwardSlots(a, f, scratch);
@@ -110,21 +91,21 @@ pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool 
 }
 
 fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
-    if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
-    var local = try directSlots(scratch, f);
-    defer local.deinit(scratch);
-    if (local.popCount() == 0) return false;
-    const promoted = f.blocks.items.len > 1 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .load64) != null and try @import("mem2reg.zig").run(a, f, local, scratch);
+    if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
+    var tracked = try directSlots(scratch, f);
+    defer tracked.deinit(scratch);
+    if (tracked.popCount() == 0) return false;
+    const promoted = try @import("mem2reg.zig").run(a, f, tracked, scratch);
     if (promoted) {
         const fresh = try directSlots(scratch, f);
-        local.deinit(scratch);
-        local = fresh;
+        tracked.deinit(scratch);
+        tracked = fresh;
     }
     const ops = f.insts.items(.op);
     for (ops, f.insts.items(.lhs)) |op, ptr| {
-        if (op.accessWidth() != 0 and !op.isStore() and local.get(ptr)) break;
-    } else return Memory.sweep(f, local, null) or promoted;
-    var memory = try Memory.init(scratch, f, local);
+        if (op.accessWidth() != 0 and !op.isStore() and tracked.get(ptr)) break;
+    } else return Memory.sweep(f, tracked, null) or promoted;
+    var memory = try Memory.init(scratch, f, tracked);
     defer memory.deinit();
     var bytes = try byteFacts(scratch, f);
     defer bytes.deinit(scratch);
@@ -132,15 +113,14 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
     defer scratch.free(src);
     @memset(src, .{});
     var plan: Plan = .{ .a = scratch, .base = ops.len };
-    defer plan.code.deinit(scratch);
-    defer plan.edits.deinit(scratch);
+    defer plan.deinit();
 
     for (f.blocks.items, 0..) |blk, b| {
         const block: Id = @intCast(b);
         var i = blk.inst_start;
         while (i < blk.inst_end) : (i += 1) {
             const width = accessWidth(ops[i]);
-            if (width == 0 or !local.get(f.insts.items(.lhs)[i])) continue;
+            if (width == 0 or !tracked.get(f.insts.items(.lhs)[i])) continue;
             const inst = f.insts.get(i);
             if (isStore(inst.op)) {
                 try memory.record(i, block, false);
@@ -151,11 +131,13 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
                 memory.retain(writers);
                 continue;
             }
-            try plan.edits.append(scratch, .{ .target = i, .end = plan.code.items.len });
+            try plan.stage(i, .replace);
         }
     }
     if (plan.edits.items.len == 0) return memory.discard() or promoted;
-    try plan.apply(a, f, &memory);
+    try plan.prepare(a, f);
+    _ = memory.discard();
+    plan.apply(f);
     return true;
 }
 
@@ -251,17 +233,17 @@ fn runSwarPacks(a: Allocator, f: *Function, scratch: Allocator) !bool {
     const ops = f.insts.items(.op);
     if (std.mem.findScalar(ssa.Op, ops, .shl) == null or std.mem.findScalar(ssa.Op, ops, .bit_or) == null) return false;
     var plan: Plan = .{ .a = scratch, .base = ops.len };
-    defer plan.code.deinit(scratch);
-    defer plan.edits.deinit(scratch);
+    defer plan.deinit();
     for (ops, 0..) |op, i| {
         if (op != .bit_or) continue;
         const vals = packLanes(f, @intCast(i)) orelse continue;
         if (try tryPackByteEq64(f, &.{}, vals, &plan) or try tryPackShrn4(f, &.{}, vals, &plan)) {
-            try plan.edits.append(scratch, .{ .target = @intCast(i), .end = plan.code.items.len });
+            try plan.stage(@intCast(i), .replace);
         }
     }
     if (plan.edits.items.len == 0) return false;
-    try plan.apply(a, f, null);
+    try plan.prepare(a, f);
+    plan.apply(f);
     return true;
 }
 

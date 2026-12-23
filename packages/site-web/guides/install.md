@@ -1,0 +1,93 @@
+# Installing blaze
+
+```sh
+curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
+```
+
+Run `blaze run` in a project, then follow the [usage guide](usage.md).
+
+## What you need
+
+- **macOS on Apple silicon, Linux on ARM64 or x86-64, or Windows on x86-64.** There is no build for Intel Macs. Windows
+  is new and can do less: see [Windows](#windows).
+- **On Linux, glibc 2.34 or newer**: RHEL 9, Debian 12, Ubuntu 22.04 and anything newer. Alpine and other musl systems are
+  not supported; the installer says so.
+- **On Linux, kernel 6.2 or newer with Landlock.** `blaze run`, `blaze test`, build scripts and procedural macros are
+  confined with it, and blaze refuses to run them without it. A container's default seccomp profile can block it. Then pass
+  a [custom profile](docker.md) that allows Landlock.
+- **No C compiler for Rust code.** Blaze writes the executable itself. A build script that compiles C uses the Zig that blaze
+  fetches. On macOS it can also need the SDK in Apple's command line tools (`xcode-select --install`). The installer still
+  asks for a C compiler when it finds none.
+
+You do not need Rust or rustup. The compiler fetches its pinned standard library source and Zig as needed and caches
+them under `~/.blaze`. A project's `rust-toolchain.toml` does not change those pins.
+
+## What works today
+
+On macOS and Linux, try `blaze check`, `blaze run` and `blaze test` on a small project.
+A build script that starts a tool such as cmake or perl can still fail on every system.
+
+## Windows
+
+The first release with a build for Windows is the one after `0.20261222.2`. In PowerShell, on Windows 10 (1803) or newer:
+
+```powershell
+irm https://blaze-releases.ix.dev/install.ps1 | iex
+```
+
+It puts `blaze.exe` in `.blaze\bin` in your user folder and adds that folder to your `PATH`. No Visual Studio and no
+other linker is needed. `blaze check`, `run`, `build` and `test` pass on a new program. What does not work yet:
+
+- **Build scripts and procedural macros do not run**, so a project with such a dependency is not built. ripgrep is one.
+- A panic ends the program: `catch_unwind` catches nothing, and the first test that fails ends the whole test run.
+- `blaze test` runs every test each time, also those that nothing changed for.
+
+`blaze run` and `blaze test` confine what they start in an AppContainer, as they confine it on the other systems. Three
+things differ. The program reaches no address of this machine, `localhost` included. One that has the
+network, as your own package has under `blaze run`, can also read the registry, and so can a test. And a test
+could start a program that is not its package's: blaze ends that program and the run fails, but it can have run for a moment.
+
+## Homebrew
+
+On Apple silicon and on Linux (ARM64 or x86-64):
+
+```sh
+brew install indexable-inc/tap/blaze
+blaze --version
+```
+
+If you also installed blaze with the script, `command -v blaze` shows which copy your
+shell uses. Run `"$(brew --prefix blaze)/bin/blaze" --version` to check the Homebrew copy.
+
+Update with `brew upgrade blaze`. The [tap](https://github.com/indexable-inc/homebrew-tap)
+follows each release within about an hour. Remove it with `brew uninstall blaze`.
+
+## The installer
+
+The installer checks the release checksum before installing. It puts
+`blaze` in `~/.blaze/bin` and adds that folder to `PATH` in your login shell's startup file (zsh,
+bash, fish or nushell). Your first build also compiles the parts of the standard library it uses, which takes a few seconds, once.
+
+It asks nothing, and always installs the latest release. `blaze self update`, or running it again, updates blaze. To uninstall, delete `~/.blaze` and the
+`PATH` line. Earlier releases may have left completions and manual pages outside that folder, including `blaze.fish`, `blaze.nu`,
+`_blaze` and `blaze` under `~/.config` and `~/.local/share`, `man1/blaze*.1`, and on a Mac with
+Homebrew `/opt/homebrew/share/zsh/site-functions/_blaze`.
+
+| After `sh -s --` | |
+|---|---|
+| `--minimal` | leave `PATH` alone |
+| `--version 0.20261222.2` | that release instead of the latest |
+
+## In GitHub Actions
+
+```yaml
+- uses: indexable-inc/setup-blaze@v1
+- run: blaze test
+```
+
+It installs the latest release or the one in `version:`. On GitHub-hosted runners it caches the
+store by OS, architecture and compiler version. Set `cache: false` to skip this or `cache-scope:`
+to isolate projects. The `cache-hit` output is `true` for an exact match and `false` for a partial
+restore. Self-hosted runners always skip the hosted cache.
+
+Building blaze itself from a checkout: [build instructions](/compiler/README.md#build-and-test).

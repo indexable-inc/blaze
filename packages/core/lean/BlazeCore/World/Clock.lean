@@ -2,7 +2,7 @@ import Blaze.Auto
 import BlazeModel.blaze_core.world.clock.a_timer_never_fires_early
 
 /-!
-`blaze_core::world::clock` (packages/core/src/world/clock.rs): the clock a sans-IO core
+`blaze_core::world::clock` (packages/core/src/world/clock.bl): the clock a sans-IO core
 reads, as a reference model.
 
 - `a_timer_never_fires_early`: for every clock, wait and reading, a timer set now that the

@@ -16,6 +16,8 @@ pub const Producer = @FieldType(check.Fix, "producer");
 pub const Enabled = [std.meta.fieldNames(Producer).len][std.meta.fieldNames(@FieldType(check.Fix, "kind")).len]bool;
 
 pub const Rows = struct {
+    pub const Replay = struct { expr: S, earlier: usize };
+    replay: ?Replay = null,
     a: std.mem.Allocator,
     items: std.ArrayList(Row) = .empty,
     count_only: bool = false,
