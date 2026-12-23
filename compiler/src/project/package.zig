@@ -440,7 +440,7 @@ test "rust.check a source names files of its own workspace alone, and only a mem
         .{ "../../away", "ws/assets/out", true },
         // With `..` behind it, the path as text stays in the workspace, and the system ends beside `away`.
         .{ "../../away/src", "ws/assets/turn", true },
-        .{ "../../ws/assets", "ws/src/guest-1.0.0/assets", true },
+        .{ "../../assets", "ws/src/guest-1.0.0/assets", true },
     }) |link| try tmp.dir.symLink(t.io, link[0], link[1], .{ .is_directory = link[2] });
     const macros = "#[rustc_builtin_macro] macro_rules! include_str { () => {} } #[rustc_builtin_macro] macro_rules! include_bytes { () => {} } #[rustc_builtin_macro] macro_rules! include { () => {} }\n";
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
