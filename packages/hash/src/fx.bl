@@ -1,0 +1,128 @@
+//! FxHash as rustc-hash 2.1.3 computes it on a 64-bit machine (by the Rust project and Orson
+//! Peters, MIT or Apache-2.0 licensed), written here so that no crate from outside is needed.
+//!
+//! For hashes that must agree with a program that uses it. Its keys are easy to make collide. A
+//! table of ours takes [`FixedState`](crate::FixedState).
+
+#![blaze::limit(io)]
+
+use core::hash::{BuildHasher, Hasher};
+
+use blaze_int::Cast;
+
+use crate::fold::{ends, folded_multiply, halves, take_block};
+
+const K: u64 = 0xf135_7aea_2e62_a9c5;
+const ROTATE: u32 = 26;
+const SEED1: u64 = 0x243f_6a88_85a3_08d3;
+const SEED2: u64 = 0x1319_8a2e_0370_7344;
+const NO_COLLAPSE: u64 = 0xa409_3822_299f_31d0;
+
+/// `rustc_hash::FxBuildHasher`: makes an [`FxHasher`] that starts at 0.
+#[derive(Clone, Copy, Debug)]
+pub struct FxState;
+
+impl FxState {
+    /// The hash of one run of bytes: `write` and then `finish`, with no length or end mark after it.
+    #[inline]
+    #[must_use]
+    pub fn bytes(self, bytes: &[u8]) -> u64 {
+        let mut hasher = self.build_hasher();
+        hasher.write(bytes);
+        hasher.finish()
+    }
+}
+
+impl BuildHasher for FxState {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher { hash: 0 }
+    }
+}
+
+/// `rustc_hash::FxHasher`, made by [`FxState`].
+#[derive(Clone, Copy, Debug)]
+pub struct FxHasher {
+    hash: u64,
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.write_u64(mix(bytes));
+    }
+
+    #[inline]
+    fn write_u8(&mut self, it: u8) {
+        self.write_u64(u64::from(it));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, it: u16) {
+        self.write_u64(u64::from(it));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, it: u32) {
+        self.write_u64(u64::from(it));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, it: u64) {
+        self.hash = self.hash.wrapping_add(it).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, it: u128) {
+        let (low, high) = halves(it);
+        self.write_u64(low);
+        self.write_u64(high);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, it: usize) {
+        self.write_u64(Cast::<usize, u64>::widen(it));
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash.rotate_left(ROTATE)
+    }
+}
+
+/// Bytes as one word, two words of them at a time.
+#[inline]
+fn mix(bytes: &[u8]) -> u64 {
+    let mut s0 = SEED1;
+    let mut s1 = SEED2;
+    if bytes.len() > 16 {
+        let mut rest = bytes;
+        // The last block is read from the end, so one that ends there is left to it.
+        while rest.len() > 16 && let Some((block, after)) = take_block::<16>(rest) {
+            let (x, y) = halves(u128::from_le_bytes(block));
+            let mixed = folded_multiply(s0 ^ x, NO_COLLAPSE ^ y);
+            s0 = s1;
+            s1 = mixed;
+            rest = after;
+        }
+        if let Some((_, last)) = ends::<16>(bytes) {
+            let (x, y) = halves(u128::from_le_bytes(last));
+            s0 ^= x;
+            s1 ^= y;
+        }
+    } else if let Some((first, last)) = ends::<8>(bytes) {
+        s0 ^= u64::from_le_bytes(first);
+        s1 ^= u64::from_le_bytes(last);
+    } else if let Some((first, last)) = ends::<4>(bytes) {
+        s0 ^= u64::from(u32::from_le_bytes(first));
+        s1 ^= u64::from(u32::from_le_bytes(last));
+    } else if let (Some(&first), Some(&middle), Some(&last)) =
+        (bytes.first(), bytes.get(bytes.len() / 2), bytes.last())
+    {
+        s0 ^= u64::from(first);
+        s1 ^= (u64::from(last) << 8) | u64::from(middle);
+    }
+    folded_multiply(s0, s1) ^ Cast::<usize, u64>::widen(bytes.len())
+}

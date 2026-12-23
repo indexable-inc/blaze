@@ -1,0 +1,145 @@
+//! aHash's hasher without AES instructions (aHash 0.8.12, `fallback_hash.rs`, by Tom Kaitchuck,
+//! MIT or Apache-2.0 licensed), written here so that no crate from outside is needed. Bit for bit
+//! what `ahash::RandomState::with_seeds(a, b, c, d)` gives on a processor for which that crate
+//! was not built with AES, which is every processor unless its build says otherwise.
+//!
+//! For hashes that must agree with a program that uses aHash. A table of ours takes
+//! [`FixedState`](crate::FixedState).
+
+#![blaze::limit(io)]
+
+use core::hash::{BuildHasher, Hasher};
+
+use blaze_int::Cast;
+
+use crate::fold::{ends, folded_multiply, halves, take_block};
+
+const MULTIPLE: u64 = 6_364_136_223_846_793_005;
+const ROTATE: u32 = 23;
+/// Digits of pi that the crate mixes into the seeds a caller gives.
+const PI: [u64; 4] =
+    [0x4528_21e6_38d0_1377, 0xbe54_66cf_34e9_0c6c, 0xc0ac_29b7_c97c_50dd, 0x3f84_d5b5_b547_0917];
+
+/// `ahash::RandomState::with_seeds`: makes an [`AHasher`] for each value.
+#[derive(Clone, Copy, Debug)]
+pub struct AHashState {
+    start: AHasher,
+}
+
+impl AHashState {
+    #[must_use]
+    pub const fn with_seeds(seeds: [u64; 4]) -> AHashState {
+        let [a, b, c, d] = seeds;
+        let [w, x, y, z] = PI;
+        AHashState { start: AHasher { buffer: b ^ x, pad: a ^ w, keys: (c ^ y, d ^ z) } }
+    }
+
+    /// The hash of one run of bytes: `write` and then `finish`, with no length or end mark after it.
+    #[inline]
+    #[must_use]
+    pub fn bytes(&self, bytes: &[u8]) -> u64 {
+        let mut hasher = self.start;
+        hasher.write(bytes);
+        hasher.finish()
+    }
+}
+
+impl BuildHasher for AHashState {
+    type Hasher = AHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> AHasher {
+        self.start
+    }
+}
+
+/// `ahash::AHasher`, made by [`AHashState`].
+#[derive(Clone, Copy, Debug)]
+pub struct AHasher {
+    buffer: u64,
+    pad: u64,
+    keys: (u64, u64),
+}
+
+impl AHasher {
+    #[inline(always)]
+    fn word(&mut self, word: u64) {
+        self.buffer = folded_multiply(word ^ self.buffer, MULTIPLE);
+    }
+
+    #[inline(always)]
+    fn pair(&mut self, low: u64, high: u64) {
+        let mixed = folded_multiply(low ^ self.keys.0, high ^ self.keys.1);
+        self.buffer = (self.buffer.wrapping_add(self.pad) ^ mixed).rotate_left(ROTATE);
+    }
+
+    #[inline(always)]
+    fn block(&mut self, block: [u8; 16]) {
+        let (low, high) = halves(u128::from_le_bytes(block));
+        self.pair(low, high);
+    }
+}
+
+impl Hasher for AHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let len = Cast::<usize, u64>::widen(bytes.len());
+        self.buffer = self.buffer.wrapping_add(len).wrapping_mul(MULTIPLE);
+        if bytes.len() > 16 {
+            // The end first, and then every block that starts more than 16 bytes before it.
+            if let Some((_, last)) = ends::<16>(bytes) {
+                self.block(last);
+            }
+            let mut rest = bytes;
+            while rest.len() > 16 && let Some((block, after)) = take_block::<16>(rest) {
+                self.block(block);
+                rest = after;
+            }
+        } else if bytes.len() > 8 && let Some((first, last)) = ends::<8>(bytes) {
+            self.pair(u64::from_le_bytes(first), u64::from_le_bytes(last));
+        } else if let Some((first, last)) = ends::<4>(bytes) {
+            self.pair(u64::from(u32::from_le_bytes(first)), u64::from(u32::from_le_bytes(last)));
+        } else if let (Some((first, _)), Some(&last)) = (take_block::<2>(bytes), bytes.last()) {
+            self.pair(u64::from(u16::from_le_bytes(first)), u64::from(last));
+        } else {
+            let only = bytes.first().map_or(0, |&b| u64::from(b));
+            self.pair(only, only);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, it: u8) {
+        self.word(u64::from(it));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, it: u16) {
+        self.word(u64::from(it));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, it: u32) {
+        self.word(u64::from(it));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, it: u64) {
+        self.word(it);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, it: u128) {
+        let (low, high) = halves(it);
+        self.pair(low, high);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, it: usize) {
+        self.word(Cast::<usize, u64>::widen(it));
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        folded_multiply(self.buffer, self.pad).rotate_left(Cast::<u64, u32>::truncate(self.buffer & 63))
+    }
+}

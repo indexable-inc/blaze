@@ -6,7 +6,9 @@ mod ansi;
 mod arrow;
 mod color;
 mod corpus;
+mod keys;
 mod lz4;
+mod ordered;
 mod ratelimit;
 mod regex;
 mod snappy;
@@ -14,6 +16,7 @@ mod suites;
 mod time;
 mod toml;
 mod vt;
+mod words;
 mod zstd;
 
 fn main() -> Result<(), Failure> {
@@ -36,13 +39,20 @@ fn main() -> Result<(), Failure> {
         "ansi" => ansi::make(scale),
         "arrow" => arrow::make(scale),
         "color" => color::make(scale),
+        "keys" => keys::make(scale),
         "lz4" => lz4::make(scale),
+        "ordered-get" => ordered::get(scale),
+        "ordered-insert" => ordered::insert(scale),
+        "ordered-remove" => ordered::remove(scale),
+        "ordered-walk" => ordered::walk(scale),
         "ratelimit" => ratelimit::make(scale),
         "regex" => regex::make(scale),
         "snappy" => snappy::make(scale),
         "time" => time::make(scale),
         "toml" => toml::make(scale),
         "vt" => vt::make(scale),
+        "words-build" => words::build(scale),
+        "words-scan" => words::scan(scale),
         "zstd" => zstd::make(scale),
         _ => return Err(format!("no input is called {name}").into()),
     };
