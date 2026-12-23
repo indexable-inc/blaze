@@ -43,3 +43,37 @@ impl World {
         }
     }
 }
+
+pub fn input(key: u8) -> Input {
+    Input {
+        steer: match key {
+            b'a' => -1,
+            b'd' => 1,
+            _ => 0,
+        },
+    }
+}
+
+/// Each byte supplies one frame. A vertical bar marks a pause before the next frame.
+pub fn replay<E>(
+    frames: u64,
+    seed: u64,
+    script: &str,
+    mut step: impl FnMut(&mut World, Option<Input>) -> Result<(), E>,
+) -> Result<u64, E> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut world = World::new(seed);
+    let mut keys = script.bytes();
+    for _ in 0..frames {
+        let mut key = keys.next();
+        while key == Some(b'|') {
+            step(&mut world, None)?;
+            key = keys.next();
+        }
+        step(&mut world, Some(input(key.unwrap_or(b'.'))))?;
+    }
+    let mut hash = DefaultHasher::new();
+    world.hash(&mut hash);
+    Ok(hash.finish())
+}

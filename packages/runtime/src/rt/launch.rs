@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use blaze_own::SharedAlloc;
+use blaze_text::{Writes as _, text_in};
 
 use super::std::{self, io::Read as _};
 use crate::{
@@ -62,6 +63,134 @@ pub fn launch_with<R: crate::entry::Outcome>(
             return Exit(Status::REFUSED);
         }
     };
+    launch_process(os, manifest, delivered.as_deref(), None, body)
+}
+
+/// Launch a package function. The caller supplies its grants separately so a
+/// data argument (even one spelled `--grant`) can never confer authority.
+pub fn launch_call<R: crate::entry::Outcome>(
+    manifest: &'static Manifest,
+    grants: &[String],
+    body: impl FnOnce(&mut Given<'_>) -> Result<R, Refused>,
+) -> Exit {
+    let alloc = crate::entry::process_heap().shared();
+    let mut fills = blaze_own::Vec::new_in(alloc);
+    let mut words = blaze_own::Vec::new_in(alloc);
+    words.push("call");
+    for word in grants {
+        if offered(word).is_none() && word != "net" && !word.starts_with('?') {
+            words.push("--grant");
+            words.push(word.as_str());
+        }
+    }
+    // A session can select an offered value, never supply a new grant.
+    for selection in grants.iter().filter_map(|word| word.strip_prefix('?')) {
+        let Some((name, value)) = selection.split_once('=') else {
+            error_line("choose a grant with --grant name=value");
+            return Exit(Status(2));
+        };
+        let Some(param) = manifest.param(name) else {
+            error_line("no such capability parameter");
+            return Exit(Status(2));
+        };
+        if !candidates(param, grants, alloc).as_slice().iter().any(|choice| choice.as_str() == value) {
+            error_line("the selected grant is not among the session's offers");
+            return Exit(Status(2));
+        }
+        words.push("--grant");
+        words.push(selection);
+    }
+    for param in manifest.params {
+        if words.as_slice().iter().any(|word| word.split_once('=').is_some_and(|(name, _)| name == param.name)) {
+            continue;
+        }
+        let choices = candidates(param, grants, alloc);
+        match choices.as_slice() {
+            [] => continue, // Checking diagnoses missing grants and handles optional ones.
+            [one] => fills.push(text_in(alloc, |out| out.str(param.name).str("=").str(one.as_str()))),
+            many => {
+                let message = text_in(alloc, |out| {
+                    out.str("several grants fit ").str(param.name).str(". Choose one");
+                    for choice in many {
+                        out.str("\n  --grant ").str(param.name).str("=").escaped(choice.as_str());
+                    }
+                    out
+                });
+                error_line(message.as_str());
+                return Exit(Status(2));
+            }
+        }
+    }
+    for grant in fills.as_slice() {
+        words.push("--grant");
+        words.push(grant.as_str());
+    }
+    let run = |given: &mut Given<'_>| -> Result<Result<R, String>, Refused> {
+        for grant in fills.as_slice() {
+            let message = text_in(alloc, |out| out.str("filled ").escaped(grant.as_str()).str("\n"));
+            if let Err(why) = write_out(Stream::Out, &[message.as_bytes()]) {
+                return Ok(Err(why));
+            }
+        }
+        body(given).map(Ok)
+    };
+    let exit = launch_process(blaze_core::Os::process(), manifest, None, Some((words.as_slice(), grants.len())), run);
+    if exit.0 == Status::REFUSED { Exit(Status(2)) } else { exit }
+}
+
+fn offered(word: &str) -> Option<(crate::grant::Kind, &str)> {
+    use crate::grant::Kind;
+    if let Some(path) = word.strip_prefix("fs=ro:") {
+        return Some((Kind::Dir { write: false }, path));
+    }
+    if let Some(path) = word.strip_prefix("fs=rw:") {
+        return Some((Kind::Dir { write: true }, path));
+    }
+    word.strip_prefix("env=").map(|name| (Kind::Env, name))
+}
+
+fn candidates(
+    param: &crate::grant::Param,
+    grants: &[String],
+    alloc: LaunchAlloc,
+) -> blaze_own::Vec<blaze_own::String<LaunchAlloc>, LaunchAlloc> {
+    use crate::grant::{Form, Kind};
+    let mut choices = blaze_own::Vec::new_in(alloc);
+    let kinds = match param.form {
+        Form::Many => return choices,
+        Form::One | Form::Optional => core::slice::from_ref(&param.kind),
+        Form::OneOf(kinds) => kinds,
+    };
+    for word in grants {
+        let Some((held, value)) = offered(word) else { continue };
+        for &kind in kinds {
+            if held != kind && !matches!((held, kind), (Kind::Dir { write: true }, Kind::Dir { write: false })) {
+                continue;
+            }
+            if crate::grant::compose_scope(kind, param.narrow, value, alloc).is_err() {
+                continue;
+            }
+            let choice = text_in(alloc, |out| {
+                if matches!(param.form, Form::OneOf(_)) {
+                    out.str(crate::grant::prefix(kind)).str(":");
+                }
+                out.str(value)
+            });
+            if !choices.as_slice().contains(&choice) {
+                choices.push(choice);
+            }
+        }
+    }
+    choices
+}
+
+fn launch_process<R: crate::entry::Outcome>(
+    os: &'static blaze_core::Os,
+    manifest: &'static Manifest,
+    delivered: Option<&[u8]>,
+    separate_args: Option<(&[&str], usize)>,
+    body: impl FnOnce(&mut Given<'_>) -> Result<R, Refused>,
+) -> Exit {
     let block = match process_start() {
         Ok(block) => block,
         Err(why) => {
@@ -78,7 +207,7 @@ pub fn launch_with<R: crate::entry::Outcome>(
     let defaults = || -> RunSpec<LaunchAlloc> {
         RunSpec::defaults(blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc), blaze_own::String::from_str_in(".", alloc), alloc)
     };
-    match prepare(manifest, delivered.as_deref(), defaults, &block.args, alloc) {
+    match prepare(manifest, delivered, defaults, separate_args.map_or(&block.args[..], |(words, _)| words), alloc) {
         Prepared::Manifest(text) => match write_out(Stream::Out, &[text.as_bytes(), b"\n"]) {
             Ok(()) => Exit(Status::OK),
             Err(why) => {
@@ -95,6 +224,7 @@ pub fn launch_with<R: crate::entry::Outcome>(
                 // A command reads every folder above the one it was started in; its command line
                 // is the process's, less the `--grant`s the launcher took.
                 Started::Ordinary => {
+                    let taken = separate_args.map_or(taken, |(_, skip)| skip);
                     open_native_heap(os, ArgList::process_after(block, taken), Vars::process(block), start_dir(), u8::MAX, heap)
                 }
                 // A spec-made world is the spec's alone: its command line, environment and
@@ -178,4 +308,19 @@ fn read_fd3() -> Result<Option<Vec<u8>>, String> {
             Err(why)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn call_candidates_distinguish_missing_unique_and_ambiguous_scopes() {
+    use crate::grant::{Kind, Param};
+    let alloc = blaze_own::testing::heap().shared();
+    let read = Param::new("source", Kind::Dir { write: false });
+    let write = Param::new("dest", Kind::Dir { write: true });
+    let mut held = [String::from("fs=ro:a"), String::from("fs=rw:b")];
+    assert!(candidates(&write, &held[..1], alloc).as_slice().is_empty());
+    assert_eq!(candidates(&write, &held, alloc).as_slice()[0].as_str(), "b");
+    assert_eq!(candidates(&read, &held, alloc).as_slice().len(), 2);
+    held[1] = String::from("fs=rw:a");
+    assert_eq!(candidates(&read, &held, alloc).as_slice().len(), 1);
 }
