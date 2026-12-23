@@ -294,10 +294,17 @@ pub const Crate = struct {
     /// Whether the impls of `other` count here: it is this crate, one that it uses, or a library.
     pub fn sees(c: *const Crate, other: ids.Crate) bool {
         if (c.loads(other)) return true;
-        if (c.options.edition == .blaze2027) for (c.options.deps) |dep| {
-            if (dep.crate.options.id == other and !dep.crate.procedural) return true;
-        };
         for (c.options.libraries) |lib| if (lib.options.id == other) return true;
+        return false;
+    }
+
+    /// Only probing a trait outside the loaded crates can draw in an
+    /// unmentioned dependency. Ordinary goals keep their original viewer.
+    pub fn seesForTrait(c: *const Crate, other: ids.Crate) bool {
+        if (c.sees(other)) return true;
+        for (c.options.deps) |dep| {
+            if (!dep.crate.procedural and dep.crate.loads(other)) return true;
+        }
         return false;
     }
 
