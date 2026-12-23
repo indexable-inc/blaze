@@ -272,7 +272,7 @@ run on main afterwards ([CI](harness.md#ci)), so run those of what you changed y
 
 ## The build that ships
 
-A release holds the native compiler and a pinned build of the older one: [release.md](release.md).
+[Releases](release.md) ship only the native compiler and its helpers.
 
 ## LLVM
 

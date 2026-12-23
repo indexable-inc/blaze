@@ -5,7 +5,7 @@
 #   curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.20261222.0
 #
 #   --version V    this release and not the latest (or BLAZE_VERSION)
-#   --minimal      only the programs: no PATH line, completions or manual (or BLAZE_MINIMAL=1)
+#   --minimal      leave PATH alone (or BLAZE_MINIMAL=1)
 #
 # It needs curl and tar, asks nothing, and replaces an older blaze. The archive is unpacked while
 # it downloads, a stalled download resumes where it stopped, and nothing is installed until the
@@ -69,7 +69,7 @@ main() {
     download
     install_files
     say "Installed blaze $version in $bin"
-    [ -n "$minimal" ] || finish
+    [ -n "$minimal" ] || add_to_path
     next_steps
 }
 
@@ -147,34 +147,37 @@ install_files() {
     [ -x "$from/blaze" ] || fail "$asset has no blaze in it."
     # The program's file carries its version, so Activity Monitor, ps and crash reports show it.
     # A running blaze keeps its old file open until it exits.
-    mv -f "$from/blaze" "$bin/blaze-$version"
+    # Early releases already used the versioned name inside the archive.
+    program=$from/blaze
+    if [ -L "$program" ]; then
+        program=$from/blaze-$version
+        [ -x "$program" ] && [ ! -L "$program" ] || fail "$asset has no versioned program."
+    fi
+    mv -f "$program" "$bin/blaze-$version"
     ln -s "blaze-$version" "$tmp/link"
     mv -f "$tmp/link" "$bin/blaze"
     for old in "$bin"/blaze-[0-9]*; do
         [ "$old" = "$bin/blaze-$version" ] || rm -f "$old"
     done
-    # Compiler inputs, named by their contents, so one that is there already is the same.
-    if [ -d "$from/toolchain" ]; then
-        mkdir -p "$home/toolchain"
-        for file in "$from/toolchain"/*; do
-            [ -e "$home/toolchain/${file##*/}" ] || mv "$file" "$home/toolchain/"
-        done
-    fi
-    for file in "$from"/*; do
-        [ ! -f "$file" ] || mv -f "$file" "$bin/"
+    # A pinned historical release can also have folders of content-addressed data.
+    for entry in "$from"/*; do
+        if [ -f "$entry" ]; then
+            mv -f "$entry" "$bin/"
+        elif [ "$entry" = "$from/toolchain" ] && [ -d "$entry" ]; then
+            into=$home/toolchain
+            mkdir -p "$into"
+            for file in "$entry"/*; do
+                [ -e "$into/${file##*/}" ] || mv "$file" "$into/"
+            done
+        fi
     done
     "$bin/blaze" --version > "$tmp/version" 2>"$tmp/error" ||
         fail "blaze is installed, but does not run on this machine." "$(cat "$tmp/error")"
 }
 
-finish() {
-    "$bin/blaze" completions --install >/dev/null 2>&1 || say "note: shell completions were not installed"
-    "$bin/blaze" man --install >/dev/null 2>&1 || say "note: manual pages were not installed"
-    case ":${PATH:-}:" in *":$bin:"*) ;; *) add_to_path ;; esac
-}
-
 # One line in the login shell's own startup file, added once.
 add_to_path() {
+    case ":${PATH:-}:" in *":$bin:"*) return 0 ;; esac
     shown=$bin
     case "$bin" in "$HOME"/*) shown="\$HOME/${bin#"$HOME"/}" ;; esac
     case "$bin" in *[!a-zA-Z0-9_./+@-]*) return 0 ;; esac

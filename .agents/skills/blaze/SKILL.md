@@ -5,7 +5,7 @@ description: Start any Blaze task here. Select a toolchain, focus checks, isolat
 
 # Start here
 
-Find which compiler serves the failing command before you port a fix: the native one in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)) or the older one in Rust ([commands it still serves](../../../compiler/src/cli/older.zig)).
+Releases use the native compiler in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)). Check [remaining Rust dependencies](../../../docs/plan/design/one-compiler.md) before changing the older compiler or its library.
 A fact is missing? Run `blaze know --check` and repair its [condition](../../know.md). A search hides facts whose check fails.
 
 - [compiler](../compiler/SKILL.md) — semantics, cache, ladder scores, profiling, hangs, hot code
@@ -14,6 +14,8 @@ A fact is missing? Run `blaze know --check` and repair its [condition](../../kno
 - [writing](../writing/SKILL.md) — docs, scripts, instructions, diagnostics, reports
 - [blazepkgs](../blazepkgs/SKILL.md) — pinned tools, `blaze run NAME`
 - [harness](../harness/SKILL.md) — systems, views, captures
+
+Preview individually checked fixes with `blaze eval 'project.check().fix()'` or [select one choice and grant writes](../../../docs/repl.md#preview-and-write-fixes).
 
 ## Focus a run
 

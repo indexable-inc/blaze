@@ -20,6 +20,25 @@ Eval needs a compiler rebuilt with the new embedded crates. The prebuilt
 binary reported ``error: cannot find `channel` here`` at cell:1:1. The new
 packaging and grants remain unverified.
 
+## Type discovery
+
+A send fixes the owned row type. Both `send("a")` and `send(&text)` for a
+String use the existing String encoding. A read can get its type from the
+result annotation. For a cell with neither clue, `channel_shape` reads frame
+zero without creating a channel. `row_type` parses that shape into a type
+and the struct declarations it uses, up to 64 levels deep. Cell insertion
+remains separate.
+
+Older tuple shapes retain their trailing comma. A record such as
+`Build{target:String,failed:bool}` keeps its ordered fields. `Option<T>`
+uses a bool followed by the value when present. `Vec<T>` uses a u64 length
+and consecutive values. An element that encodes no bytes gets one zero byte
+so the payload bounds the number of elements.
+
+`channels()` lists schema files in name order and probes the last row for
+each. Writers can advance between probes, so counts need not describe the
+same instant.
+
 ## Publication
 
 [Frames](../../../crates/blaze-channel/src/frame.rs) contain a little-endian

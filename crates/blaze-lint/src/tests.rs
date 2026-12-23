@@ -2196,7 +2196,7 @@ fn allowed_statics_by_crate_and_name() {
     // blaze-cli's alone, D173).
     assert_eq!(found(&only, "#[global_allocator]\nstatic HEAP: Counted<AtomicU64> = Counted::new();", FILE).len(), 1);
     // A path outside `crates/`, or a crate whose name only starts like a row's, has no rows.
-    assert_eq!(statics_of_path("scripts/src/x.rs"), 0);
+    assert_eq!(statics_of_path("utilities/src/x.rs"), 0);
     assert_eq!(statics_of_path("crates/blaze-core-x/src/lib.rs"), 0);
     // The rows are in the key: a file of a crate with rows is not one without.
     assert_ne!(core.key(), FILE.key());
@@ -5778,8 +5778,6 @@ fn first_wave_crate_sources_pass_the_blaze_edition_gates() {
         ("blaze-formal/src/stutter.rs", include_str!("../../blaze-formal/src/stutter.rs")),
         ("blaze-formal/src/tests.rs", include_str!("../../blaze-formal/src/tests.rs")),
         ("blaze-formal/src/tv.rs", include_str!("../../blaze-formal/src/tv.rs")),
-        ("blaze-mcp/src/lib.rs", include_str!("../../blaze-mcp/src/lib.rs")),
-        ("blaze-mcp/src/tests.rs", include_str!("../../blaze-mcp/src/tests.rs")),
         ("blaze-pins/src/lib.rs", include_str!("../../blaze-pins/src/lib.rs")),
         ("blaze-sfi-verify/src/constants_gen.rs", include_str!("../../blaze-sfi-verify/src/constants_gen.rs")),
         ("blaze-sfi-verify/src/lib.rs", include_str!("../../blaze-sfi-verify/src/lib.rs")),
