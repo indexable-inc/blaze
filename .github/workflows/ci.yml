@@ -4,6 +4,7 @@ name: ci
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
   workflow_dispatch:
@@ -33,6 +34,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           PULL: ${{ github.event.pull_request.number }}
           COUNT: ${{ github.event.pull_request.changed_files }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           SYSTEMS: >-
             [{"system":"macos-arm64","runner":"macos-15"},
              {"system":"linux-arm64","runner":"ubuntu-24.04-arm"},
@@ -61,16 +63,26 @@ jobs:
                   if length >= 300 or any(.[]; type != "string" or length == 0 or test("[[:cntrl:]]")) then "all"
                   elif all(.[]; text) then "text"
                   elif any(.[]; (text | not) and platform) then "all"
-                  else "linux" end;
+                  else "selected" end;
                 if any(.[]; type != "array") then "all"
                 else add |
                   if incomplete then "all"
                   else [.[] | .filename, (.previous_filename // empty)] | classify end
                 end') || scope=all
           fi
-          matrix=$(jq -ce --arg scope "$scope" '
-            {include: map(select($scope != "linux" or .system == "linux-x86_64"))}
+          # Labels can only add systems. Explicit requests override the text exemption.
+          matrix=$(jq -ce --arg scope "$scope" --argjson labels "$LABELS" '
+            ($labels // [] | map(ascii_downcase)) as $tags |
+            def tagged($name): $tags | index("ci:" + $name) != null;
+            {include: map(select($scope == "all" or tagged("all") or
+              .system == "linux-x86_64" or
+              (.system == "windows-x86_64" and tagged("windows")) or
+              (.system == "macos-arm64" and tagged("macos")) or
+              (.system == "linux-arm64" and tagged("linux-arm64"))))}
             | select(.include | length > 0)' <<< "$SYSTEMS")
+          if [[ $scope == text ]] && jq -e '.include | length > 1' <<< "$matrix" >/dev/null; then
+            scope=selected
+          fi
           printf "scope=%s\nmatrix=%s\n" "$scope" "$matrix" | tee -a "$GITHUB_OUTPUT"
 
   test:
@@ -110,6 +122,6 @@ jobs:
           TEST: ${{ needs.test.result }}
         run: |
           case "$WHAT:$SCOPE:$TEST" in
-            success:text:skipped|success:linux:success|success:all:success) exit 0 ;;
+            success:text:skipped|success:selected:success|success:all:success) exit 0 ;;
             *) echo "Unexpected CI results: $WHAT:$SCOPE:$TEST"; exit 1 ;;
           esac
