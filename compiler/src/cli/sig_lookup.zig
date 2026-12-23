@@ -12,6 +12,7 @@ const Set = std.AutoArrayHashMapUnmanaged(Def, void);
 pub fn find(a: A, q: *Worker, roots: []const *const Crate, path: S, err_out: *std.Io.Writer) ![]const Def {
     var found: Set = .empty;
     for (roots) |c| {
+        q.current = c.options.id;
         const search: Search = .{ .a = a, .q = q, .c = c };
         if (std.mem.startsWith(u8, path, "<")) {
             const split = std.mem.find(u8, path, " as ") orelse break;
@@ -23,7 +24,7 @@ pub fn find(a: A, q: *Worker, roots: []const *const Crate, path: S, err_out: *st
         } else {
             for (try search.resolve(path)) |d| {
                 const k = q.kind(d);
-                if (k == .fn_ or k == .assoc_fn or nominal(q, d)) try found.put(a, d, {});
+                if (k == .fn_ or k == .assoc_fn or k == .type_alias or nominal(q, d)) try found.put(a, d, {});
             }
         }
     }
@@ -52,7 +53,7 @@ const Search = struct {
         for (s.c.rows.items(.name), 0..) |sym, i| {
             if (sym == name) try current.put(s.a, try Def.init(s.c.options.id, @intCast(i)), {});
         }
-        if (std.mem.eql(u8, first, s.c.options.name)) try current.put(s.a, root, {});
+        if (std.mem.eql(u8, first, "crate") or std.mem.eql(u8, first, s.c.options.name)) try current.put(s.a, root, {});
         for (s.c.options.libraries) |lib| {
             if (std.mem.eql(u8, first, lib.options.name)) try current.put(s.a, lib.rootModule() orelse continue, {});
         }

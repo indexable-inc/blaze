@@ -26,20 +26,22 @@ pub fn effects(a: A, q: *Worker, d: Def) !S {
     try local.init(backing);
     defer local.deinit();
     var cache: types.solve.Cache = .{};
+    var extra: effect.Row = 0;
     var ask: world.Effects = .{
         .a = arena.allocator(),
         .q = q,
         .ts = .{ .global = q.types.global, .local = &local },
         .cache = &cache,
         .keep = null,
+        .signature = &extra,
     };
     const root = try ask.node(try q.typeOf(d), try ask.given(d));
     const found = (try ask.finish(backing))[root];
-    return reach(a, found);
+    return reach(a, found, extra);
 }
 
-fn reach(a: A, found: world.Rows) !S {
-    var bits: effect.Row = 0;
+fn reach(a: A, found: world.Rows, extra: effect.Row) !S {
+    var bits = extra;
     for (std.enums.values(symbols.Effect)) |e| {
         if (found.yes & world.bit(e) == 0) continue;
         bits |= effect.bit(switch (e) {
@@ -91,7 +93,7 @@ test "rust.sig prints unique effects and distinguishes an unknown call from an e
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try t.expectEqualStrings("{}", try reach(a, .{}));
-    try t.expectEqualStrings("{?}", try reach(a, .{ .perhaps = world.all }));
-    try t.expectEqualStrings("{alloc, io}", try reach(a, .{ .yes = world.bit(.network) | world.bit(.allocates) | world.bit(.files) }));
+    try t.expectEqualStrings("{}", try reach(a, .{}, 0));
+    try t.expectEqualStrings("{?}", try reach(a, .{ .perhaps = world.all }, 0));
+    try t.expectEqualStrings("{alloc, io}", try reach(a, .{ .yes = world.bit(.network) | world.bit(.allocates) | world.bit(.files) }, 0));
 }
