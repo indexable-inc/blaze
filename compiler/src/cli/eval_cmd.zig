@@ -17,6 +17,7 @@ fn parse(a: A, args: []const S) !?Options {
     const expr = args[args.len - 1];
     if (std.mem.startsWith(u8, expr, "--")) return null;
     var cell = try parseFlags(a, args[0 .. args.len - 1]) orelse return null;
+    if (cell.flags.session == null and cell.flags.seconds != null) return null;
     cell.expr = expr;
     return cell;
 }
@@ -69,6 +70,9 @@ test "eval accepts grants and session flags followed by one expression" {
     try t.expectEqualStrings("agent", named.flags.session.?);
     try t.expect(named.options.net);
     try t.expect(try parse(a, &.{ "--session", "a", "--session", "b", "1" }) == null);
+    try t.expect(try parse(a, &.{ "--limit", "1", "1" }) == null);
+    try t.expect(try parse(a, &.{ "--session", "a", "--limit", "0", "1" }) == null);
+    try t.expectEqual(@as(u32, 2), (try parse(a, &.{ "--session", "a", "--limit", "2", "1" })).?.flags.seconds.?);
     const plain = (try parse(a, &.{"-1"})).?;
     try t.expectEqualStrings("-1", plain.expr);
     try t.expect(plain.options.restricted and !plain.options.net and plain.options.write.len == 0);

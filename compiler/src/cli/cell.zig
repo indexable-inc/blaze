@@ -573,3 +573,20 @@ test "cell checks stop at four rounds or sixteen trials even if more edits appea
         try t.expectEqual(0, result.did.len);
     }
 }
+
+test "replay announces itself once across processes and still answers behavior requests" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var runtime: Runtime = .{ .replay = true };
+    var request: Cell = .{ .runtime = &runtime, .snapshot = "", .text = "behavior", .options = .{ .build = .{} } };
+    const first = try evaluate(a, t.io, request);
+    try t.expectEqual(0, first.status);
+    try t.expectEqual(1, std.mem.countScalar(u8, first.diagnostics_text, '\n'));
+    request.snapshot = first.snapshot;
+    var second: Runtime = .{};
+    request.runtime = &second;
+    const again = try evaluate(a, t.io, request);
+    try t.expectEqualStrings("", again.diagnostics_text);
+    try t.expectEqualStrings(first.output, again.output);
+}
