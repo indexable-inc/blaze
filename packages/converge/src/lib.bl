@@ -52,7 +52,38 @@ impl<T: Merge> Claim<T> {
 /// Ask before running, once per written type. Plain values have no Merge
 /// implementation. Always check the resulting state against the claims too.
 pub fn may_land_without_contact<T: Merge>(claims: &[Claim<T>]) -> bool {
-    claims.iter().all(|claim| matches!(claim, Claim::Includes(_)))
+    first_unsupported(claims).is_none()
+}
+
+fn first_unsupported<T>(claims: &[Claim<T>]) -> Option<usize> {
+    claims.iter().position(|claim| matches!(claim, Claim::Check(_)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfflineError {
+    NeedsContact(usize),
+    BrokenClaim(usize),
+    Allocation(own::AllocFailure),
+}
+
+/// The function can only submit a join, never a replacement or mail.
+/// The claim slice must cover the whole state being replicated. Check
+/// eligibility before evaluating even the first instruction of the body.
+pub fn offline<T: Merge, I>(
+    state: &mut T, claims: &[Claim<T>], body: pure fn(&T, I) -> T, input: I,
+) -> Result<(), OfflineError> {
+    if let Some(i) = first_unsupported(claims) {
+        return Err(OfflineError::NeedsContact(i));
+    }
+    let delta = body(state, input);
+    let next = state.joined(&delta).map_err(OfflineError::Allocation)?;
+    for (i, claim) in claims.iter().enumerate() {
+        if !claim.holds(&next).map_err(OfflineError::Allocation)? {
+            return Err(OfflineError::BrokenClaim(i));
+        }
+    }
+    *state = next;
+    Ok(())
 }
 
 /// Lamport time, then writer id. Advance past every observed tick before
@@ -251,6 +282,36 @@ mod tests {
     const FIRST: crate::Stamp = crate::Stamp { tick: 1, replica: 1 };
     const SECOND: crate::Stamp = crate::Stamp { tick: 2, replica: 1 };
     const OTHER: crate::Stamp = crate::Stamp { tick: 2, replica: 2 };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Flags(u8);
+
+    impl crate::Merge for Flags {
+        fn joined(&self, other: &Self) -> Result<Self, own::AllocFailure> {
+            Ok(Self(self.0 | other.0))
+        }
+    }
+
+    pure fn mark(_: &Flags, bit: u8) -> Flags { Flags(bit) }
+
+    #[test]
+    fn disconnected_claims_on_a_user_type() {
+        let mut state = Flags(1);
+        let claims = [crate::Claim::Includes(Flags(1))];
+        assert_eq!(crate::offline(&mut state, &claims, mark, 2), Ok(()));
+        assert_eq!(state, Flags(3));
+        let exclusive = [crate::Claim::Check(|f: &Flags| f.0.count_ones() <= 2)];
+        assert_eq!(crate::offline(&mut state, &exclusive, mark, 4),
+            Err(crate::OfflineError::NeedsContact(0)));
+        assert_eq!(state, Flags(3));
+        for a in 0..8 {
+            for b in 0..8 {
+                for c in 0..8 {
+                    assert_eq!(crate::laws(&Flags(a), &Flags(b), &Flags(c)), Ok(()));
+                }
+            }
+        }
+    }
 
     #[test]
     fn clocks_that_are_wrong() {
