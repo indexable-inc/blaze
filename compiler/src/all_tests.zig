@@ -105,7 +105,9 @@ comptime {
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/remap.zig");
     _ = @import("ir/opt/rules.zig");
+    _ = @import("ir/opt/scalar.zig");
     _ = @import("ir/opt/scev.zig");
+    _ = @import("ir/opt/specialize.zig");
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
