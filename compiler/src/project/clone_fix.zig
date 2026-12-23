@@ -1,0 +1,107 @@
+//! Cell-only. File fixes never copy a value. Flow has already proved Clone
+//! and measured the inline value before its type arena went away.
+const std = @import("std");
+const check = @import("../rust/check.zig");
+const syntax = @import("../rust/syntax/tree.zig");
+const tt = @import("../rust/names/tt.zig");
+const A = std.mem.Allocator;
+const S = []const u8;
+
+pub fn propose(a: A, f: check.Fault, bytes: S) ![]const check.Fix {
+    const copy = f.copy orelse return &.{};
+    const at = f.at orelse return &.{};
+    const place = copy.origin.place;
+    if (at.place.buffer != place.buffer or place.node == .none) return &.{};
+    const view = at.crate.view(place.buffer);
+    if (view.tokens.origin != .file) return &.{};
+    const spot = try at.crate.find(place, @backingInt(copy.origin.token)) orelse return &.{};
+    return edit(a, at.crate.ast(place.buffer), view, place.node, spot.file, bytes, copy.size);
+}
+
+fn unmarked(tree: *const syntax.Tree, node: syntax.Index) syntax.Index {
+    if (node != .none and tree.tag(node) == .expr_mode) return tree.as(.expr_mode, node).value;
+    return node;
+}
+
+fn edit(a: A, tree: *const syntax.Tree, view: tt.View, node: syntax.Index, file: S, bytes: S, size: u64) ![]const check.Fix {
+    var value = unmarked(tree, node);
+    var changes = false;
+    // Binding initialization can be attributed to either side of the let.
+    for (1..tree.len()) |i| {
+        const parent: syntax.Index = @fromBackingInt(@as(u32, @intCast(i)));
+        if (tree.tag(parent) == .stmt_let) {
+            const binding = tree.as(.stmt_let, parent);
+            if (binding.init == .none or tree.tag(binding.pat) != .pat_bind) continue;
+            const init = unmarked(tree, binding.init);
+            if (binding.pat != node and init != value) continue;
+            value = init;
+            changes = tree.as(.pat_bind, binding.pat).flags.is_mut;
+            break;
+        }
+        if (tree.tag(parent) == .expr_assign and tree.as(.expr_assign, parent).rhs == value) changes = true;
+        if (tree.tag(parent) == .expr_mode) {
+            const mode = tree.as(.expr_mode, parent);
+            if (mode.mode == .change and mode.value == value) changes = true;
+        }
+    }
+    if (tree.tag(value) == .expr_closure) {
+        const closure = tree.as(.expr_closure, value);
+        if (!closure.flags.row) return &.{};
+        value = closure.body;
+    }
+    const tag = tree.tag(value);
+    const deref = tag == .expr_unary and tree.as(.expr_unary, value).op == .deref;
+    if (!deref and tag != .expr_path and tag != .expr_field and tag != .expr_paren and tag != .expr_index) return &.{};
+    const starts = view.tokens.starts orelse return &.{};
+    const first = @backingInt(tree.token(value));
+    if (tag == .expr_path) {
+        const path = tree.as(.path, tree.as(.expr_path, value).path);
+        if (path.global != .no or path.qself != .none or path.segments.len != 1) return &.{};
+    }
+    // Parsing a receiver on its own would swallow a following method.
+    // Fields have an explicit last token even in a row closure like .name.
+    const last = if (tag == .expr_field) @backingInt(tree.as(.expr_field, value).name) else if (tag == .expr_path) first else blk: {
+        var parsed = try @import("../rust/syntax/parse.zig").parse(a, &view.tokens, .expr, first);
+        defer parsed.tree.deinit(a);
+        if (parsed.node == .none or parsed.tree.tag(parsed.node) != tag or parsed.remainder != null or parsed.end <= first) return &.{};
+        break :blk parsed.end - 1;
+    };
+    const start: usize = starts.at(first);
+    const end = @as(usize, starts.at(last)) + view.word(last).len + @as(usize, if (view.tokens.tags[last] == .raw_ident) 2 else 0);
+    if (start >= end or end > bytes.len) return &.{};
+    const before = bytes[start..end];
+    const text = if (deref) try std.fmt.allocPrint(a, "({s}).clone()", .{before}) else try std.fmt.allocPrint(a, "{s}.clone()", .{before});
+    const edits = try a.alloc(check.Edit, 1);
+    edits[0] = .{ .file = file, .start = start, .end = end, .text = text };
+    const fixes = try a.alloc(check.Fix, 1);
+    fixes[0] = .{
+        .name = try std.fmt.allocPrint(a, "clone {s} ({d} bytes inline){s}", .{ before, size, if (changes) ", changes affect only the copy" else "" }),
+        .kind = if (changes) .choice else .sure,
+        .edits = edits,
+    };
+    return fixes;
+}
+
+test "cell clone edits a binding initializer or a row key and asks before changes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const bytes = "{ let mut y = move x; y.push(1); rows.sort(.name) }";
+    const view = try tt.lex(a, symbols, bytes, .blaze2027);
+    const parsed = try @import("../rust/syntax/parse.zig").parse(a, &view.tokens, .block, 0);
+    const tree = &parsed.tree;
+    const stmts = tree.list(tree.as(.block, parsed.node).stmts);
+    const binding = tree.as(.stmt_let, stmts[0]);
+    const changed = (try edit(a, tree, view, binding.pat, "cell.rs", bytes, 24))[0];
+    try t.expect(changed.kind == .choice);
+    try t.expectEqualStrings("x.clone()", changed.edits[0].text);
+    try t.expect(std.mem.indexOf(u8, changed.name, "24 bytes") != null);
+    const call = tree.as(.expr_method, tree.as(.stmt_expr, stmts[2]).value);
+    const key = (try edit(a, tree, view, tree.list(call.args)[0], "cell.rs", bytes, 24))[0];
+    try t.expect(key.kind == .sure);
+    try t.expectEqualStrings(".name.clone()", key.edits[0].text);
+}
