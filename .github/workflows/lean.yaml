@@ -23,7 +23,6 @@ jobs:
   lean:
     name: lean proofs
     runs-on: ubuntu-26.04-arm
-    timeout-minutes: 45
     permissions:
       contents: read
     steps:

@@ -35,7 +35,7 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 ## Work
 
 - One fix per branch. Name steps by result, split or ask after one hour. Before editing check `dev claim`, pick FREE via `dev claim --plan OUT/plan`, then `dev claim CAUSE`.
-- Built-in subagents only, default model. No agent CLI. One worker per `/tmp/blaze-slot-1`…`8`, independent caches. Workers own files, read failures, fix causes, run `zig build check` and one filtered test, commit. Never amend/rebase, score everything, run gate or full suite.
+- Delegate independent work to built-in subagents by default. Review each diff. Default model. No agent CLI. One worker per `/tmp/blaze-slot-1`…`8`, independent caches. Workers own files, read failures, fix causes, run `zig build check` and one filtered test, commit. Never amend/rebase, score everything, run gate or full suite.
 - One coordinator merges at least hourly with `dev join BRANCH...` (tests each, rejects failures). Before push `dev join-check LEDGER`. Build and score once per round via `dev round OUT`, return OUT to workers. Library + top 300 (`ALL=1` for 5000), then failures + 10% sample. `FULL=1` before landing. Exit 1 on lost function or newly accepted invalid program.
 - `dev land "Title" body.md` merges main in, runs `dev gate` once (`zig build gate` plus Rosetta tests), pushes branch, opens PR, admin squashes. Never push main.
 
@@ -44,6 +44,11 @@ All internal Markdown, memory, code, comments, tests and tools serve LLM maintai
 - `zig build ladder -- DIR --rung=R` groups failures. After edits `dev fast ladder --score --rung=flow` compares 300 (any stage except code). For code shard `--score --ranks=301-1000 --rung=code`.
 - `blaze-ladder --score [--since=OLD] [--limit=300]` records crashes and limits (300 G instructions, 4 GB). Interrupted ledger → `LEDGER.part/journal`. Inspect with `--rows LEDGER TEXT`, `--compare OLD NEW`, `--plan LEDGER` or `--slow LEDGER`.
 - Changed check → `blaze-ladder ~/.blaze/ui/*/tests/ui/DIR --rung=reject`. Compare confined tests against rustc with `blaze-ladder --rung=tests [--only=heck,strsim|--ranks=A-B] [--since=LEDGER]`. Compare check/build with score via `LEDGER=F dev commands OUT [A-B]` cold, warm and after edit.
+
+## Determinism (mandatory)
+
+- Same inputs and seed → same observable behavior and verdict regardless of clock, load, worker count or completion order. Preserve contractually significant order. Inject clocks and randomness.
+- Bound work by input size or explicit fuel per logical step. Test exhaustion. Never use elapsed time, sleeps or race winners for correctness. Cancellation → incomplete, never rejection or a cached answer. Measure speed separately.
 
 ## Code
 
