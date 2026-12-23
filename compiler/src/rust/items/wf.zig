@@ -482,6 +482,10 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 .yes => return,
                 .no => {
                     const failed: Term = answer.failed orelse .err;
+                    if (failed != Term.err and c.ts.tag(failed) == .is_projection) {
+                        if (c.value) return c.body.fault(c.body.b.value, .projection_mismatch, failed, .err);
+                        return c.body.report(c.body.b.ty_nodes[c.node], .projection_mismatch, failed, .err);
+                    }
                     if (c.value) return c.body.fault(c.body.b.value, .unsatisfied_bound, goal, failed);
                     return c.body.report(c.body.b.ty_nodes[c.node], .unsatisfied_bound, goal, failed);
                 },
@@ -490,7 +494,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             };
             const text = switch (answer.status) {
                 .yes => return,
-                .no => switch (c.ts.tag(goal)) {
+                .no => switch (c.ts.tag(answer.failed orelse goal)) {
                     .is_projection => "E0271",
                     else => "E0277",
                 },

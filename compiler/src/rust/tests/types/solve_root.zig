@@ -6,7 +6,7 @@ test "rust.types.solve trait aliases require every bound and associated equality
     const defs = " #[lang=\"sized\"] trait S {} trait A {type X;} trait B {} trait Both=A<X=u8>+B; fn need<T:Both>(_:T){} struct V; impl A for V{type X=u8;}";
     try t.expect(try check("fn f(){need(V)}" ++ defs ++ " impl B for V{}") == null);
     try t.expect(try check("fn f(){need(V)}" ++ defs) == .unsatisfied_bound);
-    try t.expect(try check("fn f(){need(W)}" ++ defs ++ " struct W; impl B for W{} impl A for W{type X=u16;}") == .unsatisfied_bound);
+    try t.expect(try check("fn f(){need(W)}" ++ defs ++ " struct W; impl B for W{} impl A for W{type X=u16;}") == .projection_mismatch);
 }
 
 test "rust.types.solve a type around an associated type without a value decides" {
@@ -133,7 +133,7 @@ test "rust.types.solve settle what only a where clause, a closure or a computed 
         .{ "rev(1u8)", null },
         .{ "find(|c| eat(c))", null },
         .{ "find(|c|{let x:u8=c; true})", null },
-        .{ "find(|c|{1u8})", .unsatisfied_bound },
+        .{ "find(|c|{1u8})", .projection_mismatch },
         .{ "let x:[u8;3]=D::d();", null },
         .{ "let x:[u8;4]=D::d();", .unsatisfied_bound },
         .{ "let x=Two{a:1,..D::d()};", null },

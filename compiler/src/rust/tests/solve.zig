@@ -1032,7 +1032,7 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         .{ "fn f(p:fn(&u16)->u8)->fn(&'static u8)->u8{p}", .mismatched_types },
         .{ "fn f(){takes(&U)}", .unsatisfied_bound },
         .{ "fn f<'x>(v:&V<'x>){takes(v)}", .unsatisfied_bound },
-        .{ "fn f()->u16{call::<u16>(&get)}", .unsatisfied_bound },
+        .{ "fn f()->u16{call::<u16>(&get)}", .projection_mismatch },
         .{ "fn f<F:Fn(&u16)->u8>(g:F)->Own<dyn Fn(&u8)->u8>{own(g)}", .unsatisfied_bound },
         .{ "fn f(){takes(&1u8)}", .unsatisfied_bound },
     };

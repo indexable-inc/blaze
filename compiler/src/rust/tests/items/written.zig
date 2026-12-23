@@ -222,7 +222,11 @@ test "rust.items an object is its trait where what it lists meets the bounds of 
         .{ "fn f<B>(){s::<dyn Super<Y=B>>()}", .unsatisfied_bound },
         .{ "fn f<B>()where dyn Super<Y=B>:Super{s::<dyn Super<Y=B>>()}", null },
         .{ "fn f(){o::<dyn O<U=u8,V=u8>>();l::<dyn L<W=str>>()}", null },
-        .{ "fn f(){o::<dyn O<U=u8,V=N>>()}", .unsatisfied_bound },
+        .{ "fn f(){o::<dyn O<U=u8,V=N>>()}", .projection_mismatch },
+        .{ "fn f<B>(){e::<dyn E<P=B,R=B>>()} trait D{type P;type R;} trait E:D<P=<Self as D>::R>{} fn e<A:E+?Sized>(){}", null },
+        .{ "fn f<B,C>(){e::<dyn E<P=B,R=C>>()} trait D{type P;type R;} trait E:D<P=<Self as D>::R>{} fn e<A:E+?Sized>(){}", .projection_mismatch },
+        .{ "fn f(){e::<dyn H<P=u8,R=u16>>()} trait D{type P;type R;} trait E:D<P=<Self as D>::R>{} trait H:E{} fn e<A:H+?Sized>(){}", .projection_mismatch },
+        .{ "fn f(){e::<dyn E<P=u8,R=u16>>()} trait D{type P;type R;} trait E:D<P=<Self as D>::R>{} fn e<A:D+?Sized>(){}", null },
     }) |case| try t.expectEqual(@as(?@import("../../body/typed.zig").Code, case[1]), try source.checkIn(.rust2024, case[0] ++ defs));
 }
 
