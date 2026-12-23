@@ -566,6 +566,17 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             c.waits.live -= 1;
         },
         .no => {
+            if (comptime @hasField(@TypeOf(c.q.*), "db")) if (c.ts.tag(g.pred) == .each_field) {
+                const members = @import("../../types/members.zig");
+                const snap = c.table.snapshot();
+                defer c.table.rollback(snap);
+                var failure: ?members.Failure = null;
+                _ = try members.checkFields(s, g.pred, &failure);
+                if (failure) |f| {
+                    c.table.loops.culprit = null;
+                    return c.add(.{ .origin = c.b.expr_origins[@backingInt(g.at)], .code = .unsatisfied_bound, .member = true, .name = f.name, .a = try c.table.resolve(f.goal), .b = try c.table.resolve(f.ty) });
+                }
+            };
             const failed = if (result.failed != null and result.failed.? != g.pred) result.failed.? else T.err;
             if (c.ts.tag(g.pred) != .is_projection) {
                 // An impl asks for another value than the one there is.

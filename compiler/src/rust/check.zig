@@ -75,6 +75,7 @@ pub const Fault = struct {
     /// The types that `typed` is about, the temporary to name, or why a script has no output.
     left: S = "",
     right: S = "",
+    field: S = "",
     through: S = "",
     look_param: bool = false,
     /// The program is wrong, whatever blaze does not support yet.
@@ -309,6 +310,7 @@ const Lane = struct {
                     },
                     .left = f.left,
                     .right = if (f.code == .ambiguous_method and f.name != .empty and !f.member) l.q.text(f.name) else f.right,
+                    .field = if (f.member) l.q.text(f.name) else "",
                     .wrapper = f.wrapper,
                 });
             },

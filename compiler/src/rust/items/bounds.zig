@@ -171,6 +171,36 @@ const Set = struct {
         }
     }
 
+    fn fieldBounds(s: *Set, q: anytype, d: Def, b: @FieldType(tree.Node, "where_bound"), field: ?tree.Index) Error!void {
+        if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) return q.gap(d, "field bound outside a function");
+        const t = &q.source(d).tree;
+        var cx: Context = .{ .named = true };
+        const container = if (field) |path| blk: {
+            const tr = try paths.traitRef(q, d, &cx, path, .unit);
+            if (q.lang(.blaze_field) != tr.def) return q.gap(d, "non-lifetime binder");
+            const args = q.types.items(tr.args);
+            if (args.len != 2 or args[1].sort != .ty) return q.gap(d, "non-lifetime binder");
+            break :blk args[1].term();
+        } else try lower.lower(q, d, &cx, b.ty);
+        var one: Set = .{};
+        defer one.sizedness.deinit(q.a);
+        defer one.preds.deinit(q.a);
+        for (t.list(b.bounds)) |node| {
+            if (t.tag(node) != .bound_trait) return q.gap(d, "non-trait field bound");
+            const tr = t.as(.bound_trait, node);
+            if (tr.binder.len != 0 or @as(u32, @bitCast(tr.flags)) != 0) return q.gap(d, "qualified field bound");
+            // A default like Rhs = Self must never pick the container as Self.
+            one.preds.clearRetainingCapacity();
+            try one.traitBound(q, d, cx, .err, tr);
+            if (one.preds.items.len != 1) return q.gap(d, "associated binding in field bound");
+            const pred = q.types.get(one.preds.items[0]).is_trait;
+            const tail = q.types.items(pred.args)[1..];
+            for (tail) |arg| if (q.types.flags(arg.term()).has_err) return q.gap(d, "field bound with a default that uses Self");
+            const args = try @import("../types/solve/root.zig").concat(q.types, &.{.of(.ty, container)}, tail);
+            try s.add(q, .{ .each_field = .{ .trait = pred.trait, .args = args } });
+        }
+    }
+
     /// The clauses to read. What they bound is judged as written, since lowering it can ask for the very bounds
     /// being gathered.
     const Clauses = union(enum) { all, of_self, of_item: struct { def: Def, ty: Term } };
@@ -192,6 +222,11 @@ const Set = struct {
         if (g == .none) return;
         for (t.list(t.as(.generics, g).where_)) |n| switch (t.get(n)) {
             .where_bound => |b| {
+                const field = t.fieldBinder(b);
+                if (b.each == .yes or field != null) {
+                    if (which == .all) try s.fieldBounds(q, d, b, field);
+                    continue;
+                }
                 switch (which) {
                     .all => {},
                     .of_self => if (!try namesSelf(q, d, b.ty)) continue,

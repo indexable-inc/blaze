@@ -12,7 +12,7 @@ cannot. Each is a feature of its own here, open to every library.
 | What the macro does | Feature | State |
 |---|---|---|
 | reads a text with holes at compile time | `f"{name} has {n + 1:>4}"` | works, but always makes a `String` |
-| takes any number of values of any type | the holes of such a text | same |
+| takes any number of values of any type | a list or tuple, and `where each T: Bound` | known tuples work, generic bounds await a compiler run |
 | sees the code of its argument | [code as an argument](quoted-code.md) | works for closures |
 | makes a value of the type that is wanted | [typed literals](look-change-keep.md) | constant types only, not `String` or `Vec` |
 | writes impls and tables | [reflection and comptime](comptime.md) | works |
@@ -49,6 +49,32 @@ means. Tables of flags are packed bits, impls for each integer type are one gene
 A parameter marked `code` gets the argument as a closure with [its code](quoted-code.md): `fn assert(code check: fn() -> bool)`. A call looks like
 any other call, so it has to behave like one: the function must run the code exactly once on each path, before anything else that has an effect. The compiler checks that.
 Whoever wants to run it later or not at all takes a closure, and the caller writes `|| ..`.
+
+## Any number of values
+
+There is no form for "any number of arguments". Such values are one argument, and the language has both kinds already:
+
+| Values | Argument | Call |
+|---|---|---|
+| of one type | a list | `total([1, 2, 3])` |
+| of different types | a tuple | `log((user, 3, "ok"))` |
+
+```rust
+fn log<T: Struct>(values: T) where each T: Debug {
+    inline for f in fields_of(values) { write(&values.[f]); }
+}
+```
+
+`where each T: Debug` means `where for<F: Field<T>> F::Type: Debug`. A trait alias cannot take a trait as an argument.
+In `Each<Debug>` the argument would have to be a type. Here `Debug` stays in the usual place for a bound.
+
+The bound applies to the immediate fields in declaration order. An empty tuple always qualifies. A nested tuple is one field
+and needs its own `Debug` implementation. A struct must expose every field or opt in with `#[blaze::reflect]`.
+Packed structs are excluded. The loop borrows `values` once to determine its type. Use `fields_of::<T>()` when only the type
+is available. The compiler unrolls the loop at each concrete type so the target is the same code as the calls written out.
+
+Why no special parameter: a tuple can be stored, returned and handed on as it is. A parameter pack needs its own rules for each of
+these, for its place among named and default arguments, and for errors. The price is one pair of brackets.
 
 ## A literal becomes the type that is wanted
 

@@ -1187,7 +1187,7 @@ const Builder = struct {
             .inline_for => |v| {
                 if (hir.reflection(s.h.exprs[@backingInt(v.domain)]) == null) try s.discard(v.domain);
                 const key = s.t.pat_ty[@backingInt(v.pat)];
-                const active = s.ts.tag(s.t.expr_ty[@backingInt(v.domain)]) == .ref and s.ts.tag(key) == .param;
+                const active = !v.from_value and s.ts.tag(s.t.expr_ty[@backingInt(v.domain)]) == .ref and s.ts.tag(key) == .param;
                 const done = try s.block();
                 const exit = try s.block();
                 const head = if (active) done else try s.block();

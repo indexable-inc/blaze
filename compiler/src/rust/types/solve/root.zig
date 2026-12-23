@@ -865,7 +865,7 @@ pub fn Solver(comptime Q: type) type {
             // A variable can still become a type with lifetimes.
             if (!g.isLocal() and !outlives.mentions(s.ts, g)) return false;
             return switch (k) {
-                .is_trait => |p| !outlives.indifferent(s.q.langOf(p.trait)),
+                inline .each_field, .is_trait => |p| !outlives.indifferent(s.q.langOf(p.trait)),
                 .is_projection => true,
                 else => false,
             };
@@ -972,6 +972,7 @@ pub fn Solver(comptime Q: type) type {
                         .owed => error.RegionObligation,
                     };
                 },
+                .each_field => return @import("../members.zig").checkFields(s, g, null),
                 .const_holds => |p| {
                     // Inside the declaring item the condition is a premise.
                     for (ts.items(s.env)) |entry| if (entry.term() == g) return yes;

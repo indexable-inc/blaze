@@ -16,17 +16,17 @@ pub const Source = struct {
     from: union(enum) { file: []const u8, call: Place },
 };
 
-/// Only the bare, zero-argument domain in an inline loop is special.
-/// Its type argument still resolves in the enclosing lexical scope.
+/// Bare queries in an inline loop resolve only the argument in lexical scope.
 pub const Reflection = struct {
     kind: enum { variants, fields },
     args: tree.Index,
+    from_value: bool = false,
 
     pub fn domain(src: *const Source, symbols: *const @import("../symbols.zig").Symbols, iter: tree.Index) ?Reflection {
         const t = &src.tree;
         if (t.tag(iter) != .expr_call) return null;
         const call = t.as(.expr_call, iter);
-        if (call.args.len != 0 or t.tag(call.callee) != .expr_path) return null;
+        if (t.tag(call.callee) != .expr_path) return null;
         const path = t.as(.expr_path, call.callee).path;
         if (t.tag(path) != .path) return null;
         const p = t.as(.path, path);
@@ -35,8 +35,13 @@ pub const Reflection = struct {
         const tok = @backingInt(t.token(seg));
         if (!@import("../edition.zig").enabled(.reflection, src.tokens.editionAt(tok))) return null;
         const args = t.as(.segment, seg).args;
-        if (args == .none or t.tag(args) != .angle_args) return null;
         const word = symbols.get(src.tokens.text.at(tok));
+        if (call.args.len == 1 and args == .none and src.tokens.editionAt(tok).isBlaze() and std.mem.eql(u8, word, "fields_of")) {
+            const value = t.list(call.args)[0];
+            if (t.tag(value) == .expr_mode or t.tag(value) == .expr_attrs) return null;
+            return .{ .kind = .fields, .args = value, .from_value = true };
+        }
+        if (call.args.len != 0 or args == .none or t.tag(args) != .angle_args) return null;
         return .{ .kind = std.meta.stringToEnum(@FieldType(Reflection, "kind"), word) orelse return null, .args = args };
     }
 };

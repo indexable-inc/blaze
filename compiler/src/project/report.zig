@@ -458,6 +458,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .not_a_struct_field => return w.writeAll("the struct has no field with this name"),
                 // The bound, and the one that it comes down to: `E: From<u64>` by an impl that asks `E: IntFrom<u64>`.
                 .unsatisfied_bound, .projection_mismatch => {
+                    if (f.field.len != 0 and both) return w.print("field `{s}` has type `{s}`, which fails the bound `{s}`", .{ f.field, r, l });
                     if (!one) return if (r.len == 0) w.writeAll("a trait that is required here is not implemented") else w.print("`{s}` does not implement a trait that is required here", .{r});
                     try w.print("`{s}` does not hold", .{l});
                     if (r.len != 0 and !std.mem.eql(u8, l, r)) try w.print(", because `{s}` does not", .{r});
@@ -703,6 +704,13 @@ test "project. a constant without a value is told with what its evaluation did" 
     var w: Io.Writer = .fixed(&buffer);
     try sentence(&w, .{ .cause = .item, .state = .wrong, .codes = &.{80}, .reason = "E0080 a division by zero", .at = null });
     try std.testing.expectEqualStrings("this cannot be evaluated: a division by zero", w.buffered());
+}
+
+test "project. a failed field bound names the field and its type" {
+    var buffer: [200]u8 = undefined;
+    var w: Io.Writer = .fixed(&buffer);
+    try sentence(&w, .{ .cause = .{ .typed = .unsatisfied_bound }, .state = .wrong, .reason = "", .at = null, .left = "Mute: Debug", .right = "Mute", .field = "mute" });
+    for ([_]S{ "`mute`", "`Mute`", "Debug" }) |part| try std.testing.expect(std.mem.indexOf(u8, w.buffered(), part) != null);
 }
 
 test "project. a bound that does not hold is told with the one that it comes down to" {
