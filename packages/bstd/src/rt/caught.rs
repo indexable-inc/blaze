@@ -1,4 +1,4 @@
-//! A test's panic as a value: `bstd::test::catch`, `expect_panic` and [`Caught`] (test_kit.rs
+//! A test's panic as a value: `bstd::test::catch`, `expect_panic` and [`Caught`] (packages/test_kit/src/lib.rs
 //! has the surface's doc and its table). Here because it names Rust std's unwinding and panic
 //! hook, which only this module (`rt`) may (S4's ban list).
 //!
@@ -34,7 +34,63 @@ use super::std::{
 
 use blaze_text::{Put, Show, Writes as _};
 
-use crate::test_kit::Clip;
+/// The marker a cut file name ends with.
+const CUT: &str = " [cut]";
+
+// ---------------------------------------------------------------------------------------------
+// The fixed sink that cuts.
+
+/// Up to `N` bytes of text on the stack that keeps the longest whole-character start of what
+/// was written, and says it cut ([`Clip::is_cut`]).
+/// Unlike blaze-own's `FixedString`, which refuses a write that does not fit whole, a line of
+/// output keeps as much as fits; everything written after the cut is dropped, so the text is
+/// always a true start of the line, never one with a hole.
+#[derive(Clone, Copy)]
+struct Clip<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+    cut: bool,
+}
+
+impl<const N: usize> Clip<N> {
+    const fn new() -> Clip<N> {
+        Clip { bytes: [0; N], len: 0, cut: false }
+    }
+
+    /// The kept text.
+    fn as_str(&self) -> &str {
+        match core::str::from_utf8(&self.bytes[..self.len]) {
+            Ok(text) => text,
+            Err(_) => unreachable!("a Clip copies whole characters only"),
+        }
+    }
+
+    /// Whether a write did not fit and the text is a start of what was written.
+    const fn is_cut(&self) -> bool {
+        self.cut
+    }
+}
+
+impl<const N: usize> Put for Clip<N> {
+    fn put_str(&mut self, text: &str) {
+        if self.cut {
+            return;
+        }
+        let room = N - self.len;
+        let take = if text.len() <= room {
+            text.len()
+        } else {
+            self.cut = true;
+            let mut at = room;
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        self.bytes[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
+        self.len += take;
+    }
+}
 
 /// The bytes of a panic's file name a [`Caught`] keeps; a longer one is cut and says so
 /// ([`At::cut`]).
@@ -140,7 +196,7 @@ impl Show for Caught {
         if let Some(at) = self.at() {
             out.str(" at ").str(at.file);
             if at.cut {
-                out.str(crate::test_kit::CUT);
+                out.str(CUT);
             }
             out.str(":").int(at.line).str(":").int(at.column);
         }
@@ -183,7 +239,21 @@ pub fn expect_panic<R>(body: impl FnOnce() -> R, containing: &str) -> Caught {
 mod tests {
     use core::cell::Cell;
 
-    use super::{LOUD, catch, expect_panic};
+    use super::{Clip, LOUD, Put, catch, expect_panic};
+
+    /// The cut: a write past the room keeps the longest whole-character start and says so;
+    /// later writes are dropped. The control is the text that fits exactly.
+    #[test]
+    fn a_clip_cuts_at_a_character_and_says_so() {
+        let mut fits = Clip::<4>::new();
+        fits.put_str("abcd");
+        assert_eq!((fits.as_str(), fits.is_cut()), ("abcd", false));
+        let mut cut = Clip::<4>::new();
+        // `é` is two bytes and would end at byte 5: the cut is before it, at 3.
+        cut.put_str("abcé");
+        cut.put_str("z");
+        assert_eq!((cut.as_str(), cut.is_cut()), ("abc", true));
+    }
 
     fn loud() -> u32 {
         LOUD.with(Cell::get)

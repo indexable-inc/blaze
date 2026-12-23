@@ -26,7 +26,7 @@ fn update(f: *const ssa.Function, id: Id, header: u32, body: u32) ?Id {
     if (next.rhs == id) return next.lhs;
     return null;
 }
-const Kernel = struct { base: Id, len: Id, needle: Id, scale: u32, second: Id = none, fill: bool = false };
+const Kernel = struct { base: Id, len: Id, needle: Id, scale: u32, second: Id = none, fill: bool = false, population: bool = false };
 
 fn byteBase(f: *const ssa.Function, addr: Id, index: Id) ?Id {
     const ptr = f.insts.get(addr);
@@ -53,7 +53,8 @@ fn match(f: *const ssa.Function) ?Kernel {
     const bounds = f.blocks.items[body];
     var store: Id = none;
     for (ops, 0..) |op, i| switch (op) {
-        .block, .param, .const_u64, .phi, .cmp_ult, .cmp_eq, .add, .gep, .jump, .branch, .ret, .load8, .load32 => {},
+        .block, .param, .const_u64, .phi, .cmp_ult, .cmp_eq, .gep, .jump, .branch, .ret, .load8, .load32, .load64 => {},
+        .lsr, .bit_and, .mul, .sub, .shl, .add => if (f.insts.items(.ty)[i] != .u64) return null,
         .store8 => {
             if (store != none or i < bounds.inst_start or i >= bounds.inst_end) return null;
             store = @intCast(i);
@@ -61,7 +62,7 @@ fn match(f: *const ssa.Function) ?Kernel {
         else => return null,
     };
     if (store != none) {
-        for (ops) |op| if (op == .load8 or op == .load32) return null;
+        for (ops) |op| if (op.accessWidth() != 0 and !op.isStore()) return null;
         if (!((f.ret_type == .void and exit.lhs == none) or (f.ret_type == .u64 and (exit.lhs == index or exit.lhs == cond.rhs)))) return null;
         const write = f.insts.get(store);
         if (write.aux != 0 or (ops[write.rhs] != .param and ops[write.rhs] != .const_u64)) return null;
@@ -85,21 +86,36 @@ fn match(f: *const ssa.Function) ?Kernel {
             needle = none;
         } else if (ops[needle] != .param and ops[needle] != .const_u64) return null;
     }
+    const population = ops[item] == .lsr or ops[item] == .bit_and;
+    if (population) {
+        if (needle != none or second != none) return null;
+        const pattern = @import("bit_count.zig").init(f);
+        // Rust returns a u32. A count of at most 64 survives either mask.
+        const result = pattern.with(item, .bit_and, 0xffff_ffff) orelse pattern.with(item, .bit_and, 255) orelse item;
+        item = pattern.source(result, u64) orelse return null;
+        if (ops[item] != .load64) return null;
+    }
     const load = f.insts.get(item);
-    const scale: u32 = if (load.op == .load8) 1 else if (load.op == .load32 and needle == none and second == none) 4 else return null;
+    const scale: u32 = if (population) 8 else if (load.op == .load8) 1 else if (load.op == .load32 and needle == none and second == none) 4 else return null;
     if (load.rhs != 0 or load.ty != .u64) return null;
     const ptr = f.insts.get(load.lhs);
-    if (ptr.op != .gep or ptr.aux != scale or ptr.rhs != index or ops[ptr.lhs] != .param) return null;
+    var base = ptr.lhs;
+    if (ptr.op == .add) {
+        base = if (ops[ptr.lhs] == .param) ptr.lhs else ptr.rhs;
+        const offset = if (base == ptr.lhs) ptr.rhs else ptr.lhs;
+        if (!@import("autovec.zig").scaledIndex(f, offset, index, load.op.accessWidth())) return null;
+    } else if (ptr.op != .gep or ptr.aux != scale or ptr.rhs != index) return null;
+    if (ops[base] != .param) return null;
     if (item < bounds.inst_start or item >= bounds.inst_end) return null;
-    for (ops, 0..) |op, i| if ((op == .load8 or op == .load32) and i != item and i != other) return null;
-    return .{ .second = second, .base = ptr.lhs, .len = cond.rhs, .needle = needle, .scale = scale };
+    for (ops, 0..) |op, i| if (op.accessWidth() != 0 and i != item and i != other) return null;
+    return .{ .second = second, .base = base, .len = cond.rhs, .needle = needle, .scale = scale, .population = population };
 }
 
-pub const Sum = enum { wrapping, bytes, words };
+pub const Sum = enum { wrapping, bytes, words, bits };
 
 pub fn lower(a: Allocator, f: *const ssa.Function, sum: *Sum) Allocator.Error!?ssa.Function {
     const k = match(f) orelse return null;
-    sum.* = if (k.needle != none or k.second != none or k.fill) .wrapping else if (k.scale == 1) .bytes else .words;
+    sum.* = if (k.population) .bits else if (k.needle != none or k.second != none or k.fill) .wrapping else if (k.scale == 1) .bytes else .words;
     return build(a, f, k) catch |err| switch (err) {
         error.InvalidNeonOperands, error.VariableChangesType => unreachable, // operand counts are fixed below, and variables are words
         error.OutOfMemory => return error.OutOfMemory,
@@ -119,6 +135,7 @@ fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
     const len = params[f.insts.items(.aux)[k.len]];
     const zero = try b.constU64(0);
     const one = try b.constU64(1);
+    const tail = if (k.population) try b.stackAlloc(16, 16) else none;
     const lanes: u64 = 16 / k.scale;
     const pair = k.second != none;
     const count = !k.fill and (k.needle != none or pair);
@@ -163,7 +180,11 @@ fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
         }
         for (active, 0..) |v, j| {
             var item: Id = undefined;
-            if (!wide) {
+            if (!wide and k.population) {
+                // Duplicate only the last word, never load past the slice.
+                const both = try b.vector(.vsplat64, try b.load64(ptr, 0), none, tail);
+                item = try b.lsr(try b.neon(.sum, both, none, none), one);
+            } else if (!wide) {
                 item = if (k.scale == 1) try b.load8(ptr, 0) else try b.load32(ptr, 0);
                 if (count) item = try b.cmp(.cmp_eq, item, if (pair) try b.load8(peer, 0) else needle);
             } else if (count) {

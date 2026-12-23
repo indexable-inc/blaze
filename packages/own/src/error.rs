@@ -13,6 +13,16 @@ pub enum AllocFailure {
     Refused { what: &'static str, layout: Layout },
 }
 
+/// Byte count of the refused layout, or the saturated request when it overflowed.
+pub fn allocation_bytes<T>(error: AllocFailure) -> usize {
+    match error {
+        AllocFailure::Refused { layout, .. } => layout.size(),
+        AllocFailure::CapacityOverflow { len, additional, .. } => {
+            len.saturating_add(additional).saturating_mul(size_of::<T>())
+        }
+    }
+}
+
 impl AllocFailure {
     /// The type the memory was for.
     pub fn what(&self) -> &'static str {
