@@ -106,6 +106,7 @@ const Graph = struct {
     nodes: []?Node,
     /// By definition of the library.
     known: std.AutoHashMapUnmanaged(Def, Role) = .empty,
+    alloc: ?u32 = null,
     std_: ?u32,
     core: ?u32,
 
@@ -337,6 +338,12 @@ const Graph = struct {
                 },
                 else => continue,
             };
+            // Arc and Weak drop compare addresses in a debug assertion. Only
+            // Default for an empty slice actually shares the reference count.
+            if (to) |e| if (op == .global_addr and owner != Def.none and owner.crate == g.alloc and std.mem.eql(u8, g.q.text(g.q.name(owner)), "drop")) {
+                const d = g.spans[e.to - g.functions()].def;
+                if (d != Def.none and d.crate == g.alloc and std.mem.eql(u8, g.q.text(g.q.name(d)), "STATIC_INNER_SLICE")) continue;
+            };
             if (to) |e| try edges.append(g.a, e) else out.outside = try std.fmt.allocPrint(g.a, "`{s}` uses data that the compiler cannot place ({t} at {d})", .{ if (owner == Def.none or owner.isMade()) "made code" else g.q.text(g.q.name(owner)), op, place });
         }
         digest.add(&h, bare);
@@ -508,6 +515,7 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     @memset(nodes, null);
     var g: Graph = .{ .a = work, .q = q, .m = m, .owners = owners, .spans = placed, .threads = threads, .tables = tables, .nodes = nodes, .std_ = null, .core = null };
     for (root.options.libraries) |l| {
+        if (std.mem.eql(u8, l.options.name, "alloc")) g.alloc = @backingInt(l.options.id);
         if (std.mem.eql(u8, l.options.name, "std")) g.std_ = @backingInt(l.options.id);
         if (std.mem.eql(u8, l.options.name, "core")) g.core = @backingInt(l.options.id);
     }
