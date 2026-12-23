@@ -69,12 +69,15 @@ the plain error.
 | `question` | auto | adds `?` where a `Result` or `Option` is used as its value |
 | `wrap` | auto | puts `Ok(..)` or `Some(..)` around the last value |
 | `borrow` | auto | adds or drops `mut` or `move` where only one form fits and it copies nothing |
+| `clone` | auto | copies a value that was moved or borrowed, and says how large the copy is. Not where the cell then changes the copy: that change would be lost, so it asks |
 | `fix` | ask | any other fix that the compiler has tried, such as a choice between two items |
 | `say` | on | the `did:` line. `off` hides it, and the session still keeps it |
 
 `behavior` shows all, `behavior.question = ask` changes one for the session, `--behavior question=ask` starts with it. A project may
-set its own in `project.bl`. Nothing here can turn on what only silences an error: there is no behavior that adds `clone()` or
-`unwrap()`. The text that a session keeps has the edits in it, so a cell that is copied into a file is complete.
+set its own in `project.bl`. An `unwrap()` is never needed: `question` ends the cell with the error itself, which says more.
+
+In a file `clone` stands at `ask`, since a copy there costs memory on every run and may hide who should own the value. A cell runs once.
+The text that a session keeps has the edits in it. When a cell is saved to a file, the copies in it are listed as errors to settle.
 
 ## When the process is gone
 
