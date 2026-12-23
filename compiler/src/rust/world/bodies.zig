@@ -12,6 +12,10 @@ const stored = @import("../body/stored.zig");
 const hasBody = @import("../check.zig").hasBody;
 const outline = @import("outline.zig");
 const Uses = @import("uses.zig").Uses;
+const effects = @import("effects.zig");
+const symbols = @import("symbols.zig");
+const glue = @import("../mono/glue.zig");
+const id = @import("id.zig");
 const Database = @import("../session.zig").Database;
 const Def = ids.Def;
 const A = std.mem.Allocator;
@@ -23,6 +27,10 @@ pub const Name = enum {
     drop,
     foreign,
     unsafe,
+    panics,
+    allocates,
+    blocks,
+    reaches,
 
     /// The kinds of which a fact that is not there says something.
     pub const known = std.enums.values(Name);
@@ -33,8 +41,10 @@ pub const Fact = struct {
     name: Name,
     at: ?[2]u32,
     value: S,
-    /// Null: it is derived. Else why it is not known.
-    unknown: ?S = null,
+    /// The item that is the reason, or a short cause.
+    why: S = "",
+    /// Whether it is derived. Else it could be so.
+    known: bool = true,
     /// Facts at one place keep the order in which the program meets them.
     turn: u32,
 
@@ -47,11 +57,16 @@ pub const Fact = struct {
 };
 
 pub const Bodies = struct {
+    /// What a body calls at a place, or ends there. Without a number nobody knows what it is.
+    const Call = struct { owner: u32, at: ?[2]u32, node: ?u32, why: S };
+
     a: A,
     o: *outline.Outline,
     uses: *Uses,
     q: *Database.Worker,
     ts: ty.Types,
+    effects: effects.Effects,
+    calls: std.ArrayList(Call) = .empty,
     facts: std.ArrayList(Fact) = .empty,
     /// One place can be on several ways through a body.
     said: @import("../map.zig").Map(u128, void) = .empty,
@@ -69,7 +84,8 @@ pub const Bodies = struct {
         var scratch: std.heap.ArenaAllocator = .init(backing);
         defer scratch.deinit();
         var cache: flows.Cache = .{};
-        var b: Bodies = .{ .a = a, .o = o, .uses = uses, .q = &q, .ts = .{ .global = db.types.global, .local = &local } };
+        const ts: ty.Types = .{ .global = db.types.global, .local = &local };
+        var b: Bodies = .{ .a = a, .o = o, .uses = uses, .q = &q, .ts = ts, .effects = .{ .a = a, .q = &q, .ts = ts, .cache = &cache } };
         q.current = c.options.id;
         q.buildIndex() catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -85,6 +101,7 @@ pub const Bodies = struct {
                 else => try b.lost(d, @errorName(err)),
             };
         }
+        try b.reach(try b.effects.finish(backing));
         std.mem.sort(Fact, b.facts.items, {}, Fact.before);
         return b.facts.items;
     }
@@ -112,12 +129,14 @@ pub const Bodies = struct {
             .global_asm => ty.Ty.never,
             else => try q.typeOf(d),
         };
+        // The compiler runs a constant, not the program.
+        const env: ?ty.Term = if (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) try b.effects.given(d) else null;
         var children: std.ArrayList(g.Body) = .empty;
         switch (try flows.family(scratch, b.ts, q, cache, &x.h, &x.t, try types.fold.erase(b.ts, output), q.db.crates[d.crate].options.edition, true, &children, .whole)) {
             .fault => |f| return b.lost(d, @tagName(f.code)),
-            .body => |*body| try b.graph(scratch, owner, body),
+            .body => |*body| try b.graph(scratch, owner, env, body),
         }
-        for (children.items) |*child| try b.graph(scratch, owner, child);
+        for (children.items) |*child| try b.graph(scratch, owner, env, child);
     }
 
     /// The items that methods, operators and the ends of paths turned out to be.
@@ -224,10 +243,9 @@ pub const Bodies = struct {
         return any;
     }
 
-    /// What one graph moves and ends, in the order of a run without panics.
-    fn graph(b: *Bodies, scratch: A, owner: u32, body: *const g.Body) !void {
-        const order = try walk(scratch, body);
-        for (order) |n| {
+    /// What one graph moves, ends and calls, in the order of a run without panics.
+    fn graph(b: *Bodies, scratch: A, owner: u32, env: ?ty.Term, body: *const g.Body) !void {
+        for (try effects.walk(scratch, body)) |n| {
             const block = body.blocks[n];
             const r = block.statements;
             for (body.statements[r.start..][0..r.len], body.statement_origins[r.start..][0..r.len]) |*s, at| switch (s.*) {
@@ -240,21 +258,46 @@ pub const Bodies = struct {
                 inline .call, .tail_call => |x| {
                     try b.operand(owner, body, x.callee, block.origin);
                     for (body.operands[x.args.start..][0..x.args.len]) |y| try b.operand(owner, body, y, block.origin);
+                    if (env) |known| {
+                        const callee = effects.direct(b.ts, x.callee);
+                        try b.calls.append(b.a, .{
+                            .owner = owner,
+                            .at = b.position(owner, block.origin.place.buffer, @backingInt(block.origin.token)),
+                            .node = if (callee) |t| try b.effects.node(t, known) else null,
+                            .why = if (callee) |t| try b.itemText(b.ts.get(t).fn_def.def) else if (x.callee == .constant) "assembly" else "a function pointer",
+                        });
+                    }
                 },
                 .yield => |x| try b.operand(owner, body, x.value, block.origin),
                 .drop => |x| {
+                    const t = try g.placeType(b.ts, body.locals, body.projections, x.place);
                     const local = body.locals[@backingInt(x.place.local)];
                     const what = if (local.name == .empty)
-                        try std.fmt.allocPrint(b.a, "temporary {s}", .{try b.typeText(try g.placeType(b.ts, body.locals, body.projections, x.place))})
+                        try std.fmt.allocPrint(b.a, "temporary {s}", .{try b.typeText(t)})
                     else
                         try b.placeText(body, x.place);
                     // The end of a block is where its last brace is.
                     const v = b.o.c.view(block.origin.place.buffer);
                     const token = @backingInt(block.origin.token);
                     const end = if (v.tokens.tags[token] == .l_brace) v.mate(token) else token;
-                    try b.say(owner, .drop, .{ .place = block.origin.place, .token = @fromBackingInt(end) }, what);
+                    const at: hir.Origin = .{ .place = block.origin.place, .token = @fromBackingInt(end) };
+                    try b.say(owner, .drop, at, what);
+                    if (env) |known| if (try b.effects.ending(scratch, t, known, if (x.shell) glue.End.shell else .whole)) |node| {
+                        try b.calls.append(b.a, .{ .owner = owner, .at = b.position(owner, at.place.buffer, end), .node = node, .why = try std.fmt.allocPrint(b.a, "the end of {s}", .{try b.typeText(t)}) });
+                    };
                 },
-                .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .assert, .false_edge, .false_unwind => {},
+                .assert => |x| if (env != null) try b.say(owner, .panics, block.origin, switch (x.message) {
+                    .bounds => "index out of bounds",
+                    .overflow => |op| try std.fmt.allocPrint(b.a, "overflow of {t}, where checked", .{op}),
+                    .overflow_neg => "overflow of neg, where checked",
+                    .div_by_zero => "division by zero",
+                    .rem_by_zero => "remainder by zero",
+                    .misaligned => "misaligned pointer",
+                    .null_pointer => "null pointer",
+                    .invalid_enum => "invalid enum value",
+                    .resumed => "resumed after its end",
+                }),
+                .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .false_edge, .false_unwind => {},
             }
         }
     }
@@ -275,6 +318,41 @@ pub const Bodies = struct {
     fn operand(b: *Bodies, owner: u32, body: *const g.Body, x: g.Operand, at: hir.Origin) !void {
         if (x != .move or body.locals[@backingInt(x.move.local)].name == .empty) return;
         try b.say(owner, .move, at, try b.placeText(body, x.move));
+    }
+
+    /// The facts of each call, once what it reaches is known. A callee that is called often has them at its first call.
+    fn reach(b: *Bodies, rows: []const effects.Rows) !void {
+        var told: @import("../map.zig").Map(struct { owner: u32, node: u32 }, void) = .empty;
+        for (b.calls.items) |call| {
+            if (call.node) |n| if ((try told.getOrPut(b.a, .{ .owner = call.owner, .node = n })).found_existing) continue;
+            const r: effects.Rows = if (call.node) |n| rows[n] else .{ .perhaps = effects.all };
+            var more = false;
+            for (std.enums.values(symbols.Effect)) |e| {
+                const known = r.yes & effects.bit(e) != 0;
+                if (!known and r.perhaps & effects.bit(e) == 0) continue;
+                const name: Name = switch (e) {
+                    .panics => .panics,
+                    .allocates => .allocates,
+                    .blocks => .blocks,
+                    .files, .network, .clock, .environment, .process, .random => .reaches,
+                };
+                if (!known and name == .reaches and r.perhaps == effects.all & ~r.yes) {
+                    // One line says that it could be anything.
+                    more = true;
+                    continue;
+                }
+                try b.add(call, name, if (name == .reaches) @tagName(e) else "call", known);
+            }
+            if (more) try b.add(call, .reaches, "anything", false);
+        }
+    }
+
+    fn add(b: *Bodies, call: Call, name: Name, text: S, known: bool) !void {
+        try b.facts.append(b.a, .{ .owner = call.owner, .name = name, .at = call.at, .value = text, .why = call.why, .known = known, .turn = @intCast(b.facts.items.len) });
+    }
+
+    fn itemText(b: *Bodies, d: Def) !S {
+        return if (d.isMade()) "made by the compiler" else b.o.names.get(id.itemOf(b.o.c, d));
     }
 
     fn placeText(b: *Bodies, body: *const g.Body, p: g.Place) !S {
@@ -320,48 +398,3 @@ pub const Bodies = struct {
         return .{ from, from + @as(u32, @intCast(o.spelling(at.buffer, at.token).len)) };
     }
 };
-
-/// The blocks that a run without a panic can reach, each before what follows it alone.
-fn walk(a: A, body: *const g.Body) ![]const u32 {
-    const n = body.blocks.len;
-    const seen = try a.alloc(bool, n);
-    @memset(seen, false);
-    const Step = struct { block: u32, next: u32 = 0 };
-    var stack: std.ArrayList(Step) = .empty;
-    var order: std.ArrayList(u32) = .empty;
-    try stack.append(a, .{ .block = 0 });
-    seen[0] = true;
-    while (stack.items.len != 0) {
-        const top = &stack.items[stack.items.len - 1];
-        const to = successor(body, top.block, top.next) orelse {
-            try order.append(a, top.block);
-            _ = stack.pop();
-            continue;
-        };
-        top.next += 1;
-        if (seen[to] or body.blocks[to].cleanup) continue;
-        seen[to] = true;
-        try stack.append(a, .{ .block = to });
-    }
-    std.mem.reverse(u32, order.items);
-    return order.items;
-}
-
-fn successor(body: *const g.Body, block: u32, i: u32) ?u32 {
-    const to: ?g.Block = switch (body.blocks[block].terminator) {
-        .goto => |x| if (i == 0) x else null,
-        // The last target comes first, so that the reversed order has them as written.
-        .switch_int => |x| if (i == 0 and x.otherwise != null) x.otherwise else blk: {
-            const k = i - @intFromBool(x.otherwise != null);
-            break :blk if (k < x.targets.len) body.targets[x.targets.start + x.targets.len - 1 - k].block else null;
-        },
-        .drop => |x| if (i == 0) x.target else null,
-        .call => |x| if (i == 0) x.target else null,
-        .assert => |x| if (i == 0) x.target else null,
-        .yield => |x| if (i == 0) x.resume_at else null,
-        .false_edge => |x| if (i == 0) x.real else null,
-        .false_unwind => |x| if (i == 0) x.real else null,
-        .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .tail_call => null,
-    };
-    return if (to) |x| @backingInt(x) else null;
-}

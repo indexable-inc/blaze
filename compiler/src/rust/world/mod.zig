@@ -151,8 +151,8 @@ pub const World = struct {
             if (f.at) |at| try to.print("[{d},{d}]", .{ at[0], at[1] }) else try to.writeAll("null");
             try to.writeAll(",\"value\":");
             try string(to, f.value);
-            try to.print(",\"state\":\"{s}\",\"why\":", .{if (f.unknown == null) "derived" else "unknown"});
-            try string(to, f.unknown orelse "");
+            try to.print(",\"state\":\"{s}\",\"why\":", .{if (f.known) "derived" else "unknown"});
+            try string(to, f.why);
             try to.writeByte('}');
         }
         try to.writeAll("]}\n");
