@@ -82,8 +82,7 @@ pub const Keep = struct {
     pub fn key(k: *const Keep, what: What, d: Def) u128 {
         var h: Quick = .{};
         h.word(@backingInt(what));
-        // Older body rows discarded field definitions, including tuple struct indices.
-        if (what == .body) h.bytes("field definitions");
+        if (what == .body) h.bytes("record labels");
         h.wide(k.reuse.facts.name(d));
         return h.end();
     }

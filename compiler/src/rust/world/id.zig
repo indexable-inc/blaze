@@ -73,7 +73,11 @@ pub const Ids = struct {
                 }
                 return error.NotAnItem;
             };
-            const name = try std.fmt.allocPrint(s.a, "{s}::<field {s}>", .{ above, label });
+            const owner = if (c.column(parent, .kind) == .variant)
+                try std.fmt.allocPrint(s.a, "{s}::{s}", .{ above, c.text(c.column(parent, .name)) })
+            else
+                above;
+            const name = try std.fmt.allocPrint(s.a, "{s}::<field {s}>", .{ owner, label });
             try s.known.put(s.a, d, name);
             return name;
         }

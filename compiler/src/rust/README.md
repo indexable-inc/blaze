@@ -77,13 +77,23 @@ kept records with a fresh run. Set `BLAZE_SEED` and `BLAZE_SECONDS` to vary the 
 
 Read `refs` by byte span. Element 3 is the target ID or `"unresolved"` followed by a reason.
 A call through a bound has the ID of the trait's declaration.
-A field has an ID like `crate::Point::<field x>` or `crate::Pair::<field 1>`.
-Its enclosing type is the item in `uses`. Plain tuple elements have no declaration.
+A named declaration, checked access, literal label and pattern label share a field ID.
+Examples include `crate::Point::<field x>`, `crate::Pair::<field 1>` and
+`crate::Event::Move::<field x>`. The enclosing type is the item in `uses`.
+Plain tuple elements have no declaration. An unchecked label has no field target.
+
+In `Point { x }` the one ref is `[start,end,"crate::Point::<field x>","shorthand"]`.
+The same word supplies the value in a literal or binds it in a pattern.
+To rename the field to `y`, write `y: x`. To rename the variable to `y`, write `x: y`.
+Keep binding modifiers with the variable, as in `y: ref mut x`.
 A macro spelling with conflicting targets stays unresolved. Inactive spans are in `unread`.
 
 For a census, copy at least 12 packages to separate subdirectories of a sample directory.
 Run `blaze world DIR >DIR/world.jsonl` for each copy, then in `compiler/` run
 `BLAZE_WORLD_SAMPLE=$sample zig build test -j3 -Dfilter='rust.world sample dot accesses'`.
 Count source dot tokens in loaded files once, including macro tokens, with default features.
+The same test checks each parsed literal and pattern label in active, checked functions
+against the field ref count, exact byte span and shorthand marker. It lists mismatches by
+file and byte offset. Macro arguments parsed only during expansion need separate tests.
 The test attributes blocked bodies by reported checker failure. Other includes omitted refs
 without evidence for a more specific cause. Use the same copies and flags for both versions.

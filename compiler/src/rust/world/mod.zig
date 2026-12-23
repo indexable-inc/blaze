@@ -171,6 +171,7 @@ pub const World = struct {
                         try to.print("{s}[{d},{d},", .{ if (n == 0) "" else ",", at, at + o.spelling(x.place.buffer, token).len });
                         n += 1;
                         try string(to, try o.names.get(d));
+                        if (w.uses.shorthand.contains(.{ .buffer = x.place.buffer, .token = token })) try to.writeAll(",\"shorthand\"");
                         try to.writeByte(']');
                     },
                 }

@@ -41,6 +41,7 @@ pub const Uses = struct {
     numbers: Map(Def, u32) = .empty,
     /// By file: of each token, a place in `targets` or a `Mark`.
     marks: []const []u32,
+    shorthand: Map(ids.Span, void) = .empty,
 
     pub fn of(a: A, o: *Outline) !Uses {
         const marks = try a.alloc([]u32, o.files.len);
@@ -149,9 +150,9 @@ pub const Uses = struct {
                     const r = c.path(p);
                     if (r != null and r.?.res == .def) try u.means(b, name, r.?) else try u.word(b, name, null);
                 },
-                inline .expr_method, .expr_field => |tag| u.later(b, @backingInt(t.as(tag, p.node).name)),
+                .expr_method => u.later(b, @backingInt(t.as(.expr_method, p.node).name)),
                 .field => if (t.as(.field, p.node).name.unwrap()) |name| try u.word(b, @backingInt(name), c.owners.get(p)),
-                inline .variant, .param_type, .param_const, .assoc_eq, .assoc_bound, .pat_field, .expr_struct_field => |tag| {
+                inline .variant, .param_type, .param_const, .assoc_eq, .assoc_bound => |tag| {
                     const x = t.as(tag, p.node);
                     const name: ?tree.Token = if (@TypeOf(x.name) == tree.Token) x.name else x.name.unwrap();
                     // An associated type is found by the bounds.
@@ -247,14 +248,19 @@ pub const Uses = struct {
 
     /// Null: it names no item.
     pub fn word(u: *Uses, b: ids.Buffer, token: u32, d: ?Def) !void {
-        try u.mark(u.identifier(b, token) orelse return, d);
+        try u.mark(u.identifier(b, token) orelse return, d, false);
     }
 
     /// `word` for one that a person wrote.
-    pub fn mark(u: *Uses, at: ids.Span, d: ?Def) !void {
+    pub fn mark(u: *Uses, at: ids.Span, d: ?Def, shorthand: bool) !void {
         const says = if (d) |x| if (named(u.o.c, x)) |item| try u.number(item) else Mark.nothing else Mark.nothing;
         const slot = &u.marks[u.o.homes[@backingInt(at.buffer)].file][at.token];
         if (slot.* == Mark.off) return;
+        if (shorthand) {
+            // The binding or local use at this same token named no item.
+            if (slot.* == Mark.nothing) slot.* = Mark.unknown;
+            try u.shorthand.put(u.a, at, {});
+        }
         slot.* = if (slot.* == Mark.unknown or slot.* == Mark.typed or slot.* == Mark.dead or slot.* == says) says else Mark.several;
     }
 
@@ -320,7 +326,7 @@ pub const Uses = struct {
 /// The item that has the name which leads to `d`. A variant or a parameter is none.
 fn named(c: anytype, d: Def) ?Def {
     if (id.kindOf(c, d) != null) return d;
-    if (c.column(d, .kind) == .field and id.kindOf(c, c.column(d, .parent)) != null) return d;
+    if (c.column(d, .kind) == .field) return d;
     if (c.column(d, .kind) != .constructor) return null;
     const parent = c.column(d, .parent);
     return if (id.kindOf(c, parent) != null) parent else null;
