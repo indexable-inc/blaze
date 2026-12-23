@@ -50,6 +50,7 @@ pub fn items(p: *P, home: Home) E!L {
 }
 
 pub fn starts(p: *P) bool {
+    if (types.atPureFn(p)) return true;
     return switch (p.tag()) {
         .kw_pub, .kw_mod, .kw_use, .kw_extern, .kw_fn, .kw_trait, .kw_impl, .kw_type, .kw_enum, .kw_struct => true,
         .kw_auto => p.peek(1) == .kw_trait,
@@ -143,6 +144,10 @@ pub fn item(p: *P, outer: L) E!I {
                 f.is_safe = true;
             } else break,
         }
+        _ = p.bump();
+    }
+    if (types.atPureFn(p)) {
+        ff.pure = true;
         _ = p.bump();
     }
     if (restriction != .none and p.tag() != .kw_trait) return p.fail("expected trait after impl restriction");

@@ -479,6 +479,7 @@ pub const Render = struct {
         try r.vis(x.vis);
         try r.flags(x.flags, &.{ .{ "is_default", "default" }, .{ "is_final", "final" }, .{ "is_const", "const" }, .{ "is_async", "async" }, .{ "is_gen", "gen" }, .{ "is_unsafe", "unsafe" }, .{ "is_safe", "safe" }, .{ "is_extern", "extern" } });
         try r.optWord(x.abi, " ");
+        if (x.flags.pure) try r.w("pure ");
         try r.w("fn ");
         try r.name(n, x.name);
         try r.generics(x.generics);
@@ -862,6 +863,7 @@ pub const Render = struct {
                 try r.binder(x.binder);
                 try r.flags(x.flags, &.{ .{ "is_unsafe", "unsafe" }, .{ "is_extern", "extern" } });
                 try r.optWord(x.abi, " ");
+                if (x.flags.pure) try r.w("pure ");
                 try r.w("fn(");
                 try r.list(x.params, ", ");
                 try r.w(")");
@@ -1191,16 +1193,18 @@ test "reduce.print using, where and effects in one order without losing hidden p
     const syms = try a.create(@import("../rust/symbols.zig").Symbols);
     try syms.init(a);
     defer syms.deinit();
+    const prefix = "pure fn g(x: pure fn(T)) {} ";
     for ([_]S{
-        "fn f<T>(x: T) -> T where T: X using alloc: A / {io} {}",
-        "fn f<T>(x: T) -> T using alloc: A, where T: X, / {io} {}",
-        "fn f<T>(x: T) -> T using alloc: A / {io} where T: X, {}",
+        prefix ++ "fn f<T>(x: T) -> T where T: X using alloc: A / {io} {}",
+        prefix ++ "fn f<T>(x: T) -> T using alloc: A, where T: X, / {io} {}",
+        prefix ++ "fn f<T>(x: T) -> T using alloc: A / {io} where T: X, {}",
     }) |src| {
         const first = try tt.lex(a, syms, src, .blaze);
         const one = try parse.parse(a, &first.tokens, .file, 0);
         try T.expectEqual(0, one.tree.faults().len);
         var r: Render = .init(a, &one.tree, first);
         try r.root();
+        try T.expect(std.mem.indexOf(u8, r.out.items, "pure fn g(x: pure fn(T))") != null);
         try T.expect(std.mem.indexOf(u8, r.out.items, "fn f<T>(x: T) -> T where T: X using alloc: A / { io }") != null);
         const again = try tt.lex(a, syms, r.out.items, .blaze);
         const two = try parse.parse(a, &again.tokens, .file, 0);
