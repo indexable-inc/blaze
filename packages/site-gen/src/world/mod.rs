@@ -30,7 +30,7 @@ pub struct SiteWorld<'a> {
     pub status_draft: Entity,
     pub status_open: Entity,
     pub page_index: Entity,
-    pub page_install: Entity,
+    pub guides: [Entity; 1],
     pub page_charter: Entity,
     pub page_rfcs: Entity,
     pub page_404: Entity,
@@ -54,10 +54,8 @@ impl<'a> SiteWorld<'a> {
     }
 
     /// All site pages in deterministic declaration order.
-    pub fn all_pages(&self) -> [Entity; 9] {
-        [
-            self.page_index,
-            self.page_install,
+    pub fn all_pages(&self) -> impl Iterator<Item = Entity> + '_ {
+        core::iter::once(self.page_index).chain(self.guides).chain([
             self.page_charter,
             self.page_rfcs,
             self.rfc_capabilities,
@@ -65,7 +63,7 @@ impl<'a> SiteWorld<'a> {
             self.rfc_lean,
             self.rfc_specs,
             self.page_404,
-        ]
+        ])
     }
 }
 
@@ -259,7 +257,7 @@ using alloc: Alloc<'a> {
         status_draft,
         status_open,
         page_index,
-        page_install,
+        guides: [page_install],
         page_charter,
         page_rfcs,
         page_404,
