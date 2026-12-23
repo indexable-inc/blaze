@@ -444,8 +444,8 @@ pub fn readFilesParallel(pool: *WorkPool, allocator: A, paths: []const []const u
     return files;
 }
 
-/// Every source file below `root_dir`, by name.
-pub fn collectSources(allocator: A, io: std.Io, root_dir: []const u8) ![][]u8 {
+/// Every file below `root_dir` whose name ends with one of `endings`, by name.
+pub fn collectSources(allocator: A, io: std.Io, root_dir: []const u8, endings: []const []const u8) ![][]u8 {
     var dir = if (std.fs.path.isAbsolute(root_dir)) try std.Io.Dir.openDirAbsolute(io, root_dir, .{ .iterate = true }) else try std.Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true });
     defer dir.close(io);
     var walker = try dir.walk(allocator);
@@ -456,7 +456,10 @@ pub fn collectSources(allocator: A, io: std.Io, root_dir: []const u8) ![][]u8 {
         paths.deinit(allocator);
     }
     while (try walker.next(io)) |entry| {
-        if (entry.kind != .file or !@import("../rust/paths.zig").isSource(entry.basename)) continue;
+        if (entry.kind != .file) continue;
+        for (endings) |ending| {
+            if (std.mem.endsWith(u8, entry.basename, ending)) break;
+        } else continue;
         const path = try std.fs.path.join(allocator, &.{ root_dir, entry.path });
         errdefer allocator.free(path);
         try paths.append(allocator, path);
