@@ -2857,14 +2857,16 @@ impl CachedDslQuery {
         }
         let wildcard = world.wildcard();
         let prefab_tag = world.prefab();
-        for table in tables.iter().skip(self.last_table_count) {
+        for i in self.last_table_count..tables.len() {
+            let table = &tables[i];
+            let inspected = i + 1;
             if (self.compiled.include_prefabs || !table.has_id(Id::Tag(prefab_tag)))
                 && table_passes_static_steps(table, &self.compiled, wildcard)
             {
                 self.matched_tables
                     .try_push(table.id())?;
             }
-            self.last_table_count += 1;
+            self.last_table_count = inspected;
         }
         Ok(())
     }
@@ -3867,7 +3869,7 @@ impl<'a> World<'a> {
                             CompiledOp::OptionalCheck => {
                                 next_vars.try_extend_from_slice(frame_v)?;
                                 next_trav.try_extend_from_slice(frame_t)?;
-                                next_frame_count += 1;
+                                next_frame_count = next_frame(next_frame_count)?;
                             }
                             CompiledOp::NotId {
                                 subject,
@@ -3891,7 +3893,7 @@ impl<'a> World<'a> {
                                 )? {
                                     next_vars.try_extend_from_slice(frame_v)?;
                                     next_trav.try_extend_from_slice(frame_t)?;
-                                    next_frame_count += 1;
+                                    next_frame_count = next_frame(next_frame_count)?;
                                 }
                             }
                             CompiledOp::NotPair {
@@ -3929,7 +3931,7 @@ impl<'a> World<'a> {
                                 )? {
                                     next_vars.try_extend_from_slice(frame_v)?;
                                     next_trav.try_extend_from_slice(frame_t)?;
-                                    next_frame_count += 1;
+                                    next_frame_count = next_frame(next_frame_count)?;
                                 }
                             }
                             CompiledOp::RequireId {
@@ -3980,7 +3982,7 @@ impl<'a> World<'a> {
                                 if matched_id {
                                     next_vars.try_extend_from_slice(frame_v)?;
                                     next_trav.try_extend_from_slice(frame_t)?;
-                                    next_frame_count += 1;
+                                    next_frame_count = next_frame(next_frame_count)?;
                                 }
                             }
                             CompiledOp::BindPair { subject, binding } => {
@@ -3988,17 +3990,15 @@ impl<'a> World<'a> {
                                 else {
                                     continue;
                                 };
-                                let remaining = MAX_DSL_MATCH_FRAMES.saturating_sub(next_frame_count);
-                                let produced = eval_bind_pair_step(
+                                next_frame_count = eval_bind_pair_step(
                                     self,
                                     subj_ent,
                                     binding,
-                                    remaining,
+                                    next_frame_count,
                                     (frame_v, frame_t),
                                     &mut next_vars,
                                     &mut next_trav,
                                 )?;
-                                next_frame_count = next_frame_count.saturating_add(produced);
                             }
                             CompiledOp::OrGroup { start, len, .. } => {
                                 let lo = u32_to_usize(start);
@@ -4018,7 +4018,7 @@ impl<'a> World<'a> {
                                 if any_ok {
                                     next_vars.try_extend_from_slice(frame_v)?;
                                     next_trav.try_extend_from_slice(frame_t)?;
-                                    next_frame_count += 1;
+                                    next_frame_count = next_frame(next_frame_count)?;
                                 }
                             }
                             CompiledOp::TraverseComponent {
@@ -4056,7 +4056,7 @@ impl<'a> World<'a> {
                                 {
                                     *slot = found.unwrap_or(Entity::NULL);
                                 }
-                                next_frame_count += 1;
+                                next_frame_count = next_frame(next_frame_count)?;
                             }
                         }
                     }
@@ -4432,12 +4432,21 @@ using alloc: Alloc<'_> {
     }
 }
 
+fn next_frame(count: usize) -> Result<usize, EcsQueryError> {
+    if count >= MAX_DSL_MATCH_FRAMES {
+        return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded {
+            limit: MAX_DSL_MATCH_FRAMES,
+        }));
+    }
+    Ok(count + 1)
+}
+
 // flat scratch buffers avoid intermediate heap structs
 fn eval_bind_pair_step(
     world: &World<'_>,
     subject: Entity,
     binding: PairBinding,
-    max_emit: usize,
+    mut emitted: usize,
     (frame_v, frame_t): (&[Entity], &[Entity]),
     next_vars: &mut cap::Vec<Entity>,
     next_trav: &mut cap::Vec<Entity>,
@@ -4446,14 +4455,13 @@ using alloc: Alloc<'_> {
     let PairBinding { rel: rel_elem, target: target_elem, any_only, rel_is_sparse } = binding;
     let (tid, _) = world.entity_table(subject)?;
     let table = world.table(tid)?;
-    let mut emitted = 0usize;
 
-    let mut try_emit_pair = |r: Entity, t: Entity, count: usize| -> Result<bool, EcsQueryError> {
+    let mut try_emit_pair = |r: Entity, t: Entity, count: usize| -> Result<Option<usize>, EcsQueryError> {
         let mut rel_bind: Option<(usize, Entity)> = None;
         match rel_elem {
             CompiledPairElem::Concrete(expected) => {
                 if r != expected {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             CompiledPairElem::Var(slot) => {
@@ -4462,7 +4470,7 @@ using alloc: Alloc<'_> {
                 if existing.is_null() {
                     rel_bind = Some((idx, r));
                 } else if existing != r {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             CompiledPairElem::Wildcard | CompiledPairElem::Any => {}
@@ -4472,31 +4480,27 @@ using alloc: Alloc<'_> {
         match target_elem {
             CompiledPairElem::Concrete(expected) => {
                 if t != expected {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             CompiledPairElem::Var(slot) => {
                 let idx = usize::from(slot);
                 // Check consistency if the SAME `$var` appears in both slots `($x, $x)`.
                 if rel_bind.is_some_and(|(r_idx, r_val)| r_idx == idx && r_val != t) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let existing = frame_v.get(idx).copied().unwrap_or(Entity::NULL);
                 if existing.is_null() {
                     tgt_bind = Some((idx, t));
                 } else if existing != t {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             CompiledPairElem::Wildcard | CompiledPairElem::Any => {}
         }
 
         // Check the limit after matching, before allocating or writing an excess frame.
-        if count >= max_emit {
-            return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded {
-                limit: MAX_DSL_MATCH_FRAMES,
-            }));
-        }
+        let next = next_frame(count)?;
         let out_v_start = next_vars.len();
         with alloc = alloc {
             next_vars.try_extend_from_slice(frame_v)?;
@@ -4507,13 +4511,13 @@ using alloc: Alloc<'_> {
             let slot = next_vars.get_mut(index).ok_or(EcsQueryError::AllocFailed)?;
             *slot = val;
         }
-        Ok(true)
+        Ok(Some(next))
     };
 
     if let (true, CompiledPairElem::Concrete(rel_ent)) = (rel_is_sparse, rel_elem) {
         for t in world.relation_targets(subject, rel_ent)? {
-            if try_emit_pair(rel_ent, t, emitted)? {
-                emitted += 1;
+            if let Some(next) = try_emit_pair(rel_ent, t, emitted)? {
+                emitted = next;
                 if any_only {
                     return Ok(emitted);
                 }
@@ -4538,8 +4542,8 @@ using alloc: Alloc<'_> {
     // Dynamic relations can match both table pairs and non-fragmenting pairs.
     let sparse = if rel_is_sparse { Some(world.sparse_pairs_for(subject)) } else { None };
     for (r, t) in pairs.chain(sparse.into_iter().flatten()) {
-        if try_emit_pair(r, t, emitted)? {
-            emitted += 1;
+        if let Some(next) = try_emit_pair(r, t, emitted)? {
+            emitted = next;
             if any_only {
                 return Ok(emitted);
             }
@@ -4562,17 +4566,16 @@ using alloc: Alloc<'_> {
     visited.try_insert(start).map_err(|r| EcsError::Alloc(r.why))?;
     queue.try_push(start)?;
     let step_cap = world.live_count().saturating_add(1).min(MAX_TRAVERSAL_DEPTH);
-    let mut head = 0usize;
     let mut steps = 0usize;
 
-    while let Some(&cur) = queue.as_slice().get(head) {
-        head += 1;
+    for head in 0..usize::MAX {
+        let Some(&cur) = queue.as_slice().get(head) else { break };
         // An excluded root seeds the search but never consumes a traversal step.
         if include_self || cur != start {
-            steps += 1;
-            if steps > step_cap {
+            if steps >= step_cap {
                 return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded { limit: step_cap }));
             }
+            steps += 1;
             let (tid, row) = world.entity_table(cur)?;
             let table = world.table(tid)?;
             if world.is_sparse_comp(cid) {
@@ -4652,6 +4655,21 @@ mod tests {
         s.register_relation("Eats", false, false)?;
         s.register_entity("Bob")?;
         Ok(LinearGuard::dismiss(s))
+    }
+
+    #[test]
+    fn frame_budget_accepts_exact_fill_and_rejects_excess() -> Result<(), EcsQueryError> {
+        use super::{MAX_DSL_MATCH_FRAMES, next_frame};
+        let mut count = 0;
+        for _ in 0..MAX_DSL_MATCH_FRAMES {
+            count = next_frame(count)?;
+        }
+        assert_eq!(count, MAX_DSL_MATCH_FRAMES);
+        assert!(matches!(
+            next_frame(count),
+            Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded { limit: MAX_DSL_MATCH_FRAMES }))
+        ));
+        Ok(())
     }
 
     #[test]
