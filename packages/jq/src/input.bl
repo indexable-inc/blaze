@@ -1,0 +1,263 @@
+//! The inputs of a program, read piece by piece from its files.
+
+use std::{collections::VecDeque, fs::File, io::Read};
+
+use crate::events::Events;
+use crate::read::{Fault, after_blanks, lines_in, position, value};
+use crate::value::Value;
+
+/// How inputs are told apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+type Mode {
+    Json |
+    /// Each line is a text.
+    Lines |
+    /// Each place in a value is an input, with the way to it.
+    Events
+}
+
+type Input(
+    files: VecDeque<String>,
+    open: Option<Box<dyn Read>>,
+    name: Option<String>,
+    mode: Mode,
+    /// What is read and not used yet starts at `at`. Whole characters only are in `text`.
+    text: String,
+    at: usize,
+    /// What the files are read into.
+    piece: Vec<u8>,
+    /// The first bytes of a character whose others are not read yet.
+    partial: Vec<u8>,
+    ended: bool,
+    /// Whether anything was asked for.
+    begun: bool,
+    /// The lines before `text`.
+    lines: usize,
+    /// How many bytes of the last line there were before `text`.
+    column: usize,
+    events: Events,
+    /// Whether values come one by one behind a separator, as RFC 7464 has it.
+    seq: bool,
+    /// Files that could not be read.
+    failures: Vec<String>,
+)
+
+/// The most that is read at once.
+const PIECE: usize = 64 * 1024;
+
+impl Input {
+    /// The inputs in `files`, or on the standard input if there are none.
+    fn new(files: [String], mode: Mode, seq: bool) -> Input {
+        let mut files: VecDeque<String> = files.iter().cloned().collect();
+        let named = !files.is_empty();
+        if !named {
+            files.push_back("-".to_string());
+        }
+        Input {
+            files,
+            open: None,
+            name: None,
+            mode: mode.clone(),
+            text: String::new(),
+            at: 0,
+            piece: vec![0; PIECE],
+            partial: Vec::new(),
+            ended: false,
+            begun: false,
+            lines: 0,
+            column: 0,
+            events: Events::new(),
+            seq,
+            failures: Vec::new(),
+        }
+    }
+
+    /// Opens the next file. `false` says that there is none.
+    fn open_next(mut self) -> bool {
+        while let Some(path) = self.files.pop_front() {
+            if path == "-" {
+                self.open = Some(Box::new(std::io::stdin()));
+                self.name = None;
+                return true;
+            }
+            match File::open(&path) {
+                Ok(file) => {
+                    self.open = Some(Box::new(move file));
+                    self.name = Some(path);
+                    return true;
+                }
+                Err(error) => self.failures.push(format!("jq: error: Could not open file {path}: {}", why(&error))),
+            }
+        }
+        false
+    }
+
+    /// Reads on, and lets go of what is used up. A long value is read from its start again each time
+    /// it is not whole yet, so at least as much is read as is held of it.
+    fn more(mut self) {
+        self.begun = true;
+        let used = &self.text[..self.at];
+        self.lines += lines_in(used);
+        self.column = used.rfind('\n').map_or(self.column + used.len(), |line| used.len() - line - 1);
+        self.text.drain(..self.at);
+        self.at = 0;
+        let mut piece = std::mem::take(&mut self.piece);
+        let enough = if self.text.len() < PIECE { 0 } else { 2 * self.text.len() };
+        loop {
+            let read = self.read(mut piece);
+            self.add(&piece[..read]);
+            if self.ended || self.text.len() >= enough {
+                break;
+            }
+        }
+        self.piece = piece;
+    }
+
+    /// Fills the start of `piece` from the files. Nothing is read only when they have ended.
+    fn read(mut self, mut piece: [u8]) -> usize {
+        while !self.ended {
+            if self.open.is_none() && !self.open_next() {
+                self.ended = true;
+                break;
+            }
+            let Some(file) = &mut self.open else { break };
+            let read = file.read(&mut piece);
+            match move read {
+                Ok(0) => self.open = None,
+                Ok(read) => return read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    self.failures.push(format!("jq: error: Could not read {}: {}", self.name.as_deref().unwrap_or("<stdin>"), why(&error)));
+                    self.open = None;
+                }
+            }
+        }
+        0
+    }
+
+    /// Adds `bytes` to the text, with U+FFFD for what is no UTF-8. A character that is not whole
+    /// at the end waits for its other bytes.
+    fn add(mut self, bytes: [u8]) {
+        let joined;
+        let mut rest = &bytes[..];
+        if !self.partial.is_empty() {
+            joined = [&self.partial[..], &bytes[..]].concat();
+            self.partial.clear();
+            rest = &joined[..];
+        }
+        if self.lines + self.column + self.text.len() == 0 {
+            rest = rest.strip_prefix(b"\xef\xbb\xbf").unwrap_or(rest);
+        }
+        while !rest.is_empty() {
+            let wrong = match std::str::from_utf8(rest) {
+                Ok(text) => return self.text.push_str(text),
+                Err(error) => error,
+            };
+            let (good, bad) = rest.split_at(wrong.valid_up_to());
+            self.text.push_str(std::str::from_utf8(good).unwrap_or(""));
+            if wrong.error_len().is_none() && !self.ended {
+                self.partial = bad.to_vec();
+                return;
+            }
+            self.text.push('\u{fffd}');
+            rest = &bad[wrong.error_len().unwrap_or(bad.len())..];
+        }
+    }
+
+    fn next(mut self) -> Result<Option<Value>, String> {
+        if self.mode == Mode::Lines {
+            return Ok(self.next_line());
+        }
+        loop {
+            self.at = self.start(&self.text, self.at);
+            if self.at == self.text.len() && !self.ended {
+                self.more();
+                continue;
+            }
+            let found = if self.mode == Mode::Events {
+                self.events.next(&self.text, mut self.at, self.ended)
+            } else if self.at == self.text.len() {
+                Ok(None)
+            } else {
+                let read = value(&self.text, self.at);
+                match move read {
+                    Ok((_, end)) if !self.is_whole(end) => Err(Fault::Short("Unfinished JSON term")),
+                    Ok((value, end)) => {
+                        self.at = end;
+                        Ok(Some(value))
+                    }
+                    Err(fault) => Err(fault),
+                }
+            };
+            match move found {
+                Ok(None) | Err(Fault::Short(_)) if !self.ended => self.more(),
+                Ok(found) => return Ok(found),
+                Err(fault) => return Err(self.why(fault, &self.text)),
+            }
+        }
+    }
+
+    /// Where a value may start. In a sequence, a separator comes before it.
+    fn start(self, text: &str, at: usize) -> usize {
+        let mut at = after_blanks(text, at);
+        while self.seq && text.as_bytes().get(at) == Some(&0x1e) {
+            at = after_blanks(text, at + 1);
+        }
+        at
+    }
+
+    fn next_line(mut self) -> Option<Value> {
+        let mut from = self.at;
+        loop {
+            if let Some(len) = self.text[from..].find('\n') {
+                let line = Value::text(&self.text[self.at..from + len]);
+                self.at = from + len + 1;
+                return Some(line);
+            }
+            if self.ended {
+                let line = &self.text[self.at..];
+                let line = if line.is_empty() { None } else { Some(Value::text(line)) };
+                self.at = self.text.len();
+                return line;
+            }
+            from = self.text.len() - self.at;
+            self.more();
+        }
+    }
+
+    /// Whether a value that ends at `end` ends there for sure: a number at the end of what is read
+    /// may go on.
+    fn is_whole(self, end: usize) -> bool {
+        self.ended || end < self.text.len() || self.text.ends_with(['"', '}', ']'])
+    }
+
+    /// What is wrong with `text`, which is what is held.
+    fn why(self, fault: Fault, text: &str) -> String {
+        let (what, end, read) = match fault {
+            Fault::Short(what) => (what, " at EOF", text),
+            // The byte that tells of it is read.
+            Fault::Wrong { what, at } => (what, "", &text[..text.ceil_char_boundary(at + 1)]),
+        };
+        format!("{what}{end} at {}", position(read, self.lines, self.column))
+    }
+
+    /// The lines begun when the value that ends at `at` of `text` was read. jq reads by lines.
+    fn line_number(self, text: &str, at: usize) -> usize {
+        let begun = !self.ended || text[at..].contains('\n');
+        self.lines + lines_in(&text[..at]) + usize::from(self.begun && begun)
+    }
+
+    /// Where an error happened, as jq says it.
+    fn place(self, text: &str, at: usize) -> String {
+        if !self.begun {
+            return "<unknown>".to_string();
+        }
+        format!("{}:{}", self.name.as_deref().unwrap_or("<stdin>"), self.line_number(text, at))
+    }
+}
+
+/// What an error of the system says, without its number.
+fn why(error: &std::io::Error) -> String {
+    let text = error.to_string();
+    text.split(" (os error").next().unwrap_or("").to_string()
+}
