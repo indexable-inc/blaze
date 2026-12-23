@@ -22,5 +22,5 @@ The warning is fair, and it is aimed at what [principle
 stack.
 
 Blaze's answer is that a reference is only the floor. rustc settles what frozen Rust means, while
-the edition, the [proofs](../plan/proofs.md) and the library have to be right on their own. That
+the edition, the [proofs](../../tools/lean/theorems.json) and the library have to be right on their own. That
 does not answer the question about people. A project of one team has to earn that part separately.
