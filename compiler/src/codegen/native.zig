@@ -304,13 +304,19 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, reuse: ?*
         return view;
     }
     try reach.run(a, &view, .functions);
+    _ = try @import("../ir/opt/settled.zig").run(&view);
     try explain.Trace.capture(&view, "inline");
+    const constants = view.rodata.items.len;
     const driver = @import("../ir/opt/driver.zig");
     if (goal == .speed) {
         _ = try driver.optimizeModuleWithOptions(a, &view, .{ .cache = reuse, .borrowed = true });
     } else {
         _ = try driver.runBatch(.compact, a, &view, null, 0, null, if (reuse) |s| .{ .session = s, .index = 0 } else null, .{});
     }
+    // The tables that the optimizer made.
+    const tables = std.mem.alignForward(usize, constants, 8);
+    if (view.entries != null and view.rodata.items.len > tables)
+        try view.pieces.append(a, .{ .at = @intCast(tables), .len = @intCast(view.rodata.items.len - tables), .alignment = 8, .global = false });
     try reach.run(a, &view, .all);
     return view;
 }

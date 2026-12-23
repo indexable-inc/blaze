@@ -14,10 +14,9 @@ const none = ssa.NONE;
 /// What an instruction's value is the address of: `offset` bytes into a piece.
 const Place = struct { piece: u32 = none, offset: u32 = 0 };
 
-/// Replaces loads by constants and sets `changed` for their functions. Returns how many.
-pub fn run(m: *Module, changed: []bool) !usize {
+/// Replaces loads by constants. Returns how many.
+pub fn run(m: *Module) !usize {
     if (m.entries == null) return 0;
-    std.debug.assert(changed.len >= m.functions.items.len);
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -35,11 +34,9 @@ pub fn run(m: *Module, changed: []bool) !usize {
     const places = try a.alloc(Place, longest);
     for (m.functions.items) |*f| if (names(f)) s.uses(f, places);
     var count: usize = 0;
-    for (m.functions.items, changed[0..m.functions.items.len]) |*f, *c| if (names(f)) {
-        const n = s.fold(f, places);
-        if (n != 0) c.* = true;
-        count += n;
-    };
+    for (m.functions.items) |*f| {
+        if (names(f)) count += s.fold(f, places);
+    }
     return count;
 }
 
@@ -176,14 +173,24 @@ fn constant(f: *const ssa.Function, id: u32) ?u64 {
 
 const testing = std.testing;
 
-/// One function that reads the flag and one that may do something else to it.
-fn testFlag(a: A, second: enum { nothing, write, pass }, reached: bool) !usize {
+/// One function that reads the flag, and one that may do something else to it and that the first one, data or nobody
+/// names.
+fn testFlag(a: A, second: enum { nothing, write, pass }, reached: enum { call, address, data, exported, no }) !usize {
     var m: Module = .{};
     const flag = try m.addGlobal(a, &.{ 7, 0, 0, 0, 9, 0, 0, 0 }, 8);
     try m.pieces.append(a, .{ .at = flag, .len = 8, .alignment = 8, .global = true, .writable = true });
-    var b = try ssa.SsaBuilder.init(a, "reads", &.{}, .u32);
+    const slot = try m.addGlobal(a, &@as([8]u8, @splat(0)), 8);
+    try m.pieces.append(a, .{ .at = slot, .len = 8, .alignment = 8, .global = true, .writable = true });
+    if (reached == .data) try m.addDataPointer(a, .{ .at = slot, .target = .{ .function = 1 } });
+    var b = try ssa.SsaBuilder.init(a, "reads", &.{.u64}, .u32);
     b.switchToBlock(try b.createBlock());
-    if (reached) _ = try b.call(1, .u32, &.{});
+    switch (reached) {
+        .call => _ = try b.call(1, .u32, &.{}),
+        // As a handler of signals or the start of a thread goes to the system.
+        .address => _ = try b.callIndirect(try b.param(0), .u32, &.{try b.fnPtr(1)}),
+        .data => _ = try b.callIndirect(try b.load64(try b.globalAddr(slot), 0), .u32, &.{}),
+        .exported, .no => {},
+    }
     const base = try b.globalAddr(flag);
     try b.ret(try b.add(try b.load32(base, 4), try b.atomicLoad(.u32, base)));
     _ = try m.addFunction(a, try b.finish());
@@ -197,11 +204,9 @@ fn testFlag(a: A, second: enum { nothing, write, pass }, reached: bool) !usize {
     }
     try c.ret(try c.constTyped(.u32, 0));
     _ = try m.addFunction(a, try c.finish());
-    m.entries = &.{0};
+    m.entries = if (reached == .exported) &.{ 0, 1 } else &.{0};
     try @import("reach.zig").run(a, &m, .functions);
-    var changed: [2]bool = @splat(false);
-    const n = try run(&m, &changed);
-    try testing.expectEqual(n != 0, changed[0]);
+    const n = try run(&m);
     const ops = m.functions.items[0].insts;
     var sum: u64 = 0;
     for (ops.items(.op), 0..) |op, i| if (op == .const_u64) {
@@ -215,10 +220,10 @@ test "settled: a static is a constant once nothing in the program can write it" 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqual(2, try testFlag(a, .nothing, true));
-    try testing.expectEqual(0, try testFlag(a, .write, true));
-    try testing.expectEqual(0, try testFlag(a, .pass, true));
-    try testing.expectEqual(2, try testFlag(a, .write, false));
+    try testing.expectEqual(2, try testFlag(a, .nothing, .call));
+    inline for (.{ .call, .address, .data, .exported }) |how| try testing.expectEqual(0, try testFlag(a, .write, how));
+    try testing.expectEqual(0, try testFlag(a, .pass, .call));
+    try testing.expectEqual(2, try testFlag(a, .write, .no));
 }
 
 test "settled: addresses that the image fills in are not read as numbers" {
@@ -240,7 +245,6 @@ test "settled: addresses that the image fills in are not read as numbers" {
     try b.ret(sum);
     _ = try m.addFunction(a, try b.finish());
     m.entries = &.{0};
-    var changed = [_]bool{false};
     // The size in the table, and the word behind the address. The last one ends outside.
-    try testing.expectEqual(2, try run(&m, &changed));
+    try testing.expectEqual(2, try run(&m));
 }

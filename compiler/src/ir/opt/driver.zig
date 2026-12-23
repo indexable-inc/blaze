@@ -516,11 +516,8 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         try Trace.capture(module, "specialize");
         // Only the first pass can introduce specialized copies. Subsequent
         // rewrites consume caller fuel, remove pads or resolve indirect edges.
+        if (peval_hits == 0 and inlined == 0 and module.functions.items.len == before) break;
         @memset(changes[before..module.functions.items.len], true);
-        try @import("reach.zig").run(allocator, module, .functions);
-        // It never takes back what it did, so this ends: each hit removes a load.
-        const settled = try @import("settled.zig").run(module, changes);
-        if (peval_hits == 0 and inlined == 0 and settled == 0 and module.functions.items.len == before) break;
     }
     try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
     try Trace.capture(module, "tail-cycle");
