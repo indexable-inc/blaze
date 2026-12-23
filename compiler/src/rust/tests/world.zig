@@ -660,3 +660,25 @@ test "rust.world after any edits the records are those of a run from nothing" {
     }
     if (given != null) std.debug.print("{d} edits: of {d} heads, {d} bodies and {d} functions, {d}, {d} and {d} were read again\n", .{ n, all[0], all[1], all[2], made[0], made[1], made[2] });
 }
+
+test "rust.world hidden holder and shared result lifetime facts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try Records.inEdition(a,
+        \\struct Parser { text: &str }
+        \\fn both(a: str, b: str) -> &str { &a }
+        \\fn word(p: Parser) -> &str from p.text { p.text }
+    , .blaze2027);
+    const parser = try r.facts(a, "crate::Parser");
+    try std.testing.expect(std.mem.indexOf(u8, parser, "hidden lifetime parameter") != null);
+    try std.testing.expect(std.mem.indexOf(u8, parser, "lifetime @&: of the hidden lifetime parameter") != null);
+    const both = try r.facts(a, "crate::both");
+    try std.testing.expectEqual(2, std.mem.count(u8, both, "shared with the result"));
+    try std.testing.expect(std.mem.indexOf(u8, both, "lifetime @&: of a, b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try r.facts(a, "crate::word"), "lifetime @&: of p.text") != null);
+    for ([_]rust.ids.Edition{ .rust2024, .blaze }) |edition| {
+        const old = try Records.inEdition(a, "struct X; fn take(a:X){}", edition);
+        try std.testing.expectEqualStrings("", try old.facts(a, "crate::take"));
+    }
+}
