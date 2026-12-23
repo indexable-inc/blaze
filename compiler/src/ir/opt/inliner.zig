@@ -525,7 +525,10 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
         starts[bi] = block + splits;
         for (blk.inst_start + 1..blk.inst_end - 1) |i| {
             const op = caller.insts.items(.op)[i];
-            if (op != .call and op != .call_indirect and op != .syscall) continue;
+            switch (op.operands()) {
+                .arguments, .indirect => {},
+                .none, .lhs, .pair, .triple => continue,
+            }
             const args = caller.callArgsOf(i);
             if (op != .call or !canInline(id, module.functions.items, i, eligible, graphs)) {
                 try kept.append(scratch, .{ .site = @intCast(i), .start = @intCast(tables.call_args.items.len) });
@@ -1011,12 +1014,14 @@ test "inliner splices forward identity chains in place and drops only removed ar
     const producer = try b.createBlock();
     b.switchToBlock(entry);
     const input = try b.param(0);
+    const slot = try b.stackAlloc(16, 16);
     try b.jump(producer);
     b.switchToBlock(producer);
     const first = try b.call(0, .u64, &.{input});
     try b.jump(user);
     b.switchToBlock(user);
     const second = try b.call(0, .u64, &.{first});
+    _ = try b.vector(.vsplat64, second, NONE, slot);
     try b.ret(try b.call(1, .u64, &.{second}));
     const id = try m.addFunction(a, try b.finish());
     const f = &m.functions.items[id];
@@ -1024,7 +1029,12 @@ test "inliner splices forward identity chains in place and drops only removed ar
     try t.expectEqual(2, try inlineSmallFunctions(a, &m, 64));
     try @import("validate.zig").validateModule(a, &m);
     try t.expect(f.insts.items(.op).ptr == storage);
-    try t.expectEqual(1, f.call_args.items.len);
+    try t.expectEqual(3, f.call_args.items.len);
+    const vec = std.mem.findScalar(ssa.Op, f.insts.items(.op), .vector).?;
+    const args = f.callArgsOf(vec);
+    try t.expectEqual(2, args.len);
+    try t.expectEqual(args[0], f.call_args.items[2]);
+    try t.expectEqual(ssa.Op.stack_alloc, f.insts.get(args[1]).op);
     try t.expectEqual(ssa.Op.param, f.insts.get(f.call_args.items[0]).op);
     try t.expectEqual(0, std.mem.countScalar(ssa.Op, f.insts.items(.op), .copy));
 }
