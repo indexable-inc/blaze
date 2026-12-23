@@ -67,7 +67,7 @@ fn optimizeFuncWithSlab(comptime level: OptLevel, allocator: Allocator, func: *F
     slab.reset();
     // Seven shift/OR pairs plus a block and terminator need at least
     // 16 ops. Smaller bodies can only benefit from stack forwarding.
-    const candidate = func.insts.len >= 16 or std.mem.findScalar(ssa.Op, func.insts.items(.op), .stack_alloc) != null;
+    const candidate = func.insts.len >= 16 or (func.param_noalias_mask != 0 and func.blocks.items.len > 1) or std.mem.findScalar(ssa.Op, func.insts.items(.op), .stack_alloc) != null;
     const promoted = candidate and try sroa.runSroaWithScratch(allocator, func, slab.allocator());
     slab.reset();
     if (cfg_changed or promoted) {
