@@ -19,8 +19,8 @@ Many small packages, each one idea, all our own. They find each other by name th
 - **Less to write.** An allocator that is clear from the code is not written. A promise such as `nopanic` is said once for a package or module. A value ends in one way, `End`. [How](/compiler/design/end-of-a-value.md)
 - **Words that say nothing go.** Counted in our packages on 2026-12-23, to be removed from Blaze and from the code by `project.upgrade`, one after the other, the most frequent first:
   - `pub` (73,000): everything can be used. `sealed` protects an invariant.
-  - `use` lines (19,000) and `mod` lines (2,600): a name is found where it is unique, and a file is a module.
-  - `#[inline]` (13,000): the optimizer decides from what it knows of the callers. Where it decides badly, fix it there.
+  - `use` lines (19,000) and `mod` lines (2,600): a bare name comes from the own package or the core, everything else is written `http::Server` at each use, and a file is a module. The session fills in the package when a bare name fits one item. So a file is exact, and nothing that another package adds can change what a name means.
+  - `#[inline]` (13,000): the optimizer decides from what a call gains and from counts of real runs. Remove it only after measuring.
   - `#[derive]` (10,000): comparing, printing and hashing follow from the fields. A type says only where it differs.
   - Declared lifetimes (8,400) where the body shows them.
   - `#[must_use]` (2,400): an unused result is an error for every function, and `_ =` says that it is meant.
