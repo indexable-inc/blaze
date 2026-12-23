@@ -17,7 +17,7 @@ pub const zig: ?pins.Input = if (builtin.os.tag == .macos and builtin.cpu.arch =
 /// Makes `to`, unless it is there. A command that stops half way leaves nothing at `to`.
 pub fn need(a: A, io: Io, comptime input: pins.Input, to: S, w: *Io.Writer) !void {
     if (Io.Dir.cwd().access(io, to, .{})) |_| return else |err| if (err != error.FileNotFound) return err;
-    try w.print("fetching {s}\n", .{input.says});
+    try begin(w, input);
     try w.flush();
     var client = fetch.Client.init(a, io);
     defer client.deinit();
@@ -28,6 +28,11 @@ pub fn need(a: A, io: Io, comptime input: pins.Input, to: S, w: *Io.Writer) !voi
     };
     defer a.free(bytes);
     try place(a, io, bytes, input, to);
+}
+
+/// Indented, as every line that tells what is done on the way and not what was found.
+pub fn begin(w: *Io.Writer, input: pins.Input) !void {
+    try w.print("  fetching {s}\n", .{input.says});
 }
 
 fn place(a: A, io: Io, bytes: S, input: pins.Input, to: S) !void {
