@@ -68,3 +68,20 @@ code that wants the error calls `end`.
 2. Errors, rules 2 to 4, on a type that the test declares.
 3. Containers and shared values. Files of bstd.
 4. `With`, then remove `drop_with`. `end` that waits.
+
+## Reviewing the package migration
+
+Run `dev end-impl FILE...` on the source files of one package. It parses the
+impls and reports which bodies consist entirely of calls on fields with the
+same context. It skips comments and unexpanded macro bodies. Use
+`dev end-impl --omit FILE` to preview the file without those candidates.
+Before applying, compare field order, check the trait bounds and look for
+explicit callers. An impl that releases storage behind a pointer still needs
+to describe the live elements and release the storage.
+
+One associated type cannot describe two independent choices of provider for
+the same owner. For example, both `impl Release<Pool> for Buffer` and
+`impl Release<Arena> for Buffer` can exist. Two `impl End for Buffer` would
+overlap. A context such as `&'a mut Pool` can also have a lifetime chosen
+at the call that does not occur in `Buffer`. Migrating those owners requires
+a common provider interface or a context parameter chosen at the call.
