@@ -35,6 +35,8 @@ const Trial = struct {
 
     fn deinit(s: *Trial) void {
         if (!supported) return;
+        // Large functions of the library are not walked to the end.
+        @import("../rust/flow/drops/audit.zig").allow(.states);
         while (s.images.pop()) |handle| std.debug.assert(std.c.dlclose(handle) == 0);
         s.session.deinit();
         s.arena.deinit();
