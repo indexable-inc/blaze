@@ -193,19 +193,20 @@ index dfaf59ae742de6269b462155a8dee140db227f33..9cef4554c55e747e0ddc549e1a59f019
      atomic::AtomicPtr::new(OsFunctions::DEFAULT as *const _ as *mut _);
  
 diff --git a/core/src/lib.rs b/core/src/lib.rs
-index 4974f62f15bcd89e391716f51b1b256afb86cbeb..c6b7d03cac48b40566d0bb35826c9781cf78567e 100644
+index 4974f62f15bcd89e391716f51b1b256afb86cbeb..50ba0fba097d11b485759f871b3811abd6c528d8 100644
 --- a/core/src/lib.rs
 +++ b/core/src/lib.rs
-@@ -63,6 +63,8 @@
+@@ -63,6 +63,9 @@
  ))]
  #![no_core]
  #![rustc_coherence_is_core]
++#![feature(associated_type_defaults, never_type)]
 +// blaze: `u3` and `i24` name integers of those widths here (`num::arbitrary`).
 +#![blaze::arbitrary_ints]
  #![rustc_preserve_ub_checks]
  //
  // Lints:
-@@ -283,6 +285,13 @@ pub mod default;
+@@ -283,6 +286,13 @@ pub mod default;
  pub mod error;
  #[unstable(feature = "field_projections", issue = "145383")]
  pub mod field;
@@ -1590,6 +1591,34 @@ index 57f0015be2c3a7c6243cf96b574df096ed1baf5f..d2d6afddd0b80c199e6457a7e43299dc
  #[unstable(feature = "f16b", issue = "160630")]
  pub use bfloat::f16b;
  #[unstable(feature = "complex_numbers", issue = "154023")]
+diff --git a/core/src/ops/mod.rs b/core/src/ops/mod.rs
+index 9b5915a901aaabc8874079e6f905e27f54ea9c53..fc26fdc3c0c290f132d4835dcb7ca9809e1b3d1f 100644
+--- a/core/src/ops/mod.rs
++++ b/core/src/ops/mod.rs
+@@ -202,3 +202,23 @@
+ pub use self::unsize::CoerceUnsized;
+ #[unstable(feature = "dispatch_from_dyn", issue = "none")]
+ pub use self::unsize::DispatchFromDyn;
++
++/// How to finish an owned value when it leaves scope in blaze-2027.
++#[lang = "end"]
++#[unstable(feature = "blaze_end", issue = "none")]
++pub trait End: Sized {
++    /// The error that finishing the value can add to the enclosing function.
++    #[lang = "end_error"]
++    #[unstable(feature = "blaze_end", issue = "none")]
++    type Error = !;
++
++    /// Finish after success. Calling this explicitly consumes the value.
++    #[lang = "end_fn"]
++    #[unstable(feature = "blaze_end", issue = "none")]
++    fn end(self) -> Result<(), Self::Error>;
++
++    /// Release the value during failure without replacing the original error.
++    #[lang = "abandon"]
++    #[unstable(feature = "blaze_end", issue = "none")]
++    fn abandon(self);
++}
 diff --git a/core/src/panic/location.rs b/core/src/panic/location.rs
 index 43fbda2adf4760f2a5b2f881187359f759087539..cf08c812f3d023d0746a99aad4618dcadceef00e 100644
 --- a/core/src/panic/location.rs
