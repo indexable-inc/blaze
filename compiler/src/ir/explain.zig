@@ -137,10 +137,35 @@ pub const Scalar = struct {
     }
 };
 
+const Site = struct {
+    stage: usize,
+    callee: u32,
+    site: usize,
+    body: F,
+    start: usize,
+    end: usize,
+    result: u32,
+    known: bool,
+};
+
 pub const Trace = struct {
+    pub fn insert(t: *Trace, m: *const ssa.Module, callee: u32, site: usize, f: *const F, start: usize, end: usize, result: u32, linear: bool) !void {
+        const a = t.arena.allocator();
+        const orig = m.traces.?[callee].original;
+        try t.sites.append(a, .{ .stage = t.states.items.len, .callee = callee, .site = site, .body = try @import("verify_packet.zig").cloneFunction(a, f), .start = start, .end = end, .result = result, .known = linear and orig != null and identical(orig.?, f) });
+    }
+    pub fn expanded(t: *Trace, f: *const F, map: []const u32, blocks: []const u32) !void {
+        try t.append(f, "inline");
+        const s = &t.states.items[t.states.items.len - 1];
+        const a = t.arena.allocator();
+        s.remap = try a.dupe(u32, map);
+        s.blocks = try a.dupe(u32, blocks);
+    }
     arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.smp_allocator),
     states: std.ArrayList(Snapshot) = .empty,
     next: Id = 0,
+    original: ?*const F = null,
+    sites: std.ArrayList(Site) = .empty,
     enabled: bool = true,
     length: usize = 0,
     machine: S = "",
@@ -276,7 +301,24 @@ fn roots(w: *W, s: Snapshot) !void {
     try w.writeByte(']');
 }
 
-fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool) !void {
+fn transition(w: *W, x: Snapshot, y: Snapshot, first: *bool, sites: []const Site, stage: usize) !void {
+    if (std.mem.eql(u8, y.pass, "inline") and sites.len != 0) {
+        var j: usize = 0;
+        while (j < sites.len and sites[j].stage < stage) j += 1;
+        if (j < sites.len and sites[j].stage == stage) {
+            for (x.f.insts.items(.op), 0..) |op, i| {
+                if (op == .block) continue;
+                try comma(w, first);
+                if (j < sites.len and sites[j].stage == stage and sites[j].site == i) {
+                    const site = sites[j];
+                    const result = if (site.result == ssa.NONE) null else y.id(site.result);
+                    if (site.known) try json(w, .{ x.id(i), result, .{ "inline", j } }) else try json(w, .{ x.id(i), result, .{ "unknown", "inline" } });
+                    j += 1;
+                } else try json(w, .{ x.id(i), y.id(if (y.remap.len == 0) i else y.remap[i]), .{"same"} });
+            }
+            return;
+        }
+    }
     if (y.compacted) {
         const count = if (y.remap.len == 0) y.f.insts.len else y.remap.len;
         for (0..count) |i| {
@@ -349,14 +391,23 @@ pub fn write(a: A, ex: *Explanation, m: *const ssa.Module, goal: S, target: S, i
             if (j != 0) try w.writeByte(',');
             try graph(w, s);
         }
+        try w.writeAll("],\"inlines\":[");
+        for (t.sites.items, 0..) |site, k| {
+            if (k != 0) try w.writeByte(',');
+            try w.print("{{\"stage\":{d},\"site\":{d},\"callee\":{d},\"range\":[{d},{d}],\"result\":{d},\"before\":", .{ site.stage, site.site, site.callee, site.start, site.end, site.result });
+            if (m.traces.?[site.callee].original) |orig| try graph(w, .{ .f = orig.*, .base = 0, .pass = "input" }) else try w.writeAll("null");
+            try w.writeAll(",\"body\":");
+            try graph(w, .{ .f = site.body, .base = 0, .pass = "inline" });
+            try w.writeByte('}');
+        }
         try w.writeAll("],\"equal\":[");
         first = true;
         var prev = before;
-        for (states[1..]) |s| {
-            try transition(w, prev, s, &first);
+        for (states[1..], 1..) |s, k| {
+            try transition(w, prev, s, &first, t.sites.items, k);
             prev = s;
         }
-        try transition(w, prev, after, &first);
+        try transition(w, prev, after, &first, &.{}, 0);
         try w.writeAll("],\"roots\":{\"before\":");
         try roots(w, before);
         try w.writeAll(",\"after\":");

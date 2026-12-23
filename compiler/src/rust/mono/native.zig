@@ -29,7 +29,7 @@ pub fn buildExplained(a: A, io: std.Io, home: ?[]const u8, target: executable.Ta
     var source = input.*;
     if (ex) |log| {
         source.traces = try scratch.alloc(explain.Trace, log.symbols.len);
-        for (source.traces.?, log.symbols) |*t, name| t.* = .{ .enabled = std.mem.find(u8, name, log.filter) != null };
+        for (source.traces.?, log.symbols, 0..) |*t, name, i| t.* = .{ .enabled = std.mem.find(u8, name, log.filter) != null, .original = if (i < input.functions.items.len) &input.functions.items[i] else null };
     }
     defer if (source.traces) |ts| {
         for (ts) |*t| t.arena.deinit();

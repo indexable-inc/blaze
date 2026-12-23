@@ -101,3 +101,19 @@ epilogue, as [pos,next,kind,rd,rd2,a,b,base,index,disp,width] from Step.
 decoded is the end of the decoded prefix. Derive the full stream from
 units, including implicit register reads and writes. Check the ABI,
 spills, reloads, branches and joins against the locations and SSA.
+
+## Inlining
+
+`inlines` contains {stage,site,callee,range,result,before,body}. stage
+is one-based in stages. site is the call's local index just before it.
+range is the half-open interval of new local indices in the destination,
+possibly empty for parameter substitution. result is the replacement
+index or 4294967295 for void. before and body have independent local
+namespaces starting at zero. They give the callee at entry (null for
+a new specialization) and at substitution, even under a symbol filter.
+["inline",k] requires checking entry and substituted graphs agree, the
+signature and arguments match, the straight-line body was copied in
+execution order under parameter substitution, and the returned value
+and continuation agree. Maps give the entry block and value indices of
+the caller, empty for identity. Changed callees, graph splits and
+forwarding through another call stay unknown.

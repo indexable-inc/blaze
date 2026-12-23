@@ -1,3 +1,4 @@
+const Trace = @import("../explain.zig").Trace;
 const ssa = @import("../ssa/mod.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -75,7 +76,7 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
     const eligible = try a.alloc(Replacement, funcs.len);
     defer a.free(eligible);
     for (funcs, eligible) |*f, *ok| ok.* = singleOperation(f);
-    for (view.functions.items) |*caller| {
+    for (view.functions.items, 0..) |*caller, caller_id| {
         var shared = true;
         var edges = @import("remap.zig").Edges{ .ops = caller.insts.items(.op) };
         sites: while (edges.next(false)) |site| {
@@ -101,9 +102,11 @@ pub fn inlineSingle(a: Allocator, module: *const Module) !Module {
                 caller.insts = try caller.insts.clone(a);
                 shared = false;
             }
+            if (Trace.get(&view, caller_id)) |t| try t.insert(&view, id, site, f, site, site + 1, @intCast(site), eligible[id] != .forward);
             caller.insts.set(site, result);
         }
     }
+    try Trace.capture(&view, "inline");
     try nativeExpressions(a, &view);
     return view;
 }
@@ -358,6 +361,8 @@ fn bindParameter(scratch: Allocator, params: *std.ArrayListUnmanaged(Fixup), slo
 
 fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize, added: usize, eligible: l1.DenseBitset, graphs: []const ?Graph, ownership: enum { owned, borrowed }) !void {
     const caller = &module.functions.items[id];
+    const trace = Trace.get(module, id);
+    if (trace) |t| try t.record(caller, "call simplification");
     var result = caller.*;
     result.insts = .{};
     result.blocks = .empty;
@@ -384,6 +389,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
             const inst = caller.insts.get(i);
             const f = &module.functions.items[inst.aux];
             const args = caller.callArgsOf(i);
+            const inserted_at = result.insts.len;
             const local = try scratch.alloc(ValueId, f.insts.len);
             if (eligible.get(inst.aux)) {
                 // Walk a linear chain in execution order. Elide parameters and
@@ -460,6 +466,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
                     try result.phi_incomings.appendSlice(allocator, returns[0..n]);
                 } else if (n == 1) map[i] = returns[0].value;
             }
+            if (trace) |t| try t.insert(module, inst.aux, i, f, inserted_at, result.insts.len, map[i], eligible.get(inst.aux));
         }
         try expansion.reserve(allocator, &result, run, blk.inst_end);
         ends[bi] = @intCast(result.blocks.items.len);
@@ -473,6 +480,7 @@ fn rewrite(allocator: Allocator, scratch: Allocator, module: *Module, id: usize,
         result.insts.set(new, inst);
     }
     try @import("cfg.zig").rebuildPreds(allocator, &result);
+    if (trace) |t| try t.expanded(&result, map, starts);
     if (ownership == .owned) caller.deinit(allocator);
     caller.* = result;
 }
