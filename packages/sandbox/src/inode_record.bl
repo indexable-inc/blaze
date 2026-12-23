@@ -750,8 +750,9 @@ mod tests {
     use blaze_runtime::io::Io;
     use blaze_runtime::mem::TASK_FRAME;
     use blaze_path::Path;
-    use crate::procs::hermetic::Fault;
-    use crate::test::{Given, Seeds, seeded};
+    use blaze_sandbox_plan::Fault;
+    use blaze_core::sim::seeds::{Given, Seeds};
+    use blaze_runtime::test::seeded;
 
     const KEYS: usize = 8;
     const NOW_SEC: i64 = 1_700_000_100;
@@ -777,7 +778,7 @@ mod tests {
         let mut runpath = OwnVec::new_in(shared);
         runpath.extend_from_slice(b"/nix/store/demo-toolchain-closure/lib");
         // Make payload span > 1 KiB (multiple simulated disk sectors) so unsynced/direct writes
-        // genuinely tear across power cuts in `blaze_entry::test::seeded`!
+        // genuinely tear across power cuts in `blaze_runtime::test::seeded`!
         let mut needed = OwnVec::new_in(shared);
         for lib_i in 0..48usize {
             let name = std::format!("libblaze_sim_{idx}_{lib_i:02}.so.1\0");
@@ -815,7 +816,7 @@ mod tests {
         assert_ne!(
             parser_identity(),
             [0u8; 32],
-            "parser_identity must be a non-zero content digest of landlock.rs + inode_record.rs"
+            "parser_identity must be a non-zero content digest of landlock.bl + inode_record.bl"
         );
         let encoded_a = encode_record_with_parser(&rec, &pid_a).expect("encode with parser A");
         assert_eq!(
@@ -829,7 +830,7 @@ mod tests {
         );
     }
 
-    /// Production `DirInodeRecordIo` crash/fault/concurrency program driven by `blaze_entry::test::seeded`
+    /// Production `DirInodeRecordIo` crash/fault/concurrency program driven by `blaze_runtime::test::seeded`
     /// (`blaze_core::sim::Sim`): exercises real `Dir::publish(Durable::Yes)` across power cuts,
     /// sync/write/rename faults, and two racing peer worlds sharing the simulated disk.
     fn dir_io_crash_program(io: &Io, plant: InodeRecordPlant) -> Result<(), Fault> {
@@ -898,9 +899,9 @@ mod tests {
     #[test]
     fn dir_inode_record_io_survives_sim_crashes_and_concurrent_peers() {
         match seeded(
-            "blaze-entry",
+            "blaze-sandbox",
             module_path!(),
-            "dir_inode_record_crash",
+            "dir_inode_record_io_survives_sim_crashes_and_concurrent_peers",
             Seeds::DEFAULT.from(0, 200),
             Given::NOTHING,
             |_: &Cx, io: Io| {
@@ -918,9 +919,9 @@ mod tests {
     #[test]
     fn dir_inode_record_io_sim_catches_planted_direct_write() {
         match seeded(
-            "blaze-entry",
+            "blaze-sandbox",
             module_path!(),
-            "dir_inode_record_direct_write_plant",
+            "dir_inode_record_io_sim_catches_planted_direct_write",
             Seeds::DEFAULT.from(0, 100),
             Given::NOTHING,
             |_: &Cx, io: Io| {

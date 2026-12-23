@@ -18,9 +18,7 @@ use blaze_own::Alloc;
 use blaze_sandbox_plan::{Capture, Event, Fault, HermeticSpec, Stream, Usage};
 use super::{Port, StartView};
 use blaze_clock::Clock;
-use crate::{
-    procs::{Exit, Input, OutPipe, Output, ParentDeath, Read, Run, RunSpec, Spawner, Started, Streams, Waited},
-};
+use blaze_process::{Exit, Input, OutPipe, Output, ParentDeath, Read, Run, RunSpec, Spawner, Started, Streams, Waited};
 use blaze_runtime::cx::Cx;
 
 /// How long one pipe is read before the other is looked at.

@@ -49,10 +49,10 @@ use blaze_core::{
 use blaze_own::{String, Vec};
 use blaze_text::Writes as _;
 
+use blaze_process::host::Exit;
 use super::{BUDGET, Outcome, listed};
 use crate::{
     grant::{Given, Kind, LaunchAlloc, Manifest, Param, Problem, Refused, Spec, Started, Want, same},
-    host::Exit,
     spec::{GrantName, Granted, RunSpec, Scope},
 };
 use blaze_runtime::{io::{Io, Limits, SimWorld}, mem::TASK_FRAME, rt::catch_unwind, task::said};

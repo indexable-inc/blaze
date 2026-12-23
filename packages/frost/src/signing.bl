@@ -26,41 +26,41 @@ pub type Signature = [u8; SIGNATURE_LEN];
 
 /// Public Round 1 nonce commitments `(D_i, E_i)` published by participant `identifier`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SigningCommitments {
+pub type SigningCommitments(
     pub identifier: ParticipantId,
     pub hiding: GroupElement,
     pub binding: GroupElement,
-}
+)
 
 /// Single-use secret signing nonces `(d_i, e_i)` generated in Round 1.
 ///
 /// Linear-style safety: neither `Copy` nor `Clone`, redacted in `Debug`, zeroized on `Drop`,
 /// and consumed by value by [`sign`] so accidental nonce reuse is a compile-time error.
-pub struct SigningNonces {
+pub type SigningNonces(
     identifier: ParticipantId,
     verifying_share: VerifyingShare,
     group_public_key: GroupElement,
     hiding: SecretScalar,
     binding: SecretScalar,
     commitments: SigningCommitments,
-}
+)
 
 impl SigningNonces {
     /// Participant identifier owning these nonces.
     #[must_use]
-    pub const fn identifier(&self) -> ParticipantId {
+    pub const fn identifier(self) -> ParticipantId {
         self.identifier
     }
 
     /// Corresponding public Round 1 commitments `(D_i, E_i)`.
     #[must_use]
-    pub const fn commitments(&self) -> SigningCommitments {
+    pub const fn commitments(self) -> SigningCommitments {
         self.commitments
     }
 }
 
 impl fmt::Debug for SigningNonces {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SigningNonces")
             .field("identifier", &self.identifier)
             .field("hiding", &"[REDACTED]")
@@ -72,14 +72,14 @@ impl fmt::Debug for SigningNonces {
 
 /// Canonical, sorted, deduplicated set of Round 1 commitments bound to a message for Round 2.
 #[derive(Clone, Debug)]
-pub struct SigningPackage<'a> {
+pub type SigningPackage<'a>(
     commitments: [SigningCommitments; MAX_PARTICIPANTS],
     len: usize,
     message: &'a [u8],
-}
+)
 
 impl PartialEq for SigningPackage<'_> {
-    fn eq(&self, other: &Self) -> bool {
+    fn eq(self, other: &Self) -> bool {
         self.message == other.message && self.commitments() == other.commitments()
     }
 }
@@ -116,34 +116,34 @@ impl<'a> SigningPackage<'a> {
 
     /// Sorted slice of Round 1 commitments.
     #[must_use]
-    pub fn commitments(&self) -> &[SigningCommitments] {
+    pub fn commitments(self) -> &[SigningCommitments] {
         self.commitments.get(..self.len).unwrap_or_default()
     }
 
     /// Message being signed.
     #[must_use]
-    pub const fn message(&self) -> &'a [u8] {
+    pub const fn message(self) -> &'a [u8] {
         self.message
     }
 }
 
 /// A participant's Round 2 signature share `z_i`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct SignatureShare {
+pub type SignatureShare(
     pub identifier: ParticipantId,
     pub share: Scalar,
-}
+)
 
 impl SignatureShare {
     /// Serializes `z_i` as 32 little-endian bytes (`SerializeScalar`).
     #[must_use]
-    pub const fn to_bytes(&self) -> [u8; SCALAR_LEN] {
+    pub const fn to_bytes(self) -> [u8; SCALAR_LEN] {
         self.share.to_bytes()
     }
 
     /// Deserializes a canonical signature share strictly below `L`.
     pub const fn from_bytes(
-        identifier: ParticipantId,
+        move identifier: ParticipantId,
         bytes: &[u8; SCALAR_LEN],
     ) -> Result<Self, FrostError> {
         match Scalar::from_canonical_bytes(bytes) {
@@ -207,7 +207,7 @@ pub fn compute_binding_factors(
     let bytes = group_public_key.as_bytes().iter().copied()
         .chain(h4_message(signing_package.message()))
         .chain(h5_commitments(commitments));
-    for (dst, byte) in prefix.iter_mut().zip(bytes) {
+    for (dst, byte) in prefix.iter_mut().zip(move bytes) {
         *dst = byte;
     }
 
@@ -244,7 +244,7 @@ pub fn compute_group_commitment(
 /// Round 2 (`sign`): consumes single-use [`SigningNonces`] by value and produces a participant's
 /// signature share `z_i = d_i + e_i * rho_i + lambda_i * s_i * c mod L` (RFC 9591 Section 5.2).
 pub fn sign(
-    nonces: SigningNonces,
+    move nonces: SigningNonces,
     key_package: &KeyPackage,
     signing_package: &SigningPackage<'_>,
 ) -> Result<SignatureShare, FrostError> {
@@ -409,7 +409,7 @@ pub fn aggregate(
 
     let mut signature = [0u8; SIGNATURE_LEN];
     let bytes = group_commitment.as_bytes().iter().copied().chain(z_sum.to_bytes());
-    for (dst, byte) in signature.iter_mut().zip(bytes) {
+    for (dst, byte) in signature.iter_mut().zip(move bytes) {
         *dst = byte;
     }
 

@@ -444,32 +444,6 @@ pub fn readFilesParallel(pool: *WorkPool, allocator: A, paths: []const []const u
     return files;
 }
 
-/// Every source file below `root_dir`, by name.
-pub fn collectSources(allocator: A, io: std.Io, root_dir: []const u8) ![][]u8 {
-    var dir = if (std.fs.path.isAbsolute(root_dir)) try std.Io.Dir.openDirAbsolute(io, root_dir, .{ .iterate = true }) else try std.Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true });
-    defer dir.close(io);
-    var walker = try dir.walk(allocator);
-    defer walker.deinit();
-    var paths: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (paths.items) |path| allocator.free(path);
-        paths.deinit(allocator);
-    }
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file or !@import("../rust/paths.zig").isSource(entry.basename)) continue;
-        const path = try std.fs.path.join(allocator, &.{ root_dir, entry.path });
-        errdefer allocator.free(path);
-        try paths.append(allocator, path);
-    }
-    const Order = struct {
-        fn less(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    };
-    std.mem.sort([]u8, paths.items, {}, Order.less);
-    return paths.toOwnedSlice(allocator);
-}
-
 test "LPT reserves longest jobs for perflevel0 workers and applies 6+12 QoS" {
     const Batch = struct {
         owners: [37]usize = @splat(99),

@@ -728,11 +728,11 @@ impl Grant for blaze_random::Rng {
     }
 }
 
-impl Grant for crate::host::Host {
+impl Grant for blaze_process::host::Host {
     const KIND: Kind = Kind::Whole("host");
 
     fn grant(from: &Granting<'_>) -> Result<Self, Want> {
-        crate::host::Host::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
+        blaze_process::host::Host::need(from.whole(Self::KIND)?).map_err(Want::NotOffered)
     }
 }
 
@@ -876,14 +876,14 @@ impl Grant for blaze_gpu_device::Gpu {
 /// capability by machine ([`BY_MACHINE`]), made from the host's spawner and the run's clock and
 /// handed on as the narrower authority: it starts a child only under a plan's confinement. A
 /// `main` that may start children only this way names `Hermetic` and never `Host`.
-impl Grant for crate::procs::hermetic::Hermetic {
+impl Grant for blaze_sandbox::Hermetic {
     const KIND: Kind = Kind::Whole("hermetic");
 
-    fn grant(from: &Granting<'_>) -> Result<crate::procs::hermetic::Hermetic, Want> {
+    fn grant(from: &Granting<'_>) -> Result<blaze_sandbox::Hermetic, Want> {
         let io = from.whole(Self::KIND)?;
-        let spawner = crate::procs::Spawner::need(io).map_err(Want::NotOffered)?;
+        let spawner = blaze_process::Spawner::need(io).map_err(Want::NotOffered)?;
         let clock = blaze_clock::Clock::need(io).map_err(Want::NotOffered)?;
-        Ok(crate::procs::hermetic::Hermetic::new(crate::procs::hermetic::HermeticCapOpts { spawner, clock }))
+        Ok(blaze_sandbox::Hermetic::new(blaze_sandbox::HermeticCapOpts { spawner, clock }))
     }
 }
 

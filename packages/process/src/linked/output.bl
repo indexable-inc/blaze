@@ -20,7 +20,7 @@
 //! is killed, when it is done, a stream past its most) are a sans-IO core, [`Collector`],
 //! tested on a scripted child with a planted bug ([`CollectPlant`]); [`Spawner::output`] is its
 //! thin driver. The two pipes are read in turns of [`SLICE`] each, as the hermetic run's port
-//! reads them (procs/hermetic/native.bl): blaze-core has no wait on two descriptors of a child
+//! reads them (/packages/sandbox/src/native.bl): blaze-core has no wait on two descriptors of a child
 //! at once yet.
 
 // TODO: Accept raw arguments and piped input bytes. Share one wait for both output pipes with hermetic runs.
@@ -50,7 +50,7 @@ mod tests;
 pub const SLICE: Duration = Duration::from_millis(2);
 
 /// The span a wait of [`Spawner::output`] is named by in a [`Stopped`].
-const OUTPUT_SPAN: &str = "blaze_entry::procs output";
+const OUTPUT_SPAN: &str = "blaze_process output";
 
 /// What becomes of one of the child's standard output and error.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -222,7 +222,7 @@ impl core::fmt::Debug for OutputError<'_> {
 
 impl Show for OutputError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("blaze_entry::procs output of ").show(self.program).str(": ");
+        out.str("blaze_process output of ").show(self.program).str(": ");
         match &self.fault {
             OutputFault::Part { part, why } => {
                 match part {
@@ -253,7 +253,7 @@ impl Show for OutputError<'_> {
                 out.put_display(stopped);
             }
             OutputFault::Reaped => {
-                out.str("the collector asked to wait for a child already reaped (a bug of blaze_entry::procs output)");
+                out.str("the collector asked to wait for a child already reaped (a bug of blaze_process output)");
             }
         }
     }

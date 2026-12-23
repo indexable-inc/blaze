@@ -18,7 +18,7 @@ use blaze_roots::{Digest, RelPath, RootId, RootKind, Seen};
 use blaze_sandbox_plan::{Access, Event, Fault, FilesError, FilesOp, HermeticSpec, ReportParser, ReportSpec, RootFiles, Stream, Usage};
 use super::{Port, StartView};
 use blaze_int::{Int, idx};
-use crate::procs::Exit;
+use blaze_process::Exit;
 
 /// The virtual time one act takes.
 pub const STEP: Duration = Duration::from_millis(1);

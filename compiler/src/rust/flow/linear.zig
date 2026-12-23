@@ -14,6 +14,8 @@ const g = @import("graph.zig");
 const holding = @import("../items/holding.zig");
 const fold = @import("../types/fold.zig");
 const teardown = @import("teardown.zig");
+const contract = @import("../items/effects.zig").contract;
+const effect = @import("../effect.zig");
 const Masks = @import("states.zig").Masks;
 const Def = ids.Def;
 const Ty = ty.Ty;
@@ -35,6 +37,9 @@ pub const Facts = struct {
     teardown: teardown.Ways = .empty,
     /// Types with an impl of the teardown.
     ends: IdMap(Ty, void) = .empty,
+    /// What the body calls that says in its declaration that it cannot panic. Such a call has no way out by a panic,
+    /// so nothing is owed there. Where the promise is only trusted and wrong, the values leak.
+    calm: IdMap(Def, void) = .empty,
 
     pub fn marked(f: Facts, t: Ty) bool {
         return if (f.types) |h| h.marked(t) else false;
@@ -67,11 +72,19 @@ pub const Facts = struct {
         const h = &q.holding;
         const receiver = try received(q, owner, locals);
         try h.collect(solver, behavior, receiver, @import("check/reach.zig"));
+        var out: Facts = .{ .types = h, .receiver = receiver, .residual = q.lang(.from_residual) };
+        var seen: IdMap(Def, void) = .empty;
         for (resolutions) |r| if (r == .item) switch (q.kind(r.item.def)) {
-            .fn_, .assoc_fn => try h.callee(q, r.item.def),
+            .fn_, .assoc_fn => {
+                const d = r.item.def;
+                try h.callee(q, d);
+                if ((try seen.getOrPut(q.a, d)).found_existing) continue;
+                // A method of a trait promises nothing here: which impl runs is known only for each instance.
+                if (q.parent(d)) |p| if (q.kind(p) == .trait) continue;
+                if ((try contract(q, d, true)).allowed & effect.bit(.panic) == 0) try out.calm.put(q.a, d, {});
+            },
             else => {},
         };
-        var out: Facts = .{ .types = h, .receiver = receiver, .residual = q.lang(.from_residual) };
         if ((try q.marks(owner)).contains(.consumes)) out.consumer = owner;
         out.teardown = try teardown.collect(solver, behavior, h, locals, &out.ends);
         // The impl of the teardown is what ends its receiver.
