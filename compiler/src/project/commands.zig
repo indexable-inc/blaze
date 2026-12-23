@@ -1703,17 +1703,17 @@ test "rust.check 4931 missing script output explains only its own crate's enviro
         \\const X: &str = env!("B_LINES");
         \\const Y: &str = concat!(env!("STAMP"), "!");
     });
-    for ([_]bool{ false, true }) |missing| {
-        if (missing) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}" });
+    for ([_]bool{ false, true }) |script_failed| {
+        if (script_failed) try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/build.rs", .data = "fn main() {}" });
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{out.written()});
         var rows: Rows = .{ .a = a };
         try t.expectEqual(2, try checkRows(t.io, root, .kept, &out.writer, &rows, false));
-        try t.expectEqual(@as(usize, if (missing) 2 else 3), rows.items.items.len);
+        try t.expectEqual(@as(usize, if (script_failed) 2 else 3), rows.items.items.len);
         for (rows.items.items) |row| try t.expectEqualStrings("incomplete", row.code);
         try t.expect(std.mem.find(u8, out.written(), "app needs a value") != null);
-        try t.expectEqual(missing, std.mem.find(u8, out.written(), "needs the output of its build script") != null);
-        for ([_]S{ "B_LINES", "STAMP" }) |name| try t.expectEqual(!missing, std.mem.find(u8, out.written(), name) != null);
+        try t.expectEqual(script_failed, std.mem.find(u8, out.written(), "needs the output of its build script") != null);
+        for ([_]S{ "B_LINES", "STAMP" }) |name| try t.expectEqual(!script_failed, std.mem.find(u8, out.written(), name) != null);
     }
 }
 
