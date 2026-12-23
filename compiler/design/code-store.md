@@ -1,4 +1,4 @@
-# Code is a database, git is a view of it
+# Code is a database, git is its disk
 
 Files and lines are how people once kept programs. The unit of a program is a definition. Two agents that add two
 functions at the end of one file have no conflict, and git reports one. For each agent that works at the same time we keep a
@@ -44,9 +44,9 @@ A new comment in text goes to the node that starts after it, at the end of a lin
 a blank line on both sides to the place. The printer writes each kind so that reading it back gives the same row: `read(print(x)) = x`
 is a law with a generated test.
 
-**One store, not a folder of binary files.** A binary `.bl` for each file would keep the file as the unit and lose what makes text
-useful to others, GitHub and every editor, for nothing. The boundary of a file is itself only a place in the view. An agent asks for
-a definition, its callers or a whole file and gets text. It sends back an edit of a node or of the text it got, as it likes.
+**One store, not a folder of binary files.** A binary `.bl` for each file would keep the file as the unit. The boundary of a file is
+itself only a place in the view. An agent asks for a definition, its callers or a whole file and gets text, because text is what it
+reads best. It sends back an edit of a node or of the text it got, as it likes. No text is kept.
 
 ## A transaction
 
@@ -61,24 +61,37 @@ It names the state it read and the changes it wants: put a definition, rename, m
 
 So a branch is a name for a state, a hundred agents work on one store, and what one of them has checked is checked for all.
 
-## Git is a view
+## Git is a disk
 
-- **Out**: the formatter prints the files, and one transaction is one commit. The same state always gives the same bytes, so
-  the commit has the same digest on each machine. Git's history, GitHub and those who read files lose nothing.
-- **In**: a commit from outside is parsed and compared by definition, and becomes a transaction. A definition keeps its identity by
-  name, else by content, else by likeness, and a guess is marked as one.
-- **Files on disk** are the same view for those who edit text. Saving a file is a transaction.
-- A file that does not parse is kept as text until it does. Nobody loses work because of a missing bracket.
+We control the repository, and nobody has to read it on GitHub. So what is committed is the store itself, and no `.bl` text.
 
-The store is the truth only when both ways have run over all of our history and lost nothing. Until then git is.
+- **Packs that never change**: each push adds one file with the objects that are new, compressed with a dictionary of our own
+  code. Names of files are digests, so two pushes never touch the same file and git has nothing to merge.
+- **One root**: a small file that names the newest state of each branch. A push replaces it only if it still says what the writer
+  read. If not, the transaction is carried over as above and tried again. That is the only place where two writers meet.
+- **Small packs are joined** in the background. Git keeps the old ones in its history, so this happens seldom, and its cost
+  in bytes is measured.
+- **A reader takes the root and then only what it asks for.** CI and a session fetch packs by digest and never have a checkout.
+- **Commits from others** and our history until now come in as text, matched by definition, and a guess is marked as one.
+- What has to be text for others stays text: the README, the licences, the workflow files.
+
+Text gave us three things for free that the store has to give before it takes over:
+
+1. **Search** as fast as `rg` over files, by text and by meaning.
+2. **Reading without our compiler.** The format is described in one page, and a second, small reader that shares no code with the first
+   prints everything. It runs in CI on each push. A bug in the store must not cost us the source.
+3. **Proof of nothing lost**: all of our history goes in and comes out with the same trees.
+
+Until these three hold, the text in git is the original.
 
 ## Steps
 
 1. [A merge by definition](/compiler/design/merge-file.md) as a merge driver for git. It helps today and proves the comparison.
 2. The store, with transactions, branches and a simulated disk that stops at each write.
-3. Both ways to git, run over our history.
+3. Text in and out, run over our history.
 4. The session writes to it: `edit`, `rename`, `branch`, `land`, `why`.
 5. Agents get a branch in place of a copy of the repository.
+6. The packs and the root are committed beside the text, and CI builds from them. When both agree for a week, the text goes.
 
 ## Open
 
