@@ -18,8 +18,8 @@ planning is a library. Splicing changed code back into a program is not part of 
 
 ## Today
 
-The native planner reads sizes with names. `explain()` shows which filters run during the scan.
-The target spelling needs the conversion from string literals to bstd paths.
+The target line runs, through `blaze eval` and in a program, on the native compiler. A name filter
+runs before any size is read, and `explain()` shows the plan.
 
 - In a macro, `$e:expr` does not take a bare `.name`, so that no Rust macro picks another arm.
   Take tokens (`$($e:tt)*`) instead.
@@ -80,25 +80,17 @@ OP     = add sub mul div rem bitand bitor bitxor shl shr eq ne lt le gt ge
 
 ## 4. `crates/blaze-rows`
 
-The Blaze edition crate uses `#![no_std]`, `alloc` and bstd. `code.rs` reads section 3 and
-captures. `query.rs` plans. `files.rs` implements `Listing` for bstd directories.
+One crate, `std` only (the new compiler does not build bstd yet), no macros, no dependency:
+`code.rs` parses section 3 and reads captures, `query.rs` plans, `files.rs` is the source `ls`.
 
-- `ls_all()`, `ls(path)` and `walk(path)` use `dir: &Dir<ReadOnly>`. The query keeps a read-only
-  clone. Flat handles support only the directory itself. Named listings use `entries_confined`.
-- `run`, `count` and `show` use `cx: &Cx`. `show` also uses `out: &Out`. A failed scan returns
-  the first `FsError` with its path.
-- Only the understood prefix of conjuncts can move. The whole predicate runs on survivors.
-  Text filters on paths go through `as_str()`.
-- `list src with sizes` means one listing supplies names, kinds and sizes. Tests meter the
-  simulated folder checks and listings to catch extra file stats.
-- `sort` followed by `take(n)` retains at most n rows in the heap.
+- Order: only the conjuncts before the first one the source does not understand may move. The
+  whole predicate then runs on what is left, so effects and panics stay as written.
+- Files: tests of the name run before any `stat`; an entry that fails them is never `stat`ed.
+- `sort` followed by `take(n)` keeps n rows, not all of them.
+- `.explain()` prints the plan. Tests assert on it and on the number of `stat` calls.
+- An I/O error is returned, never skipped.
 
 ## 5. `blaze eval`
 
-`compiler/sources.zig` follows active path dependencies from the rows manifest at build time.
-The installed compiler writes their manifests, sources and inherited workspace settings into
-the cell. The cache key covers these inputs, the wrapper, expression and compiler version.
-
-The launcher passes one canonical read root to the sandbox and to `main`. It defaults to the
-invocation folder. `--grant fs=ro:PATH` replaces it. The generated program creates one native
-world and binds the read-only directory, task context and output around the unchanged expression.
+`blaze eval 'EXPR'` compiles EXPR as the tail of `main` in the blaze-rows prelude, runs it confined
+with the working directory readable, and prints the value. `ls` rows print as a table.

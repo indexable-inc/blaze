@@ -187,102 +187,6 @@ fn digest(t: *Tree, e: Entry) !?[32]u8 {
     return out;
 }
 
-const toml = @import("src/rust/package/toml.zig");
-const inputs = @import("src/rust/package/build_inputs.zig");
-const features = @import("src/rust/package/features.zig");
-const A = std.mem.Allocator;
-
-// The cell replaces the checkout's root package. Keep only the tables that
-// path dependencies inherit, without pulling in other workspace members.
-fn inherited(a: A, manifest: S) !S {
-    var text: std.ArrayList(u8) = .empty;
-    try text.appendSlice(a, "\n[workspace]\n");
-    var keep = false;
-    var lines = std.mem.splitScalar(u8, manifest, '\n');
-    while (lines.next()) |line| {
-        const header = std.mem.trim(u8, line, " \t\r");
-        if (std.mem.startsWith(u8, header, "[")) {
-            keep = among(&.{ "[workspace.package]", "[workspace.dependencies]" }, header) or
-                std.mem.startsWith(u8, header, "[workspace.dependencies.") or
-                std.mem.startsWith(u8, header, "[workspace.lints.");
-        }
-        if (keep) try text.print(a, "{s}\n", .{line});
-    }
-    return text.items;
-}
-
-const Wanted = struct {
-    defaults: bool = false,
-    names: std.array_hash_map.String(void) = .empty,
-};
-
-// Follow active path dependencies for every target, including cross builds.
-// A second edge to a package can enable another optional dependency.
-fn evalPaths(a: A, io: std.Io, root: std.Io.Dir, workspace: S) ![]S {
-    const tables = try toml.parse(a, workspace);
-    const start = "/crates/blaze-rows";
-    var crates: std.array_hash_map.String(Wanted) = .empty;
-    var todo: std.ArrayList(S) = .empty;
-    try crates.put(a, start, .{ .defaults = true });
-    try todo.append(a, start);
-    while (todo.pop()) |dir| {
-        const manifest = try std.mem.concat(a, u8, &.{ dir[1..], "/Cargo.toml" });
-        const source = try root.readFileAlloc(io, manifest, a, .limited(16 << 20));
-        const package = try inputs.parseTables(a, try toml.parse(a, source), dir, tables, "/");
-        const wanted = crates.get(dir).?;
-        var unknown: S = "";
-        const expansion = features.expand(a, package, wanted.names.keys(), wanted.defaults, false, &unknown) catch |err| {
-            std.debug.print("sources: {s}: {t} {s}\n", .{ manifest, err, unknown });
-            return err;
-        };
-        for (expansion.requests) |request| {
-            const dep = package.deps[request.dep];
-            if (dep.kind == .build) return error.UnsupportedEvalBuildDependency;
-            const path = dep.path orelse {
-                std.debug.print("sources: {s}: eval needs a local path for {s}\n", .{ manifest, dep.name });
-                return error.ExternalEvalDependency;
-            };
-            if (!std.mem.startsWith(u8, path, "/crates/")) return error.EvalDependencyOutsideCrates;
-            const slot = try crates.getOrPutValue(a, path, .{});
-            const child = slot.value_ptr;
-            const count = child.names.count();
-            const changed = !slot.found_existing or (dep.default_features and !child.defaults);
-            child.defaults = child.defaults or dep.default_features;
-            for (request.features) |name| try child.names.put(a, name, {});
-            if (changed or child.names.count() != count) try todo.append(a, path);
-        }
-    }
-
-    var paths: std.ArrayList(S) = .empty;
-    for (crates.keys()) |dir| {
-        try paths.append(a, try std.mem.concat(a, u8, &.{ dir[1..], "/Cargo.toml" }));
-        const src = try std.mem.concat(a, u8, &.{ dir[1..], "/src/" });
-        const folder = try root.openDir(io, src, .{ .iterate = true });
-        defer folder.close(io);
-        var walker = try folder.walk(a);
-        defer walker.deinit();
-        while (try walker.next(io)) |entry| {
-            if (entry.kind == .directory) continue;
-            if (entry.kind != .file) return error.UnsupportedEvalSourceKind;
-            if (among(&@import("src/rust/paths.zig").extensions, std.fs.path.extension(entry.path)))
-                try paths.append(a, try std.mem.concat(a, u8, &.{ src, entry.path }));
-        }
-    }
-    std.mem.sortUnstable(S, paths.items, {}, less);
-    return paths.items;
-}
-
-fn evalSources(a: A, io: std.Io, root: std.Io.Dir, text: *std.ArrayList(u8)) !void {
-    const workspace = try inherited(a, try root.readFileAlloc(io, "Cargo.toml", a, .limited(16 << 20)));
-    try text.print(a, "pub const rows_workspace = \"{f}\";\n", .{std.zig.fmtString(workspace)});
-    try text.appendSlice(a, "pub const rows = [_]struct { name: []const u8, text: []const u8 }{\n");
-    for (try evalPaths(a, io, root, workspace)) |path| {
-        const source = try root.readFileAlloc(io, path, a, .limited(64 << 20));
-        try text.print(a, "    .{{ .name = \"{f}\", .text = \"{f}\" }},\n", .{ std.zig.fmtString(path), std.zig.fmtString(source) });
-    }
-    try text.appendSlice(a, "};\n");
-}
-
 pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
@@ -302,9 +206,17 @@ pub fn main(init: std.process.Init) !u8 {
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(a, "//! Written by sources.zig.\n");
     try text.print(a, "pub const version = \"{s}\";\n", .{args[3]});
-    const root = try tree.dir.openDir(init.io, "../..", .{});
-    defer root.close(init.io);
-    try evalSources(a, init.io, root, &text);
+    // Both build.zig and dev fast run this generator with compiler/src as SRC.
+    try text.appendSlice(a, "pub const rows = [_]struct { name: []const u8, text: []const u8 }{\n");
+    for ([_]S{ "lib.rs", "code.rs", "query.rs", "files.rs" }) |name| {
+        const path = try std.fs.path.resolve(a, &.{ args[1], "../../crates/blaze-rows/src", name });
+        const source = std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .limited(64 << 20)) catch |err| {
+            std.debug.print("sources: {s}: {t}\n", .{ path, err });
+            return err;
+        };
+        try text.print(a, "    .{{ .name = \"{s}\", .text = \"{f}\" }},\n", .{ name, std.zig.fmtString(source) });
+    }
+    try text.appendSlice(a, "};\n");
     var bad = false;
     for (entries) |e| {
         const d = try digest(&tree, e) orelse {
@@ -369,56 +281,4 @@ test "sources: comments, layout and tests are not part of a digest; everything e
     const names = try read(a, "x/a.zig", "const s = @import(\"std\"); const text = @embedFile(\"t.txt\");");
     try t.expectEqual(1, names.imports.len);
     try t.expectEqualStrings("x/t.txt", names.imports[0]);
-}
-
-test "sources: eval follows inherited features and ships nested modules without dev or disabled dependencies" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const workspace = try inherited(a,
-        \\[workspace]
-        \\members = ["absent"]
-        \\[workspace.package]
-        \\edition = "2024"
-        \\[workspace.dependencies]
-        \\leaf = { path = "crates/leaf" }
-    );
-    try t.expect(std.mem.indexOf(u8, workspace, "absent") == null);
-    for ([_][2]S{
-        .{
-            "crates/blaze-rows/Cargo.toml",
-            \\[package]
-            \\name = "blaze-rows"
-            \\[dependencies]
-            \\facade = { path = "../facade", default-features = false, features = ["list"] }
-            \\[dev-dependencies]
-            \\test = "1"
-        },
-        .{ "crates/blaze-rows/src/lib.rs", "" },
-        .{
-            "crates/facade/Cargo.toml",
-            \\[package]
-            \\name = "facade"
-            \\edition.workspace = true
-            \\[features]
-            \\default = ["dep:other"]
-            \\list = ["dep:leaf"]
-            \\[dependencies]
-            \\leaf = { workspace = true, optional = true }
-            \\other = { version = "1", optional = true }
-        },
-        .{ "crates/facade/src/lib.rs", "" },
-        .{ "crates/leaf/Cargo.toml", "[package]\nname = \"leaf\"\n" },
-        .{ "crates/leaf/src/lib.rs", "" },
-        .{ "crates/leaf/src/sub/mod.bl", "" },
-    }) |file| {
-        try tmp.dir.createDirPath(t.io, std.fs.path.dirnamePosix(file[0]).?);
-        try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
-    }
-    const paths = try evalPaths(a, t.io, tmp.dir, workspace);
-    try t.expectEqual(7, paths.len);
-    try t.expectEqualStrings("crates/leaf/src/sub/mod.bl", paths[6]);
 }

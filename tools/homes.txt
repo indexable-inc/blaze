@@ -26,7 +26,6 @@ deflate, gzip, crc32, adler32	crates/blaze-deflate	blaze_deflate
 diff and patch	crates/blaze-std	bstd::diff
 dwarf 4 line tables	crates/blaze-dwarf	blaze_dwarf
 engine answer indirect store keys	crates/blaze-cli	crate::engine_answer_rows::verify_page_record
-eval cell	crates/blaze-rows	compiler/src/cli/eval_cmd.zig
 fnv-1a	crates/blaze-hash	blaze_hash::fnv
 glob (cargo workspace.members)	crates/blaze-glob	blaze_glob::Pattern
 glob (path segments: gitignore, declared files)	crates/blaze-glob	blaze_glob::path::PathPattern
