@@ -1,0 +1,255 @@
+const std = @import("std");
+const expect = std.testing.expect;
+const equal = std.testing.expectEqual;
+const t = @import("tree.zig");
+const Edition = @import("../ids.zig").Edition;
+const Symbols = @import("../symbols.zig").Symbols;
+const en = @import("entry.zig");
+
+const Fixture = struct {
+    a: std.mem.Allocator,
+    syms: *Symbols,
+
+    fn init(a: std.mem.Allocator) !Fixture {
+        const syms = try a.create(Symbols);
+        try syms.init(a);
+        return .{ .a = a, .syms = syms };
+    }
+
+    fn read(self: Fixture, edition: Edition, entry: en.Entry, src: []const u8, refusal: ?[]const u8) !Sample {
+        errdefer std.debug.print("{s} in {s}\n", .{ src, @tagName(edition) });
+        const a = self.a;
+        const syms = self.syms;
+        const tokens = try @import("source.zig").lex(a, syms, src, edition);
+        const result = try @import("parse.zig").parse(a, &tokens, entry, 0);
+        const faults = result.tree.faults();
+        if (faults.len != 0) {
+            errdefer std.debug.print("{s}\n", .{faults[0].message});
+            const message = refusal orelse return error.UnexpectedFault;
+            if (message.len != 0) try expect(std.mem.find(u8, faults[0].message, message) != null);
+        } else if (refusal != null) return error.ExpectedFault;
+        return .{ .tree = result.tree, .node = result.node, .tokens = tokens, .syms = syms };
+    }
+};
+
+const Sample = struct {
+    tree: t.Tree,
+    node: t.Index,
+    tokens: @import("tokens.zig").Tokens,
+    syms: *Symbols,
+
+    fn spelling(s: *const Sample, tok: t.Token) []const u8 {
+        return s.syms.get(s.tokens.text.at(@backingInt(tok)));
+    }
+
+    fn item(s: *const Sample) @FieldType(t.Node, "item_fn") {
+        return s.tree.as(.item_fn, s.tree.list(s.tree.as(.root, .none).items)[0]);
+    }
+
+    fn binding(s: *const Sample, n: t.Index, mode: t.Mode, mutable: bool) !void {
+        const param = s.tree.as(.param, n);
+        try equal(mode, param.mode);
+        try equal(mutable, s.tree.as(.pat_bind, param.pat).flags.is_mut);
+    }
+
+    fn marked(s: *const Sample, n: t.Index, mode: t.Mode, value: t.Tag) !void {
+        const mark = s.tree.as(.expr_mode, n);
+        try equal(mode, mark.mode);
+        try equal(value, s.tree.tag(mark.value));
+    }
+};
+
+test "rust.syntax modes parameters and result sources" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    const s = try fixture.read(.blaze2027, .file, "fn f(a: A, #[attr] mut b: B, move c: C, move mut d: D, mut (x,y): Pair) -> &T from a, b.c where T: X using mut log: L / {io} {}", null);
+    const f = s.item();
+    const params = s.tree.list(f.params);
+    try equal(6, params.len);
+    try s.binding(params[0], .look, false);
+    try s.binding(params[1], .change, false);
+    try equal(1, s.tree.as(.param, params[1]).attrs.len);
+    try s.binding(params[2], .keep, false);
+    try s.binding(params[3], .keep, true);
+    const pair = s.tree.as(.param, params[4]);
+    try equal(.change, pair.mode);
+    try equal(.pat_tuple, s.tree.tag(pair.pat));
+    try s.binding(params[5], .rust, true);
+    const sources = s.tree.list(f.from);
+    try equal(2, sources.len);
+    const left = s.tree.as(.from_source, sources[0]);
+    const right = s.tree.as(.from_source, sources[1]);
+    try std.testing.expectEqualStrings("a", s.spelling(left.name));
+    try equal(.none, left.field);
+    try std.testing.expectEqualStrings("b", s.spelling(right.name));
+    try std.testing.expectEqualStrings("c", s.spelling(right.field.unwrap().?));
+    try expect(f.effects.start != f.effects.end);
+    for ([_]struct { []const u8, t.Mode, bool }{
+        .{ "extern fn f(mut a: A);", .rust, true },
+        .{ "extern \"C\" fn f(mut a: A);", .rust, true },
+        .{ "extern \"Rust\" fn f(mut a: A);", .change, false },
+    }) |case| {
+        const file = try fixture.read(.blaze2027, .file, case[0], null);
+        try file.binding(file.tree.list(file.item().params)[0], case[1], case[2]);
+    }
+    const foreign = try fixture.read(.blaze2027, .foreign_items, "fn f(mut a: A, ...);", null);
+    const args = foreign.tree.list(foreign.item().params);
+    try foreign.binding(args[0], .rust, true);
+    try equal(.rust, foreign.tree.as(.param, args[1]).mode);
+    const bare = try fixture.read(.blaze2027, .whole_ty, "fn(a: A)", null);
+    try bare.binding(bare.tree.list(bare.tree.as(.ty_fn, bare.node).params)[0], .rust, false);
+    _ = try fixture.read(.blaze2027, .whole_ty, "dyn Fn(&Row) -> bool", null);
+}
+
+test "rust.syntax modes receivers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    for ([_]struct { []const u8, bool, t.Mutability, t.Tag }{
+        .{ "self", true, .not, .ty_self_implicit },
+        .{ "mut self", true, .mut, .ty_self_implicit },
+        .{ "move self", false, .not, .ty_self_implicit },
+        .{ "move mut self", false, .mut, .ty_self_implicit },
+        .{ "self: Pin<&mut Self>", false, .not, .ty_path },
+    }) |case| {
+        const src = try std.fmt.allocPrint(fixture.a, "fn f({s}, x: X) -> &T from self.field;", .{case[0]});
+        for ([_]en.Entry{ .trait_items, .impl_items }) |entry| {
+            const s = try fixture.read(.blaze2027, entry, src, null);
+            const params = s.tree.list(s.item().params);
+            const recv = s.tree.as(.param_self, params[0]);
+            try equal(case[1], recv.by_ref == .yes);
+            try equal(case[2], recv.mutability);
+            try equal(case[3], s.tree.tag(recv.ty));
+            try equal(.kw_self, s.tokens.tags[@backingInt(recv.name)]);
+            try s.binding(params[1], .look, false);
+        }
+    }
+}
+
+test "rust.syntax modes call arguments and pattern inputs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    for ([_][]const u8{ "f(mut a+b, .size > 10k, move x.y)", "rows.where(mut a+b, .size > 10k, move x.y)" }, 0..) |src, i| {
+        const s = try fixture.read(.blaze2027, .whole_expr, src, null);
+        const args = s.tree.list(if (i == 0) s.tree.as(.expr_call, s.node).args else s.tree.as(.expr_method, s.node).args);
+        try s.marked(args[0], .change, .expr_binary);
+        try expect(s.tree.as(.expr_closure, args[1]).flags.row);
+        try s.marked(args[2], .keep, .expr_field);
+    }
+    const c = try fixture.read(.blaze2027, .whole_expr, "f(move |mut x| x, move || x, move async || x, static move || x)", null);
+    const closures = c.tree.list(c.tree.as(.expr_call, c.node).args);
+    for (closures) |n| try expect(c.tree.as(.expr_closure, n).flags.is_move);
+    try c.binding(c.tree.list(c.tree.as(.expr_closure, closures[0]).params)[0], .rust, true);
+    try expect(c.tree.as(.expr_closure, closures[2]).flags.is_async);
+    try expect(c.tree.as(.expr_closure, closures[3]).flags.is_static);
+    const b = try fixture.read(.blaze2027, .stmts,
+        \\let (a,b) = move v;
+        \\match mut v {}
+        \\for x in move v {}
+        \\if let Some(x) = mut v && let Some(y) = move w {}
+        \\while let Some(x) = move v {}
+    , null);
+    const tree = &b.tree;
+    const stmts = tree.list(tree.as(.block, b.node).stmts);
+    try b.marked(tree.as(.stmt_let, stmts[0]).init, .keep, .expr_path);
+    try b.marked(tree.as(.expr_match, tree.as(.stmt_expr, stmts[1]).value).value, .change, .expr_path);
+    try b.marked(tree.as(.expr_for, tree.as(.stmt_expr, stmts[2]).value).iter, .keep, .expr_path);
+    const cond = tree.as(.expr_binary, tree.as(.expr_if, tree.as(.stmt_expr, stmts[3]).value).cond);
+    try b.marked(tree.as(.expr_let, cond.lhs).value, .change, .expr_path);
+    try b.marked(tree.as(.expr_let, cond.rhs).value, .keep, .expr_path);
+    const loop = tree.as(.expr_while, tree.as(.stmt_expr, stmts[4]).value);
+    try b.marked(tree.as(.expr_let, loop.cond).value, .keep, .expr_path);
+}
+
+test "rust.syntax modes operators bind at comparison and between disjunction and range" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    const s = try fixture.read(.blaze2027, .whole_expr, "out = a || b ?? c ?? d..e ?? f", null);
+    const tr = &s.tree;
+    const range = tr.as(.expr_range, tr.as(.expr_assign, s.node).rhs);
+    const first = tr.as(.expr_default, range.start);
+    try equal(.or_, tr.as(.expr_binary, first.value).op);
+    try equal(.expr_default, tr.tag(first.other));
+    try equal(.expr_default, tr.tag(range.end));
+    const cond = try fixture.read(.blaze2027, .whole_expr, "x + y is Some(n) && n > 0", null);
+    const both = cond.tree.as(.expr_binary, cond.node);
+    try equal(.and_, both.op);
+    const test_pat = cond.tree.as(.expr_is, both.lhs);
+    try equal(.add, cond.tree.as(.expr_binary, test_pat.value).op);
+    try equal(.pat_tuple_struct, cond.tree.tag(test_pat.pat));
+    const head = try fixture.read(.blaze2027, .whole_expr, "if x is None {}", null);
+    try equal(.expr_is, head.tree.tag(head.tree.as(.expr_if, head.node).cond));
+    const record = try fixture.read(.blaze2027, .whole_expr, "if x is S { a } && a {}", null);
+    const chain = record.tree.as(.expr_binary, record.tree.as(.expr_if, record.node).cond);
+    try equal(.pat_struct, record.tree.tag(record.tree.as(.expr_is, chain.lhs).pat));
+    const or_pat = try fixture.read(.blaze2027, .whole_expr, "x is (A | B)", null);
+    try equal(.pat_or, or_pat.tree.tag(or_pat.tree.as(.pat_paren, or_pat.tree.as(.expr_is, or_pat.node).pat).pat));
+    const text = try fixture.read(.blaze2027, .whole_expr, "f\"{x}\"", null);
+    try equal(.expr_text, text.tree.tag(text.node));
+    try equal(.str_lit, text.tokens.tags[@backingInt(text.tree.token(text.node))]);
+}
+
+test "rust.syntax modes diagnostics and edition boundaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try Fixture.init(arena.allocator());
+    for ([_]struct { en.Entry, []const u8, []const u8 }{
+        .{ .file, "fn f(&self);", "write `self`" },
+        .{ .file, "fn f(&mut self);", "write `mut self`" },
+        .{ .file, "fn f(move self: T);", "write `self: T`" },
+        .{ .file, "fn f(move args: ...);", "write `args: ...` without `move`" },
+        .{ .file, "fn f() -> T from;", "write a parameter or its field after `from`" },
+        .{ .whole_expr, "x??", "write `(x?)?`" },
+        .{ .whole_expr, "f(x??, y)", "write `(x?)?`" },
+        .{ .whole_expr, "x is A == y", "parentheses" },
+        .{ .whole_expr, "x == y is A", "parentheses" },
+        .{ .whole_expr, "x is A is B", "parentheses" },
+        .{ .whole_expr, "x is A | B", "write alternatives in parentheses" },
+    }) |case| _ = try fixture.read(.blaze2027, case[0], case[1], case[2]);
+    for ([_]Edition{ .rust2024, .blaze, .blaze2027 }) |ed| {
+        for ([_][]const u8{ "mut x", "move x", "[move x]", "f \"text\"", "fr\"raw\"", "fb\"bytes\"" }) |bad|
+            _ = try fixture.read(ed, .whole_expr, bad, "");
+        _ = try fixture.read(ed, .stmts, "let is = 1; is(x.is); from(x.from);", null);
+        const names = try fixture.read(ed, .file, "fn from(from: T) -> from;", null);
+        try equal(0, names.item().from.len);
+        const tries = try fixture.read(ed, .whole_expr, "x? ?", null);
+        try equal(.expr_try, tries.tree.tag(tries.tree.as(.expr_try, tries.node).value));
+        if (ed == .blaze2027) continue;
+        const rust = try fixture.read(ed, .file, "fn f(mut self, mut x: X);", null);
+        const params = rust.tree.list(rust.item().params);
+        try equal(.no, rust.tree.as(.param_self, params[0]).by_ref);
+        try rust.binding(params[1], .rust, true);
+        _ = try fixture.read(ed, .file, "fn f(&self); fn g(&mut self);", null);
+        const joint = try fixture.read(ed, .whole_expr, "x??", null);
+        try equal(.expr_try, joint.tree.tag(joint.tree.as(.expr_try, joint.node).value));
+        for ([_][]const u8{ "f(move x)", "f(mut x)", "x is A", "x ?? y", "f\"hi\"", "match mut x {}", "for x in move v {}", "if let x = mut v {}" }) |bad|
+            _ = try fixture.read(ed, .whole_expr, bad, "");
+        for ([_][]const u8{ "fn f(move x: X);", "fn f(move self);", "fn f() -> T from a;" }) |bad|
+            _ = try fixture.read(ed, .file, bad, "");
+    }
+}
+
+test "rust.syntax modes follow each expansion token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = try Fixture.init(a);
+    var tokens = try @import("source.zig").lex(a, fixture.syms, "fn f(mut a: T, mut b: T) -> from from b;", .rust2024);
+    const origins = try a.alloc(@import("tokens.zig").Tokens.Origin, tokens.tags.len);
+    for (origins, 0..) |*o, i| o.* = .{
+        .context = .root,
+        .span = .{ .buffer = @fromBackingInt(0), .token = @intCast(i) },
+        .edition = if (i == 8 or i == 15) .blaze2027 else .rust2024,
+    };
+    tokens.origin = .{ .loose = origins };
+    const parsed = try @import("parse.zig").parse(a, &tokens, .file, 0);
+    try equal(0, parsed.tree.faults().len);
+    const s: Sample = .{ .tree = parsed.tree, .node = parsed.node, .tokens = tokens, .syms = fixture.syms };
+    const params = s.tree.list(s.item().params);
+    try s.binding(params[0], .rust, true);
+    try s.binding(params[1], .change, false);
+    try equal(1, s.item().from.len);
+}

@@ -79,6 +79,21 @@ pub fn traitOf(q: anytype, item: L) ?Def {
     };
 }
 
+/// Decide before looking for an impl, without solving a general variable to make it scalar.
+pub fn compared(c: anytype, e: E, value: T) !T {
+    var scalar = value;
+    while (c.ts.tag(scalar) == .ref) scalar = c.table.shallow(c.ts.field(scalar, .ref, .ty));
+    if (scalar == value) return value;
+    const k = c.ts.get(scalar);
+    if (ops.class(c.ts, scalar) == .other and k != .arbitrary_int and !(k == .infer and k.infer.kind != .general)) return value;
+    var t = value;
+    while (t != scalar) {
+        t = c.table.shallow(c.ts.field(t, .ref, .ty));
+        try c.adjust(e, .{ .deref = null }, t);
+    }
+    return scalar;
+}
+
 pub fn binary(c: anytype, e: E, x: anytype, left: T, right: T, comptime assign: bool) anyerror!T {
     const op = of(x.op, assign);
     return apply(c, e, op, .{ .at = x.lhs, .ty = left }, .{ .at = x.rhs, .ty = right });

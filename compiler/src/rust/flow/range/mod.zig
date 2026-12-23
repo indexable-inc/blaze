@@ -16,7 +16,7 @@ const range = @import("prove.zig");
 /// where a failed check is an error already.
 pub fn proves(q: anytype, owner: ids.Def, edition: ids.Edition) bool {
     if (comptime !written.known(@TypeOf(q))) return false;
-    return edition == .blaze and (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn);
+    return edition.isBlaze() and (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn);
 }
 
 /// The graph without the checks that cannot fail, or the first that may.

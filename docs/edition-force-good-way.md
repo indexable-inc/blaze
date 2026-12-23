@@ -183,11 +183,13 @@ The sysroot loads `blaze-own` transitively through `Role::Bstd` in `crates/blaze
 |---|---|---|
 | `using (...)` | Runtime authority only — `alloc`, `fs`, `net`, `clock`, `out`, `env`, `rand`, `cx`, trait witnesses | Register-passed handles rebindable via `with` |
 | `/ { ... }` | Intrinsic effects only — `panic`, `block`, `diverge`, `state`, `suspend`, `device`, `convergent` | Compile-time `FnHeader` bits, zero runtime bytes |
-| Both omitted | Zero external capabilities and `/ {}` | Terminating, non-panicking, no shared interior mutability, no suspension, blocking, device or convergence effects |
+| No `using` | No external authority | A function that needs a handle names it |
+| No row | In `blaze-2027`, the effects are [inferred](plan/design/look-change-keep.md#6-effects) and `blaze sig` prints them. In `blaze-2026.11`, every effect but `panic` is allowed | The settled row of the body and all it calls |
+| `/ {}` | A promise of no intrinsic effect | Checked against the settled row |
 
 Rows form a join-semilattice under union. Widen freely when `e1 ⊆ e2` and abstract over a row with `/ e`. Replace `! {..}` and `#[blaze::expect(..)]`. Delete `ALLOC`, `FS` and `NET` from `EffectSet` in `crates/blaze-ty/src/effect_ty.rs` (L44–108). External authority flows exclusively through `using`. A function can require a handle and independently declare intrinsic effects.
 
-**7A. Enforce the default on every body.** `crates/blaze-effects` has 8 files / 6,223 LOC including its manifest. It scans AIR (`scan.rs`, 2,064 LOC), solves an interprocedural fixpoint (`solve.rs`, 518 LOC) and judges bounds (`check.rs`, 239 LOC). It references neither `BlazeEdition` nor `closed_effects_by_default`. Today `#[blaze::pure]` admits `PURE_BOUND = PANIC | ALLOC | DIVERGE` while `pure fn` and `! {}` require `PURE = ∅`. Of 11 `closed_effects_by_default` matches under `crates/`, only `crates/blaze-typeck/src/rules/compute_contracts.rs` invokes it in production.
+**7A. Hold every written row, and infer the rest.** An omitted row is never read as `/ {}`: steps 2 and 4 below, which say so, are superseded. `crates/blaze-effects` has 8 files / 6,223 LOC including its manifest. It scans AIR (`scan.rs`, 2,064 LOC), solves an interprocedural fixpoint (`solve.rs`, 518 LOC) and judges bounds (`check.rs`, 239 LOC). It references neither `BlazeEdition` nor `closed_effects_by_default`. Today `#[blaze::pure]` admits `PURE_BOUND = PANIC | ALLOC | DIVERGE` while `pure fn` and `! {}` require `PURE = ∅`. Of 11 `closed_effects_by_default` matches under `crates/`, only `crates/blaze-typeck/src/rules/compute_contracts.rs` invokes it in production.
 
 1. Parse `/ {..}` in `crates/parser/src/grammar/items.rs` (L626–838) and `crates/parser/src/grammar/types.rs` (L84, L537). Carry rows through `crates/blaze-zir/src/body/machine.rs` (L1020–5331).
 2. Under `forces_explicit_effects()`, replace the unmarked `FnHeader` default `HOST_ALL` in `crates/blaze-ty/src/tys.rs` (L289–304) with the empty row. Wire subset checks into function-pointer coercion. `fn_ptr_coerces` in `effect_ty.rs` (L737–751) has zero external callers.

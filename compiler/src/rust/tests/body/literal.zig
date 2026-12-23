@@ -1,0 +1,141 @@
+const std = @import("std");
+const t = std.testing;
+const rust = @import("../../mod.zig");
+const solve = @import("../solve.zig");
+const programs = @import("../programs.zig");
+
+const defs =
+    \\ #[lang="sized"] trait Sized {}
+    \\ #[lang="copy"] trait Copy {}
+    \\ #[lang="drop"] trait Drop {}
+    \\ struct Path(&'static str);
+    \\ impl Path { #[blaze::literal] const fn parse(s:&'static str)->Self { Path(s) } }
+    \\ struct Own { p:Path }
+    \\ struct View { p:&'static Path }
+    \\ fn ls(p:&Path) {}
+;
+
+test "rust.body literal only converts tokens with a known expectation" {
+    inline for (.{
+        "fn f(){ls(((\"src\")))}",
+        "fn f(){take(\"src\")} fn take(move p:Path){}",
+        "fn f(){let p:Path=\"src\";let q:&'static Path=\"lib\";}",
+        "fn f(){let a=Own{p:\"src\"};let b=View{p:\"lib\"};}",
+        "fn f()->Path{\"src\"}",
+        "fn f()->&'static Path{return \"src\";}",
+        "fn f(){let s=\"src\";let t:&str=s;let u:&str=\"lib\";}",
+        "fn f(){let s=pass(\"src\");let t:&str=s;} fn pass<P>(move p:P)->P{p}",
+        "fn f(){let s=read(\"src\");let t:&&str=s;} fn read<P>(p:P)->&P{&p}",
+        "fn f(){let x:Tag<u8> =\"src\";} enum Tag<T>{Text(&'static str),Other(T)} impl<T> Tag<T>{#[blaze::literal] const fn tag(s:&'static str)->Self{Tag::Text(s)}}",
+        "fn f(){let p:&'static Name=\"src\";} struct Name; impl Name {#[blaze::literal] const fn name(_: &'static str)->&'static Self{&Name}}",
+        "#[rustc_builtin_macro] macro_rules! concat {()=>{}} #[rustc_builtin_macro] macro_rules! stringify {()=>{}} fn f(){ls(concat!(\"s\",\"rc\"));ls(stringify!(lib));}",
+    }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        try t.expectEqual(null, try solve.checkIn(.blaze2027, source ++ defs));
+    }
+    inline for (.{
+        "fn f(){let s=\"src\";ls(s)}",
+        "fn f(){let s=\"src\";take(s)} fn take(move p:Path){}",
+        "fn f(){let s=\"src\";let p:Path=s;}",
+        "fn f(){let s=\"src\";let p:&Path=s;}",
+        "fn f(){let s=\"src\";let a=Own{p:s};}",
+        "fn f(){let s=\"src\";let a=View{p:s};}",
+        "fn f()->Path{let s=\"src\";s}",
+        "fn f()->&'static Path{let s=\"src\";return s;}",
+        "fn f(){let p:&mut Path=\"src\";}",
+        "fn f(){let p:Plain=\"src\";} struct Plain;",
+    }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        try t.expectEqual(.mismatched_types, try solve.checkIn(.blaze2027, source ++ defs));
+    }
+    for ([_]rust.ids.Edition{ .rust2024, .blaze }) |ed| {
+        try t.expectEqual(.mismatched_types, try solve.checkIn(ed, "fn f(){ls(\"src\")}" ++ defs));
+        try t.expectEqual(.mismatched_types, try solve.checkIn(ed, "fn f()->Path{\"src\"}" ++ defs));
+    }
+}
+
+test "rust.body literal constructs a value and promotes a borrowed return" {
+    try programs.expectSourceIn(.blaze2027,
+        \\ #[lang="copy"] trait Copy {} impl Copy for i32 {} #[lang="drop"] trait Drop {}
+        \\ struct N(i32);
+        \\ impl N { #[blaze::literal] const fn n(_: &'static str)->Self { N(37) } }
+        \\ fn get()->&'static N { "src" }
+        \\ fn take(move n:N)->i32 { n.0 }
+        \\ fn f()->i32 { if take("lib") == 37 { get().0 } else { 0 } }
+    , 37);
+}
+
+test "rust.items literal requires a unique inherent const constructor" {
+    const method = "requires an inherent const fn";
+    const signature = "requires (&'static str) -> Self or &'static Self";
+    inline for (.{
+        .{ "impl P{#[blaze::literal] const fn a(_: &'static str)->Self{P}} impl P{#[blaze::literal] const fn b(_: &'static str)->Self{P}}", "duplicate #[blaze::literal] for type" },
+        .{ "#[blaze::literal] const fn a(_: &'static str)->P{P}", "#[blaze::literal] " ++ method },
+        .{ "impl P{#[blaze::literal] fn a(_: &'static str)->Self{P}}", "#[blaze::literal] " ++ method },
+        .{ "impl P{#[blaze::literal] const fn a(_: &str)->Self{P}}", "#[blaze::literal] " ++ signature },
+        .{ "impl P{#[blaze::literal] const fn a(_: &'static str)->u8{0}}", "#[blaze::literal] " ++ signature },
+        .{ "impl P{#[blaze::literal] const fn a()->Self{P}}", "#[blaze::literal] " ++ signature },
+    }) |row| {
+        errdefer std.debug.print("{s}\n", .{row[0]});
+        try t.expectEqualStrings(row[1], (try solve.itemsIn(.blaze2027, programs.items ++ "struct P;" ++ row[0])) orelse return error.Accepted);
+    }
+}
+
+test "rust.body literal reports a constant panic on the literal in an unused function" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try rust.session.Session.init(a, &.{});
+    var product: rust.mono.Product = .{};
+    const source = programs.items ++
+        \\ #[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {}
+        \\ #[lang="panic_display"] #[rustc_do_not_const_check] const fn fail<T>(_: &T)->! {loop{}}
+        \\ struct Path;
+        \\ impl Path { #[blaze::literal] const fn parse(_: &'static str)->Self { fail(&"expected a relative path") } }
+        \\ fn ls(p:&Path){}
+        \\ fn unused(){ls("/etc")}
+    ;
+    const c = try rust.compile.add(&session, source, &product, .blaze2027, &.{});
+    var db = try session.queries(1);
+    const report = try rust.check.program(a, t.allocator, &db, &.{.{ .crate = c }}, .{}, null, .flow, null);
+    errdefer for (report.faults) |fault| std.debug.print("{s} {any}\n", .{ fault.reason, fault.codes });
+    var found = false;
+    for (report.faults) |fault| {
+        if (fault.cause == .cut) continue;
+        try t.expect(!found and fault.certain);
+        try t.expectEqualSlices(u16, &.{80}, fault.codes);
+        try t.expect(std.mem.indexOf(u8, fault.reason, "expected a relative path") != null);
+        const at = fault.at orelse return error.MissingLocation;
+        const tokens = at.crate.view(at.place.buffer).tokens;
+        try t.expectEqualStrings("\"/etc\"", at.crate.text(tokens.text.at(at.token orelse return error.MissingToken)));
+        found = true;
+    }
+    try t.expect(found);
+}
+
+test "rust.body literal uses the calling edition across crates" {
+    try programs.expectAcross(programs.items ++
+        \\ #[lang="copy"] pub trait Copy {}
+        \\ impl Copy for i32 {}
+        \\ #[lang="drop"] pub trait Drop {}
+        \\ #[lang="drop_glue"] pub fn glue<T>(_: &mut T) {}
+        \\ pub struct Path(i32);
+        \\ impl Path { #[blaze::literal] pub const fn parse(_: &'static str)->Self { Path(37) } }
+        \\ pub fn read(p:&Path)->i32{p.0}
+    ,
+        \\ #![no_main] use dep::*;
+        \\ #[unsafe(no_mangle)] pub extern "C" fn main()->i32{read("src")}
+    , .{ .rust2024, .blaze2027 }, 37);
+}
+
+test "rust.items literal belongs to the defining crate even for an allowed foreign impl" {
+    const reason = try solve.itemsFrom(programs.items ++
+        \\ #[rustc_has_incoherent_inherent_impls] pub struct P;
+    ,
+        \\ impl dep::P {
+        \\     #[rustc_allow_incoherent_impl]
+        \\     #[blaze::literal] pub const fn parse(_: &'static str)->Self { dep::P }
+        \\ }
+    );
+    try t.expectEqualStrings("#[blaze::literal] requires a local type", reason orelse return error.Accepted);
+}

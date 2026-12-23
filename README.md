@@ -115,9 +115,18 @@ In October 2026, we compared Blaze v1 and Cargo on a 16-core Linux ARM64 machine
 
 </details>
 
-## What we believe
+## Language editions
 
-Agents now write most code, so the whole stack should be built for them. Rust you already have must keep working. Where Rust itself should change, the opt-in blaze edition changes it. Everything else follows from [the philosophy](docs/philosophy.md).
+Rust editions and `blaze-2026.11` keep Rust’s ownership rules. The experimental `blaze-2027` edition lets you see at a call which values can change and which ones you give away.
+
+```rust
+add(mut cart, move item);
+let n = total(cart);
+```
+
+`add` can change the cart and takes ownership of the item. `total` only reads the cart. You can still use the cart after both calls.
+
+See [Ownership in Blaze 2027](docs/language/ownership.md) for the Rust equivalents and [the design philosophy](docs/philosophy.md) for why Blaze makes these choices.
 
 ## <img src="docs/brand/fire/target.svg" width="24" height="24" alt=""> Platform support
 
