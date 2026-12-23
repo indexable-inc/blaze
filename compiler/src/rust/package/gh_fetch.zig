@@ -101,6 +101,11 @@ pub fn checkout(a: A, io: Io, env: *const std.process.Environ.Map, home: S, s: R
         _ = try git(a, io, env, w, &.{ "init", "--quiet", "--", tmp });
         _ = try git(a, io, env, w, &.{ "-C", tmp, "fetch", "--quiet", "--depth", "1", "--", url, commit });
         _ = try git(a, io, env, w, &.{ "-C", tmp, "checkout", "--quiet", "--detach", "FETCH_HEAD" });
+        const head = try git(a, io, env, w, &.{ "-C", tmp, "rev-parse", "--verify", "HEAD" });
+        if (!eq(std.mem.trimEnd(u8, head, "\r\n"), commit)) {
+            try w.print("checkout of {s} did not match commit {s}\n", .{ url, commit });
+            return error.NotFetched;
+        }
         try cwd().deleteTree(io, try fmt(a, "{s}/.git", .{tmp}));
         try cwd().writeFile(io, .{ .sub_path = try fmt(a, "{s}" ++ sentinel, .{tmp}), .data = "", .flags = .{ .exclusive = true } });
         try publish(io, tmp, dest, marker);

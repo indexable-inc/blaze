@@ -123,7 +123,7 @@ fn hash(d: *Dev, file: S) ![16]u8 {
 
 /// The module with the digests that name store entries. Its tool is native, so it is built once for each of its versions.
 fn digests(d: *Dev) !S {
-    const tool = try d.fmt("{s}/sources-{s}", .{ dir, &try hash(d, "sources.zig") });
+    const tool = try d.fmt("{s}/sources-{s}-{s}", .{ dir, &try hash(d, "sources.zig"), &try hash(d, "catalog.zig") });
     if (!try d.exists(tool)) {
         const new = try d.fmt("{s}.{d}", .{ tool, std.c.getpid() });
         try d.run(.{ .argv = &.{ try slot.real(d), "build-exe", "-Osafe", "sources.zig", "--cache-dir", ".zig-cache", try d.fmt("-femit-bin={s}", .{new}) } });
