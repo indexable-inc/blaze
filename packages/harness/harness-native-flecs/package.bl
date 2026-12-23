@@ -1,4 +1,1 @@
 edition: "2024",
-features: (
-    json: [],
-),
