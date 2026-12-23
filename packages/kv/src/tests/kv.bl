@@ -14,7 +14,7 @@ use blaze_sim::{Broke, Config, Context, Tape};
 use super::{CONTROL_SEEDS, Plant, path, root};
 use crate::{Key, Kv};
 use blaze_runtime::{Cx, io::Io};
-use blaze_entry::fs::{Fs, ReadWrite};
+use blaze_file_system::{Fs, ReadWrite};
 
 const KEYS: [&str; 4] = ["alpha", "beta", "gamma.v2", "never"];
 
@@ -83,7 +83,7 @@ fn agrees(cx: &Cx, kv: &Kv<ReadWrite>, model: &BTreeMap<usize, Vec<u8>>, at: usi
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
-    let (io, fs) = blaze_entry::test::disk(plan.seed, Some(plan.latency_us));
+    let (io, fs) = blaze_file_system::test::disk(plan.seed, Some(plan.latency_us));
     with fs = &fs { exercise(plan, plant, &io) }
 }
 

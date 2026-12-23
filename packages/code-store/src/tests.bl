@@ -42,7 +42,7 @@ fn path(s: &str) -> blaze_path::Path {
 fn two_hundred_writers_read_the_same_empty_branch() {
     let io = blaze_runtime::io::Io::sim(73);
     let cx = io.cx(core::time::Duration::MAX, 32 << 20).unwrap();
-    let parent = blaze_entry::fs::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
     let mut model = [None; 128];
     let mut head = None;
     for agent in 0u8..200 {
@@ -104,7 +104,7 @@ fn exhaust_each_write_then_cut_power_and_reopen() {
     for room in 0..65536 {
         let io = blaze_runtime::io::Io::sim(91);
         let cx = io.cx(core::time::Duration::MAX, 8 << 20).unwrap();
-        let parent = blaze_entry::fs::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
+        let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
         io.with_sim(|sim| sim.fill(path("data/code").name().clone(), room)).unwrap();
         let landed = blaze_store::with_store(&cx, &parent, &path("code"), |store| put_pair(&cx, store)).is_ok();
         assert!(io.crash());
@@ -139,7 +139,7 @@ fn exhaust_each_write_then_cut_power_and_reopen() {
 fn reader_keeps_the_previous_pair_across_a_publication() {
     let io = blaze_runtime::io::Io::sim(19);
     let cx = io.cx(core::time::Duration::MAX, 8 << 20).unwrap();
-    let parent = blaze_entry::fs::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
     let folder = path("code");
     let old = blaze_store::with_store(&cx, &parent, &folder, |store| {
         put_pair(&cx, store)?;
@@ -230,11 +230,11 @@ fn a_file_orders_equal_positions_by_identity_and_skips_tombstones() {
 fn measure_import_reopen_branch_and_two_publications() {
     let io = blaze_runtime::io::Io::sim(31);
     let cx = io.cx(core::time::Duration::MAX, 8 << 20).unwrap();
-    let clock = blaze_entry::clock::Clock::need(&io).unwrap();
-    let dir = blaze_entry::fs::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
+    let clock = blaze_clock::Clock::need(&io).unwrap();
+    let dir = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
     let paths = [path("a"), path("b")];
     for file in &paths {
-        blaze_entry::fs::write_atomic(&cx, &dir, file, b"abc").unwrap();
+        blaze_file_system::write_atomic(&cx, &dir, file, b"abc").unwrap();
     }
     let report = super::measure::run(&cx, &clock, &dir, &paths, &dir, &path("fresh"), 2).unwrap();
     assert_eq!(report.files, 2);
@@ -248,7 +248,7 @@ fn measure_import_reopen_branch_and_two_publications() {
 fn inverse_keeps_unrelated_edits_and_checkpoint_expires_only_its_hold() {
     let io = blaze_runtime::io::Io::sim(21);
     let cx = io.cx(core::time::Duration::MAX, 16 << 20).unwrap();
-    let parent = blaze_entry::fs::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &path("data")).unwrap();
     blaze_store::with_store(&cx, &parent, &path("history"), |store| {
         put_pair(&cx, store)?;
         let first = store.root("main")?.ok_or(blaze_store::Error::Corrupt)?;
