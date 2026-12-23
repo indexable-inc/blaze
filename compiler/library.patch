@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..9c6044abc860b8b4353e3e19bfa63667ed6554c2
+index 0000000000000000000000000000000000000000..cf011bd9595489e7fbf99158f1cc92d4feaf33ea
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+2f535483a9fede76876cf0cf290979d8f2790d4b0911168ffb239a8f8715f885
++604c14cabd9f701b44b81cfe13707314a83946a365e79dccfbf4c06cc47b164d
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..bf322db7f5e41dd9c56e4f63bce001c58027e184
@@ -2534,15 +2534,14 @@ index 7c9dcdc8b73752f62081e6894b3995ff9c02041c..3211587d5d6fb232fc7ec442df575682
  
          // The macOS implementation of `pthread_cond_timedwait` internally
 diff --git a/std/src/sys/pal/unix/sync/mutex.rs b/std/src/sys/pal/unix/sync/mutex.rs
-index 13bf3096bb04c6b114080482f25d5a48d0dae136..e04422ee0b45112f3b971017b78292101cbab9e9 100644
+index 13bf3096bb04c6b114080482f25d5a48d0dae136..f474af79a1e1993a21932535c6ed386216a61c32 100644
 --- a/std/src/sys/pal/unix/sync/mutex.rs
 +++ b/std/src/sys/pal/unix/sync/mutex.rs
-@@ -61,6 +61,13 @@ impl Mutex {
+@@ -61,6 +61,12 @@ impl Mutex {
      ///   undefined behaviour.
      /// * Destroying a locked mutex causes undefined behaviour.
      pub unsafe fn lock(self: Pin<&Self>) {
-+        if crate::sys::world::schedule::active() {
-+            crate::sys::world::schedule::point();
++        if crate::sys::world::schedule::point() {
 +            while !unsafe { self.try_lock() } {
 +                crate::sys::world::schedule::wait(self.raw() as usize, "mutex", None);
 +            }
@@ -2551,7 +2550,7 @@ index 13bf3096bb04c6b114080482f25d5a48d0dae136..e04422ee0b45112f3b971017b7829210
          #[cold]
          #[inline(never)]
          fn fail(r: i32) -> ! {
-@@ -93,6 +100,7 @@ impl Mutex {
+@@ -93,6 +99,7 @@ impl Mutex {
      /// The mutex must be locked by the current thread.
      pub unsafe fn unlock(self: Pin<&Self>) {
          let r = unsafe { libc::pthread_mutex_unlock(self.raw()) };
@@ -2954,7 +2953,7 @@ index 691d839c41e6db2a28379f9cb3982dada07f49a9..3cfd91c31a20b23d2cda3d8a60d5a7a7
      }
  }
 diff --git a/std/src/sys/thread/unix.rs b/std/src/sys/thread/unix.rs
-index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..5aa388146550787d15b3ae2ad64899e3866eafa5 100644
+index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..017ebc9b6c8becdf7b574abd2e8e782b7e331fb2 100644
 --- a/std/src/sys/thread/unix.rs
 +++ b/std/src/sys/thread/unix.rs
 @@ -51,6 +51,7 @@ impl Thread {
@@ -3017,7 +3016,7 @@ index b7908dea2b5deda94bca109deb29d0c2d1f1ff2a..5aa388146550787d15b3ae2ad64899e3
  }
  
  pub fn yield_now() {
-+    if crate::sys::world::schedule::active() { crate::sys::world::schedule::point(); return; }
++    if crate::sys::world::schedule::point() { return; }
      let ret = unsafe { libc::sched_yield() };
      debug_assert_eq!(ret, 0);
  }
@@ -3047,10 +3046,10 @@ index d84256df0cd53a723d85512b25b7aff64b01e811..74d2aed62be72dd7a8be5d19e91fe2cb
      }
 diff --git a/std/src/sys/world/schedule.rs b/std/src/sys/world/schedule.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..52d4990742392fa4f5d79e727b06406cb4fcfed5
+index 0000000000000000000000000000000000000000..08f76da217def5ca009d37d4562e2b7541a81931
 --- /dev/null
 +++ b/std/src/sys/world/schedule.rs
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,384 @@
 +//! Only the owner runs user code. Native wake order never enters a choice,
 +//! even when a child starts late. Slots stay in spawn order.
 +use super::{Duration, Mutex, PathBuf, next};
@@ -3247,6 +3246,20 @@ index 0000000000000000000000000000000000000000..52d4990742392fa4f5d79e727b06406c
 +            // A waiter doubles as the watchdog. Time can only discard an
 +            // attempt, never select the next thread or determine a verdict.
 +            if timeout.timed_out() && epoch == state.epoch && !state.ended {
++                // A long computation with everyone else waiting on it
++                // cannot be helped by retrying with a different scheduler.
++                if !state.threads.iter().enumerate().any(|(i, t)| {
++                    i != state.owner && (t.wait == Wait::Ready || t.deadline.is_some())
++                }) {
++                    continue;
++                }
++                // The harness has one retry file. Concurrent stalls are
++                // rediscovered on the next attempt, one per process.
++                use crate::sync::atomic::{AtomicBool, Ordering};
++                static RETRY: AtomicBool = AtomicBool::new(false);
++                if RETRY.swap(true, Ordering::Relaxed) {
++                    continue;
++                }
 +                super::enter(None);
 +                if crate::fs::write(self.folder.join("retry"), &state.threads[0].name).is_ok() {
 +                    unsafe { libc::_exit(86) }
@@ -3352,10 +3365,12 @@ index 0000000000000000000000000000000000000000..52d4990742392fa4f5d79e727b06406c
 +    );
 +}
 +
-+pub(crate) fn point() {
-+    if SLOT.get() < SINGLE {
++pub(crate) fn point() -> bool {
++    let slot = SLOT.get();
++    if slot < SINGLE {
 +        step(|_| Wait::Ready, None);
 +    }
++    slot <= SINGLE
 +}
 +
 +pub(crate) fn wait(key: usize, kind: &'static str, timeout: Option<Duration>) -> Option<bool> {
@@ -3371,14 +3386,15 @@ index 0000000000000000000000000000000000000000..52d4990742392fa4f5d79e727b06406c
 +}
 +
 +pub(crate) fn wake(key: usize, all: bool) -> Option<bool> {
-+    if !active() {
++    let slot = SLOT.get();
++    if slot > SINGLE {
 +        return None;
++    }
++    if slot == SINGLE {
++        return Some(false);
 +    }
 +    if LAST_IN_SCOPE.replace(false) {
 +        return with(|_, mut state, _| state.wake(key, all));
-+    }
-+    if SLOT.get() == SINGLE {
-+        return Some(false);
 +    }
 +    let mut woke = false;
 +    step(
