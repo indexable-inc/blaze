@@ -41,6 +41,9 @@ pub fn source(a: A, file: S, input: S) !S {
         inline for (.{ "rename", "rename_noreplace" }) |name| {
             try wrap(a, &src, "pub fn " ++ name ++ "(old: &Path, new: &Path) -> io::Result<()>", "let r = observed_" ++ name ++ "(old, new); log::observe(Act::Create, new.to_string_lossy().into_owned(), log::observe(Act::Remove, old.to_string_lossy().into_owned(), r))");
         }
+    } else if (std.mem.endsWith(u8, file, "/std/src/sys/process/unix/unix.rs")) {
+        try wrap(a, &src, "pub fn spawn(\n        &mut self,\n        default: Stdio,\n        needs_stdin: bool,\n    ) -> io::Result<(Process, StdioPipes)>", "Err(log::denied_program(self.get_program()))");
+        try wrap(a, &src, "pub fn exec(&mut self, default: Stdio) -> io::Error", "log::denied_program(self.get_program())");
     } else if (std.mem.endsWith(u8, file, "/std/src/sys/env/unix.rs")) {
         try wrap(a, &src, "pub fn getenv(k: &OsStr) -> Option<OsString>", "let value = observed_getenv(k); log::env(k, value.is_none()); value");
     } else if (std.mem.endsWith(u8, file, "/std/src/sys/net/connection/socket/mod.rs")) {

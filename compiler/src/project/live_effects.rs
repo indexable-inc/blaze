@@ -4,7 +4,7 @@
 pub mod __blaze_effects {
     use crate::{fmt, io, path::Path, string::String, sync::Mutex, vec::Vec};
 
-    pub(crate) enum Act { Read, Write, Create, Remove, Connect, Listen, Env }
+    pub(crate) enum Act { Read, Write, Create, Remove, Connect, Listen, Env, Start }
     struct Effect { act: Act, target: String, grant: Option<String> }
     static LOG: Mutex<Vec<Effect>> = Mutex::new(Vec::new());
 
@@ -19,6 +19,7 @@ pub mod __blaze_effects {
                 }
                 Act::Connect | Act::Listen => String::from("net"),
                 Act::Env => crate::format!("env={}", target),
+                Act::Start => String::new(),
             })
         } else { None };
         LOG.lock().unwrap_or_else(|p| p.into_inner()).push(Effect { act, target, grant });
@@ -26,6 +27,12 @@ pub mod __blaze_effects {
 
     pub(crate) fn env(key: &crate::ffi::OsStr, missing: bool) {
         record(Act::Env, key.to_string_lossy().into_owned(), missing);
+    }
+
+    // The host grants fork for snapshots. A cell can never request exec.
+    pub(crate) fn denied_program(program: &crate::ffi::OsStr) -> io::Error {
+        record(Act::Start, program.to_string_lossy().into_owned(), true);
+        io::Error::from(io::ErrorKind::PermissionDenied)
     }
 
     pub(crate) fn observe<T>(act: Act, target: String, result: io::Result<T>) -> io::Result<T> {
@@ -46,7 +53,9 @@ pub mod __blaze_effects {
             let tag = match item.act {
                 Act::Read => 'r', Act::Write => 'w', Act::Create => 'c', Act::Remove => 'd',
                 Act::Connect => 'n', Act::Listen => 'l', Act::Env => 'e',
+                Act::Start => 's',
             };
+            let tag = if item.grant.is_some() { tag.to_ascii_uppercase() } else { tag };
             let grant = item.grant.as_deref().unwrap_or("");
             let size = item.target.len().saturating_add(grant.len()).saturating_add(17);
             bytes = bytes.saturating_add(size);
