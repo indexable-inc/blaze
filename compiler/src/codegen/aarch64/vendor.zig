@@ -40,6 +40,13 @@ pub const Row = struct {
     /// The instruction holds the last argument.
     constant: bool = false,
 
+    pub fn registerOnly(row: Row) bool {
+        return switch (row.form) {
+            .plain, .tied, .to_int, .from_int, .across, .table, .text => true,
+            .repeat, .lane, .whole, .prefetch => false,
+        };
+    }
+
     /// Whether the instruction holds this one of `count` arguments.
     pub fn immediate(row: Row, index: usize, count: usize) bool {
         return switch (row.form) {
@@ -330,6 +337,8 @@ const Writer = struct {
 };
 
 test "codegen.aarch64.vendor names the instruction and its registers" {
+    try std.testing.expect(find("llvm.aarch64.neon.umaxp.v16i8").?.registerOnly());
+    try std.testing.expect(!find("llvm.aarch64.neon.ld2.v1i64.p0").?.registerOnly());
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

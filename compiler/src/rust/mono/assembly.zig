@@ -336,7 +336,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
 pub fn function(queue: anytype, machine: ssa.Machine, sig: ty.FnShape, depth: u32) !T {
     var name: ?[]const u8 = null;
     if (machine.refs.len == 0) {
-        name = try std.mem.concat(queue.a, u8, &.{ dense.one(&sig), dense.one(&machine.alignment), dense.one(&machine.vendor), machine.code });
+        name = try std.mem.concat(queue.a, u8, &.{ dense.one(&sig), dense.one(&machine.alignment), dense.one(&machine.vendor), dense.one(&machine.register_only), machine.code });
         if (queue.assembled.get(name.?)) |known| {
             if (queue.asks) |asks| try asks.add(.{ .machine = known });
             return known;

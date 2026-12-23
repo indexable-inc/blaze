@@ -233,6 +233,8 @@ pub const Machine = struct {
     frame: u32,
     /// The compiler chose the instruction, for a vendor intrinsic. Only its registers change.
     vendor: bool = false,
+    /// Proven by the target instruction form. Other vendor calls can access memory or clocks.
+    register_only: bool = false,
 
     pub const Field = struct {
         at: u32,
