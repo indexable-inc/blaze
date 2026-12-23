@@ -60,9 +60,7 @@ pub const Times = struct {
     }
 };
 
-fn timing() bool {
-    return !builtin.is_test and @import("../fast/os_fast.zig").envVar("BLAZE_TIMES") != null;
-}
+const timing = @import("../accel/platform.zig").timing;
 
 fn threads() !u32 {
     if (builtin.is_test) return 2;
@@ -757,7 +755,9 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
         const folder: ?S = if (p != null) try confined.scratch(a, io, &env) else null;
         defer if (folder) |f| Io.Dir.cwd().deleteTree(io, f) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ f, err });
         if (p) |*x| try passed.tell(a, io, x, folder.?);
+        const launch = now();
         const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet }, file, args);
+        if (timing()) std.debug.print("us confined program {d}\n", .{(now() - launch) / 1000});
         if (p) |*x| passed.learn(a, io, file, x, folder.?) catch |err| try w.print("the next run runs all of these again, because what passed is not written: {t}\n", .{err});
         if (p == null and said != 0) try passed.forget(a, io, file);
         if (status == 0) status = said;
@@ -954,7 +954,9 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     }
     const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
     if (place) |p| product.kept = try p.kept.keeper();
+    const prepared = now();
     const refused: ?anyerror = if (mono.fromDatabase(a, db, root, workers, &product, null)) |_| null else |err| err;
+    const lowered_code = now();
     product.kept = null;
     // The program is made in any case, so this only costs the next build time.
     if (place) |p| instances.Shelf.close(p, a, refused == null) catch |err| try w.print("the next build makes the functions of `{s}` again, because their file is not written: {t}\n", .{ root.options.name, err });
@@ -967,8 +969,10 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
         return null;
     }
     var q = db.worker(a, 0);
+    const footprint = now();
     const tests: []const mono.footprint.Test = if (root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins);
     const lowered = now();
+    if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
     var hits: usize = 0;
     var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });

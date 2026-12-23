@@ -9,6 +9,8 @@ const Bytes = []const u8;
 pub const std_options: std.Options = if (@import("builtin").os.tag == .windows) .{ .enable_segfault_handler = false } else .{};
 
 pub fn main(init: std.process.Init) !u8 {
+    const timer = @import("accel/platform.zig").Timer.start();
+    defer timer.report("main");
     var buf: [4096]u8 = undefined;
     var out = std.Io.File.Writer.initStreaming(.stdout(), init.io, &buf);
     var errors: [4096]u8 = undefined;

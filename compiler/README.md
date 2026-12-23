@@ -121,4 +121,6 @@ Before a new experiment, search the recorded facts and dead ends: `rg -i <topic>
 
 Set `BLAZE_TIMES=1 BLAZE_JOBS=3` on `blaze world` or `blaze test` to print microseconds to stderr.
 Package parse and names are part of read. World includes the outline, facts and digests inside check.
-Types and flow sum worker times. Compare native hits with the function count after an edit.
+Read and parse lines are per file and can overlap. Types and flow sum worker times.
+Lower includes preparation, monomorphization, saving and test footprints. Compare native hits
+with the function count after an edit. Main excludes process startup and teardown.
