@@ -41,6 +41,7 @@ pub const Asked = enum {
     rustc_const_stable,
     rustc_const_stable_indirect,
     rustc_const_unstable,
+    rustc_deallocator,
     rustc_default_body_unstable,
     rustc_deprecated_safe_2024,
     rustc_do_not_const_check,

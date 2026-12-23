@@ -219,7 +219,7 @@ pub fn main(init: std.process.Init) !u8 {
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(a, "//! Written by sources.zig.\n");
     try text.print(a, "pub const version = \"{s}\";\n", .{args[3]});
-    try @import("catalog.zig").emit(a, init.io, try std.fs.path.resolve(a, &.{ args[1], "../../pkgs" }), &text);
+    try @import("catalog.zig").emit(a, init.io, try std.fs.path.resolve(a, &.{ args[1], "../../catalog" }), &text);
     // Both build.zig and dev fast run this generator with compiler/src as SRC.
     try embedCrate(a, init.io, &text, args[1], "rows", &.{ "lib.rs", "code.rs", "query.rs", "files.rs", "project.rs", "plan.rs", "explain.rs", "storage.rs", "lines.rs", "edit.rs", "channel.rs" });
     try embedCrate(a, init.io, &text, args[1], "channel", &.{ "lib.rs", "codec.rs", "storage.rs", "frame.rs" });
