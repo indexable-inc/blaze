@@ -2740,3 +2740,46 @@ test "rust.solve try_as_dyn requires an object without projection bounds" {
     t.items("impl Marker<'static> for u8{}", "E0322");
     try t.end();
 }
+
+test "rust.items implied bounds follow the edition of the header" {
+    const dep = "#[lang=\"sized\"] pub trait Sized{} pub trait Read{type Item;} pub struct Wrapper<I:Read>(pub I);";
+    var cases: Table = .{ .in = .{ .dep = dep, .older = .rust2021, .edition = .blaze2027 } };
+    const header = "fn f<I>(x:&dep::Wrapper<I>){}";
+    cases.items(header, null);
+    cases.items("fn total<I>(it:dep::Wrapper<I>)->I::Item{loop{}}", null);
+    cases.items("fn f<I>(x:&[(dep::Wrapper<I>,u8)])->I::Item{loop{}}", null);
+    cases.items("fn f(x:&dep::Wrapper<u8>){}", "E0277");
+    cases.items("struct Field<I>(dep::Wrapper<I>);", "E0277");
+    cases.items("struct Field(dep::Wrapper<_>);", "E0121");
+    cases.in = .{ .dep = dep, .older = .blaze2027, .edition = .rust2021 };
+    cases.items(header, "E0277");
+    cases.items("fn f(x:&dep::Wrapper<_>){}", "E0121");
+    try cases.end();
+}
+
+test "rust.items implied bounds resolve associated types in the header" {
+    var cases: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "#[lang=\"sized\"] trait Sized{} trait Read{type Item;} struct Wrapper<I:Read>(I);" ++
+        "trait Other{type Item;} struct Second<T:Other>(T); trait Source<T:Read>{} struct Local<T>(T);" };
+    cases.items("impl<I> Wrapper<I>{fn total()->I::Item{loop{}}}", null);
+    cases.items("impl<I> Source<I> for Local<I>{}", null);
+    cases.items("trait Child<I>:Source<I>{fn total()->I::Item;}", null);
+    cases.items("fn f<I>(a:&Wrapper<I>,b:&Wrapper<I>)->I::Item{loop{}}", null);
+    cases.items("fn f<I>(a:&Wrapper<I>,b:&Second<I>)->I::Item{loop{}}", "E0221");
+    cases.items("trait Tr<B>{type Out;} struct C<A:Tr<B>,B>(A,B); fn f<A>(_:C<A,A::Out>){}", "E0391");
+    try cases.end();
+}
+
+test "rust.body anonymous parameters are independent and inferred at the call" {
+    const pool = "trait Allocator{fn id(&self)->u32;} struct Pool<T,A:Allocator>(T,A);";
+    var cases: Table = .{ .in = .{ .edition = .blaze2027 }, .after = "#[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} " ++
+        @import("items/written.zig").receivers ++ pool };
+    cases.row("impl<T> Pool<T,_>{fn alloc_id(&self)->u32{self.1.id()}}", null);
+    cases.row("fn len(pool:&Pool<_,_>)->usize{pool.len()} impl<T> Pool<T,_>{fn len(&self)->usize{0}}", null);
+    cases.row("fn f(){take::<u8>(1u8,true,2u8)} fn take<T>(a:T,b:_,c:_){}", null);
+    cases.row("fn f(){take::<u8,bool>(1u8,true)} fn take<T>(a:T,b:_){}", .wrong_generic_count);
+    cases.row("fn f(a:&N<2>,b:&N<3>){take(a,b)} struct N<const K:usize>; fn take(a:&N<_>,b:&N<_>){}", null);
+    cases.row("fn f(a:&N<2>){a.read()} struct N<const K:usize>; impl N<_>{fn read(&self){}}", null);
+    cases.row("fn f(a:&N<2>){take::<2>(a)} struct N<const K:usize>; fn take(a:&N<_>){}", .wrong_generic_count);
+    cases.row("fn f(){let _=make::<u8>();} fn make<A>()->Pool<u8,A>{loop{}}", .unsatisfied_bound);
+    try cases.end();
+}
