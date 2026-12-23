@@ -125,6 +125,14 @@ seen: 2026-12-23
 `zig build-exe --name configurer` stood still for 16 minutes with 0.1 s of CPU time, all threads in a lock.
 Compare elapsed and CPU time with `ps -o etime,time`. Stop your own process and start it again.
 
+## A package program can run in a test world
+about: compiler/library.patch, compiler/src/project/passed.zig, compiler/src/project/answers.zig, compiler/src/rust/mono/footprint.zig
+holds: compiler/src/project/commands.zig has `tests run again when a package program`
+The harness snapshots the build's `CARGO_BIN_EXE_*` paths. In std, `sys/world/child.rs` sends each start its own seed,
+the parent's clock and private directory. A missing completion discards the pass. Question `p` checks the executable
+bytes and permissions. The child's `.passed` records whether `main` can observe anything else. Check that file and
+the harness's shared groups before assuming that every successful start can be skipped.
+
 ## Process start time is wrong for the last command of a zsh script
 about: compiler, timing, zsh
 seen: 2026-11-26
