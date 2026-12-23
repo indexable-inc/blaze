@@ -759,13 +759,9 @@ const Builder = struct {
     fn bodyResult(s: *Builder, i: usize, e: hir.Opt(E), d: P, o: O) anyerror!void {
         const res = s.t.resolution[i];
         if (e != .none or res != .item) return s.optional(e, d, o);
-        const ctor = s.facts.constructors.get(res.item.def) orelse return error.GapConstructorOwner;
         const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
         try s.operands.append(s.a, unit);
-        try s.assign(d, .{ .aggregate = .{
-            .kind = .{ .adt = .{ .def = ctor.owner, .args = res.item.args, .variant = ctor.index } },
-            .fields = .{ .start = at, .len = 1 },
-        } }, o);
+        try s.dispatch(i, d, .{ .start = at, .len = 1 });
     }
     pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
         if (e.unwrap()) |v| return s.into(v, d);
@@ -822,7 +818,8 @@ const Builder = struct {
     pub fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
         const item = s.t.resolution[i].item;
         const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
-        const diverges = s.t.expr_ty[i] == T.never and !s.facts.projected.contains(item.def);
+        // A return diverges after the call to from_output completes.
+        const diverges = s.t.expr_ty[i] == T.never and s.h.exprs[i] != .return_ and !s.facts.projected.contains(item.def);
         const dest = if (diverges) try s.temp(T.never, s.h.expr_origins[i]) else d;
         const next = try s.block();
         s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized, .written = s.annotations.of(i) } }, .args = args, .dest = dest, .allocates = item.runtime_literal, .target = if (diverges) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);

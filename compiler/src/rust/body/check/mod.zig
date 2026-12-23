@@ -905,7 +905,7 @@ pub fn Context(comptime Q: type) type {
                     if (diverges) return .never;
                     if (c.success_body) |body| {
                         // Deferred parameter bindings wrap the body in a block with the same source.
-                        if (std.meta.eql(c.b.expr_origins[@backingInt(body)].place, c.b.expr_origins[i].place) and try c.implicitOk(e)) return c.output;
+                        if (std.meta.eql(c.b.expr_origins[@backingInt(body)].place, c.b.expr_origins[i].place) and try c.implicitSuccess(e)) return c.output;
                     }
                     return .unit;
                 },
@@ -990,7 +990,7 @@ pub fn Context(comptime Q: type) type {
                 .continue_ => return .never,
                 .return_ => |x| {
                     if (!c.inFunction()) return c.fault(e, .return_outside_function, .err, .err);
-                    if (x == .none and try c.implicitOk(e)) return .never;
+                    if (x == .none and try c.implicitSuccess(e)) return .never;
                     if (x == .none and !try types.relate.eq(&c.table, c.output, .unit)) return c.fault(e, .missing_return_value, .unit, c.output);
                     try c.exitValue(e, x, c.output);
                     return .never;
@@ -1016,27 +1016,34 @@ pub fn Context(comptime Q: type) type {
                 else => false,
             };
         }
-        pub fn unitResult(c: *C, value: T) ?ids.Def {
-            const output = c.ts.get(c.table.shallow(value));
-            if (output != .adt) return null;
-            const ok = c.q.lang(.Ok) orelse return null;
-            if (c.q.parent(ok) != output.adt.def) return null;
-            const args = c.ts.items(output.adt.args);
-            if (args.len != 2 or args[0].sort != .ty or c.table.shallow(args[0].term()) != .unit) return null;
-            return ok;
-        }
-        fn implicitOk(c: *C, e: E) !bool {
+        fn implicitSuccess(c: *C, e: E) !bool {
             const i = @backingInt(e);
             if (c.success_body == null or !@import("../../edition.zig").enabled(.modes, c.b.editionAt(c.b.expr_origins[i]))) return false;
-            const ok = c.unitResult(c.output) orelse return false;
-            const output = c.ts.get(c.table.shallow(c.output));
-            for ((try c.q.adt(output.adt.def)).variants) |v| {
-                if (v.def != ok) continue;
-                if (v.fields.len != 1 or try fieldType(c, v.fields[0], output.adt.args) != .unit) return false;
-                c.resolution[i] = .{ .item = .{ .def = v.constructor orelse return false, .args = output.adt.args } };
-                return true;
+            const output = try c.table.resolve(c.output);
+            if (output == .unit) return false;
+            const flags = c.ts.flags(output);
+            if (flags.has_param or flags.has_infer or flags.has_placeholder or flags.has_err) return false;
+            const tr = c.q.lang(.Try) orelse return false;
+            const from = c.q.lang(.from_output) orelse return false;
+            if (c.q.parent(from) != tr) return false;
+            const args = try c.ts.list(&.{.of(.ty, output)});
+            var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
+            const mark = c.table.owed.items.len;
+            defer calls.place(c, mark, e);
+            const goal = try s.traitGoal(tr, args);
+            switch ((try s.prove(goal)).status) {
+                .yes => {},
+                .no, .ambiguous => return false,
+                .overflow => return c.endless(.endless_goal, goal),
             }
-            return false;
+            // Try::from_output takes Self::Output. Normalize it without inferring a return type.
+            const sig = try calls.signature(c, from, args);
+            const terms = c.ts.items(c.ts.field(sig, .sig, .tys));
+            if (terms.len != 2 or terms[1].term() != output or try calls.normalized(c, terms[0].term()) != .unit) return false;
+            try calls.demands(c, e, tr, args, true);
+            try calls.demands(c, e, from, args, true);
+            c.resolution[i] = .{ .item = .{ .def = from, .args = args } };
+            return true;
         }
         fn exitValue(c: *C, e: E, v: h.Opt(E), to: T) !void {
             if (v.unwrap()) |value| _ = try c.expr(value, to) else if (!try types.relate.eq(&c.table, to, .unit)) return c.fault(e, .mismatched_types, .unit, to);

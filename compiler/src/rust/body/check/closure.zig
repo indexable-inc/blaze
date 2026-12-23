@@ -394,7 +394,7 @@ fn futureResult(c: anytype, hint: T) ?T {
         const args = c.ts.items(p.args);
         if (args.len != 1 or c.table.shallow(args[0].term()) != subject) continue;
         const value = c.table.shallow(p.term.term());
-        if (c.unitResult(value) != null) return value;
+        return value;
     }
     return null;
 }
