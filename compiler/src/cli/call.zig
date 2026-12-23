@@ -354,7 +354,7 @@ fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows
     try source.writer.writeAll(features);
     const request: Request = .{ .io = io, .function = target.function, .uses = &uses.writer, .source = &source.writer, .grant_count = count, .report = report };
     if (try commands.inspect(a, io, dir, null, err, request) != 0) return null;
-    const files = try package(a, try std.mem.concat(a, u8, &.{ generated.project, "uses: (\n", uses.written(), "),\n" }), source.written());
+    const files = try package(a, uses.written(), source.written());
     rows.replay = .{ .expr = "", .earlier = 0, .generated = try cell.generatedFiles(a, &files) };
     var parts: [files.len * 2]S = undefined;
     for (files, 0..) |file, i| {
@@ -366,7 +366,8 @@ fn prepare(a: A, io: Io, target: Target, count: usize, report: bool, rows: *Rows
 
 const features = "#![feature(default_field_values, specialization)]\n#![allow(unused, incomplete_features)]\n";
 
-fn package(a: A, text: S, source: S) ![4 + sources.session.len]cell.File {
+fn package(a: A, uses: S, source: S) ![4 + sources.session.len]cell.File {
+    const text = try std.mem.concat(a, u8, &.{ generated.project, "uses: (\n", uses, "),\n" });
     var files: [4 + sources.session.len]cell.File = undefined;
     files[0] = .{ .path = "project.bl", .text = text };
     files[1] = .{ .path = generated.main_file, .text = source };
@@ -475,7 +476,12 @@ test "cell edition checks a call with embedded arguments, session and view" {
         } },
         .{ .name = "scale", .text = "u32", .mode = .change },
     }, false, 0, false);
-    const files = try package(a, generated.project ++ "uses: (target: \"path:HERE/numbers\"),\n", source.written());
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    var uses: W.Allocating = .init(a);
+    try dependency(a, &uses.writer, "target", try std.fs.path.join(a, &.{ root, "numbers" }));
+    const files = try package(a, uses.written(), source.written());
     const target = [_]cell.File{
         .{ .path = "numbers/src/lib.bl", .text =
         \\#![feature(default_field_values)]
@@ -483,7 +489,7 @@ test "cell edition checks a call with embedded arguments, session and view" {
         \\pub fn total(pair: Pair, mut scale: u32) -> u32 { (pair.x + pair.y) * scale }
         },
     };
-    try cell.checkTemplate(a, &(files ++ target));
+    try cell.checkTemplateIn(a, tmp.dir, &(files ++ target));
 }
 
 test "cell edition parses the grant and session reply branches of a call" {
