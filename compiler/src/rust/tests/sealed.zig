@@ -70,9 +70,11 @@ test "rust.sealed open items and explicit reexports work from both editions" {
 
 const buffer =
     \\struct Data(usize);
+    \\impl Data { fn reset(mut self) { self.0 = 0; } fn get(self) -> usize { self.0 } }
     \\sealed struct Buffer { data: Data, pub len: usize }
     \\impl Buffer {
     \\    fn clear(mut self) { self.len = 0; }
+    \\    fn reset_data(mut self) { self.data.reset(); }
     \\    fn new() -> Self { Self { data: Data(0), len: 0 } }
     \\}
     \\mod child { fn change(mut b: super::Buffer) { b.len = 1; } }
@@ -83,6 +85,9 @@ test "rust.sealed reads, borrows and patterns preserve the owner's control of a 
     const pair: Pair = .{ .dep = buffer };
     try pair.check(start ++ "let _n = buf.len; let _d = &buf.data; let Buffer { len, .. } = buf; buf.clear(); }", null, null);
     try pair.check(start ++ "buf.len = 1; }", .sealed_field, "clear");
+    try pair.check(start ++ "let _n = buf.data.0; let _m = buf.data.get(); }", null, null);
+    try pair.check(start ++ "buf.data.0 = 1; }", .sealed_field, "reset_data");
+    try pair.check(start ++ "buf.data.reset(); }", .sealed_field, "reset_data");
     inline for (.{
         "let _n = &mut buf.len;",
         "let _d = buf.data;",

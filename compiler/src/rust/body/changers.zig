@@ -23,11 +23,35 @@ fn reaches(b: *const hir.Body, place: hir.Expr, target: ids.Symbol) bool {
     }
 }
 
-fn changes(b: *const hir.Body, target: ids.Symbol) bool {
+/// A call on self.field may borrow the field mutably without spelling &mut.
+/// Only use the signature when the field's type identifies a single method.
+fn mutableReceiver(q: anytype, adt: ids.Def, b: *const hir.Body, call: @FieldType(hir.Node, "method"), target: ids.Symbol) !bool {
+    const receiver = b.exprs[@backingInt(call.receiver)];
+    if (receiver != .field or !reaches(b, call.receiver, target)) return false;
+    var base = b.exprs[@backingInt(receiver.field.value)];
+    if (base == .unary and base.unary.op == .deref) base = b.exprs[@backingInt(base.unary.value)];
+    if (base != .local) return false;
+    for ((try q.adt(adt)).variants[0].fields) |f| {
+        if (try fieldName(q, adt, f) != receiver.field.name) continue;
+        const ts = q.types;
+        const value = ts.get(try q.typeOf(f));
+        if (value != .adt) return false;
+        const items = q.inherentItems(.{ .def = value.adt.def }, call.name);
+        if (items.len != 1 or q.kind(items[0]) != .assoc_fn) return false;
+        const sig = try q.signature(items[0]);
+        if (!sig.has_self) return false;
+        const first = ts.get(ts.items(ts.field(sig.sig, .sig, .tys))[0].term());
+        return first == .ref and first.ref.mutability == .mut;
+    }
+    return false;
+}
+
+fn changes(q: anytype, adt: ids.Def, b: *const hir.Body, target: ids.Symbol) !bool {
     for (b.exprs) |n| {
         if (n == .assign and reaches(b, n.assign.lhs, target)) return true;
         if (n == .assign_op and reaches(b, n.assign_op.lhs, target)) return true;
         if (n == .borrow and n.borrow.mutability == .mut and reaches(b, n.borrow.value, target)) return true;
+        if (n == .method and try mutableReceiver(q, adt, b, n.method, target)) return true;
     }
     for (b.passes) |p| if (p.kind == .changed and reaches(b, p.expr, target)) return true;
     return false;
@@ -60,7 +84,7 @@ pub fn names(a: std.mem.Allocator, q: anytype, adt: ids.Def, field: ids.Def) ![]
             var arena: std.heap.ArenaAllocator = .init(a);
             defer arena.deinit();
             const b = try @import("lower/mod.zig").lower(arena.allocator(), q.db.crates[method.crate], method, q.db.symbols);
-            if (!changes(&b, target)) continue;
+            if (!try changes(q, adt, &b, target)) continue;
             if (out.items.len != 0) try out.appendSlice(a, ", ");
             try out.appendSlice(a, q.text(q.name(method)));
         }
