@@ -1,4 +1,4 @@
-//! Byte-precise stack forwarding for little-endian targets.
+//! Byte-precise forwarding for disjoint memory on little-endian targets.
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Bits = @import("../../l1_frontier.zig").DenseBitset;
@@ -13,18 +13,52 @@ pub fn runSroa(a: Allocator, f: *Function) !bool {
     return runSroaWithScratch(a, f, a);
 }
 
-fn directSlots(a: Allocator, f: *Function) !Bits {
-    var local = try Bits.init(a, f.insts.len);
-    errdefer local.deinit(a);
-    @import("store_forward.zig").EscapeScan.direct(f, local);
+// Exclusivity separates arguments but doesn't identify derived addresses.
+// Require a single SSA base per argument, direct writes and no opaque effects.
+fn seedArguments(f: *Function, tracked: Bits) void {
+    if (f.param_noalias_mask == 0) return;
+    const ops = f.insts.items(.op);
+    const aux = f.insts.items(.aux);
     const lhs = f.insts.items(.lhs);
-    for (f.insts.items(.op), 0..) |op, i| {
-        const width = accessWidth(op);
-        if (width == 0 or !local.get(lhs[i])) continue;
-        const off = if (isStore(op)) f.insts.items(.aux)[i] else f.insts.items(.rhs)[i];
-        if (@as(u64, off) + width > lhs[lhs[i]]) local.clear(lhs[i]);
+    var bases: [ssa.MAX_PARAMS]Id = @splat(NONE);
+    var written: u32 = 0;
+    for (ops, 0..) |op, i| {
+        if (op == .param) {
+            const p = aux[i];
+            if (p >= bases.len or bases[p] != NONE) return;
+            bases[p] = @intCast(i);
+        } else if (op.isStore()) {
+            const ptr = lhs[i];
+            if (ops[ptr] == .stack_alloc and @as(u64, aux[i]) + op.accessWidth() <= lhs[ptr]) continue;
+            if (ops[ptr] != .param or aux[ptr] >= bases.len) return;
+            written |= @as(u32, 1) << @intCast(aux[ptr]);
+        } else if (op.isSideEffecting() and op != .block and op != .jump and op != .branch and op != .ret and op != .trap) {
+            // Includes volatile accesses (lowered as atomics), calls and unwind.
+            return;
+        }
     }
-    return local;
+    var mask = written & f.param_noalias_mask;
+    while (mask != 0) : (mask &= mask - 1) {
+        const base = bases[@ctz(mask)];
+        if (base != NONE) tracked.set(base);
+    }
+}
+
+fn directSlots(a: Allocator, f: *Function) !Bits {
+    var tracked = try Bits.init(a, f.insts.len);
+    errdefer tracked.deinit(a);
+    seedArguments(f, tracked);
+    @import("store_forward.zig").EscapeScan.direct(f, tracked);
+    const lhs = f.insts.items(.lhs);
+    const ops = f.insts.items(.op);
+    for (ops, 0..) |op, i| {
+        const width = accessWidth(op);
+        if (width == 0 or !tracked.get(lhs[i])) continue;
+        const off = if (isStore(op)) f.insts.items(.aux)[i] else f.insts.items(.rhs)[i];
+        const limit = if (ops[lhs[i]] == .stack_alloc) lhs[lhs[i]] else std.math.maxInt(u32);
+        if (@as(u64, off) + width > limit) tracked.clear(lhs[i]);
+    }
+    return tracked;
 }
 
 const accessWidth = ssa.Op.accessWidth;
@@ -110,21 +144,21 @@ pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool 
 }
 
 fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
-    if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
-    var local = try directSlots(scratch, f);
-    defer local.deinit(scratch);
-    if (local.popCount() == 0) return false;
-    const promoted = f.blocks.items.len > 1 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .load64) != null and try @import("mem2reg.zig").run(a, f, local, scratch);
+    if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
+    var tracked = try directSlots(scratch, f);
+    defer tracked.deinit(scratch);
+    if (tracked.popCount() == 0) return false;
+    const promoted = f.blocks.items.len > 1 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .load64) != null and try @import("mem2reg.zig").run(a, f, tracked, scratch);
     if (promoted) {
         const fresh = try directSlots(scratch, f);
-        local.deinit(scratch);
-        local = fresh;
+        tracked.deinit(scratch);
+        tracked = fresh;
     }
     const ops = f.insts.items(.op);
     for (ops, f.insts.items(.lhs)) |op, ptr| {
-        if (op.accessWidth() != 0 and !op.isStore() and local.get(ptr)) break;
-    } else return Memory.sweep(f, local, null) or promoted;
-    var memory = try Memory.init(scratch, f, local);
+        if (op.accessWidth() != 0 and !op.isStore() and tracked.get(ptr)) break;
+    } else return Memory.sweep(f, tracked, null) or promoted;
+    var memory = try Memory.init(scratch, f, tracked);
     defer memory.deinit();
     var bytes = try byteFacts(scratch, f);
     defer bytes.deinit(scratch);
@@ -140,7 +174,7 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator) !bool {
         var i = blk.inst_start;
         while (i < blk.inst_end) : (i += 1) {
             const width = accessWidth(ops[i]);
-            if (width == 0 or !local.get(f.insts.items(.lhs)[i])) continue;
+            if (width == 0 or !tracked.get(f.insts.items(.lhs)[i])) continue;
             const inst = f.insts.get(i);
             if (isStore(inst.op)) {
                 try memory.record(i, block, false);

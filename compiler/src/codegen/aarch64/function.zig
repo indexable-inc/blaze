@@ -139,7 +139,7 @@ pub fn compileFunction(
             if (check.on) try marks.append(scratch, .{ .inst = i, .pos = fill, .extra = rhss[rhss[i] + 1] });
             i += 3;
         }
-        if (mode == .native) selection.block(&machine, func, allocation, scalars, i, blk.inst_end);
+        if (mode == .native) selection.block(&machine, func, allocation, scalars, vectors, i, blk.inst_end);
         while (i < blk.inst_end) : (i += 1) {
             if (check.on) try marks.append(scratch, .{ .inst = i, .pos = @intCast(code.items.len) });
             const op = ops[i];
@@ -155,6 +155,19 @@ pub fn compileFunction(
             const inst = machine.get(i);
             const fused: ?u32 = switch (inst.op) {
                 .expand => null,
+                .neon => {
+                    try calls.vector(i, inst.vector, sum);
+                    continue;
+                },
+                .fp => {
+                    try arithmetic.emitFloat(allocator, code, func, mode, locs, i, inst, .zero);
+                    if (inst.fp.forward) {
+                        const held = mir.VReg.of(i);
+                        i += 1;
+                        try arithmetic.emitFloat(allocator, code, func, mode, locs, i, machine.get(i), held);
+                    }
+                    continue;
+                },
                 .folded => continue,
                 .cmp_branch, .cmp_select => inst.lhs.id(),
                 .ldr_index, .str_index => {
@@ -305,9 +318,9 @@ pub fn compileFunction(
                         try last_use.append(scratch, @intCast(code.items.len - 1));
                 },
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => try arithmetic.compare(allocator, code, func, mode, locs, i),
-                .fadd, .fsub, .fmul, .fdiv => try arithmetic.floatBinary(allocator, code, func, mode, locs, i),
+                .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt => try arithmetic.emitFloat(allocator, code, func, mode, locs, i, selection.float(func, i).?, .zero),
                 .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try arithmetic.compare(allocator, code, func, mode, locs, i),
-                .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try arithmetic.convert(allocator, code, func, mode, locs, i),
+                .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try arithmetic.convert(allocator, code, func, mode, locs, i),
                 .select => {
                     const user = if (mode == .native and use_count[i] == 1) allocation.single_user[i] else NONE;
                     try arithmetic.select(allocator, code, func, mode, cpu, locs, i, fused, user != NONE and ops[user] == .store8 and rhss[user] == i);
@@ -395,7 +408,7 @@ pub fn compileFunction(
                 },
 
                 .call, .call_indirect => try calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, frame_size, scratch, &fuel_trap_patches, patch_allocator, call_patches),
-                .syscall => try calls.syscall(i, vectors, sum, syscall_target),
+                .syscall => try calls.syscall(i, syscall_target),
                 .memchr => try calls.memchr(i, page_safe),
                 // The unwinder put it in x0, which nothing before this has written.
                 .caught => if (dst.tag != .none) try emitStoreToLoc(allocator, code, dst, 0),

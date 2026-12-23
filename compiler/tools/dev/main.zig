@@ -26,6 +26,7 @@ const commands = .{
     .{ "mains", @import("mains.zig") },
     .{ "mono-trees", @import("mono_trees.zig") },
     .{ "pkgbench", @import("pkgbench.zig") },
+    .{ "profile", @import("profile.zig") },
     .{ "jank", @import("jank.zig") },
     .{ "reach", @import("reach.zig") },
     .{ "round", @import("round.zig") },
