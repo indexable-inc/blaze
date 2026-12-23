@@ -102,7 +102,10 @@ pub const Attributes = packed struct(u8) {
     cold: bool = false,
     noreturn_: bool = false,
     inlining: enum(u2) { auto, hint, always, never } = .auto,
-    _: u4 = 0,
+    pure: bool = false,
+    readonly: bool = false,
+    nounwind: bool = false,
+    removable: bool = false,
 };
 
 pub const MAX_PARAMS: usize = 32;
@@ -170,6 +173,8 @@ pub const Function = struct {
 
     // Bit i certifies that pointer parameter i is exclusive for the call.
     param_noalias_mask: u32 = 0,
+    /// Applied after restoring the front-end product. Zero means no samples.
+    profile_count: u64 = 0,
     name: []const u8,
     /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.
     machine: ?*const Machine = null,
@@ -185,6 +190,17 @@ pub const Function = struct {
     block_preds: std.ArrayListUnmanaged(BlockId) = .empty,
     phi_incomings: std.ArrayListUnmanaged(PhiIncoming) = .empty,
     call_args: std.ArrayListUnmanaged(ValueId) = .empty,
+
+    /// Keep all metadata while rebuilding the owned instruction columns.
+    pub fn emptyBody(self: *const Function) Function {
+        var out = self.*;
+        out.insts = .{};
+        out.blocks = .empty;
+        out.block_preds = .empty;
+        out.phi_incomings = .empty;
+        out.call_args = .empty;
+        return out;
+    }
 
     pub fn deinit(self: *Function, allocator: Allocator) void {
         self.insts.deinit(allocator);
@@ -213,6 +229,10 @@ pub const Function = struct {
             if (ops[i] == .syscall and auxs[i] == 1) return true;
             if (ops[i] == .call) {
                 const module = module_opt orelse continue;
+                if (auxs[i] < module.callee_attrs.len) {
+                    if (module.callee_attrs[auxs[i]].cold) return true;
+                    continue;
+                }
                 const funcs = module.functions.items;
                 if (auxs[i] < funcs.len and funcs[auxs[i]].attrs.cold) return true;
             }
@@ -401,6 +421,8 @@ pub const Threads = struct {
 };
 
 pub const Module = struct {
+    /// Immutable during a parallel optimization batch. Workers replace whole functions.
+    callee_attrs: []const Attributes = &.{},
     threads: Threads = .{},
     functions: std.ArrayListUnmanaged(Function) = .empty,
     /// Set if a panic unwinds: the function that the system's unwinder asks what a frame with landing pads
