@@ -78,7 +78,7 @@ pub const Compiler = struct {
         db.* = try r.front.queries(if (c.workers) |p| @intCast(p.threadCount()) else 1);
         var why = Io.Writer.Allocating.init(a);
         const made = try commands.program(a, c.io, c.code, commands.checked, db, r.plan.built[index].?, c.workers, &why.writer, null, null) orelse return why.written();
-        try made.image.write(a, c.io, to, made.product.entry, r.plan.units[index].crate_name);
+        try made.image.?.write(a, c.io, to, made.product.entry, r.plan.units[index].crate_name);
         return null;
     }
 };

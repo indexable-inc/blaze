@@ -27,6 +27,7 @@ const ids = @import("../rust/ids.zig");
 const archives = @import("archives.zig");
 const mono = @import("../rust/mono/mod.zig");
 const confined = @import("confined.zig");
+const TestOutput = @import("test_image.zig").Output;
 const passed = @import("passed.zig");
 const remote = @import("../rust/package/gh_fetch.zig");
 const executable = @import("../codegen/executable.zig");
@@ -1009,15 +1010,6 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         const own = l.package.plan.units[i].target;
         const name = if (l.package.plan.units[i].harness) try testsOf(a, own) else own.name;
         const policy: ?caps.Policy = if (audit_caps) .{ .limits = o.limits, .default = o.caps_default, .plan = &l.package.plan, .root = i } else null;
-        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy) orelse {
-            status = 2;
-            continue;
-        };
-        linked = linked or p.linked;
-        times.lower += p.lower_ns;
-        times.native += p.native_ns;
-        if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
-        const start = now();
         const out = (if (at < asked) o.output else null) orelse blk: {
             // As with Cargo, a test lies in a folder beside the programs: some look for theirs at `../NAME`.
             const place = if (l.package.plan.units[i].harness) try std.fs.path.join(a, &.{ "deps", name }) else name;
@@ -1027,7 +1019,17 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
             Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ l.dir, "target", "CACHEDIR.TAG" }), .data = "Signature: 8a477f597d28d172789f06886806bc55\n# blaze and cargo can make all of this again.\n", .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
             break :blk file;
         };
-        try p.image.write(a, io, out, p.product.entry, name);
+        var dest: TestOutput = .{ .file = out, .name = name };
+        const p = try checkedProgram(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf, policy, if (o.tests and at < asked and o.output == null) &dest else null) orelse {
+            status = 2;
+            continue;
+        };
+        linked = linked or p.linked;
+        times.lower += p.lower_ns;
+        times.native += p.native_ns;
+        if (timing()) std.debug.print("us native {d}\n", .{p.native_ns / 1000});
+        const start = now();
+        if (p.image) |*image| try dest.write(a, io, image, p.product.entry);
         if (at < asked and o.tests) try passed.note(a, io, out, p.tests);
         times.write += now() - start;
         try (if (at < asked) &made else &started).append(a, out);
@@ -1076,15 +1078,15 @@ pub fn userHome() !S {
 }
 
 /// `tests`: those of a harness.
-pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64, linked: bool };
+pub const Program = struct { tests: []const mono.footprint.Test = &.{}, image: ?executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64, linked: bool };
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
 pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf) !?Program {
-    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null);
+    return checkedProgram(a, io, home, target, db, root, workers, w, stopped, shelf, null, null);
 }
 
-fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy) !?Program {
+fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf, policy: ?caps.Policy, dest: ?*TestOutput) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
         try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
@@ -1128,15 +1130,23 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
     const tests: []const mono.footprint.Test = if (root.harness == ids.Def.none) &.{} else try mono.footprint.of(a, &q, root, &product.module, product.owners, product.spans, product.threads, product.begins);
     const lowered = now();
     if (timing()) std.debug.print("us prepare {d} mono {d} save and verify {d} test footprints {d}\n", .{ (prepared - start) / 1000, (lowered_code - prepared) / 1000, (footprint - lowered_code) / 1000, (lowered - footprint) / 1000 });
+    const symbols = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, product.module.functions.items.len);
+    if (target == .aarch64_macos) for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
+    const external = linked.archives.len != 0 or linked.libraries.count() != 0;
+    if (dest) |d| if (!external and try d.holds(a, io, home, &product.module, symbols, target, product.entry)) {
+        if (builtin.os.tag != .macos or target != .aarch64_macos or try TestOutput.available(a, &product.module)) {
+            if (timing()) std.debug.print("native hits {0d}/{0d} kept {1s}\n", .{ symbols.len, d.name });
+            return .{ .tests = tests, .image = null, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = false };
+        }
+    };
     var hits: usize = 0;
     var image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
     if (timing()) std.debug.print("native hits {d}/{d}\n", .{ hits, product.module.functions.items.len });
     switch (image) {
-        inline else => |*machine| machine.names = try @import("../rust/mono/symbols.zig").of(a, &q, product.owners, machine.fn_byte_offsets.items.len),
+        inline else => |*machine| machine.names = symbols,
     }
     if (image == .aarch64_macos) {
         const machine = &image.aarch64_macos;
-        for (linked.crates) |c| try @import("../rust/mono/linked.zig").named(a, &q, @backingInt(c.options.id), target.convention(), linked.libraries);
         machine.libraries = linked.libraries.keys();
         if (builtin.os.tag == .macos) if (try archives.absent(a, machine.extern_syms.items, machine.libraries)) |x| {
             if (x.name) |name| {
@@ -1145,7 +1155,7 @@ fn checkedProgram(a: A, io: Io, home: S, target: Target, db: *session.Database, 
             return null;
         };
     }
-    return .{ .tests = tests, .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = linked.archives.len != 0 or linked.libraries.count() != 0 };
+    return .{ .tests = tests, .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered, .linked = external };
 }
 
 /// One line for each cause, the one that stops most functions first.

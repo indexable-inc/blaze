@@ -25,6 +25,7 @@ fn shard(f: *const ssa.Function) summary.FnValId {
 
 /// `hits` counts functions that an earlier build left in the store. Only arm64 has one.
 pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, input: *const ssa.Module, hits: *usize) !Image {
+    defer @import("../../codegen/regalloc_check.zig").reportTime();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var view = try prepare(arena.allocator(), a, input);

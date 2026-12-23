@@ -80,13 +80,19 @@ pub const Image = union(Target) {
     }
 
     pub fn write(image: *const Image, a: A, io: Io, path: S, entry: ssa.FnId, identifier: S) !void {
+        a.free(try image.install(a, io, path, entry, identifier));
+    }
+
+    /// Returns the bytes actually published, even if another writer follows.
+    pub fn install(image: *const Image, a: A, io: Io, path: S, entry: ssa.FnId, identifier: S) ![]u8 {
         const clock = @import("../accel/platform.zig");
         const linking = clock.Timer.start();
         const bytes = try image.link(a, entry, identifier);
-        defer a.free(bytes);
+        errdefer a.free(bytes);
         const writing = clock.Timer.start();
         try publish(a, io, path, bytes);
         if (writing.started != 0) std.debug.print("us link incl sign {d} write {d} bytes {d} program {s}\n", .{ (writing.started - linking.started) / 1000, (clock.now() - writing.started) / 1000, bytes.len, identifier });
+        return bytes;
     }
 };
 
