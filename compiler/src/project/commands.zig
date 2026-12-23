@@ -97,7 +97,7 @@ const Records = struct {
     units: []const usize = &.{},
     asked: []rust_world.Asked = &.{},
 
-    fn choose(x: *Records, a: A, p: *const project.Package, dir: S, w: *Io.Writer) !?reuse.Also {
+    fn choose(x: *Records, a: A, p: *const project.Package, w: *Io.Writer) !?reuse.Also {
         const units = p.plan.units;
         var chosen: std.ArrayList(usize) = .empty;
         const from: []const usize = if (x.o.tests) all: {
@@ -112,7 +112,15 @@ const Records = struct {
             try w.print("this package has no {s} {s}\n", .{ if (x.o.tests) "tests of" else "program", x.o.bin orelse "or library" });
             return null;
         }
-        if (chosen.items.len != 1 and !x.o.tests) {
+        const first = units[chosen.items[0]].package.dir;
+        const several = for (chosen.items) |i| {
+            if (!std.mem.eql(u8, units[i].package.dir, first)) break true;
+        } else false;
+        if (several and x.o.graphs) {
+            try w.writeAll("the lines of --graphs do not say which crate they are of; name the directory of one member\n");
+            return null;
+        }
+        if (chosen.items.len != 1 and !several and !x.o.tests) {
             try w.writeAll("this package has no library and several programs; name one with --bin:");
             for (p.roots) |root| try w.print(" {s}", .{units[root].target.name});
             try w.writeByte('\n');
@@ -125,7 +133,7 @@ const Records = struct {
         x.units = chosen.items;
         if (x.o.graphs) return null;
         x.asked = try a.alloc(rust_world.Asked, x.units.len);
-        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = general, .c = p.plan.built[i].?, .dir = dir, .read = files.again };
+        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = general, .c = p.plan.built[i].?, .dir = units[i].package.dir, .read = files.again };
         return .{ .of = x, .run = each };
     }
 
@@ -243,7 +251,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     const built = now();
     const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
     var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
-    const also = if (how.records) |x| try x.choose(a, &p, dir, w) else null;
+    const also = if (how.records) |x| try x.choose(a, &p, w) else null;
     const judged = try a.create(verdicts.Own);
     judged.* = .{};
     const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null, also);
@@ -408,7 +416,7 @@ test "project.commands what blaze world is asked" {
     for ([_][]const S{ &.{}, &.{ "x", "y" }, &.{ "x", "--features" }, &.{ "x", "--other" }, &.{"--graphs"}, &.{ "x", "--bin", "a", "--bin", "b" } }) |args| try t.expectEqual(null, try WorldOptions.parse(a, args));
 }
 
-/// One crate of a package as records for a database, see `rust/world/`. All of it is written even where something is wrong
+/// One crate of a package, or of each member of a workspace, as records for a database, see `rust/world/`. All of it is written even where something is wrong
 /// or was not checked; then the answer is that of `check`. `o.graphs`: its checked bodies in their place.
 pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
     const dir = o.dir;
@@ -435,7 +443,7 @@ pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
             try w.print("blaze world is wrong here: {s}\n", .{what});
             return 2;
         }
-        try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple(), .tests = if (o.tests) try testsOf(a, unit.target) else null }, out);
+        try records.write(a, .{ .name = unit.package.name, .version = unit.package.version, .edition = unit.edition.name(), .target = checked.triple(), .program = if (unit.target.kind == .bin and !o.tests) unit.target.name else null, .tests = if (o.tests) try testsOf(a, unit.target) else null }, out);
     }
     try report.flat(a, w, l.dir, l.report);
     return l.report.status();
@@ -833,6 +841,39 @@ test "rust.check workspace checks all targets and dependencies, separating fault
             try t.expect(std.mem.indexOf(u8, out.written(), case.text) != null);
         }
     }
+}
+
+test "rust.world a workspace gives one whole record per crate of its members, in their order" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['z', 'two', 'b']\nexclude=['dep']\n" });
+    inline for (.{ "z", "two", "b", "dep" }) |name| {
+        try tmp.dir.createDirPath(t.io, name ++ "/src/bin");
+        const deps = if (comptime std.mem.eql(u8, name, "dep")) "" else "[dependencies]\ndep={path='../dep'}\n";
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name ++ "/Cargo.toml", .data = "[package]\nname='" ++ name ++ "'\nversion='1.0.0'\nedition='2021'\n" ++ deps });
+    }
+    for ([_]S{ "z/src/lib.rs", "b/src/lib.rs", "dep/src/lib.rs" }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "pub fn f() {}" });
+    for ([_]S{ "two/src/bin/p.rs", "two/src/bin/q.rs" }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "fn main() { dep::f() }" });
+    var out: Io.Writer.Allocating = .init(a);
+    var said: Io.Writer.Allocating = .init(a);
+    errdefer std.debug.print("{s}{s}", .{ out.written(), said.written() });
+    try t.expectEqual(0, try world(t.io, .{ .dir = root }, &out.writer, &said.writer));
+    var names_: std.ArrayList(u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, out.written(), '\n');
+    while (it.next()) |line| {
+        const x = (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
+        if (x.get("end") != null) try names_.appendSlice(a, ".");
+        const package = x.get("package") orelse continue;
+        const program_ = if (x.get("program")) |p| p.string else "";
+        const files_ = x.get("files").?.array.items;
+        try names_.print(a, " {s} {s} {s}", .{ package.string, program_, files_[0].object.get("path").?.string });
+    }
+    try t.expectEqualStrings(" z  src/lib.rs. two p src/bin/p.rs. two q src/bin/q.rs. b  src/lib.rs.", names_.items);
 }
 
 test "rust.check an impl that nobody can place hides no fault of a crate that does not use it" {

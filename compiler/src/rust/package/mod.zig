@@ -163,6 +163,14 @@ pub fn workspaceDir(a: A, c: *Cache, dir: S) !S {
     return (try readWorkspace(a, c, dir)).dir;
 }
 
+/// Where the packages lie that a command in `dir` is about: itself, or the members of a workspace, in its order.
+pub fn chosenDirs(a: A, c: *Cache, dir: S) ![]const S {
+    const packages = (try readWorkspace(a, c, dir)).roots;
+    const out = try a.alloc(S, packages.len);
+    for (packages, out) |p, *to| to.* = p.dir;
+    return out;
+}
+
 fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
     const w = try readWorkspace(a, c, dir);

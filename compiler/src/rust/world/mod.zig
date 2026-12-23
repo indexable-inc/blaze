@@ -18,8 +18,8 @@ const S = []const u8;
 
 pub const version = 1;
 
-/// `tests` is the program that runs those of this crate.
-pub const Header = struct { name: S, version: S, edition: S, target: S, tests: ?S = null };
+/// `program` is the name of one, `tests` of the one that runs those of this crate.
+pub const Header = struct { name: S, version: S, edition: S, target: S, program: ?S = null, tests: ?S = null };
 
 /// Asks for the records of a crate at the end of its check, which knows what still stands of an earlier run.
 pub const Asked = struct {
@@ -65,10 +65,10 @@ pub const World = struct {
             try to.writeAll(",\"" ++ f ++ "\":");
             try string(to, @field(header, f));
         }
-        if (header.tests) |program| {
-            try to.writeAll(",\"tests\":");
-            try string(to, program);
-        }
+        inline for (.{ "program", "tests" }) |f| if (@field(header, f)) |x| {
+            try to.writeAll(",\"" ++ f ++ "\":");
+            try string(to, x);
+        };
         try to.writeAll(",\"known\":[");
         for (bodies.Name.known(o.c.harness != Def.none), 0..) |x, i| try to.print("{s}\"{t}\"", .{ if (i == 0) "" else ",", x });
         try to.writeAll("],\"cfg\":");

@@ -27,7 +27,7 @@ pub const Options = struct {
     file: ?S = null,
     /// Where sources may lie. Without any, in the packages of the plan and in `dir`.
     roots: []const S = &.{},
-    /// The library, or the programs of a package without one; or every target.
+    /// The library, or the programs of a package without one, of each member of a workspace; or every target.
     goal: enum { main, targets },
     graph: graph.Options = .{},
     pool: ?*WorkPool = null,
@@ -64,7 +64,7 @@ pub const Ready = struct {
         const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph)}) else try graph.plan(a, cache, o.dir, o.graph);
         if (units.len == 0) return error.NoTargets;
         const main = switch (o.goal) {
-            .main => try session.mainUnits(a, units, o.dir),
+            .main => if (o.file != null) try session.mainUnits(a, units, o.dir) else try mainOf(a, units, try graph.chosenDirs(a, cache, o.dir)),
             .targets => blk: {
                 const all = try a.alloc(usize, units.len);
                 for (all, 0..) |*to, i| to.* = i;
@@ -185,6 +185,13 @@ pub const Package = struct {
 };
 
 /// A program of the newest Rust edition that uses only the library.
+/// `session.mainUnits` of each package. One that has only tests or examples gives none.
+fn mainOf(a: A, units: []const Unit, dirs: []const S) ![]const usize {
+    var out: std.ArrayList(usize) = .empty;
+    for (dirs) |dir| try out.appendSlice(a, session.mainUnits(a, units, dir) catch |err| if (err == error.NoTargets) continue else return err);
+    return if (out.items.len == 0) error.NoTargets else out.items;
+}
+
 fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
     const name = path.stem(file);
     const crate_name = try a.dupe(u8, name);
