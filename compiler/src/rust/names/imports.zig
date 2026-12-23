@@ -60,6 +60,8 @@ const Module = struct {
     associated: bool = false,
     parent: Def = .none,
     block: bool = false,
+    /// Of a body that `splice.zig` reads into a crate that is done: its names are in the solver's tables.
+    late: bool = false,
     keys: List(Key) = .empty,
     globs: List(u32) = .empty,
 };
@@ -215,6 +217,7 @@ pub const Table = struct {
     externs: Map(Symbol, Def) = .empty,
     /// The roots among them that a path began at, until `settle`.
     named: Map(Def, void) = .empty,
+    noting: bool = true,
     /// What `winner` reads from `settle` on, in place of `slots` and `winners`.
     settled: ?Settled = null,
     slots: std.HashMapUnmanaged(Key, u32, Key.Context, 80) = .empty,
@@ -253,6 +256,7 @@ pub const Table = struct {
         const m = try t.ensureModule(def);
         m.parent = parent;
         m.block = true;
+        m.late = t.settled != null;
     }
 
     pub fn enclosingModule(t: *const Table, def: Def) Def {
@@ -275,7 +279,7 @@ pub const Table = struct {
     }
 
     fn winner(t: *const Table, key: Key) ?Binding {
-        if (t.settled) |s| return s.get(key);
+        if (t.settled) |s| if (s.get(key)) |b| return b;
         return t.winners.items[t.slots.get(key) orelse return null];
     }
 
@@ -304,8 +308,8 @@ pub const Table = struct {
     /// The crate that `name` begins a path with.
     pub fn @"extern"(t: *const Table, name: Symbol) !?Def {
         const root = t.externs.get(name) orelse return null;
-        // Only the mutable solver has a list.
-        if (t.settled == null) try @constCast(t).named.put(t.a, root, {});
+        // Whoever reads names has a list: before `settle`, and in `splice.zig`.
+        if (t.noting) try @constCast(t).named.put(t.a, root, {});
         return root;
     }
 
@@ -319,7 +323,7 @@ pub const Table = struct {
     pub fn define(t: *Table, scope: Def, ns: Ns, name: Symbol, def: Def, vis: Vis) !void {
         if (name == t.underscore or name == .empty) return;
         const key: Key = .{ .scope = scope, .name = name, .ns = ns };
-        if (t.settled != null) return t.late(key, .{ .def = def, .vis = vis });
+        if (t.settled != null and !t.modules.get(scope).?.late) return t.late(key, .{ .def = def, .vis = vis });
         // Also when it is the same one: `extern crate std;` twice.
         if (t.slots.get(key)) |slot| if (t.candidate(slot, none) != null)
             return t.faults.append(t.a, .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0), .code = .duplicate, .text = t.symbols.get(name) });
@@ -732,6 +736,7 @@ pub const Table = struct {
     pub fn settle(t: *Table, keep: A) !void {
         t.externs = try t.externs.clone(keep);
         t.named = .empty;
+        t.noting = false;
         t.dependencies = try t.dependencies.clone(keep);
         t.macro_imports = try t.macro_imports.clone(keep);
         t.sorts = try t.sorts.clone(keep);

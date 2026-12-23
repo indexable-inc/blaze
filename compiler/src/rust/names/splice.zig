@@ -5,7 +5,8 @@
 //!
 //! The new tokens and nodes go behind those of its file, so each place of the crate stays what it was. Closures
 //! and other definitions without a name have no more than their order, so the new ones take the old ones' numbers in
-//! that order. What is left over is gone, and what is more goes behind all others.
+//! that order. What is left over is gone, and what is more goes behind all others. The items in a body are all gone, and
+//! those of the new one are new: only the body can name them, and nothing that the index of impls has may be one.
 //! All else is `error.NotSpliced`, and the crate, which can be half changed then, must not be used again.
 const std = @import("std");
 const ids = @import("../ids.zig");
@@ -25,7 +26,7 @@ const A = std.mem.Allocator;
 const Str = []const u8;
 
 /// How many definitions an edited crate can get before it is read as a new one.
-pub const spare = 128;
+pub const spare = 1024;
 
 /// The definitions that a function's own walk made, in its order.
 pub const Splice = struct {
@@ -37,11 +38,22 @@ pub const Splice = struct {
     added: *std.ArrayList(Def),
     /// The function itself is new.
     whole: bool = false,
+    /// The definitions from here on are new.
+    fresh: usize,
 
     /// The definition that this one of the new body is, or null for `Crate.add` to make one.
     pub fn next(s: *Splice, c: *Crate, r: defs.Row, m: Attrs) !?Def {
         // What an attribute says of a definition is elsewhere too.
         for (m.places) |at| if (c.ast(at.buffer).tag(at.node) != .doc) return error.NotSpliced;
+        const inside = r.parent.index >= s.fresh;
+        switch (r.kind) {
+            .closure, .anon_const, .opaque_type, .param_impl => {},
+            // A block with items.
+            .module => return if (r.name == .empty) null else error.NotSpliced,
+            .use, .static, .const_, .macro => return if (inside) null else error.NotSpliced,
+            .fn_, .assoc_fn, .param_type, .param_const, .param_lifetime => return if (s.whole or inside) null else error.NotSpliced,
+            .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .assoc_type, .assoc_const, .field, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
+        }
         while (s.first < s.nested.len and s.taken.isSet(s.first)) s.first += 1;
         for (s.nested[s.first..], s.first..) |d, i| {
             if (s.taken.isSet(i)) continue;
@@ -53,11 +65,7 @@ pub const Splice = struct {
             try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
             return d;
         }
-        return switch (r.kind) {
-            .closure, .anon_const, .opaque_type, .param_impl => null,
-            .fn_, .assoc_fn, .param_type, .param_const, .param_lifetime => if (s.whole) null else error.NotSpliced,
-            .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .const_, .static, .assoc_type, .assoc_const, .field, .use, .extern_crate, .foreign_mod, .global_asm, .macro => error.NotSpliced,
-        };
+        return null;
     }
 };
 
@@ -259,6 +267,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
 
     c.work = keep;
     c.table.a = keep;
+    c.table.noting = true;
     c.scratch = scratch;
     c.macros = .{};
     c.raw = .empty;
@@ -270,10 +279,12 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     defer {
         c.work = undefined;
         c.table.a = undefined;
+        c.table.noting = false;
         c.scratch = undefined;
         c.splice = null;
     }
     const before = .{ .faults = c.issues.items.len, .included = c.included, .open = c.total - c.resolved };
+    const fresh = c.rows.len;
     var functions: std.ArrayList(Def) = .empty;
     var nested: std.ArrayList(Def) = .empty;
     var added: std.ArrayList(Def) = .empty;
@@ -298,10 +309,10 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     var it = names.keyIterator();
     while (it.next()) |name| for (program) |other| if (other != c and other.table.takes(&c.table, .values, name.*)) return error.NotSpliced;
     for (functions.items) |d| {
-        var s: Splice = .{ .nested = &.{}, .taken = .{}, .added = &added, .whole = true };
+        var s: Splice = .{ .nested = &.{}, .taken = .{}, .added = &added, .whole = true, .fresh = fresh };
         c.splice = &s;
         defer c.splice = null;
-        try @import("late.zig").resolve(a, c, d);
+        try walk(a, c, d, &added);
     }
     for (changed, works) |file, w| {
         var start = w.start;
@@ -314,6 +325,11 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
             start += x.to + 1 - x.from;
         }
     }
+    try c.endImports();
+    var named = c.table.named.keyIterator();
+    // The impls of a crate count once a path names it.
+    while (named.next()) |root| if (!c.loads(root.owner())) return error.NotSpliced;
+    for (added.items) |d| if (c.row(d).kind == .module) try c.scoped(d);
     try nested.appendSlice(keep, added.items);
     if (added.items.len != 0 or gone.items.len != 0) try relink(keep, a, c, added.items, gone.items);
     for (changed) |file| {
@@ -552,7 +568,7 @@ fn add(keep: A, a: A, c: *Crate, file: File, slot: Slot, start: u32, end: u32, a
     c.current = try slot.site(c, file.buffer);
     const node = try parse(keep, a, c, file, start, end, .function);
     if (c.ast(file.buffer).tag(node) != .item_fn) return error.NotSpliced;
-    var s: Splice = .{ .nested = &.{}, .taken = .{}, .added = added, .whole = true };
+    var s: Splice = .{ .nested = &.{}, .taken = .{}, .added = added, .whole = true, .fresh = c.rows.len };
     c.splice = &s;
     defer c.splice = null;
     const at = added.items.len;
@@ -570,17 +586,24 @@ fn replace(keep: A, a: A, c: *Crate, b: ids.Buffer, f: Body, start: u32, src: St
     buffer.tree.bodies = moved;
 
     var nested: std.ArrayList(Def) = .empty;
-    try within(a, c, f.def, &nested);
+    try within(a, c, f.def, false, &nested);
     std.mem.sort(Def, nested.items, {}, struct {
         fn before(_: void, x: Def, y: Def) bool {
             return x.index < y.index;
         }
     }.before);
-    var s: Splice = .{ .nested = nested.items, .taken = try .initEmpty(a, nested.items.len), .added = added };
+    var s: Splice = .{ .nested = nested.items, .taken = try .initEmpty(a, nested.items.len), .added = added, .fresh = c.rows.len };
     c.splice = &s;
     defer c.splice = null;
-    try @import("late.zig").resolve(a, c, f.def);
+    try walk(a, c, f.def, added);
     return s;
+}
+
+/// Reads the names in the body of `d`, and in the items that it declares.
+fn walk(a: A, c: *Crate, d: Def, added: *const std.ArrayList(Def)) !void {
+    var next = added.items.len;
+    try @import("late.zig").resolve(a, c, d);
+    while (next < added.items.len) : (next += 1) try @import("late.zig").resolve(a, c, added.items[next]);
 }
 
 /// Says anew what lies in each definition that got or lost one.
@@ -610,14 +633,18 @@ fn relink(keep: A, a: A, c: *Crate, added: []const Def, gone: []const Def) !void
     c.edges = try keep.dupe(Def, edges.items);
 }
 
-fn within(a: A, c: *const Crate, d: Def, out: *std.ArrayList(Def)) !void {
+fn within(a: A, c: *const Crate, d: Def, inside: bool, out: *std.ArrayList(Def)) !void {
     for (c.children(d)) |x| {
-        switch (c.row(x).kind) {
+        const row = c.row(x);
+        switch (row.kind) {
             .closure, .anon_const, .opaque_type, .param_impl => try out.append(a, x),
-            // The declaration was read before.
-            .param_type, .param_const, .param_lifetime => {},
-            .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .fn_, .const_, .static, .assoc_type, .assoc_fn, .assoc_const, .field, .use, .extern_crate, .foreign_mod, .global_asm, .macro => return error.NotSpliced,
+            // The declaration was read before, but for one in the body.
+            .param_type, .param_const, .param_lifetime => if (inside) try out.append(a, x),
+            .module => if (row.name == .empty) try out.append(a, x) else return error.NotSpliced,
+            .use, .static, .const_, .fn_, .macro => try out.append(a, x),
+            // The index has the impls, and what a type is for is in its attributes.
+            .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .assoc_type, .assoc_fn, .assoc_const, .field, .extern_crate, .foreign_mod, .global_asm => return error.NotSpliced,
         }
-        try within(a, c, x, out);
+        try within(a, c, x, inside or row.kind == .module, out);
     }
 }

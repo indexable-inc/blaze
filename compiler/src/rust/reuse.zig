@@ -224,6 +224,11 @@ pub const Reuse = struct {
             r.red.set(at);
             try queue.append(a, at);
         }
+        // What named one of these can stand in a body that says what it did.
+        for (edit.gone) |d| for (edit.base.fact_at[r.facts.position(d).? * facts_mod.parts ..][0..facts_mod.parts]) |at| if (at != gone and !r.red.isSet(at)) {
+            r.red.set(at);
+            try queue.append(a, at);
+        };
         for (edit.sought) |k| {
             const name = r.facts.bucketName(.{ k.owner, k.tag, k.payload, @backingInt(k.name) });
             for (g.buckets, g.facts.len..) |b, i| if (b.name == name) {
