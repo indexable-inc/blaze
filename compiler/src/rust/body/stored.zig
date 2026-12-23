@@ -272,8 +272,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                // A future that nobody waits for leaves the body a reader who never comes.
-                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d, if (suspends(b)) .end else .graph) else q.a, room.arena.allocator(), ts, b);
+                var kept = try pack(q.a, if (q.db.passing) |p| p.of(d, .graph) else q.a, room.arena.allocator(), ts, b);
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
                 if (q.db.passing) |passing| switch (passing.until) {
@@ -302,13 +301,6 @@ pub fn twice(q: *Worker, d: Def) bool {
     return (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and !@import("written.zig").overflows(q, d);
 }
 
-/// Whether someone can ask what a coroutine in `b` holds while it is suspended.
-fn suspends(b: Checked.Body) bool {
-    return for (b.t.closures) |cl| {
-        if (cl.coroutine != null or cl.task.len != 0) break true;
-    } else false;
-}
-
 /// Who will read the body `b` of `d`, in a program that keeps bodies for its readers only.
 fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
     return .of(.{
@@ -317,7 +309,9 @@ fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
         // The first graph takes this back where one serves both: whether it does is not asked for each body.
         .graph_in_const = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn,
         .closures = b.t.closures.len != 0,
-        .suspended = suspends(b),
+        .suspended = for (b.t.closures) |cl| {
+            if (cl.coroutine != null or cl.task.len != 0) break true;
+        } else false,
         .instances = b.h.unrolled != 0 or q.db.obligations,
         .file = false,
     });

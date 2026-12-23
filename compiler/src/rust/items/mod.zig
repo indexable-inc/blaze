@@ -107,7 +107,7 @@ pub fn Database(comptime Names: type) type {
                 graph,
                 /// The one instance of the graph.
                 instance,
-                /// The last instances of the program, or perhaps nobody.
+                /// The last instances of the program.
                 end,
             };
             pub const Memory = struct {

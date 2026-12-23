@@ -514,6 +514,12 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
             if (worker.kind(d) == .fn_) asked += (try worker.closures(d)).len;
         }
         try t.expectEqual(1, asked);
+        if (depth.opens()) {
+            // An instance is made of the graph alone: here the memory of the bodies is not even mapped any more.
+            const part = waiting.parts.getPtr(.graph);
+            part.deinit();
+            part.* = .init(t.allocator);
+        }
         var out: rust.mono.Product = .{};
         var coverage: rust.mono.Coverage = .{ .root = root.options.id };
         try rust.mono.fromDatabase(a, &db, root, null, &out, .{ .backing = t.allocator, .coverage = &coverage });
