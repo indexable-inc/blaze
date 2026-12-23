@@ -60,6 +60,10 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 
 Designs not (fully) built, newest first.
 
+- [plan/design/live-session.md](plan/design/live-session.md) (2026-12-23): A REPL session is one function that grows at its end, in one process that stays: every value lives on, a cell happens entirely or not at all, and each result has a name. What the front end, the host process and the compiler each do.
+- [plan/design/panic-ends-the-task.md](plan/design/panic-ends-the-task.md) (2026-12-23): In blaze-2027 a panic ends the task that it happens in and everything that only this task owned. What others share goes to its owner as a failure. So no code sees half-changed data, and the optimizer may move work across a check that can panic.
+- [plan/design/pools-and-links.md](plan/design/pools-and-links.md) (2026-12-23): Graphs, trees with parents and caches: one Pool owns the nodes and a link is an Id that the pool opens. A dead id is an error and never another node.
+- [plan/design/live-code.md](plan/design/live-code.md) (2026-12-23): Loaded code as an owned value: Code<F> holds machine code that was built apart and can be replaced while the program runs. What makes unloading safe, what the compiler supplies, and how hot reload is an ordinary library on top.
 - [plan/design/channels.md](plan/design/channels.md) [partial] (2026-12-23): Typed local channels with ordered sends, live queries and independent reader acknowledgments.
 - [plan/design/code-is-data.md](plan/design/code-is-data.md) (2026-12-23): A project as a database that agents query and change through the REPL: items, uses, errors and fixes are rows; a change is a transaction that is checked before it is written; an error offers fixes that the compiler has already tried.
 - [plan/design/the-language.md](plan/design/the-language.md) (2026-12-23): The Blaze language on one page: what a program says, what it leaves out, the one way to do each thing, what is refused on purpose, and what is built today.

@@ -421,3 +421,35 @@ test "rust.mono native expressions cross consecutive call continuations but keep
     const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
     try t.expectEqual(37, run());
 }
+
+test "rust.mono native field reads stay on opposite sides of a write" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = @import("programs.zig").items ++
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {}
+        \\#[repr(C)] struct Fields { first:u64, second:u64 }
+        \\impl Fields {
+        \\    #[inline] fn get(&self) -> u64 { self.second }
+        \\    #[inline] fn set(&mut self, x:u64) { self.second = x; }
+        \\    #[inline] fn mixed(&self) -> u64 { self.get() ^ 7 }
+        \\}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 {
+        \\    let mut f = Fields { first:0, second:41 };
+        \\    let before = f.get();
+        \\    f.set(11);
+        \\    (before ^ f.mixed()) as i32
+        \\}
+    ;
+    var out: Product = .{};
+    try single(a, src, null, &out);
+    const view = try @import("../../ir/opt/inliner.zig").inlineSingle(a, &out.module);
+    const Op = @import("../../ir/ssa/mod.zig").Op;
+    const ops = view.functions.items[out.entry].insts.items(.op);
+    try t.expectEqual(1, std.mem.countScalar(Op, ops, .call));
+    var image = try @import("../code/native_test.zig").publish(a, &view);
+    defer image.deinit();
+    const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+    try t.expectEqual(37, run());
+}
