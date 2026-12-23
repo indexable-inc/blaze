@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "Installing blaze: the install script, updating, GitHub Actions and what gets installed."
+summary: "Installing blaze with Homebrew or the install script, updating, GitHub Actions and what gets installed."
 ---
 # Installing blaze
 
@@ -61,6 +61,26 @@ Every release is installed on clean machines and must pass this before the insta
 
 On Linux, build scripts and procedural macros need Landlock 3, which came with Linux 6.2. On an older kernel blaze runs
 none of them and says so. A build script that starts a tool such as cmake or perl can still fail on every system.
+
+## Homebrew
+
+On Apple silicon and on Linux (ARM64 or x86-64), you can inspect the
+[formula](../Formula/blaze.rb) and install the same release archives with Homebrew.
+Use the explicit Git URL because the tap lives in the compiler repository.
+
+```sh
+brew tap indexable-inc/blaze https://github.com/indexable-inc/blaze.git
+brew install indexable-inc/blaze/blaze
+blaze --version
+```
+
+If you also installed blaze with the script, `command -v blaze` shows which copy your
+shell uses. Run `"$(brew --prefix blaze)/bin/blaze" --version` to check the Homebrew copy.
+
+Update with `brew update && brew upgrade indexable-inc/blaze/blaze`. The tap follows
+each release after its checksum update merges. To remove it, run
+`brew uninstall indexable-inc/blaze/blaze` and then `brew untap indexable-inc/blaze`.
+Your local cache in `~/.blaze` stays in place.
 
 ## The installer
 
