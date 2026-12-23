@@ -181,3 +181,6 @@ pub use switch::{Action, Apply, Failure, Generations};
 
 mod platform;
 pub use platform::{Backend, Effect, Host, ImageError, Os, OutputError, image};
+
+#[cfg(test)]
+mod tests;
