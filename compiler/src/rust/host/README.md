@@ -1,6 +1,6 @@
 # Native host
 
-Run `dev host` on an AC-powered Mac. This builds the
+Run `dev host` on an AC-powered Mac. The `host-fixture` build step supplies the same command shim and macro library that ship with Blaze. The test builds the
 supervisor and two private Rust libraries, runs the filtered tests with
 `BLAZE_HOST_FIXTURE`, measures first-byte latency and wire throughput, and cross-compiles the Linux
 worker. The supervised fixture skips without the temporary tree.
