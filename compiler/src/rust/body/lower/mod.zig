@@ -62,6 +62,7 @@ pub const Choices = struct {
     pending: IdMap(E, Site) = .empty,
     borrowed: IdMap(Place, Place) = .empty,
     widen: IdMap(Place, void) = .empty,
+    rest_fields: IdMap(Place, ids.Symbol) = .empty,
     methods: IdMap(Place, ids.Def) = .empty,
 };
 
@@ -510,15 +511,34 @@ fn Builder(comptime Names: type) type {
         };
         // Children are indexed in layout order. A second row gives their
         // positions in source order so evaluating a literal preserves effects.
-        fn namedTuple(b: *B, comptime T: type, nodes: []const I, context: if (T == P) Pattern else void) Error!h.Range(T) {
-            const entries = try b.a.alloc(Member, nodes.len);
+        fn namedTuple(b: *B, comptime T: type, nodes: []const I, context: if (T == P) Pattern else void, rest: I) Error!h.Range(T) {
+            var labels: []const u8 = "";
+            if (T == P and rest != .none) {
+                const choices = b.choices orelse return error.PatternSyntax;
+                const slot = try choices.rest_fields.getOrPut(b.a, b.placeOf(rest));
+                if (!slot.found_existing) slot.value_ptr.* = .empty;
+                if (slot.value_ptr.* != .empty) labels = b.symbols.get(slot.value_ptr.*);
+            }
+            const entries = try b.a.alloc(Member, nodes.len + std.mem.count(u8, labels, ","));
             defer b.a.free(entries);
-            for (nodes, entries, 0..) |n, *entry, i| {
+            for (nodes, entries[0..nodes.len], 0..) |n, *entry, i| {
                 const f = if (T == P) b.tree().as(.pat_field, n) else b.tree().as(.expr_struct_field, n);
                 const member_id = if (T == P) try b.pat(f.pat, context) else try b.expr(f.value);
                 entry.* = .{ .name = b.symbols.get(b.text(f.name)), .child = @backingInt(member_id), .written = i };
             }
-            return b.layoutTuple(T, entries);
+            var len = nodes.len;
+            if (T == P and labels.len != 0) {
+                var names = std.mem.tokenizeScalar(u8, labels, ',');
+                while (names.next()) |name| {
+                    for (entries[0..nodes.len]) |entry| {
+                        if (std.mem.eql(u8, entry.name, name)) break;
+                    } else {
+                        entries[len] = .{ .name = name, .child = @backingInt(try b.pushPat(rest, .wild)), .written = len };
+                        len += 1;
+                    }
+                }
+            }
+            return b.layoutTuple(T, entries[0..len]);
         }
         fn layoutTuple(b: *B, comptime T: type, entries: []Member) Error!h.Range(T) {
             std.mem.sort(Member, entries, {}, Member.before);
@@ -594,8 +614,7 @@ fn Builder(comptime Names: type) type {
                 .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.named(x.path), .elems = try b.sequence(P, x.elems, context) } },
                 .pat_struct => |x| blk: {
                     if (x.path == .none) {
-                        if (x.rest == .yes) return error.PatternSyntax;
-                        break :blk .{ .tuple = try b.namedTuple(P, try b.active(x.fields), context) };
+                        break :blk .{ .tuple = try b.namedTuple(P, try b.active(x.fields), context, if (x.rest == .yes) i else .none) };
                     }
                     const enabled = try b.active(x.fields);
                     const start = try reserve(h.FieldPat, b.a, &b.pattern_fields, @intCast(enabled.len));
@@ -1028,7 +1047,7 @@ fn Builder(comptime Names: type) type {
                 .expr_struct => |x| blk: {
                     if (x.path == .none) {
                         if (x.base != .none) return error.ExpressionSyntax;
-                        break :blk .{ .tuple = try b.namedTuple(E, try b.active(x.fields), {}) };
+                        break :blk .{ .tuple = try b.namedTuple(E, try b.active(x.fields), {}, .none) };
                     }
                     const enabled = try b.active(x.fields);
                     const start = try reserve(h.FieldInit, b.a, &b.fields, @intCast(enabled.len));

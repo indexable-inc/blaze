@@ -757,3 +757,13 @@ test "rust.ext_named a method takes its defaults from the trait" {
         \\fn f() -> i32 { Reader.read() }
     , 17);
 }
+
+test "rust.ext_named a rest pattern skips fields on either side in layout order" {
+    try expectSourceIn(.blaze,
+        \\fn read(row: { z: i32, b: i32, a: i32 }) -> i32 {
+        \\    let { b: value, .. } = row;
+        \\    value
+        \\}
+        \\fn f() -> i32 { read({ z: 8, a: 2, b: 5 }) }
+    , 5);
+}
