@@ -405,7 +405,14 @@ pub const Crate = struct {
     pub fn gated(c: *const Crate, item: Def) bool {
         return c.needs(item) != null;
     }
+    /// Everything in our language may change, so a `.bl` crate names no feature: it has them all. Two are not about
+    /// stability: `staged_api` says that the crate is the standard library, `generic_const_exprs` changes what a constant
+    /// inside a type knows.
     pub fn enables(c: *const Crate, feature: Symbol) bool {
+        if (c.options.edition.isBlaze() or std.mem.endsWith(u8, c.options.file, ".bl")) {
+            const name = c.text(feature);
+            if (!std.mem.eql(u8, name, "staged_api") and !std.mem.eql(u8, name, "generic_const_exprs")) return true;
+        }
         return std.mem.findScalar(Symbol, c.metadata.items[0].features.items, feature) != null;
     }
     /// The feature that this crate must enable to use the item, and has not.
@@ -1609,4 +1616,23 @@ test "rust.names an unresolved path names the segment that is not there, and an 
         found += 1;
     }
     try t.expectEqual(want.len, found);
+}
+
+test "rust.names a .bl crate uses what is unstable without naming a feature" {
+    const Files = struct {
+        fn read(_: A, _: Str) !Str {
+            return "pub trait P { fn p(&self); } impl<T> P for T { default fn p(&self) {} } #[blaze::anything] pub auto trait Q {} pub fn never(f: fn() -> !) { f() }";
+        }
+    };
+    for ([_]Str{ "lib.bl", "lib.rs" }) |file| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(Symbols);
+        try symbols.init(a);
+        const c = try build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = file, .read = Files.read, .edition = .rust2024 });
+        try @import("gates.zig").check(a, c);
+        try std.testing.expectEqual(std.mem.endsWith(u8, file, ".rs"), c.faults().len != 0);
+        for (c.faults()) |f| try std.testing.expectEqual(defs.Code.feature_gate, f.code);
+    }
 }
