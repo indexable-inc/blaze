@@ -66,17 +66,17 @@ impl<'a> Tree<'a> {
         Ok(Tree { names, ids })
     }
 
-    pub fn len(&self) -> usize {
+    pub fn len(self) -> usize {
         self.names.len()
     }
 
-    pub fn entry<'b>(&self, index: usize, buf: &'b mut [u8]) -> Result<Entry<'b>, Error> {
-        let raw = self.names.get(index, buf).map_err(Error::Column)?;
+    pub fn entry<'b>(self, index: usize, buf: &'b mut [u8]) -> Result<Entry<'b>, Error> {
+        let raw = self.names.get(index, mut buf).map_err(Error::Column)?;
         let name = core::str::from_utf8(raw).map_err(|_| Error::Corrupt)?;
         Ok(Entry { name, child: *self.ids.get(index) })
     }
 
-    pub fn child(&self, name: &str) -> Result<Option<Digest>, Error> {
+    pub fn child(self, name: &str) -> Result<Option<Digest>, Error> {
         Ok(self.names.find(name.as_bytes()).map_err(Error::Column)?.ok().map(|i| *self.ids.get(i)))
     }
 }
@@ -87,12 +87,12 @@ fn encode_tree(
     columns: &mut blaze_own::cap::Vec<u8>,
     record: &mut blaze_own::cap::Vec<u8>,
 ) -> Result<(), Error> using alloc: blaze_own::Alloc<'_> {
-    let n = blaze_columns::enc::front::encode_front(names, columns).map_err(Error::Names)?;
+    let n = blaze_columns::enc::front::encode_front(names, mut columns).map_err(Error::Names)?;
     let n = u32::try_from(n).map_err(|_| Error::Scratch)?;
-    blaze_columns::enc::encode_ids(children, columns).map_err(Error::Column)?;
+    blaze_columns::enc::encode_ids(children, mut columns).map_err(Error::Column)?;
     let len = columns.len().checked_add(HEADER + 4).ok_or(Error::Scratch)?;
     let len = u64::try_from(len).map_err(|_| Error::Scratch)?;
-    blaze_format_core::derive_record::write_preamble(record, TREE, 1, 0, len, SCHEMA)
+    blaze_format_core::derive_record::write_preamble(mut record, TREE, 1, 0, len, SCHEMA)
         .map_err(|_| Error::Scratch)?;
     record.try_extend_from_slice(&n.to_le_bytes()).map_err(|_| Error::Scratch)?;
     record.try_extend_from_slice(columns.as_slice()).map_err(|_| Error::Scratch)
@@ -144,7 +144,7 @@ fn sync_folder(cx: &blaze_runtime::Cx, parent: &Dir, folder: &blaze_path::Path) 
 }
 
 impl Store<'_> {
-    fn publish(&self, bytes: &[u8]) -> Result<Digest, Error> {
+    fn publish(self, bytes: &[u8]) -> Result<Digest, Error> {
         let id = blaze_blake3::hash(bytes);
         let file = object(&id)?;
         if self.dir.stat(self.cx, &file).map_err(Error::Fs)?.is_some() {
@@ -166,7 +166,7 @@ impl Store<'_> {
         Ok(id)
     }
 
-    pub fn put(&self, data: &[u8]) -> Result<Digest, Error> {
+    pub fn put(self, data: &[u8]) -> Result<Digest, Error> {
         let mut bytes = self.cx.bytes();
         bytes.try_extend(&[0]).map_err(|_| Error::Scratch)?;
         bytes.try_extend(data).map_err(|_| Error::Scratch)?;
@@ -174,7 +174,7 @@ impl Store<'_> {
     }
 
     /// Supply one directory level in strictly increasing name order.
-    pub fn tree(&self, entries: &[Entry<'_>]) -> Result<Digest, Error> {
+    pub fn tree(self, entries: &[Entry<'_>]) -> Result<Digest, Error> {
         let mut names = blaze_own::Vec::new_in(self.cx.frame());
         let mut children = blaze_own::Vec::new_in(self.cx.frame());
         let mut last = None;
@@ -195,15 +195,15 @@ impl Store<'_> {
         };
         let result = encoded.and_then(|()| self.publish(record.as_slice()));
         with alloc = erased.handle() {
-            columns.clear_and_free();
-            record.clear_and_free();
+            columns.free();
+            record.free();
         }
         result
     }
 
-    pub fn get<'a>(&self, id: &Digest, into: &'a mut Bytes<'_>) -> Result<Value<'a>, Error> {
+    pub fn get<'a>(self, id: &Digest, into: &'a mut Bytes<'_>) -> Result<Value<'a>, Error> {
         into.clear();
-        self.dir.read_all(self.cx, &object(id)?, into).map_err(Error::Fs)?;
+        self.dir.read_all(self.cx, &object(id)?, mut into).map_err(Error::Fs)?;
         let bytes = into.as_slice();
         if blaze_blake3::hash(bytes) != *id {
             return Err(Error::Corrupt);
@@ -216,7 +216,7 @@ impl Store<'_> {
 }
 
 impl Store<'_> {
-    pub fn root(&self, name: &str) -> Result<Option<Digest>, Error> {
+    pub fn root(self, name: &str) -> Result<Option<Digest>, Error> {
         let file = root_path(name)?;
         if self.dir.stat(self.cx, &file).map_err(Error::Fs)?.is_none() {
             return Ok(None);
@@ -228,7 +228,7 @@ impl Store<'_> {
 
     /// A previous collection may have stopped halfway through an unrooted
     /// tree. Check the entire closure before making a new root visible.
-    pub fn pin(&self, name: &str, move id: Digest) -> Result<(), Error> {
+    pub fn pin(self, name: &str, move id: Digest) -> Result<(), Error> {
         let file = root_path(name)?;
         self.trace(Some(id))?;
         self.dir.subdir(&path("objects")?).sync_names(self.cx).map_err(Error::Fs)?;
@@ -237,17 +237,17 @@ impl Store<'_> {
         self.dir.sync_names(self.cx).map_err(Error::Fs)
     }
 
-    pub fn unpin(&self, name: &str) -> Result<(), Error> {
+    pub fn unpin(self, name: &str) -> Result<(), Error> {
         self.dir.remove_synced(self.cx, &root_path(name)?).map_err(Error::Fs)
     }
 
-    pub fn collect(&self) -> Result<usize, Error> {
+    pub fn collect(self) -> Result<usize, Error> {
         self.trace(None)
     }
 
     /// With a candidate, validate only. Otherwise mark all roots before
     /// touching any object. The work list also bounds stack use for deep trees.
-    fn trace(&self, move candidate: Option<Digest>) -> Result<usize, Error> {
+    fn trace(self, move candidate: Option<Digest>) -> Result<usize, Error> {
         let mut work = blaze_own::Vec::new_in(self.cx.frame());
         let mut live = blaze_hash::HashSet::new_in(self.cx.frame());
         if let Some(id) = candidate {
@@ -270,7 +270,8 @@ impl Store<'_> {
             }
             live.try_reserve(1).map_err(|_| Error::Scratch)?;
             live.insert(id);
-            if let Value::Tree(tree) = self.get(&id, &mut bytes)? {
+            let value = self.get(&id, &mut bytes)?;
+            if let Value::Tree(tree) = value {
                 for child in tree.ids.table() {
                     work.try_push(*child).map_err(|_| Error::Scratch)?;
                 }
@@ -279,7 +280,7 @@ impl Store<'_> {
         if candidate.is_some() {
             return Ok(0);
         }
-        let mut removed = 0;
+        let mut removed = 0usize;
         if let Some(objects) = self.dir.entries(self.cx, &path("objects")?).map_err(Error::Fs)? {
             for i in 0..objects.len() {
                 let name = objects.name(i);
@@ -293,7 +294,7 @@ impl Store<'_> {
                 if !live.contains(&id) {
                     let file = objects.path(i).map_err(|_| Error::Name)?;
                     self.dir.remove_synced(self.cx, &file).map_err(Error::Fs)?;
-                    removed += 1;
+                    removed = removed.checked_add(1).ok_or(Error::Scratch)?;
                 }
             }
         }
