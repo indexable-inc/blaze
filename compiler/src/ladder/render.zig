@@ -483,10 +483,21 @@ pub const Render = struct {
         try r.name(n, x.name);
         try r.generics(x.generics);
         try r.w("(");
-        try r.list(x.params, ", ");
+        const hidden = r.tree.hidden(x, r.tree.list(x.params));
+        const visible = x.params.len - hidden;
+        try r.list(.{ .start = x.params.start, .len = visible }, ", ");
         try r.w(")");
         try r.opt(" -> ", x.ret);
         try r.where(x.generics);
+        const using: t.List = .{ .start = x.params.start + visible, .len = hidden };
+        if (r.count(using) != 0) {
+            try r.w(" using ");
+            try r.list(using, ", ");
+        }
+        if (x.effects.start != x.effects.end) {
+            try r.w(" ");
+            try r.range(x.effects);
+        }
         if (r.gone(x.body)) try r.w(";") else {
             try r.w(" ");
             try r.node(x.body);
@@ -1168,5 +1179,31 @@ test "reduce.printed source parses back to the same tree" {
         errdefer std.debug.print("{s}\n", .{r.out.items});
         try T.expectEqual(0, two.tree.faults().len);
         try T.expectEqualSlices(t.Tag, one.tree.grown.?.rows.items(.tag), two.tree.grown.?.rows.items(.tag));
+    }
+}
+
+test "reduce.print using, where and effects in one order without losing hidden parameters" {
+    const T = std.testing;
+    const parse = @import("../rust/syntax/parse.zig");
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(@import("../rust/symbols.zig").Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    for ([_]S{
+        "fn f<T>(x: T) -> T where T: X using alloc: A / {io} {}",
+        "fn f<T>(x: T) -> T using alloc: A, where T: X, / {io} {}",
+        "fn f<T>(x: T) -> T using alloc: A / {io} where T: X, {}",
+    }) |src| {
+        const first = try tt.lex(a, syms, src, .blaze);
+        const one = try parse.parse(a, &first.tokens, .file, 0);
+        try T.expectEqual(0, one.tree.faults().len);
+        var r: Render = .init(a, &one.tree, first);
+        try r.root();
+        try T.expect(std.mem.indexOf(u8, r.out.items, "fn f<T>(x: T) -> T where T: X using alloc: A / { io }") != null);
+        const again = try tt.lex(a, syms, r.out.items, .blaze);
+        const two = try parse.parse(a, &again.tokens, .file, 0);
+        try T.expectEqual(0, two.tree.faults().len);
     }
 }

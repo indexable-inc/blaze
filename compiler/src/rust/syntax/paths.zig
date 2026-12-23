@@ -305,7 +305,7 @@ pub fn whereClause(p: *P) E!t.List {
     const mark = p.mark();
     while (true) {
         switch (p.tag()) {
-            .eq, .l_brace, .semi, .eof => break,
+            .eq, .l_brace, .semi, .eof, .slash => break,
             else => if (atUsing(p)) break,
         }
         const at = p.at();
