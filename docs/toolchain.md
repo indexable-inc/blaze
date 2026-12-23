@@ -4,28 +4,27 @@ summary: "blaze's own pinned nightly: what it is, how it is fetched and checked,
 ---
 # blaze's own toolchain
 
-blaze is its own Rust toolchain. It builds every project with one toolchain that blaze
-controls, names and ships, whatever the project pins: `blaze-2026-10-27` today. It is not the
-project's toolchain and it does not try to be. The project's own toolchain, and its CI, stay
-the final word on whether the code builds.
+blaze builds every project with one Rust toolchain that it controls and ships, whatever the project pins:
+`blaze-2026-10-27` today. It ignores `rust-toolchain`, `rust-toolchain.toml`, rustup's settings and
+`RUSTUP_TOOLCHAIN`, and never runs or asks rustc. The project's own toolchain, and its CI, stay the final word on
+whether the code builds.
 
-Andrew, 2026-10-26, answering "blaze uses its pinned nightly even when the project pins stable":
-"you should use YOUR OWN NIGHTLY that you control since you are trying to replace rustc".
-Andrew, 2026-10-28 03:30Z: zero Rust toolchain pinning. blaze uses the language and std its own
-binary ships, ignores rust-toolchain, rust-toolchain.toml, rustup's settings and
-`RUSTUP_TOOLCHAIN`, and never runs or asks rustc, not even with rustup installed.
+A release holds two compilers ([release.md](release.md#what-an-archive-holds)). Both follow the pinned nightly, but each
+has its own copy of the standard library:
+
+| Compiler | Its standard library |
+|---|---|
+| native (`compiler/`) | Rust's own source with `compiler/library.patch`. `compiler/src/store/pins.zig` pins it, and the first command that needs it fetches it into `~/.blaze` |
+| older (`crates/`) | [`library/`](#the-standard-library-library), read from the toolchain shelf |
+
+The shelf, `library/` and the C toolchain below are the older compiler's.
 
 ## Why one toolchain, and why blaze's
 
-blaze compiles your code itself (through its own LIR), the standard
-library too (from `library/`, below), and must behave as that nightly's rustc would: how types
+blaze compiles your code and the standard library itself, and must behave as that nightly's rustc would: how types
 are laid out, how functions are called, what a `TypeId` hashes, the names of symbols, libtest's
 entry point, the proc-macro bridge and what rustc answers about targets. blaze knows those facts
-for one toolchain, and that toolchain is the base blaze replaces piece by piece
-([no-rustc.md](no-rustc.md): cargo, then rustc, then the standard library's build). Following
-each project's pin would mean knowing every release's facts and checking every release; the
-goal is the reverse, no rustc at all. So the toolchain is part of blaze, versioned with it, like
-the standard library is part of a compiler.
+for one toolchain. Following each project's pin would mean knowing and checking them for every release.
 
 ## What it is today
 
@@ -36,9 +35,9 @@ the standard library is part of a compiler.
   (written by `scripts/src/bin/toolchain_pins.rs`, read at compile time by `crates/blaze-pins`, the one
   Rust reader of `pins/`; [pins/README.md](../pins/README.md)), with its version line,
   `1.101.0-nightly (16d1ffac1 2026-10-26)`.
-- **Where:** v2 downloads none of these bytes. It reads the toolchain as records from the
+- **Where:** the older compiler downloads none of these bytes. It reads the toolchain as records from the
   per-user shelf `~/.blaze/toolchain/` (`crates/blaze-cli-source/src/toolchain.rs`), cut from the
-  tree by `scripts-release/src/bin/toolchain_cut.rs` ([v2/plan/design/toolchain.md](plan/design/toolchain.md)).
+  tree by `scripts-release/src/bin/toolchain_cut.rs` ([the design](plan/design/toolchain.md)).
   `~` is the user's home as `blaze_core::home::user` finds it. rustup's directory is never read.
 - **The standard library's source** is not the toolchain's `rust-src`, which blaze neither
   downloads nor reads: it is blaze's own `library/` ([below](#the-standard-library-library)).
@@ -55,7 +54,7 @@ the standard library is part of a compiler.
 ## The C toolchain and pinned LLVM metadata
 
 Blaze compiles native code with its own back end (`crates/blaze-emit`) and no longer links LLVM
-(the legacy LLVM tier was deleted; [contributing.md](contributing.md#llvm)).
+([contributing.md](contributing.md#llvm)).
 `pins/llvm.json` and `pins/clang.json` pin the reference LLVM/Clang version (23.1.4) used for
 CPU-alias tables and C-import / native-linking tooling. What else blaze still takes from the
 machine's C toolchain (the C driver the linker asks for crt files, the macOS SDK, MSVC's
@@ -64,8 +63,7 @@ libraries, build scripts' `CC`) and the plan to replace it with one hermetic C t
 
 ## Moving the pin
 
-The daily bump workflow was deleted on 2026-11-15 and the legacy Python bump wrappers were
-removed; the pin moves by hand. Update `pins/toolchain` and `pins/rust.txt`
+The pin moves by hand. Update `pins/toolchain` and `pins/rust.txt`
 (`scripts/src/bin/toolchain_pins.rs`), re-vendor upstream crates, update `library/` and `library/DIGEST`
 (`scripts-release/src/bin/library_archive.rs`), and regenerate blaze's registry of rustc's lints
 (`crates/blaze-lint-defs/src/rustc.rs`, `scripts/src/bin/lint_table.rs`).
@@ -75,11 +73,9 @@ The gate's `lint_table check` fails a tree whose registry was written from anoth
 ## The standard library: library/
 
 The source of the standard library blaze compiles is in the repository, at `library/`, so
-that blaze can change it (Andrew, 2026-10-28: "make a ./library and just make it current
-nightly rustc, and use that, so we use our own Rust source, which allows us to change it in
-the future"). It is the Rust project's at the commit of blaze's nightly, as that nightly's
-`rust-src` has it: `library/` of rust-lang/rust with the `backtrace` submodule, byte for
-byte, and the third-party crates of `library/Cargo.lock` (hashbrown, libc, compiler_builtins'
+that blaze can change it. It is the Rust project's at the commit of blaze's nightly, as that nightly's
+`rust-src` has it: `library/` of rust-lang/rust with the `backtrace` submodule, apart
+from blaze's changes, and the third-party crates of `library/Cargo.lock` (hashbrown, libc, compiler_builtins'
 deps, addr2line, gimli, object, ...) vendored in `library/vendor` with the
 `library/.cargo/config.toml` that reads them from there. They are vendored rather than fetched
 from crates.io so that a cold build needs no network beyond blaze's store, and so that their
@@ -88,7 +84,7 @@ it `/rustc/<commit>/library/...` as rustc does, wherever it is on disk.
 
 Where blaze reads it (`crates/blaze-toolchain`): as source packs on the toolchain shelf, listed
 by one manifest record whose digest, `crates/blaze-toolchain/PINNED`, is compiled into blaze
-([v2/plan/design/toolchain.md](plan/design/toolchain.md)). `library/DIGEST`
+([the design](plan/design/toolchain.md)). `library/DIGEST`
 (`scripts-release/src/bin/library_archive.rs` writes and checks it) names the release's `library-<digest>.tar.xz`.
 
 - `library/UPSTREAM` says which: the commit, the nightly and the sha256 of its `rust-src`,
@@ -110,7 +106,7 @@ are what hold blaze's behaviour to the nightly's.
   rust-toolchain file, `rustup override` or `RUSTUP_TOOLCHAIN`) builds with blaze's. The pin is
   not read: blaze runs nothing to learn what it names, and says nothing about the file.
 - `edition` applies as cargo applies it. `rust-version` is read for resolving dependencies
-  (cargo's `incompatible-rust-versions`), but v2 does not yet refuse a member whose
+  (cargo's `incompatible-rust-versions`), but blaze does not yet refuse a member whose
   `rust-version` is newer than blaze's Rust, as cargo does.
 - Rust keeps building old code, so stable code builds; `#![feature(...)]` code builds too.
 - Code blaze's toolchain cannot build (a nightly feature it removed, a library item newer than
@@ -118,20 +114,7 @@ are what hold blaze's behaviour to the nightly's.
 - Keep `cargo build`/`cargo test` with the project's toolchain in CI. blaze is for the edit
   loop; the project's toolchain decides.
 
-## Where it goes: no rustc
+## No rustc
 
-blaze is moving off rustc ([no-rustc.md](no-rustc.md)); the rule is in [AGENTS.md](../AGENTS.md).
-blaze's nightly is the definition of the language and the standard library blaze matches while
-rustc is still in the tree: its layouts, ABI, `TypeId`s and answers are what blaze agrees with.
-It is not a rustc blaze maintains. As the no-rustc steps land its pieces go: cargo, then rustc
-with rust-lld, then `rust-std`. The standard library's source is
-already blaze's (`library/`, not the nightly's `rust-src`), so what is left then is blaze
-alone.
-
-- [#402](https://github.com/indexable-inc/blaze/issues/402): ship the standard library's
-  source with blaze's release, so blaze's toolchain needs no upstream download once rustc is
-  gone. Done: `library/`, the release's `library-<digest>.tar.xz`.
-- [#403](https://github.com/indexable-inc/blaze/issues/403): shrink the download as each
-  no-rustc step removes a piece (`cargo`, `rustc`, `rust-std`), down to blaze alone.
-- [#404](https://github.com/indexable-inc/blaze/issues/404): the bump
-  ([Moving the pin](#moving-the-pin)), the `blaze-<date>` name moving with it.
+blaze never runs rustc ([no-rustc.md](no-rustc.md)). The pinned nightly only defines what blaze must agree with: its
+language, layouts, ABI, `TypeId`s and answers about targets.

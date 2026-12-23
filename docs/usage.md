@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "Getting started: using blaze on a project, in short."
+summary: "Getting started: check, test, run and build a project, run a program from GitHub, evaluate an expression, and what does not work yet."
 ---
 # Using blaze
 
@@ -8,38 +8,43 @@ Not installed yet: [install.md](install.md).
 
 ## Use it on your project
 
+Run these in the folder of a `Cargo.toml`. No daemon stays behind, and no cargo or rustc runs.
+
 ```sh
 cd my-project
 blaze check
+blaze test
+blaze run
 ```
 
-Keep your package on a Rust edition (2015–2024) if it relies on Rust macros. To opt into the
-[Blaze edition](plan/design/edition.md), set `edition = "blaze-2026.11"` under `[package]`.
-This and later Blaze editions ban `macro_rules!` and procedural macros. Use
-`#[blaze::reflect]` and `inline for` to traverse fields, and a function such as
-`comptime fn Partial(comptime T: Type) -> Type`
-to generate structs or enums. See [pipes and postfix match](plan/design/edition.md#pipes-and-postfix-match)
-for `|>` and `.match` examples and current formatter limits.
+| Command | What it does |
+|---|---|
+| `blaze check` | reports the errors and makes no code |
+| `blaze test` | builds and runs the tests, and skips those that passed and cannot have changed |
+| `blaze test --why` | also says why a test runs every time; `--rerun` runs them all |
+| `blaze run -- ARGS` | builds the program and runs it with `ARGS` |
+| `blaze build -o app` | writes a native executable to `app`; without `-o`, to `target/blaze/NAME` |
 
-There is no daemon: each command is a process that answers and exits, from records kept under
-blaze's home (docs/plan/design/bottom.md, "The commands"). No `cargo build` and no rustc run.
+Each takes a folder or one `.rs` file in place of the current folder. When a package has several programs,
+`run` and `build` need `--bin NAME`. In a workspace, `blaze run -p NAME` picks the package.
+`blaze --help` lists every command with its flags.
 
-- `blaze run` and `blaze test` take `-p` and `--bin` as cargo does: `run` passes what follows
-  `--` to your program, and `test` runs and reports the tests. `run` also takes a package
-  of GitHub: `blaze run github:BurntSushi/ripgrep -- "text"` searches the folder you are in with the newest ripgrep.
-  Your own program may use the network and write to its package and a temporary folder. One of GitHub only reads your
-  folder and has no network, unless you add `--grant net`, `--grant fs=ro:PATH` or `--grant fs=rw:PATH` before `--`.
-- `blaze check` reports the errors and makes no code.
-- `blaze build` writes a JIT-on-call executable; `--release` a standalone PGO-optimized one.
+`blaze check` exits 0 when everything was checked, 1 for errors in the program, and 2 when blaze could not
+check something, which it names. It never hands a build to cargo ([the rule](no-rustc.md)). An exit code of 2
+on code that rustc accepts is a bug: please open an [issue](https://github.com/indexable-inc/blaze/issues).
 
-The others: `ci` (the checks with structured reporting), `inspect` (a file, lines or an item
-with inline types and docs), `why` (why a file or item was rechecked), `explain` (a diagnostic,
-lint or exit code), `clean`, `gc`, `peer`, `toolchain`, `warm-toolchain`, `store publish` (built, off unless
-chosen: [remote-cache.md](remote-cache.md)) and `version`. Their source is `crates/blaze-cli-spec/src/blaze_app.rs`.
+## Run a program from GitHub
 
-`blaze help <command>` lists the flags each command takes. A build blaze can't do fails with
-the reason and is not handed to cargo. Each is a bug
-([#84](https://github.com/indexable-inc/blaze/issues/84), [the plan](no-rustc.md)).
+```sh
+blaze run github:BurntSushi/ripgrep -- "text"
+```
+
+This builds the newest ripgrep and searches the folder you are in. The program can only read its own source and
+that folder, and has no network. To give it more, add `--grant net`, `--grant fs=ro:PATH` or
+`--grant fs=rw:PATH` before `--`. Your own program may use the network and write to its package and a
+temporary folder.
+
+`blaze run ripgrep -- "text"` runs the version pinned in [Blazepkgs](blazepkgs.md).
 
 ## Evaluate an expression
 
@@ -47,11 +52,26 @@ the reason and is not handed to cargo. Each is a bug
 blaze eval 'ls("src").where(.size > 10k).sort(-.size)'
 ```
 
-`blaze eval` compiles the expression as the last expression of `main` with the
-`blaze-rows` prelude in scope. By default the sandbox allows reads from the
-working directory and denies writes and network access. The command prints
-the result. Here it prints a table of entries larger than 10,000 bytes,
-largest first.
+This prints a table of the entries in `src` larger than 10,000 bytes, largest first. The expression can read the
+working directory. It cannot write or use the network, unless you add a `--grant` as above.
+[repl.md](repl.md) has sessions and questions about your project.
+
+## Choose an edition
+
+Stay on a Rust edition (2015–2024) if the package relies on macros. The [Blaze edition](plan/design/edition.md) is
+experimental. To try it, set `edition = "blaze-2026.11"` under `[package]`. For calls that show what can
+change, set [`blaze-2027`](language/ownership.md).
+
+Blaze editions ban `macro_rules!` and procedural macros. `blaze check` does not refuse them yet, so do
+not rely on them. It also rejects the pipe `|>` and postfix `.match`, which are still planned for it.
+[extensions.md](../compiler/src/rust/extensions.md) says which forms work, each with its test.
+
+## Commands of the older compiler
+
+On Apple silicon and Linux ARM64 a release also holds the older compiler ([release.md](release.md#what-an-archive-holds)).
+It serves `ci` (the checks with structured reporting), `inspect` (a file, lines or an item with inline types and
+docs), `why` (why a file or item was rechecked), `explain` (a diagnostic, lint or exit code), `clean`,
+[`gc`](gc.md), `peer`, `toolchain` and `warm-toolchain`. `blaze --old help COMMAND` lists the flags of one.
 
 ## Plain `cargo build`
 
@@ -59,13 +79,11 @@ Plain cargo does not build through blaze: `blaze` is the only way in.
 
 ## What works and what doesn't yet
 
-- **Platforms.** macOS on Apple silicon and Linux ARM64 first; Linux x86-64 has a release build, and CI runs no test on it.
-  Intel Macs and Windows are not supported.
+- **Platforms.** macOS on Apple silicon, and Linux on ARM64 and x86-64. There is no release for Intel Macs or Windows.
+  [What works today](install.md#what-works-today) has what each release must pass.
 - **One Rust version, the latest nightly.** blaze builds with the dated nightly it pins
   (`pins/toolchain`, bumped by hand) whatever toolchain the project pins. Stable code and
-  `#![feature(...)]` code both build; code that needs what that nightly lacks, such as a feature
-  it removed, fails with blaze's error (see [install.md](install.md#what-you-need) and
-  the pinned toolchain).
+  `#![feature(...)]` code both build. Code that needs what that nightly lacks, such as a feature
+  it removed, fails with blaze's error ([toolchain.md](toolchain.md#what-it-means-for-a-project)).
 - **Correctness.** If a program behaves differently under blaze, that's a bug, and an
   [issue](https://github.com/indexable-inc/blaze/issues) is welcome.
-

@@ -32,6 +32,21 @@ Three parts carry the rest, and each pays once for something that every program 
   library knows more than the compiler, the library brings the rewrite, as a query over files does
   with its [filters](plan/design/quoted-code.md).
 
+**Design the three as one.** The normal way to write something must also be the way that compiles
+best. So a language feature is designed with the optimization that it makes possible, and an
+optimization with the code that people and models already write:
+
+- `.where(.size > 10k)` hands over code that the library can read. That is what lets a cheap check run
+  first and a file go unopened.
+- A signature that says what a call can do lets the compiler move the call, or drop it.
+- `usize is 1..` lets the compiler drop the check that the caller has made already.
+- A loop over a whole collection promises less about order than one that counts an index, so more of it
+  can run at once.
+
+A feature that hides a fact from the optimizer is not finished. Neither is an optimization that works
+only on code nobody would write. If the fast version looks different from the normal one, that is a bug
+in one of the three, and never advice to give to the person writing the program.
+
 **Bits of intent are not characters.** Count every token a model spends until the program is right:
 what it reads, what it writes, each error and each retry. A short form that is guessed wrong is the
 expensive one. Never leave out what changes the answer, the safety or a limit on resources.
