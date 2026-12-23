@@ -259,6 +259,7 @@ comptime {
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
+    _ = @import("rust/flow/check/promises.zig");
     _ = @import("rust/flow/contracts.zig");
     _ = @import("rust/flow/drops/failure.zig");
     _ = @import("rust/flow/order.zig");
