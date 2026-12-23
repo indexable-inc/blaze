@@ -697,6 +697,7 @@ impl<I: Id, A: AllocatorClone> PartialEq for ChunkedBitSet<I, A> {
 impl<I: Id, A: AllocatorClone> Eq for ChunkedBitSet<I, A> {}
 
 impl<I: Id, A: AllocatorClone> Drop for ChunkedBitSet<I, A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         // The drain resumes on unwind and frees the pointer array after its last slot.
         let chunks = replace_linear(&mut self.chunks, Vec::new());

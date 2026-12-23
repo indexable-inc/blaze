@@ -129,6 +129,7 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
         },
         .sig => |x| {
             const all = ts.items(x.tys);
+            if (x.flags.pure) try w.writeAll("pure ");
             if (comptime explicit(@TypeOf(q))) {
                 if (x.flags.is_unsafe) try w.writeAll("unsafe ");
                 if (x.abi != .empty) try w.print("extern \"{s}\" ", .{q.text(x.abi)});
@@ -226,6 +227,7 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             try w.writeAll(": ");
             try term(w, ts, q, x.region, n);
         },
+        .const_holds => |x| try term(w, ts, q, x.value, n),
         .const_has_type => |x| {
             try w.writeAll("const ");
             try term(w, ts, q, x.value, n);

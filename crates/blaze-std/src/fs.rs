@@ -304,8 +304,8 @@ pub struct ReadOnly;
 
 /// Reads and changes. Linear (`#[blaze::linear]`), so a `File<ReadWrite>`, which holds one, is
 /// finished with one of [`File::close`]'s forms (see the module's doc): neither `Copy` nor `Clone`, and made
-/// only here. A `Dir<ReadWrite>` names it only in a `PhantomData`, which holds no value, so a
-/// directory stays an ordinary value.
+/// only here. A `Dir<ReadWrite>` uses `PhantomData<fn() -> ReadWrite>` to name the
+/// permission without owning a token.
 #[blaze::linear]
 #[derive(PartialEq, Eq, Debug)]
 pub struct ReadWrite(Unfinished);
@@ -1726,7 +1726,7 @@ pub struct Dir<#[blaze::linear] P: Rights, S: Scope = Subtree> {
     base: DirName,
     /// The bytes that may still be written through it, if it has a quota ([`Dir::quota`]).
     quota: Option<Arc<Budget>>,
-    rights: PhantomData<P>,
+    rights: PhantomData<fn() -> P>,
     scope: PhantomData<S>,
 }
 

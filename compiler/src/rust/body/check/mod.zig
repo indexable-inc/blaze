@@ -109,6 +109,7 @@ fn columns(c: anytype) anyerror!t.Typed {
         .annotations = c.annotations.items,
         .closures = c.lambda.closures.items,
         .opaque_defs = c.hidden.items,
+        .member_goals = c.member_goals.items,
         .faults = &.{},
     };
     if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(try a.dupe(t.Fault, &.{f}));
@@ -178,6 +179,7 @@ pub fn Context(comptime Q: type) type {
         const_context: ty.Constness = .not,
         castable: IdMap(ids.Def, void) = .empty,
         hidden: std.ArrayList(t.Opaque) = .empty,
+        member_goals: std.ArrayList(t.MemberGoal) = .empty,
         lambda: @import("closure.zig").State = .{},
         scopes: scope.State = .{},
         given: std.ArrayList(t.Given) = .empty,
@@ -258,17 +260,42 @@ pub fn Context(comptime Q: type) type {
                     const s = try c.q.signature(c.b.owner);
                     c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
                     const args = c.ts.items(c.ts.field(try types.fold.erase(c.ts, s.sig), .sig, .tys));
-                    if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
+                    const variadic = c.ts.field(s.sig, .sig, .flags).variadic;
+                    if (args.len == 0 or args.len != c.b.params.len + @as(usize, @intFromBool(!variadic))) return error.BodySignatureArity;
+                    const fixed = args.len - 1;
                     const declared = c.ts.items(c.ts.field(s.sig, .sig, .tys));
                     c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.is_async);
                     // `items/wf.zig` sees the future, not what it gives.
                     if (s.is_async and c.ts.tag(c.output) == .dynamic) return c.fault(c.b.value, .object_return, c.output, .err);
-                    for (c.b.params, 0..) |p, i| pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move) catch |err| if (!c.tolerates(err)) return err;
+                    for (c.b.params[0..fixed], 0..) |p, i| pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move) catch |err| if (!c.tolerates(err)) return err;
+                    if (variadic) {
+                        const def = c.q.lang(.va_list) orelse return error.MissingLangItem;
+                        const regions = try c.ts.list(&.{.of(.region, .re_erased)});
+                        const list = try c.ts.make(.{ .adt = .{ .def = def, .args = regions } });
+                        pattern(c, c.b.params[fixed], list, .move) catch |err| if (!c.tolerates(err)) return err;
+                    }
                 },
                 else => return error.BodyOwner,
             }
             // A hint from a declared type has to show its parts.
             c.output = try calls.normalized(c, c.output);
+            for (c.b.contracts) |clause| {
+                const e = clause.condition;
+                if (!clause.ensures) {
+                    _ = try c.expr(e, .bool);
+                    continue;
+                }
+                const node = c.b.exprs[@backingInt(e)];
+                if (node != .closure or node.closure.kind != .closure) return error.GapEnsuresNonClosure;
+                // A function pointer supplies the signature hint without coercing away captures.
+                const arg = try c.ts.make(.{ .ref = .{ .region = .re_erased, .ty = c.output, .mutability = .not } });
+                const args = try c.ts.list(&.{ .of(.ty, arg), .of(.ty, .bool) });
+                const sig = try c.ts.make(.{ .sig = .{ .tys = args, .flags = .{}, .abi = .empty } });
+                const hint = try c.ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });
+                _ = try c.hinted(e, hint);
+                const actual = (try c.lambda.get(node.closure.def)).signature.sig;
+                if (!try types.relate.eq(&c.table, actual, sig)) return c.fault(e, .mismatched_types, actual, sig);
+            }
             _ = try c.expr(c.b.value, c.output);
             try calls.solve(c, false);
             for (c.defaults.items) |v| {
@@ -283,6 +310,21 @@ pub fn Context(comptime Q: type) type {
             // What stays open may only be so because of what is wrong.
             if (c.failures.items.len != 0) return;
             try c.closeAll();
+            for (c.b.contracts) |clause| if (clause.ensures) {
+                const e = clause.condition;
+                const def = c.b.exprs[@backingInt(e)].closure.def;
+                const predicate = try c.lambda.get(def);
+                if (predicate.kind != .fn_) return c.fault(e, .closure_kind, .err, .err);
+                // The contract language item requires Copy + 'static. Erased
+                // lifetimes cannot establish that a captured borrow is static.
+                for (predicate.captures) |cap| {
+                    const ty_ = try c.table.resolve(cap.ty);
+                    const flags = c.ts.flags(ty_);
+                    if (cap.mode != .by_value or flags.has_hidden or flags.has_region or flags.has_param or flags.has_alias)
+                        return error.GapEnsuresCaptureLifetime;
+                    if (!try @import("closure.zig").copied(c, ty_)) return c.fault(e, .moved_capture, ty_, .err);
+                }
+            };
             try c.writeback();
         }
 
@@ -471,6 +513,7 @@ pub fn Context(comptime Q: type) type {
                 _ = try bounded.visit(try types.fold.erase(c.ts, ann.ty));
             }
             for (c.hidden.items) |*x| x.ty = try c.finish(x.ty);
+            for (c.member_goals.items) |*g| g.pred = try c.finish(g.pred);
             try @import("opaque.zig").closed(c);
             for (c.lambda.closures.items) |*cl| {
                 cl.resume_ty = try c.finish(cl.resume_ty);
@@ -615,6 +658,8 @@ pub fn Context(comptime Q: type) type {
         }
         /// Whether a type may lack a known size, by a look at its outside.
         fn loose(c: *C, v: T) !bool {
+            // The loop token is zero-sized even before its owner is instantiated.
+            if (c.ts.tag(v) == .param and c.table.loops.find(v) != null) return false;
             return switch (c.ts.get(v)) {
                 .prim => |p| p == .str,
                 .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure, .arbitrary_int => false,
@@ -797,7 +842,10 @@ pub fn Context(comptime Q: type) type {
                     return v;
                 },
                 .struct_ => |x| return record(c, e, x, expected),
-                .path => |p| return if (p.base == .expected) omitted.value(c, e, p.rest, expected) else calls.path(c, e, p),
+                .path => |p| {
+                    if (h.reflection(c.b.exprs[i])) |r| return comptime_check.domainType(c, e, r);
+                    return if (p.base == .expected) omitted.value(c, e, p.rest, expected) else calls.path(c, e, p);
+                },
                 .call => |x| return calls.call(c, e, x, expected),
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {

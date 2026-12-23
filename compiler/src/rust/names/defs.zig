@@ -16,6 +16,31 @@ pub const Source = struct {
     from: union(enum) { file: []const u8, call: Place },
 };
 
+/// Only the bare, zero-argument domain in an inline loop is special.
+/// Its type argument still resolves in the enclosing lexical scope.
+pub const Reflection = struct {
+    kind: enum { variants, fields },
+    args: tree.Index,
+
+    pub fn domain(src: *const Source, symbols: *const @import("../symbols.zig").Symbols, iter: tree.Index) ?Reflection {
+        const t = &src.tree;
+        if (t.tag(iter) != .expr_call) return null;
+        const call = t.as(.expr_call, iter);
+        if (call.args.len != 0 or t.tag(call.callee) != .expr_path) return null;
+        const path = t.as(.expr_path, call.callee).path;
+        if (t.tag(path) != .path) return null;
+        const p = t.as(.path, path);
+        if (p.global != .no or p.qself != .none or p.segments.len != 1) return null;
+        const seg = t.list(p.segments)[0];
+        const tok = @backingInt(t.token(seg));
+        if (!@import("../edition.zig").enabled(.reflection, src.tokens.editionAt(tok))) return null;
+        const args = t.as(.segment, seg).args;
+        if (args == .none or t.tag(args) != .angle_args) return null;
+        const word = symbols.get(src.tokens.text.at(tok));
+        return .{ .kind = std.meta.stringToEnum(@FieldType(Reflection, "kind"), word) orelse return null, .args = args };
+    }
+};
+
 /// A node anywhere in the crate.
 pub const Place = struct {
     buffer: ids.Buffer,

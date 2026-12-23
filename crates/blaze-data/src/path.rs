@@ -219,6 +219,7 @@ impl<A: Allocator> Asked<A> {
 }
 
 impl<A: Allocator> Drop for Asked<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.names, cap::Vec::new()).drop_with_fn(self.index.allocator(), drop);
     }

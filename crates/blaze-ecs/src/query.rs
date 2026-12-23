@@ -295,14 +295,15 @@ impl CachedQuery {
             self.matched_tables.clear();
             self.last_table_count = 0;
         }
-        let new_tables = tables.iter().skip(self.last_table_count);
-        let scanned = new_tables.len();
-        for table in new_tables {
+        let scanned = tables.iter().skip(self.last_table_count).len();
+        for i in self.last_table_count..tables.len() {
+            let table = &tables[i];
+            let inspected = i + 1;
             if self.spec.matches_table(table, prefab_tag, wildcard, any) {
                 self.matched_tables.try_push(table.id()).map_err(|r| EcsError::Alloc(r.why))?;
             }
             // Commit each inspected table so retries cannot append duplicate matches.
-            self.last_table_count += 1;
+            self.last_table_count = inspected;
         }
         Ok(scanned)
     }

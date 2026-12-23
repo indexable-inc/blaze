@@ -377,6 +377,7 @@ impl Confined {
 }
 
 impl Drop for Confined {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = Alloc::global();
         replace_linear(&mut self.args, cap::Vec::new()).drop_with(alloc);
@@ -1993,6 +1994,7 @@ impl Default for TraceData {
 }
 
 impl Drop for TraceData {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = Alloc::global();
         replace_linear(&mut self.files, cap::Vec::new()).drop_with(alloc);

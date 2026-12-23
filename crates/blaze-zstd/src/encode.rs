@@ -202,13 +202,14 @@ enum SeqTableChoice {
 
 #[inline]
 fn symbol_mask(counts: &[u32]) -> u64 {
-    let mut mask: u64 = 0;
-    for (sym, &c) in counts.iter().take(64).enumerate() {
-        if c > 0 {
-            mask |= 1u64 << sym;
-        }
-    }
-    mask
+    counts.iter().take(64).rev().fold(0u64, |mask, &count| (mask << 1) | u64::from(count != 0))
+}
+
+#[cfg(test)]
+#[test]
+fn mask_stops_at_symbol_63() {
+    assert_eq!(symbol_mask(&[1, 0, 3, 0]), 5);
+    assert_eq!(symbol_mask(&[1; 65]), u64::MAX);
 }
 
 fn plan_seq_table(
@@ -292,6 +293,7 @@ pub struct ZstdEncoder<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for ZstdEncoder<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         let alloc = &self.block.alloc;
         let _dict = LinearGuard::new(replace_linear(&mut self.dict_work, cap::Vec::new()), |v| {
@@ -406,14 +408,14 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
         let has_dict = dict.is_some();
         let len_u64 = input.len().widen_to::<u64>();
         let single_segment = !has_dict && input.len() <= MAX_BLOCK_SIZE;
-        let fcs_flag: u8 = if single_segment && len_u64 <= 255 {
-            0
-        } else if (256..=65_791).contains(&len_u64) {
-            1
+        let (fcs_flag, encoded_len): (u8, u64) = if single_segment && len_u64 <= 255 {
+            (0, len_u64)
+        } else if len_u64 >= 256 && len_u64 <= 65_791 {
+            (1, len_u64 - 256)
         } else if len_u64 <= u64::from(u32::MAX) {
-            2
+            (2, len_u64)
         } else {
-            3
+            (3, len_u64)
         };
 
         let mut fhd: u8 = fcs_flag << 6;
@@ -432,16 +434,16 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
 
         match fcs_flag {
             0 => {
-                write(&[len_u64.truncate_to::<u8>()])?;
+                write(&[encoded_len.truncate_to::<u8>()])?;
             }
             1 => {
-                write(&(len_u64 - 256).truncate_to::<u16>().to_le_bytes())?;
+                write(&encoded_len.truncate_to::<u16>().to_le_bytes())?;
             }
             2 => {
-                write(&len_u64.truncate_to::<u32>().to_le_bytes())?;
+                write(&encoded_len.truncate_to::<u32>().to_le_bytes())?;
             }
             _ => {
-                write(&len_u64.to_le_bytes())?;
+                write(&encoded_len.to_le_bytes())?;
             }
         }
 

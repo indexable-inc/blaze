@@ -95,13 +95,12 @@ impl SystemDesc {
 
     /// Validate that this system does not declare self-conflicting access.
     pub fn validate(&self) -> Result<(), EcsError> {
-        let writes = self.writes.as_slice();
-        for (i, &w) in writes.iter().enumerate() {
-            if writes.get(i + 1..).is_some_and(|rest| rest.contains(&w))
-                || self.reads.as_slice().contains(&w)
-            {
+        let mut writes = self.writes.as_slice();
+        while let Some((&w, rest)) = writes.split_first() {
+            if rest.contains(&w) || self.reads.as_slice().contains(&w) {
                 return Err(EcsError::SystemAccessConflict { system: self.name, id: w });
             }
+            writes = rest;
         }
         Ok(())
     }
@@ -327,6 +326,10 @@ impl Pipeline {
                     }
                 }
                 // At most one new batch per registered system.
+                let limit = self.systems.len();
+                if batch >= limit {
+                    return Err(EcsError::TraversalBoundExceeded { limit });
+                }
                 let next = batch + 1;
                 for &id in sys.reads.as_slice() {
                     if let Some((_, after_access)) = barriers.0.get_mut(&id) {
@@ -395,4 +398,23 @@ impl<C: crate::guarded::Release> DropWith<C> for Pipeline {
         let Self { systems, .. } = self;
         cx.elements(systems);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_writes_report_the_first_conflicting_id() -> Result<(), EcsError> {
+    blaze_own::testing::with_arena(|arena| {
+        with alloc = arena.alloc() {
+            let a = Id::Component(crate::id::ComponentId(1));
+            let b = Id::Component(crate::id::ComponentId(2));
+            let system = SystemDesc::new("duplicate", Phase::OnUpdate, |_, _| Ok(()))
+                .write(a)?.write(b)?.write(b)?.write(a)?;
+            let desc = guard(system, alloc);
+            assert_eq!(
+                desc.0.validate(),
+                Err(EcsError::SystemAccessConflict { system: "duplicate", id: a })
+            );
+        }
+        Ok(())
+    })
 }

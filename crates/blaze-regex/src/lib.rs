@@ -300,6 +300,7 @@ impl<A: Allocator + fmt::Debug> fmt::Debug for Captures<A> {
 }
 
 impl<A: Allocator> Drop for Captures<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.groups, cap::Vec::new()).drop_with_fn(&self.storage, drop);
     }

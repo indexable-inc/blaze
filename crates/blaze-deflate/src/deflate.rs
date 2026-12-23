@@ -192,6 +192,7 @@ pub struct PlantedDeflate<A: Allocator, P> {
 }
 
 impl<A: Allocator, P> Drop for PlantedDeflate<A, P> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         with alloc = self.storage.handle() {
             replace_linear(&mut self.data, cap::Vec::new()).free();

@@ -540,3 +540,39 @@ fn the_oracle_catches_corrupted_journal_bytes_and_planted_bugs() {
         .is_ok()
     );
 }
+
+#[test]
+fn cbor_byte_offsets_fail_without_advancing() {
+    let mut buf = [0u8; 1];
+    let mut writer = codec::CborWriter::new(&mut buf);
+    must_ok(writer.write_uint(23));
+    assert_eq!(writer.write_uint(0), Err(DurableError::BufferTooSmall { needed: 2, available: 1 }));
+    assert_eq!(writer.pos, 1);
+    writer.pos = usize::MAX;
+    assert_eq!(writer.write_uint(0), Err(DurableError::Cbor { at: usize::MAX, why: "length overflow" }));
+    assert_eq!(writer.pos, usize::MAX);
+
+    let mut reader = codec::CborReader::new(&buf);
+    assert_eq!(reader.read_uint(), Ok(23));
+    assert_eq!(reader.read_uint(), Err(DurableError::Cbor { at: 1, why: "unexpected end of CBOR input" }));
+    assert_eq!(reader.pos, 1);
+}
+
+#[test]
+fn replay_skips_events_and_fills_the_last_pair_once() {
+    let mut live = LiveKvHandler { salt: 1, calls: 0 };
+    let mut journal = DurableJournal::<4, 32>::new(WorkflowMachine::SCHEMA_HASH);
+    for _ in 0..2 {
+        must_ok(journal.append(WorkflowMachine::SCHEMA_HASH, JournalKind::Event, b"event"));
+    }
+    let opts = DriveOpts { max_steps: 2 };
+    let machine = WorkflowMachine::new(1, 3);
+    let mut first = DurableReplayHandler::new(&mut live, &mut journal);
+    let expected = must_ok(drive(&mut first, &mut (), machine.clone(), opts));
+    assert_eq!(first.live_steps(), 1);
+    assert_eq!(journal.len(), 4);
+    let mut second = DurableReplayHandler::new(&mut live, &mut journal);
+    assert_eq!(must_ok(drive(&mut second, &mut (), machine, opts)), expected);
+    assert_eq!(second.replayed_steps(), 1);
+    assert_eq!(live.calls, 1);
+}

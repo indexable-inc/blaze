@@ -7,7 +7,15 @@ fn mark(b: anytype) h.Unroll.Mark {
 }
 
 pub fn loop(b: anytype, i: t.Index, x: @FieldType(t.Node, "expr_for")) @import("mod.zig").Error!h.Expr {
-    const domain = try b.expr(x.iter);
+    const src = &b.names.sources()[@backingInt(b.buffer)];
+    const domain = if (@import("../../names/defs.zig").Reflection.domain(src, b.symbols, x.iter)) |r| try b.push(x.iter, .{ .path = try b.pathStore(.{
+        .base = .{ .lang = switch (r.kind) {
+            .variants => .blaze_variants,
+            .fields => .blaze_fields,
+        } },
+        .args = try b.genericArgs(r.args, 0),
+        .rest = &.{},
+    }) }) else try b.expr(x.iter);
     const id = try b.push(i, .err);
     if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
     const outer = b.scope.target;

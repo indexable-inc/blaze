@@ -244,7 +244,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     for (defs, substitutions) |d, args| for (try q.predicates(d)) |bound| {
         const goal = try types.fold.subst(ts, bound, args);
         switch (ts.tag(goal)) {
-            .outlives_region, .outlives_ty, .const_has_type => {},
+            .outlives_region, .outlives_ty, .const_has_type, .const_holds => {},
             .is_trait => {
                 // Overlap at runtime suffices even if only one impl can run in const contexts.
                 var pred = ts.get(goal).is_trait;

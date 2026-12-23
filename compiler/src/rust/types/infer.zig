@@ -440,7 +440,7 @@ fn sortOf(k: ty.Kind) ?ty.Sort {
     return switch (k) {
         .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .re_infer => .region,
         .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer => .const_,
-        .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => null,
+        .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .const_holds, .exists_trait, .exists_projection, .exists_auto => null,
         else => .ty,
     };
 }

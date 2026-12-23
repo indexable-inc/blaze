@@ -8,6 +8,7 @@ const arm = @import("../../codegen/aarch64/module.zig");
 const types = @import("../../codegen/aarch64/types.zig");
 const executable = @import("../../codegen/executable.zig");
 const Image = executable.Image;
+const inlineSingle = @import("../../ir/opt/inliner.zig").inlineSingle;
 
 // Build.consider hashes the physical signature and every SSA column. Include
 // the remaining function metadata in the shard key. Bucket by code shape so
@@ -23,7 +24,11 @@ fn shard(f: *const ssa.Function) summary.FnValId {
 }
 
 /// `hits` counts functions that an earlier build left in the store. Only arm64 has one.
-pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, module: *const ssa.Module, hits: *usize) !Image {
+pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, input: *const ssa.Module, hits: *usize) !Image {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var view = try inlineSingle(arena.allocator(), input);
+    const module = &view;
     return switch (target) {
         .aarch64_macos => .{ .aarch64_macos = try leaves(a, io, home, .native, target.features(), module, hits) },
         .aarch64_linux => .{ .aarch64_linux = try leaves(a, io, home, .linux, target.features(), module, hits) },
@@ -32,7 +37,7 @@ pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, mo
     };
 }
 
-fn leaves(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: types.CpuFeatures, module: *const ssa.Module, hits: *usize) !types.CompiledModule {
+fn leaves(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: types.CpuFeatures, module: *ssa.Module, hits: *usize) !types.CompiledModule {
     const compiler = summary.depKey(@import("sources").arm64, "rust.mono.aarch64.v2 " ++ @import("builtin").zig_version_string, @splat(0), "", 0);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -49,14 +54,12 @@ fn leaves(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: type
 
     // BZFN uses a nonempty path for lookup and capture. Spelling and dense
     // definition numbers are not inputs to emission of relocation-free code.
-    var view = module.*;
-    view.functions = try module.functions.clone(scratch);
-    try cache.prepare(view.functions.items.len);
-    for (view.functions.items, 0..) |*f, i| {
+    try cache.prepare(module.functions.items.len);
+    for (module.functions.items, 0..) |*f, i| {
         f.name = "rust.mono";
-        try cache.consider(shard(f), &view, i);
+        try cache.consider(shard(f), module, i);
     }
-    const image = try arm.compileWithDeps(a, &view, &cache);
+    const image = try arm.compileWithDeps(a, module, &cache);
     hits.* = cache.count;
     return image;
 }
@@ -73,6 +76,7 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
         value: u64 = 7,
         name: []const u8 = "",
         cold: bool = false,
+        hint: bool = false,
         first: bool = true,
         hits: usize,
     };
@@ -82,6 +86,11 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
         .{ .hits = 0, .value = 8 },
         .{ .hits = 0, .cold = true },
         .{ .hits = 1 },
+        // Once the caller itself is a leaf, changing just its callee
+        // must invalidate both entries.
+        .{ .hint = true, .value = 9, .hits = 0 },
+        .{ .hint = true, .value = 9, .hits = 2 },
+        .{ .hint = true, .value = 10, .hits = 0 },
     }) |case| {
         var m: ssa.Module = .{};
         var leaf = try ssa.SsaBuilder.init(a, case.name, &.{}, .u64);
@@ -90,6 +99,7 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
         try leaf.ret(try leaf.constU64(case.value));
         var f = try leaf.finish();
         f.attrs.cold = case.cold;
+        if (case.hint) f.attrs.inlining = .hint;
         const id: ssa.FnId = @intFromBool(!case.first);
         var caller = try ssa.SsaBuilder.init(a, "caller", &.{}, .u64);
         defer caller.deinit();
@@ -98,7 +108,8 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
         if (case.first) _ = try m.addFunction(a, f);
         _ = try m.addFunction(a, try caller.finish());
         if (!case.first) _ = try m.addFunction(a, f);
-        const expected = try arm.compileModule(a, &m, .native, executable.Target.aarch64_macos.features());
+        const view = try inlineSingle(a, &m);
+        const expected = try arm.compileModule(a, &view, .native, executable.Target.aarch64_macos.features());
         var hits: usize = 0;
         const actual = (try compile(a, t.io, home, .aarch64_macos, &m, &hits)).aarch64_macos;
         try t.expectEqual(case.hits, hits);

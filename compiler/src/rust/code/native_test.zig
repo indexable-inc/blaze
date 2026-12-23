@@ -460,6 +460,17 @@ test "rust.code direct calls pass word tails and return both limbs" {
         var scratch = std.heap.ArenaAllocator.init(t.allocator);
         defer scratch.deinit();
         try t.expectError(error.EvalLimit, api.evaluator.evalProgram(a, ts, &caller, &.{ 1, 2 }, &bodies, 0));
+        if (count == 1) {
+            var repeated = caller;
+            var blocks: [10]g.BlockInfo = @splat(caller.blocks[0]);
+            for (blocks[0..9], 1..) |*block, next| block.terminator.call.target = @fromBackingInt(@as(u32, @intCast(next)));
+            blocks[9] = caller.blocks[1];
+            repeated.blocks = &blocks;
+            try t.expectError(error.EvalLimit, api.evaluator.evalProgram(a, ts, &repeated, &.{ 3, 4 }, &bodies, 1));
+            try t.expectEqual(@as(u128, 9), try api.evaluator.evalProgram(a, ts, &repeated, &.{ 3, 4 }, &bodies, 2));
+            blocks[8].terminator.call.target = .entry;
+            try t.expectError(error.EvalLimit, api.evaluator.evalProgram(a, ts, &repeated, &.{ 3, 4 }, &bodies, 2));
+        }
         var prng = std.Random.DefaultPrng.init(count);
         const rng = prng.random();
         for (0..2048) |_| {
@@ -638,4 +649,24 @@ test {
     _ = @import("constants.zig");
     _ = @import("records.zig");
     _ = @import("../../codegen/macho.zig");
+}
+
+test "rust.code literal shift amounts stay immediate across integer widths" {
+    const Integer = @import("lower.zig").Integer;
+    var b = try ssa.SsaBuilder.init(t.allocator, "shift", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const variable = try b.param(0);
+    for ([_]u8{ 1, 7, 8, 16, 31, 32, 63, 64, 128 }) |bits| {
+        for ([_]bool{ false, true }) |signed| {
+            const int = Integer{ .bits = bits, .signed = signed };
+            try t.expectEqual(null, b.constantOf(try int.amount(&b, variable)));
+            for ([_]u64{ 0, bits - 1, bits, @as(u64, bits) + 1, std.math.maxInt(u64) }) |by| {
+                const n = try b.constU64(by);
+                const k = try int.amount(&b, n);
+                try t.expectEqual(by % bits, b.constantOf(k).?);
+                try t.expectEqual(by, b.constantOf(n).?);
+            }
+        }
+    }
 }

@@ -650,26 +650,14 @@ using alloc: Alloc<'_> {
     let src_tid = src.id;
     let src_cols = src.columns.as_mut_slice();
     let dst_cols = dst.columns.as_mut_slice();
-    let mut si = 0usize;
-    let mut di = 0usize;
-    while let Some(sc) = src_cols.get_mut(si) {
-        while let Some(dc) = dst_cols.get(di) {
-            if dc.id < sc.id {
-                di += 1;
-            } else {
-                break;
-            }
+    let mut dst_iter = dst_cols.iter_mut().peekable();
+    for sc in src_cols {
+        while dst_iter.next_if(|dc| dc.id < sc.id).is_some() {}
+        if let Some(dc) = dst_iter.next_if(|dc| dc.id == sc.id) {
+            sc.col.move_row_to(src_tid, src_row, sc.id, dc.col.as_mut())?;
+        } else {
+            sc.col.swap_remove_drop(src_tid, src_row)?;
         }
-        if let Some(dc) = dst_cols.get_mut(di) {
-            if dc.id == sc.id {
-                sc.col.move_row_to(src_tid, src_row, sc.id, dc.col.as_mut())?;
-                si += 1;
-                di += 1;
-                continue;
-            }
-        }
-        sc.col.swap_remove_drop(src_tid, src_row)?;
-        si += 1;
     }
     let _: Entity = src.entities.remove_swap(src_row);
     let moved_in_src = src.entities.as_slice().get(src_row).copied();

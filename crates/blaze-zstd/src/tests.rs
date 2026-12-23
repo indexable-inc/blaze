@@ -1,6 +1,6 @@
 use core::ops::Deref;
 
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec as OwnVec, cap, testing::heap, text::format};
+use blaze_own::{Alloc, DropWith, Int, LinearGuard, Vec as OwnVec, cap, testing::heap, text::format};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use crate::decode::decompress_in_inner;
@@ -209,6 +209,24 @@ fn compression_ratio_and_multiblock_round_trip() {
             .expect("reuse dec");
         assert_eq!(dec_buf.as_slice(), payload);
     }
+}
+
+#[test]
+fn window_descriptor_and_biased_size_boundaries() -> Result<(), ZstdError> {
+    let alloc = heap().alloc();
+    let limits = ZstdLimits { most_window_bytes: 1023, ..ZstdLimits::SHIPPED };
+    for (wd, window_bytes) in [(0, 1024u64), (7, 1920), (8, 2048), (255, 15u64 << 38)] {
+        let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, wd, 1, 0, 0];
+        assert_eq!(decompress_in(&frame, limits, alloc),
+            Err(ZstdError::WindowTooLarge { window_bytes, limit: 1023 }));
+    }
+    for size in [255usize, 256, 65_791, 65_792] {
+        let data = [0u8; 65_792];
+        let input = data.get(..size).ok_or(ZstdError::Truncated)?;
+        let frame = compress_in(input, CompressOpts::FAST, alloc)?;
+        assert_eq!(frame_content_size(frame.as_slice()), Ok(Some(size.widen_to::<u64>())));
+    }
+    Ok(())
 }
 
 #[test]

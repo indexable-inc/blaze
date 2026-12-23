@@ -52,6 +52,8 @@ pub const Reader = struct {
     }
 
     pub fn bytes(self: Reader, a: A, file: []const u8) ![]const u8 {
+        const timer = @import("../accel/platform.zig").Timer.start();
+        defer timer.report("read");
         try self.named(a, file);
         const cwd = Io.Dir.cwd();
         // Opening something else can wait for ever.

@@ -374,8 +374,12 @@ pub const Plan = struct {
     pub fn keys(p: *const Plan, a: A) ![]const Key {
         const out = try a.alloc(Key, p.units.len);
         for (p.units, p.needed, out, 0..) |u, need, *key, i| {
-            if (!need) continue;
+            if (!need) {
+                key.* = @splat(0);
+                continue;
+            }
             var h = std.crypto.hash.Blake3.init(.{});
+            h.update(&.{@intFromBool(u.harness)});
             const put = struct {
                 fn text(to: *std.crypto.hash.Blake3, s: Str) void {
                     number(to, s.len);

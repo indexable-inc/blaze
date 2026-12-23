@@ -75,6 +75,38 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     return s.audited(out);
 }
 
+/// Initialization has removed the ends that cannot run. Expose the rest as
+/// ordinary calls for checking, preserving false edges and type ascriptions.
+/// Elaboration still needs the original drops to decide their flags.
+pub fn forLoans(a: A, ts: ty.Types, b: *const g.Body, facts: Facts) !g.Body {
+    if (facts.linear.teardown.count() == 0) return b.*;
+    var s = Pass(@TypeOf(null)){ .a = a, .ts = ts, .b = b, .facts = facts, .solver = {} };
+    for (b.blocks, 0..) |block, i| {
+        if (block.terminator != .drop) continue;
+        const d = block.terminator.drop;
+        const with = d.with orelse continue;
+        if (s.blocks.items.len == 0) {
+            try s.blocks.appendSlice(a, b.blocks);
+            try s.stmts.appendSlice(a, b.statements);
+            try s.origins.appendSlice(a, b.statement_origins);
+            try s.locals.appendSlice(a, b.locals);
+            try s.operands.appendSlice(a, b.operands);
+        }
+        s.origin = b.locals[@backingInt(d.place.local)].origin;
+        const call = try s.once(d.place, with, false, d.target, d.unwind, block.cleanup);
+        s.blocks.items[i].terminator = .{ .goto = call };
+    }
+    if (s.blocks.items.len == 0) return b.*;
+    var out = b.*;
+    out.blocks = s.blocks.items;
+    out.statements = s.stmts.items;
+    out.statement_origins = s.origins.items;
+    out.locals = s.locals.items;
+    out.operands = s.operands.items;
+    out.owing = @intCast(b.locals.len);
+    return out;
+}
+
 const Node = struct {
     place: g.Place,
     t: ty.Ty,
@@ -411,6 +443,7 @@ fn Pass(comptime Q: type) type {
                 const last = s.b.projection(p)[p.path.len - 1];
                 const held = last != .field or s.facts.linear.holds(last.field.ty);
                 if ((kind == .write) == held) return error.GapTeardownPart;
+                if (kind == .move and s.droppable(s.nodes.items[found.node].t)) return error.GapTeardownPart;
                 if (kind == .write) return;
             }
             try s.turn(found.node, kind == .write, o);
@@ -597,7 +630,11 @@ fn Pass(comptime Q: type) type {
                 // The parts of a contextual value are owed on their own from here.
                 .fake_read => |x| if (x.cause == .destructure and s.phase != .collect and s.roots.len != 0) {
                     const found = try s.find(x.place, false);
-                    if (found.node != none and !found.below and s.nodes.items[found.node].whole) try s.turn(found.node, false, o);
+                    if (found.node != none and !found.below and s.nodes.items[found.node].whole) {
+                        // Clearing the whole flag would lose any ordinary fields left behind.
+                        if (s.droppable(s.nodes.items[found.node].t)) return error.GapTeardownPart;
+                        try s.turn(found.node, false, o);
+                    }
                 },
                 .storage_live, .storage_dead, .set_discriminant, .ascribe, .mention => {},
             }

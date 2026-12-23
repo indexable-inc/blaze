@@ -29,8 +29,8 @@ pub const Box = struct {
     net: bool = false,
     /// What it may start beside itself. Null: no process at all.
     starts: ?[]const S = null,
-    /// Null: those of this process.
-    streams: ?[3]W.HANDLE = null,
+    /// Null: that of this process.
+    streams: [3]?W.HANDLE = @splat(null),
     /// What it prints goes nowhere.
     quiet: bool = false,
 };
@@ -328,7 +328,7 @@ fn supervise(a: A, box: Box, sid: *const Sid) !u32 {
 
     var streams: [3]Stream = @splat(.{});
     defer for (&streams) |*s| s.close();
-    for (&streams, 0..) |*s, i| try s.open(i, if (box.streams) |given| given[i] else null, box.quiet and i != 0);
+    for (&streams, 0..) |*s, i| try s.open(i, box.streams[i], box.quiet and i != 0);
     var handles: [3]W.HANDLE = undefined;
     for (&handles, streams) |*to, s| to.* = s.theirs.?;
 

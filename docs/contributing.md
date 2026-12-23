@@ -354,8 +354,9 @@ Commit the work on a branch, write the pull request's text to a file, and run
     export PATH=$PWD/tools/bin:$PATH      # `zig build dev` in compiler/ builds the tools there
     dev land "What the change does" body.md
 
-It rebases onto main, runs the compiler's gate when `compiler/` changed, pushes, opens the pull
-request and squash-merges it. It stops at the first failure.
+It merges main in, runs `zig build quick` when `compiler/` or `tools/` changed, pushes, opens the pull
+request and squash-merges it. It stops at the first failure and starts over when main moved. All tests
+run on main afterwards ([CI](harness.md#ci)), so run those of what you changed yourself.
 
 - Land each fix as soon as it passes. A small branch does not conflict; a batch does.
 - The body says what changed, what you ran, and what you did not run.

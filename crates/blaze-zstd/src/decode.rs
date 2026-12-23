@@ -133,10 +133,8 @@ fn parse_frame_header(cur: &mut Cursor<'_>) -> Result<FrameHeader, ZstdError> {
     let mut window_bytes: u64 = 0;
     if !single_segment {
         let wd = cur.read_u8()?;
-        let exponent = u32::from(wd >> 3);
-        let mantissa = u64::from(wd & 0x07);
-        let window_base = 1u64 << (10u32 + exponent);
-        window_bytes = window_base + (window_base >> 3) * mantissa;
+        // (1 + mantissa/8) * 2^(10 + exponent), with a five-bit exponent.
+        window_bytes = u64::from(8 | (wd & 7)) << (7 + (wd >> 3));
     }
 
     let dict_id: u32 = match dict_id_flag {
@@ -245,6 +243,7 @@ pub struct ZstdDecoder<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Drop for ZstdDecoder<A> {
+    #[blaze::consumes]
     fn drop(&mut self) {
         replace_linear(&mut self.lit_buf, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
     }
@@ -731,13 +730,18 @@ impl BlockBudget {
     }
 
     #[inline]
+    fn block_size(&self, end: usize) -> Result<usize, ZstdError> {
+        end.checked_sub(self.start).ok_or(ZstdError::CorruptSequences)
+    }
+
+    #[inline]
     fn check(&self, size: usize) -> Result<(), ZstdError> {
         if size > self.max_block {
             return Err(ZstdError::BlockTooLarge { size });
         }
         let next = self.start.checked_add(size).ok_or(ZstdError::OutputTooLarge { limit: self.limit })?;
         if let Some(expected) = self.content_size {
-            let actual = next - self.frame_start;
+            let actual = next.checked_sub(self.frame_start).ok_or(ZstdError::CorruptSequences)?;
             if actual.widen_to::<u64>() > expected {
                 return Err(ZstdError::ContentSizeMismatch { expected, actual });
             }
@@ -834,6 +838,9 @@ fn decode_exec_leaf_single<const WINDOW_FULL: bool, A: Allocator>(
     );
 
     let bail: Option<SeqOp> = loop {
+        if rem == 0 {
+            break None;
+        }
         let Some(bits) = bf.reload_window_slack8() else {
             break None;
         };
@@ -887,10 +894,10 @@ fn decode_exec_leaf_single<const WINDOW_FULL: bool, A: Allocator>(
 
         // Chain B: FSE next-state updates (`ll_nb + ml_nb <= 18 < 64`), retiring `e_ll`, `e_ml`,
         // `e_of`, and `win_fse` in parallel with the repeat-offset chain above.
-        let ll_nb = e_ll.num_bits_u64();
+        let ll_nb = e_ll.num_bits_u64() & 15;
         ll_state =
             e_ll.baseline().wrapping_add(extract_top_u64(win_fse, ll_nb).truncate_to::<usize>());
-        let ml_nb = e_ml.num_bits_u64();
+        let ml_nb = e_ml.num_bits_u64() & 15;
         let ll_ml_nb = ll_nb + ml_nb;
         let win_fse_ml = win_fse << ll_nb;
         let win_fse_of = win_fse << ll_ml_nb;
@@ -911,9 +918,6 @@ fn decode_exec_leaf_single<const WINDOW_FULL: bool, A: Allocator>(
             });
         }
         rem -= 1;
-        if rem == 0 {
-            break None;
-        }
     };
 
     st.lit_pos = ctx.lit_pos();
@@ -962,6 +966,9 @@ fn decode_exec_leaf_wide<const WINDOW_FULL: bool, A: Allocator>(
     );
 
     let stop = loop {
+        if rem == 0 {
+            break LeafStop::Done;
+        }
         let Some(bits) = bf.reload_window_slack16() else {
             break LeafStop::Done;
         };
@@ -1019,10 +1026,10 @@ fn decode_exec_leaf_wide<const WINDOW_FULL: bool, A: Allocator>(
 
         // Chain B: FSE next-state updates (`ll_nb + ml_nb <= 18 < 64`), retiring `e_ll`, `e_ml`,
         // `e_of`, and `win_fse` in parallel with the repeat-offset chain above.
-        let ll_nb = e_ll.num_bits_u64();
+        let ll_nb = e_ll.num_bits_u64() & 15;
         ll_state =
             e_ll.baseline().wrapping_add(extract_top_u64(win_fse, ll_nb).truncate_to::<usize>());
-        let ml_nb = e_ml.num_bits_u64();
+        let ml_nb = e_ml.num_bits_u64() & 15;
         let ll_ml_nb = ll_nb + ml_nb;
         let win_fse_ml = win_fse << ll_nb;
         let win_fse_of = win_fse << ll_ml_nb;
@@ -1042,9 +1049,6 @@ fn decode_exec_leaf_wide<const WINDOW_FULL: bool, A: Allocator>(
             });
         }
         rem -= 1;
-        if rem == 0 {
-            break LeafStop::Done;
-        }
     };
 
     st.lit_pos = ctx.lit_pos();
@@ -1083,7 +1087,7 @@ fn exec_one_bail_seq<A: Allocator>(
     let Some(next_out) = after_lit.checked_add(match_len) else {
         return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     };
-    budget.check(next_out - budget.start)?;
+    budget.check(budget.block_size(next_out)?)?;
     let (available, max_off) = budget.offset_bounds(after_lit);
     if offset == 0 || offset > max_off {
         return Err(ZstdError::BadOffset { offset, available });
@@ -1092,7 +1096,6 @@ fn exec_one_bail_seq<A: Allocator>(
         return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     }
     st.lit_pos = lit_end;
-    st.seq_idx += 1;
     Ok(())
 }
 
@@ -1117,9 +1120,9 @@ fn decode_one_wide_seq<A: Allocator>(
     let ml_add = st.br.read_bits_branchless(ml_nb).widen_to::<usize>();
     let of_add = st.br.read_bits_branchless(of_nb).widen_to::<usize>();
 
-    st.ll_state = ll_bl + ll_add;
-    st.ml_state = ml_bl + ml_add;
-    st.of_state = of_bl + of_add;
+    st.ll_state = ll_bl.checked_add(ll_add).ok_or(ZstdError::CorruptFse)?;
+    st.ml_state = ml_bl.checked_add(ml_add).ok_or(ZstdError::CorruptFse)?;
+    st.of_state = of_bl.checked_add(of_add).ok_or(ZstdError::CorruptFse)?;
 
     let offset_value = of_base.wrapping_add(of_extra);
     let match_len = ml_base.wrapping_add(ml_extra).widen_to::<usize>();
@@ -1139,7 +1142,7 @@ fn decode_one_wide_seq<A: Allocator>(
     let Some(next_out) = after_lit.checked_add(match_len) else {
         return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     };
-    budget.check(next_out - budget.start)?;
+    budget.check(budget.block_size(next_out)?)?;
     let (available, max_off) = budget.offset_bounds(after_lit);
     let actual_offset = resolve_offset(&mut rep_usize, offset_value, lit_len, available)?;
     if actual_offset == 0 || actual_offset > max_off {
@@ -1151,7 +1154,6 @@ fn decode_one_wide_seq<A: Allocator>(
         return Err(ZstdError::OutputTooLarge { limit: budget.limit });
     }
     st.lit_pos = lit_end;
-    st.seq_idx += 1;
     Ok(())
 }
 
@@ -1271,6 +1273,7 @@ fn decode_sequences_fast<'a, A: Allocator>(
                 )?;
             }
         }
+        st.seq_idx = st.seq_idx.checked_add(1).ok_or(ZstdError::CorruptSequences)?;
     }
 
     let [r0_out, r1_out, r2_out] = st.rep;
@@ -1313,11 +1316,11 @@ fn decode_compressed_block<O: Allocator>(
         usize::from(b0)
     } else if b0 < 255 {
         let b1 = cur.read_u8_or(ZstdError::CorruptSequences)?;
-        ((usize::from(b0) - 128) << 8) + usize::from(b1)
+        usize::from(u16::from_be_bytes([b0 & 0x7f, b1]))
     } else {
         let lo = cur.read_u8_or(ZstdError::CorruptSequences)?;
         let hi = cur.read_u8_or(ZstdError::CorruptSequences)?;
-        usize::from(u16::from_le_bytes([lo, hi])) + 0x7F00
+        usize::from(u16::from_le_bytes([lo, hi])).checked_add(0x7F00).ok_or(ZstdError::CorruptSequences)?
     };
 
     if num_seq == 0 {
@@ -1330,7 +1333,9 @@ fn decode_compressed_block<O: Allocator>(
 
     // Each sequence contributes at least three match bytes in addition to the literals.
     // The wire count is at most 0x7f00 + 0xffff and literals fit one block.
-    budget.check(literals.len() + 3 * num_seq)?;
+    let minimum = num_seq.checked_mul(3).and_then(|n| literals.len().checked_add(n))
+        .ok_or(ZstdError::CorruptSequences)?;
+    budget.check(minimum)?;
 
     let modes = cur.read_u8_or(ZstdError::CorruptSequences)?;
     if (modes & 0x03) != 0 {
@@ -1387,6 +1392,13 @@ fn decode_compressed_block<O: Allocator>(
     let of_log = u32::from(state.seqs.of_log());
     let ml_log = u32::from(state.seqs.ml_log());
 
+    // read_bits returns exactly the requested width, including zero for RLE.
+    if ll_log > u32::from(LL_MAX_LOG)
+        || of_log > u32::from(OF_MAX_LOG)
+        || ml_log > u32::from(ML_MAX_LOG)
+    {
+        return Err(ZstdError::CorruptSequences);
+    }
     let Some(ll_bits) = br.read_bits(ll_log) else {
         return Err(ZstdError::CorruptSequences);
     };
@@ -1396,19 +1408,11 @@ fn decode_compressed_block<O: Allocator>(
     let Some(ml_bits) = br.read_bits(ml_log) else {
         return Err(ZstdError::CorruptSequences);
     };
-    let ll_raw = ll_bits.widen_to::<usize>();
-    let of_raw = of_bits.widen_to::<usize>();
-    let ml_raw = ml_bits.widen_to::<usize>();
-
-    if ll_raw >= (1usize << ll_log)
-        || of_raw >= (1usize << of_log)
-        || ml_raw >= (1usize << ml_log)
-    {
-        return Err(ZstdError::CorruptSequences);
-    }
-    let ll_state = ll_raw;
-    let of_state = SEQ_OF_OFFSET + of_raw;
-    let ml_state = SEQ_ML_OFFSET + ml_raw;
+    let ll_state = ll_bits.widen_to::<usize>();
+    let of_state = SEQ_OF_OFFSET.checked_add(of_bits.widen_to::<usize>())
+        .ok_or(ZstdError::CorruptSequences)?;
+    let ml_state = SEQ_ML_OFFSET.checked_add(ml_bits.widen_to::<usize>())
+        .ok_or(ZstdError::CorruptSequences)?;
 
     // Reserve room for up to one full block (+ 64B wildcopy slack) once, with ZERO zeroing.
     let block_reserve = budget.end()
@@ -1442,7 +1446,7 @@ fn decode_compressed_block<O: Allocator>(
     )?;
 
     // Exact tail loop for the final sequences (`br.avail_bytes() < 8`/`< 16` or `seq_idx == last_idx`).
-    let mut block_regen = writer.len() - budget.start;
+    let mut block_regen = budget.block_size(writer.len())?;
     state.rep = rep;
     while seq_idx < num_seq {
         let (ll_base, ll_eb, ll_nb, ll_bl) = state.seqs.entry_flat(ll_state).unpack();
@@ -1468,9 +1472,9 @@ fn decode_compressed_block<O: Allocator>(
             let Some(of_add) = br.read_bits(of_nb) else {
                 return Err(ZstdError::CorruptSequences);
             };
-            ll_state = ll_bl + ll_add.widen_to::<usize>();
-            ml_state = ml_bl + ml_add.widen_to::<usize>();
-            of_state = of_bl + of_add.widen_to::<usize>();
+            ll_state = ll_bl.checked_add(ll_add.widen_to::<usize>()).ok_or(ZstdError::CorruptFse)?;
+            ml_state = ml_bl.checked_add(ml_add.widen_to::<usize>()).ok_or(ZstdError::CorruptFse)?;
+            of_state = of_bl.checked_add(of_add.widen_to::<usize>()).ok_or(ZstdError::CorruptFse)?;
         }
 
         let offset_value = of_base.wrapping_add(of_extra);

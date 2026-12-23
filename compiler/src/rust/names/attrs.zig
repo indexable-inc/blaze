@@ -98,6 +98,7 @@ pub const Attrs = struct {
     export_name: ?ids.Symbol = null,
     /// The first `#[link_section]`: where the linker puts a static or a function.
     link_section: ?ids.Symbol = null,
+    variant_tag: ?ids.Symbol = null,
     literal: bool = false,
     deferred: bool = false,
     no_std: bool = false,
@@ -347,6 +348,22 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
+        if (word == known("blaze") and segments.len == 2 and eq(v.word(@backingInt(t.token(segments[1]))), "tag") and v.tokens.editionAt(start).isBlaze()) {
+            if (path.global != .no or attr.inner != .outer or attr.is_unsafe != .no or place.node == .none or t.tag(place.node) != .variant)
+                return c.fault(at, .invalid_attribute, "#[blaze::tag] requires an enum variant");
+            if (out.variant_tag != null) return c.fault(at, .duplicate, "#[blaze::tag]");
+            const args = tags[start..end];
+            if (!((args.len == 3 and args[0] == .l_paren and args[2] == .r_paren) or
+                (args.len == 2 and args[0] == .eq)) or (args[1] != .str_lit and args[1] != .raw_str_lit))
+                return c.fault(at, .invalid_attribute, "#[blaze::tag] requires one string");
+            const value = lexer.unescapeStringLit(c.a, v.word(start + 1), @fromBackingInt(@backingInt(args[1]))) catch |err| switch (err) {
+                error.InvalidLiteral => return c.fault(at, .invalid_attribute, "invalid variant tag"),
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            defer c.a.free(value);
+            out.variant_tag = try c.symbols.intern(value);
+            return c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+        }
         if (word == known("blaze") and segments.len >= 2 and eq(v.word(@backingInt(t.token(segments[1]))), "literal")) {
             if (path.global != .no or segments.len != 2 or attr.inner != .outer or attr.is_unsafe != .no or start != end)
                 return c.fault(at, .invalid_attribute, "expected #[blaze::literal]");

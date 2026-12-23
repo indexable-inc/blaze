@@ -1518,11 +1518,10 @@ impl<'a> World<'a> {
         }
         let mut queue = guard(cap::Vec::<(Entity, u32)>::new(), alloc);
         queue.0.try_push((root, root_depth)).map_err(|r| EcsError::Alloc(r.why))?;
-        let mut head = 0usize;
         let step_cap = self.slots.len().saturating_add(1);
-        while let Some(&(node, d)) = queue.0.as_slice().get(head) {
-            head += 1;
-            if head > step_cap {
+        for head in 0..=step_cap {
+            let Some(&(node, d)) = queue.0.as_slice().get(head) else { break };
+            if head == step_cap {
                 return Err(EcsError::TraversalBoundExceeded { limit: step_cap });
             }
             let start = queue.0.len();
@@ -1640,11 +1639,10 @@ impl<'a> World<'a> {
         queue.0.try_push((root_prefab, None, true)).map_err(|r| EcsError::Alloc(r.why))?;
         let _ = visited_nodes.0.try_insert(root_prefab).map_err(|r| EcsError::Alloc(r.why))?;
 
-        let mut head = 0usize;
-        while let Some(&(cur_ent, _p_idx, _use_p)) = queue.0.as_slice().get(head) {
+        for head in 0..=step_cap {
+            let Some(&(cur_ent, _p_idx, _use_p)) = queue.0.as_slice().get(head) else { break };
             let cur_idx = head;
-            head += 1;
-            if head > step_cap {
+            if head == step_cap {
                 return Err(EcsError::TraversalBoundExceeded { limit: step_cap });
             }
             let _ = node_by_ent.0.try_insert(cur_ent, cur_idx).map_err(|r| EcsError::Alloc(r.why))?;
@@ -1758,10 +1756,9 @@ impl<'a> World<'a> {
         let mut visited = guard(CapFlatSet::<Entity>::new(), alloc);
         out.try_push(start).map_err(|r| EcsError::Alloc(r.why))?;
         let _ = visited.0.try_insert(start).map_err(|r| EcsError::Alloc(r.why))?;
-        let mut head = 0usize;
-        while let Some(&cur) = out.as_slice().get(head) {
-            head += 1;
-            if head > step_cap {
+        for head in 0..=step_cap {
+            let Some(&cur) = out.as_slice().get(head) else { break };
+            if head == step_cap {
                 return Err(EcsError::TraversalBoundExceeded { limit: step_cap });
             }
             let Ok(slot) = self.live_slot(cur) else { continue };
@@ -1969,12 +1966,9 @@ impl<'a> World<'a> {
 
         queue.0.try_push(prefab).map_err(|r| EcsError::Alloc(r.why))?;
         let _ = visited.0.try_insert(prefab).map_err(|r| EcsError::Alloc(r.why))?;
-        let mut head = 0usize;
-        let mut steps = 0usize;
-        while let Some(&cur) = queue.0.as_slice().get(head) {
-            head += 1;
-            steps += 1;
-            if steps > step_cap {
+        for head in 0..=step_cap {
+            let Some(&cur) = queue.0.as_slice().get(head) else { break };
+            if head == step_cap {
                 return Err(EcsError::TraversalBoundExceeded { limit: step_cap });
             }
             let Ok(slot) = self.live_slot(cur) else { continue };
@@ -2100,7 +2094,7 @@ impl<'a> World<'a> {
             let slot = self.slots.get_mut_at(u32_to_usize(inst.slot())).ok_or(EcsError::DeadEntity(inst))?;
             slot.state = SlotState::Dead;
             self.free_slots.try_push(inst.slot()).map_err(|r| EcsError::Alloc(r.why))?;
-            self.live_count -= 1;
+            self.live_count = self.live_count.checked_sub(1).ok_or(EcsError::EntityCapacityExceeded)?;
             return Err(err);
         }
         let moved = self.table_mut(inst_src_tid)?.swap_remove_drop_row(inst_src_row)?;
@@ -2176,9 +2170,8 @@ impl<'a> World<'a> {
         dense.0.as_mut_slice().sort_unstable();
         sparse.0.as_mut_slice().sort_unstable();
         let mut expanded = guard(blaze_own::cap::BTreeSet::<TableId>::new(), alloc);
-        let mut head = 0usize;
-        while let Some(&target) = to_despawn.0.as_slice().get(head) {
-            head += 1;
+        for head in 0..usize::MAX {
+            let Some(&target) = to_despawn.0.as_slice().get(head) else { break };
             // Cascade Flecs 4.2 `Parent` children.
             for &ch in self.parent_children_slice(target) {
                 if self.is_alive(ch) && !scheduled.0.contains(&ch) {
@@ -2434,7 +2427,7 @@ impl<'a> World<'a> {
                 slot.generation = next;
                 self.free_slots.try_push(slot_idx).map_err(|r| EcsError::Alloc(r.why))?;
             }
-            self.live_count -= 1;
+            self.live_count = self.live_count.checked_sub(1).ok_or(EcsError::EntityCapacityExceeded)?;
         }
 
         self.structure_epoch = self.structure_epoch.saturating_add(1);
@@ -2443,10 +2436,11 @@ impl<'a> World<'a> {
         if !self.monitors.is_empty() {
             for table in 0..self.tables.len() {
                 let tid = TableId(usize_to_u32(table).ok_or(EcsError::EntityCapacityExceeded)?);
-                let mut row = 0;
-                while let Some(&holder) = self.table(tid)?.entities().get(row) {
+                let limit = self.table(tid)?.len();
+                for row in 0..limit {
+                    let holder = *self.table(tid)?.entities().get(row)
+                        .ok_or(EcsError::TraversalBoundExceeded { limit })?;
                     self.evaluate_monitors_for(holder)?;
-                    row += 1;
                 }
             }
         }
@@ -3046,12 +3040,9 @@ impl<'a> World<'a> {
         queue.0.try_push(entity).map_err(|r| EcsError::Alloc(r.why))?;
         let _ = visited.0.try_insert(entity).map_err(|r| EcsError::Alloc(r.why))?;
 
-        let mut head = 0usize;
-        let mut steps = 0usize;
-        while let Some(&cur) = queue.0.as_slice().get(head) {
-            head += 1;
-            steps += 1;
-            if steps > step_cap {
+        for head in 0..=step_cap {
+            let Some(&cur) = queue.0.as_slice().get(head) else { break };
+            if head == step_cap {
                 return Err(EcsError::TraversalBoundExceeded { limit: step_cap });
             }
             if cur != entity {
@@ -3256,9 +3247,8 @@ impl<'a> World<'a> {
                 queue.0.try_push(req).map_err(|r| EcsError::Alloc(r.why))?;
             }
         }
-        let mut head = 0usize;
-        while let Some(&req) = queue.0.as_slice().get(head) {
-            head += 1;
+        for head in 0..usize::MAX {
+            let Some(&req) = queue.0.as_slice().get(head) else { break };
 
             match req {
                 Id::Tag(tag) => {
@@ -3667,12 +3657,9 @@ impl<'a> World<'a> {
         queue.0.try_push(start).map_err(|r| EcsError::Alloc(r.why))?;
         let _ = visited.0.try_insert(start).map_err(|r| EcsError::Alloc(r.why))?;
 
-        let mut head = 0usize;
-        let mut steps = 0usize;
-        while let Some(&cur) = queue.0.as_slice().get(head) {
-            head += 1;
-            steps += 1;
-            if steps > step_cap {
+        for head in 0..=step_cap {
+            let Some(&cur) = queue.0.as_slice().get(head) else { break };
+            if head == step_cap {
                 return Err(EcsError::TraversalBoundExceeded { limit: step_cap });
             }
             let parent = if rel == self.builtins.child_of {
@@ -3760,12 +3747,9 @@ impl<'a> World<'a> {
         let mut queue = guard(cap::Vec::<Entity>::new(), alloc);
         let _ = visited.0.try_insert(entity).map_err(|r| EcsError::Alloc(r.why))?;
         queue.0.try_push(entity).map_err(|r| EcsError::Alloc(r.why))?;
-        let mut head = 0usize;
-        let mut steps = 0usize;
-        while let Some(&cur) = queue.0.as_slice().get(head) {
-            head += 1;
-            steps += 1;
-            if steps > step_cap {
+        for head in 0..=step_cap {
+            let Some(&cur) = queue.0.as_slice().get(head) else { break };
+            if head == step_cap {
                 return Err(EcsError::TraversalBoundExceeded { limit: step_cap });
             }
             for t in self.relation_targets(cur, rel)? {
@@ -4349,7 +4333,10 @@ impl<'a> World<'a> {
                     if !row_filters {
                         end = len;
                     } else {
-                        while let Some(&next) = table.entities().get(end) {
+                        while end < len {
+                            let next = *table.entities().get(end).ok_or(EcsError::RowOutOfBounds {
+                                table: tid, row: end, len,
+                            })?;
                             if !self.entity_matches_row_filters(next, table, end, extra) {
                                 break;
                             }
@@ -4511,16 +4498,11 @@ impl<'a> World<'a> {
 
         let mut groups = guard(cap::Vec::<QueryGroup>::new(), alloc);
         let mut entities = guard(cap::Vec::<Entity>::try_with_capacity(pairs.0.len())?, alloc);
-        let slice = pairs.0.as_slice();
-        let mut i = 0usize;
-        while let Some(&(g_key, _)) = slice.get(i) {
+        for group in pairs.0.as_slice().chunk_by(|a, b| a.0 == b.0) {
+            let &(g_key, _) = group.first().ok_or(EcsError::EntityCapacityExceeded)?;
             let start = entities.0.len();
-            while let Some(&(cur_g, ent)) = slice.get(i) {
-                if cur_g != g_key {
-                    break;
-                }
+            for &(_, ent) in group {
                 entities.0.try_push(ent).map_err(|r| EcsError::Alloc(r.why))?;
-                i += 1;
             }
             let end = entities.0.len();
             groups
@@ -5882,7 +5864,7 @@ impl<'a> World<'a> {
             if !slot.state.alive() {
                 continue;
             }
-            live_seen += 1;
+            live_seen = live_seen.checked_add(1).ok_or(EcsError::EntityCapacityExceeded)?;
             let raw_slot = usize_to_u32(slot_idx).ok_or(EcsError::EntityCapacityExceeded)?;
             let expected = Entity::from_parts(raw_slot, slot.generation);
             let tbl = self.table(slot.table_id)?;
@@ -5905,7 +5887,8 @@ impl<'a> World<'a> {
 
         let mut table_entities_total = 0usize;
         for table in self.tables.as_slice() {
-            table_entities_total += table.len();
+            table_entities_total = table_entities_total.checked_add(table.len())
+                .ok_or(EcsError::EntityCapacityExceeded)?;
             let arch = table.archetype();
             for pair in arch.windows(2) {
                 if let [a, b] = *pair {
