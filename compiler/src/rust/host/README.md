@@ -3,7 +3,7 @@
 Run `dev host` on an AC-powered Mac. This builds the
 supervisor and two private Rust libraries, runs the filtered tests with
 `BLAZE_HOST_FIXTURE`, measures first-byte latency and wire throughput, and cross-compiles the Linux
-and Windows workers. The supervised fixture skips without the temporary tree.
+worker. The supervised fixture skips without the temporary tree.
 Only the coordinator scores real packages.
 
 ## Entrypoints
@@ -26,7 +26,8 @@ no key holds one: a run that met one is reported with its name and size and neve
 nor a tool works end one that sleeps for ever, so a loaded machine refuses nothing.
 
 Only use these workers with compiler fixtures pending platform validation.
-Windows requires a private copy and does not accept extra read roots.
+On Windows nothing here runs yet: `Runner` says `UnsupportedHostProgram`. `windows_box.zig` confines what `blaze run` and
+`blaze test` start there (`windows_acts.zig` tries it), and is the home for scripts and macros too.
 Mac monitors resident memory by sampling. It has no hard address-space cap.
 
 Call `Plan.prepareHost` before the first target unit with images
@@ -48,8 +49,7 @@ requires recompilation even when the old binary is still present.
 
 `Runner.expand` writes a bounded request packet into a fresh scratch directory and the worker answers
 on stdout. `batch.Reading` checks every record against the spans that were sent. The worker entry
-point loads the packet and calls `batch.serve` with its own client registry. Windows has no batch
-transport yet. Each answer pairs a token frame with a validated preorder diagnostic tree. Tracked
+point loads the packet and calls `batch.serve` with its own client registry. Each answer pairs a token frame with a validated preorder diagnostic tree. Tracked
 paths are restricted to the caller and declared read roots. Tracked variables must match the granted
 environment.
 

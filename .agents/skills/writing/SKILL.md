@@ -12,7 +12,7 @@ description: Docs, scripts, agent instructions, tool output, diagnostics, progre
 ## Agent instructions
 
 - Write an instruction only if it changes what the reader does. Cut general knowledge and repetition. See [Audience](../../../AGENTS.md#audience).
-- Put a fact that is needed at one moment into the result of the tool used at that moment. Put a claim that a machine can check into `agents/know.md`, with its check.
+- Put a fact that is needed at one moment into the result of the tool used at that moment. Put a claim that a machine can check into `.agents/know.md`, with its check.
 - Name a skill's triggers in its description. Look for incoming anchors before you rename a heading.
 - Turn a long URL that repeats into a Markdown reference link, defined in the same file. Keep a one-off link inline.
 - For worker briefs see [coordinate workers](../landing/SKILL.md#coordinate-workers).

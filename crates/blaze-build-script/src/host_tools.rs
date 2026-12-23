@@ -1,6 +1,6 @@
 //! D71: the host tools a native build script may start besides the pinned C toolchain (today:
 //! `perl`, which sha3-asm starts to turn cryptogams' perlasm into assembly). The list's one home
-//! is the pin table's `host_tools` (`pins/clang.json`, [`blaze_pins::CLANG_JSON`]).
+//! is the pin table's `host_tools` (`tools/pins/clang.json`, [`blaze_pins::CLANG_JSON`]).
 //!
 //! A script whose package is in a tool's `needed_by` is granted read and execute of the tool's
 //! resolved real path and read-only of the folders its runtime needs; the tool's binary digest
@@ -294,7 +294,7 @@ pub fn granted<'t, 'a>(tools: &[HostTool<'t>], package: &str, alloc: Alloc<'a>) 
 }
 
 /// Top-level JSON object key names inside `{ ... }`, in order. Sans-IO helper for scanning every
-/// target row in `pins/clang.json`'s `host_tools` table without hardcoding target triples.
+/// target row in `tools/pins/clang.json`'s `host_tools` table without hardcoding target triples.
 fn top_level_keys<'t, 'a>(obj: &'t str) -> GuardedVec<'a, &'t str> using alloc: Alloc<'a> {
     let mut keys = GuardedVec::new();
     let bytes = obj.as_bytes();

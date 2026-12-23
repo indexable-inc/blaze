@@ -2,7 +2,7 @@
 //! `DERIV_RULES`) and Lean 4 theorem obligation exporter (`export_lean_theorems`).
 //!
 //! Both the runtime e-graph (`simplify_with_rules`) and the Lean 4 verification package
-//! (`lean/analysis`) read from the same rule definitions (`one-concept-one-home`, rule 30;
+//! (`tools/lean/analysis`) read from the same rule definitions (`one-concept-one-home`, rule 30;
 //! `verified-compiler`, rule 57).
 
 use core::alloc::Allocator;
@@ -495,7 +495,7 @@ fn fmt_pat_lean<A: Allocator + Copy>(
 }
 
 /// Export a self-contained Lean 4 proof-obligation module from `rules` and `derivs` (matching
-/// `lean/analysis/BlazeDiff/Rewrites.lean`'s `AllSound` structure so adding an unproven rule
+/// `tools/lean/analysis/BlazeDiff/Rewrites.lean`'s `AllSound` structure so adding an unproven rule
 /// fails to compile in Lean).
 ///
 /// An empty pattern or a forward or cyclic reference emits a Lean error instead of a partial module,

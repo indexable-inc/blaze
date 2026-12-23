@@ -4,11 +4,11 @@
 //! Nothing it runs comes from the machine unless it has to, and what has to is a closed list
 //! ([`FromMachine`]) whose identities are in the key of every step that used them.
 //!
-//! - [`pins`]: `pins/base-tools.json`, one versioned schema ([`pins::FORM`]), read with the
+//! - [`pins`]: `tools/pins/base-tools.json`, one versioned schema ([`pins::FORM`]), read with the
 //!   tree's JSON reader into a [`PinsFile`] and written back; [`BaseSet::checked_in`] is the
 //!   set for a platform, and a set whose digest is still `PENDING` is the typed refusal
 //!   [`BaseSetError::NotBuilt`] ("the base tool set for aarch64-apple-darwin is not built yet:
-//!   pins/base-tools.json"), never a reach to the OS.
+//!   tools/pins/base-tools.json"), never a reach to the OS.
 //! - [`set`]: [`BaseSet`] (platform, the archive's 32-byte digest, the programs sorted) and the
 //!   only way to a [`Program`]: [`StepTools::program`], whose miss is [`NotInSet`], the words
 //!   a machine without the tool prints (`sh: cmake: command not found`) with the package and

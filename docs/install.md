@@ -19,7 +19,8 @@ again: it builds only what the edit changed. What to do next: [usage.md](usage.m
 
 ## What you need
 
-- **macOS on Apple silicon, or Linux on ARM64 or x86-64.** There is no build for Windows or for Intel Macs.
+- **macOS on Apple silicon, Linux on ARM64 or x86-64, or Windows on x86-64.** There is no build for Intel Macs. Windows
+  is new and can do less: see [Windows](#windows).
 - **On Linux, glibc 2.34 or newer**: RHEL 9, Debian 12, Ubuntu 22.04 and anything newer. Alpine and other musl systems are
   not supported; the installer says so.
 - **On Linux, kernel 6.2 or newer with Landlock.** `blaze run`, `blaze test`, build scripts and procedural macros are
@@ -47,7 +48,7 @@ If `<nixpkgs>` is unavailable, use `nix-build -I nixpkgs=/path/to/nixpkgs`.
 To add `pkgs.blaze` to an existing package set, import the overlay.
 
 ```nix
-import <nixpkgs> { overlays = [ (import ./overlay.nix) ]; }
+import <nixpkgs> { overlays = [ (import ./nix/overlay.nix) ]; }
 ```
 
 You can also use `pkgs.callPackage ./nix/package.nix { }` directly.
@@ -69,6 +70,26 @@ Every release is installed on clean machines and must pass this before the insta
 | ripgrep 14.1.1: `blaze test`, its own tests | passes | passes |
 
 A build script that starts a tool such as cmake or perl can still fail on every system.
+
+## Windows
+
+The first release with a build for Windows is the one after `0.20261222.2`. In PowerShell, on Windows 10 (1803) or newer:
+
+```powershell
+irm https://blaze-releases.ix.dev/install.ps1 | iex
+```
+
+It puts `blaze.exe` in `.blaze\bin` in your user folder and adds that folder to your `PATH`. No Visual Studio and no
+other linker is needed. `blaze check`, `run`, `build` and `test` pass on a new program. What does not work yet:
+
+- **Build scripts and procedural macros do not run**, so a project with such a dependency is not built. ripgrep is one.
+- A panic ends the program: `catch_unwind` catches nothing, and the first test that fails ends the whole test run.
+- `blaze test` runs every test each time, also those that nothing changed for.
+
+`blaze run` and `blaze test` confine what they start in an AppContainer, as they confine it on the other systems. Three
+things differ. The program reaches no address of this machine, `localhost` included. One that has the
+network, as your own package has under `blaze run`, can also read the registry, and so can a test. And a test
+could start a program that is not its package's: blaze ends that program and the run fails, but it can have run for a moment.
 
 ## Homebrew
 

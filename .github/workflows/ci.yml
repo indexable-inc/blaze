@@ -44,7 +44,7 @@ jobs:
         run: |
           # Whether a page of changed files holds only text and pictures. Both paths of a rename count.
           only='length > 0 and length < 300 and all(.[] | .filename, (.previous_filename // empty);
-            (test("[[:cntrl:]]") | not) and test("^((docs|\\.agents)/.*|[^/]+)\\.(md|svg|png|webp|avif|jpg|gif|pdf)$"))'
+            (test("[[:cntrl:]]") | not) and test("^((docs|\\.agents/(skills|library))/.*|[^/]+)\\.(md|svg|png|webp|avif|jpg|gif|pdf)$"))'
           pages= green=
           if [[ $EVENT == pull_request ]]; then
             pages=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files?per_page=100" --jq "$only") || pages=
@@ -97,7 +97,7 @@ jobs:
       - uses: ./.github/actions/zig
       # The tests that build and run a program with std need it; elsewhere they are skipped.
       - uses: ./.github/actions/library
-        if: startsWith(matrix.system, 'linux')
+        if: ${{ !startsWith(matrix.system, 'macos') }}
       - run: zig fmt --check .
         if: matrix.system == 'linux-x86_64'
       # Each Linux integration test builds std with two compiler threads on a four-core runner.

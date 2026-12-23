@@ -22,7 +22,7 @@ JSON input, parsed by `crates/blaze-script`, and the text at the top of its sour
 
 ## What each one checks
 
-- `toolchain_pins` checks that the sha256 and size of each file of blaze's own Rust (`pins/rust.txt`) are what the
+- `toolchain_pins` checks that the sha256 and size of each file of blaze's own Rust (`tools/pins/rust.txt`) are what the
   release's manifest at static.rust-lang.org says, for every host blaze ships for. `'{"write": true}'` regenerates them
   when blaze moves to another release. It needs the network.
 - `changed` checks nothing itself. It prints the workspace packages a change touches and the packages that depend on
@@ -87,6 +87,6 @@ dev ecosystem ripgrep       # one project, with the released `blaze` on PATH
 `.github/actions/zig` installs Zig, checked against its SHA-256. It is the only place that names
 Zig's version for CI. No workflow runs the checks in `tools/gate.txt`; run those yourself for changes under `crates/`.
 
-A Rust unit test that is known to fail has a row in `harness/known-failures.toml`, by crate and full name, with a one-line
+A Rust unit test that is known to fail has a row in `tools/harness/known-failures.toml`, by crate and full name, with a one-line
 cause. No tool reads the list now, so compare a failure with it by hand, and delete the row of a test that passes again.
 A failure joins the list only with an owner and a cause, in the change that explains it.

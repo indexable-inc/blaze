@@ -8,7 +8,7 @@ description: Find or run a pinned Rust tool with blaze pkgs or blaze run NAME, a
 [Guide and schema](../../../docs/blazepkgs.md).
 
 - Before you run a tool, inspect its repository, pin, package directory and binary: `blaze pkgs` lists the snapshot built into the native compiler, `blaze pkgs NAME` shows one entry.
-- `blaze run NAME -- ARGS...` takes a catalog entry only. For a local directory use `blaze run ./abc`, or `blaze run .` inside it. For a workspace member by name use `blaze run -p abc`. Keep the default sandbox. Report denied access or a run that you could not verify.
+- `blaze run NAME -- ARGS...` takes a catalog entry only. For a local directory use `blaze run ./abc`, or `blaze run .` inside it. For a workspace member by name use `blaze run -p abc`. A fetched tool needs explicit [grants](../../../docs/blazepkgs.md#grant-access) before `--`. Give the narrowest path you are allowed to. When access is denied, report it: never widen a grant or save one without permission.
 - Write one named `Package { source: "...", summary: "...", .. }` literal in `pkgs/NAME/package.bl`. It is data, not code. With `..` and no `bin`, the binary is `NAME`.
 - Verify the public upstream owner, commit, manifest and binary source. On an update compare the pins. Get consent before you add a volunteer to the sibling `maintainers` file, one numeric GitHub ID per line.
 - Validate from the checkout root with `zig run compiler/catalog.zig`. To try an unpublished entry use `blaze run github:OWNER/REPO@COMMIT --bin BIN -- --version` (append `/PATH` to the commit for a subdirectory), or rebuild the native compiler.

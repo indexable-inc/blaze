@@ -457,7 +457,7 @@ impl AirSlice {
 }
 
 // ---------------------------------------------------------------------------
-// Alive2-Exact Bitvector Semantics (matching `lean/BlazeLir/Semantics.lean`)
+// Alive2-Exact Bitvector Semantics (matching `tools/lean/BlazeLir/Semantics.lean`)
 // ---------------------------------------------------------------------------
 
 /// Execution outcome matching `BlazeLir.Outcome`: `Ok(val) | Trap | Ub`.

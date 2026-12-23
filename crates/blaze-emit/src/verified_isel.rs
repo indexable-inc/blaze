@@ -1,9 +1,9 @@
-// @generated table synchronized 1-to-1 with lean/BlazeSemantics/TransVal.lean
+// @generated table synchronized 1-to-1 with tools/lean/BlazeSemantics/TransVal.lean
 // (zero-TCB Lean 4 verified; master theorem: `BlazeSemantics.TransVal.validateLowering_sound`).
 //! Declarative Lean-4-verified AIR -> AArch64 instruction selection table (`verifiedIselRules`).
 //!
 //! Single canonical home (Rule 30) for all 21 machine-checked AIR -> AArch64 lowering rules in
-//! `lean/BlazeSemantics/TransVal.lean`:
+//! `tools/lean/BlazeSemantics/TransVal.lean`:
 //! - Master lowering soundness: [`MASTER_LOWERING_THEOREM`]
 //! - Raw 32-bit machine-word soundness: [`RAW_WORDS_LOWERING_THEOREM`]
 //! - End-to-end pass + lowering composition: [`PASS_AND_LOWERING_THEOREM`]

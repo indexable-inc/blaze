@@ -5,8 +5,8 @@ description: Start any Blaze task here. Select a toolchain, focus checks, isolat
 
 # Start here
 
-Find which compiler serves the failing command before you port a fix: the native one in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)) or the older one in Rust ([commands it still serves](../../../compiler/src/cli/older.zig), [workspace and codegen tiers](../../../agents/LIVE_REALITY.md)).
-A fact is missing? Run `blaze know --check` and repair its [condition](../../../agents/know.md). A search hides facts whose check fails.
+Find which compiler serves the failing command before you port a fix: the native one in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)) or the older one in Rust ([commands it still serves](../../../compiler/src/cli/older.zig), [workspace and codegen tiers](../../LIVE_REALITY.md)).
+A fact is missing? Run `blaze know --check` and repair its [condition](../../know.md). A search hides facts whose check fails.
 
 - [compiler](../compiler/SKILL.md) — semantics, cache, ladder scores, profiling, hangs, hot code
 - [bstd](../bstd/SKILL.md) — API shape, drivers, storage, validation, simulation

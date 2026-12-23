@@ -36,15 +36,14 @@ on code that rustc accepts is a bug: please open an [issue](https://github.com/i
 ## Run a program from GitHub
 
 ```sh
-blaze run github:BurntSushi/ripgrep -- "text"
+blaze run github:BurntSushi/ripgrep --grant fs=ro:. -- text .
 ```
 
-This builds the newest ripgrep and searches the folder you are in. The program can only read its own source and
-that folder, and has no network. To give it more, add `--grant net`, `--grant fs=ro:PATH` or
-`--grant fs=rw:PATH` before `--`. Your own program may use the network and write to its package and a
-temporary folder.
+This builds the newest ripgrep and searches the folder you are in. A fetched program gets no files, input or
+network unless you [grant them](blazepkgs.md#grant-access) before `--`: `fs=ro:PATH`, `fs=rw:PATH`, `stdin` or `net`.
+Your own program may use the network and write to its package and a temporary folder.
 
-`blaze run ripgrep -- "text"` runs the version pinned in [Blazepkgs](blazepkgs.md).
+`blaze run ripgrep --grant fs=ro:. -- text .` runs the version pinned in [Blazepkgs](blazepkgs.md).
 
 ## Evaluate an expression
 
@@ -79,10 +78,10 @@ Plain cargo does not build through blaze: `blaze` is the only way in.
 
 ## What works and what doesn't yet
 
-- **Platforms.** macOS on Apple silicon, and Linux on ARM64 and x86-64. There is no release for Intel Macs or Windows.
+- **Platforms.** macOS on Apple silicon, and Linux on ARM64 and x86-64. [Windows x86-64](install.md#windows) runs no build scripts or procedural macros yet. Intel Macs are not supported.
   [What works today](install.md#what-works-today) has what each release must pass.
 - **One Rust version, the latest nightly.** blaze builds with the dated nightly it pins
-  (`pins/toolchain`, bumped by hand) whatever toolchain the project pins. Stable code and
+  (`tools/pins/toolchain`, bumped by hand) whatever toolchain the project pins. Stable code and
   `#![feature(...)]` code both build. Code that needs what that nightly lacks, such as a feature
   it removed, fails with blaze's error ([toolchain.md](toolchain.md#what-it-means-for-a-project)).
 - **Correctness.** If a program behaves differently under blaze, that's a bug, and an

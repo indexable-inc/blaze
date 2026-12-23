@@ -1201,7 +1201,7 @@ fn print_targets(alloc: Alloc<'_>) -> Result<&'static PrintTargets, String> {
         let mut targets = PrintTargets::new();
         for (path, bytes) in [
             (blaze_pins::ANSWERS_PATH, key::RUSTC_ANSWERS.as_bytes()),
-            ("pins/answers/own_targets.json", key::OWN_TARGET_ANSWERS.as_bytes()),
+            ("tools/pins/answers/own_targets.json", key::OWN_TARGET_ANSWERS.as_bytes()),
         ] {
             let data = bstd::json::read_in(bytes, bstd::json::Limits::SHIPPED, alloc)
                 .map_err(|e| format!("{path}: {e}"))?;

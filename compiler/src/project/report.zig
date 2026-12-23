@@ -220,7 +220,7 @@ fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
     switch (f.cause) {
         .script => {
             try w.writeAll("this crate needs the output of its build script, ");
-            if (f.left.len == 0) try w.writeAll("and blaze-host-worker, which confines scripts, is not installed beside blaze") else try w.print("which was refused: {s}", .{f.left});
+            if (f.left.len == 0) try w.writeAll(if (@import("builtin").os.tag == .windows) "and no build script runs on Windows yet" else "and blaze-host-worker, which confines scripts, is not installed beside blaze") else try w.print("which was refused: {s}", .{f.left});
         },
         .names => |code| if (code == .gap or code == .missing_library) try sentence(w, f) else {
             try sentence(w, f);
