@@ -479,3 +479,66 @@ pub fn undo<'a>(
     })?;
     Ok(&changes[..n])
 }
+
+/// A hold is a named tree so collection sees it even after its branch
+/// disappears. Times are absolute ticks of the owner's supplied clock.
+#[derive(Clone, Copy)]
+pub struct Hold {
+    pub state: Digest,
+    pub requester: Digest,
+    pub reason: Digest,
+    pub until: u64,
+}
+
+pub fn keep(store: &Store<'_>, name: &str, hold: Hold) -> Result<super::Landing, Error> {
+    let root = store.tree(&[
+        Entry { name: "reason", child: hold.reason },
+        Entry { name: "requester", child: hold.requester },
+        Entry { name: "state", child: hold.state },
+        Entry { name: "until", child: store.put(&hold.until.to_le_bytes())? },
+    ])?;
+    branch(store, name, root)
+}
+
+pub fn held(cx: &Cx, store: &Store<'_>, root: Digest) -> Result<Hold, Error> {
+    let mut buf = cx.bytes();
+    let blaze_store::Value::Tree(tree) = store.get(&root, mut buf)? else {
+        return Err(Error::Corrupt);
+    };
+    let mut time = cx.bytes();
+    let blaze_store::Value::File(bytes) = store.get(&required(&tree, "until")?, mut time)? else {
+        return Err(Error::Corrupt);
+    };
+    Ok(Hold {
+        reason: required(&tree, "reason")?,
+        requester: required(&tree, "requester")?,
+        state: required(&tree, "state")?,
+        until: u64::from_le_bytes(bytes.try_into().map_err(|_| Error::Corrupt)?),
+    })
+}
+
+pub fn expire(cx: &Cx, store: &Store<'_>, name: &str, now: u64) -> Result<bool, Error> {
+    let Some(root) = store.root(name)? else { return Ok(false); };
+    if held(cx, store, root)?.until > now { return Ok(false); }
+    store.unpin(name)?;
+    Ok(true)
+}
+
+/// Start a fresh history at a known head. Existing holds, forks and
+/// readers pinned separately retain their original histories. Older
+/// proposals must compare again against this unrelated checkpoint.
+pub fn checkpoint(
+    cx: &Cx, store: &Store<'_>, name: &str, expected: Digest,
+    author: Digest, message: Digest, rows: &mut [super::Row],
+) -> Result<super::Landing, Error> {
+    let head = store.root(name)?;
+    if head != Some(expected) { return Ok(super::Landing::Retry(head)); }
+    let Open::Ready(state) = open(cx, store, head, head, mut rows)? else {
+        return Err(Error::Corrupt);
+    };
+    let tx = super::Transaction { read: None, changes: &[], author, message };
+    let proposal = super::Proposal { parent: None, transaction: &tx, delta: state.rows, check: &[] };
+    let next = append(cx, store, &super::Append { proposal: &proposal, open: true })?;
+    store.pin(name, next)?;
+    Ok(super::Landing::Published(next))
+}
