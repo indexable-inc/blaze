@@ -568,6 +568,45 @@ test "rust.reuse a body with items of its own is edited in the image of a progra
     });
 }
 
+test "rust.reuse an item that its attributes left out is read again once it counts, and moves those after it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head = "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} mod part;\n";
+    const off = "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {true}\n";
+    const own = "pub fn after()->i32 {1}\npub fn placed()->[i32;8] {[1;at!() as usize]}";
+    const part = "";
+    try compareSteps(4, &.{
+        .{ .lib = head, .part = part, .edited = null, .faults = false },
+        .{ .lib = head ++ "\n\n" ++ off ++ own, .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ off ++ "\n" ++ own, .part = part, .edited = null, .faults = false },
+        // The line of a fault after an edited one, and the line that a constant asks for.
+        .{ .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {\n\ntrue}\n}\n#[cfg(any())] fn gone()->i32 {true}\n\npub fn after()->i32 {true}\npub fn placed()->[i32;8] {[1;at!() as usize]}", .part = part, .edited = 2, .faults = true },
+        .{ .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {\ntrue}\n\n" ++ own, .part = part, .edited = 1, .faults = true },
+        // The same lines, so that only the attribute differs: another, none, and one on what had none.
+        .{ .lib = head ++ "#[cfg(all())] mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {true}\n\n" ++ own, .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ "mod off {\nfn hidden()->i32 {true}\n}\n#[cfg(any())] fn gone()->i32 {true}\n\n" ++ own, .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n}\nfn gone()->i32 {true}\n\n" ++ own, .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ off ++ "\n#[cfg(any())] " ++ own ++ "\nfn use_it()->i32 {after()}", .part = part, .edited = null, .faults = true },
+        // A brace that moves takes an item in or out.
+        .{ .lib = head ++ "#[cfg(any())] mod off {\n}\nfn hidden()->i32 {true}\n#[cfg(any())] fn gone()->i32 {true}\n\n" ++ own, .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ off ++ "\n#[cfg(any())] mod more { pub fn after()->i32 {1}\n}pub fn placed()->[i32;8] {[after();at!() as usize]}", .part = part, .edited = null, .faults = true },
+        .{ .lib = head ++ "#[cfg(any())] mod off {\nfn hidden()->i32 {true}\n\n#[cfg(any())] fn gone()->i32 {true}\n" ++ own ++ "}", .part = part, .edited = null, .faults = false },
+    });
+}
+
+test "rust.reuse an edited body needs the features that it uses" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const head = "mod part; pub fn before()->i32 {";
+    const old = " let box x = 1;";
+    try compareSteps(4, &.{
+        .{ .lib = head ++ "1}", .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ "2}", .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ "3} fn new() {" ++ old ++ "}", .part = "", .edited = 2, .faults = true },
+        .{ .lib = head ++ old ++ "3}", .part = "", .edited = 1, .faults = true },
+        .{ .lib = head ++ " super let y=1; #[cfg(any())] {" ++ old ++ "} 3}", .part = "", .edited = 1, .faults = true },
+        .{ .lib = head ++ " #[cfg(any())] {" ++ old ++ "} 3}", .part = "", .edited = 1, .faults = false },
+    });
+}
+
 test "rust.reuse an edit of a method that hides its type leaves the callers of its trait alone" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const callers = comptime out: {

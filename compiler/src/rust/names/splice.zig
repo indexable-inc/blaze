@@ -17,6 +17,7 @@ const defs = @import("defs.zig");
 const tt = @import("tt.zig");
 const known = @import("../symbols.zig").known;
 const Attrs = @import("attrs.zig").Attrs;
+const gates = @import("gates.zig");
 const Crate = @import("crate.zig").Crate;
 const Text = @import("text.zig").Text;
 const Scratch = @import("../scratch.zig").Scratch;
@@ -324,6 +325,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
     }
     const before = .{ .faults = c.issues.items.len, .included = c.included, .open = c.total - c.resolved };
     const fresh = c.rows.len;
+    const read_before: gates.From = try .now(a, c);
     var functions: std.ArrayList(Def) = .empty;
     var nested: std.ArrayList(Def) = .empty;
     var added: std.ArrayList(Def) = .empty;
@@ -375,6 +377,7 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, program: []const *const Crate
         const kept = &c.buffers.items[@backingInt(file.buffer)].tokens;
         kept.* = try kept.keep(keep);
     }
+    if (c.options.libraries.len != 0) try gates.checkFrom(a, c, read_before);
     // A name that is nowhere is a fault as in a new crate. What leaves the crate open says so there.
     const faults = c.issues.items[before.faults..];
     for (faults) |f| if (f.code.state() != .wrong) return error.NotSpliced;

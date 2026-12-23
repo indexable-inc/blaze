@@ -383,8 +383,12 @@ const Walk = struct {
 
 /// Refuses what the crate writes without its feature.
 pub fn check(a: std.mem.Allocator, c: *Crate) !void {
+    return checkFrom(a, c, .{});
+}
+/// Refuses what was written behind `from`.
+pub fn checkFrom(a: std.mem.Allocator, c: *Crate, from: From) !void {
     var out: std.ArrayList(Use) = .empty;
-    try scan(a, c, &out, false);
+    try scan(a, c, &out, false, from);
     for (out.items) |use| {
         const token = c.ast(use.place.buffer).token(use.place.node);
         if (c.view(use.place.buffer).tokens.editionAt(@backingInt(token)) == .blaze) continue;
@@ -392,22 +396,36 @@ pub fn check(a: std.mem.Allocator, c: *Crate) !void {
     }
 }
 
+/// How many nodes each buffer had, and how many definitions there were, when somebody looked at all of them.
+pub const From = struct {
+    nodes: []const usize = &.{},
+    rows: usize = 0,
+
+    pub fn now(a: std.mem.Allocator, c: *const Crate) !From {
+        const nodes = try a.alloc(usize, c.sources().len);
+        for (nodes, c.sources()) |*n, *source| n.* = source.tree.len();
+        return .{ .nodes = nodes, .rows = c.rows.len };
+    }
+};
+
 pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !void {
-    return scan(a, c, out, true);
+    return scan(a, c, out, true, .{});
 }
 
-fn scan(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), probing: bool) !void {
+fn scan(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), probing: bool, from: From) !void {
     var free: Free = .{};
     const floats = [_]ids.Symbol{ try c.symbols.intern("f16"), try c.symbols.intern("f128") };
     for (c.sources(), 0..) |*source, b| {
         const buffer: ids.Buffer = @fromBackingInt(@as(u32, @intCast(b)));
         const t = &source.tree;
+        const first = if (b < from.nodes.len) from.nodes[b] else 0;
+        if (first == t.len()) continue;
         const before = out.items.len;
         const words = c.view(buffer).tokens.text;
         const float = words.has(floats[0]) or words.has(floats[1]);
         // A node comes after what it is made of. So a path without arguments, as most are, costs one test.
         var args = false;
-        for (0..t.len()) |i| {
+        for (first..t.len()) |i| {
             const node: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
             const tag = t.tag(node);
             if (tag == .angle_args or tag == .paren_args) args = true;
@@ -430,7 +448,7 @@ fn scan(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use), probing
         };
         out.shrinkRetainingCapacity(kept);
     }
-    for (c.rows.items(.kind), c.rows.items(.place), c.rows.items(.parent)) |kind, place, parent| {
+    for (c.rows.items(.kind)[from.rows..], c.rows.items(.place)[from.rows..], c.rows.items(.parent)[from.rows..]) |kind, place, parent| {
         if (kind != .assoc_type or c.ast(place.buffer).tag(place.node) != .item_type) continue;
         const t = c.ast(place.buffer);
         const w: Walk = .{ .a = a, .c = c, .out = out, .at = place, .probing = probing, .free = &free };
