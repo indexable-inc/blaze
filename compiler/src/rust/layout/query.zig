@@ -133,7 +133,8 @@ pub fn Cache(comptime Q: type) type {
                         if (elem.sort != .ty) return error.InvalidTupleField;
                         field.* = (try self.get(elem.term())).*;
                     }
-                    return layout.record(scratch, fields, .{});
+                    // rustc keeps the last field of every tuple last, sized or not. Programs transmute tuples.
+                    return layout.unsizable(scratch, fields, .{});
                 },
                 .adt => |a| return self.adtLayout(scratch, a.def, a.args),
                 .closure, .coroutine_closure => {
@@ -156,7 +157,7 @@ pub fn Cache(comptime Q: type) type {
                         field.uninhabited = false;
                     }
                     var out = try layout.record(scratch, fields, .{});
-                    out.niche = .{ .offset = out.offsets[0], .width = 4, .start = 0, .end = own.states - 1 };
+                    out.niche = .{ .offset = out.offsets[0], .width = @intCast(fields[0].size), .start = 0, .end = own.states - 1 };
                     return out;
                 },
                 .alias => return error.GapUnnormalizedAlias,

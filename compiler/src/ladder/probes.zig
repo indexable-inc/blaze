@@ -159,9 +159,9 @@ fn within(path: S, dir: S) bool {
 fn placed(a: A, top: S, name: S) !S {
     var parts = std.mem.splitScalar(u8, name, '/');
     while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return error.ProbeOutsideItsFolder;
-    if (within(name, "/out") or within(name, "/source")) return join(a, &.{ top, name[1..] });
+    if (within(name, "/out") or within(name, "/source")) return std.mem.concat(a, u8, &.{ top, name });
     if (std.fs.path.isAbsolute(name)) return error.ProbeOutsideItsFolder;
-    return join(a, &.{ top, "source", name });
+    return std.mem.concat(a, u8, &.{ top, "/source/", name });
 }
 
 test "rust.ladder a probe's files stay in its folder, and a rejection is no match for an acceptance" {

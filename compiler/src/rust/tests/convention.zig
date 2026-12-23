@@ -15,7 +15,7 @@ const Target = abi.Target;
 const A = std.mem.Allocator;
 const t = std.testing;
 
-const Kind = enum { u8, i8, u16, i16, u32, i32, u64, i64, u128, f16, f32, f64, f128, Bytes, Small, Singles, Words, Doubles, WordDouble, DoubleWord, Large, Huge, Lone, Three, Plane, Trio, Rect, Nested, Odd, Twelve, Mixed, Slice, Wide, Floats, Empty };
+const Kind = enum { u8, i8, u16, i16, u32, i32, u64, i64, u128, f16, f32, f64, f128, Bytes, Small, Singles, Words, Doubles, WordDouble, DoubleWord, Large, Huge, Lone, Three, Plane, Trio, Rect, Nested, Odd, Twelve, Mixed, Slice, Floats, Pairs, Twin, Row, Wide, Empty };
 
 const Bytes = extern struct { a: u8, b: u8 };
 const Small = extern struct { a: u8, b: u32 };
@@ -28,16 +28,31 @@ const Large = extern struct { a: u64, b: u64, c: u64 };
 const Lone = extern struct { a: f64 };
 const Three = extern struct { a: f32, b: f32, c: f32 };
 const Plane = extern struct { a: f32, b: f32, c: f32, d: f32 };
-const Floats = extern struct { a: [4]f32 };
 const Trio = extern struct { a: f64, b: Doubles };
 const Rect = extern struct { a: Doubles, b: Doubles };
 const Nested = extern struct { a: u32, b: extern struct { a: u32 } };
 const Odd = extern struct { a: [3]u8 };
 const Twelve = extern struct { a: [3]u32 };
 const Mixed = extern struct { a: f32, b: u32, c: Lone };
+/// On our side the floats are in arrays, `ArrayOf`. A C convention sees no difference, but Zig 0.17.1 passes such an array
+/// in integer registers on arm64, so its side names each float.
+const Floats = Plane;
+const Pairs = Rect;
+fn ArrayOf(comptime kind: Kind) type {
+    return switch (kind) {
+        .Floats => extern struct { a: [4]f32 },
+        .Pairs => extern struct { a: [2]Doubles },
+        .Row => [3]f32,
+        else => Zig(kind),
+    };
+}
 const Wide = extern struct { a: u128 };
 /// `&[u8]` on our side.
 const Slice = extern struct { a: u64, b: u64 };
+/// `(u32, u64)` on our side: its bytes start with the second field.
+const Twin = extern struct { a: u64, b: u32 };
+/// `[f32; 3]` itself on our side.
+const Row = Three;
 const Empty = extern struct {};
 const Huge = extern struct { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64 };
 
@@ -69,12 +84,11 @@ fn all(comptime kind: Kind) Signature {
 
 // Every kind fills all registers and spills. The rest mix classes so that one bank runs out first.
 const signatures = blk: {
-    // On arm64 Zig 0.17.1 passes an array of floats in integer registers, and aligns a record of a u128 to 8 on
-    // the stack. Clang does as the rows below say, so those kinds are only there, as is
-    // the empty record, which win64 refuses.
+    // On arm64 Zig 0.17.1 aligns a record of a u128 to 8 on the stack. Clang does as the rows below say, so that
+    // kind is only there, as is the empty record, which win64 refuses.
     const every = std.enums.values(Kind);
-    const kinds = every[0 .. every.len - 3];
-    std.debug.assert(every[kinds.len] == .Wide and every[kinds.len + 1] == .Floats and every[kinds.len + 2] == .Empty);
+    const kinds = every[0 .. every.len - 2];
+    std.debug.assert(every[kinds.len] == .Wide and every[kinds.len + 1] == .Empty);
     var out: [kinds.len + 24]Signature = undefined;
     for (kinds, out[0..kinds.len]) |kind, *s| s.* = all(kind);
     var state: u32 = 0x1221;
@@ -153,7 +167,13 @@ const Types = struct {
     }
     fn of(self: *Types, comptime kind: Kind) !ty.Ty {
         if (kind == .Slice) return self.ts.make(.{ .ref = .{ .region = .re_erased, .ty = try self.ts.make(.{ .slice = .{ .elem = .prim(.u8) } }), .mutability = .not } });
-        return self.zig(Zig(kind), @as(u32, 100) + 100 * @as(u32, @backingInt(kind)));
+        if (kind == .Twin) {
+            const term = try self.ts.make(.{ .tuple = .{ .elems = try self.ts.list(&.{ .of(.ty, .prim(.u32)), .of(.ty, .prim(.u64)) }) } });
+            const infos = [_]layout.Layout{ layout.known(.u32).*, layout.known(.u64).* };
+            if (!self.table.contains(term)) try self.table.put(self.a, term, .{ .fields = try self.a.dupe(ty.Ty, &.{ .prim(.u32), .prim(.u64) }), .info = try layout.held(self.a, try layout.record(self.a, &infos, .{})), .c = false });
+            return term;
+        }
+        return self.zig(ArrayOf(kind), @as(u32, 100) + 100 * @as(u32, @backingInt(kind)));
     }
     /// `def` and the numbers after it name the record and the records in it.
     fn zig(self: *Types, comptime T: type, def: u32) !ty.Ty {
@@ -355,8 +375,8 @@ test "rust.code convention rows place arguments and results as their documents s
     const a = arena.allocator();
     var types = try setup(a);
     defer types.ts.global.deinit();
-    const Row = struct { args: []const Kind, named: usize = 99, expected: std.EnumArray(Target, []const u8) };
-    inline for ([_]Row{
+    const Placed = struct { args: []const Kind, named: usize = 99, expected: std.EnumArray(Target, []const u8) };
+    inline for ([_]Placed{
         .{ .args = &@as([10]Kind, @splat(.i8)), .expected = .init(.{
             .apple_arm64 = "g0 g1 g2 g3 g4 g5 g6 g7 [0:1] [1:1]",
             .aapcs64 = "g0 g1 g2 g3 g4 g5 g6 g7 [0:1] [8:1]",
@@ -406,6 +426,19 @@ test "rust.code convention rows place arguments and results as their documents s
             .aapcs64 = "v0+v1+v2 v3+v4+v5+v6 [0:16] [16:8] g0 g1+g2 g3+g4",
             .sysv = "v0+v1 [0:32] v2+v3 v4 g0 g1+g2 g3+v5",
             .win64 = "*g0 *g1 *g2 g3 [0:8] *[8] *[16]",
+        }) },
+        // A group of floats is never split, and closes the registers that it does not fit in.
+        .{ .args = &.{ .u32, .f64, .f32, .f64, .f64, .f64, .Pairs, .f64, .Three, .u32 }, .expected = .init(.{
+            .apple_arm64 = "g0 v0 v1 v2 v3 v4 [0:32] [32:8] [40:12] g1",
+            .aapcs64 = "g0 v0 v1 v2 v3 v4 [0:32] [32:8] [40:12] g1",
+            .sysv = "g0 v0 v1 v2 v3 v4 [0:32] v5 v6+v7 g1",
+            .win64 = "g0 v1 v2 v3 [0:8] [8:8] *[16] [24:8] *[32] [40:4]",
+        }) },
+        .{ .args = &.{ .Twin, .Row, .u64, .u64, .u64, .u64, .u64, .Twin, .Row, .Row }, .expected = .init(.{
+            .apple_arm64 = "g0+g1 v0+v1+v2 g2 g3 g4 g5 g6 [0:16] v3+v4+v5 [16:12]",
+            .aapcs64 = "g0+g1 v0+v1+v2 g2 g3 g4 g5 g6 [0:16] v3+v4+v5 [16:12]",
+            .sysv = "g0+g1 v0+v1 g2 g3 g4 g5 [0:8] [8:16] v2+v3 v4+v5",
+            .win64 = "*g0 *g1 g2 g3 [0:8] [8:8] [16:8] *[24] *[32] *[40]",
         }) },
         .{ .args = &.{ .u64, .Wide, .u64, .Trio, .Odd }, .expected = .init(.{
             .apple_arm64 = "g0 g1+g2 g3 v0+v1+v2 g4",
@@ -460,6 +493,9 @@ test "rust.code convention rows place arguments and results as their documents s
         .{ .Three, "floats3 floats3 pair_ff *u64" },
         .{ .Floats, "floats4 floats4 pair_ff *u64" },
         .{ .Rect, "floats4 floats4 *u64 *u64" },
+        .{ .Pairs, "floats4 floats4 *u64 *u64" },
+        .{ .Twin, "pair64 pair64 pair64 *u64" },
+        .{ .Row, "floats3 floats3 pair_ff *u64" },
         .{ .Lone, "f64 f64 f64 u64" },
         .{ .Mixed, "pair64 pair64 pair_if *u64" },
         .{ .Odd, "u64 u64 u64 *u64" },
@@ -481,7 +517,7 @@ fn agree(comptime target: Target, comptime system: Target, comptime s: Signature
         // Zig 0.17.1 through LLVM gives two floats on the stack 16 bytes. Clang and Zig's own x86
         // backend give them 8, as the rows above do. Debug builds use LLVM on Windows, not on Linux.
         var cursor: abi.Cursor = .{ .target = target, .gp = if (switch (s.result) {
-            .Large, .Huge, .Trio, .Rect => true,
+            .Large, .Huge, .Trio, .Rect, .Pairs => true,
             else => false,
         }) 2 else 1 };
         inline for (s.args) |kind| {

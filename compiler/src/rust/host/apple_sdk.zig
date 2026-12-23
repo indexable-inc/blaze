@@ -231,6 +231,8 @@ fn framework(header: S) bool {
 }
 
 test "rust.host a compile asks for the Apple SDK only by a header that Zig's library lacks" {
+    // Scripts run confined, which Windows cannot do yet: their paths are always written with `/`.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

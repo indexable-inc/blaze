@@ -191,6 +191,51 @@ test "rust.reuse an edit evaluates the constants that read what it changed" {
     }
 }
 
+// One lane keeps the answer of every goal that a search opens. `big` proves `u8: Sized` on the way to `Two: Sized`, and
+// `Square: Shape<Out = _>` on the way to `Left<Square>: Draw`, before the others ask for them.
+test "rust.reuse a goal reads what its own proof read, not what the search around it did" {
+    const t = std.testing;
+    const goals = prelude ++
+        \\#[lang="copy"] trait Copy {} impl Copy for u8 {} impl Copy for u16 {}
+        \\struct Two { a: u8, b: u8 }
+        \\struct One { n: u8 }
+        \\trait Shape { type Out; }
+        \\struct Square { side: u8 }
+        \\impl Shape for Square { type Out = u8; }
+        \\trait Draw {}
+        \\struct Left<T> { of: T } struct Right<T> { of: T } struct Both<T> { of: T }
+        \\impl<T: Shape<Out = U>, U: Copy> Draw for Left<T> {}
+        \\impl<T: Shape<Out = U>, U: Copy> Draw for Right<T> {}
+        \\impl<T> Draw for Both<T> where Left<T>: Draw, Right<T>: Draw {}
+        \\fn sized<T>() {}
+        \\fn drawn<T: Draw>() {}
+        \\fn big() { sized::<Two>(); drawn::<Both<Square>>(); }
+        \\fn one() { sized::<One>(); }
+        \\fn right() { drawn::<Right<Square>>(); }
+        \\
+    ;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first: Run = try .of(a, goals, &.{});
+    errdefer std.debug.print("{s}", .{first.report});
+    try t.expectEqual(0, first.status);
+    const before = try first.left(a, &.{});
+    for ([_][3]S{
+        .{ "a: u8, b: u8", "b: u8, a: u8", "big" },
+        .{ "Out = u8", "Out = u16", "big right" },
+        .{ "Out = u8", "Out = Two", "big right" },
+    }) |case| {
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        try t.expectEqual(1, std.mem.count(u8, goals, case[0]));
+        const source = try std.mem.replaceOwned(u8, a, goals, case[0], case[1]);
+        const whole: Run = try .of(a, source, null);
+        const again: Run = try .of(a, source, before);
+        try t.expectEqualStrings(whole.report, again.report);
+        try t.expectEqualStrings(case[2], again.bodies);
+    }
+}
+
 // `recursion_limit` decides about every question of the crate, and no question says that it reads it.
 test "rust.reuse a crate with another recursion limit is checked from nothing" {
     const t = std.testing;

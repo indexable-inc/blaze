@@ -55,6 +55,8 @@ const Builder = struct {
     claims: ?*std.ArrayList(g.Claim) = null,
     cleanup: List(?g.Block) = .empty,
     teardowns: IdMap(g.Local, []teardown.Part) = .empty,
+    /// While an expression is lowered again: the locals that it still has from the first time.
+    again: ?struct { at: u32, end: u32 } = null,
     resume_block: ?g.Block = null,
     /// How many locals on top of `active` are values that an operation waits to take while it makes its other
     /// operands. They end before every temporary of the statement, so a new one goes below them.
@@ -492,6 +494,12 @@ const Builder = struct {
     }
     pub fn local(s: *Builder, t: T, mut: bool, name: ids.Symbol, o: O) !g.Local {
         _ = try s.copyable(t, 0);
+        if (s.again) |*r| {
+            const had = if (r.at < r.end) s.locals.items[r.at] else return error.LoweringDiffers;
+            if (had.ty != t or had.mutable != mut or had.name != name) return error.LoweringDiffers;
+            defer r.at += 1;
+            return @fromBackingInt(r.at);
+        }
         const id = std.math.cast(u32, s.locals.items.len) orelse return error.TooManyLocals;
         try s.locals.append(s.a, .{ .ty = t, .mutable = mut, .name = name, .origin = o });
         return @fromBackingInt(id);
@@ -1085,7 +1093,6 @@ const Builder = struct {
                 if (array != .array) return error.GapNonCopyRepeat;
                 // Few enough elements that none is copied.
                 if (@import("../paths.zig").count(s.ts, t)) |n| if (n < 2 and !try s.copyable(array.array.elem, 0)) {
-                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
                     if (n == 0) {
                         const kept = s.active.items.len;
                         const value = try s.temp(s.result(v.value), o);
@@ -1093,6 +1100,8 @@ const Builder = struct {
                         try s.end(kept, o);
                     }
                     const one = if (n == 1) try s.operand(v.value) else null;
+                    // Taken here: the element may have put operands of its own there.
+                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
                     if (one) |x| try s.operands.append(s.a, x);
                     return s.assign(d, .{ .aggregate = .{ .kind = .{ .array = array.array.elem }, .fields = .{ .start = at, .len = n } } }, o);
                 };
