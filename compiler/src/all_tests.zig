@@ -56,6 +56,7 @@ comptime {
     _ = @import("codegen/regalloc_decode_test.zig");
     _ = @import("codegen/tier0_aarch64.zig");
     _ = @import("codegen/unwind_tables_test.zig");
+    _ = @import("codegen/glibc.zig");
     _ = @import("codegen/x86_64.zig");
     _ = @import("codegen/x86_64/asm.zig");
     _ = @import("codegen/x86_64/jit_data_test.zig");
