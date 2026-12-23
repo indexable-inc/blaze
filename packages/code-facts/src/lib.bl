@@ -9,22 +9,22 @@ type Code = blaze_rows::code::Code;
 type Error = blaze_store::Error;
 type Bytes<'a> = blaze_runtime::mem::Bytes<'a>;
 
-pub enum Known { Derived, Open }
+pub type Known { Derived | Open }
 
-pub struct Key {
+pub type Key(
     pub definition: Id,
     pub place: usize,
     pub kind: Digest,
-}
+)
 
-pub struct Row<V> {
+pub type Row<V>(
     pub definition: Id,
     pub place: usize,
     pub kind: Digest,
     pub value: V,
     pub known: Known,
     pub because: &'static [Key],
-}
+)
 
 /// One optional value per node. Reading consumes exactly the bytes written
 /// by one value. Change the digest whenever the computation or codec changes.

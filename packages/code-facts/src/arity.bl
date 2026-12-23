@@ -1,5 +1,5 @@
 //! How many argument expressions each call has, including zero.
-pub struct Arity;
+pub type Arity()
 
 impl super::Kind for Arity {
     type Value = u32;
