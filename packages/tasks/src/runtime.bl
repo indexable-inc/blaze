@@ -115,7 +115,7 @@ impl Handle {
         CURRENT.with(|slot| slot.borrow().upgrade()).map(Self).ok_or_else(|| io::Error::other("no task runtime on this thread"))
     }
 
-    pub(crate) fn enter<R>(&self, run: impl FnOnce() -> R) -> R {
+    pub fn enter<R>(&self, run: impl FnOnce() -> R) -> R {
         struct Restore(Weak<Queue>);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -164,6 +164,10 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    pub fn enter<R>(&self, run: impl FnOnce() -> R) -> R {
+        self.handle.enter(run)
+    }
+
     pub fn new() -> io::Result<Self> {
         let mut runtime = Self { handle: Handle(Arc::new(Queue::default())), workers: Vec::new() };
         for _ in 0..4 {
