@@ -292,3 +292,18 @@ fn read_fd3() -> Result<Option<Vec<u8>>, String> {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn call_candidates_distinguish_missing_unique_and_ambiguous_scopes() {
+    use crate::grant::{Kind, Param};
+    let alloc = blaze_own::testing::heap().shared();
+    let read = Param::new("source", Kind::Dir { write: false });
+    let write = Param::new("dest", Kind::Dir { write: true });
+    let mut held = [String::from("fs=ro:a"), String::from("fs=rw:b")];
+    assert!(candidates(&write, &held[..1], alloc).as_slice().is_empty());
+    assert_eq!(candidates(&write, &held, alloc).as_slice()[0].as_str(), "b");
+    assert_eq!(candidates(&read, &held, alloc).as_slice().len(), 2);
+    held[1] = String::from("fs=rw:a");
+    assert_eq!(candidates(&read, &held, alloc).as_slice().len(), 1);
+}

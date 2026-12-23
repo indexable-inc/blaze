@@ -1889,6 +1889,56 @@ test "rust.check a test starts its package's programs, and they are as confined 
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "outside", .{}));
 }
 
+test "rust.check run and session call an unmarked function by its parameter types" {
+    confined.supported() catch return error.SkipZigTest;
+    if (builtin.os.tag == .windows or Target.host == null) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='numbers'\nversion='1.0.0'\nedition='2024'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
+        \\#![feature(default_field_values)]
+        \\pub struct Pair { pub x: u32, pub y: u32 = 4 }
+        \\pub struct Scale(u32);
+        \\impl std::str::FromStr for Scale {
+        \\    type Err = ();
+        \\    fn from_str(s: &str) -> Result<Self, ()> {
+        \\        s.strip_suffix('x').ok_or(())?.parse().map(Scale).map_err(|_| ())
+        \\    }
+        \\}
+        \\pub fn total(pair: Pair, scale: Scale) -> Result<u32, u32> {
+        \\    if scale.0 == 0 { return Err(pair.x); }
+        \\    Ok((pair.x + pair.y) * scale.0)
+        \\}
+        \\pub fn callback(f: fn()) { f() }
+    });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const call = @import("../cli/call.zig");
+    const target = try std.mem.concat(a, u8, &.{ dir, ".total" });
+    var err: Io.Writer.Allocating = .init(a);
+    try t.expectEqual(@as(?u8, 2), try call.shell(a, t.io, &.{ try std.mem.concat(a, u8, &.{ dir, ".totla" }), "--x", "1" }, &err.writer));
+    try t.expect(std.mem.find(u8, err.written(), "total") != null);
+    try t.expectEqual(@as(?u8, 1), try call.shell(a, t.io, &.{ target, "--x", "1", "--scale", "0x" }, &err.writer));
+    const Case = struct { input: S, status: u8, contains: S };
+    for ([_]Case{
+        .{ .input = ".total --x 2 --scale 3x", .status = 0, .contains = "Ok(18)" },
+        .{ .input = ".total '{x: 2, y: 7}' 3x", .status = 0, .contains = "Ok(27)" },
+        .{ .input = ".total --x 2", .status = 2, .contains = "scale" },
+        .{ .input = ".total --x bad --scale 3x", .status = 2, .contains = "u32" },
+        .{ .input = ".callback --unknown", .status = 2, .contains = "from code" },
+    }) |case| {
+        const text = try std.mem.concat(a, u8, &.{ "call ", dir, case.input });
+        const result = try @import("../cli/cell.zig").evaluate(a, t.io, .{ .options = .{ .build = .{} }, .text = text });
+        errdefer std.debug.print("{s}{s}", .{ result.diagnostics_text, result.output });
+        try t.expectEqual(case.status, result.status);
+        try t.expect(std.mem.find(u8, if (case.status == 0) result.output else result.diagnostics_text, case.contains) != null);
+    }
+}
+
 test "rust.check run builds a program and confines it" {
     confined.supported() catch return error.SkipZigTest;
     // Its program knows POSIX only. rust/host/windows_acts.zig tries the same there.
