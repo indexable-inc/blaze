@@ -1066,13 +1066,14 @@ const Head = struct {
     fn comparisons(s: anytype, subject: Subject, arms: []const hir.Arm) anyerror![]const []const g.Place {
         var guard = false;
         for (arms) |arm| {
-            if (binds(s, arm.pat)) return &.{};
             if (arm.guard != .none) guard = true;
         }
         if (!guard) return &.{};
+        for (arms) |arm| if (binds(s, arm.pat) and !try unconditional(s, arm.pat, 0)) return &.{};
         const tests = try s.a.alloc([]const g.Place, arms.len);
         for (arms, tests) |arm, *answers| {
             const o = s.h.pat_origins[@backingInt(arm.pat)];
+            if (binds(s, arm.pat)) try subject.bind(s, arm.pat, .{ .tested = true }, 0);
             var flags: @import("std").ArrayList(g.Place) = .empty;
             var ways: Ways = .{};
             while (true) {
@@ -1095,6 +1096,23 @@ const Head = struct {
             answers.* = flags.items;
         }
         return tests;
+    }
+
+    /// A tuple or struct field can be copied before testing its siblings.
+    /// An enum payload or slice element needs its tag or length test first.
+    fn unconditional(s: anytype, p: hir.Pat, depth: usize) anyerror!bool {
+        if (depth >= nesting.limit) return error.GapPatternDepth;
+        const i = @backingInt(p);
+        if (s.t.pat_derefs[i].len != 0) return false;
+        switch (s.h.pats[i]) {
+            .bind => |b| if (s.t.pat_mode[i] != .move or !try s.copyable(s.t.local_ty[@backingInt(b.local)], 0)) return false,
+            .tuple_struct, .struct_ => if (!undivided(s, s.t.pat_ty[i])) return false,
+            .tuple, .value, .range, .wild, .rest => {},
+            .path, .ref, .slice, .or_, .guard, .deref, .box, .never, .err => return false,
+        }
+        var j: usize = 0;
+        while (part(s, p, j)) |child| : (j += 1) if (!try unconditional(s, child, depth + 1)) return false;
+        return true;
     }
 
     fn needsOwner(s: anytype, p: hir.Pat, whole: bool, depth: usize) anyerror!bool {

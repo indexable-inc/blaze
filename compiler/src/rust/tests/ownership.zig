@@ -668,6 +668,7 @@ test "rust.ownership a head releases its guards before the arm in 2027" {
     const start = imports ++ "fn f()->i32 { let mut n=0; ";
     const end = " n }" ++ entry;
     var rows: programs.Rows = .{};
+    rows.check(programs.expectAcross(library, start ++ "match move D(&raw mut n,1) {D(_,x) if n==x=>{n=digit(n,2);},_=>{}}" ++ end, .{ .rust2024, .blaze2027 }, 12));
     // The guard records 1 and the arm records 2. In the nested case the inner guard records 2.
     inline for (.{
         .{ "match D(&raw mut n,1).1 {1=>{n=digit(n,2);},_=>{}}", 21, 21, 12 },
