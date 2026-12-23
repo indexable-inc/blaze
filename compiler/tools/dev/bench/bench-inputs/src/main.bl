@@ -4,8 +4,10 @@ type Failure = Box<dyn std::error::Error>;
 
 mod ansi;
 mod arrow;
+mod cbor;
 mod color;
 mod corpus;
+mod image;
 mod keys;
 mod lz4;
 mod ordered;
@@ -38,7 +40,9 @@ fn main() -> Result<(), Failure> {
         "measurements.txt" => suites::measurements(scale),
         "ansi" => ansi::make(scale),
         "arrow" => arrow::make(scale),
+        "cbor" => cbor::make(scale),
         "color" => color::make(scale),
+        "image" => image::make(scale),
         "keys" => keys::make(scale),
         "lz4" => lz4::make(scale),
         "ordered-get" => ordered::get(scale),
