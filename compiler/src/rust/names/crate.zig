@@ -139,6 +139,9 @@ pub const Spot = struct {
     }
 };
 
+/// A test by the path that a filter knows. `how` is all that its attributes ask of the harness, but for places.
+pub const Case = struct { path: []const u8, how: []const u8, ignored: bool };
+
 pub const Crate = struct {
     pub const unsaved = .{ "scratch", "work", "files", "reader", "raw", "splice" };
     /// Other crates point to it.
@@ -183,6 +186,8 @@ pub const Crate = struct {
     harness: Def = .none,
     /// What it runs, by path.
     tests: []const Def = &.{},
+    /// Beside `tests`.
+    cases: []const Case = &.{},
     outputs: Map(Place, Place) = .empty,
     /// The keys of `outputs`. Nearly every node is asked about, and hardly any has one.
     called: defs.Inactive = .empty,
@@ -1065,7 +1070,7 @@ pub fn build(a: A, o: Options) !Crate {
                 try c.table.define(root, .types, provider, lib.table.root, .{ .restricted = root });
             {
                 const parent = lib.column(prelude_def, .parent);
-                const edition = try c.intern(try std.mem.concat(a, u8, &.{ "rust_", if (o.edition == .blaze2027) "2024" else o.edition.name() }));
+                const edition = try c.intern(o.edition.prelude());
                 if (lib.lookup(parent, .types, edition)) |r| {
                     if (r != .def) return error.InvalidPrelude;
                     c.table.prelude = r.def;

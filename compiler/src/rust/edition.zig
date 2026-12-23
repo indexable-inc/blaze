@@ -12,6 +12,16 @@ pub const Edition = enum(u8) {
     /// `blaze-2027`: a parameter says whether it looks, changes or keeps.
     blaze2027,
 
+    /// The module of the library's `prelude` that every module of a crate starts with.
+    pub fn prelude(self: Edition) []const u8 {
+        return switch (self) {
+            .rust2015 => "rust_2015",
+            .rust2018 => "rust_2018",
+            .rust2021 => "rust_2021",
+            .rust2024, .blaze, .blaze2027 => "rust_2024",
+        };
+    }
+
     pub fn isBlaze(self: Edition) bool {
         return switch (self) {
             .blaze, .blaze2027 => true,

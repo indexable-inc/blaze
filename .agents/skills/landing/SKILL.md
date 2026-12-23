@@ -1,45 +1,32 @@
 ---
 name: landing
-description: Load when triaging issues, reviewing contributions, preparing a pull request or publishing a release.
+description: Issue triage, contribution review, pull requests or releases.
 ---
 
 # Triage
 
-Compare the reported command and platform on current main and the latest release.
-Search open and closed reports by crate and diagnostic. Link exact duplicates to the
-original. Keep distinct reproductions open. Agree with a maintainer before closing
-or merging external contributions.
+Reproduce the command on the reported platform on main and latest release. Search open and closed reports by crate and diagnostic. Link exact duplicates, keep distinct reproductions open. Get maintainer agreement before closing or merging external contributions.
 
-| Priority | Impact |
-| --- | --- |
-| P0 | Wrong results, data corruption, sandbox escape or broken installation on a primary target |
-| P1 | Compile failure, crash, hang or regression blocking a real project |
-| P2 | Slowdown, misleading diagnostic or failure with a practical workaround |
-| P3 | Polish, minor documentation gap or optional feature |
+- P0 wrong results, corruption, sandbox escape or broken primary-target install
+- P1 compile failure, crash, hang or regression blocking a real project
+- P2 slowdown, misleading diagnostic or practical workaround
+- P3 polish, minor docs gap or optional feature
 
-Lead with the finding and priority. Say that an assistant model helped with triage.
-For a fix, link the pull request and commit and say which released tag contains it, if any.
-For an open bug, give the failing step and separate source inspection from results you reproduced.
+Lead with finding and priority. Disclose assistant triage. Link fix PR, commit and released tag if any. For open bugs distinguish source inspection from reproduced failures and name the failing step.
 
 ## Verify the tree
 
-Stage only the agreed files and inspect the staged diff before committing.
-Credit each contributor's diagnosis, suggestion or patch in the message.
-Keep each `Co-authored-by: Name <id+login@users.noreply.github.com>` trailer through the squash.
+Stage only agreed files. Review staged diff. Credit diagnoses, suggestions and patches. Preserve every `Co-authored-by: Name <id+login@users.noreply.github.com>` through squash.
 
-Then `dev land "Title" body.md` rebases, runs the compiler gate, pushes and merges
-([contributing](../../../docs/contributing.md#landing-a-change)).
+For `crates/` changes run affected tests and [gate runner](../../../scripts/src/bin/gate.rs). Build older Rust compiler and launcher together from clean commit. Use absolute binary path and empty work directory outside checkout.
 
-- For changes under `crates/`, run the affected tests and the [gate runner](../../../scripts/src/bin/gate.rs).
-  Build the older Rust compiler and launcher from the clean commit and keep them together.
-  Use an absolute binary path and an empty work directory outside the checkout.
-  ```sh
-  blaze run -q -p scripts --bin smoke -- '{"blaze":"<absolute path to blaze>","work":"<empty directory>"}'
-  ```
-  Include the full `blaze-smoke 2` output in the pull request.
-  Require the matching tree, no `+dirty` marker and `verdict ok`.
+```sh
+blaze run -q -p scripts --bin smoke -- '{"blaze":"<absolute path to blaze>","work":"<empty directory>"}'
+```
+
+Include full `blaze-smoke 2` output in PR. Require matching tree, no `+dirty`, `verdict ok`.
+From clean checkout run `dev land "Title" body.md` per [workflow](../../../AGENTS.md#work) and [contributing](../../../docs/contributing.md#landing-a-change).
 
 ## Publish
 
-Follow [release.md](../../../docs/release.md): `release.yaml` publishes a version, installs it on clean machines and makes it the latest.
-Never upload by hand, and never call a version working before `install.yml` passed for it.
+Follow [release instructions](../../../docs/release.md). `release.yaml` publishes, installs on clean machines and promotes to latest. Never upload manually. Require passing `install.yml` for that version before reporting success.

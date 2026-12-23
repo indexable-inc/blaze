@@ -63,6 +63,23 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     return serve(init, try handOver(init, argv) orelse argv, stdout, stderr);
 }
 
+/// One line a command, so that two branches can each add one.
+const help =
+    "blaze check [--fresh] [DIR | FILE.rs]\n" ++
+    "blaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\n" ++
+    "blaze run [DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] [-- ARGS]\n" ++
+    eval_cmd.usage ++ "\n" ++
+    sig_cmd.usage ++ "\n" ++
+    "blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]\n" ++
+    "blaze mono FILE -o OUT\n" ++
+    "blaze know [PATH | WORDS]\n" ++
+    "blaze gpu run|emit ...\n" ++
+    "blaze deploy --code FILE ...\n" ++
+    "blaze self update [--check]\n" ++
+    "blaze env | store ...\n" ++
+    "blaze --version\n" ++
+    "blaze --old | --new COMMAND   with the older compiler of a release, or with this one. The older one serves clean, explain and more: blaze --old --help\n";
+
 fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
     const cmd = argv[0];
     if (@import("builtin").os.tag == .windows and eq(cmd, @import("cli/worker/windows.zig").marker)) return @import("cli/worker/windows.zig").entry(init.io);
@@ -90,7 +107,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
     }
     if (eq(cmd, "test")) {
         const end = beforeArguments(args);
-        const o = commands.BuildOptions.parse(args[0..end]) orelse return diagnose("usage: blaze test [DIR | FILE.rs] [--bin NAME] [-- ARGS]", .{});
+        const o = try commands.TestOptions.parse(a, args[0..end]) orelse return diagnose("usage: blaze test [--rerun] [--why] [DIR | FILE.rs] [--bin NAME] [-- ARGS]", .{});
         return commands.runTests(io, o, args[@min(end + 1, args.len)..], stderr);
     }
     if (eq(cmd, "mono")) return @import("ladder/code.zig").native(a, io, args, stdout, @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "HOME") orelse return error.MissingHome);
@@ -109,7 +126,7 @@ fn serve(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, st
         return 0;
     }
     if (eq(cmd, "--help") or eq(cmd, "-h") or eq(cmd, "help")) {
-        try stdout.writeAll("blaze check [--fresh] [DIR | FILE.rs]\nblaze build [DIR | FILE.rs] [--bin NAME] [--target TRIPLE] [-o PATH]\nblaze run [DIR | FILE.rs | github:OWNER/REPO[@REF]] [--bin NAME] [--grant net | fs=ro:PATH | fs=rw:PATH] [-- ARGS]\n" ++ eval_cmd.usage ++ "\n" ++ sig_cmd.usage ++ "\nblaze test [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze mono FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze self update [--check]\nblaze env | store ...\nblaze --version\nblaze --old | --new COMMAND   with the older compiler of a release, or with this one. The older one serves clean, explain and more: blaze --old --help\n");
+        try stdout.writeAll(help);
         return 0;
     }
     return diagnose("unknown command '{s}', see blaze --help", .{cmd});

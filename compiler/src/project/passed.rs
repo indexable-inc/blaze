@@ -1,0 +1,42 @@
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+fn add(a: i32, b: i32) -> i32 { a + b }
+fn word() -> &'static str { "word" }
+static TABLE: [u8; 4] = [1, 2, 3, 4];
+static NAMES: [&str; 2] = ["ab", "cd"];
+static OPS: [fn(i32, i32) -> i32; 1] = [add];
+trait Shape { fn area(&self) -> i32; }
+struct Sq(i32);
+impl Shape for Sq { fn area(&self) -> i32 { self.0 * self.0 } }
+fn all(x: &[Box<dyn Shape>]) -> i32 { x.iter().map(|s| s.area()).sum() }
+fn largest<T: Ord + Copy>(x: &[T]) -> T { *x.iter().max().unwrap() }
+fn boom(x: i32) { if x > 2 { panic!("too big: {x}") } }
+static COUNT: AtomicU32 = AtomicU32::new(0);
+static SEEN: AtomicU32 = AtomicU32::new(0);
+fn step() -> u32 { 1 }
+static ONCE: OnceLock<i32> = OnceLock::new();
+thread_local! { static MINE: std::cell::Cell<i32> = const { std::cell::Cell::new(5) }; }
+pub const K: i32 = 7;
+#[track_caller] fn at() -> u32 { std::panic::Location::caller().line() }
+#[test] fn t_add() { assert_eq!(add(1, 2), 3); }
+#[test] fn t_word() { assert_eq!(word(), "word"); }
+#[test] fn t_table() { assert_eq!(TABLE.iter().map(|x| *x as i32).sum::<i32>(), 10); }
+#[test] fn t_names() { assert_eq!(NAMES.concat(), "abcd"); }
+#[test] fn t_dyn() { assert_eq!(all(&[Box::new(Sq(2)), Box::new(Sq(3))]), 13); }
+#[test] fn t_generic() { assert_eq!(largest(&[3, 9, 2]), 9); }
+#[test] fn t_const() { assert_eq!(K, 7); }
+#[test] fn t_fnptr() { assert_eq!(OPS[0](2, 2), 4); }
+#[test] fn t_format() { println!("said"); assert_eq!(format!("{:?} {:.1}", vec![Some(1)], 1.5f64), "[Some(1)] 1.5"); }
+#[test] fn t_tls() { MINE.with(|m| { m.set(m.get() + 1); assert_eq!(m.get(), 6) }); }
+#[test] fn t_caller() { assert_eq!(at(), line!()); }
+#[test] #[should_panic(expected = "too big")] fn t_panics() { boom(3); }
+#[test] fn t_result() -> Result<(), String> { "12".parse::<i32>().map(|_| ()).map_err(|e| e.to_string()) }
+#[test] #[ignore] fn ignored() {}
+#[test] fn t_map() { let m: std::collections::HashMap<i32, i32> = [(1, 2)].into(); assert_eq!(m[&1], 2); }
+#[test] fn x_clock() { assert!(std::time::Instant::now().elapsed().as_secs() < 100); }
+#[test] fn x_file() { assert!(std::fs::read("Cargo.toml").is_ok()); }
+#[test] fn g_one() { SEEN.fetch_add(step(), Ordering::SeqCst); }
+#[test] fn g_two() { assert!(SEEN.load(Ordering::SeqCst) < 100); }
+#[test] fn t_count() { COUNT.fetch_add(1, Ordering::SeqCst); assert!(COUNT.load(Ordering::SeqCst) > 0); }
+#[test] fn t_once() { assert_eq!(*ONCE.get_or_init(|| 4), 4); }
+#[test] fn x_thread() { assert_eq!(std::thread::spawn(|| 3).join().unwrap(), 3); }
