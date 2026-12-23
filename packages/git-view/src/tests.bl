@@ -54,13 +54,14 @@ fn replay_into_an_empty_store() {
 fn reserve_names_before_moves() {
     let grant = own::testing::heap().alloc();
     with alloc = grant {
-        let a = super::Item { path: b"a", name: None, mode: 0o100644, bytes: b"aaaa", place: 0 };
-        let b = super::Item { path: b"b", bytes: b"bbbb", ..a };
+        let a = super::Item { path: b"a", name: None, mode: 0o100644, bytes: b"aaaa",
+            body: b"aaaa", kind: None, place: 0 };
+        let b = super::Item { path: b"b", bytes: b"bbbb", body: b"bbbb", ..a };
         let old = [a, b];
         let new = [
             super::Item { path: b"c", ..a },
-            super::Item { bytes: b"cccc", ..a },
-            super::Item { path: b"d", bytes: b"bbbx", ..b },
+            super::Item { bytes: b"cccc", body: b"cccc", ..a },
+            super::Item { path: b"d", bytes: b"bbbx", body: b"bbbx", ..b },
         ];
         let edits = super::compare(&old, &new).unwrap();
         assert_eq!(edits[0].previous, None);

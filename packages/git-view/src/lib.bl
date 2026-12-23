@@ -9,6 +9,7 @@ pub type Files<'a> = git::guarded::Scratch<'a, File<'a>>;
 
 #[derive(Debug)]
 pub enum Error {
+    Definitions(defmerge::Error),
     Diff(diff::DiffError),
     Git(git::GitError),
     Object(Oid),
@@ -180,6 +181,8 @@ pub struct Item<'a> {
     pub name: Option<&'a [u8]>,
     pub place: u64,
     pub bytes: &'a [u8],
+    pub body: &'a [u8],
+    pub kind: Option<syntax::SyntaxKind>,
     pub mode: u32,
 }
 
@@ -205,7 +208,7 @@ fn selected<'a, 'b>(files: &'b [File<'_>], other: &[File<'_>]) -> Result<Items<'
             Content::Gitlink(id) => &id.0,
             Content::Bytes(data) => data.as_slice(),
         };
-        let whole = Item { path, name: None, place: 0, bytes, mode: file.mode };
+        let whole = Item { path, name: None, place: 0, bytes, body: bytes, kind: None, mode: file.mode };
         let before = out.len();
         if matches!(file.mode, 0o100644 | 0o100755)
             && (path.ends_with(b".bl") || path.ends_with(b".rs")) {
@@ -215,21 +218,27 @@ fn selected<'a, 'b>(files: &'b [File<'_>], other: &[File<'_>]) -> Result<Items<'
                 } else {
                     syntax::Extensions::NONE
                 };
-                let parsed = syntax::SourceFile::parse_shared_with(text, syntax::Edition::CURRENT, extensions);
-                if !parsed.has_parser_errors() {
-                    for node in parsed.syntax_node().children() {
-                        let range: core::ops::Range<usize> = node.text_range().into();
-                        let body = bytes.get(range.clone()).ok_or(Error::Path)?;
-                        let name = match node.children().find(|n| n.kind() == syntax::SyntaxKind::NAME) {
-                            Some(label) => {
-                                let span: core::ops::Range<usize> = label.text_range().into();
-                                bytes.get(span).ok_or(Error::Path)?
-                            }
-                            None => b"".as_slice(),
-                        };
-                        let place = u64::try_from(range.start).map_err(|_| Error::Scratch)?;
-                        out.try_push(Item { name: Some(name), place, bytes: body, ..whole })
-                            .map_err(|_| Error::Scratch)?;
+                match defmerge::read(text, extensions) {
+                    Err(defmerge::Error::Parse) => {}
+                    Err(why) => return Err(Error::Definitions(why)),
+                    Ok(parsed) => {
+                        let scope = parsed.definitions().map_err(Error::Definitions)?;
+                        let mut at = 0usize;
+                        for (i, def) in scope.items.iter().enumerate() {
+                            let end = if i + 1 == scope.items.len() {
+                                bytes.len()
+                            } else {
+                                at.checked_add(def.gap.len()).and_then(|n| n.checked_add(def.text.len()))
+                                    .ok_or(Error::Path)?
+                            };
+                            let spelling = bytes.get(at..end).ok_or(Error::Path)?;
+                            let place = u64::try_from(i).map_err(|_| Error::Scratch)?;
+                            out.try_push(Item {
+                                name: Some(def.name.as_bytes()), place, bytes: spelling,
+                                body: def.text.as_bytes(), kind: Some(def.kind), ..whole
+                            }).map_err(|_| Error::Scratch)?;
+                            at = end;
+                        }
                     }
                 }
             }
@@ -258,7 +267,17 @@ pub struct Change {
 }
 
 fn same_kind(a: Item<'_>, b: Item<'_>) -> bool {
-    a.name.is_some() == b.name.is_some() && a.mode >> 12 == b.mode >> 12
+    a.kind == b.kind && a.mode >> 12 == b.mode >> 12
+}
+
+// Only erase the actual declaration token, never a matching word in docs.
+fn shape<'a>(item: Item<'a>) -> Option<(&'a [u8], &'a [u8])> {
+    let name = item.name?;
+    if name.is_empty() || name.len() == item.body.len() {
+        return None;
+    }
+    let at = name.as_ptr().addr().checked_sub(item.body.as_ptr().addr())?;
+    Some((item.body.get(..at)?, item.body.get(at.checked_add(name.len())..)?))
 }
 
 /// Reserve names across the whole batch before a move may take a match.
@@ -294,7 +313,8 @@ pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
                         1.0
                     }
                     Evidence::Content => {
-                        if before.bytes != after.bytes {
+                        if before.body != after.body && !matches!((shape(before), shape(after)),
+                            (Some(a), Some(b)) if a == b) {
                             continue;
                         }
                         1.0
@@ -303,7 +323,7 @@ pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
                         if !matches!(after.mode, 0o100644 | 0o100755) {
                             continue;
                         }
-                        diff::similarity(before.bytes, after.bytes, diff::DEFAULT_BUDGET, alloc)
+                        diff::similarity(before.body, after.body, diff::DEFAULT_BUDGET, alloc)
                             .map_err(Error::Diff)?
                     }
                 };
