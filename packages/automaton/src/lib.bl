@@ -1,3 +1,5 @@
+//! Build multi-pattern machines at compile time. Use regex for runtime expressions.
+//!
 //! Zero-alloc, `#![no_std]`, `#![forbid(unsafe_code)]`, sans-IO `const fn` Multi-Pattern
 //! Automaton Compiler (`blaze_automaton`).
 //!

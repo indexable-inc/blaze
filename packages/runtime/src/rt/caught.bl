@@ -1,4 +1,4 @@
-//! A test's panic as a value: `blaze_runtime::test::catch`, `expect_panic` and [`Caught`] (packages/test_kit/src/lib.bl
+//! A test's panic as a value: `blaze_runtime::test::catch`, `expect_panic` and [`Caught`] (packages/test-collections/src/lib.bl
 //! has the surface's doc and its table). Here because it names Rust std's unwinding and panic
 //! hook, which only this module (`rt`) may (S4's ban list).
 //!

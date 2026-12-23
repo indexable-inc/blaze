@@ -14,7 +14,7 @@ use blaze_sim::{Broke, Config, Tape};
 use super::{control_case, path, root, world};
 use blaze_int::Int;
 use crate::{
-    Cx, Plant,
+    Cx, fs::Plant,
     fs::{Content, Dir, FsKind, ReadWrite, Unsynced},
     io::Io,
     net::{Addr, Conn, HostPort, Listener, NetKind},
@@ -130,7 +130,7 @@ fn served(plan: &NetPlan, io: &Io, cx: &Cx, listener: &mut Listener, peer: blaze
     }
 }
 
-fn net_run(plan: &NetPlan, plant: Plant) -> Result<(), Broke> {
+fn net_run(plan: &NetPlan, plant: crate::net::Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
     let at = Addr::Tcp(HostPort::parse(AT).expect("a test's address"));
@@ -167,12 +167,12 @@ fn net_run(plan: &NetPlan, plant: Plant) -> Result<(), Broke> {
 /// that does not fit is a typed `Over` and moves nothing.
 #[test]
 fn a_net_never_passes_its_byte_limit() {
-    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(net_plan(tape), Plant::None, net_run));
+    blaze_sim::check(Config::cases(150), |tape| blaze_sim::case(net_plan(tape), crate::net::Plant::None, net_run));
 }
 
 #[test]
 fn the_oracle_catches_a_limit_checked_after_the_send() {
-    control_case(Plant::BudgetCheckedAfter, net_plan, net_run);
+    control_case(crate::net::Plant::BudgetCheckedAfter, net_plan, net_run);
 }
 
 const FILES: [&str; 3] = ["a", "b", "sub/c"];

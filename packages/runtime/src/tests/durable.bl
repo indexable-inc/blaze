@@ -1,5 +1,5 @@
 //! The file-durability invariant (packages/runtime/std.md, "Files: whether bytes reached
-//! the disk is in the type"), on the simulated disk and its ledger ([`crate::disk`]), through
+//! the disk is in the type"), on the simulated disk and its ledger ([`blaze_disk_ledger`]), through
 //! publishes of bytes, clones, copies and patches, removes and crashes, with completions that
 //! come late:
 //!
@@ -28,9 +28,9 @@ use std::num::NonZero;
 use blaze_sim::{Broke, Config, Context, Tape};
 
 use super::{control_case, path, root};
+use blaze_disk_ledger::DiskCounts;
 use crate::{
-    Cx, Plant,
-    disk::DiskCounts,
+    Cx, fs::Plant,
     fs::{Content, Dir, Durable, Flushed, FsKind, How, Patch, Placed, ReadWrite},
     io::Io,
 };

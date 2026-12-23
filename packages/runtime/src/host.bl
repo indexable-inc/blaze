@@ -13,21 +13,13 @@ use crate::{
     io::{Io, Missing, Offers},
 };
 
-/// Another program's linker id from its file's first bytes (`rt::image`): the roster's test that
-/// the file at an entry's path is still the binary it names.
-pub use crate::rt::image::build_id_in;
-
-/// This running image's linker id, read in place from its mapped header (`LC_UUID` on macOS,
-/// GNU build-id note on Linux) without starting a runtime runtime.
-pub fn build_id_self() -> Option<BuildId> {
-    crate::rt::image::build_id()
-}
+use blaze_build_id::BuildId;
 
 /// What a native world offers: everything its target's driver has an effect for
 /// ([`Offers::NATIVE`]).
 pub const OFFERS: Offers = Offers::NATIVE;
 
-pub use crate::io::{BuildId, Exit, HostFacts};
+pub use crate::io::{Exit, HostFacts};
 
 /// The running image carries no linker id: it was linked without one. Nothing is put in its
 /// place (rule 3).

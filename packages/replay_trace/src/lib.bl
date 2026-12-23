@@ -1,3 +1,5 @@
+//! Record capability answers for deterministic replay. Use trace for event timing.
+//!
 //! Deterministic `using`-capability recording and time-travel replay (`BZTR01\0\0`).
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` compact wire format:

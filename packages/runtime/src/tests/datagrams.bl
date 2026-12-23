@@ -25,7 +25,7 @@ use blaze_sim::{Broke, Config, Context, Tape};
 use super::{control_case, root, world};
 use blaze_int::Int;
 use crate::{
-    Cx, Plant,
+    Cx, net::Plant,
     io::Io,
     net::{Addr, Datagrams, HostPort, Net, NetKind},
 };

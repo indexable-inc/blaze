@@ -1,5 +1,6 @@
 use blaze_core::Effect;
-use blaze_runtime::{Path, mem::TASK_FRAME, test::disk};
+use blaze_path::Path;
+use blaze_runtime::{mem::TASK_FRAME, test::disk};
 use core::time::Duration;
 
 #[test]

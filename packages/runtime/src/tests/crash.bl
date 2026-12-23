@@ -10,7 +10,7 @@ use blaze_sim::{Broke, Config, Context, Tape};
 
 use super::{control_case, path, root};
 use crate::{
-    Cx, Plant,
+    Cx, fs::Plant,
     fs::{Content, Dir, File, FsKind, ReadWrite, Unsynced},
     io::Io,
 };

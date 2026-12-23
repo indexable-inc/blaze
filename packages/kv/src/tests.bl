@@ -6,12 +6,12 @@ use std::time::Duration;
 
 blaze_sim::trace_failures!();
 
+use blaze_path::Path;
 use blaze_runtime::{
     cx::Cx,
     fs::{Content, Dir, FsError, ReadWrite},
     io::Io,
     mem::TASK_FRAME,
-    path::Path,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

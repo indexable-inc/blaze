@@ -1,9 +1,0 @@
-[package]
-name = "blaze-dispatch"
-description = "Apple main queue and exclusive permits for asynchronous completions"
-publish = false
-license = "Apache-2.0"
-version.workspace = true
-edition.workspace = true
-[lints.rust]
-unsafe_code = "allow"

@@ -7,7 +7,7 @@
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, path, root, world, write_synced};
-use crate::Plant;
+use crate::fs::Plant;
 
 /// The names a call picks from: some written before, some never.
 const NAMES: [&str; 4] = ["f", "g", "deep/h", "never"];

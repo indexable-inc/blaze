@@ -34,8 +34,8 @@ use core::fmt;
 
 use blaze_core::{Done, Effect, IoError, RECV_MOST};
 
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     io::Io,
     mem::Bytes,

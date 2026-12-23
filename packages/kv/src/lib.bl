@@ -1,3 +1,5 @@
+//! Store blobs by key in a directory. Use storage for transactions on block devices.
+//!
 //! A key-value store (packages/runtime/std.md, "The rest of the set", `Kv`): get, put,
 //! delete and list by a typed [`Key`], values as bytes in the caller's allocator. Made from a
 //! [`Dir`] ([`Kv::beneath`]) and never reaching further than it: a lower capability makes the
@@ -81,12 +83,12 @@ use core::fmt;
 use blaze_mem::Frame;
 use blaze_own::{FixedString, Vec};
 
+use blaze_stop::Stopped;
+use blaze_path::Path;
 use blaze_runtime::{
-    Stopped,
     cx::Cx,
     fs::{Content, Dir, Durable, FsError, FsKind, ReadOnly, ReadWrite, Rights, Unsynced},
     mem::Bytes,
-    path::Path,
 };
 
 /// The most bytes in a key.

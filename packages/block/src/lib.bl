@@ -114,7 +114,8 @@ use blaze_core::planted::{Planted, Plants};
 use blaze_mem::Frame;
 
 use blaze_int::{Cast, idx};
-use blaze_runtime::{Stopped, cx::Cx, fs::FsError};
+use blaze_stop::Stopped;
+use blaze_runtime::{cx::Cx, fs::FsError};
 
 pub use blaze_runtime::fs::Durable;
 pub use self::device_io::DeviceBlockIo;

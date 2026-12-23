@@ -30,7 +30,9 @@ use blaze_own::{Alloc, DropWith, LinearGuard, Share as _, Vec as OwnVec, cap::Ve
 
 use super::{Arc, Dir, EntryKind, FsError, FsKind, FsOp, Meta, Rights, Vec, call, scratch_oom, unexpected};
 use blaze_int::idx;
-use crate::{Stopped, cx::Cx, io::Ends, mem::Bytes, path::Path, safety::IntNarrowExt as _};
+use blaze_stop::Stopped;
+use blaze_path::Path;
+use crate::{cx::Cx, io::Ends, mem::Bytes, safety::IntNarrowExt as _};
 
 /// What one path is now, from a batched look ([`Dir::looks`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -376,7 +378,7 @@ impl<P: Rights> Dir<P> {
     /// | stamped, per path | one `fstatat` relative to the root's descriptor, no `open` | one `IORING_OP_STATX`, the column in one submission |
     ///
     /// A fraction of a folder's entries cannot be the rule: how many entries a folder has is
-    /// known only once it is listed, and no record keeps it. Each wait is [`Cx::wait`], the
+    /// known only once it is listed, and no record keeps it. Each wait is [`Io::wait`], the
     /// one wait (the task's deadline and span); a stop forgets every effect not yet waited
     /// for, so nothing of this call lands after it returns.
     pub fn facts_of_by<'f, S: Strategy>(&self, cx: &Cx, paths: &[Path], frame: &'f Frame) -> Result<Facts<'f>, FactsError> {
@@ -511,7 +513,7 @@ impl<P: Rights> Dir<P> {
         let mut failed: Option<FactsError> = None;
         let stamps = match (stamp_tag, stamp_files) {
             (None, None) => None,
-            (Some(tag), _) => match cx.wait(&self.io, tag, Ends::Once) {
+            (Some(tag), _) => match self.io.wait(cx, tag, Ends::Once) {
                 Ok(Done::Stamped(stamps)) if stamps.len() == asked => Some(stamps),
                 Ok(done) => {
                     failed = Some(FactsError::Fs(unexpected(FsOp::Stat, &self.base, done)));
@@ -552,7 +554,7 @@ impl<P: Rights> Dir<P> {
             }
             let rows = &order[idx(group.from)..idx(group.to)];
             let outcome = match group.tag {
-                Some(tag) => cx.wait(&self.io, tag, Ends::Once),
+                Some(tag) => self.io.wait(cx, tag, Ends::Once),
                 None => {
                     facts.listed += 1;
                     self.io.call(cx, |tag| Effect::Entries { dir: dir.share(), tag })

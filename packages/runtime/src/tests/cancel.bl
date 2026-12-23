@@ -10,8 +10,9 @@ use std::time::Duration;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, path, root, world, write_synced};
+use blaze_stop::Stopped;
 use crate::{
-    Plant, Stopped,
+    Plant,
     clock::SleepError,
     mem::TASK_FRAME,
     task::{TaskError, TaskWhy},

@@ -10,11 +10,11 @@ use blaze_core::{Effect, FileName};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{CONTROL_SEEDS, path, root, world, write_synced};
+use blaze_path::Path;
 use crate::{
     Plant,
     fs::{ByCount, Dir, EachPath, EntryKind, FactsError, Look, Meta, ReadWrite, SkipsLast as PlantedMerge, Strategy, Whole},
     io::Io,
-    path::Path,
 };
 
 /// Prints `looks: 5 paths in 1 effect, each the same as its stat`.

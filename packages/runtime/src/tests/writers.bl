@@ -29,7 +29,7 @@ use blaze_sim::{Broke, Config, Tape};
 use super::{control_case, path, root};
 use blaze_int::Int;
 use crate::{
-    Cx, Plant,
+    Cx, fs::Plant,
     fs::{Content, Dir, Durable, FsKind, Put, ReadWrite, Staged},
     io::{Io, Limits, SimWorld},
 };

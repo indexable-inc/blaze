@@ -18,8 +18,9 @@ use blaze_sim::{Broke, Config, Tape};
 
 use super::{CONTROL_SEEDS, control_case, root, world};
 use blaze_flat::is_flat;
+use blaze_stop::Stopped;
 use crate::{
-    Plant, Stopped,
+    Plant,
     sync::{
         Chan, RecvError, SendError,
         chan::{Offer, OwnedChan, Queue, Slip, Take, owned},

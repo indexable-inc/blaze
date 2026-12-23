@@ -28,7 +28,7 @@ use blaze_sim::{Broke, Config, Context, Tape};
 
 use super::{control_case, path, root};
 use crate::{
-    Plant,
+    fs::Plant,
     fs::{Content, Durable, FsKind},
 };
 

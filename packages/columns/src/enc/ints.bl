@@ -19,13 +19,13 @@
 //! A block's scheme is chosen by its exact size: every scheme within the policy's `get` bound
 //! sizes the block in one pass of arithmetic, no bytes written, and the smallest wins, a tie
 //! going to the cheaper `get` ([`Scheme::ALL`]'s order). The dictionary is chosen the same way
-//! against the column of blocks: built (hashing each value once, blaze-kit's [`Dict`]), sized,
+//! against the column of blocks: built (hashing each value once, blaze-column-codec's [`Dict`]), sized,
 //! kept only when strictly smaller. For blocks of 1,024 an exact plan is a handful of passes
 //! over 8 KiB, cheaper than sampling would be; sampling is where a trial is dear (FSST's
 //! table, in [`super::strs`]).
 
 use blaze_int::Int;
-use blaze_kit::Dict;
+use blaze_column_codec::Dict;
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
 use super::bits::{BLOCK, PAD};

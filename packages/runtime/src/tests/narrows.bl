@@ -17,8 +17,9 @@ use super::{control_case, path, root, world};
 use blaze_int::Int;
 use blaze_name::{AppName, Authority, DeviceName, KeyName, ModuleName, ServiceName};
 use blaze_url::{Origin, Url};
+use blaze_process_effects::ProcId;
 use crate::{
-    Cx, Plant,
+    Cx, narrow::Plant,
     audio::{AudioIn, AudioOut, Pcm},
     automation::Automation,
     code::Code,
@@ -32,7 +33,7 @@ use crate::{
     net::local::Local,
     net::{HostPort, NetKind},
     opener::Opener,
-    procs::{ProcId, Procs, SimProc},
+    procs::{Procs, SimProc},
     resolver::Resolver,
     roots::{Anchor, Roots},
     streams::Streams,
@@ -661,7 +662,8 @@ impl Narrows for LocalCase {
     fn whole(io: &Io, cx: &Cx) -> Result<Local, Broke> {
         let fs = crate::fs::Fs::need(io)?;
         let dir = fs.open_dir(cx, &path("run"))?;
-        Ok(Local::beneath(&dir))
+        let net = crate::net::Net::need(io)?;
+        Local::beneath(&net, &dir).ok_or_else(|| Broke::Harness("different worlds".to_owned()))
     }
 
     fn narrow(cap: &Local, step: usize) -> Local {

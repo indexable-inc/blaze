@@ -1,7 +1,0 @@
-[package]
-name = "blaze-foldhash"
-version = "0.2.0"
-edition = "2021"
-license = "Zlib"
-publish = false
-description = "Independent foldhash reference for blaze-hash tests and benchmarks"

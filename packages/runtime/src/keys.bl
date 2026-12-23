@@ -12,8 +12,8 @@ use blaze_int::Int;
 use core::fmt;
 
 use blaze_name::KeyName;
+use blaze_stop::Stopped;
 use crate::{
-    Stopped,
     cx::Cx,
     hosted::{self, Refused},
     io::Io,
@@ -132,7 +132,7 @@ impl Keys {
 
     /// Only the keys of `names` this reaches already: never one more.
     pub fn only(&self, names: &[KeyName]) -> Keys {
-        Keys { io: self.io.clone(), allowed: self.allowed.only(names, self.io.plant()) }
+        Keys { io: self.io.clone(), allowed: self.allowed.only(names, self.io.control()) }
     }
 
     /// `f` on the key `key`, if this reaches it and the keychain has it.

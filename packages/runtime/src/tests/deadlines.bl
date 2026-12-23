@@ -11,8 +11,9 @@ use blaze_core::FileName;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, path, root, write_synced};
+use blaze_stop::Stopped;
 use crate::{
-    Cx, Plant, Stopped,
+    Cx, Plant,
     clock::{Clock, SleepError},
     fs::{Dir, File, ReadWrite},
     io::Io,

@@ -15,9 +15,7 @@
 //!
 //! Each layer has planted bugs the oracle catches: dry lets one changing effect through, ask
 //! performs one unasked, a `No` reaches the host, a `No` is answered as a success, a replay
-//! reaches the host. The plants are the host's own, carried here by stand-in `Plant` variants
-//! the controls set (`SyncSkipped`, `CancelSkipsWait`, `CloseSkipsSync`, `JoinDropsFailure`,
-//! `PublishBeforeRename`).
+//! reaches the host.
 
 use std::{sync::Arc, time::Duration};
 
@@ -27,7 +25,7 @@ use blaze_sim::{Broke, Config, Tape};
 use super::control_case;
 use blaze_wire::{self as wire, Answer, HostTable, code};
 use crate::{
-    Plant, guest,
+    guest,
     hosting::{Hold, Holding, Hosting, Record},
     io::Io,
     layers::{By, Decide, Decision, Fakes, Folder, Question},
@@ -204,7 +202,7 @@ fn run_dry(steps: &Vec<Step>, plant: Plant) -> Result<(), Broke> {
     let io = world(9);
     let hosting = held(io.clone(), holding(Hold::Real, true, None, Fakes::default()));
     let hosting = match plant {
-        Plant::SyncSkipped => hosting.plant_dry_lets_through(),
+        Plant::DryLetsThrough => hosting.plant_dry_lets_through(),
         _ => hosting,
     };
     let answers = made(&hosting, steps);
@@ -231,7 +229,7 @@ fn a_dry_run_changes_nothing_whatever_the_program_does() {
 
 #[test]
 fn the_oracle_catches_a_dry_run_that_lets_one_change_through() {
-    control_case(Plant::SyncSkipped, steps, run_dry);
+    control_case(Plant::DryLetsThrough, steps, run_dry);
 }
 
 /// `ask`'s answers, in turn (the last again once they run out), and every question kept.
@@ -267,9 +265,9 @@ fn asked_run(seed: u64, steps: &[Step], answers: Vec<Decision>, plant: Plant) ->
     let io = world(seed);
     let hosting = held(io.clone(), holding(Hold::Real, false, Some(decide), Fakes::default()));
     let hosting = match plant {
-        Plant::CancelSkipsWait => hosting.plant_ask_skips(),
-        Plant::CloseSkipsSync => hosting.plant_no_reaches_host(),
-        Plant::JoinDropsFailure => hosting.plant_no_says_ok(),
+        Plant::AskSkips => hosting.plant_ask_skips(),
+        Plant::NoReachesHost => hosting.plant_no_reaches_host(),
+        Plant::NoSaysOk => hosting.plant_no_says_ok(),
         _ => hosting,
     };
     let answered = made(&hosting, steps);
@@ -348,17 +346,17 @@ fn ask_pretend_is_dry_yes_is_plain_no_is_refused_and_a_script_is_obeyed() {
 
 #[test]
 fn the_oracle_catches_an_effect_performed_unasked() {
-    control_case(Plant::CancelSkipsWait, asking, run_ask);
+    control_case(Plant::AskSkips, asking, run_ask);
 }
 
 #[test]
 fn the_oracle_catches_a_no_that_reaches_the_host() {
-    control_case(Plant::CloseSkipsSync, asking, run_ask);
+    control_case(Plant::NoReachesHost, asking, run_ask);
 }
 
 #[test]
 fn the_oracle_catches_a_no_answered_as_a_success() {
-    control_case(Plant::JoinDropsFailure, asking, run_ask);
+    control_case(Plant::NoSaysOk, asking, run_ask);
 }
 
 /// The report's first line says how many later reads may differ, when a read follows a
@@ -406,7 +404,7 @@ fn run_replay(plan: &(Vec<Step>, bool), plant: Plant) -> Result<(), Broke> {
     let elsewhere = world(6);
     let replayed = held(elsewhere.clone(), Holding::of(Hold::Replay(record)));
     let replayed = match plant {
-        Plant::PublishBeforeRename => replayed.plant_replay_reaches_host(),
+        Plant::ReplayReachesHost => replayed.plant_replay_reaches_host(),
         _ => replayed,
     };
     let again = made(&replayed, steps);
@@ -431,7 +429,7 @@ fn a_faked_run_records_and_replays_with_no_host_effect() {
 
 #[test]
 fn the_oracle_catches_a_replay_that_reaches_the_host() {
-    control_case(Plant::PublishBeforeRename, replaying, run_replay);
+    control_case(Plant::ReplayReachesHost, replaying, run_replay);
 }
 
 /// The fake folder answers as a file tree does, and keeps what was done to it.
@@ -456,4 +454,15 @@ fn the_fake_folder_keeps_what_the_program_did() {
     assert_eq!(folder.file(&name("d/e")), Some(&b"new"[..]));
     assert_eq!(folder.file(&name("a")), None);
     assert_eq!(probe(&io), real_world(4, &[]), "the world is untouched");
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+enum Plant {
+    #[default]
+    None,
+    DryLetsThrough,
+    AskSkips,
+    NoReachesHost,
+    NoSaysOk,
+    ReplayReachesHost,
 }

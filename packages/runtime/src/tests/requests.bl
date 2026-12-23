@@ -15,8 +15,9 @@ use blaze_sim::{Broke, Config, Context, Tape};
 use super::{control_case, root, world};
 use blaze_int::Int;
 use blaze_url::Url;
+use blaze_stop::Stopped;
 use crate::{
-    Cx, Plant, Stopped,
+    Cx, requests::Plant,
     mem::Bytes,
     net::{Addr, Conn, HostPort, Listener},
     requests::{Exchange, Finished, Http, HttpError, HttpKind, Method, Request, Response, Wire},
