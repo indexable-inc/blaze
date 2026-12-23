@@ -1109,7 +1109,7 @@ pub fn Context(comptime Q: type) type {
             // Try::from_output takes Self::Output. Normalize it without inferring a return type.
             const sig = try calls.signature(c, from, args);
             const terms = c.ts.items(c.ts.field(sig, .sig, .tys));
-            if (terms.len != 2 or terms[1].term() != output or try calls.normalized(c, terms[0].term()) != .unit) return false;
+            if (terms.len != 2 or terms[1].term() != output or try calls.normalized(c, terms[0].term()) != ty.Term.unit) return false;
             try calls.demands(c, e, tr, args, true);
             try calls.demands(c, e, from, args, true);
             c.resolution[i] = .{ .item = .{ .def = from, .args = args } };
