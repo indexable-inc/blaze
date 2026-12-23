@@ -1,6 +1,6 @@
 //! Session policy over fixes already tried by the project checker.
 const std = @import("std");
-const ev = @import("events.zig");
+const ev = @import("../project/events.zig");
 const check = @import("../rust/check.zig");
 const A = std.mem.Allocator;
 const S = []const u8;

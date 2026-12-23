@@ -2,7 +2,7 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const engine = @import("cell.zig");
-const e = @import("events.zig");
+const e = @import("../project/events.zig");
 const S = []const u8;
 
 // The public command replies omit internal source spans kept for edits.

@@ -6,7 +6,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 const engine = @import("cell.zig");
-const events = @import("events.zig");
+const events = @import("../project/events.zig");
 const common = @import("../fast/command.zig");
 const heap = std.heap.page_allocator;
 

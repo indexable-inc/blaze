@@ -1,7 +1,7 @@
 //! Decode the private report trailer written by std in live_effects.rs.
 //! No byte of stdout or stderr is ever passed here.
 const std = @import("std");
-const events = @import("events.zig");
+const events = @import("../project/events.zig");
 const S = []const u8;
 
 fn size(bytes: S) !usize {

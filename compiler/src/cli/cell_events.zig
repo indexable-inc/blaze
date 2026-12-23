@@ -1,6 +1,6 @@
 //! A request arena owns the events until all readers have consumed them.
 const std = @import("std");
-const e = @import("events.zig");
+const e = @import("../project/events.zig");
 const live = @import("../project/live_session.zig");
 const check = @import("../rust/check.zig");
 const behavior = @import("behavior.zig");

@@ -11,7 +11,7 @@ const wire = @import("../project/live_wire.zig");
 const hash = @import("../store/file_hash.zig");
 const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 
-const events = @import("events.zig");
+const events = @import("../project/events.zig");
 // Use the same event lines across the persistent daemon boundary. In
 // particular, stdout may not be UTF-8, even when the next chunk completes it.
 const Answer = struct {

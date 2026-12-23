@@ -9,7 +9,7 @@ const Io = std.Io;
 const S = []const u8;
 
 pub const Pipe = @import("pipe.zig").Pipe;
-const ev = @import("events.zig");
+const ev = @import("../project/events.zig");
 const Batch = @import("cell_events.zig").Batch;
 const behavior = @import("behavior.zig");
 const Rows = @import("../project/rows.zig").Rows;

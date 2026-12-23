@@ -1,7 +1,7 @@
 //! One owner of the live runtime and the behavior record for a JSON stream.
 const std = @import("std");
 const engine = @import("cell.zig");
-const ev = @import("events.zig");
+const ev = @import("../project/events.zig");
 const Batch = @import("cell_events.zig").Batch;
 const Io = std.Io;
 const A = std.mem.Allocator;
