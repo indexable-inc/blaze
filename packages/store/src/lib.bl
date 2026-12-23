@@ -1,0 +1,149 @@
+//! A private folder under a supplied directory. Hold the exclusive lock from
+//! the first put through the root change, or while reading a snapshot. Each
+//! publication is durable on return. A failed operation can leave garbage.
+//! Object bytes start with 0 for a value or 1 for a directory. The tag is
+//! part of the digest. Directory records are UTF-8 leaf, NUL, child digest.
+//! The same file at any depth or name therefore has one physical copy.
+#![forbid(unsafe_code)]
+
+pub type Digest = [u8; 32];
+type Dir = runtime::fs::Dir<runtime::fs::ReadWrite>;
+type Bytes<'a> = runtime::mem::Bytes<'a>;
+
+#[derive(Debug)]
+pub enum Error {
+    Fs(runtime::fs::FsError),
+    Name,
+    Order,
+    Corrupt,
+    Scratch,
+}
+
+pub struct Entry<'a> {
+    pub name: &'a str,
+    pub child: Digest,
+}
+
+pub enum Value<'a> {
+    File(&'a [u8]),
+    Tree(Tree<'a>),
+}
+
+pub struct Tree<'a> {
+    rest: &'a [u8],
+    last: Option<&'a str>,
+}
+
+fn check_name(last: Option<&str>, name: &str) -> Result<(), Error> {
+    runtime::fs::Leaf::new(name).map_err(|_| Error::Name)?;
+    if last.is_some_and(|prev| prev >= name) {
+        return Err(Error::Order);
+    }
+    Ok(())
+}
+
+impl<'a> Tree<'a> {
+    pub fn next_entry(&mut self) -> Result<Option<Entry<'a>>, Error> {
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        let n = self.rest.iter().position(|b| *b == 0).ok_or(Error::Corrupt)?;
+        let name = core::str::from_utf8(&self.rest[..n]).map_err(|_| Error::Corrupt)?;
+        check_name(self.last, name)?;
+        let (child, rest) = self.rest[n + 1..].split_first_chunk::<32>().ok_or(Error::Corrupt)?;
+        self.last = Some(name);
+        self.rest = rest;
+        Ok(Some(Entry { name, child: *child }))
+    }
+}
+
+fn path(name: &str) -> Result<path::Path, Error> {
+    path::Path::new(name).map_err(|_| Error::Name)
+}
+
+fn object(id: &Digest) -> Result<path::Path, Error> {
+    let mut name = [0; 64];
+    Ok(path("objects")?.join(&path(hex::encode_array_str(id, &mut name))?))
+}
+
+fn root_path(name: &str) -> Result<path::Path, Error> {
+    // Reserve dot names for the runtime's unpublished temporary files.
+    if name.starts_with('.') {
+        return Err(Error::Name);
+    }
+    let leaf = runtime::fs::Leaf::new(name).map_err(|_| Error::Name)?;
+    Ok(path("roots")?.join(leaf.as_path()))
+}
+
+pub struct Store<'a> {
+    dir: Dir,
+    cx: &'a runtime::Cx,
+}
+
+pub fn with_store<T>(
+    cx: &runtime::Cx,
+    parent: &Dir,
+    folder: &path::Path,
+    action: impl FnOnce(&Store<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let dir = parent.subdir(folder);
+    let lock = dir.lock_exclusive(cx, &path("lock")?).map_err(Error::Fs)?;
+    let result = action(&Store { dir, cx });
+    lock.unlock(cx).map_err(Error::Fs)?;
+    result
+}
+
+impl Store<'_> {
+    fn publish(&self, bytes: &[u8]) -> Result<Digest, Error> {
+        let id = blake3::hash(bytes);
+        let file = object(&id)?;
+        let content = runtime::fs::Content::bytes(bytes);
+        match self.dir.publish_new_synced(self.cx, &file, content).map_err(Error::Fs)? {
+            runtime::fs::Put::Made => {}
+            runtime::fs::Put::Held => {
+                // The filesystem checked the length only.
+                self.get(&id, &mut self.cx.bytes())?;
+            }
+        }
+        Ok(id)
+    }
+
+    pub fn put(&self, data: &[u8]) -> Result<Digest, Error> {
+        let mut bytes = self.cx.bytes();
+        bytes.try_extend(&[0]).map_err(|_| Error::Scratch)?;
+        bytes.try_extend(data).map_err(|_| Error::Scratch)?;
+        self.publish(bytes.as_slice())
+    }
+
+    /// Supply one directory level in strictly increasing name order.
+    pub fn tree(&self, entries: &[Entry<'_>]) -> Result<Digest, Error> {
+        let mut bytes = self.cx.bytes();
+        bytes.try_extend(&[1]).map_err(|_| Error::Scratch)?;
+        let mut last = None;
+        for entry in entries {
+            check_name(last, entry.name)?;
+            last = Some(entry.name);
+            if self.dir.stat(self.cx, &object(&entry.child)?).map_err(Error::Fs)?.is_none() {
+                return Err(Error::Corrupt);
+            }
+            bytes.try_extend(entry.name.as_bytes()).map_err(|_| Error::Scratch)?;
+            bytes.try_extend(&[0]).map_err(|_| Error::Scratch)?;
+            bytes.try_extend(&entry.child).map_err(|_| Error::Scratch)?;
+        }
+        self.publish(bytes.as_slice())
+    }
+
+    pub fn get<'a>(&self, id: &Digest, into: &'a mut Bytes<'_>) -> Result<Value<'a>, Error> {
+        into.clear();
+        self.dir.read_all(self.cx, &object(id)?, into).map_err(Error::Fs)?;
+        let bytes = into.as_slice();
+        if blake3::hash(bytes) != *id {
+            return Err(Error::Corrupt);
+        }
+        match bytes.split_first() {
+            Some((0, data)) => Ok(Value::File(data)),
+            Some((1, rest)) => Ok(Value::Tree(Tree { rest, last: None })),
+            Some((2..=255, _)) | None => Err(Error::Corrupt),
+        }
+    }
+}
