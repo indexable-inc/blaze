@@ -715,6 +715,8 @@ test "rust.ext_comptime description diagnostics identify the field or the produc
         try std.testing.expectEqual(1, run.status);
         try std.testing.expectEqual(1, std.mem.count(u8, run.report, case[1]));
     }
+}
+
 test "rust.reuse adding a foreign panic declaration checks the handler again" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
