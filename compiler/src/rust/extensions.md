@@ -46,6 +46,9 @@ applicable stages work and link the exact Zig test name to its file.
 | Contextual teardown | `#[blaze::drop_with]` | names, flow, code | [rust.ext_effects drop_with ends each value once, in reverse order](tests/linear.zig) |
 | Pipes | `x \|> f(a, _)` | pending | — |
 | Postfix match | `x.match { ... }` | pending | — |
+| Row shorthand | `f(.a > .b)` means `f(\|row\| row.a > row.b)` in every edition | pending | [rust.ext_row](tests/row.zig) |
+| Scaled literals | `10k`, `2MB`, `4KiB`, `1.5k` are untyped integers in every edition | pending | [rust.ext_scale](syntax/scale.zig) |
+| Code of a closure | `blaze_code_of::<F>()` gives the typed body of this instance as a `&'static str` | pending | [rust.ext_quote](tests/quote.zig) |
 | Effect checking | `#![blaze::effects]` | pending | — |
 | Effect rows | `fn f() -> T / {io}` in the blaze edition; `fn() expect(...)` and `#[blaze::expect(...)]` are pending | syntax, instance check | [rust.ext_effects instances and witnesses](tests/effects.zig) |
 | Legacy effect declaration | `#[blaze::may(...)]` | pending | — |
@@ -96,6 +99,27 @@ applicable stages work and link the exact Zig test name to its file.
 | Loop dispatch | `#[loop_match]`, `#[const_continue]` | pending | — |
 | Tail calls | `become f()` | syntax, body lowering | — |
 | Extension crates | `blaze-ext` | retired with the old host, see [history](../../../docs/plan/design/extensions.md) | — |
+
+## Limits of row shorthand
+
+Only the nearest argument of a call or method call becomes a closure. Its row
+has no name the program can use. A block, closure or struct literal cuts off
+the enclosing argument's scope. The field name must start with a lower-case
+letter. Before `(`, `{` or `::`, the dot still leaves out the type.
+Write `x.where(..)` to call a method defined as `fn r#where`.
+
+## Limits of scaled literals
+
+Only decimal literals take a scale. `k M G T` multiply by successive powers
+of 1000 and `Ki Mi Gi Ti` by successive powers of 1024. Each can end in `B`.
+The result must be whole. `1.5k` gives 1500 and `0.0001k` is invalid.
+
+## Limits of the code of a closure
+
+The crate declares the intrinsic. The [text format](../../../docs/plan/design/quoted-code.md#3-blaze_code_of)
+uses `(opaque "why")` for statements, loops, matches, assignments, `return`,
+`?` and coroutines. For a type other than a closure the whole result is
+`(code 1 0 (opaque "not a closure"))`.
 
 ## Limits of linearity and teardown
 
