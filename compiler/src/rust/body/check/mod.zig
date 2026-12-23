@@ -149,6 +149,8 @@ pub fn Context(comptime Q: type) type {
         spans: []Span,
         annotations: std.ArrayList(t.Typed.Annotation) = .empty,
         closure_results: std.ArrayList(h.TyNode) = .empty,
+        /// Written types whose value in `ty_nodes` no longer names their aliases, which have bounds of their own.
+        aliased: std.ArrayList(struct { node: h.TyNode, ty: T }) = .empty,
         /// Goals since the last `calls.solve`; undecided ones move to `waits`.
         pending: std.ArrayList(calls.Goal) = .empty,
         waits: calls.Waits = .{},
@@ -415,6 +417,11 @@ pub fn Context(comptime Q: type) type {
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
+            for (c.aliased.items) |*x| {
+                const said = try c.table.resolve(x.ty);
+                if (said.isLocal()) return c.report(c.b.ty_nodes[@backingInt(x.node)], .type_annotations_needed, said, .err);
+                x.ty = said;
+            }
             try c.sizes();
             try c.objects();
             if (comptime @hasField(@TypeOf(c.q.*), "db")) try @import("../../items/wf.zig").writtenIn(c, try calls.environment(c));
@@ -522,11 +529,19 @@ pub fn Context(comptime Q: type) type {
                 if (local.kind == .param or local.kind == .self) continue;
                 try c.holds(&s, &proven, local.origin, v, .unsatisfied_bound);
             }
-            for (c.b.stmts) |st| if (st == .expr) {
-                const i = @backingInt(st.expr.value);
-                try c.holds(&s, &proven, c.b.expr_origins[i], c.expr_ty[i], .unsatisfied_bound);
-            };
+            const passed = try c.a.dupe(T, c.expr_ty);
+            defer c.a.free(passed);
+            for (c.changes.items) |ch| passed[@backingInt(ch.expr)] = ch.adjustment.target;
             for (c.b.exprs, c.expr_ty, c.b.expr_origins, 0..) |node, made, at, i| switch (node) {
+                .call => try c.holds(&s, &proven, at, made, .unsized_move),
+                .method => |x| {
+                    try c.holds(&s, &proven, c.b.expr_origins[@backingInt(x.receiver)], passed[@backingInt(x.receiver)], .unsized_move);
+                    try c.holds(&s, &proven, at, made, .unsized_move);
+                },
+                .block => |x| for (c.b.list(x.stmts)) |stmt| switch (stmt) {
+                    .expr => |y| try c.holds(&s, &proven, c.b.expr_origins[@backingInt(y.value)], passed[@backingInt(y.value)], .unsized_move),
+                    .let, .item => {},
+                },
                 .struct_ => try c.holds(&s, &proven, at, made, .unsatisfied_bound),
                 .path => if (c.unproven(i)) |f| {
                     const sig = (try c.q.signature(f.def)).sig;
@@ -549,8 +564,6 @@ pub fn Context(comptime Q: type) type {
                     try c.holds(&s, &proven, at, tys[tys.len - 1].term(), .unsatisfied_bound);
                     for (own.captures) |cap| if (cap.mode == .by_value) try c.holds(&s, &proven, at, cap.ty, .unsatisfied_bound);
                 },
-                .method => if (try c.loose(made) and c.unproven(i) != null) try c.holds(&s, &proven, at, made, .unsized_move),
-                .call => |x| if (c.ts.tag(c.expr_ty[@backingInt(x.callee)]) == .fn_ptr) try c.holds(&s, &proven, at, made, .unsized_move),
                 else => {},
             };
             // Nothing written and no value says that this type exists.
@@ -587,7 +600,11 @@ pub fn Context(comptime Q: type) type {
             const result = try s.prove(goal);
             switch (result.status) {
                 .yes => {},
-                .no => return c.report(at, code, goal, result.failed orelse .err),
+                .no => {
+                    if (code == .unsatisfied_bound) return c.report(at, code, goal, result.failed orelse .err);
+                    // `Box<dyn FnOnce()>` calls what it holds where it is.
+                    if (!try c.q.enables(c.b.owner, "unsized_fn_params")) return c.report(at, code, v, .err);
+                },
                 .ambiguous => return error.GapBindingSize,
                 .overflow => return c.report(at, .endless_goal, goal, .err),
             }
@@ -660,7 +677,9 @@ pub fn Context(comptime Q: type) type {
             c.q.types = c.ts;
             c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place.buffer };
             const raw = try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node);
-            c.ty_nodes[i] = try @import("opaque.zig").declared(c, try types.fold.erase(c.ts, raw));
+            const plain = try types.fold.erase(c.ts, raw);
+            c.ty_nodes[i] = try @import("opaque.zig").declared(c, plain);
+            if (c.ty_nodes[i] != plain) try c.aliased.append(c.a, .{ .node = id, .ty = plain });
             return raw;
         }
         pub fn expr(c: *C, e: E, expected: ?T) anyerror!T {
@@ -1011,7 +1030,9 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             if (adt.kind != .struct_) return error.VariantDefaultFields;
             for (fs, seen) |f, explicit| if (!explicit and try omitted.default(c.q, f) == null) return c.fault(e, .missing_field, result, .err);
         },
-        .value => |base| {
+        .value => |base| if (!try c.q.enables(c.b.owner, "type_changing_struct_update")) {
+            _ = try c.expr(base, result);
+        } else {
             var original = try calls.known(c, try c.hinted(base, result));
             // `..Default::default()` says nothing about its own type.
             // `..BitPtr::DANGLING` has parameters that only the result decides.

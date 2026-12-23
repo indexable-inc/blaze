@@ -201,6 +201,23 @@ test "rust.mono a constant keeps memory it asked for only when it makes it globa
     try rows.end();
 }
 
+test "rust.mono a constant takes what the library computes with the C library, and nothing else that is not const" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    const more = "impl Copy for f64 {} impl Copy for f32 {} unsafe extern \"C\" { safe fn slow(x: f64) -> f64; } trait Float: Copy { fn cut(self) -> Self; } impl Float for f64 { fn cut(self) -> f64 { slow(self) } } impl Float for f32 { fn cut(self) -> f32 { self } } " ++
+        "#[rustc_intrinsic] #[rustc_do_not_const_check] const fn floor<T: Float>(x: T) -> T { x.cut() } #[rustc_intrinsic] #[rustc_do_not_const_check] const fn fma<T: Float>(x: T, y: T, z: T) -> T { x.cut() } ";
+    for ([_]struct { []const u16, S }{
+        .{ &.{}, "const A: [u8; floor(2.5f64) as usize] = [0; 2]; const B: [u8; fma(2.0f32, 1.5, 1.0) as usize] = [0; 4];" },
+        .{ &.{15}, "const fn f(x: f64) -> f64 { x.cut() }" },
+    }) |case| {
+        rows.check(expectCodes(arena.allocator(), more, case[1], case[0]));
+        _ = arena.reset(.retain_capacity);
+    }
+    try rows.end();
+}
+
 test "rust.mono nothing writes through a pointer that comes from a shared reference" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

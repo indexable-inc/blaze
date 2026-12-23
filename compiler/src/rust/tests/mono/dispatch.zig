@@ -20,7 +20,7 @@ test "rust.code a weak foreign static holds the address of its symbol, or nothin
     const end = " static X:Maybe<unsafe extern \"C\" fn(i32)->i32>;} fn f()->i32{unsafe{match X {Maybe::Some(g)=>g(-37),Maybe::None=>5}}}";
     try programs.expectSource(start ++ "#[linkage=\"extern_weak\"] #[link_name=\"abs\"]" ++ end, 37);
     try programs.expectSource(start ++ "#[linkage=\"extern_weak\"] #[link_name=\"blaze_no_such_symbol\"]" ++ end, 5);
-    try std.testing.expectError(error.GapLinkage, programs.expectSource(start ++ "#[linkage=\"common\"] #[link_name=\"abs\"]" ++ end, 37));
+    try std.testing.expectError(error.GapLinkage, programs.expectSource(start ++ "#[linkage=\"linkonce\"] #[link_name=\"abs\"]" ++ end, 37));
 }
 
 test "rust.code data holds the address of a foreign static, or of a part of it" {

@@ -23,7 +23,12 @@ pub fn refused(q: anytype, a: std.mem.Allocator, ts: ty.Types, env: Term, d: Def
     const to = try w.bare(own);
     const start = try w.bare(from);
     const steps: Steps = if (try q.enables(root, "arbitrary_self_types_pointers")) .raw else if (try q.enables(root, "arbitrary_self_types")) .any else .listed;
-    const code = try w.reaches(start, to, steps) orelse return null;
+    const code = try w.reaches(start, to, steps) orelse {
+        if (!try w.differs(from, own, to)) return null;
+        // Two lifetimes that outlive each other are one.
+        for ([_]Def{ owner, d }) |x| for (try q.predicates(x)) |p| if (ts.tag(p) == .outlives_region) return error.GapReceiverLifetimes;
+        return "E0308";
+    };
     // A feature could make it one.
     for ([_]Steps{ .any, .raw }) |more| if (@backingInt(more) > @backingInt(steps) and try w.reaches(start, to, more) == null) return "E0658";
     return code;
@@ -58,6 +63,28 @@ fn Walk(comptime Q: type) type {
                 };
             }
             return "E0055";
+        }
+
+        /// Whether `from`, which holds the type that `own` is without lifetimes, `to`, has it with others.
+        fn differs(w: *W, from: Term, own: Term, to: Term) anyerror!bool {
+            if (w.ts.flags(own).has_alias) return false;
+            var at = from;
+            next: while (at != own) {
+                if (try fold.eraseFree(w.ts, try fold.erase(w.ts, at)) == to) return true;
+                switch (w.ts.get(at)) {
+                    .ref => |x| at = x.ty,
+                    .ptr => |x| at = x.ty,
+                    .adt => |x| {
+                        for (w.ts.items(x.args)) |arg| if (arg.sort == .ty) {
+                            at = arg.term();
+                            continue :next;
+                        };
+                        return false;
+                    },
+                    else => return false,
+                }
+            }
+            return false;
         }
 
         fn holds(w: *W, tr: Def, t: Term) anyerror!bool {

@@ -105,7 +105,7 @@ fn Checker(comptime Q: type) type {
         built: bool = false,
         /// A projection in a header could be a type that says more.
         hidden: bool = false,
-        facts: std.array_hash_map.Auto(Term, void) = .empty,
+        facts: Facts = .empty,
         /// How many of them `close` is through with.
         closed: usize = 0,
 
@@ -271,11 +271,9 @@ fn Checker(comptime Q: type) type {
                         return t;
                     },
                     .alias => {
+                        // Without arguments it can hold no loan.
+                        if (k.alias.args == Term.no_args) return t;
                         const unmet = try c.atom(t, w.bound, w.wrong) orelse return t;
-                        if (k.alias.args == Term.no_args) {
-                            w.code = .{ .state = .gap, .text = "outlives bound on a projection" };
-                            return t;
-                        }
                         if (w.depth == 128) return error.FoldOverflow;
                         w.depth += 1;
                         defer w.depth -= 1;
@@ -310,20 +308,29 @@ fn Checker(comptime Q: type) type {
 
         /// A parameter, projection or region that has to outlive `bound`.
         fn atom(c: *Self, t: Term, bound: Term, wrong: []const u8) anyerror!?Reason {
-            const a = c.a;
             if (!c.built) try c.build();
-            // Follow `t: 'x`, `'x: 'y` until the bound appears.
+            // What is written answers most, and what the traits among it ask for costs more to know.
+            while (!try c.reaches(t, bound)) {
+                if (c.closed == c.facts.count()) break;
+                try c.close();
+            } else return null;
+            if (c.hidden) return .{ .state = .gap, .text = "outlives evidence behind a projection" };
+            if (c.region(t)) return .{ .state = .wrong, .text = wrong };
+            return .{ .state = .wrong, .text = if (bound == Term.re_static) "E0310" else "E0309" };
+        }
+        /// Follows `t: 'x`, `'x: 'y` until the bound appears.
+        fn reaches(c: *Self, t: Term, bound: Term) anyerror!bool {
+            const a = c.a;
             var reach: std.array_hash_map.Auto(Term, void) = .empty;
             try reach.put(a, t, {});
             var i: usize = 0;
             while (i < reach.count()) : (i += 1) {
                 const from = reach.keys()[i];
-                if (from == bound or from == Term.re_static) return null;
+                if (from == bound or from == Term.re_static) return true;
                 if (c.ts.tag(from) == .alias) {
                     // What is declared of it holds with all that its traits ask.
                     const alias = c.ts.get(from).alias;
                     for (try c.q.itemBounds(alias.def)) |p| try c.learn(try fold.subst(c.ts, p, alias.args));
-                    try c.close();
                 }
                 for (c.facts.keys()) |fact| switch (c.ts.get(fact)) {
                     .outlives_ty => |p| if (try outlives.component(c.ts, p.ty, from, 0)) try reach.put(a, p.region, {}),
@@ -331,9 +338,7 @@ fn Checker(comptime Q: type) type {
                     else => {},
                 };
             }
-            if (c.hidden) return .{ .state = .gap, .text = "outlives evidence behind a projection" };
-            if (c.region(t)) return .{ .state = .wrong, .text = wrong };
-            return .{ .state = .wrong, .text = if (bound == Term.re_static) "E0310" else "E0309" };
+            return false;
         }
         fn region(c: *Self, t: Term) bool {
             return switch (c.ts.tag(t)) {
@@ -342,16 +347,8 @@ fn Checker(comptime Q: type) type {
             };
         }
 
-        /// A bound for every region says what does not name one of them, and what outlives them all is `'static`.
         fn learn(c: *Self, p: Term) anyerror!void {
-            var fact = p;
-            switch (c.ts.get(p)) {
-                .outlives_ty => |x| if (c.ts.tag(x.region) == .re_bound and c.ts.flags(x.ty).outer == 0) {
-                    fact = try c.ts.make(.{ .outlives_ty = .{ .regions = 0, .ty = x.ty, .region = .re_static } });
-                },
-                else => {},
-            }
-            if (c.ts.flags(fact).outer == 0) try c.facts.put(c.a, fact, {});
+            return note(c.ts, c.a, &c.facts, p);
         }
 
         fn build(c: *Self) anyerror!void {
@@ -381,20 +378,35 @@ fn Checker(comptime Q: type) type {
                 if (c.q.kind(d) == .trait) for (try c.q.superPredicates(d)) |p| try c.learn(p);
                 d = c.q.parent(d) orelse break;
             } else return error.PredicateParentDepth;
-            try c.close();
         }
 
-        /// Adds what the traits among the facts ask of their implementors.
         fn close(c: *Self) anyerror!void {
-            while (c.closed < c.facts.count()) : (c.closed += 1) {
-                const i = c.closed;
-                if (i == bounds.long and try bounds.endless(c.a, c.ts, c.q, c.facts.keys())) return error.BoundOverflow;
-                const k = c.ts.get(c.facts.keys()[i]);
-                if (k != .is_trait or k.is_trait.polarity != .positive) continue;
-                for (try c.q.superPredicates(k.is_trait.trait)) |p| {
-                    try c.learn(try fold.subst(c.ts, p, k.is_trait.args));
-                }
-            }
+            return supers(c.q, c.ts, c.a, &c.facts, &c.closed);
         }
     };
+}
+
+pub const Facts = std.array_hash_map.Auto(Term, void);
+
+/// A bound for every region says what does not name one of them, and what outlives them all is `'static`.
+pub fn note(ts: ty.Types, a: std.mem.Allocator, facts: *Facts, p: Term) !void {
+    var fact = p;
+    switch (ts.get(p)) {
+        .outlives_ty => |x| if (ts.tag(x.region) == .re_bound and ts.flags(x.ty).outer == 0) {
+            fact = try ts.make(.{ .outlives_ty = .{ .regions = 0, .ty = x.ty, .region = .re_static } });
+        },
+        else => {},
+    }
+    if (ts.flags(fact).outer == 0) try facts.put(a, fact, {});
+}
+
+/// Adds what the traits among the facts from `closed` on ask of their implementors.
+pub fn supers(q: anytype, ts: ty.Types, a: std.mem.Allocator, facts: *Facts, closed: *usize) anyerror!void {
+    while (closed.* < facts.count()) : (closed.* += 1) {
+        const i = closed.*;
+        if (i == bounds.long and try bounds.endless(a, ts, q, facts.keys())) return error.BoundOverflow;
+        const k = ts.get(facts.keys()[i]);
+        if (k != .is_trait or k.is_trait.polarity != .positive) continue;
+        for (try q.superPredicates(k.is_trait.trait)) |p| try note(ts, a, facts, try fold.subst(ts, p, k.is_trait.args));
+    }
 }

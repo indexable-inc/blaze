@@ -385,7 +385,7 @@ pub const Bodies = struct {
         b: *const Bodies,
         backing: A,
         team: Team,
-        /// By crate.
+        /// By crate that has files. The program's own come after them.
         done: []bool,
         /// Then the rest stays in memory until the last `settle`, which says so.
         failed: bool = false,
@@ -406,7 +406,9 @@ pub const Bodies = struct {
 
         fn call(of: *anyopaque, checked_: []const @import("../rust/ids.zig").Def) void {
             const r: *Relief = @ptrCast(@alignCast(of));
-            for (checked_) |d| r.done[d.crate] = true;
+            for (checked_) |d| if (d.crate < r.done.len) {
+                r.done[d.crate] = true;
+            };
             var waiting: usize = 0;
             for (r.done, r.b.past.fresh) |done, *x| waiting += if (done) x.queryCapacity() else 0;
             if (r.failed or waiting < worth) return;
@@ -964,6 +966,10 @@ test "rust.portable a program that reads its own bodies from the files goes on w
         var waits: usize = 0;
         for (b.past.fresh) |*x| waits += x.queryCapacity();
         try t.expect(waits != 0);
+        // Nor does a pause after the first of a program's own crates say so.
+        var relief: Bodies.Relief = try .init(&b, a, t.allocator, .{});
+        relief.pause().call(&relief, &.{try .init(@fromBackingInt(@as(u32, @intCast(b.keys.len))), 0)});
+        for (relief.done) |done| try t.expect(!done);
         try t.expectEqual(if (named) parts.len else 0, (try b.settle(t.allocator, .{})).files);
         for (b.past.fresh) |*x| try t.expectEqual(0, x.queryCapacity());
         const made = p.db.memo.bodies.load(.monotonic);
