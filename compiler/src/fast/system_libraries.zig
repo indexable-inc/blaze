@@ -26,6 +26,8 @@ pub const Library = struct {
     starts: []const S = &.{},
     /// Exported names that the start alone gives to another row, each after a space.
     names: S = "",
+    /// Every name that this version exports, without the first of `starts`. Empty: nobody wrote them down.
+    exports: S = "",
     /// Folders and files, as a source includes them. No system has them because a program was built.
     headers: []const S,
     /// Functions with an older version of another meaning. The loader gives a program that names no version the oldest.
@@ -43,6 +45,12 @@ pub const Library = struct {
             best = @max(best, start.len);
         }
         return best;
+    }
+
+    /// Whether a program can take the name from here. Null: the row does not say.
+    pub fn has(l: Library, symbol: S) ?bool {
+        if (l.exports.len == 0 or l.fits(symbol) == 0) return null;
+        return listed(l.exports, std.mem.cutPrefix(u8, symbol, l.starts[0]) orelse return null);
     }
 
     /// The version that a header means, if the loader would choose another.
@@ -76,7 +84,7 @@ pub const table = [_]Library{
         },
     },
     // systemd, `meson.build`: `libudev_version = '1.7.x'`, so 1 since 183 of 2012.
-    .{ .name = "libudev", .version = "249", .link = "udev", .file = "libudev.so.1", .starts = &.{"udev_"}, .headers = &.{"libudev.h"} },
+    .{ .name = "libudev", .version = "249", .link = "udev", .file = "libudev.so.1", .starts = &.{"udev_"}, .exports = udev, .headers = &.{"libudev.h"} },
     // libxkbcommon, `meson.build`: `version: '0.0.0'` for the library, so 0 from its start in 2012.
     .{ .name = "xkbcommon", .version = "1.0.3", .link = "xkbcommon", .file = "libxkbcommon.so.0", .starts = &.{"xkb_"}, .headers = &.{ "xkbcommon/xkbcommon.h", "xkbcommon/xkbcommon-compat.h", "xkbcommon/xkbcommon-compose.h", "xkbcommon/xkbcommon-keysyms.h", "xkbcommon/xkbcommon-names.h" } },
     // wayland, `src/meson.build`, `cursor/meson.build` and `egl/meson.build`. The last came from Mesa and kept its 1
@@ -102,6 +110,30 @@ pub const table = [_]Library{
     // Vulkan-Loader, "Architecture of the Vulkan Loader Interfaces": an application on Linux loads libvulkan.so.1.
     .{ .name = "vulkan", .version = "1.3.204", .link = "vulkan", .file = "libvulkan.so.1", .starts = &.{"vk"}, .headers = &.{ "vulkan/", "vk_video/" } },
 };
+
+/// systemd, `src/libudev/libudev.sym`: the newest version there, LIBUDEV_247, added the last one.
+const udev =
+    \\device_get_action device_get_current_tags_list_entry device_get_devlinks_list_entry device_get_devnode
+    \\device_get_devnum device_get_devpath device_get_devtype device_get_driver device_get_is_initialized
+    \\device_get_parent device_get_parent_with_subsystem_devtype device_get_properties_list_entry
+    \\device_get_property_value device_get_seqnum device_get_subsystem device_get_sysattr_list_entry
+    \\device_get_sysattr_value device_get_sysname device_get_sysnum device_get_syspath device_get_tags_list_entry
+    \\device_get_udev device_get_usec_since_initialized device_has_current_tag device_has_tag
+    \\device_new_from_device_id device_new_from_devnum device_new_from_environment device_new_from_subsystem_sysname
+    \\device_new_from_syspath device_ref device_set_sysattr_value device_unref enumerate_add_match_is_initialized
+    \\enumerate_add_match_parent enumerate_add_match_property enumerate_add_match_subsystem
+    \\enumerate_add_match_sysattr enumerate_add_match_sysname enumerate_add_match_tag enumerate_add_nomatch_subsystem
+    \\enumerate_add_nomatch_sysattr enumerate_add_syspath enumerate_get_list_entry enumerate_get_udev enumerate_new
+    \\enumerate_ref enumerate_scan_devices enumerate_scan_subsystems enumerate_unref get_log_priority get_userdata
+    \\hwdb_get_properties_list_entry hwdb_new hwdb_ref hwdb_unref list_entry_get_by_name list_entry_get_name
+    \\list_entry_get_next list_entry_get_value monitor_enable_receiving monitor_filter_add_match_subsystem_devtype
+    \\monitor_filter_add_match_tag monitor_filter_remove monitor_filter_update monitor_get_fd monitor_get_udev
+    \\monitor_new_from_netlink monitor_receive_device monitor_ref monitor_set_receive_buffer_size monitor_unref new
+    \\queue_flush queue_get_fd queue_get_kernel_seqnum queue_get_queue_is_empty queue_get_queued_list_entry
+    \\queue_get_seqnum_is_finished queue_get_seqnum_sequence_is_finished queue_get_udev queue_get_udev_is_active
+    \\queue_get_udev_seqnum queue_new queue_ref queue_unref ref set_log_fn set_log_priority set_userdata unref
+    \\util_encode_string
+;
 
 /// By the name for a linker.
 pub fn linked(name: S) ?*const Library {
@@ -163,6 +195,16 @@ test "fast.system libraries a name belongs to one of those that a program asked 
     // What nobody asked for has no names.
     try t.expectEqual(null, owner(&.{"libX11.so.6"}, "snd_pcm_open"));
     try t.expectEqualStrings("x11", owner(&.{"libX11.so.6"}, "XOpenDevice").?.name);
+}
+
+test "fast.system libraries a row says what its library exports" {
+    const t = std.testing;
+    const l = linked("udev").?;
+    try t.expectEqual(true, l.has("udev_hwdb_new"));
+    try t.expectEqual(true, l.has("udev_new"));
+    try t.expectEqual(false, l.has("udev_never"));
+    try t.expectEqual(null, l.has("read"));
+    try t.expectEqual(null, linked("asound").?.has("snd_pcm_open"));
 }
 
 test "fast.system libraries a header names its library" {
