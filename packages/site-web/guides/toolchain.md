@@ -1,7 +1,3 @@
----
-status: current
-summary: "Why every project uses one Rust library pin and how to update it."
----
 # Why one toolchain
 
 Blaze compiles your code and the standard library itself. Following every project's

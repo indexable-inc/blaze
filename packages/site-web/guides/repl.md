@@ -1,7 +1,3 @@
----
-status: current
-summary: "Use Blaze interactively or one cell at a time, keep declarations in a named session, query project diagnostics and serve all of it to an agent with blaze mcp."
----
 # Start with `blaze repl`
 
 Run `blaze repl` in your project. A cell can leave out a `use` or a `?`.

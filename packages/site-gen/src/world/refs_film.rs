@@ -49,7 +49,7 @@ pub const ALL_REFS: &[RefEntry] = &[
     RefEntry { key: "ghc_linear", href: "https://ghc.gitlab.haskell.org/ghc/doc/users_guide/exts/linear_types.html", label: "GHC LinearTypes", note: "" },
     RefEntry { key: "perceus", href: "https://www.microsoft.com/en-us/research/publication/perceus-garbage-free-reference-counting-with-reuse/", label: "Perceus: garbage-free reference counting with reuse", note: "Unique values updated in place by pure code." },
     // blaze
-    RefEntry { key: "fn_cache", href: "https://github.com/indexable-inc/blaze/blob/main/docs/fn-cache.md", label: "blaze: the function cache", note: "#[blaze::cache], and what makes a function ineligible." },
+    RefEntry { key: "fn_cache", href: "https://github.com/indexable-inc/blaze/blob/main/compiler/src/rust/extensions.md", label: "blaze: the function cache", note: "#[blaze::cache], listed among pending extensions." },
     RefEntry { key: "sandbox", href: "https://github.com/indexable-inc/blaze/issues/147", label: "indexable-inc/blaze#147: sandbox build scripts and proc macros", note: "" },
     RefEntry { key: "borrowck", href: "https://github.com/indexable-inc/blaze/tree/main/compiler/src/rust/flow", label: "blaze: borrow checking", note: "" },
     RefEntry { key: "salsa", href: "https://github.com/salsa-rs/salsa", label: "salsa", note: "" },

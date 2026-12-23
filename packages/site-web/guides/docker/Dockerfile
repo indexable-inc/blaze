@@ -3,10 +3,10 @@
 # Multi-stage Docker build for a Rust service built with Blaze.
 #
 # Use a single-package service directory as the build context. Configure the
-# BuildKit worker with the example seccomp profile described in docs/docker.md.
+# BuildKit worker with the example seccomp profile described in packages/site-web/guides/docker.md.
 #
 #   docker buildx build \
-#     -f docs/docker/Dockerfile \
+#     -f packages/site-web/guides/docker/Dockerfile \
 #     --build-arg APP_BIN=server \
 #     -t my-service:latest /path/to/server
 #

@@ -1,7 +1,3 @@
----
-status: current
-summary: "Choose a version, publish from main and recover from a failed installation."
----
 # Release Blaze
 
 Choose a commit on `main` that passed [CI](../.github/workflows/ci.yml).

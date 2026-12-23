@@ -1,7 +1,3 @@
----
-status: current
-summary: "Preview cache removal and choose a disk budget for Blaze."
----
 # Free disk space
 
 Check `blaze store status` before deleting anything. To stay within budget,

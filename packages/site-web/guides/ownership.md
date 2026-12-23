@@ -1,7 +1,3 @@
----
-status: current
-summary: "How to borrow and move values in Blaze 2027, with Rust equivalents and fixes for five common errors."
----
 # Ownership in Blaze 2027
 
 A call says what happens to each argument:

@@ -1,7 +1,3 @@
----
-status: current
-summary: "Run Blaze in a Linux container or build a service image with BuildKit."
----
 # Running Blaze in Docker
 
 Use a glibc image on Linux ARM64 or x86-64. The host kernel must meet the
@@ -14,7 +10,7 @@ and the path to your project for `/path/to/project`.
 
 ```sh
 docker run --rm \
-  --security-opt seccomp=docs/docker/seccomp-blaze.json \
+  --security-opt seccomp=packages/site-web/guides/docker/seccomp-blaze.json \
   -v blaze-home:/root/.blaze \
   -v /path/to/project:/src -w /src \
   my-builder blaze check
@@ -29,7 +25,7 @@ adapt the copy step to include member manifests, sources and other build inputs.
 
 ```sh
 docker buildx build \
-  -f docs/docker/Dockerfile \
+  -f packages/site-web/guides/docker/Dockerfile \
   --build-arg APP_BIN=server \
   -t my-service:latest /path/to/server
 ```

@@ -1,7 +1,3 @@
----
-status: current
-summary: "Try Blaze in a Rust project, test the build you ship, export WebAssembly and handle incomplete checks."
----
 # Using blaze
 
 [Install Blaze](install.md) first.

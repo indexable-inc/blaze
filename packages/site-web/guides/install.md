@@ -1,7 +1,3 @@
----
-status: current
-summary: "Installing blaze with Homebrew or the install script, updating, GitHub Actions and what gets installed."
----
 # Installing blaze
 
 ```sh

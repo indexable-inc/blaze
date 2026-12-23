@@ -1,9 +1,3 @@
----
-status: plan
-phase: unstarted
-date: 2026-12-23
-summary: "Show progress while a build runs and give the terminal back to the program before it starts."
----
 # A terminal view for builds
 
 Make progress a [view of session events](plan/design/session-layers.md).

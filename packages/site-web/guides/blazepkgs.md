@@ -1,7 +1,3 @@
----
-status: current
-summary: "Find, run and review Rust tools pinned in the Blazepkgs community catalog."
----
 # Blazepkgs
 
 Blazepkgs is the community catalog of Rust command-line tools in the public Blaze repository. Each [catalog entry](../packages/) identifies a binary at a specific GitHub commit.

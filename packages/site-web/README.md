@@ -15,7 +15,7 @@ zero Bun/Node, zero hand-written `.css`/`.html`/`.flecs` files.
     stylesheets (`site.css`, `blaze-home.css`, `explore/explore.css`, `graph/graph.css`),
     `search.json`, `sitemap.xml`, and `.gen/{site,build}.json`.
   - Copies static media (`packages/site-web/static/**`), installers (`install.sh`, `install.ps1`), and
-    `docs/paper/blaze.pdf` into `packages/site-web/dist/`.
+    `packages/site-web/paper/blaze.pdf` into `packages/site-web/dist/`.
 - **`packages/site-wasm`** (`#![no_std]`, `#![blaze::sans_io]`, `wasm32-unknown-unknown`):
   - Freestanding zero-import WASM client runtime over `blaze-ecs` handling install OS tabs,
     scoreboard replay, sidebar/drawer state, tooltips, and ranked docs/RFC search.
