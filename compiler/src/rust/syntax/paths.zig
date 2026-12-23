@@ -321,10 +321,14 @@ pub fn whereClause(p: *P) E!t.List {
             _ = try p.expect(.colon);
             try p.push(try p.add(at, .{ .where_outlives = .{ .lifetime = at, .bounds = try outlives(p) } }));
         } else {
-            const bind = try binder(p);
+            const each = p.word("each") and p.tokens.editionAt(p.pos).isBlaze() and (p.identAt(1) or p.peek(1) == .kw_Self or p.peek(1) == .l_paren);
+            if (each) _ = p.bump();
+            const bind: t.List = if (each) .{} else try binder(p);
             const ty = try types.ty(p);
             _ = try p.expect(.colon);
-            try p.push(try p.add(at, .{ .where_bound = .{ .binder = bind, .ty = ty, .bounds = try bounds(p) } }));
+            const limits = try bounds(p);
+            if (each and limits.len == 0) return p.fail("expected a trait bound for each field");
+            try p.push(try p.add(at, .{ .where_bound = .{ .binder = bind, .ty = ty, .bounds = limits, .each = if (each) .yes else .no } }));
         }
         if (!p.eat(.comma)) break;
     }
