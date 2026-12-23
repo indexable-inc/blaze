@@ -527,12 +527,24 @@ pub const Bodies = struct {
         return any;
     }
 
+    fn argument(b: *Bodies, owner: u32, body: *const g.Body, at: hir.Origin, i: u32, op: g.Operand) !void {
+        const t = try g.operandType(b.ts, body.locals, body.projections, op);
+        const mode: table.Mode = if (b.ts.tag(t) == .ref)
+            (if (b.ts.get(t).ref.mutability == .mut) .exclusive else .shared)
+        else switch (op) {
+            .copy => .copy,
+            .move => .move,
+            .constant => .constant,
+        };
+        try b.detail(owner, at, .{ .argument = .{ .index = i, .mode = mode } });
+    }
+
     /// What one graph moves, ends and calls, in the order of a run without panics.
     fn graph(b: *Bodies, scratch: A, owner: u32, env: ?ty.Term, body: *const g.Body) !void {
         for (try effects.walk(scratch, body, null)) |n| {
             const block = body.blocks[n];
-            const r = block.statements;
-            for (body.statements[r.start..][0..r.len], body.statement_origins[r.start..][0..r.len]) |*s, at| switch (s.*) {
+            const statements = block.statements;
+            for (body.statements[statements.start..][0..statements.len], body.statement_origins[statements.start..][0..statements.len]) |*s, at| switch (s.*) {
                 .assign => |x| try b.value(owner, body, x.value, at),
                 .copy_nonoverlapping => |x| for ([_]g.Operand{ x.from, x.to, x.count }) |y| try b.operand(owner, body, y, at),
                 .assume => |x| try b.operand(owner, body, x, at),
@@ -541,7 +553,12 @@ pub const Bodies = struct {
             switch (block.terminator) {
                 inline .call, .tail_call => |x| {
                     try b.operand(owner, body, x.callee, block.origin);
-                    for (body.operands[x.args.start..][0..x.args.len]) |y| try b.operand(owner, body, y, block.origin);
+                    for (body.operands[x.args.start..][0..x.args.len], 0..) |y, i| {
+                        if (b.request) |r| {
+                            if (r.wants(.argument)) try b.argument(owner, body, block.origin, @intCast(i), y);
+                        }
+                        try b.operand(owner, body, y, block.origin);
+                    }
                     if (env) |known| {
                         const callee = effects.direct(b.ts, x.callee);
                         const reason: Text = if (callee) |t| blk: {
