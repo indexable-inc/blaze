@@ -1414,6 +1414,19 @@ test "rust.check a program that uses std runs" {
 }
 
 test "rust.check tests run again only when something they can reach changed, and no failure hides" {
+    try checkReuse(.edits);
+}
+
+test "rust.check test reuse tracks data and caller location" {
+    try checkReuse(.data);
+}
+
+test "rust.check test reuse accounts for global state and the test harness" {
+    try checkReuse(.global);
+}
+
+// Each history starts with a fresh cache. Keep related edits in the same history.
+fn checkReuse(history: enum { edits, data, global }) !void {
     const t = std.testing;
     confined.supported() catch return error.SkipZigTest;
     const host = Target.host orelse return error.SkipZigTest;
@@ -1447,7 +1460,7 @@ test "rust.check tests run again only when something they can reach changed, and
     defer if (c.dup2(kept, 1) < 0) @panic("the output of the tests is lost");
     const Step = struct { S, S, S, bool };
     const first = "g_one g_two t_add t_caller t_const t_count t_dyn t_fnptr t_format t_generic t_map t_names t_once t_panics t_result t_table t_tls t_word";
-    for ([_]Step{
+    const edits = [_]Step{
         .{ "", "", first, false },
         .{ "", "", "", false },
         .{ "a + b", "a - b", "t_add t_fnptr", true },
@@ -1456,6 +1469,9 @@ test "rust.check tests run again only when something they can reach changed, and
         .{ "\"word\" }", "\"ward\" }", "t_word", true },
         .{ "[1, 2, 3, 4]", "[1, 2, 3, 5]", "t_table", true },
         .{ "\"cd\"", "\"ce\"", "t_names", true },
+    };
+    const data = [_]Step{
+        .{ "", "", first, false },
         .{ "self.0 * self.0", "self.0 + self.0", "t_dyn", true },
         .{ ".max()", ".min()", "t_generic", true },
         .{ "K: i32 = 7", "K: i32 = 8", "t_const", true },
@@ -1468,7 +1484,13 @@ test "rust.check tests run again only when something they can reach changed, and
         // Every line below it moves, which only the test that asks for its line can tell.
         .{ "pub const K", "// a comment\npub const K", "t_caller", false },
         .{ "pub const K", "pub fn nobody() {}\n\npub const K", "t_caller", false },
-    }, 0..) |step, number| {
+    };
+    const steps: []const Step = switch (history) {
+        .edits => &edits,
+        .data => &data,
+        .global => &.{},
+    };
+    for (steps, 0..) |step, number| {
         const at = std.mem.find(u8, text, step[0]) orelse return error.NoSuchText;
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = try std.mem.concat(a, u8, &.{ text[0..at], step[1], text[at + step[0].len ..] }) });
         var out = Io.Writer.Allocating.init(a);
@@ -1495,7 +1517,7 @@ test "rust.check tests run again only when something they can reach changed, and
         try t.expectEqual(@as(u8, if (step[3]) 101 else 0), try runMade(a, t.io, made, .{}, &.{}, &out.writer));
         // All of them say the same.
         try t.expectEqual(@as(u8, if (step[3]) 101 else 0), try runMade(a, t.io, made, .{ .rerun = true }, &.{}, &out.writer));
-        if (number != 1) continue;
+        if (history != .edits or number != 1) continue;
         // One that fails at times: nothing changed, it passed, and now it does not. Those that the log lacks did not end.
         const file = made.programs[0];
         try tmp.dir.createDirPath(t.io, "told");
@@ -1509,6 +1531,7 @@ test "rust.check tests run again only when something they can reach changed, and
         };
         try t.expectEqual(0, try runMade(a, t.io, made, .{}, &.{}, &out.writer));
     }
+    if (history != .global) return;
     // What one test or the program does to another without a value that both name: these run every time.
     for ([_][2]S{
         .{ "#[test] fn a() { std::panic::set_hook(Box::new(|_| {})); }\n#[test] fn b() { assert_eq!(1 + 1, 2); }\n", "a b" },
