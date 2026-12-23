@@ -29,23 +29,29 @@ slower, less safe or harder to use correctly.
 *Rules out:* compatibility layers for our own code, "temporary" second versions, and copying a
 design because rustc, LLVM or POSIX has it.
 
-## 2. Rust always works, and the blaze edition fixes Rust
+## 2. Rust always works, and Blaze is its own language
 
-- **Every Rust edition keeps its meaning.** If rustc accepts a crate, blaze must give it the same
-  behavior. A difference is a bug in blaze.
-- **New features are for everyone.** A crate on edition 2021 can use capabilities, refinements or
-  contracts, because their syntax was an error before and so cannot change old code.
-- **Breaking fixes go in the blaze edition.** Where Rust chose badly, that edition does the right
-  thing by default instead of warning about the wrong one.
+A crate's edition picks the language it is written in. There are two kinds, with opposite duties.
+
+- **A Rust edition is frozen.** On 2015, 2018, 2021 or 2024, if rustc accepts a crate, blaze must
+  give it the same behavior. A difference is a bug in blaze.
+- **A Blaze edition is the best language we know how to design.** It owes nothing to Rust's syntax,
+  defaults or habits. Keep what Rust got right because it is right, never because it is Rust's.
+  Valid Rust may be an error there, or mean something else.
+- **A Blaze edition is not frozen either.** When a better design turns up, change the edition and
+  move our code in the same commit. A new edition name is for code that we cannot move ourselves.
 - **The two mix freely.** Either kind of crate can depend on the other, with one type system
-  underneath.
+  underneath. That boundary is the one thing a Blaze edition must keep.
+- **Do not split a feature without a reason.** One that cannot change valid Rust may work in every
+  edition. One that is only good as a default, or needs syntax Rust has taken, belongs to Blaze.
 
-Traits are the clearest example. Rust allows one implementation of a trait for a type in the
-whole program. The blaze edition will let the surrounding code choose one, and Rust crates will
-accept the result without changes. See [editions and contextual traits](plan/design/contextual-traits.md).
+Borrowing is the clearest example. Rust makes the caller build a reference with `&` or `&mut`. A
+Blaze edition may let the signature say whether a function looks at a value, changes it or keeps
+it. A Rust crate still sees ordinary references. See [the edition](plan/design/edition.md) for
+what is planned and what is built.
 
-*Rules out:* a feature locked to the new edition only to promote it, and a change to old code's
-meaning because the new meaning is nicer.
+*Rules out:* "Rust does it this way" as a reason inside a Blaze edition, and a change to a Rust
+edition's meaning because the new meaning is nicer.
 
 ## 3. Write for a reader who can see only this function
 
