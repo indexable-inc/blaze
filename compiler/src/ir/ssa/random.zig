@@ -99,12 +99,13 @@ fn inputs(seed: u64) [8][words]u64 {
 /// error.Different when a program returns, stores or stops differently after `change`, and error.NotFollowed when
 /// the interpreter cannot say, though it could before.
 /// `change` keeps the number of the last function, and leaves a valid module.
-/// BLAZE_RANDOM_SEEDS asks for more programs than `least`.
+/// BLAZE_RANDOM_SEEDS asks for more programs than `least`. BLAZE_RANDOM_PROGRAM names one, which alone runs and is
+/// printed before and after `change`.
 pub fn check(a: Allocator, least: usize, change: anytype) !void {
-    const asked = if (@import("builtin").os.tag == .windows) null else std.testing.environ.getPosix("BLAZE_RANDOM_SEEDS");
-    const seeds = if (asked) |count| @max(least, try std.fmt.parseInt(usize, count, 10)) else least;
+    const seeds = @max(least, try number("BLAZE_RANDOM_SEEDS") orelse 0);
+    const alone = try number("BLAZE_RANDOM_PROGRAM");
     var compared: usize = 0;
-    for (0..seeds) |seed| {
+    for (alone orelse 0..if (alone) |seed| seed + 1 else seeds) |seed| {
         errdefer std.debug.print("random program {d}\n", .{seed});
         var m = try program(a, seed);
         defer m.deinit(a);
@@ -113,17 +114,44 @@ pub fn check(a: Allocator, least: usize, change: anytype) !void {
         const all = inputs(seed);
         var before: [all.len]?Outcome = undefined;
         for (all, &before) |input, *o| o.* = try outcome(a, &m, id, input);
+        if (alone != null) show(&m, "before");
         try change(a, &m);
+        if (alone != null) show(&m, "after");
         try ssa.validateModule(a, &m);
         for (all, before) |input, o| {
             const want = o orelse continue;
+            errdefer std.debug.print("with {any}\n", .{input});
             const got = try outcome(a, &m, id, input) orelse return error.NotFollowed;
             if (!std.meta.eql(want, got)) return error.Different;
             compared += 1;
         }
     }
     // Most of the programs must say something.
-    try std.testing.expect(compared >= seeds * 4);
+    if (alone == null) try std.testing.expect(compared >= seeds * 4);
+}
+
+fn number(name: [:0]const u8) !?usize {
+    if (@import("builtin").os.tag == .windows) return null;
+    return try std.fmt.parseInt(usize, std.testing.environ.getPosix(name) orelse return null, 10);
+}
+
+/// One line for each instruction, with its fields as they are.
+fn show(m: *const ssa.Module, when: []const u8) void {
+    for (m.functions.items, 0..) |*f, n| {
+        std.debug.print("{s}: function {d}\n", .{ when, n });
+        for (0..f.insts.len) |i| {
+            const x = f.insts.get(i);
+            if (x.op == .nop) continue;
+            std.debug.print("  %{d} {t} {t}", .{ i, x.op, x.ty });
+            if (x.op == .const_u64) std.debug.print(" {d}", .{x.constVal()}) else for ([_]Id{ x.lhs, x.rhs, x.aux }) |field| {
+                if (field == ssa.NONE) std.debug.print(" -", .{}) else std.debug.print(" {d}", .{field});
+            }
+            if (ssa.Known.decode(x)) |k| std.debug.print(" (below {d}, nonzero {})", .{ k.below, k.nonzero });
+            if (x.op == .phi) for (f.phiArgsOf(i)) |arg| std.debug.print(" [{d}: %{d}]", .{ arg.block, arg.value });
+            if (x.op == .call) for (f.callArgsOf(i)) |arg| std.debug.print(" %{d}", .{arg});
+            std.debug.print("\n", .{});
+        }
+    }
 }
 
 const Generator = struct {
