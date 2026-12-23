@@ -72,6 +72,24 @@ fn percent(x: []const u64, y: []const u64, first_x: usize, first_y: usize) ?usiz
     return @intCast(@as(u128, common) * 100 / (total - common));
 }
 
+// Rare shingles first keeps shared boilerplate out of the prefix index.
+// All sets must use the same total order. Low bits break frequency ties
+// without merging distinct hashes, preserving the exact Jaccard join.
+fn rareFirst(a: A, hashes: []u64, sets: []const Set) !void {
+    var ranks: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    defer ranks.deinit(a);
+    for (hashes) |hash| {
+        const entry = try ranks.getOrPut(a, hash);
+        if (!entry.found_existing) entry.value_ptr.* = ranks.count();
+        entry.value_ptr.* = try std.math.add(u64, entry.value_ptr.*, 1 << 32);
+    }
+    for (sets) |set| {
+        const keys = hashes[set.start..][0..set.len];
+        for (keys) |*key| key.* = ranks.get(key.*).?;
+        std.mem.sortUnstable(u64, keys, {}, std.sort.asc(u64));
+    }
+}
+
 /// Returns pairs in input index order. The caller owns the slice.
 pub fn pairs(a: A, sequences: []const []const u64) ![]Pair {
     var hashes: std.ArrayList(u64) = .empty;
@@ -89,6 +107,7 @@ pub fn pairs(a: A, sequences: []const []const u64) ![]Pair {
         hashes.shrinkRetainingCapacity(start + len);
         try sets.append(a, .{ .id = id, .start = start, .len = len });
     }
+    try rareFirst(a, hashes.items, sets.items);
     std.mem.sortUnstable(Set, sets.items, {}, Set.shorter);
 
     var heads: std.AutoHashMapUnmanaged(u64, usize) = .empty;
