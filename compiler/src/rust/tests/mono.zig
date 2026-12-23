@@ -334,3 +334,35 @@ test "rust.mono native single operation inlining respects inline attributes and 
         try t.expectEqual(37, run());
     }
 }
+
+test "rust.mono native pure expressions survive repeated arguments and branches" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = @import("programs.zig").items ++
+        \\#[lang="copy"] trait Copy {}
+        \\#[inline] fn mix(x:u64, y:u64) -> u64 { (y ^ 12) | (x & 3) }
+        \\#[inline(never)] fn keep(x:u64) -> u64 { (x ^ 7) & 255 }
+        \\#[unsafe(no_mangle)] pub extern "C" fn probe(input:u64)->i32 {
+        \\    let x = keep(input);
+        \\    let y = if x > 30 { mix(x, 50) } else { mix(x,x) };
+        \\    y as i32
+        \\}
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 {probe(34)}
+    ;
+    var out: Product = .{};
+    try single(a, src, null, &out);
+    const Op = @import("../../ir/ssa/mod.zig").Op;
+    const main = out.module.functions.items[out.entry].insts;
+    const call = std.mem.indexOfScalar(Op, main.items(.op), .call) orelse return error.MissingProbe;
+    const probe = main.items(.aux)[call];
+    const view = try @import("../../ir/opt/inliner.zig").inlineSingle(a, &out.module);
+    try t.expectEqual(3, std.mem.countScalar(Op, out.module.functions.items[probe].insts.items(.op), .call));
+    try t.expectEqual(1, std.mem.countScalar(Op, view.functions.items[probe].insts.items(.op), .call));
+    var image = try @import("../code/native_test.zig").publish(a, &view);
+    defer image.deinit();
+    const run = try image.getFn(*const fn (u64) callconv(.c) i32, probe);
+    try t.expectEqual(63, run(34));
+    try t.expectEqual(15, run(4));
+}
