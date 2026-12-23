@@ -45,16 +45,6 @@ from similarly spelled items would let a new dependency change old code.
 Even a public signature can omit a fact if callers can ask for it and the
 compiler can track which callers depend on its value.
 
-## Pipes and postfix match
-
-Evaluate the input once before each stage. Bind it to a fresh temporary
-if substitution could reorder effects or change a local read.
-
-- `x |> f` calls `f(x)`. `x |> f(a)` calls `f(x, a)` and `x |> obj.m(a)` calls `obj.m(x, a)`.
-- `x |> f(a, _)` calls `f(a, x)`. Reject nested and repeated placeholders.
-- Postfix match binds tighter than a pipe. Match the whole result with
-  `(x |> f(a, _)).match { ... }`.
-
 ## The changes
 
 The [2027 ownership rules](look-change-keep.md) make the caller's intent visible.
@@ -63,21 +53,7 @@ can use a provider in scope.
 
 ### Selected language rules
 
-**1. Handles.**
-- `Handle` is a marker trait with `Clone` as its supertrait; implementing it promises the clone
-  is cheap, cannot fail and yields the same object. `Vec`, `String` and maps are never handles:
-  their clones allocate and make a different value, and stay written.
-- A use of a handle that would move it, when the handle is used again on some later path, is a
-  copy. The last use on every path is a move, so nothing is counted twice needlessly. A closure
-  that must own its captures takes a copy of each handle it names.
-- No mark at the use (upstream's experiment writes `cfg.use`): it tells the reader nothing. Where
-  the cost matters, `#[blaze::norefcount]` on a function, an effect beside `noalloc`, makes each
-  implied copy an error naming the line.
-- Observable difference: a value lives until its last copy drops, and `Arc::strong_count`,
-  `get_mut` and `try_unwrap` can see copies. So it is edition-only, never on ordinary Rust.
-
-
-**2. Union delegation.**
+**Union delegation.**
 - **Unions are not only for errors.** `type AnySpec = OsSpec | VmSpec | WasmSpec;` is the closed
   family "one of these", with no wrapper enum to declare and no `From` impls to keep in step.
 - **A union implements a trait when every member does, by delegation**: calling a method calls
@@ -89,7 +65,7 @@ can use a provider in scope.
 - **One arm can handle every member**: `match x { each v => f(v) }` checks `f(v)` once per
   member type and is the delegation rule written by hand, for when no trait fits.
 
-**3. Views.**
+**Views.**
 - The compiler works out, for each method, which fields it looks at, which it changes, and which of
   them a borrow that it returns points into. Two uses whose fields are disjoint do not conflict:
 
@@ -109,7 +85,7 @@ can use a provider in scope.
   another thread may own it.
 - Layout and ABI are unchanged: the method still receives the whole pointer.
 
-**4. Pattern types cover enum variants.**
+**Pattern types cover enum variants.**
 - `T is PAT` is `T` restricted to the values that match `PAT`. A range is one case
   (`usize is 1..`); a variant is another: `Provider is Provider::Host(_)`,
   `Option<T> is Some(_)`, `Conn is Conn::Open { .. } | Conn::Draining { .. }`. There is no

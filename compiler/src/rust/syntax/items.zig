@@ -229,11 +229,7 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
             },
         };
         const g: G = if (projection) .{ .at = p.at(), .params = .{}, .explicit = false } else try G.begin(p);
-        var name: t.OptToken = .none;
-        if (p.tokens.extensions and p.ident() and p.peek(1) == .colon) {
-            name = @fromBackingInt(@backingInt(p.bump()));
-            _ = p.bump();
-        }
+        if (p.tokens.extensions and p.ident() and p.peek(1) == .colon) return p.fail("implement the trait on a wrapper type");
         if (p.eat(.kw_const)) f.is_const = true;
         if (p.tag() == .bang and p.peek(1) != .l_brace and p.peek(1) != .kw_where and p.peek(1) != .kw_for) f.is_negative = p.eat(.bang);
         var self = try types.ty(p);
@@ -242,11 +238,11 @@ fn itemIn(p: *P, outer: L, home: Home) E!I {
             if (p.tree.tag(self) != .ty_path) return p.fail("expected trait path");
             trait = p.tree.as(.ty_path, self).path;
             self = try types.ty(p);
-        } else if (name != .none) return p.fail("expected `for` in a named impl");
+        }
         const generics = try g.finish(p);
-        if (paths.atUsing(p)) return p.fail("an impl cannot take a capability yet; keep it in a field of the type");
+        if (paths.atUsing(p)) return p.fail("store the capability in a field of a wrapper type");
         const list = try members(p, &attrs, .associated);
-        return p.add(at, .{ .item_impl = .{ .attrs = attrs, .vis = vis, .name = name, .flags = f, .generics = generics, .trait = trait, .self = self, .items = list } });
+        return p.add(at, .{ .item_impl = .{ .attrs = attrs, .vis = vis, .flags = f, .generics = generics, .trait = trait, .self = self, .items = list } });
     }
     if (p.tag() == .kw_static or p.tag() == .kw_const) {
         const is_static = p.tag() == .kw_static;

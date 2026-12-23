@@ -1,7 +1,6 @@
 # Blaze extensions in the Rust front end
 
-This tracks the forms in the [edition](/compiler/design/edition.md)
-and [contextual traits](/compiler/design/contextual-traits.md) plans.
+This tracks the forms in the [edition](/compiler/design/edition.md) plan.
 A stage names the coverage verified in this front end. Accepting an inert attribute
 does not count. `pending` means no verified coverage here. Use `done` only when all
 applicable stages work and link the exact Zig test name to its file.
@@ -32,30 +31,20 @@ applicable stages work and link the exact Zig test name to its file.
 | Packed bits | `#[blaze::bits]` | pending | — |
 | Capability parameters | `fn f() using a: A {}`, every edition; a call takes the value from its scope by type, and as a value (`fn(&A)`) the function shows the parameter. Either side of `where` | syntax, names, items, body, flow, code | [rust.ext_types a using parameter runs with the value in scope](tests/body/given.zig) |
 | Capability bindings | `with a = value { f() }`, every edition; two values of one type in one scope are refused | syntax, names, body, flow, code | [rust.ext_types a using parameter comes from its scope or is refused](tests/body/given.zig) |
-| Named implementations | `impl W: Trait for T {}`; impls of one name in one scope form one witness, and supertraits must be written out, not derived | syntax, names, items, body | [rust.ext_types named impls are refused by name](tests/witness.zig) |
-| Witness types | `T via W`; inherent methods and fields need a conversion to `T` first | syntax, names, items, body, flow, code; a trait object made from one is refused (`GapWitnessObject`) | [rust.ext_types a witness runs its own impl](tests/witness.zig) |
-| Scoped selection | `with W { f(x) }`, blaze edition; each goal raised in the block either uses `W` or is refused (`witness_unreached`), as for `f::<T>(x)`, `<T as Trait>::f(x)` and a container built outside. `W` for a language trait other than the operators, `==`, `<` and `Clone` is refused (`GapScopedSyntaxTrait`) | syntax, names, body, flow, code | [rust.ext_types a with scope runs the impl it names](tests/body/scope.zig) |
-| Witness conversion | `#[blaze::converts(T)]` | pending | — |
-| Implementation capabilities | `impl W: Trait for T using log: Log {}` | pending; refused by name | [rust.ext_types using and with are refused by name where they have no meaning](tests/body/given.zig) |
 | Records | `(a: T, b: U)` | partial, unverified. Closed records, rest patterns and updates | [rust.ext_comptime line descriptions](tests/comptime.zig) |
 | Named arguments | `f(a: x)` | partial, unverified. `blaze world` reports `named_arguments` at local declarations. `World.nameArguments` proposes one edit set for private scalar functions with direct calls. | [rust.world naming parameters](tests/world.zig) |
 | Default arguments | `fn f(a: bool = false)`, `f(a: true)`, `f()` | partial, unverified. Direct calls, closed aliases and method declarations | [rust.ext_named](tests/programs.zig), [omission after an edit](tests/reuse.zig) |
 | Views | `&self.{a}` | pending | — |
 | Unique references | `&uniq T` | pending | — |
-| Handles | `#![blaze::handles]`, `#[lang = "blaze_handle"]` | pending | — |
-| No reference counting | `#[blaze::norefcount]` | pending | — |
 | Implied bounds | `fn total<I>(it: Wrapper<I>) -> I::Item` in `blaze-2027` or with `#![feature(blaze_implied_bounds)]` | pending | [rust.items implied bounds follow the edition of the header](tests/solve.zig) |
 | Anonymous parameters | `fn len(pool: &Pool<_, _>)`, `impl Block<_>` for type or const arguments in `blaze-2027` or with `#![feature(blaze_anon_params)]` | pending | [rust.body anonymous parameters are independent and inferred at the call](tests/solve.zig) |
 | Constant predicates | `where const { COND }` | pending | — |
 | Generic constant expressions | `[T; N + 1]` (`blaze_const_exprs`) | pending | — |
 | Sealed traits | `#[blaze::sealed]` | pending | — |
-| Specialization | `#![blaze::specialization]` | pending | — |
-| Specializable traits | `#[blaze::specialization_trait]` | pending | — |
 | Drop policy | `#[blaze::drop(early)]`, `#[blaze::drop(scoped)]` | pending | — |
 | Early drop | `#![blaze::early_drop]` | pending | — |
 | Head temporaries | In `blaze-2027`, `match`, `if let`, `while let`, `let … else` and `for` release temporary guards before the body. Copy a field out or name the guard with `let` to borrow it. A temporary that [only frees memory](flow/early-drop.md#1-which-values) keeps its usual scope. | pending verification | [rust.ownership a head releases its guards before the arm in 2027](tests/ownership.zig), [rust.flow a head borrowing a guard names the guard, a vector of integers can stay](tests/flow/pattern.zig) |
 | Contextual teardown | `#[blaze::drop_with]` | names, flow, code | [rust.ext_effects drop_with ends each value once, in reverse order][linear] |
-| Pipes | `x \|> f(a, _)` | pending | — |
 | Postfix match | `x.match { ... }` | pending | — |
 | Row shorthand | `f(.a > .b)` means `f(\|row\| row.a > row.b)` in every edition; not as a macro's `$e:expr` | syntax, body, flow, code | [rust.ext_row argument closures and omitted types run natively](tests/row.zig) |
 | Scaled literals | `10k`, `2MB`, `4KiB`, `1.5k` are untyped integers in every edition | syntax, names, items, body, code | [rust.ext_types scaled literals run natively](tests/body/integers.zig) |
@@ -70,30 +59,19 @@ applicable stages work and link the exact Zig test name to its file.
 | Trusted effects | `#[blaze::limit(alloc, trusted = "reason")]` vouches for the function’s own code. Effects of callbacks still count for the caller. | pending verification | [trust and callbacks](tests/effects_own.zig) |
 | [Test footprints](#test-footprints) | `#[blaze::footprint(clock, trusted = "samples a timer")]` | pending verification | [rust.check tests run again according to trusted footprints in their own crate](/compiler/src/project/commands.zig) |
 | Memoization | `#[blaze::memo]` | pending | — |
-| Request handling | `#[blaze::answers_request]` | pending | — |
-| Bounded work | `#[blaze::bounded_turn]` | pending | — |
-| Lock checking | `#[blaze::lock_checked]` | pending | — |
-| Suspension | `#[blaze::may_suspend]` | pending | — |
 | Capability checking | `#![blaze::capabilities]` | pending | — |
-| Position rendering | `#[blaze::renders_positions]` | pending | — |
 | Linearity | `#[blaze::linear]`; `<#[blaze::linear] T>` is merged into the check of each instance | names, flow | [rust.ext_effects linear values and errors end exactly once][linear] |
 | Consumption | `#[blaze::consumes]` | names, flow | [rust.ext_effects linear values and errors end exactly once][linear] |
 | Held resources | `#[blaze::holds]` is merged into a `PhantomData<T>` field, which owes what `T` owes | names, flow | [rust.ext_effects linear values and errors end exactly once][linear] |
 | Required handling | `#[blaze::must_handle]` | names, flow | [rust.ext_effects linear values and errors end exactly once][linear] |
-| Program lifetime | `#[blaze::program_lifetime]` | pending | — |
 | Trust | `#![blaze::trust(...)]` | pending | — |
-| Canonical encoding | `#![blaze::canonical_cbor]` | pending | — |
 | Policy fields | `#[blaze::policy]` | pending | — |
-| Pairing | `#[blaze::pairs_with]` | pending | — |
 | Checked arithmetic | in the blaze edition `a + b` and `a[i]` lose their check when proved; one that stays is a panic, in every build, which a function that promises none cannot have; what always overflows is refused | flow; the proof removes the check | [rust.ext_safe arithmetic that may overflow keeps its check unless the function promised not to panic][safe] |
 | No silent panic | a written row is a promise about panics too; without one they are inferred | instance check | [rust.ext_safe a function with a row does not panic unless the row says so][safe] |
 | Named hazards | `unsafe(ptr \| bounds) { }`, `unsafe(ffi) fn f()`; required in the blaze edition, allowed in all | syntax, items, body | [rust.ext_safe a grant allows only the hazards it names][safe] |
 | Complete enum matches | no `_` arm over a finite enum in the blaze edition | body | [rust.ext_safe a match on a finite enum names every variant][safe] |
-| Check elimination | `#[blaze::checkfree]`: merged into checked arithmetic | flow | [rust.ext_safe arithmetic and indexing are proved or refused][safe] |
 | Invariants | `#[blaze::invariant(...)]` | pending | — |
 | Proven unreachable | `blaze::unreachable!()` | pending | — |
-| Overflow lint | `blaze::implicit_overflow`: merged into checked arithmetic | flow | [rust.ext_safe arithmetic and indexing are proved or refused][safe] |
-| Cast lint | `blaze::lossy_as` | pending | — |
 | [Function conditions](/compiler/design/contracts.md) | `#[blaze::requires(x > 0)]`, `#[blaze::ensures(\|out\| *out > 0)]` | pending verification | [rust.contracts](tests/solve.zig) |
 | Compile-time iteration | `inline for f in fields_of::<T>()`, `inline for v in variants_of::<E>()`; fields of a struct, a tuple or a variant, and variants | syntax, types, mono | [rust.ext_comptime loops over fields run natively](tests/comptime.zig) |
 | Finite field bounds | `where for<F: Field<T>> F::Type: Debug`, also written `where each T: Debug`, in Blaze editions. A caller proves the trait for every field in declaration order or supplies the same bound for generic `T`. In an inline field loop the bound applies to `x.[f]`. | syntax, names, items, types, body, flow | [rust.ext_comptime each field implements Debug](tests/comptime.zig) |
@@ -103,7 +81,6 @@ applicable stages work and link the exact Zig test name to its file.
 | Marks | `#[blaze::mark(M)]` | pending | — |
 | Attribute definitions | `#[blaze::attr]` | pending | — |
 | Reflected types | `const { ROW }` in a type | partial, unverified. [Status](/compiler/design/type-of.md) | [rust.ext_comptime line descriptions](tests/comptime.zig) |
-| Multiple target versions | `#[blaze::multiversion]` | pending | — |
 | Portable SIMD | `#![blaze::simd]`, `native_lanes!()` | pending | — |
 | Loop dispatch | `#[loop_match]`, `#[const_continue]` | pending | — |
 | Tail calls | `become f()` | syntax, body lowering | — |

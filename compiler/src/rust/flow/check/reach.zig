@@ -331,7 +331,7 @@ fn walk(w: anytype, ts: ty.Types, t: T, above: usize) anyerror!void {
         .param => |p| w.param(p.index),
         .prim, .arbitrary_int, .foreign, .err, .ref, .ptr, .fn_def, .fn_ptr => {},
         inline .slice, .array => |v| try w.ends(v.elem, depth),
-        inline .pattern, .via => |v| try w.ends(v.ty, depth),
+        .pattern => |v| try w.ends(v.ty, depth),
         .tuple => |v| for (ts.items(v.elems)) |arg| try w.ends(arg.term(), depth),
         .adt => |v| {
             const bits = try w.bits(v);

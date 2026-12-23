@@ -92,7 +92,7 @@ fn classify(c: anytype, t: *const typed.Typed, uses: []const Consumer, start: us
             .borrow => |b| return if (b.mutability == .mut) .write else .read,
             .borrow_raw => |m| return if (m == .mut) .write else .read,
             .deref => |m| if (m == .mut) return .write,
-            .convert, .witness, .never_to_any, .reify_fn, .unsafe_fn, .closure_fn, .mut_to_const_ptr, .unsize => {},
+            .convert, .never_to_any, .reify_fn, .unsafe_fn, .closure_fn, .mut_to_const_ptr, .unsize => {},
         };
         const use: Use = switch (uses[i]) {
             .projection => |next| {

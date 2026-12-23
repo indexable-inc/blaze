@@ -18,7 +18,7 @@ cannot return a part of its argument, and data has to link by index, which can p
 table. The author decides to keep references in Austral.
 
 This is the best short list of what a Blaze edition must still answer before it drops written
-lifetimes. Typed ids cover the wrong table, and [contexts](/compiler/design/contextual-traits.md)
+lifetimes. Typed ids cover the wrong table, and [contexts](/compiler/src/rust/extensions.md)
 cover passing the table.
 
 Iterators and returned views remain open. For now the edition keeps references that can be returned
