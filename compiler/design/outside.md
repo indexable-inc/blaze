@@ -24,6 +24,21 @@ A script's output reaches the code only through expansion: a `cfg` that keeps an
 file. After it, the text of each function says all. So a kept check depends on the expanded function and not on what the
 script printed. A script that prints another hash at each edit then costs the function that reads the hash, not the crate.
 
+There are two keys, and types keep them apart:
+
+- A crate that is read from an image, and an answer about a whole crate, need equal *input*. `Plan.keys` has all of it,
+  what the script printed too.
+- The answers about single bodies are found by `Plan.asked`, which leaves that out. `rust/facts.zig` then compares the
+  definitions as they are after expansion. An answer stands while all that it read is equal.
+
+The second is right only if no later stage reads the input itself. So an expanded crate has `options`, with what the
+later stages may read, each value of it in `Reuse.world`, and `unkeyed`, with the rest. A test names the few files that
+may read `unkeyed`: they expand, link, or show the configuration to a person. A stage that needs one more value gets it
+in `Settings`, and then the key has it by itself.
+
+What a macro decided and no token of the item says is in the facts as well: a symbol from `#[export_name = env!(..)]`,
+the text of `global_asm!`, and the attribute that a `cfg_attr` gave.
+
 ## The name of code
 
 A project that hashes its source files wants to know whether *the code that made this answer* changed. A hash of files is

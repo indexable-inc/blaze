@@ -220,7 +220,7 @@ fn decide(c: *Crate, temp: A, place: Place, list: tree.List) !?[]const Place {
                 const name = v.word(start);
                 ranges.clearRetainingCapacity();
                 var needs: cfg.Needs = .{};
-                const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.options.cfg, &ranges, &needs) catch |err| {
+                const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.unkeyed.cfg, &ranges, &needs) catch |err| {
                     switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => |e| try c.fault(at, cfg.code(e), if (e == error.EscapedCfgLiteralTooLong) @errorName(e) else name),
@@ -477,7 +477,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     if (eq(name, "link") and shapes.hostLink(v, start, end)) {
         if (place.node == .none or c.ast(place.buffer).tag(place.node) != .item_foreign_mod)
             return c.fault(at, .invalid_attribute, "host symbols require an extern block");
-        for (c.options.cfg.values) |fact| {
+        for (c.unkeyed.cfg.values) |fact| {
             if (eq(fact.key, "target_os") and eq(fact.value, "macos")) break;
         } else return c.fault(at, .invalid_attribute, "link(kind = \"host\") requires the macOS loader");
     } else if (shapes.check(v, name, start, end)) |code| return c.fault(at, code, name);
@@ -609,7 +609,7 @@ fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {
     const tag = c.ast(p.buffer).tag(p.node);
     if (tag == .item_struct or tag == .item_enum or tag == .item_union)
         return c.builtins.attributes.unresolved.put(c.a, at, name);
-    if (c.options.expander != null and (tag == .field or tag == .variant or tag == .param_type or tag == .param_const or tag == .param_lifetime))
+    if (c.unkeyed.expander != null and (tag == .field or tag == .variant or tag == .param_type or tag == .param_const or tag == .param_lifetime))
         return proc.candidate(c, p, at, name);
     if (tag == .item_foreign_mod) {
         const entry = try c.builtins.attributes.foreign_attrs.getOrPut(c.a, p);

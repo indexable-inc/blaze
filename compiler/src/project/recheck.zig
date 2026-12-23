@@ -91,7 +91,7 @@ pub fn trial(a: A, c: *const Crate, edits: []const check.Edit, original: ?*const
         if (index < base.crates.unkept.len) return error.InvalidLibraryIndex;
         front.base = base;
     };
-    var options = c.options;
+    var options = @import("../rust/names/settings.zig").options(c);
     options.symbols = front.symbols;
     options.read = read;
     options.source = null;

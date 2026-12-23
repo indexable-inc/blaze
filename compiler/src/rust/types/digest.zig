@@ -72,18 +72,17 @@ fn crate(a: std.mem.Allocator, all: anytype, known: []?u128, i: usize) error{Out
     const options = &all[i].options;
     var h: Strong = .{};
     h.bytes(options.name);
-    for ([_][]const u8{ "CARGO_PKG_NAME", "CARGO_PKG_VERSION" }) |key| h.bytes(for (options.env) |v| {
-        if (std.mem.eql(u8, v.key, key)) break v.value;
-    } else "");
+    h.bytes(options.package_name);
+    h.bytes(options.package_version);
     h.word(@intFromBool(options.published));
-    const parts = try a.alloc(u128, @max(options.cfg.features.len, options.deps.len));
+    const parts = try a.alloc(u128, @max(options.features.len, options.deps.len));
     defer a.free(parts);
-    for (options.cfg.features, parts[0..options.cfg.features.len]) |feature, *part| {
+    for (options.features, parts[0..options.features.len]) |feature, *part| {
         var one: Strong = .{};
         one.bytes(feature);
         part.* = one.end();
     }
-    set(&h, parts[0..options.cfg.features.len]);
+    set(&h, parts[0..options.features.len]);
     // Crates depend on earlier ones only, so this ends.
     for (options.deps, parts[0..options.deps.len]) |dep, *part| part.* = try crate(a, all, known, @backingInt(dep.crate.options.id));
     set(&h, parts[0..options.deps.len]);
@@ -96,14 +95,15 @@ test "rust.types two crates have one identity only when nothing but their source
         const Options = struct {
             name: []const u8,
             file: []const u8,
-            env: []const struct { key: []const u8, value: []const u8 },
-            cfg: struct { features: []const []const u8 = &.{} } = .{},
+            package_name: []const u8,
+            package_version: []const u8,
+            features: []const []const u8 = &.{},
             deps: []const struct { crate: *const @import("../names/crate.zig").Crate } = &.{},
             published: bool = true,
         };
         options: Options,
         fn of(package: []const u8, version: []const u8, file: []const u8) @This() {
-            return .{ .options = .{ .name = "build_script_build", .file = file, .env = &.{ .{ .key = "CARGO_PKG_NAME", .value = package }, .{ .key = "CARGO_PKG_VERSION", .value = version } } } };
+            return .{ .options = .{ .name = "build_script_build", .file = file, .package_name = package, .package_version = version } };
         }
     };
     const t = std.testing;

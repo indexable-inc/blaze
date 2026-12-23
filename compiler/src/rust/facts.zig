@@ -9,6 +9,7 @@ const ids = @import("ids.zig");
 const tree = @import("syntax/tree.zig");
 const defs = @import("names/defs.zig");
 const Crate = @import("names/crate.zig").Crate;
+const Attrs = @import("names/attrs.zig").Attrs;
 const Part = @import("types/reads.zig").Part;
 const Bucket = @import("types/reads.zig").Bucket;
 const SelfKey = @import("types/query.zig").SelfKey;
@@ -199,6 +200,15 @@ pub const Facts = struct {
             .argument, .array_length, .repeat_count, .condition, .inline_body, .record_default => {},
             inline .parameter, .block => |p| try to.definition(out, around, p),
         }
+        // The names that attributes give. A macro can make one, and then no token of the attribute has it.
+        const m = f.db.crates.unkept[d.crate].metadata.items[d.index];
+        inline for (comptime std.meta.fieldNames(Attrs), 0..) |field, i| if (@FieldType(Attrs, field) == ?ids.Symbol) {
+            if (@field(m, field)) |s| {
+                out.word(i + 1);
+                out.bytes(f.db.symbols.get(s));
+            }
+        };
+        out.word(0);
     }
     const Named = struct {
         f: *const Facts,
@@ -483,6 +493,8 @@ fn Walk(comptime To: type) type {
             switch (t.get(p.node)) {
                 inline else => |x, tag| {
                     w.out.word(@backingInt(tag));
+                    // All of `global_asm!` is one, and its text can come from a file or a variable.
+                    if (tag == .expr_builtin) try w.builtin(p, x.name);
                     try w.payload(p, x, switch (tag) {
                         .root, .item_mod, .item_impl, .item_trait, .item_foreign_mod => .items,
                         .item_fn => .body,
@@ -511,6 +523,8 @@ fn Walk(comptime To: type) type {
                     };
                 }
                 try w.f.scalars(&w.out, w.to, w.d, d);
+                // The node has each `cfg_attr` as it is written, and this what it gave.
+                for (c.attrs(d)) |x| try w.node(x);
                 w.to.stands(d, w.d, w.part);
             };
             w.out.word(@backingInt(kind));
@@ -525,6 +539,11 @@ fn Walk(comptime To: type) type {
                 try w.stack.append(w.a, o);
             }
             switch (t.get(p.node)) {
+                .attr => |x| {
+                    // Which macro its name means is not in the name.
+                    if (c.builtins.attributes.contracts.get(p)) |k| inline for (comptime std.meta.fieldNames(@TypeOf(k))) |name| w.out.word(@intFromBool(@field(k, name)));
+                    try w.payload(p, x, .none);
+                },
                 // What they bind is in the paths that use it.
                 .item_use, .item_macro_rules, .item_macro => {},
                 .expr_builtin => |x| {
@@ -652,6 +671,8 @@ const Small = struct {
     threadlocal var text: []const u8 = "";
     threadlocal var functions: []const Def = &.{};
     threadlocal var gone: []const Def = &.{};
+    /// What the build script printed.
+    threadlocal var script: struct { env: []const @import("names/builtin.zig").Env = &.{}, cfg: @import("names/cfg.zig").Set = .{} } = .{};
     fn read(_: A, _: []const u8) ![]const u8 {
         return text;
     }
@@ -671,7 +692,7 @@ const Small = struct {
         const expander: ?proc.Expander = if (macros) .{ .context = fake, .run = proc.Fake.run } else null;
         const deps = try a.alloc(@import("names/crate.zig").Dependency, @intFromBool(macros));
         for (deps) |*dep| dep.* = .{ .name = "m", .crate = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "m", .file = proc.Fake.macros, .read = proc.Fake.read, .edition = .rust2021 }) };
-        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(@as(u32, @intFromBool(macros))), .deps = deps, .expander = expander, .name = "small", .file = "file", .read = read, .edition = .rust2021, .again = edited != null });
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(@as(u32, @intFromBool(macros))), .deps = deps, .expander = expander, .name = "small", .file = "file", .read = read, .edition = .rust2021, .again = edited != null, .env = script.env, .cfg = script.cfg });
         if (edited) |after| {
             const splice = @import("names/splice.zig");
             try splice.prepare(a, @constCast(c), &.empty);
@@ -688,6 +709,23 @@ const Small = struct {
         var q = db.worker(a, 0);
         try q.buildIndex();
         return .read(a, std.testing.allocator, db, .{ .pool = null });
+    }
+    /// Of the items: s shell, b body, c children, + new, - gone.
+    fn changes(a: A, old: Facts, new: Facts) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        var at: IdMap(u128, usize) = .empty;
+        for (new.names, 0..) |name, i| try std.testing.expect(try at.fetchPut(a, name, i) == null);
+        for (old.names, old.db.definitions, 0..) |name, d, i| if (item(old.db.crates.unkept[0], d)) {
+            const was = old.digests[i * parts ..][0..parts];
+            const j = at.fetchRemove(name) orelse {
+                try out.print(a, " -{s}", .{try path(a, old.db, d)});
+                continue;
+            };
+            const is = new.digests[j.value * parts ..][0..parts];
+            for (was, is, "sbct") |x, y, part| if (x != y and part != 't') try out.print(a, " {c}{s}", .{ part, try path(a, old.db, d) });
+        };
+        for (new.names, new.db.definitions) |name, d| if (at.contains(name) and item(new.db.crates.unkept[0], d)) try out.print(a, " +{s}", .{try path(a, new.db, d)});
+        return std.mem.trim(u8, out.items, " ");
     }
     fn path(a: A, db: *Database, d: Def) ![]const u8 {
         const c = db.crates.unkept[d.crate];
@@ -711,7 +749,7 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
         \\fn one(a: u8, b: u8) -> (u8, u8) { let c = a; twice!(c) }
         \\fn two<L>(x: L) -> L { let f = |y: L| y; f(x) }
     ;
-    // What is replaced, by what, and what changes: s shell, b body, c children, + new, - gone.
+    // What is replaced, by what, and what changes.
     for ([_][3][]const u8{
         .{ "let c = a", "/* said */ let  c = a", "" },
         .{ "enum E", "\n\n/// Said.\nenum E", "" },
@@ -735,20 +773,54 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
         errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, base, case[0]));
         const new = try Small.facts(a, try std.mem.replaceOwned(u8, a, base, case[0], case[1]), null);
-        var out: std.ArrayList(u8) = .empty;
-        var at: IdMap(u128, usize) = .empty;
-        for (new.names, 0..) |name, i| try t.expect(try at.fetchPut(a, name, i) == null);
-        for (old.names, old.db.definitions, 0..) |name, d, i| if (item(old.db.crates.unkept[0], d)) {
-            const was = old.digests[i * parts ..][0..parts];
-            const j = at.fetchRemove(name) orelse {
-                try out.print(a, " -{s}", .{try Small.path(a, old.db, d)});
-                continue;
-            };
-            const is = new.digests[j.value * parts ..][0..parts];
-            for (was, is, "sbct") |x, y, part| if (x != y and part != 't') try out.print(a, " {c}{s}", .{ part, try Small.path(a, old.db, d) });
-        };
-        for (new.names, new.db.definitions) |name, d| if (at.contains(name) and item(new.db.crates.unkept[0], d)) try out.print(a, " +{s}", .{try Small.path(a, new.db, d)});
-        try t.expectEqualStrings(case[2], std.mem.trim(u8, out.items, " "));
+        try t.expectEqualStrings(case[2], try Small.changes(a, old, new));
+    }
+}
+
+// The text is the same here, and only what a build script printed is not. All that an answer can read of that is in
+// these digests, because no key of a check has it.
+test "rust.facts another environment or configuration changes the parts that it made and nothing else" {
+    const t = std.testing;
+    const macros =
+        \#![no_core] #[lang="sized"] trait Sized {} #[lang="copy"] trait Copy {}
+        \#[rustc_builtin_macro] macro_rules! env {()=>{}} #[rustc_builtin_macro] macro_rules! option_env {()=>{}}
+        \#[rustc_builtin_macro] macro_rules! concat {()=>{}} #[rustc_builtin_macro] macro_rules! global_asm {()=>{}}
+        \#[rustc_builtin_macro] macro_rules! cfg {()=>{}} enum Option<T> { Some(T), None } use Option::{Some, None};
+        \macro_rules! own { ($e:expr) => { ($e, 1) } }
+        \fn apart() {}
+        \
+    ;
+    const Case = struct { source: []const u8, changes: []const u8 };
+    for ([_]Case{
+        .{ .source = "fn one() -> u8 { 1 }", .changes = "" },
+        .{ .source = "fn one() -> &'static str { env!(\"X\") } fn two() -> &'static str { one() }", .changes = "b.one" },
+        .{ .source = "fn one() -> &'static str { concat!(\"a\", env!(\"X\")) }", .changes = "b.one" },
+        .{ .source = "fn one() -> (&'static str, i32) { own!(env!(\"X\")) }", .changes = "b.one" },
+        .{ .source = "fn one() -> bool { cfg!(on) }", .changes = "b.one" },
+        .{ .source = "const ONE: &str = env!(\"X\"); fn two() -> &'static str { ONE }", .changes = "b.ONE" },
+        .{ .source = "fn one(#[cfg(on)] x: u8) {}", .changes = "s.one" },
+        .{ .source = "struct One { a: u8, #[cfg(on)] b: u8 }", .changes = "s.One" },
+        // What these decide is in no token of the item.
+        .{ .source = "#[export_name = env!(\"X\")] fn one() {}", .changes = "s.one" },
+        .{ .source = "#[link_section = env!(\"X\")] static ONE: u8 = 1;", .changes = "s.ONE" },
+        .{ .source = "struct One { #[cfg_attr(on, allow(dead_code))] a: u8 }", .changes = "s.One" },
+        .{ .source = "enum One { #[cfg_attr(on, default)] A, B }", .changes = "s.One" },
+        .{ .source = "global_asm!(env!(\"X\"));", .changes = "b.global_asm" },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("{s}\n", .{case.source});
+        const source = try std.mem.concat(a, u8, &.{ macros, case.source });
+        defer Small.script = .{};
+        Small.script = .{ .env = &.{.{ .key = "X", .value = ".text" }} };
+        const old = try Small.facts(a, source, null);
+        const same = try Small.facts(a, source, null);
+        try t.expectEqualStrings("", try Small.changes(a, old, same));
+        Small.script = .{ .env = &.{.{ .key = "X", .value = ".data" }}, .cfg = .{ .flags = &.{"on"} } };
+        const new = try Small.facts(a, source, null);
+        try t.expectEqual(0, new.db.crates.unkept[0].faults().len);
+        try t.expectEqualStrings(case.changes, try Small.changes(a, old, new));
     }
 }
 

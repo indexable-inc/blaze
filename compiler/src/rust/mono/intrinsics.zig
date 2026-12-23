@@ -374,10 +374,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T, caller: ?ids.Def) !?machine_o
 fn available(queue: anytype, kind: atomic.Kind, key: T) !void {
     const callee = queue.ts.get(key).fn_def;
     if (kind == .fence or kind == .compiler_fence or kind == .compare_exchange or !code.wide(queue.ts, queue.ts.items(callee.args)[0].term())) return;
-    for (queue.q.db.crates.inReuseKey()[callee.def.crate].options.cfg.values) |v| {
-        if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) return;
-    }
-    return error.GapAtomicWidth;
+    if (!queue.q.db.crates.inReuseKey()[callee.def.crate].options.wide_atomics) return error.GapAtomicWidth;
 }
 
 /// The orders stand among the generic arguments as `AtomicOrdering` values: success, then failure.

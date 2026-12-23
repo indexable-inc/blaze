@@ -118,7 +118,7 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
         if (texts == null) texts = try exact(a, plan, all, place);
         out.* = texts.?;
     };
-    var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, also != null or for (asked) |root| {
+    var bodies: Bodies = try .open(a, io, place, db, plan, all, also != null or for (asked) |root| {
         if (!root.known) break true;
     } else false);
     if (bodies.past) |*past| {
@@ -157,14 +157,15 @@ const Bodies = struct {
 
     const slots = 1 << 10;
 
-    fn open(a: A, io: Io, at: At, db: *const session.Database, plan: *const session.Plan, plan_keys: []const session.Key, all: []const Key, asked: bool) !Bodies {
+    fn open(a: A, io: Io, at: At, db: *const session.Database, plan: *const session.Plan, all: []const Key, asked: bool) !Bodies {
         var h = Blake3.init(.{});
-        h.update("checked bodies 1");
+        h.update("checked bodies 2");
         for (plan.units, plan.built) |unit, built| if (built != null) {
             h.update(std.mem.asBytes(&@as(u64, unit.root.len)));
             h.update(unit.root);
         };
-        for (plan_keys) |*key| h.update(key);
+        // What a script printed is not here: `reuse.zig` compares what the crates are made of.
+        for (try plan.asked(a)) |*key| h.update(key);
         var name: Key = undefined;
         h.final(&name);
         // What is below the program's own crates is one with this check, and those are told apart piece by piece.
@@ -369,5 +370,66 @@ test "rust.check a stored verdict is found again, and a damaged one is not" {
         try v.file.writePositionalAll(t.io, key[0..n], Verdicts.place(key));
         try v.file.writePositionalAll(t.io, &[_]u8{0}, Verdicts.place(key) + n);
         try t.expect(!try v.has(key));
+    }
+}
+
+test "rust.reuse a script that prints something else still finds what the last check left" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Unit = @import("../rust/package/mod.zig").Unit;
+    const Fixture = struct {
+        const below = "#![no_core] " ++ @import("../rust/tests/programs.zig").items ++
+            \\#[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+            \\#[rustc_builtin_macro] macro_rules! env {()=>{}}
+            \\pub fn hash() -> &'static str { env!("HASH") } pub fn uses() -> &'static str { hash() } pub fn apart() -> i32 { 1 }
+        ;
+        fn read(_: A, file: []const u8) ![]const u8 {
+            return if (std.mem.eql(u8, file, "app")) "pub fn above() -> &'static str { dep::uses() }" else below;
+        }
+    };
+    const script: Unit = .{ .package = .{ .dir = "dep", .name = "dep", .version = "1.0.0" }, .target = .{ .kind = .build, .name = "build", .path = "build.rs" }, .crate_name = "build", .root = "build", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+    var dep = script;
+    dep.target = .{ .kind = .lib, .name = "dep", .path = "lib.rs" };
+    dep.crate_name = "dep";
+    dep.root = "dep";
+    dep.build_script = 0;
+    var app = dep;
+    app.crate_name = "app";
+    app.root = "app";
+    app.build_script = null;
+    app.dependencies = &.{.{ .unit = 1, .extern_name = "dep" }};
+    const units = [_]Unit{ script, dep, app };
+    const at: At = .{ .home = try tmp.dir.realPathFileAlloc(t.io, ".", a), .base = @splat(1) };
+    var last: ?struct { keys: []const session.Key, place: Own.Place } = null;
+    // How many bodies are checked after the script printed this. None the second time: each crate has its verdict.
+    for ([_]struct { []const u8, usize }{ .{ "one", 4 }, .{ "one", 0 }, .{ "two", 1 }, .{ "one", 1 } }, 0..) |case, n| {
+        errdefer std.debug.print("step {d}\n", .{n});
+        var plan = try session.Plan.init(a, &units, &.{2});
+        var digest: Key = undefined;
+        Blake3.hash(case[0], &digest, .{});
+        plan.scripts = &.{.{ .digest = digest, .out_dir = "/out", .ordered = &.{.{ .env = .{ .name = "HASH", .value = case[0] } }}, .stdout = "", .stderr = "" }};
+        var front = try session.Session.init(a, &.{});
+        var roots: std.ArrayList(check.Root) = .empty;
+        while (try plan.next(&front, Fixture.read)) |c| try roots.append(a, .{ .crate = c });
+        var db = try front.queries(1);
+        const plan_keys = try plan.keys(a);
+        var own: Own = .{};
+        const report = try judge(a, t.allocator, t.io, &db, roots.items, &plan, plan_keys, at, &own, .{}, .flow, null, null);
+        try t.expectEqual(0, report.status());
+        var checked: usize = 0;
+        if (own.past) |past| for (past.bodies) |d| {
+            const c = db.crates.unkept[d.crate];
+            if (c.column(d, .parent) != @import("../rust/ids.zig").Def.none) checked += 1;
+        };
+        try t.expectEqual(case[1], checked);
+        if (last) |l| {
+            try t.expectEqual(std.mem.eql(u8, case[0], "one") and n == 1, std.meta.eql(l.keys[1], plan_keys[1]));
+            try t.expectEqual(l.place, own.place.?);
+        }
+        last = .{ .keys = plan_keys, .place = own.place.? };
     }
 }

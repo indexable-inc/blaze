@@ -52,9 +52,9 @@ pub const Printed = struct {
     }
 };
 
+/// All that a crate is given beside its text. `settings.zig` splits it into what the later stages read, which is in the
+/// key of what they answer, and what only the expansion reads.
 pub const Options = struct {
-    /// Used only while the crate is built.
-    pub const unsaved = .{ "read", "queue", "expander", "lane" };
     symbols: *Symbols,
     file: Str,
     name: Str,
@@ -110,7 +110,7 @@ pub fn without(a: A, roots: []const *const Crate) ![]const Lack {
         fn visit(w: *@This(), c: *const Crate) !void {
             if ((try w.seen.getOrPut(w.a, c)).found_existing) return;
             for (c.options.deps) |dep| try w.visit(dep.crate);
-            for (c.options.without) |library| {
+            for (c.unkeyed.without) |library| {
                 const slot = try w.found.getOrPut(w.a, library);
                 if (!slot.found_existing) slot.value_ptr.* = c.options.name;
             }
@@ -158,7 +158,9 @@ pub const Crate = struct {
     scratch: *@import("../scratch.zig").Scratch,
     work: A,
     files: *files_mod.Files,
-    options: Options,
+    options: @import("settings.zig").Settings,
+    /// Only for the stage that expands. No key has it, and `settings.zig` says who else may read it.
+    unkeyed: @import("settings.zig").Unkeyed,
     symbols: *Symbols,
     table: imports.Table,
     discovery: ?*discovery_mod.Cache = null,
@@ -256,7 +258,8 @@ pub const Crate = struct {
 
     /// Has no definition. It stands for a number that a session does not use.
     pub fn empty(a: A, symbols: *Symbols) !Crate {
-        return .{ .a = a, .scratch = undefined, .work = a, .files = undefined, .options = .{ .symbols = symbols, .file = "", .name = "", .id = @fromBackingInt(0), .read = unread, .edition = .rust2015 }, .symbols = symbols, .table = undefined };
+        const o: Options = .{ .symbols = symbols, .file = "", .name = "", .id = @fromBackingInt(0), .read = unread, .edition = .rust2015 };
+        return .{ .a = a, .scratch = undefined, .work = a, .files = undefined, .options = try .of(a, o), .unkeyed = .of(o), .symbols = symbols, .table = undefined };
     }
     /// The crate's own module. An empty crate has none.
     pub fn rootModule(c: *const Crate) ?Def {
@@ -1156,7 +1159,7 @@ pub fn build(a: A, o: Options) !Crate {
     // Another thread may still hold a file of this crate when the crate is done.
     const files = try a.create(files_mod.Files);
     files.* = .{ .a = a, .texts = if (o.shown == .kept) .{ .kept = a } else .{ .own = .{ .arena = .init(lane.scratch.child) } }, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue };
-    var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root) };
+    var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = try .of(a, o), .unkeyed = .of(o), .symbols = o.symbols, .table = try .init(work, o.symbols, root) };
     c.table.prelude = o.prelude;
     if (o.edition == .blaze2027) {
         c.discovery = try a.create(discovery_mod.Cache);
