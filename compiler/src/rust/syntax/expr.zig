@@ -65,6 +65,7 @@ const ops = blk: {
 };
 const range_prec = ops[@backingInt(Tag.dot_dot)].prec;
 const default_prec = range_prec + 1;
+pub const bit_or_prec = ops[@backingInt(Tag.pipe)].prec;
 pub const comparison_prec = ops[@backingInt(Tag.eq_eq)].prec;
 const cast_prec = ops[@backingInt(Tag.kw_as)].prec;
 
