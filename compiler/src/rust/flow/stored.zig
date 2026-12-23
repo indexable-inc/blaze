@@ -223,10 +223,17 @@ pub const Stored = struct {
     /// The whole graph, but for its promoted constants.
     pub fn body(s: *const Stored, a: A) !g.Body {
         var out: g.Body = undefined;
-        inline for (comptime std.meta.fieldNames(g.Head)) |name| @field(out, name) = @field(s.head, name);
-        inline for (.{ "statement_origins", "promoted", "annotations", "written", "claims", "frozen" }) |name| @field(out, name) = &.{};
         const opened = try s.open(a);
-        inline for (columns) |name| @field(out, name) = @field(opened, name);
+        // The header only holds the argument locals. Prefer the full columns.
+        // Check-only slices have no stored column and reopen empty.
+        inline for (comptime std.meta.fieldNames(g.Body)) |name| {
+            @field(out, name) = if (@hasField(Columns, name))
+                @field(opened, name)
+            else if (@hasField(g.Head, name))
+                @field(s.head, name)
+            else
+                &.{};
+        }
         return out;
     }
 
