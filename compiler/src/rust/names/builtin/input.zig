@@ -304,7 +304,19 @@ pub fn readInclude(a: A, read: @import("../modules.zig").Read, file: Str, path: 
     return .{ .file = abs, .source = contents };
 }
 
-pub const Variable = struct { key: Str, value: ?Str, diagnostic: ?Str };
+pub const Variable = struct {
+    key: Str,
+    value: ?Str,
+    diagnostic: ?Str,
+
+    pub fn required(v: Variable, c: *Crate, p: Place) !Str {
+        if (v.value) |value| return value;
+        if (c.options.without.len != 0) return error.UndefinedEnvironmentVariable;
+        const reason = v.diagnostic orelse try std.fmt.allocPrint(c.a, "environment variable `{s}` is not defined", .{v.key});
+        try c.fault(p, .missing_env, reason);
+        return error.BuiltinReported;
+    }
+};
 
 pub fn variable(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, depth: usize, optional: bool) !Variable {
     const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
@@ -360,7 +372,7 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
     if (std.mem.eql(u8, name, "concat")) return join(c, scope, p, v, begin, stop, depth + 1);
     if (std.mem.eql(u8, name, "env")) {
         const resolved = try variable(c, scope, p, v, begin, stop, depth + 1, false);
-        return resolved.value orelse error.UndefinedEnvironmentVariable;
+        return resolved.required(c, p);
     }
     if (std.mem.eql(u8, name, "include_str")) {
         const last = if (stop > begin and v.tokens.tags[stop - 1] == .comma) stop - 1 else stop;

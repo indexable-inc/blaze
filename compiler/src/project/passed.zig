@@ -26,6 +26,7 @@ const Record = struct {
 
     const Row = struct {
         path: S,
+        ignored: ?bool = null,
         key: [32]u8,
         fixed: bool,
         outside: ?S = null,
@@ -80,13 +81,18 @@ pub fn explainProgram(a: A, io: Io, program: S, w: *Io.Writer) !void {
 }
 
 /// After a build wrote `program`.
-pub fn note(a: A, io: Io, program: S, tests: []const footprint.Test) !void {
+pub fn note(a: A, io: Io, program: S, tests: []const footprint.Test, cases: ?[]const @import("../rust/names/crate.zig").Case) !void {
     const old = try read(a, io, program);
     var stalled: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
     for (old.tests) |t| if (t.watchdog) try stalled.put(a, t.key, {});
     const rows = try a.alloc(Record.Row, tests.len);
-    for (rows, tests) |*to, t| {
+    if (cases) |all| if (all.len != tests.len) return error.MissingTestFootprint;
+    for (rows, tests, 0..) |*to, t, i| {
         to.* = .{ .path = t.path, .key = std.fmt.bytesToHex(t.key, .lower), .fixed = t.fixed, .outside = t.outside, .group = t.group, .streams = t.streams };
+        if (cases) |all| {
+            if (!std.mem.eql(u8, all[i].path, t.path)) return error.MissingTestFootprint;
+            to.ignored = all[i].ignored;
+        }
         if (t.fixed and stalled.contains(to.key)) to.stalled();
     }
     try write(a, io, program, .{ .program = try stamp(io, program), .tests = rows, .passed = old.passed });
@@ -140,7 +146,11 @@ pub const Plan = struct {
 
 /// A cached harness needs its footprint even when every test runs.
 pub fn ready(a: A, io: Io, programs: []const S) !bool {
-    for (programs) |program| if (!std.meta.eql((try read(a, io, program)).program, try stamp(io, program))) return false;
+    for (programs) |program| {
+        const r = try read(a, io, program);
+        if (!std.meta.eql(r.program, try stamp(io, program))) return false;
+        for (r.tests) |t| if (t.ignored == null) return false;
+    }
     return true;
 }
 
@@ -294,8 +304,12 @@ const Results = struct {
     failed: bool = false,
 };
 
+fn readLog(a: A, io: Io, folder: S) !S {
+    return Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ folder, "log" }), a, .limited(256 << 20)) catch |err| if (err == error.FileNotFound) "" else return err;
+}
+
 fn results(a: A, io: Io, folder: S) !Results {
-    const log = Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ folder, "log" }), a, .limited(256 << 20)) catch |err| if (err == error.FileNotFound) "" else return err;
+    const log = try readLog(a, io, folder);
     var out: Results = .{};
     var lines = std.mem.splitScalar(u8, log, '\n');
     // Text without an end of line may be half a name.
@@ -304,6 +318,168 @@ fn results(a: A, io: Io, folder: S) !Results {
         if (std.mem.startsWith(u8, line, "failed")) out.failed = true;
     };
     return out;
+}
+
+/// One inventory of the selected native harnesses. A listed_summary proves
+/// discovery only. Consumers need a final finished event with complete=true.
+pub const Inventory = struct {
+    out: *Io.Writer,
+    suites: []const Record,
+    filter: Filter,
+    complete: bool = true,
+    listed: usize = 0,
+    reported: usize = 0,
+
+    fn emit(self: *const Inventory, row: anytype) !void {
+        try std.json.Stringify.value(row, .{}, self.out);
+        try self.out.writeByte('\n');
+    }
+
+    pub fn open(a: A, io: Io, files: []const S, args: []const S, out: *Io.Writer, list: bool) !Inventory {
+        const filter = try Filter.of(a, args) orelse return error.InventoryRequiresNameFilters;
+        const suites = try a.alloc(Record, files.len);
+        var inv: Inventory = .{ .out = out, .filter = filter, .suites = suites };
+        try inv.emit(.{ .event = "inventory", .version = 1, .list_only = list });
+        for (files, suites, 0..) |file, *r, i| {
+            r.* = try read(a, io, file);
+            try inv.verify(io, file, i);
+            const before = inv.listed;
+            for (r.tests) |t| {
+                if (!filter.takes(t.path)) continue;
+                const ignored = t.ignored orelse return error.MissingTestFootprint;
+                try inv.emit(.{ .event = "listed", .suite = file, .name = t.path, .ignored = ignored });
+                inv.listed += 1;
+            }
+            if (before == inv.listed) try inv.emit(.{ .event = "empty_suite", .suite = file, .filtered = r.tests.len });
+        }
+        try inv.emit(.{ .event = "listed_summary", .suites = files.len, .tests = inv.listed });
+        try out.flush();
+        return inv;
+    }
+
+    pub fn verify(self: *const Inventory, io: Io, file: S, i: usize) !void {
+        if (!std.meta.eql(self.suites[i].program, try stamp(io, file))) return error.MissingTestFootprint;
+    }
+
+    const Outcome = enum { ok, failed, ignored, kept };
+
+    /// Use only complete harness log lines. A process exit alone cannot
+    /// supply a verdict for an individual test.
+    pub fn report(self: *Inventory, a: A, io: Io, file: S, i: usize, selection: ?Plan, folder: ?S, verdict: u8) !void {
+        try self.verify(io, file, i);
+        const tests = self.suites[i].tests;
+        if (selection) |p| {
+            if (p.leave.len != tests.len) return error.MissingTestFootprint;
+            for (p.record.tests, tests) |ran, listed| {
+                if (!std.mem.eql(u8, ran.path, listed.path)) return error.MissingTestFootprint;
+            }
+        }
+        var observed: std.StringHashMapUnmanaged(Outcome) = .empty;
+        if (folder) |dir| {
+            var lines = std.mem.splitScalar(u8, try readLog(a, io, dir), '\n');
+            while (lines.next()) |line| {
+                if (lines.index == null) {
+                    if (line.len != 0) self.complete = false;
+                    break;
+                }
+                const split = std.mem.findScalarLast(u8, line, ' ') orelse {
+                    self.complete = false;
+                    continue;
+                };
+                const label = line[0..split];
+                const outcome: Outcome = if (std.mem.eql(u8, label, "ok"))
+                    .ok
+                else if (std.mem.eql(u8, label, "failed") or std.mem.startsWith(u8, label, "failed: "))
+                    .failed
+                else if (std.mem.eql(u8, label, "ignored") or std.mem.startsWith(u8, label, "ignored: "))
+                    .ignored
+                else {
+                    self.complete = false;
+                    continue;
+                };
+                const prior = try observed.fetchPut(a, line[split + 1 ..], outcome);
+                if (prior != null) self.complete = false;
+            }
+        }
+        var failed = false;
+        for (tests, 0..) |t, index| {
+            if (!self.filter.takes(t.path)) continue;
+            const outcome: Outcome = if (selection != null and selection.?.leave[index]) .kept else (observed.fetchRemove(t.path) orelse continue).value;
+            if ((outcome == .ignored) != t.ignored.?) self.complete = false;
+            failed = failed or outcome == .failed;
+            try self.emit(.{ .event = "result", .suite = file, .name = t.path, .outcome = @tagName(outcome) });
+            self.reported += 1;
+        }
+        if (observed.count() != 0 or verdict != (if (failed) @as(u8, 101) else 0)) self.complete = false;
+        try self.emit(.{ .event = "suite_finished", .suite = file, .status = verdict });
+        try self.out.flush();
+    }
+
+    pub fn finish(self: *const Inventory, status: u8, list: bool) !void {
+        const complete = self.complete and (list or self.reported == self.listed);
+        try self.emit(.{ .event = "finished", .status = status, .results = self.reported, .complete = complete });
+        try self.out.flush();
+    }
+};
+
+test "rust.check test inventory keeps selection, ignored and cached tests and detects interruptions" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const files = [_]S{ try std.fs.path.join(a, &.{ dir, "empty" }), try std.fs.path.join(a, &.{ dir, "integration" }) };
+    for (files) |file| try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = "a" });
+    try note(a, t.io, files[0], &.{}, &.{});
+    try note(a, t.io, files[1], &.{
+        .{ .path = "old", .key = @splat(1), .outside = null },
+        .{ .path = "pending", .key = @splat(2), .outside = null },
+        .{ .path = "fresh", .key = @splat(3), .outside = null },
+    }, &.{
+        .{ .path = "old", .how = "", .ignored = false },
+        .{ .path = "pending", .how = "", .ignored = true },
+        .{ .path = "fresh", .how = "", .ignored = false },
+    });
+    var listing: Io.Writer.Allocating = .init(a);
+    const alone = try Inventory.open(a, t.io, &files, &.{}, &listing.writer, true);
+    try alone.finish(0, true);
+    try t.expectEqual(3, alone.listed);
+    try t.expect(std.mem.find(u8, listing.written(), "\"empty_suite\"") != null);
+    try t.expect(std.mem.find(u8, listing.written(), "\"ignored\":true") != null);
+    var filtered: Io.Writer.Allocating = .init(a);
+    try t.expectEqual(1, (try Inventory.open(a, t.io, &files, &.{ "--exact", "old" }, &filtered.writer, true)).listed);
+    try t.expectError(error.InventoryRequiresNameFilters, Inventory.open(a, t.io, &files, &.{"--skip"}, &filtered.writer, true));
+    for ([_]S{ "ok fresh\n", "failed fresh\n", "ok fresh" }, [_]u8{ 0, 101, 0 }, [_]bool{ true, true, false }) |last, code, complete| {
+        var out: Io.Writer.Allocating = .init(a);
+        var inv = try Inventory.open(a, t.io, &files, &.{}, &out.writer, false);
+        var listed = std.mem.tokenizeScalar(u8, listing.written(), '\n');
+        var combined = std.mem.tokenizeScalar(u8, out.written(), '\n');
+        _ = listed.next();
+        _ = combined.next();
+        while (combined.next()) |line| try t.expectEqualStrings(listed.next().?, line);
+        try t.expect(std.mem.find(u8, out.written(), "\"finished\"") == null);
+        const selected: Plan = .{ .record = inv.suites[1], .salt = @splat(0), .leave = &.{ true, false, false }, .takes = &.{ true, true, true } };
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "log", .data = try std.mem.concat(a, u8, &.{ "ignored: pending fix pending\n", last }) });
+        try inv.report(a, t.io, files[0], 0, null, null, 0);
+        try inv.report(a, t.io, files[1], 1, selected, dir, code);
+        try inv.finish(code, false);
+        try t.expect(std.mem.find(u8, out.written(), "\"kept\"") != null);
+        try t.expectEqual(@as(usize, if (complete) 3 else 2), inv.reported);
+        var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+        var finished = false;
+        while (lines.next()) |line| {
+            const row = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
+            if (!std.mem.eql(u8, row.object.get("event").?.string, "finished")) continue;
+            try t.expectEqual(complete, row.object.get("complete").?.bool);
+            try t.expectEqual(@as(i64, code), row.object.get("status").?.integer);
+            finished = true;
+        }
+        try t.expect(finished);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "integration", .data = "changed" });
+    try t.expectError(error.MissingTestFootprint, alone.verify(t.io, files[1], 1));
 }
 
 pub const Retries = struct {
@@ -394,7 +570,7 @@ test "rust.reuse a test program has a plan of what to leave out, but on Windows 
     try tmp.dir.writeFile(t.io, .{ .sub_path = "program", .data = "x" });
     const file = try tmp.dir.realPathFileAlloc(t.io, "program", a);
     const tests = &[_]footprint.Test{.{ .path = "one", .key = @splat(1), .outside = null }};
-    try note(a, t.io, file, tests);
+    try note(a, t.io, file, tests, null);
     const env: std.process.Environ.Map = .init(a);
     const all = builtin.os.tag == .windows or try std.Thread.getCpuCount() == 1;
     const first = try plan(a, t.io, file, &.{}, &env, false, ".", .build);
@@ -404,7 +580,7 @@ test "rust.reuse a test program has a plan of what to leave out, but on Windows 
     record.passed = &.{.{ .key = initial.salted(record.tests[0].key), .inputs = &.{} }};
     try write(a, t.io, file, record);
     for ([_]Goal{ .speed, .size, .build }) |goal| {
-        try note(a, t.io, file, tests);
+        try note(a, t.io, file, tests, null);
         const next = (try plan(a, t.io, file, &.{}, &env, false, ".", goal)).?;
         try t.expectEqual(@intFromBool(goal == .build), next.left);
     }

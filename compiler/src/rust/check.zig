@@ -540,6 +540,8 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             state.open = false;
             // As rustc, which stops there: names are missing because their file is.
             if (state.lost and (f.code != .syntax or !c.lost)) continue;
+            // Only this crate's script can supply its env! values. Its refusal is already reported.
+            if (!root.whole and f.code == .missing_env) continue;
             try out.append(a, .{
                 .cause = .{ .names = f.code },
                 .state = f.code.state(),
@@ -773,7 +775,7 @@ fn numbered(a: A, reason: S) A.Error![]const u16 {
 
 fn nameCodes(code: defs.Code) []const u16 {
     return switch (code) {
-        .syntax, .unresolved_macro, .no_rule_matched, .recursion_limit, .invalid_attribute, .compile_error, .missing_library, .gap => &.{},
+        .syntax, .unresolved_macro, .no_rule_matched, .recursion_limit, .invalid_attribute, .compile_error, .missing_library, .missing_env, .gap => &.{},
         .unresolved_import => &.{ 432, 433, 463 },
         .unresolved_path, .unresolved_unstable => &.{ 261, 405, 408, 411, 412, 416, 423, 424, 425, 426, 433, 531, 532, 573, 574, 576 },
         .outer_parameter => &.{401},
