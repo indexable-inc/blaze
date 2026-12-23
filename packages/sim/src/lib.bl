@@ -129,7 +129,7 @@ pub use storage::{
     STORAGE_SECTOR_BYTES, StorageFault, StorageFaultKind, StorageFaultPoint, StorageFaultState,
     StorageFaultSwarm, StorageFaultTarget, TearGranularity,
 };
-pub use differ::{Answer, Approved, Differ, Pair, Side, differ, differ_all};
+pub use differ::{Answer, Approved, Differ, Pair, Side, cache_edits, differ, differ_all};
 pub use any_in::AnyIn;
 pub use draw::Any;
 pub use error_fault::{
