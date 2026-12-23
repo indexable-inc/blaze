@@ -2173,7 +2173,7 @@ pub fn Constraints(comptime Q: type) type {
                     // Pointers may change their pointee and its lifetimes, but no vtable may outlive its type.
                     const p = s.ts.get(from);
                     const k = s.ts.get(into);
-                    if (p != .ptr or k != .ptr) return error.GapCastType;
+                    if (p != .ptr or k != .ptr) return error.GapPointerCast;
                     const old = s.ts.get(try s.tail(p.ptr.ty));
                     const new = s.ts.get(try s.tail(k.ptr.ty));
                     if (old != .dynamic or new != .dynamic) return;
@@ -2659,8 +2659,8 @@ pub fn Constraints(comptime Q: type) type {
                     try s.sub(ret, tys[params.len].term());
                 },
                 .closure => {
-                    // The language hands what fails here to the enclosing body.
-                    s.vague = true;
+                    // `owe` hands to the enclosing body all that it can name.
+                    if (s.needs == null) s.vague = true;
                     if (params.len == 0) return error.GapRegionSignature;
                     const whole = if (s.coroutine) |t| try s.land(t, .fresh) else params[0];
                     const k = s.ts.get(whole);
