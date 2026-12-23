@@ -18,7 +18,8 @@ const Tables = @import("unwind_tables.zig").Tables;
 /// `target` is an offset in the globals, the number of an import or the number of a thread-local.
 /// For a thread-local on x86-64 `offset` names the first of `thread_site` bytes.
 /// Another `part` than a site names one instruction of compiled C on arm64.
-pub const Patch = struct { offset: u32, target: u32, rd: u5 = 0, part: ssa.Machine.Ref.Part = .site };
+/// `more`: bytes after the start of a thread-local.
+pub const Patch = struct { offset: u32, target: u32, more: u32 = 0, rd: u5 = 0, part: ssa.Machine.Ref.Part = .site };
 /// Internal references are resolved. The literals follow the code at once.
 pub const LinkInput = struct {
     code: []const u8,
@@ -120,6 +121,19 @@ const Site = enum {
         }
     }
 };
+/// Null: the instruction has no room for it.
+fn distance(word: u32, part: ssa.Machine.Ref.Part, value: u64) ?u32 {
+    const from: u6, const width: u5, const at: u5 = switch (part) {
+        .high => .{ 12, 12, 10 },
+        .upper => .{ 16, 16, 5 },
+        .lower => .{ 0, 16, 5 },
+        .site, .page, .low => unreachable,
+    };
+    const mask = (@as(u32, 1) << width) - 1;
+    const bits = value >> from;
+    if (part != .lower and bits > mask) return null;
+    return word & ~(mask << at) | (@as(u32, @truncate(bits)) & mask) << at;
+}
 const mrs_tpidr = 0xD53B_D040;
 const msr_tpidr = 0xD51B_D040;
 fn page(rd: u5, at: u64, target: u64) u32 {
@@ -789,13 +803,19 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
                 .slot => if (p.target < input.extern_syms.len) @intCast(l.address(.got) + 8 * @as(u64, p.target)) else return error.InvalidPatch,
                 .thread => blk: {
                     const offset = try input.threads.offset(p.target);
-                    break :blk tls.?.fromPointer(machine) + offset;
+                    break :blk tls.?.fromPointer(machine) + offset + p.more;
                 },
             };
             if (p.part != .site) {
-                if (machine != .aarch64 or site == .thread) return error.InvalidPatch;
-                const word = text[p.offset..][0..4];
-                put(u32, word, 0, enc.half(std.mem.readInt(u32, word, .little), p.part == .low, l.address(.text) + p.offset, @intCast(target)) orelse return error.InvalidPatch);
+                if (machine != .aarch64 or (site == .thread and p.part == .page)) return error.InvalidPatch;
+                const bytes = text[p.offset..][0..4];
+                const word = std.mem.readInt(u32, bytes, .little);
+                const value: u64 = @intCast(target);
+                put(u32, bytes, 0, switch (p.part) {
+                    .site => unreachable,
+                    .page, .low => enc.half(word, p.part == .low, l.address(.text) + p.offset, value) orelse return error.InvalidPatch,
+                    .high, .upper, .lower => if (site == .thread) distance(word, p.part, value) orelse return error.ThreadLocalsTooLarge else return error.InvalidPatch,
+                });
                 continue;
             }
             try site.write(machine, text[p.offset..][0..len], p.rd, l.address(.text) + p.offset, target);
@@ -859,7 +879,7 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
                     .global => |offset| .{ &globals, offset },
                     .thread => |number| .{ &threads, number },
                 };
-                try list.append(scratch, .{ .offset = try std.math.mul(u32, p.word_idx, unit), .target = target, .rd = p.rd, .part = p.part });
+                try list.append(scratch, .{ .more = p.offset, .offset = try std.math.mul(u32, p.word_idx, unit), .target = target, .rd = p.rd, .part = p.part });
             }
             const externs = try scratch.alloc(Patch, c.extern_patches.items.len);
             for (externs, c.extern_patches.items) |*to, p| to.* = .{ .offset = try std.math.mul(u32, p.word_idx, unit), .target = p.sym_id, .rd = p.rd, .part = p.part };

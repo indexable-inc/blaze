@@ -145,6 +145,8 @@ pub const Pool = struct {
     /// Their homes come last, in `finish`: code needs only the number.
     thread_images: std.ArrayList(ImageId) = .empty,
     native_threads: std.ArrayList(ssa.ThreadImage) = .empty,
+    /// Addresses in `native_threads`. Each `at` counts from the start of its thread-local.
+    thread_pointers: std.ArrayList(struct { number: u32, pointer: ssa.DataPointer }) = .empty,
     module: *ssa.Module,
     allocator: A,
     images: std.ArrayList(Image) = .empty,
@@ -223,6 +225,7 @@ pub const Pool = struct {
         pool.rooms.deinit(pool.allocator);
         pool.threads.deinit(pool.allocator);
         pool.native_threads.deinit(pool.allocator);
+        pool.thread_pointers.deinit(pool.allocator);
         pool.thread_images.deinit(pool.allocator);
         pool.statics.deinit(pool.allocator);
         pool.waiting.deinit(pool.allocator);
@@ -385,6 +388,23 @@ pub const Pool = struct {
             }
         }
         pool.linked.clearRetainingCapacity();
+    }
+    /// Moves `thread_pointers` to where `finish` placed the thread-locals, in ascending order.
+    pub fn nativePointers(pool: *Pool, a: A) ![]const ssa.DataPointer {
+        const out = try a.alloc(ssa.DataPointer, pool.thread_pointers.items.len);
+        const block = pool.module.threads;
+        for (out, pool.thread_pointers.items) |*to, from| {
+            to.* = from.pointer;
+            to.at += block.at + block.offsets[from.number];
+            // The writer of the image adds nothing to what is there.
+            @memset(pool.module.globals.items[to.at..][0..8], 0);
+        }
+        std.mem.sortUnstable(ssa.DataPointer, out, {}, struct {
+            fn less(_: void, x: ssa.DataPointer, y: ssa.DataPointer) bool {
+                return x.at < y.at;
+            }
+        }.less);
+        return out;
     }
     /// Where everything lies, after `finish`: the data, then the thread-locals by number.
     pub fn spans(pool: *const Pool, a: A, tables: *const virtual.Registry, explain: bool) !struct { []const Span, []const Span } {
