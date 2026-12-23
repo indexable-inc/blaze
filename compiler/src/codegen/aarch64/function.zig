@@ -82,7 +82,6 @@ const Emitter = struct {
     scalars: []const emit.Scalar,
     vectors: []const u5,
     cold: []const bool,
-    sum: reductions.Sum,
     page_safe: bool,
     dom: ?DomInfo,
     code: *std.ArrayListUnmanaged(u32),
@@ -146,7 +145,7 @@ const Emitter = struct {
             .folded => return .{ .done = i },
             .cmp_branch, .cmp_select => return .{ .expand = inst.lhs.id() },
             .neon => {
-                try e.calls.vector(i, inst.vector, e.sum);
+                try e.calls.vector(i, inst.vector);
                 return .{ .done = i };
             },
             .fp => {
@@ -585,10 +584,9 @@ pub fn compileFunction(
     // The shared optimizer also feeds cross-target and sandbox builds.
     // Materialize native-only instructions in worker-local storage.
     var lowered: ?Function = null;
-    var sum: reductions.Sum = .wrapping;
     var page_safe = false;
     if (mode == .native) {
-        lowered = try reductions.lower(scratch, original, &sum);
+        lowered = try reductions.lower(scratch, original);
         const autovec = @import("../../ir/opt/autovec.zig");
         if (autovec.searchCandidate(original)) {
             var copy = try @import("../../ir/verify_packet.zig").cloneFunction(scratch, original);
@@ -627,7 +625,6 @@ pub fn compileFunction(
         .scalars = scalars,
         .vectors = vectors,
         .cold = cold,
-        .sum = sum,
         .page_safe = page_safe,
         .dom = if (mode.isSfi()) try @import("../../ir/opt.zig").computeDominators(scratch, func) else null,
         .code = code,
