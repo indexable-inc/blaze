@@ -153,6 +153,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         /// Whether a `[const]` bound asks for a const impl: only a const impl owes those.
         conditional: bool = false,
         seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+        /// What `above` proved in this environment.
+        stood: std.AutoHashMapUnmanaged(Term, void) = .empty,
         /// What the bounds in scope imply. Each goal of an item has a table of its own, and all have these bounds.
         bounds: @FieldType(infer.Table, "bounds") = .{},
 
@@ -254,6 +256,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             } else return error.PredicateParentDepth;
             c.env = try c.ts.list(list.items);
             c.seen.clearRetainingCapacity();
+            c.stood.clearRetainingCapacity();
         }
 
         fn fields(c: *Self) !void {
@@ -320,7 +323,10 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const args = try fold.eraseFree(c.ts, tr.args);
             for (c.ts.items(args)) |x| try c.type_(x.term());
             c.conditional = tr.constness != .not;
-            for (try q.predicates(tr.def)) |p| try c.declared(p, args);
+            for (try q.predicates(tr.def)) |p| {
+                try c.declared(p, args);
+                try c.above(try fold.substEraseFree(c.ts, p, args), 0);
+            }
             c.conditional = false;
             // `trait T where Self: U` is a supertrait too, and `predicates` has it already.
             for ((try q.trait(tr.def)).items) |decl| {
@@ -332,6 +338,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 c.at = own;
                 const identity = c.ts.items(try fold.eraseFree(c.ts, try q.identity(own)));
                 const all = try solve.concat(c.ts, c.ts.items(args), identity[identity.len - count ..]);
+                // Whoever names the item owes these to the trait, so the impl has to offer it under no fewer.
+                for (try q.predicates(decl)) |p| try c.declared(p, all);
                 const value = try fold.eraseFree(c.ts, try q.typeOf(own));
                 if (try c.ends(value)) try c.associated(decl, all, value);
             }
@@ -374,7 +382,30 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             for (try c.q.itemBounds(decl)) |p| {
                 if (outlives.is(c.ts, p)) continue;
                 const need = try fold.substEraseFree(c.ts, p, args);
-                try c.prove(try swap.visit(need));
+                const goal = try swap.visit(need);
+                try c.prove(goal);
+                try c.above(goal, 0);
+            }
+        }
+
+        /// All that stands above the trait of `goal`. An impl of that trait may have proved it from the very impl that is
+        /// checked here: `impl<T> P for T where T: C {}` and `impl<T> C for T {}`, with `trait C: P` and `trait P: Copy`.
+        fn above(c: *Self, goal: Term, depth: u32) !void {
+            const x = switch (c.ts.get(goal)) {
+                .is_trait => |x| x,
+                else => return,
+            };
+            if (x.polarity != .positive) return;
+            if (depth == 128) return error.FoldOverflow;
+            const regions = try c.a.alloc(ty.Arg, x.regions);
+            @memset(regions, .of(.region, .re_erased));
+            const args = try fold.open(c.ts, x.args, try c.ts.list(regions));
+            for (try c.q.superPredicates(x.trait)) |p| {
+                if (outlives.is(c.ts, p)) continue;
+                const next = try fold.substEraseFree(c.ts, p, args);
+                if ((try c.stood.getOrPut(c.a, next)).found_existing) continue;
+                try c.prove(next);
+                try c.above(next, depth + 1);
             }
         }
         const Value = struct {

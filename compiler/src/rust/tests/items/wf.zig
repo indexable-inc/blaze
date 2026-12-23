@@ -656,6 +656,35 @@ test "rust.items the values of an enum's variants fit its tag and differ" {
 }
 
 // Every row was run through the pinned rustc.
+test "rust.items an impl has all that stands above its trait and what its associated types ask" {
+    const pre = " trait K{} trait P:K{} trait C:P{} impl<T> P for T where T:C{} trait Lk<'a>{} trait Ph:for<'a> Lk<'a>{} trait Ch:Ph{} impl<T> Ph for T where T:Ch{} trait It{type X;} trait Pi:It<X=u8>{} trait Ci:Pi{} impl<T> Pi for T where T:Ci{} trait Q<X:?Sized>:K{} trait Cq{type A:Q<Self>;} impl<T> Q<T> for T::A where T:Cq{} struct U; struct V; impl K for V{} impl<'a> Lk<'a> for V{} impl It for U{type X=u16;} impl It for V{type X=u8;} trait D{type G<T:K>;} trait E{type A where Self:K;} trait F{type A where Self:Sized;} ";
+    inline for (.{
+        .{ "impl<T> C for T{}", "E0277" },
+        .{ "impl<T:K> C for T{}", null },
+        .{ "impl C for U{}", "E0277" },
+        .{ "impl C for V{}", null },
+        .{ "impl Ch for U{}", "E0277" },
+        .{ "impl Ch for V{}", null },
+        .{ "impl Ci for U{}", "E0271" },
+        .{ "impl Ci for V{}", null },
+        .{ "impl<T> Cq for T{type A=T;}", "E0277" },
+        .{ "impl<T:K> Cq for T{type A=T;}", null },
+        .{ "impl Cq for V{type A=U;}", "E0277" },
+        .{ "impl Cq for U{type A=V;}", null },
+        .{ "impl D for U{type G<T>=u8;}", "E0277" },
+        .{ "impl D for U{type G<T:K>=T;}", null },
+        .{ "impl D for U{type G<T>=u8 where T:K;}", null },
+        .{ "impl E for U{type A=u8;}", "E0277" },
+        .{ "impl E for V{type A=u8;}", null },
+        .{ "impl<T> E for T{type A=u8;}", "E0277" },
+        .{ "impl<T:K> E for T{type A=u8;}", null },
+        .{ "impl<T:?Sized> F for T{type A=u8;}", "E0277" },
+        .{ "impl<T> F for T{type A=u8;}", null },
+        .{ "impl E for U{}", "E0046" },
+        .{ "impl<T> E for T{type A=u8 where Self:K;}", null },
+    }) |row| try table(&.{.{ pre ++ row[0], row[1] }});
+}
+
 test "rust.items a type written in an item has an end" {
     const pre = " trait N{type X;} trait I<T:?Sized>{} trait D{type V<T:D>;} impl<T> D for T{type V<U:D>=U::V<U>;} struct P<T:?Sized>(*const T); ";
     inline for (.{
