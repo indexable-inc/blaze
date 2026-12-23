@@ -691,36 +691,15 @@ fn findCountedLoop(f: *const F, h: u32, tree: *const dom.DomInfo) ?CountedLoop {
     return null;
 }
 
-/// Phase 2 & 3: Global interval + known-bits analysis and simplification.
-fn narrow(a: A, f: *F, scratch: A) !bool {
+const MaskedIv = struct { phi: Id, masked: Id, init: Id, bound: Id, mask: u64, body: u32 };
+
+fn findMasked(f: *const F, tree: *const dom.DomInfo, scratch: A, masked_ivs: *std.ArrayList(MaskedIv)) !void {
     const n = f.insts.len;
     const blocks = f.blocks.items;
-    if (n == 0 or blocks.len == 0 or n > 32768) return false;
-    var tree = try dom.computeDominators(scratch, f);
-    defer tree.deinit(scratch);
-
-    const facts = try scratch.alloc(Fact, n);
-    defer scratch.free(facts);
-    @memset(facts, .top);
-
     const ops = f.insts.items(.op);
     const lhss = f.insts.items(.lhs);
     const rhss = f.insts.items(.rhs);
     const tys = f.insts.items(.ty);
-
-    // Discover counted natural loops (including loops whose latch has a panic/exit branch).
-    var loops: std.ArrayList(CountedLoop) = .empty;
-    defer loops.deinit(scratch);
-    for (tree.rpo_order[1..]) |h| {
-        if (findCountedLoop(f, h, &tree)) |cl| try loops.append(scratch, cl);
-    }
-
-    // Also detect masked narrow induction variables:
-    //   i_raw = phi(init, add(bit_and(i_raw, M), 1)) with cmp_ult(bit_and(i_raw, M), bound)
-    // when init <= bound <= M, proving i_raw <= bound <= M so the mask is redundant.
-    const MaskedIv = struct { phi: Id, masked: Id, init: Id, bound: Id, mask: u64, body: u32 };
-    var masked_ivs: std.ArrayList(MaskedIv) = .empty;
-    defer masked_ivs.deinit(scratch);
     for (tree.rpo_order[1..]) |h| {
         const hblk = blocks[h];
         if (hblk.preds_len != 2) continue;
@@ -757,10 +736,43 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
             break;
         }
     }
+}
 
+/// Phase 2 & 3: Global interval + known-bits analysis and simplification.
+fn narrow(a: A, f: *F, scratch: A) !bool {
+    const n = f.insts.len;
+    const blocks = f.blocks.items;
+    if (n == 0 or blocks.len == 0 or n > 32768) return false;
+    var tree = try dom.computeDominators(scratch, f);
+    defer tree.deinit(scratch);
+
+    const facts = try scratch.alloc(Fact, n);
+    defer scratch.free(facts);
+    @memset(facts, .top);
+
+    // Discover counted natural loops (including loops whose latch has a panic/exit branch).
+    var loops: std.ArrayList(CountedLoop) = .empty;
+    defer loops.deinit(scratch);
+    for (tree.rpo_order[1..]) |h| {
+        if (findCountedLoop(f, h, &tree)) |cl| try loops.append(scratch, cl);
+    }
+
+    var masked_ivs: std.ArrayList(MaskedIv) = .empty;
+    defer masked_ivs.deinit(scratch);
+    try findMasked(f, &tree, scratch, &masked_ivs);
     var body_bounds: std.ArrayList(BodyBound) = .empty;
     defer body_bounds.deinit(scratch);
+    try propagate(f, scratch, &tree, loops.items, masked_ivs.items, facts, &body_bounds);
+    return simplify(a, f, scratch, &tree, facts, body_bounds.items);
+}
 
+fn propagate(f: *const F, scratch: A, tree: *const dom.DomInfo, loops: []const CountedLoop, masked_ivs: []const MaskedIv, facts: []Fact, body_bounds: *std.ArrayList(BodyBound)) !void {
+    const n = f.insts.len;
+    const blocks = f.blocks.items;
+    const ops = f.insts.items(.op);
+    const lhss = f.insts.items(.lhs);
+    const rhss = f.insts.items(.rhs);
+    const tys = f.insts.items(.ty);
     // Seed constants first.
     for (0..n) |i| {
         if (ops[i] == .const_u64) facts[i] = Fact.exact(f.constValueAt(@intCast(i)));
@@ -772,7 +784,7 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
     // Pass 2 refines bounded loop accumulators and re-propagates.
     for (0..3) |round| {
         body_bounds.clearRetainingCapacity();
-        for (loops.items) |l| {
+        for (loops) |l| {
             const init_f = facts[l.init];
             const bound_f = facts[l.bound];
             if (bound_f.umax < std.math.maxInt(u64) and init_f.umax <= bound_f.umax) {
@@ -783,7 +795,7 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
                 try body_bounds.append(scratch, .{ .body = l.body, .val = l.iv, .umax = body_max });
             }
         }
-        for (masked_ivs.items) |miv| {
+        for (masked_ivs) |miv| {
             const init_f = facts[miv.init];
             const bound_f = facts[miv.bound];
             if (bound_f.umax <= miv.mask and init_f.umax <= bound_f.umax) {
@@ -804,13 +816,13 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
                 if (op == .phi) {
                     // Check if already tightened as a counted-loop or masked IV.
                     var is_loop_phi = false;
-                    for (loops.items) |lm| {
+                    for (loops) |lm| {
                         if (lm.header == b) {
                             is_loop_phi = true;
                             break;
                         }
                     }
-                    if (!is_loop_phi) for (masked_ivs.items) |miv| {
+                    if (!is_loop_phi) for (masked_ivs) |miv| {
                         if (miv.phi == id) {
                             is_loop_phi = true;
                             break;
@@ -828,9 +840,9 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
                         }
                     }
                     if (!all_prior) continue;
-                    var joined = factAt(facts, body_bounds.items, &tree, args[0].block, args[0].value);
+                    var joined = factAt(facts, body_bounds.items, tree, args[0].block, args[0].value);
                     for (args[1..]) |inc| {
-                        joined = Fact.join(joined, factAt(facts, body_bounds.items, &tree, inc.block, inc.value));
+                        joined = Fact.join(joined, factAt(facts, body_bounds.items, tree, inc.block, inc.value));
                     }
                     facts[id] = joined;
                     continue;
@@ -838,8 +850,8 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
                 // Temporarily use body-scoped facts for operands of `id`.
                 const saved_l = if (op.operands() != .none and lhss[id] < n) facts[lhss[id]] else Fact.top;
                 const saved_r = if ((op.operands() == .pair or op.operands() == .triple) and rhss[id] < n) facts[rhss[id]] else Fact.top;
-                if (op.operands() != .none and lhss[id] < n) facts[lhss[id]] = factAt(facts, body_bounds.items, &tree, b, lhss[id]);
-                if ((op.operands() == .pair or op.operands() == .triple) and rhss[id] < n) facts[rhss[id]] = factAt(facts, body_bounds.items, &tree, b, rhss[id]);
+                if (op.operands() != .none and lhss[id] < n) facts[lhss[id]] = factAt(facts, body_bounds.items, tree, b, lhss[id]);
+                if ((op.operands() == .pair or op.operands() == .triple) and rhss[id] < n) facts[rhss[id]] = factAt(facts, body_bounds.items, tree, b, rhss[id]);
                 const computed = evalInst(f, facts, id);
                 if (op.operands() != .none and lhss[id] < n) facts[lhss[id]] = saved_l;
                 if ((op.operands() == .pair or op.operands() == .triple) and rhss[id] < n) facts[rhss[id]] = saved_r;
@@ -849,7 +861,7 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
 
         // After round 0, tighten monotonic additive accumulator phis in counted loops.
         if (round >= 1) {
-            for (loops.items) |l| {
+            for (loops) |l| {
                 const init_iv = facts[l.init];
                 const bound_iv = facts[l.bound];
                 if (bound_iv.umax == std.math.maxInt(u64) or init_iv.umin > bound_iv.umax) continue;
@@ -875,7 +887,13 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
             }
         }
     }
+}
 
+fn simplify(a: A, f: *F, scratch: A, tree: *const dom.DomInfo, facts: []const Fact, body_bounds: []const BodyBound) !bool {
+    const n = f.insts.len;
+    const blocks = f.blocks.items;
+    const ops = f.insts.items(.op);
+    const tys = f.insts.items(.ty);
     // Apply proven simplifications.
     var changed = false;
     var plan = Plan{ .a = scratch, .base = n };
@@ -888,8 +906,8 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
             const x = f.insts.get(id);
             switch (x.op) {
                 .cmp_ult, .cmp_ule, .cmp_eq, .cmp_ne => {
-                    const fa = factAt(facts, body_bounds.items, &tree, b, x.lhs);
-                    const fb = factAt(facts, body_bounds.items, &tree, b, x.rhs);
+                    const fa = factAt(facts, body_bounds, tree, b, x.lhs);
+                    const fb = factAt(facts, body_bounds, tree, b, x.rhs);
                     var folded: ?u64 = switch (x.op) {
                         .cmp_ult => if (fa.umax < fb.umin) 1 else if (fa.umin >= fb.umax) 0 else null,
                         .cmp_ule => if (fa.umax <= fb.umin) 1 else if (fa.umin > fb.umax) 0 else null,
@@ -911,8 +929,8 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
                     if (folded == null and x.op == .cmp_ult and x.lhs < n and ops[x.lhs] == .add and tys[x.lhs] == .u64) {
                         const add_inst = f.insts.get(x.lhs);
                         if (add_inst.lhs == x.rhs or add_inst.rhs == x.rhs) {
-                            const fu = factAt(facts, body_bounds.items, &tree, b, add_inst.lhs);
-                            const fv = factAt(facts, body_bounds.items, &tree, b, add_inst.rhs);
+                            const fu = factAt(facts, body_bounds, tree, b, add_inst.lhs);
+                            const fv = factAt(facts, body_bounds, tree, b, add_inst.rhs);
                             if (@as(u128, fu.umax) + fv.umax <= std.math.maxInt(u64)) folded = 0;
                         }
                     }
@@ -922,8 +940,8 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
                     }
                 },
                 .umulh, .adds_c, .subs_b => {
-                    const fa = factAt(facts, body_bounds.items, &tree, b, x.lhs);
-                    const fb = factAt(facts, body_bounds.items, &tree, b, x.rhs);
+                    const fa = factAt(facts, body_bounds, tree, b, x.lhs);
+                    const fb = factAt(facts, body_bounds, tree, b, x.rhs);
                     const folded: ?u64 = switch (x.op) {
                         .umulh => if ((@as(u128, fa.umax) * fb.umax) >> 64 == (@as(u128, fa.umin) * fb.umin) >> 64)
                             @intCast((@as(u128, fa.umax) * fb.umax) >> 64)
@@ -941,7 +959,7 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
                 .bit_and => {
                     if (x.ty == .u64 and x.rhs < n and ops[x.rhs] == .const_u64) {
                         const mask = f.constValueAt(x.rhs);
-                        const fa = factAt(facts, body_bounds.items, &tree, b, x.lhs);
+                        const fa = factAt(facts, body_bounds, tree, b, x.lhs);
                         if ((fa.zeros | mask) == std.math.maxInt(u64) and tys[x.lhs] == x.ty) {
                             f.insts.set(id, .{ .op = .copy, .ty = x.ty, .lhs = x.lhs });
                             changed = true;
@@ -951,7 +969,7 @@ fn narrow(a: A, f: *F, scratch: A) !bool {
                 .udiv => {
                     if (x.ty == .u64 and x.rhs < n and ops[x.rhs] == .const_u64) {
                         const d = f.constValueAt(x.rhs);
-                        const fa = factAt(facts, body_bounds.items, &tree, b, x.lhs);
+                        const fa = factAt(facts, body_bounds, tree, b, x.lhs);
                         if (narrowMagicDiv(fa.umax, d)) |magic| {
                             const prod = try plan.immediate(.mul, x.lhs, magic.mul);
                             _ = try plan.immediate(.lsr, prod, magic.shift);
