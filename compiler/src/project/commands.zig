@@ -272,7 +272,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     const backing = scratchBacking();
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
-    const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
+    const file: ?S = if (@import("../rust/paths.zig").isSource(real) and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
     const dir = if (file != null) std.fs.path.dirname(real).? else real;
     var cache = try project.registry(a, io, how.until);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};

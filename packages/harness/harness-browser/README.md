@@ -84,7 +84,7 @@ KernelDown}`. CDP goes through the host:
   view two clients drive never mixes their answers), and a `CefDevToolsMessageObserver` on each view sends its answers
   back to the connection that asked and its events to every connection attached to the view. A dropped connection's
   ids stay taken until answered or the view closes, so a late answer never reaches a later request that reused its
-  id (`src/cdp_ids.rs`, and its DST in `src/cdp_ids/dst.rs`).
+  id (`src/cdp_ids.bl`, and its DST in `src/cdp_ids/dst.bl`).
 - So the kernel's CDP client is the same flat-session client as before, over a different transport, with the page's own
   domains (Page, Runtime, Network, Input, DOM, Emulation, Fetch...). The browser-level `Target.createTarget` is gone: a
   page made that way would be a Chrome-style native window, not an off-screen view. `browser().newPage()` and
@@ -108,7 +108,7 @@ receive port. Frames:
    outstanding frame names (sent, and not superseded by a later latch: the app adopts frames in the order sent, so its
    latch of seq `s` frees every frame before `s`). When none is free the paint is dropped and the latch that frees one
    asks for a repaint; a frame the app's full queue refused frees its slot and repaints 16 ms later. The rule is the
-   sans-IO core `src/slots.rs`, proven by its DST (a model of the app, FIFO queues, Full sends, resizes; safety at every
+   sans-IO core `src/slots.bl`, proven by its DST (a model of the app, FIFO queues, Full sends, resizes; safety at every
    write and the newest picture shown once still), with the earlier "neither latched nor newest" rule as a planted bug
    it catches: a frame in flight could name the slot it wrote.
 5. A view nobody watches still renders (agents screenshot over CDP), at 10 fps, with no blits.
@@ -123,7 +123,7 @@ page gets a real composition), `Focus`, `Nav`. The host answers with `Cursor` (a
 
 A **UI view** is a page of the app's own (packages/harness/web: `dist/index.html` as `file://`, or the Vite dev server at
 `http://localhost:<port>`) that talks to the app. The app opens one with `AppUp::Open { ui: true }`; the host answers
-`Opened` as for any view. What differs (host.rs, `src/ui.rs`):
+`Opened` as for any view. What differs (host.rs, `src/ui.bl`):
 
 - **The binding.** Its browser is made with no url. Its DevTools session (the host's own `SendDevToolsMessage`, ids
   from the same table as the connections', with `Asker::Host`, so no answer reaches a connection) is sent
@@ -210,12 +210,12 @@ sign in". Google may refuse sign-in in embedded browsers; if it does, that error
 
 ## Implementation notes
 
-- `src/main.rs` splits the helper (`--type=`: its own `cef_sandbox_initialize`, the framework at `../../..`,
+- `src/main.bl` splits the helper (`--type=`: its own `cef_sandbox_initialize`, the framework at `../../..`,
   `cef_execute_process`) from the browser process (the framework at `../Frameworks`, the `app_class` NSApplication,
   `cef_initialize`, the message loop).
-- `src/host.rs` owns all state on the UI thread. Other threads `post` a command: a crossbeam channel plus one CEF task
+- `src/host.bl` owns all state on the UI thread. Other threads `post` a command: a crossbeam channel plus one CEF task
   per command. No CEF call is made while the host is borrowed, because CEF calls back synchronously.
-- `src/cdp_ids.rs`, `src/keys.rs` and `src/ui.rs` (a UI view's origin) are sans-IO cores with unit tests. `src/ring.rs` holds the Metal blits and the
+- `src/cdp_ids.bl`, `src/keys.bl` and `src/ui.bl` (a UI view's origin) are sans-IO cores with unit tests. `src/ring.bl` holds the Metal blits and the
   IOSurface lifetime rules.
 - A view the kernel opens renders at scale 1 until the app sends `Resize`. An extension's action popup opens at
   400x600 points.

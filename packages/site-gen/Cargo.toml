@@ -15,7 +15,7 @@ doctest = false
 
 [[bin]]
 name = "blaze-site-gen"
-path = "src/main.rs"
+path = "src/main.bl"
 doctest = false
 
 [dependencies]
