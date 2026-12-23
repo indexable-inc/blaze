@@ -91,6 +91,11 @@ fn rows(a: A, io: Io, external: []const m.Package) ![]const S {
     return sorted;
 }
 
+/// A project lock is a sorted set of pins. No resolution or disk access.
+pub fn valid(saved: S) bool {
+    return matches(saved, &.{}, true);
+}
+
 fn matches(saved: S, wanted: []const S, subset: bool) bool {
     var pos: usize = 0;
     var prev: S = "";
