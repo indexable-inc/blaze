@@ -52,9 +52,9 @@ pub fn describe(a: A, dir: S, q: *Worker, d: Def) !Record {
     const p: Printer = .{ .q = q, .d = d, .w = &rust.writer, .names = try Names.init(a, q, g, if (sig) |s| s.regions else 0) };
     var rec: Record = .{ .file = try paths.shown(a, dir, spot.file), .line = spot.line(), .rust = "" };
     if (sig) |s| {
-        try p.function(s);
+        const per_callback = try p.function(s);
         rec.effects = try facts.effects(a, q, d);
-        rec.source = try p.source(a, s, rec.effects.?);
+        rec.source = try p.source(a, s, rec.effects.?, per_callback);
     } else try p.data(a, &rec);
     rec.rust = rust.written();
     return rec;
@@ -191,7 +191,7 @@ const Printer = struct {
         const v = p.q.db.crates[d.crate].view(p.q.bufferOf(d));
         return if (p.q.source(d).tree.as(.visibility, vis).kind == .public) start + 1 else v.mate(start + 1) + 1;
     }
-    fn source(p: Printer, a: A, sig: query.Signature, effects: S) !S {
+    fn source(p: Printer, a: A, sig: query.Signature, effects: S, per_callback: bool) !S {
         const q = p.q;
         const f = q.node(p.d).item_fn;
         const src = q.source(p.d);
@@ -235,6 +235,7 @@ const Printer = struct {
         try p.spelling(&out.writer, p.d, start, end);
         try out.writer.writeAll(if (blaze) " / " else " // effects: ");
         try out.writer.writeAll(effects);
+        if (per_callback) try out.writer.writeAll(" // compiled per callback");
         return out.written();
     }
 
@@ -324,7 +325,7 @@ const Printer = struct {
         }
     }
 
-    fn function(p: Printer, s: query.Signature) !void {
+    fn function(p: Printer, s: query.Signature) !bool {
         const q = p.q;
         const f = q.node(p.d).item_fn;
         const sig = q.types.get(s.sig).sig;
@@ -341,12 +342,14 @@ const Printer = struct {
         try p.w.print("fn {s}", .{q.text(q.name(p.d))});
         try p.generics();
         try p.w.writeByte('(');
+        var per_callback = false;
         for (inputs, 0..) |input, i| {
             if (i != 0) try p.w.writeAll(", ");
             if (i == 0 and s.has_self) {
                 try p.w.writeAll("self");
             } else {
                 const param = tr.as(.param, params[i]);
+                if (tr.tag(param.ty) == .ty_impl and tr.as(.ty_impl, param.ty).callback != .none) per_callback = true;
                 if (param.pat == .none) try p.w.writeByte('_') else {
                     const start = @backingInt(tr.token(param.pat));
                     const end = @backingInt(tr.token(param.ty));
@@ -365,6 +368,7 @@ const Printer = struct {
             try p.term(result);
         }
         try p.bounds();
+        return per_callback;
     }
 
     fn data(p: Printer, a: A, r: *Record) !void {

@@ -63,19 +63,13 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
             continue;
         }
         known = now;
-        try d.say("joined {s}: {s}\n", .{ branch, try count(try d.read(log)) });
+        try d.say("joined {s}: {s}\n", .{ branch, try r.testSummary(try d.read(log)) });
     }
     return exit;
 }
 
 fn indented(d: *Dev, lines: []const S) !void {
     for (lines) |line| try d.say("    {s}\n", .{line});
-}
-
-fn count(log: S) !S {
-    var lines = r.lines(log);
-    while (lines.next()) |line| if (r.has(line, " passed, ")) return line;
-    return error.NoTestsRan;
 }
 
 /// The names of failing tests, sorted. A build that stops before the tests gives its first error.

@@ -19,7 +19,7 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     while (try walk.next(d.io)) |entry| if (entry.kind == .file and std.mem.endsWith(u8, entry.path, ".zig")) try files.append(d.a, try d.a.dupe(u8, entry.path));
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var todo: std.ArrayList(S) = .empty;
-    try todo.appendSlice(d.a, if (args.len > 0) args else &.{ "main.zig", "ladder_main.zig", "all_tests.zig", "bench_tests.zig" });
+    try todo.appendSlice(d.a, if (args.len > 0) args else &.{ "main.zig", "ladder_main.zig", "all_tests.zig", "bench_tests.zig", "dev_lexer.zig" });
     while (todo.pop()) |file| {
         if ((try seen.getOrPut(d.a, file)).found_existing) continue;
         const text = dir.readFileAlloc(d.io, file, d.a, .unlimited) catch |err| {

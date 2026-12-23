@@ -25,9 +25,45 @@ fn shard(f: *const ssa.Function) summary.FnValId {
 
 /// `hits` counts functions that an earlier build left in the store. Only arm64 has one.
 pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, input: *const ssa.Module, hits: *usize) !Image {
+    return compileFor(a, io, home, target, input, hits, .build);
+}
+
+pub const Goal = enum { build, speed, size };
+
+// The ordinary view borrows unchanged SSA columns. Whole-function passes and
+// inlining can rewrite any column, including callees referenced by later calls.
+fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
+    var view = switch (goal) {
+        .build => return prepare(a, temp, input),
+        .speed => try prepare(a, temp, input),
+        // Substituting tiny marked leaves often removes a whole call sequence.
+        .size => try inlineSingle(a, input),
+    };
+    const clone = @import("../../ir/verify_packet.zig").cloneFunction;
+    for (view.functions.items) |*f| f.* = try clone(a, f);
+    if (goal == .speed) {
+        _ = try @import("../../ir/opt/inliner.zig").inlineSmallFunctions(a, &view, 32);
+    }
+    var arena = std.heap.ArenaAllocator.init(temp);
+    defer arena.deinit();
+    for (view.functions.items) |*f| {
+        if (f.insts.len < 5) continue;
+        defer _ = arena.reset(.retain_capacity);
+        const scratch = arena.allocator();
+        const cfg = @import("../../ir/opt/cfg.zig");
+        const pass = @import("../../ir/opt/pass.zig").optimizePass;
+        _ = try pass(.release, a, f, scratch, null, false);
+        const changed = try cfg.simplifyCfgWithScratch(a, f, scratch);
+        if (f.blocks.items.len > 1) try cfg.joinAdjacent(a, f);
+        if (changed) _ = try pass(.dev, a, f, scratch, null, false);
+    }
+    return view;
+}
+
+pub fn compileFor(a: A, io: std.Io, home: []const u8, target: executable.Target, input: *const ssa.Module, hits: *usize, goal: Goal) !Image {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var view = try prepare(arena.allocator(), a, input);
+    var view = try optimized(arena.allocator(), a, input, goal);
     const module = &view;
     return switch (target) {
         .aarch64_macos => .{ .aarch64_macos = try leaves(a, io, home, .native, target.features(), module, hits) },
@@ -47,11 +83,12 @@ pub fn prepare(a: A, temp: A, input: *const ssa.Module) !ssa.Module {
     var arena = std.heap.ArenaAllocator.init(temp);
     defer arena.deinit();
     for (view.functions.items) |*f| {
-        if (!autovec.mayMapElements(f)) continue;
+        const counted = f.blocks.items.len == 4 and f.phi_incomings.items.len == 2 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .store8) != null;
+        if (!counted and !autovec.mayMapElements(f)) continue;
         defer _ = arena.reset(.retain_capacity);
         const scratch = arena.allocator();
         var candidate = try clone(scratch, f);
-        _ = try opt.optimizeFunc(scratch, &candidate);
+        if (!counted) _ = try opt.optimizeFunc(scratch, &candidate);
         if (!try autovec.elementMap(scratch, &candidate)) continue;
         _ = try opt.optimizeFuncDev(scratch, &candidate);
         f.* = try clone(a, &candidate);
@@ -139,4 +176,47 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
         try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
     }
+}
+
+test "rust.mono optimization goals keep the stored program intact" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var m: ssa.Module = .{};
+    var leaf = try ssa.SsaBuilder.init(a, "scale", &.{.u64}, .u64);
+    defer leaf.deinit();
+    leaf.switchToBlock(try leaf.createBlock());
+    const six = try leaf.add(try leaf.constU64(2), try leaf.constU64(4));
+    try leaf.ret(try leaf.mul(try leaf.param(0), six));
+    const id = try m.addFunction(a, try leaf.finish());
+    var caller = try ssa.SsaBuilder.init(a, "caller", &.{}, .u64);
+    defer caller.deinit();
+    caller.switchToBlock(try caller.createBlock());
+    try caller.ret(try caller.call(id, .u64, &.{try caller.constU64(7)}));
+    _ = try m.addFunction(a, try caller.finish());
+
+    for ([_]Goal{ .speed, .size, .build }) |goal| {
+        const view = try optimized(a, t.allocator, &m, goal);
+        try @import("../../ir/opt/validate.zig").validateModule(a, &view);
+        const funcs = view.functions.items;
+        const ret = funcs[1].terminator(0).lhs;
+        if (goal == .speed) {
+            try t.expectEqual(ssa.Op.const_u64, funcs[1].insts.items(.op)[ret]);
+            try t.expectEqual(42, funcs[1].constValueAt(ret));
+        } else {
+            try t.expectEqual(ssa.Op.call, funcs[1].insts.items(.op)[ret]);
+            try t.expectEqual(goal == .size, funcs[0].insts.len < m.functions.items[0].insts.len);
+        }
+        try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[0].insts.items(.op), .add) != null);
+        try t.expect(std.mem.findScalar(ssa.Op, m.functions.items[1].insts.items(.op), .call) != null);
+    }
+
+    m.functions.items[0].attrs.inlining = .hint;
+    const small = try optimized(a, t.allocator, &m, .size);
+    try @import("../../ir/opt/validate.zig").validateModule(a, &small);
+    const folded = small.functions.items[1];
+    const result = folded.terminator(0).lhs;
+    try t.expectEqual(ssa.Op.const_u64, folded.insts.items(.op)[result]);
+    try t.expectEqual(42, folded.constValueAt(result));
 }

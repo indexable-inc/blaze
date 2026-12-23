@@ -118,11 +118,21 @@ the code, then by the tokens it takes. Do not judge it by the number of characte
 - **Obligations cannot be forgotten.** A value that must be closed, committed or freed is an
   error if it is dropped without that.
 - **One way to say each thing.** Two spellings mean the reader must learn whether they differ.
-- **Few features that combine.** Add a general one that removes several special cases. If a
+- **Few primitives that combine.** Add a general one that removes several special cases. If a
   library can do it, leave the compiler alone.
+- **The standard library gets no privilege.** Whatever it needs that a user's library cannot do is a
+  primitive we have not found yet. `println!` needs text whose holes are typed, and code as an argument.
+  With [those two](plan/design/without-macros.md) it is an ordinary function, and so is everyone's `sql(..)`.
+- **A ban is right when what replaces it is better.** If we keep an exception to our own ban, either
+  the ban is wrong or a primitive is missing. Find out which before you add the exception.
 
-*Rules out:* ambient globals, silent defaults, an inferred fact that no command can print, and
-shorter syntax that hides something the reader cannot ask for.
+A good primitive passes four tests. It replaces at least three things that look unrelated. It has one
+meaning that does not depend on where it stands. It combines with the others without a rule for each
+pair. A library can build on it something that its designer did not think of.
+
+*Rules out:* ambient globals, silent defaults, an inferred fact that no command can print,
+shorter syntax that hides something the reader cannot ask for, and names the compiler treats specially
+because they are in our library.
 
 ## 4. One standard library that people enjoy
 
@@ -173,7 +183,9 @@ Take the first of these that works:
 4. A test.
 
 Proofs belong next to the code and are checked with it, so they cannot go stale. An optimizer's
-output is checked rather than trusted. `unsafe` is a proof somebody still owes.
+output is checked rather than trusted. `unsafe` marks a proof that is
+still missing, not a place where rules end. The aim is that the compiler finds it, or checks the one
+that is written next to the code. Until then the code counts as unproved, whatever its comment says.
 
 *Rules out:* a comment where a type would do, and a review as the only guard against a kind of bug
 seen before.
@@ -224,6 +236,26 @@ what an editor can complete are no arguments for a design. These are, the strong
 
 *Rules out:* two spellings for one meaning, punctuation that needs the rest of the line to be
 understood, and an error that says what is wrong but not what to write.
+
+## 11. A project is a database
+
+An editor for people knows every use of a name, offers the missing import and renames in one step. A
+model gets files and line numbers. So it searches, edits, compiles, reads an error and starts again.
+The compiler already holds the answers, so let the model ask it.
+
+- **Ask, do not search.** Items, uses, errors, tests and effects are rows with the same `.where(..)`.
+- **Change by meaning.** A change names an item, not a line. It is checked before it is written, and
+  all of it is written or none.
+- **An error brings its fix, already tried.** With one right answer, apply it and say so. With
+  several, show what each leads to, and let one short call accept. A question that has one answer
+  wastes a turn.
+- **Never offer what only silences an error.** A clone, an unwrap or a wrapping sum hides the mistake.
+- **Text stays the truth.** Files in git hold the program and the database is a view of them, so
+  review, history and every other tool go on working.
+
+*Rules out:* a tool that prints text for a model to parse, an error that knows the fix and does not
+give it, and a private format that only our tools can read. The plan is in
+[a project is a database](plan/design/code-is-data.md).
 
 ## When these conflict
 

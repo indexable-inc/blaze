@@ -4,8 +4,7 @@ summary: "Releases: the two workflows, what an archive holds, the R2 layout and 
 ---
 # Releases
 
-The installer follows the newest release that installs everywhere. The Homebrew tap follows
-the reviewed formula. Two workflows publish and test the release archives.
+The installer follows the newest release that installs everywhere. Two workflows publish and test the release archives.
 
 | workflow | does |
 |---|---|
@@ -16,27 +15,12 @@ the reviewed formula. Two workflows publish and test the release archives.
 
 A version is `0.YYYYMMDD.N`. A version once published never changes; a bad one gets a successor.
 
-## Updating the Homebrew tap
+## Homebrew
 
-After `latest` succeeds, download the run's `homebrew` artifact. Review its
-`blaze.rb` as a change to [Formula/blaze.rb](../Formula/blaze.rb) and land it by PR.
-The install workflow tests the proposed tap on Apple silicon. The tap updates when the
-PR merges. Never stamp the tap from a failed or prerelease build.
+[homebrew-tap](https://github.com/indexable-inc/homebrew-tap) looks at `channels/stable` every hour, and pushes a
+new version once it installs and passes its test on a clean Mac. To hurry it:
 
-To reproduce the change from the promoted manifest, run this from the checkout root.
-
-```sh
-(
-  set -eu
-  base=https://blaze-releases.ix.dev
-  version=$(curl -fsS "$base/channels/stable")
-  sums=$(mktemp)
-  trap 'rm -f "$sums"' EXIT
-  curl -fsS "$base/v$version/SHA256SUMS" > "$sums"
-  (cd compiler && zig build release -- formula "$version" "$sums" ../Formula/blaze.rb)
-  git diff -- Formula/blaze.rb
-)
-```
+    gh workflow run formula.yml -R indexable-inc/homebrew-tap
 
 ## What an archive holds
 
@@ -64,7 +48,9 @@ by SHA-256.
 The archive does not hold two things that the native compiler needs: the source of the standard library
 (9 MB) and, on macOS, Zig, whose C compiler build scripts use (54 MB). `compiler/src/store/pins.zig` pins
 both by SHA-256, and the first command that needs one fetches it into `~/.blaze`. The library is Rust's
-own with `compiler/library.patch`. After a change to the patch, run this and pin the checksum it prints:
+own with `compiler/library.patch`. After a change to the patch, run this twice. It prints the
+digest for `DIGEST` in the patch and for `library_digest`, then the checksum to pin. `zig build quick` fails while
+the digest is that of another patch:
 
     cd compiler && zig build release -- library library.patch /tmp/native
 

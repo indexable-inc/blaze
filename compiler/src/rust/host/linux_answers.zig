@@ -39,7 +39,7 @@ const Answer = union(enum) {
     /// The kernel does what the guest asked. Only where its registers alone decide, or where a lie gains nothing.
     proceed,
     /// The guest gets this open file.
-    file: struct { fd: Fd, close: bool },
+    file: struct { fd: Fd, close: bool, read_dir: bool },
     /// The run ends: one more process than a run may have.
     crowded,
 
@@ -74,12 +74,25 @@ pub const Supervisor = struct {
             .refused => |e| reply.failed = -@as(i32, @backingInt(e)),
             .proceed => reply.flags = 1,
             .crowded => return .crowded,
-            .file => |f| {
+            .file => |f| transfer: {
                 defer _ = linux.close(f.fd);
                 const and_answer = 2;
                 const cloexec: u32 = @bitCast(linux.O{ .CLOEXEC = true });
-                const give: Give = .{ .id = n.id, .flags = and_answer, .from = @intCast(f.fd), .to = 0, .to_flags = if (f.close) cloexec else 0 };
-                switch (linux.errno(linux.ioctl(s.listener, put, @intFromPtr(&give)))) {
+                var give: Give = .{ .id = n.id, .flags = and_answer, .from = @intCast(f.fd), .to = 0, .to_flags = if (f.close) cloexec else 0 };
+                var result = linux.errno(linux.ioctl(s.listener, put, @intFromPtr(&give)));
+                // Older kernels use fget instead of fget_raw for ADDFD and reject O_PATH.
+                // Reopen only a readable directory, relative to the descriptor we checked.
+                if (result == .BADF and f.read_dir) {
+                    const opened = linux.openat(f.fd, ".", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+                    if (linux.errno(opened) != .SUCCESS) {
+                        reply.failed = -@as(i32, @backingInt(linux.errno(opened)));
+                        break :transfer;
+                    }
+                    defer _ = linux.close(@intCast(opened));
+                    give.from = @intCast(opened);
+                    result = linux.errno(linux.ioctl(s.listener, put, @intFromPtr(&give)));
+                }
+                switch (result) {
                     .SUCCESS, .NOENT => return .served,
                     // It has as many files as it may.
                     .MFILE => reply.failed = -@as(i32, @backingInt(linux.E.MFILE)),
@@ -150,7 +163,7 @@ pub const Supervisor = struct {
                     .refused => |e| return .{ .refused = e },
                 };
                 defer _ = linux.close(file.fd);
-                if (!file.writable) return .{ .refused = .PERM };
+                if (!file.access.writable) return .{ .refused = .PERM };
                 var times: [32]u8 align(8) = undefined;
                 if (x[2] != 0 and !read(n.pid, x[2], &times)) return .{ .refused = .FAULT };
                 break :blk .of(linux.syscall4(.utimensat, fdArg(file.fd), @intFromPtr(""), if (x[2] == 0) 0 else @intFromPtr(&times), itself));
@@ -178,10 +191,11 @@ pub const Supervisor = struct {
             _ = linux.close(file.fd);
             return .{ .refused = .NOTDIR };
         }
-        return .{ .file = .{ .fd = file.fd, .close = how.CLOEXEC } };
+        return .{ .file = .{ .fd = file.fd, .close = how.CLOEXEC, .read_dir = how.DIRECTORY and file.access.read_dir } };
     }
 
-    const File = struct { fd: Fd, writable: bool };
+    const Access = struct { writable: bool = false, read_dir: bool = false };
+    const File = struct { fd: Fd, access: Access = .{} };
     const Found = union(enum) {
         file: File,
         /// A directory above a granted one.
@@ -200,7 +214,7 @@ pub const Supervisor = struct {
             const from = if (at == linux.AT.FDCWD) print(&buffer, "/proc/{d}/cwd", .{n.pid}) else print(&buffer, "/proc/{d}/fd/{d}", .{ n.pid, at });
             const opened = linux.open(from, .{ .PATH = true, .CLOEXEC = true }, 0);
             if (linux.errno(opened) != .SUCCESS) return .{ .refused = .BADF };
-            return .{ .file = .{ .fd = @intCast(opened), .writable = false } };
+            return .{ .file = .{ .fd = @intCast(opened) } };
         }
         var base: Fd = linux.AT.FDCWD;
         defer if (base >= 0) {
@@ -225,14 +239,13 @@ pub const Supervisor = struct {
         const length = linux.readlink(print(&buffer, "/proc/self/fd/{d}", .{fd}), &target, target.len);
         const real: S = if (linux.errno(length) == .SUCCESS and length < target.len) target[0..length] else "";
         const how = s.judge(real);
-        if (how == .granted) return .{ .file = .{ .fd = fd, .writable = how.granted } };
+        if (how == .granted) return .{ .file = .{ .fd = fd, .access = how.granted } };
         _ = linux.close(fd);
         return if (how == .above) .above else .{ .refused = .PERM };
     }
 
     const Judged = union(enum) {
-        /// Whether to change it, too.
-        granted: bool,
+        granted: Access,
         above,
         no,
     };
@@ -241,8 +254,9 @@ pub const Supervisor = struct {
         for (s.grants) |g| {
             const root = std.mem.span(g.path);
             if (within(real, root)) {
-                if (g.rights.write_file and g.rights.make_reg) return .{ .granted = true };
-                out = .{ .granted = false };
+                if (out == .no) out = .{ .granted = .{} };
+                if (g.rights.write_file and g.rights.make_reg) out.granted.writable = true;
+                if (g.rights.read_dir) out.granted.read_dir = true;
             }
         }
         if (out == .no) for (s.known) |path| if (within(path, real)) return .above;
@@ -289,7 +303,7 @@ pub const Supervisor = struct {
             .above => return if (mode & ~@as(u64, searches) == 0) .done else .{ .refused = .ACCES },
             .file => |f| {
                 defer _ = linux.close(f.fd);
-                if (mode & writes != 0 and !f.writable) return .{ .refused = .ACCES };
+                if (mode & writes != 0 and !f.access.writable) return .{ .refused = .ACCES };
                 var buffer: [64]u8 = undefined;
                 return .of(linux.syscall3(.faccessat, at_cwd, @intFromPtr(print(&buffer, "/proc/self/fd/{d}", .{f.fd}).ptr), mode));
             },
@@ -326,7 +340,7 @@ pub const Supervisor = struct {
             .above => return .{ .refused = .PERM },
             .file => |f| {
                 defer _ = linux.close(f.fd);
-                if (!f.writable) return .{ .refused = .PERM };
+                if (!f.access.writable) return .{ .refused = .PERM };
                 var buffer: [64]u8 = undefined;
                 return .of(linux.syscall3(.fchmodat, at_cwd, @intFromPtr(print(&buffer, "/proc/self/fd/{d}", .{f.fd}).ptr), mode));
             },

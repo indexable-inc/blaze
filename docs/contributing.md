@@ -23,7 +23,7 @@ one level down:
 
     compiler/                 the native compiler, in Zig; fix compiler bugs here (compiler/README.md)
     crates/                   bstd, and the older Rust compiler (below)
-    pkgs/                     the Blazepkgs catalog
+    catalog/                  the Blazepkgs catalog
     library/                  the standard library the older compiler builds, upstream's sources with changes
     tools/                    what checks and measures blaze: dev/ (the `dev` command), ratchets/, astlog/, pins/ (the
                               pinned toolchain), lean/ (the proofs) and harness/ (test harnesses and fixtures)
@@ -34,7 +34,6 @@ one level down:
                               code blaze includes
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
     Cargo.toml                the Rust workspace
-    nix/                      release pins, the package and the overlay, for default.nix and flake.nix
 
 The crates of the older compiler to know first:
 
