@@ -13,6 +13,7 @@ const checker = @import("../rust/check.zig");
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
 const verdicts = @import("verdicts.zig");
+const instances = @import("instances.zig");
 const Settled = @import("settled.zig").Settled;
 const ProgramImage = @import("program_image.zig").Program;
 const library_names = @import("library_names.zig");
@@ -30,7 +31,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// A package with every body checked.
-const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling, program: ?*ProgramImage, own: Own };
+const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling, program: ?*ProgramImage, own: Own, judged: *const verdicts.Own };
 
 /// What the check of the crates that run here left, for a package for another system.
 const Own = struct { faces: []const ?S = &.{}, status: u8 = 0, stopped: []const report.Where = &.{} };
@@ -194,7 +195,9 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     const built = now();
     const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
     var relief = if (all) |l| if (l.dependencies) |*d| try d.relief(a, backing) else null else null;
-    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else null, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null);
+    const judged = try a.create(verdicts.Own);
+    judged.* = .{};
+    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else judged, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null);
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
     return .{
@@ -207,6 +210,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         .library = lib,
         .settling = settling,
         .own = own,
+        .judged = judged,
         .program = if (settling != null) above.program else null,
         .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
     };
@@ -520,11 +524,12 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     var status = l.report.status();
     var stopped: std.ArrayList(report.Where) = .empty;
     var linked = false;
+    var shelf: instances.Shelf = .{ .io = io, .home = home, .own = l.judged };
     for (bins.items) |i| {
         if (o.each and !clean[i]) continue;
         const own = l.package.plan.units[i].target;
         const name = if (o.tests) try testsOf(a, own) else own.name;
-        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped) orelse {
+        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped, &shelf) orelse {
             status = 2;
             continue;
         };
@@ -590,7 +595,7 @@ pub const Program = struct { image: executable.Image, product: mono.Product, low
 
 /// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
-pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where)) !?Program {
+pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where), shelf: ?*instances.Shelf) !?Program {
     const lacks = try names.without(a, &.{root});
     if (lacks.len != 0) {
         try w.print("not built: `{s}`: `{s}` links {s}, which is not on this machine\n", .{ root.options.name, lacks[0].crate, lacks[0].library });
@@ -606,10 +611,16 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
         } else try w.print("not built: `{s}`: the build script of `{s}` asks for the library {s}, which cannot be linked yet\n", .{ root.options.name, x.crate, x.library });
         return null;
     }
-    mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
+    const place = if (shelf) |s| try s.open(a, general, db, root, &product, .{ .pool = workers }) else null;
+    if (place) |p| product.kept = try p.kept.keeper();
+    const refused: ?anyerror = if (mono.fromDatabase(a, db, root, workers, &product, null)) |_| null else |err| err;
+    product.kept = null;
+    // The program is made in any case, so this only costs the next build time.
+    if (place) |p| instances.Shelf.close(p, a, refused == null) catch |err| try w.print("the next build makes the functions of `{s}` again, because their file is not written: {t}\n", .{ root.options.name, err });
+    if (refused) |err| {
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
-    };
+    }
     if (try mono.unlinked(&product.module)) |import| {
         try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
         return null;
@@ -1074,7 +1085,7 @@ test "rust.session a program that needs a system library that is not here is ref
     }
     var out = Io.Writer.Allocating.init(a);
     // It stops before the machine code, which `run` and scripts need as well.
-    try t.expectEqual(null, try program(a, t.io, "", checked, undefined, root, null, &out.writer, null));
+    try t.expectEqual(null, try program(a, t.io, "", checked, undefined, root, null, &out.writer, null, null));
     try t.expectEqualStrings("not built: `app`: `x_sys` links x >= 2, which is not on this machine\n", out.written());
     out.clearRetainingCapacity();
     try report.without(&out.writer, try names.without(a, &.{root}));

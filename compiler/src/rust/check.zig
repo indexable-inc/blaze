@@ -570,6 +570,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         }
         past.?.left = try k.save(a, all_reads, workers, team);
         past.?.bodies = shared.defs;
+        past.?.lanes = all_reads;
         past.?.counts.compared = k.compared;
     }
     // A body that two lanes read gives its reason to both.

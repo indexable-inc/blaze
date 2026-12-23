@@ -68,6 +68,8 @@ pub const Product = struct {
     roots: []const Root = &.{},
     /// Makes every instance that the library shares once more, and refuses the program at a difference.
     compare: bool = false,
+    /// Has the instances of the program's own crates that the last build made, and takes those of this one.
+    kept: ?record.Keeper = null,
     /// The C convention of the machine that runs the program. Null refuses every C function by name.
     target: ?ssa.convention.Target = ssa.convention.host,
     /// What the target declares, for a file compiled on its own.
@@ -1358,7 +1360,8 @@ pub const Queue = struct {
         const job = self.jobs.items[i];
         if (job.made != null) return false;
         const ahead = if (self.ahead) |h| h.made.get(job.key) else null;
-        const known = ahead orelse try (if (self.shared[tys.layerOf(job.key)]) |*s| s else return false).find(self, job.key);
+        if (ahead) |known| if (self.out.kept) |k| if (known.from) |from| try k.use(k.of, job.key, known.record, from);
+        const known = if (ahead) |x| x.record else try (if (self.shared[tys.layerOf(job.key)]) |*s| s else return false).find(self, job.key);
         if (known.result == .private) return false;
         // Records are made at the default limit. Below what a goal needed, or where one hit it, the answer can be another.
         const limit = recursion.of(self.q);
@@ -1888,6 +1891,11 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     const local = try a.create(tys.Types.Local);
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic(), .root = root };
+    if (out.kept) |k| {
+        q.reads = k.main;
+        queue.solve_cache.sources = try .create(a, .wide);
+        queue.proof_cache.sources = try .create(a, .small);
+    }
     queue.attach();
     queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;
