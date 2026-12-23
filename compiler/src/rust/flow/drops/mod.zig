@@ -63,17 +63,21 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
         try s.assignFlags();
     }
     for (b.blocks, 0..) |block, i| try s.lowerBlock(block, i);
+    publishBody(&s, &out, drops);
+    return s.audited(out);
+}
+
+fn publishBody(s: anytype, out: *g.Body, drops: bool) void {
     if (drops) {
         out.projections = s.projections.items;
         out.targets = s.targets.items;
         out.operands = s.operands.items;
         out.locals = s.locals.items;
-        out.owing = @intCast(b.locals.len);
+        out.owing = @intCast(s.b.locals.len);
     }
     out.statements = s.stmts.items;
     out.statement_origins = s.origins.items;
     out.blocks = s.blocks.items;
-    return s.audited(out);
 }
 
 /// Initialization has removed the ends that cannot run. Expose the rest as
@@ -695,12 +699,12 @@ fn Pass(comptime Q: type) type {
         fn writeFlag(s: *S, f: g.Local, live: bool, o: Origin) !void {
             try s.emit(.{ .assign = .{ .place = .of(f), .value = .{ .use = s.values[@intFromBool(live)] } } }, o);
         }
-        fn append(s: *S, t: g.Terminator, r: g.Range, cleanup: bool) !g.Block {
+        pub fn append(s: *S, t: g.Terminator, r: g.Range, cleanup: bool) !g.Block {
             const id = std.math.cast(u32, s.blocks.items.len) orelse return error.TooManyDropBlocks;
             try s.blocks.append(s.a, .{ .terminator = t, .statements = r, .origin = s.origin, .cleanup = cleanup });
             return @fromBackingInt(id);
         }
-        fn fresh(s: *S, t: ty.Ty) !g.Place {
+        pub fn fresh(s: *S, t: ty.Ty) !g.Place {
             try s.locals.append(s.a, .{ .ty = t, .mutable = true, .origin = s.origin });
             return .of(@fromBackingInt(@as(u32, @intCast(s.locals.items.len - 1))));
         }
@@ -892,7 +896,7 @@ fn Pass(comptime Q: type) type {
             return s.b.projection(p)[p.path.len - 1].downcast;
         }
 
-        fn dispatch(s: *S, p: g.Place, t: ty.Ty, targets: g.Range, otherwise: g.Block, cleanup: bool) !g.Block {
+        pub fn dispatch(s: *S, p: g.Place, t: ty.Ty, targets: g.Range, otherwise: g.Block, cleanup: bool) !g.Block {
             const start = s.cursor();
             const tag = try s.fresh(t);
             try s.emit(.{ .assign = .{ .place = tag, .value = .{ .discriminant = p } } }, s.origin);
@@ -957,7 +961,7 @@ fn Pass(comptime Q: type) type {
             return out;
         }
 
-        fn solving(s: *S) !*Solver {
+        pub fn solving(s: *S) !*Solver {
             if (s.solver.made) |x| return x;
             const table = try s.a.create(types.infer.Table);
             table.* = .init(s.a, s.ts, s.b.owner.owner());
