@@ -18,6 +18,7 @@ const Sink = struct {
     types: @import("../../types/ty.zig").Types,
     drops: *const ends.Table,
     non_null: ?Def,
+    wrappers: [2]?Def,
     pool: *const code.constants.Pool,
     vtables: *const @import("../../code/virtual.zig").Registry,
     edges: std.ArrayList(u32) = .empty,
@@ -31,7 +32,7 @@ const Sink = struct {
     /// The functions behind the assertions of the body at hand.
     hooks: ?*const ends.Assertions = null,
     fn of(queue: anytype) Sink {
-        return .{ .q = queue.q, .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .pool = &queue.pool, .vtables = &queue.dispatch.vtables, .records = &queue.records, .jobs = @intCast(queue.jobs.items.len) };
+        return .{ .q = queue.q, .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .types = queue.ts, .drops = &queue.drops, .non_null = queue.q.lang(.non_null), .wrappers = .{ queue.q.lang(.maybe_uninit), queue.q.lang(.manually_drop) }, .pool = &queue.pool, .vtables = &queue.dispatch.vtables, .records = &queue.records, .jobs = @intCast(queue.jobs.items.len) };
     }
     fn body(self: *Sink, queue: anytype, i: usize) !void {
         const work = queue.workOf(i);
@@ -64,6 +65,9 @@ const Sink = struct {
     }
     pub fn isNonNull(self: *const Sink, d: Def) bool {
         return self.non_null == d;
+    }
+    pub fn isWrapper(self: *const Sink, d: Def) bool {
+        return self.wrappers[0] == d or self.wrappers[1] == d;
     }
     pub fn whole(_: *const Sink, t: @import("../../types/ty.zig").Ty) error{OutOfMemory}!?@import("../../types/ty.zig").Ty {
         return t;
