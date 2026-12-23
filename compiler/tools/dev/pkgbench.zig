@@ -14,6 +14,7 @@ pub const usage =
     \\  Six timed processes per side after warmup, mirrored order. Medians include sandbox launch. Check every answer.
     \\  ANSI, bitmap, hex RGBA, Huffman reversal, XXH32, Vec3 cross, varint length, GCRA, ASCII word,
     \\  Snappy checksum mask, UTC conversion, private-use glyphs, Arrow validity, alignment and CRC-32.
+    \\  Also CBOR binary16, Git ref names, QUIC widths, shader line counts and bare TOML keys.
     \\
 ;
 
@@ -33,6 +34,11 @@ const Package = enum {
     regex,
     snappy,
     vt,
+    cbor,
+    git,
+    quic,
+    shader,
+    toml,
 
     fn answer(pkg: Package) S {
         return switch (pkg) {
@@ -51,6 +57,11 @@ const Package = enum {
             .regex => "2874146816",
             .snappy => "144114824580694016",
             .vt => "4410305310912",
+            .cbor => "34894928605609984",
+            .git => "10750000",
+            .quic => "3510000000",
+            .shader => "19000000",
+            .toml => "42500000",
         };
     }
 };
@@ -164,11 +175,34 @@ fn compile(d: *Dev, exe: S, step: r.Step) !Program {
     return .{ .exe = exe, .build_us = elapsed.toMicroseconds(), .bytes = stat.size };
 }
 
+// Keep the source namespace and the original body without pulling in the package's
+// filesystem, GPU or native transport dependencies.
+fn bloodKernel(d: *Dev, pkg: S, deps: S, c: Package, namespace: S, file: S, start: S) !void {
+    const dir = try d.makeDir(try d.path(&.{ deps, @tagName(c) }));
+    const library = try d.read(try d.path(&.{ pkg, file }));
+    const body = try section(library, start, "\n}\n", .through);
+    const defs: S = if (c == .quic) blk: {
+        const types = try d.read(try d.path(&.{ pkg, "quic/types.blood" }));
+        break :blk try std.mem.concat(d.a, u8, &.{
+            try section(types, "pub const MAX_VARINT:", "\n", .through),
+            try section(types, "@derive(Eq, Show)\npub enum Error", "\n}\n", .through),
+        });
+    } else "";
+    try d.write(try d.path(&.{ dir, "package.blood" }), try d.fmt("Package {{ name: \"{s}\", src: \".\" }}\n", .{@tagName(c)}));
+    try d.write(try d.path(&.{ dir, "kernel.blood" }), try d.fmt("namespace {s}\n{s}{s}", .{ namespace, defs, body }));
+}
+
 fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S) !Program {
     const exe = try d.path(&.{ work, "blood-run" });
     const app = try d.makeDir(try d.path(&.{ work, "app", "src" }));
     const deps = try d.makeDir(try d.path(&.{ work, "pkg" }));
-    if (c == .arrow) {
+    if (c == .git) {
+        try bloodKernel(d, pkg, deps, c, "git.refs", "git/refs.blood", "pub fn is_safe_ref_name(");
+    } else if (c == .shader) {
+        try bloodKernel(d, pkg, deps, c, "shader", "shader/shader.blood", "pub fn line_count(");
+    } else if (c == .quic) {
+        try bloodKernel(d, pkg, deps, c, "quic", "quic/varint.blood", "@inline pub fn varint_len(");
+    } else if (c == .arrow) {
         const arrow = try d.makeDir(try d.path(&.{ deps, "arrow" }));
         const bits = try d.read(try d.path(&.{ pkg, "arrow", "bitmap.blood" }));
         const get = try section(bits, "@inline(always)\npub fn get_bit(", "\n}\n", .through);
@@ -267,6 +301,23 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
                 try section(term, "pub fn parse_hex_color(", "\n}\n", .through),
                 source,
             });
+        },
+        .cbor => return withFunction(d, crates, "cbor/src/write.bl", "pub(crate) fn from_half(", source),
+        .toml => return withFunction(d, crates, "toml/src/write.bl", "fn bare_key(", source),
+        .shader => return withFunction(d, crates, "fmt/src/utils.bl", "pub(crate) fn count_newlines(", source),
+        .git => {
+            const git = try d.read(try d.path(&.{ crates, "git/src/lib.bl" }));
+            const refs = try d.read(try d.path(&.{ crates, "git/src/refs.bl" }));
+            return std.mem.concat(d.a, u8, &.{
+                try section(git, "pub(crate) const MAX_PATH_BYTES:", "\n\n", .through),
+                try section(git, "pub(crate) fn valid_git_component(", "/// Resolve relative components", .before),
+                try section(refs, "pub fn ref_name_safe(", "\n}\n", .through),
+                source,
+            });
+        },
+        .quic => {
+            const vi = try d.read(try d.path(&.{ crates, "quic/src/varint.bl" }));
+            return std.mem.concat(d.a, u8, &.{ try section(vi, "use core::fmt;", "    /// Encode into", .before), "}\n", source });
         },
         .arrow => return withFunction(d, crates, "arrow-ipc/src/read.bl", "fn bitmap(", source),
         .binfmt => {
@@ -430,4 +481,21 @@ test "pkgbench alignment, Arrow validity and CRC-32 reference answers" {
     }
     try checkAnswer(.arrow, weighted * 25000);
     try checkAnswer(.xz, (0xe8b7be43 + 0x352441c2 + 0xcbf43926) * 500000);
+}
+
+test "pkgbench binary16 and weighted format answers" {
+    // Binary16 fits exactly in the high half of binary64. The two libraries
+    // differ on NaN payloads, outside this fixture.
+    var high: u64 = 0;
+    for (0..65536) |bits| {
+        const half: f16 = @bitCast(@as(u16, @intCast(bits)));
+        if (std.math.isNan(half)) continue;
+        const wide: f64 = half;
+        high += @as(u64, @bitCast(wide)) >> 32;
+    }
+    try checkAnswer(.cbor, high * 256);
+    try checkAnswer(.git, 0b00101011 * 250000);
+    try checkAnswer(.toml, 0b01010101 * 500000);
+    try checkAnswer(.shader, (0 + 2 * 1 + 4 * 3 + 8 * 3) * 500000);
+    try checkAnswer(.quic, (3 * 1 + 12 * 2 + 48 * 4 + 192 * 8) * 2000000);
 }

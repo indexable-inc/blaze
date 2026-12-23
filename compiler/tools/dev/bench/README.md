@@ -47,3 +47,14 @@ fixture name after the compiler paths to restrict the verdict to that workload.
 - `xz` computes the CRC-32 of empty input, `a`, `abc` and `123456789`.
   This measures short checksums, including a full eight-byte group and tail,
   using the XZ and DEFLATE implementations.
+- `cbor` widens every non-NaN binary16 pattern to binary64. The sum covers
+  the high 32 bits, which hold all significant bits of these exact conversions.
+  NaN payloads differ between libraries and are outside this comparison.
+- `git` validates eight reference names in the shared domain, including a
+  one-level name, nested paths, a hidden component, repeated slashes and whitespace.
+- `quic` checks the two endpoints of each RFC 9000 integer width, including
+  the 62-bit maximum. Only the length codec runs.
+- `shader` counts LF bytes in four source fragments, including an unterminated
+  line, against the formatter's newline counter.
+- `toml` checks whether eight key segments may be emitted without quoting.
+  The last four workloads weight each result by its input position.
