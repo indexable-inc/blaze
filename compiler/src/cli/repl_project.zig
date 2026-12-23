@@ -53,16 +53,19 @@ pub const Request = struct {
     }
 
     pub fn run(self: Request, a: A, io: Io, w: *Io.Writer) !struct { status: u8, input: S } {
-        var rows: Rows = .{ .a = a };
-        const status = switch (self.call) {
-            .check => try commands.checkRows(io, ".", .kept, w, &rows, true),
-            .build => |bin| try commands.buildRows(io, .{ .bin = bin, .stays = true }, w, &rows),
-            // This process's own stdout is not for test programs: `blaze mcp` reads the session there.
-            .@"test" => |filter| try commands.runTestsRows(io, .{ .capture = w, .build = .{ .stays = true } }, if (filter) |f| &.{f} else &.{}, w, &rows),
-            .sig => |path| try @import("sig_cmd.zig").collect(a, io, path, w, &rows),
+        const result: commands.Command.Result = switch (self.call) {
+            .sig => |path| blk: {
+                var rows: Rows = .{ .a = a };
+                const status = try @import("sig_cmd.zig").collect(a, io, path, w, &rows);
+                break :blk .{ .status = status, .rows = rows };
+            },
+            .check => try commands.Command.execute(.{ .check = .{ .dir = ".", .from = .kept, .stays = true } }, io, w, .{ .a = a }),
+            .build => |bin| try commands.Command.execute(.{ .build = .{ .bin = bin, .stays = true } }, io, w, .{ .a = a }),
+            // MCP reads the session on stdout, so capture test output.
+            .@"test" => |filter| try commands.Command.execute(.{ .tests = .{ .options = .{ .capture = w, .build = .{ .stays = true } }, .args = if (filter) |f| &.{f} else &.{} } }, io, w, .{ .a = a }),
         };
-        if (status != 0 and rows.items.items.len == 0) return error.ProjectCommandFailed;
-        return .{ .status = status, .input = try encode(self, rows) };
+        if (result.status != 0 and result.rows.items.items.len == 0) return error.ProjectCommandFailed;
+        return .{ .status = result.status, .input = try encode(self, result.rows) };
     }
 };
 

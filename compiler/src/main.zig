@@ -154,7 +154,6 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
         if (eq(arg, "--json")) break true;
     } else false;
     const ci = @import("fast/os_fast.zig").lookupEnv(init.minimal.environ, "CI") != null;
-    var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "session")) {
         if (args.len == 1 and eq(args[0], "--project")) return protocol.run(io, ci, stdout, question);
         if (args.len == 1 and eq(args[0], "--help")) {
@@ -187,9 +186,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     if (eq(cmd, "build")) {
         if (wasm_cmd.requested(args)) return wasm_cmd.run(a, io, args, stdout);
         const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: " ++ build_usage, .{});
-        const status = try commands.buildRows(io, o, stderr, &rows);
-        try rows.hint(stderr, json, ci);
-        return status;
+        return projectCommand(a, io, .{ .build = o }, stderr, json, ci);
     }
     if (eq(cmd, "eval")) return eval_cmd.run(a, io, args, stdout, stderr);
     if (eq(cmd, "__live_server")) return @import("cli/live_server.zig").serve(a, io, args);
@@ -363,6 +360,12 @@ fn usageError(w: *std.Io.Writer, comptime message: Bytes, args: anytype) !u8 {
     return 1;
 }
 
+fn projectCommand(a: std.mem.Allocator, io: std.Io, command: commands.Command, stderr: *std.Io.Writer, json: bool, ci: bool) !u8 {
+    const result = try command.execute(io, stderr, .{ .a = a, .count_only = true });
+    try result.rows.hint(stderr, json, ci);
+    return result.status;
+}
+
 fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []const Bytes, stdout: *std.Io.Writer, stderr: *std.Io.Writer, state: ?*commands.Persistent) !u8 {
     if (state) |x| x.enter();
     defer if (state) |x| x.exit();
@@ -371,12 +374,9 @@ fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []cons
         if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArgument;
         if (eq(arg, "--json")) json = true;
     }
-    var rows: @import("project/rows.zig").Rows = .{ .a = a, .count_only = true };
     if (eq(cmd, "check")) {
         const o = checkOptions(args) orelse return usageError(stderr, "usage: blaze check [--fresh] [DIR | FILE.rs]", .{});
-        const status = try commands.checkRows(io, o.of, if (o.fresh) .fresh else .kept, stderr, &rows, state != null);
-        try rows.hint(stderr, json, ci);
-        return status;
+        return projectCommand(a, io, .{ .check = .{ .dir = o.of, .from = if (o.fresh) .fresh else .kept, .stays = state != null } }, stderr, json, ci);
     }
     if (eq(cmd, "world")) {
         const o = try commands.WorldOptions.parse(a, args) orelse return usageError(stderr, "usage: blaze world DIR [--bin NAME] [--features A,B | --all-features] [--tests | --both] [--graphs [--reached]]", .{});
@@ -387,9 +387,7 @@ fn question(a: std.mem.Allocator, io: std.Io, ci: bool, cmd: Bytes, args: []cons
         var o = try commands.TestOptions.parse(a, args[0..end]) orelse return usageError(stderr, "usage: " ++ test_usage, .{});
         o.build.stays = state != null;
         if (state != null) o.capture = stdout;
-        const status = try commands.runTestsRows(io, o, args[@min(end + 1, args.len)..], stderr, &rows);
-        try rows.hint(stderr, json, ci);
-        return status;
+        return projectCommand(a, io, .{ .tests = .{ .options = o, .args = args[@min(end + 1, args.len)..] } }, stderr, json, ci);
     }
     return usageError(stderr, "unknown question '{s}'", .{cmd});
 }

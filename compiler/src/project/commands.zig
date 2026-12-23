@@ -483,6 +483,24 @@ fn loadFailure(a: A, w: *Io.Writer, rows: ?*Rows, action: S, dir: S, err: anyerr
     return 2;
 }
 
+pub const Command = union(enum) {
+    check: struct { dir: S, from: From, stays: bool },
+    build: BuildOptions,
+    tests: struct { options: TestOptions, args: []const S },
+
+    pub const Result = struct { status: u8, rows: Rows };
+
+    pub fn execute(command: Command, io: Io, w: *Io.Writer, initial: Rows) !Result {
+        var rows = initial;
+        const status = switch (command) {
+            .check => |o| try checkRows(io, o.dir, o.from, w, &rows, o.stays),
+            .build => |o| try buildRows(io, o, w, &rows),
+            .tests => |o| try runTestsRows(io, o.options, o.args, w, &rows),
+        };
+        return .{ .status = status, .rows = rows };
+    }
+};
+
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
 pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     return checkRows(io, dir, from, w, null, false);
@@ -787,7 +805,7 @@ pub fn build(io: Io, given: BuildOptions, w: *Io.Writer) !u8 {
     return buildRows(io, given, w, null);
 }
 
-pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
+fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) !u8 {
     var arena: Arena = .init(general);
     defer arena.deinit();
     const a = arena.allocator();
@@ -999,7 +1017,7 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
     return runTestsRows(io, asked, args, w, null);
 }
 
-pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requested: ?*Rows) !u8 {
+fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requested: ?*Rows) !u8 {
     var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
