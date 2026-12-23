@@ -1,6 +1,9 @@
 //! Numeric token spelling is preserved for macros. Only value readers apply a scale.
 const std = @import("std");
 const S = []const u8;
+/// Compared with before each product: Zig 0.17.1's own x86-64 code generator misses some overflows of `@mulWithOverflow`
+/// on a `u128`, and with it those of `std.math.mul`.
+const most: u128 = std.math.maxInt(u128);
 
 pub fn numericEnd(src: S) usize {
     var i: usize = 0;
@@ -47,8 +50,9 @@ pub fn parse(raw: S) error{InvalidLiteral}!?u128 {
     for (digits[0..dot]) |ch| {
         if (ch == '_') continue;
         if (!std.ascii.isDigit(ch)) return error.InvalidLiteral;
-        whole = std.math.mul(u128, whole, 10) catch return error.InvalidLiteral;
-        whole = std.math.add(u128, whole, ch - '0') catch return error.InvalidLiteral;
+        const digit = ch - '0';
+        if (whole > (most - digit) / 10) return error.InvalidLiteral;
+        whole = whole * 10 + digit;
     }
     // Multiply from the right. Each discarded decimal place must be zero.
     // The carry stays below factor even for a fraction longer than 128 bits.
@@ -66,8 +70,8 @@ pub fn parse(raw: S) error{InvalidLiteral}!?u128 {
             carry = product / 10;
         }
     }
-    const scaled = std.math.mul(u128, whole, factor) catch return error.InvalidLiteral;
-    return std.math.add(u128, scaled, carry) catch return error.InvalidLiteral;
+    if (whole > (most - carry) / factor) return error.InvalidLiteral;
+    return whole * factor + carry;
 }
 
 /// Unsuffixed integer contexts such as attribute arguments and macro depths.
