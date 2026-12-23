@@ -128,15 +128,15 @@ pub const Ready = struct {
         var front = if (lib) |l| try l.program(a, o.backing) else try session.Session.init(a, &.{});
         if (lib == null) front.lane = .init(o.backing);
         errdefer front.lane.deinit();
-        var reader = ready.reader(io);
-        reader.witness = witness;
-        if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, reader, o.pool.?);
+        var from = ready.reader(io);
+        from.witness = witness;
+        if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, from, o.pool.?);
         // Only what a check reads is edited after it.
         plan.again = o.program != null;
         // A verdict can need the exact source for line and column queries even without a settled record.
         plan.shown = if (o.kept != null or plan.again or witness != null) .kept else .read;
-        const mapped = if (o.program) |p| try p.put(a, o.backing, o.kept.?.library, &plan, &front, reader, o.pool.?.threadCount()) else false;
-        if (mapped) {} else if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
+        const mapped = if (o.program) |p| try p.put(a, o.backing, o.kept.?.library, &plan, &front, from, o.pool.?.threadCount()) else false;
+        if (mapped) {} else if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, from, held) else _ = try files.build(&plan, &front, from, o.pool);
         return .{ .plan = plan, .front = front, .roots = ready.roots, .graph_ns = ready.graph_ns, .graph_instructions = ready.graph_instructions, .inputs = ready.inputs, .keys = ready.keys };
     }
 };
@@ -398,34 +398,34 @@ test "rust.check a source names files of its own workspace alone, and only a mem
     const outside = "outside the workspace";
     const own = "outside this package";
     // The package, its source, why it is refused, and whether it needs links.
-    const Case = struct { S, S, ?S = null, bool = false };
+    const Case = struct { S, S, ?S, bool };
     for ([_]Case{
-        .{ "ws/app", "fn f() { include_str!(\"../../assets/a.txt\"); include_bytes!(\"../../assets/a.txt\"); }" },
-        .{ "ws/app", "include!(\"../../assets/item.rs\"); fn f() { item() }" },
-        .{ "ws/app", "#[path = \"../../assets/part.rs\"] mod part; fn f() { part::part() }" },
+        .{ "ws/app", "fn f() { include_str!(\"../../assets/a.txt\"); include_bytes!(\"../../assets/a.txt\"); }", null, false },
+        .{ "ws/app", "include!(\"../../assets/item.rs\"); fn f() { item() }", null, false },
+        .{ "ws/app", "#[path = \"../../assets/part.rs\"] mod part; fn f() { part::part() }", null, false },
         .{ "ws/app", "mod linked; fn f() { linked::item() }", null, true },
-        .{ "ws/app", "fn f() { include_str!(\"../.own\"); }" },
-        .{ "ws/app", "fn f() { include_str!(\"../../src/guest-1.0.0/Cargo.toml\"); }" },
-        .{ "ws/app", "fn f() { include_str!(\"../../../away/secret.txt\"); }", outside },
-        .{ "ws/app", "#[path = \"../../../away/src/lib.rs\"] mod away;", outside },
-        .{ "ws/app", "include!(\"../../../away/src/lib.rs\");", outside },
+        .{ "ws/app", "fn f() { include_str!(\"../.own\"); }", null, false },
+        .{ "ws/app", "fn f() { include_str!(\"../../src/guest-1.0.0/Cargo.toml\"); }", null, false },
+        .{ "ws/app", "fn f() { include_str!(\"../../../away/secret.txt\"); }", outside, false },
+        .{ "ws/app", "#[path = \"../../../away/src/lib.rs\"] mod away;", outside, false },
+        .{ "ws/app", "include!(\"../../../away/src/lib.rs\");", outside, false },
         // The name of the workspace is only the start of this one.
-        .{ "ws/app", "fn f() { include_str!(\"../../../ws-other/a.txt\"); }", outside },
+        .{ "ws/app", "fn f() { include_str!(\"../../../ws-other/a.txt\"); }", outside, false },
         .{ "ws/app", "fn f() { include_str!(\"../../assets/out/secret.txt\"); }", outside, true },
         .{ "ws/app", "fn f() { include_str!(\"../../assets/turn/../secret.txt\"); }", outside, true },
         .{ "ws/app", "fn f() { include_str!(\"leaves.txt\"); }", outside, true },
-        .{ "ws/app", "fn f() { include_str!(\"../../.env\"); }", "hidden" },
-        .{ "ws/app", "fn f() { include_str!(\"../../.git/config\"); }", "hidden" },
-        .{ "ws/app", "fn f() { include_str!(\"../../assets/.env\"); }", "hidden" },
-        .{ "ws/app", "fn f() { include_str!(\"../../assets/.cache/a.txt\"); }", "hidden" },
+        .{ "ws/app", "fn f() { include_str!(\"../../.env\"); }", "hidden", false },
+        .{ "ws/app", "fn f() { include_str!(\"../../.git/config\"); }", "hidden", false },
+        .{ "ws/app", "fn f() { include_str!(\"../../assets/.env\"); }", "hidden", false },
+        .{ "ws/app", "fn f() { include_str!(\"../../assets/.cache/a.txt\"); }", "hidden", false },
         .{ "ws/app", "fn f() { include_str!(\"hides.txt\"); }", "hidden", true },
-        .{ guests[0], "fn f() { include_str!(\"../../../assets/a.txt\"); }", own },
-        .{ guests[0], "fn f() { include_str!(\"../../../app/Cargo.toml\"); }", own },
+        .{ guests[0], "fn f() { include_str!(\"../../../assets/a.txt\"); }", own, false },
+        .{ guests[0], "fn f() { include_str!(\"../../../app/Cargo.toml\"); }", own, false },
         .{ guests[0], "fn f() { include_str!(\"../assets/a.txt\"); }", own, true },
-        .{ guests[0], "#[path = \"../../../assets/item.rs\"] mod item;", own },
-        .{ guests[0], "fn f() { include_str!(\"../Cargo.toml\"); }" },
-        .{ guests[1], "fn f() { include_str!(\"../../assets/a.txt\"); }", own },
-        .{ guests[2], "fn f() { include_str!(\"../../ws/assets/a.txt\"); }", own },
+        .{ guests[0], "#[path = \"../../../assets/item.rs\"] mod item;", own, false },
+        .{ guests[0], "fn f() { include_str!(\"../Cargo.toml\"); }", null, false },
+        .{ guests[1], "fn f() { include_str!(\"../../assets/a.txt\"); }", own, false },
+        .{ guests[2], "fn f() { include_str!(\"../../ws/assets/a.txt\"); }", own, false },
     }) |case| {
         if (case[3] and !links) continue;
         errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[1] });
