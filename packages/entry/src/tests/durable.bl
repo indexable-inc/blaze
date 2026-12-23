@@ -23,15 +23,14 @@
 //! [`Plant::DurableSkipsNameSync`] (a `Durable::Yes` that skipped the directory sync) and
 //! [`Plant::FlushedBeforeFlush`] (a `Flushed` handed out before the flush completed).
 
-use std::{num::NonZero, time::Duration};
+use std::num::NonZero;
 
-use blaze_core::sim::Faults;
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Context, Tape};
 
-use super::{check, control, path, root};
+use super::{control_case, path, root};
 use blaze_disk_ledger::DiskCounts;
-use blaze_runtime::{Cx, io::{Io, Limits, SimWorld}};
-use crate::{fs::Plant, fs::{Content, Dir, Durable, Flushed, FsError, FsKind, How, Patch, Placed, ReadWrite}};
+use blaze_runtime::{Cx, io::Io};
+use crate::{fs::Plant, fs::{Content, Dir, Durable, Flushed, FsKind, How, Patch, Placed, ReadWrite}};
 
 const PATHS: [&str; 3] = ["a", "b", "deep/c"];
 
@@ -146,52 +145,40 @@ impl Slot {
 }
 
 /// What `at` holds, by a read through `dir`: `None` when nothing is there.
-fn read(cx: &Cx, dir: &Dir<ReadWrite>, at: usize) -> Result<Option<Vec<u8>>, String> {
+fn read(cx: &Cx, dir: &Dir<ReadWrite>, at: usize) -> Result<Option<Vec<u8>>, Broke> {
     let mut into = cx.bytes();
     match dir.read_all(cx, &path(PATHS[at]), &mut into) {
         Ok(_) => Ok(Some(into.as_slice().to_vec())),
         Err(error) if error.kind == FsKind::NotFound => Ok(None),
-        Err(error) => Err(format!("harness: a read of {}: {error}", PATHS[at])),
+        Err(error) => Err(error.into()),
     }
 }
 
-fn counts(io: &Io) -> Result<DiskCounts, String> {
-    io.disk().ok_or_else(|| "harness: the world is not simulated".to_owned())
+fn counts(io: &Io) -> Result<DiskCounts, Broke> {
+    io.disk().ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))
 }
 
 /// That a publish's result is typed as its durability says (invariant 6): the file as
 /// flushed for `Durable::Yes`, nothing for the others.
-fn typed(act: Act, placed: Placed, durable: Durable) -> Result<Option<Flushed>, String> {
+fn typed(act: Act, placed: Placed, durable: Durable) -> Result<Option<Flushed>, Broke> {
     match (placed, durable) {
         (Placed::Flushed(flushed), Durable::Yes) => Ok(Some(flushed)),
         (Placed::Written(_), Durable::No | Durable::Started | Durable::Barrier) => Ok(None),
-        (placed, _) => Err(format!("{act:?} gave {placed:?}: not what its durability says")),
+        (placed, _) => Err(Broke::Oracle(format!("{act:?} gave {placed:?}: not what its durability says"))),
     }
 }
 
-/// What a call told `durable` made (invariant 7: `Started` makes its change as `No` and
-/// `Yes` do).
-fn as_told<T>(step: usize, act: Act, _durable: Durable, called: Result<T, FsError>) -> Result<Option<T>, String> {
-    match called {
-        Ok(made) => Ok(Some(made)),
-        Err(error) => Err(format!("harness: act {step} ({act:?}): {error}")),
-    }
-}
-
-fn took(act: Act, how: How, wanted: How) -> Result<(), String> {
+fn took(act: Act, how: How, wanted: How) -> Result<(), Broke> {
     match how == wanted {
         true => Ok(()),
-        false => Err(format!("{act:?} says it {how:?}, not {wanted:?}")),
+        false => Err(Broke::Oracle(format!("{act:?} says it {how:?}, not {wanted:?}"))),
     }
 }
 
-fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
-    let mut world = SimWorld::new(plan.seed, Limits::USUAL);
-    world.faults = Faults { max_latency: Duration::from_micros(plan.latency_us), ..Faults::default() };
-    let io = Io::planted(blaze_core::testing::os(), world, plant);
+fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
+    let (io, fs) = crate::simtest::planted_disk(plan.seed, Some(plan.latency_us), plant);
     let cx = root(&io);
-    let fs = crate::fs::Fs::need(&io).map_err(|e| format!("harness: {e}"))?;
-    let dir = fs.open_dir(&cx, &path("data")).map_err(|e| format!("harness: {e}"))?;
+    let dir = fs.open_dir(&cx, &path("data"))?;
     let mut slots: [Slot; 3] = Default::default();
     let mut written: u8 = 0;
     let mut next = |len: usize| -> Vec<u8> {
@@ -204,16 +191,14 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     };
     for (step, &act) in plan.acts.iter().enumerate() {
         let before = counts(&io)?;
-        let harness = |error: FsError| format!("harness: act {step} ({act:?}): {error}");
         match act {
             Act::Publish { at, len, durable } => {
                 let bytes = next(len);
                 let called = dir.publish(&cx, &path(PATHS[at]), Content::bytes(&bytes), durable);
-                if let Some(published) = as_told(step, act, durable, called)? {
-                    took(act, published.how, How::Written)?;
-                    let flushed = typed(act, published.file, durable)?;
-                    slots[at].changed(Some(bytes), durable, flushed);
-                }
+                let published = called.context(format_args!("act {step} ({act:?})"))?;
+                took(act, published.how, How::Written)?;
+                let flushed = typed(act, published.file, durable)?;
+                slots[at].changed(Some(bytes), durable, flushed);
             }
             Act::Clone { at, from, durable } => {
                 // clone: the test's handle on the flushed file, refcounts; and the model's copy.
@@ -221,23 +206,21 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                     continue;
                 };
                 let called = dir.publish(&cx, &path(PATHS[at]), Content::file(&base), durable);
-                if let Some(published) = as_told(step, act, durable, called)? {
-                    took(act, published.how, How::Cloned)?;
-                    let flushed = typed(act, published.file, durable)?;
-                    slots[at].changed(Some(content), durable, flushed);
-                }
+                let published = called.context(format_args!("act {step} ({act:?})"))?;
+                took(act, published.how, How::Cloned)?;
+                let flushed = typed(act, published.file, durable)?;
+                slots[at].changed(Some(content), durable, flushed);
             }
             Act::Copy { at, from, chunk, durable } => {
                 // clone: the model's copy of what is copied.
                 let Some(content) = slots[from].now.clone() else { continue };
-                let chunk = NonZero::new(chunk).ok_or("harness: a chunk of no bytes")?;
-                let of = dir.open_read(&cx, &path(PATHS[from])).map_err(harness)?;
+                let chunk = NonZero::new(chunk).ok_or_else(|| Broke::Harness("a chunk of no bytes".to_owned()))?;
+                let of = dir.open_read(&cx, &path(PATHS[from])).context(format_args!("act {step} ({act:?})"))?;
                 let called = dir.publish(&cx, &path(PATHS[at]), Content::copy_of(&of, chunk), durable);
-                if let Some(published) = as_told(step, act, durable, called)? {
-                    took(act, published.how, How::Copied)?;
-                    let flushed = typed(act, published.file, durable)?;
-                    slots[at].changed(Some(content), durable, flushed);
-                }
+                let published = called.context(format_args!("act {step} ({act:?})"))?;
+                took(act, published.how, How::Copied)?;
+                let flushed = typed(act, published.file, durable)?;
+                slots[at].changed(Some(content), durable, flushed);
             }
             Act::Derive { at, from, offset, len } => {
                 // clone: the test's handle on the flushed file, refcounts; and the model's copy.
@@ -253,32 +236,31 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                 content[start..end].copy_from_slice(&bytes);
                 let patches = [Patch { at: offset, bytes: &bytes }];
                 let published =
-                    dir.publish_synced(&cx, &path(PATHS[at]), Content::patch_of(&base, &patches)).map_err(harness)?;
+                    dir.publish_synced(&cx, &path(PATHS[at]), Content::patch_of(&base, &patches)).context(format_args!("act {step} ({act:?})"))?;
                 took(act, published.how, How::Derived)?;
                 slots[at].changed(Some(content), Durable::Yes, Some(published.file));
             }
             Act::Remove { at, durable } => {
                 let called = dir.remove(&cx, &path(PATHS[at]), durable);
-                if as_told(step, act, durable, called)?.is_some() {
-                    slots[at].changed(None, durable, None);
-                }
+                called.context(format_args!("act {step} ({act:?})"))?;
+                slots[at].changed(None, durable, None);
             }
             Act::Read { .. } => {}
             Act::Crash => {
                 if !io.crash() {
-                    return Err("harness: the world is not simulated".to_owned());
+                    return Err(Broke::Harness("the world is not simulated".to_owned()));
                 }
                 for (at, slot) in slots.iter_mut().enumerate() {
                     let got = read(&cx, &dir, at)?;
                     if !slot.allows(&got) {
-                        return Err(format!(
+                        return Err(Broke::Oracle(format!(
                             "act {step}: after a crash {} holds {:?}: not the {:?} last synced, nor one of the {} \
                              unsynced changes since cut short",
                             PATHS[at],
                             got,
                             slot.durable,
                             slot.since.len()
-                        ));
+                        )));
                     }
                     // What survived is on the disk: durable from here. A file read after a
                     // crash is flushed, but the test hands itself no `Flushed` the API did not.
@@ -290,28 +272,28 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
         let after = counts(&io)?;
         // Invariant 4: nothing here can clone a file that is not flushed.
         if after.forced_writeback != before.forced_writeback {
-            return Err(format!(
+            return Err(Broke::Oracle(format!(
                 "act {step} ({act:?}): a clone forced {} bytes out: its source was handed out as flushed and was not",
                 after.forced_writeback - before.forced_writeback
-            ));
+            )));
         }
         let Some((at, durable)) = act.told() else { continue };
         // Invariant 5: only `Durable::Yes` waits for the device (`Started` begins and goes on).
         if durable != Durable::Yes && after.device_waits != before.device_waits {
-            return Err(format!(
+            return Err(Broke::Oracle(format!(
                 "act {step} ({act:?}): told {durable:?}, it waited for the device {} times",
                 after.device_waits - before.device_waits
-            ));
+            )));
         }
         // Invariant 1: what the call said is what a read gives, as soon as it has returned.
         let got = read(&cx, &dir, at)?;
         if got != slots[at].now {
-            return Err(format!(
+            return Err(Broke::Oracle(format!(
                 "act {step} ({act:?}): {} reads as {:?} once the call returned, not the {:?} it said",
                 PATHS[at],
                 got.as_ref().map(Vec::len),
                 slots[at].now.as_ref().map(Vec::len)
-            ));
+            )));
         }
     }
     Ok(())
@@ -324,22 +306,22 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
 /// device; and `Started` keeps through a crash no more than `No` does.
 #[test]
 fn files_keep_what_their_calls_said_through_crashes() {
-    blaze_sim::check(Config::cases(200), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(200), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 #[test]
 fn the_oracle_catches_a_publish_that_reports_done_before_its_rename() {
-    control(Plant::PublishBeforeRename, plan, run);
+    control_case(Plant::PublishBeforeRename, plan, run);
 }
 
 #[test]
 fn the_oracle_catches_a_durable_yes_that_skipped_the_directory_sync() {
-    control(Plant::DurableSkipsNameSync, plan, run);
+    control_case(Plant::DurableSkipsNameSync, plan, run);
 }
 
 #[test]
 fn the_oracle_catches_a_flushed_handed_out_before_the_flush_completed() {
-    control(Plant::FlushedBeforeFlush, plan, run);
+    control_case(Plant::FlushedBeforeFlush, plan, run);
 }
 
 /// `Durable::Barrier` orders the staged file's bytes before its unsynced rename without
@@ -352,11 +334,9 @@ fn barrier_publish_never_tears_through_crashes() {
     let mut kept_old = 0usize;
     let mut kept_new = 0usize;
     for seed in 0..128u64 {
-        let mut world = SimWorld::new(seed, Limits::USUAL);
-        world.faults = Faults { max_latency: Duration::from_micros(seed * 7), ..Faults::default() };
-        let io = Io::simulated(world);
+        let (io, fs) = crate::test::disk(seed, Some(seed * 7));
         let cx = root(&io);
-        let dir = crate::fs::Fs::need(&io).expect("fs").open_dir(&cx, &path("data")).expect("dir");
+        let dir = fs.open_dir(&cx, &path("data")).expect("dir");
         dir.publish_synced(&cx, &path("state"), Content::bytes(&initial)).expect("initial synced publish");
         let before = counts(&io).expect("sim disk");
         let published = dir

@@ -1,4 +1,4 @@
 features: (
-    testing: ["core/testing", "own/testing"],
+    testing: [],
 ),
 test: ["testing"],

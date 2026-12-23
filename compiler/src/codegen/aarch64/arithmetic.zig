@@ -391,10 +391,37 @@ fn absolute(p: Pattern, i: u32) ?Unary {
 
 const Unary = struct { kind: emit.Scalar, src: u32 };
 
+fn u32Bounded(p: Pattern, v: u32, depth: u8) bool {
+    if (p.narrow(u32, v) != null) return true;
+    if (depth == 0) return false;
+    return switch (p.ops[v]) {
+        .load8, .load16, .load32 => true,
+        .const_u64 => p.f.constValueAt(v) <= 0xffff_ffff,
+        .bit_and => (p.ops[p.r[v]] == .const_u64 and p.f.constValueAt(p.r[v]) <= 0xffff_ffff) or
+            (p.ops[p.l[v]] == .const_u64 and p.f.constValueAt(p.l[v]) <= 0xffff_ffff) or
+            u32Bounded(p, p.l[v], depth - 1) or u32Bounded(p, p.r[v], depth - 1),
+        .lsr => p.ops[p.r[v]] == .const_u64 and (p.f.constValueAt(p.r[v]) >= 32 or u32Bounded(p, p.l[v], depth - 1)),
+        .add => blk: {
+            // Common pattern: (word << 16) + word where word <= 65535 (e.g. crc = word * 65537).
+            const a = p.l[v];
+            const b = p.r[v];
+            const a_hi = p.ops[a] == .shl and p.ops[p.r[a]] == .const_u64 and p.f.constValueAt(p.r[a]) <= 16 and
+                p.ops[p.l[a]] == .bit_and and p.ops[p.r[p.l[a]]] == .const_u64 and p.f.constValueAt(p.r[p.l[a]]) <= 0xffff;
+            const b_hi = p.ops[b] == .shl and p.ops[p.r[b]] == .const_u64 and p.f.constValueAt(p.r[b]) <= 16 and
+                p.ops[p.l[b]] == .bit_and and p.ops[p.r[p.l[b]]] == .const_u64 and p.f.constValueAt(p.r[p.l[b]]) <= 0xffff;
+            const a_lo = p.ops[a] == .bit_and and p.ops[p.r[a]] == .const_u64 and p.f.constValueAt(p.r[a]) <= 0xffff;
+            const b_lo = p.ops[b] == .bit_and and p.ops[p.r[b]] == .const_u64 and p.f.constValueAt(p.r[b]) <= 0xffff;
+            break :blk (a_hi and b_lo) or (b_hi and a_lo);
+        },
+        else => false,
+    };
+}
+
 // A final low-word mask discards high bits of the left shift only.
 // The logical right shift must start from a zero-extended word.
 fn rotateWord(p: Pattern, i: u32) ?Unary {
-    const join = p.narrow(u32, i) orelse return null;
+    const outer = p.narrow(u32, i);
+    const join = outer orelse i;
     if (p.ops[join] != .bit_or) return null;
     const reversed = p.ops[p.r[join]] == .lsr;
     const right = if (reversed) p.r[join] else p.l[join];
@@ -402,13 +429,12 @@ fn rotateWord(p: Pattern, i: u32) ?Unary {
     const k = p.f.constValueAt(p.r[right]);
     if (k == 0 or k >= 32) return null;
     const left_arm = if (reversed) p.l[join] else p.r[join];
-    const left = p.narrow(u32, left_arm) orelse left_arm;
+    const left_masked = p.narrow(u32, left_arm);
+    if (outer == null and left_masked == null) return null;
+    const left = left_masked orelse left_arm;
     if (p.ops[left] != .shl or !p.lit(p.r[left], 32 - k)) return null;
     const word = p.l[right];
-    const src = p.narrow(u32, word) orelse switch (p.ops[word]) {
-        .load8, .load16, .load32 => word,
-        else => return null,
-    };
+    const src = p.narrow(u32, word) orelse if (u32Bounded(p, word, 2)) word else return null;
     if (p.l[left] != word and p.l[left] != src) return null;
     return .{ .kind = .{ .ror32 = @intCast(k) }, .src = src };
 }
@@ -449,12 +475,12 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
     for (p.ops, 0..) |op, idx| {
         const i: u32 = @intCast(idx);
         if (op == .bit_and) if (p.narrow(u32, i)) |inner| {
-            if (kinds.len != 0 and kinds[inner] == .rbit32) {
+            if (kinds.len != 0 and (kinds[inner] == .rbit32 or kinds[inner] == .ror32)) {
                 if (!usedOutside(&lowered.*.?, inner, i)) {
                     const src = lowered.*.?.insts.items(.lhs)[inner];
                     lowered.*.?.insts.set(inner, f.insts.get(inner));
+                    kinds[i] = kinds[inner];
                     kinds[inner] = .ordinary;
-                    kinds[i] = .rbit32;
                     lowered.*.?.insts.set(i, .{ .op = .copy, .ty = f.insts.items(.ty)[i], .lhs = src });
                 }
                 continue;
@@ -462,7 +488,7 @@ pub fn scalarize(scratch: Allocator, original: *const Function, lowered: *?Funct
         };
         const match = switch (op) {
             .bit_and => rotateWord(p, i) orelse (if (p.reverseBits(i, u32)) |src| Unary{ .kind = .rbit32, .src = src } else null),
-            .bit_or => reverse(p, i),
+            .bit_or => reverse(p, i) orelse rotateWord(p, i),
             .lsr => count(p, i, u64) orelse count(p, i, u32),
             .select => if (cssc) absolute(p, i) else null,
             else => null,

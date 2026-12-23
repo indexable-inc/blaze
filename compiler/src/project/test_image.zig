@@ -17,6 +17,8 @@ const Details = struct { tests: []const Test, imports: []const []u8 };
 const limit = 16 << 20;
 
 pub const Output = struct {
+    sampler_map: S = "",
+    owners: usize = 0,
     file: S,
     name: S,
     goal: @import("../codegen/native_store.zig").Goal = .build,
@@ -103,9 +105,16 @@ pub const Output = struct {
         return h.finalResult();
     }
 
+    fn writeMap(o: Output, a: A, io: Io, image: *const executable.Image, bytes: S) !void {
+        const map = try @import("commands.zig").machMap(a, o.sampler_map, image, bytes, o.owners);
+        const path = try std.mem.concat(a, u8, &.{ o.file, ".sample-map" });
+        try publication.write(io, Io.Dir.cwd(), path, &.{map}, .{ .kind = .private });
+    }
+
     pub fn write(o: Output, a: A, io: Io, image: *const executable.Image, entry: u32) !void {
         const bytes = try image.install(a, io, o.file, entry, o.name);
         defer a.free(bytes);
+        if (o.sampler_map.len != 0) o.writeMap(a, io, image, bytes) catch {};
         const receipt = o.receipt orelse return;
         try publication.write(io, Io.Dir.cwd(), receipt, &.{ &o.key, &o.sum(bytes, o.details), o.details }, .{ .kind = .private, .make_path = true });
     }

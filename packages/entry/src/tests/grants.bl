@@ -6,9 +6,9 @@
 use std::{cell::Cell, string::String as StdString};
 
 use blaze_own::{String, Vec};
-use blaze_sim::{Config, Tape};
+use blaze_sim::{Broke, Config, Tape};
 
-use super::{check, path, root};
+use super::{path, root};
 use blaze_runtime::{test::expect_ok, Plant, cx::Cx, io::Io};
 use crate::{
     args::Args,
@@ -417,24 +417,24 @@ fn plan(tape: &Tape) -> RunSpec<LaunchAlloc> {
 
 /// The spec's round trip: what is read back is the spec, its text the same bytes, its digest the
 /// same id; and one changed field changes the digest.
-fn run(spec: &RunSpec<LaunchAlloc>, _plant: Plant) -> Result<(), StdString> {
+fn run(spec: &RunSpec<LaunchAlloc>, _plant: Plant) -> Result<(), Broke> {
     let bytes = spec.write(a());
-    let back = RunSpec::read(bytes.as_bytes(), a()).map_err(|why| std::format!("{why}\n{}", bytes.as_str()))?;
+    let back = RunSpec::read(bytes.as_bytes(), a()).map_err(|why| Broke::Oracle(std::format!("{why}\n{}", bytes.as_str())))?;
     // A spec's value is its canonical text: equal bytes are the equal spec.
     if back.write(a()).as_bytes() != bytes.as_bytes() || back.digest(a()) != spec.digest(a()) {
-        return Err(std::format!("the round trip changed the bytes of {}", bytes.as_str()));
+        return Err(Broke::Oracle(std::format!("the round trip changed the bytes of {}", bytes.as_str())));
     }
     let mut seeded = back;
     seeded.seed ^= 1;
     if seeded.digest(a()) == spec.digest(a()) {
-        return Err("a changed seed kept the digest".into());
+        return Err(Broke::oracle("a changed seed kept the digest"));
     }
     Ok(())
 }
 
 #[test]
 fn a_spec_round_trips_to_equal_bytes_and_an_equal_digest() {
-    blaze_sim::check(Config::cases(300), |tape| check(plan(tape), run));
+    blaze_sim::check(Config::cases(300), |tape| blaze_sim::case(plan(tape), Plant::None, run));
 }
 
 /// `--grant` text, read by the parameter's kind.

@@ -97,6 +97,7 @@ pub mod own;
     reason = "copies into and out of the host's exchange and calls through its table, each with its SAFETY"
 )]
 pub mod guest;
+pub mod replay;
 /// The native backend's reads of its host's facts.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod native;
@@ -127,7 +128,7 @@ pub use assert::assert;
 /// Native test worlds, test assertions and allocation support.
 pub mod test {
     #[cfg(any(test, feature = "testing"))]
-    pub use crate::controls::{CONTROL_SEEDS, Outcome, check, control, root, world};
+    pub use crate::controls::{CONTROL_SEEDS, control_case, root, world};
     #[cfg(blaze_check)]
     pub use blaze_check::{Builder, MAX_THREADS, model};
     /// Asserts that print both sides by reflection, and a `Result`'s side taken without `Debug`

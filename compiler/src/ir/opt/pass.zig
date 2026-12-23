@@ -84,7 +84,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
         if (release) {
             if (op.isStore()) has_store = true;
             // Forwarded scalar loads may become constants before GVN.
-            if (op.isPureValue() or op == .load8 or op == .load16 or op == .load32 or op == .load64) pure_count += 1;
+            if (op.isPureValue() or op == .call or op == .load8 or op == .load16 or op == .load32 or op == .load64) pure_count += 1;
         }
     }
     if (release) {
@@ -128,7 +128,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
         EscapeScan.direct(func, local);
     }
     if (release and has_store) {
-        _ = @import("dse.zig").run(func, local);
+        _ = @import("dse.zig").run(func, local, callees);
         if (tracing) try trace.record(func, "dse");
     }
     const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
@@ -256,6 +256,12 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                 => {
                     var inputs = func.operands(i);
                     while (inputs.next()) |input| input.set(func, i, canonical[input.value]);
+                    if (release and op == .call and ty != .void and ssa.Attributes.movable(callees, func, i)) {
+                        // The hash only selects a candidate. Compare every argument in intern.
+                        var hash: u32 = 0;
+                        for (func.callArgsOf(i)) |arg| hash = (hash *% 16777619) ^ arg;
+                        _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = hash, .rhs = rhss[i], .aux = auxs[i] });
+                    }
                 },
                 .param, .argument_area, .stack_alloc, .block, .trap, .jump, .unwind, .caught, .atomic_fence, .nop => {},
             }
