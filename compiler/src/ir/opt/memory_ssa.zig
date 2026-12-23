@@ -109,8 +109,8 @@ pub fn record(m: *Memory, i: Id, block: Id, comptime exit: bool) !void {
     }
 }
 
-pub fn read(m: *Memory, inst: ssa.Inst, block: Id) [8]Id {
-    var writers: [8]Id = @splat(NONE);
+pub fn read(m: *Memory, inst: ssa.Inst, block: Id) [16]Id {
+    var writers: [16]Id = @splat(NONE);
     const width = inst.op.accessWidth();
     var k: u32 = 0;
     while (k < width) {
@@ -180,7 +180,7 @@ fn incoming(m: *Memory, key: Key, lane: usize) Id {
     return NONE;
 }
 
-pub fn retain(m: *Memory, writers: [8]Id) void {
+pub fn retain(m: *Memory, writers: [16]Id) void {
     for (writers) |id| if (id != NONE and id != UNWRITTEN) {
         m.live.set(id);
     };

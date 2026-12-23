@@ -254,7 +254,7 @@ const Emitter = struct {
             .gep, .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => return e.emitMemory(i, blk_end),
             .call, .call_indirect => try e.calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, e.allocation.frame_size, e.scratch, &e.fuel_trap_patches, e.patch_allocator, e.call_patches),
             .vector => return if (e.mode.isSfi()) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
-            .v128 => return error.UnsupportedOp,
+            .v128, .load128, .store128 => return error.UnsupportedOp,
             .syscall => try e.calls.syscall(i, e.syscall_target),
             .memchr => try e.calls.memchr(i, e.page_safe),
             // The unwinder put it in x0, which nothing before this has written.
@@ -590,7 +590,7 @@ pub fn compileFunction(
     if (source.machine) |m| {
         return emitPrecompiled(allocator, patch_allocator, m, syscall_target, code, call_patches, fn_addr_patches, rodata_patches, global_patches, extern_patches);
     }
-    var homes = try @import("../regalloc.zig").vectorHomes(scratch, source);
+    var homes = try @import("../vector_homes.zig").lower(scratch, source);
     defer if (homes) |*h| h.deinit(scratch);
     const original = if (homes) |*h| h else source;
     // Scalar locations cannot preserve vector lanes across spills or calls.
@@ -620,7 +620,7 @@ pub fn compileFunction(
     if (mode == .native) selection.prepare(&machine, func);
     const allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers);
     try arithmetic.prune(scratch, func, scalars, allocation.use_count);
-    const vectors: []const u5 = if (mode == .native) try regalloc.vectorSlotsFor(scratch, func, allocation.use_count, allocation.has_calls) else &.{};
+    const vectors: []const u5 = if (mode == .native) try @import("../vector_homes.zig").registers(scratch, func, allocation.use_count) else &.{};
     try frame.prologue(allocator, scratch, code, func, mode, &allocation);
     unwind.frame = frame.unwinding(mode, &allocation);
 

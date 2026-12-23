@@ -83,7 +83,7 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
     defer arena.deinit();
     const a = arena.allocator();
     var loads: usize = 0;
-    for (f.insts.items(.op)) |op| loads += @intFromBool(op == .load8 or op == .load16 or op == .load32 or op == .load64);
+    for (f.insts.items(.op)) |op| loads += @intFromBool(op.isLoad());
     if (loads == 0) return false;
     var changed = if (module) |all| try constants(gpa, f, all, a) else false;
     if (loads == 1) return changed;
@@ -99,15 +99,12 @@ pub fn run(gpa: A, f: *F, callees: ssa.CalleeFacts, module: ?*const ssa.Module, 
             const x = f.insts.get(i);
             if (m.writes(i)) {
                 version = @intCast(i);
-                if (x.op != .store64) continue;
+                if (x.op != .store64 and x.op != .store128) continue;
                 const ty = f.insts.items(.ty)[x.rhs];
-                if (ty == .u64 or ty == .ptr) try held.put(a, .{ .op = .load64, .ty = ty, .ptr = x.lhs, .offset = x.aux, .version = version }, .{ .value = x.rhs, .block = b });
+                if (x.op == .store128 or ty == .u64 or ty == .ptr) try held.put(a, .{ .op = if (x.op == .store128) .load128 else .load64, .ty = ty, .ptr = x.lhs, .offset = x.aux, .version = version }, .{ .value = x.rhs, .block = b });
                 continue;
             }
-            switch (x.op) {
-                .load8, .load16, .load32, .load64 => {},
-                else => continue,
-            }
+            if (!x.op.isLoad()) continue;
             if (x.lhs < f.insts.len and m.own.get(x.lhs)) continue;
             const slot = try held.getOrPut(a, .{ .op = x.op, .ty = x.ty, .ptr = x.lhs, .offset = x.rhs, .version = version });
             // Blocks come in the order of the tree, so whoever does not dominate this one dominates none that follows.

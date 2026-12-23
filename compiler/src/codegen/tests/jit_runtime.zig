@@ -145,12 +145,12 @@ test "MAP_JIT typed vector load survives overwriting both source lanes" {
     defer b.deinit();
     const src = try b.param(0);
     const dst = try b.param(1);
-    const x = try b.load128(.u64x2, src);
+    const x = try b.load128(.u64x2, src, 0);
     const zero = try b.constU64(0);
     try b.store64(src, zero, 0);
     try b.store64(src, zero, 8);
-    const sum = try b.binary128(.vadd_u64x2, x, x);
-    _ = try b.vector(.vstore128, sum, dst, ssa.NONE);
+    const sum = try b.v128(.vadd_u64x2, x, x);
+    try b.store128(dst, sum, 0);
     try b.ret(try b.load64(dst, 8));
     _ = try mod.addFunction(testing.allocator, try b.finish());
     var arena = try fixture.load(&mod);

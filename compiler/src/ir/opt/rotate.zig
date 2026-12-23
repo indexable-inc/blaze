@@ -80,7 +80,7 @@ fn movable(f: *const F, top: Block) bool {
     var body: usize = 0;
     for (f.insts.items(.op)[info.inst_start + 1 .. info.inst_end - 1]) |op| {
         if (op == .phi or op == .const_u64) continue;
-        if (!op.isPureValue() and op != .load8 and op != .load16 and op != .load32 and op != .load64) return false;
+        if (!op.isPureValue() and !op.isLoad()) return false;
         body += 1;
     }
     return body <= cost.rotated_insts;

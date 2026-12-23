@@ -545,6 +545,16 @@ pub fn For(comptime Isa: type) type {
             return c.joined.items[c.s.regs[r].val][half];
         }
 
+        /// Whether `r` is a vector register that holds a promoted slot. Its low word is not the slot.
+        fn holdsSlot(c: *const Self, r: u8) bool {
+            if (r < FP or r >= FLAGS or c.in.vectors.len == 0) return false;
+            const cell = c.s.regs[r];
+            if (cell.tag != .in) return cell.tag == .object;
+            return for (c.ids[0..c.n]) |v| {
+                if (c.in.vectors[v] != 0 and FP + @as(u32, c.in.vectors[v]) == cell.val) break true;
+            } else false;
+        }
+
         fn constant(c: *Self, v: u64) Error!Cell {
             try c.consts.append(c.a, v);
             return .{ .tag = .constant, .val = @intCast(c.consts.items.len - 1) };
@@ -788,7 +798,7 @@ pub fn For(comptime Isa: type) type {
         fn step(c: *Self, s: Step) Error!void {
             switch (s.kind) {
                 .nop, .jump, .cond, .ret, .trap, .call, .call_reg, .syscall => {},
-                .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else if (s.rd < FP) c.word(s.a, 0) orelse try c.raw(s.a) else try c.raw(s.a)),
+                .move => c.write(s.rd, if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr) c.temp(0, 0) else if (s.rd < FP and c.holdsSlot(s.a)) c.temp(try c.read(s.a), 0) else if (s.rd < FP) c.word(s.a, 0) orelse try c.raw(s.a) else try c.raw(s.a)),
                 .imm => {
                     c.write(s.rd, try c.constant(s.imm));
                     if (s.flags_out) c.s.regs[FLAGS] = c.temp(0, 0);
@@ -1360,6 +1370,11 @@ pub fn For(comptime Isa: type) type {
                 .atomic_fence => return if (c.aux[first] != @as(u32, @bitCast(ssa.Barrier{ .kind = .compiler }))) c.fail(.operand_not_read, NONE, first, .junk),
                 .copy, .reinterpret, .jump, .branch, .unwind, .caught => {},
                 else => {
+                    // A copy between two slots of one register: the register is the other slot from now on.
+                    if (last == first + 1) if (c.copied()) |slots| {
+                        try c.expect(FP + @as(u32, c.in.vectors[slots[0]]), .{ .tag = .object, .val = slots[0] }, .wrong_value);
+                        return c.write(FP + @as(u8, c.in.vectors[slots[1]]), .{ .tag = .object, .val = slots[1] });
+                    };
                     if (op.isSideEffecting() or last != first + 1) return c.fail(.operand_not_read, NONE, first, .junk);
                     c.deferred[first] = true;
                     return;
@@ -1473,7 +1488,7 @@ pub fn For(comptime Isa: type) type {
             // Promoted vector slots written by this group.
             var written: u28 = 0;
             if (c.in.vectors.len != 0) for (c.ids[0..c.n], 0..) |v, k| {
-                if (c.in.vectors[v] == 0) continue;
+                if (c.in.vectors[v] == 0 or !c.fills(v)) continue;
                 const r = FP + @as(u8, c.in.vectors[v]);
                 const cell = c.s.regs[r];
                 if (cell.tag != .temp or cell.val < c.begin * 2) continue;
@@ -1495,6 +1510,26 @@ pub fn For(comptime Isa: type) type {
             const plain = c.last != c.first + 1 or !c.ops[c.first].producesValue() or c.ops[c.first].operands() == .arguments or c.ops[c.first].isSideEffecting();
             if (plain and missing & ~written != 0 and c.n_stores == 0) return c.fail(.operand_not_read, NONE, c.ids[@ctz(missing & ~written)], .junk);
             if (c.n_stores != 0 and (missing != 0 or c.stored == 0)) return c.fail(.operand_not_read, NONE, c.first, .junk);
+        }
+
+        /// Whether a vector operation of the group writes slot `v`. Its register may be that of an operand.
+        fn fills(c: *const Self, v: u32) bool {
+            return for (c.first..c.last) |i| {
+                if (!c.inlineCall(@intCast(i))) continue;
+                const op = ssa.VectorOp.decode(c.aux[i]) orelse continue;
+                const args = c.in.f.callArgsOf(@intCast(i));
+                if ((op.vectorResult() or op == .vstore128) and args[args.len - 1] == v) break true;
+            } else false;
+        }
+
+        /// The source and the destination of a vector copy whose slots share a register.
+        fn copied(c: *const Self) ?[2]u32 {
+            if (c.in.vectors.len == 0 or c.ops[c.first] != .vector) return null;
+            const op = ssa.VectorOp.decode(c.aux[c.first]) orelse return null;
+            if (op != .vload128 and op != .vstore128) return null;
+            const args = c.in.f.callArgsOf(c.first);
+            const r = c.in.vectors[args[0]];
+            return if (r != 0 and r == c.in.vectors[args[1]]) .{ args[0], args[1] } else null;
         }
 
         fn isResult(c: *Self, i: u32, cell: Cell, loads: u32) Error!bool {

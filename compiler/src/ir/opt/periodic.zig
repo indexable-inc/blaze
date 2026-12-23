@@ -643,11 +643,11 @@ fn bodyIsReadOnly(f: *const F, tree: *const ssa.DomInfo, members: []const u32, i
                 .add, .sub, .mul, .umulh, .smulh, .adds_c, .subs_b, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr => {},
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => {},
                 .fadd, .fsub, .fmul, .fdiv, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fneg, .fsqrt, .reinterpret, .float_resize, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {},
-                .load8, .load16, .load32, .load64, .memchr, .v128 => {},
+                .load8, .load16, .load32, .load64, .load128, .memchr, .v128 => {},
                 .stack_alloc => {
                     if (!needs_slots or !loop_local.get(i)) return false;
                 },
-                .store8, .store16, .store32, .store64 => {
+                .store8, .store16, .store32, .store64, .store128 => {
                     if (!needs_slots) return false;
                     const ptr = lhss[i];
                     if (ptr >= origin.len) return false;
