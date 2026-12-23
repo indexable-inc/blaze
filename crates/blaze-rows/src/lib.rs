@@ -10,10 +10,12 @@ pub mod plan;
 pub mod project;
 pub mod query;
 pub mod storage;
+pub mod lines;
 
 pub use query::{Error, Query, Source};
 
 pub mod prelude {
+    pub use crate::lines::Line;
     pub use crate::storage::{read, write};
     pub use crate::files::{File, Size, ls, walk};
     pub use crate::{Query, Show};
