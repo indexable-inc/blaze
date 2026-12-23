@@ -2747,3 +2747,121 @@ test "rust.solve try_as_dyn requires an object without projection bounds" {
     t.items("impl Marker<'static> for u8{}", "E0322");
     try t.end();
 }
+
+test "rust.names the writer's edition and resolved crate decide which macros may run" {
+    const t = std.testing;
+    const Fake = @import("../names/proc.zig").Fake;
+    const S = []const u8;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const library =
+        \\pub mod pre { pub mod rust_2015 {} pub mod rust_2018 {} pub mod rust_2021 {} pub mod rust_2024 {} }
+        \\#[prelude_import] use crate::pre::rust_2024::*;
+        \\#[macro_export] macro_rules! vec { () => { 1 } }
+        \\#[macro_export] #[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
+        \\#[macro_export] macro_rules! println { () => { $crate::vec!() } }
+        \\#[macro_export] macro_rules! assert { () => { () } }
+        \\#[macro_export] macro_rules! matches { () => { true } }
+        \\#[macro_export] macro_rules! write { () => { () } }
+        \\#[macro_export] macro_rules! repeat { ($x:expr) => { ($x, $x) } }
+        \\#[macro_export] macro_rules! nested { () => {{ macro_rules! inner { () => { 1 } } inner!() }} }
+        \\#[rustc_diagnostic_item="Copy"] #[lang="copy"] pub trait Copy {}
+        \\#[rustc_builtin_macro(Copy)] pub macro Copy($t:item){}
+    ;
+    const dep = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "dep", .file = "#[macro_export] macro_rules! vec { () => { 1 } } fn internal(){vec!();}", .read = Fake.read, .edition = .rust2024 });
+    const proc = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "m", .file = Fake.macros, .read = Fake.read, .edition = .rust2021, .proc_macro_target = true });
+    const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(2), .name = "std", .file = library, .read = Fake.read, .edition = .rust2024 });
+    for ([_]*const rust.names.Crate{ &dep, &proc, &lib }) |c| try t.expectEqual(0, c.faults().len);
+
+    const Case = struct { source: S, names: []const S = &.{}, target: bool = false, runs: usize = 0 };
+    for ([_]Case{
+        .{ .source = "fn f(){println!();vec!();assert!();matches!();write!();nested!();}" },
+        .{ .source = "#[derive(std::Copy)] struct Value;" },
+        .{ .source = "macro_rules! unused { () => {} }", .names = &.{"unused"} },
+        .{ .source = "macro_rules! vec { () => { 1 } } fn f(){vec!();}", .names = &.{ "vec", "vec" } },
+        .{ .source = "#![feature(decl_macro)] pub macro idle() {}", .names = &.{"idle"} },
+        .{ .source = "#[macro_use] mod x {}", .names = &.{"macro_use"} },
+        .{ .source = "#[macro_export] macro_rules! out { () => {} }", .names = &.{ "macro_export", "out" } },
+        .{ .source = "#[cfg(test)] fn f(){ macro_rules! local { () => {} } }", .names = &.{"local"} },
+        // The expression inside the call in a REPL cell.
+        .{ .source = "fn show(x:u8){} fn main(){show({ macro_rules! twice { ($e:expr) => { ($e, $e) } } twice!(4u8).0 })}", .names = &.{ "twice", "twice" } },
+        .{ .source = "extern crate dep; fn f(){dep::vec!();}", .names = &.{"vec"} },
+        .{ .source = "extern crate dep; use dep::vec as println; fn f(){println!();}", .names = &.{"println"} },
+        .{ .source = "extern crate dep; fn f(){repeat!(dep::vec!());}", .names = &.{"vec"} },
+        .{ .source = "extern crate dep; fn f(){concat!(dep::vec!());}", .names = &.{"vec"} },
+        .{ .source = "extern crate m; m::build!{struct A;}", .names = &.{"build"}, .runs = 1 },
+        .{ .source = "extern crate m; #[m::wrap] struct A;", .names = &.{"wrap"}, .runs = 1 },
+        .{ .source = "extern crate m; use m::wrap as go; #[go] struct A;", .names = &.{"go"}, .runs = 1 },
+        .{ .source = "extern crate m; #[derive(m::Show)] struct A;", .names = &.{"Show"}, .runs = 1 },
+        .{ .source = "#[proc_macro] pub fn make() {}", .names = &.{"make"} },
+        .{ .source = "pub struct Target;", .target = true },
+    }) |case| for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze, .blaze2027 }) |edition| {
+        var fake: Fake = .{ .a = a };
+        const c = try rust.names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(3),
+            .name = "client",
+            .file = case.source,
+            .read = Fake.read,
+            .edition = edition,
+            .proc_macro_target = case.target,
+            .libraries = &.{&lib},
+            .deps = &.{ .{ .name = "m", .crate = &proc }, .{ .name = "dep", .crate = &dep } },
+            .cfg = .{ .flags = &.{"test"} },
+            .expander = .{ .context = &fake, .run = Fake.run },
+        });
+        errdefer std.debug.print("{t} {s}\n", .{ edition, case.source });
+        errdefer for (c.faults()) |f| std.debug.print("{t} {s}\n", .{ f.code, f.text });
+        const restricted = edition == .blaze2027;
+        try t.expectEqual(if (restricted) 0 else case.runs, fake.inputs.items.len);
+        try t.expectEqual(if (restricted) case.names.len + @as(usize, @intFromBool(case.target)) else 0, c.faults().len);
+        for (c.faults()) |f| {
+            try t.expectEqual(.compile_error, f.code);
+            try t.expect(std.mem.find(u8, f.text, "user macros") != null);
+            if (case.target) continue;
+            const spot = try c.find(f.place, @backingInt(f.token)) orelse return error.MissingLocation;
+            const word = case.source[spot.offset..][0..spot.len];
+            for (case.names) |name| {
+                if (std.mem.eql(u8, name, word)) break;
+            } else return error.WrongMacroName;
+        }
+    };
+}
+
+test "rust.names bstd exports have an exact macro list" {
+    const t = std.testing;
+    const Fake = @import("../names/proc.zig").Fake;
+    const S = []const u8;
+    for ([_]struct { S, S, []const S }{
+        .{ "blaze-std", "bstd", &.{ "main", "test", "path", "var", "__bstd_test_assert_eq", "__bstd_test_assert_ne" } },
+        .{ "blaze-kit", "blaze_kit", &.{ "id", "newtype" } },
+        .{ "blaze-own", "blaze_own", &.{"format_in"} },
+    }) |row| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(rust.names.Symbols);
+        try symbols.init(a);
+        defer symbols.deinit();
+        var definitions: std.ArrayList(u8) = .empty;
+        var calls: std.ArrayList(u8) = .empty;
+        for (row[2]) |name| {
+            try definitions.print(a, "#[macro_export] macro_rules! {s} {{ () => {{}} }}\n", .{name});
+            try calls.print(a, "dep::{s}!();\n", .{name});
+        }
+        try definitions.appendSlice(a, "#[macro_export] macro_rules! extra { () => {} }");
+        const dep = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .package_name = row[0], .name = row[1], .file = definitions.items, .read = Fake.read, .edition = .rust2024 });
+        try t.expectEqual(0, dep.faults().len);
+        try calls.appendSlice(a, "dep::extra!();");
+        const c = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "client", .file = calls.items, .read = Fake.read, .edition = .blaze2027, .deps = &.{.{ .name = "dep", .crate = &dep }} });
+        try t.expectEqual(1, c.faults().len);
+        const f = c.faults()[0];
+        try t.expectEqual(.compile_error, f.code);
+        const spot = try c.find(f.place, @backingInt(f.token)) orelse return error.MissingLocation;
+        try t.expectEqualStrings("extra", calls.items[spot.offset..][0..spot.len]);
+    }
+}
