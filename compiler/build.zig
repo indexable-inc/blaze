@@ -154,6 +154,10 @@ fn buildBlaze(b: *std.Build) void {
     };
     for (systems) |query| confining(b, quick, sources, b.resolveTargetQuery(query), optimize);
     // Its lists differ by system, so an error in one can hide from the others.
+    const pinned = b.addRunArtifact(b.addExecutable(.{ .name = "release", .root_module = release }));
+    pinned.addArg("pinned");
+    pinned.addFileArg(b.path("library.patch"));
+    quick.dependOn(&pinned.step);
     for (systems) |query| quick.dependOn(&b.addExecutable(.{ .name = "release", .root_module = releaseTool(b, b.resolveTargetQuery(query)) }).step);
     for (systems) |query| for ([_][]const u8{ "main", "all_tests" }) |root| {
         const foreign = b.createModule(.{

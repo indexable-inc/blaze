@@ -2177,6 +2177,8 @@ test "rust.world reached bodies through library and path calls" {
 }
 
 test "pkgs: a renamed Rust 2015 library is limited after a warm unguarded build" {
+    // Its library calls getpid, which Windows does not have.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     confined.supported() catch return error.SkipZigTest;
     if (Target.host == null) return error.SkipZigTest;
     const t = std.testing;

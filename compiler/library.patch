@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..d2ef05693f082fdcfbaf9ea4a24cffcf8ea38792
+index 0000000000000000000000000000000000000000..063d6a184b7f952276b99c15c34187d984667d82
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+35143ce95bbf549748e19f842c241cdd210304bd9496d8bdee4f69b7ee2fa1d2
++6b9843b96edda31480404a14c020701122786bcbda3496579f500f8d1d918a30
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..bf322db7f5e41dd9c56e4f63bce001c58027e184
@@ -3370,10 +3370,10 @@ index d84256df0cd53a723d85512b25b7aff64b01e811..74d2aed62be72dd7a8be5d19e91fe2cb
      }
 diff --git a/std/src/sys/world/schedule.rs b/std/src/sys/world/schedule.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6bc35cdd6a98a5cd73aaad2f111e1d035e4748b1
+index 0000000000000000000000000000000000000000..8f708c27ebd448baaf37eb61fea8cfb4847674a5
 --- /dev/null
 +++ b/std/src/sys/world/schedule.rs
-@@ -0,0 +1,536 @@
+@@ -0,0 +1,555 @@
 +//! Only the owner runs user code. Native wake order never enters a choice,
 +//! even when a child starts late. Slots stay in spawn order.
 +use super::{Duration, Mutex, PathBuf, next};
@@ -3556,10 +3556,10 @@ index 0000000000000000000000000000000000000000..6bc35cdd6a98a5cd73aaad2f111e1d03
 +            text.push_str(&format!("  thread #{i} {} waits for {why}\n", t.name));
 +        }
 +        // Bypass test capture and any locks held by the deadlocked threads.
-+        unsafe {
-+            libc::write(2, text.as_ptr().cast(), text.len());
-+            libc::_exit(101)
++        if let Some(mut out) = crate::sys::stdio::panic_output() {
++            let _ = crate::io::Write::write_all(&mut out, text.as_bytes());
 +        }
++        leave(101)
 +    }
 +}
 +
@@ -3616,9 +3616,9 @@ index 0000000000000000000000000000000000000000..6bc35cdd6a98a5cd73aaad2f111e1d03
 +        }
 +        super::enter(None);
 +        if crate::fs::write(self.folder.join("retry"), &state.threads[0].name).is_ok() {
-+            unsafe { libc::_exit(86) }
++            leave(86)
 +        }
-+        unsafe { libc::_exit(101) }
++        leave(101)
 +    }
 +
 +    pub(super) fn finish(&self) -> bool {
@@ -3638,7 +3638,7 @@ index 0000000000000000000000000000000000000000..6bc35cdd6a98a5cd73aaad2f111e1d03
 +        return;
 +    };
 +    let s = &world.schedule;
-+    let native = unsafe { libc::pthread_self() } as usize;
++    let native = native_thread();
 +    let mut state = s.state.lock().unwrap();
 +    loop {
 +        if let Some(me) = state
@@ -3909,6 +3909,25 @@ index 0000000000000000000000000000000000000000..6bc35cdd6a98a5cd73aaad2f111e1d03
 +            state.epoch = state.epoch.wrapping_add(1);
 +        });
 +    }
++}
++
++/// Ends the process without exit handlers, which could wait for a thread that does not run.
++fn leave(code: i32) -> ! {
++    #[cfg(windows)]
++    unsafe {
++        crate::sys::c::ExitProcess(code as u32)
++    }
++    #[cfg(not(windows))]
++    unsafe {
++        libc::_exit(code)
++    }
++}
++
++fn native_thread() -> usize {
++    #[cfg(windows)]
++    return unsafe { crate::sys::c::GetCurrentThreadId() } as usize;
++    #[cfg(not(windows))]
++    return unsafe { libc::pthread_self() } as usize;
 +}
 diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
 new file mode 100644

@@ -42,7 +42,7 @@ cat lib/DIGEST
 )
 ```
 
-Copy `patch` to `compiler/library.patch`, set `library_digest` in pins.zig and clone lib as library under the new digest only. Leave the archive checksum for release. BLAZE_STD selects the source for Zig tests only. Before running blaze-user offline, install the new digest folder and rebuild with zig build user. A missing pin triggers a fetch.
+Copy `patch` to `compiler/library.patch`, set `library_digest` in pins.zig and clone lib as library under the new digest only. Set `library.sha256` there to what `zig build release -- sum FOLDER/library` prints. After a merge in which both sides changed the patch, rebuild it: git keeps one side's DIGEST, and `zig build quick` refuses that. BLAZE_STD selects the source for Zig tests only. Before running blaze-user offline, install the new digest folder and rebuild with zig build user. A missing pin triggers a fetch.
 
 Offline preflight from compiler/ before running the rebuilt CLI:
 
