@@ -456,6 +456,10 @@ pub fn Database(comptime Names: type) type {
             pub fn predicates(q: *Q, d: Def) Error![]const ty.Pred {
                 return (try cache.ask(q, d, .predicates, @import("bounds.zig").predicates)).all;
             }
+            pub fn declaredPredicates(q: *Q, d: Def) Error![]const ty.Pred {
+                if (q.kind(d) != .trait and q.kind(d) != .trait_alias) return q.predicates(d);
+                return (try cache.ask(q, d, .declaredPredicates, @import("bounds.zig").declared)).*;
+            }
             pub fn predicateOrigin(q: *Q, d: Def, pred: ty.Pred) Error!?Def {
                 const set = try cache.ask(q, d, .predicates, @import("bounds.zig").predicates);
                 for (set.all[set.all.len - set.origins.len ..], set.origins) |p, origin| if (p == pred) return origin;

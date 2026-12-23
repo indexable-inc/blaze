@@ -13,7 +13,7 @@ const Def = ids.Def;
 const Index = tree.Index;
 pub const TraitRef = struct { def: Def, args: ty.List };
 
-fn subst(q: anytype, d: Def, term: ty.Term, list: ty.List) Error!ty.Term {
+pub fn subst(q: anytype, d: Def, term: ty.Term, list: ty.List) Error!ty.Term {
     return fold.subst(q.types, term, list) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => q.fail(d, "type argument substitution"),
