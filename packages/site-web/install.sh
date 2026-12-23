@@ -7,9 +7,8 @@
 #   --version V    this release and not the latest (or BLAZE_VERSION)
 #   --minimal      leave PATH alone (or BLAZE_MINIMAL=1)
 #
-# It needs curl and tar, asks nothing, and replaces an older blaze. The archive is unpacked while
-# it downloads, a stalled download resumes where it stopped, and nothing is installed until the
-# bytes match the release's checksum. Everything goes in ~/.blaze; to uninstall, delete that folder.
+# It needs curl and tar, resumes interrupted downloads and checks the complete archive before
+# unpacking. Everything goes in ~/.blaze. To uninstall, delete that folder.
 #
 # BLAZE_HOME names another folder. BLAZE_RELEASES names another https:// place laid out like blaze's.
 
@@ -97,14 +96,12 @@ curl_() {
 }
 get() { curl_ --retry 3 "$1"; }
 
-# Writes a file to stdout as it arrives, and keeps it, going on from the last byte after a failure.
-stream() {
-    : > "$2"
+# Append only the remaining bytes after each interrupted transfer.
+fetch_archive() {
+    : > "$2" || return 1
     for try in 1 2 3 4 5 6; do
-        rm -f "$tmp/whole"
         have=$(($(wc -c < "$2")))
-        { curl_ -C "$have" "$1" 2>"$tmp/error" && : > "$tmp/whole"; } | tee -a "$2"
-        if [ -f "$tmp/whole" ]; then return 0; fi
+        if curl_ -C "$have" "$1" >> "$2" 2>"$tmp/error"; then return 0; fi
         sleep "$try"
     done
     return 1
@@ -127,18 +124,15 @@ download() {
     want=$(awk -v name="$asset" '$2 == name { print $1 }' "$tmp/sums")
     [ -n "$want" ] || fail "blaze $version has no build for $target." "https://github.com/indexable-inc/blaze/releases"
 
-    mkdir "$tmp/files"
-    # -o: as root, do not give the files the archive's owner.
-    # cat: tar stops reading at the archive's end marker, and the rest still belongs to the checksum.
-    stream "$base/$asset" "$tmp/archive" | {
-        if tar -x -o -z -f - -C "$tmp/files" 2>"$tmp/tar"; then : > "$tmp/unpacked"; fi
-        cat > /dev/null
-    }
-    [ -f "$tmp/whole" ] || fail "the download stopped. Run this again to retry." "$(cat "$tmp/error")"
+    fetch_archive "$base/$asset" "$tmp/archive" ||
+        fail "the download stopped. Run this again to retry." "$(cat "$tmp/error")"
     got=$(sha256 "$tmp/archive")
     [ "$got" = "$want" ] || fail "the download does not match the release's checksum, so nothing was installed." \
         "$asset is $got" "SHA256SUMS says $want"
-    [ -f "$tmp/unpacked" ] || fail "could not unpack $asset" "$(cat "$tmp/tar")"
+    mkdir "$tmp/files"
+    # -o: as root, do not give the files the archive's owner.
+    tar -x -o -z -f "$tmp/archive" -C "$tmp/files" 2>"$tmp/tar" ||
+        fail "could not unpack $asset" "$(cat "$tmp/tar")"
 }
 
 install_files() {
@@ -153,6 +147,12 @@ install_files() {
         program=$from/blaze-$version
         [ -x "$program" ] && [ ! -L "$program" ] || fail "$asset has no versioned program."
     fi
+    reported=$("$program" --version 2>"$tmp/error") ||
+        fail "$asset does not run on this machine." "$(cat "$tmp/error")"
+    case "$reported" in
+        "blaze $version" | "blaze $version "*) ;;
+        *) fail "expected blaze $version in $asset, got $reported" ;;
+    esac
     mv -f "$program" "$bin/blaze-$version"
     ln -s "blaze-$version" "$tmp/link"
     mv -f "$tmp/link" "$bin/blaze"
@@ -171,8 +171,6 @@ install_files() {
             done
         fi
     done
-    "$bin/blaze" --version > "$tmp/version" 2>"$tmp/error" ||
-        fail "blaze is installed, but does not run on this machine." "$(cat "$tmp/error")"
 }
 
 # One line in the login shell's own startup file, added once.

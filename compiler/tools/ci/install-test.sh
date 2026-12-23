@@ -13,7 +13,7 @@ for v in 1.0 2.0; do
     dir=$www/v$v; mkdir -p "$dir"; top=$work/blaze-$v; mkdir -p "$top"
     cat > "$top/blaze" <<P
 #!/bin/sh
-case "\$1" in --version) echo "blaze $v" ;; esac
+case "\$1" in --version) echo "blaze \${REPORT_VERSION:-$v}" ;; esac
 P
     head -c 300000 /dev/urandom > "$top/blaze-host-tool"
     chmod +x "$top/blaze" "$top/blaze-host-tool"
@@ -45,7 +45,13 @@ fi ;; esac
 tail -c +$((from + 1)) "$file"
 P
 printf '#!/bin/sh\n' > "$work/bin/sleep"
-chmod +x "$work/bin/curl" "$work/bin/sleep"
+export REAL_TAR="$(command -v tar)" TAR_LOG="$work/tar-log"
+cat > "$work/bin/tar" <<'P'
+#!/bin/sh
+echo unpack >> "$TAR_LOG"
+exec "$REAL_TAR" "$@"
+P
+chmod +x "$work/bin/curl" "$work/bin/sleep" "$work/bin/tar"
 export WWW="$www" LOG="$work/log" BREAKS="$work/breaks" CUT=70000 BLAZE_RELEASES=https://test
 export HOME="$work/user" SHELL=/bin/zsh; unset ZDOTDIR BLAZE_HOME XDG_CONFIG_HOME BLAZE_VERSION BLAZE_MINIMAL || :
 PATH=$work/bin:$PATH; echo 0 > "$BREAKS"
@@ -55,6 +61,7 @@ check() { if ! eval "$2"; then echo "FAIL: $1"; cat "$work/out" "$LOG"; exit 1; 
 refused() { if install "$@"; then echo "FAIL: accepted $*"; exit 1; fi; }
 
 install
+check "a verified archive reaches tar" '[ -s "$TAR_LOG" ]'
 check "installs the latest" '[ "$($blaze --version)" = "blaze 1.0" ] && [ -x ~/.blaze/bin/blaze-host-tool ]'
 check "keeps data from earlier releases" '[ -f ~/.blaze/toolchain/one ]'
 check "adds PATH once" 'install && [ "$(grep -c blaze/bin ~/.zshrc)" = 1 ]'
@@ -68,11 +75,18 @@ script=$plain; install
 echo 3 > "$BREAKS"; : > "$LOG"; install --version 2.0
 check "resumes where it stopped" '[ "$($blaze --version)" = "blaze 2.0" ] && grep -q "^210000 " "$LOG"'
 check "keeps one version" '[ "$(ls ~/.blaze/bin | grep -c "^blaze-[0-9]")" = 1 ]'
+export REPORT_VERSION=9.0
+refused --version 1.0
+unset REPORT_VERSION
+check "a mismatched program leaves the previous version active" '[ "$($blaze --version)" = "blaze 2.0" ]'
 refused --channel canary
 check "says that there are no channels" 'grep -q "no channels any more" "$work/out"'
+: > "$TAR_LOG"
 echo 99 > "$BREAKS"; refused --version 1.0
+check "an incomplete archive never reaches tar" '[ ! -s "$TAR_LOG" ]'
 check "a dead network changes nothing" '[ "$($blaze --version)" = "blaze 2.0" ] && grep -q "download stopped" "$work/out"'
 echo 0 > "$BREAKS"; for f in "$www"/v1.0/*.tar.*; do printf x >> "$f"; done; refused --version 1.0
+check "a modified archive never reaches tar" '[ ! -s "$TAR_LOG" ]'
 check "a wrong checksum changes nothing" '[ "$($blaze --version)" = "blaze 2.0" ] && grep -q checksum "$work/out"'
 refused --version 9.9
 check "names a missing release" 'grep -q "no blaze release 9.9" "$work/out"'
