@@ -193,9 +193,8 @@ impl Report {
     }
 
     /// An error that is words only: the headline `what` as it is (lines and all), `at` as
-    /// plain words. For a caller not yet ported to a structured report; each such call is
-    /// counted in docs/plan/design/structured-output.md's inventory.
-        pub fn text(what: impl Into<String>, at: Option<String>) -> Report {
+    /// plain words. For a caller not yet ported to a structured report.
+    pub fn text(what: impl Into<String>, at: Option<String>) -> Report {
         let mut report = Report::error(Text::plain(what));
         report.at = at.map(Text::plain);
         report
