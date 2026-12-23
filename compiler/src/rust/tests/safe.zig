@@ -670,7 +670,7 @@ test "rust.safety a function that became unsafe in 2024 is called as before by o
 
 test "rust.contracts slot transfer requires a proved direction" {
     const caller =
-        \\fn caller(i: usize, n: usize) -> usize { if i < n { resize(n) - i } else { 0 } }
+        \\#[blaze::nopanic] fn caller(i: usize, n: usize) -> usize { if i < n { resize(n) - i } else { 0 } }
         \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
     ;
     try each(.blaze, &.{
@@ -682,7 +682,7 @@ test "rust.contracts slot transfer requires a proved direction" {
 
 test "rust.contracts only a proved return bound removes caller arithmetic checks" {
     const caller =
-        \\fn caller(n: u8) -> u8 { small(n) + 1 }
+        \\#[blaze::nopanic] fn caller(n: u8) -> u8 { small(n) + 1 }
         \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
     ;
     try each(.blaze, &.{
@@ -693,7 +693,7 @@ test "rust.contracts only a proved return bound removes caller arithmetic checks
 
 test "rust.contracts a tested return bound leaves caller overflow possible" {
     const caller =
-        \\fn caller(n: i32) -> i32 { small(n) + 1 }
+        \\#[blaze::nopanic] fn caller(n: i32) -> i32 { small(n) + 1 }
         \\#[lang="panic"] fn failed(_: &'static str) -> ! { loop {} }
     ;
     const callee = "fn small(n: i32) -> i32 { if n == 0 { 1 } else { 2 } }";
