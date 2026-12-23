@@ -371,7 +371,9 @@ const Printer = struct {
             .union_ => q.node(p.d).item_union.vis,
             .enum_ => q.node(p.d).item_enum.vis,
         };
-        try p.visibility(p.d, vis);
+        // Rust sees a public type with private fields even if the source spells pub on a field.
+        if (info.sealed) try p.w.writeAll("pub ") else try p.visibility(p.d, vis);
+        const start = p.w.buffered().len;
         try p.w.writeAll(switch (info.kind) {
             .struct_ => "struct ",
             .union_ => "union ",
@@ -392,7 +394,7 @@ const Printer = struct {
             });
             for (v.fields, 0..) |field, j| {
                 if (j != 0) try p.w.writeAll(", ");
-                try p.visibility(field, q.node(field).field.vis);
+                if (!info.sealed) try p.visibility(field, q.node(field).field.vis);
                 if (v.shape == .record) try p.w.print("{s}: ", .{q.text(q.name(field))});
                 try p.term(try q.typeOf(field));
             }
@@ -404,6 +406,7 @@ const Printer = struct {
         }
         if (tuple) try p.bounds();
         if (info.kind == .enum_) try p.w.writeAll(" }") else if (info.variants[0].shape != .record) try p.w.writeByte(';');
+        if (info.sealed) r.source = try std.fmt.allocPrint(a, "sealed {s}", .{p.w.buffered()[start..]});
         const layout = try facts.layout(a, q, p.d);
         if (layout.len != 0) r.layout = layout;
         if (p.names.base != 0) {

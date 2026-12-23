@@ -81,7 +81,7 @@ const Request = struct {
         const records = try a.alloc(Record, found.len);
         for (found, records) |d, *rec| {
             rec.* = try output.describe(a, dir, q, d);
-            if (r.rows) |rows| try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = rec.rust });
+            if (r.rows) |rows| try rows.add(.{ .crate = q.db.crates[d.crate].options.name, .file = rec.file, .line = rec.line, .code = "sig", .message = if (rec.effects == null) rec.source orelse rec.rust else rec.rust });
         }
         if (r.rows != null) return 0;
         std.mem.sort(Record, records, {}, Record.before);
@@ -197,7 +197,15 @@ test "rust.sig 2027 expands modes and follows a borrow into a field" {
         \\    pub fn word(mut self) -> &str from self.text { self.text }
         \\}
         \\fn total(items: [u32], mut n: u32, move x: u32) -> u32 { x }
+        \\sealed struct Buffer { pub len: u32 }
     , &.{
+        .{ .path = "Buffer", .expected =
+        \\src/parser.rs:6
+        \\blaze  sealed struct Buffer { len: u32 }
+        \\rust   pub struct Buffer { len: u32 }
+        \\layout size 4, align 4
+        \\
+        },
         .{ .path = "parser::Parser::word", .expected =
         \\src/parser.rs:3
         \\blaze  fn word(mut self) -> &str from self.text / {}
