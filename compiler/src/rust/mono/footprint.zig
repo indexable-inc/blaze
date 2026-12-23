@@ -425,6 +425,8 @@ const Graph = struct {
                 },
                 .vector,
                 .v128,
+                .load128,
+                .store128,
                 .const_u64,
                 .param,
                 .add,

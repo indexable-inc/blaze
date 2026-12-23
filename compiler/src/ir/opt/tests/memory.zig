@@ -14,11 +14,11 @@ test "typed vector GVN shares lane arithmetic and retains ordered memory operati
     b.switchToBlock(try b.createBlock());
     const p = try b.param(0);
     const q = try b.param(1);
-    const x = try b.load128(.u8x16, p);
-    const y = try b.load128(.u8x16, q);
-    try std.testing.expectError(error.InvalidNeonOperands, b.binary128(.vadd_u32x4, x, y));
+    const x = try b.load128(.u8x16, p, 0);
+    const y = try b.load128(.u8x16, q, 0);
+    try std.testing.expectError(error.InvalidNeonOperands, b.v128(.vadd_u32x4, x, p));
     inline for (.{ ssa.VectorOp.vadd_u8x16, ssa.VectorOp.vadd_u8x16, ssa.VectorOp.vxor128 }, .{ p, q, p }) |op, dest| {
-        _ = try b.vector(.vstore128, try b.binary128(op, x, y), dest, NONE);
+        try b.store128(dest, try b.v128(op, x, y), 0);
     }
     try b.ret(try b.load64(p, 0));
     _ = try module.addFunction(a, try b.finish());
@@ -28,7 +28,8 @@ test "typed vector GVN shares lane arithmetic and retains ordered memory operati
     const f = &module.functions.items[0];
     const ops = f.insts.items(.op);
     try std.testing.expectEqual(2, std.mem.countScalar(Op, ops, .v128));
-    try std.testing.expectEqual(5, std.mem.countScalar(Op, ops, .vector));
+    try std.testing.expectEqual(2, std.mem.countScalar(Op, ops, .load128));
+    try std.testing.expectEqual(3, std.mem.countScalar(Op, ops, .store128));
     const i = std.mem.findScalar(Op, ops, .v128).?;
     f.insts.items(.ty)[i] = .u32x4;
     try std.testing.expectError(error.TypeMismatch, opt.validateModule(a, &module));

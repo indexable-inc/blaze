@@ -84,6 +84,7 @@ pub fn byteFacts(a: Allocator, f: *Function) !Bits {
 }
 
 const Plan = @import("rewrite.zig");
+const halves = @import("halves.zig");
 
 pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool {
     return runTracked(a, f, scratch, null);
@@ -91,7 +92,8 @@ pub fn runSroaWithScratch(a: Allocator, f: *Function, scratch: Allocator) !bool 
 
 const Trace = @import("../explain.zig").Trace;
 pub fn runTracked(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) !bool {
-    const forwarded = try forwardSlots(a, f, scratch, trace);
+    var forwarded = try forwardSlots(a, f, scratch, trace);
+    forwarded = try halves.join(a, f, scratch) or forwarded;
     if (trace) |t| try t.record(f, "sroa");
     return try runSwarPacks(a, f, scratch) or forwarded;
 }
@@ -155,7 +157,13 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) 
     if (f.param_noalias_mask == 0 and std.mem.findScalar(ssa.Op, f.insts.items(.op), .stack_alloc) == null) return false;
     var tracked = try directSlots(scratch, f);
     defer tracked.deinit(scratch);
-    const narrowed = try narrowMaskedLoads(f, tracked, scratch);
+    const widened = try halves.widen(a, f, tracked, scratch);
+    if (widened) {
+        const fresh = try directSlots(scratch, f);
+        tracked.deinit(scratch);
+        tracked = fresh;
+    }
+    const narrowed = try narrowMaskedLoads(f, tracked, scratch) or widened;
     const promoted = try @import("mem2reg.zig").run(a, f, tracked, scratch) or narrowed;
     if (trace) |t| try t.record(f, "mem2reg");
     if (promoted) {
@@ -204,12 +212,54 @@ fn forwardSlots(a: Allocator, f: *Function, scratch: Allocator, trace: ?*Trace) 
     return true;
 }
 
-fn forwardLoad(f: *Function, plan: *Plan, src: []ByteSource, bytes: Bits, i: Id, latest: [8]Id) !bool {
+/// The eight bytes at `offset`, as their writers left them, or null when they are not one word of a value.
+fn writtenWord(f: *const Function, plan: *Plan, offset: u32, latest: []const Id) !?Id {
+    const w = latest[0];
+    if (!std.mem.allEqual(Id, latest[0..8], w) or w == NONE) return null;
+    if (w == Memory.UNWRITTEN) return try plan.emit(Inst.makeConst(.u64, 0));
+    const store = f.insts.get(w);
+    switch (store.op) {
+        .store64 => return if (store.aux == offset and f.insts.items(.ty)[store.rhs] == .u64) store.rhs else null,
+        .store128 => {
+            if ((offset - store.aux) & 7 != 0) return null;
+            return try halves.unary(plan, if (offset == store.aux) .vword0 else .vword1, store.rhs);
+        },
+        else => return null,
+    }
+}
+
+fn forwardVector(f: *Function, plan: *Plan, i: Id, latest: [16]Id) !bool {
+    const inst = f.insts.get(i);
+    const w = latest[0];
+    if (w != NONE and w != Memory.UNWRITTEN and f.insts.items(.op)[w] == .store128 and
+        std.mem.allEqual(Id, &latest, w))
+    {
+        _ = try plan.emit(.{ .op = .copy, .ty = inst.ty, .lhs = f.insts.items(.rhs)[w] });
+        return true;
+    }
+    const low = try writtenWord(f, plan, inst.rhs, latest[0..8]) orelse return false;
+    const high = try writtenWord(f, plan, inst.rhs + 8, latest[8..16]) orelse return false;
+    _ = try halves.binary(plan, .vwords, low, high);
+    return true;
+}
+
+fn forwardLoad(f: *Function, plan: *Plan, src: []ByteSource, bytes: Bits, i: Id, all: [16]Id) !bool {
+    if (f.insts.items(.op)[i] == .load128) return forwardVector(f, plan, i, all);
+    const latest: [8]Id = all[0..8].*;
     const ops = f.insts.items(.op);
     const inst = f.insts.get(i);
     const width = accessWidth(inst.op);
     const off = inst.rhs;
     if (inst.ty != .u64) return false;
+    const single = latest[0];
+    if (single != NONE and single != Memory.UNWRITTEN and ops[single] == .store128 and std.mem.allEqual(Id, latest[0..width], single)) {
+        const within = off - f.insts.items(.aux)[single];
+        if (within / 8 != (within + width - 1) / 8) return false;
+        const half = try halves.unary(plan, if (within < 8) .vword0 else .vword1, f.insts.items(.rhs)[single]);
+        const shifted = if (within & 7 == 0) half else try plan.immediate(.lsr, half, (within & 7) * 8);
+        if (width != 8) _ = try plan.immediate(.bit_and, shifted, (@as(u64, 1) << @intCast(8 * width)) - 1);
+        return true;
+    }
     var any_written = false;
     for (latest[0..width]) |writer| {
         if (writer == Memory.UNWRITTEN) continue;
@@ -414,8 +464,8 @@ fn tryPackShrn4(f: *Function, src: []const ByteSource, vals: [8]Id, p: *Plan) !b
     for (&words) |*word| {
         const bytes = try p.immediate(.bit_and, try p.immediate(.lsr, word.*, 4), 0x00ff_00ff_00ff_00ff);
         const pairs = try p.binary(.bit_or, bytes, try p.immediate(.lsr, bytes, 8));
-        const halves = try p.immediate(.bit_and, pairs, 0x0000_ffff_0000_ffff);
-        word.* = try p.binary(.bit_or, halves, try p.immediate(.lsr, halves, 16));
+        const quads = try p.immediate(.bit_and, pairs, 0x0000_ffff_0000_ffff);
+        word.* = try p.binary(.bit_or, quads, try p.immediate(.lsr, quads, 16));
     }
     const low = try p.immediate(.bit_and, words[0], 0xffff_ffff);
     _ = try p.binary(.bit_or, low, try p.immediate(.shl, words[1], 32));

@@ -152,11 +152,11 @@ fn analyze(f: *const ssa.Function, facts: ssa.CalleeFacts, unknown: Attrs) Attrs
                         }
                     }
                 },
-                .load8, .load16, .load32, .load64, .memchr => {
+                .load8, .load16, .load32, .load64, .load128, .memchr => {
                     out.pure = false;
                     out.removable = false;
                 },
-                .store8, .store16, .store32, .store64 => {
+                .store8, .store16, .store32, .store64, .store128 => {
                     out.pure = false;
                     out.removable = false;
                     switch (ptrOrigin(f, lhs)) {
@@ -336,7 +336,7 @@ const Graph = struct {
             },
             .call_indirect => .call,
             .udiv, .sdiv, .urem, .memchr, .sfi_load8, .sfi_load64, .sfi_store8, .sfi_store64 => .fault,
-            .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => .observable,
+            .load8, .load16, .load32, .load64, .load128, .store8, .store16, .store32, .store64, .store128 => .observable,
             .stack_alloc, .argument_area, .vector, .caught, .syscall => .observable,
             .atomic_load, .atomic_store, .atomic_cas, .atomic_fence, .atomic_rmw_xchg => .observable,
             .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => .observable,

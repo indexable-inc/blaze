@@ -5,6 +5,7 @@ comptime {
     _ = @import("backend_tests/execution.zig");
     _ = @import("backend_tests/fast/macho.zig");
     _ = @import("backend_tests/fast/workers.zig");
+    _ = @import("backend_tests/fields.zig");
     _ = @import("backend_tests/gpu.zig");
     _ = @import("backend_tests/instructions.zig");
     _ = @import("backend_tests/jit_runtime.zig");

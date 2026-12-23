@@ -192,6 +192,40 @@ pub const Manner = struct {
 /// `unit` divides `bytes`.
 pub fn transferBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner) !void {
     const b = c.b;
+    if (!how.each) if (known(b, bytes)) |size| if (size <= 128) return switch (source) {
+        .copy => |from| moveBytes(c, dest, from, size),
+        // The builder writes a run of constant bytes in words.
+        .fill => |value| if (size / unit > 16 and !(unit == 1 and known(b, value) != null)) loopBytes(c, dest, unit, bytes, source, how) else {
+            var at: u32 = 0;
+            while (at < size) : (at += unit) try (places.Home{ .base = dest, .offset = at, .size = unit }).store(b, value);
+        },
+    };
+    return loopBytes(c, dest, unit, bytes, source, how);
+}
+
+fn known(b: *ssa.SsaBuilder, v: V) ?u64 {
+    const id = b.resolve(v);
+    return if (b.insts.items(.op)[id] == .const_u64) b.insts.get(id).constVal() else null;
+}
+
+/// At most 128 bytes, in the widest units, whichever way the ranges overlap: every load comes first.
+fn moveBytes(c: *C, dest: V, src: V, size: u64) !void {
+    var held: [16 + 3]V = undefined;
+    for ([_]bool{ true, false }) |loads| {
+        var at: u32 = 0;
+        var n: usize = 0;
+        while (at < size) : (n += 1) {
+            const unit: u8 = @intCast(@min(8, std.math.floorPowerOfTwo(u64, size - at)));
+            if (loads) {
+                held[n] = try (places.Home{ .base = src, .offset = at, .size = unit }).load(c.b);
+            } else try (places.Home{ .base = dest, .offset = at, .size = unit }).store(c.b, held[n]);
+            at += unit;
+        }
+    }
+}
+
+fn loopBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner) !void {
+    const b = c.b;
     const step = try b.constU64(unit);
     const z = try b.constU64(0);
     const head = try b.createBlock();

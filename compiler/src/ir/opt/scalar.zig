@@ -225,9 +225,48 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             }
         }
 
+        /// The words of a vector that was made of words, and a vector of the two words of another.
+        pub fn vector(self: *const Self, i: ValueId) bool {
+            const insts = &self.func.insts;
+            const x = insts.get(i);
+            const op = ssa.VectorOp.decode(x.aux) orelse return false;
+            const from = insts.get(x.lhs);
+            switch (op) {
+                .vword0, .vword1 => {
+                    if (from.op != .v128) return false;
+                    const word = switch (ssa.VectorOp.decode(from.aux) orelse return false) {
+                        .vwords => if (op == .vword0) from.lhs else from.rhs,
+                        .vsplat64 => from.lhs,
+                        else => return false,
+                    };
+                    if (insts.items(.ty)[word] != .u64) return false;
+                    self.alias(i, self.canonical[word]);
+                },
+                .vwords => {
+                    const other = insts.get(x.rhs);
+                    if (from.op == .v128 and other.op == .v128 and from.lhs == other.lhs and
+                        from.aux == ssa.VectorOp.vword0.encode() and other.aux == ssa.VectorOp.vword1.encode())
+                    {
+                        self.alias(i, self.canonical[from.lhs]);
+                    } else {
+                        if (x.lhs == x.rhs) insts.items(.aux)[i] = ssa.VectorOp.vsplat64.encode();
+                        return false;
+                    }
+                },
+                else => return false,
+            }
+            self.stats.folded += 1;
+            return true;
+        }
+
         /// Load i of `width` bytes reads what a store of v of that width left.
         pub fn loaded(self: *const Self, i: ValueId, v: ValueId, width: u8, ty: IrType) !void {
             const insts = &self.func.insts;
+            if (width == 16) {
+                self.alias(i, v);
+                self.stats.folded += 1;
+                return;
+            }
             const known = self.facts();
             const found = switch (width) {
                 inline 1, 2, 4, 8 => |bytes| rules.rewrite(&known, comptime switch (bytes) {
