@@ -709,6 +709,10 @@ fn worldPlan(a: A, io: Io, o: WorldOptions, workers: *pool.WorkPool, library: *?
     const printing = now();
     defer if (timing()) std.debug.print("us print {d}\n", .{(now() - printing) / 1000});
     if (asking.units.len == 0) return 2;
+    for (try rust_world.openClaims(a, asking.asked), 1..) |row, rank| {
+        row.claim.rank = rank;
+        row.claim.dependents = row.dependents;
+    }
     for (asking.units, 0..) |i, n| {
         const unit = l.package.plan.units[i];
         if (o.graphs) {
@@ -1856,6 +1860,21 @@ test "rust.world a workspace gives one whole record per crate of its members, in
         try names_.print(a, " {s} {s} {s}", .{ package.string, program_, files_[0].object.get("path").?.string });
     }
     try t.expectEqualStrings(" z  src/lib.rs. two p src/bin/p.rs. two q src/bin/q.rs. b  src/lib.rs.", names_.items);
+
+    // Include the dependency. Two programs use the same definition.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['two', 'dep']\n" });
+    var ranked: Io.Writer.Allocating = .init(a);
+    try t.expectEqual(0, try world(t.io, .{ .dir = root }, &ranked.writer, &said.writer));
+    var lines = std.mem.tokenizeScalar(u8, ranked.written(), '\n');
+    while (lines.next()) |line| {
+        const x = (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
+        const id = x.get("id") orelse continue;
+        if (!std.mem.eql(u8, id.string, "crate::f")) continue;
+        const first = x.get("claims").?.array.items[0].object;
+        try t.expectEqual(2, first.get("dependents").?.integer);
+        try t.expectEqual(1, first.get("rank").?.integer);
+        break;
+    } else try t.expect(false);
 }
 
 test "rust.check an impl that nobody can place hides no fault of a crate that does not use it" {

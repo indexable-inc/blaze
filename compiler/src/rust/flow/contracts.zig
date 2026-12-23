@@ -14,7 +14,7 @@ const stored = @import("../body/stored.zig");
 
 const laws = @import("../../base/laws.zig");
 const data = @import("../body/contracts.zig");
-const Finding = data.Finding;
+pub const Finding = data.Finding;
 const Bound = data.Bound;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
 const portable = @import("../types/portable.zig");
@@ -36,7 +36,7 @@ pub const Answer = struct {
     }
 
     pub fn proved(self: Answer, index: usize) bool {
-        for (self.findings) |f| if (f.index == index) return f.proved;
+        for (self.findings) |f| if (f.index == index) return (f.evidence() orelse return false).permitsRewrite();
         return false;
     }
 };
@@ -538,13 +538,13 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
         var finding: Finding = .{ .law = clause.law, .index = @intCast(index_of_clause), .origin = clause.origin, .tried = 0, .call = "" };
         var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
         if (supported and (proof.proves(clause) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else false)) {
-            finding.proved = true;
+            finding.proof = .range;
             try findings.append(a, finding);
             continue;
         }
         if (supported and model.calls.len == 0) model.calls = try helpers(scratch, ts, q, b, t, implementation);
         if (clause.law and supported and Fold.proves(&model)) {
-            finding.proved = true;
+            finding.proof = .operation;
             try findings.append(a, finding);
             continue;
         }
@@ -561,7 +561,7 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
             if (model.edges.len == 0) model.edges = try scratch.alloc(u2, b.exprs.len);
             @memset(model.edges, 0);
         }
-        if (supported) for (0..@min(total, budget)) |k| {
+        if (supported) for (finding.seed..@min(total, budget)) |k| {
             var index = k;
             for (args, 0..) |*p, i| {
                 const digit = if (total <= budget) index % p.len else if (k < 3) k % p.len else (k * (2 * i + 1) + i * (k / 4)) % p.len;
@@ -591,7 +591,7 @@ fn searchFor(a: A, scratch: A, ts: ty.Types, q: anytype, b: *const h.Body, t: *c
                 },
             }
         };
-        finding.proved = complete and finding.call.len == 0;
+        if (complete and finding.call.len == 0) finding.proof = .all_values;
         try findings.append(a, finding);
     }
     return findings.items;
@@ -722,7 +722,15 @@ const Fold = struct {
     }
 };
 
-pub const Obligation = struct { declaration: Def, finding: Finding };
+pub fn premises(a: A, body: *const h.Body) A.Error![]const u32 {
+    var indices: std.ArrayList(u32) = .empty;
+    for (body.contracts, 0..) |c, i| {
+        if (c.native and !c.ensures) try indices.append(a, @intCast(i));
+    }
+    return indices.items;
+}
+
+pub const Obligation = struct { declaration: Def, finding: Finding, assumes: []const u32 };
 
 /// Check the trait's original predicate even if the impl shadows it. Only
 /// substitute bare Self slots. A generic term, associated type or unresolved
@@ -759,8 +767,29 @@ pub fn obligations(a: A, scratch: A, ts: ty.Types, q: anytype, d: Def) ![]const 
         t.pat_ty = pat;
         q.current = d.owner();
         for (try searchFor(a, scratch, ts, q, &body.h, &t, q.text(q.name(item)), imp)) |finding| {
-            if (finding.law) try out.append(a, .{ .declaration = item, .finding = finding });
+            if (finding.law) try out.append(a, .{ .declaration = item, .finding = finding, .assumes = try premises(a, &body.h) });
         }
     }
     return out.items;
+}
+
+/// A total primitive term has no calls, loops or effects. Require scalar
+/// parameters too, since even an unused parameter can run a destructor.
+/// A contract guard itself may call or panic. Leave those bodies open.
+pub fn totalScalar(scratch: A, b: *const h.Body, t: *const Typed) A.Error!bool {
+    if (b.contracts.len != 0 or b.params.len > 8 or t.faults.len != 0) return false;
+    for (b.params) |id| {
+        const i = @backingInt(id);
+        const pat = b.pats[i];
+        if (pat != .bind or pat.bind.sub != .none or Domain.of(t.pat_ty[i]) == null) return false;
+    }
+    const args = try scratch.alloc(Input, b.params.len);
+    for (b.params, args) |id, *arg| {
+        const i = @backingInt(id);
+        arg.* = .{ .local = b.pats[i].bind.local, .domain = Domain.of(t.pat_ty[i]).? };
+    }
+    var model: Model = .{ .args = args, .b = b, .t = t };
+    var proof: Proof = .{ .m = &model, .table = .{ .a = scratch } };
+    const term = proof.term(b.value, 64) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else return false;
+    return term != null;
 }

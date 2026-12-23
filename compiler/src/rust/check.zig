@@ -444,7 +444,7 @@ const Lane = struct {
             .ok => {
                 const before = l.faults.items.len;
                 for (cost.findings) |finding| {
-                    if (finding.proved) continue;
+                    if (finding.state() == .proven) continue;
                     if (finding.law) {
                         // A trait declares the predicate. Each impl supplies its domain.
                         if (l.q.parent(d)) |parent| if (l.q.kind(parent) == .trait) continue;
