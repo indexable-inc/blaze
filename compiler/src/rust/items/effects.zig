@@ -69,7 +69,7 @@ fn parse(q: anytype, d: Def, sought: Row) !Attributes {
         if (tags.len == 0 or tags[0] != .l_paren) return error.GapEffectArguments;
         switch (m) {
             .limit, .may => {
-                const list = try effect.arguments(q.db.symbols, q.src(d, place).tokens, attr.args, m);
+                const list = effect.arguments(q.db.symbols, q.src(d, place).tokens, attr.args, m) catch return error.GapEffectArguments;
                 const bits = list.bits;
                 if (list.trust) |at| {
                     if (q.kind(d) == .module) return error.GapEffectArguments;
