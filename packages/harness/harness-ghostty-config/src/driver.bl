@@ -3,7 +3,7 @@
 //! reads `$HOME` and friends into [`Places`], runs the watch thread and asks macOS for its
 //! appearance. It decides nothing: what to read, in what order, and what changed are the core's.
 //!
-//! The environment comes from the caller's `blaze_entry::env::Env` grant ([`places_from`],
+//! The environment comes from the caller's `blaze_env::Env` grant ([`places_from`],
 //! [`Live::from_env`], [`watch_from`], [`Appearance::from_grant`]). The forms that read std's
 //! environment in place ([`EnvPlaces::read`], [`Live::new`], [`watch`], [`Appearance::from_env`])
 //! stay for the callers outside this crate until they hand the grant down
@@ -16,7 +16,7 @@
 
 use blaze_own::{Alloc, AllocFailure, HostPath, SharedAlloc};
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
-use blaze_entry::env::{Env, EnvVar};
+use blaze_env::{Env, EnvVar};
 
 use crate::OwnedVec;
 use crate::config::{Cadence, Config, Forced, Places, Sources};

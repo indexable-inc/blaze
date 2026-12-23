@@ -4,13 +4,13 @@
 
 use super::{OrdinaryError, Shape, Spelling, ordinary_grants};
 use blaze_runtime::test::expect_ok;
+use blaze_env::Env;
+use blaze_net::Net;
 use crate::{
-    env::Env,
-    fs::{Dir, ReadOnly},
     grant::{Kind, LaunchAlloc, Manifest, Param, Prepared, prepare},
-    net::Net,
     spec::{RunSpec, Scope},
 };
+use blaze_file_system::{Dir, ReadOnly};
 
 fn alloc() -> LaunchAlloc {
     blaze_own::testing::heap().shared()

@@ -2342,7 +2342,7 @@ pub fn set_process_name(name: &'static CStr) {
 }
 
 /// Whether `fd` is a terminal: `isatty`, through the table of calls found at first use. Used by
-/// `blaze_entry::out::Out::is_terminal`.
+/// `blaze_output::out::Out::is_terminal`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn is_terminal(fd: crate::Fd) -> bool {
@@ -2351,7 +2351,7 @@ pub fn is_terminal(fd: crate::Fd) -> bool {
 }
 
 /// `ioctl(TIOCGWINSZ)`: the terminal `fd`'s size in cells; [`Errno::NoTty`] when `fd` is not a
-/// terminal. Used by `blaze_entry::out::Out::size`.
+/// terminal. Used by `blaze_output::out::Out::size`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn window_size(fd: crate::Fd) -> Result<crate::WindowSize, crate::Errno> {

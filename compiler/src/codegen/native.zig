@@ -50,7 +50,10 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     defer arena.deinit();
     const scratch = arena.allocator();
     var source = input.*;
+    var out: std.Io.Writer.Allocating = undefined;
     if (ex) |log| {
+        out = .init(a);
+        try @import("explain_module.zig").write(scratch, &out.writer, log, input, target);
         source.traces = try scratch.alloc(explain.Trace, log.symbols.len);
         for (source.traces.?, log.symbols, 0..) |*t, name, i| t.* = .{ .enabled = std.mem.find(u8, name, log.filter) != null, .original = if (i < input.functions.items.len) &input.functions.items[i] else null };
     }
@@ -81,7 +84,10 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     if (ex) |log| {
         try explain.Trace.capture(&module, "native");
         switch (image) {
-            inline else => |machine| try explain.write(a, log, &module, @tagName(goal), target.triple(), machine),
+            inline else => |machine| {
+                try @import("explain_module.zig").check(scratch, input, machine);
+                try explain.write(a, &out, log, &module, @tagName(goal), target.triple(), machine);
+            },
         }
     }
     return image;
@@ -177,6 +183,19 @@ test "rust.mono native functions survive renaming and reordering but invalidate 
 }
 
 test "rust.mono native files reject damage and other targets and keep only the edits outside the base" {
+    const Rows = struct {
+        const Hash = std.crypto.hash.sha2.Sha256;
+        count: usize = 0,
+        sum: Hash = Hash.init(.{}),
+
+        fn emit(ctx: *anyopaque, domain: [32]u8, key: [32]u8, bytes: []const u8) void {
+            const rows: *@This() = @ptrCast(@alignCast(ctx));
+            rows.count += 1;
+            rows.sum.update(&domain);
+            rows.sum.update(&key);
+            rows.sum.update(bytes);
+        }
+    };
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -193,12 +212,20 @@ test "rust.mono native files reject damage and other targets and keep only the e
         _ = try m.addFunction(a, try b.finish());
     }
     var hits: usize = 0;
+    var rows: Rows = .{};
     const options: saved.Options = .{ .name = "module" };
+    var inventory: Inventory = .{ .a = a, .stream = .{ .context = &rows, .emit = Rows.emit } };
     for (std.enums.values(executable.Target)) |target| {
-        const first = try compile(a, t.io, home, target, &m, &hits);
+        rows = .{};
+        const first = try measured(a, t.io, home, target, &m, &hits, options, &inventory);
         try t.expectEqual(0, hits);
-        const second = try compile(a, t.io, home, target, &m, &hits);
+        try t.expectEqual(20, rows.count);
+        const cold = rows.sum.finalResult();
+        rows = .{};
+        const second = try measured(a, t.io, home, target, &m, &hits, options, &inventory);
         try t.expectEqual(20, hits);
+        try t.expectEqual(20, rows.count);
+        try t.expectEqualSlices(u8, &cold, &rows.sum.finalResult());
         try t.expectEqualSlices(u8, try first.link(a, 0, "m"), try second.link(a, 0, "m"));
         // Retarget a call without moving the caller. Compare patched bytes on every backend.
         const caller = &m.functions.items[0];
@@ -231,6 +258,34 @@ pub const Goal = saved.Goal;
 // inlining can rewrite any column, including callees referenced by later calls.
 pub fn optimized(a: A, temp: A, input: *const ssa.Module, goal: Goal) !ssa.Module {
     return optimizeCached(a, temp, input, goal, null);
+}
+
+/// Capture the inliner decisions before the trace arenas disappear. Vector
+/// widths come from actual operations in the final SSA, after simplification.
+pub fn inspect(a: A, temp: A, input: *const ssa.Module, selected: []const bool, sink: anytype) !void {
+    std.debug.assert(input.functions.items.len == selected.len);
+    var source = input.*;
+    const traces = try a.alloc(explain.Trace, selected.len + extra_symbols);
+    source.traces = traces;
+    for (traces, 0..) |*t, i| t.* = .{
+        .enabled = i < selected.len and selected[i],
+        .original = if (i < selected.len) &input.functions.items[i] else null,
+    };
+    defer for (traces) |*t| t.arena.deinit();
+    try explain.Trace.capture(&source, "input");
+    const view = try optimized(a, temp, &source, .speed);
+    for (selected, 0..) |yes, i| {
+        if (!yes) continue;
+        for (traces[i].sites.items) |site| try sink.inlined(i, site.callee);
+        const f = &view.functions.items[i];
+        for (f.insts.items(.op), f.insts.items(.aux), f.insts.items(.ty)) |op, aux, ty| {
+            const packet = if (ty.isVector()) ty else if (op == .v128 or op == .vector)
+                (ssa.VectorOp.decode(aux) orelse continue).packet() orelse continue
+            else
+                continue;
+            try sink.width(i, packet.byteWidth() / packet.lane().byteWidth());
+        }
+    }
 }
 
 const Session = @import("../ir/opt/cache.zig").Session;
@@ -397,12 +452,12 @@ test "explain preserves executable bytes for every goal and selects symbols" {
         var log = Explanation{ .symbols = &.{"step"}, .filter = "tep" };
         const traced = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
         try t.expectEqualSlices(u8, try plain.link(a, 0, "step"), try traced.link(a, 0, "step"));
-        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
         try t.expectEqualStrings("step", row.object.get("function").?.string);
-        try @import("../ir/explain_test.zig").check(a, log.bytes, goal != .build);
+        try @import("../ir/explain_test.zig").check(a, log.functions(), goal != .build);
         log.filter = "absent";
         _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
-        try t.expectEqual(0, log.bytes.len);
+        try t.expectEqual(0, log.functions().len);
     }
 }
 
@@ -430,14 +485,14 @@ test "explain filtered caller includes the leaf before inlining and follows join
     var hits: usize = 0;
     for (std.enums.values(executable.Target)) |target| {
         const opts: saved.Options = .{ .name = "caller", .goal = .size };
-        var log = Explanation{ .symbols = &.{ "twice", "caller" }, .filter = "caller" };
+        var log = Explanation{ .entry = 1, .symbols = &.{ "twice", "caller" }, .filter = "caller" };
         const plain = try build(a, t.io, null, target, &m, &hits, opts);
         const traced = try buildExplained(a, t.io, null, target, &m, &hits, opts, &log);
         try t.expectEqualSlices(u8, try plain.link(a, 1, "caller"), try traced.link(a, 1, "caller"));
-        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
         try t.expectEqual(1, row.object.get("inlines").?.array.items.len);
         try t.expect(row.object.get("words").?.array.items.len != 0);
-        if (target == .aarch64_macos) try @import("../ir/explain_test.zig").check(a, log.bytes, false);
+        if (target == .aarch64_macos) try @import("../ir/explain_test.zig").check(a, log.functions(), false);
     }
 }
 
@@ -464,9 +519,9 @@ test "explain unwind removal includes a call-free entry graph under filtering" {
     try caller.trap();
     _ = try m.addFunction(a, try caller.finish());
     var hits: usize = 0;
-    var log = Explanation{ .symbols = &.{ "leaf", "caller" }, .filter = "caller" };
+    var log = Explanation{ .entry = 1, .symbols = &.{ "leaf", "caller" }, .filter = "caller" };
     _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, .{ .name = "caller", .goal = .speed }, &log);
-    const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+    const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
     try @import("../ir/explain_test.zig").checkUnwind(row);
 }
 
@@ -487,7 +542,7 @@ test "explain includes vector stack homes in the allocation input" {
     for (std.enums.values(executable.Target)) |target| {
         var log = Explanation{ .symbols = &.{"vector"} };
         _ = try buildExplained(a, t.io, null, target, &m, &hits, .{ .name = "vector", .goal = .build }, &log);
-        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.functions(), .{});
         try t.expect(row.object.contains("lowered"));
         try t.expect(row.object.get("homes").?.object.get("ranges").?.array.items.len != 0);
     }
@@ -541,4 +596,169 @@ test "explain keeps promotion across a join separate from scalar equalities" {
     const traced = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, opts, &log);
     try t.expectEqualSlices(u8, try plain.link(a, 0, "join"), try traced.link(a, 0, "join"));
     try t.expect(std.mem.find(u8, log.bytes, "[\"unknown\",\"mem2reg\"]") != null);
+}
+
+test "explain starts with the module even when no function matches" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "start", &.{}, .u64);
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.constU64(0));
+    _ = try m.addFunction(a, try b.finish());
+    var hits: usize = 0;
+    var log = Explanation{ .symbols = &.{"start"}, .filter = "absent" };
+    _ = try buildExplained(a, t.io, null, .aarch64_linux, &m, &hits, .{ .name = "start" }, &log);
+    try t.expect(std.mem.startsWith(u8, log.bytes, "{\"version\":2,\"revision\":"));
+}
+
+test "explain replays every data byte and relocation into Mach-O and Arm ELF" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    const text = try m.addAlignedRodata(a, "a\x00\xffz", 1);
+    const table = try m.addVtable(a, &@as([16]u8, @splat(0)), &.{0});
+    const at = try m.addGlobal(a, &@as([40]u8, @splat(0)), 8);
+    const counter = try m.addGlobal(a, &.{ 3, 5, 0, 0, 0, 0, 0, 0 }, 16);
+    const sym = try m.internExternSym(a, "getpid?");
+    std.mem.writeInt(u64, m.globals.items[at + 24 ..][0..8], 2, .little);
+    try m.addDataPointer(a, .{ .at = at, .target = .{ .function = 0 } });
+    try m.addDataPointer(a, .{ .at = at + 8, .target = .{ .function = 1 } });
+    try m.addDataPointer(a, .{ .at = at + 16, .target = .{ .global = counter } });
+    try m.addDataPointer(a, .{ .at = at + 24, .target = .{ .rodata = text + 2 } });
+    try m.addDataPointer(a, .{ .at = at + 32, .target = .{ .external = .{ .sym = sym } } });
+    try m.placeThreads(a, &.{ .{ .bytes = &.{ 0, 0, 0, 0 }, .alignment = 4 }, .{ .bytes = &.{7}, .alignment = 1 } });
+    for ([_][]const u8{ "zero", "one" }, 0..) |name, i| {
+        var leaf = try ssa.SsaBuilder.init(a, name, &.{}, .u64);
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.ret(try leaf.constU64(i));
+        _ = try m.addFunction(a, try leaf.finish());
+    }
+    var b = try ssa.SsaBuilder.init(a, "start", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const pid = try b.callIndirect(try b.externAddr(sym), .u64, &.{});
+    const index = try b.bitAnd(pid, try b.constU64(1));
+    const ptr = try b.add(try b.globalAddr(at), try b.mul(index, try b.constU64(8)));
+    _ = try b.callIndirect(try b.load64(ptr, 0), .u64, &.{});
+    const slot = try b.add(try b.strPtr(table, 20), try b.constU64(16));
+    const shift = try b.constU64(32);
+    const delta = try b.asr(try b.shl(try b.load32(slot, 0), shift), shift);
+    _ = try b.callIndirect(try b.add(slot, delta), .u64, &.{});
+    try b.ret(try b.callIndirect(try b.param(0), .u64, &.{}));
+    const entry = try m.addFunction(a, try b.finish());
+    var log: Explanation = .{ .entry = entry, .symbols = &.{ "zero", "one", "start" }, .spans = &.{
+        .{ .at = text, .len = 4, .global = false, .kind = .data },
+        .{ .at = table, .len = 20, .alignment = 8, .global = false, .kind = .data },
+        .{ .at = at, .len = 40, .alignment = 8, .global = true, .kind = .data, .def = "TABLE" },
+        .{ .at = counter, .len = 8, .alignment = 16, .global = true, .kind = .shared, .def = "COUNT" },
+        .{ .at = m.threads.at, .len = 1, .global = true, .kind = .thread, .def = "LOCAL" },
+        .{ .at = m.threads.at + 8, .len = 4, .global = true, .kind = .thread, .def = "ZERO", .alignment = 4 },
+    } };
+    for ([_]executable.Target{ .aarch64_macos, .aarch64_linux }) |target| {
+        var hits: usize = 0;
+        const image = try buildExplained(a, t.io, null, target, &m, &hits, .{ .name = "start" }, &log);
+        const file = try image.link(a, entry, "start");
+        try replay(a, target, &m, log.bytes, file);
+        var wrong = m;
+        wrong.globals = .fromOwnedSlice(try a.dupe(u8, m.globals.items));
+        wrong.globals.items[counter] ^= 1;
+        switch (image) {
+            inline else => |machine| try t.expectError(error.GlobalLayoutMismatch, @import("explain_module.zig").check(a, &wrong, machine)),
+        }
+    }
+}
+
+// Keep only the function bodies. Reconstruct the linker input independently
+// from JSON, then require the entire executable, including fixups, to match.
+fn replay(a: A, target: executable.Target, input: *const ssa.Module, bytes: []const u8, file: []const u8) !void {
+    const t = std.testing;
+    const V = std.json.Value;
+    const S = []const u8;
+    var m: ssa.Module = .{ .functions = input.functions };
+    var offsets: std.ArrayList(struct { at: u32, global: bool }) = .empty;
+    var rows: std.ArrayList(V) = .empty;
+    var entry: ?u32 = null;
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    const top = (try std.json.parseFromSliceLeaky(V, a, lines.next().?, .{})).object;
+    try t.expectEqualStrings(target.triple(), top.get("target").?.string);
+    try t.expectEqual(64, top.get("revision").?.string.len);
+    m.threads = try std.json.parseFromValueLeaky(ssa.Threads, a, top.get("threads").?, .{});
+    var calls: usize = 0;
+    while (lines.next()) |line| {
+        const row = try std.json.parseFromSliceLeaky(V, a, line, .{});
+        const o = row.object;
+        if (o.contains("function")) break;
+        if (o.get("entry")) |id| {
+            entry = @intCast(id.integer);
+            try t.expectEqualStrings(if (target == .aarch64_macos) "LC_MAIN" else "__libc_start_main", o.get("startup").?.string);
+        } else if (o.get("import")) |id| {
+            try t.expect(o.get("weak").?.bool);
+            if (target == .aarch64_macos) try t.expectEqualStrings(@import("macho_layout.zig").LIBSYSTEM_PATH, o.get("library").?.string);
+            try t.expectEqual(1, o.get("signatures").?.array.items.len);
+            try t.expectEqual(id.integer, try m.internExternSym(a, try std.fmt.allocPrint(a, "{s}?", .{o.get("name").?.string})));
+        } else if (o.contains("indirect")) {
+            const list = o.get("targets").?.array.items;
+            try t.expectEqual(([_]usize{ 1, 2, 1, 0 })[calls], list.len);
+            try t.expectEqual(calls == 3, o.get("unknown").?.bool);
+            for (list, 0..) |v, i| {
+                try t.expectEqual(i, @as(usize, @intCast(v.object.get("id").?.integer)));
+                try t.expectEqualStrings(if (calls == 0) "import" else "function", v.object.get("target").?.string);
+                try t.expectEqualStrings("u64", v.object.get("signature").?.object.get("result").?.string);
+            }
+            calls += 1;
+        } else {
+            try t.expectEqual(rows.items.len, @as(usize, @intCast(o.get("global").?.integer)));
+            const global = std.mem.eql(u8, o.get("section").?.string, "globals");
+            const list = if (global) &m.globals else &m.rodata;
+            const alignment = if (global) &m.globals_alignment else &m.rodata_alignment;
+            const at: u32 = @intCast(o.get("at").?.integer);
+            const size: u32 = @intCast(o.get("size").?.integer);
+            const hex = o.get("bytes").?.string;
+            const init = hex.len / 2;
+            try t.expectEqual(size, init + @as(usize, @intCast(o.get("zeros").?.integer)));
+            try t.expectEqual(list.items.len, at);
+            try t.expectEqual(global and at >= m.threads.at, o.get("tls").?.bool);
+            if (std.mem.eql(u8, o.get("name").?.string, "COUNT")) try t.expect(o.get("writable").?.bool);
+            alignment.* = @max(alignment.*, @as(u32, @intCast(o.get("alignment").?.integer)));
+            try list.appendNTimes(a, 0, size);
+            _ = try std.fmt.hexToBytes(list.items[at..][0..init], hex);
+            try offsets.append(a, .{ .at = at, .global = global });
+            try rows.append(a, row);
+        }
+    }
+    try t.expectEqual(4, calls);
+    m.globals.items.len = @intCast(top.get("globals_size").?.integer);
+    try t.expectEqual(m.rodata.items.len, @as(usize, @intCast(top.get("rodata_size").?.integer)));
+    try t.expectEqual(m.globals_alignment, top.get("globals_alignment").?.integer);
+    try t.expectEqual(m.rodata_alignment, top.get("rodata_alignment").?.integer);
+    try t.expectEqualSlices(u8, input.globals.items, m.globals.items);
+    try t.expectEqualSlices(u8, input.rodata.items, m.rodata.items);
+    for (offsets.items, rows.items) |from, row| {
+        for (row.object.get("relocations").?.array.items) |v| {
+            const r = try std.json.parseFromValueLeaky(struct { offset: u32, target: enum { function, global, import }, id: u32, addend: i32, width: u32, kind: S }, a, v, .{});
+            const at = from.at + r.offset;
+            if (!from.global) {
+                try t.expectEqualStrings("pc32", r.kind);
+                try t.expectEqual(4, r.width);
+                try m.vtable_entries.append(a, .{ .rodata_offset = at, .callee = r.id });
+                continue;
+            }
+            try t.expectEqual(8, r.width);
+            try m.addDataPointer(a, .{ .at = at, .target = switch (r.target) {
+                .function => .{ .function = r.id },
+                .import => .{ .external = .{ .sym = r.id, .distance = r.addend } },
+                .global => blk: {
+                    const to = offsets.items[r.id];
+                    const addr = to.at + @as(u32, @intCast(r.addend));
+                    break :blk if (to.global) .{ .global = addr } else .{ .rodata = addr };
+                },
+            } });
+        }
+    }
+    const image = try emit(a, target, &m, .build);
+    try t.expectEqualSlices(u8, file, try image.link(a, entry.?, "start"));
 }

@@ -10,16 +10,16 @@ use blaze_sim::{Broke, Config, Tape};
 
 use super::{path, root};
 use blaze_runtime::{test::expect_ok, Plant, cx::Cx, io::Io};
+use blaze_args::Args;
+use blaze_clock::Clock;
+use blaze_net::Net;
 use crate::{
-    args::Args,
-    clock::Clock,
     entry::{Error, Status, launch_in},
-    fs::{Dir, ReadOnly, ReadWrite},
     grant::{Grant, Kind, LaunchAlloc, Manifest, Param, Spec},
-    net::Net,
-    out::Out,
     spec::{self, GrantName, Granted, Layer, Layers, Provider, RunLimits, RunSpec, Scope, Stream},
 };
+use blaze_file_system::{Dir, ReadOnly, ReadWrite};
+use blaze_output::out::Out;
 
 /// The allocator the tests' specs are in.
 fn a() -> LaunchAlloc {
@@ -58,7 +58,7 @@ fn written(io: &Io) -> StdString {
 fn with_fixture(seed: u64) -> Io {
     let io = Io::sim(seed);
     let cx = root(&io);
-    let fs = expect_ok(crate::fs::Fs::need(&io));
+    let fs = expect_ok(blaze_file_system::Fs::need(&io));
     let fixtures = expect_ok(fs.open_dir(&cx, &path("fixtures")));
     expect_ok(super::write_synced(&cx, &fixtures, &path("hello.txt"), b"hello from data"));
     io
@@ -106,7 +106,7 @@ fn own_spec(cx: &Cx, out: Out, spec: Spec) -> Result<(), Error> {
 }
 
 fn writes(cx: &Cx, out: Out, cache: Dir<ReadWrite>, api: Net) -> Result<(), Error> {
-    cache.publish_synced(cx, &path("made"), crate::fs::Content::bytes(b"made"))?;
+    cache.publish_synced(cx, &path("made"), blaze_file_system::Content::bytes(b"made"))?;
     let _ = api;
     out.line(cx, "wrote")?;
     Ok(())

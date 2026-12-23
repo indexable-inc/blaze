@@ -16,7 +16,8 @@ use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, path, root, world};
 use blaze_runtime::{Cx, Plant, io::{Io, Limits}, mem::TASK_FRAME, task::{TaskError, TaskWhy}};
-use crate::{clock::Clock, fs::{File, ReadWrite}};
+use blaze_clock::Clock;
+use blaze_file_system::{File, ReadWrite};
 
 const NAMES: [&str; 6] = ["t0", "t1", "t2", "t3", "t4", "t5"];
 
@@ -109,8 +110,8 @@ fn act(cx: &Cx, kind: Kind, clock: &Clock, file: &File<ReadWrite>) -> Result<(),
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io)?;
-    let dir = crate::fs::Fs::need(&io)?.open_dir(&cx, &path("data"))?;
+    let clock = blaze_clock::Clock::need(&io)?;
+    let dir = blaze_file_system::Fs::need(&io)?.open_dir(&cx, &path("data"))?;
     let file = match dir.create(&cx, &path("f")) {
         Ok(file) => file,
         Err(error) => return Err(Broke::Harness(error.to_string())),

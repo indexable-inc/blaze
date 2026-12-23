@@ -55,6 +55,10 @@ const Builder = struct {
     claims: ?*std.ArrayList(g.Claim) = null,
     cleanup: List(?g.Block) = .empty,
     teardowns: IdMap(g.Local, []teardown.Part) = .empty,
+    /// A binding whose whole value is that of another one, such as `alloc` in `with alloc = scratch`. Neither can change.
+    renamed: IdMap(g.Local, g.Local) = .empty,
+    /// The temporaries that a call took as they are. On the way on from the call nothing is left in them to end.
+    given_away: IdMap(g.Local, void) = .empty,
     /// While an expression is lowered again: the locals that it still has from the first time.
     again: ?struct { at: u32, end: u32 } = null,
     resume_block: ?g.Block = null,
@@ -319,6 +323,7 @@ const Builder = struct {
     }
     pub fn live(s: *Builder, l: g.Local, o: O) !void {
         if (s.forever) return;
+        _ = s.given_away.remove(l);
         try s.emit(.{ .storage_live = l }, o);
         try s.activate(l, o);
     }
@@ -342,7 +347,7 @@ const Builder = struct {
         var i = s.active.items.len;
         while (i > mark) {
             i -= 1;
-            try s.destroy(s.active.items[i], i, o);
+            if (!s.given_away.contains(s.active.items[i])) try s.destroy(s.active.items[i], i, o);
             try s.emit(.{ .storage_dead = s.active.items[i] }, o);
         }
     }
@@ -848,6 +853,11 @@ const Builder = struct {
         const before = s.active.items.len;
         if (value) |x| try s.given(l.pat, x, s.result(l.init.unwrap().?), at);
         try s.bind(l.pat, value, at);
+        if (l.init.unwrap()) |init| if (s.simple(l.pat) and adjust.stepsOf(s.t, init).len == 0 and s.h.exprs[@backingInt(init)] == .local) {
+            const from = try s.bound(s.h.exprs[@backingInt(init)].local);
+            const to = s.map.get(s.h.pats[@backingInt(l.pat)].bind.local).?;
+            if (from.path.len == 0 and !s.locals.items[@backingInt(from.local)].mutable and !s.locals.items[@backingInt(to)].mutable) try s.renamed.put(s.a, to, from.local);
+        };
         try s.tied(l.pat, at);
         try s.endBelow(before, base, at);
         if (l.limit.unwrap()) |limit| try s.measured(l.pat, limit, false);
@@ -919,8 +929,18 @@ const Builder = struct {
         // A diverging call never reaches the code that coerces its result.
         const dest = result_place orelse try s.temp(T.never, o);
         const next = try s.block();
-        s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = dest, .target = if (result_place == null) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
+        const calm = switch (callee) {
+            .constant => |c| s.ts.tag(c.ty) == .fn_def and s.facts.linear.calm.contains(s.ts.get(c.ty).fn_def.def),
+            .copy, .move => false,
+        };
+        const away: g.Unwind = if (calm) .resume_ else s.unwind(s.active.items.len);
+        s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = dest, .target = if (result_place == null) null else next, .unwind = away } }, o);
         s.start(next);
+        if (!s.forever) for (s.operands.items[args.start..][0..args.len]) |arg| {
+            if (arg != .move or arg.move.path.len != 0) continue;
+            const l = arg.move.local;
+            if (s.locals.items[@backingInt(l)].name == .empty and s.drops(l)) try s.given_away.put(s.a, l, {});
+        };
     }
     /// `e` names a place that holds a `t`.
     fn readInto(s: *Builder, e: E, t: T, d: P, o: O) !void {

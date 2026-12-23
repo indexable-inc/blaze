@@ -15,7 +15,7 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::{String, Vec}};
 
 use crate::{Key, KeyError, Kv, KvError};
 use blaze_runtime::cx::Cx;
-use blaze_entry::fs::{Dir, Durable, ReadWrite, Rights};
+use blaze_file_system::{Dir, Durable, ReadWrite, Rights};
 pub use blaze_reflect::fn_code_hash;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -754,7 +754,8 @@ mod tests {
 
     use super::*;
     use blaze_path::Path;
-    use blaze_entry::{fs::Fs, test::disk};
+    use blaze_file_system::test::disk;
+    use blaze_file_system::Fs;
     use blaze_runtime::{io::Io, mem::TASK_FRAME};
 
     const ID: CacheIdentity = CacheIdentity {

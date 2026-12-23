@@ -2,7 +2,7 @@
 fn two_roots_share_a_nested_file_across_crashes() {
     let io = blaze_runtime::io::Io::sim(17);
     let cx = io.cx(core::time::Duration::from_secs(60), 8 << 20).unwrap();
-    let parent = blaze_entry::fs::Fs::need(&io).unwrap().open_dir(&cx, &super::path("data").unwrap()).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &super::path("data").unwrap()).unwrap();
     let folder = super::path("images").unwrap();
     let (file, top) = super::with_store(&cx, &parent, &folder, |store| {
         let file = store.put(b"shared")?;
@@ -126,7 +126,7 @@ fn every_write_leaves_a_whole_object_and_a_whole_root() {
 fn forget_rewrites_shared_history_and_backup_then_survives_restart() {
     let io = blaze_runtime::io::Io::sim(97);
     let cx = io.cx(core::time::Duration::MAX, 8 << 20).unwrap();
-    let parent = blaze_entry::fs::Fs::need(&io).unwrap().open_dir(&cx, &super::path("data").unwrap()).unwrap();
+    let parent = blaze_file_system::Fs::need(&io).unwrap().open_dir(&cx, &super::path("data").unwrap()).unwrap();
     let folder = super::path("copies").unwrap();
     let (secret, safe) = super::with_store(&cx, &parent, &folder, |store| {
         let secret = store.put(b"private")?;

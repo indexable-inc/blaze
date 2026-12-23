@@ -40,6 +40,7 @@ Choose a [test by what could go wrong](testing.md).
 - On Apple silicon, supply SDK headers as in [archive.yml](/.github/workflows/archive.yml). Run `zig libc > .zig-cache/libc.txt` once the cache directory exists, then `zig build user -j4 -Dtarget=aarch64-macos -Dversion=0.0.0 --libc "$PWD/.zig-cache/libc.txt"`.
 
 - After codegen or kernel changes add `zig build test-bench`. After OS, install or release changes also test with `-Doptimize=fast`. For systems you cannot test, label the pull request `ci:windows`, `ci:macos`, `ci:linux` or `ci:all`.
+- A shared job limit N needs `BLAZE_TEST_JOBS=N BLAZE_JOBS=N zig build test -jN`. The test runner, compiler and build each have their own pool.
 - On a Mac run one heavy process per worker. Heavy tools wait for mains power and 24 GB of free memory. In a pipe, read the final FAIL line and the exit code. Low disk: `dev trim DIR 60`.
 - Never work around a broken `~/.blaze/store` with a scratch HOME. Fix it.
 - After merging tests or moving files, `zig build structure` checks imports and generated lists. Refresh stale lists with `zig run lists.zig -- src --write`.
@@ -53,7 +54,7 @@ Choose a [test by what could go wrong](testing.md).
 
 For macOS sample profiles use `blaze build --opt speed --profile-map MAP`, then `sample PID 10 -file REPORT` on the running sandboxed program. `dev profile MAP REPORT COUNTS` checks the image UUID and maps sampled PCs to functions. Use fresh paths and a complete report. `blaze build --opt speed --profile COUNTS` treats unseen functions as cold. Use a representative run.
 
-For native optimisation evidence see [explanation v1](src/ir/explain.md). `dev explanation FILE...` reports unknowns by goal and pass.
+For native optimisation evidence see [the explanation format](src/ir/explain.md). `dev explanation FILE...` reports unknowns by goal and pass.
 
 ## Score the front end
 

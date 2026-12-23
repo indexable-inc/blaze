@@ -18,7 +18,8 @@ use blaze_own::SharedAlloc;
 use blaze_int::Int;
 use blaze_wire::{self as wire, Answer, HostTable, code};
 use blaze_runtime::{io::Io, safety::IntNarrowExt};
-use crate::{layers::{Decide, Fakes, Gate, Pass, Withheld}, out::Stream};
+use crate::{layers::{Decide, Fakes, Gate, Pass, Withheld}};
+use blaze_output::out::Stream;
 
 /// What answers a hosted run's calls: a driver the host wraps
 /// around its world, with no change to the program.

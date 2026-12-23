@@ -63,6 +63,26 @@ impl<T, A: Allocator> Vec<T, A> {
         Ok(Vec { buf: RawBuf::try_with_capacity_in(capacity, alloc)?, len: 0 })
     }
 
+    /// Build in index order, reserving all the room before calling `make`.
+    #[inline]
+    pub fn try_build_in(count: usize, make: impl FnMut(usize) -> T, alloc: A) -> Result<Self, AllocFailure> {
+        let mut out = Self::new_in(alloc);
+        out.try_extend_with(count, make)?;
+        Ok(out)
+    }
+
+    /// Append values numbered from zero. On refusal or unwind the old length stands.
+    #[inline]
+    pub fn try_extend_with(&mut self, count: usize, make: impl FnMut(usize) -> T) -> Result<(), AllocFailure> {
+        self.try_reserve_exact(count)?;
+        // Reservation proves the split and addition fit, even for zero-sized values.
+        // The guard owns every new value until the generator and its captures end.
+        let (slots, _) = self.spare_capacity_mut().split_at_mut(count);
+        crate::out_ref::OutSlice::from_uninit_slice(slots).fill_with(make);
+        self.len += count;
+        Ok(())
+    }
+
     /// The values `iter` gives, in `alloc`: `collect` with the allocator named.
     pub fn from_iter_in<I: IntoIterator<Item = T>>(iter: I, alloc: A) -> Vec<T, A> {
         let mut out = Vec::new_in(alloc);
@@ -1259,6 +1279,36 @@ impl<T, A: Allocator> Drop for Drain<'_, T, A> {
         // else (`front` moved past them), each dropped once.
         unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(base.add(first), left)) };
     }
+}
+
+#[cfg(test)]
+#[test]
+fn build_and_extend_transfer_only_complete_prefixes() {
+    use core::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    struct Job<'a>(usize, &'a Cell<usize>);
+    impl Drop for Job<'_> {
+        fn drop(&mut self) {
+            self.1.set(self.1.get() + 1);
+        }
+    }
+    let drops = Cell::new(0);
+    let mut jobs = Vec::try_build_in(2, |i| Job(i, &drops), crate::testing::TestHeap).unwrap();
+    jobs.try_extend_with(0, |_| panic!("empty extension")).unwrap();
+    let failed = catch_unwind(AssertUnwindSafe(|| {
+        jobs.try_extend_with(4, |i| {
+            if i == 2 {
+                panic!("stop halfway");
+            }
+            Job(i, &drops)
+        }).unwrap();
+    }));
+    assert!(failed.is_err());
+    assert_eq!((jobs.len(), drops.get()), (2, 2));
+    jobs.try_extend_with(1, |i| Job(i, &drops)).unwrap();
+    assert!(jobs.iter().map(|job| job.0).eq([0, 1, 0]));
+    drop(jobs);
+    assert_eq!(drops.get(), 5);
 }
 
 #[cfg(test)]

@@ -337,11 +337,10 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
 
         // Verify the Ed25519 SSH signature using `blaze_ed25519::verify`!
         let mut signed_commit_bytes = Scratch::new_in(alloc);
-        assert_eq!(
-            with alloc = alloc { dual_store.read_git_body_by_b3(&committed.commit.b3, &mut signed_commit_bytes) }
-                .expect("read signed commit"),
-            Some(ObjectKind::Commit)
-        );
+        let kind = with alloc = alloc {
+            dual_store.read_git_body_by_b3(&committed.commit.b3, &mut signed_commit_bytes)
+        }.expect("read signed commit");
+        assert_eq!(kind, Some(ObjectKind::Commit));
         let verified_pk = verify_git_commit_ssh(&signed_commit_bytes, alloc)
             .expect("Ed25519 SSHSIG must verify via blaze-ed25519");
         assert_eq!(&verified_pk, signing_key.public_key());

@@ -13,7 +13,8 @@ use blaze_sim::{Broke, Config, Tape};
 use super::{control_case, path, root, write_synced};
 use blaze_stop::Stopped;
 use blaze_runtime::{Cx, Plant, io::Io};
-use crate::{clock::{Clock, SleepError}, fs::{Dir, File, ReadWrite}};
+use blaze_clock::{Clock, SleepError};
+use blaze_file_system::{Dir, File, ReadWrite};
 
 /// Writes under `slow` take this long more.
 const SLOW: Duration = Duration::from_millis(50);
@@ -51,12 +52,12 @@ fn plan(tape: &Tape) -> Plan {
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
-    let mut world = crate::simtest::disk_world(plan.seed, Some(plan.latency_us));
+    let mut world = blaze_file_system::test::disk_world(plan.seed, Some(plan.latency_us));
     world.offers.clock = true;
     let io = Io::planted(blaze_core::testing::os(), world, plant);
     let cx = root(&io);
-    let clock = crate::clock::Clock::need(&io)?;
-    let fs = crate::fs::Fs::need(&io)?;
+    let clock = blaze_clock::Clock::need(&io)?;
+    let fs = blaze_file_system::Fs::need(&io)?;
     let slow = fs.open_dir(&cx, &path("slow"))?;
     let held = fs.open_dir(&cx, &path("held"))?;
     // The file is linear: the calls run in a function of their own, then it is closed. Its
