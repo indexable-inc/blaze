@@ -34,3 +34,23 @@ right. The check compares again without writing.
 
 See [TigerBeetle on updating snapshots](https://tigerbeetle.com/blog/2024-05-14-snapshot-testing-for-the-masses/)
 and [matklad on using the whole diff to debug](https://matklad.github.io/2025/04/15/underusing-snapshot-testing.html).
+
+## Replay a generated failure
+
+From `compiler/`, `zig build quick` replays the small Smith corpus.
+`zig build test --fuzz` lets coverage guide both [typed programs](src/generated.zig)
+and [raw syntax](src/rust/generated_errors.zig). The full suite uses
+`GITHUB_RUN_ID` to draw 256 more programs on non-Windows CI workers.
+Replay a reported decimal seed locally with the same test.
+
+```sh
+BLAZE_SWARM_SEED=42 zig build test -Dfilter='generated program campaign'
+```
+
+Set `BLAZE_ORACLE=1` on Apple silicon with the pinned toolchain to batch
+portable cases through sandboxed rustc. This is the only external comparison.
+Blaze returns its checksum directly to the test. The in-process model checks
+native results even when the bounded SSA interpreter cannot follow a path
+through memory, floats or indirect calls. A pass name identifies the first
+**observed** mismatch. Keep the reduced source as a regression in
+[programs.zig](src/rust/tests/programs.zig).
