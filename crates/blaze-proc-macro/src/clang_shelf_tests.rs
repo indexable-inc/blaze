@@ -1012,7 +1012,7 @@ fn cross_sysroot_fetches_verifies_sha256_before_unpack_and_hits_fast_path() {
         resolve_cross_sysroot_paths_in_table,
     };
 
-    // 1. Live `pins/clang.json` resolves the public `aarch64-apple-darwin` sysroot URL + SHA-256.
+    // 1. Live `tools/pins/clang.json` resolves the public `aarch64-apple-darwin` sysroot URL + SHA-256.
     let live_home = fresh_temp_dir("cross-sysroot-live-pin");
     let live_paths = resolve_cross_sysroot_paths(
         live_home.to_str().required("utf8"),

@@ -1295,7 +1295,7 @@ mod tests {
     fn write_workspace_stub(root: &Path, pinned: ToolchainId) {
         must_ok(std::fs::create_dir_all(root.join("crates/blaze-toolchain")), "mkdir crates");
         must_ok(std::fs::create_dir_all(root.join("library")), "mkdir library");
-        must_ok(std::fs::create_dir_all(root.join("pins/answers")), "mkdir pins/answers");
+        must_ok(std::fs::create_dir_all(root.join("tools/pins/answers")), "mkdir tools/pins/answers");
         must_ok(std::fs::write(root.join("crates/blaze-toolchain/PINNED"), format!("{pinned}\n")), "write PINNED");
         must_ok(std::fs::write(root.join("library/Cargo.lock"), ""), "write library lock");
         must_ok(std::fs::write(root.join("Cargo.lock"), ""), "write root lock");

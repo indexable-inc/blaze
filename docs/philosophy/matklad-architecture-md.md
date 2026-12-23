@@ -18,6 +18,6 @@ in step with the code.
 An agent is a newcomer in every session, so Blaze keeps such a map in [AGENTS.md](../../AGENTS.md)
 and a list of the [one home for each concept](../../tools/homes.txt).
 
-Blaze disagrees that the map must be allowed to drift. Each fact in [know.md](../../agents/know.md)
+Blaze disagrees that the map must be allowed to drift. Each fact in [know.md](../../.agents/know.md)
 names text that must exist in a file, and links in current documents are checked in CI, so a stale
 claim fails.

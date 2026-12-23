@@ -1,33 +1,43 @@
 ---
 name: blaze
-description: Start any Blaze task here. Select a toolchain, focus checks or isolate a failure.
+description: Start any Blaze task here. Select a toolchain, focus checks, isolate a failure or change the standard library source.
 ---
 
 # Start here
 
-Trace the failing command before porting fixes. Zig [guide](../../../compiler/README.md) and [dispatch](../../../compiler/src/main.zig). Rust [workspace and codegen tiers](../../../agents/LIVE_REALITY.md).
-Missing fact? Run `blaze know --check` and repair its [condition](../../../agents/know.md). Search hides failed checks.
+Find which compiler serves the failing command before you port a fix: the native one in Zig ([guide](../../../compiler/README.md), [dispatch](../../../compiler/src/main.zig)) or the older one in Rust ([commands it still serves](../../../compiler/src/cli/older.zig), [workspace and codegen tiers](../../LIVE_REALITY.md)).
+A fact is missing? Run `blaze know --check` and repair its [condition](../../know.md). A search hides facts whose check fails.
 
-- [compiler](../compiler/SKILL.md) — semantics, cache, profiling, hangs
-- [bstd](../bstd/SKILL.md) — drivers, storage, validation, simulation
-- [landing](../landing/SKILL.md) — issues, PRs, releases
+- [compiler](../compiler/SKILL.md) — semantics, cache, ladder scores, profiling, hangs, hot code
+- [bstd](../bstd/SKILL.md) — API shape, drivers, storage, validation, simulation
+- [landing](../landing/SKILL.md) — issues, PRs, releases, coordinating workers
 - [writing](../writing/SKILL.md) — docs, scripts, instructions, diagnostics, reports
+- [blazepkgs](../blazepkgs/SKILL.md) — pinned tools, `blaze run NAME`
 - [harness](../harness/SKILL.md) — systems, views, captures
 
 ## Focus a run
 
-- [Build rules](../../../AGENTS.md). On Apple silicon use Zig's default backend. `-fno-llvm` exhausts memory and `-fincremental` can crash the linker.
-- For native checks in `compiler/` run `zig build run -- check <dir>`. Group blockers with `zig build ladder -- DIR --rung=flow`.
-- Repeated `-Dfilter` selects a union replacing [default namespaces](../../../compiler/build.zig). Unmatched filters fail.
-- Test reuse in `compiler/` with `env -u RUST_BACKTRACE -u RUST_LIB_BACKTRACE -u RUST_TEST_THREADS BLAZE_STD="$HOME/.blaze/library/$(awk -F'"' '/^pub const library_digest / {print $2}' src/store/pins.zig)/library" zig build test -Dfilter="rust.check tests run again only"`. Those variables disable reuse and the case skips. Unset them for `blaze-user test` comparisons too.
+[Check](../../../AGENTS.md#check) has the usual commands. Here is the rest.
+
+- Check a project with the native compiler of this tree: `zig build run -- check <dir>` in `compiler/`. Group its blockers: `zig build ladder -- DIR --rung=flow`.
+- Repeat `-Dfilter` to run the union of the matches. Filters replace the [default namespaces](../../../compiler/build.zig). A filter that matches nothing fails.
+- On Apple silicon keep Zig's default backend. `-fno-llvm` exhausts memory and `-fincremental` can crash the linker.
+- The queue of `tools/bin/zig` allows 4 test builds (`HEAVY=n`), 3 ladder builds and 2 optimized builds at once on the machine.
+- Run `dev mains` before you start a ladder that is already built. It waits for mains power and free memory, as the other heavy tools do by themselves.
+- Test reuse in `compiler/` with `env -u RUST_BACKTRACE -u RUST_LIB_BACKTRACE -u RUST_TEST_THREADS BLAZE_STD="$HOME/.blaze/library/$(awk -F'"' '/^pub const library_digest / {print $2}' src/store/pins.zig)/library" zig build test -Dfilter="rust.check tests run again only"`. Those three variables turn reuse off and the case skips. Unset them for `blaze-user test` comparisons too.
 
 ## Rebuild library.patch offline
 
-On Mac clone the pinned library twice into scratch (`cp -Rc`), as `base` and `lib`. Reverse with `git -C base apply -R "$checkout/compiler/library.patch"`. Edit only `lib`. From scratch regenerate with:
+The patch may only add lines. On a Mac clone the pinned library twice into scratch (`cp -Rc`), as `base` and `lib`. Reverse one with `git -C base apply -R "$checkout/compiler/library.patch"`. Edit only `lib`. From scratch regenerate:
 
 ```
 git diff --no-index --no-ext-diff --full-index base lib > raw
 sed -e 's|a/base/|a/|g' -e 's|a/lib/|a/|g' -e 's|b/lib/|b/|g' raw > patch
 ```
 
-Diff exits 1 for changes. External diffs produce unparseable output. With the seven-line DIGEST hunk first, `sed '1,7d' patch | shasum -a 256 | cut -d' ' -f1 >lib/DIGEST`, regenerate, check `rg '^-[^-]' patch` finds nothing and `git -C base apply --check "$PWD/patch"` passes. Update the patch and `library_digest` in pins.zig. Clone lib as library under the new digest only.
+The diff exits 1 when there are changes. An external diff tool gives output that cannot be parsed.
+
+1. With the seven-line DIGEST hunk first, run `sed '1,7d' patch | shasum -a 256 | cut -d' ' -f1 >lib/DIGEST` and regenerate.
+2. Require that `rg '^-[^-]' patch` finds nothing and `git -C base apply --check "$PWD/patch"` passes.
+3. Update the patch and `library_digest` in pins.zig. Clone `lib` as library under the new digest only.
+4. Pin the archive as `blaze know library` says. After an edit in `library/`, the older compiler's full copy, regenerate its digest with the command there.

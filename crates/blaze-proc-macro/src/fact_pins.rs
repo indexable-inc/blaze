@@ -153,7 +153,7 @@ pub(crate) fn read_apple_userland<'a>(alloc: Alloc<'a>) -> Result<UserlandText<'
 }
 
 /// The spawn setting with the derived facts' pins for scripts whose guest is `host`, from the
-/// userland's `text` and the clang pin table ([`CLANG_JSON`], at `pins/clang.json`).
+/// userland's `text` and the clang pin table ([`CLANG_JSON`], at `tools/pins/clang.json`).
 pub(crate) fn pinned_setting<'a>(host: &str, text: &UserlandText<'_>, alloc: Alloc<'a>) -> Result<SpawnSetting, CommandPinsError<'a>> {
     let userland = fact_pins::apple_userland(text.plist.0.as_str(), text.darwin_release.0.as_str())
         .map_err(|e| with alloc = alloc { owned_userland(e) })?;
@@ -163,7 +163,7 @@ pub(crate) fn pinned_setting<'a>(host: &str, text: &UserlandText<'_>, alloc: All
 }
 
 /// The spawn setting with the derived facts' pins for Linux scripts whose guest is `host`, from
-/// the clang pin table ([`CLANG_JSON`], at `pins/clang.json`).
+/// the clang pin table ([`CLANG_JSON`], at `tools/pins/clang.json`).
 pub fn linux_pinned_setting<'a>(host: &str, alloc: Alloc<'a>) -> Result<SpawnSetting, CommandPinsError<'a>> {
     let pins = fact_pins::linux_fact_pins(CLANG_JSON, host, CLANG_GUEST_DIR, alloc)
         .map_err(|e| with alloc = alloc { owned_pin(e) })?;
@@ -172,7 +172,7 @@ pub fn linux_pinned_setting<'a>(host: &str, alloc: Alloc<'a>) -> Result<SpawnSet
 
 /// The command's spawn setting (chosen once per command beside its executor): for a macOS host,
 /// the derived facts' pins from the host's userland, read here; for a pinned Linux host, the
-/// derived facts' pins from `pins/clang.json` (no Apple userland); a read or a pin that fails stops
+/// derived facts' pins from `tools/pins/clang.json` (no Apple userland); a read or a pin that fails stops
 /// the command naming it. Any other host gets [`SpawnSetting::off`] and each fact is refused by
 /// name at its spawn.
 pub fn command_spawn_setting<'a>(host: &str, alloc: Alloc<'a>) -> Result<SpawnSetting, CommandPinsError<'a>> {

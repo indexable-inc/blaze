@@ -5,9 +5,22 @@ date: 2026-11-26
 ---
 # blaze: the plan
 
-blaze is the Rust build system and compiler for coding agents: an edit comes back as running code
-and a structured result in tens of milliseconds, from records every checkout on the machine
-shares; a command answers and exits ([bottom](plan/design/bottom.md)). This page is the whole plan. Four more things hold the rest:
+blaze is the language, standard library, build system and compiler for coding agents. Its goal is the
+fewest bits of intent in and the best machine code out, for any program
+([philosophy](philosophy.md#the-goal)). The plan has two halves, one for each number of that goal:
+
+- **Tokens until correct.** An edit comes back as running code and a structured result in tens of
+  milliseconds, from records every checkout on the machine shares; a command answers and exits
+  ([bottom](plan/design/bottom.md)). Errors and retries are part of the tokens. With a fast check an
+  agent tests each step, so it finds a mistake before it builds on it. Sections 1 to 11 are mostly
+  this half.
+- **Distance to the best known implementation.** The program that comes out must be as good as one
+  an expert would write. The library holds work done once ([section 13](#13-its-own-standard-library)),
+  the language keeps facts and leaves "how" open ([12](#12-extensions-are-opt-in-and-rest-on-few-primitives)
+  and [14](#14-its-own-edition)), and the optimizer turns plain composition into expert code
+  ([7](#7-code-per-function-and-no-link-in-the-dev-loop)).
+
+This page is the whole plan. Four more things hold the rest:
 
 - **[plan/decisions.json](plan/decisions.json)**: every decision, one row each, with what was
   recommended, why, and where it stands. Work is picked from its rows and the specs below.
@@ -24,7 +37,8 @@ shares; a command answers and exits ([bottom](plan/design/bottom.md)). This page
 AGENTS.md is the law for how code is written and landed. The plan adds what the product must be:
 
 1. **Agents are the users.** Edits arrive as whole files and multi-file patches, from many agents
-   at once. What counts is the time from a tool call to a structured result.
+   at once. What counts is the time from a tool call to a structured result, and the tokens spent
+   until the program is right.
 2. **Remove steps before speeding them up.** The fastest link is no link; the fastest rebuild
    compiles nothing. A step that stays is incremental per function.
 3. **Within 10% of the bound.** A component has a least possible cost from arithmetic on its work
@@ -41,6 +55,23 @@ AGENTS.md is the law for how code is written and landed. The plan adds what the 
    are references, not specs.
 8. **Never take the machine down.** Footprint is the measure and the kernel's limit the ceiling;
    what does not fit stops with an error that names it.
+
+## The scoreboard
+
+**NOT BUILT.** It is to measure both numbers on about 50 real tasks. Each task has:
+
+- its text, as a model gets it;
+- a test that decides correct;
+- the shortest known Blaze program that passes;
+- the best known implementation, to compare speed and memory with on the same input.
+
+A run gives a model the text and counts every token until the test passes: reads, writes, errors and
+retries. Then it compares the shortest program and the model's with the best one.
+
+It would decide which language, `bstd` or optimizer change comes next. Many tokens point to a missing
+call, a form that models guess wrong, or an error without its fix. A short program far from the best
+points to a lost fact or a missing rewrite. A change stays if one number falls and the other does
+not rise.
 
 ## The design
 

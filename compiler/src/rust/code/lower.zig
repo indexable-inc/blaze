@@ -147,10 +147,15 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
             try b.trap();
             continue;
         };
-        for (try range(graph.Statement, body.statements, block.statements)) |s| switch (s) {
+        const stmts = try range(graph.Statement, body.statements, block.statements);
+        var position: usize = 0;
+        while (position < stmts.len) : (position += 1) switch (stmts[position]) {
             .assign => |x| try c.assign(x.place, x.value),
             // Stack slots live for the entire frame.
-            .storage_dead, .storage_live => {},
+            .storage_dead => {},
+            .storage_live => |tmp| if (try arrays.forward(&c, tmp, stmts[position + 1 ..])) {
+                position += 2;
+            },
             .assume => |op| {
                 if (try c.operandType(op) != ty.Ty.bool) return error.InvalidAssumption;
                 const next = try b.createBlock();

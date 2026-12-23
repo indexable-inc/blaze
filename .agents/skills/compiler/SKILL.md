@@ -1,25 +1,38 @@
 ---
 name: compiler
-description: Compiler semantics, lowering, cache keys, stalls or performance measurement.
+description: Compiler semantics, lowering, cache keys, stalls, ladder scores, performance measurement or the design of hot code.
 ---
 
 # Trace a wrong result
 
-- Instantiate the failing generic arguments at entry. Compare [typed bodies](../../../compiler/src/rust/body/) → [instances](../../../compiler/src/rust/mono/) → IR before and after optimization → emitted code.
-- Two unrelated callers per primitive. Test both sides of width, sign and overflow boundaries for arithmetic rewrites.
-- Register correctness in [all_tests.zig](../../../compiler/src/all_tests.zig), scalar codegen in [native tests](../../../compiler/src/rust/code/native_test.zig), hardware thresholds in [bench_tests.zig](../../../compiler/src/bench_tests.zig).
+- Instantiate the failing generic arguments at entry. Compare [typed bodies](../../../compiler/src/rust/body/) → [instances](../../../compiler/src/rust/mono/) → IR before and after optimization → emitted code. The first stage that differs has the bug.
+- Test each primitive from two unrelated callers. Test both sides of width, sign and overflow boundaries for an arithmetic rewrite.
+- Register correctness tests in [all_tests.zig](../../../compiler/src/all_tests.zig), scalar codegen in [native tests](../../../compiler/src/rust/code/native_test.zig), hardware thresholds in [bench_tests.zig](../../../compiler/src/bench_tests.zig).
 - Keep Rust [Items and Source](../../../crates/blaze-surface/src/items.rs) queries independent of emission, storage and driver.
+
+## Score the front end
+
+The ladder runs each stage (rung) over real crates and says what fails. A ledger holds one score. More flags: the header of [ladder/mod.zig](../../../compiler/src/ladder/mod.zig).
+
+- Group the failures of one stage: `zig build ladder -- DIR --rung=R`.
+- After an edit on a Mac: `dev fast ladder --score --rung=flow` scores the top 300 crates and compares with the last score. It serves every stage except code. For code score a shard: `--score --ranks=301-1000 --rung=code`.
+- Full score: `blaze-ladder --score [--since=OLD] [--limit=300]`, at most `--jobs=4` on a Mac. `zig build ladder-score` puts it in `zig-out/bin`. It records crashes and limits (300 G instructions, 4 GB).
+- Read a ledger: `--rows LEDGER TEXT`, `--compare OLD NEW`, `--plan LEDGER`, `--slow LEDGER`. After an interrupted score read `LEDGER.part/journal`.
+- After a change to what a check refuses: `blaze-ladder ~/.blaze/ui/*/tests/ui/DIR --rung=reject`.
+- Compare the crates' own tests, confined, with rustc's: `blaze-ladder --rung=tests [--only=heck,strsim|--ranks=A-B] [--since=LEDGER]`.
+- Compare `blaze check` and `blaze build` with the score, cold, warm and after an edit: `LEDGER=F dev commands OUT [A-B]`.
+- For many workers score once per [round](../landing/SKILL.md#coordinate-workers).
 
 ## Diagnose stale hits
 
-Vary each miss input against the key. [Key.valId](../../../compiler/src/store/artifact_cache.zig) identifies a dependency bundle across compression and placement. [Config.key](../../../compiler/src/codegen/dep_fn_cache.zig) adds function path, monomorphization, target and optimization tier.
-Splice in record order (call and pointer indices). Keep borrows within mapping lifetime. Change format identity for incompatible bytes. Check [shared records](../bstd/SKILL.md#shared-records).
+Vary each input of the miss and compare with the key. [Key.valId](../../../compiler/src/store/artifact_cache.zig) identifies a dependency bundle across compression and placement. [Config.key](../../../compiler/src/codegen/dep_fn_cache.zig) adds function path, monomorphization, target and optimization tier.
+Splice in record order (call and pointer indices). Keep borrows within the lifetime of the mapping. Change the format identity when bytes become incompatible. See [shared records](../bstd/SKILL.md#shared-records).
 
 ## Measure work
 
-- Profile phases over 5 s or 100 ms warm. Mac `sample <pid> 8` on compiler, including cleanup for hangs after output. Check deferred compilation before diagnosing stalls.
-- Save both streams of `zig-out/bin/blaze check DIR` cold, unchanged and after one edit. Alternate builds in both orders with fixed workers and cache state.
-- At fixed item size compare 10 and 100 items. Require constant bytes hashed and outlined per item and scaling exponent ≤1.15. Rust curriculum separately allows 1.35.
+- Profile a phase that takes over 5 s, or over 100 ms warm. On a Mac run `sample <pid> 8` on the compiler, through cleanup when it hangs after its output. Look for deferred compilation before you call it a stall.
+- Save both streams of `zig-out/bin/blaze check DIR` cold, unchanged and after one edit. Alternate the two builds in both orders, with fixed workers and cache state.
+- At a fixed item size compare 10 and 100 items. Require constant bytes hashed and outlined per item, and a scaling exponent of at most 1.15. The Rust curriculum alone allows 1.35.
 
 ```sh
 blaze run -q -p scripts --bin perfladder -- scale --stressor cfg-borrow --sizes 10,32,100
@@ -27,11 +40,12 @@ blaze run -q -p scripts --bin perfladder -- scale --stressor cfg-borrow --sizes 
 
 ## Design hot code
 
-Follow [optimization order and reporting](../../../AGENTS.md#fast).
+Try in this order: a better algorithm, less memory, dense L1 columns with small IDs and no pointer chasing, batching and prefetch, SIMD, then parallelism or GPU. [What to report](../../../AGENTS.md#fast).
 
-1. Estimate bytes / bandwidth and items × cycles. Redesign if measured cost far exceeds that floor.
-2. Reject candidates early like [Shape](../../../compiler/src/rust/types/match.zig). Prove shortcuts or randomly compare with the slow path.
-3. IDs ≤32 bits, packed flags, separate cold columns, free arenas whole. Apple performance cores have 128-byte lines, 128 KiB L1D and 192 KiB L1I.
+1. Estimate bytes / bandwidth and items × cycles. Redesign if the measured cost is far above that floor.
+2. Reject candidates early, like [Shape](../../../compiler/src/rust/types/match.zig). Prove a shortcut, or compare it with the slow path on random input.
+3. Use IDs of at most 32 bits, packed flags and separate cold columns. Free arenas whole. Apple performance cores have 128-byte lines, 128 KiB L1D and 192 KiB L1I.
 4. For measured cache misses batch eight lookups and prefetch the frontier. Vectorize long uniform loops.
-5. Schedule whole items heaviest first. No shared written cache line. Merge once. Include handoff cost for GPU or SME on large uniform batches only.
-6. Compare both builds on identical input with `/usr/bin/time -l`, one thread then full width.
+5. Schedule whole items, heaviest first. Never share a cache line that is written. Merge once. Use GPU or SME only for large uniform batches, and count the handoff.
+6. Measure NEON/AVX, SME, CRC/AES, unified GPU and OS paths against a scalar oracle.
+7. Compare both builds on identical input with `/usr/bin/time -l`, one thread, then full width.

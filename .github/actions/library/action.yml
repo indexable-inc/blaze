@@ -9,5 +9,8 @@ runs:
         set -euo pipefail
         zig build release -- library library.patch "$RUNNER_TEMP/native"
         mkdir "$RUNNER_TEMP/library"
-        tar -xzf "$RUNNER_TEMP"/native/library-*.tar.gz -C "$RUNNER_TEMP/library"
+        # The tar of Git's bash takes C: for the name of a machine.
+        temp=$RUNNER_TEMP
+        if [ "$RUNNER_OS" = Windows ]; then temp=$(cygpath -u "$RUNNER_TEMP"); fi
+        tar -xzf "$temp"/native/library-*.tar.gz -C "$temp/library"
         echo "BLAZE_STD=$RUNNER_TEMP/library/library" >> "$GITHUB_ENV"

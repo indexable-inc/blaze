@@ -61,6 +61,59 @@ pub const Index = union(enum) {
     }
 };
 
+/// Assignment evaluates the RHS into a fresh local before computing the
+/// destination. Forward its only use when the local dies in this block.
+pub fn forward(c: *C, tmp: g.Local, rest: []const g.Statement) !bool {
+    if (rest.len < 3 or rest[0] != .assign or rest[1] != .assign) return false;
+    const first = rest[0].assign;
+    const last = rest[1].assign;
+    if (first.place.local != tmp or first.place.path.len != 0 or first.value != .use or last.value != .use) return false;
+    const local = @backingInt(tmp);
+    if (local <= c.body.args or local >= c.body.locals.len) return false;
+    const t = c.body.locals[local].ty;
+    if (c.ts.tag(t) != .array) return false;
+    const from = switch (first.value.use) {
+        .copy, .move => |p| p,
+        .constant => return false,
+    };
+    if (from.local == tmp or last.place.local == tmp) return false;
+    switch (last.value.use) {
+        .copy, .move => |p| if (p.local != tmp or p.path.len != 0) return false,
+        .constant => return false,
+    }
+    // The assignment expression can also produce () before storage_dead.
+    var death: usize = 2;
+    if (rest[death] == .assign) {
+        const unit = rest[death].assign;
+        if (unit.place.path.len != 0 or unit.place.local == tmp or unit.value != .use or unit.value.use != .constant or unit.value.use.constant.ty != ty.Ty.unit) return false;
+        death += 1;
+    }
+    if (death == rest.len or rest[death] != .storage_dead or rest[death].storage_dead != tmp) return false;
+
+    const src = try c.slot(from);
+    const dest = try c.slot(last.place);
+    if (src.t != t or dest.t != t or src.part or dest.part) return false;
+    const size = (try shape(c.ts, c.records, t)).size;
+    // The temporary was also a snapshot. Only bypass it for separate
+    // locals or static byte ranges relative to the same base.
+    if (from.local == last.place.local) {
+        for ([_]places.Slot{ src, dest }) |s| {
+            if (s.index != null or s.trim != null) return false;
+            if (s.indirect) |chain| if (chain.path.len != 0) return false;
+        }
+        if (src.derefs != dest.derefs) return false;
+        const x = src.offset orelse 0;
+        const y = dest.offset orelse 0;
+        if (x == y) {
+            _ = try src.address(c);
+            return true;
+        }
+        if (@max(x, y) - @min(x, y) < size) return false;
+    } else if (src.derefs != 0 or dest.derefs != 0) return false;
+    try copyBytes(c, try dest.address(c), try src.address(c), size);
+    return true;
+}
+
 pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
     const arr = c.ts.get(dest.t).array;
     const n = try length(c.ts, arr.len);
