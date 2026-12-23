@@ -619,8 +619,7 @@ pub fn compileFunction(
     defer machine.deinit(scratch);
     if (mode == .native) selection.prepare(&machine, func);
     const allocation = try regalloc.allocate(scratch, func, mode, callee_clobbers);
-    try @import("../../ir/opt/bit_count.zig").prune(scratch, func, scalars, allocation.use_count);
-    const vectors: []const u5 = if (mode == .native) try @import("../vector_homes.zig").registers(scratch, func, allocation.use_count) else &.{};
+    try @import("../../ir/opt.zig").BitCount.prune(scratch, func, scalars, allocation.use_count);
     const vectors: []const u5 = if (mode == .native) try @import("../vector_homes.zig").registers(scratch, func, allocation.use_count) else &.{};
     try frame.prologue(allocator, scratch, code, func, mode, &allocation);
     unwind.frame = frame.unwinding(mode, &allocation);
