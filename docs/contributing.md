@@ -239,7 +239,7 @@ settle, follow the profiling steps in the [compiler skill](../.agents/skills/com
   simulation test (`blaze_sim::check`) whose oracle checks the invariant, with a planted bug it
   catches ([Tests](#tests)). A review does not stand in for it.
 - The gate, on the platform you have. Say which platforms you did not run. Ordinary code PRs run the native
-  compiler's suite on Linux x86-64. Platform changes, pushes to main and manual runs cover
+  compiler's suite on Linux x86-64. Add `ci:windows`, `ci:macos`, `ci:linux-arm64` or `ci:all` to request extra tests. Platform changes, pushes to main and manual runs cover
   [all four systems](harness.md#ci). CI does not run the checks in
   `tools/gate.txt` or the tests of `crates/`, so run those yourself.
 - Build blaze with the stage-0 release installed [above](#rust-analyzer) using
