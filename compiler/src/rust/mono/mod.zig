@@ -1822,6 +1822,8 @@ pub const Queue = struct {
         prices: []u64 = &.{},
 
         fn emitOne(p: *const Batch, i: usize, worker: *work.WorkerCtx) void {
+            // A stored body only needs its operands patched in the final copy.
+            if (p.queue.workOf(i).linked != null) return;
             p.queue.out.module.functions.items[i] = p.queue.lower(i, p.arenas[worker.worker_id].allocator()) catch |err| {
                 p.queue.workOf(i).failure = err;
                 return;
@@ -2000,7 +2002,9 @@ pub const Queue = struct {
             for (self.jobs.items, self.works.list.items, self.out.module.functions.items) |job, mine, *func| {
                 self.out.at = self.ts.get(job.key).fn_def.def;
                 if (mine.failure) |err| return err;
-                try retain(self.a, func);
+                if (mine.linked) |l| {
+                    func.* = try record.link(self.a, l.code.?, l.sites);
+                } else try retain(self.a, func);
             }
         } else for (self.jobs.items, 0..) |job, j| {
             self.out.at = self.ts.get(job.key).fn_def.def;
