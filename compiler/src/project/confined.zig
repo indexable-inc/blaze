@@ -193,9 +193,8 @@ pub fn startHost(a: A, io: Io, may: May, file: S, input: Io.File, output: Io.Fil
         try spawnLinux(a, io, p.whole, p.home, p.real, args, &p.env, input.handle, true) };
 }
 
+const sandbox = @import("../fast/os_fast.zig");
 const host_probe = 0x424c5a45;
-extern "c" fn sandbox_check(pid: c_int, operation: [*:0]const u8, flags: c_int, ...) c_int;
-extern "c" const SANDBOX_CHECK_NO_REPORT: c_int;
 
 /// Refuse a direct invocation. The marker is installed only with the host profile.
 pub fn verifyHost() !void {
@@ -203,10 +202,10 @@ pub fn verifyHost() !void {
         if (linux.errno(linux.prctl(host_probe, 0, 0, 0, 0)) != .NOMSG) return error.UnconfinedHost;
     } else if (builtin.os.tag == .macos) {
         const global_name = 2;
-        const flags: c_int = global_name | SANDBOX_CHECK_NO_REPORT;
+        const flags: c_int = global_name | sandbox.SANDBOX_CHECK_NO_REPORT;
         const pid = std.c.getpid();
-        if (sandbox_check(pid, "mach-lookup", flags, "blaze.live.host".ptr) != 0 or
-            sandbox_check(pid, "mach-lookup", flags, "blaze.live.none".ptr) <= 0) return error.UnconfinedHost;
+        if (sandbox.sandbox_check(pid, "mach-lookup", flags, "blaze.live.host".ptr) != 0 or
+            sandbox.sandbox_check(pid, "mach-lookup", flags, "blaze.live.none".ptr) <= 0) return error.UnconfinedHost;
     } else return error.GapLiveHost;
 }
 

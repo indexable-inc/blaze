@@ -51,16 +51,13 @@ pub fn memoryUsed() !u64 {
     return rss * 1024;
 }
 
-const Timer = extern struct { interval: c.timeval, value: c.timeval };
-extern "c" fn setitimer(which: c_int, timer: *const Timer, previous: ?*Timer) c_int;
-
 fn arm(ms: u32) !void {
     // ITIMER_PROF counts both user and kernel CPU time. A zero value disarms it.
-    const timer: Timer = .{
+    const timer: @import("../fast/os_fast.zig").CellTimer = .{
         .interval = .{ .sec = 0, .usec = 0 },
         .value = .{ .sec = @intCast(ms / 1000), .usec = @intCast(ms % 1000 * 1000) },
     };
-    if (setitimer(2, &timer, null) != 0) return error.CellTimer;
+    if (@import("../fast/os_fast.zig").setitimer(2, &timer, null) != 0) return error.CellTimer;
 }
 
 var budget: u64 = 0;
