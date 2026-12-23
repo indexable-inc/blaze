@@ -28,8 +28,8 @@ body:
     id: platform
     attributes:
       label: Platform
-      description: OS and architecture, and how you installed blaze (nix, release binary, source).
-      placeholder: macOS 15, aarch64, nix
+      description: OS and architecture, and how you installed blaze (install script, Homebrew, source).
+      placeholder: macOS 15, aarch64, Homebrew
     validations:
       required: true
   - type: textarea
