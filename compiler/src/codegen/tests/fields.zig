@@ -3,9 +3,9 @@
 //! below has no slots in registers and knows no pass, so it says what the program means.
 const std = @import("std");
 const testing = std.testing;
-const ssa = @import("../ir/ssa/mod.zig");
-const opt = @import("../ir/opt.zig");
-const fixture = @import("../codegen/tests/fixture.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const opt = @import("../../ir/opt.zig");
+const fixture = @import("fixture.zig");
 const fold = ssa.meaning.binary;
 const Id = ssa.ValueId;
 
