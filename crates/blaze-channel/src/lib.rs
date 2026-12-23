@@ -18,6 +18,36 @@ fn next(n: u64) -> Result<u64> {
     n.checked_add(1).ok_or_else(invalid)
 }
 
+fn schema_text(stored: &[u8]) -> Result<&str> {
+    let (0, bytes) = parse(stored)?.ok_or_else(invalid)? else { return Err(invalid()) };
+    let found = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    Ok(found)
+}
+
+// Published keys form a permanent prefix. Probe exponentially then bisect.
+fn last(store: &impl Storage, key: &str) -> Result<u64> {
+    let mut low = 0;
+    let mut high = 1u64;
+    while store.exists(&row_key(key, high))? {
+        low = high;
+        if high == u64::MAX { return Ok(high); }
+        high = high.saturating_mul(2);
+    }
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if store.exists(&row_key(key, mid))? {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(low)
+}
+
+fn row_key(key: &str, n: u64) -> String {
+    format!("{key}-{n}")
+}
+
 impl<T: Codec, S: Storage> Channel<T, S> {
     pub fn open(store: S, name: &str) -> Result<Self> {
         let key = storage::name(name)?;
@@ -27,8 +57,7 @@ impl<T: Codec, S: Storage> Channel<T, S> {
             store.publish(&key, None, &schema)?;
         }
         let stored = store.get(&key)?.ok_or_else(invalid)?;
-        let (0, bytes) = parse(&stored)?.ok_or_else(invalid)? else { return Err(invalid()) };
-        let found = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+        let found = schema_text(&stored)?;
         if shape != found {
             return Err(Error::new(ErrorKind::InvalidData, format!("{name} stores {found}, requested {shape}")));
         }
@@ -36,27 +65,11 @@ impl<T: Codec, S: Storage> Channel<T, S> {
     }
 
     fn key(&self, n: u64) -> String {
-        format!("{}-{n}", self.key)
+        row_key(&self.key, n)
     }
 
-    // Published keys form a permanent prefix. Probe exponentially then bisect.
     pub fn last(&self) -> Result<u64> {
-        let mut low = 0;
-        let mut high = 1u64;
-        while self.store.exists(&self.key(high))? {
-            low = high;
-            if high == u64::MAX { return Ok(high); }
-            high = high.saturating_mul(2);
-        }
-        while high - low > 1 {
-            let mid = low + (high - low) / 2;
-            if self.store.exists(&self.key(mid))? {
-                low = mid;
-            } else {
-                high = mid;
-            }
-        }
-        Ok(low)
+        last(&self.store, &self.key)
     }
 
     pub fn send<M, R: Encode<M, Row = T>>(&self, row: R) -> Result<u64> {
