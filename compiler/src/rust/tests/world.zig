@@ -1066,7 +1066,7 @@ const Project = struct {
     const Change = enum { body, signature, implementation, visibility, attribute, feature, target, rename, comment, move, extra, effect, dependency, undo };
     const Part = enum { generic, errors, record, unrelated };
     flags: std.EnumSet(Change) = .{},
-    parts: std.EnumSet(Part) = std.EnumSet(Part).initFull(),
+    parts: std.EnumSet(Part) = .full,
 
     fn run(p: Project, a: std.mem.Allocator, before: ?[]align(16) const u8) !Run {
         const f = p.flags;
