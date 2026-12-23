@@ -552,10 +552,10 @@ test "rust.items a program needs a main that the runtime can call" {
 test "rust.items modes from requires a borrowed source and an elided result" {
     const defs = lang ++ "struct Parser{text:&str,n:u8} ";
     inline for (.{
-        .{ "fn f(a:Parser)->&str from b{loop{}}", "from names no parameter; write a parameter name" },
-        .{ "fn f(a:Parser)->&str from a.other{loop{}}", "from names no field; write a field of the parameter" },
-        .{ "fn f(a:Parser)->&str from a.n{loop{}}", "from needs a field holding the type's lifetime" },
-        .{ "fn f(a:u8)->&str from a{loop{}}", "from needs a borrowed parameter or a type with one lifetime" },
+        .{ "fn f(a:Parser)->&str from b{loop{}}", "invalid `from b`. Name a parameter of this function." },
+        .{ "fn f(a:Parser)->&str from a.other{loop{}}", "invalid `from a.other`. Name a field of this parameter." },
+        .{ "fn f(a:Parser)->&str from a.n{loop{}}", "invalid `from a.n`. Name a field that holds the type's only lifetime." },
+        .{ "fn f(a:u8)->&str from a{loop{}}", "invalid `from a`. Name a borrowed parameter or a value carrying one lifetime." },
         .{ "fn f(a:Parser)->&'static str from a{loop{}}", "remove from or leave a lifetime out of the result" },
         .{ "fn f(a:Parser)->bool from a{loop{}}", "remove from or leave a lifetime out of the result" },
         .{ "fn f(a:u8)->&str{loop{}}", "E0106" },

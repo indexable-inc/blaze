@@ -32,11 +32,11 @@ pub fn select(q: anytype, d: Def, params: []const tree.Index, args: []ty.Arg, fr
             const name = src.tokens.text.at(@backingInt(source.name));
             const i = for (params, 0..) |p, i| {
                 if (parameterName(q, d, p) == name) break i;
-            } else return q.fail(d, "from names no parameter; write a parameter name");
+            } else return refuse(q, d, name, null, "Name a parameter of this function.");
             const input = args[i].term();
             const self = src.tree.tag(params[i]) == .param_self;
             const region = if (source.field.unwrap()) |token|
-                try held(q, d, if (self) try @import("lower.zig").selfType(q, d) else input, src.tokens.text.at(@backingInt(token)))
+                try held(q, d, if (self) try @import("lower.zig").selfType(q, d) else input, name, src.tokens.text.at(@backingInt(token)))
             else if (self and receiver != null)
                 receiver.?
             else if (q.types.tag(input) == .ref)
@@ -44,12 +44,12 @@ pub fn select(q: anytype, d: Def, params: []const tree.Index, args: []ty.Arg, fr
             else if (carried.?[i]) |r|
                 r
             else
-                try held(q, d, input, null);
+                try held(q, d, input, name, null);
             if (fresh(q.types, first, region)) |index| {
                 selected[index] = true;
             } else try fixed.add(q, region, 0);
         }
-        if (fixed.several) return q.fail(d, "from names distinct written lifetimes; give them the same lifetime");
+        if (fixed.several) return q.fail(d, "give the parameters in `from` the same written lifetime");
     }
     return merge(q, d, args, selected, count, fixed.only);
 }
@@ -71,27 +71,33 @@ fn fresh(ts: ty.Types, first: u32, region: ty.Region) ?u32 {
     return k.re_bound.index;
 }
 
-fn held(q: anytype, d: Def, input: ty.Ty, field: ?ids.Symbol) Error!ty.Region {
+fn refuse(q: anytype, d: Def, name: ids.Symbol, field: ?ids.Symbol, advice: []const u8) Error {
+    const message = try std.fmt.allocPrint(q.a, "invalid `from {s}{s}{s}`. {s}", .{ q.text(name), if (field != null) "." else "", if (field) |f| q.text(f) else "", advice });
+    defer q.a.free(message);
+    return q.fail(d, message);
+}
+
+fn held(q: anytype, d: Def, input: ty.Ty, param: ids.Symbol, field: ?ids.Symbol) Error!ty.Region {
     const ts = q.types;
     var k = ts.get(input);
     if (k == .ref) k = ts.get(k.ref.ty);
-    const missing = "from needs a borrowed parameter or a type with one lifetime";
-    const unknown = "from names no field; write a field of the parameter";
-    const absent = "from needs a field holding the type's lifetime";
-    if (k != .adt) return q.fail(d, if (field == null) missing else unknown);
+    const missing = "Name a borrowed parameter or a value carrying one lifetime.";
+    const unknown = "Name a field of this parameter.";
+    const absent = "Name a field that holds the type's only lifetime.";
+    if (k != .adt) return refuse(q, d, param, field, if (field == null) missing else unknown);
     const adt = k.adt;
     const member: ?Def = if (field) |name| for (q.children(adt.def)) |child| {
         if (q.kind(child) == .field and q.name(child) == name) break child;
-    } else return q.fail(d, unknown) else null;
+    } else return refuse(q, d, param, field, unknown) else null;
     const args = ts.items(adt.args);
     if (args.len == 0 or args[0].sort != .region or (args.len > 1 and args[1].sort == .region))
-        return q.fail(d, if (field == null) missing else absent);
+        return refuse(q, d, param, field, if (field == null) missing else absent);
     if (member) |m| {
         // Test the declaration before substitution can make two arguments identical.
         const formal = ts.items(try q.identity(adt.def))[0].term();
         const original = try q.typeOf(m);
         const erased = fold.replaceFree(ts, original, formal, .of(.region, .re_erased)) catch |err| return q.failed(d, err);
-        if (original == erased) return q.fail(d, absent);
+        if (original == erased) return refuse(q, d, param, field, absent);
     }
     return args[0].term();
 }
