@@ -322,6 +322,9 @@ test "rust.mono a constant inside the types of an item has a value, whatever par
         .{ &.{80}, "struct S<const M: usize = { 0usize - 1 }>;" },
         .{ &.{80}, "struct S<T = [u8; 0usize - 1]>(T);" },
         .{ &.{}, "trait T<X> { fn f(a: [X; 2 + 1]) -> N<{ 2 + 1 }>; } struct S<T, const M: usize = { 2 + 1 }>([T; M]);" },
+        // A constant inside the constant has the same parameters in scope.
+        .{ &.{}, "struct Kv<Q, const M: usize>(Q); impl<Q> K for Kv<Q, { const { 2 } }> { type X = u8; } impl<Q> K for Kv<Q, { const { 1 } }> { type X = u8; }" },
+        .{ &.{119}, "struct Kv<Q, const M: usize>(Q); impl<Q> K for Kv<Q, { const { 2 - 1 } }> { type X = u8; } impl<Q> K for Kv<Q, { const { 1 } }> { type X = u8; }" },
         // An alias is not evaluated, but its types have to be right.
         .{ &.{}, "type A = [u8; 0usize - 1]; type B<T = [u8; 0usize - 1]> = T;" },
         .{ &.{308}, "type A = [u8; { let x: u8 = 1u16; 1 }];" },
