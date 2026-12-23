@@ -27,13 +27,17 @@ const DevConst = @import("scalar.zig").DevConst;
 
 const explain = @import("../explain.zig");
 pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, module_opt: ?*const Module, hot_cold_layout: bool, trace: ?*explain.Trace) !OptStats {
-    if (trace) |t| return run(level, allocator, func, scratch, module_opt, hot_cold_layout, t);
+    if (trace) |t| {
+        try t.record(func, "untracked");
+        const stats = try run(level, allocator, func, scratch, module_opt, hot_cold_layout, t);
+        try t.record(func, "untracked");
+        return stats;
+    }
     return run(level, allocator, func, scratch, module_opt, hot_cold_layout, {});
 }
 
 fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch: Allocator, module_opt: ?*const Module, hot_cold_layout: bool, trace: anytype) !OptStats {
     const tracing = @TypeOf(trace) != void;
-    if (tracing) try trace.record(func, "untracked");
     const release = level == .release;
     var stats: OptStats = .{};
     const orig_n = func.insts.len;
@@ -125,8 +129,8 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
         EscapeScan.direct(func, local);
     }
     if (release and has_store) {
-        const changed = @import("dse.zig").run(func, local);
-        if (tracing and changed) try trace.record(func, "dse");
+        _ = @import("dse.zig").run(func, local);
+        if (tracing) try trace.record(func, "dse");
     }
     const slot_has_narrow = if (has_stack_alloc) try l1.DenseBitset.init(scratch, orig_n) else empty;
     var stores: StoreTable = .{ .allocator = scratch, .local = local, .slot_has_narrow = slot_has_narrow, .func = func, .canonical = scalar.canonical, .is_const = is_const, .const_val = const_val };
@@ -158,7 +162,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                     try stores.flush();
                     stores.clear();
                 },
-                .call, .call_indirect, .syscall, .memchr, .sfi_store8, .sfi_store64 => {
+                .call, .call_indirect, .syscall, .vector, .memchr, .sfi_store8, .sfi_store64 => {
                     try stores.flush();
                     stores.invalidate();
                 },
@@ -184,6 +188,11 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                     if (!release) continue;
                     const key: GvnKey = .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] };
                     _ = try scalar.intern(i, key);
+                },
+                .v128 => {
+                    lhss[i] = canonical[lhss[i]];
+                    rhss[i] = canonical[rhss[i]];
+                    if (release) _ = try scalar.intern(i, .{ .op = @backingInt(op), .ty = @backingInt(ty), .lhs = lhss[i], .rhs = rhss[i], .aux = auxs[i] });
                 },
                 .copy => scalar.copy(i),
                 .phi => scalar.phi(i),
@@ -240,7 +249,7 @@ fn run(comptime level: OptLevel, allocator: Allocator, func: *Function, scratch:
                     rhss[i] = canonical[rhss[i]];
                     auxs[i] = canonical[auxs[i]];
                 },
-                .call, .call_indirect, .syscall => {
+                .call, .call_indirect, .syscall, .vector => {
                     if (op == .call_indirect) auxs[i] = canonical[auxs[i]];
                     const start = lhss[i];
                     const argc = rhss[i];

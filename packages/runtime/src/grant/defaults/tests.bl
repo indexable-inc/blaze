@@ -112,7 +112,7 @@ fn a_default_that_does_not_read_is_refused_naming_the_attribute() {
     let mut spec = bare(a);
     let refused = ordinary_grants(&BAD_DEFAULT, &["prog"], &mut spec, a).expect_err("the default does not read");
     let said = std::format!("{refused}");
-    assert!(said.contains("the default of `api` in `#[bstd::main(..)]` (`--grant api=no port`)"), "{said}");
+    assert!(said.contains("the default of `api` in `#[blaze_runtime::main(..)]` (`--grant api=no port`)"), "{said}");
     let mut spec = bare(a);
     assert_eq!(ordinary_grants(&BAD_DEFAULT, &["prog", "--grant", "api=example.com:1"], &mut spec, a), Ok(2));
 }
@@ -164,7 +164,7 @@ fn the_ordinary_start_takes_its_grants_before_main() {
         Prepared::Manifest(_) | Prepared::Refuse(_) => panic!("an ordinary start with good grants runs"),
     }
     match prepare(&BAD_DEFAULT, None, || bare(a), &["prog"], a) {
-        Prepared::Refuse(said) => assert!(said.as_str().contains("#[bstd::main(..)]"), "{}", said.as_str()),
+        Prepared::Refuse(said) => assert!(said.as_str().contains("#[blaze_runtime::main(..)]"), "{}", said.as_str()),
         Prepared::Run { .. } | Prepared::Manifest(_) => panic!("a default that does not read is refused"),
     }
 }

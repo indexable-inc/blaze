@@ -1,6 +1,7 @@
 //! refused: Shares::whole: only the handle of all D parts
 // The value taken whole through one part of two.
-use bstd::{cell::Token, own::Shares};
+use blaze_cell::Token;
+use blaze_reach::Shares;
 
 pub fn run() {
     Token::scope(|token| {

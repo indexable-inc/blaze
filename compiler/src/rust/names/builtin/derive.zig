@@ -585,6 +585,7 @@ test "rust.builtin every derive keeps Rust method and pattern syntax on holders 
         /// The macros and what they name, then the items. Blaze 2027 has no macros of its own, so there they are two crates.
         fn read(a: std.mem.Allocator, file: Str) !Str {
             var out: Bytes = .empty;
+            if (std.mem.eql(u8, file, "macros.rs")) try out.appendSlice(a, "pub mod pre { pub mod rust_2024 {} } #[prelude_import] use crate::pre::rust_2024::*;");
             if (!std.mem.eql(u8, file, "items.rs")) try out.appendSlice(a,
                 \\#[lang="sized"] pub trait Size {}
                 \\#[lang="unsize"] pub trait Widen<T:?Size> {}

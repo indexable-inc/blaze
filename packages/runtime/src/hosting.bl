@@ -111,13 +111,13 @@ pub enum HoldError {
 impl core::fmt::Display for HoldError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            HoldError::NoRecord => f.write_str("bstd hosting: the run spec's provider is `replay`, and no record was handed to the host"),
-            HoldError::NotBuilt(what) => write!(f, "bstd hosting: {what} is not built for a hosted run yet"),
-            HoldError::NoFake => f.write_str("bstd hosting: the run spec's provider is `fake`, and no stand-in was named (`--fake name=provider`)"),
-            HoldError::FakeNotAsked => f.write_str("bstd hosting: stand-ins were handed to the host, and the run spec's provider is `real`"),
-            HoldError::NoDecider => f.write_str("bstd hosting: the run spec has the `ask` layer, and the host was handed nothing to ask"),
+            HoldError::NoRecord => f.write_str("runtime hosting: the run spec's provider is `replay`, and no record was handed to the host"),
+            HoldError::NotBuilt(what) => write!(f, "runtime hosting: {what} is not built for a hosted run yet"),
+            HoldError::NoFake => f.write_str("runtime hosting: the run spec's provider is `fake`, and no stand-in was named (`--fake name=provider`)"),
+            HoldError::FakeNotAsked => f.write_str("runtime hosting: stand-ins were handed to the host, and the run spec's provider is `real`"),
+            HoldError::NoDecider => f.write_str("runtime hosting: the run spec has the `ask` layer, and the host was handed nothing to ask"),
             HoldError::ReplayHasNoLayers => {
-                f.write_str("bstd hosting: a replay answers from its record alone: it takes no `--dry`, `--ask` or `--fake`")
+                f.write_str("runtime hosting: a replay answers from its record alone: it takes no `--dry`, `--ask` or `--fake`")
             }
         }
     }
@@ -184,7 +184,7 @@ pub struct RecordError {
 
 impl core::fmt::Display for RecordError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "bstd record: at byte {}: {}", self.at, self.why)
+        write!(f, "runtime record: at byte {}: {}", self.at, self.why)
     }
 }
 
@@ -265,11 +265,11 @@ impl Record {
         reader.array_of(3)?;
         let at = reader.at();
         if reader.text(Record::MAGIC.len(), "a record's magic")? != Record::MAGIC {
-            return Err(RecordError { at, why: "not a bstd record (its magic is not `bstd.record`)" });
+            return Err(RecordError { at, why: "not a runtime record (its magic is not `bstd.record`)" });
         }
         let at = reader.at();
         if reader.uint()? != Record::VERSION {
-            return Err(RecordError { at, why: "a record of another version than this bstd reads (1)" });
+            return Err(RecordError { at, why: "a record of another version than this runtime reads (1)" });
         }
         let len = reader.array(Record::CALLS_MOST, "a record's calls")?;
         let mut calls = Vec::new();
@@ -333,7 +333,7 @@ impl core::fmt::Display for Diverged {
         match &self.recorded {
             Some(recorded) if recorded.entry() == self.made.entry() => write!(
                 f,
-                "bstd replay: call {} differs: the record's `{}` was {:?}, the program's is {:?}",
+                "runtime replay: call {} differs: the record's `{}` was {:?}, the program's is {:?}",
                 self.at,
                 recorded.entry(),
                 recorded,
@@ -341,13 +341,13 @@ impl core::fmt::Display for Diverged {
             ),
             Some(recorded) => write!(
                 f,
-                "bstd replay: call {} differs: the record has a `{}`, the program made a `{}` ({:?})",
+                "runtime replay: call {} differs: the record has a `{}`, the program made a `{}` ({:?})",
                 self.at,
                 recorded.entry(),
                 self.made.entry(),
                 self.made
             ),
-            None => write!(f, "bstd replay: call {} is past the record's end: the program made a `{}` ({:?})", self.at, self.made.entry(), self.made),
+            None => write!(f, "runtime replay: call {} is past the record's end: the program made a `{}` ({:?})", self.at, self.made.entry(), self.made),
         }
     }
 }
@@ -428,14 +428,14 @@ impl Hosting {
         };
         // alloc: once per run, the host.
         Box::new(Hosting {
-            held: Lock::new("bstd.hosting.held", held),
-            gate: Lock::new("bstd.hosting.gate", Gate::new(dry, ask)),
-            fakes: Lock::new("bstd.hosting.fakes", fakes),
+            held: Lock::new("runtime.hosting.held", held),
+            gate: Lock::new("runtime.hosting.gate", Gate::new(dry, ask)),
+            fakes: Lock::new("runtime.hosting.fakes", fakes),
             io,
             args,
             grants,
             exchange,
-            exited: Lock::new("bstd.hosting.exited", None),
+            exited: Lock::new("runtime.hosting.exited", None),
             alloc,
             planted_stream_unchecked: false,
         })
@@ -821,7 +821,7 @@ unsafe extern "C" fn effect(host: *mut c_void, at: usize, len: usize, budget_ns:
         let io = &hosting.io;
         let tag = io.submit(|tag| escaped.under(tag));
         let until = Deadline::after(io.now(), Duration::from_nanos(budget_ns).saturating_add(io.limits().abandon_wait));
-        let done = match io.settle(tag, until, "bstd.hosting.effect") {
+        let done = match io.settle(tag, until, "runtime.hosting.effect") {
             Ok(done) => done,
             Err(_) => return Answer::refused(code::FAILED),
         };

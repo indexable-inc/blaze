@@ -49,10 +49,14 @@ fn generate(a: A, target: executable.Target, input: *const ssa.Module, goal: Goa
     };
     try explain.Trace.capture(&source, "input");
     const session = if (cache) |c| c.session else null;
+    var timer = @import("../accel/platform.zig").Timer.start();
     const module = try optimizeCached(scratch, a, if (ex != null) &source else input, goal, session);
+    timer.lap("native optimize");
     const cpu = target.features();
     var saved_store: ?saved.Store = if (session) |s| try .open(scratch, s.io, s.home, s.options, target, cpu, &module) else null;
     const store = if (saved_store) |*s| s else null;
+    timer.lap("native open");
+    defer timer.report("native generate");
     defer if (cache) |c| {
         c.hits.* = saved_store.?.pack.hits;
     };
@@ -435,6 +439,48 @@ test "explain unwind removal includes a call-free entry graph under filtering" {
     _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, .{ .name = "caller", .goal = .speed }, &log);
     const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
     try @import("../ir/explain_test.zig").checkUnwind(row);
+}
+
+test "explain includes vector stack homes in the allocation input" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "vector", &.{.ptr}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const ptr = try b.param(0);
+    const v = try b.load128(.u8x16, ptr);
+    _ = try b.vector(.vstore128, try b.binary128(.vxor128, v, v), ptr, ssa.NONE);
+    try b.ret(try b.load64(ptr, 0));
+    _ = try m.addFunction(a, try b.finish());
+    var hits: usize = 0;
+    for (std.enums.values(executable.Target)) |target| {
+        var log = Explanation{ .symbols = &.{"vector"} };
+        _ = try buildExplained(a, t.io, null, target, &m, &hits, .{ .name = "vector", .goal = .build }, &log);
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, log.bytes, .{});
+        try t.expect(row.object.contains("lowered"));
+        try t.expect(row.object.get("homes").?.object.get("ranges").?.array.items.len != 0);
+    }
+}
+
+test "explain distinguishes a mask proved by the table from a bound" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "mask", &.{.u64}, .u64);
+    b.switchToBlock(try b.createBlock());
+    const byte = try b.bitAnd(try b.param(0), try b.constU64(255));
+    const word = try b.bitAnd(byte, try b.constU64(65535));
+    try b.ret(try b.bitAnd(try b.mul(word, try b.constU64(3)), try b.constU64(65535)));
+    _ = try m.addFunction(a, try b.finish());
+    var hits: usize = 0;
+    var log = Explanation{ .symbols = &.{"mask"} };
+    _ = try buildExplained(a, t.io, null, .aarch64_macos, &m, &hits, .{ .name = "mask", .goal = .size }, &log);
+    try t.expect(std.mem.find(u8, log.bytes, "(bit_and (bit_and x A) B)") != null);
+    try t.expect(std.mem.find(u8, log.bytes, "[\"unknown\",\"scalar\"]") != null);
 }
 
 test "explain keeps promotion across a join separate from scalar equalities" {

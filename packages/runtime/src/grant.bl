@@ -3,7 +3,7 @@
 //! NAME the grant's name.
 //!
 //! ```ignore
-//! #[bstd::main]
+//! #[blaze_runtime::main]
 //! fn main(cx: &Cx, out: Out, data: Dir<ReadOnly>, api: Net) -> Result<(), Error> { .. }
 //! ```
 //!
@@ -19,7 +19,7 @@
 //! - **A whole world cannot be asked for** (D104): [`Io`] is not a `Grant`. A `main` names each
 //!   capability it uses, so its manifest says what it reaches and anything else can be withheld;
 //!   `fn main(cx: &Cx, io: Io)` is a compile error at `Io`, whose note names what to write.
-//!   `Io` stays bstd's own world handle (the launcher makes every grant from it) and a test's
+//!   `Io` stays runtime's own world handle (the launcher makes every grant from it) and a test's
 //!   simulated world.
 //! - [`Manifest`] is the program's list of parameters, each one's name and kind: a `static` in
 //!   the binary, printed as JSON when file descriptor 3 asks (`bstd manifest`), so a tool learns
@@ -218,7 +218,7 @@ impl Param {
     }
 }
 
-/// A program's manifest: its parameters after `cx`, in order. `#[bstd::main]` makes it a
+/// A program's manifest: its parameters after `cx`, in order. `#[blaze_runtime::main]` makes it a
 /// `static`, so it is data in the binary.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Manifest {
@@ -388,7 +388,7 @@ impl fmt::Display for Refused {
         // The launcher's allocator, which the problems are in (D102: never one from nowhere).
         let alloc = *self.problems.allocator();
         let text = text_in(alloc, |out| {
-            out.str("bstd: `main` was not started: ").int(self.problems.len());
+            out.str("runtime: `main` was not started: ").int(self.problems.len());
             match self.problems.len() {
                 1 => out.str(" grant is missing or wrong"),
                 _ => out.str(" grants are missing or wrong"),
@@ -513,7 +513,7 @@ impl<'g> Granting<'g> {
             `out: Out` (standard output), `err: Out` (standard error), `args: Args`, `clock: Clock`, \
             `mem: Mem`, `heap: Heap` (the process's heap), `spec: Spec` or `input: In` (standard input), which fill themselves; or, granted by name, `data: Dir<ReadOnly>` \
             or `Dir<ReadWrite>` (a folder), `api: Net` (one endpoint), `env: Env` (named variables), \
-            or a whole capability (`Fs`, `Rng`, `Host`, `Http`, ...) (bstd::grant::Grant)"
+            or a whole capability (`Fs`, `Rng`, `Host`, `Http`, ...) (blaze_runtime::grant::Grant)"
 )]
 pub trait Grant: Sized {
     const KIND: Kind;
@@ -604,7 +604,7 @@ impl Grant for crate::mem::Heap {
         Ok(from.heap())
     }
 
-    /// The hosted run's heap, which its start (`guest::start`) was handed by bstd's entry.
+    /// The hosted run's heap, which its start (`guest::start`) was handed by runtime's entry.
     fn hosted(_io: &Io, _: &str) -> Option<crate::mem::Heap> {
         Some(crate::guest::heap())
     }
@@ -875,7 +875,7 @@ impl Grant for crate::procs::hermetic::Hermetic {
     }
 }
 
-// Requests, behind bstd's `net` feature.
+// Requests, behind runtime's `requests` feature.
 #[cfg(feature = "requests")]
 impl Grant for crate::requests::Http {
     const KIND: Kind = Kind::Whole("http");

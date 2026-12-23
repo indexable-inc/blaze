@@ -26,7 +26,7 @@ fn hello(cx: &Cx, out: crate::out::Out) -> Result<(), Error> {
     Ok(())
 }
 
-/// What `#[bstd::main]` makes of `hello` for a hosted start.
+/// What `#[blaze_runtime::main]` makes of `hello` for a hosted start.
 fn hosted_hello(cx: &Cx, io: Io) -> Status {
     let ran = hello(cx, match guest::grant::<crate::out::Out>(&io, "out") {
         Some(granted) => granted,
@@ -59,7 +59,7 @@ fn a_hosted_hello_writes_its_line_and_ends_ok() {
     assert_eq!(hosting.exited(), None, "main returned; nothing called exit");
 }
 
-/// What `#[bstd::main]` makes of `fn main(cx: &Cx, out: Out)` (the owner's hello, D104) for a
+/// What `#[blaze_runtime::main]` makes of `fn main(cx: &Cx, out: Out)` (the owner's hello, D104) for a
 /// hosted start.
 fn hosted_granted_hello(cx: &Cx, io: Io) -> Status {
     let out = match guest::grant::<crate::out::Out>(&io, "out") {
@@ -80,7 +80,7 @@ fn a_kind_that_fills_itself_is_answered_with_no_grant() {
     assert_eq!(io.script(|host| host.out.clone()), Some(b"Hello, world!\n".to_vec()));
 }
 
-/// What `#[bstd::main]` makes of `fn main(cx: &Cx, heap: Heap)` for a hosted start: a value
+/// What `#[blaze_runtime::main]` makes of `fn main(cx: &Cx, heap: Heap)` for a hosted start: a value
 /// boxed in the heap it was handed, read back and dropped (7 when all of it held).
 fn hosted_heap(_cx: &Cx, io: Io) -> Status {
     let heap = match guest::grant::<crate::mem::Heap>(&io, "heap") {

@@ -81,7 +81,7 @@ pub struct KeysError {
 
 impl fmt::Display for KeysError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::keys {:?} with key {}: {}", self.op, self.key, self.kind)
+        write!(f, "blaze_runtime::keys {:?} with key {}: {}", self.op, self.key, self.kind)
     }
 }
 

@@ -493,8 +493,8 @@ test "native MFunc FP bank materializes shared results and keeps vector slots di
     const ops = f.insts.items(.op);
     const mul = m.get(@intCast(std.mem.findScalar(ssa.Op, ops, .fmul).?));
     try t.expect(mul.op == .fp and mul.fp.bank == .d and !mul.fp.forward);
-    const load = m.get(@intCast(std.mem.findScalar(ssa.Op, ops, .syscall).?));
-    const store = m.get(@intCast(std.mem.findScalarLast(ssa.Op, ops, .syscall).?));
+    const load = m.get(@intCast(std.mem.findScalar(ssa.Op, ops, .vector).?));
+    const store = m.get(@intCast(std.mem.findScalarLast(ssa.Op, ops, .vector).?));
     try t.expect(load.op == .neon and store.op == .neon);
     try t.expect(load.vector.dst >= 16 and store.vector.lhs == load.vector.dst);
     try t.expectEqual(0, store.vector.rhs);

@@ -374,7 +374,7 @@ mod tests {
         let mut read_all = Vec::new_in(alloc);
         loop {
             let n = cx
-                .run_with("bstd.io.read_stdin", &mut handler, ReadStdinReq { max_bytes: 6 }, |res| {
+                .run_with("runtime.io.read_stdin", &mut handler, ReadStdinReq { max_bytes: 6 }, |res| {
                     let chunk = res.expect("stdin read ok");
                     read_all.extend_from_slice(chunk);
                     chunk.len()
@@ -389,14 +389,14 @@ mod tests {
 
         // 2. WriteStdoutReq and WriteStderrReq through Cx::run.
         let out_n = cx
-            .run("bstd.io.write_stdout", &mut handler, WriteStdoutReq { bytes: read_all.as_slice() })
+            .run("runtime.io.write_stdout", &mut handler, WriteStdoutReq { bytes: read_all.as_slice() })
             .expect("handler perform write_stdout")
             .expect("write_stdout ok");
         assert_eq!(out_n, b"hello blaze stdio".len());
         assert_eq!(handler.stdout(), b"hello blaze stdio");
 
         let err_n = cx
-            .run("bstd.io.write_stderr", &mut handler, WriteStderrReq { bytes: b"diag: ok\n" })
+            .run("runtime.io.write_stderr", &mut handler, WriteStderrReq { bytes: b"diag: ok\n" })
             .expect("handler perform write_stderr")
             .expect("write_stderr ok");
         assert_eq!(err_n, b"diag: ok\n".len());
@@ -404,13 +404,13 @@ mod tests {
 
         // 3. Bounded cap refusal and closed-stream refusal.
         let overflow = cx
-            .run("bstd.io.write_overflow", &mut handler, WriteStdoutReq { bytes: &[b'x'; 64] })
+            .run("runtime.io.write_overflow", &mut handler, WriteStdoutReq { bytes: &[b'x'; 64] })
             .expect("handler perform overflow");
         assert_eq!(overflow, Err(StdioError::BufferFull { max_bytes: 64 }));
 
         handler.close_stderr();
         let closed = cx
-            .run("bstd.io.write_closed", &mut handler, WriteStderrReq { bytes: b"late" })
+            .run("runtime.io.write_closed", &mut handler, WriteStderrReq { bytes: b"late" })
             .expect("handler perform closed");
         assert_eq!(closed, Err(StdioError::Closed));
 
@@ -427,7 +427,7 @@ mod tests {
         };
         let got = cx
             .drive_machine(
-                "bstd.io.stdio_machine",
+                "runtime.io.stdio_machine",
                 &mut machine_handler,
                 &mut (),
                 machine,

@@ -11,6 +11,54 @@ const Loc = common.Loc;
 const alignUp = common.alignUp;
 
 const live = @import("live_intervals.zig");
+
+/// A private home preserves all lanes across calls and freezes a load even if
+/// its source is overwritten. neonSlots promotes nonescaping homes on Arm.
+pub fn vectorHomes(a: Allocator, source: *const Function) !?Function {
+    var count: usize = 0;
+    for (source.insts.items(.ty)) |t| count += @intFromBool(t.isVector());
+    if (count == 0) return null;
+    if (source.insts.len + count >= NONE or source.call_args.items.len + 3 * count >= NONE) return error.UnsupportedOp;
+    @import("../ir/opt/validate.zig").validateFunc(a, source, null) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.UnsupportedOp,
+    };
+    var out = source.emptyBody();
+    errdefer out.deinit(a);
+    try out.blocks.appendSlice(a, source.blocks.items);
+    try out.block_preds.appendSlice(a, source.block_preds.items);
+    try out.phi_incomings.appendSlice(a, source.phi_incomings.items);
+    const map = try a.alloc(ValueId, source.insts.len);
+    defer a.free(map);
+    try out.insts.ensureTotalCapacity(a, source.insts.len + count);
+    try out.call_args.ensureTotalCapacity(a, source.call_args.items.len + 3 * count);
+    for (source.blocks.items, out.blocks.items) |block, *to| {
+        to.inst_start = @intCast(out.insts.len);
+        for (block.inst_start..block.inst_end) |id| {
+            var x = source.insts.get(id);
+            map[id] = @intCast(out.insts.len);
+            const start: u32 = @intCast(out.call_args.items.len);
+            if (x.ty.isVector()) {
+                switch (x.op) {
+                    .vector => out.call_args.appendAssumeCapacity(source.callArgsOf(id)[0]),
+                    .v128 => out.call_args.appendSliceAssumeCapacity(&.{ x.lhs, x.rhs }),
+                    else => return error.UnsupportedOp,
+                }
+                out.call_args.appendAssumeCapacity(@intCast(id));
+                out.insts.appendAssumeCapacity(.{ .op = .stack_alloc, .ty = .ptr, .lhs = 16, .rhs = 16 });
+                x = .{ .op = .vector, .ty = .void, .lhs = start, .rhs = @intCast(out.call_args.items.len - start), .aux = x.aux };
+            } else if (x.op.operands() == .arguments or x.op.operands() == .indirect) {
+                try out.call_args.appendSlice(a, source.callArgsOf(id));
+                x.lhs = start;
+            }
+            out.insts.appendAssumeCapacity(x);
+        }
+        to.inst_end = @intCast(out.insts.len);
+    }
+    @import("../ir/opt/remap.zig").values(&out, map);
+    return out;
+}
+
 /// Callee registers need only fit the full 32-bit save mask.
 /// Promote private 16-byte slots only when every address use is a vector
 /// operand. Cross-block slots keep a dedicated register across backedges.
@@ -23,7 +71,7 @@ pub fn neonSlots(scratch: std.mem.Allocator, func: *const Function, counts: []co
     for (func.blocks.items) |block| {
         var i = block.inst_start;
         while (i < block.inst_end) : (i += 1) {
-            if (ops[i] != .syscall) continue;
+            if (ops[i] != .vector and ops[i] != .syscall) continue;
             const op = ssa.Neon.decode(aux[i]) orelse return &.{};
             // It works on memory alone.
             if (ssa.VectorOp.decode(aux[i]) == .cas128) continue;
@@ -35,7 +83,10 @@ pub fn neonSlots(scratch: std.mem.Allocator, func: *const Function, counts: []co
             for (args, 0..) |v, j| {
                 if (ops[v] != .stack_alloc or func.insts.items(.lhs)[v] != 16) continue;
                 const output = op.vectorResult() and j + 1 == args.len;
-                if (!output and (if (j == 0) op == .splat else !op.binary())) continue;
+                if (!output and (if (j == 0)
+                    op == .splat or op == .vsplat32 or op == .vsplat64 or op == .viota64
+                else
+                    !op.binary() or op == .vstore128)) continue;
                 const slot = &slots[v];
                 if (slot.uses == 0) {
                     slot.first = i;
@@ -64,6 +115,54 @@ pub fn neonSlots(scratch: std.mem.Allocator, func: *const Function, counts: []co
         }
     }
     return regs;
+}
+
+const mir = @import("mfunc.zig");
+const fp_base = @import("regalloc_check.zig").FP;
+
+/// Reserve v0/v1 for arithmetic scratch and v16..v31 for promoted vectors.
+/// Walk backwards from each last use, committing a bank change only after
+/// every read has been seen in this region. Otherwise the GP or spill home
+/// remains valid. Calls, control flow and opaque expansions split regions.
+pub fn floatSlots(m: *mir.MFunc, f: *const Function, a: anytype, first: u32, end: u32) void {
+    const Pending = struct { id: ValueId = NONE, reads: u32 = 0 };
+    var active: [6]Pending = @splat(.{});
+    const types = f.insts.items(.ty);
+    const floats = m.rows.items(.fp);
+    var i = end;
+    while (i > first) {
+        i -= 1;
+        switch (m.op(i)) {
+            .fp => {},
+            .add, .sub, .and_, .orr, .eor => continue,
+            .expand, .folded, .cmp_branch, .cmp_select, .ldr_index, .str_index, .ubfx, .extr, .neon, .adds_adc, .subs_sbc => {
+                active = @splat(.{});
+                continue;
+            },
+        }
+        for ([_]mir.VReg{ m.rows.items(.lhs)[i], m.rows.items(.rhs)[i] }) |v| {
+            if (v == .zero) continue;
+            const id = v.id();
+            if (id < first or id >= i or m.op(id) != .fp or floats[id].forward or types[id] != types[i]) continue;
+            var free: ?*Pending = null;
+            for (&active) |*r| {
+                if (r.id == id) {
+                    r.reads += 1;
+                    break;
+                }
+                if (free == null and r.id == NONE) free = r;
+            } else if (a.iv_end[id] == i) {
+                if (free) |r| r.* = .{ .id = id, .reads = 1 };
+            }
+        }
+        // Retire after the reads so the destination is distinct from both sources.
+        for (&active, 0..) |*r, k| {
+            if (r.id != i) continue;
+            if (r.reads == a.use_count[i]) a.locs[i] = .{ .tag = .reg, .val = @intCast(fp_base + 2 + k) };
+            r.* = .{};
+            break;
+        }
+    }
 }
 
 /// Caller registers and argument registers fit the IPRA low-half mask.
@@ -587,4 +686,75 @@ test "regalloc spills a cold parameter before a longer live loop condition" {
     const cond = func.insts.items(.lhs)[func.blocks.items[loop].inst_end - 1];
     try std.testing.expect(scan.locs[cond].tag == .reg);
     try std.testing.expect(scan.frame_size > scan.spills_base);
+}
+
+test "regalloc FP bank keeps simultaneous values distinct and leaves excess homes intact" {
+    const t = std.testing;
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]ssa.IrType{ .f32, .f64 }) |ty| {
+        var b = try ssa.SsaBuilder.init(a, "pressure", &.{ ty, ty }, ty);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        var products: [8]ValueId = undefined;
+        for (&products) |*p| p.* = try b.fmul(x, y);
+        var last: ValueId = NONE;
+        for (products) |p| last = try b.fneg(p);
+        try b.ret(last);
+        const f = try b.finish();
+        var m = try mir.MFunc.init(a, f.blocks.items);
+        defer m.deinit(a);
+        @import("aarch64/selection.zig").prepare(&m, &f);
+        const alloc = try arm.allocate(a, &f, .native, null);
+        const before = try a.dupe(Loc, alloc.locs);
+        const blk = f.blocks.items[0];
+        floatSlots(&m, &f, alloc, blk.inst_start + 1, blk.inst_end);
+        var seen: u32 = 0;
+        for (f.insts.items(.op), alloc.locs, before) |op, loc, original| {
+            if (op != .fmul or loc.tag != .reg or loc.val < fp_base) {
+                try t.expectEqualDeep(original, loc);
+                continue;
+            }
+            const bit = @as(u32, 1) << @intCast(loc.val - fp_base);
+            try t.expect(seen & bit == 0);
+            seen |= bit;
+        }
+        try t.expectEqual(0xfc, seen);
+    }
+}
+
+test "regalloc FP bank requires every read before a call or other barrier" {
+    const t = std.testing;
+    const arm = @import("aarch64/regalloc.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "escape", &.{ .f64, .f64 }, .f64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const across = try b.fmul(x, y);
+    _ = try b.call(0, .void, &.{});
+    const private = try b.fadd(across, y);
+    const shared = try b.fsub(private, private);
+    _ = try b.reinterpret(shared, .u64);
+    try b.ret(try b.fdiv(shared, x));
+    const f = try b.finish();
+    var m = try mir.MFunc.init(a, f.blocks.items);
+    defer m.deinit(a);
+    @import("aarch64/selection.zig").prepare(&m, &f);
+    const alloc = try arm.allocate(a, &f, .native, null);
+    const before = try a.dupe(Loc, alloc.locs);
+    const blk = f.blocks.items[0];
+    floatSlots(&m, &f, alloc, blk.inst_start + 1, blk.inst_end);
+    for (f.insts.items(.op), alloc.locs, before) |op, loc, original| {
+        if (op == .fadd) {
+            try t.expect(loc.tag == .reg and loc.val >= fp_base + 2 and loc.val <= fp_base + 7);
+        } else try t.expectEqualDeep(original, loc);
+    }
 }

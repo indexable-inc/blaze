@@ -131,6 +131,7 @@ pub fn simplifyCfgWithScratch(a: A, f: *Function, scratch: A) !bool {
 }
 
 pub fn simplifyTracked(a: A, f: *Function, scratch: A, trace: ?*Trace) !bool {
+    if (trace) |t| try t.record(f, "untracked");
     const n = f.blocks.items.len;
     if (n == 0 or !walk(f, null, null)) return false;
     const terms = try scratch.alloc(Inst, n);
@@ -189,7 +190,7 @@ pub fn simplifyTracked(a: A, f: *Function, scratch: A, trace: ?*Trace) !bool {
                 block.* = ids[block.*];
             };
             switch (inst.op) {
-                .call, .call_indirect, .syscall => {
+                .call, .call_indirect, .syscall, .vector => {
                     const args = f.call_args.items[inst.lhs..][0..inst.rhs];
                     inst.lhs = @intCast(out.call_args.items.len);
                     try out.call_args.appendSlice(a, args);
@@ -216,6 +217,7 @@ pub fn joinAdjacent(a: A, f: *Function) !void {
 }
 
 pub fn joinTracked(a: A, f: *Function, trace: ?*Trace) !void {
+    if (trace) |t| try t.record(f, "untracked");
     const blocks = f.blocks.items;
     const ids = try a.alloc(u32, blocks.len);
     defer a.free(ids);

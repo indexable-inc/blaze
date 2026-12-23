@@ -84,7 +84,7 @@ impl Claim {
     /// A reserved task no worker was handed back to its spawner, which takes it to drop it
     /// unrun. Panics if it was not reserved and unclaimed: nothing else could have taken it.
     pub(crate) fn withdraw(&self) {
-        assert!(self.take(RESERVED), "bstd::task: a task whose reservation was refused had been started");
+        assert!(self.take(RESERVED), "runtime::task: a task whose reservation was refused had been started");
     }
 
     /// The claimer's run ended: `Release`, after its result's writes.

@@ -4,16 +4,18 @@ const Dev = r.Dev;
 const S = []const u8;
 
 pub const usage =
-    \\dev pkgbench [--strict] PKG [BLOOD BLAZE [NAME]]   inventory Blood's pkg/ or compare isolated kernels on Apple Silicon
+    \\dev pkgbench [--strict|--inspect] PKG [BLOOD BLAZE [NAME]]   inventory Blood's pkg/ or compare isolated kernels on Apple Silicon
     \\  --strict requires fewer median cycles on every selected fixture and full coverage when NAME is absent.
+    \\  --inspect requires NAME. Keep both binaries and staged sources, print paths and Blaze/Blood ratios.
     \\  Inventory verifies source extraction only. See compiler/tools/dev/bench/README.md for reproduction.
-    \\  Local pkg directory and trusted compiler paths. No downloads. BSTD_CRATES overrides this checkout's packages/.
+    \\  Local pkg directory and trusted compiler paths. No downloads. BLAZE_PACKAGES overrides this checkout's packages/.
     \\  Blood --release --opt 3 --lto full, Blaze --opt speed. One build per side.
     \\  Wall microseconds include compiler launch and linking, exclude fixture setup. Caches uncontrolled.
     \\  exe_bytes is the full executable size on disk. Build time and size do not affect --strict.
     \\  Six timed processes per side after warmup, mirrored order. Medians include sandbox launch. Check every answer.
     \\  ANSI, bitmap, hex RGBA, Huffman reversal, XXH32, Vec3 cross, varint length, GCRA, ASCII word,
     \\  Snappy checksum mask, UTC conversion, private-use glyphs, Arrow validity, alignment and CRC-32.
+    \\  Also CBOR binary16, Git ref names, QUIC widths, shader line counts and bare TOML keys.
     \\
 ;
 
@@ -33,6 +35,11 @@ const Package = enum {
     regex,
     snappy,
     vt,
+    cbor,
+    git,
+    quic,
+    shader,
+    toml,
 
     fn answer(pkg: Package) S {
         return switch (pkg) {
@@ -51,13 +58,20 @@ const Package = enum {
             .regex => "2874146816",
             .snappy => "144114824580694016",
             .vt => "4410305310912",
+            .cbor => "34894928605609984",
+            .git => "10750000",
+            .quic => "3510000000",
+            .shader => "19000000",
+            .toml => "42500000",
         };
     }
 };
 
 pub fn run(d: *Dev, argv: []const S) !r.Exit {
     const strict = argv.len != 0 and r.eql(argv[0], "--strict");
-    const args = argv[@intFromBool(strict)..];
+    const inspect = argv.len != 0 and r.eql(argv[0], "--inspect");
+    const args = argv[@intFromBool(strict or inspect)..];
+    if (inspect and args.len != 4) return error.Usage;
     if (strict and args.len == 1) return error.Usage;
     if (args.len != 1 and args.len != 3 and args.len != 4) return error.Usage;
     const pkg = try d.real(args[0]);
@@ -68,7 +82,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     while (try it.next(d.io)) |entry| if (entry.kind == .directory) {
         try names.append(d.a, try d.a.dupe(u8, entry.name));
     };
-    const crates = if (d.env.get("BSTD_CRATES")) |path| try d.real(path) else try d.path(&.{ d.root, "packages" });
+    const crates = if (d.env.get("BLAZE_PACKAGES")) |path| try d.real(path) else try d.path(&.{ d.root, "packages" });
     var ready: usize = 0;
     for (r.sorted(names.items)) |name| {
         const candidate = std.meta.stringToEnum(Package, name);
@@ -95,7 +109,7 @@ pub fn run(d: *Dev, argv: []const S) !r.Exit {
     var results: Results = .{};
     for (std.enums.values(Package)) |c| {
         if (selected) |name| if (!r.eql(name, @tagName(c))) continue;
-        const won = compare(d, c, pkg, crates, blood, blaze) catch |err| switch (err) {
+        const won = compare(d, c, pkg, crates, blood, blaze, inspect) catch |err| switch (err) {
             error.StepFailed, error.WrongAnswer, error.MissingSection, error.MissingTimeModule, error.InvalidCounter, error.MissingCounter, error.FileNotFound => {
                 try d.note("{s} failed: {t}\n", .{ @tagName(c), err });
                 results.failed += 1;
@@ -145,13 +159,16 @@ fn checkSources(d: *Dev, c: Package, crates: S) !void {
     _ = try prepareBlaze(d, c, work, fixture, crates);
 }
 
-fn compare(d: *Dev, c: Package, pkg: S, crates: S, blood: S, blaze: S) !bool {
+fn compare(d: *Dev, c: Package, pkg: S, crates: S, blood: S, blaze: S, inspect: bool) !bool {
     const work = try d.scratch();
-    defer d.discard(work);
+    defer if (!inspect) d.discard(work);
+    if (inspect) try d.note("Retained {s} sources and binaries in {s}\n", .{ @tagName(c), work });
     const fixture = try fixturePath(d, c);
     const a = try buildBlood(d, c, work, fixture, pkg, blood);
     const b = try buildBlaze(d, c, work, fixture, crates, blaze);
-    return measure(d, c, work, .{ a, b });
+    const won = try measure(d, c, work, .{ a, b });
+    if (inspect) try d.note("otool -tvV '{s}' '{s}'\n", .{ a.exe, b.exe });
+    return won;
 }
 
 const Program = struct { exe: S, build_us: i64, bytes: u64 };
@@ -164,11 +181,34 @@ fn compile(d: *Dev, exe: S, step: r.Step) !Program {
     return .{ .exe = exe, .build_us = elapsed.toMicroseconds(), .bytes = stat.size };
 }
 
+// Keep the source namespace and the original body without pulling in the package's
+// filesystem, GPU or native transport dependencies.
+fn bloodKernel(d: *Dev, pkg: S, deps: S, c: Package, namespace: S, file: S, start: S) !void {
+    const dir = try d.makeDir(try d.path(&.{ deps, @tagName(c) }));
+    const library = try d.read(try d.path(&.{ pkg, file }));
+    const body = try section(library, start, "\n}\n", .through);
+    const defs: S = if (c == .quic) blk: {
+        const types = try d.read(try d.path(&.{ pkg, "quic/types.blood" }));
+        break :blk try std.mem.concat(d.a, u8, &.{
+            try section(types, "pub const MAX_VARINT:", "\n", .through),
+            try section(types, "@derive(Eq, Show)\npub enum Error", "\n}\n", .through),
+        });
+    } else "";
+    try d.write(try d.path(&.{ dir, "package.blood" }), try d.fmt("Package {{ name: \"{s}\", src: \".\" }}\n", .{@tagName(c)}));
+    try d.write(try d.path(&.{ dir, "kernel.blood" }), try d.fmt("namespace {s}\n{s}{s}", .{ namespace, defs, body }));
+}
+
 fn buildBlood(d: *Dev, c: Package, work: S, fixture: S, pkg: S, blood: S) !Program {
     const exe = try d.path(&.{ work, "blood-run" });
     const app = try d.makeDir(try d.path(&.{ work, "app", "src" }));
     const deps = try d.makeDir(try d.path(&.{ work, "pkg" }));
-    if (c == .arrow) {
+    if (c == .git) {
+        try bloodKernel(d, pkg, deps, c, "git.refs", "git/refs.blood", "pub fn is_safe_ref_name(");
+    } else if (c == .shader) {
+        try bloodKernel(d, pkg, deps, c, "shader", "shader/shader.blood", "pub fn line_count(");
+    } else if (c == .quic) {
+        try bloodKernel(d, pkg, deps, c, "quic", "quic/varint.blood", "@inline pub fn varint_len(");
+    } else if (c == .arrow) {
         const arrow = try d.makeDir(try d.path(&.{ deps, "arrow" }));
         const bits = try d.read(try d.path(&.{ pkg, "arrow", "bitmap.blood" }));
         const get = try section(bits, "@inline(always)\npub fn get_bit(", "\n}\n", .through);
@@ -268,6 +308,23 @@ fn rustSource(d: *Dev, c: Package, work: S, crates: S, source: S) !S {
                 source,
             });
         },
+        .cbor => return withFunction(d, crates, "cbor/src/write.bl", "pub(crate) fn from_half(", source),
+        .toml => return withFunction(d, crates, "toml/src/write.bl", "fn bare_key(", source),
+        .shader => return withFunction(d, crates, "fmt/src/utils.bl", "pub(crate) fn count_newlines(", source),
+        .git => {
+            const git = try d.read(try d.path(&.{ crates, "git/src/lib.bl" }));
+            const refs = try d.read(try d.path(&.{ crates, "git/src/refs.bl" }));
+            return std.mem.concat(d.a, u8, &.{
+                try section(git, "pub(crate) const MAX_PATH_BYTES:", "\n\n", .through),
+                try section(git, "pub(crate) fn valid_git_component(", "/// Resolve relative components", .before),
+                try section(refs, "pub fn ref_name_safe(", "\n}\n", .through),
+                source,
+            });
+        },
+        .quic => {
+            const vi = try d.read(try d.path(&.{ crates, "quic/src/varint.bl" }));
+            return std.mem.concat(d.a, u8, &.{ try section(vi, "use core::fmt;", "    /// Encode into", .before), "}\n", source });
+        },
         .arrow => return withFunction(d, crates, "arrow-ipc/src/read.bl", "fn bitmap(", source),
         .binfmt => {
             const mem = try d.read(try d.path(&.{ crates, "mem/src/align.bl" }));
@@ -329,7 +386,15 @@ fn measure(d: *Dev, c: Package, work: S, programs: [2]Program) !bool {
         for (side[0], 0..) |sample, i| try d.say("{s}{d}", .{ if (i == 0) "" else ",", sample });
         try d.say("\n", .{});
     }
-    return twiceMedian(stats[1][0]) < twiceMedian(stats[0][0]);
+    const cycles = [2]u65{ twiceMedian(stats[0][0]), twiceMedian(stats[1][0]) };
+    try d.note("{s} Blaze/Blood cycles {d:.2}x, instructions {d:.2}x\n", .{
+        @tagName(c), ratio(cycles[1], cycles[0]), ratio(twiceMedian(stats[1][1]), twiceMedian(stats[0][1])),
+    });
+    return cycles[1] < cycles[0];
+}
+
+fn ratio(blaze: u65, blood: u65) f64 {
+    return @as(f64, @floatFromInt(blaze)) / @as(f64, @floatFromInt(blood));
 }
 
 // A half cycle matters to strict comparisons. Widen before summing the middle pair.
@@ -430,4 +495,21 @@ test "pkgbench alignment, Arrow validity and CRC-32 reference answers" {
     }
     try checkAnswer(.arrow, weighted * 25000);
     try checkAnswer(.xz, (0xe8b7be43 + 0x352441c2 + 0xcbf43926) * 500000);
+}
+
+test "pkgbench binary16 and weighted format answers" {
+    // Binary16 fits exactly in the high half of binary64. The two libraries
+    // differ on NaN payloads, outside this fixture.
+    var high: u64 = 0;
+    for (0..65536) |bits| {
+        const half: f16 = @bitCast(@as(u16, @intCast(bits)));
+        if (std.math.isNan(half)) continue;
+        const wide: f64 = half;
+        high += @as(u64, @bitCast(wide)) >> 32;
+    }
+    try checkAnswer(.cbor, high * 256);
+    try checkAnswer(.git, 0b00101011 * 250000);
+    try checkAnswer(.toml, 0b01010101 * 500000);
+    try checkAnswer(.shader, (0 + 2 * 1 + 4 * 3 + 8 * 3) * 500000);
+    try checkAnswer(.quic, (3 * 1 + 12 * 2 + 48 * 4 + 192 * 8) * 2000000);
 }

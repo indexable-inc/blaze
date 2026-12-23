@@ -141,6 +141,20 @@ of unknown steps and propagate marks forward over equality rows and
 after operand uses. Report unmarked values and the number of unknown
 steps per pass. These are coverage measures. They do not check proofs.
 
+For a repeatable ladder sample, run this in `compiler/` after `zig build`.
+Compare complete functions divided by total functions for each goal.
+
+```sh
+out=$(mktemp -d .zig-cache/explain.XXXXXX)
+for goal in build size speed; do
+    for src in src/ladder/steady.rs src/ladder/packages/floats_generic.rs; do
+        file="$out/${src##*/}-$goal"
+        zig-out/bin/blaze build "$src" --opt "$goal" --explain "$file.jsonl" -o "$file" || exit 1
+    done
+done
+tools/bin/dev explanation "$out"/*.jsonl
+```
+
 ## Unwind edges
 
 `leaves` lists [callee ID,before] with independent local indices for

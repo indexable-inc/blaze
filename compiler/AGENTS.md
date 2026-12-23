@@ -2,11 +2,27 @@
 
 Build with `zig build` here (Zig 0.17.1) to get `zig-out/bin/blaze`. To find where to fix something, [look up the symptom](README.md#where-to-change-things). A test for an incremental bug includes the edit and checks what is rebuilt. Before submitting run `zig build quick`.
 
+## TigerStyle
+
+Write Zig as [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) says: safety, then speed, then comfort. If the code beside yours does not, do not copy it: write yours right, and fix what you touch. What it means here:
+
+- **Assert what must hold**: arguments, results, and what a phase hands to the next, two per function on average. Check a property in two places, such as before a write to the store and after the read. Assert sizes and relations of constants at compile time. Write `assert(a); assert(b);`, not `assert(a and b)`.
+- **An assertion is for a fault of ours**, and it stops the program, in a release too: no verdict is better than a wrong one. Wrong input from outside is an ordinary error with a message. If a type can say it, use the type.
+- **Everything has a limit**: each loop, queue, depth and size. Reaching it is an error that names the limit. `while (true)` says beside it why it ends.
+- **No recursion on input.** A deep program must not overflow the stack: use a list of work, or a depth that is counted and refused.
+- **Handle each error.** No `catch {}`, no `catch unreachable` without the reason as an assertion, no `anyerror` where the set is known.
+- **Decide above, work below.** The caller holds the branches and the state. The helper is pure and takes many items at once. If a function does not fit in 70 lines, look for the second idea in it.
+- **Sizes are explicit.** `u32` for what is stored or counted, `usize` only to index. A name ends in its unit: `size_bytes`, `wait_ms_max`. Index, count and size are three things.
+- **Do not react, take turns.** Collect events, then handle a batch. Input and output, time and randomness come in as values, so that a run can be [simulated](#determinism).
+- **Memory belongs to a phase.** We cannot fix it all at the start, as the input decides. Each phase has one arena with a bound, and nothing is freed in the middle.
+- **Say why.** State conditions positively, `index < count`, and handle the other side as well.
+
 ## Determinism
 
 - The same inputs and seed give the same behavior and verdict, whatever the clock, load, worker count or completion order. Inject clocks and randomness.
 - Bound work by input size or explicit fuel per logical step, and test exhaustion. Elapsed time, a sleep or a race winner never decides what is correct.
 - Report cancelled work as incomplete, never as a rejection, and never cache it.
+- A cached answer equals a fresh one, after any edits, in any order of threads, and after a crash at any point. Whoever changes what is stored or reused adds that case to the simulation. A failure is a seed, and the seed becomes a test.
 
 ## Evidence
 

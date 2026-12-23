@@ -156,7 +156,7 @@ pub struct TermError {
 
 impl fmt::Display for TermError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bstd::term {:?} of the terminal: {}", self.op, self.kind)
+        write!(f, "blaze_runtime::term {:?} of the terminal: {}", self.op, self.kind)
     }
 }
 
@@ -215,7 +215,7 @@ impl Term {
 
     /// The next key pressed: waits for it until `cx`'s deadline.
     pub fn key(&self, cx: &Cx) -> Result<KeyEvent, TermError> {
-        hosted::wait(&self.io, cx, "bstd::term key", |host| host.term.keys.pop_front().map(Ok))
+        hosted::wait(&self.io, cx, "blaze_runtime::term key", |host| host.term.keys.pop_front().map(Ok))
             .map_err(|kind| TermError { op: TermOp::Key, kind })
     }
 }
@@ -257,7 +257,7 @@ impl RawMode {
     pub fn end(mut self, cx: &Cx) -> Result<(), TermError> {
         self.unfinished.finished();
         self.held.on = false;
-        cx.event("bstd::term: raw mode ended");
+        cx.event("runtime::term: raw mode ended");
         match self.held.io.script(|host| host.term.raw = false) {
             Some(()) => Ok(()),
             None => Err(TermError { op: TermOp::EndRaw, kind: Refused::NoProvider }),

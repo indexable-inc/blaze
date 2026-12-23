@@ -43,7 +43,7 @@ pub fn compileFunction(
     allocator: Allocator,
     scratch: Allocator,
     patch_allocator: Allocator,
-    original: *const Function,
+    source: *const Function,
     syscall_target: CodegenMode,
     cpu: types.CpuFeatures,
     callee_clobbers: ?[]const u32,
@@ -56,7 +56,7 @@ pub fn compileFunction(
     unwind: *types.Unwind,
     trace: ?*@import("../../ir/explain.zig").Trace,
 ) CodegenError!u32 {
-    if (original.machine) |m| {
+    if (source.machine) |m| {
         if (syscall_target.isSfi() or m.code.len % 4 != 0) return error.UnsupportedOp;
         for (try code.addManyAsSlice(allocator, m.code.len / 4), 0..) |*w, i| w.* = std.mem.readInt(u32, m.code[i * 4 ..][0..4], .little);
         for (m.refs) |r| switch (r.kind) {
@@ -68,6 +68,9 @@ pub fn compileFunction(
         };
         return m.frame;
     }
+    var homes = try @import("../regalloc.zig").vectorHomes(scratch, source);
+    defer if (homes) |*h| h.deinit(scratch);
+    const original = if (homes) |*h| h else source;
     // Scalar locations cannot preserve vector lanes across spills or calls.
     if (original.ret_type.isVector()) return error.UnsupportedOp;
     for (original.param_types[0..original.param_count]) |ty| if (ty.isVector()) return error.UnsupportedOp;
@@ -92,7 +95,7 @@ pub fn compileFunction(
     defer if (lowered) |*f| f.deinit(scratch);
     const scalars: []emit.Scalar = if (mode == .native) try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc) else &.{};
     const func = if (lowered) |*f| f else original;
-    if (trace) |t| if (lowered != null) try t.lower(func);
+    if (trace) |t| if (homes != null or lowered != null) try t.lower(func);
     const landings = &unwind.landings;
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
@@ -409,6 +412,8 @@ pub fn compileFunction(
                 },
 
                 .call, .call_indirect => try calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, frame_size, scratch, &fuel_trap_patches, patch_allocator, call_patches),
+                .vector => return if (mode.isSfi()) error.UnconfinedMemForbiddenInSfi else error.UnsupportedOp,
+                .v128 => return error.UnsupportedOp,
                 .syscall => try calls.syscall(i, syscall_target),
                 .memchr => try calls.memchr(i, page_safe),
                 // The unwinder put it in x0, which nothing before this has written.

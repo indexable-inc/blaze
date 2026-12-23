@@ -5,7 +5,7 @@ A package may have its own `AGENTS.md`. Read it as well.
 ## Shape
 
 - **Write functions, not programs.** Capabilities and typed values in, a value out: no flag parser, no printed result, no `main` except for what a system starts. [Why and how](/compiler/design/call-any-function.md).
-- Use our packages, never std or the global allocator. Pass the allocator, files, clock and network. Files are a relative `Path` under a supplied `Dir`. There is no current directory. [bstd](bstd/AGENTS.md) shows the forms.
+- Use our packages, never std or the global allocator. Pass the allocator, files, clock and network. Files are a relative `Path` under a supplied `Dir`. There is no current directory. [runtime](/packages/runtime/AGENTS.md) shows the forms.
 - Keep a pure state machine behind thin input and output. Where data can be lost, simulate crashes and every order of events.
 - A session answers with data. [Text is made by a view, one for each reader](session/session-layers.md).
 - Give each concept one home and one unique name that a model would guess. Check [homes](/compiler/tools/dev/homes.txt) first.
@@ -27,6 +27,8 @@ In this order: write it safe and teach the compiler the fact it lacks. Else stat
 Compare the shortest idiomatic program with the best known version on the same input. Read the emitted code. [Design hot code](/compiler/AGENTS.md#design-hot-code).
 
 ## Small packages
+
+What is decided but not done yet: [where the packages are going](/packages/where-we-are-going.md). Read it before you start something big, and keep it true.
 
 A package is one idea that others can use. Unused code costs a program nothing, and packages find each other by name, so there is no price for a small one.
 

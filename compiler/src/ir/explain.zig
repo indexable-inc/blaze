@@ -62,9 +62,9 @@ pub const Scalar = struct {
     order: std.ArrayList(u32) = .empty,
     events: std.ArrayList(Event) = .empty,
     canonical: []const u32 = &.{},
-    const Event = struct { i: u32, from: ssa.Inst, proof: Rule, alias: ?u32 };
+    const Event = struct { i: u32, from: ssa.Inst, proof: ?Rule, alias: ?u32 };
 
-    pub fn rule(log: *Scalar, i: u32, from: ssa.Inst, proof: Rule, alias: ?u32) !void {
+    pub fn rule(log: *Scalar, i: u32, from: ssa.Inst, proof: ?Rule, alias: ?u32) !void {
         try log.events.append(log.a, .{ .i = i, .from = from, .proof = proof, .alias = alias });
     }
 
@@ -116,7 +116,7 @@ pub const Scalar = struct {
                     const right = if (ev.alias) |v| y.id(v) else if (j + 1 < k) y.id(base + j + 1) else y.id(i);
                     try comma(w, first);
                     try w.print("[{d},{d},", .{ left, right });
-                    try ev.proof.emit(w, y);
+                    if (ev.proof) |proof| try proof.emit(w, y) else try json(w, .{ "unknown", "scalar" });
                     try w.writeByte(']');
                     if (ev.alias != null) {
                         try comma(w, first);
@@ -131,7 +131,7 @@ pub const Scalar = struct {
             if (log.canonical[i] != i and !alias) {
                 const v = log.canonical[i];
                 try comma(w, first);
-                if (from.op == .phi) try json(w, .{ y.id(i), y.id(v), .{"phi"} }) else if (from.op == .copy or to.op == y.f.insts.items(.op)[v]) try json(w, .{ y.id(i), y.id(v), .{"same"} }) else try json(w, .{ y.id(i), y.id(v), .{ "unknown", "scalar" } });
+                if (from.op == .phi) try json(w, .{ y.id(i), y.id(v), .{"phi"} }) else if (from.op == .copy or std.meta.eql(to, y.f.insts.get(v))) try json(w, .{ y.id(i), y.id(v), .{"same"} }) else try json(w, .{ y.id(i), y.id(v), .{ "unknown", "scalar" } });
             }
         }
     }
@@ -180,6 +180,9 @@ pub const Trace = struct {
         return if (t.enabled) t else null;
     }
 
+    // The last snapshot is the next pass's input. Compare even when
+    // a pass reports no change. Without a proof or map, transition
+    // emits unknowns for the entire uncovered change.
     pub fn record(t: *Trace, f: *const F, pass: S) A.Error!void {
         if (t.states.getLastOrNull()) |s| if (identical(&s.f, f)) return;
         try t.append(f, pass);
