@@ -155,11 +155,13 @@ comptime {
     _ = @import("project/grants.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/image_room.zig");
+    _ = @import("project/import_fixes.zig");
     _ = @import("project/inputs.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/passed.zig");
     _ = @import("project/program_image.zig");
+    _ = @import("project/recheck.zig");
     _ = @import("project/replay.zig");
     _ = @import("project/report.zig");
     _ = @import("project/rows.zig");
@@ -167,6 +169,7 @@ comptime {
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
     _ = @import("project/verdicts.zig");
+    _ = @import("project/wrappers.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
@@ -175,6 +178,7 @@ comptime {
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/passes/mod.zig");
     _ = @import("rust/body/passes/product.zig");
+    _ = @import("rust/body/stored.zig");
     _ = @import("rust/check.zig");
     _ = @import("rust/code/arrays.zig");
     _ = @import("rust/code/atomic_test.zig");

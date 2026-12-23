@@ -92,11 +92,120 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
     return writeRows(a, w, dir, name, r, null);
 }
 
+const Database = @import("../rust/session.zig").Database;
+
+// Compare at the same source token after moving it past insertions and replacements.
+// A fault inside replaced text can survive anywhere inside its replacement.
+fn survives(old: Line, new: Line, edits: []const check.Edit) bool {
+    if (!std.mem.eql(u8, old.file, new.file) or
+        !std.meta.eql(old.fault.cause, new.fault.cause) or
+        !std.mem.eql(u8, old.fault.reason, new.fault.reason)) return false;
+    const spot = old.spot orelse return new.spot == null;
+    const now = new.spot orelse return false;
+    var offset: usize = spot.offset;
+    var width_: usize = 0;
+    for (edits) |e| {
+        if (!std.mem.eql(u8, spot.file, e.file) or e.start > spot.offset) continue;
+        if (e.end <= spot.offset) {
+            offset = offset - (e.end - e.start) + e.text.len;
+        } else {
+            offset -= spot.offset - e.start;
+            width_ = e.text.len;
+        }
+    }
+    return now.offset >= offset and now.offset - offset <= width_;
+}
+
+fn attempt(a: A, dir: S, before: []const Line, target: *const Line, fix: *check.Fix, db: ?*const Database) !void {
+    const crate = (target.fault.at orelse return).crate;
+    var arena = std.heap.ArenaAllocator.init(@import("../fast/general.zig").general);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    fix.scope = crate.options.name;
+    const result = @import("recheck.zig").run(scratch, target.fault.*, fix.edits, db) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        fix.outcome = .incomplete;
+        fix.first = @errorName(err);
+        return;
+    };
+    fix.scope = try std.fmt.allocPrint(a, "{s}, {d}/{d} bodies checked", .{ crate.options.name, result.checked, result.bodies });
+    const after = try collect(scratch, dir, result);
+    const matched = try scratch.alloc(bool, after.wrong.len);
+    @memset(matched, false);
+    var gone = Io.Writer.Allocating.init(a);
+    var remains = false;
+    for (before) |*old| {
+        if ((old.fault.at orelse continue).crate != crate) continue;
+        for (after.wrong, matched) |new, *taken| {
+            if (taken.* or !survives(old.*, new, fix.edits)) continue;
+            taken.* = true;
+            if (old == target) remains = true;
+            break;
+        } else {
+            if (gone.written().len != 0) try gone.writer.writeAll(", ");
+            try gone.writer.print("{s}:{d} ", .{ old.file, if (old.spot) |s| s.line() else 1 });
+            if (diagnosticCode(old.fault.*)) |code| try gone.writer.print("E{d:0>4}", .{code}) else try gone.writer.writeAll(old.fault.reason);
+        }
+    }
+    fix.removed = gone.written();
+    for (after.wrong, matched) |new, taken| {
+        if (taken) continue;
+        var first = Io.Writer.Allocating.init(a);
+        try first.writer.print("{s}:{d} ", .{ new.file, if (new.spot) |s| s.line() else 1 });
+        try sentence(&first.writer, new.fault.*);
+        fix.first = first.written();
+        break;
+    }
+    fix.outcome = if (remains) .unchanged else if (after.open.len != 0 or result.status() == 2)
+        .incomplete
+    else if (fix.first.len != 0) .then else .checks;
+}
+
 pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*Rows) !void {
+    return diagnose(a, w, dir, name, r, rows, null);
+}
+
+pub fn diagnose(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*Rows, db: ?*const Database) !void {
+    var local: Rows = .{ .a = a, .count_only = true };
+    const budget = rows orelse &local;
     const lines = try collect(a, dir, r);
     const wrong = lines.wrong;
     const open = lines.open;
     const cut = lines.cut;
+    var label: usize = 0;
+    var previous: ?Line = null;
+    for (wrong) |*line| {
+        const spot = line.spot orelse continue;
+        if (spot.expanded) continue;
+        if (previous) |p| {
+            if (!std.mem.eql(u8, p.file, line.file) or p.spot.?.line() != spot.line()) label = 0;
+        }
+        previous = line.*;
+        const f = line.fault.*;
+        const written = if (f.wrapper != .none) try spot.text.read(a, files.again) else null;
+        const proposals = if (f.fixes.len != 0) f.fixes else if (f.wrapper != .none)
+            try @import("wrappers.zig").propose(a, f, written.?)
+        else
+            try @import("import_fixes.zig").propose(a, f);
+        if (proposals.len == 0) continue;
+        const source = written orelse try spot.text.read(a, files.again);
+        const fixes = try a.dupe(check.Fix, proposals);
+        for (fixes) |*fix| {
+            fix.label = try letter(a, label);
+            label += 1;
+            const edits = try a.dupe(check.Edit, fix.edits);
+            for (edits) |*edit| {
+                if (std.mem.eql(u8, edit.file, spot.file)) edit.original = source;
+            }
+            fix.edits = edits;
+            if (try budget.reserveTrial(spot.file)) try attempt(a, dir, wrong, line, fix, db);
+            for (edits) |*edit| edit.file = try paths.shown(a, dir, edit.file);
+        }
+        const annotated = try a.create(check.Fault);
+        annotated.* = f;
+        annotated.fixes = fixes;
+        line.fault = annotated;
+    }
     if (rows) |result| {
         for ([_][]Line{ wrong, open }) |group| for (group) |line| {
             const f = line.fault.*;
@@ -113,6 +222,7 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
                 .line = if (line.spot) |spot| spot.line() else 1,
                 .code = code,
                 .message = message.written(),
+                .fixes = f.fixes,
             });
         };
     }
@@ -124,6 +234,7 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
         try requiredAt(a, w, dir, line.fault.*);
         try w.writeByte('\n');
         try show(a, w, line, line.fault.*);
+        if (line.fault.fixes.len != 0) try remedies(w, line.file, if (line.spot) |s| s.line() else 1, line.fault.fixes);
     }
     for (open) |line| {
         try w.writeAll("not checked: ");
@@ -140,6 +251,42 @@ pub fn writeRows(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report, rows: ?*
         if (cut != 0) try w.print(" ({d} definitions use something that was refused)", .{cut});
         try w.writeByte('\n');
     }
+}
+
+fn letter(a: A, index: usize) !S {
+    if (index < 26) return a.dupe(u8, &.{@as(u8, @intCast('a' + index))});
+    return std.fmt.allocPrint(a, "a{d}", .{index + 1});
+}
+
+fn remedies(w: *Io.Writer, file: S, number: usize, fixes: []const check.Fix) !void {
+    var skipped: usize = 0;
+    var accept: ?S = null;
+    for (fixes) |fix| {
+        const automatic = fix.kind == .sure and fix.outcome == .checks;
+        if (automatic) {
+            try w.writeAll("  sure  ");
+        } else {
+            try w.print("  {s}  ", .{fix.label});
+            if (accept == null and (fix.outcome == .checks or fix.outcome == .then)) accept = fix.label;
+        }
+        try w.print("{s}  ", .{fix.name});
+        switch (fix.outcome) {
+            .untried => {
+                skipped += 1;
+                try w.writeAll("not tried");
+            },
+            .unchanged => try w.writeAll("error remains"),
+            .incomplete => try w.writeAll("check incomplete"),
+            .then => try w.writeAll("then"),
+            .checks => try w.writeAll("checks"),
+        }
+        if (fix.first.len != 0) try w.print(" {s}", .{fix.first});
+        if (fix.scope.len != 0) try w.print(" ({s})", .{fix.scope});
+        if (fix.removed.len != 0) try w.print(" removes {s}", .{fix.removed});
+        try w.writeByte('\n');
+    }
+    if (skipped != 0) try w.print("  {d} not tried\n", .{skipped});
+    if (accept) |key| try w.print("accept: project.fix(\"{s}:{d}\", \"{s}\")\n", .{ file, number, key });
 }
 
 /// The same faults, `file:line: cause` each, for programs.
