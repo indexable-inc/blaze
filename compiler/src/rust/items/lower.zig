@@ -247,7 +247,13 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_ref => |x| return reference(q, d, c, x.ty, x.lifetime, if (x.mutability == .mut) .mut else .not),
         .ty_ptr => |x| return q.types.make(.{ .ptr = .{ .ty = try lower(q, d, c, x.ty), .mutability = if (x.mutability == .mut) .mut else .not } }),
         .ty_slice => |x| return q.types.make(.{ .slice = .{ .elem = try lower(q, d, c, x.elem) } }),
-        .ty_array => |x| return q.types.make(.{ .array = .{ .elem = try lower(q, d, c, x.elem), .len = try constant(q, d, c, x.len, .usize) } }),
+        .ty_array => |x| {
+            const elem = try lower(q, d, c, x.elem);
+            if (tr.lengthPath(n)) |path| if (q.path(d, path)) |r| {
+                if (r.res == .local) return q.types.make(.{ .slice = .{ .elem = elem } });
+            };
+            return q.types.make(.{ .array = .{ .elem = elem, .len = try constant(q, d, c, x.len, .usize) } });
+        },
         .ty_union => |x| return @import("unions.zig").lower(q, d, c, x.elems),
         .ty_via => |x| return @import("witness.zig").lower(q, d, c, x),
         .ty_record => |x| {

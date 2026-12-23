@@ -77,6 +77,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
     const tr = b.tree();
     b.edition = b.source().tokens.editionAt(@backingInt(tr.token(place.node)));
     var params: []P = &.{};
+    var contracts: List(h.Body.Contract) = .empty;
     var bounds: List(h.Body.InputBound) = .empty;
     var output_limit: h.Opt(E) = .none;
     var deferred: h.Range(h.Stmt) = .{};
@@ -117,6 +118,7 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
             }
             if (tr.measure(x.ret)) |limit| output_limit = .of(try b.expr(limit));
             if (looks != null or x.flags.is_async) deferred = try sugar.deferredParameters(&b, params, looks, x.flags.is_async);
+            if (b.edition == .blaze2027) try b.lengths(nodes, params, &contracts, &deferred);
             if (hidden != 0) {
                 const values = try a.alloc(h.Local, hidden);
                 for (params[params.len - hidden ..], values) |p, *l| l.* = b.pats.items[@backingInt(p)].bind.local;
@@ -129,7 +131,6 @@ pub fn lowerWithChoices(a: A, names: anytype, owner: ids.Def, symbols: *Symbols,
         else => return error.BodyOwner,
     };
     const body = n.unwrap() orelse return error.MissingBody;
-    var contracts: List(h.Body.Contract) = .empty;
     var law: ?h.Origin = null;
     if (comptime @TypeOf(names.*) == @import("../../names/crate.zig").Crate) {
         const clauses = &names.builtins.attributes.contracts;
@@ -438,6 +439,43 @@ fn Builder(comptime Names: type) type {
             const node = b.pats.items[@backingInt(p)];
             return node == .bind and !node.bind.mode.by_ref and node.bind.sub == .none;
         }
+        fn length(b: *B, i: I, local: h.Local) Error!E {
+            const receiver = try b.push(i, try b.localUse(i, local));
+            return b.push(i, .{ .method = .{ .receiver = receiver, .name = try b.symbols.intern("len"), .args_generic = null, .args = .{} } });
+        }
+
+        fn lengths(b: *B, nodes: []const I, params: []const P, contracts: *List(h.Body.Contract), deferred: *h.Range(h.Stmt)) Error!void {
+            const tr = b.tree();
+            var sources: IdMap(Place, h.Local) = .empty;
+            defer sources.deinit(b.a);
+            for (nodes, params) |node, param_pat| {
+                if (tr.tag(node) != .param) continue;
+                const path_id = tr.lengthPath(tr.as(.param, node).ty) orelse continue;
+                const r = b.names.path(b.placeOf(path_id)) orelse continue;
+                if (r.res != .local) continue;
+                if (!b.simple(param_pat)) return error.PatternSyntax;
+                const local = b.pats.items[@backingInt(param_pat)].bind.local;
+                const first = r.res.local;
+                if (sources.get(first)) |source_local| {
+                    const lhs = try b.length(path_id, source_local);
+                    const rhs = try b.length(path_id, local);
+                    const eq = try b.push(path_id, .{ .binary = .{ .op = .eq, .lhs = lhs, .rhs = rhs } });
+                    try contracts.append(b.a, .{ .condition = eq, .origin = b.origin(path_id), .ensures = false, .native = true });
+                    continue;
+                }
+                try sources.put(b.a, first, local);
+                const count = try b.addLocal(path_id, b.text(tr.token(path_id)), .temp);
+                try b.bindings.put(b.a, first, count);
+                const p = try b.pushPat(path_id, .{ .bind = .{ .local = count, .mode = .{}, .sub = .none } });
+                const init = try b.length(path_id, local);
+                const at = try reserve(h.Stmt, b.a, &b.stmts, 1);
+                if (deferred.len == 0) deferred.start = at;
+                std.debug.assert(at == deferred.start + deferred.len);
+                b.stmts.items[at] = .{ .let = .{ .pat = p, .init = .of(init), .ty = .none, .else_ = .none } };
+                deferred.len += 1;
+            }
+        }
+
         fn bindSelf(b: *B, i: I, mutable: bool, through: bool) Error!P {
             const l = try b.addLocal(i, @import("../../symbols.zig").known("self"), .self);
             b.locals.items[@backingInt(l)].through = through;

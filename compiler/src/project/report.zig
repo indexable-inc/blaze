@@ -705,6 +705,10 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 return w.print("this `{s}` may overflow, which is a panic, and this function must not panic: write {s}{s}, or check the operands first", .{ o.sign(), o.explicit(), wider });
             },
             .divisor_may_be_zero => "this divisor may be zero",
+            .length_mismatch => {
+                if (f.right.len == 0) return w.writeAll("the result must have the promised input length");
+                return w.print("cannot prove `{s}`. Test `if {s} {{ … }}` or use `zip_shortest` to stop early", .{ f.right, f.right });
+            },
             .index_may_be_outside => {
                 const guard = if (f.right.len == 0) "index < slice.len()" else f.right;
                 return w.print("cannot prove `{s}`. Guard the access with `if {s} {{ … }}`", .{ guard, guard });

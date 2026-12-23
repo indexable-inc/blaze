@@ -438,6 +438,19 @@ pub const Tree = struct {
         return out;
     }
 
+    /// A candidate only. Resolution distinguishes a length binding from a constant.
+    pub fn lengthPath(self: *const Tree, n: Index) ?Index {
+        if (n == .none or self.tag(n) != .ty_array) return null;
+        const count_node = self.as(.ty_array, n).len;
+        if (self.tag(count_node) != .expr_path) return null;
+        const path = self.as(.expr_path, count_node).path;
+        if (self.tag(path) != .path) return null;
+        const p = self.as(.path, path);
+        if (p.global != .no or p.qself != .none or p.segments.len != 1) return null;
+        if (self.as(.segment, self.list(p.segments)[0]).args != .none) return null;
+        return path;
+    }
+
     pub fn measure(self: *const Tree, n: Index) ?Index {
         if (n == .none or self.tag(n) != .ty_pattern) return null;
         const x = self.as(.ty_pattern, n);

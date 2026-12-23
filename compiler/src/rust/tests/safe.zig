@@ -701,3 +701,19 @@ test "rust.contracts a tested return bound leaves caller overflow possible" {
         .{ caller ++ "#[blaze::ensures(|out| *out < 3)] " ++ callee, "arithmetic_may_overflow" },
     });
 }
+
+test "rust.ext_safe named lengths use the slice proof" {
+    const pair = "#[lang=\"panic\"] fn failed(_: &'static str) -> ! { loop {} } fn pair(xs: [u8; n], ys: [u8; n]) -> usize { n } ";
+    try each(.blaze2027, &.{
+        .{ pair ++ "fn f(xs: [u8], ys: [u8]) -> usize { if xs.len() == ys.len() { pair(xs, ys) } else { 0 } }", null },
+        .{ pair ++ "fn f(xs: [u8], ys: [u8]) -> usize { pair(xs, ys) }", "length_mismatch" },
+        .{ pair ++ "fn f(xs: [u8; 4], ys: [u8; 4]) -> usize { pair(xs, ys) }", null },
+        .{ pair ++ "fn f(xs: [u8; n], ys: [u8; n], i: 0..xs.len()) -> u8 / {} { ys[i] }", null },
+        .{ pair ++ "fn f(xs: [u8; 4], ys: [u8; 3]) -> usize { pair(xs, ys) }", "length_mismatch" },
+        .{ pair ++ "fn same(xs: [u8; n]) -> [u8; n] { xs } fn f(xs: [u8]) -> usize { pair(xs, same(xs)) }", null },
+        .{ "fn wrong(xs: [u8; n], ys: [u8]) -> [u8; n] { ys }", "length_mismatch" },
+        .{ "fn f(xs: [u8; n]) {}", "length name" },
+        .{ "fn f(xs: [u8; n], n: usize) {}", "length clashes" },
+        .{ "const SIZE: usize = 3; fn f(xs: [u8; SIZE]) {}", null },
+    });
+}

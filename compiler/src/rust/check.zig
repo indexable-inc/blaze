@@ -491,7 +491,7 @@ const Lane = struct {
                 .state = f.code.state(),
                 .codes = try flowCodes(l.keep, f.code),
                 .left = if (f.code == .head_temporary) try headText(l.keep, c, f.origin) else "",
-                .right = if (f.code == .index_may_be_outside) try indexGuard(l.keep, c, f.origin) else "",
+                .right = if (f.lengths) |pair| try lengthGuard(l.keep, c, f.origin, pair) else if (f.code == .index_may_be_outside) try indexGuard(l.keep, c, f.origin) else "",
                 .through = if (f.through == .empty) "" else l.q.text(f.through),
                 .look_param = f.look_param,
                 .operation = f.operation,
@@ -505,6 +505,28 @@ const Lane = struct {
 const check = @This();
 
 /// Only repeat simple names in a guard. Evaluating a call twice could change the index.
+fn lengthGuard(a: A, c: *const Crate, o: defs.Origin, pair: [2]u32) !S {
+    const tree = c.ast(o.place.buffer);
+    const n = o.place.node;
+    var sides: [2]S = .{ "left", "right" };
+    if (n != .none) for (pair, &sides) |pos, *name| {
+        var arg = switch (tree.get(n)) {
+            .expr_call => |x| if (pos < x.args.len) tree.list(x.args)[pos] else continue,
+            .expr_method => |x| if (pos == 0) x.receiver else if (pos <= x.args.len) tree.list(x.args)[pos - 1] else continue,
+            else => continue,
+        };
+        if (tree.tag(arg) == .expr_mode) arg = tree.as(.expr_mode, arg).value;
+        if (tree.tag(arg) == .expr_path) {
+            const token = @backingInt(tree.token(arg));
+            name.* = try @import("names/builtin.zig").stringify(a, c.view(o.place.buffer), token, token + 1);
+        } else {
+            const text = try headText(a, c, .{ .place = .{ .buffer = o.place.buffer, .node = arg }, .token = tree.token(arg) });
+            if (text.len != 0) name.* = text;
+        }
+    };
+    return std.fmt.allocPrint(a, "{s}.len() == {s}.len()", .{ sides[0], sides[1] });
+}
+
 fn indexGuard(a: A, c: *const Crate, o: defs.Origin) !S {
     const tree = c.ast(o.place.buffer);
     const n = o.place.node;

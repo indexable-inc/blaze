@@ -16,6 +16,7 @@ pub const Fault = struct {
     binding: ?Origin = null,
     through: @import("../ids.zig").Symbol = .empty,
     look_param: bool = false,
+    lengths: ?[2]u32 = null,
     /// The arithmetic whose result may not fit, or never fits.
     operation: ?Operation = null,
 };
@@ -118,6 +119,7 @@ pub const Code = enum(u16) {
     index_may_be_outside = 60004,
     arithmetic_always_overflows = 60017,
     head_temporary = 60018,
+    length_mismatch = 60022,
     // Obligations of the language's own marks. Not rustc codes.
     linear_drop = 9001,
     linear_overwrite = 9002,

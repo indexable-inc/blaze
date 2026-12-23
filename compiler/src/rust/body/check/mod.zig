@@ -839,6 +839,23 @@ pub fn Context(comptime Q: type) type {
             const value = try c.hinted(e, expected);
             const to = expected orelse return c.table.shallow(value);
             if (value != to and to == c.output and try c.widenReturn(e, value, to)) return to;
+            // A named slice result is a view. Borrow the place at each
+            // returning expression so the normal loan check sees its source.
+            if (comptime @import("../written.zig").known(Q)) {
+                if (to == c.output and c.ts.tag(value) == .slice and c.ts.tag(to) == .ref and c.returned(e)) {
+                    const item = c.q.node(c.b.owner);
+                    if (item == .item_fn) {
+                        const path_id = c.q.source(c.b.owner).tree.lengthPath(item.item_fn.ret);
+                        if (path_id) |path| if (c.q.path(c.b.owner, path)) |r| {
+                            if (r.res == .local) {
+                                const view = try ops.reference(c.ts, value, .not);
+                                try c.adjust(e, .{ .borrow = .{ .mutability = .not, .two_phase = false } }, view);
+                                return ops.coerceFrom(c, e, view, to, true);
+                            }
+                        };
+                    }
+                }
+            }
             return ops.coerce(c, e, value, to) catch |err| if (c.tolerates(err)) .err else err;
         }
         /// Follow only tails and branch results. A local or argument can have the
