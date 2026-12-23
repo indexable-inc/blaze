@@ -27,14 +27,13 @@ fn a_name_taken_twice_at_once() {
     assert!(main.log().is_empty());
     assert!(main.land(reserve, (2, 0, 4)).is_ok());
     assert!(matches!(main.commit(first), Err(Error::Rejected(Problem::Taken))));
-    assert_eq!(main.read().rows[1], None);
+    assert_eq!(main.read().rows()[1], None);
 }
 
 #[test]
 fn no_caller_is_an_answer() {
     let mut log = [None; 4];
-    let mut table = empty();
-    table.rows[0] = Some(1);
+    let mut table = Table::new([Some(1), None, None, None, None, None, None, None]);
     table.calls[5] = Some(0);
     let mut main = Name::new(1, table, &mut log);
     let p = main.preview(crate::examples::move_function, (0, 0, 2)).unwrap();
@@ -45,7 +44,7 @@ fn no_caller_is_an_answer() {
     assert!(main.land(set, (5, 0, 2)).is_ok());
     let j = main.commit(q).unwrap();
     assert!(main.log()[j].unwrap().retried());
-    assert_eq!(main.read().rows[5], Some(7));
+    assert_eq!(main.read().rows()[5], Some(7));
 }
 
 pure fn sort(tx: &mut Work, _: Input) -> Result<(), Error> {
@@ -63,18 +62,20 @@ fn a_list_sorted_while_the_other_adds() {
     let sorted = main.preview(sort, (0, 0, 0)).unwrap();
     main.land(set, (1, 0, 2)).unwrap();
     main.commit(sorted).unwrap();
-    assert_eq!(main.read().rows[..4], [None, None, Some(2), Some(3)]);
+    assert_eq!(main.read().rows()[..4], [None, None, Some(2), Some(3)]);
 }
 
 pure fn move_folder(tx: &mut Work, (child, parent, _): Input) -> Result<(), Error> {
     let mut at = parent;
-    loop {
+    for _ in 0..=8 {
         if at == child { return Err(Error::Rejected(Problem::Cycle)); }
-        let Some(next) = tx.get(at)? else { break };
+        let Some(next) = tx.get(at)? else {
+            let target = u16::try_from(parent).map_err(|_| Error::Rejected(Problem::Overflow))?;
+            return tx.put(child, Some(target));
+        };
         at = usize::from(next);
     }
-    let target = u16::try_from(parent).map_err(|_| Error::Rejected(Problem::Overflow))?;
-    tx.put(child, Some(target))
+    Err(Error::Rejected(Problem::Cycle))
 }
 
 #[test]
@@ -93,13 +94,13 @@ fn moving_a_folder_into_itself_from_two_sides() {
     assert_eq!(blocked.transaction, 0);
     assert_eq!(blocked.change, Some((1, 0, 0)));
     assert!(matches!(blocked.read, Some(crate::Read::Key(1, None))));
-    assert_eq!(reader.rows[4], None);
-    assert_eq!(branch.read().rows[4], Some(3));
-    assert_eq!(branch.read().rows[1], None);
+    assert_eq!(reader.rows()[4], None);
+    assert_eq!(branch.read().rows()[4], Some(3));
+    assert_eq!(branch.read().rows()[1], None);
     branch.pin();
     main.land(set, (6, 0, 8)).unwrap();
     assert_eq!(branch.follow(&main, &mut scratch).unwrap(), 0);
-    assert_eq!(branch.read().rows[6], None);
+    assert_eq!(branch.read().rows()[6], None);
 }
 
 pure fn attempt(tx: &mut Work, input: Input) -> Result<(), Error> {
@@ -121,12 +122,12 @@ fn failed_part_keeps_reads_but_discards_mail_and_writes() {
     let mut main = Name::new(1, empty(), &mut log);
     main.land(set, (1, 0, 3)).unwrap();
     let p = main.preview(fallback, (0, 0, 4)).unwrap();
-    assert_eq!(p.read().rows[0], None);
-    assert_eq!(p.read().rows[2], Some(9));
+    assert_eq!(p.read().rows()[0], None);
+    assert_eq!(p.read().rows()[2], Some(9));
     main.undo(0).unwrap();
     main.commit(p).unwrap();
-    assert_eq!(main.read().rows[0], Some(4));
-    assert_eq!(main.read().rows[2], None);
+    assert_eq!(main.read().rows()[0], Some(4));
+    assert_eq!(main.read().rows()[2], None);
     assert!(main.pending().is_some());
     assert!(matches!(main.undo(1), Err(Error::Dependent(2))));
 }
@@ -149,12 +150,18 @@ fn each_concurrent_history_has_a_serial_witness() {
             for slot in &mut pending {
                 let from = tape.index(3, "from");
                 let to = tape.index(3, "to");
-                *slot = Some(main.preview(crate::examples::transfer, (from, to, 1)).ok());
+                let attempt = main.preview(crate::examples::transfer, (from, to, 1));
+                if model[from] == 0 {
+                    assert!(matches!(attempt, Err(Error::Rejected(Problem::Funds))));
+                    *slot = None;
+                } else {
+                    *slot = Some(attempt.unwrap());
+                }
             }
             for left in (1..=4).rev() {
                 let i = tape.index(left, "next writer");
                 pending.swap(i, left - 1);
-                let Some(p) = pending[left - 1].take().unwrap() else { continue };
+                let Some(p) = pending[left - 1].take() else { continue };
                 let (from, to, _) = p.input();
                 let landed = main.commit(p).is_ok();
                 assert_eq!(landed, model[from] > 0, "seed {seed}, round {round}");
@@ -162,7 +169,7 @@ fn each_concurrent_history_has_a_serial_witness() {
                     model[from] -= 1;
                     model[to] += 1;
                 }
-                assert_eq!(main.read().rows, model.map(Some));
+                assert_eq!(*main.read().rows(), model.map(Some));
             }
         }
         assert!(matches!(main.preview(set, (7, 0, 7)), Err(Error::Rejected(Problem::Funds))));
@@ -213,7 +220,7 @@ fn stop_at_each_write_and_between_delivery_and_ack() {
         assert_eq!(landed, cut == 3);
         let mut working = image;
         let mut reopened = working.open();
-        assert_eq!(reopened.read().rows[0], Some(if landed { 3 } else { 10 }));
+        assert_eq!(reopened.read().rows()[0], Some(if landed { 3 } else { 10 }));
         assert_eq!(reopened.pending().is_some(), landed);
         if let Some((id, payload)) = reopened.pending() {
             assert_eq!(payload, (1, 7));
@@ -290,9 +297,9 @@ fn nested_branches_reuse_unchanged_answers() {
     assert_eq!(parent.follow(&root, &mut scratch).unwrap(), 0);
     assert_eq!(child.follow(&parent, &mut scratch).unwrap(), 0);
     let view = child.read();
-    assert_eq!(view.rows[7], Some(5));
-    assert_eq!(view.rows[0], Some(1));
-    assert_eq!(view.rows[1], Some(2));
+    assert_eq!(view.rows()[7], Some(5));
+    assert_eq!(view.rows()[0], Some(1));
+    assert_eq!(view.rows()[1], Some(2));
     assert!(child.log()[0].unwrap().changes().eq([(1, Some(2))]));
 }
 

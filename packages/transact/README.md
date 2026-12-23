@@ -12,8 +12,8 @@ let mut main = transact::Name::new(1, bank, &mut journal);
 let reader = main.read();
 let pending = main.preview(transact::examples::transfer, (0, 1, 3))?;
 let index = main.commit(pending)?;
-assert_eq!(reader.rows[0], Some(10));
-assert_eq!(main.read().rows[0], Some(7));
+assert_eq!(reader.rows()[0], Some(10));
+assert_eq!(main.read().rows()[0], Some(7));
 ```
 
 Use `land(f, input)` to do both steps in one turn. Drop a preview on

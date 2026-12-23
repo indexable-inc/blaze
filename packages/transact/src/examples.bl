@@ -13,13 +13,15 @@ pub enum Question {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Table {
-    pub rows: [Option<u16>; 8],
+    rows: [Option<u16>; 8],
     pub calls: [Option<usize>; 8],
     pub bank: bool,
     total: u32,
 }
 
 impl Table {
+    pub fn rows(&self) -> &[Option<u16>; 8] { &self.rows }
+
     pub fn new(rows: [Option<u16>; 8]) -> Self {
         let total = rows.iter().flatten().map(|v| u32::from(*v)).sum();
         Self { rows, calls: [None; 8], bank: false, total }
