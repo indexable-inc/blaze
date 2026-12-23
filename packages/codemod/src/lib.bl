@@ -831,7 +831,7 @@ fn checked_close(
 fn closes_angle(tokens: &[SignificantToken], i: usize) -> bool {
     tokens.get(i).is_some_and(|tok| tok.kind == TokenKind::Gt
         && !(tok.joint_with_prev && i.checked_sub(1).and_then(|p| tokens.get(p))
-            .is_some_and(|prev| matches!(prev.kind, TokenKind::Minus | TokenKind::Eq | TokenKind::Or))))
+            .is_some_and(|prev| matches!(prev.kind, TokenKind::Minus | TokenKind::Eq))))
 }
 
 fn allows_expression_after(prev: &SignificantToken) -> bool {
@@ -864,7 +864,7 @@ fn allows_expression_before(before: &[SignificantToken], move src: Option<&str>)
                 prefix.last().is_some_and(|t| t.kind == TokenKind::Ident && t.text(s) == "break")
             }))
         || (prev.kind == TokenKind::Gt && prev.joint_with_prev
-            && prefix.last().is_some_and(|t| matches!(t.kind, TokenKind::Eq | TokenKind::Or)))
+            && prefix.last().is_some_and(|t| t.kind == TokenKind::Eq))
         || allows_expression_after(prev)
 }
 
@@ -1439,7 +1439,7 @@ fn is_joint_punct_pair(left: &str, right: &str) -> bool {
     };
     matches!(
         (a, b),
-        (b':', b':') | (b'-' | b'=' | b'|', b'>') | (b'<', b'-' | b'<') | (b'>', b'>')
+        (b':', b':') | (b'-' | b'=', b'>') | (b'<', b'-' | b'<') | (b'>', b'>')
             | (b'&', b'&') | (b'|', b'|') | (b'.', b'.')
             | (b'=' | b'!' | b'<' | b'>' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^', b'=')
     ) || (b == b'=' && left.ends_with(".."))
@@ -3603,7 +3603,6 @@ mod tests {
             ),
             ("f(flags | |x: T, old: T| old)", "f(flags | |x: T, new: T| new)"),
             ("f(cond || |x: T, old: T| old)", "f(cond || |x: T, new: T| new)"),
-            ("f(a |> |x: T, old: T| old)", "f(a |> |x: T, new: T| new)"),
             (
                 "f(break 'outer |x: i32, old: i32| old)",
                 "f(break 'outer |x: i32, new: i32| new)",
@@ -3691,7 +3690,6 @@ mod tests {
             ("f(x as Mask<Vec<u8>> | b, c | d)", "x as Mask<Vec<u8>> | b", "c | d"),
             ("foo(value::<T> | b, c | d)", "value::<T> | b", "c | d"),
             ("foo(value::<Vec<T>> | b, c | d)", "value::<Vec<T>> | b", "c | d"),
-            ("foo(a |> |x, y| x, tail)", "a |> |x, y| x", "tail"),
             ("foo(<T as Trait<A, B>>::make(), tail)", "<T as Trait<A, B>>::make()", "tail"),
             ("f(a > <T as Trait<A, B>>::VALUE, tail)", "a > <T as Trait<A, B>>::VALUE", "tail"),
             (
@@ -3832,7 +3830,7 @@ mod tests {
                 Err(CodemodError::UnbalancedDelimiters { token_index: end })
             );
         }
-        let src = "x |> f(), Map<A, B>, y => z";
+        let src = "x.f(), Map<A, B>, y => z";
         let tokens = ok(tokenize_significant(src, a));
         let args = ok(split_top_level_commas(tokens.as_slice(), 0, tokens.len(), true, a));
         assert_eq!(args.len(), 3);
@@ -3869,9 +3867,6 @@ mod tests {
             ("f(*x)", "f($...x)", "1/$...x", "1/ *x"),
             ("f(-x)", "f($...x)", "n<$...x", "n< -x"),
             ("a&f(&b)", "f($...x)", "$...x", "a& &b"),
-            ("a |> f; a | b", "|", "&", "a |> f; a & b"),
-            ("a |> f; a > b", ">", "<", "a |> f; a < b"),
-            ("a|f(>b)", "f($...x)", "$...x", "a| >b"),
             ("f(1).0", "f($lit)", "$lit", "1 .0"),
             ("f(1_).0", "f($lit)", "$lit", "1_ .0"),
             ("f(0xff).0", "f($lit)", "$lit", "0xff .0"),
@@ -4021,8 +4016,8 @@ fn f() {
         for (src, from, to, expected) in [
             ("let v:old::T = old::<T>();", "old", "::new", "let v: ::new::T = ::new::<T>();"),
             ("use::old::T; use x::old::T;", "::old", "new", "use new::T; use x::old::T;"),
-            ("#[::r#old::attr] x |> ::r#old /* keep */ ::f(); T::<U>::r#old();",
-             "::r#old", "::new", "#[::new::attr] x |> ::new /* keep */ ::f(); T::<U>::r#old();"),
+            ("#[::r#old::attr] let x = ::r#old /* keep */ ::f(); T::<U>::r#old();",
+             "::r#old", "::new", "#[::new::attr] let x = ::new /* keep */ ::f(); T::<U>::r#old();"),
             ("m!($x:ty, $ty, ty::T);", "ty", "new", "m!($x:ty, $ty, new::T);"),
             ("f(x.old, ::old, crate::old, self::old, super::old, old);", "old", "new",
              "f(x.old, ::old, crate::old, self::old, super::old, new);"),

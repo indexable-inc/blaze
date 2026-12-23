@@ -40,8 +40,8 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     _ = try b.call(callee, .u64, &.{n});
     _ = try b.callIndirect(try b.fnPtr(callee), .u64, &.{n});
     _ = try b.syscall(39, &.{});
-    const packet = try b.load128(.u8x16, ptr);
-    _ = try b.vector(.vstore128, try b.binary128(.vxor128, packet, packet), ptr, ssa.NONE);
+    const packet = try b.load128(.u8x16, ptr, 0);
+    try b.store128(ptr, try b.v128(.vxor128, packet, packet), 0);
     const fp = try b.reinterpret(n, .f64);
     const g = try b.constTyped(.f64, @bitCast(@as(f64, 3)));
     for (std.enums.values(ssa.Op)) |op| switch (op) {

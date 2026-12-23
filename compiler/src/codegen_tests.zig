@@ -37,6 +37,7 @@ comptime {
     _ = @import("codegen/tests/targets.zig");
     _ = @import("codegen/tier0_aarch64.zig");
     _ = @import("codegen/unwind_tables_test.zig");
+    _ = @import("codegen/vector_homes.zig");
     _ = @import("codegen/verify_packet.zig");
     _ = @import("codegen/wasm.zig");
     _ = @import("codegen/x86_64.zig");

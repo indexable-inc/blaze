@@ -4,6 +4,7 @@
 comptime {
     _ = @import("backend_tests/fast/macho.zig");
     _ = @import("backend_tests/fast/workers.zig");
+    _ = @import("backend_tests/fields.zig");
     _ = @import("backend_tests/gpu.zig");
     _ = @import("backend_tests/specialization.zig");
     _ = @import("base/awk.zig");
@@ -337,7 +338,6 @@ comptime {
     _ = @import("rust/tests/body/passes/naked.zig");
     _ = @import("rust/tests/body/passes/patterns.zig");
     _ = @import("rust/tests/body/pattern.zig");
-    _ = @import("rust/tests/body/scope.zig");
     _ = @import("rust/tests/body/source.zig");
     _ = @import("rust/tests/code/dispatch.zig");
     _ = @import("rust/tests/code_facts.zig");
@@ -403,7 +403,6 @@ comptime {
     _ = @import("rust/tests/types/solve_root.zig");
     _ = @import("rust/tests/unions.zig");
     _ = @import("rust/tests/unwinding.zig");
-    _ = @import("rust/tests/witness.zig");
     _ = @import("rust/tests/world.zig");
     _ = @import("rust/types/cache.zig");
     _ = @import("rust/types/digest.zig");

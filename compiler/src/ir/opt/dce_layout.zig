@@ -280,7 +280,7 @@ pub fn compactAndDce(
             links[lhss[i]] = @intCast(i);
         } else if (op.isSideEffecting() or switch (op) {
             .sfi_load8, .sfi_load64, .memchr => true,
-            .load8, .load16, .load32, .load64 => blk: {
+            .load8, .load16, .load32, .load64, .load128 => blk: {
                 const ptr = canonical[lhss[i]];
                 const width: u32 = op.accessWidth();
                 if (ptr >= orig_n) break :blk true;
@@ -308,7 +308,7 @@ pub fn compactAndDce(
     while (worklist.items.len > 0) {
         const id = worklist.pop().?;
         if (id >= orig_n) continue; // Hoisted const has no operands.
-        if (ops[id] == .load8 or ops[id] == .load16 or ops[id] == .load32 or ops[id] == .load64) {
+        if (ops[id] == .load8 or ops[id] == .load16 or ops[id] == .load32 or ops[id] == .load64 or ops[id] == .load128) {
             const slot = lhss[id];
             if (has_stack_alloc and local.get(slot)) {
                 var store = links[slot];

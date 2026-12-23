@@ -110,7 +110,7 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                 const inst = func.insts.get(i);
                 const invariant = switch (inst.op) {
                     .udiv, .sdiv, .urem => read_only and b == mandatory and invariantOperands(inst, owner, inside),
-                    .load8, .load16, .load32, .load64 => blk: {
+                    .load8, .load16, .load32, .load64, .load128 => blk: {
                         if (inside.get(owner[inst.lhs])) break :blk false;
                         if (!stableInput(func, inst) and (writes == null or !writes.?.unchanged(func, inst))) break :blk false;
                         if (b == mandatory) break :blk true;
@@ -124,14 +124,13 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                         for (func.callArgsOf(i)) |arg| if (inside.get(owner[arg])) break :movable false;
                         break :movable true;
                     },
-                    .v128 => false,
                     else => inst.op.isPureValue() and invariantOperands(inst, owner, inside),
                 };
                 if (!invariant) {
                     // Even a disjoint store before a fault must remain observable.
                     if (inst.op.isSideEffecting()) mandatory = NONE;
                     switch (inst.op) {
-                        .udiv, .sdiv, .urem, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64 => mandatory = NONE,
+                        .udiv, .sdiv, .urem, .load8, .load16, .load32, .load64, .load128, .sfi_load8, .sfi_load64 => mandatory = NONE,
                         else => {},
                     }
                     continue;

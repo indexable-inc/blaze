@@ -92,8 +92,6 @@ pub const Feature = enum {
     arbitrary_ints,
     using_params,
     with_bindings,
-    named_impls,
-    via,
     records,
     named_args,
     views,
@@ -101,19 +99,14 @@ pub const Feature = enum {
     const_predicates,
     const_exprs,
     sealed,
-    specialization,
-    pipes,
     postfix_match,
     effects,
     reflection,
     contracts,
-    differentiation,
     linear,
     macro_extensions,
     /// The 2026.11 workspace still calls macros from Rust dependencies.
     no_user_macros,
-    scoped_impls,
-    handles,
     implied_bounds,
     anonymous_params,
     early_drop,
@@ -127,8 +120,8 @@ pub const Feature = enum {
 
 pub fn enabled(feature: Feature, ed: Edition) bool {
     return switch (feature) {
-        .unions, .pattern_types, .arbitrary_ints, .using_params, .with_bindings, .named_impls, .via, .records, .named_args, .views, .uniq, .const_predicates, .const_exprs, .sealed, .specialization, .pipes, .postfix_match, .effects, .reflection, .contracts, .differentiation, .linear => true,
-        .macro_extensions, .scoped_impls, .handles, .implied_bounds, .anonymous_params, .early_drop, .method_shadowing, .checked_overflow, .const_closures => ed.isBlaze(),
+        .unions, .pattern_types, .arbitrary_ints, .using_params, .with_bindings, .records, .named_args, .views, .uniq, .const_predicates, .const_exprs, .sealed, .postfix_match, .effects, .reflection, .contracts, .linear => true,
+        .macro_extensions, .implied_bounds, .anonymous_params, .early_drop, .method_shadowing, .checked_overflow, .const_closures => ed.isBlaze(),
         .gen_keyword => ed == .rust2024 or ed.isBlaze(),
         .modes, .no_user_macros => ed == .blaze2027,
     };
@@ -137,8 +130,6 @@ pub fn enabled(feature: Feature, ed: Edition) bool {
 test "rust.ext_types edition" {
     const t = std.testing;
     for ([_]Edition{ .rust2015, .rust2018, .rust2021, .rust2024, .blaze, .blaze2027 }) |ed| {
-        try t.expect(enabled(.via, ed));
-        try t.expectEqual(ed.isBlaze(), enabled(.scoped_impls, ed));
         try t.expectEqual(ed, manifest(if (ed == .blaze) "blaze-2026.11" else ed.name()).?);
     }
     for ([_][]const u8{ "blaze", "blaze-2026.12", "blaze-2027.1", "2025", "" }) |bad| try t.expect(manifest(bad) == null);

@@ -18,6 +18,8 @@ const all = [_]type{ f16, f32, f64, f128, i8, u8, i16, u16, i32, u32, i64, u64, 
 fn address(comptime target: abi.Target, routine: soft.Routine) usize {
     const cc = comptime native.callerConvention(target);
     return switch (routine) {
+        // No float needs them: `tests/transfer.zig` has these.
+        .memcpy, .memmove, .memset => unreachable,
         inline else => |r| {
             const s = comptime r.signature();
             const R = Zig(s.result);
@@ -197,6 +199,7 @@ test "rust.code soft floats agree with the evaluator and with Zig" {
             }
         }
         var unused = bench.used.complement();
+        for ([_]soft.Routine{ .memcpy, .memmove, .memset }) |r| unused.remove(r);
         if (ssa.convention.of(target).half == .instruction) for ([_]soft.Routine{ .__extendhfsf2, .__truncsfhf2, .__truncdfhf2 }) |r| unused.remove(r);
         try t.expectEqual(0, unused.count());
     }

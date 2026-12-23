@@ -66,6 +66,9 @@ const cases = [_]Case{
     .{ null, either ++ "fn f(b: B, c: bool)->i32 { match (b, c) { (B::P(t, true) | B::Q(t, _), true) => end(t), (B::P(t, _) | B::Q(t, _), _) => end(t) } }", "f(B::P(open(), true), false)" },
     .{ null, either ++ "fn f(x: (B, B))->i32 { match x { (B::P(a, _) | B::Q(a, _), B::P(b, _) | B::Q(b, _)) => end(a) + end(b) } }", "f((B::P(open(), true), B::Q(open(), true)))" },
     .{ "linear_drop", either ++ "fn f(b: B)->i32 { match b { B::P(t, true) | B::Q(t, _) => end(t), B::P(_, _) => 0 } }", "f(B::P(open(), false))" },
+    // More ways than get a block of their own, with a value to end and without one.
+    .{ null, either ++ "type Four = (B, B, B, B); fn f(x: Four)->i32 { match x { (B::P(a, _) | B::Q(a, _), B::P(b, _) | B::Q(b, _), B::P(c, _) | B::Q(c, _), B::P(d, _) | B::Q(d, _)) => end(a) + end(b) + end(c) + end(d) } }", "f((B::P(open(), true), B::Q(open(), true), B::P(open(), true), B::Q(open(), true)))" },
+    .{ null, "enum N { A(i32), B(i32), C(i32), D(i32), E(i32), F(i32), G(i32), H(i32), I(i32), J } fn f(n: &N)->i32 { if let N::A(x) | N::B(x) | N::C(x) | N::D(x) | N::E(x) | N::F(x) | N::G(x) | N::H(x) | N::I(x) = n { *x } else { 1 } }", "f(&N::I(0)) + f(&N::A(0))" },
     // Errors are matched by variant, passed up, or refused.
     .{ null, "", "match fails(true) { Ok(_) => 1, Err(E::Lost) => 0, Err(E::Busy(n)) => n }" },
     .{ null, "", "match fails(true) { Ok(_) => 1, Err(E::Lost | E::Busy(_)) => 0 }" },
@@ -327,19 +330,29 @@ test "rust.ext_effects drop_with leaves ordinary fields to the consumer" {
         \\impl With<&mut H> for Value { fn end(self,h:&mut H) { log(h.0,1); } }
         \\fn run(p:*mut i32){let mut h=H(p); let v=Value(D(p,2));
     ;
-    for ([_][]const u8{ fixture ++ "}", fixture ++ "v.end(&mut h);}" }) |case| {
+    // The context ends the value where the scope or a panic does. Ended by hand with no call before it, only the field is left.
+    for ([_]struct { []const u8, i32, u32 }{
+        .{ fixture ++ "}", 12, 1 },
+        .{ fixture ++ "v.end(&mut h);}", 12, 0 },
+        .{ fixture ++ "log(p,3); v.end(&mut h);}", 312, 1 },
+        .{ fixture ++ "raise()}", 1000012, 1 },
+    }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        try unwind.run(arena.allocator(), case, 12, false);
-        if (!unwind.no_runtime) try audit.expect(.{ .drop_with = 1 });
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try unwind.run(arena.allocator(), case[0], case[1], false);
+        if (!unwind.no_runtime) try audit.expect(.{ .drop_with = case[2] });
     }
 }
 
-test "rust.ext_effects a linear value taken apart may not leave a field that needs drop" {
+test "rust.ext_effects a linear value taken apart after a call may not leave a field that needs drop" {
     const taken = contexts ++ "struct Field(i32); impl D for Field { fn drop(&mut self) {} } #[blaze::linear] struct Value(i32, Field); " ++
-        "impl With<&mut Heap> for Value { fn end(self, h: &mut Heap) { let Value(n, f) = self; h.0 = n; } } ";
+        "impl With<&mut Heap> for Value { fn end(self, h: &mut Heap) { let Value(n, f) = self; h.0 = n; } } fn loud() {} ";
     try run(&.{
-        .{ "GapTeardownPart", taken, "let mut h=Heap(0); let v=Value(1,Field(2)); let Value(n,_)=v; n" },
+        // A panic in the call ends the whole value, so one flag stands for it and the field has none.
+        .{ "GapTeardownPart", taken, "let mut h=Heap(0); let v=Value(1,Field(2)); loud(); let Value(n,_)=v; n" },
+        // Here nothing ends the whole value. The field ends with the scope, and the audit counts that.
+        .{ null, taken, "let mut h=Heap(0); let v=Value(1,Field(2)); let Value(n,_)=v; n" },
     }, false);
 }
 

@@ -19,10 +19,18 @@ retain their own capture and evaluation rules.
 
 ## Evidence
 
-[The checker](/compiler/src/rust/body/contracts.zig) translates a subset
-of typed expressions into the optimizer's integer terms. It assumes the
-requirements and asks whether the result predicate follows. Arithmetic
-must fit its machine type. The trusted steps are name resolution, typing,
+A condition on the result is proved in one of two ways, tried in this order.
+
+1. [The proof of subscripts](/compiler/src/rust/flow/range/prove.zig) walks the flow graph with every
+   condition in it. A condition is proved when no way through the body reaches its failure. The walk
+   follows casts, loops, calls to `len` and the order between two values, so
+   `#[blaze::ensures(|out| *out <= text.len())]` holds for a loop that stops at the end of `text`.
+   A condition that can stop the program in another way, writes to something outside itself or calls
+   anything but `len` is not proved, because it would no longer run.
+2. [The checker](/compiler/src/rust/flow/contracts.zig) translates a subset of typed expressions into the
+   same integer terms, assumes the requirements and asks whether the condition follows.
+
+Arithmetic must fit its machine type. The trusted steps are name resolution, typing,
 translation and the range solver. This does not prove generated machine code.
 
 Otherwise the checker interprets typed primitive expressions and one level of direct scalar helpers from the same crate, never arbitrary
@@ -41,10 +49,29 @@ failed clause. The diagnostic includes a call and can propose a test for
 a free function. Checked bodies retain their findings. An unchanged body
 can reuse the same evidence.
 
-[Flow](/compiler/src/rust/flow/build/mod.zig) checks requirements at entry
-and remaining postconditions before dropping the parameters. Discharged
-postconditions need no runtime branch. A direct call in the same crate can use a proved comparison of a scalar result with an integer literal to remove arithmetic and bounds checks. Neither passing a sample nor running
-out of fuel authorizes an assumption in a caller.
+### Who checks what, and what may be believed
+
+[The function itself](/compiler/src/rust/flow/build/mod.zig) checks each `requires` when it is entered,
+whoever calls it: a direct call, a function pointer, a trait object or foreign code. So the body may rely
+on it, and `#[blaze::requires(i < xs.len())]` is all that `xs[i]` needs. No caller is trusted, and no
+build leaves the check out. A caller that breaks a requirement compiles, and the program stops there.
+
+A proved `ensures` has no check. Any other is checked before the parameters are dropped.
+
+A caller believes a proved `ensures` and nothing else. "Not proved, N inputs tried" is evidence for a
+person: it removes no check here or in a caller, and neither does running out of fuel. What a caller
+learns are comparisons of the returned integer with a literal, with an integer parameter or with the
+length of a slice parameter, and each part of a condition joined by `&&`. The callee is a function or an
+inherent method of the same crate. A method of a trait gives nothing, since the implementation at the call
+may be another one.
+
+```rust
+#[blaze::ensures(|out| *out < 16)]
+fn low(x: u64) -> usize { (x & 15) as usize }
+fn hex(digits: &[u8; 16], x: u64) -> u8 { digits[low(x)] }   // no guard, no check
+```
+
+Without the `ensures`, or with `x & 31`, `digits[low(x)]` is refused.
 
 ## Remaining work
 
@@ -54,9 +81,9 @@ out of fuel authorizes an assumption in a caller.
 - Charge deterministic steps against a project allowance. Persist the
   frontier, visited inputs and coverage so a later check can extend a search.
   Include the clauses, reachable bodies, target and overflow policy in its key.
-- Discharge requirements at checked calls. Export proved facts with their
-  dependencies and retain guards at unchecked boundaries. Invalidate facts
-  about mutable places on aliasing writes.
+- Skip the entry check at a call that proves the requirements. Give facts about
+  fields and about the payload of an `Option`, and across crates. Invalidate
+  facts about mutable places on aliasing writes.
 
 ## Libraries
 

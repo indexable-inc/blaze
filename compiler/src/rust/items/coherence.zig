@@ -6,7 +6,6 @@ const query = @import("../types/query.zig");
 const ty = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const Def = ids.Def;
-const witness = @import("../types/witness.zig");
 const specialize = @import("../types/solve/specialize.zig");
 const orphans = @import("../types/solve/orphan.zig");
 const Error = query.Error;
@@ -56,7 +55,7 @@ fn inherentOwner(q: anytype, d: Def, i: *const query.Impl) Error!void {
 }
 
 pub fn orphan(q: anytype, d: Def) Error!void {
-    if (q.kind(d) != .impl or witness.named(q, d)) return;
+    if (q.kind(d) != .impl) return;
     const i = try q.impl(d);
     const tr = i.trait orelse return inherentOwner(q, d, i);
     if (tr.def.crate == d.crate) return;
@@ -452,16 +451,6 @@ pub fn coherence(q: anytype, d: Def) Error!void {
     if (q.kind(d) != .impl) return;
     const i = try q.impl(d);
     const key = query.SelfKey.of(q.types, i.self);
-    if (witness.named(q, d)) {
-        for (witness.group(q, d)) |other| {
-            if (other == d or !q.db.crates.bucketOrder(d, other)) continue;
-            const j = try q.impl(other);
-            if (!std.meta.eql(key, query.SelfKey.of(q.types, j.self))) return q.fail(d, "impls of one witness are for different types");
-            if (i.trait.?.def != j.trait.?.def) continue;
-            if (overlaps(q, d, other) catch |err| return propagate(q, d, err)) return conflict(q, d, other, "duplicate named impl");
-        }
-        return;
-    }
     if (i.trait) |tr| {
         const flags = (try q.trait(tr.def)).flags;
         var candidates = q.implsOf(d.owner(), tr.def, key);

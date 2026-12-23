@@ -1,0 +1,221 @@
+//! Results as text, one after another. What is copied from the input as it stands there is not
+//! made a value first.
+
+use std::rc::Rc;
+
+use crate::eval::{At, Code, Compiled, Compiler, Cx, Done, Stop};
+use crate::ops::{fail, is_ordered};
+use crate::syntax::{Ast, Op};
+use crate::value::Value;
+use crate::write::{Indent, Style, quote, write};
+
+/// What stands after each result.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+type End { Line | Nothing | Nul }
+
+/// The results so far, as text.
+type Output(text: String, style: Style, raw: bool, end: End, seq: bool, last: Option<bool>)
+
+impl Output {
+    fn put(mut self, value: Value) -> Done {
+        if self.seq {
+            self.text.push('\u{1e}');
+        }
+        match value {
+            Value::Str(text) if self.raw => {
+                if self.end == End::Nul && text.contains('\0') {
+                    return Err(fail("Cannot dump a string containing NUL with --raw-output0 option".to_string()));
+                }
+                // As jq has it, such a text keeps its quotes.
+                if self.style.ascii {
+                    quote(text, true, mut self.text);
+                } else {
+                    self.text.push_str(text);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) | Value::Arr(_) | Value::Obj(_) => {
+                write(value, self.style, 0, mut self.text);
+            }
+        }
+        self.finish(value.truthy());
+        Ok(())
+    }
+
+    fn finish(mut self, truthy: bool) {
+        self.last = Some(truthy);
+        match self.end {
+            End::Line => self.text.push('\n'),
+            End::Nothing => {}
+            End::Nul => self.text.push('\0'),
+        }
+    }
+}
+
+/// Writes all results of a filter.
+type Emit = Box<dyn Fn(Cx<'_>, &mut Output) -> Done>;
+
+/// Writes the one result of a filter, which stands `usize` levels deep.
+type Piece = Box<dyn Fn(Cx<'_>, Style, usize, &mut String) -> Done>;
+
+type Test = Box<dyn Fn(Cx<'_>) -> Result<bool, Stop>>;
+
+fn emit(mut compiler: Compiler, ast: Ast, at: At) -> Compiled<Emit> {
+    if let Ast::If { cond, then, other: Some(other) } = ast {
+        if let Some(test) = test(mut compiler, cond, at)? {
+            let (then, other) = (emit(mut compiler, then, at)?, emit(mut compiler, other, at)?);
+            return Ok(Box::new(move |cx, out| if test(cx)? { then(cx, mut out) } else { other(cx, mut out) }));
+        }
+    }
+    if let Ast::Comma(first, second) = ast {
+        let (first, second) = (emit(mut compiler, first, at)?, emit(mut compiler, second, at)?);
+        return Ok(Box::new(move |cx, out| {
+            first(cx, mut out)?;
+            second(cx, mut out)
+        }));
+    }
+    if let Ast::Slot(slot) = ast {
+        let slot = slot.clone();
+        return Ok(Box::new(move |cx, out| {
+            if out.raw && !out.style.ascii && !out.seq && out.end != End::Nul {
+                if let Some(inner) = inner(cx.run.record.text(slot)?) {
+                    out.text.push_str(inner);
+                    out.finish(true);
+                    return Ok(());
+                }
+            }
+            out.put(&cx.run.record.slot(slot)?)
+        }));
+    }
+    if let (Ast::Object(_), Some(piece)) = (&ast, piece(mut compiler, ast, at)?) {
+        return Ok(Box::new(move |cx, out| {
+            let start = out.text.len();
+            if out.seq {
+                out.text.push('\u{1e}');
+            }
+            let done = piece(cx, out.style, 0, &mut out.text);
+            if done.is_err() {
+                out.text.truncate(start);
+                return done;
+            }
+            out.finish(true);
+            Ok(())
+        }));
+    }
+    let code = compiler.code(ast, at)?;
+    Ok(Box::new(move |cx, out| code.run(cx, Value::Null, &mut |value| out.put(&value))))
+}
+
+/// What stands between the quotes of a string that has no escapes.
+fn inner(found: Option<(&str, bool)>) -> Option<&str> {
+    let (text, plain) = found?;
+    if plain { text.strip_prefix('"')?.strip_suffix('"') } else { None }
+}
+
+/// A condition that has one result.
+fn test(mut compiler: Compiler, ast: Ast, at: At) -> Compiled<Option<Test>> {
+    if let Ast::And(left, right) = ast {
+        let (Some(left), Some(right)) = (test(mut compiler, left, at)?, test(mut compiler, right, at)?) else { return Ok(None) };
+        return Ok(Some(Box::new(move |cx| Ok(left(cx)? && right(cx)?))));
+    }
+    if let Ast::Or(left, right) = ast {
+        let (Some(left), Some(right)) = (test(mut compiler, left, at)?, test(mut compiler, right, at)?) else { return Ok(None) };
+        return Ok(Some(Box::new(move |cx| Ok(left(cx)? || right(cx)?))));
+    }
+    if let Ast::Binary { op: op @ (Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge), left, right } = ast {
+        if let (Ast::Slot(slot), Ast::Const(wanted)) = (&*left, &*right) {
+            return Ok(Some(compared(op.clone(), slot.clone(), wanted.clone())));
+        }
+    }
+    Ok(match compiler.code(ast, at)? {
+        Code::One(one) => Some(Box::new(move |cx| Ok(one(cx, Value::Null)?.truthy()))),
+        Code::Many(_) => None,
+    })
+}
+
+/// Compares a place with a value that is known. A number or a text is compared as it stands.
+fn compared(move op: Op, move slot: usize, move wanted: Value) -> Test {
+    Box::new(move |cx| {
+        if let (Some(wanted), Some(inner)) = (wanted.as_str(), inner(cx.run.record.text(slot)?)) {
+            return Ok(is_ordered(op, inner.as_bytes().cmp(wanted.as_bytes())));
+        }
+        Ok(is_ordered(op, crate::value::order(&cx.run.record.slot(slot)?, &wanted)))
+    })
+}
+
+/// The writer of a filter's result, if it has one result whatever its input is.
+fn piece(mut compiler: Compiler, ast: Ast, at: At) -> Compiled<Option<Piece>> {
+    if let Ast::Slot(slot) = ast {
+        let slot = slot.clone();
+        return Ok(Some(Box::new(move |cx, style, depth, out| {
+            let (text, plain) = cx.run.record.text(slot)?.unwrap_or(("null", true));
+            if style.colors.is_some() || style.ascii || !is_as_written(text, plain) {
+                write(&cx.run.record.slot(slot)?, style, depth, mut out);
+            } else {
+                out.push_str(text);
+            }
+            Ok(())
+        })));
+    }
+    if let Ast::Object(entries) = ast {
+        let mut parts: Vec<(Rc<str>, Piece)> = Vec::new();
+        for (key, value) in entries.iter() {
+            let Ast::Const(Value::Str(key)) = key else { return Ok(None) };
+            if parts.iter().any(|(known, _)| **known == *key) {
+                return Ok(None);
+            }
+            let Some(value) = piece(mut compiler, value, at)? else { return Ok(None) };
+            parts.push((key.clone(), value));
+        }
+        return Ok(Some(object(move parts)));
+    }
+    Ok(match compiler.code(ast, at)? {
+        Code::One(one) => Some(Box::new(move |cx, style, depth, out| {
+            write(&one(cx, Value::Null)?, style, depth, mut out);
+            Ok(())
+        })),
+        Code::Many(_) => None,
+    })
+}
+
+fn object(move parts: Vec<(Rc<str>, Piece)>) -> Piece {
+    // The names as they are written, with what stands before each in one line.
+    let mut plain = Vec::new();
+    for (at, (key, _)) in parts.iter().enumerate() {
+        let mut text = String::from(if at == 0 { "{" } else { "," });
+        quote(key, false, mut text);
+        text.push(':');
+        plain.push(move text);
+    }
+    Box::new(move |cx, style, depth, out| {
+        if style.indent == Indent::None && !style.sorted && !style.ascii && style.colors.is_none() && !parts.is_empty() {
+            for (name, (_, value)) in plain.iter().zip(parts.iter()) {
+                out.push_str(name);
+                value(cx, style, depth + 1, mut out)?;
+            }
+            out.push('}');
+            return Ok(());
+        }
+        let mut map = crate::value::Map::default();
+        for (key, value) in parts.iter() {
+            let mut text = String::new();
+            value(cx, crate::write::COMPACT, 0, &mut text)?;
+            let value = crate::read::value(&text, 0).map(|(value, _)| value).unwrap_or_default();
+            map.insert(key.clone(), move value);
+        }
+        write(&Value::map(move map), style, depth, mut out);
+        Ok(())
+    })
+}
+
+/// Whether jq writes the value just as `text` does.
+fn is_as_written(text: &str, plain: bool) -> bool {
+    match text.as_bytes().first() {
+        Some(b'"') => plain,
+        Some(b't' | b'f' | b'n') => true,
+        Some(b'{' | b'[') | None => false,
+        Some(_) => {
+            let digits = text.strip_prefix('-').unwrap_or(text);
+            text.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.' || byte == b'-') && !digits.starts_with("0.00000")
+        }
+    }
+}

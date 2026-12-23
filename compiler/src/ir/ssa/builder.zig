@@ -715,17 +715,30 @@ pub const SsaBuilder = struct {
         });
     }
 
-    pub fn load128(self: *SsaBuilder, t: IrType, ptr: ValueId) !ValueId {
+    pub fn load128(self: *SsaBuilder, t: IrType, ptr: ValueId, offset: u32) !ValueId {
         if (!t.isVector() or t.byteWidth() != 16) return error.InvalidNeonOperands;
-        return self.emitCall(.vector, VectorOp.vload128.encode(), t, &.{ptr});
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .load128, .ty = t, .lhs = self.resolve(ptr), .rhs = offset });
     }
 
-    pub fn binary128(self: *SsaBuilder, op: VectorOp, lhs: ValueId, rhs: ValueId) !ValueId {
-        const t = op.packet() orelse return error.InvalidNeonOperands;
+    pub fn store128(self: *SsaBuilder, ptr: ValueId, val: ValueId, offset: u32) !void {
+        self.flushPendingStores();
+        const v = self.resolve(val);
+        if (self.insts.items(.ty)[v].byteWidth() != 16 or !self.insts.items(.ty)[v].isVector()) return error.InvalidNeonOperands;
+        _ = try self.emitBody(.{ .op = .store128, .ty = .void, .lhs = self.resolve(ptr), .rhs = v, .aux = offset });
+    }
+
+    /// A vector operation on values. `rhs` is NONE where the operation has one operand.
+    pub fn v128(self: *SsaBuilder, op: VectorOp, lhs: ValueId, rhs: ValueId) !ValueId {
+        if (!op.valued() or (rhs != NONE) != (op.binary() or op == .shrn)) return error.InvalidNeonOperands;
         const a = self.resolve(lhs);
-        const b = self.resolve(rhs);
-        if (self.insts.items(.ty)[a] != t or self.insts.items(.ty)[b] != t) return error.InvalidNeonOperands;
-        return self.emitBody(.{ .op = .v128, .ty = t, .lhs = a, .rhs = b, .aux = op.encode() });
+        const b = if (rhs == NONE) a else self.resolve(rhs);
+        for ([2]ValueId{ a, b }, 0..) |v, i| {
+            const t = self.insts.items(.ty)[v];
+            const word = op.scalarInput(if (rhs == NONE) 0 else i);
+            if (word != t.isIntOrPtr() or (!word and (!t.isVector() or t.byteWidth() != 16))) return error.InvalidNeonOperands;
+        }
+        return self.emitBody(.{ .op = .v128, .ty = op.valueType(), .lhs = a, .rhs = b, .aux = op.encode() });
     }
 
     pub fn neon(self: *SsaBuilder, op: Neon, a: ValueId, b: ValueId, dest: ValueId) !ValueId {

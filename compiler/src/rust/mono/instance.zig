@@ -7,7 +7,6 @@ const graphs = @import("../flow/stored.zig");
 const tidy = @import("../flow/drops/tidy.zig");
 const questions = @import("../flow/questions.zig");
 const tys = @import("../types/ty.zig");
-const witness = @import("../types/witness.zig");
 const code = @import("../code/lower.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
@@ -145,10 +144,6 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
             op.constant.ty = try queue.represent(op.constant.ty, args);
             try value(queue, stored, &op.constant, args, depth);
         },
-        .witness => |i| {
-            const x = statements[i].assign.value.cast.value;
-            statements[i].assign.value = .{ .use = x };
-        },
         .cast => |i| try cast(queue, &g, &statements[i].assign.value.cast, depth),
         .unsize => |x| unsized = try unsize(queue, statements[x.statement].assign.value.cast.ty, x.from, args, depth) or unsized,
         .float => |i| if (row) |r| try routine(queue, r, &g, statements[i], &routines),
@@ -168,7 +163,11 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
             try rewrite.call(queue, i, rule);
             continue;
         };
-        if (row) |r| if (machine == .vector and machine.vector.rootsHalves()) soft.rooted(r, &routines);
+        if (row) |r| switch (machine) {
+            .vector => |x| if (x.rootsHalves()) soft.rooted(r, &routines),
+            .transfer => |x| if (x.routine()) |name| routines.insert(name),
+            else => {},
+        };
     }
     rewrite.finish();
     if (row) |r| {
@@ -180,7 +179,7 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
     return g;
 }
 
-/// A list holds the arguments of a constant, which keep their witnesses. They may be open: see `Key.complete`.
+/// A list holds the arguments of a constant, which may be open: see `Key.complete`.
 fn ask(queue: *Queue, t: T, args: T) !T {
     if (queue.ts.tag(t) != .list) return queue.represent(t, args);
     if (!queue.ts.flags(args).has_param) return queue.concrete(t, args);
@@ -320,18 +319,16 @@ fn cast(queue: *Queue, g: *const Body, c: *@FieldType(cfg.Rvalue, "cast"), depth
 /// Returns whether the cast changes a struct, which `coerce.structs` takes apart.
 fn unsize(queue: *Queue, to: T, from: T, args: T, depth: u32) !bool {
     const ts = queue.ts;
-    // The vtable would hold T's impl: a represented type no longer names its witness.
-    const seen = try queue.concrete(from, args);
-    const plain = try witness.represent(ts, seen);
-    if (ts.tag(to) == .adt) return if (seen != plain) error.GapWitnessObject else true;
+    const plain = try queue.concrete(from, args);
+    if (ts.tag(to) == .adt) return true;
     const object = try places.pointee(ts, to);
-    if (ts.tag(object) == .dynamic and seen != plain) return error.GapWitnessObject;
     try queue.dispatch.vtable(queue, try places.pointee(ts, plain), object, depth);
     return false;
 }
 
 /// Code calls these routines without naming them. That is no edge for effects: arithmetic has none.
 fn routine(queue: *Queue, row: *const ssa.convention.Convention, g: *const Body, stmt: cfg.Statement, set: *soft.Set) !void {
+    if (stmt == .copy_nonoverlapping) return set.insert(.memcpy);
     if (stmt != .assign) return;
     const operand = switch (stmt.assign.value) {
         .binary => |x| x.lhs,

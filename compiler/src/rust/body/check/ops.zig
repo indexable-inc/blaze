@@ -1,7 +1,5 @@
 //! Primitive operators constrain inference now. Legality follows numeric fallback.
 const literals = @import("literal.zig");
-const witness = @import("witness.zig");
-const scope = @import("scope.zig");
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
@@ -155,11 +153,8 @@ pub fn coerceFrom(c: anytype, e: E, from: T, to: T, fresh_borrow: bool) anyerror
         try calls.solve(c, false);
     // `Hp<{ LEN }>` and `Hp<32>` are one type, and not one that unsizes to the other.
     const settled = a == b or try settle(c, e, &a, &b);
-    try scope.meet(c, e, a, b);
     a = c.table.shallow(a);
     b = c.table.shallow(b);
-    if (try witness.mentions(c, a) or try witness.mentions(c, b))
-        if (try witness.convert(c, e, a, b)) |t| return t;
     const x = c.ts.get(a);
     const y = c.ts.get(b);
     if (x == .ref and (y == .ref or y == .ptr)) {
@@ -302,7 +297,6 @@ fn builtin(ts: ty.Types, v: T) bool {
 
 /// `1 << &n` on numbers is the built-in operator, whose type is that of its left side: many impls fit the literal.
 fn throughReference(c: anytype, e: E, op: h.Op, written_left: T, written_right: T, out: T) !void {
-    if (c.scopes.now != null) return;
     const left = behind(c, written_left);
     const right = behind(c, written_right);
     const l = number(c.ts, left) orelse return;
@@ -421,7 +415,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 else => operator.contents(c, v) orelse operator.unary(c, e, x, v),
             };
             if (x.op == .neg and c.ts.tag(v) == .arbitrary_int and c.b.exprs[@backingInt(x.value)] == .lit) return v;
-            if (!builtin(c.ts, v) or try scope.overrides(c, e, if (x.op == .neg) c.q.lang(.neg) else c.q.lang(.not), &.{v})) return operator.unary(c, e, x, v);
+            if (!builtin(c.ts, v)) return operator.unary(c, e, x, v);
             return v;
         },
         inline .binary, .assign_op => |x, tag| {
@@ -459,8 +453,6 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 const tr = operator.traitOf(c.q, operator.of(x.op, assign).trait) orelse return c.fault(e, .mismatched_types, right, left);
                 return c.fault(e, .unsatisfied_bound, try operator.between(c, tr, left, right), .err);
             }
-            if (!logical and try scope.overrides(c, e, operator.traitOf(c.q, operator.of(x.op, assign).trait), &.{ left, right }))
-                return operator.binary(c, e, x, c.table.shallow(left), c.table.shallow(right), assign);
             return if (assign) .unit else if (comparison(x.op)) .bool else left;
         },
         .assign => |x| {
