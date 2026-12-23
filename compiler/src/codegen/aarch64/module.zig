@@ -358,6 +358,8 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
                             const at = base + fp.word_idx;
                             m.words[at] = enc.half(m.words[at], fp.part == .low, @as(u64, at) * 4, m.offsets[fp.target_fn]) orelse return error.AdrOutOfRange;
                         },
+                        // Only the distance of a thread-local has these.
+                        .high, .upper, .lower => return error.UnsupportedOp,
                     };
                     for (result.rodata.items) |rp| try patchAddress(m.words, base + rp.word_idx, rp.rd, m.rodata + rp.rodata_offset);
                     inline for (.{ result.globals.items, result.externs.items }) |patches| {

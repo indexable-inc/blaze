@@ -542,7 +542,7 @@ test "rust.code the entry of a program for Linux calls the constructors of an ar
             try t.expectEqualStrings("\x01archives", out.module.extern_syms.items[held.sym]);
             calls += 1;
         }
-        try t.expectEqual(if (whole) 2 else 1, calls);
+        try t.expectEqual(@as(usize, if (whole) 2 else 1), calls);
     }
 }
 
