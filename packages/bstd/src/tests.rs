@@ -105,6 +105,7 @@ mod grants;
 mod guest;
 mod hold;
 mod home;
+mod iter;
 mod layers;
 mod env;
 mod eval;
@@ -152,8 +153,10 @@ mod swap;
 mod syncs;
 #[cfg(all(blaze_stage0_rustc, debug_assertions))]
 mod unfinished;
+mod time_req;
 mod upgrades;
 mod walk;
+mod watch_req;
 mod world;
 mod writers;
 
