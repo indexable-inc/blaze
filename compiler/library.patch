@@ -1,10 +1,10 @@
 diff --git a/DIGEST b/DIGEST
 new file mode 100644
-index 0000000000000000000000000000000000000000..f2e136d9461a53166ea21e326f4ccab21b6726f4
+index 0000000000000000000000000000000000000000..118a9929c4b1f1de6ac7a941bfb0b135c45299cc
 --- /dev/null
 +++ b/DIGEST
 @@ -0,0 +1 @@
-+5e7cdbdbfe81012d84fd66dbe8395bc0032df43f890a60d2d9c980c948f0be15
++4ada139e92b8d65ee9d7317a471f588f6e74775913a662a8cd3d7e9e4853558e
 diff --git a/UPSTREAM b/UPSTREAM
 new file mode 100644
 index 0000000000000000000000000000000000000000..bf322db7f5e41dd9c56e4f63bce001c58027e184
@@ -2251,7 +2251,7 @@ index b9c21ab2d6a650c00f9963eccb9207b3153bb08e..392b96ed1ecde8d3fa623beda2fe0ff4
          // simply always called `rand::thread_rng().gen()` twice. In #31356 it
          // was discovered, however, that because we re-seed the thread-local RNG
 diff --git a/std/src/io/stdio.rs b/std/src/io/stdio.rs
-index f72a55366bfdd8b08b7dddc599f7647158a70413..64696d2630401197e9f071022e59f1ea35222197 100644
+index f72a55366bfdd8b08b7dddc599f7647158a70413..83886b68fc6606ccc8a6e5516d107f4783893614 100644
 --- a/std/src/io/stdio.rs
 +++ b/std/src/io/stdio.rs
 @@ -127,10 +127,12 @@ impl Read for StdinRaw {
@@ -2356,7 +2356,7 @@ index f72a55366bfdd8b08b7dddc599f7647158a70413..64696d2630401197e9f071022e59f1ea
      /// [`Stdin`]: crate::io::Stdin
      #[doc(alias = "isatty", alias = "atty")]
      #[stable(feature = "is_terminal", since = "1.70.0")]
-+    #[blaze::footprint(child_input, trusted = "the parent supplies the streams and complete input")]
++    #[blaze::footprint(child_stream, trusted = "the test supplies the queried stream")]
      fn is_terminal(&self) -> bool;
  }
  
@@ -2536,7 +2536,7 @@ index b41391f19dccf4e344466b437073fdca7fcda4e0..55bc17164d91ccd31375b2431d841164
          let qspare = self.as_inner().as_inner().st_qspare;
          [qspare[0] as u64, qspare[1] as u64]
 diff --git a/std/src/os/fd/owned.rs b/std/src/os/fd/owned.rs
-index dd6336748db2c0042b7139f0349595060bd13f24..8636cda94cafc074e96abf613c8d843e78f1f499 100644
+index dd6336748db2c0042b7139f0349595060bd13f24..3f21b55b80a0ec05532d80b6b89fe9665b6a74ce 100644
 --- a/std/src/os/fd/owned.rs
 +++ b/std/src/os/fd/owned.rs
 @@ -136,6 +136,7 @@ impl BorrowedFd<'_> {
@@ -2599,7 +2599,7 @@ index dd6336748db2c0042b7139f0349595060bd13f24..8636cda94cafc074e96abf613c8d843e
  #[stable(feature = "io_safety", since = "1.63.0")]
  impl AsFd for io::Stdin {
      #[inline]
-+    #[blaze::footprint(child_input, trusted = "the child borrows a supplied stream")]
++    #[blaze::footprint(child_stream, trusted = "the child borrows a supplied stream")]
      fn as_fd(&self) -> BorrowedFd<'_> {
          unsafe { BorrowedFd::borrow_raw(0) }
      }
@@ -2607,7 +2607,7 @@ index dd6336748db2c0042b7139f0349595060bd13f24..8636cda94cafc074e96abf613c8d843e
  #[stable(feature = "io_safety", since = "1.63.0")]
  impl<'a> AsFd for io::StdinLock<'a> {
      #[inline]
-+    #[blaze::footprint(child_input, trusted = "the child borrows a supplied stream")]
++    #[blaze::footprint(child_stream, trusted = "the child borrows a supplied stream")]
      fn as_fd(&self) -> BorrowedFd<'_> {
          // SAFETY: user code should not close stdin out from under the standard library
          unsafe { BorrowedFd::borrow_raw(0) }
@@ -2615,7 +2615,7 @@ index dd6336748db2c0042b7139f0349595060bd13f24..8636cda94cafc074e96abf613c8d843e
  #[stable(feature = "io_safety", since = "1.63.0")]
  impl AsFd for io::Stdout {
      #[inline]
-+    #[blaze::footprint(child_input, trusted = "the child borrows a supplied stream")]
++    #[blaze::footprint(child_stream, trusted = "the child borrows a supplied stream")]
      fn as_fd(&self) -> BorrowedFd<'_> {
          unsafe { BorrowedFd::borrow_raw(1) }
      }
@@ -2623,7 +2623,7 @@ index dd6336748db2c0042b7139f0349595060bd13f24..8636cda94cafc074e96abf613c8d843e
  #[stable(feature = "io_safety", since = "1.63.0")]
  impl<'a> AsFd for io::StdoutLock<'a> {
      #[inline]
-+    #[blaze::footprint(child_input, trusted = "the child borrows a supplied stream")]
++    #[blaze::footprint(child_stream, trusted = "the child borrows a supplied stream")]
      fn as_fd(&self) -> BorrowedFd<'_> {
          // SAFETY: user code should not close stdout out from under the standard library
          unsafe { BorrowedFd::borrow_raw(1) }
@@ -2631,7 +2631,7 @@ index dd6336748db2c0042b7139f0349595060bd13f24..8636cda94cafc074e96abf613c8d843e
  #[stable(feature = "io_safety", since = "1.63.0")]
  impl AsFd for io::Stderr {
      #[inline]
-+    #[blaze::footprint(child_input, trusted = "the child borrows a supplied stream")]
++    #[blaze::footprint(child_stream, trusted = "the child borrows a supplied stream")]
      fn as_fd(&self) -> BorrowedFd<'_> {
          unsafe { BorrowedFd::borrow_raw(2) }
      }
@@ -2639,7 +2639,7 @@ index dd6336748db2c0042b7139f0349595060bd13f24..8636cda94cafc074e96abf613c8d843e
  #[stable(feature = "io_safety", since = "1.63.0")]
  impl<'a> AsFd for io::StderrLock<'a> {
      #[inline]
-+    #[blaze::footprint(child_input, trusted = "the child borrows a supplied stream")]
++    #[blaze::footprint(child_stream, trusted = "the child borrows a supplied stream")]
      fn as_fd(&self) -> BorrowedFd<'_> {
          // SAFETY: user code should not close stderr out from under the standard library
          unsafe { BorrowedFd::borrow_raw(2) }
@@ -3292,6 +3292,21 @@ index a34eabbccb1fc39b82393c62720b6d923c3a1fd0..4c03d6a7234c017a3312f449541f89dd
          match &self.flavor {
              ReceiverFlavor::Array(chan) => chan.recv(Some(deadline)),
              ReceiverFlavor::List(chan) => chan.recv(Some(deadline)),
+diff --git a/std/src/sync/mpmc/waker.rs b/std/src/sync/mpmc/waker.rs
+index de913f0d421cc3a345f032e98124a9bd6b0347e3..168a3e78091f2758391e15916018db485553a5a8 100644
+--- a/std/src/sync/mpmc/waker.rs
++++ b/std/src/sync/mpmc/waker.rs
+@@ -185,6 +185,10 @@ impl SyncWaker {
+     /// Notifies all threads that the channel is disconnected.
+     #[inline]
+     pub(crate) fn disconnect(&self) {
++        // Publish the final disconnect and release the waker lock together.
++        // Otherwise the receiver can finish while the last sender is still
++        // in its destructor, making a completed worker look detached.
++        let _process = crate::sys::world::schedule::process();
+         let mut inner = self.inner.lock().unwrap();
+         inner.disconnect();
+         self.is_empty
 diff --git a/std/src/sys/args/unix.rs b/std/src/sys/args/unix.rs
 index 197931d8cc8d214c482cc23e1bd0123ac34d983e..b130d1d69b95fd8106f696b00d01131bec7229e8 100644
 --- a/std/src/sys/args/unix.rs
@@ -4324,7 +4339,7 @@ index e0d52a6c5c295719ffdf8aefb3ce977778a50754..1afa94832b02626ccb4df9130a9f19a9
              res.unwrap();
          }
 diff --git a/std/src/sys/process/unix/common.rs b/std/src/sys/process/unix/common.rs
-index 4f281a4d627518a5fc777d6bed42dd0c6530f017..1146301b297e4a61a3d5d26dc2b5abdf009a8ce8 100644
+index 4f281a4d627518a5fc777d6bed42dd0c6530f017..3425393868e505cf8cc775d5375422affe8c3f31 100644
 --- a/std/src/sys/process/unix/common.rs
 +++ b/std/src/sys/process/unix/common.rs
 @@ -341,6 +341,13 @@ impl Command {
@@ -4341,18 +4356,23 @@ index 4f281a4d627518a5fc777d6bed42dd0c6530f017..1146301b297e4a61a3d5d26dc2b5abdf
          let maybe_env = self.env.capture_if_changed();
          maybe_env.map(|env| construct_envp(env, &mut self.saw_nul))
      }
-@@ -365,6 +372,10 @@ impl Command {
+@@ -365,6 +372,15 @@ impl Command {
          let stdin = self.stdin.as_ref().unwrap_or(default_stdin);
          let stdout = self.stdout.as_ref().unwrap_or(&default);
          let stderr = self.stderr.as_ref().unwrap_or(&default);
 +        // An inherited stream may belong to the caller of the harness.
-+        if [stdin, stdout, stderr].iter().any(|s| matches!(s, Stdio::Inherit | Stdio::StaticFd(_))) {
++        if matches!(stdin, Stdio::Inherit | Stdio::StaticFd(_)) {
 +            crate::sys::world::unsupported();
++        } else if crate::sys::world::current().is_some()
++            && [stdout, stderr].iter().any(|s| matches!(s, Stdio::Inherit | Stdio::StaticFd(_)))
++        {
++            // Inheritance matters only if the program inspects its output streams.
++            crate::sys::world::observe(b'i', crate::path::Path::new(self.get_program()), Ok(&[]));
 +        }
          let (their_stdin, our_stdin) = stdin.to_child_stdio(true)?;
          let (their_stdout, our_stdout) = stdout.to_child_stdio(false)?;
          let (their_stderr, our_stderr) = stderr.to_child_stdio(false)?;
-@@ -643,6 +654,7 @@ pub fn read_output(
+@@ -643,6 +659,7 @@ pub fn read_output(
      err: ChildPipe,
      stderr: &mut Vec<u8>,
  ) -> io::Result<()> {
@@ -5875,10 +5895,10 @@ index 0000000000000000000000000000000000000000..25dc35833929b7d5b08cf4275ac9e3da
 +}
 diff --git a/std/src/sys/world.rs b/std/src/sys/world.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7f2a47d1ca5a10614aa517d8e3d32b0c4e878d3c
+index 0000000000000000000000000000000000000000..f260a6f4a4b83af6ad02adcf951232609ec46e4c
 --- /dev/null
 +++ b/std/src/sys/world.rs
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,208 @@
 +//! Inputs of one test. Only the harness installs a world, after the compiler has
 +//! ruled out effects that could observe the difference between its clock and the OS.
 +use crate::cell::RefCell;
@@ -6016,6 +6036,9 @@ index 0000000000000000000000000000000000000000..7f2a47d1ca5a10614aa517d8e3d32b0c
 +
 +pub(crate) fn temp_dir() -> Option<PathBuf> {
 +    let world = current()?;
++    // No other slot may try to create the same directory while the
++    // reentrant filesystem hook needs the files lock released.
++    let _native = schedule::native();
 +    let mut files = world.files.lock().unwrap();
 +    if !files.made {
 +        let dir = files.temp.clone();

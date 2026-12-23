@@ -21,7 +21,7 @@ const S = []const u8;
 pub const Key = [16]u8;
 /// `outside`: why it has to run every time. Tests of one `group` share memory that one of them can write to, so each may
 /// depend on what the others did: all of them pass together, or nobody knows. The key has those of the others.
-pub const Test = struct { path: S, key: Key, outside: ?S, fixed: bool = false, group: ?u32 = null };
+pub const Test = struct { path: S, key: Key, outside: ?S, fixed: bool = false, group: ?u32 = null, streams: bool = false };
 
 pub const Span = @import("../code/constants.zig").Span;
 
@@ -84,7 +84,15 @@ const Does = packed struct(u8) {
     native_process: bool = false,
     inode: bool = false,
     metadata: bool = false,
-    _: u2 = 0,
+    streams: bool = false,
+    _: u1 = 0,
+
+    fn refusal(x: Does) ?S {
+        if (x.native_process) return "it can observe a native identifier or the timing of a child";
+        if (x.inode) return "it reads an inode number";
+        if (x.metadata) return "it reads platform-specific file metadata";
+        return null;
+    }
 
     fn add(x: *Does, y: Does) void {
         x.* = @bitCast(@as(u8, @bitCast(x.*)) | @as(u8, @bitCast(y)));
@@ -343,7 +351,8 @@ const Graph = struct {
                 boundary = true;
                 break :world null;
             },
-            .child_input => world: {
+            .child_input, .child_stream => world: {
+                out.does.streams = is == .child_stream;
                 if (!g.child or !g.schedules) break :world "the harness does not supply this input";
                 boundary = true;
                 break :world null;
@@ -385,7 +394,9 @@ const Graph = struct {
                 .call, .fn_ptr => to: {
                     defer aux.* = 0;
                     if (op == .call and try g.descriptorCall(f, @intCast(index))) {
-                        digest.add(&h, try g.calleeRole(aux.*));
+                        const via = try g.calleeRole(aux.*);
+                        if (via == .take_fd) out.does.streams = true;
+                        digest.add(&h, via);
                         continue;
                     }
                     // The library calls its instructions by functions that the compiler makes.
@@ -505,7 +516,7 @@ const Graph = struct {
     }
 
     /// Numbers what `root` reaches in the order in which it is found, which no edit elsewhere changes.
-    /// `order` has them, up to the first that asks something outside.
+    /// Keep the shortest path to each distinct reason, in discovery order.
     fn walk(g: *Graph, root: u32, path: S, how: S, seen: []u32, round: u32, number: []u32, order: *std.ArrayList(u32)) !struct { Key, ?S } {
         order.clearRetainingCapacity();
         var h: Blake3 = .init(.{});
@@ -520,6 +531,8 @@ const Graph = struct {
         try from.append(g.a, root);
         var implementations: std.ArrayList(u32) = .empty;
         defer implementations.deinit(g.a);
+        var reasons: std.StringArrayHashMapUnmanaged(S) = .empty;
+        defer reasons.deinit(g.a);
         var looks = false;
         var i: usize = 0;
         while (i < order.items.len) : (i += 1) {
@@ -529,7 +542,11 @@ const Graph = struct {
                 continue;
             }
             const n = try g.node(at);
-            if (n.outside) |why| return .{ @splat(0), try g.through(why, at, from.items, number) };
+            const refusal = n.outside orelse if (g.child) n.does.refusal() else null;
+            if (refusal) |why| {
+                const entry = try reasons.getOrPut(g.a, why);
+                if (!entry.found_existing) entry.value_ptr.* = try g.through(why, at, from.items, number);
+            }
             if (n.implementation.len != 0) try implementations.append(g.a, at);
             looks = looks or n.looks;
             h.update(&n.own);
@@ -543,6 +560,7 @@ const Graph = struct {
                 digest.add(&h, .{ number[e.to], e.distance });
             }
         }
+        if (reasons.count() != 0) return .{ @splat(0), try std.mem.join(g.a, "\n  ", reasons.values()) };
         // Finish the visible graph first. A helper reached both directly
         // and behind a boundary must still report its outside effects.
         const visible = order.items.len;
@@ -714,10 +732,12 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
                 one[0].outside = try a.dupe(u8, reason);
                 break;
             }
+            one[0] = .{ .path = "main", .key = key, .fixed = true, .outside = null };
             for (order.items) |at| {
-                if (g.nodes[at]) |n| if (n.does.native_process or n.does.inode or n.does.metadata) break;
-            } else {
-                one[0] = .{ .path = "main", .key = key, .fixed = true, .outside = null };
+                if (g.nodes[at]) |n| if (n.does.streams) {
+                    one[0].streams = true;
+                    break;
+                };
             }
             break;
         };
@@ -750,8 +770,6 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
             continue;
         }
         if (why) |w| to.outside = try a.dupe(u8, w);
-        // One that asks something outside has to be followed to its end, for what it shares with others.
-        if (why != null) try g.rest(seen, @intCast(round), &order);
         for (order.items) |at| if (g.nodes[at]) |n| does[round - 1].add(n.does);
         for (order.items) |at| if (g.kindOf(at) == .shared and try g.role(g.spans[at - g.functions()].def) != .settled) {
             const first = try shared.getOrPut(work, at);
@@ -786,14 +804,12 @@ pub fn of(a: A, q: *Worker, root: *const names.Crate, m: *const ssa.Module, owne
     if (begins) for (out) |*t| if (t.outside == null) {
         t.outside = "some code of the program runs before `main`";
     };
-    for (out, does) |*t, effect| if (t.outside == null) {
-        t.fixed = true;
-        // Metadata does not interfere with scheduling. Even an inode read
-        // on an error path must not deprive started programs of their world.
-        if (effect.metadata) t.outside = "it reads platform-specific file metadata";
-        if (effect.inode) t.outside = "it reads an inode number";
-        if (effect.native_process) t.outside = "it can observe a native identifier or the timing of a child";
-    };
+    for (out, does) |*t, effect| {
+        if (t.outside == null) t.fixed = true;
+        for ([_]Does{ .{ .metadata = effect.metadata }, .{ .inode = effect.inode }, .{ .native_process = effect.native_process } }) |part| {
+            if (part.refusal()) |why| t.outside = if (t.outside) |prior| try std.fmt.allocPrint(a, "{s}\n  {s}", .{ prior, why }) else why;
+        }
+    }
     for (does, 0..) |x, i| for (out, does) |*t, y| if (t.outside == null) {
         if (x.hooks) t.outside = try std.fmt.allocPrint(a, "{s} says what a panic does", .{out[i].path});
         if (x.sets and !out[i].fixed and y.traces) t.outside = try std.fmt.allocPrint(a, "it asks for a backtrace, and {s} changes the environment", .{out[i].path});

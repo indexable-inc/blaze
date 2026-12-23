@@ -38,6 +38,7 @@ pub const Footprint = enum {
     descriptor,
     native_process,
     child_input,
+    child_stream,
     file_fd,
     take_fd,
     release_fd,

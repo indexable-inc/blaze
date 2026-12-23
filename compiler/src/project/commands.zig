@@ -929,8 +929,13 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
         _ = try confined.programPaths(a, io, &env, made.started);
         const guard = try passed.lock(a, io, file);
         defer guard.close(io);
-        const p = try passed.plan(a, io, file, args, &env, asked.rerun, if (made.alone) "." else made.dir, asked.build.goal);
-        if (asked.why) if (p) |x| for (x.record.tests) |t| if (t.outside) |why| try w.print("{s} runs every time: {s}\n", .{ t.path, why });
+        var p = try passed.plan(a, io, file, args, &env, asked.rerun, if (made.alone) "." else made.dir, asked.build.goal);
+        if (asked.why) if (p) |*x| {
+            x.why = w;
+            for (x.record.tests, x.takes) |t, takes| if (takes) {
+                if (t.outside) |why| try w.print("{s} runs every time: {s}\n", .{ t.path, why });
+            };
+        };
         if (p) |x| if (x.left != 0) {
             try w.print("{d} {s} not run in {s}: passed before, and nothing they use has changed (--rerun runs them)\n", .{ x.left, if (x.left == 1) "test" else "tests", std.fs.path.basename(file) });
             if (x.rest == 0) continue;
@@ -2275,6 +2280,20 @@ test "rust.check tests run again when a package program or its input changes" {
         try t.expect(std.mem.endsWith(u8, try trial.outcomes(made, "answer-", 1), "-two"));
         try trial.runs(made, &.{"shell"});
     }
+    // A discarded descriptor and a number observed by user code differ.
+    try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
+        \\use std::os::fd::AsRawFd;
+        \\fn main() {
+        \\    let f = std::fs::File::open("input").unwrap();
+        \\    println!("{} {:?}", f.as_raw_fd(), f.metadata().unwrap().modified());
+        \\}
+    });
+    const unknown = try make(a, t.io, trial.dir, &trial.lib, .{ .dir = trial.dir, .tests = true, .target = trial.host }, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, unknown.status);
+    var reasons = Io.Writer.Allocating.init(a);
+    try passed.explainProgram(a, t.io, unknown.started[0], &reasons.writer);
+    for ([_]S{ "raw file descriptor", "file time" }) |why| try t.expect(std.mem.find(u8, reasons.written(), why) != null);
+
     // Each side writes more than a pipe holds before reading anything.
     try dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
         \\use std::io::{self, Read, Write};
@@ -2314,17 +2333,18 @@ test "rust.check tests run again when a package program or its input changes" {
         \\}
         \\#[test] fn sleeping_writer() { feed(5, Duration::from_millis(1)); }
         \\#[test] fn race_two_children() {
-        \\    let order = Mutex::new(Vec::new());
-        \\    thread::scope(|s| {
-        \\        for i in 0..3 {
-        \\            let order = &order;
-        \\            s.spawn(move || {
-        \\                assert!(start().wait_with_output().unwrap().status.success());
-        \\                order.lock().unwrap().push(i);
-        \\            });
-        \\        }
-        \\    });
-        \\    assert!(!std::fs::exists(format!("delivery-{:?}", order.into_inner().unwrap())).unwrap());
+        \\    let (tx, rx) = std::sync::mpsc::channel();
+        \\    for i in 0..3 {
+        \\        let tx = tx.clone();
+        \\        thread::spawn(move || {
+        \\            assert!(start().wait_with_output().unwrap().status.success());
+        \\            tx.send(i).unwrap();
+        \\        });
+        \\    }
+        \\    drop(tx);
+        \\    let order = rx.iter().collect::<Vec<_>>();
+        \\    assert_eq!(order, [0, 1, 2]);
+        \\    assert!(!std::fs::exists(format!("delivery-{order:?}")).unwrap());
         \\}
         \\#[test] fn race_child_and_thread() {
         \\    let count = Mutex::new(0);

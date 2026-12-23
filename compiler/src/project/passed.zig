@@ -29,6 +29,7 @@ const Record = struct {
         outside: ?S = null,
         group: ?u32 = null,
         watchdog: bool = false,
+        streams: bool = true,
 
         fn stalled(t: *Row) void {
             t.fixed = false;
@@ -83,7 +84,7 @@ pub fn note(a: A, io: Io, program: S, tests: []const footprint.Test) !void {
     for (old.tests) |t| if (t.watchdog) try stalled.put(a, t.key, {});
     const rows = try a.alloc(Record.Row, tests.len);
     for (rows, tests) |*to, t| {
-        to.* = .{ .path = t.path, .key = std.fmt.bytesToHex(t.key, .lower), .fixed = t.fixed, .outside = t.outside, .group = t.group };
+        to.* = .{ .path = t.path, .key = std.fmt.bytesToHex(t.key, .lower), .fixed = t.fixed, .outside = t.outside, .group = t.group, .streams = t.streams };
         if (t.fixed and stalled.contains(to.key)) to.stalled();
     }
     try write(a, io, program, .{ .program = try stamp(io, program), .tests = rows, .passed = old.passed });
@@ -113,6 +114,8 @@ const Filter = struct {
 pub const Plan = struct {
     record: Record,
     programs: answers.Programs = .empty,
+    inspects_streams: std.StringHashMapUnmanaged(void) = .empty,
+    why: ?*Io.Writer = null,
     /// What every key of this run is made with besides the test's own.
     salt: [16]u8,
     /// By test of the record.
@@ -159,6 +162,7 @@ pub fn plan(a: A, io: Io, program: S, args: []const S, env: *const std.process.E
         // An unreadable program prevents reuse of just the tests that started it.
         const child = try read(a, io, entry.value_ptr.*);
         if (child.tests.len != 1 or !child.tests[0].fixed or !std.meta.eql(child.program, stamp(io, entry.value_ptr.*) catch continue)) continue;
+        if (child.tests[0].streams) try p.inspects_streams.put(a, entry.value_ptr.*, {});
         replay.program(entry.value_ptr.*) catch |err| if (err == error.OutOfMemory) return err;
     }
     p.programs = replay.programs;
@@ -347,7 +351,18 @@ pub fn learn(a: A, io: Io, program: S, p: *const Plan, folder: S) !void {
         if (!t.fixed) continue;
         defer index += 1;
         if (leave or t.outside != null or !ok.contains(t.path)) continue;
-        inputs.* = observations(a, io, folder, index, &hashes, &p.programs) catch continue;
+        inputs.* = observations(a, io, folder, index, &hashes, p) catch |err| {
+            if (p.why) |w| {
+                const reason: S = switch (err) {
+                    error.UnknownProgram => "a program it started has no reusable footprint",
+                    error.InheritedStream => "the program can inspect an inherited output stream",
+                    error.FileNotFound => "the test world did not finish recording its threads, children or inputs",
+                    else => @errorName(err),
+                };
+                try w.print("{s} runs again because {s}\n", .{ t.path, reason });
+            }
+            continue;
+        };
         to.* = true;
     }
     // A part of a group says nothing: the others may be what makes it pass.
@@ -425,7 +440,7 @@ fn field(r: *Io.Reader) !S {
     return r.take(n);
 }
 
-fn observations(a: A, io: Io, folder: S, index: usize, hashes: *std.StringHashMapUnmanaged(Snapshot), programs: *const answers.Programs) ![]const answers.Question {
+fn observations(a: A, io: Io, folder: S, index: usize, hashes: *std.StringHashMapUnmanaged(Snapshot), plan_: *const Plan) ![]const answers.Question {
     const name = try std.fmt.allocPrint(a, "{s}/inputs-{d}", .{ folder, index });
     const data = try Io.Dir.cwd().readFileAlloc(io, name, a, .limited(100 << 20));
     if (data.len == 0) return error.InvalidLog;
@@ -447,9 +462,15 @@ fn observations(a: A, io: Io, folder: S, index: usize, hashes: *std.StringHashMa
         const bytes = try field(&r);
         if (!std.unicode.utf8ValidateSlice(given) or !std.unicode.utf8ValidateSlice(absolute)) return error.InvalidPath;
         var digest: [64]u8 = undefined;
+        if (kind == 'i') {
+            // The matching program question verifies the binary on replay.
+            if (missing or bytes.len != 0 or !std.mem.eql(u8, given, absolute) or !plan_.programs.contains(absolute)) return error.UnknownProgram;
+            if (plan_.inspects_streams.contains(absolute)) return error.InheritedStream;
+            continue;
+        }
         if (kind == 'p') {
             if (missing or bytes.len != 0 or !std.mem.eql(u8, given, absolute)) return error.InvalidLog;
-            digest = programs.get(absolute) orelse return error.UnknownProgram;
+            digest = plan_.programs.get(absolute) orelse return error.UnknownProgram;
         } else if (kind == 'f' and !missing) {
             const entry = try hashes.getOrPut(a, absolute);
             if (!entry.found_existing) entry.value_ptr.* = .{ .bytes = bytes, .digest = hash(bytes) };
