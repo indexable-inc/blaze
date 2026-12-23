@@ -87,7 +87,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 - When you repeat a lookup, workaround, command or costly retry, improve the tool now. Test it, name it in the skill for that task (here only if every task needs it), delete the old path.
 - Write new tools and checks in Zig, under `tools/dev/` or as build steps. `dev rules` rejects Python and shell files.
 - Fix misleading guidance where you find it, or record a checked fact in `.agents/know.md`.
-- In the code you touch, split mixed concerns and remove dead, duplicate and special-case paths. `dev jank [--all] [DIR...]` ranks clones and nested decisions in Zig and Rust. Default Zig compiler, `--rust` for crates, `--production` excludes test and generated paths, `--history` adds frequently co-edited files. Review differences before merging copies. `dev reach` finds unimported files.
+- In the code you touch, split mixed concerns and remove dead, duplicate and special-case paths. `dev jank [--all] [DIR...]` ranks clones and nested decisions in Zig and Rust. Default Zig compiler, `--rust` for crates, `--production` excludes test and generated paths, `--history` adds frequently co-edited files, `--unused` flags Rust private functions named once in scope. Review `operator?` at both lines. Review differences before merging copies. `dev reach` finds unimported files.
 - Call code done only when a real command uses it.
 - Replace a wrong requirement openly: say why, define the new behavior, move callers, tests and docs together. Keep promised compatibility or provide a migration.
 
@@ -95,7 +95,7 @@ Models read and maintain everything internal. Spend the fewest tokens to find, c
 
 First `export PATH=<checkout>/tools/bin:$PATH`. `zig build dev` in `compiler/` puts `dev` there, and a `zig` that queues heavy builds machine-wide. `dev` lists commands, `dev COMMAND --help` explains one.
 
-- Rust, from the root, both workspaces: `blaze check .` and `blaze check apps`. Exit 0 complete, 1 errors, 2 incomplete. One crate: `blaze test DIR`.
+- Rust, from the root: `blaze check .`. Exit 0 complete, 1 errors, 2 incomplete. One crate: `blaze test DIR`.
 - Zig, in `compiler/`: `zig build check`, also on battery.
 - One topic: on a Mac `dev fast test FILTER...` (first, once: `dev zig-fast`). Elsewhere and for aarch64 codegen `zig build test -Dfilter=topic`. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).
 - After codegen or kernel changes add `zig build test-bench`. After OS, install or release changes also test with `-Doptimize=fast`.
