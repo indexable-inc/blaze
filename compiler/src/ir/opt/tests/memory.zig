@@ -504,3 +504,110 @@ test "private stack fields survive unrelated calls but escaped fields reload" {
         try std.testing.expectEqual(if (escape) ssa.Op.load64 else ssa.Op.param, ops[result]);
     }
 }
+
+test "MemorySSA follows a common unaligned definition through a diamond and keeps conflicting writers" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |overlap| {
+        var b = try ssa.SsaBuilder.init(a, "versions", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const arm = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const slot = try b.stackAlloc(16, 8);
+        try b.store32(slot, x, 6);
+        try b.store32(slot, y, 6);
+        try b.branch(try b.cmp(.cmp_ult, x, y), arm, join);
+        b.switchToBlock(arm);
+        try b.store8(slot, x, if (overlap) 9 else 10);
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.ret(try b.load32(slot, 6));
+        var f = try b.finish();
+        defer f.deinit(a);
+        try std.testing.expect(try @import("../sroa.zig").runSroa(a, &f));
+        try opt.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        for ([_]Op{ .store32, .store8, .load32 }) |op| {
+            try std.testing.expectEqual(@as(usize, @intFromBool(overlap)), std.mem.countScalar(Op, ops, op));
+        }
+        if (!overlap) {
+            const mask = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
+            try std.testing.expectEqual(Op.bit_and, mask.op);
+            try std.testing.expectEqual(0xffffffff, f.constValueAt(mask.rhs));
+            try std.testing.expectEqual(1, f.insts.items(.aux)[mask.lhs]);
+        }
+    }
+}
+
+test "MemorySSA retains a backedge write and disables deletion after search exhaustion" {
+    const a = std.testing.allocator;
+    var b = try ssa.SsaBuilder.init(a, "backedge", &.{.u64}, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const x = try b.param(0);
+    const slot = try b.stackAlloc(8, 8);
+    try b.store16(slot, x, 1);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const y = try b.load16(slot, 1);
+    try b.branch(try b.cmp(.cmp_ult, x, y), body, exit);
+    b.switchToBlock(body);
+    try b.store16(slot, try b.add(y, x), 1);
+    try b.jump(head);
+    b.switchToBlock(exit);
+    try b.ret(y);
+    var f = try b.finish();
+    defer f.deinit(a);
+    try std.testing.expect(!try @import("../sroa.zig").runSroa(a, &f));
+    try opt.validateFunc(a, &f, null);
+    const ops = f.insts.items(.op);
+    try std.testing.expectEqual(2, std.mem.countScalar(Op, ops, .store16));
+    var local = try @import("../../../l1_frontier.zig").DenseBitset.init(a, ops.len);
+    defer local.deinit(a);
+    local.set(std.mem.findScalar(Op, ops, .stack_alloc).?);
+    var memory = try @import("../memory_ssa.zig").init(a, &f, local);
+    defer memory.deinit();
+    memory.fuel = 1;
+    const load = f.insts.get(std.mem.findScalar(Op, ops, .load16).?);
+    try std.testing.expectEqual(NONE, memory.read(load, head)[0]);
+    try std.testing.expectEqual(0, memory.fuel);
+    try std.testing.expect(!memory.discard());
+}
+
+test "MemorySSA extracts an interior halfword across a call only for an unescaped address" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |escape| {
+        var b = try ssa.SsaBuilder.init(a, "slice", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        const slot = try b.stackAlloc(16, 8);
+        try b.store64(slot, x, 4);
+        _ = try b.call(0, .u64, if (escape) &.{slot} else &.{});
+        try b.jump(exit);
+        b.switchToBlock(exit);
+        try b.ret(try b.load16(slot, 7));
+        var f = try b.finish();
+        defer f.deinit(a);
+        try std.testing.expectEqual(!escape, try @import("../sroa.zig").runSroa(a, &f));
+        try opt.validateFunc(a, &f, null);
+        const ops = f.insts.items(.op);
+        try std.testing.expectEqual(escape, std.mem.findScalar(Op, ops, .store64) != null);
+        if (escape) continue;
+        const mask = f.insts.get(f.insts.items(.lhs)[ops.len - 1]);
+        try std.testing.expectEqual(Op.bit_and, mask.op);
+        try std.testing.expectEqual(65535, f.constValueAt(mask.rhs));
+        const shift = f.insts.get(mask.lhs);
+        try std.testing.expectEqual(Op.lsr, shift.op);
+        try std.testing.expectEqual(24, f.constValueAt(shift.rhs));
+    }
+}
