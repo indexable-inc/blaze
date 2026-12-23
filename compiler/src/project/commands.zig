@@ -68,6 +68,62 @@ pub const Times = struct {
 
 const timing = @import("../accel/platform.zig").timing;
 
+// Only the sequential driver enters this scope. Workers receive the pool explicitly.
+threadlocal var active: ?*Persistent = null;
+
+pub const Persistent = struct {
+    lease: pool.SharedPoolLease,
+    memory: std.heap.ArenaAllocator = .init(general),
+    lib: ?*Library = null,
+    key: S = "",
+
+    pub fn init(io: Io) !Persistent {
+        return .{ .lease = try pool.acquirePool(io, try threads()) };
+    }
+    pub fn enter(self: *Persistent) void {
+        std.debug.assert(active == null);
+        active = self;
+    }
+    pub fn exit(self: *Persistent) void {
+        std.debug.assert(active == self);
+        active = null;
+    }
+    pub fn deinit(self: *Persistent) void {
+        if (self.lib) |l| l.close();
+        self.memory.deinit();
+        self.lease.release();
+    }
+
+    // The process fixes the compiler and pinned library. Recheck script inputs and target.
+    fn library(self: *Persistent, a: A, io: Io, options: graph.Options) !*Library {
+        const corpus = try files.corpus(a);
+        const key = try @import("replay.zig").identity(a, io, corpus);
+        if (self.lib) |l| {
+            if (std.mem.eql(u8, self.key, key) and std.mem.eql(u8, l.triple, options.target) and try l.uses.current(a, io, corpus)) return l;
+            l.close();
+            self.lib = null;
+        }
+        _ = self.memory.reset(.free_all);
+        const memory = self.memory.allocator();
+        self.key = try memory.dupe(u8, key);
+        const l = try memory.create(Library);
+        l.* = try Library.load(memory, general, io, options, self.lease.pool);
+        self.lib = l;
+        return l;
+    }
+};
+
+// Workers allocate scratch that the caller frees. The SMP allocator can strand
+// those pages on the caller's free list for the lifetime of a session.
+fn scratchBacking() A {
+    return if (active != null) std.heap.c_allocator else general;
+}
+
+fn acquire(io: Io) !pool.SharedPoolLease {
+    if (active) |x| return .{ .pool = x.lease.pool, .from = .borrowed };
+    return pool.acquirePool(io, try threads());
+}
+
 fn threads() !u32 {
     return try pool.requestedJobs() orelse @intCast(try std.Thread.getCpuCount());
 }
@@ -144,7 +200,7 @@ const Records = struct {
         x.units = chosen.items;
         if (x.o.graphs) return null;
         x.asked = try a.alloc(rust_world.Asked, x.units.len);
-        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = general, .c = p.plan.built[i].?, .dir = units[i].package.dir, .read = files.again };
+        for (x.units, x.asked) |i, *to| to.* = .{ .a = a, .backing = scratchBacking(), .c = p.plan.built[i].?, .dir = units[i].package.dir, .read = files.again };
         return .{ .of = x, .run = each };
     }
 
@@ -174,9 +230,10 @@ const Opened = struct {
 };
 
 fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Loaded {
-    const backing = general;
+    const backing = scratchBacking();
     const opened = try openQueries(a, io, shared, given, target, workers, w, how);
-    errdefer if (opened.library) |l| keep(l, w);
+    errdefer if (opened.library) |l| done(l, w, false);
+    errdefer if (opened.program) |p| p.close();
     const start = opened.start;
     const built = opened.built;
     const dir = opened.dir;
@@ -211,7 +268,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
 }
 
 fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Opened {
-    const backing = general;
+    const backing = scratchBacking();
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
     const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
@@ -225,11 +282,11 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     defer if (scripts) |*s| s.close();
     if (scripts) |*s| {
         s.stored_macros = how.stored_macros;
-        if (target == Target.host) s.making.library = shared;
+        if (target == Target.host) s.making.library = shared orelse if (active) |x| try x.library(a, io, options) else null;
     }
     var lib: ?*Library = null;
     // A script that ran has loaded it.
-    errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
+    errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| done(l, w, false);
     const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = how.goal, .member = how.member, .graph = options, .pool = workers };
     const from: ?project.Scripts = if (scripts) |*s| .{ .made = s } else null;
     const planned = project.Ready.of(a, &cache, from, o);
@@ -290,7 +347,7 @@ fn openQueries(a: A, io: Io, shared: ?*Library, given: S, target: Target, worker
     }
     // Tests write packages that need no library.
     if (!builtin.is_test and shared == null) {
-        lib = (if (scripts) |*s| (if (target == Target.host) s.making.loaded else null) else null) orelse blk: {
+        lib = if (active) |x| try x.library(a, io, options) else (if (scripts) |*s| (if (target == Target.host) s.making.loaded else null) else null) orelse blk: {
             const l = try a.create(Library);
             l.* = try Library.load(a, backing, io, options, workers);
             break :blk l;
@@ -411,12 +468,12 @@ pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
 
 /// `stays`: see `BuildOptions`.
 pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, stays: bool) !u8 {
-    var arena: Arena = .init(general);
+    var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
     var local: Rows = .{ .a = a, .count_only = true };
     const rows: ?*Rows = requested orelse &local;
-    const lease = try pool.acquirePool(io, try threads());
+    const lease = try acquire(io);
     defer lease.release();
     const l = load(a, io, null, dir, checked, lease.pool, w, .{ .rows = rows, .from = from, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
@@ -443,7 +500,7 @@ pub fn checkRows(io: Io, dir: S, from: From, w: *Io.Writer, requested: ?*Rows, s
 
 /// Run an item query while the package and the library it borrows are live.
 pub fn inspect(a: A, io: Io, dir: S, member: ?S, w: *Io.Writer, request: anytype) !u8 {
-    const lease = try pool.acquirePool(io, try threads());
+    const lease = try acquire(io);
     defer lease.release();
     var opened = openQueries(a, io, null, dir, checked, lease.pool, w, .{ .from = .fresh, .goal = .items, .member = member, .depth = .types }) catch |err| {
         if (err == error.NoItemTarget) {
@@ -549,13 +606,13 @@ test "project.commands what blaze world is asked" {
 /// One crate of a package, or of each member of a workspace, as records for a database, see `rust/world/`. All of it is written even where something is wrong
 /// or was not checked; then the answer is that of `check`. `o.graphs`: its checked bodies in their place.
 pub fn world(io: Io, o: WorldOptions, out: *Io.Writer, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(general);
+    var arena = std.heap.ArenaAllocator.init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
-    const lease = try pool.acquirePool(io, try threads());
+    const lease = try acquire(io);
     defer lease.release();
     var library: ?*Library = null;
-    defer if (library) |lib| keep(lib, w);
+    defer if (library) |lib| done(lib, w, false);
     const first = try worldPlan(a, io, o, lease.pool, &library, out, w);
     if (!o.both) return first;
 
@@ -601,7 +658,7 @@ fn worldPlan(a: A, io: Io, o: WorldOptions, workers: *pool.WorkPool, library: *?
 /// Ends the use of a library. A process that ends anyway saves itself the time that closing takes.
 fn done(l: *Library, w: *Io.Writer, stays: bool) void {
     keep(l, w);
-    if (stays) l.close();
+    if (active != null) l.leave() else if (stays) l.close();
 }
 
 pub const BuildOptions = struct {
@@ -690,7 +747,7 @@ pub fn buildRows(io: Io, given: BuildOptions, w: *Io.Writer, requested: ?*Rows) 
     var o = given;
     o.rows = rows;
     _ = try fetched(a, io, &o, w);
-    const lease = try pool.acquirePool(io, try threads());
+    const lease = try acquire(io);
     defer lease.release();
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
     defer if (made.library) |l| done(l, w, o.stays);
@@ -854,7 +911,7 @@ pub fn run(io: Io, given: RunOptions, args: []const S, w: *Io.Writer) !u8 {
     if (given.saved) return error.UnresolvedGrants;
     const isolated = try fetched(a, io, &o, w);
     const others = isolated or given.restricted;
-    const lease = try pool.acquirePool(io, try threads());
+    const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
@@ -888,7 +945,7 @@ pub fn runTests(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer) !u8 
 }
 
 pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, requested: ?*Rows) !u8 {
-    var arena: Arena = .init(general);
+    var arena: Arena = .init(scratchBacking());
     defer arena.deinit();
     const a = arena.allocator();
     var local: Rows = .{ .a = a, .count_only = true };
@@ -898,7 +955,7 @@ pub fn runTestsRows(io: Io, asked: TestOptions, args: []const S, w: *Io.Writer, 
     o.tests = true;
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
     try confined.supported();
-    const lease = try pool.acquirePool(io, try threads());
+    const lease = try acquire(io);
     // `keep` uses it too.
     defer lease.release();
     const made = try make(a, io, try store(o), null, o, lease.pool, w);
@@ -939,7 +996,8 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
             defer Io.Dir.cwd().deleteTree(io, folder) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ folder, err });
             try passed.tell(a, io, file, p, folder, &retries);
             const launch = now();
-            const said = try confined.run(a, io, .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null }, file, args);
+            var may: confined.May = .{ .package = if (made.alone) null else made.dir, .test_of = made.started, .told = folder, .quiet = asked.quiet, .input = if (asked.build.rows) |rows| (if (rows.count_only) null else "") else null };
+            const said = if (asked.capture) |out| try runCaptured(a, io, &may, folder, file, args, out, w) else try confined.run(a, io, may, file, args);
             if (timing()) std.debug.print("us confined program {d}\n", .{(now() - launch) / 1000});
             if (said == 86) if (try retries.retry(a, io, file, p, folder)) |name| {
                 try w.print("{s} will run every time because the fixed scheduler could not safely switch threads. Retrying with the system scheduler.\n", .{name});
@@ -966,8 +1024,29 @@ fn runMade(a: A, io: Io, made: Made, asked: TestOptions, args: []const S, w: *Io
     return status;
 }
 
+/// Runs a test program with its output in files of `folder`, and hands it on when the program has ended.
+fn runCaptured(a: A, io: Io, may: *confined.May, folder: S, file: S, args: []const S, out: *Io.Writer, w: *Io.Writer) !u8 {
+    var dir = try Io.Dir.cwd().openDir(io, folder, .{});
+    defer dir.close(io);
+    const output = try dir.createFile(io, "stdout", .{ .read = true, .exclusive = true });
+    defer output.close(io);
+    const errors = try dir.createFile(io, "stderr", .{ .read = true, .exclusive = true });
+    defer errors.close(io);
+    may.input = "";
+    may.output = output;
+    may.errors = errors;
+    const status = confined.run(a, io, may.*, file, args);
+    var buf: [8192]u8 = undefined;
+    for ([_]Io.File{ output, errors }, [_]*Io.Writer{ out, w }) |f, to| {
+        var reader = f.reader(io, &buf);
+        _ = try reader.interface.streamRemaining(to);
+    }
+    return status;
+}
+
 /// `blaze test`'s words before `--`: those of a build, and which tests run.
 pub const TestOptions = struct {
+    capture: ?*Io.Writer = null,
     build: BuildOptions = .{},
     /// Also those that passed and did not change.
     rerun: bool = false,
@@ -1035,7 +1114,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         try notDone(a, w, "built", o.dir, err);
         return .{ .status = 2 };
     };
-    errdefer if (l.library) |x| keep(x, w);
+    errdefer if (l.library) |x| done(x, w, false);
     try report.diagnose(a, w, l.dir, l.name, l.report, o.rows, l.db);
     // Also after an error: whoever waits for a module tries again when one of these files changes.
     if (o.module) |name| if (l.settling) |s| for (l.package.roots) |i| {
@@ -1975,7 +2054,7 @@ const Trial = struct {
         try t.tmp.dir.createDirPath(io, "app/src");
         try t.tmp.dir.writeFile(io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n" });
         t.dir = try t.tmp.dir.realPathFileAlloc(io, "app", a);
-        t.lease = try pool.acquirePool(io, try threads());
+        t.lease = try acquire(io);
         errdefer t.lease.release();
         t.lib = try Library.open(a, general, io, source, .to(host.triple()), null, t.lease.pool);
         _ = try t.lib.index(a, general, @intCast(t.lease.pool.threadCount()));
