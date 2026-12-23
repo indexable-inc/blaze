@@ -18,6 +18,21 @@ const library =
     \\
 ;
 
+/// In the environment of every blaze that this starts. No cell may see the first one.
+const hidden = "BLAZE_TEST_HIDDEN";
+const given = "BLAZE_TEST_GIVEN";
+const canary = "canary-5b1f";
+const sees = "std::env::var(\"" ++ hidden ++ "\").is_ok()";
+const asks = "std::env::var(\"" ++ given ++ "\").unwrap()";
+/// macOS shows the environment of the process above to one that may ask: is the variable in it?
+const looks_above =
+    \\{ unsafe extern "C" { fn getppid() -> i32; fn sysctl(name: *mut i32, n: u32, old: *mut u8, len: *mut usize, new: *mut u8, size: usize) -> i32; }
+    \\let mut bytes = vec![0u8; 1048576]; let mut len = 1048576usize; let mut name = [1i32, 49, unsafe(ffi) { getppid() }];
+    \\let status = unsafe(ffi) { sysctl(name.as_mut_ptr(), 3, bytes.as_mut_ptr(), &mut len, std::ptr::null_mut(), 0) };
+    \\format!("status {status}, seen {}", String::from_utf8_lossy(&bytes).contains("canary-5b1f")) }
+;
+const endless = "{ println!(\"begun\"); let mut n = 1u64; while n != 0 { n = std::hint::black_box(1); } n }";
+
 const Client = struct {
     a: A,
     io: Io,
@@ -25,10 +40,11 @@ const Client = struct {
     in: Io.File.Reader,
     id: u32 = 0,
 
-    fn open(a: A, io: Io, program: S, words: []const S, dir: S) !Client {
+    fn open(a: A, io: Io, env: *const std.process.Environ.Map, program: S, words: []const S, dir: S) !Client {
         const child = try std.process.spawn(io, .{
             .argv = try std.mem.concat(a, S, &.{ &.{ program, "mcp" }, words }),
             .cwd = .{ .path = dir },
+            .environ_map = env,
             .stdin = .pipe,
             .stdout = .pipe,
         });
@@ -105,7 +121,7 @@ fn expect(want: S, got: S, whole: bool) !void {
     return error.WrongAnswer;
 }
 
-fn cells(a: A, io: Io, program: S, dir: S, c: *Client, description: S) !void {
+fn cells(a: A, io: Io, env: *const std.process.Environ.Map, program: S, dir: S, c: *Client, description: S) !void {
     // The examples stand between the first two empty lines after "one cell each".
     const from = std.mem.find(u8, description, "one cell each:\n\n").? + "one cell each:\n\n".len;
     var examples = std.mem.splitScalar(u8, description[from..][0..std.mem.find(u8, description[from..], "\n\n").?], '\n');
@@ -132,6 +148,9 @@ fn cells(a: A, io: Io, program: S, dir: S, c: *Client, description: S) !void {
     try c.wants("std::fs::write(\"new.txt\", \"text\")?", true, &.{ "PermissionDenied", "--grant 'fs=rw:" });
     try c.wants("std::net::TcpStream::connect(\"127.0.0.1:9\").map(|_| 1)?", true, &.{ "PermissionDenied", "--grant net" });
 
+    try c.wants(sees, false, &.{ "false\n", "--grant 'env=" ++ hidden ++ "'" });
+    if (builtin.os.tag == .macos) try c.wants(looks_above, false, &.{"status -1, seen false"});
+
     try c.wants("project.check()", false, &.{"[]"});
     try c.wants("project.sig(\"twice\")", false, &.{"pub fn twice(x: u32) -> Option<u32>"});
     try c.wants("project.test(\"doubles\")", false, &.{"1 passed"});
@@ -147,13 +166,50 @@ fn cells(a: A, io: Io, program: S, dir: S, c: *Client, description: S) !void {
 
     // Another server knows nothing of this one, and has what it was given.
     const grant = try std.fmt.allocPrint(a, "fs=rw:{s}", .{dir});
-    var other = try Client.open(a, io, program, &.{ "--grant", grant }, dir);
+    var other = try Client.open(a, io, env, program, &.{ "--grant", grant, "--grant", "env=" ++ given }, dir);
     try other.hello();
     try other.wants("double(21)", true, &.{"error"});
     try other.wants("{ std::fs::write(\"new.txt\", \"text\")?; std::fs::read_to_string(\"new.txt\")?.len() }", false, &.{"4\n"});
+    try other.wants(asks, false, &.{canary});
+    try other.wants(sees, false, &.{"false\n"});
     // It leaves while a cell runs.
     try other.send("tools/call", .{ .name = "blaze", .arguments = .{ .code = "{ let mut n = 1u64; while n != 0 { n = std::hint::black_box(1); } n }" } });
     try other.leave();
+
+    // Long enough to compile the cell on a busy machine.
+    var short = try Client.open(a, io, env, program, &.{ "--limit", "15" }, dir);
+    try short.hello();
+    try short.wants(endless, true, &.{ "begun\n", "stopped after 15 s", "--limit SECONDS" });
+    try short.wants("1 + 1", false, &.{"2\n"});
+    try short.leave();
+
+    // The other two doors to a cell hide the same.
+    try otherDoor(a, io, env, dir, &.{ program, "eval", sees }, "", "false\n", "--grant 'env=" ++ hidden ++ "'");
+    try otherDoor(a, io, env, dir, &.{ program, "eval", "--grant", "env=" ++ given, asks }, "", canary, "");
+    try otherDoor(a, io, env, dir, &.{ program, "repl" }, sees ++ "\n", "false\n", "--grant 'env=" ++ hidden ++ "'");
+    try otherDoor(a, io, env, dir, &.{ program, "repl", "--grant", "env=" ++ given }, asks ++ "\n", canary, "");
+}
+
+fn otherDoor(a: A, io: Io, env: *const std.process.Environ.Map, dir: S, argv: []const S, input: S, out: S, err: S) !void {
+    const root = try Io.Dir.cwd().openDir(io, dir, .{});
+    defer root.close(io);
+    try root.writeFile(io, .{ .sub_path = "input", .data = input });
+    const file = try root.openFile(io, "input", .{});
+    defer file.close(io);
+    var said: [2]S = undefined;
+    const files = [2]Io.File{ try root.createFile(io, "out", .{ .read = true }), try root.createFile(io, "err", .{ .read = true }) };
+    defer for (files) |f| f.close(io);
+    var child = try std.process.spawn(io, .{ .argv = argv, .cwd = .{ .path = dir }, .environ_map = env, .stdin = .{ .file = file }, .stdout = .{ .file = files[0] }, .stderr = .{ .file = files[1] } });
+    defer child.kill(io);
+    const term = try child.wait(io);
+    for ([_]S{ "out", "err" }, &said) |name, *text| text.* = try root.readFileAlloc(io, name, a, .unlimited);
+    print("            {s} {s}\n", .{ argv[1], argv[argv.len - 1] });
+    if (!term.success()) {
+        print("mcp: {s} ended badly:\n{s}{s}\n", .{ argv[1], said[0], said[1] });
+        return error.WrongEnd;
+    }
+    try expect(out, said[0], false);
+    try expect(err, said[1], false);
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -174,8 +230,11 @@ pub fn main(init: std.process.Init) !u8 {
     try root.writeFile(io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"asked\"\nversion = \"0.1.0\"\nedition = \"2024\"\n" });
     try root.writeFile(io, .{ .sub_path = "src/lib.rs", .data = library });
 
+    var env = try init.environ_map.clone(a);
+    try env.put(hidden, canary);
+    try env.put(given, canary);
     const start = Io.Timestamp.now(io, .awake);
-    var c = try Client.open(a, io, program, &.{}, dir);
+    var c = try Client.open(a, io, &env, program, &.{}, dir);
     defer c.child.kill(io);
     try c.hello();
     print("{d:>7.1} ms  from the start of the process to the answer of initialize\n", .{since(io, start)});
@@ -184,7 +243,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (tools.len != 1) return error.ExpectedOneTool;
     try expect("blaze", tools[0].object.get("name").?.string, true);
     // Cells on Windows are not confined to what this checks.
-    if (builtin.os.tag != .windows) cells(a, io, program, dir, &c, tools[0].object.get("description").?.string) catch |err| {
+    if (builtin.os.tag != .windows) cells(a, io, &env, program, dir, &c, tools[0].object.get("description").?.string) catch |err| {
         if (err != error.NoLibrary) return err;
         print("mcp: no cell ran, because the source of the standard library is not on this machine\n", .{});
     };
