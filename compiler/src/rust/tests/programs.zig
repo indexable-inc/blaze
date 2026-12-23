@@ -728,3 +728,21 @@ test "rust.ext_named direct record arguments fill declaration constants" {
         \\}
     , 21);
 }
+
+test "rust.ext_named a default and separate arguments emit the same AArch64 instructions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const main = "#[unsafe(no_mangle)] pub extern \"C\" fn main(x: i32, _: *const u8) -> i32 { ";
+    var words: [2][]const u32 = undefined;
+    for ([_][]const u8{
+        "fn pick(value: i32, hide: bool) -> i32 { if hide { 0 } else { value } }" ++ main ++ "pick(x, false) }",
+        "fn pick(opts: { value: i32, hide: bool = false }) -> i32 { if opts.hide { 0 } else { opts.value } }" ++ main ++ "pick({ value: x }) }",
+    }, &words) |src, *result| {
+        var out: mono.Product = .{};
+        try compile.singleEdition(a, try std.mem.concat(a, u8, &.{ items, src }), null, &out, .blaze);
+        const image = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        result.* = image.words.items[0..image.code_words];
+    }
+    try std.testing.expectEqualSlices(u32, words[0], words[1]);
+}
