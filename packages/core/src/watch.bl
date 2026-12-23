@@ -1,6 +1,6 @@
 //! Watching a tree on Linux: with fanotify, one mark of the whole
-//! file system, where the process has the privileges it needs, and with inotify where it does
-//! not (a watch on each directory under the watched one, added as directories appear). Either
+//! file system, where privileges and file handles permit it, and with inotify otherwise
+//! (a watch on each directory under the watched one, added as directories appear). Either
 //! way the events are read off one descriptor, which the threads driver reads on a thread of
 //! its own and the ring driver through the ring.
 //!
@@ -453,13 +453,9 @@ impl Grow {
 
 impl Tree {
     /// Starts watching `dir` under `root` and everything under it, into the tables `spare`
-    /// kept when there are any: with fanotify unless the process lacks `CAP_SYS_ADMIN` or
-    /// `CAP_DAC_READ_SEARCH` (the call fails with `EPERM`), whose start is a constant number of
-    /// system calls; with inotify then, whose start is a [`Walk`] left to the caller. Any other
-    /// failure of fanotify's is the watch's. An inotify `spare` is of a start fanotify refused,
-    /// and a process gains no privilege after, so its start is inotify's without asking
-    /// fanotify again: an unprivileged `fanotify_init` succeeds (Linux 5.13 on) and only the
-    /// mark after it is refused, so each such ask would make and drop fanotify's tables.
+    /// kept when there are any. Missing privileges or file handles fall back to an
+    /// inotify [`Walk`] of the whole tree. Reuse an inotify spare directly even if
+    /// the next mount supports handles, avoiding another allocation of fanotify tables.
     pub(crate) fn begin(
         spare: Option<Spare>,
         root: &Path,
@@ -479,9 +475,17 @@ impl Tree {
             true => Err(io::Error::from_raw_os_error(i32::from(Errno::Perm.raw()))),
             false => crate::fanotify::Fanotify::new(root, dir, nonblocking, fanotify),
         };
+        Self::after_fanotify(started, dir, nonblocking)
+    }
+
+    fn after_fanotify(
+        started: io::Result<crate::fanotify::Fanotify>,
+        dir: &FileName,
+        nonblocking: bool,
+    ) -> io::Result<Begun> {
         match started {
             Ok(it) => Ok(Begun::Watching(Tree(Kind::Fanotify(it)))),
-            Err(error) if error.raw_os_error() == Some(i32::from(Errno::Perm.raw())) => {
+            Err(error) if crate::fanotify::use_inotify(&error) => {
                 Ok(Begun::Walk(Walk::of(Room::new()?, dir, nonblocking)))
             }
             Err(error) => Err(error),
@@ -1367,6 +1371,65 @@ mod tests {
                 for (key, name) in &theirs {
                     assert_eq!(strings.str(ours[key]), name, "seed {seed} step {step}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_handles_fall_back_to_a_recursive_watch() {
+        use crate::fanotify::HandleProbe;
+
+        for probe in [HandleProbe::Name, HandleProbe::Mark, HandleProbe::Open] {
+            recursive_watch_after_refusal(probe);
+        }
+    }
+
+    fn recursive_watch_after_refusal(probe: crate::fanotify::HandleProbe) {
+        use super::{Errno, io};
+        let root = crate::temp::TempDir::for_test("blaze-watch-handles-");
+        ok(std::fs::create_dir_all(root.join("src/sub")));
+        let path = root.join("src/sub/lib.rs");
+        ok(std::fs::write(&path, b"old"));
+        let src = some(FileName::new("src"));
+        let unsupported = io::Error::from_raw_os_error(i32::from(Errno::OpNotSupp.raw()));
+        let error = probe.failure(unsupported, c"src");
+        let Begun::Walk(walk) = ok(Tree::after_fanotify(Err(error), &src, true)) else {
+            panic!("expected inotify walk");
+        };
+        let mut tree = ok(walk.run(&root));
+        ok(std::fs::write(&path, b"new"));
+        let mut heard = false;
+        ok(tree.drain(&mut vec![0; super::BUFFER], |done| {
+            let Done::Changed { files, lost: false } = done else { panic!("lost changes") };
+            heard |= files.iter().any(|file| file.as_str() == "src/sub/lib.rs");
+        }));
+        assert!(heard);
+        drop(tree);
+        ok(std::fs::remove_dir_all(root));
+    }
+
+    #[test]
+    fn unrelated_fanotify_errors_still_fail_startup() {
+        use super::{Errno, io};
+        use crate::fanotify::HandleProbe;
+        let src = some(FileName::new("src"));
+        let unsupported = io::Error::from_raw_os_error(i32::from(Errno::OpNotSupp.raw()));
+        for error in [unsupported, io::Error::from(io::ErrorKind::Unsupported)] {
+            let kind = error.kind();
+            assert!(matches!(Tree::after_fanotify(Err(error), &src, true), Err(why) if why.kind() == kind));
+        }
+        for probe in [HandleProbe::Name, HandleProbe::Mark, HandleProbe::Open] {
+            let perm = io::Error::from_raw_os_error(i32::from(Errno::Perm.raw()));
+            assert!(crate::fanotify::use_inotify(&probe.failure(perm, c"src")));
+            for errno in [Errno::NoEnt, Errno::Acces, Errno::Stale, Errno::XDev, Errno::NoDev] {
+                let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
+                let kind = if matches!((probe, errno), (HandleProbe::Mark, Errno::XDev | Errno::NoDev)) {
+                    io::ErrorKind::Unsupported
+                } else {
+                    error.kind()
+                };
+                let error = probe.failure(error, c"src");
+                assert!(matches!(Tree::after_fanotify(Err(error), &src, true), Err(why) if why.kind() == kind));
             }
         }
     }
